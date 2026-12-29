@@ -180,9 +180,8 @@ fn handleAuthReq(
     }
 
     const sec_ver = self.security_tracker.currentVersion();
-    const auth_ctx = self.validateJwt(token, sec_ver) catch |err| {
-        const msg = @errorName(err);
-        return encodeErrorFrame(allocator, request_id, .permission_denied, "JWT validation failed", msg);
+    const auth_ctx = self.validateJwt(token, sec_ver) catch {
+        return encodeErrorFrame(allocator, request_id, .permission_denied, "JWT validation failed", "");
     };
     errdefer auth_ctx.deinit(self.allocator);
 
@@ -631,7 +630,13 @@ pub fn executeMutateSingleNode(
             self.partition_engine.hasActiveFulltextDef())
         {
             for (ft_pids_buf[0..ft_pids_len]) |pid| {
-                self.partition_engine.catchUpBuiltInFulltext(pid) catch {};
+                self.partition_engine.catchUpBuiltInFulltext(pid) catch |err| {
+                    logger.warn(self.io, "fulltext", "deferred built-in fulltext catch-up failed", &.{
+                        logger.Field.str("partition_id", pid),
+                        logger.Field.str("error", @errorName(err)),
+                    });
+                    self.metrics.recordFulltextCatchupError(self.io);
+                };
             }
         }
     }

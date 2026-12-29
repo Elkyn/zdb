@@ -309,7 +309,7 @@ test "security: RLS, JWT algorithm confusion, RefResolver isolation, and BUILDIN
         var jwks = JwksCache.init(alloc);
         defer jwks.deinit();
 
-        const rsa_n_arr: [128]u8 = @splat(0xd5);
+        const rsa_n_arr: [256]u8 = @splat(0xd5);
         const rsa_n: []const u8 = &rsa_n_arr;
         try jwks.putKey("rsa-1", .{ .RS256 = .{ .n = rsa_n, .e = "\x01\x00\x01" } }, null);
         try jwks.putKey("hs-1", .{ .HS256 = "secret-key" }, null);
@@ -722,13 +722,15 @@ test "security: sync_pull requires canList, unsubscribe enforces auth/ownership,
         try testing.expect(std.mem.find(u8, resp, "NO_ENUM_SECRET") == null);
     }
 
-    // Unauthenticated HTTP unsubscribe MUST be rejected and NOT cancel an active ClassA subscription!
+    // Unauthenticated HTTP unsubscribe MUST be rejected and NOT cancel an active subscription!
     {
-        const sub = try rt.class_a.subscribe(try Path.parse("/orgs/acme/public/p1"), .exact_path, alice, null);
+        try rt.realtime_engine.registerConnection(99, "default");
+        defer rt.realtime_engine.unsubscribeConnection(99);
+        const sub = try rt.realtime_engine.subscribeClassA(99, try Path.parse("/orgs/acme/public/p1"), .exact_path, alice, null);
         defer sub.deinit(testing.allocator);
         try testing.expect(sub == .ok);
         const target_sid = sub.ok.subscription_id;
-        try testing.expectEqual(@as(usize, 1), rt.class_a.activeCount());
+        try testing.expectEqual(@as(usize, 1), rt.realtime_engine.activeCount());
 
         var up: [8]u8 = undefined;
         std.mem.writeInt(u64, &up, target_sid, .little);
@@ -740,16 +742,16 @@ test "security: sync_pull requires canList, unsubscribe enforces auth/ownership,
         defer testing.allocator.free(r_unauth);
         const uh1 = try wire.FrameHeader.decode(r_unauth);
         try testing.expectEqual(wire.MsgType.error_resp, uh1.msg_type);
-        try testing.expectEqual(@as(usize, 1), rt.class_a.activeCount());
+        try testing.expectEqual(@as(usize, 1), rt.realtime_engine.activeCount());
 
         // Authenticated HTTP unsubscribe (non-owning) -> rejected, sub still active!
         const r_bob = try rt.handleWireFrame(testing.allocator, uf, null, bob);
         defer testing.allocator.free(r_bob);
         const uh2 = try wire.FrameHeader.decode(r_bob);
         try testing.expectEqual(wire.MsgType.error_resp, uh2.msg_type);
-        try testing.expectEqual(@as(usize, 1), rt.class_a.activeCount());
+        try testing.expectEqual(@as(usize, 1), rt.realtime_engine.activeCount());
 
-        _ = rt.class_a.unsubscribe(target_sid);
+        _ = rt.realtime_engine.unsubscribe(target_sid);
     }
 
     // Seed 2 Alice secrets + 1 Bob secret; Bob's explain_req MUST redact rls_filtered & records_scanned!

@@ -39,6 +39,9 @@ jobs:
       - name: Run full Zig test suite
         run: zig build test
 
+      - name: Run dedicated security test suite
+        run: zig build test-security
+
       - name: Build server, C-ABI, Node-API, WASM, and benchmark binaries
         run: zig build server c-abi napi wasm bench-build
 
@@ -94,8 +97,10 @@ jobs:
           npm --prefix sdks/typescript install --no-audit --no-fund
           npm --prefix sdks/react install --no-audit --no-fund --legacy-peer-deps
 
-      - name: Type-check TypeScript SDK
-        run: npx --prefix sdks/typescript tsc --noEmit
+      - name: Type-check TypeScript and React SDKs
+        run: |
+          ./sdks/typescript/node_modules/.bin/tsc -p sdks/typescript/tsconfig.json --noEmit
+          ./sdks/react/node_modules/.bin/tsc -p sdks/react/tsconfig.json --noEmit
 
       - name: Build @zdb/sdk and @zdb/react packages with .d.ts enforcement
         run: |
@@ -112,6 +117,51 @@ jobs:
             sdks/react/dist/store.d.ts; do
             test -s "$f" || { echo "Missing emitted declaration file: $f" >&2; exit 1; }
           done
+
+      - name: Smoke-test npm pack isolated consumer imports (@zdb/sdk & @zdb/react)
+        run: |
+          rm -rf /tmp/zdb-pack-smoke
+          mkdir -p /tmp/zdb-pack-smoke
+          SDK_TGZ="$(npm pack ./sdks/typescript --pack-destination /tmp/zdb-pack-smoke | tail -n 1)"
+          REACT_TGZ="$(npm pack ./sdks/react --pack-destination /tmp/zdb-pack-smoke | tail -n 1)"
+          printf '{"name":"zdb-pack-smoke","private":true,"type":"module"}\n' > /tmp/zdb-pack-smoke/package.json
+          npm --prefix /tmp/zdb-pack-smoke install --no-audit --no-fund \
+            "/tmp/zdb-pack-smoke/$SDK_TGZ" \
+            "/tmp/zdb-pack-smoke/$REACT_TGZ" \
+            react@19
+          (
+            cd /tmp/zdb-pack-smoke
+            node --input-type=module -e '
+              import assert from "node:assert/strict";
+              const sdkRoot = await import("@zdb/sdk");
+              const sdkTypes = await import("@zdb/sdk/types");
+              const sdkWire = await import("@zdb/sdk/wire");
+              const sdkBuilder = await import("@zdb/sdk/builder");
+              const sdkOffline = await import("@zdb/sdk/offline");
+              const sdkNodeNapi = await import("@zdb/sdk/node-napi");
+              const sdkNode = await import("@zdb/sdk/node");
+              const reactRoot = await import("@zdb/react");
+              const reactStore = await import("@zdb/react/store");
+
+              assert.equal(typeof sdkRoot.ZdbClient, "function");
+              assert.equal(typeof sdkTypes.ZdbError, "function");
+              assert.equal(typeof sdkTypes.zdbRef, "function");
+              assert.equal(typeof sdkWire.encodeFrame, "function");
+              assert.equal(typeof sdkWire.decodeFrame, "function");
+              assert.equal(typeof sdkBuilder.ZdbBuilder, "function");
+              assert.equal(typeof sdkBuilder.ZdbCollectionRef, "function");
+              assert.equal(typeof sdkOffline.OfflineZdbClient, "function");
+              assert.equal(typeof sdkOffline.MemoryPersistenceAdapter, "function");
+              assert.equal(typeof sdkNodeNapi.ZdbEmbeddedClient, "function");
+              assert.equal(typeof sdkNode.ZdbEmbeddedClient, "function");
+              assert.equal(typeof reactRoot.ZdbProvider, "function");
+              assert.equal(typeof reactRoot.useZdbQuery, "function");
+              assert.equal(typeof reactRoot.useZdbMutation, "function");
+              assert.equal(typeof reactStore.ZdbReactiveStore, "function");
+              console.log("Verified all 9 exported subpaths from packed @zdb/sdk and @zdb/react tarballs.");
+            '
+          )
+          rm -rf /tmp/zdb-pack-smoke
 
       - name: Run TypeScript SDK tests
         run: node --test sdks/typescript/test/*.test.ts

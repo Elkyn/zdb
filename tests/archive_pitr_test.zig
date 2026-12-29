@@ -84,7 +84,9 @@ test "archive: LocalObjectStoreServer HTTP backup and restore increments databas
     }, null)).deinit(testing.allocator);
 
     // Client subscribes before backup and captures cursor (epoch=1, rev=1)
-    const sub_pre = try live_rt.class_a.subscribe(try Path.parse("/orgs/acme/posts"), .direct_collection, null, null);
+    try live_rt.realtime_engine.registerConnection(1, "default");
+    defer live_rt.realtime_engine.unsubscribeConnection(1);
+    const sub_pre = try live_rt.realtime_engine.subscribeClassA(1, try Path.parse("/orgs/acme/posts"), .direct_collection, null, null);
     defer sub_pre.deinit(testing.allocator);
     try testing.expect(sub_pre == .ok);
     try testing.expectEqual(@as(u64, 1), sub_pre.ok.cursor.database_epoch);
@@ -130,7 +132,9 @@ test "archive: LocalObjectStoreServer HTTP backup and restore increments databas
     try testing.expectEqual(Value.absent, try rest_rt.partition_engine.get(try Path.parse("/orgs/acme/posts/p_after"), null, null));
 
     // Client resuming with pre-restore Cursor(epoch=1) receives FORCE_RESYNC (epoch_changed)
-    const resync_out = try rest_rt.class_a.subscribe(try Path.parse("/orgs/acme/posts"), .direct_collection, null, sub_pre.ok.cursor);
+    try rest_rt.realtime_engine.registerConnection(1, "default");
+    defer rest_rt.realtime_engine.unsubscribeConnection(1);
+    const resync_out = try rest_rt.realtime_engine.subscribeClassA(1, try Path.parse("/orgs/acme/posts"), .direct_collection, null, sub_pre.ok.cursor);
     defer resync_out.deinit(testing.allocator);
     try testing.expect(resync_out == .resync);
     try testing.expectEqual(ErrorCode.force_resync, resync_out.resync.code);

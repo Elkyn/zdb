@@ -209,12 +209,14 @@ fn sendRpcPacket(
 
     if (channel.enabled) {
         const total = rpc_header_size + auth_bytes.len + payload.len;
-        const plain = try allocator.alloc(u8, total);
-        defer allocator.free(plain);
-        @memcpy(plain[0..rpc_header_size], &hdr);
-        if (auth_bytes.len > 0) @memcpy(plain[rpc_header_size .. rpc_header_size + auth_bytes.len], auth_bytes);
-        if (payload.len > 0) @memcpy(plain[rpc_header_size + auth_bytes.len ..], payload);
-        try channel.sendRecord(allocator, stream, io, plain);
+        var stack_buf: [4096]u8 = undefined;
+        const heap_buf: ?[]u8 = if (total > stack_buf.len) try allocator.alloc(u8, total) else null;
+        defer if (heap_buf) |hb| allocator.free(hb);
+        const buf: []u8 = heap_buf orelse stack_buf[0..total];
+        @memcpy(buf[0..rpc_header_size], &hdr);
+        if (auth_bytes.len > 0) @memcpy(buf[rpc_header_size .. rpc_header_size + auth_bytes.len], auth_bytes);
+        if (payload.len > 0) @memcpy(buf[rpc_header_size + auth_bytes.len ..], payload);
+        try channel.sendRecordInPlace(stream, io, buf);
         return;
     }
 
@@ -598,16 +600,26 @@ pub const CoreRpcServer = struct {
                 continue;
             };
             slot.* = .{ .thread = undefined };
-            slot.thread = std.Thread.spawn(.{}, peerWorker, .{ self, stream, slot }) catch {
+            self.threads_mutex.lockUncancelable(self.io);
+            if (self.conn_threads.items.len >= max_rpc_connections) {
+                self.threads_mutex.unlock(self.io);
+                self.runtime.allocator.destroy(slot);
+                stream.close(self.io);
+                continue;
+            }
+            self.conn_threads.ensureUnusedCapacity(self.runtime.allocator, 1) catch {
+                self.threads_mutex.unlock(self.io);
                 self.runtime.allocator.destroy(slot);
                 stream.close(self.io);
                 continue;
             };
-            self.threads_mutex.lockUncancelable(self.io);
-            self.conn_threads.append(self.runtime.allocator, slot) catch {
-                slot.thread.detach();
+            slot.thread = std.Thread.spawn(.{}, peerWorker, .{ self, stream, slot }) catch {
+                self.threads_mutex.unlock(self.io);
                 self.runtime.allocator.destroy(slot);
+                stream.close(self.io);
+                continue;
             };
+            self.conn_threads.appendAssumeCapacity(slot);
             self.threads_mutex.unlock(self.io);
         }
     }

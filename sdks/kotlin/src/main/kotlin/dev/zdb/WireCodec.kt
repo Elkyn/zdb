@@ -3,6 +3,9 @@ package dev.zdb
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CharsetDecoder
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 
 object WireConstants {
@@ -526,6 +529,11 @@ internal class ByteReader(private val data: ByteArray, enforceFrameLimit: Boolea
     private var nodes: Int = 0
     private var decodedBytes: Long = 0L
     private val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+    private val utf8Decoder: CharsetDecoder by lazy(LazyThreadSafetyMode.NONE) {
+        StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+    }
 
     init {
         if (enforceFrameLimit && data.size > WireConstants.MAX_FRAME_BYTES) {
@@ -637,7 +645,26 @@ internal class ByteReader(private val data: ByteArray, enforceFrameLimit: Boolea
         return slice
     }
 
-    fun readString(): String = String(readBytes(), StandardCharsets.UTF_8)
+    fun readString(): String {
+        val rawLen = readU32Unsigned()
+        if (rawLen > remaining.toLong()) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "Unexpected EOF at offset $pos (need $rawLen, have $remaining)"
+            )
+        }
+        val len = rawLen.toInt()
+        chargeBytes(rawLen + 16L)
+        val start = pos
+        pos += len
+        if (len == 0) return ""
+        return try {
+            utf8Decoder.reset()
+            utf8Decoder.decode(ByteBuffer.wrap(data, start, len)).toString()
+        } catch (e: CharacterCodingException) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid UTF-8 string in wire payload: ${e.message}")
+        }
+    }
 }
 
 object WireCodec {

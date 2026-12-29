@@ -471,12 +471,17 @@ fn runSingleSeed(allocator: Allocator, seed: u64) !void {
         try std.testing.expectEqual(ErrorCode.record_deleted, ghost.err);
 
         const ep1 = expected_posts.get("/orgs/acme/posts/p_1").?;
+        const orig_p1_doc = try model.buildCanonicalObject(allocator, &.{
+            .{ .key = "score", .value = .{ .int64 = ep1.score } },
+            .{ .key = "visible", .value = .{ .boolean = ep1.visible } },
+        });
+        defer orig_p1_doc.deinit(allocator);
         const replay = try cluster.mutate(.{
             .client_id = ep1.client_id,
             .mutation_id = ep1.mutation_id,
             .op = .set,
             .path = try Path.parse(ep1.path),
-            .payload = patch_doc,
+            .payload = orig_p1_doc,
         }, alice, 8);
         defer replay.deinit(allocator);
         try std.testing.expect(replay == .ok);

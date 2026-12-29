@@ -15,15 +15,25 @@ Every flag below is verified directly against `server/config.zig`:
 | `ZDB_JWKS_URL` | `--jwks-url <url\|path>` | *(empty)* | OIDC JWKS endpoint (`https://...`, loopback `http://127.0.0.1:...`, `file://...`, or local file path). Remote non-loopback `http://` is rejected; HTTP redirects are not followed. |
 | `ZDB_JWT_ISSUER` | `--jwt-issuer <iss>` | *(empty)* | Exact expected JWT `iss` claim string (watch trailing slashes, e.g., Auth0). |
 | `ZDB_JWT_AUDIENCE` | `--jwt-audience <aud>` | *(empty)* | Expected JWT `aud` claim (matches either a single string or an element in an `aud` string array per RFC 7519 §4.1.3). |
-| `ZDB_JWT_HS256_SECRET` | `--jwt-hs256-secret <secret>` | *(empty)* | Static HS256 shared secret (registered as default `kid: "default"`). Can be used standalone or alongside `ZDB_JWKS_URL`. |
+| `ZDB_JWT_HS256_SECRET` | `--jwt-hs256-secret <secret>` / `--jwt-hs256-secret-file <path>` | *(empty)* | Static HS256 shared secret (registered as default `kid: "default"`). Must be **>= 32 bytes** in production (RFC 7518 §3.2). Prefer `--jwt-hs256-secret-file` or env var over inline CLI flag. |
+| `ZDB_METRICS_REQUIRE_AUTH` | `--metrics-require-auth` | `false` | Require a verified monitoring (`role: "metrics"`) or admin bearer JWT on `GET /metrics`. **Fails closed** at startup (`MetricsAuthRequiresJwtVerifier`) if enabled without a configured JWT verifier (outside `--allow-anonymous-dev`). In `gateway` mode, `/metrics` enforces monitoring/admin auth whenever a JWT verifier is configured and anonymous dev mode is disabled. |
 | `ZDB_WS_AUTH_DEADLINE_MS` | `--ws-auth-deadline-ms <ms>` | `5000` | Maximum time a newly connected WebSocket has to send `AuthReq` before disconnect. |
 | `ZDB_ALLOW_ANONYMOUS_DEV` | `--allow-anonymous-dev` | `false` | Dev-only anonymous bypass (`true` under `--dev`). Refuses to start on non-loopback addresses unless `--unsafe-dev-bind` is explicitly passed. |
 
-### Key Verification & RLS Rules to Keep in Mind
+### Production JWT Key Policy (RFC 7518), JWKS Hygiene & Admin-Claim Semantics
 
-- **Supported JWK types** (`core/security/jwt.zig`): `RSA` (`RS256`, 1024–4096 bit), `EC` (`P-256` / `ES256`), `OKP` (`Ed25519` / `EdDSA`), and `oct` (`HS256`).
-- **JWKS Caching & Rotation** (`server/jwks_fetcher.zig`): Cached for **5 minutes** (`default_ttl_ns`). On an unknown or expired `kid`, ZDB automatically refreshes the JWKS endpoint (rate-limited by a **10-second** anti-DoS cooldown, **10s** HTTP timeout, **256 KiB** max payload).
-- **Admin Privilege Check** (`core/security/jwt.zig`, `isAdminClaims`): Admin endpoints (`/admin/rls`, `/admin/memberships`, `/admin/boundaries`, `/admin/schema`, `/admin/raft/compact`, and `AdminIndexReq` / `client.ensureIndex`) authorize callers whose verified JWT has top-level `role == "admin"` (string) **or** `admin == true` (boolean).
+- **RFC 7518 Minimum Key Strengths & Strict `kty`/`alg` Pairing** (`core/security/jwt.zig`):
+  - **`HS256` (`kty: "oct"`)**: Static/local shared secret must be **`>= 32 bytes`** (256 bits) in production per RFC 7518 §3.2.
+  - **`RS256` (`kty: "RSA"`)**: RSA modulus must be **`>= 2048 bits`** (2048–4096 bit) per RFC 7518 §3.3; weak `< 2048`-bit keys are rejected.
+  - **`ES256` (`kty: "EC"`, `crv: "P-256"`)** and **`EdDSA` (`kty: "OKP"`, `crv: "Ed25519"`)**: Curve and key byte lengths are strictly verified.
+  - **Strict `kty`/`alg` pairing**: Every token's JWS header `alg` must match the resolved key's exact `KeyMaterial` algorithm (`RSA`↔`RS256`, `EC`/`P-256`↔`ES256`, `OKP`/`Ed25519`↔`EdDSA`, `oct`↔`HS256`). `alg: "none"`, unknown algorithms, and unsupported `crit` header extensions are unconditionally rejected.
+- **Remote JWKS Security Policy** (`server/jwks_fetcher.zig`):
+  - Remote `https://` JWKS endpoints accept **asymmetric signing keys only** (`RSA`, `EC`, `OKP` with `use: "sig"` or omitted `use`). Symmetric `kty: "oct"` keys and encryption keys (`use: "enc"`) from remote JWKS are rejected to prevent algorithm/key-confusion attacks.
+  - Cached for **5 minutes** (`default_ttl_ns`). On an unknown or expired `kid`, ZDB automatically refreshes the JWKS endpoint (rate-limited by a **10-second** anti-DoS cooldown, **10s** HTTP timeout, **256 KiB** max payload, no HTTP redirects).
+- **Admin-Claim Semantics (`isAdminClaims` in `core/security/jwt.zig`)**:
+  - Canonical across Single-Node, Core, CoreRPC, Gateway, and C-ABI: `isAdminClaims(auth)` returns `true` **only** when `auth.authenticated == true` AND the verified JWT payload contains top-level `role == "admin"` (exact string) **or** `admin == true` (boolean).
+  - Required for all privileged admin endpoints (`requires_admin = true`): `GET /admin/schema`, `POST /admin/rls/simulate`, `POST /admin/boundaries`, `POST|DELETE /admin/index`, `POST /admin/rls`, `POST|DELETE /admin/memberships`, `POST|DELETE /admin/schema/rules`, `POST /admin/gc`, `POST /admin/backup`, `POST /admin/restore`, `POST /admin/raft/compact`, and `AdminIndexReq` / `client.ensureIndex`.
+  - Monitoring endpoints (`GET /metrics` when protected, and detailed Gateway `GET /readyz`) use `isMetricsAuthorized(auth)`, which accepts `isAdminClaims(auth)` **or** top-level `role == "metrics"`.
 - **Strict CEL V1 RLS Syntax** (`core/security/rls_parser.zig`):
   - Allowed roots: `auth`, `auth.uid`, `auth.authenticated`, `auth.claims.<ident>(.<ident>)*`, `record`, `record.<ident>(.<ident>)*`, `newRecord`, `newRecord.<ident>(.<ident>)*`, `$pathVar`, and `isMember(<orgExpr>[, 'role' | ['r1', 'r2']])`.
   - Allowed operators: `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `&&`, `||`, `!`.
@@ -298,8 +308,11 @@ export ZDB_JWT_AUDIENCE="zdb"
 
 For internal microservices, CI pipelines, or local development with real JWT + RLS enforcement (without `--dev` anonymous bypass):
 
+> [!IMPORTANT]
+> **`zdb dev-token` defaults to `role: "admin"`**: Running `node cli/zdb.mjs dev-token` without flags mints a token for `--sub alice --role admin` (which satisfies `isAdminClaims` for `/admin/*` endpoints) using `ZDB_JWT_HS256_SECRET` (or the local dev fallback secret when unset). Always pass `--role member` (or another non-admin role) when testing regular user RLS restrictions, and never reuse the fallback dev secret outside localhost.
+
 ```bash
-# 1. Start zdb-server with a static HS256 secret (>= 32 random bytes in production)
+# 1. Start zdb-server with a static HS256 secret (>= 32 random bytes, read from env or --jwt-hs256-secret-file)
 export ZDB_JWT_HS256_SECRET="dev-local-hs256-secret-key-at-least-32-bytes"
 export ZDB_JWT_ISSUER="https://auth.local"
 export ZDB_JWT_AUDIENCE="zdb"
@@ -308,9 +321,8 @@ export ZDB_JWT_AUDIENCE="zdb"
 ```
 
 ```bash
-# 2. Mint a local HS256 JWT via the ZDB CLI `dev-token` command
+# 2. Mint a local admin HS256 JWT via the ZDB CLI `dev-token` command (reads ZDB_JWT_HS256_SECRET from env)
 export ZDB_TOKEN="$(node cli/zdb.mjs dev-token \
-  --secret "$ZDB_JWT_HS256_SECRET" \
   --sub admin_1 \
   --role admin \
   --iss https://auth.local \
@@ -319,6 +331,14 @@ export ZDB_TOKEN="$(node cli/zdb.mjs dev-token \
 
 # 3. Apply declarative indexes, RLS policies, and memberships using ZDB_TOKEN
 node cli/zdb.mjs apply -f zdb.json
+
+# 4. Mint a non-admin user token to verify RLS isolation (explicitly override default admin role)
+export USER_TOKEN="$(node cli/zdb.mjs dev-token \
+  --sub bob \
+  --role member \
+  --iss https://auth.local \
+  --aud zdb \
+  --ttl 3600)"
 ```
 
 #### Zero-Dependency Node.js HS256 Minting Snippet (Backend / Custom Issuer)

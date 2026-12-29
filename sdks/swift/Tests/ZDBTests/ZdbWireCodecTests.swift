@@ -417,4 +417,45 @@ struct ZdbWireCodecTests {
         #expect(cached?.deleted == false)
         #expect(cached?.payload == .object(["title": .string("Stay Alive"), "status": .string("todo")]))
     }
+
+    @Test("Byte-exact UTF-8 preserves leading U+FEFF, combining marks, supplementary emoji, and rejects malformed UTF-8")
+    func testByteExactUtf8PreservesBomAndRejectsMalformedBytes() throws {
+        let samples = [
+            "",
+            "\u{FEFF}",
+            "\u{FEFF}leading-bom",
+            "\u{FEFF}🚀bom-emoji",
+            "🚀🔥👨‍👩‍👧‍👦",
+            "e\u{0301}",
+            "a\u{0300}\u{0323}",
+            "\u{1D11E}-supplementary",
+        ]
+        for s in samples {
+            let encoded = ZdbWireCodec.encodeValue(.string(s))
+            let decoded = try ZdbWireCodec.decodeValue(encoded)
+            #expect(decoded == .string(s))
+        }
+
+        let bomObj: ZdbValue = .object([
+            "\u{FEFF}key": .string("\u{FEFF}val"),
+            "combining": .string("e\u{0301}"),
+        ])
+        #expect(try ZdbWireCodec.decodeValue(ZdbWireCodec.encodeValue(bomObj)) == bomObj)
+
+        let badPayloads: [Data] = [
+            Data([6, 3, 0, 0, 0, 0x61, 0xFF, 0x62]),
+            Data([6, 2, 0, 0, 0, 0xC3, 0x28]),
+            Data([6, 2, 0, 0, 0, 0xC0, 0xAF]),
+            Data([6, 3, 0, 0, 0, 0xED, 0xA0, 0x80]),
+        ]
+        for bad in badPayloads {
+            var caught: ZdbError?
+            do {
+                _ = try ZdbWireCodec.decodeValue(bad)
+            } catch let err as ZdbError {
+                caught = err
+            }
+            #expect(caught?.code == .invalidArgument)
+        }
+    }
 }

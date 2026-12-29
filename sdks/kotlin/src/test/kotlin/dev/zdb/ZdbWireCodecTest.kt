@@ -438,4 +438,44 @@ class ZdbWireCodecTest {
             ZdbWireCodec.encodePing(44L, "ok".toByteArray(StandardCharsets.UTF_8))
         )
     }
+
+    @Test
+    fun byteExactUtf8PreservesLeadingBomAndRejectsMalformedBytes() {
+        val samples = listOf(
+            "",
+            "\uFEFF",
+            "\uFEFFleading-bom",
+            "\uFEFF🚀bom-emoji",
+            "🚀🔥👨\u200D👩\u200D👧\u200D👦",
+            "e\u0301",
+            "a\u0300\u0323",
+            "\uD834\uDD1E-supplementary"
+        )
+        for (s in samples) {
+            val encoded = WireCodec.encodeValue(ZdbValue.Str(s))
+            val decoded = WireCodec.decodeValue(encoded)
+            assertEquals(ZdbValue.Str(s), decoded)
+        }
+
+        val bomObj = ZdbValue.ObjectVal(
+            mapOf(
+                "\uFEFFkey" to ZdbValue.Str("\uFEFFval"),
+                "combining" to ZdbValue.Str("e\u0301")
+            )
+        )
+        assertEquals(bomObj, WireCodec.decodeValue(WireCodec.encodeValue(bomObj)))
+
+        val badPayloads = listOf(
+            byteArrayOf(6, 3, 0, 0, 0, 0x61, 0xFF.toByte(), 0x62),
+            byteArrayOf(6, 2, 0, 0, 0, 0xC3.toByte(), 0x28),
+            byteArrayOf(6, 2, 0, 0, 0, 0xC0.toByte(), 0xAF.toByte()),
+            byteArrayOf(6, 3, 0, 0, 0, 0xED.toByte(), 0xA0.toByte(), 0x80.toByte())
+        )
+        for (bad in badPayloads) {
+            val ex = assertThrows(ZdbException::class.java) {
+                WireCodec.decodeValue(bad)
+            }
+            assertEquals(ZdbStatus.INVALID_ARGUMENT, ex.status)
+        }
+    }
 }

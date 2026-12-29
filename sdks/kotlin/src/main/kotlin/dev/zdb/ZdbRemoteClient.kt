@@ -83,22 +83,47 @@ class JdkWebSocketTransport(
     override fun connect(url: URI, listener: ZdbWebSocketListener): CompletableFuture<ZdbWebSocketConnection> {
         val wsListener = object : WebSocket.Listener {
             private val frameBuffer = ByteArrayOutputStream()
+            private val maxMessageBytes = WireConstants.HEADER_SIZE + WireConstants.MAX_FRAME_BYTES
 
             override fun onOpen(webSocket: WebSocket) {
                 webSocket.request(1)
             }
 
             override fun onBinary(webSocket: WebSocket, data: ByteBuffer, last: Boolean): CompletionStage<*>? {
-                val bytes = ByteArray(data.remaining())
-                data.get(bytes)
+                val len = data.remaining()
+                var complete: ByteArray? = null
+                var oversized = false
+                var totalBytes = 0L
                 synchronized(frameBuffer) {
-                    frameBuffer.write(bytes)
-                    if (last) {
-                        val complete = frameBuffer.toByteArray()
+                    totalBytes = frameBuffer.size().toLong() + len.toLong()
+                    if (totalBytes > maxMessageBytes.toLong()) {
                         frameBuffer.reset()
-                        listener.onBinaryMessage(complete)
+                        oversized = true
+                    } else if (last && frameBuffer.size() == 0) {
+                        val bytes = ByteArray(len)
+                        data.get(bytes)
+                        complete = bytes
+                    } else {
+                        val bytes = ByteArray(len)
+                        data.get(bytes)
+                        frameBuffer.write(bytes)
+                        if (last) {
+                            complete = frameBuffer.toByteArray()
+                            frameBuffer.reset()
+                        }
                     }
                 }
+                if (oversized) {
+                    webSocket.abort()
+                    listener.onError(
+                        ZdbException(
+                            ZdbStatus.INVALID_ARGUMENT,
+                            "WebSocket binary message exceeds MAX_FRAME_BYTES ($totalBytes > $maxMessageBytes)"
+                        )
+                    )
+                    return null
+                }
+                complete?.let { listener.onBinaryMessage(it) }
                 webSocket.request(1)
                 return null
             }

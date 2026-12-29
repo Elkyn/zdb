@@ -28,6 +28,7 @@ pub const BackupError = error{
     DuplicateBackupPath,
     BackupIntegrityMismatch,
     InvalidBackupSignature,
+    InvalidWalSignature,
     BackupBudgetExceeded,
     InvalidTargetDir,
     MissingWalArchive,
@@ -36,6 +37,8 @@ pub const BackupError = error{
     TargetTimeNotReached,
     TargetBeforeCheckpoint,
     LineageMismatch,
+    DirSyncFailed,
+    RestoreRollbackIncomplete,
 };
 
 pub const BackupOptions = struct {
@@ -1058,6 +1061,7 @@ fn replayArchivedWalForPitr(
     // Fail closed if PITR / WAL replay was requested but the WAL archive manifest is missing.
     var manifest = wal_archiver_mod.WalArchiver.loadManifestForNode(allocator, client, base_epoch, node_id) catch |err| switch (err) {
         error.NotFound => return error.MissingWalArchive,
+        error.InvalidWalSignature => return error.InvalidWalSignature,
         error.CorruptWalArchive, error.InvalidWalManifest => return error.BackupIntegrityMismatch,
         else => return err,
     };
@@ -1121,6 +1125,7 @@ fn replayArchivedWalForPitr(
 
                 const new_manifest = wal_archiver_mod.WalArchiver.loadManifestForNode(allocator, client, base_epoch, node_id) catch |reload_err| switch (reload_err) {
                     error.NotFound => return error.MissingWalArchive,
+                    error.InvalidWalSignature => return error.InvalidWalSignature,
                     error.CorruptWalArchive, error.InvalidWalManifest => return error.BackupIntegrityMismatch,
                     else => return reload_err,
                 };
@@ -1159,6 +1164,16 @@ fn replayArchivedWalForPitr(
 
         if (raw.len != seg.byte_len or storage.wal.Crc32c.hash(raw) != seg.crc32c) {
             return error.BackupIntegrityMismatch;
+        }
+        const signing_required = if (client.signing_key) |sk| sk.len > 0 else false;
+        if (seg.sha256) |expected_sha| {
+            var actual_sha: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(raw, &actual_sha, .{});
+            if (!std.crypto.timing_safe.eql([32]u8, actual_sha, expected_sha)) {
+                return error.BackupIntegrityMismatch;
+            }
+        } else if (signing_required) {
+            return error.InvalidWalSignature;
         }
         remaining_budget.* -= raw.len;
 
@@ -1285,13 +1300,13 @@ fn commitStagedDirectory(
 
     if (!target_exists) {
         try cwd.rename(staging_path, cwd, target_path, io);
-        fsyncParentDirPath(io, target_path);
+        try fsyncParentDirPath(io, target_path);
         return;
     }
 
     // Target directory already exists: attempt crash-recoverable atomic rename swap first.
     // Move existing `<target>` -> `<target>.restore_prev.<ts>`, rename `<staging>` -> `<target>`,
-    // fsync parent directory, and ONLY remove `<target>.restore_prev.<ts>` AFTER `<target>` is in place!
+    // fsync parent directory, and ONLY remove `<target>.restore_prev.<ts>` AFTER `<target>` is durably in place!
     const ts_ms = nowTimestampMs(io);
     var rand_bytes: [6]u8 = undefined;
     io.random(&rand_bytes);
@@ -1299,7 +1314,6 @@ fn commitStagedDirectory(
     const prev_path = try std.fmt.allocPrint(allocator, "{s}.restore_prev.{d}_{s}", .{ target_path, ts_ms, &rand_hex });
     defer allocator.free(prev_path);
 
-    var swapped_prev = false;
     cwd.rename(target_path, cwd, prev_path, io) catch |err| switch (err) {
         error.FileBusy,
         error.AccessDenied,
@@ -1313,20 +1327,24 @@ fn commitStagedDirectory(
         },
         else => return err,
     };
-    swapped_prev = true;
-    fsyncParentDirPath(io, target_path);
+
+    fsyncParentDirPath(io, target_path) catch |sync_err| {
+        // Attempt rollback of `<prev>` -> `<target>`; preserve `<prev>` and report explicit error if rollback fails.
+        cwd.rename(prev_path, cwd, target_path, io) catch return error.RestoreRollbackIncomplete;
+        fsyncParentDirPath(io, target_path) catch return error.RestoreRollbackIncomplete;
+        return sync_err;
+    };
 
     cwd.rename(staging_path, cwd, target_path, io) catch |err| {
-        if (swapped_prev) {
-            cwd.rename(prev_path, cwd, target_path, io) catch {};
-            fsyncParentDirPath(io, target_path);
-        }
+        cwd.rename(prev_path, cwd, target_path, io) catch return error.RestoreRollbackIncomplete;
+        fsyncParentDirPath(io, target_path) catch return error.RestoreRollbackIncomplete;
         return err;
     };
 
     // Fsync parent directory BEFORE deleting `<target>.restore_prev.<ts>` so the new directory
-    // is durably committed on disk first.
-    fsyncParentDirPath(io, target_path);
+    // is durably committed on disk first. If fsync fails, durable promotion is uncertain so
+    // preserve `prev_path` and propagate the error!
+    try fsyncParentDirPath(io, target_path);
     cwd.deleteTree(io, prev_path) catch {};
 }
 
@@ -1334,8 +1352,59 @@ fn commitStagedDirectory(
 /// 1. Stages all verified files into `target_dir/.restore_staging.<ts>` BEFORE touching existing files.
 /// 2. Atomically moves all existing entries in `target_dir` into `target_dir/.restore_prev.<ts>`.
 /// 3. Atomically moves all staged entries from `.restore_staging` into `target_dir` (restoring from
-///    `.restore_prev` on any failure so `target_dir` is NEVER left half-deleted!).
-/// 4. Fsyncs `target_dir` and removes `.restore_prev` + `.restore_staging` ONLY AFTER commit.
+///    `.restore_prev` on any failure, preserving `.restore_prev` and returning `error.RestoreRollbackIncomplete`
+///    if rollback cannot finish!).
+/// 4. Fsyncs `target_dir` and subdirectories and removes `.restore_prev` + `.restore_staging` ONLY AFTER
+///    durable promotion is confirmed.
+fn rollbackReplaceDirInPlace(
+    io: std.Io,
+    target_dir: std.Io.Dir,
+    local_stage_name: []const u8,
+    local_prev_name: []const u8,
+    staged_entries: []const DirEntryInfo,
+    moved_staged_count: usize,
+    existing_entries: []const DirEntryInfo,
+    moved_existing_count: usize,
+) bool {
+    var ok = true;
+    if (moved_staged_count > 0) {
+        if (target_dir.openDir(io, local_stage_name, .{ .iterate = true })) |lsd| {
+            var sdir = lsd;
+            defer sdir.close(io);
+            for (staged_entries[0..moved_staged_count]) |e| {
+                target_dir.rename(e.name, sdir, e.name, io) catch {
+                    ok = false;
+                };
+            }
+            fsyncDirHandle(sdir) catch {
+                ok = false;
+            };
+        } else |_| {
+            ok = false;
+        }
+    }
+    if (moved_existing_count > 0) {
+        if (target_dir.openDir(io, local_prev_name, .{ .iterate = true })) |lpd| {
+            var pdir = lpd;
+            defer pdir.close(io);
+            for (existing_entries[0..moved_existing_count]) |e| {
+                pdir.rename(e.name, target_dir, e.name, io) catch {
+                    ok = false;
+                };
+            }
+            fsyncDirHandle(pdir) catch {
+                ok = false;
+            };
+        } else |_| {
+            ok = false;
+        }
+    }
+    fsyncDirHandle(target_dir) catch {
+        ok = false;
+    };
+    return ok;
+}
+
 fn replaceDirInPlace(
     allocator: Allocator,
     io: std.Io,
@@ -1362,8 +1431,8 @@ fn replaceDirInPlace(
     // 1. Copy/move all verified staged files into `target_dir/.restore_staging.<ts>` first
     //    (if this fails, existing files in `target_dir` are 100% untouched!).
     try target_dir.createDir(io, local_stage_name, .default_dir);
-    var stage_cleaned = false;
-    errdefer if (!stage_cleaned) {
+    var preserve_stage = false;
+    defer if (!preserve_stage) {
         target_dir.deleteTree(io, local_stage_name) catch {};
     };
     {
@@ -1372,7 +1441,7 @@ fn replaceDirInPlace(
         var local_stage_dir = try target_dir.openDir(io, local_stage_name, .{ .iterate = true });
         defer local_stage_dir.close(io);
         try moveDirContents(allocator, io, staging_dir, local_stage_dir);
-        fsyncDirHandle(local_stage_dir);
+        try fsyncDirHandle(local_stage_dir);
     }
 
     const staged_entries = blk: {
@@ -1384,67 +1453,91 @@ fn replaceDirInPlace(
 
     // 2. Move every existing entry into `target_dir/.restore_prev.<ts>` (same filesystem -> atomic rename).
     try target_dir.createDir(io, local_prev_name, .default_dir);
-    var prev_cleaned = false;
     var moved_existing_count: usize = 0;
     var moved_staged_count: usize = 0;
-    var committed = false;
-    errdefer if (!committed) {
-        // Roll back any newly promoted entries and restore all original entries from `.restore_prev`!
-        if (target_dir.openDir(io, local_stage_name, .{ .iterate = true })) |lsd| {
-            var sdir = lsd;
-            defer sdir.close(io);
-            for (staged_entries[0..moved_staged_count]) |e| {
-                target_dir.rename(e.name, sdir, e.name, io) catch {};
-            }
-        } else |_| {}
-        if (target_dir.openDir(io, local_prev_name, .{ .iterate = true })) |lpd| {
-            var pdir = lpd;
-            defer pdir.close(io);
-            for (existing_entries[0..moved_existing_count]) |e| {
-                pdir.rename(e.name, target_dir, e.name, io) catch {};
-            }
-        } else |_| {}
-        fsyncDirHandle(target_dir);
-        if (!prev_cleaned) target_dir.deleteTree(io, local_prev_name) catch {};
-    };
 
     {
-        var local_prev_dir = try target_dir.openDir(io, local_prev_name, .{ .iterate = true });
+        var local_prev_dir = target_dir.openDir(io, local_prev_name, .{ .iterate = true }) catch |err| {
+            target_dir.deleteTree(io, local_prev_name) catch {};
+            return err;
+        };
         defer local_prev_dir.close(io);
         for (existing_entries) |e| {
-            try target_dir.rename(e.name, local_prev_dir, e.name, io);
+            target_dir.rename(e.name, local_prev_dir, e.name, io) catch |err| {
+                const rb_ok = rollbackReplaceDirInPlace(io, target_dir, local_stage_name, local_prev_name, staged_entries, moved_staged_count, existing_entries, moved_existing_count);
+                if (!rb_ok) {
+                    preserve_stage = true;
+                    return error.RestoreRollbackIncomplete;
+                }
+                target_dir.deleteTree(io, local_prev_name) catch {};
+                return err;
+            };
             moved_existing_count += 1;
         }
-        fsyncDirHandle(local_prev_dir);
+        fsyncDirHandle(local_prev_dir) catch |err| {
+            const rb_ok = rollbackReplaceDirInPlace(io, target_dir, local_stage_name, local_prev_name, staged_entries, moved_staged_count, existing_entries, moved_existing_count);
+            if (!rb_ok) {
+                preserve_stage = true;
+                return error.RestoreRollbackIncomplete;
+            }
+            target_dir.deleteTree(io, local_prev_name) catch {};
+            return err;
+        };
     }
 
     // 3. Promote every staged entry from `.restore_staging` into `target_dir` (same filesystem -> atomic rename).
     {
-        var local_stage_dir = try target_dir.openDir(io, local_stage_name, .{ .iterate = true });
+        var local_stage_dir = target_dir.openDir(io, local_stage_name, .{ .iterate = true }) catch |err| {
+            const rb_ok = rollbackReplaceDirInPlace(io, target_dir, local_stage_name, local_prev_name, staged_entries, moved_staged_count, existing_entries, moved_existing_count);
+            if (!rb_ok) {
+                preserve_stage = true;
+                return error.RestoreRollbackIncomplete;
+            }
+            target_dir.deleteTree(io, local_prev_name) catch {};
+            return err;
+        };
         defer local_stage_dir.close(io);
         for (staged_entries) |e| {
-            try local_stage_dir.rename(e.name, target_dir, e.name, io);
+            local_stage_dir.rename(e.name, target_dir, e.name, io) catch |err| {
+                const rb_ok = rollbackReplaceDirInPlace(io, target_dir, local_stage_name, local_prev_name, staged_entries, moved_staged_count, existing_entries, moved_existing_count);
+                if (!rb_ok) {
+                    preserve_stage = true;
+                    return error.RestoreRollbackIncomplete;
+                }
+                target_dir.deleteTree(io, local_prev_name) catch {};
+                return err;
+            };
             moved_staged_count += 1;
         }
     }
 
     // 4. Fsync target directory and subdirectories BEFORE removing `.restore_prev`!
-    fsyncDirHandle(target_dir);
-    if (target_dir.openDir(io, "sst", .{ .iterate = true })) |d| {
-        defer d.close(io);
-        fsyncDirHandle(d);
-    } else |_| {}
-    if (target_dir.openDir(io, "wal", .{ .iterate = true })) |d| {
-        defer d.close(io);
-        fsyncDirHandle(d);
-    } else |_| {}
-    committed = true;
+    //    If any durability fsync fails, durable promotion is uncertain: PRESERVE `.restore_prev`
+    //    (and `.restore_staging`) and propagate the error!
+    fsyncDirHandle(target_dir) catch |err| {
+        preserve_stage = true;
+        return err;
+    };
+    inline for (.{ "sst", "wal" }) |sub_name| {
+        if (target_dir.openDir(io, sub_name, .{ .iterate = true })) |d| {
+            defer d.close(io);
+            fsyncDirHandle(d) catch |err| {
+                preserve_stage = true;
+                return err;
+            };
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => {
+                preserve_stage = true;
+                return err;
+            },
+        }
+    }
 
     // 5. Cleanup scratch dirs ONLY AFTER new target is durably in place.
     target_dir.deleteTree(io, local_prev_name) catch {};
-    prev_cleaned = true;
     target_dir.deleteTree(io, local_stage_name) catch {};
-    stage_cleaned = true;
+    preserve_stage = true;
     cwd.deleteTree(io, staging_path) catch {};
 }
 
@@ -1514,7 +1607,7 @@ fn moveDirContents(
                     var sub_dst = try dst_dir.openDir(io, e.name, .{ .iterate = true });
                     defer sub_dst.close(io);
                     try moveDirContents(allocator, io, sub_src, sub_dst);
-                    fsyncDirHandle(sub_dst);
+                    try fsyncDirHandle(sub_dst);
                 } else {
                     try copyFileFsync(io, src_dir, e.name, dst_dir, e.name);
                     try src_dir.deleteFile(io, e.name);
@@ -1554,17 +1647,24 @@ fn copyFileFsync(
     dst.close(io);
 }
 
-fn fsyncDirHandle(dir: std.Io.Dir) void {
+fn fsyncDirHandle(dir: std.Io.Dir) error{DirSyncFailed}!void {
     if (builtin.os.tag == .windows) return;
-    _ = std.posix.system.fsync(dir.handle);
+    while (true) {
+        const rc = std.posix.system.fsync(dir.handle);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => return error.DirSyncFailed,
+        }
+    }
 }
 
-fn fsyncParentDirPath(io: std.Io, path: []const u8) void {
+fn fsyncParentDirPath(io: std.Io, path: []const u8) !void {
     const parent = std.fs.path.dirname(path) orelse ".";
     const open_path = if (parent.len == 0) "." else parent;
-    var dir = std.Io.Dir.cwd().openDir(io, open_path, .{ .iterate = true }) catch return;
+    var dir = try std.Io.Dir.cwd().openDir(io, open_path, .{ .iterate = true });
     defer dir.close(io);
-    fsyncDirHandle(dir);
+    try fsyncDirHandle(dir);
 }
 
 const ChunkedReadResult = struct {

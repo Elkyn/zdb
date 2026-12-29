@@ -71,7 +71,7 @@ Key architectural invariants:
 3. **Linearizable vs. Follower Reads**: `ReadIndex` provides linearizable reads; `follower_reads` enforce both bounded replication staleness and the cluster `security_version` watermark, automatically falling back to leader `ReadIndex` after any ACL revocation.
 4. **Stateless Gateway Lifecycle (`deploy/cloudrun-gateway.yaml`)**:
    - Configured with `timeoutSeconds: 3600` (Cloud Run 60-minute WebSocket ceiling) and `containerConcurrency: 1000`.
-   - Clients reconnect using `Cursor { database_epoch, partition_id, revision, query_hash, security_version }`: `ZdbClient` with `autoReconnect: true` handles WebSocket transport reconnection while applications manage resubscription and `resync` events; `OfflineZdbClient` builds on top of this with managed offline cache/outbox reconciliation (refresh JWT -> flush idempotent outbox -> reconcile ACKs -> pull deltas from `Cursor`).
+   - Clients reconnect using `Cursor { database_epoch, partition_id, revision, query_hash, security_version, partition_cursors }`: `ZdbClient` with `autoReconnect: true` handles WebSocket transport reconnection while applications manage resubscription and `resync` events; `OfflineZdbClient` builds on top of this with managed offline cache/outbox reconciliation (refresh JWT -> flush idempotent outbox -> reconcile ACKs -> pull deltas from `Cursor`). Multi-partition and scatter-gather cursors populate `partition_cursors: []PartitionRevision` so split/moved partitions resume accurately.
    - Gateways enforce per-connection/per-tenant quotas (`ZDB_WS_MAX_PENDING_BYTES`, `ZDB_WS_MAX_SUBS_PER_CONN`) and emit `FORCE_RESYNC` cleanly for slow consumers without OOM.
 
 ---
@@ -155,9 +155,74 @@ Per [`SPEC_SEMANTIC_CONTRACT.md`](SPEC_SEMANTIC_CONTRACT.md) and [`SPEC_CODECS.m
 
 ---
 
-## 4. Local-Only Verification Instructions (No Live Cloud)
+## 4. Secrets & Zero-Downtime Key Rotation Runbook
 
-### 4.1 Native Zig Verification (Always Available on Host)
+### 4.1 Passing Secrets Without `ps` Exposure
+
+Never pass raw production secrets inline on the command line (visible to local users via `ps` / `/proc/<pid>/cmdline` and shell history). Instead, mount `0400` read-only secret files (e.g., Kubernetes `Secret` volumes) and pass **`--*-secret-file`** flags — or inject them via environment variables:
+
+| Secret Purpose | Recommended File Flag | Environment Variable | Rotation Grace Variable |
+| :--- | :--- | :--- | :--- |
+| Gateway ↔ Core RPC (`ZDB-ENC2`) | `--gateway-secret-file <path>` | `ZDB_GATEWAY_SECRET` | `ZDB_GATEWAY_SECRET_PREV` (`--gateway-secret-prev-file`) |
+| Core ↔ Core Raft (`ZDB-ENC2`) | `--raft-secret-file <path>` | `ZDB_RAFT_SECRET` | `ZDB_RAFT_SECRET_PREV` (`--raft-secret-prev-file`) |
+| Static HS256 JWT Secret (`>= 32` B) | `--jwt-hs256-secret-file <path>` | `ZDB_JWT_HS256_SECRET` | *(use OIDC JWKS `ZDB_JWKS_URL` for multi-`kid` rotation)* |
+| Archive HMAC-SHA256 Signing Key | `--archive-signing-key-file <path>` | `ZDB_ARCHIVE_SIGNING_KEY` | *(keep previous key available offline for older archives)* |
+
+All `ZDB-ENC2` transport secrets must be at least **32 random bytes** (e.g., `openssl rand -hex 32`) and strictly role-separated: Gateways must **only** receive `ZDB_GATEWAY_SECRET`, never `ZDB_RAFT_SECRET`.
+
+### 4.2 Zero-Downtime `ZDB-ENC2` Key Rotation (`ZDB_GATEWAY_SECRET_PREV` & `ZDB_RAFT_SECRET_PREV`)
+
+Because `ZDB-ENC2` handshakes accept both the primary secret and the configured `*_PREV` secret during transition windows, rotate cluster keys in three rolling phases with zero connection drops:
+
+1. **Phase 1 — Introduce New Primary + Retain Old Key as `*_PREV`**:
+   - Generate a new 32+ byte secret (`NEW_KEY`).
+   - Update your secret store (e.g., Kubernetes `zdb-cluster-secret`) so the primary key is `NEW_KEY` and `ZDB_GATEWAY_SECRET_PREV` (or `ZDB_RAFT_SECRET_PREV`) is `OLD_KEY`.
+   - Perform a rolling restart of **Core** replicas one pod at a time (waiting for `/readyz` + Raft leader health after each pod). During the rollout, restarted pods accept handshakes using either `NEW_KEY` or `OLD_KEY`.
+2. **Phase 2 — Roll Gateways / Remaining Peers onto New Primary**:
+   - For Gateway↔Core rotation, deploy/roll **Gateway** replicas with `ZDB_GATEWAY_SECRET=NEW_KEY` and `ZDB_GATEWAY_SECRET_PREV=OLD_KEY`.
+   - For Raft rotation, verify all Core peers have completed Phase 1 and are replicating cleanly on `NEW_KEY` (check `/readyz` and metrics).
+3. **Phase 3 — Retire `*_PREV`**:
+   - Remove `ZDB_GATEWAY_SECRET_PREV` / `ZDB_RAFT_SECRET_PREV` (leaving only `NEW_KEY`), then perform one final rolling restart so the retired key is no longer accepted anywhere in the cluster.
+
+---
+
+## 5. Backup & Restore Durability & Crash-Recovery Walkthrough
+
+`zdb-server restore` is engineered so a crash, I/O error, tampered archive, or power loss never leaves the live `--data-dir` half-written or corrupted:
+
+### 5.1 Verification & Staging Phase (Before Touching Target)
+1. **Descriptor & Archive Integrity**: Downloads `backup.meta` into memory, verifies its HMAC-SHA256 tag in constant time when `ZDB_ARCHIVE_SIGNING_KEY` is configured (and fails closed if an HMAC-signed backup is restored without a key), validates safe relative filenames, and enforces total byte budgets.
+2. **Isolated Staging & PITR Replay**: Streams every SSTable and WAL segment into an isolated staging directory (`<target>.restore_staging.*` on the same filesystem), verifying per-file **SHA-256** checksums and (when `--target-time` / `--target-seq` is used) verifying archived WAL manifest & segment HMAC-SHA256 signatures before replaying committed mutations.
+3. **Epoch Bump & Pre-Cutover `fsync`**: Atomically increments `database_epoch` in metadata family `0x05`, removes any stale `wal_durable.meta`, and calls `fsync` on `sst/`, `wal/`, and the staging root directory. Any `fsync` or I/O error propagates immediately and aborts restore without modifying `<target>`.
+
+### 5.2 Atomic Cutover: Same-Filesystem Swap vs. Mountpoint Fallback
+- **Same-Filesystem Atomic Swap (Default)**:
+  1. Renames existing `<target>` → `<target>.restore_prev.<ts>_<rand>` and `fsync`s the parent directory.
+  2. Renames `<staging>` → `<target>` and `fsync`s the parent directory (if this rename fails, `<target>.restore_prev.*` is immediately renamed back to `<target>` and parent-`fsync`ed).
+  3. Deletes `<target>.restore_prev.<ts>_<rand>` **only after** the parent directory `fsync` has durably committed `<target>`.
+- **Mountpoint / Cross-Device Fallback (`replaceDirInPlace`)**:
+  - When `<target>` is a dedicated filesystem mountpoint (e.g., a Kubernetes PVC mounted directly at `/var/lib/zdb`) and renaming `<target>` itself returns `EBUSY` / `EXDEV` / `EACCES`:
+    1. Copies/moves all verified staged files into `<target>/.restore_staging.<ts>_<rand>` and `fsync`s it **before** touching any live file.
+    2. Moves all existing entries inside `<target>` into `<target>/.restore_prev.<ts>_<rand>` (same-filesystem atomic renames).
+    3. Moves all staged entries from `.restore_staging` into `<target>` (rolling back every moved entry from `.restore_prev` on any failure).
+    4. `fsync`s `<target>` and removes `.restore_prev` and `.restore_staging` **only after** the commit `fsync` succeeds.
+- **`fsync` Error Propagation**: Durability barriers on SSTable files, WAL files, staging subdirectories, and parent/target directories propagate errors upward instead of silently continuing — ensuring restore only reports success once data is crash-durable on disk.
+
+### 5.3 Crash-Recovery Operator Procedure (Power Loss Mid-Restore)
+If the host loses power or the restore process is `SIGKILL`ed mid-cutover:
+
+1. **Keep `zdb-server` stopped** while inspecting the data directory and its parent directory (`ls -la "$(dirname "$DATA_DIR")" "$DATA_DIR"`).
+2. **Identify the exact cutover state**:
+   - **Case A — `<target>` exists AND `<target>.restore_prev.*` exists** (crash after rename completed, before cleanup): `<target>` already holds the fully verified restored dataset with bumped `database_epoch`. Verify `MANIFEST` exists inside `<target>`, archive or remove `<target>.restore_prev.*`, and start `zdb-server`.
+   - **Case B — `<target>` is missing AND `<target>.restore_prev.*` exists** (crash in the narrow window between moving old `<target>` and renaming `<staging>`): either rename `<staging>` → `<target>` (if staging completed) or restore original state via `mv <target>.restore_prev.* <target>` and re-run `zdb-server restore`.
+   - **Case C — Mountpoint fallback crashed leaving `<target>/.restore_prev.*` or `<target>/.restore_staging.*`**: do not start `zdb-server` against a partially swapped directory. Move any remaining `.restore_prev.*` contents back or re-run `zdb-server restore "$BACKUP_ID" --data-dir "$DATA_DIR"` (restore is idempotent against the immutable archive).
+3. **Recommended zero-risk path**: Whenever disk space permits, restore into a **fresh isolated directory** (`--data-dir /var/lib/zdb-restored`), run a read-only sanity check against the restored node, and cut over traffic once verified.
+
+---
+
+## 6. Local-Only Verification Instructions (No Live Cloud)
+
+### 6.1 Native Zig Verification (Always Available on Host)
 
 Verify Zig toolchain (`0.17.1`) and run the server build plus local Gateway/Core, archive `database_epoch`, and Raft cluster tests:
 
@@ -187,7 +252,7 @@ zig build wasm
 zig build bench -- --smoke
 ```
 
-### 4.2 Local Two-Process Gateway <-> Core + Archive Test (Without Docker)
+### 6.2 Local Two-Process Gateway <-> Core + Archive Test (Without Docker)
 
 You can run the stateless Gateway and stateful Core directly as two local processes against a local filesystem/HTTP object store emulator:
 
@@ -212,7 +277,7 @@ curl -fsS http://127.0.0.1:8081/metrics
 
 > **Core RPC encryption note**: Omitting `ZDB_GATEWAY_SECRET` allows plaintext Core RPC on local loopback in development only. For any non-loopback or production deployment, set a strong `ZDB_GATEWAY_SECRET` (≥ 32 bytes) on both Core and Gateway to enforce `ZDB-ENC2` X25519 + ChaCha20-Poly1305 AEAD encryption.
 
-### 4.3 Local Containerized Verification (When Docker Engine Is Installed Locally)
+### 6.3 Local Containerized Verification (When Docker Engine Is Installed Locally)
 
 `deploy/docker-compose.yml` requires `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` to be exported before interpolation (`config` or `up`). Exposed host ports by profile:
 
@@ -258,7 +323,7 @@ docker compose -f deploy/docker-compose.yml --profile raft down
 
 > **Warning (destructive volume removal)**: Adding `-v` (`docker compose down -v`) permanently deletes all named Docker volumes (`zdb-core-data`, `zdb-single-data`, `zdb-raft-1..3`, `zdb-archive-data`). Only pass `-v` when you explicitly want to wipe all local persisted state.
 
-### 4.4 Declarative Manifest Validation (Offline / Dry-Run Only)
+### 6.4 Declarative Manifest Validation (Offline / Dry-Run Only)
 
 Validate Kubernetes and Cloud Run YAML manifests strictly offline (no cluster connection):
 

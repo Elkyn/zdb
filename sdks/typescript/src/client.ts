@@ -209,6 +209,44 @@ interface PendingRpc {
   connGen: number;
 }
 
+const ENTROPY_POOL_BYTES = 4096;
+const MUTATION_ENTROPY_BYTES = 8; // 64 bits of per-mutation CSPRNG entropy (16 hex chars)
+let entropyPool: Uint8Array | null = null;
+let entropyPoolOffset = ENTROPY_POOL_BYTES;
+const HEX_TABLE: readonly string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+
+function generateMutationEntropy(): string {
+  const g = globalThis as {
+    crypto?: { randomUUID?: () => string; getRandomValues?: (buf: Uint8Array) => Uint8Array };
+  };
+  if (typeof g.crypto?.getRandomValues === "function") {
+    if (entropyPool === null) {
+      entropyPool = new Uint8Array(ENTROPY_POOL_BYTES);
+      entropyPoolOffset = ENTROPY_POOL_BYTES;
+    }
+    if (entropyPoolOffset + MUTATION_ENTROPY_BYTES > entropyPool.length) {
+      g.crypto.getRandomValues(entropyPool);
+      entropyPoolOffset = 0;
+    }
+    const o = entropyPoolOffset;
+    entropyPoolOffset += MUTATION_ENTROPY_BYTES;
+    return (
+      HEX_TABLE[entropyPool[o]] +
+      HEX_TABLE[entropyPool[o + 1]] +
+      HEX_TABLE[entropyPool[o + 2]] +
+      HEX_TABLE[entropyPool[o + 3]] +
+      HEX_TABLE[entropyPool[o + 4]] +
+      HEX_TABLE[entropyPool[o + 5]] +
+      HEX_TABLE[entropyPool[o + 6]] +
+      HEX_TABLE[entropyPool[o + 7]]
+    );
+  }
+  if (typeof g.crypto?.randomUUID === "function") {
+    return g.crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+  }
+  return `${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 10)}`.slice(0, 16);
+}
+
 function generateUniqueToken(): string {
   const g = globalThis as {
     crypto?: { randomUUID?: () => string; getRandomValues?: (buf: Uint8Array) => Uint8Array };
@@ -266,7 +304,9 @@ export class ZdbClient implements ZdbTransport {
   constructor(opts: ZdbClientOptions) {
     this.url = opts.url;
     this.defaultClientId = opts.clientId ?? `ts-${generateUniqueToken().slice(0, 12)}`;
-    this.mutPrefix = `${this.defaultClientId}-${generateUniqueToken()}`;
+    // Keep mutation IDs <= 64 bytes (server max_mutation_id_bytes) regardless of clientId length:
+    // 32-char (128-bit) instance prefix + monotonic seq + 16-char (64-bit) per-mutation CSPRNG entropy.
+    this.mutPrefix = generateUniqueToken();
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 15_000;
     this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? 10_000;
     this.initialToken = opts.token;
@@ -421,7 +461,7 @@ export class ZdbClient implements ZdbTransport {
   }
 
   nextMutationId(): string {
-    return `${this.mutPrefix}-${++this.mutSeq}`;
+    return `${this.mutPrefix}-${++this.mutSeq}-${generateMutationEntropy()}`;
   }
 
   private shouldUseNativeNodeWs(): boolean {

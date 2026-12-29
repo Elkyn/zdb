@@ -124,16 +124,37 @@ const PeerSender = struct {
     queue_mutex: std.Io.Mutex = .init,
     queue_cond: std.Io.Condition = .init,
     queue: std.ArrayList(OutboundFrame) = .empty,
+    queue_head: usize = 0,
     conn_mutex: std.Io.Mutex = .init,
     conn: ?OutPeerConn = null,
     retry_after_ns: i64 = 0,
     thread: ?std.Thread = null,
+
+    fn queueLen(self: *const PeerSender) usize {
+        return self.queue.items.len - self.queue_head;
+    }
+
+    fn dropOldestLocked(self: *PeerSender, allocator: Allocator) void {
+        if (self.queue_head >= self.queue.items.len) return;
+        const oldest = self.queue.items[self.queue_head];
+        self.queue_head += 1;
+        allocator.free(oldest.payload);
+        if (self.queue_head >= self.queue.items.len) {
+            self.queue.clearRetainingCapacity();
+            self.queue_head = 0;
+        } else if (self.queue_head >= 64 and self.queue_head * 2 >= self.queue.items.len) {
+            const rem = self.queue.items.len - self.queue_head;
+            std.mem.copyForwards(OutboundFrame, self.queue.items[0..rem], self.queue.items[self.queue_head..]);
+            self.queue.items.len = rem;
+            self.queue_head = 0;
+        }
+    }
 };
 
 /// Real multi-machine TCP `NetworkIO` transport for `zdb-server --mode=core`.
 /// Supports multiplexing 1..N Multi-Raft groups over a single TCP listener (`--raft-listen`)
 /// and isolated per-peer outbound sender threads (so a blackholed peer can never stall
-/// healthy quorum peers), with optional `ZDB-ENC1` AEAD encryption & zero-downtime key rotation.
+/// healthy quorum peers), with optional `ZDB-ENC2` AEAD encryption & zero-downtime key rotation.
 /// Wire frame: `[group_id: u32 LE][from_node: u32 LE][payload_len: u32 LE][payload]`.
 pub const PeerTcpRaftNetwork = struct {
     allocator: Allocator,
@@ -180,9 +201,15 @@ pub const PeerTcpRaftNetwork = struct {
         errdefer srv.deinit(io);
 
         const secret_dup = try allocator.dupe(u8, cluster_secret);
-        errdefer allocator.free(secret_dup);
+        errdefer {
+            if (secret_dup.len > 0) std.crypto.secureZero(u8, secret_dup);
+            allocator.free(secret_dup);
+        }
         const prev_dup = try allocator.dupe(u8, cluster_secret_prev);
-        errdefer allocator.free(prev_dup);
+        errdefer {
+            if (prev_dup.len > 0) std.crypto.secureZero(u8, prev_dup);
+            allocator.free(prev_dup);
+        }
 
         const self = try allocator.create(PeerTcpRaftNetwork);
         errdefer allocator.destroy(self);
@@ -254,8 +281,9 @@ pub const PeerTcpRaftNetwork = struct {
             const ps = ps_ptr.*;
             if (ps.thread) |t| t.join();
             ps.queue_mutex.lockUncancelable(self.io);
-            for (ps.queue.items) |f| self.allocator.free(f.payload);
+            for (ps.queue.items[ps.queue_head..]) |f| self.allocator.free(f.payload);
             ps.queue.deinit(self.allocator);
+            ps.queue_head = 0;
             ps.queue_mutex.unlock(self.io);
             if (ps.conn) |*oc| {
                 oc.channel.deinit();
@@ -293,7 +321,9 @@ pub const PeerTcpRaftNetwork = struct {
         self.peer_endpoints.deinit(self.allocator);
         if (self.allowed_peer_ids.len > 0) self.allocator.free(self.allowed_peer_ids);
 
+        if (self.cluster_secret.len > 0) std.crypto.secureZero(u8, self.cluster_secret);
         self.allocator.free(self.cluster_secret);
+        if (self.cluster_secret_prev.len > 0) std.crypto.secureZero(u8, self.cluster_secret_prev);
         self.allocator.free(self.cluster_secret_prev);
         self.server.deinit(self.io);
         self.allocator.destroy(self);
@@ -428,15 +458,26 @@ pub const PeerTcpRaftNetwork = struct {
                 continue;
             };
             slot.* = .{ .thread = undefined };
-            slot.thread = std.Thread.spawn(.{}, readerLoop, .{ self, stream, slot }) catch {
+            self.threads_mutex.lockUncancelable(self.io);
+            if (self.conn_threads.items.len >= 256) {
+                self.threads_mutex.unlock(self.io);
+                self.allocator.destroy(slot);
+                stream.close(self.io);
+                continue;
+            }
+            self.conn_threads.ensureUnusedCapacity(self.allocator, 1) catch {
+                self.threads_mutex.unlock(self.io);
                 self.allocator.destroy(slot);
                 stream.close(self.io);
                 continue;
             };
-            self.threads_mutex.lockUncancelable(self.io);
-            self.conn_threads.append(self.allocator, slot) catch {
-                slot.thread.detach();
+            slot.thread = std.Thread.spawn(.{}, readerLoop, .{ self, stream, slot }) catch {
+                self.threads_mutex.unlock(self.io);
+                self.allocator.destroy(slot);
+                stream.close(self.io);
+                continue;
             };
+            self.conn_threads.appendAssumeCapacity(slot);
             self.threads_mutex.unlock(self.io);
         }
     }
@@ -497,9 +538,8 @@ pub const PeerTcpRaftNetwork = struct {
 
         const dup = self.allocator.dupe(u8, payload) catch return error.OutOfMemory;
         ps.queue_mutex.lockUncancelable(self.io);
-        if (ps.queue.items.len >= max_peer_outbound_frames) {
-            const oldest = ps.queue.orderedRemove(0);
-            self.allocator.free(oldest.payload);
+        if (ps.queueLen() >= max_peer_outbound_frames) {
+            ps.dropOldestLocked(self.allocator);
         }
         ps.queue.append(self.allocator, .{
             .group_id = group_id,
@@ -518,14 +558,15 @@ pub const PeerTcpRaftNetwork = struct {
     fn peerSenderLoop(ps: *PeerSender) void {
         const self = ps.net;
         var batch: std.ArrayList(OutboundFrame) = .empty;
+        var batch_head: usize = 0;
         defer {
-            for (batch.items) |f| self.allocator.free(f.payload);
+            for (batch.items[batch_head..]) |f| self.allocator.free(f.payload);
             batch.deinit(self.allocator);
         }
 
         while (true) {
             ps.queue_mutex.lockUncancelable(self.io);
-            while (ps.queue.items.len == 0 and !self.stop_requested.load(.acquire)) {
+            while (ps.queueLen() == 0 and !self.stop_requested.load(.acquire)) {
                 ps.queue_cond.waitUncancelable(self.io, &ps.queue_mutex);
             }
             if (self.stop_requested.load(.acquire)) {
@@ -533,15 +574,18 @@ pub const PeerTcpRaftNetwork = struct {
                 return;
             }
             std.mem.swap(std.ArrayList(OutboundFrame), &batch, &ps.queue);
+            batch_head = ps.queue_head;
+            ps.queue_head = 0;
             ps.queue_mutex.unlock(self.io);
 
-            for (batch.items) |f| {
+            for (batch.items[batch_head..]) |f| {
                 if (!self.stop_requested.load(.acquire)) {
                     sendFrameToPeer(ps, f.group_id, f.from, f.payload);
                 }
                 self.allocator.free(f.payload);
             }
             batch.clearRetainingCapacity();
+            batch_head = 0;
         }
     }
 
@@ -585,11 +629,17 @@ pub const PeerTcpRaftNetwork = struct {
                 const tv = std.posix.timeval{ .sec = 1, .usec = 0 };
                 std.posix.setsockopt(s.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
                 std.posix.setsockopt(s.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
-                const ch = SecureChannel.handshakeInitiatorForRole(s, self.io, self.cluster_secret, .raft_peer, self.self_id) catch {
+                var ch = SecureChannel.handshakeInitiatorForRole(s, self.io, self.cluster_secret, .raft_peer, self.self_id) catch {
                     s.close(self.io);
                     ps.retry_after_ns = self.clock.nowNs() + backoff_ns;
                     return;
                 };
+                if (ch.enabled and ps.peer_id != 0 and ch.peer_node_id != ps.peer_id) {
+                    ch.deinit();
+                    s.close(self.io);
+                    ps.retry_after_ns = self.clock.nowNs() + backoff_ns;
+                    return;
+                }
                 ps.retry_after_ns = 0;
                 ps.conn_mutex.lockUncancelable(self.io);
                 ps.conn = .{ .stream = s, .channel = ch };
@@ -599,11 +649,14 @@ pub const PeerTcpRaftNetwork = struct {
             const conn_ptr = &(ps.conn.?);
             const send_ok = blk_send: {
                 if (conn_ptr.channel.enabled) {
-                    const plain = self.allocator.alloc(u8, tcp_raft_hdr_len + payload.len) catch return;
-                    defer self.allocator.free(plain);
-                    @memcpy(plain[0..tcp_raft_hdr_len], &hdr);
-                    if (payload.len > 0) @memcpy(plain[tcp_raft_hdr_len..], payload);
-                    conn_ptr.channel.sendRecord(self.allocator, conn_ptr.stream, self.io, plain) catch break :blk_send false;
+                    const total = tcp_raft_hdr_len + payload.len;
+                    var stack_buf: [4096]u8 = undefined;
+                    const heap_buf: ?[]u8 = if (total > stack_buf.len) (self.allocator.alloc(u8, total) catch return) else null;
+                    defer if (heap_buf) |hb| self.allocator.free(hb);
+                    const buf: []u8 = heap_buf orelse stack_buf[0..total];
+                    @memcpy(buf[0..tcp_raft_hdr_len], &hdr);
+                    if (payload.len > 0) @memcpy(buf[tcp_raft_hdr_len..], payload);
+                    conn_ptr.channel.sendRecordInPlace(conn_ptr.stream, self.io, buf) catch break :blk_send false;
                     break :blk_send true;
                 } else {
                     var wbuf: [4096]u8 = undefined;
@@ -637,9 +690,8 @@ pub const PeerTcpRaftNetwork = struct {
                 continue;
             };
             ps.queue_mutex.lockUncancelable(self.io);
-            if (ps.queue.items.len >= max_peer_outbound_frames) {
-                const oldest = ps.queue.orderedRemove(0);
-                self.allocator.free(oldest.payload);
+            if (ps.queueLen() >= max_peer_outbound_frames) {
+                ps.dropOldestLocked(self.allocator);
             }
             ps.queue.append(self.allocator, f) catch {
                 self.allocator.free(f.payload);
@@ -879,6 +931,7 @@ pub const CoreRaftEngine = struct {
     allocator: Allocator,
     io: std.Io,
     engine_mutex: *std.Io.Mutex,
+    engine_rwlock: ?*std.Io.RwLock = null,
     node_id: NodeId,
     all_ids: []NodeId,
     net: *PeerTcpRaftNetwork,
@@ -893,10 +946,21 @@ pub const CoreRaftEngine = struct {
     on_apply_cb: ?ApplyNotifyCallback = null,
     on_core_deltas_cb: ?ApplyNotifyCallback = null,
 
+    inline fn lockEngineExclusive(self: *CoreRaftEngine) void {
+        self.engine_mutex.lockUncancelable(self.io);
+        if (self.engine_rwlock) |rw| rw.lockUncancelable(self.io);
+    }
+
+    inline fn unlockEngineExclusive(self: *CoreRaftEngine) void {
+        if (self.engine_rwlock) |rw| rw.unlock(self.io);
+        self.engine_mutex.unlock(self.io);
+    }
+
     pub fn start(
         allocator: Allocator,
         io: std.Io,
         engine_mutex: *std.Io.Mutex,
+        engine_rwlock: ?*std.Io.RwLock,
         node_id_str: []const u8,
         raft_listen: []const u8,
         raw_peers: []const []const u8,
@@ -1030,6 +1094,7 @@ pub const CoreRaftEngine = struct {
             .allocator = allocator,
             .io = io,
             .engine_mutex = engine_mutex,
+            .engine_rwlock = engine_rwlock,
             .node_id = self_id,
             .all_ids = all_ids,
             .net = net,
@@ -1148,9 +1213,9 @@ pub const CoreRaftEngine = struct {
 
         gs.adapter.drainInboundFromNet();
         gs.adapter.defer_outbound = true;
-        self.engine_mutex.lockUncancelable(self.io);
+        self.lockEngineExclusive();
         const step_res = gs.raft.step();
-        self.engine_mutex.unlock(self.io);
+        self.unlockEngineExclusive();
         gs.adapter.defer_outbound = false;
         gs.adapter.flushOutbound();
 
@@ -1206,8 +1271,8 @@ pub const CoreRaftEngine = struct {
         // so `pollProposal` never touches shared `PartitionEngine` / `BoundaryRegistry`.
         const may_lookup_receipt = (index <= gs.raft.applied_index) and !gs.raft.applied_results.contains(index);
         if (may_lookup_receipt) {
-            self.engine_mutex.lockUncancelable(self.io);
-            defer self.engine_mutex.unlock(self.io);
+            self.lockEngineExclusive();
+            defer self.unlockEngineExclusive();
             return gs.raft.pollProposal(index, term);
         }
         return gs.raft.pollProposal(index, term);
@@ -1394,9 +1459,9 @@ pub const CoreRaftEngine = struct {
 
             const need_eng = anyPeerNeedsSnapshotLocked(&gs.raft);
             gs.adapter.defer_outbound = true;
-            if (need_eng) self.engine_mutex.lockUncancelable(self.io);
+            if (need_eng) self.lockEngineExclusive();
             const start_res = gs.raft.startReadIndex();
-            if (need_eng) self.engine_mutex.unlock(self.io);
+            if (need_eng) self.unlockEngineExclusive();
             gs.adapter.defer_outbound = false;
             gs.adapter.flushOutbound();
 
@@ -1539,11 +1604,11 @@ pub const CoreRaftEngine = struct {
                 for (0..count) |i| batch_out[i] = .{ .not_leader = .{ .leader_hint = hint } };
             } else {
                 gs.adapter.defer_outbound = true;
-                self.engine_mutex.lockUncancelable(self.io);
+                self.lockEngineExclusive();
                 gs.raft.proposeCommandBatch(batch_cmds[0..count], batch_out[0..count]) catch |err| {
                     batch_err = err;
                 };
-                self.engine_mutex.unlock(self.io);
+                self.unlockEngineExclusive();
                 gs.adapter.defer_outbound = false;
                 gs.adapter.flushOutbound();
                 gs.mutex.unlock(self.io);
@@ -1606,11 +1671,11 @@ pub const CoreRaftEngine = struct {
                         for (0..count) |i| batch_out[i] = .{ .not_leader = .{ .leader_hint = hint } };
                     } else {
                         gs.adapter.defer_outbound = true;
-                        self.engine_mutex.lockUncancelable(self.io);
+                        self.lockEngineExclusive();
                         gs.raft.proposeCommandBatch(batch_cmds[0..count], batch_out[0..count]) catch |err| {
                             batch_err = err;
                         };
-                        self.engine_mutex.unlock(self.io);
+                        self.unlockEngineExclusive();
                         gs.adapter.defer_outbound = false;
                         gs.adapter.flushOutbound();
                         gs.mutex.unlock(self.io);
@@ -1715,9 +1780,9 @@ pub const CoreRaftEngine = struct {
         if (gs.raft.role != .leader) return .{ .not_leader = gs.raft.leader_id };
 
         gs.adapter.defer_outbound = true;
-        self.engine_mutex.lockUncancelable(self.io);
+        self.lockEngineExclusive();
         const submit_res = gs.raft.proposeCommand(cmd);
-        self.engine_mutex.unlock(self.io);
+        self.unlockEngineExclusive();
         gs.adapter.defer_outbound = false;
         gs.adapter.flushOutbound();
 
@@ -1874,6 +1939,7 @@ test "per-group lock independence keeps Group 1 ticking and committing while Gro
         alloc,
         io,
         &engine_mutex,
+        null,
         "1",
         "127.0.0.1:0",
         &.{}, // single-node 2-group Multi-Raft
@@ -1981,6 +2047,7 @@ test "condition variable wakeup delivers fast commit and ReadIndex completion" {
         alloc,
         io,
         &engine_mutex,
+        null,
         "1",
         "127.0.0.1:0",
         &.{},
@@ -2126,6 +2193,7 @@ test "idle group with 15,000 applied entries returns hasPendingWorkLocked == fal
         alloc,
         io,
         &engine_mutex,
+        null,
         "1",
         "127.0.0.1:0",
         &.{},

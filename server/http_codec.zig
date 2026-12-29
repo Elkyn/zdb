@@ -6,6 +6,7 @@ const config_mod = @import("config.zig");
 
 pub const ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub const max_ws_frame_bytes: usize = 8 * 1024 * 1024;
+pub const default_http_write_timeout_ms: i64 = 10_000;
 
 pub const ParsedHttpHead = struct {
     method: []const u8,
@@ -15,6 +16,8 @@ pub const ParsedHttpHead = struct {
     is_websocket: bool,
     keep_alive: bool,
     sec_websocket_key: ?[]const u8,
+    sec_websocket_version: ?[]const u8 = null,
+    has_conn_upgrade: bool = false,
     accept: ?[]const u8,
     bearer_token: ?[]const u8,
     host: ?[]const u8 = null,
@@ -62,6 +65,7 @@ pub fn hasInvalidLineEndingInHeader(buf: []const u8) bool {
 }
 
 pub fn parseAuthority(raw: []const u8) ?ParsedAuthority {
+    @setRuntimeSafety(true);
     const trimmed = std.mem.trim(u8, raw, " \t");
     if (trimmed.len == 0) return null;
     if (trimmed[0] == '[') {
@@ -107,6 +111,7 @@ pub fn isAllowedRpcContentType(ct: []const u8) bool {
 }
 
 pub fn isAllowedAdminOrigin(origin: []const u8, host_hdr: ?[]const u8, listen_addr: []const u8, bound_port: u16) bool {
+    @setRuntimeSafety(true);
     const trimmed = std.mem.trim(u8, origin, " \t");
     if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "null")) return false;
     // Plain HTTP server: enforce scheme == "http" (reject "https://" mismatch).
@@ -155,8 +160,10 @@ pub fn isAllowedAdminOrigin(origin: []const u8, host_hdr: ?[]const u8, listen_ad
 
 /// Strict RFC 9112 HTTP/1.1 & HTTP/1.0 head parser with request-smuggling defenses:
 /// rejects Transfer-Encoding, duplicate Content-Length, obs-fold, bare CR/LF,
-/// duplicate/empty Host, duplicate Origin, and HTTP/1.1 requests missing Host.
+/// duplicate/empty Host, duplicate Origin/Authorization/Content-Type/Sec-WebSocket-Key,
+/// and HTTP/1.1 requests missing Host.
 pub fn parseHttpHead(head: []const u8) !ParsedHttpHead {
+    @setRuntimeSafety(true);
     if (head.len < 4 or !std.mem.endsWith(u8, head, "\r\n\r\n")) return error.InvalidHttp;
     if (hasInvalidLineEndingInHeader(head)) return error.InvalidHttp;
 
@@ -186,10 +193,16 @@ pub fn parseHttpHead(head: []const u8) !ParsedHttpHead {
     var content_length: usize = 0;
     var seen_content_length = false;
     var seen_host = false;
+    var seen_authorization = false;
+    var seen_content_type = false;
+    var seen_sec_ws_key = false;
+    var seen_sec_ws_ver = false;
     var has_upgrade_ws = false;
     var has_conn_close = false;
     var has_conn_keep_alive = false;
+    var has_conn_upgrade = false;
     var sec_key: ?[]const u8 = null;
+    var sec_ws_ver: ?[]const u8 = null;
     var accept: ?[]const u8 = null;
     var bearer_token: ?[]const u8 = null;
     var host: ?[]const u8 = null;
@@ -228,12 +241,21 @@ pub fn parseHttpHead(head: []const u8) !ParsedHttpHead {
                 const tok = std.mem.trim(u8, raw_tok, " \t");
                 if (std.ascii.eqlIgnoreCase(tok, "close")) has_conn_close = true;
                 if (std.ascii.eqlIgnoreCase(tok, "keep-alive")) has_conn_keep_alive = true;
+                if (std.ascii.eqlIgnoreCase(tok, "upgrade")) has_conn_upgrade = true;
             }
         } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-key")) {
+            if (seen_sec_ws_key) return error.InvalidHttp;
+            seen_sec_ws_key = true;
             sec_key = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-version")) {
+            if (seen_sec_ws_ver) return error.InvalidHttp;
+            seen_sec_ws_ver = true;
+            sec_ws_ver = val;
         } else if (std.ascii.eqlIgnoreCase(name, "accept")) {
             accept = val;
         } else if (std.ascii.eqlIgnoreCase(name, "authorization")) {
+            if (seen_authorization) return error.InvalidHttp;
+            seen_authorization = true;
             if (val.len > 7 and std.ascii.eqlIgnoreCase(val[0..7], "Bearer ")) {
                 bearer_token = std.mem.trim(u8, val[7..], " \t");
             }
@@ -245,6 +267,8 @@ pub fn parseHttpHead(head: []const u8) !ParsedHttpHead {
             if (origin != null) return error.InvalidHttp;
             origin = val;
         } else if (std.ascii.eqlIgnoreCase(name, "content-type")) {
+            if (seen_content_type) return error.InvalidHttp;
+            seen_content_type = true;
             content_type = val;
         } else if (std.ascii.eqlIgnoreCase(name, "x-zdb-studio")) {
             x_zdb_studio = val;
@@ -259,14 +283,19 @@ pub fn parseHttpHead(head: []const u8) !ParsedHttpHead {
     else
         !has_conn_close;
 
+    const is_ws_ver_13 = if (sec_ws_ver) |v| std.mem.eql(u8, v, "13") else false;
+    const is_websocket = has_upgrade_ws and has_conn_upgrade and is_ws_ver_13 and std.mem.eql(u8, method, "GET");
+
     return .{
         .method = method,
         .path_no_query = path_no_query,
         .query = query_str,
         .content_length = content_length,
-        .is_websocket = has_upgrade_ws,
+        .is_websocket = is_websocket,
         .keep_alive = keep_alive,
         .sec_websocket_key = sec_key,
+        .sec_websocket_version = sec_ws_ver,
+        .has_conn_upgrade = has_conn_upgrade,
         .accept = accept,
         .bearer_token = bearer_token,
         .host = host,
@@ -283,7 +312,7 @@ pub fn writeHttpResponse(
     content_type: []const u8,
     body: []const u8,
 ) !void {
-    return writeHttpResponseWithKeepAlive(stream, io, status_code, content_type, body, false);
+    return writeHttpResponseBounded(stream, io, status_code, content_type, body, false, null, default_http_write_timeout_ms);
 }
 
 pub fn writeHttpResponseWithKeepAlive(
@@ -294,6 +323,20 @@ pub fn writeHttpResponseWithKeepAlive(
     body: []const u8,
     keep_alive: bool,
 ) !void {
+    return writeHttpResponseBounded(stream, io, status_code, content_type, body, keep_alive, null, default_http_write_timeout_ms);
+}
+
+pub fn writeHttpResponseBounded(
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    status_code: u16,
+    content_type: []const u8,
+    body: []const u8,
+    keep_alive: bool,
+    stop: ?*const std.atomic.Value(bool),
+    timeout_ms: i64,
+) !void {
+    @setRuntimeSafety(true);
     const reason: []const u8 = switch (status_code) {
         200 => "OK",
         400 => "Bad Request",
@@ -314,7 +357,7 @@ pub fn writeHttpResponseWithKeepAlive(
     const hdr = if (is_html)
         try std.fmt.bufPrint(
             &hdr_buf,
-            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\nConnection: {s}\r\n\r\n",
+            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\nConnection: {s}\r\n\r\n",
             .{ status_code, reason, content_type, body.len, conn_hdr },
         )
     else
@@ -323,13 +366,24 @@ pub fn writeHttpResponseWithKeepAlive(
             "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: {s}\r\n\r\n",
             .{ status_code, reason, content_type, body.len, conn_hdr },
         );
-    var wbuf: [4096]u8 = undefined;
-    var w = stream.writer(io, &wbuf);
-    try w.interface.writeAll(hdr);
+
+    var real_clk = io_mod.RealClock.init(io);
+    const clk = real_clk.clock();
+    const eff_timeout_ms = if (timeout_ms > 0) timeout_ms else default_http_write_timeout_ms;
+    const deadline_ns = clk.nowNs() +| eff_timeout_ms *| std.time.ns_per_ms;
+
     if (body.len > 0) {
-        try w.interface.writeAll(body);
+        const iovs = [_]std.posix.iovec_const{
+            .{ .base = hdr.ptr, .len = hdr.len },
+            .{ .base = body.ptr, .len = body.len },
+        };
+        try writeIovecsBoundedWithStop(stream.socket.handle, &iovs, clk, deadline_ns, stop);
+    } else {
+        const iovs = [_]std.posix.iovec_const{
+            .{ .base = hdr.ptr, .len = hdr.len },
+        };
+        try writeIovecsBoundedWithStop(stream.socket.handle, &iovs, clk, deadline_ns, stop);
     }
-    try w.interface.flush();
 }
 
 pub fn consumePrefix(list: *std.ArrayList(u8), n: usize) void {
@@ -401,10 +455,27 @@ pub const ParsedWsFrame = struct {
     total_len: usize,
 };
 
+pub fn unmaskWsPayloadInPlace(buf: []u8, mask_key: [4]u8) void {
+    @setRuntimeSafety(true);
+    const m32: u32 = std.mem.readInt(u32, &mask_key, .little);
+    const m64: u64 = @as(u64, m32) | (@as(u64, m32) << 32);
+    var i: usize = 0;
+    while (i + 8 <= buf.len) : (i += 8) {
+        const word = std.mem.readInt(u64, buf[i..][0..8], .little) ^ m64;
+        std.mem.writeInt(u64, buf[i..][0..8], word, .little);
+    }
+    while (i < buf.len) : (i += 1) {
+        buf[i] ^= mask_key[i & 3];
+    }
+}
+
 pub fn parseWsFrame(buf: []const u8) error{ NeedMoreData, FrameTooLarge, InvalidFrame }!ParsedWsFrame {
+    @setRuntimeSafety(true);
     if (buf.len < 2) return error.NeedMoreData;
     const b0 = buf[0];
     const b1 = buf[1];
+    // RFC 6455 §5.2: Reject non-zero RSV1/RSV2/RSV3 bits (no extensions negotiated).
+    if ((b0 & 0x70) != 0) return error.InvalidFrame;
     const fin = (b0 & 0x80) != 0;
     const opcode: u4 = @intCast(b0 & 0x0F);
     const masked = (b1 & 0x80) != 0;
@@ -474,6 +545,17 @@ pub fn writeIovecsBounded(
     clock: io_mod.Clock,
     deadline_ns: i64,
 ) error{ WriteTimeout, ConnectionClosed }!void {
+    return writeIovecsBoundedWithStop(fd, iovs_in, clock, deadline_ns, null);
+}
+
+pub fn writeIovecsBoundedWithStop(
+    fd: std.posix.fd_t,
+    iovs_in: []const std.posix.iovec_const,
+    clock: io_mod.Clock,
+    deadline_ns: i64,
+    stop: ?*const std.atomic.Value(bool),
+) error{ WriteTimeout, ConnectionClosed }!void {
+    @setRuntimeSafety(true);
     var iovs: [2]std.posix.iovec_const = undefined;
     std.debug.assert(iovs_in.len <= iovs.len);
     var count: usize = 0;
@@ -488,6 +570,9 @@ pub fn writeIovecsBounded(
     var idx: usize = 0;
     var need_poll = false;
     while (idx < count) {
+        if (stop) |s| {
+            if (s.load(.acquire)) return error.ConnectionClosed;
+        }
         const now_ns = clock.nowNs();
         if (now_ns >= deadline_ns) return error.WriteTimeout;
         if (need_poll) {
@@ -552,12 +637,22 @@ pub fn writeAllBounded(
     clock: io_mod.Clock,
     deadline_ns: i64,
 ) error{ WriteTimeout, ConnectionClosed }!void {
+    return writeAllBoundedWithStop(fd, data, clock, deadline_ns, null);
+}
+
+pub fn writeAllBoundedWithStop(
+    fd: std.posix.fd_t,
+    data: []const u8,
+    clock: io_mod.Clock,
+    deadline_ns: i64,
+    stop: ?*const std.atomic.Value(bool),
+) error{ WriteTimeout, ConnectionClosed }!void {
     if (data.len == 0) return;
     const iovs = [_]std.posix.iovec_const{.{
         .base = data.ptr,
         .len = data.len,
     }};
-    return writeIovecsBounded(fd, &iovs, clock, deadline_ns);
+    return writeIovecsBoundedWithStop(fd, &iovs, clock, deadline_ns, stop);
 }
 
 pub fn writeWsFrameBounded(
@@ -593,4 +688,67 @@ pub fn writeWsFrameBounded(
         };
         try writeIovecsBounded(stream.socket.handle, &iovs, clock, deadline_ns);
     }
+}
+
+test "http_codec rejects duplicate security headers, requires RFC 6455 WS version 13 + Connection Upgrade + RSV=0, and bounds slow writes" {
+    const testing = std.testing;
+
+    // 1. Duplicate Authorization, Content-Type, Sec-WebSocket-Key rejected
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("GET /v1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n"),
+    );
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\n\r\n"),
+    );
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: aaa\r\nSec-WebSocket-Key: bbb\r\n\r\n"),
+    );
+
+    // 2. WS upgrade requires Connection: Upgrade AND Sec-WebSocket-Version: 13
+    const no_conn_upg = try parseHttpHead("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+    try testing.expect(!no_conn_upg.is_websocket);
+
+    const wrong_ver = try parseHttpHead("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+    try testing.expect(!wrong_ver.is_websocket);
+
+    const valid_ws = try parseHttpHead("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+    try testing.expect(valid_ws.is_websocket);
+
+    // 3. Reject non-zero RSV bits in WebSocket frames
+    const rsv1_frame = [_]u8{ 0xC2, 0x80, 0, 0, 0, 0 }; // FIN | RSV1 | binary
+    try testing.expectError(error.InvalidFrame, parseWsFrame(&rsv1_frame));
+    const rsv2_frame = [_]u8{ 0xA2, 0x80, 0, 0, 0, 0 }; // FIN | RSV2 | binary
+    try testing.expectError(error.InvalidFrame, parseWsFrame(&rsv2_frame));
+    const rsv3_frame = [_]u8{ 0x92, 0x80, 0, 0, 0, 0 }; // FIN | RSV3 | binary
+    try testing.expectError(error.InvalidFrame, parseWsFrame(&rsv3_frame));
+
+    // 4. HTML response CSP forbids unsafe-inline in script-src and writeHttpResponseBounded honors stop flag
+    const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var srv = try addr.listen(testing.io, .{ .reuse_address = true });
+    defer srv.deinit(testing.io);
+    const connect_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(srv.socket.address.getPort()) };
+
+    const client = try connect_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+    defer client.close(testing.io);
+    const accepted = try srv.accept(testing.io);
+    defer accepted.close(testing.io);
+
+    // Pre-stopped flag interrupts writeHttpResponseBounded immediately
+    var stopped = std.atomic.Value(bool).init(true);
+    try testing.expectError(
+        error.ConnectionClosed,
+        writeHttpResponseBounded(accepted, testing.io, 200, "text/html; charset=utf-8", "<html></html>", false, &stopped, 5000),
+    );
+
+    var running = std.atomic.Value(bool).init(false);
+    try writeHttpResponseBounded(accepted, testing.io, 200, "text/html; charset=utf-8", "<html></html>", false, &running, 5000);
+    var rbuf: [1024]u8 = undefined;
+    var iov = [_][]u8{&rbuf};
+    const n = try client.read(testing.io, &iov);
+    const resp = rbuf[0..n];
+    try testing.expect(std.mem.find(u8, resp, "script-src 'self';") != null);
+    try testing.expect(std.mem.find(u8, resp, "script-src 'self' 'unsafe-inline'") == null);
 }

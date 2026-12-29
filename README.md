@@ -27,18 +27,20 @@ Start embedded on a single machine (like SQLite, ~19 MB RAM) or scale to a multi
 # Install the prebuilt binary (Linux / macOS, SHA-256 verified)
 curl -fsSL https://raw.githubusercontent.com/ludoviclafole/zdb/main/scripts/install.sh | sh
 
-# Start a local dev server (loopback only, pretty logs, Studio UI)
+# Start an anonymous local dev server (loopback only, no JWT required, pretty logs, Studio UI)
 zdb-server --dev
 ```
 
 Open **ZDB Studio** in your browser at **`http://127.0.0.1:7654/studio`** to browse data, test RLS rules live, inspect query plans, and watch real-time metrics.
+
+> **Anonymous dev vs. authenticated local dev**: `zdb-server --dev` enables `--allow-anonymous-dev` on `127.0.0.1:7654` (skipping JWT checks for quick prototyping). To test real JWT verification + Row-Level Security locally, omit `--dev`, start with `ZDB_JWT_HS256_SECRET` (or `--jwt-hs256-secret-file`), and mint a matching token via `node cli/zdb.mjs dev-token` (see Quick CLI commands below).
 
 <details>
 <summary>Or run with Docker / build from source (Zig 0.17.1)</summary>
 
 ```bash
 # Docker (multi-arch linux/amd64 + linux/arm64)
-docker run --rm -p 127.0.0.1:7654:8080 ghcr.io/ludoviclafole/zdb-core:latest --mode=single-node --dev --unsafe-dev-bind
+docker run --rm -p 127.0.0.1:7654:8080 ghcr.io/ludoviclafole/zdb-core:latest --mode=single-node --listen 0.0.0.0:8080 --dev --unsafe-dev-bind
 
 # Build from source (requires Zig 0.17.1)
 zig build server && ./zig-out/bin/zdb-server --dev
@@ -51,7 +53,16 @@ zig build server && ./zig-out/bin/zdb-server --dev
 ## What It Feels Like to Use
 
 ```ts
+// From a repo checkout (once published to npm, import from "@zdb/sdk")
 import { ZdbClient } from "./sdks/typescript/src/client.ts";
+
+interface Post {
+  title: string;
+  authorId: string;
+  visibility: "public" | "private";
+  status: "open" | "closed";
+  score: number;
+}
 
 const client = new ZdbClient({
   url: "ws://127.0.0.1:7654/ws",
@@ -89,6 +100,10 @@ const unsubscribe = await posts
     if (event.type === "resync") return console.warn("Resync:", event.resync?.reason);
     console.log(event.type, event.deltas ?? event.snapshot);
   });
+
+// Clean up when shutting down
+unsubscribe();
+await client.close();
 ```
 
 ---
@@ -96,7 +111,7 @@ const unsubscribe = await posts
 ## Why Developers Pick ZDB
 
 - **Tree paths without Firebase's query walls** — Organize data naturally (`/orgs/acme/posts/p1`), then query it with composite `ORDER BY`, range filters, `OR` clauses, `array_contains`, full-text search, document references (`include`), and cursor pagination.
-- **Fast on real disks, tiny in memory** — Single ~28 MB static Linux binary (~13 MB macOS arm64), ~19 MB RAM at 10k docs, sub-millisecond durable commits, and predictable performance with explicit indexes.
+- **Fast on real disks, tiny in memory** — Single ~28 MB static Linux binary (~13 MB macOS arm64), ~19.6 MB RAM at 10k docs (`3.6 MB` idle), durable commits at `0.41 ms` p50 single-client WS / `0.43 ms` p50 embedded (`1.20 ms` p50 at 16 concurrent clients), and predictable performance with explicit indexes.
 - **Real-time & offline built in** — Live filtered views over binary WebSockets (`snapshot`, `delta`, `resync`) plus an `OfflineZdbClient` with synchronous local reads, optimistic mutations, automatic outbox replay, and conflict resolution.
 - **Security rules that actually filter** — Row-Level Security (RLS) rules compile into a fast evaluator enforced **before `LIMIT`**, paired with standard OIDC/JWT auth ([Clerk, Auth0, Supabase, Firebase, BetterAuth](docs/AUTH_PROVIDERS.md)).
 - **Deploy however you want** — Embedded library (WASM / C-ABI / Node N-API), single binary on a VPS ([Caddy TLS example](deploy/Caddyfile.example)), Docker Compose, Cloud Run stateless gateways, or a 3–5 node Multi-Raft Kubernetes cluster with AWS S3 SigV4 backups & Point-in-Time Recovery.
@@ -110,7 +125,8 @@ Measured on GCP (`n2-standard-4`, Debian 12, `pd-ssd`, durable `fdatasync` enabl
 | Workload | ZDB (`v0.1.0`) | Comparison |
 | :--- | :---: | :--- |
 | **Embedded Point-Get** (local LSM) | **629,547 ops/s** (`1.46 µs` p50) | **1.47×** SQLite C (`427k`) |
-| **Durable Writes, 16 clients** (binary WS, `fdatasync`) | **12,692 ops/s** (`1.20 ms` p50) | **2.22×** Redis C AOF (`5,721`) |
+| **Durable Writes, 1 client** (binary WS, `fdatasync`) | **2,321 ops/s** (`0.41 ms` p50) | **1.23×** PostgreSQL 15 C (`1,892`) · **2.82×** Redis C AOF (`824`) |
+| **Durable Writes, 16 clients** (binary WS, `fdatasync`) | **12,692 ops/s** (`1.20 ms` p50) | **2.22×** Redis C AOF (`5,721`) · PostgreSQL 15 C (`19,596` — PG 1.54× faster) |
 | **Node.js Point-Get** (`@zdb/sdk`, 16c, RLS) | **25,741 ops/s** (`0.54 ms` p50) | **1.55×** PostgreSQL `pg` (`16,557`) |
 | **Node.js Indexed Range+Sort `LIMIT 20`** (`@zdb/sdk`, 16c, RLS) | **8,709 ops/s** (`1.62 ms` p50) | **1.33×** PostgreSQL `pg` (`6,568`) |
 | **Realtime Fan-Out** (1 writer → 16 subscribers, `fdatasync`) | **22,082 deltas/s** (`0.55 ms` p50) | Built-in binary WS |
@@ -133,7 +149,11 @@ Measured on GCP (`n2-standard-4`, Debian 12, `pd-ssd`, durable `fdatasync` enabl
 <summary>Quick CLI commands (dev tokens, declarative plan/apply, backups)</summary>
 
 ```bash
-# Mint a local HS256 dev JWT
+# Authenticated local dev: start zdb-server WITHOUT --dev and with a >=32-byte HS256 secret
+export ZDB_JWT_HS256_SECRET="$(openssl rand -hex 32)"
+zdb-server --listen 127.0.0.1:7654 --data-dir ./zdb_data &
+
+# Mint a matching local HS256 dev JWT (defaults to --sub alice --role admin; pass --role member for non-admin RLS tests)
 export ZDB_TOKEN="$(node cli/zdb.mjs dev-token --sub alice --role admin)"
 
 # Preview & apply declarative boundaries, indexes, RLS rules, and memberships
@@ -146,7 +166,8 @@ node cli/zdb.mjs index list
 node cli/zdb.mjs schema
 
 # Restore a verified S3 / local backup into an isolated directory (bumps database_epoch)
-zdb-server restore "$BACKUP_ID" --data-dir ./zdb_restored --archive-endpoint ./archive --signing-key "$ZDB_ARCHIVE_SIGNING_KEY"
+# ZDB_ARCHIVE_SIGNING_KEY is read automatically from the environment (avoiding CLI secret exposure in `ps`)
+zdb-server restore "$BACKUP_ID" --data-dir ./zdb_restored --archive-endpoint ./archive
 ```
 
 </details>

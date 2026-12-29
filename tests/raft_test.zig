@@ -465,7 +465,9 @@ test "raft: 3-node election, NOT_LEADER hint, and deterministic apply parity acr
         try testing.expectEqual(model.ChangeOp.delete, events[2].op);
         try testing.expectEqual(model.ChangeOp.insert, events[3].op);
 
-        const rcheck = try Receipts.checkIdempotencyOrExpired(testing.allocator, &n.lsm, "acme", "alice", "m4", 0, null);
+        var scoped_buf: [Receipts.scoped_client_id_len]u8 = undefined;
+        const scoped_client = Receipts.scopedClientId(&scoped_buf, "alice", alice);
+        const rcheck = try Receipts.checkIdempotencyOrExpired(testing.allocator, &n.lsm, "acme", scoped_client, "m4", 0, null);
         defer rcheck.deinit(testing.allocator);
         try testing.expect(rcheck == .hit);
         try testing.expectEqual(@as(u64, 4), rcheck.hit.revision);

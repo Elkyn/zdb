@@ -923,12 +923,16 @@ test("ZdbClient lifecycle: close() during connect(), auth failure cleanup, stale
     await client.close();
   }
 
-  // 6g. nextReqId wraps safely from 0xffffffff -> 1 and mutPrefix has full 128-bit hex token
+  // 6g. nextReqId wraps safely from 0xffffffff -> 1 and nextMutationId includes 128-bit mutPrefix + per-mutation entropy <= 64 bytes
   {
-    const client = new ZdbClient({ url: "ws://127.0.0.1:1/ws", clientId: "dev1" });
-    const mutId = client.nextMutationId();
-    // Format: dev1-<32 hex chars>-1
-    assert.match(mutId, /^dev1-[0-9a-f]{32}-1$/i, `Expected 128-bit hex mutPrefix, got: ${mutId}`);
+    const client = new ZdbClient({ url: "ws://127.0.0.1:1/ws", clientId: "very-long-device-identifier-that-must-not-overflow-64b" });
+    const mutId1 = client.nextMutationId();
+    const mutId2 = client.nextMutationId();
+    // Format: <32 hex chars>-<seq>-<16 hex chars> (<= 64 bytes for server max_mutation_id_bytes)
+    assert.match(mutId1, /^[0-9a-f]{32}-1-[0-9a-f]{16}$/i, `Expected 128-bit hex mutPrefix + per-mutation entropy, got: ${mutId1}`);
+    assert.match(mutId2, /^[0-9a-f]{32}-2-[0-9a-f]{16}$/i, `Expected 128-bit hex mutPrefix + per-mutation entropy, got: ${mutId2}`);
+    assert.ok(mutId1.length <= 64 && mutId2.length <= 64, `mutationId must be <= 64 bytes, got ${mutId1.length}`);
+    assert.notEqual(mutId1.slice(-16), mutId2.slice(-16), "Consecutive mutation IDs must have distinct random entropy");
 
     (client as unknown as { nextReqId: number }).nextReqId = 0xffffffff;
     const alloc = (client as unknown as { allocReqId: () => number }).allocReqId.bind(client);

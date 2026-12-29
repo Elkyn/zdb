@@ -3,9 +3,14 @@ const Allocator = std.mem.Allocator;
 const model = @import("../model/mod.zig");
 const codec = @import("../codec/mod.zig");
 const storage = @import("../storage/mod.zig");
+const security = @import("../security/mod.zig");
 const journal_mod = @import("change_journal.zig");
 
+const MutationEnvelope = model.MutationEnvelope;
 const MutationReceipt = model.MutationReceipt;
+const Path = model.Path;
+const Value = model.Value;
+const AuthContext = security.AuthContext;
 const storage_codec = codec.storage_codec;
 const WriteBatch = storage.WriteBatch;
 const LsmEngine = storage.LsmEngine;
@@ -36,6 +41,154 @@ pub const SweepReceiptsResult = struct {
 pub const Receipts = struct {
     pub const default_max_sweep_receipts: usize = 4096;
     pub const default_max_sweep_bytes: usize = 4 * 1024 * 1024;
+    /// Fixed 66-byte ASCII length (`"p:"` + 64 lowercase hex chars), strictly greater than
+    /// `model.mutation.max_client_id_bytes` (64) so unauthenticated `client_id` values can
+    /// never collide with principal-scoped authenticated receipt keys.
+    pub const scoped_client_id_len: usize = 2 + 64;
+
+    /// Derives a deterministic principal-scoped receipt client key.
+    /// - When `auth == null`: returns `client_id` unchanged (unauthenticated / internal mode).
+    /// - When `auth != null`: hashes `(authenticated, uid, client_id)` with domain separation
+    ///   into a 66-byte `"p:<sha256_hex>"` key so one user can never collide with or poison
+    ///   another user's `(client_id, mutation_id)` idempotency receipt.
+    pub fn scopedClientId(
+        buf: *[scoped_client_id_len]u8,
+        client_id: []const u8,
+        auth: ?AuthContext,
+    ) []const u8 {
+        const ctx = auth orelse return client_id;
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update("zdb:receipt:v1\x00");
+        const auth_flag: [1]u8 = .{@intFromBool(ctx.authenticated)};
+        hasher.update(&auth_flag);
+        const uid: []const u8 = if (ctx.authenticated) ctx.uid else "";
+        hashLenBytes(&hasher, uid);
+        hashLenBytes(&hasher, client_id);
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        buf[0] = 'p';
+        buf[1] = ':';
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        @memcpy(buf[2..scoped_client_id_len], &hex);
+        return buf[0..scoped_client_id_len];
+    }
+
+    /// Computes a canonical 32-byte SHA-256 fingerprint covering the semantic request fields
+    /// of `env` (`op`, `path`, `record_generation`, `cas_*`, `payload`, and `tx` sub-ops/read-sets)
+    /// so colliding `(principal, client_id, mutation_id)` reuse with a different request is rejected.
+    pub fn computeMutationHash(env: MutationEnvelope) [32]u8 {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update("zdb:reqhash:mut:v1\x00");
+        const op_b: [1]u8 = .{@backingInt(env.op)};
+        hasher.update(&op_b);
+        hashLenBytes(&hasher, env.path.bytes);
+        hashOptU64(&hasher, env.record_generation);
+        hashU64(&hasher, env.cas_expected_revision);
+        hashU64(&hasher, env.cas_expected_generation);
+        hashCanonicalValue(&hasher, env.payload);
+        if (env.tx) |tx| {
+            hasher.update(&.{1});
+            hashLenBytes(&hasher, tx.partition_id);
+            hashU64(&hasher, tx.read_set.len);
+            for (tx.read_set) |rs| {
+                hashLenBytes(&hasher, rs.path.bytes);
+                hashU64(&hasher, rs.expected_revision);
+                hashU64(&hasher, rs.expected_generation);
+            }
+            hashU64(&hasher, tx.range_reads.len);
+            for (tx.range_reads) |rr| {
+                hashU32(&hasher, rr.index_id);
+                hashLenBytes(&hasher, rr.start_key);
+                hashLenBytes(&hasher, rr.end_key);
+                hashU64(&hasher, rr.snapshot_revision);
+            }
+            hashU64(&hasher, tx.ops.len);
+            for (tx.ops) |sub| {
+                const sub_op_b: [1]u8 = .{@backingInt(sub.op)};
+                hasher.update(&sub_op_b);
+                hashLenBytes(&hasher, sub.path.bytes);
+                hashOptU64(&hasher, sub.record_generation);
+                hashU64(&hasher, sub.cas_expected_revision);
+                hashU64(&hasher, sub.cas_expected_generation);
+                hashCanonicalValue(&hasher, sub.payload);
+            }
+        } else {
+            hasher.update(&.{0});
+        }
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        return digest;
+    }
+
+    /// Computes a canonical 32-byte SHA-256 fingerprint for `deleteSubtree(prefix_path)`.
+    pub fn computeDeleteSubtreeHash(prefix_path: Path) [32]u8 {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update("zdb:reqhash:deltree:v1\x00");
+        hashLenBytes(&hasher, prefix_path.bytes);
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        return digest;
+    }
+
+    fn hashU32(hasher: *std.crypto.hash.sha2.Sha256, v: u32) void {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .little);
+        hasher.update(&b);
+    }
+
+    fn hashU64(hasher: *std.crypto.hash.sha2.Sha256, v: u64) void {
+        var b: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b, v, .little);
+        hasher.update(&b);
+    }
+
+    fn hashOptU64(hasher: *std.crypto.hash.sha2.Sha256, v: ?u64) void {
+        if (v) |x| {
+            hasher.update(&.{1});
+            hashU64(hasher, x);
+        } else {
+            hasher.update(&.{0});
+        }
+    }
+
+    fn hashLenBytes(hasher: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
+        hashU64(hasher, bytes.len);
+        hasher.update(bytes);
+    }
+
+    fn hashCanonicalValue(hasher: *std.crypto.hash.sha2.Sha256, val: Value) void {
+        const tag: [1]u8 = .{@backingInt(std.meta.activeTag(val))};
+        hasher.update(&tag);
+        switch (val) {
+            .absent, .null => {},
+            .boolean => |b| hasher.update(&.{@intFromBool(b)}),
+            .int64 => |i| hashU64(hasher, @bitCast(i)),
+            .float64 => |f| {
+                const bits: u64 = if (std.math.isNan(f))
+                    0x7ff8_0000_0000_0000
+                else if (f == 0.0)
+                    0
+                else
+                    @bitCast(f);
+                hashU64(hasher, bits);
+            },
+            .timestamp => |ts| hashU64(hasher, @bitCast(ts)),
+            .string => |s| hashLenBytes(hasher, s),
+            .bytes => |b| hashLenBytes(hasher, b),
+            .reference => |p| hashLenBytes(hasher, p.bytes),
+            .array => |arr| {
+                hashU64(hasher, arr.len);
+                for (arr) |elem| hashCanonicalValue(hasher, elem);
+            },
+            .object => |fields| {
+                hashU64(hasher, fields.len);
+                for (fields) |f| {
+                    hashLenBytes(hasher, f.key);
+                    hashCanonicalValue(hasher, f.value);
+                }
+            },
+        }
+    }
     pub fn lookup(
         allocator: Allocator,
         lsm: *const LsmEngine,
@@ -460,4 +613,75 @@ test "stageSweepUpToFloorBounded enforces count/byte limits with has_more and pr
             Receipts.stageSweepUpToFloorBounded(testing.allocator, &lsm, &wb, "acme", 10, 100, 1024 * 1024),
         );
     }
+}
+
+test "Receipts.scopedClientId isolates principals and request_hash roundtrips cleanly" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+
+    const alice = AuthContext{ .uid = "alice", .claims = empty_claims, .authenticated = true };
+    const bob = AuthContext{ .uid = "bob", .claims = empty_claims, .authenticated = true };
+    const anon = AuthContext.anonymous(1);
+
+    var buf_a: [Receipts.scoped_client_id_len]u8 = undefined;
+    var buf_b: [Receipts.scoped_client_id_len]u8 = undefined;
+    var buf_anon: [Receipts.scoped_client_id_len]u8 = undefined;
+    var buf_none: [Receipts.scoped_client_id_len]u8 = undefined;
+
+    const cid_a = Receipts.scopedClientId(&buf_a, "shared-client", alice);
+    const cid_b = Receipts.scopedClientId(&buf_b, "shared-client", bob);
+    const cid_anon = Receipts.scopedClientId(&buf_anon, "shared-client", anon);
+    const cid_none = Receipts.scopedClientId(&buf_none, "shared-client", null);
+
+    try testing.expectEqual(Receipts.scoped_client_id_len, cid_a.len);
+    try testing.expect(!std.mem.eql(u8, cid_a, cid_b));
+    try testing.expect(!std.mem.eql(u8, cid_a, cid_anon));
+    try testing.expect(!std.mem.eql(u8, cid_a, cid_none));
+    try testing.expectEqualStrings("shared-client", cid_none);
+
+    // Verify request_hash encodes/decodes roundtrip through storage_codec and Receipts.lookup
+    var rng = io_mod.Rng.init(9901);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+    var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "rcpt_hash_rt", .{});
+    defer lsm.close();
+
+    const env1 = MutationEnvelope{
+        .client_id = "shared-client",
+        .mutation_id = "m1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p1"),
+        .payload = .{ .int64 = 10 },
+    };
+    const env2 = MutationEnvelope{
+        .client_id = "shared-client",
+        .mutation_id = "m1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p1"),
+        .payload = .{ .int64 = 20 },
+    };
+    const h1 = Receipts.computeMutationHash(env1);
+    const h2 = Receipts.computeMutationHash(env2);
+    try testing.expect(!std.mem.eql(u8, &h1, &h2));
+
+    var wb = WriteBatch.init(testing.allocator);
+    defer wb.deinit();
+    try Receipts.putToBatch(testing.allocator, &wb, "acme", cid_a, "m1", .{
+        .revision = 4,
+        .generation = 1,
+        .status = .ok,
+        .result = .absent,
+        .request_hash = h1,
+    });
+    _ = try lsm.applyWriteBatch(&wb, true);
+
+    const got_a = (try Receipts.lookup(testing.allocator, &lsm, "acme", cid_a, "m1", null)).?;
+    defer got_a.deinit(testing.allocator);
+    try testing.expect(got_a.request_hash != null);
+    try testing.expectEqualSlices(u8, &h1, &got_a.request_hash.?);
+    try testing.expect((try Receipts.lookup(testing.allocator, &lsm, "acme", cid_b, "m1", null)) == null);
 }

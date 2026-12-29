@@ -116,9 +116,12 @@ pub fn build(b: *std.Build) void {
     test_storage_step.dependOn(&suite_runs[@backingInt(SuiteId.engine_query)].step);
     test_storage_step.dependOn(&suite_runs[@backingInt(SuiteId.security_auth_rls)].step);
 
-    const test_security_step = b.step("test-security", "Run authentication, RLS, and gateway/cluster security tests");
+    const test_security_step = b.step("test-security", "Run authentication, RLS, HTTP/WS, gateway/cluster, archive/PITR, and C-ABI security tests");
     test_security_step.dependOn(&suite_runs[@backingInt(SuiteId.security_auth_rls)].step);
     test_security_step.dependOn(&suite_runs[@backingInt(SuiteId.gateway_cluster)].step);
+    test_security_step.dependOn(&suite_runs[@backingInt(SuiteId.server_http_ws)].step);
+    test_security_step.dependOn(&suite_runs[@backingInt(SuiteId.archive_pitr)].step);
+    test_security_step.dependOn(&run_c_abi_tests.step);
 
     const test_realtime_step = b.step("test-realtime", "Run realtime Class A/B/C, revocation, and backpressure tests");
     test_realtime_step.dependOn(&suite_runs[@backingInt(SuiteId.realtime)].step);
@@ -171,6 +174,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("ffi/c_abi.zig"),
             .target = target,
             .optimize = optimize,
+            .pic = true,
             .imports = &.{.{ .name = "core", .module = core_mod }},
         }),
     });

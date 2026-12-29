@@ -640,7 +640,7 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
             <h3>Embedded / WASM</h3>
             <p>Link <code>libzdb</code> (Swift/Kotlin/Node-API) or <code>wasm32-freestanding</code> directly inside client apps.</p>
             <ul>
-              <li>0 network hops (1.41 µs LSM)</li>
+              <li>0 network hops (1.46 µs LSM)</li>
               <li>Synchronous local RAM mirror</li>
               <li>Offline outbox sync</li>
             </ul>
@@ -651,7 +651,7 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
             <p>Drop one binary (<code>~13 MB</code> macOS arm64 · <code>~28 MB</code> Linux x86_64) on a VPS, Fly.io, or Docker volume.</p>
             <ul>
               <li><code>--mode=single-node</code></li>
-              <li>5.5 MB idle · 19 MB @ 10k docs</li>
+              <li>3.6 MB idle · 19.6 MB @ 10k docs</li>
               <li>S3/GCS WAL archival &amp; PITR</li>
             </ul>
           </div>

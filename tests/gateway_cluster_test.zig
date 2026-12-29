@@ -755,3 +755,239 @@ test "gateway: blocks HTTP unsubscribe_req cross-user DoS and bounds pre-auth WS
         try testing.expect(released);
     }
 }
+
+fn readOneHttpResponse(rx: *std.ArrayList(u8), allocator: std.mem.Allocator, stream: std.Io.net.Stream, io_ctx: std.Io) ![]u8 {
+    const hend = try readUntilHttpEnd(rx, allocator, stream, io_ctx);
+    const head = rx.items[0..hend];
+    var content_len: usize = 0;
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const k = std.mem.trim(u8, line[0..colon], " \t");
+        const v = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(k, "content-length")) {
+            content_len = try std.fmt.parseInt(usize, v, 10);
+        }
+    }
+    const total_len = hend + content_len;
+    var tmp: [4096]u8 = undefined;
+    while (rx.items.len < total_len) {
+        var iov = [_][]u8{&tmp};
+        const n = try stream.read(io_ctx, &iov);
+        if (n == 0) return error.EndOfStream;
+        try rx.appendSlice(allocator, tmp[0..n]);
+    }
+    const out = try allocator.dupe(u8, rx.items[0..total_len]);
+    const rem = rx.items.len - total_len;
+    if (rem > 0) std.mem.copyForwards(u8, rx.items[0..rem], rx.items[total_len..]);
+    rx.items.len = rem;
+    return out;
+}
+
+test "gateway parity: HTTP keep-alive, strict Studio CSP/assets, metrics/admin auth, and WS RFC 6455 framing" {
+    const core_dir = ".zig-cache/test-gw-parity-core";
+    std.Io.Dir.cwd().deleteTree(testing.io, core_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(testing.io, core_dir) catch {};
+
+    const jwt_sec = "gw-parity-jwt-secret-32bytes-min-ok!";
+
+    var core_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--data-dir",
+        core_dir,
+        "--jwt-hs256-secret",
+        jwt_sec,
+    }, null);
+    defer core_cfg.deinit();
+    const core_rt = try ServerRuntime.create(testing.allocator, testing.io, core_cfg);
+    defer core_rt.destroy();
+    const core_node = try core_rpc.CoreNode.start(core_rt);
+    const core_th = try std.Thread.spawn(.{}, core_rpc.CoreNode.serve, .{core_node});
+    defer {
+        core_node.requestStop();
+        core_th.join();
+        core_node.deinit();
+    }
+    const rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core_node.bound_rpc_port});
+    defer testing.allocator.free(rpc_ep);
+
+    // Note: --metrics-require-auth is NOT set; JWT configuration alone must protect /metrics!
+    var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=gateway",
+        "--listen=127.0.0.1:0",
+        "--core-endpoints",
+        rpc_ep,
+        "--jwt-hs256-secret",
+        jwt_sec,
+    }, null);
+    defer gw_cfg.deinit();
+    const gw = try gateway_main.GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{});
+    const gw_th = try std.Thread.spawn(.{}, gateway_main.GatewayServer.serve, .{gw});
+    defer {
+        gw.requestStop();
+        gw_th.join();
+        gw.destroy();
+    }
+
+    const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
+    const now_sec: i64 = @divFloor(gw.clock.clock().nowNs(), std.time.ns_per_s);
+
+    const member_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"m1\",\"role\":\"member\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(member_claims);
+    const member_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", member_claims, .{ .HS256 = jwt_sec });
+    defer testing.allocator.free(member_jwt);
+
+    const admin_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"a1\",\"role\":\"admin\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(admin_claims);
+    const admin_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", admin_claims, .{ .HS256 = jwt_sec });
+    defer testing.allocator.free(admin_jwt);
+
+    // 1. HTTP/1.1 Keep-Alive across /healthz, /studio, /studio.js, /studio.css on ONE socket
+    {
+        const s = try gw_addr.connect(testing.io, .{ .mode = .stream });
+        defer s.close(testing.io);
+        var rx: std.ArrayList(u8) = .empty;
+        defer rx.deinit(testing.allocator);
+
+        try sendAll(s, testing.io, "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+        const r1 = try readOneHttpResponse(&rx, testing.allocator, s, testing.io);
+        defer testing.allocator.free(r1);
+        try testing.expect(std.mem.startsWith(u8, r1, "HTTP/1.1 200 OK"));
+        try testing.expect(std.mem.find(u8, r1, "Connection: keep-alive") != null);
+
+        try sendAll(s, testing.io, "GET /studio HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+        const r2 = try readOneHttpResponse(&rx, testing.allocator, s, testing.io);
+        defer testing.allocator.free(r2);
+        try testing.expect(std.mem.startsWith(u8, r2, "HTTP/1.1 200 OK"));
+        try testing.expect(std.mem.find(u8, r2, "script-src 'self';") != null);
+        try testing.expect(std.mem.find(u8, r2, "script-src 'self' 'unsafe-inline'") == null);
+
+        try sendAll(s, testing.io, "GET /studio.js HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+        const r3 = try readOneHttpResponse(&rx, testing.allocator, s, testing.io);
+        defer testing.allocator.free(r3);
+        try testing.expect(std.mem.startsWith(u8, r3, "HTTP/1.1 200 OK"));
+        try testing.expect(std.mem.find(u8, r3, "application/javascript") != null);
+
+        try sendAll(s, testing.io, "GET /studio.css HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const r4 = try readOneHttpResponse(&rx, testing.allocator, s, testing.io);
+        defer testing.allocator.free(r4);
+        try testing.expect(std.mem.startsWith(u8, r4, "HTTP/1.1 200 OK"));
+        try testing.expect(std.mem.find(u8, r4, "text/css") != null);
+    }
+
+    // 2. /metrics, /admin/schema, /admin/rls/simulate enforce strict admin/monitoring auth
+    {
+        const s = try gw_addr.connect(testing.io, .{ .mode = .stream });
+        defer s.close(testing.io);
+        var rx: std.ArrayList(u8) = .empty;
+        defer rx.deinit(testing.allocator);
+
+        // /metrics unauth -> 401
+        try sendAll(s, testing.io, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+        const m_unauth = try readOneHttpResponse(&rx, testing.allocator, s, testing.io);
+        defer testing.allocator.free(m_unauth);
+        try testing.expect(std.mem.startsWith(u8, m_unauth, "HTTP/1.1 401 "));
+
+        // /metrics member -> 403
+        const m_mem_req = try std.fmt.allocPrint(testing.allocator, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nConnection: keep-alive\r\n\r\n", .{member_jwt});
+        defer testing.allocator.free(m_mem_req);
+        try sendAll(s, testing.io, m_mem_req);
+        const m_mem = try readOneHttpResponse(&rx, testing.allocator, s, testing.io);
+        defer testing.allocator.free(m_mem);
+        try testing.expect(std.mem.startsWith(u8, m_mem, "HTTP/1.1 403 "));
+
+        // /metrics admin -> 200
+        const m_adm_req = try std.fmt.allocPrint(testing.allocator, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nConnection: keep-alive\r\n\r\n", .{admin_jwt});
+        defer testing.allocator.free(m_adm_req);
+        try sendAll(s, testing.io, m_adm_req);
+        const m_adm = try readOneHttpResponse(&rx, testing.allocator, s, testing.io);
+        defer testing.allocator.free(m_adm);
+        try testing.expect(std.mem.startsWith(u8, m_adm, "HTTP/1.1 200 "));
+
+        // /admin/schema member -> 403, admin -> 200
+        const s_mem_req = try std.fmt.allocPrint(testing.allocator, "GET /admin/schema HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nConnection: keep-alive\r\n\r\n", .{member_jwt});
+        defer testing.allocator.free(s_mem_req);
+        try sendAll(s, testing.io, s_mem_req);
+        const s_mem = try readOneHttpResponse(&rx, testing.allocator, s, testing.io);
+        defer testing.allocator.free(s_mem);
+        try testing.expect(std.mem.startsWith(u8, s_mem, "HTTP/1.1 403 "));
+
+        const s_adm_req = try std.fmt.allocPrint(testing.allocator, "GET /admin/schema HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nConnection: keep-alive\r\n\r\n", .{admin_jwt});
+        defer testing.allocator.free(s_adm_req);
+        try sendAll(s, testing.io, s_adm_req);
+        const s_adm = try readOneHttpResponse(&rx, testing.allocator, s, testing.io);
+        defer testing.allocator.free(s_adm);
+        try testing.expect(std.mem.startsWith(u8, s_adm, "HTTP/1.1 200 "));
+
+        // /admin/rls/simulate member -> 403, admin -> 200
+        const sim_body = "{\"path\":\"/orgs/acme/posts/p1\",\"op\":\"get\"}";
+        const r_mem_req = try std.fmt.allocPrint(
+            testing.allocator,
+            "POST /admin/rls/simulate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: keep-alive\r\n\r\n{s}",
+            .{ member_jwt, sim_body.len, sim_body },
+        );
+        defer testing.allocator.free(r_mem_req);
+        try sendAll(s, testing.io, r_mem_req);
+        const r_mem = try readOneHttpResponse(&rx, testing.allocator, s, testing.io);
+        defer testing.allocator.free(r_mem);
+        try testing.expect(std.mem.startsWith(u8, r_mem, "HTTP/1.1 403 "));
+
+        const r_adm_req = try std.fmt.allocPrint(
+            testing.allocator,
+            "POST /admin/rls/simulate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ admin_jwt, sim_body.len, sim_body },
+        );
+        defer testing.allocator.free(r_adm_req);
+        try sendAll(s, testing.io, r_adm_req);
+        const r_adm = try readOneHttpResponse(&rx, testing.allocator, s, testing.io);
+        defer testing.allocator.free(r_adm);
+        try testing.expect(std.mem.startsWith(u8, r_adm, "HTTP/1.1 200 "));
+    }
+
+    // 3. Gateway WS rejects unmasked client frames (RFC 6455 §5.1) and stray continuation frames
+    inline for ([_][]const u8{
+        &[_]u8{ 0x82, 0x01, 0x00 }, // unmasked binary frame
+        &[_]u8{ 0x80, 0x81, 0x11, 0x22, 0x33, 0x44, 0x00 }, // stray continuation frame when !frag_active
+    }) |bad_frame| {
+        const ws = try gw_addr.connect(testing.io, .{ .mode = .stream });
+        defer ws.close(testing.io);
+        const upg = try std.fmt.allocPrint(
+            testing.allocator,
+            "GET /ws HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            .{admin_jwt},
+        );
+        defer testing.allocator.free(upg);
+        try sendAll(ws, testing.io, upg);
+        var rx: std.ArrayList(u8) = .empty;
+        defer rx.deinit(testing.allocator);
+        _ = try readUntilHttpEnd(&rx, testing.allocator, ws, testing.io);
+        try sendAll(ws, testing.io, bad_frame);
+
+        var buf: [64]u8 = undefined;
+        var closed = false;
+        for (0..40) |_| {
+            var pfd = [_]std.posix.pollfd{.{ .fd = ws.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            const ready = std.posix.poll(&pfd, 50) catch break;
+            if (ready == 0) continue;
+            var iov = [_][]u8{&buf};
+            const n = ws.read(testing.io, &iov) catch {
+                closed = true;
+                break;
+            };
+            if (n == 0) {
+                closed = true;
+                break;
+            }
+            // Server sends Close frame (opcode 0x8) before closing
+            if ((buf[0] & 0x0F) == 0x8) {
+                closed = true;
+                break;
+            }
+        }
+        try testing.expect(closed);
+    }
+}

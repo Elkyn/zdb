@@ -238,6 +238,9 @@ pub const Executor = struct {
         const eff_limit: usize = @min(plan.limit orelse budget.max_results, budget.max_results);
         const eff_max_scan: usize = if (plan.count_only) @as(usize, budget.max_count_scan_records) else budget.max_scan_records;
         const can_early_stop = !plan.needs_in_memory_sort and !plan.count_only;
+        const use_bounded_topk = plan.needs_in_memory_sort and !plan.count_only;
+        const topk_cap: usize = eff_limit +| 1;
+        const should_prefetch = engine.lsm.totalSstableBytes() > engine.lsm.blockCacheCapacity();
         const base_depth = plan.collection_path.depth();
 
         const needs_dedup = blk: {
@@ -262,7 +265,7 @@ pub const Executor = struct {
 
         var result_arena_ptr: ?*std.heap.ArenaAllocator = null;
         var result_arena_owned = false;
-        if (use_result_arena and !plan.count_only) {
+        if (use_result_arena and !plan.count_only and !use_bounded_topk) {
             const ptr = try allocator.create(std.heap.ArenaAllocator);
             ptr.* = std.heap.ArenaAllocator.init(allocator);
             result_arena_ptr = ptr;
@@ -382,7 +385,7 @@ pub const Executor = struct {
                     }
                 }
 
-                if (!plan.needs_in_memory_sort) {
+                if (!plan.needs_in_memory_sort or use_bounded_topk) {
                     if (page_cursor) |pc| {
                         if (compareRecordToCursor(rec, eff_sort_fields, pc) != .gt) {
                             continue;
@@ -405,9 +408,13 @@ pub const Executor = struct {
                     break;
                 }
 
-                const owned_rec = try rec.clone(item_alloc);
-                errdefer if (result_arena_ptr == null) owned_rec.deinit(item_alloc);
-                try candidates.append(item_alloc, owned_rec);
+                if (use_bounded_topk) {
+                    try admitTopKCandidate(allocator, &candidates, rec, eff_sort_fields, topk_cap);
+                } else {
+                    const owned_rec = try rec.clone(item_alloc);
+                    errdefer if (result_arena_ptr == null) owned_rec.deinit(item_alloc);
+                    try candidates.append(item_alloc, owned_rec);
+                }
             }
         } else {
             var batch_arena = std.heap.ArenaAllocator.init(allocator);
@@ -480,6 +487,22 @@ pub const Executor = struct {
                         }
 
                         if (entry_count == 0) break;
+
+                        // Issue batched OS page-cache readahead hints on cold-disk scans where
+                        // total SSTable bytes exceed BlockCache capacity (zero overhead on hot/MemTable reads).
+                        if (should_prefetch and entry_count > 1) {
+                            var prefetch_keys: [32][]const u8 = undefined;
+                            var pk_len: usize = 0;
+                            for (entries[0..entry_count]) |ent| {
+                                if (!ent.skip_fetch) {
+                                    prefetch_keys[pk_len] = ent.rec_key;
+                                    pk_len += 1;
+                                }
+                            }
+                            if (pk_len > 1) {
+                                engine.lsm.prefetchKeys(prefetch_keys[0..pk_len], snap.seq);
+                            }
+                        }
 
                         for (entries[0..entry_count]) |ent| {
                             records_scanned += 1;
@@ -685,7 +708,7 @@ pub const Executor = struct {
                             try seen_paths.put(allocator, path_key, {});
                         }
 
-                        if (!plan.needs_in_memory_sort) {
+                        if (!plan.needs_in_memory_sort or use_bounded_topk) {
                             if (page_cursor) |pc| {
                                 if (compareRecordToCursor(rec, eff_sort_fields, pc) != .gt) {
                                     if (direct_to_result) arena_wasted_decodes += 1;
@@ -709,7 +732,9 @@ pub const Executor = struct {
                             break;
                         }
 
-                        if (direct_to_result) {
+                        if (use_bounded_topk) {
+                            try admitTopKCandidate(allocator, &candidates, rec, eff_sort_fields, topk_cap);
+                        } else if (direct_to_result) {
                             try candidates.append(item_alloc, rec);
                         } else {
                             const owned_rec = try rec.clone(item_alloc);
@@ -759,17 +784,19 @@ pub const Executor = struct {
             };
             std.mem.sort(RecordEnvelope, candidates.items, SortCtx{ .ob = plan.order_by }, SortCtx.lessThan);
 
-            if (page_cursor) |pc| {
-                var write_idx: usize = 0;
-                for (candidates.items) |rec| {
-                    if (compareRecordToCursor(rec, eff_sort_fields, pc) == .gt) {
-                        candidates.items[write_idx] = rec;
-                        write_idx += 1;
-                    } else if (result_arena_ptr == null) {
-                        rec.deinit(allocator);
+            if (!use_bounded_topk) {
+                if (page_cursor) |pc| {
+                    var write_idx: usize = 0;
+                    for (candidates.items) |rec| {
+                        if (compareRecordToCursor(rec, eff_sort_fields, pc) == .gt) {
+                            candidates.items[write_idx] = rec;
+                            write_idx += 1;
+                        } else if (result_arena_ptr == null) {
+                            rec.deinit(allocator);
+                        }
                     }
+                    candidates.items.len = write_idx;
                 }
-                candidates.items.len = write_idx;
             }
         }
 
@@ -1118,6 +1145,63 @@ fn invertOrder(ord: std.math.Order) std.math.Order {
         .gt => .lt,
         .eq => .eq,
     };
+}
+
+/// Maintains a bounded max-heap of at most `topk_cap` (`eff_limit + 1`) smallest records
+/// under `compareRecords(a, b, ob)` (preserving exact `path ASC` tie-breaking).
+/// Evicted records are freed immediately so peak memory stays O(K) instead of O(N).
+fn admitTopKCandidate(
+    allocator: Allocator,
+    heap: *std.ArrayList(RecordEnvelope),
+    rec: RecordEnvelope,
+    ob: []const QueryOrderBy,
+    topk_cap: usize,
+) Allocator.Error!void {
+    if (topk_cap == 0) return;
+    if (heap.items.len < topk_cap) {
+        const owned = try rec.clone(allocator);
+        errdefer owned.deinit(allocator);
+        try heap.append(allocator, owned);
+        topKHeapSiftUp(heap.items, heap.items.len - 1, ob);
+    } else if (compareRecords(rec, heap.items[0], ob) == .lt) {
+        const owned = try rec.clone(allocator);
+        heap.items[0].deinit(allocator);
+        heap.items[0] = owned;
+        topKHeapSiftDown(heap.items, 0, ob);
+    }
+}
+
+fn topKHeapSiftUp(items: []RecordEnvelope, start: usize, ob: []const QueryOrderBy) void {
+    var i = start;
+    while (i > 0) {
+        const parent = (i - 1) / 2;
+        if (compareRecords(items[i], items[parent], ob) == .gt) {
+            std.mem.swap(RecordEnvelope, &items[i], &items[parent]);
+            i = parent;
+        } else {
+            break;
+        }
+    }
+}
+
+fn topKHeapSiftDown(items: []RecordEnvelope, start: usize, ob: []const QueryOrderBy) void {
+    var i = start;
+    const n = items.len;
+    while (true) {
+        const left = 2 * i + 1;
+        if (left >= n) break;
+        const right = left + 1;
+        var largest = left;
+        if (right < n and compareRecords(items[right], items[left], ob) == .gt) {
+            largest = right;
+        }
+        if (compareRecords(items[largest], items[i], ob) == .gt) {
+            std.mem.swap(RecordEnvelope, &items[i], &items[largest]);
+            i = largest;
+        } else {
+            break;
+        }
+    }
 }
 
 test "auto-maintained FulltextIndex, honest EXPLAIN, count_only > 1000, and limit == max_scan_records lookahead" {
@@ -1475,4 +1559,126 @@ test "flushed SSTable v2 Range+Sort query with zero-copy pinned-block decode, di
         defer denied.deinit(testing.allocator);
         try testing.expect(!denied.found);
     }
+}
+
+test "Bounded Top-K in-memory ORDER BY LIMIT K matches full sort identically with ties, RLS, OR dedup, and pagination" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+
+    var rng = io_mod.Rng.init(2026);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "exec_topk_test", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_list = "record.visible == true || auth.claims.role == \"admin\"",
+        .can_get = "record.visible == true || auth.claims.role == \"admin\"",
+    });
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Composite index on (cat ASC, score DESC) so an OR query `(cat == "a") OR (cat == "b") ORDER BY score DESC`
+    // executes via multi-range index scan + in-memory sort (exercising bounded Top-K + dedup + residual RLS)!
+    try pe.index_mgr.addIndex(.{
+        .id = 30,
+        .name = "posts_cat_score",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .composite,
+        .fields = &.{
+            .{ .name = "cat", .direction = .asc },
+            .{ .name = "score", .direction = .desc },
+        },
+        .state = .ready,
+    });
+
+    // Seed 90 docs with intentional score ties (score = (i * 7) % 15), mixed visibility, and 3 categories
+    for (0..90) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d:0>3}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "tk-{d}", .{i});
+        const cat: []const u8 = if (i % 3 == 0) "a" else if (i % 3 == 1) "b" else "c";
+        const visible = (i % 4 != 0);
+        const score: i64 = @intCast((i * 7) % 15);
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "cat", .value = .{ .string = cat } },
+            .{ .key = "score", .value = .{ .int64 = score } },
+            .{ .key = "visible", .value = .{ .boolean = visible } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "c1",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null)).deinit(testing.allocator);
+    }
+
+    const user_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer user_claims.deinit(testing.allocator);
+    const user_auth = AuthContext{ .authenticated = true, .uid = "u1", .claims = user_claims };
+
+    const g1 = [_]QueryFilter{.{ .field = "cat", .op = .eq, .value = .{ .string = "a" } }};
+    const g2 = [_]QueryFilter{.{ .field = "cat", .op = .eq, .value = .{ .string = "b" } }};
+    const or_groups = [_][]const QueryFilter{ &g1, &g2 };
+    const order = [_]QueryOrderBy{.{ .field = "score", .direction = .desc }};
+
+    // Full reference result (limit = 1000 captures all matching docs)
+    const full = try Executor.execute(testing.allocator, &pe, .{
+        .collection_path = try Path.parse("/orgs/acme/posts"),
+        .or_groups = &or_groups,
+        .order_by = &order,
+        .limit = 1000,
+    }, user_auth, .{});
+    defer full.deinit(testing.allocator);
+    try testing.expect(full == .ok);
+    try testing.expect(full.ok.items.len > 25);
+    try testing.expect(full.ok.next_page_cursor == null);
+
+    // Paginate through the ENTIRE result set in pages of K=7 using bounded Top-K + PageCursor
+    // and assert every single path and score matches `full.ok.items` identically!
+    var offset: usize = 0;
+    var prev_page: ?QueryOutcome = null;
+    defer if (prev_page) |p| p.deinit(testing.allocator);
+
+    while (true) {
+        const cur_pc: ?PageCursor = if (prev_page) |p| p.ok.next_page_cursor else null;
+        const page = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .or_groups = &or_groups,
+            .order_by = &order,
+            .limit = 7,
+            .page_cursor = cur_pc,
+        }, user_auth, .{});
+
+        if (prev_page) |old_p| old_p.deinit(testing.allocator);
+        prev_page = page;
+        try testing.expect(page == .ok);
+
+        for (page.ok.items) |item| {
+            try testing.expect(offset < full.ok.items.len);
+            try testing.expectEqualStrings(full.ok.items[offset].path.bytes, item.path.bytes);
+            try testing.expectEqual(
+                full.ok.items[offset].payload.getField("score").int64,
+                item.payload.getField("score").int64,
+            );
+            offset += 1;
+        }
+
+        if (page.ok.next_page_cursor == null) break;
+    }
+    try testing.expectEqual(full.ok.items.len, offset);
 }

@@ -7,6 +7,7 @@ const http_ws = @import("http_ws.zig");
 const http_codec = @import("http_codec.zig");
 const net_util = @import("net_util.zig");
 const core_rpc = @import("core_rpc.zig");
+const cluster_crypto = @import("cluster_crypto.zig");
 const jwks_fetcher_mod = @import("jwks_fetcher.zig");
 const logger = @import("logger.zig");
 
@@ -29,6 +30,8 @@ const max_http_body_bytes: usize = 4 * 1024 * 1024;
 const max_ws_frame_bytes: usize = 8 * 1024 * 1024;
 const max_pre_auth_ws_frame_bytes: usize = 64 * 1024;
 const http_read_timeout_ms: u32 = 15_000;
+const http_keep_alive_timeout_ms: u32 = 5_000;
+const http_max_keep_alive_requests: usize = 256;
 const ws_write_timeout_ms: i64 = 5_000;
 
 pub const GatewayQuotaConfig = struct {
@@ -79,12 +82,55 @@ pub const GwWsConn = struct {
     outbound_mutex: std.Io.Mutex = .init,
     outbound_cond: std.Io.Condition = .init,
     outbound_queue: std.ArrayList([]u8) = .empty,
+    outbound_head: usize = 0,
     queued_bytes: usize = 0,
     inflight_bytes: usize = 0,
     resync_sent: bool = false,
 
     ref_count: std.atomic.Value(usize) = .init(1),
     closed: std.atomic.Value(bool) = .init(false),
+
+    fn outboundLen(self: *const GwWsConn) usize {
+        return self.outbound_queue.items.len - self.outbound_head;
+    }
+
+    fn popOutboundLocked(self: *GwWsConn) []u8 {
+        const msg = self.outbound_queue.items[self.outbound_head];
+        self.outbound_head += 1;
+        if (self.outbound_head >= self.outbound_queue.items.len) {
+            self.outbound_queue.clearRetainingCapacity();
+            self.outbound_head = 0;
+        } else if (self.outbound_head >= 64 and self.outbound_head * 2 >= self.outbound_queue.items.len) {
+            const rem = self.outbound_queue.items.len - self.outbound_head;
+            std.mem.copyForwards([]u8, self.outbound_queue.items[0..rem], self.outbound_queue.items[self.outbound_head..]);
+            self.outbound_queue.items.len = rem;
+            self.outbound_head = 0;
+        }
+        return msg;
+    }
+
+    fn clearOutboundLocked(self: *GwWsConn, allocator: Allocator) usize {
+        var dropped_bytes: usize = 0;
+        for (self.outbound_queue.items[self.outbound_head..]) |item| {
+            dropped_bytes += item.len;
+            allocator.free(item);
+        }
+        self.outbound_queue.clearRetainingCapacity();
+        self.outbound_head = 0;
+        self.queued_bytes = 0;
+        return dropped_bytes;
+    }
+
+    fn clearAuth(self: *GwWsConn, allocator: Allocator) void {
+        if (self.auth) |old| old.deinit(allocator);
+        if (self.raw_jwt) |j| {
+            if (j.len > 0) std.crypto.secureZero(u8, j);
+            allocator.free(j);
+        }
+        self.auth = null;
+        self.raw_jwt = null;
+        self.setAuthExp(null);
+    }
 
     fn isAuthExpired(self: *const GwWsConn, now_sec: i64) bool {
         if (!self.has_auth_exp.load(.acquire)) return false;
@@ -120,12 +166,12 @@ pub const GwWsConn = struct {
     }
 
     fn deinit(self: *GwWsConn, allocator: Allocator) void {
-        for (self.outbound_queue.items) |item| allocator.free(item);
+        for (self.outbound_queue.items[self.outbound_head..]) |item| allocator.free(item);
         self.outbound_queue.deinit(allocator);
+        self.outbound_head = 0;
         for (self.sub_ids.items) |s| allocator.free(s.endpoint);
         self.sub_ids.deinit(allocator);
-        if (self.auth) |a| a.deinit(allocator);
-        if (self.raw_jwt) |j| allocator.free(j);
+        self.clearAuth(allocator);
     }
 
     fn subCount(self: *GwWsConn) usize {
@@ -249,9 +295,24 @@ pub const GatewayServer = struct {
                     logger.Field.str("listen", cfg.listen),
                 }),
                 error.MetricsAuthRequiresJwtVerifier => logger.err(io, "security", "refusing to start gateway with metrics_require_auth without a configured JWT verifier (--jwt-hs256-secret or --jwks-url)", &.{}),
+                error.WeakJwtSecret => logger.err(io, "security", "refusing to start gateway with HS256 JWT secret shorter than 32 bytes", &.{}),
             }
             return err;
         };
+
+        // Fail closed if any upstream Core endpoint is non-loopback without a >=32B Gateway PSK.
+        const endpoints: []const []const u8 = if (cfg.core_endpoints.len > 0)
+            cfg.core_endpoints
+        else
+            &.{cfg.core_rpc_listen};
+        for (endpoints) |ep| {
+            cluster_crypto.validateClusterSecretForAddress(ep, cfg.effectiveGatewaySecret()) catch |err| {
+                logger.err(io, "security", "refusing to connect gateway to non-loopback core endpoint without >=32-byte gateway/cluster secret", &.{
+                    logger.Field.str("endpoint", ep),
+                });
+                return err;
+            };
+        }
 
         const self = try allocator.create(GatewayServer);
         errdefer allocator.destroy(self);
@@ -295,11 +356,6 @@ pub const GatewayServer = struct {
         };
 
         // Connect to configured Core endpoints
-        const endpoints: []const []const u8 = if (cfg.core_endpoints.len > 0)
-            cfg.core_endpoints
-        else
-            &.{cfg.core_rpc_listen};
-
         for (endpoints) |ep| {
             const client = CoreRpcClient.connectSecure(
                 allocator,
@@ -765,29 +821,32 @@ pub const GatewayServer = struct {
 
             const stream = self.net_server.accept(self.io) catch continue;
             net_util.enableTcpNoDelay(stream.socket.handle);
-            self.threads_mutex.lockUncancelable(self.io);
-            const active_threads = self.conn_threads.items.len;
-            self.threads_mutex.unlock(self.io);
             const max_threads = @max(self.quotas.max_ws_connections, 256);
-            if (active_threads >= max_threads) {
-                stream.close(self.io);
-                continue;
-            }
             const slot = self.allocator.create(WorkerSlot) catch {
                 stream.close(self.io);
                 continue;
             };
             slot.* = .{ .thread = undefined };
-            slot.thread = std.Thread.spawn(.{}, connectionWorkerEntry, .{ self, stream, slot }) catch {
+            self.threads_mutex.lockUncancelable(self.io);
+            if (self.conn_threads.items.len >= max_threads) {
+                self.threads_mutex.unlock(self.io);
+                self.allocator.destroy(slot);
+                stream.close(self.io);
+                continue;
+            }
+            self.conn_threads.ensureUnusedCapacity(self.allocator, 1) catch {
+                self.threads_mutex.unlock(self.io);
                 self.allocator.destroy(slot);
                 stream.close(self.io);
                 continue;
             };
-            self.threads_mutex.lockUncancelable(self.io);
-            self.conn_threads.append(self.allocator, slot) catch {
-                slot.thread.detach();
-                // Cannot safely destroy slot once detached; worker clears done, avoid leak by marking detached? Actually append rarely fails.
+            slot.thread = std.Thread.spawn(.{}, connectionWorkerEntry, .{ self, stream, slot }) catch {
+                self.threads_mutex.unlock(self.io);
+                self.allocator.destroy(slot);
+                stream.close(self.io);
+                continue;
             };
+            self.conn_threads.appendAssumeCapacity(slot);
             self.threads_mutex.unlock(self.io);
         }
     }
@@ -862,13 +921,7 @@ pub const GatewayServer = struct {
         if (self.quotas.max_pending_bytes_per_conn > 0 and
             cur_pending + frame_bytes.len > self.quotas.max_pending_bytes_per_conn)
         {
-            var dropped_bytes: usize = 0;
-            for (conn.outbound_queue.items) |item| {
-                dropped_bytes += item.len;
-                self.allocator.free(item);
-            }
-            conn.outbound_queue.clearRetainingCapacity();
-            conn.queued_bytes = 0;
+            const dropped_bytes = conn.clearOutboundLocked(self.allocator);
             if (dropped_bytes > 0) {
                 self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(dropped_bytes)));
             }
@@ -885,7 +938,7 @@ pub const GatewayServer = struct {
                                     conn.outbound_queue.append(self.allocator, resync_frame) catch {
                                         self.allocator.free(resync_frame);
                                     };
-                                    if (conn.outbound_queue.items.len > 0) {
+                                    if (conn.outboundLen() > 0) {
                                         conn.queued_bytes += resync_frame.len;
                                         self.metrics.addPendingSocketBytes(self.io, @intCast(resync_frame.len));
                                         conn.outbound_cond.signal(self.io);
@@ -925,20 +978,14 @@ pub const GatewayServer = struct {
 
         while (true) {
             conn.outbound_mutex.lockUncancelable(self.io);
-            while (conn.outbound_queue.items.len == 0 and
+            while (conn.outboundLen() == 0 and
                 !conn.closed.load(.acquire) and
                 !self.stop_requested.load(.acquire))
             {
                 conn.outbound_cond.waitUncancelable(self.io, &conn.outbound_mutex);
             }
             if (conn.closed.load(.acquire) or self.stop_requested.load(.acquire)) {
-                var rem_bytes: usize = 0;
-                for (conn.outbound_queue.items) |item| {
-                    rem_bytes += item.len;
-                    self.allocator.free(item);
-                }
-                conn.outbound_queue.clearRetainingCapacity();
-                conn.queued_bytes = 0;
+                const rem_bytes = conn.clearOutboundLocked(self.allocator);
                 conn.outbound_mutex.unlock(self.io);
                 if (rem_bytes > 0) {
                     self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(rem_bytes)));
@@ -946,7 +993,7 @@ pub const GatewayServer = struct {
                 return;
             }
 
-            const msg = conn.outbound_queue.orderedRemove(0);
+            const msg = conn.popOutboundLocked();
             conn.queued_bytes -= msg.len;
             conn.inflight_bytes += msg.len;
             conn.outbound_mutex.unlock(self.io);
@@ -973,6 +1020,51 @@ pub const GatewayServer = struct {
         }
     }
 
+    fn writeResp(
+        self: *const GatewayServer,
+        stream: std.Io.net.Stream,
+        status_code: u16,
+        content_type: []const u8,
+        body: []const u8,
+        keep_alive: bool,
+    ) !void {
+        return http_codec.writeHttpResponseBounded(
+            stream,
+            self.io,
+            status_code,
+            content_type,
+            body,
+            keep_alive,
+            &self.stop_requested,
+            http_codec.default_http_write_timeout_ms,
+        );
+    }
+
+    fn isLoopbackDevGuardActive(self: *const GatewayServer) bool {
+        return config_mod.isLoopbackListenAddr(self.config.listen) and
+            (self.config.allow_anonymous_dev or self.config.dev_mode);
+    }
+
+    fn checkAdminCsrf(self: *const GatewayServer, req: ParsedHttpHead, body: []const u8) ?[]const u8 {
+        if (req.origin) |origin| {
+            if (!http_codec.isAllowedAdminOrigin(origin, req.host, self.config.listen, self.bound_port)) {
+                return "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin admin request rejected\"}";
+            }
+        }
+        if (req.content_type) |ct| {
+            const media = std.mem.trim(u8, if (std.mem.findScalar(u8, ct, ';')) |semi| ct[0..semi] else ct, " \t");
+            if (!std.ascii.eqlIgnoreCase(media, "application/json")) {
+                return "{\"error\":\"csrf_rejected\",\"message\":\"mutating /admin/* requests require Content-Type: application/json\"}";
+            }
+        } else {
+            const has_non_simple_hdr = (req.x_zdb_studio != null) or (req.bearer_token != null);
+            if (body.len > 0 or !has_non_simple_hdr) {
+                return "{\"error\":\"csrf_rejected\",\"message\":\"mutating /admin/* requests require Content-Type: application/json\"}";
+            }
+        }
+        return null;
+    }
+
     fn connectionWorkerEntry(self: *GatewayServer, stream: std.Io.net.Stream, slot: *WorkerSlot) void {
         defer slot.done.store(true, .release);
         self.connectionWorker(stream);
@@ -987,165 +1079,217 @@ pub const GatewayServer = struct {
         defer raw_buf.deinit(allocator);
 
         var read_tmp: [4096]u8 = undefined;
-        var header_end: ?usize = null;
+        var req_count: usize = 0;
 
-        const http_deadline_ns: i64 = self.clock.clock().nowNs() + @as(i64, http_read_timeout_ms) * std.time.ns_per_ms;
-        while (header_end == null) {
+        while (req_count < http_max_keep_alive_requests) : (req_count += 1) {
             if (self.stop_requested.load(.acquire)) return;
-            if (self.clock.clock().nowNs() >= http_deadline_ns) {
-                writeHttpResp(stream, self.io, 408, "text/plain", "Request Timeout") catch {};
-                return;
-            }
-            var fds = [_]std.posix.pollfd{.{
-                .fd = stream.socket.handle,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            }};
-            const ready = std.posix.poll(&fds, 50) catch return;
-            if (ready == 0) continue;
 
-            var iov = [_][]u8{&read_tmp};
-            const n = stream.read(self.io, &iov) catch return;
-            if (n == 0) return;
-            raw_buf.appendSlice(allocator, read_tmp[0..n]) catch return;
-            if (raw_buf.items.len > max_http_header_bytes) {
-                writeHttpResp(stream, self.io, 431, "text/plain", "Headers Too Large") catch {};
-                return;
-            }
-            if (std.mem.find(u8, raw_buf.items, "\r\n\r\n")) |idx| {
-                header_end = idx + 4;
-            } else if (hasInvalidLineEndingInHeader(raw_buf.items)) {
-                writeHttpResp(stream, self.io, 400, "text/plain", "Bad Request") catch {};
-                return;
-            }
-        }
+            var header_end: ?usize = if (std.mem.find(u8, raw_buf.items, "\r\n\r\n")) |idx| idx + 4 else null;
+            const timeout_ms: u32 = if (req_count == 0) http_read_timeout_ms else http_keep_alive_timeout_ms;
+            const http_deadline_ns: i64 = self.clock.clock().nowNs() + @as(i64, timeout_ms) * std.time.ns_per_ms;
 
-        const hdr_end = header_end.?;
-        // Duplicate the header slice into an owned buffer before reading the body so
-        // `raw_buf` growth/reallocation can NEVER invalidate borrowed slices in `req` (CWE-416).
-        const head_copy = allocator.dupe(u8, raw_buf.items[0..hdr_end]) catch return;
-        defer allocator.free(head_copy);
-        const req = parseHttpHead(head_copy) catch {
-            writeHttpResp(stream, self.io, 400, "text/plain", "Bad Request") catch {};
-            return;
-        };
-
-        if ((std.mem.eql(u8, req.path_no_query, "/ws") or std.mem.eql(u8, req.path_no_query, "/v1/ws")) and req.is_websocket) {
-            // 1. Optional authentication during HTTP upgrade: if Authorization: Bearer is supplied,
-            //    validate BEFORE upgrading so invalid tokens never allocate a WS slot.
-            var pre_auth: ?AuthContext = null;
-            var pre_raw_jwt: ?[]u8 = null;
-            errdefer if (pre_auth) |a| a.deinit(allocator);
-            errdefer if (pre_raw_jwt) |j| allocator.free(j);
-            if (req.bearer_token) |tok| {
-                pre_auth = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, tok, self.clock.clock(), 1) catch {
-                    writeHttpResp(stream, self.io, 401, "text/plain", "Unauthorized") catch {};
-                    return;
-                };
-                pre_raw_jwt = allocator.dupe(u8, tok) catch {
-                    if (pre_auth) |a| a.deinit(allocator);
-                    return;
-                };
-            }
-
-            // 2. Enforce global, per-source, and unauthenticated pre-auth WS quotas BEFORE upgrade
-            const src_hash = peerSourceHash(stream.socket.handle);
-            self.conns_mutex.lockUncancelable(self.io);
-            const active_ws = self.ws_conns.items.len;
-            const src_count = self.ws_per_source.get(src_hash) orelse 0;
-            if (active_ws >= self.quotas.max_ws_connections or
-                (self.quotas.max_ws_per_source > 0 and src_count >= self.quotas.max_ws_per_source))
-            {
-                self.conns_mutex.unlock(self.io);
-                if (pre_auth) |a| a.deinit(allocator);
-                if (pre_raw_jwt) |j| allocator.free(j);
-                writeHttpResp(stream, self.io, 503, "text/plain", "Connection Quota Exceeded") catch {};
-                return;
-            }
-            const needs_pre_auth_slot = (pre_auth == null and !self.config.allow_anonymous_dev);
-            if (needs_pre_auth_slot) {
-                const cur_unauth = self.unauth_ws_count.load(.acquire);
-                if (self.quotas.max_unauth_ws_connections > 0 and cur_unauth >= self.quotas.max_unauth_ws_connections) {
-                    self.conns_mutex.unlock(self.io);
-                    writeHttpResp(stream, self.io, 503, "text/plain", "Unauthenticated Connection Quota Exceeded") catch {};
+            while (header_end == null) {
+                if (self.stop_requested.load(.acquire)) return;
+                if (self.clock.clock().nowNs() >= http_deadline_ns) {
+                    if (req_count == 0 or raw_buf.items.len > 0) {
+                        self.writeResp(stream, 408, "text/plain", "Request Timeout", false) catch {};
+                    }
                     return;
                 }
-                _ = self.unauth_ws_count.fetchAdd(1, .acq_rel);
+                var fds = [_]std.posix.pollfd{.{
+                    .fd = stream.socket.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const ready = std.posix.poll(&fds, 50) catch return;
+                if (ready == 0) continue;
+
+                var iov = [_][]u8{&read_tmp};
+                const n = stream.read(self.io, &iov) catch return;
+                if (n == 0) return;
+                raw_buf.appendSlice(allocator, read_tmp[0..n]) catch return;
+                if (raw_buf.items.len > max_http_header_bytes) {
+                    self.writeResp(stream, 431, "text/plain", "Headers Too Large", false) catch {};
+                    return;
+                }
+                if (std.mem.find(u8, raw_buf.items, "\r\n\r\n")) |idx| {
+                    header_end = idx + 4;
+                } else if (hasInvalidLineEndingInHeader(raw_buf.items)) {
+                    self.writeResp(stream, 400, "text/plain", "Bad Request", false) catch {};
+                    return;
+                }
             }
-            self.ws_per_source.put(allocator, src_hash, src_count + 1) catch {
-                if (needs_pre_auth_slot) _ = self.unauth_ws_count.fetchSub(1, .acq_rel);
+
+            const hdr_end = header_end.?;
+            // Duplicate the header slice into an owned buffer before reading the body so
+            // `raw_buf` growth/reallocation can NEVER invalidate borrowed slices in `req` (CWE-416).
+            const head_copy = allocator.dupe(u8, raw_buf.items[0..hdr_end]) catch return;
+            defer allocator.free(head_copy);
+            const req = parseHttpHead(head_copy) catch {
+                self.writeResp(stream, 400, "text/plain", "Bad Request", false) catch {};
+                return;
+            };
+
+            if ((std.mem.eql(u8, req.path_no_query, "/ws") or std.mem.eql(u8, req.path_no_query, "/v1/ws")) and req.is_websocket) {
+                if (self.isLoopbackDevGuardActive() and !http_codec.isAllowedLoopbackHost(req.host)) {
+                    self.writeResp(stream, 403, "application/json", "{\"error\":\"forbidden\",\"message\":\"non-loopback Host header rejected\"}", false) catch {};
+                    return;
+                }
+                if (req.origin) |origin| {
+                    if (!http_codec.isAllowedAdminOrigin(origin, req.host, self.config.listen, self.bound_port)) {
+                        self.writeResp(stream, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin WebSocket upgrade rejected\"}", false) catch {};
+                        return;
+                    }
+                }
+
+                // 1. Optional authentication during HTTP upgrade: if Authorization: Bearer is supplied,
+                //    validate BEFORE upgrading so invalid tokens never allocate a WS slot.
+                var pre_auth: ?AuthContext = null;
+                var pre_raw_jwt: ?[]u8 = null;
+                if (req.bearer_token) |tok| {
+                    pre_auth = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, tok, self.clock.clock(), 1) catch {
+                        self.writeResp(stream, 401, "text/plain", "Unauthorized", false) catch {};
+                        return;
+                    };
+                    pre_raw_jwt = allocator.dupe(u8, tok) catch {
+                        if (pre_auth) |a| a.deinit(allocator);
+                        return;
+                    };
+                }
+
+                // 2. Enforce global, per-source, and unauthenticated pre-auth WS quotas BEFORE upgrade
+                const src_hash = peerSourceHash(stream.socket.handle);
+                self.conns_mutex.lockUncancelable(self.io);
+                const active_ws = self.ws_conns.items.len;
+                const src_count = self.ws_per_source.get(src_hash) orelse 0;
+                if (active_ws >= self.quotas.max_ws_connections or
+                    (self.quotas.max_ws_per_source > 0 and src_count >= self.quotas.max_ws_per_source))
+                {
+                    self.conns_mutex.unlock(self.io);
+                    if (pre_auth) |a| a.deinit(allocator);
+                    if (pre_raw_jwt) |j| {
+                        if (j.len > 0) std.crypto.secureZero(u8, j);
+                        allocator.free(j);
+                    }
+                    self.writeResp(stream, 503, "text/plain", "Connection Quota Exceeded", false) catch {};
+                    return;
+                }
+                const needs_pre_auth_slot = (pre_auth == null and !self.config.allow_anonymous_dev);
+                if (needs_pre_auth_slot) {
+                    const cur_unauth = self.unauth_ws_count.load(.acquire);
+                    if (self.quotas.max_unauth_ws_connections > 0 and cur_unauth >= self.quotas.max_unauth_ws_connections) {
+                        self.conns_mutex.unlock(self.io);
+                        self.writeResp(stream, 503, "text/plain", "Unauthenticated Connection Quota Exceeded", false) catch {};
+                        return;
+                    }
+                    _ = self.unauth_ws_count.fetchAdd(1, .acq_rel);
+                }
+                self.ws_per_source.put(allocator, src_hash, src_count + 1) catch {
+                    if (needs_pre_auth_slot) _ = self.unauth_ws_count.fetchSub(1, .acq_rel);
+                    self.conns_mutex.unlock(self.io);
+                    if (pre_auth) |a| a.deinit(allocator);
+                    if (pre_raw_jwt) |j| {
+                        if (j.len > 0) std.crypto.secureZero(u8, j);
+                        allocator.free(j);
+                    }
+                    return;
+                };
                 self.conns_mutex.unlock(self.io);
-                if (pre_auth) |a| a.deinit(allocator);
-                if (pre_raw_jwt) |j| allocator.free(j);
-                return;
-            };
-            self.conns_mutex.unlock(self.io);
 
-            const ws_key = req.sec_websocket_key orelse {
-                self.releaseSourceSlot(src_hash);
-                if (needs_pre_auth_slot) _ = self.unauth_ws_count.fetchSub(1, .acq_rel);
-                if (pre_auth) |a| a.deinit(allocator);
-                if (pre_raw_jwt) |j| allocator.free(j);
-                writeHttpResp(stream, self.io, 400, "text/plain", "Missing Sec-WebSocket-Key") catch {};
-                return;
-            };
-            var accept_buf: [28]u8 = undefined;
-            http_codec.computeWsAccept(ws_key, &accept_buf);
+                const ws_key = req.sec_websocket_key orelse {
+                    self.releaseSourceSlot(src_hash);
+                    if (needs_pre_auth_slot) _ = self.unauth_ws_count.fetchSub(1, .acq_rel);
+                    if (pre_auth) |a| a.deinit(allocator);
+                    if (pre_raw_jwt) |j| {
+                        if (j.len > 0) std.crypto.secureZero(u8, j);
+                        allocator.free(j);
+                    }
+                    self.writeResp(stream, 400, "text/plain", "Missing Sec-WebSocket-Key", false) catch {};
+                    return;
+                };
+                var accept_buf: [28]u8 = undefined;
+                http_codec.computeWsAccept(ws_key, &accept_buf);
 
-            var resp_buf: [512]u8 = undefined;
-            const resp = std.fmt.bufPrint(
-                &resp_buf,
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
-                .{accept_buf},
-            ) catch {
-                self.releaseSourceSlot(src_hash);
-                if (needs_pre_auth_slot) _ = self.unauth_ws_count.fetchSub(1, .acq_rel);
-                if (pre_auth) |a| a.deinit(allocator);
-                if (pre_raw_jwt) |j| allocator.free(j);
-                return;
-            };
-            writeAll(stream, self.io, resp) catch {
-                self.releaseSourceSlot(src_hash);
-                if (needs_pre_auth_slot) _ = self.unauth_ws_count.fetchSub(1, .acq_rel);
-                if (pre_auth) |a| a.deinit(allocator);
-                if (pre_raw_jwt) |j| allocator.free(j);
-                return;
-            };
+                var resp_buf: [512]u8 = undefined;
+                const resp = std.fmt.bufPrint(
+                    &resp_buf,
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
+                    .{accept_buf},
+                ) catch {
+                    self.releaseSourceSlot(src_hash);
+                    if (needs_pre_auth_slot) _ = self.unauth_ws_count.fetchSub(1, .acq_rel);
+                    if (pre_auth) |a| a.deinit(allocator);
+                    if (pre_raw_jwt) |j| {
+                        if (j.len > 0) std.crypto.secureZero(u8, j);
+                        allocator.free(j);
+                    }
+                    return;
+                };
+                const upg_deadline = self.clock.clock().nowNs() + http_codec.default_http_write_timeout_ms * std.time.ns_per_ms;
+                http_codec.writeAllBoundedWithStop(stream.socket.handle, resp, self.clock.clock(), upg_deadline, &self.stop_requested) catch {
+                    self.releaseSourceSlot(src_hash);
+                    if (needs_pre_auth_slot) _ = self.unauth_ws_count.fetchSub(1, .acq_rel);
+                    if (pre_auth) |a| a.deinit(allocator);
+                    if (pre_raw_jwt) |j| {
+                        if (j.len > 0) std.crypto.secureZero(u8, j);
+                        allocator.free(j);
+                    }
+                    return;
+                };
 
-            owns_stream = false;
-            self.serveWebSocket(stream, raw_buf.items[hdr_end..], pre_auth, pre_raw_jwt, src_hash, needs_pre_auth_slot);
-            return;
-        }
-
-        if (req.content_length > max_http_body_bytes) {
-            writeHttpResp(stream, self.io, 413, "text/plain", "Payload Too Large") catch {};
-            return;
-        }
-        const body_deadline_ns: i64 = self.clock.clock().nowNs() + @as(i64, http_read_timeout_ms) * std.time.ns_per_ms;
-        while (raw_buf.items.len < hdr_end + req.content_length) {
-            if (self.stop_requested.load(.acquire)) return;
-            if (self.clock.clock().nowNs() >= body_deadline_ns) {
-                writeHttpResp(stream, self.io, 408, "text/plain", "Request Timeout") catch {};
+                owns_stream = false;
+                self.serveWebSocket(stream, raw_buf.items[hdr_end..], pre_auth, pre_raw_jwt, src_hash, needs_pre_auth_slot);
                 return;
             }
-            var bfds = [_]std.posix.pollfd{.{
-                .fd = stream.socket.handle,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            }};
-            const bready = std.posix.poll(&bfds, 50) catch return;
-            if (bready == 0) continue;
-            var iov = [_][]u8{&read_tmp};
-            const n = stream.read(self.io, &iov) catch return;
-            if (n == 0) break;
-            raw_buf.appendSlice(allocator, read_tmp[0..n]) catch return;
-        }
-        const body = raw_buf.items[hdr_end..@min(raw_buf.items.len, hdr_end + req.content_length)];
 
+            if (req.content_length > max_http_body_bytes) {
+                self.writeResp(stream, 413, "text/plain", "Payload Too Large", false) catch {};
+                return;
+            }
+            const body_deadline_ns: i64 = self.clock.clock().nowNs() + @as(i64, http_read_timeout_ms) * std.time.ns_per_ms;
+            while (raw_buf.items.len < hdr_end + req.content_length) {
+                if (self.stop_requested.load(.acquire)) return;
+                if (self.clock.clock().nowNs() >= body_deadline_ns) {
+                    self.writeResp(stream, 408, "text/plain", "Request Timeout", false) catch {};
+                    return;
+                }
+                var bfds = [_]std.posix.pollfd{.{
+                    .fd = stream.socket.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const bready = std.posix.poll(&bfds, 50) catch return;
+                if (bready == 0) continue;
+                var iov = [_][]u8{&read_tmp};
+                const n = stream.read(self.io, &iov) catch return;
+                if (n == 0) return;
+                raw_buf.appendSlice(allocator, read_tmp[0..n]) catch return;
+            }
+
+            const total_req_len = hdr_end + req.content_length;
+            const body = raw_buf.items[hdr_end..total_req_len];
+            const keep_alive = req.keep_alive and
+                (req_count + 1 < http_max_keep_alive_requests) and
+                !self.stop_requested.load(.acquire);
+
+            const write_ok = self.dispatchHttpRequest(allocator, stream, req, body, keep_alive);
+            consumePrefix(&raw_buf, total_req_len);
+            if (!keep_alive or !write_ok) return;
+        }
+    }
+
+    fn dispatchHttpRequest(
+        self: *GatewayServer,
+        allocator: Allocator,
+        stream: std.Io.net.Stream,
+        req: ParsedHttpHead,
+        body: []const u8,
+        keep_alive: bool,
+    ) bool {
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/healthz")) {
             // Coarse unauthenticated liveness only — no node identity or database progress
-            writeHttpResp(stream, self.io, 200, "application/json", "{\"status\":\"ok\"}") catch {};
-            return;
+            self.writeResp(stream, 200, "application/json", "{\"status\":\"ok\"}", keep_alive) catch return false;
+            return true;
         }
 
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/readyz")) {
@@ -1161,8 +1305,8 @@ pub const GatewayServer = struct {
                         client.release();
                     }
                 }
-                writeHttpResp(stream, self.io, 503, "application/json", "{\"ready\":false}") catch {};
-                return;
+                self.writeResp(stream, 503, "application/json", "{\"ready\":false}", keep_alive) catch return false;
+                return true;
             };
             const show_details = self.isMonitoringAuthorized(req.bearer_token);
             if (show_details) {
@@ -1171,86 +1315,127 @@ pub const GatewayServer = struct {
                     &buf,
                     "{{\"ready\":true,\"mode\":\"gateway\",\"database_epoch\":{d},\"current_seq\":{d}}}",
                     .{ pinfo.database_epoch, pinfo.current_seq },
-                ) catch return;
-                writeHttpResp(stream, self.io, 200, "application/json", json) catch {};
+                ) catch return false;
+                self.writeResp(stream, 200, "application/json", json, keep_alive) catch return false;
             } else {
-                writeHttpResp(stream, self.io, 200, "application/json", "{\"ready\":true}") catch {};
+                self.writeResp(stream, 200, "application/json", "{\"ready\":true}", keep_alive) catch return false;
             }
-            return;
+            return true;
         }
 
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/metrics")) {
-            if (self.config.metrics_require_auth and !self.config.allow_anonymous_dev) {
-                const has_jwt_verifier = self.config.jwt_hs256_secret.len > 0 or self.config.jwks_url.len > 0;
+            const has_jwt_verifier = self.config.jwt_hs256_secret.len > 0 or self.config.jwks_url.len > 0;
+            if ((self.config.metrics_require_auth or has_jwt_verifier) and !self.config.allow_anonymous_dev) {
                 if (!has_jwt_verifier) {
-                    writeHttpResp(stream, self.io, 503, "application/json", "{\"error\":\"permission_denied\",\"message\":\"metrics auth requires configured JWT verifier\"}") catch {};
-                    return;
+                    self.writeResp(stream, 503, "application/json", "{\"error\":\"permission_denied\",\"message\":\"metrics auth requires configured JWT verifier\"}", keep_alive) catch return false;
+                    return true;
                 }
                 const tok = req.bearer_token orelse {
-                    writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring credentials required\"}") catch {};
-                    return;
+                    self.writeResp(stream, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring credentials required\"}", keep_alive) catch return false;
+                    return true;
                 };
                 const auth = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, tok, self.clock.clock(), 1) catch {
-                    writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
-                    return;
+                    self.writeResp(stream, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}", keep_alive) catch return false;
+                    return true;
                 };
                 defer auth.deinit(self.allocator);
                 if (!security.isMetricsAuthorized(auth)) {
-                    writeHttpResp(stream, self.io, 403, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring or admin role required\"}") catch {};
-                    return;
+                    self.writeResp(stream, 403, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring or admin role required\"}", keep_alive) catch return false;
+                    return true;
                 }
             }
             const want_json = std.mem.find(u8, req.query, "format=json") != null or
                 (req.accept != null and std.mem.find(u8, req.accept.?, "application/json") != null);
             if (want_json) {
-                const json = self.metrics.renderJsonAlloc(self.io, allocator) catch return;
+                const json = self.metrics.renderJsonAlloc(self.io, allocator) catch return false;
                 defer allocator.free(json);
-                writeHttpResp(stream, self.io, 200, "application/json", json) catch {};
+                self.writeResp(stream, 200, "application/json", json, keep_alive) catch return false;
             } else {
-                const prom = self.metrics.renderPrometheusAlloc(self.io, allocator) catch return;
+                const prom = self.metrics.renderPrometheusAlloc(self.io, allocator) catch return false;
                 defer allocator.free(prom);
-                writeHttpResp(stream, self.io, 200, "text/plain; version=0.0.4", prom) catch {};
+                self.writeResp(stream, 200, "text/plain; version=0.0.4", prom, keep_alive) catch return false;
             }
-            return;
+            return true;
         }
 
         if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/v1/rpc")) {
+            if (self.isLoopbackDevGuardActive()) {
+                if (!http_codec.isAllowedLoopbackHost(req.host)) {
+                    self.writeResp(stream, 403, "application/json", "{\"error\":\"forbidden\",\"message\":\"non-loopback Host header rejected\"}", keep_alive) catch return false;
+                    return true;
+                }
+                if (req.origin) |origin| {
+                    if (!http_codec.isAllowedAdminOrigin(origin, req.host, self.config.listen, self.bound_port)) {
+                        self.writeResp(stream, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin rpc request rejected\"}", keep_alive) catch return false;
+                        return true;
+                    }
+                }
+                const ct_ok = if (req.content_type) |ct|
+                    http_codec.isAllowedRpcContentType(ct)
+                else blk_ct: {
+                    if (req.origin != null) break :blk_ct false;
+                    const hdr = wire.FrameHeader.decode(body) catch break :blk_ct false;
+                    break :blk_ct hdr.msg_type == .ping;
+                };
+                if (!ct_ok) {
+                    self.writeResp(stream, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"POST /v1/rpc requires Content-Type: application/octet-stream or application/x-zdb-frame\"}", keep_alive) catch return false;
+                    return true;
+                }
+            }
+
             var http_auth: ?AuthContext = null;
             defer if (http_auth) |a| a.deinit(allocator);
             if (req.bearer_token) |tok| {
                 http_auth = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, tok, self.clock.clock(), 1) catch {
-                    const err_frame = http_ws.encodeErrorFrame(allocator, 0, .permission_denied, "invalid bearer token", "") catch return;
+                    const err_frame = http_ws.encodeErrorFrame(allocator, 0, .permission_denied, "invalid bearer token", "") catch return false;
                     defer allocator.free(err_frame);
-                    writeHttpResp(stream, self.io, 401, "application/octet-stream", err_frame) catch {};
-                    return;
+                    self.writeResp(stream, 401, "application/octet-stream", err_frame, keep_alive) catch return false;
+                    return true;
                 };
             }
 
-            const resp_frame = self.handleGatewayWireFrame(allocator, body, null, http_auth, req.bearer_token) catch return;
+            const resp_frame = self.handleGatewayWireFrame(allocator, body, null, http_auth, req.bearer_token) catch return false;
             defer allocator.free(resp_frame);
-            writeHttpResp(stream, self.io, 200, "application/octet-stream", resp_frame) catch {};
-            return;
-        }
-
-        if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path_no_query, "/studio") or std.mem.eql(u8, req.path_no_query, "/studio/"))) {
-            writeHttpResp(stream, self.io, 200, "text/html; charset=utf-8", http_ws.studio_html) catch {};
-            return;
+            self.writeResp(stream, 200, "application/octet-stream", resp_frame, keep_alive) catch return false;
+            return true;
         }
 
         const is_admin_path = std.mem.startsWith(u8, req.path_no_query, "/admin/") or std.mem.eql(u8, req.path_no_query, "/admin");
+        const is_studio_path = std.mem.eql(u8, req.path_no_query, "/studio") or
+            std.mem.eql(u8, req.path_no_query, "/studio/") or
+            std.mem.eql(u8, req.path_no_query, "/studio.js") or
+            std.mem.eql(u8, req.path_no_query, "/studio.css");
+        if (is_admin_path or is_studio_path) {
+            if (self.isLoopbackDevGuardActive() and !http_codec.isAllowedLoopbackHost(req.host)) {
+                self.writeResp(stream, 403, "application/json", "{\"error\":\"forbidden\",\"message\":\"non-loopback Host header rejected\"}", keep_alive) catch return false;
+                return true;
+            }
+        }
+
+        if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path_no_query, "/studio") or std.mem.eql(u8, req.path_no_query, "/studio/"))) {
+            self.writeResp(stream, 200, "text/html; charset=utf-8", http_ws.studio_html, keep_alive) catch return false;
+            return true;
+        }
+        if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/studio.js")) {
+            self.writeResp(stream, 200, "application/javascript; charset=utf-8", http_ws.studio_js, keep_alive) catch return false;
+            return true;
+        }
+        if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/studio.css")) {
+            self.writeResp(stream, 200, "text/css; charset=utf-8", http_ws.studio_css, keep_alive) catch return false;
+            return true;
+        }
+
         if (is_admin_path) {
             if (req.origin) |origin| {
                 if (!http_codec.isAllowedAdminOrigin(origin, req.host, self.config.listen, self.bound_port)) {
-                    writeHttpResp(stream, self.io, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin admin request rejected\"}") catch {};
-                    return;
+                    self.writeResp(stream, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin admin request rejected\"}", keep_alive) catch return false;
+                    return true;
                 }
             }
             if (std.mem.eql(u8, req.method, "POST") or std.mem.eql(u8, req.method, "PUT") or std.mem.eql(u8, req.method, "DELETE")) {
-                const ct = req.content_type orelse "";
-                const media = std.mem.trim(u8, if (std.mem.findScalar(u8, ct, ';')) |semi| ct[0..semi] else ct, " \t");
-                if (!std.ascii.eqlIgnoreCase(media, "application/json")) {
-                    writeHttpResp(stream, self.io, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"mutating /admin/* requests require Content-Type: application/json\"}") catch {};
-                    return;
+                if (self.checkAdminCsrf(req, body)) |csrf_err_json| {
+                    self.writeResp(stream, 403, "application/json", csrf_err_json, keep_alive) catch return false;
+                    return true;
                 }
             }
         }
@@ -1291,8 +1476,8 @@ pub const GatewayServer = struct {
             defer if (http_auth) |a| a.deinit(allocator);
             if (req.bearer_token) |tok| {
                 http_auth = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, tok, self.clock.clock(), 1) catch {
-                    writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
-                    return;
+                    self.writeResp(stream, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}", keep_alive) catch return false;
+                    return true;
                 };
             }
             const requires_admin = switch (act) {
@@ -1306,16 +1491,18 @@ pub const GatewayServer = struct {
                 .delete_schema_rule,
                 .run_gc,
                 .trigger_backup,
+                .get_schema,
+                .simulate_rls,
                 => true,
-                .get_schema, .json_query, .json_mutate, .simulate_rls => false,
+                .json_query, .json_mutate => false,
             };
             if (requires_admin and !core_rpc.isAdminAuth(http_auth, self.config.allow_anonymous_dev)) {
-                writeHttpResp(stream, self.io, 403, "application/json", "{\"error\":\"permission_denied\",\"message\":\"admin privileges required\"}") catch {};
-                return;
+                self.writeResp(stream, 403, "application/json", "{\"error\":\"permission_denied\",\"message\":\"admin privileges required\"}", keep_alive) catch return false;
+                return true;
             }
             if (!requires_admin and http_auth == null and !self.config.allow_anonymous_dev) {
-                writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"authentication required\"}") catch {};
-                return;
+                self.writeResp(stream, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"authentication required\"}", keep_alive) catch return false;
+                return true;
             }
             var synth_body: ?[]u8 = null;
             defer if (synth_body) |sb| allocator.free(sb);
@@ -1345,15 +1532,16 @@ pub const GatewayServer = struct {
                 break :blk_sb body;
             };
             const res = self.handleGatewayAdminSecurity(allocator, http_auth, req.bearer_token, @backingInt(act), eff_body) catch {
-                writeHttpResp(stream, self.io, 503, "application/json", "{\"error\":\"core_rpc_failed\"}") catch {};
-                return;
+                self.writeResp(stream, 503, "application/json", "{\"error\":\"core_rpc_failed\"}", keep_alive) catch return false;
+                return true;
             };
             defer allocator.free(res.body);
-            writeHttpResp(stream, self.io, res.status_code, "application/json", res.body) catch {};
-            return;
+            self.writeResp(stream, res.status_code, "application/json", res.body, keep_alive) catch return false;
+            return true;
         }
 
-        writeHttpResp(stream, self.io, 404, "text/plain", "Not Found") catch {};
+        self.writeResp(stream, 404, "text/plain", "Not Found", keep_alive) catch return false;
+        return true;
     }
 
     fn isMonitoringAuthorized(self: *GatewayServer, bearer_token: ?[]const u8) bool {
@@ -1390,13 +1578,7 @@ pub const GatewayServer = struct {
 
         // Flush any already-queued outbound deltas for prior identity/session
         conn.outbound_mutex.lockUncancelable(self.io);
-        var dropped_bytes: usize = 0;
-        for (conn.outbound_queue.items) |item| {
-            dropped_bytes += item.len;
-            allocator.free(item);
-        }
-        conn.outbound_queue.clearRetainingCapacity();
-        conn.queued_bytes = 0;
+        const dropped_bytes = conn.clearOutboundLocked(allocator);
         conn.outbound_mutex.unlock(self.io);
         if (dropped_bytes > 0) {
             self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(dropped_bytes)));
@@ -1447,7 +1629,10 @@ pub const GatewayServer = struct {
 
         const conn = allocator.create(GwWsConn) catch {
             if (pre_auth) |a| a.deinit(allocator);
-            if (pre_raw_jwt) |j| allocator.free(j);
+            if (pre_raw_jwt) |j| {
+                if (j.len > 0) std.crypto.secureZero(u8, j);
+                allocator.free(j);
+            }
             stream.close(self.io);
             return;
         };
@@ -1525,6 +1710,7 @@ pub const GatewayServer = struct {
 
         var frag_buf: std.ArrayList(u8) = .empty;
         defer frag_buf.deinit(allocator);
+        var frag_active: bool = false;
 
         const connect_ns: i64 = self.clock.clock().nowNs();
         var last_activity_ns: i64 = connect_ns;
@@ -1546,11 +1732,7 @@ pub const GatewayServer = struct {
             if (conn.auth != null and conn.isAuthExpired(loop_now_sec)) {
                 _ = conn.auth_generation.fetchAdd(1, .acq_rel);
                 self.revokeAllGwConnSubscriptions(conn);
-                if (conn.auth) |old| old.deinit(allocator);
-                if (conn.raw_jwt) |j| allocator.free(j);
-                conn.auth = null;
-                conn.raw_jwt = null;
-                conn.setAuthExp(null);
+                conn.clearAuth(allocator);
                 conn.sendWsCloseBounded(self.clock.clock(), loop_now_ns + 250 * std.time.ns_per_ms);
                 return;
             }
@@ -1564,20 +1746,24 @@ pub const GatewayServer = struct {
                     },
                 };
 
+                // RFC 6455 §5.1: All client-to-server WebSocket frames MUST be masked.
+                if (!parsed.masked) {
+                    conn.sendWsCloseBounded(self.clock.clock(), self.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
+                    return;
+                }
+
                 const cur_pre_auth = !self.config.allow_anonymous_dev and conn.auth == null;
                 if (cur_pre_auth and parsed.payload.len > max_pre_auth_ws_frame_bytes) {
                     conn.sendWsCloseBounded(self.clock.clock(), @min(auth_deadline_ns, self.clock.clock().nowNs() + 250 * std.time.ns_per_ms));
                     return;
                 }
 
-                var unmasked_owned: ?[]u8 = null;
-                defer if (unmasked_owned) |u| allocator.free(u);
-                const msg_payload: []const u8 = if (parsed.masked) blk: {
-                    const u = allocator.alloc(u8, parsed.payload.len) catch return;
-                    for (parsed.payload, 0..) |b, i| u[i] = b ^ parsed.mask_key[i & 3];
-                    unmasked_owned = u;
-                    break :blk u;
-                } else parsed.payload;
+                const payload_offset = @intFromPtr(parsed.payload.ptr) - @intFromPtr(rx_buf.items.ptr);
+                const mutable_payload = rx_buf.items[payload_offset .. payload_offset + parsed.payload.len];
+                if (mutable_payload.len > 0) {
+                    http_codec.unmaskWsPayloadInPlace(mutable_payload, parsed.mask_key);
+                }
+                const msg_payload: []const u8 = mutable_payload;
 
                 switch (parsed.opcode) {
                     0x8 => {
@@ -1597,11 +1783,7 @@ pub const GatewayServer = struct {
                         if (conn.auth != null and conn.isAuthExpired(p_now_sec)) {
                             _ = conn.auth_generation.fetchAdd(1, .acq_rel);
                             self.revokeAllGwConnSubscriptions(conn);
-                            if (conn.auth) |old| old.deinit(allocator);
-                            if (conn.raw_jwt) |j| allocator.free(j);
-                            conn.auth = null;
-                            conn.raw_jwt = null;
-                            conn.setAuthExp(null);
+                            conn.clearAuth(allocator);
                             conn.sendWsCloseBounded(self.clock.clock(), p_now_ns + 250 * std.time.ns_per_ms);
                             return;
                         }
@@ -1609,18 +1791,72 @@ pub const GatewayServer = struct {
                         conn.sendWsPongBounded(msg_payload, self.clock.clock(), write_deadline) catch return;
                     },
                     0xA => {},
-                    0x1, 0x2, 0x0 => {
-                        if (parsed.fin and frag_buf.items.len == 0) {
+                    0x0 => {
+                        // RFC 6455 §5.4: Continuation frame MUST only follow an un-terminated data frame.
+                        if (!frag_active) {
+                            conn.sendWsCloseBounded(self.clock.clock(), self.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
+                            return;
+                        }
+                        frag_buf.appendSlice(allocator, msg_payload) catch return;
+                        const frag_limit = if (cur_pre_auth) max_pre_auth_ws_frame_bytes else max_ws_frame_bytes;
+                        if (frag_buf.items.len > frag_limit) {
+                            conn.sendWsCloseBounded(self.clock.clock(), self.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
+                            return;
+                        }
+                        if (parsed.fin) {
+                            frag_active = false;
                             if (conn.auth != null) {
                                 const now_sec = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
                                 if (conn.isAuthExpired(now_sec)) {
                                     _ = conn.auth_generation.fetchAdd(1, .acq_rel);
                                     self.revokeAllGwConnSubscriptions(conn);
-                                    if (conn.auth) |old| old.deinit(allocator);
-                                    if (conn.raw_jwt) |j| allocator.free(j);
-                                    conn.auth = null;
-                                    conn.raw_jwt = null;
-                                    conn.setAuthExp(null);
+                                    conn.clearAuth(allocator);
+                                }
+                            }
+                            const resp = self.handleGatewayWireFrame(allocator, frag_buf.items, conn, null, null) catch return;
+                            defer allocator.free(resp);
+                            frag_buf.clearRetainingCapacity();
+                            const post_pre_auth = !self.config.allow_anonymous_dev and conn.auth == null;
+                            const write_deadline = if (post_pre_auth) auth_deadline_ns else self.clock.clock().nowNs() + ws_write_timeout_ms * std.time.ns_per_ms;
+                            conn.sendWsBinaryBounded(resp, self.clock.clock(), write_deadline) catch return;
+
+                            if (!registered_in_pool and (conn.auth != null or self.config.allow_anonymous_dev)) {
+                                if (unauth_slot_held) {
+                                    _ = self.unauth_ws_count.fetchSub(1, .acq_rel);
+                                    unauth_slot_held = false;
+                                }
+                                self.conns_mutex.lockUncancelable(self.io);
+                                self.ws_conns.append(allocator, conn) catch {
+                                    self.conns_mutex.unlock(self.io);
+                                    return;
+                                };
+                                registered_in_pool = true;
+                                const ws_cnt = self.ws_conns.items.len;
+                                const sub_cnt = self.sub_to_conn.count();
+                                self.conns_mutex.unlock(self.io);
+                                self.metrics.setConnectionCounts(self.io, ws_cnt, sub_cnt);
+                                if (writer_thread == null and conn.tryRetain()) {
+                                    writer_thread = std.Thread.spawn(.{}, wsWriterWorker, .{ self, conn }) catch blk: {
+                                        conn.release(allocator);
+                                        break :blk null;
+                                    };
+                                }
+                            }
+                        }
+                    },
+                    0x1, 0x2 => {
+                        // RFC 6455 §5.4: Reject interleaved data frame while fragmentation is active.
+                        if (frag_active) {
+                            conn.sendWsCloseBounded(self.clock.clock(), self.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
+                            return;
+                        }
+                        if (parsed.fin) {
+                            if (conn.auth != null) {
+                                const now_sec = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
+                                if (conn.isAuthExpired(now_sec)) {
+                                    _ = conn.auth_generation.fetchAdd(1, .acq_rel);
+                                    self.revokeAllGwConnSubscriptions(conn);
+                                    conn.clearAuth(allocator);
                                 }
                             }
                             const resp = self.handleGatewayWireFrame(allocator, msg_payload, conn, null, null) catch return;
@@ -1653,54 +1889,13 @@ pub const GatewayServer = struct {
                                 }
                             }
                         } else {
+                            frag_active = true;
+                            frag_buf.clearRetainingCapacity();
                             frag_buf.appendSlice(allocator, msg_payload) catch return;
                             const frag_limit = if (cur_pre_auth) max_pre_auth_ws_frame_bytes else max_ws_frame_bytes;
                             if (frag_buf.items.len > frag_limit) {
                                 conn.sendWsCloseBounded(self.clock.clock(), self.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
                                 return;
-                            }
-                            if (parsed.fin) {
-                                if (conn.auth != null) {
-                                    const now_sec = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
-                                    if (conn.isAuthExpired(now_sec)) {
-                                        _ = conn.auth_generation.fetchAdd(1, .acq_rel);
-                                        self.revokeAllGwConnSubscriptions(conn);
-                                        if (conn.auth) |old| old.deinit(allocator);
-                                        if (conn.raw_jwt) |j| allocator.free(j);
-                                        conn.auth = null;
-                                        conn.raw_jwt = null;
-                                        conn.setAuthExp(null);
-                                    }
-                                }
-                                const resp = self.handleGatewayWireFrame(allocator, frag_buf.items, conn, null, null) catch return;
-                                defer allocator.free(resp);
-                                frag_buf.clearRetainingCapacity();
-                                const post_pre_auth = !self.config.allow_anonymous_dev and conn.auth == null;
-                                const write_deadline = if (post_pre_auth) auth_deadline_ns else self.clock.clock().nowNs() + ws_write_timeout_ms * std.time.ns_per_ms;
-                                conn.sendWsBinaryBounded(resp, self.clock.clock(), write_deadline) catch return;
-
-                                if (!registered_in_pool and (conn.auth != null or self.config.allow_anonymous_dev)) {
-                                    if (unauth_slot_held) {
-                                        _ = self.unauth_ws_count.fetchSub(1, .acq_rel);
-                                        unauth_slot_held = false;
-                                    }
-                                    self.conns_mutex.lockUncancelable(self.io);
-                                    self.ws_conns.append(allocator, conn) catch {
-                                        self.conns_mutex.unlock(self.io);
-                                        return;
-                                    };
-                                    registered_in_pool = true;
-                                    const ws_cnt = self.ws_conns.items.len;
-                                    const sub_cnt = self.sub_to_conn.count();
-                                    self.conns_mutex.unlock(self.io);
-                                    self.metrics.setConnectionCounts(self.io, ws_cnt, sub_cnt);
-                                    if (writer_thread == null and conn.tryRetain()) {
-                                        writer_thread = std.Thread.spawn(.{}, wsWriterWorker, .{ self, conn }) catch blk: {
-                                            conn.release(allocator);
-                                            break :blk null;
-                                        };
-                                    }
-                                }
                             }
                         }
                     },
@@ -1729,11 +1924,7 @@ pub const GatewayServer = struct {
                 if (conn.auth != null and conn.isAuthExpired(now_sec)) {
                     _ = conn.auth_generation.fetchAdd(1, .acq_rel);
                     self.revokeAllGwConnSubscriptions(conn);
-                    if (conn.auth) |old| old.deinit(allocator);
-                    if (conn.raw_jwt) |j| allocator.free(j);
-                    conn.auth = null;
-                    conn.raw_jwt = null;
-                    conn.setAuthExp(null);
+                    conn.clearAuth(allocator);
                     conn.sendWsCloseBounded(self.clock.clock(), now_ns + 250 * std.time.ns_per_ms);
                     return;
                 }
@@ -2067,11 +2258,7 @@ pub const GatewayServer = struct {
                 if (conn.auth != null) {
                     _ = conn.auth_generation.fetchAdd(1, .acq_rel);
                     self.revokeAllGwConnSubscriptions(conn);
-                    if (conn.auth) |old| old.deinit(allocator);
-                    if (conn.raw_jwt) |j| allocator.free(j);
-                    conn.auth = null;
-                    conn.raw_jwt = null;
-                    conn.setAuthExp(null);
+                    conn.clearAuth(allocator);
                 }
             }
             var out: std.ArrayList(u8) = .empty;
@@ -2082,8 +2269,8 @@ pub const GatewayServer = struct {
             return wire.encodeFrame(allocator, .auth_resp, 0, request_id, out.items);
         }
 
-        const auth_ctx = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, token, self.clock.clock(), 1) catch |err| {
-            return http_ws.encodeErrorFrame(allocator, request_id, .permission_denied, "JWT validation failed", @errorName(err));
+        const auth_ctx = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, token, self.clock.clock(), 1) catch {
+            return http_ws.encodeErrorFrame(allocator, request_id, .permission_denied, "JWT validation failed", "");
         };
         errdefer auth_ctx.deinit(allocator);
 
@@ -2105,8 +2292,7 @@ pub const GatewayServer = struct {
                 self.revokeAllGwConnSubscriptions(conn);
             }
 
-            if (conn.auth) |old| old.deinit(allocator);
-            if (conn.raw_jwt) |j| allocator.free(j);
+            conn.clearAuth(allocator);
             conn.auth = cloned;
             conn.raw_jwt = jwt_dup;
             conn.setAuthExp(exp_sec);
@@ -2286,14 +2472,6 @@ fn isNotLeaderErrorFrame(frame_bytes: []const u8) bool {
     return code == @backingInt(model.ErrorCode.not_leader);
 }
 
-fn writeAll(stream: std.Io.net.Stream, io: std.Io, data: []const u8) !void {
-    var wbuf: [4096]u8 = undefined;
-    var w = stream.writer(io, &wbuf);
-    try w.interface.writeAll(data);
-    try w.interface.flush();
-}
-
-const writeHttpResp = http_codec.writeHttpResponse;
 pub const ParsedHttpHead = http_codec.ParsedHttpHead;
 const hasInvalidLineEndingInHeader = http_codec.hasInvalidLineEndingInHeader;
 pub const parseHttpHead = http_codec.parseHttpHead;
@@ -2470,5 +2648,31 @@ test "GatewayServer.create refuses allow_anonymous_dev on non-loopback address w
         defer cfg.deinit();
         const gw = try GatewayServer.create(testing.allocator, testing.io, cfg, .{});
         gw.destroy();
+    }
+
+    // 4. Non-loopback core_endpoints without >=32B gateway secret MUST fail closed
+    {
+        var cfg = try ServerConfig.parseSlice(
+            testing.allocator,
+            &.{ "--mode=gateway", "--listen=127.0.0.1:0", "--core-endpoints=10.0.0.10:7655" },
+            null,
+        );
+        defer cfg.deinit();
+        try testing.expectError(
+            error.InsecureClusterSecret,
+            GatewayServer.create(testing.allocator, testing.io, cfg, .{}),
+        );
+    }
+    {
+        var cfg = try ServerConfig.parseSlice(
+            testing.allocator,
+            &.{ "--mode=gateway", "--listen=127.0.0.1:0", "--core-endpoints=10.0.0.10:7655", "--gateway-secret=too-short" },
+            null,
+        );
+        defer cfg.deinit();
+        try testing.expectError(
+            error.InsecureClusterSecret,
+            GatewayServer.create(testing.allocator, testing.io, cfg, .{}),
+        );
     }
 }

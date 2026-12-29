@@ -144,16 +144,20 @@ pub const LocalObjectStoreServer = struct {
                 continue;
             };
             slot.* = .{ .thread = undefined };
-            slot.thread = std.Thread.spawn(.{}, handleConn, .{ self, stream, slot }) catch {
+            self.threads_mutex.lockUncancelable(self.io);
+            self.conn_threads.ensureUnusedCapacity(self.allocator, 1) catch {
+                self.threads_mutex.unlock(self.io);
                 self.allocator.destroy(slot);
                 stream.close(self.io);
                 continue;
             };
-            self.threads_mutex.lockUncancelable(self.io);
-            self.conn_threads.append(self.allocator, slot) catch {
-                slot.thread.detach();
+            slot.thread = std.Thread.spawn(.{}, handleConn, .{ self, stream, slot }) catch {
+                self.threads_mutex.unlock(self.io);
                 self.allocator.destroy(slot);
+                stream.close(self.io);
+                continue;
             };
+            self.conn_threads.appendAssumeCapacity(slot);
             self.threads_mutex.unlock(self.io);
         }
     }

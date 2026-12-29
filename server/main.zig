@@ -44,6 +44,12 @@ fn installShutdownSignalHandlers() void {
     };
     std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
     std.posix.sigaction(std.posix.SIG.INT, &sa, null);
+    const ign = std.posix.Sigaction{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.PIPE, &ign, null);
 }
 
 fn spawnSignalWatchdog(comptime T: type, target: *T, stop_watchdog: *std.atomic.Value(bool)) ?std.Thread {
@@ -103,16 +109,20 @@ fn printUsage(io: std.Io) void {
         \\  --jwks-url <url|path>               ZDB_JWKS_URL                 OIDC JWKS URL (https://, http://, file://, or path)
         \\  --jwt-issuer <iss>                  ZDB_JWT_ISSUER               Expected JWT issuer claim
         \\  --jwt-audience <aud>                ZDB_JWT_AUDIENCE             Expected JWT audience claim
-        \\  --jwt-hs256-secret <secret>         ZDB_JWT_HS256_SECRET         Static HS256 JWT secret
+        \\  --jwt-hs256-secret <secret>         ZDB_JWT_HS256_SECRET         Static HS256 JWT secret (>=32B)
+        \\  --jwt-hs256-secret-file <path>      ZDB_JWT_HS256_SECRET_FILE    File containing HS256 JWT secret
         \\  --gateway-secret <secret>           ZDB_GATEWAY_SECRET           Role-separated Gateway<->Core AEAD PSK (>=32B)
+        \\  --gateway-secret-file <path>        ZDB_GATEWAY_SECRET_FILE      File containing Gateway<->Core AEAD PSK
         \\  --gateway-secret-prev <secret>      ZDB_GATEWAY_SECRET_PREV      Previous Gateway<->Core PSK for zero-downtime rotation
         \\  --raft-secret <secret>              ZDB_RAFT_SECRET              Role-separated Core<->Core Raft AEAD PSK (>=32B)
+        \\  --raft-secret-file <path>           ZDB_RAFT_SECRET_FILE         File containing Raft AEAD PSK
         \\  --raft-secret-prev <secret>         ZDB_RAFT_SECRET_PREV         Previous Raft PSK for zero-downtime rotation
         \\  --cluster-secret <secret>           ZDB_CLUSTER_SECRET           Fallback shared cluster PSK (>=32B)
         \\  --cluster-secret-prev <secret>      ZDB_CLUSTER_SECRET_PREV      Previous fallback cluster PSK for rotation
         \\  --archive-endpoint <url|dir>        ZDB_ARCHIVE_ENDPOINT         S3/GCS/local backup archive endpoint
         \\  --archive-bucket <name>             ZDB_ARCHIVE_BUCKET           Backup bucket name (default: zdb-backups)
-        \\  --archive-signing-key <key>         ZDB_ARCHIVE_SIGNING_KEY      HMAC-SHA256 signing key for backup descriptors
+        \\  --archive-signing-key <key>         ZDB_ARCHIVE_SIGNING_KEY      HMAC-SHA256 signing key for backup & WAL manifests
+        \\  --archive-signing-key-file <path>   ZDB_ARCHIVE_SIGNING_KEY_FILE File containing archive HMAC signing key
         \\  --archive-bearer-token <token>      ZDB_ARCHIVE_BEARER_TOKEN     Static OAuth2/GCS bearer token for archive HTTP requests
         \\  --archive-access-key-id <id>        ZDB_ARCHIVE_ACCESS_KEY_ID    AWS SigV4 access key ID (fallback: AWS_ACCESS_KEY_ID)
         \\  --archive-secret-access-key <key>   ZDB_ARCHIVE_SECRET_ACCESS_KEY AWS SigV4 secret key (fallback: AWS_SECRET_ACCESS_KEY)
@@ -295,9 +305,7 @@ pub fn main(init: std.process.Init) !void {
             // Graceful WAL fsync before exit (respects write_mutex, WAL pipeline drain/quiesce & fail-stop handling)
             var shutdown_sync_err: ?anyerror = null;
             runtime.lockEngineExclusiveDrained();
-            if (comptime @hasDecl(@TypeOf(runtime.lsm), "waitForWalPipelineQuiesce")) {
-                runtime.lsm.waitForWalPipelineQuiesce();
-            }
+            runtime.lsm.waitForWalPipelineQuiesce();
             runtime.lsm.syncWal(0) catch |err| {
                 shutdown_sync_err = err;
                 logger.err(io, "server", "graceful WAL sync on shutdown failed", &.{
@@ -362,9 +370,7 @@ pub fn main(init: std.process.Init) !void {
             // Graceful WAL fsync before exit (respects write_mutex, WAL pipeline drain/quiesce & fail-stop handling)
             var shutdown_sync_err: ?anyerror = null;
             runtime.lockEngineExclusiveDrained();
-            if (comptime @hasDecl(@TypeOf(runtime.lsm), "waitForWalPipelineQuiesce")) {
-                runtime.lsm.waitForWalPipelineQuiesce();
-            }
+            runtime.lsm.waitForWalPipelineQuiesce();
             runtime.lsm.syncWal(0) catch |err| {
                 shutdown_sync_err = err;
                 logger.err(io, "core", "graceful WAL sync on shutdown failed", &.{
@@ -386,6 +392,7 @@ pub fn main(init: std.process.Init) !void {
                 logger.Field.str("jwks_url", cfg.jwks_url),
             });
             const gw = try GatewayServer.create(allocator, io, cfg, .{
+                .ws_auth_deadline_ms = cfg.ws_auth_deadline_ms,
                 .max_subs_per_conn = cfg.ws_max_subs_per_conn,
                 .max_pending_bytes_per_conn = cfg.ws_max_pending_bytes,
             });

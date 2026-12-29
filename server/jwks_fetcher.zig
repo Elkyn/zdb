@@ -18,6 +18,72 @@ pub const default_refresh_cooldown_ns: i64 = 10 * std.time.ns_per_s; // 10 secon
 pub const default_max_jwks_bytes: usize = 256 * 1024; // 256 KiB hard response cap
 pub const default_max_header_bytes: usize = 16 * 1024; // 16 KiB HTTP header cap
 pub const default_timeout_ms: u32 = 10_000; // 10 seconds
+pub const max_verified_token_cache_entries: usize = 4096;
+
+const CachedAuthEntry = struct {
+    auth: AuthContext,
+    exp_sec: i64,
+    nbf_sec: ?i64,
+    jwks_gen: u64,
+    key_expires_at_ns: ?i64,
+
+    fn deinit(self: CachedAuthEntry, allocator: Allocator) void {
+        self.auth.deinit(allocator);
+    }
+};
+
+fn computeTokenCacheKey(token: []const u8, cfg: JwtValidationConfig) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, token.len, .little);
+    h.update(&len_buf);
+    h.update(token);
+
+    if (cfg.expected_issuer) |iss| {
+        h.update(&[_]u8{1});
+        std.mem.writeInt(u64, &len_buf, iss.len, .little);
+        h.update(&len_buf);
+        h.update(iss);
+    } else {
+        h.update(&[_]u8{0});
+    }
+
+    if (cfg.expected_audience) |aud| {
+        h.update(&[_]u8{1});
+        std.mem.writeInt(u64, &len_buf, aud.len, .little);
+        h.update(&len_buf);
+        h.update(aud);
+    } else {
+        h.update(&[_]u8{0});
+    }
+
+    std.mem.writeInt(u64, &len_buf, cfg.uid_claim.len, .little);
+    h.update(&len_buf);
+    h.update(cfg.uid_claim);
+
+    std.mem.writeInt(i64, &len_buf, cfg.clock_skew_seconds, .little);
+    h.update(&len_buf);
+    h.update(&[_]u8{ @intFromBool(cfg.require_exp), @intFromBool(cfg.require_kid) });
+
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return digest;
+}
+
+fn extractNbfSec(auth: AuthContext) ?i64 {
+    if (auth.claims != .object) return null;
+    return switch (auth.claims.getField("nbf")) {
+        .int64 => |i| i,
+        .float64 => |f| blk: {
+            if (!std.math.isFinite(f)) break :blk std.math.maxInt(i64);
+            const fl = @floor(f);
+            if (fl <= @as(f64, @floatFromInt(std.math.minInt(i64)))) break :blk std.math.minInt(i64);
+            if (fl >= @as(f64, @floatFromInt(std.math.maxInt(i64)))) break :blk std.math.maxInt(i64);
+            break :blk @intFromFloat(fl);
+        },
+        else => null,
+    };
+}
 
 pub const FetchError = error{
     InvalidUrl,
@@ -56,9 +122,12 @@ pub const JwksFetcher = struct {
 
     mutex: std.Io.Mutex = .init,
     jwks: JwksCache,
+    jwks_generation: u64 = 1,
     last_fetch_ns: i64 = 0,
     last_attempt_ns: i64 = 0,
     fetch_count: u64 = 0,
+    token_cache_mutex: std.Io.Mutex = .init,
+    verified_cache: std.AutoHashMapUnmanaged([32]u8, CachedAuthEntry) = .empty,
 
     pub fn init(allocator: Allocator, io: std.Io, cfg: JwksFetcherConfig) Allocator.Error!JwksFetcher {
         const url_dup = try allocator.dupe(u8, cfg.url);
@@ -75,6 +144,9 @@ pub const JwksFetcher = struct {
     }
 
     pub fn deinit(self: *JwksFetcher) void {
+        var cit = self.verified_cache.valueIterator();
+        while (cit.next()) |e| e.deinit(self.allocator);
+        self.verified_cache.deinit(self.allocator);
         self.jwks.deinit();
         self.allocator.free(self.url);
     }
@@ -84,12 +156,14 @@ pub const JwksFetcher = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         try self.jwks.putKey(kid, material, null);
+        self.jwks_generation +%= 1;
     }
 
     pub fn setDefaultKid(self: *JwksFetcher, kid: []const u8) Allocator.Error!void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         try self.jwks.setDefaultKid(kid);
+        self.jwks_generation +%= 1;
     }
 
     pub fn keyCount(self: *JwksFetcher) usize {
@@ -102,6 +176,21 @@ pub const JwksFetcher = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         return self.fetch_count;
+    }
+
+    /// Fetches JWKS JSON bytes from `url` OUTSIDE `self.mutex`, then loads parsed keys under lock.
+    pub fn loadFromUrl(self: *JwksFetcher, url: []const u8, now_ns: i64, ttl_ns: ?i64) FetchError!usize {
+        const raw = try fetchJwksBytes(self.allocator, self.io, url, self.max_bytes, self.timeout_ms);
+        defer self.allocator.free(raw);
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const loaded = self.jwks.loadFromJwksJson(raw, now_ns, ttl_ns) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.JwksParseFailed,
+        };
+        self.jwks_generation +%= 1;
+        return loaded;
     }
 
     /// Forces an immediate fetch from `self.url` and loads keys into the cache.
@@ -123,6 +212,7 @@ pub const JwksFetcher = struct {
         };
         self.last_fetch_ns = now_ns;
         self.fetch_count += 1;
+        self.jwks_generation +%= 1;
         return loaded;
     }
 
@@ -150,11 +240,139 @@ pub const JwksFetcher = struct {
         _ = self.jwks.loadFromJwksJson(raw, now_ns, self.ttl_ns) catch return false;
         self.last_fetch_ns = now_ns;
         self.fetch_count += 1;
+        self.jwks_generation +%= 1;
         return true;
     }
 
-    /// Thread-safely validates a JWT against the cached JWKS, transparently refreshing when
-    /// TTL expires or an unknown/expired `kid` is encountered (bounded by `refresh_cooldown_ns`).
+    const JwksSnapshot = struct {
+        cache: JwksCache,
+        generation: u64,
+        min_key_exp_ns: ?i64,
+
+        fn deinit(self: *JwksSnapshot) void {
+            self.cache.deinit();
+        }
+    };
+
+    fn snapshotJwks(self: *JwksFetcher) Allocator.Error!JwksSnapshot {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var snap = JwksCache.init(self.allocator);
+        errdefer snap.deinit();
+        var min_exp: ?i64 = null;
+        var it = self.jwks.keys.valueIterator();
+        while (it.next()) |entry| {
+            try snap.putKey(entry.kid, entry.material, entry.expires_at_ns);
+            if (entry.expires_at_ns) |exp| {
+                min_exp = if (min_exp) |cur| @min(cur, exp) else exp;
+            }
+        }
+        if (self.jwks.default_kid) |dk| {
+            try snap.setDefaultKid(dk);
+        }
+        return .{
+            .cache = snap,
+            .generation = self.jwks_generation,
+            .min_key_exp_ns = min_exp,
+        };
+    }
+
+    fn currentGeneration(self: *JwksFetcher) u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.jwks_generation;
+    }
+
+    fn lookupVerifiedCache(
+        self: *JwksFetcher,
+        cache_key: [32]u8,
+        now_ns: i64,
+        cur_gen: u64,
+        security_version: u64,
+    ) Allocator.Error!?AuthContext {
+        const now_sec: i64 = @divFloor(now_ns, std.time.ns_per_s);
+        self.token_cache_mutex.lockUncancelable(self.io);
+        defer self.token_cache_mutex.unlock(self.io);
+
+        if (self.verified_cache.get(cache_key)) |entry| {
+            const key_expired = if (entry.key_expires_at_ns) |ke| now_ns >= ke else false;
+            const nbf_ok = if (entry.nbf_sec) |nbf| now_sec >= nbf else true;
+            if (entry.jwks_gen == cur_gen and !key_expired and now_sec < entry.exp_sec and nbf_ok) {
+                var cloned = try entry.auth.clone(self.allocator);
+                cloned.security_version = security_version;
+                return cloned;
+            }
+            if (self.verified_cache.fetchRemove(cache_key)) |removed| {
+                removed.value.deinit(self.allocator);
+            }
+        }
+        return null;
+    }
+
+    fn storeVerifiedCache(
+        self: *JwksFetcher,
+        cache_key: [32]u8,
+        auth: AuthContext,
+        now_ns: i64,
+        jwks_gen: u64,
+        key_expires_at_ns: ?i64,
+    ) void {
+        const exp_sec = auth.effectiveExpSec() orelse return;
+        const now_sec: i64 = @divFloor(now_ns, std.time.ns_per_s);
+        if (now_sec >= exp_sec) return;
+
+        const cloned = auth.clone(self.allocator) catch return;
+        const nbf_sec = extractNbfSec(cloned);
+
+        self.token_cache_mutex.lockUncancelable(self.io);
+        defer self.token_cache_mutex.unlock(self.io);
+
+        if (self.verified_cache.fetchRemove(cache_key)) |old| {
+            old.value.deinit(self.allocator);
+        }
+
+        // Evict expired or stale-generation entries before hitting the hard entry cap.
+        if (self.verified_cache.count() >= max_verified_token_cache_entries) {
+            var to_evict: [64][32]u8 = undefined;
+            var evict_n: usize = 0;
+            var it = self.verified_cache.iterator();
+            while (it.next()) |kv| {
+                const e = kv.value_ptr.*;
+                const ke_exp = if (e.key_expires_at_ns) |ke| now_ns >= ke else false;
+                if (e.jwks_gen != jwks_gen or ke_exp or now_sec >= e.exp_sec) {
+                    to_evict[evict_n] = kv.key_ptr.*;
+                    evict_n += 1;
+                    if (evict_n == to_evict.len) break;
+                }
+            }
+            for (to_evict[0..evict_n]) |k| {
+                if (self.verified_cache.fetchRemove(k)) |rem| rem.value.deinit(self.allocator);
+            }
+            // If still at cap, evict one arbitrary entry so memory stays strictly bounded.
+            if (self.verified_cache.count() >= max_verified_token_cache_entries) {
+                var it2 = self.verified_cache.iterator();
+                if (it2.next()) |first_kv| {
+                    const k = first_kv.key_ptr.*;
+                    if (self.verified_cache.fetchRemove(k)) |rem| rem.value.deinit(self.allocator);
+                }
+            }
+        }
+
+        self.verified_cache.put(self.allocator, cache_key, .{
+            .auth = cloned,
+            .exp_sec = exp_sec,
+            .nbf_sec = nbf_sec,
+            .jwks_gen = jwks_gen,
+            .key_expires_at_ns = key_expires_at_ns,
+        }) catch {
+            cloned.deinit(self.allocator);
+        };
+    }
+
+    /// Thread-safely validates a JWT against the cached JWKS without holding the JWKS mutex
+    /// during HTTP fetch or RSA/ECDSA/Ed25519 signature verification, using a bounded
+    /// verified-token SHA-256 cache evicted at `exp`.
     pub fn validateToken(
         self: *JwksFetcher,
         validator_cfg: JwtValidationConfig,
@@ -165,22 +383,31 @@ pub const JwksFetcher = struct {
         const now_ns = clock.nowNs();
         _ = self.maybeRefresh(now_ns, false);
 
+        const cache_key = computeTokenCacheKey(token, validator_cfg);
+        const cur_gen = self.currentGeneration();
+        if (try self.lookupVerifiedCache(cache_key, now_ns, cur_gen, security_version)) |cached_auth| {
+            return cached_auth;
+        }
+
+        var snap1 = try self.snapshotJwks();
         const first_res: JwtError!AuthContext = blk: {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            const validator = JwtValidator.init(self.allocator, &self.jwks, validator_cfg);
+            defer snap1.deinit();
+            const validator = JwtValidator.init(self.allocator, &snap1.cache, validator_cfg);
             break :blk validator.validate(token, clock, security_version);
         };
 
         if (first_res) |auth| {
+            self.storeVerifiedCache(cache_key, auth, now_ns, snap1.generation, snap1.min_key_exp_ns);
             return auth;
         } else |err| {
             if ((err == error.UnknownKeyId or err == error.KeyExpired) and self.url.len > 0) {
                 if (self.maybeRefresh(clock.nowNs(), true)) {
-                    self.mutex.lockUncancelable(self.io);
-                    defer self.mutex.unlock(self.io);
-                    const validator = JwtValidator.init(self.allocator, &self.jwks, validator_cfg);
-                    return validator.validate(token, clock, security_version);
+                    var snap2 = try self.snapshotJwks();
+                    defer snap2.deinit();
+                    const validator = JwtValidator.init(self.allocator, &snap2.cache, validator_cfg);
+                    const auth2 = try validator.validate(token, clock, security_version);
+                    self.storeVerifiedCache(cache_key, auth2, clock.nowNs(), snap2.generation, snap2.min_key_exp_ns);
+                    return auth2;
                 }
             }
             return err;
@@ -545,6 +772,12 @@ test "JwksFetcher loads file:// JWKS, enforces size cap, and rate-limits unknown
     defer ctx1.deinit(testing.allocator);
     try testing.expectEqualStrings("alice", ctx1.uid);
     try testing.expectEqual(@as(u64, 1), fetcher.fetchCount());
+
+    // Second validation hits verified-token SHA-256 cache and honors caller's security_version
+    const ctx1_cached = try fetcher.validateToken(val_cfg, jwt1, sim_clock.clock(), 42);
+    defer ctx1_cached.deinit(testing.allocator);
+    try testing.expectEqualStrings("alice", ctx1_cached.uid);
+    try testing.expectEqual(@as(u64, 42), ctx1_cached.security_version);
 
     // Rotate JWKS on disk to include k2
     const jwks_v2 = try std.fmt.allocPrint(

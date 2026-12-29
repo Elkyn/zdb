@@ -489,13 +489,11 @@ export ZDB_ARCHIVE_SIGNING_KEY=<span class="str">"$(openssl rand -hex 32)"</span
 ADMIN_TOKEN=$(node dev-token.mjs alice admin)
 
 <span class="cm"># 1. Run server with JWT auth, local file-backed archive &amp; signed backups</span>
-<span class="cm">#    Server signs backups with --archive-signing-key; restore verifies with --signing-key</span>
+<span class="cm">#    ZDB_JWT_HS256_SECRET and ZDB_ARCHIVE_SIGNING_KEY are read automatically from the environment (avoiding `ps` exposure)</span>
 zdb-server --data-dir ./zdb_data \
-  --jwt-hs256-secret <span class="str">"$ZDB_JWT_HS256_SECRET"</span> \
   --archive-endpoint ./archive \
   --archive-bucket zdb-backups \
-  --backup-interval-sec 3600 \
-  --archive-signing-key <span class="str">"$ZDB_ARCHIVE_SIGNING_KEY"</span> &amp;
+  --backup-interval-sec 3600 &amp;
 ZDB_PID=$!
 until curl -sf http://127.0.0.1:7654/readyz &gt;/dev/null; do sleep 0.2; done
 
@@ -507,11 +505,11 @@ BACKUP_ID=$(curl -fsS -X POST http://127.0.0.1:7654/admin/backup \
 kill <span class="str">"$ZDB_PID"</span> &amp;&amp; wait <span class="str">"$ZDB_PID"</span>
 
 <span class="cm"># 4. Restore the SHA-256 / HMAC-verified backup into an ISOLATED directory (atomically bumps database_epoch)</span>
+<span class="cm">#    ZDB_ARCHIVE_SIGNING_KEY is read automatically from the environment</span>
 zdb-server restore <span class="str">"$BACKUP_ID"</span> \
   --data-dir ./zdb_restored \
   --archive-endpoint ./archive \
-  --archive-bucket zdb-backups \
-  --signing-key <span class="str">"$ZDB_ARCHIVE_SIGNING_KEY"</span>
+  --archive-bucket zdb-backups
 
 <span class="cm"># 5. Alternative: PITR replay to a UTC timestamp (or --target-seq) within the archived WAL horizon</span>
 <span class="cm">#    Replace $TARGET_UTC with a timestamp between $BACKUP_ID creation and the last archived WAL segment</span>
@@ -519,8 +517,7 @@ zdb-server restore <span class="str">"$BACKUP_ID"</span> \
   --data-dir ./zdb_restored_pitr \
   --archive-endpoint ./archive \
   --archive-bucket zdb-backups \
-  --target-time <span class="str">"$TARGET_UTC"</span> \
-  --signing-key <span class="str">"$ZDB_ARCHIVE_SIGNING_KEY"</span></code></pre>
+  --target-time <span class="str">"$TARGET_UTC"</span></code></pre>
         </div>
       </section>
 
@@ -557,8 +554,8 @@ zdb-server restore <span class="str">"$BACKUP_ID"</span> \
               <tr><td><code>GET /studio</code></td><td>Built-in ZDB Studio web UI</td></tr>
               <tr><td><code>GET /healthz</code> · <code>GET /readyz</code></td><td>Liveness &amp; lock-free readiness probes (reports cached <code>database_epoch</code>, <code>current_seq</code>, LSM poison state, and Raft group health where <code>consecutive_step_errors &lt; 3</code>). On Gateway, <code>/readyz</code> returns detailed status only with a monitoring (<code>role: "metrics"</code>) or admin JWT, <em>or</em> when no JWT verifier is configured / anonymous dev is enabled.</td></tr>
               <tr><td><code>GET /metrics</code> · <code>/metrics?format=json</code></td><td>Prometheus &amp; JSON telemetry (HDR latency percentiles, write amp, cache hit ratio). <strong>Security note:</strong> <code>single-node</code> and <code>core</code> serve <code>/metrics</code> open by default — pass <code>--metrics-require-auth</code> (<code>ZDB_METRICS_REQUIRE_AUTH=true</code>) to enforce monitoring/admin JWT, or protect via private network / reverse proxy; <code>gateway</code> enforces a monitoring/admin JWT whenever JWT auth is configured and non-dev.</td></tr>
-              <tr><td><code>/admin/*</code> (Data &amp; Introspection)</td><td><strong>Authenticated user routes</strong> (<code>requires_admin = false</code>; enforces auth &amp; RLS when non-dev): <code>GET /admin/schema</code>, <code>POST /admin/query</code>, <code>POST /admin/mutate</code> (Group Commit), <code>POST /admin/rls/simulate</code> (read-only RLS policy tester)</td></tr>
-              <tr><td><code>/admin/*</code> (Privileged Admin)</td><td><strong>Requires admin JWT claim</strong> (<code>role: "admin"</code> or <code>admin: true</code> outside <code>--dev</code>): <code>POST /admin/boundaries</code>, <code>POST|DELETE /admin/index</code>, <code>POST /admin/rls</code>, <code>POST|DELETE /admin/memberships</code>, <code>POST|DELETE /admin/schema/rules</code>, <code>POST /admin/gc</code>, <code>POST /admin/backup</code> — plus <em>single-node / Core-only</em>: <code>POST /admin/restore</code>, <code>POST /admin/raft/compact</code></td></tr>
+              <tr><td><code>/admin/*</code> (Data)</td><td><strong>Authenticated user routes</strong> (<code>requires_admin = false</code>; enforces auth &amp; RLS when non-dev): <code>POST /admin/query</code>, <code>POST /admin/mutate</code> (Group Commit)</td></tr>
+              <tr><td><code>/admin/*</code> (Privileged Admin)</td><td><strong>Requires admin JWT claim</strong> (<code>requires_admin = true</code>; <code>role: "admin"</code> or <code>admin: true</code> outside <code>--dev</code>): <code>GET /admin/schema</code>, <code>POST /admin/rls/simulate</code> (read-only RLS policy tester), <code>POST /admin/boundaries</code>, <code>POST|DELETE /admin/index</code>, <code>POST /admin/rls</code>, <code>POST|DELETE /admin/memberships</code>, <code>POST|DELETE /admin/schema/rules</code>, <code>POST /admin/gc</code>, <code>POST /admin/backup</code> — plus <em>single-node / Core-only</em>: <code>POST /admin/restore</code>, <code>POST /admin/raft/compact</code></td></tr>
             </tbody>
           </table>
         </div>

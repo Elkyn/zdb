@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-binaries:
     name: Build zdb-server (${{ matrix.target }})
@@ -86,6 +90,7 @@ jobs:
 
   docker:
     name: Publish Multi-Arch Docker Image (${{ matrix.name }})
+    needs: build-binaries
     runs-on: ubuntu-latest
     permissions:
       contents: read

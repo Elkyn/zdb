@@ -19,7 +19,7 @@ Initial open-source release of ZDB — a local-first, real-time, single-binary d
 
 #### Real-Time Protocol, Auth & Cluster Architecture
 - Unified HTTP/WebSocket server (`zdb-server`) exposing `/ws` (binary WebSocket), `/v1/rpc` (HTTP RPC), `/studio`, `/healthz`, `/readyz`, and `/metrics` (Prometheus & JSON).
-- Class A (`exact_path`), Class B (`direct_collection`), and Class C (`ORDER BY ... LIMIT K`) real-time subscriptions with cursor-based resume, automatic delta catch-up, revocation handling, and bounded backpressure (`FORCE_RESYNC`).
+- Class A (`exact_path` & `direct_collection`), Class B (filtered/sorted `ORDER BY ... LIMIT K` top-K live views), and Class C (`count_only` / aggregations) real-time subscriptions with cursor-based resume, automatic delta catch-up, revocation handling, and bounded backpressure (`FORCE_RESYNC`).
 - Split Stateless Edge Gateway (`--mode=gateway`) and Stateful Core (`--mode=core`) deployment modes alongside `--mode=single-node`.
 - Single-Group Raft and Multi-Raft consensus (`ZDB_RAFT_GROUPS`) with leader routing, shard migration, scatter-gather queries, and global index support.
 - Role-separated `ZDB-ENC2` forward-secret AEAD transport (X25519 + HKDF-SHA256 + ChaCha20-Poly1305) isolating Gateway↔Core (`ZDB_GATEWAY_SECRET`) and Core↔Core Raft (`ZDB_RAFT_SECRET`) domains with zero-downtime key rotation (`*_PREV`).

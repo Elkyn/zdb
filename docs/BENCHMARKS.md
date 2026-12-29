@@ -5,7 +5,7 @@
 The ZDB benchmark suite (`bench/` / `zig build bench`) exercises both:
 
 1. **Embedded Core Suite (default)**: exercises the real `zdb_core` storage (`LsmEngine`), partition/OCC (`PartitionEngine`, `GcManager`), query (`Planner`, `Executor`), security (`RlsEngine`), and real-time (`RealtimeEngine`, `SubscriptionIndex`, `ViewMaintainer`, `BackpressureManager`) engines across **12 application workloads** and **15 mandatory observability metrics**.
-2. **Live-Server E2E Suite (`--e2e` / `--all`)**: connects over real TCP + RFC 6455 Binary WebSocket + ZDB v1 wire frames (`0x5A44`) to a live `zdb-server` — running **E1–E7** against an auto-spawned `--dev` server (or an external server via `--server-url`), plus **E8** against its own dedicated local authenticated JWT+RLS server (`bench/e2e_server_bench.zig:1339-1372`) — to measure true end-to-end client→server→WAL/LSM→network latencies (`p50`, `p95`, `p99`, `max`) and concurrent throughput.
+2. **Live-Server E2E Suite (`--e2e` / `--all`)**: connects over real TCP + RFC 6455 Binary WebSocket + ZDB v1 wire frames (`0x5A44`) to a live `zdb-server` — running **E1–E7** against an auto-spawned `--dev` server (or an external server via `--server-url`), plus **E8** against its own dedicated local authenticated JWT+RLS server (`runE2eAuthJwtRls` in `bench/e2e_server_bench.zig`) — to measure true end-to-end client→server→WAL/LSM→network latencies (`p50`, `p95`, `p99`, `max`) and concurrent throughput.
 
 ---
 
@@ -20,7 +20,7 @@ Benchmarking databases without specifying durability and security guarantees pro
 | **Group-Commit Durable (`group_commit_idempotent_occ`)** | Batched WAL `fsync` at group-commit boundary with per-mutation idempotency receipts (`0x04`) and OCC `read_set` conflict validation. | Tens of microseconds/op amortized | Workload 10 |
 | **Local Indexed Query (`local_indexed_query`)** | MVCC snapshot read over MemTable + SSTables with Bloom filters; `none` vs compiled `rls_compiled_v1` predicate injection **before** `LIMIT`. | Sub-millisecond (`< 1–2 ms`) | Workloads 1 (Phase B), 4, 5 |
 | **Real-Time Dispatch (`realtime_engine_local`)** | Inverted candidate index lookup (`SubscriptionIndex`), Class B view mutualization (`ViewMaintainer`), coalescing, outbound RLS check, and bounded `BackpressureManager` queuing. | Microseconds to low ms depending on fan-out | Workloads 6, 7, 8, 9 |
-| **Raft Quorum (`raft_quorum`, cluster mode)** | Leader WAL + `AppendEntries` majority quorum `fsync` + deterministic `apply()` across 3–5 replicas (`zdb-server --mode=core` / `cluster_*`). | Network RTT + quorum `fsync` | Cluster benchmarks (`server/cluster_*`) |
+| **Raft Quorum (`raft_quorum`, cluster mode)** | Leader WAL + `AppendEntries` majority quorum `fsync` + deterministic `apply()` across 3–5 replicas (`zdb-server --mode=core` / `tests/harness/cluster_{single,multi}_raft.zig`). | Network RTT + quorum `fsync` | Cluster harnesses (`tests/harness/cluster_{single,multi}_raft.zig`) |
 
 **Golden Rule**: Never compare a `ram_mirror_0ms` latency against a `local_durable_wal_lsm` or `raft_quorum` commit, and never compare an unauthenticated query (`security_tier=none`) against a selective RLS query (`rls_compiled_v1`) that must filter denied records before applying `LIMIT`.
 
@@ -68,7 +68,7 @@ zig build -Doptimize=ReleaseFast bench -- --all --json
 | `--smoke` | `false` | `true` | Fast deterministic CI mode running all 12 workloads (and scaled E2E workloads) in seconds. |
 | `--e2e` | `false` | `false` | Run the real live-server TCP + WebSocket E2E benchmark suite (`bench/e2e_server_bench.zig`) instead of the embedded suite. |
 | `--all` | `false` | `false` | Run both the 12 embedded workloads and the live-server E2E benchmark suite. |
-| `--server-url=<ws://...>` | *(auto-spawn)* | *(auto-spawn)* | Target an existing live `zdb-server` WebSocket endpoint (e.g. `ws://127.0.0.1:7654/ws`) for **E1–E7**; when omitted, `--e2e` auto-spawns `./zig-out/bin/zdb-server --dev` on an ephemeral loopback port with a temporary data directory. **E8 always spawns its own dedicated local authenticated server** (no `--dev`, with HS256 JWT + RLS; `bench/e2e_server_bench.zig:1339-1372`). |
+| `--server-url=<ws://...>` | *(auto-spawn)* | *(auto-spawn)* | Target an existing live `zdb-server` WebSocket endpoint (e.g. `ws://127.0.0.1:7654/ws`) for **E1–E7**; when omitted, `--e2e` auto-spawns `./zig-out/bin/zdb-server --dev` on an ephemeral loopback port with a temporary data directory. **E8 always spawns its own dedicated local authenticated server** (no `--dev`, with HS256 JWT + RLS; `runE2eAuthJwtRls` in `bench/e2e_server_bench.zig`). |
 | `--server-bin=<path>` | `./zig-out/bin/zdb-server` | `./zig-out/bin/zdb-server` | Path to the `zdb-server` binary used when `--e2e` auto-spawns a server. |
 | `--e2e-clients=<N>` | `8` (read) / `16` (write) | `8` | Concurrent WebSocket client count for E2E point-get and concurrent write benchmarks. |
 | `--e2e-subscribers=<N>` | `16` | `8` | Active WebSocket subscriber count for the E2E realtime fan-out benchmark. |
@@ -146,7 +146,7 @@ These 15 metrics are emitted both by the live server (`/metrics` in Prometheus &
 
 ## 5. Live-Server End-to-End (E2E) Benchmark Suite (`--e2e`)
 
-Implemented in `bench/e2e_server_bench.zig`, the `--e2e` suite measures full-stack production latency and throughput over real loopback TCP sockets (`TCP_NODELAY`), RFC 6455 binary WebSocket frames, and ZDB v1 wire protocol framing (`0x5A44`). By default, `zig build bench -- --e2e` runs **E1–E7** against an auto-spawned `--dev` server (or against `--server-url` when supplied) and **always spawns a dedicated local authenticated JWT+RLS server for E8** (`bench/e2e_server_bench.zig:1339-1372`).
+Implemented in `bench/e2e_server_bench.zig`, the `--e2e` suite measures full-stack production latency and throughput over real loopback TCP sockets (`TCP_NODELAY`), RFC 6455 binary WebSocket frames, and ZDB v1 wire protocol framing (`0x5A44`). By default, `zig build bench -- --e2e` runs **E1–E7** against an auto-spawned `--dev` server (or against `--server-url` when supplied) and **always spawns a dedicated local authenticated JWT+RLS server for E8** (`runE2eAuthJwtRls` in `bench/e2e_server_bench.zig`).
 
 | ID | E2E Benchmark | Protocol / Concurrency | What It Measures |
 | :--- | :--- | :--- | :--- |
@@ -157,7 +157,7 @@ Implemented in `bench/e2e_server_bench.zig`, the `--e2e` suite measures full-sta
 | **E5** | **E2E Indexed Query (top-20)** | 1 WS client, `query_req` | Filtered (`status == "open"`) + sorted (`score DESC`) top-20 query over 5,000 seeded documents using a `.ready` composite index. |
 | **E6** | **E2E Deep Cursor Pagination (`PageCursor`)** | 1 WS client, sequential `query_req` + `PageCursor` | Walks every page (`LIMIT 50`, 50 pages) across 2,500 matching documents via physical `PageCursor` seek (`O(log N + page_size)` on single-range index scans without in-memory sorting), comparing page 1 vs final page latency to confirm deep-page stability without offset-scan degradation. |
 | **E7** | **E2E Realtime WS Fan-Out (`commit→delta`)** | 1 writer + 16 active WS subscribers (`8` in `--smoke`) | End-to-end commit→`subscribe_delta` delivery latency (`p50/p95/p99/max` µs) and aggregate fan-out deliveries/sec across live WebSocket subscribers. |
-| **E8** | **E2E Authenticated HS256 JWT + RLS** | Always spawns its own dedicated local authenticated `zdb-server` (no `--dev`, ignores `--server-url`), concurrent WS clients (`4` in `--smoke`) | Spawns a dedicated local server (`bench/e2e_server_bench.zig:1339-1372`) with `--jwt-hs256-secret`/`--jwt-issuer`/`--jwt-audience`, mints real HS256 JWTs for `admin`, `alice` (`org alpha`), and `bob` (`org beta`), registers compiled RLS policies (`/admin/rls`), org memberships (`/admin/memberships`), and a composite index `(status ASC, score DESC)`, verifies negative cross-org RLS isolation (alice denied writing to `beta`), and measures concurrent `auth_req` + RLS-checked `mutate_req` + RLS-checked indexed `query_req` throughput and latency. |
+| **E8** | **E2E Authenticated HS256 JWT + RLS** | Always spawns its own dedicated local authenticated `zdb-server` (no `--dev`, ignores `--server-url`), concurrent WS clients (`4` in `--smoke`) | Spawns a dedicated local server (`runE2eAuthJwtRls` in `bench/e2e_server_bench.zig`) with `--jwt-hs256-secret`/`--jwt-issuer`/`--jwt-audience`, mints real HS256 JWTs for `admin`, `alice` (`org alpha`), and `bob` (`org beta`), registers compiled RLS policies (`/admin/rls`), org memberships (`/admin/memberships`), and a composite index `(status ASC, score DESC)`, verifies negative cross-org RLS isolation (alice denied writing to `beta`), and measures concurrent `auth_req` + RLS-checked `mutate_req` + RLS-checked indexed `query_req` throughput and latency. |
 
 > [!NOTE]
 > All core engine optimizations — pre-zeroed 16 MiB WAL segments with `fdatasync`, 2-phase pipelined WAL Group Commit (`fdatasync` outside `engine_rwlock` + direct `WriteBatch` → `coalesce_buf`), SSTable v2 (`ZDBSST02`) with 16-entry restart points and zero-copy `PinnedBlock` decoding, lock-free `PosixStorageIO`, `PreparedListPolicy` RLS, and O(matching) `dirty_subs` realtime dispatch — are active by default in `zdb-server`.
@@ -213,9 +213,10 @@ To evaluate ZDB against mature database engines without methodology bias (same V
 | **PostgreSQL 15.20 (`pgbench -M prepared`, 16c, no RLS)** | `432 MB` | **29,556 ops/s** (`avg 0.541 ms`) | **2,299 ops/s** (`avg 6.96 ms`) |
 | **SQLite 3.40.1 Pure C `-O3` (1t embedded, `FULL`)** | `200 MB` | 3,816 ops/s (`p50 0.224 ms`, `p99 0.785 ms`) | 249 ops/s (`p50 3.93 ms`, `p99 5.74 ms`) |
 
-### 6.5 Server Resource Footprint (`10k docs` + composite index, Linux `x86_64`)
+### 6.5 Server Resource Footprint & Binary Sizes (`10k docs` + composite index)
 
-- **ZDB Single-Node**: `19.6 MB` `VmRSS` (`3.6 MB` idle), `~27.9 MB` Linux `x86_64` binary (`~13 MB` macOS `arm64`), `16.0 MB` disk (including pre-zeroed 16 MiB WAL) — vs PocketBase `106.45 MB` RSS (`32.0 MB` binary), PostgreSQL `35.25 MB` RSS, SurrealDB `185.72 MB` RSS (`287.8 MB` binary), and Redis `19.68 MB` RSS.
+- **Server RAM (`10k docs` + composite index, Linux `x86_64`)**: `19.6 MB` `VmRSS` (`3.6 MB` idle) and `16.0 MB` disk (including pre-zeroed 16 MiB WAL) — vs PocketBase `106.45 MB` RSS (`32.0 MB` binary), PostgreSQL `35.25 MB` RSS, SurrealDB `185.72 MB` RSS (`287.8 MB` binary), and Redis `19.68 MB` RSS.
+- **Release Binary Sizes (`-Doptimize=ReleaseFast`)**: `~27.9 MB` static Linux `x86_64` binary (`x86_64-linux-musl`) · `~13 MB` macOS `arm64` binary (`aarch64-macos`).
 
 ### 6.6 Engine Architecture Highlights & Trade-Offs
 

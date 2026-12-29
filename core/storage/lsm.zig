@@ -620,6 +620,18 @@ pub const LsmEngine = struct {
         return self.sync.block_cache;
     }
 
+    /// Returns the total on-disk bytes of all live SSTables across all levels.
+    pub fn totalSstableBytes(self: *const LsmEngine) u64 {
+        self.sync.rwlock.lockShared();
+        defer self.sync.rwlock.unlockShared();
+        return self.manifest.totalStorageBytes();
+    }
+
+    /// Returns the configured BlockCache capacity in bytes.
+    pub fn blockCacheCapacity(self: *const LsmEngine) usize {
+        return self.sync.block_cache.max_bytes;
+    }
+
     /// Returns the highest sequence number durably fsynced to WAL/Manifest.
     pub fn durableSeq(self: *const LsmEngine) u64 {
         return self.latestDurableSeq();

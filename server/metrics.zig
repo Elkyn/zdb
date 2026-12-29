@@ -98,6 +98,7 @@ pub const MetricsSnapshot = struct {
     query_latency_p99: u64 = 0,
     backup_success_total: u64 = 0,
     backup_failures_total: u64 = 0,
+    fulltext_catchup_errors_total: u64 = 0,
 };
 
 /// Thread-safe server & engine observability metrics registry (SPEC §4.2 / §10.2).
@@ -111,6 +112,7 @@ pub const MetricsRegistry = struct {
     queries_total: std.atomic.Value(u64) = .init(0),
     backup_success_total: std.atomic.Value(u64) = .init(0),
     backup_failures_total: std.atomic.Value(u64) = .init(0),
+    fulltext_catchup_errors_total: std.atomic.Value(u64) = .init(0),
     total_records_scanned: std.atomic.Value(u64) = .init(0),
     total_query_results: std.atomic.Value(u64) = .init(0),
     total_sub_candidates: std.atomic.Value(u64) = .init(0),
@@ -176,6 +178,11 @@ pub const MetricsRegistry = struct {
     pub fn recordOfflineReplay(self: *MetricsRegistry, io: std.Io, latency_us: u64) void {
         _ = io;
         self.offline_replay_hist.record(latency_us);
+    }
+
+    pub fn recordFulltextCatchupError(self: *MetricsRegistry, io: std.Io) void {
+        _ = io;
+        _ = self.fulltext_catchup_errors_total.fetchAdd(1, .monotonic);
     }
 
     pub fn recordCacheLookup(self: *MetricsRegistry, io: std.Io, hit: bool) void {
@@ -287,6 +294,7 @@ pub const MetricsRegistry = struct {
             .query_latency_p99 = self.query_hist.percentile(990),
             .backup_success_total = self.backup_success_total.load(.monotonic),
             .backup_failures_total = self.backup_failures_total.load(.monotonic),
+            .fulltext_catchup_errors_total = self.fulltext_catchup_errors_total.load(.monotonic),
         };
     }
 
@@ -342,6 +350,8 @@ pub const MetricsRegistry = struct {
             \\zdb_backup_success_total {d}
             \\# TYPE zdb_backup_failures_total counter
             \\zdb_backup_failures_total {d}
+            \\# TYPE zdb_fulltext_catchup_errors_total counter
+            \\zdb_fulltext_catchup_errors_total {d}
             \\
         ,
             .{
@@ -369,6 +379,7 @@ pub const MetricsRegistry = struct {
                 s.active_subscriptions,
                 s.backup_success_total,
                 s.backup_failures_total,
+                s.fulltext_catchup_errors_total,
             },
         );
     }
@@ -377,7 +388,7 @@ pub const MetricsRegistry = struct {
         const s = self.snapshot(io);
         return std.fmt.allocPrint(
             allocator,
-            "{{\"commit_latency_p50\":{d},\"commit_latency_p95\":{d},\"commit_latency_p99\":{d},\"commit_latency_p999\":{d},\"query_latency_p50\":{d},\"query_latency_p95\":{d},\"query_latency_p99\":{d},\"write_amplification\":{d:.4},\"index_entries_per_write\":{d:.4},\"records_scanned_per_result\":{d:.4},\"subscription_candidates_per_write\":{d:.4},\"subscription_fanout\":{d:.4},\"changefeed_lag\":{d},\"pending_socket_bytes\":{d},\"offline_replay_latency\":{d},\"transaction_conflict_rate\":{d:.6},\"cache_hit_ratio\":{d:.4},\"storage_bytes_per_record\":{d:.4},\"commits_total\":{d},\"queries_total\":{d},\"active_ws_connections\":{d},\"active_subscriptions\":{d},\"backup_success_total\":{d},\"backup_failures_total\":{d}}}",
+            "{{\"commit_latency_p50\":{d},\"commit_latency_p95\":{d},\"commit_latency_p99\":{d},\"commit_latency_p999\":{d},\"query_latency_p50\":{d},\"query_latency_p95\":{d},\"query_latency_p99\":{d},\"write_amplification\":{d:.4},\"index_entries_per_write\":{d:.4},\"records_scanned_per_result\":{d:.4},\"subscription_candidates_per_write\":{d:.4},\"subscription_fanout\":{d:.4},\"changefeed_lag\":{d},\"pending_socket_bytes\":{d},\"offline_replay_latency\":{d},\"transaction_conflict_rate\":{d:.6},\"cache_hit_ratio\":{d:.4},\"storage_bytes_per_record\":{d:.4},\"commits_total\":{d},\"queries_total\":{d},\"active_ws_connections\":{d},\"active_subscriptions\":{d},\"backup_success_total\":{d},\"backup_failures_total\":{d},\"fulltext_catchup_errors_total\":{d}}}",
             .{
                 s.commit_latency_p50,
                 s.commit_latency_p95,
@@ -403,6 +414,7 @@ pub const MetricsRegistry = struct {
                 s.active_subscriptions,
                 s.backup_success_total,
                 s.backup_failures_total,
+                s.fulltext_catchup_errors_total,
             },
         );
     }

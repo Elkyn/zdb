@@ -494,7 +494,10 @@ pub fn runCompactionStepWithContext(
     var has_last = false;
     var emitted_le_snap_for_key = false;
 
-    while (pickSmallestInput(inputs.items)) |idx| {
+    var merge_sel = try CompactionMergeSelector.init(allocator, inputs.items);
+    defer merge_sel.deinit(allocator);
+
+    while (merge_sel.peekSmallest(inputs.items)) |idx| {
         const entry = inputs.items[idx].current.?;
         const is_new_key = !has_last or !std.mem.eql(u8, entry.key, last_key.items);
         if (is_new_key) {
@@ -563,6 +566,7 @@ pub fn runCompactionStepWithContext(
         }
 
         try inputs.items[idx].advance();
+        merge_sel.onAdvanced(inputs.items, idx);
     }
 
     // Close input iterators early before finalizing last SSTable & manifest
@@ -750,14 +754,19 @@ fn updateCombinedRange(
     }
 }
 
+inline fn inputLessThan(inputs: []const CompactionInputIter, a_idx: usize, b_idx: usize) bool {
+    const a = inputs[a_idx].current.?;
+    const b = inputs[b_idx].current.?;
+    const ord = mem_mod.compareInternalKeys(a.key, a.seq, a.kind, b.key, b.seq, b.kind);
+    return ord == .lt or (ord == .eq and inputs[a_idx].rank < inputs[b_idx].rank);
+}
+
 fn pickSmallestInput(inputs: []const CompactionInputIter) ?usize {
     var best_idx: ?usize = null;
     for (inputs, 0..) |inp, i| {
-        const cur = inp.current orelse continue;
+        if (inp.current == null) continue;
         if (best_idx) |bi| {
-            const best = inputs[bi].current.?;
-            const ord = mem_mod.compareInternalKeys(cur.key, cur.seq, cur.kind, best.key, best.seq, best.kind);
-            if (ord == .lt or (ord == .eq and inp.rank < inputs[bi].rank)) {
+            if (inputLessThan(inputs, i, bi)) {
                 best_idx = i;
             }
         } else {
@@ -766,6 +775,101 @@ fn pickSmallestInput(inputs: []const CompactionInputIter) ?usize {
     }
     return best_idx;
 }
+
+/// Adaptive K-way merge selector for SSTable compaction:
+/// - `inputs.len <= 4`: zero-overhead linear scan (`pickSmallestInput`).
+/// - `inputs.len > 4`: binary min-heap preserving exact internal-key order & rank tie-breaking.
+const CompactionMergeSelector = struct {
+    const linear_threshold: usize = 4;
+
+    use_heap: bool = false,
+    stack_buf: [64]usize = undefined,
+    heap_owned: ?[]usize = null,
+    heap_len: usize = 0,
+
+    fn init(allocator: Allocator, inputs: []const CompactionInputIter) Allocator.Error!CompactionMergeSelector {
+        var self = CompactionMergeSelector{};
+        if (inputs.len <= linear_threshold) return self;
+
+        self.use_heap = true;
+        const buf: []usize = if (inputs.len <= self.stack_buf.len)
+            self.stack_buf[0..inputs.len]
+        else blk: {
+            const owned = try allocator.alloc(usize, inputs.len);
+            self.heap_owned = owned;
+            break :blk owned;
+        };
+
+        var len: usize = 0;
+        for (inputs, 0..) |inp, i| {
+            if (inp.current != null) {
+                buf[len] = i;
+                len += 1;
+            }
+        }
+        self.heap_len = len;
+
+        // Floyd O(K) bottom-up heapify
+        var i: usize = len / 2;
+        while (i > 0) {
+            i -= 1;
+            siftDown(buf[0..len], inputs, i);
+        }
+        return self;
+    }
+
+    fn deinit(self: *CompactionMergeSelector, allocator: Allocator) void {
+        if (self.heap_owned) |owned| {
+            allocator.free(owned);
+            self.heap_owned = null;
+        }
+    }
+
+    inline fn heapSlice(self: *CompactionMergeSelector) []usize {
+        return if (self.heap_owned) |owned| owned[0..self.heap_len] else self.stack_buf[0..self.heap_len];
+    }
+
+    fn peekSmallest(self: *CompactionMergeSelector, inputs: []const CompactionInputIter) ?usize {
+        if (!self.use_heap) return pickSmallestInput(inputs);
+        if (self.heap_len == 0) return null;
+        return self.heapSlice()[0];
+    }
+
+    fn onAdvanced(self: *CompactionMergeSelector, inputs: []const CompactionInputIter, idx: usize) void {
+        if (!self.use_heap) return;
+        std.debug.assert(self.heap_len > 0 and self.heapSlice()[0] == idx);
+        if (inputs[idx].current != null) {
+            siftDown(self.heapSlice(), inputs, 0);
+        } else {
+            self.heap_len -= 1;
+            if (self.heap_len > 0) {
+                const full = if (self.heap_owned) |owned| owned else self.stack_buf[0..];
+                full[0] = full[self.heap_len];
+                siftDown(full[0..self.heap_len], inputs, 0);
+            }
+        }
+    }
+
+    fn siftDown(heap: []usize, inputs: []const CompactionInputIter, start: usize) void {
+        var i = start;
+        const n = heap.len;
+        while (true) {
+            const left = 2 * i + 1;
+            if (left >= n) break;
+            const right = left + 1;
+            var smallest = left;
+            if (right < n and inputLessThan(inputs, heap[right], heap[left])) {
+                smallest = right;
+            }
+            if (inputLessThan(inputs, heap[smallest], heap[i])) {
+                std.mem.swap(usize, &heap[i], &heap[smallest]);
+                i = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+};
 
 test "Compaction L0 -> L1 merges, deduplicates, drops bottommost tombstones, and throttles via Clock" {
     const testing = std.testing;
@@ -1068,4 +1172,86 @@ test "Compaction retains newly published output SSTables when syncDir fails afte
     const got = try out_r.get("k1", 3, testing.allocator);
     defer got.deinit(testing.allocator);
     try testing.expectEqualStrings("payload", got.found.value);
+}
+
+test "Compaction high-fan-in (> 4 L0 inputs) binary min-heap merges identically with exact rank tie-breaking" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(4044);
+    var clock = io_mod.SimClock.init(1_000_000_000);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    var store = try SegmentStore.init(testing.allocator, sio, "db_heap");
+    defer store.deinit();
+    var manifest = try Manifest.loadOrCreate(testing.allocator, sio, "db_heap");
+    defer manifest.deinit();
+    var readers: std.AutoHashMapUnmanaged(u64, *SstableReader) = .empty;
+    defer {
+        var vit = readers.valueIterator();
+        while (vit.next()) |r| r.*.close();
+        readers.deinit(testing.allocator);
+    }
+    var mvcc = SnapshotRegistry.init(testing.allocator);
+    defer mvcc.deinit();
+
+    // Create 10 overlapping L0 SSTables (> linear_threshold=4) so CompactionMergeSelector uses binary min-heap!
+    for (0..10) |i| {
+        const id = manifest.allocSstId();
+        const path = try store.sstPath(testing.allocator, id);
+        defer testing.allocator.free(path);
+        var b = try SstableBuilder.init(testing.allocator, sio, path, .{});
+        defer b.deinit();
+        const seq: u64 = i + 1;
+        var vbuf: [16]u8 = undefined;
+        const val = try std.fmt.bufPrint(&vbuf, "v-{d}", .{i});
+        // Every SSTable writes overlapping key "k_shared" (highest seq wins) plus unique key "k_u{i}"
+        try b.addEntry(.{ .key = "k_shared", .seq = seq, .kind = .put, .value = val });
+        var kbuf: [16]u8 = undefined;
+        const uk = try std.fmt.bufPrint(&kbuf, "k_u{d:0>2}", .{i});
+        try b.addEntry(.{ .key = uk, .seq = seq, .kind = .put, .value = val });
+        const stats = try b.finish();
+        defer stats.deinit(testing.allocator);
+
+        try readers.put(testing.allocator, id, try SstableReader.open(testing.allocator, sio, path));
+        try manifest.addSstable(.{
+            .id = id,
+            .level = 0,
+            .file_size = stats.file_size,
+            .entry_count = stats.entry_count,
+            .min_seq = stats.min_seq,
+            .max_seq = stats.max_seq,
+            .min_key = try testing.allocator.dupe(u8, stats.min_key),
+            .max_key = try testing.allocator.dupe(u8, stats.max_key),
+        });
+    }
+
+    var throttler = CompactionThrottler{};
+    const cfg = CompactionConfig{
+        .l0_compaction_trigger = 8,
+        .sstable_target_file_bytes = 64 * 1024,
+    };
+
+    const res = try runCompactionStep(testing.allocator, sio, clock.clock(), &store, &manifest, &readers, &mvcc, 10, cfg, &throttler);
+    try testing.expectEqual(CompactionStepStatus.compacted, res.status);
+    try testing.expectEqual(@as(usize, 10), res.input_files);
+    try testing.expectEqual(@as(usize, 0), manifest.levels[0].items.len);
+    try testing.expectEqual(@as(usize, 1), manifest.levels[1].items.len);
+
+    const out_r = readers.get(manifest.levels[1].items[0].id).?;
+    const shared = try out_r.get("k_shared", 10, testing.allocator);
+    defer shared.deinit(testing.allocator);
+    try testing.expect(shared == .found);
+    try testing.expectEqualStrings("v-9", shared.found.value);
+
+    for (0..10) |i| {
+        var kbuf: [16]u8 = undefined;
+        var vbuf: [16]u8 = undefined;
+        const uk = try std.fmt.bufPrint(&kbuf, "k_u{d:0>2}", .{i});
+        const exp = try std.fmt.bufPrint(&vbuf, "v-{d}", .{i});
+        const got_u = try out_r.get(uk, 10, testing.allocator);
+        defer got_u.deinit(testing.allocator);
+        try testing.expect(got_u == .found);
+        try testing.expectEqualStrings(exp, got_u.found.value);
+    }
 }

@@ -102,7 +102,10 @@ pub const KeyMaterial = union(enum) {
 
     pub fn deinit(self: KeyMaterial, allocator: Allocator) void {
         switch (self) {
-            .HS256 => |secret| allocator.free(secret),
+            .HS256 => |secret| {
+                crypto.secureZero(u8, @constCast(secret));
+                allocator.free(secret);
+            },
             .RS256 => |rsa| {
                 allocator.free(rsa.n);
                 allocator.free(rsa.e);
@@ -302,13 +305,19 @@ pub const JwksCache = struct {
     }
 
     /// Loads standard OIDC JWKS JSON `{"keys": [...]}` into the cache.
-    /// Supports `oct` (HS256), `OKP`+`Ed25519` (EdDSA), `EC`+`P-256` (ES256), and `RSA` (RS256).
+    /// Hardened per RFC 7517 / RFC 7518 / RFC 8725:
+    /// - Rejects symmetric `"oct"` keys from remote JWKS (only asymmetric `OKP`/`EC`/`RSA` allowed).
+    /// - Skips keys with `"use"` present and `!= "sig"` (e.g. `"enc"` encryption keys).
+    /// - Rejects `"alg":"none"`, skips unsupported algorithms (e.g. `RS384`, `PS256`, `ES384`),
+    ///   and enforces strict `kty`/`alg` pairing (`RSA`↔`RS256`, `EC`+`P-256`↔`ES256`, `OKP`+`Ed25519`↔`EdDSA`).
+    /// - Requires `>= 2048`-bit RSA moduli.
     pub fn loadFromJwksJson(
         self: *JwksCache,
         jwks_json: []const u8,
         now_ns: i64,
         ttl_ns: ?i64,
     ) JwtError!usize {
+        @setRuntimeSafety(true);
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, jwks_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidJson,
@@ -329,25 +338,32 @@ pub const JwksCache = struct {
             if (kid_val != .string or kid_val.string.len == 0) continue;
             const kid = kid_val.string;
 
+            // RFC 7517 §4.2: skip non-signature keys (e.g. "use": "enc").
+            if (obj.get("use")) |use_val| {
+                if (use_val != .string or !std.mem.eql(u8, use_val.string, "sig")) continue;
+            }
+
             const kty_val = obj.get("kty") orelse continue;
             if (kty_val != .string) continue;
             const kty = kty_val.string;
 
+            // Never import symmetric shared secrets ("oct") from remote JWKS.
+            if (std.mem.eql(u8, kty, "oct")) return error.InvalidKeyMaterial;
+
+            var alg_opt: ?Algorithm = null;
             if (obj.get("alg")) |alg_val| {
                 if (alg_val != .string) return error.InvalidKeyMaterial;
-                _ = try Algorithm.fromString(alg_val.string);
+                alg_opt = Algorithm.fromString(alg_val.string) catch |err| switch (err) {
+                    error.AlgNoneRejected => return error.AlgNoneRejected,
+                    error.UnsupportedAlgorithm => continue,
+                    else => return err,
+                };
             }
 
-            if (std.mem.eql(u8, kty, "oct")) {
-                if (obj.get("alg")) |a| {
-                    if (!std.mem.eql(u8, a.string, "HS256")) continue;
+            if (std.mem.eql(u8, kty, "OKP")) {
+                if (alg_opt) |a| {
+                    if (a != .EdDSA) return error.AlgorithmMismatch;
                 }
-                const k_str = getJsonString(obj, "k") orelse return error.InvalidKeyMaterial;
-                const secret = try decodeBase64UrlAlloc(self.allocator, k_str);
-                defer self.allocator.free(secret);
-                try self.putKey(kid, .{ .HS256 = secret }, expires_at);
-                loaded += 1;
-            } else if (std.mem.eql(u8, kty, "OKP")) {
                 const crv = getJsonString(obj, "crv") orelse return error.InvalidKeyMaterial;
                 if (!std.mem.eql(u8, crv, "Ed25519")) continue;
                 const x_str = getJsonString(obj, "x") orelse return error.InvalidKeyMaterial;
@@ -357,6 +373,9 @@ pub const JwksCache = struct {
                 try self.putKey(kid, .{ .EdDSA = x_bytes[0..32].* }, expires_at);
                 loaded += 1;
             } else if (std.mem.eql(u8, kty, "EC")) {
+                if (alg_opt) |a| {
+                    if (a != .ES256) return error.AlgorithmMismatch;
+                }
                 const crv = getJsonString(obj, "crv") orelse return error.InvalidKeyMaterial;
                 if (!std.mem.eql(u8, crv, "P-256")) continue;
                 const x_str = getJsonString(obj, "x") orelse return error.InvalidKeyMaterial;
@@ -373,8 +392,8 @@ pub const JwksCache = struct {
                 try self.putKey(kid, .{ .ES256 = &sec1 }, expires_at);
                 loaded += 1;
             } else if (std.mem.eql(u8, kty, "RSA")) {
-                if (obj.get("alg")) |a| {
-                    if (!std.mem.eql(u8, a.string, "RS256")) continue;
+                if (alg_opt) |a| {
+                    if (a != .RS256) return error.AlgorithmMismatch;
                 }
                 const n_str = getJsonString(obj, "n") orelse return error.InvalidKeyMaterial;
                 const e_str = getJsonString(obj, "e") orelse return error.InvalidKeyMaterial;
@@ -384,7 +403,8 @@ pub const JwksCache = struct {
                 defer self.allocator.free(e_bytes);
                 const n_trimmed = trimLeadingZeros(n_bytes);
                 const e_trimmed = trimLeadingZeros(e_bytes);
-                if (n_trimmed.len == 0 or e_trimmed.len == 0) return error.InvalidKeyMaterial;
+                // RFC 7518 §3.3: enforce >= 2048-bit RSA modulus (256..512 bytes).
+                if (n_trimmed.len < 256 or n_trimmed.len > 512 or e_trimmed.len == 0) return error.InvalidKeyMaterial;
                 try self.putKey(kid, .{ .RS256 = .{ .n = n_trimmed, .e = e_trimmed } }, expires_at);
                 loaded += 1;
             }
@@ -414,6 +434,7 @@ pub const JwtValidator = struct {
         clock: Clock,
         security_version: u64,
     ) JwtError!AuthContext {
+        @setRuntimeSafety(true);
         const dot1 = std.mem.findScalar(u8, token, '.') orelse return error.MalformedToken;
         const rest = token[dot1 + 1 ..];
         const dot2_rel = std.mem.findScalar(u8, rest, '.') orelse return error.MalformedToken;
@@ -554,6 +575,7 @@ pub fn verifySignature(
     signing_input: []const u8,
     signature: []const u8,
 ) JwtError!void {
+    @setRuntimeSafety(true);
     if (key == .custom) {
         const c = key.custom;
         if (c.alg != alg) return error.AlgorithmMismatch;
@@ -569,6 +591,7 @@ pub fn verifySignature(
             const HmacSha256 = crypto.auth.hmac.sha2.HmacSha256;
             if (signature.len != HmacSha256.mac_length) return error.InvalidSignature;
             var expected: [HmacSha256.mac_length]u8 = undefined;
+            defer crypto.secureZero(u8, &expected);
             HmacSha256.create(&expected, signing_input, key.HS256);
             if (!crypto.timing_safe.eql([HmacSha256.mac_length]u8, expected, signature[0..HmacSha256.mac_length].*)) {
                 return error.InvalidSignature;
@@ -595,11 +618,12 @@ pub fn verifySignature(
             const rsa = crypto.Certificate.rsa;
             const n = trimLeadingZeros(key.RS256.n);
             const e = trimLeadingZeros(key.RS256.e);
-            if (n.len == 0 or e.len == 0) return error.InvalidKeyMaterial;
+            // RFC 7518 §3.3: enforce >= 2048-bit RSA modulus (rejects 1024-bit and smaller keys).
+            if (n.len < 256 or e.len == 0) return error.InvalidKeyMaterial;
 
             const public_key = rsa.PublicKey.fromBytes(e, n) catch return error.InvalidKeyMaterial;
             switch (signature.len) {
-                inline 128, 256, 384, 512 => |modulus_len| {
+                inline 256, 384, 512 => |modulus_len| {
                     if (n.len > modulus_len or n.len + 1 < modulus_len) {
                         return error.InvalidSignature;
                     }
@@ -628,6 +652,7 @@ pub fn encodeBase64UrlAlloc(allocator: Allocator, bytes: []const u8) Allocator.E
 
 /// Decodes unpadded base64url into an owned slice.
 pub fn decodeBase64UrlAlloc(allocator: Allocator, encoded: []const u8) (Allocator.Error || error{InvalidBase64})![]u8 {
+    @setRuntimeSafety(true);
     const codec = std.base64.url_safe_no_pad;
     const size = codec.Decoder.calcSizeForSlice(encoded) catch return error.InvalidBase64;
     const out = try allocator.alloc(u8, size);
@@ -702,6 +727,7 @@ fn jsonNumericToI64(val: std.json.Value) JwtError!i64 {
 }
 
 fn jsonValueToModelValue(allocator: Allocator, jv: std.json.Value) JwtError!Value {
+    @setRuntimeSafety(true);
     return switch (jv) {
         .null => .null,
         .bool => |b| .{ .boolean = b },

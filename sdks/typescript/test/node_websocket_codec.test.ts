@@ -163,7 +163,8 @@ test("Wire codec: all Value types, Int64 boundaries, UTF-8 multibyte/emojis, and
     assert.equal(decoded, tc.expected);
   }
 
-  // Strings: empty, short ASCII (<=48), long ASCII (>48), multibyte UTF-8, emojis, ASCII prefix + UTF-8 suffix
+  // Strings: empty, short ASCII (<=48), long ASCII (>48), multibyte UTF-8, emojis,
+  // leading U+FEFF (BOM), combining marks, supplementary plane, ASCII prefix + UTF-8 suffix
   const strings = [
     "",
     "a",
@@ -174,6 +175,12 @@ test("Wire codec: all Value types, Int64 boundaries, UTF-8 multibyte/emojis, and
     "café",
     "日本語テスト",
     "🚀🔥👨‍👩‍👧‍👦",
+    "\uFEFF",
+    "\uFEFFleading-bom",
+    "\uFEFF🚀bom-emoji",
+    "e\u0301",
+    "a\u0300\u0323",
+    "𝄞-supplementary",
     "prefix_ascii_12345_héllo_🌍_end",
   ];
   for (const s of strings) {
@@ -187,11 +194,19 @@ test("Wire codec: all Value types, Int64 boundaries, UTF-8 multibyte/emojis, and
     assert.equal(decodeValue(Buffer.from(enc)), s);
   }
 
+  // Leading U+FEFF in object keys and values MUST round-trip byte-for-byte
+  const bomDoc = { "\uFEFFkey": "\uFEFFval", emoji: "👩🏽‍💻", combining: "e\u0301" };
+  assert.deepEqual(decodeValue(encodeValue(bomDoc)), bomDoc);
+
   // Invalid UTF-8 MUST throw (strict fatal: true preserved on ASCII fast-path fallback)
   const badUtf8Short = new Uint8Array([ValueTag.STRING, 3, 0, 0, 0, 0x61, 0xff, 0x62]);
   assert.throws(() => decodeValue(badUtf8Short), TypeError);
   const badUtf8Trunc = new Uint8Array([ValueTag.STRING, 2, 0, 0, 0, 0xc3, 0x28]);
   assert.throws(() => decodeValue(badUtf8Trunc), TypeError);
+  const badUtf8Overlong = new Uint8Array([ValueTag.STRING, 2, 0, 0, 0, 0xc0, 0xaf]);
+  assert.throws(() => decodeValue(badUtf8Overlong), TypeError);
+  const badUtf8Surrogate = new Uint8Array([ValueTag.STRING, 3, 0, 0, 0, 0xed, 0xa0, 0x80]);
+  assert.throws(() => decodeValue(badUtf8Surrogate), TypeError);
 
   // Complex document covering all Value types + UTF-8 vs UTF-16 key ordering
   const rawBuf = new Uint8Array([10, 20, 30, 40, 50]);
@@ -370,15 +385,24 @@ test("decodeQueryResp interning cache & decodeExactGetPayload parity", () => {
 // --- 2. Shared coarse timeout sweep & fast nextMutationId ---
 
 test("ZdbClient: shared timeout sweep times out pending RPCs and fast nextMutationId is unique", async () => {
-  // Fast nextMutationId uniqueness across calls and across restarts with identical clientId
+  // Fast nextMutationId uniqueness across calls and across restarts with identical clientId,
+  // plus unpredictable per-mutation random entropy (observing one ID cannot predict the next)
   const cA = new ZdbClient({ url: "ws://127.0.0.1:1/ws", clientId: "same-device" });
   const cB = new ZdbClient({ url: "ws://127.0.0.1:1/ws", clientId: "same-device" });
   const seen = new Set<string>();
-  for (let i = 0; i < 500; i++) {
-    seen.add(cA.nextMutationId());
-    seen.add(cB.nextMutationId());
+  const entropySuffixes = new Set<string>();
+  for (let i = 0; i < 600; i++) {
+    const idA = cA.nextMutationId();
+    const idB = cB.nextMutationId();
+    seen.add(idA);
+    seen.add(idB);
+    const partsA = idA.split("-");
+    const suffixA = partsA[partsA.length - 1];
+    assert.match(suffixA, /^[0-9a-f]{16}$/);
+    entropySuffixes.add(suffixA);
   }
-  assert.equal(seen.size, 1000);
+  assert.equal(seen.size, 1200);
+  assert.equal(entropySuffixes.size, 600);
 
   // Local RFC 6455 server that drops requests when `silent = true` and echoes PONG when `silent = false`
   let silent = true;

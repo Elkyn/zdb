@@ -1474,15 +1474,30 @@ test "PartitionMigrator live migration + delta tail + partition split preserve g
     defer ghost.deinit(testing.allocator);
     try testing.expectEqual(model.ErrorCode.record_deleted, ghost.err);
 
+    const doc2 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "likes", .value = .{ .int64 = 20 } },
+    });
+    defer doc2.deinit(testing.allocator);
     const replay = try pe2.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "seed-2",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p2"),
+        .payload = doc2,
+    }, null);
+    defer replay.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 2), replay.ok.revision);
+
+    // Conflicting reuse of `seed-2` with a different payload must be rejected
+    const conflict_replay = try pe2.mutate(.{
         .client_id = "c1",
         .mutation_id = "seed-2",
         .op = .set,
         .path = try Path.parse("/orgs/acme/posts/p2"),
         .payload = doc4,
     }, null);
-    defer replay.deinit(testing.allocator);
-    try testing.expectEqual(@as(u64, 2), replay.ok.revision);
+    defer conflict_replay.deinit(testing.allocator);
+    try testing.expectEqual(model.ErrorCode.invalid_argument, conflict_replay.err);
 
     // Now test Split from pe2 -> pe_a, pe_b via PartitionMigrator.splitPartition
     var router = PartitionRouter.init(testing.allocator);

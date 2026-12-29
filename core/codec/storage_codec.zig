@@ -782,6 +782,10 @@ pub fn encodeReceiptValue(allocator: Allocator, receipt: MutationReceipt) Alloca
             try buf.append(allocator, @backingInt(ValueTag.absent));
         },
     };
+    if (receipt.request_hash) |rh| {
+        try buf.append(allocator, 0x01);
+        try buf.appendSlice(allocator, &rh);
+    }
     return buf.toOwnedSlice(allocator);
 }
 
@@ -792,11 +796,22 @@ pub fn decodeReceiptValue(allocator: Allocator, encoded: []const u8) StorageCode
     const raw_status = try readU16Be(encoded, &pos);
     const status = std.enums.fromInt(ErrorCode, raw_status) orelse return error.InvalidEncoding;
     const res = try decodePayloadValue(encoded, &pos, allocator);
+    errdefer res.deinit(allocator);
+    var req_hash: ?[32]u8 = null;
+    if (pos < encoded.len) {
+        if (encoded.len - pos == 33 and encoded[pos] == 0x01) {
+            req_hash = encoded[pos + 1 .. pos + 33][0..32].*;
+            pos += 33;
+        } else {
+            return error.InvalidEncoding;
+        }
+    }
     return .{
         .revision = rev,
         .generation = gen,
         .status = status,
         .result = res,
+        .request_hash = req_hash,
     };
 }
 

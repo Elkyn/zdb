@@ -84,8 +84,10 @@ pub fn handleAdminSecurity(
         .delete_schema_rule,
         .run_gc,
         .trigger_backup,
+        .get_schema,
+        .simulate_rls,
         => true,
-        .get_schema, .json_query, .json_mutate, .simulate_rls => false,
+        .json_query, .json_mutate => false,
     };
 
     if (requires_admin) {

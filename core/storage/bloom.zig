@@ -43,31 +43,44 @@ pub const BloomFilter = struct {
         self.* = .{};
     }
 
+    inline fn hashPair(key: []const u8) struct { h1: u32, h2: u32 } {
+        const h = std.hash.Wyhash.hash(0x243f6a8885a308d3, key);
+        const h1: u32 = @truncate(h);
+        const h2: u32 = @as(u32, @truncate(h >> 32)) | 1;
+        return .{ .h1 = h1, .h2 = h2 };
+    }
+
+    inline fn fastRange32(hash_val: u32, bound: u32) usize {
+        return @intCast((@as(u64, hash_val) * @as(u64, bound)) >> 32);
+    }
+
     pub fn add(self: *BloomFilter, key: []const u8) void {
         if (self.bit_count == 0 or self.num_hashes == 0) return;
-        const h1 = std.hash.Wyhash.hash(0x243f6a8885a308d3, key);
-        const h2 = std.hash.Wyhash.hash(0x9e3779b97f4a7c15, key) | 1;
-        const m: u64 = self.bit_count;
+        const hp = hashPair(key);
+        const m = self.bit_count;
+        var acc: u32 = hp.h1;
 
         var i: u8 = 0;
         while (i < self.num_hashes) : (i += 1) {
-            const bit_pos: usize = @intCast((h1 +% @as(u64, i) *% h2) % m);
+            const bit_pos = fastRange32(acc, m);
             self.bits[bit_pos >> 6] |= (@as(u64, 1) << @as(u6, @intCast(bit_pos & 63)));
+            acc +%= hp.h2;
         }
     }
 
     pub fn mayContain(self: *const BloomFilter, key: []const u8) bool {
         if (self.bit_count == 0 or self.num_hashes == 0) return false;
-        const h1 = std.hash.Wyhash.hash(0x243f6a8885a308d3, key);
-        const h2 = std.hash.Wyhash.hash(0x9e3779b97f4a7c15, key) | 1;
-        const m: u64 = self.bit_count;
+        const hp = hashPair(key);
+        const m = self.bit_count;
+        var acc: u32 = hp.h1;
 
         var i: u8 = 0;
         while (i < self.num_hashes) : (i += 1) {
-            const bit_pos: usize = @intCast((h1 +% @as(u64, i) *% h2) % m);
+            const bit_pos = fastRange32(acc, m);
             if ((self.bits[bit_pos >> 6] & (@as(u64, 1) << @as(u6, @intCast(bit_pos & 63)))) == 0) {
                 return false;
             }
+            acc +%= hp.h2;
         }
         return true;
     }

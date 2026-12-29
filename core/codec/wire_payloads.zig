@@ -21,6 +21,7 @@ const PartitionEngine = partition_engine.PartitionEngine;
 
 /// Guards wire-decoded array/list counts against malformed length prefixes and OOM DoS.
 pub fn checkDecodeCount(input: []const u8, pos: usize, count: u32, min_bytes_per_elem: usize) !void {
+    @setRuntimeSafety(true);
     if (count > wire.max_decode_elements) return error.InvalidEncoding;
     const remaining = input.len -| pos;
     const needed = std.math.mul(usize, count, min_bytes_per_elem) catch return error.UnexpectedEof;
@@ -63,6 +64,7 @@ pub const DecodedQueryPayload = struct {
 };
 
 pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQueryPayload {
+    @setRuntimeSafety(true);
     var budget = wire.DecodeBudget{};
     var pos: usize = 0;
     const raw_path = try wire.readBytesDup(input, &pos, allocator);
@@ -280,6 +282,7 @@ pub fn decodeOptionalSubscribeQuerySpec(
     input: []const u8,
     pos: *usize,
 ) !?DecodedSubscribeQuerySpec {
+    @setRuntimeSafety(true);
     if (pos.* >= input.len) return null;
     const has_spec = input[pos.*] != 0;
     pos.* += 1;
@@ -466,6 +469,7 @@ pub fn encodeWireChangeEvent(buf: *std.ArrayList(u8), allocator: Allocator, ev: 
 }
 
 pub fn decodeMutationEnvelope(allocator: Allocator, input: []const u8) !MutationEnvelope {
+    @setRuntimeSafety(true);
     var pos: usize = 0;
     const cid = try wire.readBytesDup(input, &pos, allocator);
     errdefer allocator.free(cid);
@@ -532,6 +536,7 @@ pub const DecodedTxReq = struct {
 };
 
 pub fn decodeTxReq(allocator: Allocator, input: []const u8) !DecodedTxReq {
+    @setRuntimeSafety(true);
     var budget = wire.DecodeBudget{};
     var pos: usize = 0;
     const cid = try wire.readBytesDup(input, &pos, allocator);

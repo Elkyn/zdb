@@ -94,7 +94,7 @@ export interface DecodedFrame {
 }
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder("utf-8", { fatal: true });
+const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const hasNodeBuffer = typeof Buffer !== "undefined" && typeof Buffer.isBuffer === "function";
 const EMPTY_BYTES = new Uint8Array(0);
 const REUSABLE_WRITER_MAX_RETAIN = 64 * 1024;

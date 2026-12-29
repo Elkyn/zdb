@@ -262,6 +262,7 @@ pub const ServerConfig = struct {
     pub const ValidationError = error{
         UnsafeDevBind,
         MetricsAuthRequiresJwtVerifier,
+        WeakJwtSecret,
     };
 
     pub fn validate(self: *const ServerConfig) ValidationError!void {
@@ -273,6 +274,9 @@ pub const ServerConfig = struct {
         {
             return error.MetricsAuthRequiresJwtVerifier;
         }
+        if (!self.allow_anonymous_dev and self.jwt_hs256_secret.len > 0 and self.jwt_hs256_secret.len < 32) {
+            return error.WeakJwtSecret;
+        }
     }
 
     pub const ParseError = Allocator.Error || error{
@@ -283,6 +287,7 @@ pub const ServerConfig = struct {
         InvalidNumber,
         InvalidBool,
         InvalidLogFormat,
+        SecretFileReadFailed,
     };
 
     pub const ConfigError = ParseError || ValidationError;
@@ -469,6 +474,9 @@ pub const ServerConfig = struct {
         if (env.get("ZDB_ARCHIVE_SIGNING_KEY")) |v| {
             try replaceString(cfg.allocator, &cfg.archive_signing_key, v);
         }
+        if (env.get("ZDB_ARCHIVE_SIGNING_KEY_FILE")) |v| {
+            try replaceStringFromSecretFile(cfg.allocator, &cfg.archive_signing_key, v, .env, "ZDB_ARCHIVE_SIGNING_KEY_FILE", diag);
+        }
         if (env.get("ZDB_ARCHIVE_BEARER_TOKEN")) |v| {
             try replaceString(cfg.allocator, &cfg.archive_bearer_token, v);
         }
@@ -499,6 +507,9 @@ pub const ServerConfig = struct {
         if (env.get("ZDB_JWT_HS256_SECRET")) |v| {
             try replaceString(cfg.allocator, &cfg.jwt_hs256_secret, v);
         }
+        if (env.get("ZDB_JWT_HS256_SECRET_FILE")) |v| {
+            try replaceStringFromSecretFile(cfg.allocator, &cfg.jwt_hs256_secret, v, .env, "ZDB_JWT_HS256_SECRET_FILE", diag);
+        }
         if (env.get("ZDB_CLUSTER_SECRET")) |v| {
             try replaceString(cfg.allocator, &cfg.cluster_secret, v);
         }
@@ -508,11 +519,17 @@ pub const ServerConfig = struct {
         if (env.get("ZDB_GATEWAY_SECRET")) |v| {
             try replaceString(cfg.allocator, &cfg.gateway_secret, v);
         }
+        if (env.get("ZDB_GATEWAY_SECRET_FILE")) |v| {
+            try replaceStringFromSecretFile(cfg.allocator, &cfg.gateway_secret, v, .env, "ZDB_GATEWAY_SECRET_FILE", diag);
+        }
         if (env.get("ZDB_GATEWAY_SECRET_PREV")) |v| {
             try replaceString(cfg.allocator, &cfg.gateway_secret_prev, v);
         }
         if (env.get("ZDB_RAFT_SECRET")) |v| {
             try replaceString(cfg.allocator, &cfg.raft_secret, v);
+        }
+        if (env.get("ZDB_RAFT_SECRET_FILE")) |v| {
+            try replaceStringFromSecretFile(cfg.allocator, &cfg.raft_secret, v, .env, "ZDB_RAFT_SECRET_FILE", diag);
         }
         if (env.get("ZDB_RAFT_SECRET_PREV")) |v| {
             try replaceString(cfg.allocator, &cfg.raft_secret_prev, v);
@@ -683,6 +700,8 @@ pub const ServerConfig = struct {
                 if (val.len > 0) try replaceString(cfg.allocator, &cfg.archive_bucket, val);
             } else if (std.mem.eql(u8, key, "archive-signing-key")) {
                 try replaceString(cfg.allocator, &cfg.archive_signing_key, val);
+            } else if (std.mem.eql(u8, key, "archive-signing-key-file")) {
+                try replaceStringFromSecretFile(cfg.allocator, &cfg.archive_signing_key, val, .flag, "--archive-signing-key-file", diag);
             } else if (std.mem.eql(u8, key, "archive-bearer-token")) {
                 try replaceString(cfg.allocator, &cfg.archive_bearer_token, val);
             } else if (std.mem.eql(u8, key, "archive-access-key-id")) {
@@ -703,16 +722,22 @@ pub const ServerConfig = struct {
                 try replaceString(cfg.allocator, &cfg.jwt_audience, val);
             } else if (std.mem.eql(u8, key, "jwt-hs256-secret")) {
                 try replaceString(cfg.allocator, &cfg.jwt_hs256_secret, val);
+            } else if (std.mem.eql(u8, key, "jwt-hs256-secret-file")) {
+                try replaceStringFromSecretFile(cfg.allocator, &cfg.jwt_hs256_secret, val, .flag, "--jwt-hs256-secret-file", diag);
             } else if (std.mem.eql(u8, key, "cluster-secret")) {
                 try replaceString(cfg.allocator, &cfg.cluster_secret, val);
             } else if (std.mem.eql(u8, key, "cluster-secret-prev")) {
                 try replaceString(cfg.allocator, &cfg.cluster_secret_prev, val);
             } else if (std.mem.eql(u8, key, "gateway-secret")) {
                 try replaceString(cfg.allocator, &cfg.gateway_secret, val);
+            } else if (std.mem.eql(u8, key, "gateway-secret-file")) {
+                try replaceStringFromSecretFile(cfg.allocator, &cfg.gateway_secret, val, .flag, "--gateway-secret-file", diag);
             } else if (std.mem.eql(u8, key, "gateway-secret-prev")) {
                 try replaceString(cfg.allocator, &cfg.gateway_secret_prev, val);
             } else if (std.mem.eql(u8, key, "raft-secret")) {
                 try replaceString(cfg.allocator, &cfg.raft_secret, val);
+            } else if (std.mem.eql(u8, key, "raft-secret-file")) {
+                try replaceStringFromSecretFile(cfg.allocator, &cfg.raft_secret, val, .flag, "--raft-secret-file", diag);
             } else if (std.mem.eql(u8, key, "raft-secret-prev")) {
                 try replaceString(cfg.allocator, &cfg.raft_secret_prev, val);
             } else if (std.mem.eql(u8, key, "ws-auth-deadline-ms")) {
@@ -835,6 +860,7 @@ fn isKnownValueFlag(key: []const u8) bool {
         "archive-endpoint",
         "archive-bucket",
         "archive-signing-key",
+        "archive-signing-key-file",
         "archive-bearer-token",
         "archive-access-key-id",
         "archive-secret-access-key",
@@ -845,11 +871,14 @@ fn isKnownValueFlag(key: []const u8) bool {
         "jwt-issuer",
         "jwt-audience",
         "jwt-hs256-secret",
+        "jwt-hs256-secret-file",
         "cluster-secret",
         "cluster-secret-prev",
         "gateway-secret",
+        "gateway-secret-file",
         "gateway-secret-prev",
         "raft-secret",
+        "raft-secret-file",
         "raft-secret-prev",
         "ws-auth-deadline-ms",
         "raft-groups",
@@ -943,8 +972,57 @@ fn parseBoolChecked(
 
 fn replaceString(allocator: Allocator, slot: *[]u8, val: []const u8) Allocator.Error!void {
     const dup = try allocator.dupe(u8, val);
+    if (slot.*.len > 0) std.crypto.secureZero(u8, slot.*);
     allocator.free(slot.*);
     slot.* = dup;
+}
+
+const max_secret_file_bytes: usize = 64 * 1024;
+
+fn replaceStringFromSecretFile(
+    allocator: Allocator,
+    slot: *[]u8,
+    path: []const u8,
+    source: enum { flag, env },
+    name: []const u8,
+    diag: ?*ParseDiagnostic,
+) ServerConfig.ParseError!void {
+    if (path.len == 0) {
+        ServerConfig.recordDiag(diag, if (source == .env) .env else .flag, name, path, "secret file path must not be empty");
+        return error.SecretFileReadFailed;
+    }
+    var st_io = std.Io.Threaded.init_single_threaded;
+    const io = st_io.io();
+    const f = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch {
+        ServerConfig.recordDiag(diag, if (source == .env) .env else .flag, name, path, "failed to open secret file");
+        return error.SecretFileReadFailed;
+    };
+    defer f.close(io);
+    const sz = f.length(io) catch {
+        ServerConfig.recordDiag(diag, if (source == .env) .env else .flag, name, path, "failed to stat secret file");
+        return error.SecretFileReadFailed;
+    };
+    if (sz > max_secret_file_bytes) {
+        ServerConfig.recordDiag(diag, if (source == .env) .env else .flag, name, path, "secret file exceeds 64 KiB limit");
+        return error.SecretFileReadFailed;
+    }
+    const buf = try allocator.alloc(u8, @intCast(sz));
+    defer {
+        if (buf.len > 0) std.crypto.secureZero(u8, buf);
+        allocator.free(buf);
+    }
+    if (buf.len > 0) {
+        const n = f.readPositionalAll(io, buf, 0) catch {
+            ServerConfig.recordDiag(diag, if (source == .env) .env else .flag, name, path, "failed to read secret file");
+            return error.SecretFileReadFailed;
+        };
+        if (n != buf.len) {
+            ServerConfig.recordDiag(diag, if (source == .env) .env else .flag, name, path, "short read on secret file");
+            return error.SecretFileReadFailed;
+        }
+    }
+    const trimmed = std.mem.trimEnd(u8, buf, "\r\n");
+    try replaceString(allocator, slot, trimmed);
 }
 
 fn replaceList(allocator: Allocator, slot: *[][]u8, csv: []const u8) Allocator.Error!void {
@@ -1153,7 +1231,7 @@ test "ServerConfig ZDB_HTTP_ADDR overrides invalid PORT, fail-closed InvalidBool
         try testing.expectError(error.MetricsAuthRequiresJwtVerifier, cfg.validate());
     }
     {
-        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{ "--metrics-require-auth", "--jwt-hs256-secret=test-secret-key" }, null);
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{ "--metrics-require-auth", "--jwt-hs256-secret=test-secret-key-at-least-32-bytes" }, null);
         defer cfg.deinit();
         try cfg.validate();
     }
@@ -1161,5 +1239,49 @@ test "ServerConfig ZDB_HTTP_ADDR overrides invalid PORT, fail-closed InvalidBool
         var cfg = try ServerConfig.parseSlice(testing.allocator, &.{ "--metrics-require-auth", "--allow-anonymous-dev" }, null);
         defer cfg.deinit();
         try cfg.validate();
+    }
+    // 5. Weak HS256 secret (<32 bytes) fails closed unless allow_anonymous_dev is enabled
+    {
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{"--jwt-hs256-secret=too-short-secret"}, null);
+        defer cfg.deinit();
+        try testing.expectError(error.WeakJwtSecret, cfg.validate());
+    }
+    // 6. Secret file flags load and trim trailing newlines
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const dir_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+        defer testing.allocator.free(dir_path);
+
+        const files = [_]struct { name: []const u8, body: []const u8 }{
+            .{ .name = "jwt.sec", .body = "jwt-file-secret-0123456789abcdef01234567\r\n" },
+            .{ .name = "gw.sec", .body = "gw-file-secret-0123456789abcdef012345678\n" },
+            .{ .name = "raft.sec", .body = "raft-file-secret-0123456789abcdef0123456\n\n" },
+            .{ .name = "arch.sec", .body = "archive-sign-key-0123456789abcdef\r\n" },
+        };
+        for (files) |f| {
+            const fp = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ dir_path, f.name });
+            defer testing.allocator.free(fp);
+            const fh = try std.Io.Dir.cwd().createFile(testing.io, fp, .{ .truncate = true });
+            defer fh.close(testing.io);
+            try fh.writePositionalAll(testing.io, f.body, 0);
+        }
+
+        const p_jwt = try std.fmt.allocPrint(testing.allocator, "--jwt-hs256-secret-file={s}/jwt.sec", .{dir_path});
+        defer testing.allocator.free(p_jwt);
+        const p_gw = try std.fmt.allocPrint(testing.allocator, "--gateway-secret-file={s}/gw.sec", .{dir_path});
+        defer testing.allocator.free(p_gw);
+        const p_raft = try std.fmt.allocPrint(testing.allocator, "--raft-secret-file={s}/raft.sec", .{dir_path});
+        defer testing.allocator.free(p_raft);
+        const p_arch = try std.fmt.allocPrint(testing.allocator, "--archive-signing-key-file={s}/arch.sec", .{dir_path});
+        defer testing.allocator.free(p_arch);
+
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{ p_jwt, p_gw, p_raft, p_arch }, null);
+        defer cfg.deinit();
+        try cfg.validate();
+        try testing.expectEqualStrings("jwt-file-secret-0123456789abcdef01234567", cfg.jwt_hs256_secret);
+        try testing.expectEqualStrings("gw-file-secret-0123456789abcdef012345678", cfg.gateway_secret);
+        try testing.expectEqualStrings("raft-file-secret-0123456789abcdef0123456", cfg.raft_secret);
+        try testing.expectEqualStrings("archive-sign-key-0123456789abcdef", cfg.archive_signing_key);
     }
 }

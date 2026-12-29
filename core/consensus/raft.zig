@@ -1145,13 +1145,15 @@ pub const RaftNode = struct {
         defer dec.deinit();
         switch (dec.cmd) {
             .mutate => |m| {
+                var scoped_buf: [partition.Receipts.scoped_client_id_len]u8 = undefined;
+                const rcpt_client_id = partition.Receipts.scopedClientId(&scoped_buf, m.env.client_id, m.auth);
                 if (m.env.op == .tx) {
                     const tx = m.env.tx orelse return null;
                     return partition.Receipts.lookup(
                         self.allocator,
                         self.pe.lsm,
                         tx.partition_id,
-                        m.env.client_id,
+                        rcpt_client_id,
                         m.env.mutation_id,
                         null,
                     ) catch null;
@@ -1162,19 +1164,21 @@ pub const RaftNode = struct {
                     self.allocator,
                     self.pe.lsm,
                     resolved.partition_id,
-                    m.env.client_id,
+                    rcpt_client_id,
                     m.env.mutation_id,
                     null,
                 ) catch null;
             },
             .delete_subtree => |d| {
+                var scoped_buf: [partition.Receipts.scoped_client_id_len]u8 = undefined;
+                const rcpt_client_id = partition.Receipts.scopedClientId(&scoped_buf, d.client_id, d.auth);
                 const resolved = self.pe.boundaries.resolve(self.allocator, d.prefix_path) catch return null;
                 defer resolved.deinit(self.allocator);
                 return partition.Receipts.lookup(
                     self.allocator,
                     self.pe.lsm,
                     resolved.partition_id,
-                    d.client_id,
+                    rcpt_client_id,
                     d.mutation_id,
                     null,
                 ) catch null;

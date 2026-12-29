@@ -87,7 +87,10 @@ pub const ZdbHandle = struct {
         var jwt_issuer: ?[]u8 = null;
         var jwt_audience: ?[]u8 = null;
         errdefer {
-            if (jwt_secret) |s| abi_alloc.free(s);
+            if (jwt_secret) |s| {
+                std.crypto.secureZero(u8, s);
+                abi_alloc.free(s);
+            }
             if (jwt_issuer) |s| abi_alloc.free(s);
             if (jwt_audience) |s| abi_alloc.free(s);
         }
@@ -205,7 +208,10 @@ pub const ZdbHandle = struct {
         self.lsm.close();
         self.storage_io.deinit();
         self.base_dir.close(io);
-        if (self.jwt_secret_owned) |s| abi_alloc.free(s);
+        if (self.jwt_secret_owned) |s| {
+            std.crypto.secureZero(u8, s);
+            abi_alloc.free(s);
+        }
         if (self.jwt_issuer_owned) |s| abi_alloc.free(s);
         if (self.jwt_audience_owned) |s| abi_alloc.free(s);
         abi_alloc.destroy(self);
@@ -362,38 +368,40 @@ pub const ZdbHandle = struct {
         const epoch = self.partition_engine.databaseEpoch();
 
         if (dec.exact_get) {
-            const val = self.partition_engine.get(dec.ast.collection_path, auth, null) catch |err| switch (err) {
+            const snap = self.partition_engine.openSnapshot() catch |err| {
+                return .{ .status = .internal_error, .frame = encodeErrFrame(hdr.request_id, .internal_error, @errorName(err), "") };
+            };
+            defer self.partition_engine.releaseSnapshot(snap);
+
+            const gm = self.partition_engine.getWithMetadata(abi_alloc, dec.ast.collection_path, auth, snap.seq) catch |err| switch (err) {
                 error.PermissionDenied => return .{ .status = .permission_denied, .frame = encodeErrFrame(hdr.request_id, .permission_denied, "permission denied", "") },
                 error.NoMatchingBoundary => return .{ .status = .invalid_path, .frame = encodeErrFrame(hdr.request_id, .invalid_path, "no matching boundary", "") },
                 else => return .{ .status = .internal_error, .frame = encodeErrFrame(hdr.request_id, .internal_error, @errorName(err), "") },
             };
-            defer val.deinit(abi_alloc);
+            defer gm.deinit(abi_alloc);
 
-            const env_opt = self.partition_engine.getEnvelope(dec.ast.collection_path, null) catch null;
-            defer if (env_opt) |e| e.deinit(abi_alloc);
-
-            const resolved = self.boundaries.resolve(abi_alloc, dec.ast.collection_path) catch null;
-            defer if (resolved) |r| r.deinit(abi_alloc);
-
-            const pid: []const u8 = if (resolved) |r| r.partition_id else "";
-            const snap_rev = if (pid.len > 0) (self.partition_engine.currentRevision(pid, null) catch 0) else 0;
+            const snap_rev = self.partition_engine.currentRevision(gm.partition_id, snap.seq) catch |err| {
+                return .{ .status = .internal_error, .frame = encodeErrFrame(hdr.request_id, .internal_error, @errorName(err), "") };
+            };
 
             var items_buf: [1]RecordEnvelope = undefined;
             var items_len: usize = 0;
-            if (val != .absent) {
+            if (gm.found) {
                 items_buf[0] = .{
-                    .partition_id = pid,
+                    .partition_id = gm.partition_id,
                     .path = dec.ast.collection_path,
-                    .revision = if (env_opt) |e| e.revision else snap_rev,
-                    .generation = if (env_opt) |e| e.generation else 1,
+                    .revision = gm.revision,
+                    .generation = gm.generation,
                     .deleted = false,
-                    .payload = val,
+                    .payload = gm.value,
                 };
                 items_len = 1;
             }
 
-            const refs = if (items_len == 1 and dec.ast.include_refs.len > 0 and val == .object)
-                (query.RefResolver.resolveIncludedRefs(abi_alloc, &self.partition_engine, items_buf[0..1], dec.ast.include_refs, auth, null) catch return .{ .status = .internal_error, .frame = null })
+            const refs = if (items_len == 1 and dec.ast.include_refs.len > 0 and gm.value == .object)
+                (query.RefResolver.resolveIncludedRefs(abi_alloc, &self.partition_engine, items_buf[0..1], dec.ast.include_refs, auth, snap.seq) catch |err| {
+                    return .{ .status = .internal_error, .frame = encodeErrFrame(hdr.request_id, .internal_error, @errorName(err), "") };
+                })
             else
                 (abi_alloc.alloc(query.RefResult, 0) catch return .{ .status = .internal_error, .frame = null });
             defer query.RefResolver.freeResults(abi_alloc, refs);

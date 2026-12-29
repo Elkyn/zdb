@@ -709,7 +709,10 @@ test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup
     try testing.expectEqual(@as(u64, 2), rest_rt.partition_engine.databaseEpoch());
     try testing.expectEqual(@as(u64, 2), try rest_rt.partition_engine.readMetaU64("orgs", "database_epoch", 0, null));
 
-    const resync_out = try rest_rt.class_a.subscribe(
+    try rest_rt.realtime_engine.registerConnection(1, "default");
+    defer rest_rt.realtime_engine.unsubscribeConnection(1);
+    const resync_out = try rest_rt.realtime_engine.subscribeClassA(
+        1,
         try model.Path.parse("/orgs/acme/posts"),
         .direct_collection,
         null,
@@ -773,7 +776,7 @@ test "Gateway & Core enforce admin privileges on admin_index_req and admin_backu
     const core_rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core_node.bound_rpc_port});
     defer testing.allocator.free(core_rpc_ep);
 
-    const hmac_secret = "test-admin-auth-secret-key-256b";
+    const hmac_secret = "test-admin-auth-secret-key-256bit";
     var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
         "--mode=gateway",
         "--listen=127.0.0.1:0",
@@ -841,7 +844,7 @@ test "Gateway & Core enforce admin privileges on admin_index_req and admin_backu
         defer s.close(testing.io);
         const http_req = try std.fmt.allocPrint(
             testing.allocator,
-            "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
             .{ alice_jwt, backup_frame.len, backup_frame },
         );
         defer testing.allocator.free(http_req);
@@ -885,7 +888,7 @@ test "Gateway & Core enforce admin privileges on admin_index_req and admin_backu
         defer s.close(testing.io);
         const http_req = try std.fmt.allocPrint(
             testing.allocator,
-            "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
             .{ admin_jwt, backup_frame.len, backup_frame },
         );
         defer testing.allocator.free(http_req);
@@ -913,14 +916,14 @@ test "GatewayServer loads JWKS from file:// jwks_url and enforces backpressure F
     const jwks_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/jwks.json", .{&tmp.sub_path});
     defer testing.allocator.free(jwks_path);
 
-    // Encode HS256 secret as JWK oct key and write to jwks.json
-    const secret = "test-jwks-file-hs256-secret-key";
+    // Generate Ed25519 JWK public key and write to jwks.json
+    const ed_kp = std.crypto.sign.Ed25519.KeyPair.generate(testing.io);
     var b64_buf: [128]u8 = undefined;
-    const k_b64 = std.base64.url_safe_no_pad.Encoder.encode(&b64_buf, secret);
+    const x_b64 = std.base64.url_safe_no_pad.Encoder.encode(&b64_buf, &ed_kp.public_key.bytes);
     const jwks_json = try std.fmt.allocPrint(
         testing.allocator,
-        "{{\"keys\":[{{\"kty\":\"oct\",\"alg\":\"HS256\",\"kid\":\"jwks-k1\",\"k\":\"{s}\"}}]}}",
-        .{k_b64},
+        "{{\"keys\":[{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"kid\":\"jwks-k1\",\"x\":\"{s}\"}}]}}",
+        .{x_b64},
     );
     defer testing.allocator.free(jwks_json);
     {
@@ -1004,10 +1007,10 @@ test "GatewayServer loads JWKS from file:// jwks_url and enforces backpressure F
     defer testing.allocator.free(claims);
     const jwt = try security.signCompactJwt(
         testing.allocator,
-        \\{"alg":"HS256","typ":"JWT","kid":"jwks-k1"}
+        \\{"alg":"EdDSA","typ":"JWT","kid":"jwks-k1"}
     ,
         claims,
-        .{ .HS256 = secret },
+        .{ .EdDSA = ed_kp },
     );
     defer testing.allocator.free(jwt);
 
@@ -1295,13 +1298,13 @@ fn postGatewayRpcWithBearer(
     const http_req = if (bearer) |tok|
         try std.fmt.allocPrint(
             allocator,
-            "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
             .{ tok, frame.len, frame },
         )
     else
         try std.fmt.allocPrint(
             allocator,
-            "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
             .{ frame.len, frame },
         );
     defer allocator.free(http_req);

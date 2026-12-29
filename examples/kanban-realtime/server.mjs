@@ -123,6 +123,39 @@ function loadStrippedTs(absPath, rewriteSdkImports = false) {
 const CSP_HEADER =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
+function isAllowedLoopbackHost(hostHeader) {
+  if (typeof hostHeader !== "string" || hostHeader.length === 0) return false;
+  const normalized = hostHeader.trim().toLowerCase();
+  if (
+    normalized === `127.0.0.1:${webPort}` ||
+    normalized === `localhost:${webPort}` ||
+    normalized === `[::1]:${webPort}`
+  ) {
+    return true;
+  }
+  if (webPort === 80 && (normalized === "127.0.0.1" || normalized === "localhost" || normalized === "[::1]")) {
+    return true;
+  }
+  return false;
+}
+
+function isAllowedLoopbackOrigin(originHeader) {
+  if (typeof originHeader !== "string" || originHeader.length === 0) return false;
+  let parsed;
+  try {
+    parsed = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const host = parsed.hostname.toLowerCase();
+  if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]") {
+    return false;
+  }
+  const originPort = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+  return originPort === webPort;
+}
+
 function sendStatic(res, status, contentType, body) {
   res.writeHead(status, {
     "Content-Type": contentType,
@@ -135,7 +168,13 @@ function sendStatic(res, status, contentType, body) {
 
 const webSrv = http.createServer(async (req, res) => {
   try {
-    const reqUrl = new URL(req.url || "/", `http://${req.headers.host || `127.0.0.1:${webPort}`}`);
+    // Reject non-loopback Host headers on all HTTP requests to defeat DNS rebinding.
+    if (!isAllowedLoopbackHost(req.headers.host)) {
+      sendStatic(res, 403, "text/plain; charset=utf-8", "Forbidden: non-loopback Host");
+      return;
+    }
+
+    const reqUrl = new URL(req.url || "/", `http://${req.headers.host}`);
     const pathname = reqUrl.pathname;
 
     if (pathname === "/" || pathname === "/index.html") {
@@ -174,24 +213,41 @@ const webSrv = http.createServer(async (req, res) => {
     // Reverse-proxy ZDB Studio & health/metrics endpoints to zdb-server
     if (
       pathname === "/studio" ||
+      pathname === "/studio.js" ||
+      pathname === "/studio.css" ||
       pathname.startsWith("/studio/") ||
       pathname === "/readyz" ||
       pathname === "/healthz" ||
       pathname === "/metrics" ||
       pathname.startsWith("/admin/")
     ) {
+      if (pathname.startsWith("/admin/") && req.headers.origin !== undefined) {
+        if (!isAllowedLoopbackOrigin(String(req.headers.origin))) {
+          sendStatic(res, 403, "text/plain; charset=utf-8", "Forbidden: non-loopback Origin");
+          return;
+        }
+      }
       const chunks = [];
       for await (const c of req) chunks.push(c);
       const body = chunks.length ? Buffer.concat(chunks) : undefined;
+      const fwdHeaders = {};
+      if (req.headers["content-type"]) fwdHeaders["Content-Type"] = String(req.headers["content-type"]);
+      if (req.headers["authorization"]) fwdHeaders["Authorization"] = String(req.headers["authorization"]);
+      if (req.headers["x-zdb-studio"]) fwdHeaders["X-ZDB-Studio"] = String(req.headers["x-zdb-studio"]);
       const upstream = await fetch(`${zdbOrigin}${reqUrl.pathname}${reqUrl.search}`, {
         method: req.method,
-        headers: req.headers["content-type"] ? { "Content-Type": String(req.headers["content-type"]) } : undefined,
+        headers: Object.keys(fwdHeaders).length > 0 ? fwdHeaders : undefined,
         body: req.method === "GET" || req.method === "HEAD" ? undefined : body,
       });
       const buf = Buffer.from(await upstream.arrayBuffer());
-      res.writeHead(upstream.status, {
+      const respHeaders = {
         "Content-Type": upstream.headers.get("content-type") || "application/octet-stream",
-      });
+      };
+      const upstreamCsp = upstream.headers.get("content-security-policy");
+      if (upstreamCsp) respHeaders["Content-Security-Policy"] = upstreamCsp;
+      const upstreamNoSniff = upstream.headers.get("x-content-type-options");
+      if (upstreamNoSniff) respHeaders["X-Content-Type-Options"] = upstreamNoSniff;
+      res.writeHead(upstream.status, respHeaders);
       res.end(buf);
       return;
     }
@@ -208,7 +264,15 @@ const webSrv = http.createServer(async (req, res) => {
 
 // Native TCP WebSocket upgrade proxy for /ws -> zdb-server:/ws
 webSrv.on("upgrade", (req, clientSocket, head) => {
-  const reqUrl = new URL(req.url || "/", `http://${req.headers.host || `127.0.0.1:${webPort}`}`);
+  if (
+    !isAllowedLoopbackHost(req.headers.host) ||
+    (req.headers.origin !== undefined && !isAllowedLoopbackOrigin(String(req.headers.origin)))
+  ) {
+    clientSocket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    clientSocket.destroy();
+    return;
+  }
+  const reqUrl = new URL(req.url || "/", `http://${req.headers.host}`);
   if (reqUrl.pathname !== "/ws") {
     clientSocket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
     clientSocket.destroy();

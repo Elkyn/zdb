@@ -415,16 +415,27 @@ test "Receipts, ChangeJournal retention floor, OCC phantom conflicts, and bounde
         .payload = .{ .int64 = 10 },
     }, null)).deinit(testing.allocator);
 
-    // Idempotent replay of m1
+    // Exact idempotent replay of m1 returns cached receipt
     const replay = try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m1",
+        .op = .set,
+        .path = try model.Path.parse("/orgs/acme/posts/p1/likes"),
+        .payload = .{ .int64 = 10 },
+    }, null);
+    defer replay.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 1), replay.ok.revision);
+
+    // Conflicting reuse of m1 with a different payload is rejected
+    const replay_conflict = try pe.mutate(.{
         .client_id = "c1",
         .mutation_id = "m1",
         .op = .set,
         .path = try model.Path.parse("/orgs/acme/posts/p1/likes"),
         .payload = .{ .int64 = 999 },
     }, null);
-    defer replay.deinit(testing.allocator);
-    try testing.expectEqual(@as(u64, 1), replay.ok.revision);
+    defer replay_conflict.deinit(testing.allocator);
+    try testing.expectEqual(model.ErrorCode.invalid_argument, replay_conflict.err);
 
     // Cross-partition TX rejected
     const cross = try pe.mutate(.{

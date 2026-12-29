@@ -1022,9 +1022,12 @@ internal struct ByteReader {
         let len = Int(rawLen)
         try chargeBytes(len + 16)
         let start = data.startIndex + pos
-        let bytes = data.subdata(in: start..<(start + len))
+        let end = start + len
         pos += len
-        guard let s = String(data: bytes, encoding: .utf8) else {
+        if len == 0 {
+            return ""
+        }
+        guard let s = String(bytes: data[start..<end], encoding: .utf8) else {
             throw ZdbError(code: .invalidArgument, message: "Invalid UTF-8 string in wire payload")
         }
         return s

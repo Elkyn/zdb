@@ -92,21 +92,46 @@
 <tr><td style="text-align:left"><code>ZDB_JWKS_URL</code></td><td style="text-align:left"><code>--jwks-url &lt;url|path&gt;</code></td><td style="text-align:left"><em>(empty)</em></td><td style="text-align:left">OIDC JWKS endpoint (<code>https://...</code>, loopback <code>http://127.0.0.1:...</code>, <code>file://...</code>, or local file path). Remote non-loopback <code>http://</code> is rejected; HTTP redirects are not followed.</td></tr>
 <tr><td style="text-align:left"><code>ZDB_JWT_ISSUER</code></td><td style="text-align:left"><code>--jwt-issuer &lt;iss&gt;</code></td><td style="text-align:left"><em>(empty)</em></td><td style="text-align:left">Exact expected JWT <code>iss</code> claim string (watch trailing slashes, e.g., Auth0).</td></tr>
 <tr><td style="text-align:left"><code>ZDB_JWT_AUDIENCE</code></td><td style="text-align:left"><code>--jwt-audience &lt;aud&gt;</code></td><td style="text-align:left"><em>(empty)</em></td><td style="text-align:left">Expected JWT <code>aud</code> claim (matches either a single string or an element in an <code>aud</code> string array per RFC 7519 §4.1.3).</td></tr>
-<tr><td style="text-align:left"><code>ZDB_JWT_HS256_SECRET</code></td><td style="text-align:left"><code>--jwt-hs256-secret &lt;secret&gt;</code></td><td style="text-align:left"><em>(empty)</em></td><td style="text-align:left">Static HS256 shared secret (registered as default <code>kid: &quot;default&quot;</code>). Can be used standalone or alongside <code>ZDB_JWKS_URL</code>.</td></tr>
+<tr><td style="text-align:left"><code>ZDB_JWT_HS256_SECRET</code></td><td style="text-align:left"><code>--jwt-hs256-secret &lt;secret&gt;</code> / <code>--jwt-hs256-secret-file &lt;path&gt;</code></td><td style="text-align:left"><em>(empty)</em></td><td style="text-align:left">Static HS256 shared secret (registered as default <code>kid: &quot;default&quot;</code>). Must be <strong>&gt;= 32 bytes</strong> in production (RFC 7518 §3.2). Prefer <code>--jwt-hs256-secret-file</code> or env var over inline CLI flag.</td></tr>
+<tr><td style="text-align:left"><code>ZDB_METRICS_REQUIRE_AUTH</code></td><td style="text-align:left"><code>--metrics-require-auth</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left">Require a verified monitoring (<code>role: &quot;metrics&quot;</code>) or admin bearer JWT on <code>GET /metrics</code>. <strong>Fails closed</strong> at startup (<code>MetricsAuthRequiresJwtVerifier</code>) if enabled without a configured JWT verifier (outside <code>--allow-anonymous-dev</code>). In <code>gateway</code> mode, <code>/metrics</code> enforces monitoring/admin auth whenever a JWT verifier is configured and anonymous dev mode is disabled.</td></tr>
 <tr><td style="text-align:left"><code>ZDB_WS_AUTH_DEADLINE_MS</code></td><td style="text-align:left"><code>--ws-auth-deadline-ms &lt;ms&gt;</code></td><td style="text-align:left"><code>5000</code></td><td style="text-align:left">Maximum time a newly connected WebSocket has to send <code>AuthReq</code> before disconnect.</td></tr>
 <tr><td style="text-align:left"><code>ZDB_ALLOW_ANONYMOUS_DEV</code></td><td style="text-align:left"><code>--allow-anonymous-dev</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left">Dev-only anonymous bypass (<code>true</code> under <code>--dev</code>). Refuses to start on non-loopback addresses unless <code>--unsafe-dev-bind</code> is explicitly passed.</td></tr>
 </tbody>
 </table>
 </div>
 
-<h3 id="key-verification-rls-rules-to-keep-in-mind">Key Verification &amp; RLS Rules to Keep in Mind</h3>
+<h3 id="production-jwt-key-policy-rfc-7518-jwks-hygiene-admin-claim-semantics">Production JWT Key Policy (RFC 7518), JWKS Hygiene &amp; Admin-Claim Semantics</h3>
 
 <ul>
-<li><strong>Supported JWK types</strong> (<code>core/security/jwt.zig</code>): <code>RSA</code> (<code>RS256</code>, 1024–4096 bit), <code>EC</code> (<code>P-256</code> / <code>ES256</code>), <code>OKP</code> (<code>Ed25519</code> / <code>EdDSA</code>), and <code>oct</code> (<code>HS256</code>).
+<li><strong>RFC 7518 Minimum Key Strengths &amp; Strict <code>kty</code>/<code>alg</code> Pairing</strong> (<code>core/security/jwt.zig</code>):
+<ul>
+<li><strong><code>HS256</code> (<code>kty: &quot;oct&quot;</code>)</strong>: Static/local shared secret must be <strong><code>&gt;= 32 bytes</code></strong> (256 bits) in production per RFC 7518 §3.2.
 </li>
-<li><strong>JWKS Caching &amp; Rotation</strong> (<code>server/jwks_fetcher.zig</code>): Cached for <strong>5 minutes</strong> (<code>default_ttl_ns</code>). On an unknown or expired <code>kid</code>, ZDB automatically refreshes the JWKS endpoint (rate-limited by a <strong>10-second</strong> anti-DoS cooldown, <strong>10s</strong> HTTP timeout, <strong>256 KiB</strong> max payload).
+<li><strong><code>RS256</code> (<code>kty: &quot;RSA&quot;</code>)</strong>: RSA modulus must be <strong><code>&gt;= 2048 bits</code></strong> (2048–4096 bit) per RFC 7518 §3.3; weak <code>&lt; 2048</code>-bit keys are rejected.
 </li>
-<li><strong>Admin Privilege Check</strong> (<code>core/security/jwt.zig</code>, <code>isAdminClaims</code>): Admin endpoints (<code>/admin/rls</code>, <code>/admin/memberships</code>, <code>/admin/boundaries</code>, <code>/admin/schema</code>, <code>/admin/raft/compact</code>, and <code>AdminIndexReq</code> / <code>client.ensureIndex</code>) authorize callers whose verified JWT has top-level <code>role == &quot;admin&quot;</code> (string) <strong>or</strong> <code>admin == true</code> (boolean).
+<li><strong><code>ES256</code> (<code>kty: &quot;EC&quot;</code>, <code>crv: &quot;P-256&quot;</code>)</strong> and <strong><code>EdDSA</code> (<code>kty: &quot;OKP&quot;</code>, <code>crv: &quot;Ed25519&quot;</code>)</strong>: Curve and key byte lengths are strictly verified.
+</li>
+<li><strong>Strict <code>kty</code>/<code>alg</code> pairing</strong>: Every token&#39;s JWS header <code>alg</code> must match the resolved key&#39;s exact <code>KeyMaterial</code> algorithm (<code>RSA</code>↔<code>RS256</code>, <code>EC</code>/<code>P-256</code>↔<code>ES256</code>, <code>OKP</code>/<code>Ed25519</code>↔<code>EdDSA</code>, <code>oct</code>↔<code>HS256</code>). <code>alg: &quot;none&quot;</code>, unknown algorithms, and unsupported <code>crit</code> header extensions are unconditionally rejected.
+</li>
+</ul>
+</li>
+<li><strong>Remote JWKS Security Policy</strong> (<code>server/jwks_fetcher.zig</code>):
+<ul>
+<li>Remote <code>https://</code> JWKS endpoints accept <strong>asymmetric signing keys only</strong> (<code>RSA</code>, <code>EC</code>, <code>OKP</code> with <code>use: &quot;sig&quot;</code> or omitted <code>use</code>). Symmetric <code>kty: &quot;oct&quot;</code> keys and encryption keys (<code>use: &quot;enc&quot;</code>) from remote JWKS are rejected to prevent algorithm/key-confusion attacks.
+</li>
+<li>Cached for <strong>5 minutes</strong> (<code>default_ttl_ns</code>). On an unknown or expired <code>kid</code>, ZDB automatically refreshes the JWKS endpoint (rate-limited by a <strong>10-second</strong> anti-DoS cooldown, <strong>10s</strong> HTTP timeout, <strong>256 KiB</strong> max payload, no HTTP redirects).
+</li>
+</ul>
+</li>
+<li><strong>Admin-Claim Semantics (<code>isAdminClaims</code> in <code>core/security/jwt.zig</code>)</strong>:
+<ul>
+<li>Canonical across Single-Node, Core, CoreRPC, Gateway, and C-ABI: <code>isAdminClaims(auth)</code> returns <code>true</code> <strong>only</strong> when <code>auth.authenticated == true</code> AND the verified JWT payload contains top-level <code>role == &quot;admin&quot;</code> (exact string) <strong>or</strong> <code>admin == true</code> (boolean).
+</li>
+<li>Required for all privileged admin endpoints (<code>requires_admin = true</code>): <code>GET /admin/schema</code>, <code>POST /admin/rls/simulate</code>, <code>POST /admin/boundaries</code>, <code>POST|DELETE /admin/index</code>, <code>POST /admin/rls</code>, <code>POST|DELETE /admin/memberships</code>, <code>POST|DELETE /admin/schema/rules</code>, <code>POST /admin/gc</code>, <code>POST /admin/backup</code>, <code>POST /admin/restore</code>, <code>POST /admin/raft/compact</code>, and <code>AdminIndexReq</code> / <code>client.ensureIndex</code>.
+</li>
+<li>Monitoring endpoints (<code>GET /metrics</code> when protected, and detailed Gateway <code>GET /readyz</code>) use <code>isMetricsAuthorized(auth)</code>, which accepts <code>isAdminClaims(auth)</code> <strong>or</strong> top-level <code>role == &quot;metrics&quot;</code>.
+</li>
+</ul>
 </li>
 <li><strong>Strict CEL V1 RLS Syntax</strong> (<code>core/security/rls_parser.zig</code>):
 <ul>
@@ -431,9 +456,14 @@ export ZDB_JWT_AUDIENCE=&quot;zdb&quot;
 
 <p>For internal microservices, CI pipelines, or local development with real JWT + RLS enforcement (without <code>--dev</code> anonymous bypass):</p>
 
+<div class="callout emerald" role="note">
+  <p style="margin:0 0 6px"><strong>Important</strong></p>
+  <p><strong><code>zdb dev-token</code> defaults to <code>role: &quot;admin&quot;</code></strong>: Running <code>node cli/zdb.mjs dev-token</code> without flags mints a token for <code>--sub alice --role admin</code> (which satisfies <code>isAdminClaims</code> for <code>/admin/*</code> endpoints) using <code>ZDB_JWT_HS256_SECRET</code> (or the local dev fallback secret when unset). Always pass <code>--role member</code> (or another non-admin role) when testing regular user RLS restrictions, and never reuse the fallback dev secret outside localhost.</p>
+</div>
+
 <div class="code-wrap">
   <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code># 1. Start zdb-server with a static HS256 secret (&gt;= 32 random bytes in production)
+  <pre><code># 1. Start zdb-server with a static HS256 secret (&gt;= 32 random bytes, read from env or --jwt-hs256-secret-file)
 export ZDB_JWT_HS256_SECRET=&quot;dev-local-hs256-secret-key-at-least-32-bytes&quot;
 export ZDB_JWT_ISSUER=&quot;https://auth.local&quot;
 export ZDB_JWT_AUDIENCE=&quot;zdb&quot;
@@ -443,9 +473,8 @@ export ZDB_JWT_AUDIENCE=&quot;zdb&quot;
 
 <div class="code-wrap">
   <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code># 2. Mint a local HS256 JWT via the ZDB CLI `dev-token` command
+  <pre><code># 2. Mint a local admin HS256 JWT via the ZDB CLI `dev-token` command (reads ZDB_JWT_HS256_SECRET from env)
 export ZDB_TOKEN=&quot;$(node cli/zdb.mjs dev-token \
-  --secret &quot;$ZDB_JWT_HS256_SECRET&quot; \
   --sub admin_1 \
   --role admin \
   --iss https://auth.local \
@@ -453,7 +482,15 @@ export ZDB_TOKEN=&quot;$(node cli/zdb.mjs dev-token \
   --ttl 3600)&quot;
 
 # 3. Apply declarative indexes, RLS policies, and memberships using ZDB_TOKEN
-node cli/zdb.mjs apply -f zdb.json</code></pre>
+node cli/zdb.mjs apply -f zdb.json
+
+# 4. Mint a non-admin user token to verify RLS isolation (explicitly override default admin role)
+export USER_TOKEN=&quot;$(node cli/zdb.mjs dev-token \
+  --sub bob \
+  --role member \
+  --iss https://auth.local \
+  --aud zdb \
+  --ttl 3600)&quot;</code></pre>
 </div>
 
 <h4 id="zero-dependency-node-js-hs256-minting-snippet-backend-custom-issuer">Zero-Dependency Node.js HS256 Minting Snippet (Backend / Custom Issuer)</h4>
@@ -524,7 +561,7 @@ export function signZdbHs256Token({ secret, sub, iss, aud, role = &quot;member&q
     <aside class="docs-toc" aria-label="On this page">
       <div class="docs-toc-title">On this page</div>
       <a href="#1-zdb-auth-configuration-reference" class="active">1. ZDB Auth Configuration Reference</a>
-      <a href="#key-verification-rls-rules-to-keep-in-mind" style="padding-left:20px;font-size:0.78rem">Key Verification &amp; RLS Rules to Keep in Mind</a>
+      <a href="#production-jwt-key-policy-rfc-7518-jwks-hygiene-admin-claim-semantics" style="padding-left:20px;font-size:0.78rem">Production JWT Key Policy (RFC 7518), JWKS Hygiene &amp; Admin-Claim Semantics</a>
       <a href="#2-clerk">2. Clerk</a>
       <a href="#server-environment" style="padding-left:20px;font-size:0.78rem">Server Environment</a>
       <a href="#clerk-jwt-template-zdb" style="padding-left:20px;font-size:0.78rem">Clerk JWT Template (zdb)</a>

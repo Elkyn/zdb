@@ -1414,17 +1414,29 @@ pub const PartitionEngine = struct {
 
         const part_id = resolved.partition_id;
 
+        var scoped_cid_buf: [Receipts.scoped_client_id_len]u8 = undefined;
+        const rcpt_client_id = Receipts.scopedClientId(&scoped_cid_buf, client_id, auth);
+        const req_hash = Receipts.computeDeleteSubtreeHash(prefix_path);
+
         const rcheck = try Receipts.checkIdempotencyOrExpired(
             self.allocator,
             self.lsm,
             part_id,
-            client_id,
+            rcpt_client_id,
             mutation_id,
             base_revision,
             null,
         );
         switch (rcheck) {
-            .hit => |receipt| return .{ .ok = receipt },
+            .hit => |receipt| {
+                if (receipt.request_hash) |stored_hash| {
+                    if (!std.mem.eql(u8, &stored_hash, &req_hash)) {
+                        receipt.deinit(self.allocator);
+                        return .{ .err = .invalid_argument };
+                    }
+                }
+                return .{ .ok = receipt };
+            },
             .expired => return .{ .err = .receipt_expired },
             .miss => {},
         }
@@ -1542,8 +1554,9 @@ pub const PartitionEngine = struct {
             .generation = last_gen,
             .status = .ok,
             .result = .absent,
+            .request_hash = req_hash,
         };
-        try Receipts.putToBatch(self.allocator, &wb, part_id, client_id, mutation_id, receipt);
+        try Receipts.putToBatch(self.allocator, &wb, part_id, rcpt_client_id, mutation_id, receipt);
         try writeMetaU64ToBatch(self.allocator, &wb, part_id, journal_mod.next_revision_meta_key, new_rev + 1);
         try writeMetaU64ToBatch(self.allocator, &wb, part_id, journal_mod.next_tx_id_meta_key, tx_id + 1);
         try writeRevTsToBatch(self.allocator, &wb, part_id, new_rev, self.clock.nowNs());
@@ -1948,18 +1961,30 @@ pub const PartitionEngine = struct {
 
         const part_id = resolved.partition_id;
 
-        // 1. Idempotency receipt & GC floor check
+        var scoped_cid_buf: [Receipts.scoped_client_id_len]u8 = undefined;
+        const rcpt_client_id = Receipts.scopedClientId(&scoped_cid_buf, env.client_id, auth);
+        const req_hash = Receipts.computeMutationHash(env);
+
+        // 1. Idempotency receipt & GC floor check (principal-scoped + request fingerprint verified)
         const rcheck = try Receipts.checkIdempotencyOrExpired(
             self.allocator,
             self.lsm,
             part_id,
-            env.client_id,
+            rcpt_client_id,
             env.mutation_id,
             env.base_revision,
             null,
         );
         switch (rcheck) {
-            .hit => |receipt| return .{ .ok = receipt },
+            .hit => |receipt| {
+                if (receipt.request_hash) |stored_hash| {
+                    if (!std.mem.eql(u8, &stored_hash, &req_hash)) {
+                        receipt.deinit(self.allocator);
+                        return .{ .err = .invalid_argument };
+                    }
+                }
+                return .{ .ok = receipt };
+            },
             .expired => return .{ .err = .receipt_expired },
             .miss => {},
         }
@@ -2013,10 +2038,11 @@ pub const PartitionEngine = struct {
                     .generation = gen,
                     .status = .ok,
                     .result = .absent,
+                    .request_hash = req_hash,
                 };
                 try self.commitBatch(
                     part_id,
-                    env.client_id,
+                    rcpt_client_id,
                     env.mutation_id,
                     new_rev,
                     tx_id,
@@ -2050,18 +2076,30 @@ pub const PartitionEngine = struct {
         }
         const part_id = tx.partition_id;
 
-        // 1. Idempotency & GC floor
+        var scoped_cid_buf: [Receipts.scoped_client_id_len]u8 = undefined;
+        const rcpt_client_id = Receipts.scopedClientId(&scoped_cid_buf, env.client_id, auth);
+        const req_hash = Receipts.computeMutationHash(env);
+
+        // 1. Idempotency & GC floor (principal-scoped + request fingerprint verified)
         const rcheck = try Receipts.checkIdempotencyOrExpired(
             self.allocator,
             self.lsm,
             part_id,
-            env.client_id,
+            rcpt_client_id,
             env.mutation_id,
             env.base_revision,
             null,
         );
         switch (rcheck) {
-            .hit => |receipt| return .{ .ok = receipt },
+            .hit => |receipt| {
+                if (receipt.request_hash) |stored_hash| {
+                    if (!std.mem.eql(u8, &stored_hash, &req_hash)) {
+                        receipt.deinit(self.allocator);
+                        return .{ .err = .invalid_argument };
+                    }
+                }
+                return .{ .ok = receipt };
+            },
             .expired => return .{ .err = .receipt_expired },
             .miss => {},
         }
@@ -2133,10 +2171,11 @@ pub const PartitionEngine = struct {
             .generation = last_gen,
             .status = .ok,
             .result = .absent,
+            .request_hash = req_hash,
         };
         try self.commitBatch(
             part_id,
-            env.client_id,
+            rcpt_client_id,
             env.mutation_id,
             new_rev,
             tx_id,
@@ -3687,4 +3726,129 @@ test "PartitionEngine rejects merged subpath payloads exceeding storage_codec.ma
     const got_patch = try pe.getWithMetadata(alloc, try Path.parse("/orgs/acme/posts/p_patch"), null, null);
     defer got_patch.deinit(alloc);
     try testing.expect(got_patch.found);
+}
+
+test "Empty tx rejection, cross-user idempotency receipt isolation, and request fingerprint conflict detection" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var rng = io_mod.Rng.init(9911);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(alloc, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try LsmEngine.open(alloc, sim_io.storageIO(), clock.clock(), "pe_idempotency_sec", .{});
+    defer lsm.close();
+
+    var boundaries = try BoundaryRegistry.initDefault(alloc, 8);
+    defer boundaries.deinit();
+    var schemas = SchemaRegistry.init(alloc);
+    defer schemas.deinit();
+    var rls = RlsEngine.init(alloc);
+    defer rls.deinit();
+
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "record.owner == auth.uid",
+        .can_create = "newRecord.owner == auth.uid",
+        .can_update = "record.owner == auth.uid && newRecord.owner == auth.uid",
+        .can_delete = "record.owner == auth.uid",
+    });
+
+    var pe = try PartitionEngine.init(alloc, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    const empty_claims = try model.buildCanonicalObject(alloc, &.{});
+    defer empty_claims.deinit(alloc);
+    const alice = AuthContext{ .uid = "alice", .claims = empty_claims, .authenticated = true };
+    const mallory = AuthContext{ .uid = "mallory", .claims = empty_claims, .authenticated = true };
+
+    // (a) Empty transaction (`op == .tx`, `ops.len == 0`) MUST be rejected with `.invalid_argument`
+    {
+        const empty_tx_res = try pe.mutate(.{
+            .client_id = "shared-cid",
+            .mutation_id = "victim-mid",
+            .op = .tx,
+            .path = Path.root,
+            .tx = .{
+                .partition_id = "acme",
+                .ops = &.{},
+            },
+        }, mallory);
+        defer empty_tx_res.deinit(alloc);
+        try testing.expect(empty_tx_res == .err);
+        try testing.expectEqual(ErrorCode.invalid_argument, empty_tx_res.err);
+    }
+
+    // (b) Attacker Mallory writes to her own record using the EXACT `(client_id, mutation_id)`
+    //     that victim Alice will use — MUST NOT poison Alice's mutation!
+    const mallory_doc = try model.buildCanonicalObject(alloc, &.{
+        .{ .key = "owner", .value = .{ .string = "mallory" } },
+        .{ .key = "count", .value = .{ .int64 = 1 } },
+    });
+    defer mallory_doc.deinit(alloc);
+
+    const m_res = try pe.mutate(.{
+        .client_id = "shared-cid",
+        .mutation_id = "victim-mid",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/mallory-post"),
+        .payload = mallory_doc,
+    }, mallory);
+    defer m_res.deinit(alloc);
+    try testing.expect(m_res == .ok);
+    const mallory_rev = m_res.ok.revision;
+
+    const alice_doc = try model.buildCanonicalObject(alloc, &.{
+        .{ .key = "owner", .value = .{ .string = "alice" } },
+        .{ .key = "count", .value = .{ .int64 = 10 } },
+    });
+    defer alice_doc.deinit(alloc);
+
+    const a_res = try pe.mutate(.{
+        .client_id = "shared-cid",
+        .mutation_id = "victim-mid",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/alice-post"),
+        .payload = alice_doc,
+    }, alice);
+    defer a_res.deinit(alloc);
+    try testing.expect(a_res == .ok);
+    // Alice executed her own commit at a NEW revision, NOT Mallory's cached receipt!
+    try testing.expect(a_res.ok.revision > mallory_rev);
+
+    const alice_got = try pe.get(try Path.parse("/orgs/acme/posts/alice-post/count"), alice, null);
+    defer alice_got.deinit(alloc);
+    try testing.expectEqual(@as(i64, 10), alice_got.int64);
+
+    // (c) Same user (Alice) exact retry returns cached `.ok` receipt without double-applying `.increment`,
+    //     while reusing `(client_id, mutation_id)` with a different payload is rejected with `.invalid_argument`!
+    const inc_env = MutationEnvelope{
+        .client_id = "shared-cid",
+        .mutation_id = "alice-inc-1",
+        .op = .increment,
+        .path = try Path.parse("/orgs/acme/posts/alice-post/count"),
+        .payload = .{ .int64 = 5 },
+    };
+    const inc1 = try pe.mutate(inc_env, alice);
+    defer inc1.deinit(alloc);
+    try testing.expect(inc1 == .ok);
+
+    // Exact retry -> cached `.ok` receipt with identical revision, count remains 15 (not 20)
+    const inc_retry = try pe.mutate(inc_env, alice);
+    defer inc_retry.deinit(alloc);
+    try testing.expect(inc_retry == .ok);
+    try testing.expectEqual(inc1.ok.revision, inc_retry.ok.revision);
+
+    const count_after_retry = try pe.get(try Path.parse("/orgs/acme/posts/alice-post/count"), alice, null);
+    defer count_after_retry.deinit(alloc);
+    try testing.expectEqual(@as(i64, 15), count_after_retry.int64);
+
+    // Conflicting reuse of same `(client_id, mutation_id)` with different payload -> `.invalid_argument`
+    var conflict_env = inc_env;
+    conflict_env.payload = .{ .int64 = 999 };
+    const conflict_res = try pe.mutate(conflict_env, alice);
+    defer conflict_res.deinit(alloc);
+    try testing.expect(conflict_res == .err);
+    try testing.expectEqual(ErrorCode.invalid_argument, conflict_res.err);
 }

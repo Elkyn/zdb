@@ -295,6 +295,110 @@ test "JWT RS256 and JWKS JSON loading" {
     try testing.expectError(error.KeyExpired, validator.validate(rsa_jwt, clk, 10));
 }
 
+test "JWKS RFC 7517/7518/8725 hardening: use=enc skip, unsupported alg skip, oct reject, 1024-bit RSA reject, kty/alg pairing" {
+    const std = @import("std");
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+
+    var sim_clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    const now_ns = sim_clock.clock().nowNs();
+
+    // Valid 2048-bit RSA modulus from RFC test vector above
+    const valid_rsa_n = "xcJ78-Phhc3FyIm-O5pcqYsFuRUL9FXDRRKvTwAC-WAr8jFriW5X0EiTZ9v6M9VWs1PblXdTC-bANbvnEa4spD4i09gbkoao-ubul-fbGLL4FoO-BFQPesO2O_n8L7O0TY0uVW9Z9WxoY9J9NB613cmaRgWEzt7hvbtbQ5wZRXMKtdPV_6lLcyf-QdPIgRA72fY9FfhffrhlWxAa2hZLyIpZOU3ErO-dJNZ1HceFvGq6cOwW6Sg6lk7x03mEhuQH5Lv7uWe3LzgCRLqzcjomIsDq7F3PLWXF6wO85X3YgVyQZViPahekQmWFaUGTA1-vKB3cqROwTJ1ixq39X_DoqQ";
+
+    // 1. Mixed JWKS containing use="enc", RS384, PS256, ES384, RSA-OAEP alongside a valid RS256 key:
+    //    unsupported / encryption keys MUST be skipped while loading the valid RS256 sibling!
+    {
+        const mixed_jwks = try std.fmt.allocPrint(testing.allocator,
+            \\{{
+            \\  "keys": [
+            \\    {{"kty":"RSA","kid":"enc-k","use":"enc","alg":"RSA-OAEP","n":"{s}","e":"AQAB"}},
+            \\    {{"kty":"RSA","kid":"rs384-k","use":"sig","alg":"RS384","n":"{s}","e":"AQAB"}},
+            \\    {{"kty":"RSA","kid":"ps256-k","use":"sig","alg":"PS256","n":"{s}","e":"AQAB"}},
+            \\    {{"kty":"EC","kid":"es384-k","use":"sig","alg":"ES384","crv":"P-384","x":"AA","y":"AA"}},
+            \\    {{"kty":"RSA","kid":"good-rs256","use":"sig","alg":"RS256","n":"{s}","e":"AQAB"}}
+            \\  ]
+            \\}}
+        , .{ valid_rsa_n, valid_rsa_n, valid_rsa_n, valid_rsa_n });
+        defer testing.allocator.free(mixed_jwks);
+
+        var jwks = JwksCache.init(testing.allocator);
+        defer jwks.deinit();
+        const loaded = try jwks.loadFromJwksJson(mixed_jwks, now_ns, null);
+        try testing.expectEqual(@as(usize, 1), loaded);
+        _ = try jwks.getKey("good-rs256", now_ns);
+        try testing.expectError(error.UnknownKeyId, jwks.getKey("enc-k", now_ns));
+        try testing.expectError(error.UnknownKeyId, jwks.getKey("rs384-k", now_ns));
+        try testing.expectError(error.UnknownKeyId, jwks.getKey("ps256-k", now_ns));
+        try testing.expectError(error.UnknownKeyId, jwks.getKey("es384-k", now_ns));
+    }
+
+    // 2. Reject remote symmetric "kty": "oct"
+    {
+        const oct_jwks =
+            \\{"keys":[{"kty":"oct","alg":"HS256","kid":"sym-1","k":"c3VwZXItc2VjcmV0LWtleQ"}]}
+        ;
+        var jwks = JwksCache.init(testing.allocator);
+        defer jwks.deinit();
+        try testing.expectError(error.InvalidKeyMaterial, jwks.loadFromJwksJson(oct_jwks, now_ns, null));
+    }
+
+    // 3. Reject "alg": "none" in JWKS
+    {
+        const none_jwks = try std.fmt.allocPrint(testing.allocator,
+            \\{{"keys":[{{"kty":"RSA","kid":"bad-none","alg":"none","n":"{s}","e":"AQAB"}}]}}
+        , .{valid_rsa_n});
+        defer testing.allocator.free(none_jwks);
+        var jwks = JwksCache.init(testing.allocator);
+        defer jwks.deinit();
+        try testing.expectError(error.AlgNoneRejected, jwks.loadFromJwksJson(none_jwks, now_ns, null));
+    }
+
+    // 4. Reject 1024-bit RSA modulus in BOTH loadFromJwksJson AND verifySignature
+    {
+        const n_1024: [128]u8 = @splat(0xab);
+        const n_1024_b64 = try encodeBase64UrlAlloc(testing.allocator, &n_1024);
+        defer testing.allocator.free(n_1024_b64);
+
+        const weak_rsa_jwks = try std.fmt.allocPrint(testing.allocator,
+            \\{{"keys":[{{"kty":"RSA","kid":"weak-1024","alg":"RS256","n":"{s}","e":"AQAB"}}]}}
+        , .{n_1024_b64});
+        defer testing.allocator.free(weak_rsa_jwks);
+
+        var jwks = JwksCache.init(testing.allocator);
+        defer jwks.deinit();
+        try testing.expectError(error.InvalidKeyMaterial, jwks.loadFromJwksJson(weak_rsa_jwks, now_ns, null));
+
+        const dummy_sig: [128]u8 = @splat(0x11);
+        try testing.expectError(
+            error.InvalidKeyMaterial,
+            verifySignature(.RS256, .{ .RS256 = .{ .n = &n_1024, .e = "\x01\x00\x01" } }, "hdr.pay", &dummy_sig),
+        );
+    }
+
+    // 5. Enforce strict kty/alg pairing (RSA<->RS256, EC<->ES256, OKP<->EdDSA)
+    {
+        var jwks = JwksCache.init(testing.allocator);
+        defer jwks.deinit();
+
+        const rsa_with_es256 = try std.fmt.allocPrint(testing.allocator,
+            \\{{"keys":[{{"kty":"RSA","kid":"bad-pair-1","alg":"ES256","n":"{s}","e":"AQAB"}}]}}
+        , .{valid_rsa_n});
+        defer testing.allocator.free(rsa_with_es256);
+        try testing.expectError(error.AlgorithmMismatch, jwks.loadFromJwksJson(rsa_with_es256, now_ns, null));
+
+        const ec_with_rs256 =
+            \\{"keys":[{"kty":"EC","kid":"bad-pair-2","alg":"RS256","crv":"P-256","x":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","y":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}
+        ;
+        try testing.expectError(error.AlgorithmMismatch, jwks.loadFromJwksJson(ec_with_rs256, now_ns, null));
+
+        const okp_with_rs256 =
+            \\{"keys":[{"kty":"OKP","kid":"bad-pair-3","alg":"RS256","crv":"Ed25519","x":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}
+        ;
+        try testing.expectError(error.AlgorithmMismatch, jwks.loadFromJwksJson(okp_with_rs256, now_ns, null));
+    }
+}
+
 test "RLS CEL V1 compile-time rejection of get(), loops, user functions, multi-hop traversals" {
     const std = @import("std");
     const testing = std.testing;

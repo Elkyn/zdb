@@ -20,6 +20,7 @@ pub const WalArchiveError = error{
     CorruptWalArchive,
     CorruptWalSegment,
     InvalidWalManifest,
+    InvalidWalSignature,
     InvalidNodeId,
     LineageMismatch,
     OutOfMemory,
@@ -40,6 +41,7 @@ pub const WalSegmentMeta = struct {
     min_ts_ns: i64,
     max_ts_ns: i64,
     crc32c: u32,
+    sha256: ?[32]u8 = null,
     byte_len: u64,
     sealed: bool = false,
     spans: []SeqTimestampSpan = &.{},
@@ -62,6 +64,7 @@ pub const WalSegmentMeta = struct {
             .min_ts_ns = self.min_ts_ns,
             .max_ts_ns = self.max_ts_ns,
             .crc32c = self.crc32c,
+            .sha256 = self.sha256,
             .byte_len = self.byte_len,
             .sealed = self.sealed,
             .spans = spans_dup,
@@ -101,6 +104,14 @@ pub const WalArchiveManifest = struct {
     }
 
     pub fn encodeJsonAlloc(self: *const WalArchiveManifest, allocator: Allocator) Allocator.Error![]u8 {
+        return self.encodeJsonSignedAlloc(allocator, null);
+    }
+
+    pub fn encodeJsonSignedAlloc(
+        self: *const WalArchiveManifest,
+        allocator: Allocator,
+        signing_key: ?[]const u8,
+    ) Allocator.Error![]u8 {
         const segments_json = try encodeSegmentsArrayJson(allocator, self.segments);
         defer allocator.free(segments_json);
         const crc = Crc32c.hash(segments_json);
@@ -118,13 +129,32 @@ pub const WalArchiveManifest = struct {
         try appendJsonQuoted(&buf, allocator, self.lineage_id);
         try buf.print(
             allocator,
-            ",\"max_ts_ns\":{d},\"manifest_crc32c\":{d},\"segments\":{s}}}",
+            ",\"max_ts_ns\":{d},\"manifest_crc32c\":{d},\"segments\":{s}",
             .{ eff_max_ts, crc, segments_json },
         );
+        if (signing_key) |key| {
+            if (key.len > 0) {
+                const mac = computeWalManifestHmac(
+                    key,
+                    self.database_epoch,
+                    self.node_id,
+                    self.lineage_id,
+                    eff_max_ts,
+                    segments_json,
+                );
+                const mac_hex = std.fmt.bytesToHex(mac, .lower);
+                try buf.print(allocator, ",\"manifest_hmac_sha256\":\"{s}\"", .{&mac_hex});
+            }
+        }
+        try buf.append(allocator, '}');
         return buf.toOwnedSlice(allocator);
     }
 
     pub fn decodeJson(allocator: Allocator, raw: []const u8) !WalArchiveManifest {
+        return decodeJsonVerified(allocator, raw, null);
+    }
+
+    pub fn decodeJsonVerified(allocator: Allocator, raw: []const u8, signing_key: ?[]const u8) !WalArchiveManifest {
         if (raw.len == 0 or raw.len > max_wal_manifest_bytes) return error.InvalidWalManifest;
 
         const JsonSpan = struct {
@@ -139,6 +169,7 @@ pub const WalArchiveManifest = struct {
             min_ts_ns: i64,
             max_ts_ns: i64,
             crc32c: u32,
+            sha256: ?[]const u8 = null,
             byte_len: u64,
             sealed: bool = false,
             spans: ?[]const JsonSpan = null,
@@ -148,6 +179,7 @@ pub const WalArchiveManifest = struct {
             version: u32,
             database_epoch: u64,
             manifest_crc32c: u32,
+            manifest_hmac_sha256: ?[]const u8 = null,
             node_id: ?[]const u8 = null,
             lineage_id: ?[]const u8 = null,
             max_ts_ns: ?i64 = null,
@@ -183,6 +215,7 @@ pub const WalArchiveManifest = struct {
                 }
                 break :blk out_sp;
             } else &.{};
+            errdefer if (spans.len > 0) allocator.free(spans);
 
             const owned_obj_key: ?[]u8 = if (js.object_key) |ok| blk: {
                 if (ok.len == 0) break :blk null;
@@ -191,6 +224,11 @@ pub const WalArchiveManifest = struct {
             } else null;
             errdefer if (owned_obj_key) |k| allocator.free(k);
 
+            const parsed_sha: ?[32]u8 = if (js.sha256) |hex_str| blk: {
+                if (hex_str.len == 0) break :blk null;
+                break :blk parseHex32(hex_str) orelse return error.InvalidWalManifest;
+            } else null;
+
             segs[i] = .{
                 .segment_id = js.segment_id,
                 .min_seq = js.min_seq,
@@ -198,6 +236,7 @@ pub const WalArchiveManifest = struct {
                 .min_ts_ns = js.min_ts_ns,
                 .max_ts_ns = js.max_ts_ns,
                 .crc32c = js.crc32c,
+                .sha256 = parsed_sha,
                 .byte_len = js.byte_len,
                 .sealed = js.sealed,
                 .spans = spans,
@@ -215,16 +254,35 @@ pub const WalArchiveManifest = struct {
             return error.CorruptWalArchive;
         }
 
-        const owned_node: ?[]u8 = if (doc.node_id) |nid|
-            (if (nid.len > 0) try allocator.dupe(u8, nid) else null)
-        else
-            null;
+        const node_id_slice: []const u8 = doc.node_id orelse "";
+        const lineage_id_slice: []const u8 = doc.lineage_id orelse "";
+
+        // When signing_key is configured, strictly verify HMAC-SHA256 and refuse unsigned manifests or segments.
+        if (signing_key) |key| {
+            if (key.len > 0) {
+                const got_hex = doc.manifest_hmac_sha256 orelse return error.InvalidWalSignature;
+                const got_mac = parseHex32(got_hex) orelse return error.InvalidWalSignature;
+                const expected_mac = computeWalManifestHmac(
+                    key,
+                    doc.database_epoch,
+                    node_id_slice,
+                    lineage_id_slice,
+                    eff_max_ts,
+                    canonical_segs,
+                );
+                if (!std.crypto.timing_safe.eql([32]u8, got_mac, expected_mac)) {
+                    return error.InvalidWalSignature;
+                }
+                for (segs) |seg| {
+                    if (seg.sha256 == null) return error.InvalidWalSignature;
+                }
+            }
+        }
+
+        const owned_node: ?[]u8 = if (node_id_slice.len > 0) try allocator.dupe(u8, node_id_slice) else null;
         errdefer if (owned_node) |s| allocator.free(s);
 
-        const owned_lineage: ?[]u8 = if (doc.lineage_id) |lid|
-            (if (lid.len > 0) try allocator.dupe(u8, lid) else null)
-        else
-            null;
+        const owned_lineage: ?[]u8 = if (lineage_id_slice.len > 0) try allocator.dupe(u8, lineage_id_slice) else null;
         errdefer if (owned_lineage) |s| allocator.free(s);
 
         return .{
@@ -239,6 +297,43 @@ pub const WalArchiveManifest = struct {
         };
     }
 };
+
+fn computeWalManifestHmac(
+    key: []const u8,
+    database_epoch: u64,
+    node_id: []const u8,
+    lineage_id: []const u8,
+    max_ts_ns: i64,
+    canonical_segments_json: []const u8,
+) [32]u8 {
+    var h = std.crypto.auth.hmac.sha2.HmacSha256.init(key);
+    h.update("ZDB-WAL-MANIFEST-V1");
+    var buf8: [8]u8 = undefined;
+    var buf4: [4]u8 = undefined;
+    std.mem.writeInt(u64, &buf8, database_epoch, .little);
+    h.update(&buf8);
+    std.mem.writeInt(u32, &buf4, @intCast(node_id.len), .little);
+    h.update(&buf4);
+    h.update(node_id);
+    std.mem.writeInt(u32, &buf4, @intCast(lineage_id.len), .little);
+    h.update(&buf4);
+    h.update(lineage_id);
+    std.mem.writeInt(i64, &buf8, max_ts_ns, .little);
+    h.update(&buf8);
+    std.mem.writeInt(u32, &buf4, @intCast(canonical_segments_json.len), .little);
+    h.update(&buf4);
+    h.update(canonical_segments_json);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn parseHex32(hex: []const u8) ?[32]u8 {
+    if (hex.len != 64) return null;
+    var out: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, hex) catch return null;
+    return out;
+}
 
 fn appendJsonQuoted(buf: *std.ArrayList(u8), allocator: Allocator, s: []const u8) Allocator.Error!void {
     try buf.append(allocator, '"');
@@ -297,6 +392,10 @@ fn encodeSegmentsArrayJson(allocator: Allocator, segments: []const WalSegmentMet
         if (seg.object_key.len > 0) {
             try buf.appendSlice(allocator, ",\"object_key\":");
             try appendJsonQuoted(&buf, allocator, seg.object_key);
+        }
+        if (seg.sha256) |digest| {
+            const hex = std.fmt.bytesToHex(digest, .lower);
+            try buf.print(allocator, ",\"sha256\":\"{s}\"", .{&hex});
         }
         try buf.append(allocator, '}');
     }
@@ -581,6 +680,7 @@ const ArchivedSegmentState = struct {
     min_ts_ns: i64,
     max_ts_ns: i64,
     crc32c: u32,
+    sha256: ?[32]u8 = null,
     byte_len: u64,
     sealed: bool,
     spans: std.ArrayList(SeqTimestampSpan) = .empty,
@@ -605,6 +705,7 @@ const ArchivedSegmentState = struct {
             .min_ts_ns = self.min_ts_ns,
             .max_ts_ns = self.max_ts_ns,
             .crc32c = self.crc32c,
+            .sha256 = self.sha256,
             .byte_len = self.byte_len,
             .sealed = self.sealed,
             .spans = spans_copy,
@@ -620,6 +721,7 @@ const ArchivedSegmentState = struct {
             .min_ts_ns = self.min_ts_ns,
             .max_ts_ns = self.max_ts_ns,
             .crc32c = self.crc32c,
+            .sha256 = self.sha256,
             .byte_len = self.byte_len,
             .sealed = self.sealed,
             .spans = self.spans.items,
@@ -870,7 +972,7 @@ pub const WalArchiver = struct {
         };
         defer self.allocator.free(raw);
 
-        const existing = try WalArchiveManifest.decodeJson(self.allocator, raw);
+        const existing = try WalArchiveManifest.decodeJsonVerified(self.allocator, raw, self.client.signing_key);
         defer existing.deinit(self.allocator);
 
         if (existing.database_epoch != self.database_epoch) {
@@ -907,6 +1009,7 @@ pub const WalArchiver = struct {
                     .min_ts_ns = seg.min_ts_ns,
                     .max_ts_ns = seg.max_ts_ns,
                     .crc32c = seg.crc32c,
+                    .sha256 = seg.sha256,
                     .byte_len = seg.byte_len,
                     .sealed = seg.sealed,
                     .spans = spans_list,
@@ -1050,12 +1153,16 @@ pub const WalArchiver = struct {
 
                         const valid_slice = capped_raw[0..scan.valid_end_offset];
                         const seg_crc = Crc32c.hash(valid_slice);
+                        var seg_sha256: [32]u8 = undefined;
+                        std.crypto.hash.sha2.Sha256.hash(valid_slice, &seg_sha256, .{});
 
                         // Check against strictly PUBLISHED state (`self.archived`).
                         if (self.archived.getPtr(seg.id)) |prev| {
+                            const sha_matches = if (prev.sha256) |psha| std.mem.eql(u8, &psha, &seg_sha256) else false;
                             const content_unchanged = (prev.byte_len == valid_slice.len and
                                 prev.max_seq == scan.max_seq and
-                                prev.crc32c == seg_crc);
+                                prev.crc32c == seg_crc and
+                                sha_matches);
                             if (content_unchanged) {
                                 if (prev.max_seq > stats.max_archived_seq) stats.max_archived_seq = prev.max_seq;
                                 if (prev.sealed == is_sealed) {
@@ -1105,6 +1212,7 @@ pub const WalArchiver = struct {
                             }
                             if (scan.min_seq < copy.min_seq) copy.min_seq = scan.min_seq;
                             copy.crc32c = seg_crc;
+                            copy.sha256 = seg_sha256;
                             copy.byte_len = valid_slice.len;
                             copy.sealed = is_sealed;
                             if (prev.object_key.len > 0 and
@@ -1134,6 +1242,7 @@ pub const WalArchiver = struct {
                                 .min_ts_ns = now_ns,
                                 .max_ts_ns = now_ns,
                                 .crc32c = seg_crc,
+                                .sha256 = seg_sha256,
                                 .byte_len = valid_slice.len,
                                 .sealed = is_sealed,
                                 .object_key = obj_key,
@@ -1295,7 +1404,7 @@ pub const WalArchiver = struct {
             .max_ts_ns = max_ts_ns,
             .segments = metas.items,
         };
-        const json_bytes = try manifest.encodeJsonAlloc(self.allocator);
+        const json_bytes = try manifest.encodeJsonSignedAlloc(self.allocator, self.client.signing_key);
         defer self.allocator.free(json_bytes);
 
         const man_key = try manifestObjectKeyForNodeAlloc(self.allocator, self.database_epoch, self.node_id);
@@ -1317,7 +1426,7 @@ pub const WalArchiver = struct {
             defer allocator.free(node_key);
             if (client.getObjectWithLimit(allocator, node_key, max_wal_manifest_bytes)) |raw| {
                 defer allocator.free(raw);
-                var man = try WalArchiveManifest.decodeJson(allocator, raw);
+                var man = try WalArchiveManifest.decodeJsonVerified(allocator, raw, client.signing_key);
                 man.used_legacy_layout = false;
                 return man;
             } else |err| switch (err) {
@@ -1330,7 +1439,7 @@ pub const WalArchiver = struct {
         defer allocator.free(legacy_key);
         const raw = try client.getObjectWithLimit(allocator, legacy_key, max_wal_manifest_bytes);
         defer allocator.free(raw);
-        var man = try WalArchiveManifest.decodeJson(allocator, raw);
+        var man = try WalArchiveManifest.decodeJsonVerified(allocator, raw, client.signing_key);
         man.used_legacy_layout = true;
         return man;
     }
@@ -2398,4 +2507,185 @@ test "WalArchiver enforces durableArchiveFence and never uploads un-synced OS pa
     const st3 = try arch.archiveOnce();
     try testing.expectEqual(@as(usize, 1), st3.segments_uploaded);
     try testing.expectEqual(seq2, st3.max_archived_seq);
+}
+
+test "WalArchiver HMAC-SHA256 manifest + segment SHA-256 verification refuses tampered and unsigned WAL during PITR" {
+    const testing = std.testing;
+    const model = zdb_core.model;
+    const partition = zdb_core.partition;
+    const security = zdb_core.security;
+    const backup_restore = @import("backup_restore.zig");
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const arch_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/signed_arch", .{&tmp.sub_path});
+    defer testing.allocator.free(arch_dir);
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/signed_src", .{&tmp.sub_path});
+    defer testing.allocator.free(src_dir);
+    const dst_ok_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/signed_ok", .{&tmp.sub_path});
+    defer testing.allocator.free(dst_ok_dir);
+    const dst_tamper_man = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/signed_tamper_man", .{&tmp.sub_path});
+    defer testing.allocator.free(dst_tamper_man);
+    const dst_unsigned = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/signed_unsigned", .{&tmp.sub_path});
+    defer testing.allocator.free(dst_unsigned);
+    const dst_tamper_seg = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/signed_tamper_seg", .{&tmp.sub_path});
+    defer testing.allocator.free(dst_tamper_seg);
+
+    const signing_key = "zdb-pitr-hmac-signing-key-256bits!!";
+
+    var client = try ObjectStoreClient.initLocalDir(testing.allocator, testing.io, arch_dir, "zdb-signed-pitr");
+    defer client.deinit();
+    try client.setSigningKey(signing_key);
+
+    try std.Io.Dir.cwd().createDirPath(testing.io, src_dir);
+    var sim_clock = io_mod.SimClock.init(1_710_000_000_000_000_000);
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var base_epoch: u64 = 0;
+    {
+        var sh = try std.Io.Dir.cwd().openDir(testing.io, src_dir, .{ .iterate = true });
+        defer sh.close(testing.io);
+        var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, sh);
+        defer posix.deinit();
+        var lsm = try storage.LsmEngine.open(testing.allocator, posix.storageIO(), sim_clock.clock(), ".", .{
+            .wal_segment_bytes = 512,
+            .max_memtable_bytes = 64 * 1024,
+        });
+        defer lsm.close();
+        var pe = try partition.PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, sim_clock.clock());
+        defer pe.deinit();
+
+        base_epoch = lsm.manifest.database_epoch;
+
+        const doc_v1 = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "v", .value = .{ .string = "base" } }});
+        defer doc_v1.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "c1",
+            .mutation_id = "m0",
+            .op = .set,
+            .path = try model.Path.parse("/orgs/acme/items/k1"),
+            .payload = doc_v1,
+        }, null)).deinit(testing.allocator);
+
+        var archiver = try WalArchiver.init(testing.allocator, testing.io, src_dir, &client, base_epoch, sim_clock.clock());
+        defer archiver.deinit();
+
+        const bsum = try backup_restore.BackupManager.backupToStore(testing.allocator, &lsm, &client, "signed-base");
+        defer bsum.deinit(testing.allocator);
+
+        sim_clock.advanceNs(5 * std.time.ns_per_s);
+        const doc_v2 = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "v", .value = .{ .string = "post-backup" } }});
+        defer doc_v2.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "c1",
+            .mutation_id = "m1",
+            .op = .set,
+            .path = try model.Path.parse("/orgs/acme/items/k2"),
+            .payload = doc_v2,
+        }, null)).deinit(testing.allocator);
+
+        const st = try archiver.archiveOnce();
+        try testing.expect(st.segments_uploaded >= 1);
+    }
+
+    // 1. Valid signed backup + signed WAL manifest + SHA-256 verified segments -> PITR succeeds!
+    {
+        const rsum = try backup_restore.BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+            .backup_id_or_path = "signed-base",
+            .target_data_dir = dst_ok_dir,
+            .archive_endpoint = arch_dir,
+            .archive_bucket = "zdb-signed-pitr",
+            .signing_key = signing_key,
+            .replay_wal = true,
+        });
+        defer rsum.deinit(testing.allocator);
+        try testing.expect(rsum.wal_frames_replayed >= 1);
+    }
+
+    // Save original signed manifest JSON for subsequent negative tests
+    const man_key = try manifestObjectKeyForNodeAlloc(testing.allocator, base_epoch, default_node_id);
+    defer testing.allocator.free(man_key);
+    const orig_man_json = try client.getObject(testing.allocator, man_key);
+    defer testing.allocator.free(orig_man_json);
+
+    // 2. Wrong signing key or tampered manifest (even with valid CRC32C) -> rejected with InvalidWalSignature!
+    {
+        var man = try WalArchiveManifest.decodeJsonVerified(testing.allocator, orig_man_json, signing_key);
+        defer man.deinit(testing.allocator);
+
+        // Wrong key directly on decodeJsonVerified
+        try testing.expectError(
+            error.InvalidWalSignature,
+            WalArchiveManifest.decodeJsonVerified(testing.allocator, orig_man_json, "wrong-signing-key-for-wal-archive!!"),
+        );
+
+        // Tamper max_ts_ns while keeping valid CRC32C & wrong HMAC -> PITR refuses!
+        man.max_ts_ns += 1;
+        const tampered_json = try man.encodeJsonSignedAlloc(testing.allocator, "attacker-key-12345678901234567890");
+        defer testing.allocator.free(tampered_json);
+        try client.putObject(man_key, tampered_json);
+
+        try testing.expectError(
+            error.InvalidWalSignature,
+            backup_restore.BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+                .backup_id_or_path = "signed-base",
+                .target_data_dir = dst_tamper_man,
+                .archive_endpoint = arch_dir,
+                .archive_bucket = "zdb-signed-pitr",
+                .signing_key = signing_key,
+                .replay_wal = true,
+            }),
+        );
+    }
+
+    // 3. Unsigned WAL manifest (no manifest_hmac_sha256) -> refused when signing_key is configured!
+    {
+        var man = try WalArchiveManifest.decodeJsonVerified(testing.allocator, orig_man_json, signing_key);
+        defer man.deinit(testing.allocator);
+        const unsigned_json = try man.encodeJsonAlloc(testing.allocator);
+        defer testing.allocator.free(unsigned_json);
+        try client.putObject(man_key, unsigned_json);
+
+        try testing.expectError(
+            error.InvalidWalSignature,
+            backup_restore.BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+                .backup_id_or_path = "signed-base",
+                .target_data_dir = dst_unsigned,
+                .archive_endpoint = arch_dir,
+                .archive_bucket = "zdb-signed-pitr",
+                .signing_key = signing_key,
+                .replay_wal = true,
+            }),
+        );
+    }
+
+    // 4. Restore original signed manifest, tamper segment bytes -> rejected before replay!
+    {
+        try client.putObject(man_key, orig_man_json);
+        const man = try WalArchiver.loadManifestForNode(testing.allocator, &client, base_epoch, default_node_id);
+        defer man.deinit(testing.allocator);
+        const seg = man.segments[man.segments.len - 1];
+        const bad_seg = try client.getObject(testing.allocator, seg.object_key);
+        defer testing.allocator.free(bad_seg);
+        bad_seg[0] ^= 0xAA;
+        try client.putObject(seg.object_key, bad_seg);
+
+        try testing.expectError(
+            error.BackupIntegrityMismatch,
+            backup_restore.BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+                .backup_id_or_path = "signed-base",
+                .target_data_dir = dst_tamper_seg,
+                .archive_endpoint = arch_dir,
+                .archive_bucket = "zdb-signed-pitr",
+                .signing_key = signing_key,
+                .replay_wal = true,
+            }),
+        );
+    }
 }

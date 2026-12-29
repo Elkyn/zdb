@@ -63,6 +63,7 @@ pub const MutationEnvelope = struct {
         if (self.op == .tx) {
             const t = self.tx orelse return error.InvalidArgument;
             if (t.partition_id.len == 0) return error.InvalidArgument;
+            if (t.ops.len == 0) return error.InvalidArgument;
             for (t.ops) |sub| {
                 if (sub.op == .tx) return error.InvalidArgument;
             }
@@ -75,6 +76,7 @@ pub const MutationReceipt = struct {
     generation: u64,
     status: ErrorCode,
     result: Value = .absent,
+    request_hash: ?[32]u8 = null,
 
     pub fn clone(self: MutationReceipt, allocator: Allocator) Allocator.Error!MutationReceipt {
         return .{
@@ -82,6 +84,7 @@ pub const MutationReceipt = struct {
             .generation = self.generation,
             .status = self.status,
             .result = try self.result.clone(allocator),
+            .request_hash = self.request_hash,
         };
     }
 
@@ -176,4 +179,16 @@ test "MutationEnvelope validation" {
         .path = Path.root,
     };
     try testing.expectError(error.InvalidArgument, bad_env.validateEnvelope());
+
+    const empty_tx = MutationEnvelope{
+        .client_id = "client-1",
+        .mutation_id = "tx-empty",
+        .op = .tx,
+        .path = Path.root,
+        .tx = .{
+            .partition_id = "acme",
+            .ops = &.{},
+        },
+    };
+    try testing.expectError(error.InvalidArgument, empty_tx.validateEnvelope());
 }

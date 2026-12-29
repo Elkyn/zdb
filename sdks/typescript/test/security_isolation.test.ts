@@ -578,6 +578,22 @@ test("Kanban example removes inline handlers/innerHTML and enforces strict scrip
   assert.match(serverJs, /script-src 'self'/);
   assert.equal(/script-src[^;]*unsafe-inline/.test(serverJs), false);
   assert.match(serverJs, /\/app\.js/);
+  assert.match(serverJs, /isAllowedLoopbackHost/);
+  assert.match(serverJs, /isAllowedLoopbackOrigin/);
+  assert.match(serverJs, /Forbidden: non-loopback Host/);
+  assert.match(serverJs, /Forbidden: non-loopback Origin/);
+
+  // Studio extracts /studio.js & /studio.css with zero inline handlers or inline script/style blocks
+  const studioHtml = await fs.readFile(path.join(repoRoot, "server/studio.html"), "utf8");
+  const studioJs = await fs.readFile(path.join(repoRoot, "server/studio.js"), "utf8");
+  const studioCss = await fs.readFile(path.join(repoRoot, "server/studio.css"), "utf8");
+  assert.equal(/\son(click|change|input|submit|keydown|keyup)\s*=/i.test(studioHtml), false);
+  assert.equal(/\son(click|change|input|submit|keydown|keyup)\s*=/i.test(studioJs), false);
+  assert.equal(/<script(?![^>]*\bsrc=)/i.test(studioHtml), false);
+  assert.equal(/<style\b/i.test(studioHtml), false);
+  assert.match(studioHtml, /<link\s+rel="stylesheet"\s+href="\/studio\.css"/i);
+  assert.match(studioHtml, /<script\s+defer\s+src="\/studio\.js"/i);
+  assert.ok(studioCss.length > 1000 && studioJs.length > 1000);
 });
 
 // --- CLI bearer token channel hardening ---

@@ -42,6 +42,7 @@ pub fn isLoopbackListen(listen: []const u8) bool {
 /// Refuses to expose Core RPC or Raft listeners on non-loopback interfaces without a
 /// `cluster_secret` of at least `min_cluster_secret_len` (32) bytes.
 pub fn validateClusterSecretForAddress(listen: []const u8, secret: []const u8) error{InsecureClusterSecret}!void {
+    @setRuntimeSafety(true);
     if (!isLoopbackListen(listen) and secret.len < min_cluster_secret_len) {
         return error.InsecureClusterSecret;
     }
@@ -50,6 +51,7 @@ pub fn validateClusterSecretForAddress(listen: []const u8, secret: []const u8) e
 /// Validates that a non-loopback listener has its own >=32B secret AND does not reuse
 /// another trust domain's secret (e.g. Gateway PSK must differ from Raft PSK).
 pub fn validateRoleSeparatedSecrets(listen: []const u8, secret: []const u8, other_domain_secret: []const u8) error{InsecureClusterSecret}!void {
+    @setRuntimeSafety(true);
     try validateClusterSecretForAddress(listen, secret);
     if (!isLoopbackListen(listen) and other_domain_secret.len > 0 and std.mem.eql(u8, secret, other_domain_secret)) {
         return error.InsecureClusterSecret;
@@ -103,6 +105,7 @@ pub const SecureChannel = struct {
         role: ClusterRole,
         self_node_id: u32,
     ) anyerror!SecureChannel {
+        @setRuntimeSafety(true);
         if (secret.len == 0) return plaintext();
 
         var kp = X25519.KeyPair.generate(io);
@@ -212,6 +215,7 @@ pub const SecureChannel = struct {
         self_node_id: u32,
         allowed_node_ids: ?[]const u32,
     ) anyerror!SecureChannel {
+        @setRuntimeSafety(true);
         if (secret.len == 0 and prev_secret.len == 0) return plaintext();
 
         var hello_i: [handshake_msg_len]u8 = undefined;
@@ -312,7 +316,39 @@ pub const SecureChannel = struct {
         };
     }
 
-    /// Encrypts and writes one framed AEAD record. Caller must serialize concurrent sends on `stream`.
+    /// Encrypts `buf` IN-PLACE and writes one framed AEAD record with zero heap allocation.
+    /// Caller must serialize concurrent sends on `stream` and tolerate `buf` being overwritten with ciphertext.
+    pub fn sendRecordInPlace(
+        self: *SecureChannel,
+        stream: std.Io.net.Stream,
+        io: std.Io,
+        buf: []u8,
+    ) anyerror!void {
+        @setRuntimeSafety(true);
+        if (!self.enabled) {
+            try writeAllStream(stream, io, buf);
+            return;
+        }
+        if (self.tx_nonce == std.math.maxInt(u64)) return error.NonceOverflow;
+        const nonce = makeNonce(self.tx_nonce);
+        self.tx_nonce += 1;
+
+        var len_le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_le, @intCast(buf.len), .little);
+
+        var tag: [tag_len]u8 = undefined;
+        ChaCha20Poly1305.encrypt(buf, &tag, buf, &len_le, nonce, self.tx_key);
+
+        var wbuf: [4096]u8 = undefined;
+        var w = stream.writer(io, &wbuf);
+        try w.interface.writeAll(&len_le);
+        if (buf.len > 0) try w.interface.writeAll(buf);
+        try w.interface.writeAll(&tag);
+        try w.interface.flush();
+    }
+
+    /// Encrypts and writes one framed AEAD record using a 4 KiB stack fast-path for small frames.
+    /// Caller must serialize concurrent sends on `stream`.
     pub fn sendRecord(
         self: *SecureChannel,
         allocator: Allocator,
@@ -320,6 +356,7 @@ pub const SecureChannel = struct {
         io: std.Io,
         plaintext_bytes: []const u8,
     ) anyerror!void {
+        @setRuntimeSafety(true);
         if (!self.enabled) {
             try writeAllStream(stream, io, plaintext_bytes);
             return;
@@ -331,8 +368,14 @@ pub const SecureChannel = struct {
         var len_le: [4]u8 = undefined;
         std.mem.writeInt(u32, &len_le, @intCast(plaintext_bytes.len), .little);
 
-        const cipher = try allocator.alloc(u8, plaintext_bytes.len);
-        defer allocator.free(cipher);
+        var stack_cipher: [4096]u8 = undefined;
+        const heap_cipher: ?[]u8 = if (plaintext_bytes.len > stack_cipher.len)
+            try allocator.alloc(u8, plaintext_bytes.len)
+        else
+            null;
+        defer if (heap_cipher) |hc| allocator.free(hc);
+        const cipher: []u8 = heap_cipher orelse stack_cipher[0..plaintext_bytes.len];
+
         var tag: [tag_len]u8 = undefined;
         ChaCha20Poly1305.encrypt(cipher, &tag, plaintext_bytes, &len_le, nonce, self.tx_key);
 
@@ -344,7 +387,7 @@ pub const SecureChannel = struct {
         try w.interface.flush();
     }
 
-    /// Reads and authenticates/decrypts one AEAD record into an allocator-owned slice.
+    /// Reads and authenticates/decrypts one AEAD record IN-PLACE into a single allocator-owned slice.
     pub fn recvRecord(
         self: *SecureChannel,
         allocator: Allocator,
@@ -353,6 +396,7 @@ pub const SecureChannel = struct {
         stop: *const std.atomic.Value(bool),
         max_bytes: usize,
     ) anyerror![]u8 {
+        @setRuntimeSafety(true);
         std.debug.assert(self.enabled);
         if (self.rx_nonce == std.math.maxInt(u64)) return error.NonceOverflow;
 
@@ -361,23 +405,20 @@ pub const SecureChannel = struct {
         const plen = std.mem.readInt(u32, &len_le, .little);
         if (plen > max_bytes) return error.FrameTooLarge;
 
-        const cipher = try allocator.alloc(u8, plen);
-        defer allocator.free(cipher);
+        const buf = try allocator.alloc(u8, plen);
+        errdefer allocator.free(buf);
         if (plen > 0) {
-            try readExactPoll(stream, io, stop, cipher);
+            try readExactPoll(stream, io, stop, buf);
         }
         var tag: [tag_len]u8 = undefined;
         try readExactPoll(stream, io, stop, &tag);
 
-        const plain = try allocator.alloc(u8, plen);
-        errdefer allocator.free(plain);
-
         const nonce = makeNonce(self.rx_nonce);
-        ChaCha20Poly1305.decrypt(plain, cipher, tag, &len_le, nonce, self.rx_key) catch {
+        ChaCha20Poly1305.decrypt(buf, buf, tag, &len_le, nonce, self.rx_key) catch {
             return error.DecryptionFailed;
         };
         self.rx_nonce += 1;
-        return plain;
+        return buf;
     }
 };
 
@@ -388,6 +429,7 @@ fn deriveDirectionalKeys(
     nonce_r: *const [16]u8,
     shared: *const [32]u8,
 ) struct { i2r: [32]u8, r2i: [32]u8 } {
+    @setRuntimeSafety(true);
     const role_b: [1]u8 = .{@backingInt(role)};
     var salt_hash = HmacSha256.init(secret);
     salt_hash.update(&role_b);
@@ -549,4 +591,54 @@ test "SecureChannel X25519 + ChaCha20-Poly1305 mutual auth handshake and wrong-s
     try testing.expect(isLoopbackListen("127.0.0.1:9090"));
     try testing.expect(isLoopbackListen("localhost:9090"));
     try testing.expect(isLoopbackListen("[::1]:9090"));
+
+    // 5. In-place sendRecordInPlace + recvRecord roundtrip across small (stack) and large (>4 KiB) payloads
+    {
+        const InPlaceCtx = struct {
+            srv: *std.Io.net.Server,
+            io: std.Io,
+            alloc: Allocator,
+            secret: []const u8,
+            ok: bool = false,
+
+            fn run(ctx: *@This()) void {
+                const s = ctx.srv.accept(ctx.io) catch return;
+                defer s.close(ctx.io);
+                var stop = std.atomic.Value(bool).init(false);
+                var ch = SecureChannel.handshakeResponder(s, ctx.io, &stop, ctx.secret) catch return;
+                defer ch.deinit();
+                for ([_]usize{ 0, 17, 4096, 8192 }) |sz| {
+                    const msg = ch.recvRecord(ctx.alloc, s, ctx.io, &stop, 16384) catch return;
+                    defer ctx.alloc.free(msg);
+                    if (msg.len != sz) return;
+                    ch.sendRecordInPlace(s, ctx.io, msg) catch return;
+                }
+                ctx.ok = true;
+            }
+        };
+
+        var ctx = InPlaceCtx{ .srv = &srv, .io = testing.io, .alloc = testing.allocator, .secret = secret };
+        const th = try std.Thread.spawn(.{}, InPlaceCtx.run, .{&ctx});
+        defer th.join();
+
+        const client = try connect_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer client.close(testing.io);
+        var ch = try SecureChannel.handshakeInitiator(client, testing.io, secret);
+        defer ch.deinit();
+        var stop = std.atomic.Value(bool).init(false);
+
+        for ([_]usize{ 0, 17, 4096, 8192 }) |sz| {
+            const payload = try testing.allocator.alloc(u8, sz);
+            defer testing.allocator.free(payload);
+            for (payload, 0..) |*b, idx| b.* = @truncate(idx *% 31 +% 7);
+            const expected = try testing.allocator.dupe(u8, payload);
+            defer testing.allocator.free(expected);
+
+            try ch.sendRecordInPlace(client, testing.io, payload);
+            const echoed = try ch.recvRecord(testing.allocator, client, testing.io, &stop, 16384);
+            defer testing.allocator.free(echoed);
+            try testing.expectEqualSlices(u8, expected, echoed);
+        }
+        try testing.expect(ctx.ok);
+    }
 }

@@ -2475,7 +2475,9 @@ test "http: /admin/query and /admin/boundaries reject u32 overflow cleanly witho
 test "server: Studio HTML has no dynamic inline onclick XSS and Gateway CoreSubKey isolates endpoints" {
     try testing.expect(std.mem.find(u8, http_ws.studio_html, "onclick=\"selectDocByPath") == null);
     try testing.expect(std.mem.find(u8, http_ws.studio_html, "onclick=\"pickCollection") == null);
-    try testing.expect(std.mem.find(u8, http_ws.studio_html, "data-doc-path=") != null);
+    try testing.expect(std.mem.find(u8, http_ws.studio_html, "src=\"/studio.js\"") != null);
+    try testing.expect(std.mem.find(u8, http_ws.studio_html, "href=\"/studio.css\"") != null);
+    try testing.expect(std.mem.find(u8, http_ws.studio_js, "data-doc-path=") != null);
 
     // Gateway multi-Core subscription keys for same sub_id=1 on distinct Cores never collide
     const k1 = gateway_main.CoreSubKey{
