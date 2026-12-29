@@ -209,11 +209,12 @@ pub fn handleAdminSecurity(
                 // Validate by parsing in a scratch registry BEFORE persisting to LSM
                 var check_reg = model.BoundaryRegistry.init(allocator);
                 defer check_reg.deinit();
-                check_reg.addRule(pat, psrc, is_lit, bvar, bcount) catch {
-                    return .{
+                check_reg.addRule(pat, psrc, is_lit, bvar, bcount) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return .{
                         .status_code = 400,
                         .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid boundary pattern\"}"),
-                    };
+                    },
                 };
                 _ = try partition.SecurityCatalog.persistBoundary(
                     allocator,

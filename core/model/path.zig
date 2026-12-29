@@ -293,10 +293,12 @@ pub const BoundaryRegistry = struct {
             if (seg[0] == '$') {
                 if (seg.len < 2) return error.InvalidPattern;
                 const name = try self.allocator.dupe(u8, seg[1..]);
+                errdefer self.allocator.free(name);
                 try segs.append(self.allocator, .{ .param = name });
             } else {
                 literal_count += 1;
                 const lit = try self.allocator.dupe(u8, seg);
+                errdefer self.allocator.free(lit);
                 try segs.append(self.allocator, .{ .literal = lit });
             }
         }
@@ -309,9 +311,11 @@ pub const BoundaryRegistry = struct {
         const bvar_copy = if (bucket_var) |bv| try self.allocator.dupe(u8, bv) else null;
         errdefer if (bvar_copy) |bv| self.allocator.free(bv);
 
-        try self.rules.append(self.allocator, .{
+        try self.rules.ensureUnusedCapacity(self.allocator, 1);
+        const owned_segs = try segs.toOwnedSlice(self.allocator);
+        self.rules.appendAssumeCapacity(.{
             .pattern = pat_copy,
-            .segments = try segs.toOwnedSlice(self.allocator),
+            .segments = owned_segs,
             .partition_source = psrc_copy,
             .partition_is_literal = partition_is_literal,
             .bucket_var = bvar_copy,
