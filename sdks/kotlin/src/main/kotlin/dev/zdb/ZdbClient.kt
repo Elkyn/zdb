@@ -267,6 +267,7 @@ class ZdbClient(
     val maxSyncPullPages: Int = 1000
 ) : Closeable {
     private val lock = Any()
+    private val authLock = Any()
     @Volatile
     private var _isOnline: Boolean = online
     private val watchers = LinkedHashMap<String, WatcherEntry>()
@@ -287,19 +288,34 @@ class ZdbClient(
         }
     }
 
+    private fun performAuthentication(token: String): Pair<AuthResp, Boolean> = synchronized(authLock) {
+        // Atomically advance authGeneration AND lock OfflineStore BEFORE calling transport.authenticate()
+        // so concurrent reconnect()/outbox flushes/mutations/reads immediately fail closed while auth is in flight.
+        val transitionGen = store.beginAuthTransition()
+        val resp = try {
+            transport.authenticate(token)
+        } catch (t: Throwable) {
+            store.failAuthTransition(transitionGen)
+            throw t
+        }
+        val didReset = try {
+            store.reconcileAuthenticatedIdentity(
+                authResp = resp,
+                endpoint = endpoint,
+                database = database,
+                baseIdentity = baseIdentity,
+                token = token,
+                expectedTransitionGeneration = transitionGen
+            )
+        } catch (t: Throwable) {
+            store.failAuthTransition(transitionGen)
+            throw t
+        }
+        resp to didReset
+    }
+
     fun authenticate(token: String): AuthResp {
-        // Advance authGeneration BEFORE calling transport.authenticate() so any in-flight
-        // previous-account queries or outbox flushes are immediately invalidated.
-        val transitionGen = store.advanceAuthGeneration()
-        val resp = transport.authenticate(token)
-        val didReset = store.reconcileAuthenticatedIdentity(
-            authResp = resp,
-            endpoint = endpoint,
-            database = database,
-            baseIdentity = baseIdentity,
-            token = token,
-            expectedTransitionGeneration = transitionGen
-        )
+        val (resp, didReset) = performAuthentication(token)
         if (didReset) {
             notifyWatchers(null)
         }
@@ -839,27 +855,37 @@ class ZdbClient(
         }
     }
 
+    internal fun executeExplain(req: QueryRequest): ExplainReport {
+        store.requireUnlockedSession("explaining query")
+        return transport.executeExplain(req)
+    }
+
+    internal fun executeTx(tx: TxRequest): MutationReceipt {
+        val session = store.requireUnlockedSession("executing transaction")
+        val receipt = transport.executeTx(tx)
+        store.assertSessionCurrent(session, "executing transaction")
+        return receipt
+    }
+
     fun reconnect(
         partitions: List<String> = emptyList(),
         onTokenRefresh: (() -> String?)? = null
     ): ReconnectReport {
+        if (store.isAuthTransitionInProgress) {
+            throw ZdbException(
+                ZdbStatus.PERMISSION_DENIED,
+                "Offline store authentication transition is in progress; cannot reconnect while authenticate() is in flight"
+            )
+        }
         var identityReset = false
         val refresher = onTokenRefresh ?: synchronized(lock) { tokenRefresher }
         val token = refresher?.invoke()
         if (token != null) {
-            val transitionGen = store.advanceAuthGeneration()
-            val authResp = transport.authenticate(token)
-            identityReset = store.reconcileAuthenticatedIdentity(
-                authResp = authResp,
-                endpoint = endpoint,
-                database = database,
-                baseIdentity = baseIdentity,
-                token = token,
-                expectedTransitionGeneration = transitionGen
-            )
+            val (_, didReset) = performAuthentication(token)
+            identityReset = didReset
         }
 
-        // Never replay outbox if identity is still locked!
+        // Never replay outbox if identity is still locked or an auth transition is in progress!
         val session = store.requireUnlockedSession("reconnecting and replaying outbox")
 
         _isOnline = true
@@ -1178,7 +1204,7 @@ class ZdbBuilder internal constructor(
         return client.executeCount(buildRequest(exactGet = false))
     }
 
-    fun explain(): ExplainReport = client.transport.executeExplain(buildRequest(exactGet = false))
+    fun explain(): ExplainReport = client.executeExplain(buildRequest(exactGet = false))
 
     fun watch(callback: (ResultEnvelope<List<RecordEnvelope>>) -> Unit): () -> Unit {
         val query = if (hasQueryModifiers) buildRequest(exactGet = false) else null
@@ -1277,7 +1303,7 @@ class ZdbBuilder internal constructor(
         rangeReads: List<RangeReadEntry> = emptyList(),
         options: MutationOptions = MutationOptions()
     ): MutationReceipt =
-        client.transport.executeTx(
+        client.executeTx(
             TxRequest(
                 clientId = options.clientId ?: client.transport.defaultClientId,
                 mutationId = options.mutationId ?: client.transport.nextMutationId(),

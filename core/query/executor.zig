@@ -304,6 +304,37 @@ pub const Executor = struct {
         else
             null;
 
+        // Pre-validate and pre-tokenize/deduplicate fulltext query ONCE per execution
+        // (never re-tokenizing query text per candidate record).
+        var ft_query_tokens_owned: ?[][]u8 = null;
+        defer if (ft_query_tokens_owned) |toks| partition.fulltext.freeTokenSlice(allocator, toks);
+        var ft_query_tokens: []const []const u8 = &.{};
+        if (plan.fulltext) |ftq| {
+            if (ftq.text.len > ast_mod.max_fulltext_query_bytes) {
+                return .{ .err = .{
+                    .code = .query_too_expensive,
+                    .message = try allocator.dupe(u8, "fulltext query text exceeds max_fulltext_query_bytes"),
+                } };
+            }
+            if (ftq.field) |fld| {
+                if (fld.len > ast_mod.max_fulltext_field_bytes) {
+                    return .{ .err = .{
+                        .code = .invalid_argument,
+                        .message = try allocator.dupe(u8, "fulltext field exceeds max_fulltext_field_bytes"),
+                    } };
+                }
+            }
+            const toks = try partition.fulltext.tokenizeAlloc(allocator, ftq.text);
+            ft_query_tokens_owned = toks;
+            if (toks.len > ast_mod.max_fulltext_query_tokens) {
+                return .{ .err = .{
+                    .code = .query_too_expensive,
+                    .message = try allocator.dupe(u8, "fulltext query tokens exceed max_fulltext_query_tokens"),
+                } };
+            }
+            ft_query_tokens = toks;
+        }
+
         // Fast path: FulltextIndex inverted index lookup when a READY fulltext index is attached or built-in
         const active_ft = engine.activeFulltextIndex();
         const used_fulltext_index = (plan.plan_kind == .fulltext_index_scan and plan.fulltext != null and active_ft != null);
@@ -381,7 +412,7 @@ pub const Executor = struct {
                 if (rec.deleted) continue;
 
                 // Re-verify fulltext match against live snapshot doc (enforces field restriction & guards against async index lag)
-                if (!try matchesFulltext(scratch, rec.payload, ftq)) {
+                if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) {
                     continue;
                 }
                 if (!matchesAnyBranch(rec.payload, rec.path, plan.scan_ranges)) {
@@ -566,7 +597,7 @@ pub const Executor = struct {
                             }
 
                             if (plan.fulltext) |ftq| {
-                                if (!try matchesFulltext(scratch, rec.payload, ftq)) {
+                                if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) {
                                     if (direct_to_result) arena_wasted_decodes += 1;
                                     continue;
                                 }
@@ -692,7 +723,7 @@ pub const Executor = struct {
                         }
 
                         if (plan.fulltext) |ftq| {
-                            if (!try matchesFulltext(scratch, rec.payload, ftq)) {
+                            if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) {
                                 if (direct_to_result) arena_wasted_decodes += 1;
                                 continue;
                             }
@@ -768,25 +799,28 @@ pub const Executor = struct {
         if (plan.count_only) {
             const end_ns = engine.clock.nowNs();
             const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
-            return .{ .ok = .{
-                .items = try allocator.alloc(RecordEnvelope, 0),
-                .count = streamed_count,
-                .next_page_cursor = null,
-                .snapshot_revision = cur_rev,
-                .included_refs = try allocator.alloc(RefResult, 0),
-                .explain = .{
-                    .plan_kind = reported_plan_kind,
-                    .index_id = if (reported_plan_kind == .primary_scan) null else plan.primary_index_id,
-                    .index_name = if (reported_plan_kind == .primary_scan) null else if (plan.primary_index_name) |n| try allocator.dupe(u8, n) else null,
-                    .records_scanned = records_scanned,
-                    .results_returned = 0,
-                    .rls_filtered = rls_filtered,
-                    .elapsed_us = elapsed_us,
-                    .estimated_cost = plan.estimated_cost,
+            return .{
+                .ok = .{
+                    .items = try allocator.alloc(RecordEnvelope, 0),
+                    .count = streamed_count,
+                    .next_page_cursor = null,
+                    // Do not expose private partition revision when an authenticated count returns zero visible rows.
+                    .snapshot_revision = if (auth != null and streamed_count == 0) 0 else cur_rev,
+                    .included_refs = try allocator.alloc(RefResult, 0),
+                    .explain = .{
+                        .plan_kind = reported_plan_kind,
+                        .index_id = if (reported_plan_kind == .primary_scan) null else plan.primary_index_id,
+                        .index_name = if (reported_plan_kind == .primary_scan) null else if (plan.primary_index_name) |n| try allocator.dupe(u8, n) else null,
+                        .records_scanned = records_scanned,
+                        .results_returned = 0,
+                        .rls_filtered = rls_filtered,
+                        .elapsed_us = elapsed_us,
+                        .estimated_cost = plan.estimated_cost,
+                        .unindexed_scan_warning = plan.used_unindexed_scan,
+                    },
                     .unindexed_scan_warning = plan.used_unindexed_scan,
                 },
-                .unindexed_scan_warning = plan.used_unindexed_scan,
-            } };
+            };
         }
 
         // In-memory sort + cursor skip if multi-range or array_contains with order_by
@@ -823,6 +857,22 @@ pub const Executor = struct {
             candidates.items.len = eff_limit;
         }
 
+        const included_refs = RefResolver.resolveIncludedRefs(
+            allocator,
+            engine,
+            candidates.items,
+            plan.include_refs,
+            auth,
+            snap.seq,
+        ) catch |err| switch (err) {
+            error.QueryTooExpensive => return .{ .err = .{
+                .code = .query_too_expensive,
+                .message = try allocator.dupe(u8, "included references exceeded budget"),
+            } },
+            else => return err,
+        };
+        errdefer RefResolver.freeResults(allocator, included_refs);
+
         const next_pc: ?PageCursor = if (has_more and candidates.items.len > 0)
             try buildPageCursor(
                 allocator,
@@ -836,16 +886,6 @@ pub const Executor = struct {
         else
             null;
         errdefer if (next_pc) |pc| pc.deinit(allocator);
-
-        const included_refs = try RefResolver.resolveIncludedRefs(
-            allocator,
-            engine,
-            candidates.items,
-            plan.include_refs,
-            auth,
-            snap.seq,
-        );
-        errdefer RefResolver.freeResults(allocator, included_refs);
 
         // Apply projection after resolving include_refs so ref fields aren't stripped prematurely.
         // Deduplicate and sort projection field names ONCE before the per-row loop so `projectPayload`
@@ -877,26 +917,29 @@ pub const Executor = struct {
             null;
         result_arena_owned = false;
 
-        return .{ .ok = .{
-            .items = items,
-            .count = items.len,
-            .next_page_cursor = next_pc,
-            .snapshot_revision = cur_rev,
-            .included_refs = included_refs,
-            .explain = .{
-                .plan_kind = reported_plan_kind,
-                .index_id = if (reported_plan_kind == .primary_scan) null else plan.primary_index_id,
-                .index_name = idx_name_dup,
-                .records_scanned = records_scanned,
-                .results_returned = items.len,
-                .rls_filtered = rls_filtered,
-                .elapsed_us = elapsed_us,
-                .estimated_cost = plan.estimated_cost,
+        return .{
+            .ok = .{
+                .items = items,
+                .count = items.len,
+                .next_page_cursor = next_pc,
+                // Do not expose private partition revision when an authenticated query returns zero visible rows.
+                .snapshot_revision = if (auth != null and items.len == 0) 0 else cur_rev,
+                .included_refs = included_refs,
+                .explain = .{
+                    .plan_kind = reported_plan_kind,
+                    .index_id = if (reported_plan_kind == .primary_scan) null else plan.primary_index_id,
+                    .index_name = idx_name_dup,
+                    .records_scanned = records_scanned,
+                    .results_returned = items.len,
+                    .rls_filtered = rls_filtered,
+                    .elapsed_us = elapsed_us,
+                    .estimated_cost = plan.estimated_cost,
+                    .unindexed_scan_warning = plan.used_unindexed_scan,
+                },
                 .unindexed_scan_warning = plan.used_unindexed_scan,
+                .arena = result_arena_ptr,
             },
-            .unindexed_scan_warning = plan.used_unindexed_scan,
-            .arena = result_arena_ptr,
-        } };
+        };
     }
 };
 
@@ -986,13 +1029,13 @@ fn matchesAnyBranch(doc: Value, rec_path: Path, ranges: []const planner_mod.Scan
 fn matchesFulltext(
     allocator: Allocator,
     doc: Value,
-    ftq: planner_mod.OwnedFulltextQuery,
+    field: ?[]const u8,
+    match_mode: ast_mod.FulltextMatchMode,
+    q_tokens: []const []const u8,
 ) Allocator.Error!bool {
-    const q_tokens = try partition.fulltext.tokenizeAlloc(allocator, ftq.text);
-    defer partition.fulltext.freeTokenSlice(allocator, q_tokens);
     if (q_tokens.len == 0) return false;
 
-    const target_val: Value = if (ftq.field) |fld| blk: {
+    const target_val: Value = if (field) |fld| blk: {
         if (fld.len == 0) break :blk doc;
         break :blk partition.index_manager.getFieldByName(doc, fld);
     } else doc;
@@ -1007,7 +1050,7 @@ fn matchesFulltext(
     try collectValueTokensIntoSet(allocator, target_val, &doc_set);
     if (doc_set.count() == 0) return false;
 
-    switch (ftq.match_mode) {
+    switch (match_mode) {
         .all_terms => {
             for (q_tokens) |qt| {
                 if (!doc_set.contains(qt)) return false;
@@ -1734,4 +1777,198 @@ test "Bounded Top-K in-memory ORDER BY LIMIT K matches full sort identically wit
         if (page.ok.next_page_cursor == null) break;
     }
     try testing.expectEqual(full.ok.items.len, offset);
+}
+
+test "security.executor: fulltext query caps, repeated-token pre-tokenization, include_refs budget, and RLS-empty snapshot_revision 0" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+
+    var rng = io_mod.Rng.init(9191);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "exec_sec_test", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "record.owner == auth.uid || record.public == true",
+        .can_list = "record.owner == auth.uid || record.public == true",
+        .can_create = "auth.authenticated",
+    });
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    try pe.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "posts_body_ft",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "body" }},
+        .state = .ready,
+    });
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const alice = AuthContext{ .authenticated = true, .uid = "alice", .claims = empty_claims };
+    const bob = AuthContext{ .authenticated = true, .uid = "bob", .claims = empty_claims };
+
+    // Seed 200 Alice-private docs matching token "common" (advancing acme partition revision to 200)
+    for (0..200) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d:0>4}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "ft-{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "body", .value = .{ .string = "common payload token" } },
+            .{ .key = "owner", .value = .{ .string = "alice" } },
+            .{ .key = "public", .value = .{ .boolean = false } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "alice",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, alice)).deinit(testing.allocator);
+    }
+
+    // 1. Oversized fulltext query text (> max_fulltext_query_bytes = 4096) -> query_too_expensive
+    {
+        const huge_ft = try testing.allocator.alloc(u8, ast_mod.max_fulltext_query_bytes + 1);
+        defer testing.allocator.free(huge_ft);
+        @memset(huge_ft, 'a');
+        const res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .fulltext = .{ .text = huge_ft },
+            .count_only = true,
+        }, alice, .{});
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .err);
+        try testing.expectEqual(ErrorCode.query_too_expensive, res.err.code);
+    }
+
+    // 2. Oversized fulltext field (> max_fulltext_field_bytes = 256) -> invalid_argument
+    {
+        const huge_field = try testing.allocator.alloc(u8, ast_mod.max_fulltext_field_bytes + 1);
+        defer testing.allocator.free(huge_field);
+        @memset(huge_field, 'f');
+        const res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .fulltext = .{ .field = huge_field, .text = "common" },
+        }, alice, .{});
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .err);
+        try testing.expectEqual(ErrorCode.invalid_argument, res.err.code);
+    }
+
+    // 3. Too many unique fulltext tokens (> max_fulltext_query_tokens = 64) -> query_too_expensive
+    {
+        var many_toks: std.ArrayList(u8) = .empty;
+        defer many_toks.deinit(testing.allocator);
+        for (0..ast_mod.max_fulltext_query_tokens + 1) |i| {
+            if (i > 0) try many_toks.append(testing.allocator, ' ');
+            try many_toks.print(testing.allocator, "tok{d}", .{i});
+        }
+        try testing.expect(many_toks.items.len <= ast_mod.max_fulltext_query_bytes);
+        const res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .fulltext = .{ .text = many_toks.items },
+            .count_only = true,
+        }, alice, .{});
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .err);
+        try testing.expectEqual(ErrorCode.query_too_expensive, res.err.code);
+    }
+
+    // 4. Repeated-token fulltext count query (within 4096 B, deduplicates to 1 token) succeeds cleanly
+    {
+        var rep: std.ArrayList(u8) = .empty;
+        defer rep.deinit(testing.allocator);
+        for (0..500) |i| {
+            if (i > 0) try rep.append(testing.allocator, ' ');
+            try rep.appendSlice(testing.allocator, "common");
+        }
+        try testing.expect(rep.items.len <= ast_mod.max_fulltext_query_bytes);
+        const res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .fulltext = .{ .text = rep.items },
+            .count_only = true,
+        }, alice, .{});
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        try testing.expectEqual(@as(usize, 200), res.ok.count);
+        try testing.expectEqual(@as(u64, 200), res.ok.snapshot_revision);
+    }
+
+    // 5. RLS-filtered empty list AND count queries for Bob MUST return snapshot_revision == 0!
+    {
+        const list_res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+        }, bob, .{});
+        defer list_res.deinit(testing.allocator);
+        try testing.expect(list_res == .ok);
+        try testing.expectEqual(@as(usize, 0), list_res.ok.items.len);
+        try testing.expectEqual(@as(u64, 0), list_res.ok.snapshot_revision);
+
+        const cnt_res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .count_only = true,
+        }, bob, .{});
+        defer cnt_res.deinit(testing.allocator);
+        try testing.expect(cnt_res == .ok);
+        try testing.expectEqual(@as(usize, 0), cnt_res.ok.count);
+        try testing.expectEqual(@as(u64, 0), cnt_res.ok.snapshot_revision);
+
+        // Authorized caller (Alice) still gets real snapshot_revision == 200
+        const alice_list = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .limit = 5,
+        }, alice, .{});
+        defer alice_list.deinit(testing.allocator);
+        try testing.expect(alice_list == .ok);
+        try testing.expectEqual(@as(usize, 5), alice_list.ok.items.len);
+        try testing.expectEqual(@as(u64, 200), alice_list.ok.snapshot_revision);
+    }
+
+    // 6. Executor converts RefResolver `error.QueryTooExpensive` into clean `.err` (`.query_too_expensive`)
+    {
+        var ref_bufs: [ref_mod.max_included_targets + 1][48]u8 = undefined;
+        var ref_vals: [ref_mod.max_included_targets + 1]Value = undefined;
+        for (0..ref_mod.max_included_targets + 1) |i| {
+            const s = try std.fmt.bufPrint(&ref_bufs[i], "/orgs/acme/users/u{d:0>4}", .{i});
+            ref_vals[i] = .{ .reference = try Path.parse(s) };
+        }
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "links", .value = .{ .array = &ref_vals } },
+            .{ .key = "owner", .value = .{ .string = "alice" } },
+            .{ .key = "public", .value = .{ .boolean = true } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "alice",
+            .mutation_id = "seed-many-refs",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p_many_refs"),
+            .payload = doc,
+        }, alice)).deinit(testing.allocator);
+
+        const res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .include_refs = &.{"links"},
+            .limit = 1000,
+        }, alice, .{});
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .err);
+        try testing.expectEqual(ErrorCode.query_too_expensive, res.err.code);
+    }
 }

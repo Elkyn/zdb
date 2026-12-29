@@ -458,6 +458,7 @@ class OfflineStore(
     private val conflicts = ArrayList<PendingConflict>()
     private val meta = OfflineSyncMetadata()
     private var identityLocked: Boolean = false
+    private var authTransitionInProgress: Boolean = false
     private var hadPersistedDataOnInit: Boolean = false
     private var _authGeneration: Long = 1L
 
@@ -499,8 +500,14 @@ class OfflineStore(
         }
     }
 
+    private val isLockedLocked: Boolean
+        get() = identityLocked || authTransitionInProgress
+
     val isIdentityLocked: Boolean
-        get() = synchronized(lock) { identityLocked }
+        get() = synchronized(lock) { isLockedLocked }
+
+    val isAuthTransitionInProgress: Boolean
+        get() = synchronized(lock) { authTransitionInProgress }
 
     val authGeneration: Long
         get() = synchronized(lock) { _authGeneration }
@@ -512,28 +519,69 @@ class OfflineStore(
     }
 
     private fun isSessionCurrentLocked(session: OfflineSessionToken): Boolean {
-        if (identityLocked || _authGeneration != session.authGeneration) return false
+        if (isLockedLocked || _authGeneration != session.authGeneration) return false
         val currentId = meta.identity?.normalized()?.takeIf { it.isBound }
         val expectedId = session.identity?.normalized()?.takeIf { it.isBound }
         return currentId == expectedId
     }
 
     private fun assertGenerationLocked(expectedGeneration: Long?) {
+        if (authTransitionInProgress) {
+            throw ZdbException(
+                ZdbStatus.PERMISSION_DENIED,
+                "Offline store authentication transition is in progress; refusing offline store mutation"
+            )
+        }
         if (expectedGeneration != null && (identityLocked || _authGeneration != expectedGeneration)) {
             throw ZdbException(
                 ZdbStatus.PERMISSION_DENIED,
                 "Stale auth generation ($expectedGeneration != $_authGeneration); refusing offline store mutation"
             )
         }
+        if (identityLocked) {
+            throw ZdbException(
+                ZdbStatus.PERMISSION_DENIED,
+                "Offline store identity is locked; authenticate before mutating offline store"
+            )
+        }
     }
 
     fun advanceAuthGeneration(): Long = synchronized(lock) { advanceAuthGenerationLocked() }
+
+    /**
+     * Atomically advances `authGeneration` AND locks the store before `transport.authenticate()` starts.
+     * While in flight, all cached reads, offline writes, outbox peeks/drains, and session acquisitions
+     * fail closed until `reconcileAuthenticatedIdentity()` verifies and reconciles the new identity.
+     */
+    fun beginAuthTransition(): Long = synchronized(lock) {
+        authTransitionInProgress = true
+        advanceAuthGenerationLocked()
+    }
+
+    /**
+     * Marks an in-flight auth transition as failed without unlocking the store.
+     * Because `transport.authenticate()` may have already mutated or invalidated the server-side
+     * session before failing, the store remains locked (`identityLocked = true`) until a subsequent
+     * `authenticate()` succeeds and reconciles identity.
+     */
+    fun failAuthTransition(expectedTransitionGeneration: Long) = synchronized(lock) {
+        if (_authGeneration == expectedTransitionGeneration) {
+            authTransitionInProgress = false
+            identityLocked = true
+        }
+    }
 
     fun captureSession(): OfflineSessionToken = synchronized(lock) {
         OfflineSessionToken(_authGeneration, meta.identity?.normalized()?.takeIf { it.isBound })
     }
 
     fun requireUnlockedSession(operation: String): OfflineSessionToken = synchronized(lock) {
+        if (authTransitionInProgress) {
+            throw ZdbException(
+                ZdbStatus.PERMISSION_DENIED,
+                "Offline store authentication transition is in progress; wait for authenticate() before $operation"
+            )
+        }
         if (identityLocked) {
             throw ZdbException(
                 ZdbStatus.PERMISSION_DENIED,
@@ -582,9 +630,10 @@ class OfflineStore(
         meta.databaseEpoch = 0L
         meta.securityVersion = 0L
         meta.identity = next?.normalized()?.takeIf { it.isBound }
-        identityLocked = false
         hadPersistedDataOnInit = false
         saveLocked()
+        identityLocked = false
+        authTransitionInProgress = false
     }
 
     fun reconcileAuthenticatedIdentity(
@@ -602,48 +651,55 @@ class OfflineStore(
             )
         }
         advanceAuthGenerationLocked()
-
-        val persisted = meta.identity?.normalized()?.takeIf { it.isBound }
-        if (!authResp.authenticated) {
-            if (persisted != null) {
+        try {
+            val persisted = meta.identity?.normalized()?.takeIf { it.isBound }
+            if (!authResp.authenticated) {
+                authTransitionInProgress = false
                 identityLocked = true
+                throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Authentication failed; refusing access to offline store")
             }
-            throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Authentication failed; refusing access to offline store")
-        }
 
-        val derived = OfflineIdentityBinding.derive(
-            endpoint = endpoint,
-            database = database,
-            base = baseIdentity,
-            token = token,
-            authResp = authResp
-        )
+            val derived = OfflineIdentityBinding.derive(
+                endpoint = endpoint,
+                database = database,
+                base = baseIdentity,
+                token = token,
+                authResp = authResp
+            )
 
-        if (persisted == null) {
-            if (hadPersistedDataOnInit) {
-                isolateForIdentityMismatchLocked(null, derived.takeIf { it.isBound })
-                return@synchronized true
+            if (persisted == null) {
+                if (hadPersistedDataOnInit) {
+                    isolateForIdentityMismatchLocked(null, derived.takeIf { it.isBound })
+                    return@synchronized true
+                }
+                meta.identity = derived.takeIf { it.isBound }
+                saveLocked()
+                identityLocked = false
+                authTransitionInProgress = false
+                return@synchronized false
             }
-            meta.identity = derived.takeIf { it.isBound }
-            identityLocked = false
-            saveLocked()
-            return@synchronized false
-        }
 
-        if (persisted == derived) {
-            identityLocked = false
-            return@synchronized false
-        }
+            if (persisted == derived) {
+                identityLocked = false
+                authTransitionInProgress = false
+                return@synchronized false
+            }
 
-        if (!hadPersistedDataOnInit && !persisted.conflictsWith(derived)) {
-            meta.identity = derived.takeIf { it.isBound }
-            identityLocked = false
-            saveLocked()
-            return@synchronized false
-        }
+            if (!hadPersistedDataOnInit && !persisted.conflictsWith(derived)) {
+                meta.identity = derived.takeIf { it.isBound }
+                saveLocked()
+                identityLocked = false
+                authTransitionInProgress = false
+                return@synchronized false
+            }
 
-        isolateForIdentityMismatchLocked(persisted, derived.takeIf { it.isBound })
-        true
+            isolateForIdentityMismatchLocked(persisted, derived.takeIf { it.isBound })
+            true
+        } catch (t: Throwable) {
+            authTransitionInProgress = false
+            identityLocked = true
+            throw t
+        }
     }
 
     private fun writeIdentity(dos: DataOutputStream, id: OfflineIdentityBinding?) {
@@ -949,7 +1005,7 @@ class OfflineStore(
     }
 
     fun enqueueMutation(mutation: PendingMutation, expectedGeneration: Long? = null) = synchronized(lock) {
-        if (identityLocked) {
+        if (isLockedLocked) {
             throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Offline store identity is locked; authenticate before mutating")
         }
         assertGenerationLocked(expectedGeneration)
@@ -960,15 +1016,15 @@ class OfflineStore(
     }
 
     fun pendingOutbox(): List<PendingMutation> = synchronized(lock) {
-        if (identityLocked) emptyList() else outbox.toList()
+        if (isLockedLocked) emptyList() else outbox.toList()
     }
 
     fun pendingCount(): Int = synchronized(lock) {
-        if (identityLocked) 0 else outbox.size
+        if (isLockedLocked) 0 else outbox.size
     }
 
     fun removeOutboxMutation(clientId: String, mutationId: String, expectedGeneration: Long? = null) = synchronized(lock) {
-        if (identityLocked) {
+        if (isLockedLocked) {
             throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Offline store identity is locked")
         }
         assertGenerationLocked(expectedGeneration)
@@ -977,7 +1033,7 @@ class OfflineStore(
     }
 
     fun recordConflict(conflict: PendingConflict, expectedGeneration: Long? = null) = synchronized(lock) {
-        if (identityLocked) {
+        if (isLockedLocked) {
             throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Offline store identity is locked")
         }
         assertGenerationLocked(expectedGeneration)
@@ -995,12 +1051,12 @@ class OfflineStore(
     }
 
     fun pendingConflicts(): List<PendingConflict> = synchronized(lock) {
-        if (identityLocked) emptyList() else conflicts.toList()
+        if (isLockedLocked) emptyList() else conflicts.toList()
     }
 
     fun removePendingConflict(clientId: String, mutationId: String, expectedGeneration: Long? = null) =
         synchronized(lock) {
-            if (identityLocked) {
+            if (isLockedLocked) {
                 throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Offline store identity is locked")
             }
             assertGenerationLocked(expectedGeneration)
@@ -1011,7 +1067,7 @@ class OfflineStore(
         }
 
     fun clearPendingConflicts(expectedGeneration: Long? = null) = synchronized(lock) {
-        if (identityLocked) {
+        if (isLockedLocked) {
             throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Offline store identity is locked")
         }
         assertGenerationLocked(expectedGeneration)
@@ -1022,7 +1078,7 @@ class OfflineStore(
     }
 
     fun hasPendingWrites(path: String): Boolean = synchronized(lock) {
-        if (identityLocked) false else hasPendingWritesLocked(path)
+        if (isLockedLocked) false else hasPendingWritesLocked(path)
     }
 
     private fun hasPendingWritesLocked(path: String): Boolean {
@@ -1169,16 +1225,16 @@ class OfflineStore(
         }
 
     fun cachedRecord(path: String): RecordEnvelope? = synchronized(lock) {
-        if (identityLocked) null else records[path]?.takeIf { !it.deleted }
+        if (isLockedLocked) null else records[path]?.takeIf { !it.deleted }
     }
 
     fun cachedEnvelopeIncludingTombstone(path: String): RecordEnvelope? = synchronized(lock) {
-        if (identityLocked) null else records[path]
+        if (isLockedLocked) null else records[path]
     }
 
     fun readWithOverlay(path: String, includeRefs: List<String> = emptyList()): ResultEnvelope<ZdbValue> =
         synchronized(lock) {
-            if (identityLocked) {
+            if (isLockedLocked) {
                 return@synchronized ResultEnvelope(
                     data = ZdbValue.Absent,
                     source = ResultSource.CACHE,
@@ -1224,7 +1280,7 @@ class OfflineStore(
         }
 
     fun queryWithOverlay(req: QueryRequest): ResultEnvelope<List<RecordEnvelope>> = synchronized(lock) {
-        if (identityLocked) {
+        if (isLockedLocked) {
             return@synchronized ResultEnvelope(
                 data = emptyList(),
                 source = ResultSource.CACHE,
@@ -1251,6 +1307,7 @@ class OfflineStore(
     }
 
     fun overlayServerList(serverItems: List<RecordEnvelope>, req: QueryRequest): List<RecordEnvelope> = synchronized(lock) {
+        if (isLockedLocked) return@synchronized emptyList()
         val base = LinkedHashMap(records)
         for (item in serverItems) base[item.path] = item
         val overlaid = buildOverlaidRecordsLocked(base)

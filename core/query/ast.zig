@@ -17,6 +17,9 @@ pub const max_query_or_groups: usize = 16;
 pub const max_query_includes: usize = 16;
 pub const max_query_projections: usize = 64;
 pub const max_query_projection_bytes: usize = 4096;
+pub const max_fulltext_query_bytes: usize = 4096;
+pub const max_fulltext_field_bytes: usize = 256;
+pub const max_fulltext_query_tokens: usize = 64;
 pub const max_suggested_index_fields: usize = 32;
 
 pub const FilterNode = union(enum) {

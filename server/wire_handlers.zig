@@ -315,7 +315,10 @@ fn handleQueryReq(
         }
 
         const refs = if (items_len == 1 and dec.ast.include_refs.len > 0 and got.value == .object)
-            try query.RefResolver.resolveIncludedRefs(allocator, &self.partition_engine, items_buf[0..1], dec.ast.include_refs, auth, read_snap_seq)
+            query.RefResolver.resolveIncludedRefs(allocator, &self.partition_engine, items_buf[0..1], dec.ast.include_refs, auth, read_snap_seq) catch |err| switch (err) {
+                error.QueryTooExpensive => return encodeErrorFrame(allocator, request_id, .query_too_expensive, "included references budget exceeded", ""),
+                else => return err,
+            }
         else
             try allocator.alloc(query.RefResult, 0);
         defer query.RefResolver.freeResults(allocator, refs);
@@ -342,13 +345,17 @@ fn handleQueryReq(
         },
         .ok => |res| {
             self.metrics.recordQueryWithLatency(self.io, res.explain.elapsed_us, res.explain.records_scanned, res.explain.results_returned);
+            const exposed_snap_rev: u64 = if (auth != null and !isAdminAuth(auth.?) and res.count == 0 and res.items.len == 0)
+                0
+            else
+                res.snapshot_revision;
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(allocator);
             try out.resize(allocator, wire.header_size);
             try encodeQueryRespPayload(
                 &out,
                 allocator,
-                res.snapshot_revision,
+                exposed_snap_rev,
                 epoch,
                 res.count,
                 res.items,
@@ -1030,6 +1037,91 @@ fn handleUnsubscribeReq(
     return wire.encodeFrame(allocator, .pong, 0, request_id, &out);
 }
 
+fn callerHasAuthorizedPartitionScopeForSync(
+    self: *ServerRuntime,
+    allocator: Allocator,
+    part_id: []const u8,
+    gc_floor: u64,
+    cur_sec_ver: u64,
+    ctx: AuthContext,
+    now_sec: i64,
+) !bool {
+    const exp_opt: ?i64 = ctx.effectiveExpSec();
+    if (exp_opt) |exp| {
+        if (now_sec >= exp) return false;
+    }
+
+    // 1. Scan a bounded window of retained journal events starting from gc_floor
+    if (ChangeJournal.scanFromBoundedCursor(
+        allocator,
+        &self.lsm,
+        part_id,
+        gc_floor,
+        null,
+        null,
+        .{
+            .max_events = 2048,
+            .max_bytes = 4 * 1024 * 1024,
+            .max_scanned_keys = 8192,
+        },
+    )) |probe_scan| {
+        defer probe_scan.deinit(allocator);
+        for (probe_scan.events) |ev| {
+            if (try security.sanitizeOutboundChangeEvent(
+                allocator,
+                &self.rls,
+                .list,
+                ev,
+                ctx,
+                ctx.security_version,
+                cur_sec_ver,
+                self.membership_store.lookup(),
+                exp_opt,
+                now_sec,
+            )) |sanitized| {
+                sanitized.deinit(allocator);
+                return true;
+            }
+        }
+    } else |err| switch (err) {
+        error.CursorExpired => {},
+        else => return err,
+    }
+
+    // 2. Scan a bounded window of live records in part_id (up to 512 keys)
+    const range = try codec.storage_codec.encodeRecordPrefixRange(allocator, part_id, Path.root);
+    defer range.deinit(allocator);
+    var it = try self.lsm.iterator(range.start, range.end, null);
+    defer it.deinit();
+
+    var scanned: usize = 0;
+    const max_probe_records: usize = 512;
+    while (scanned < max_probe_records) {
+        const kv = (try it.next()) orelse break;
+        scanned += 1;
+        const parsed = partition.partition_engine.decodeRecordKey(allocator, kv.key) catch continue;
+        defer {
+            allocator.free(parsed.partition_id);
+            parsed.path.deinit(allocator);
+        }
+        const rec = codec.storage_codec.decodeRecordValue(allocator, parsed.partition_id, parsed.path, kv.value) catch continue;
+        defer rec.deinit(allocator);
+        if (rec.deleted) continue;
+        if (self.rls.canList(rec.path, ctx, rec.payload, self.membership_store.lookup())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn estimateChangeEventBytes(ev: ChangeEvent) usize {
+    var total: usize = 128 + ev.partition_id.len + ev.mutation_id.len + ev.record_path.bytes.len;
+    for (ev.changed_fields) |cf| total +|= cf.len + 4;
+    total +|= estimateValuePayloadBytesDepth(ev.before_indexed_fields, 0);
+    total +|= estimateValuePayloadBytesDepth(ev.after_or_delta, 0);
+    return total;
+}
+
 fn handleSyncPullReq(
     self: *ServerRuntime,
     allocator: Allocator,
@@ -1106,53 +1198,119 @@ fn handleSyncPullReq(
         const cur_rev = try self.partition_engine.currentRevision(part_id, null);
         gc_floor = try self.partition_engine.gcFloorRevision(part_id, null);
         cur_sec_ver = self.partition_engine.currentSecurityVersion();
-
-        const scan_res = ChangeJournal.scanFromBoundedCursor(
-            allocator,
-            &self.lsm,
-            part_id,
-            after_rev,
-            after_ordinal,
-            null,
-            .{},
-        ) catch |err| switch (err) {
-            error.CursorExpired => return encodeErrorFrame(allocator, request_id, .cursor_expired, "change journal retention expired", ""),
-            else => return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), ""),
-        };
-        defer scan_res.deinit(allocator);
-
-        // When truncated by scan budget, return the highest scanned (revision, ordinal) so the caller can
-        // paginate forward without skipping events or holding `engine_mutex` across unbounded history.
-        has_more = scan_res.truncated;
-        resp_rev = if (scan_res.truncated) scan_res.last_revision else cur_rev;
-        last_ordinal = if (scan_res.truncated) scan_res.last_ordinal else std.math.maxInt(u32);
-
         const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
-        for (scan_res.events) |ev| {
-            if (auth) |ctx| {
-                const exp_opt: ?i64 = ctx.effectiveExpSec();
-                // sync_pull enumerates partition-wide change history, so it MUST require `.list`
-                // authorization (never `.get`) and independently redact unauthorized `before_indexed_fields`.
-                const sanitized = try security.sanitizeOutboundChangeEvent(
-                    allocator,
-                    &self.rls,
-                    .list,
-                    ev,
-                    ctx,
-                    ctx.security_version,
-                    cur_sec_ver,
-                    self.membership_store.lookup(),
-                    exp_opt,
-                    now_sec,
-                ) orelse continue;
-                try filtered.append(allocator, sanitized);
-            } else {
-                try filtered.append(allocator, try ev.clone(allocator));
+        const is_restricted_auth = if (auth) |a| !isAdminAuth(a) else false;
+
+        const max_batches: usize = 4;
+        const max_total_raw_events: usize = 8192;
+        const max_total_raw_bytes: usize = 8 * 1024 * 1024;
+
+        var batch_idx: usize = 0;
+        var total_raw_events: usize = 0;
+        var total_raw_bytes: usize = 0;
+        var cur_after_rev: u64 = after_rev;
+        var cur_after_ord: ?u32 = after_ordinal;
+
+        while (true) : (batch_idx += 1) {
+            const rem_events = max_total_raw_events -| total_raw_events;
+            const rem_bytes = max_total_raw_bytes -| total_raw_bytes;
+            const budget = partition.change_journal.ScanBudget{
+                .max_events = @min(@as(usize, 2048), @max(@as(usize, 1), rem_events)),
+                .max_bytes = @min(@as(usize, 4 * 1024 * 1024), @max(@as(usize, 1), rem_bytes)),
+                .max_scanned_keys = 8192,
+            };
+
+            const scan_res = ChangeJournal.scanFromBoundedCursor(
+                allocator,
+                &self.lsm,
+                part_id,
+                cur_after_rev,
+                cur_after_ord,
+                null,
+                budget,
+            ) catch |err| switch (err) {
+                error.CursorExpired => {
+                    if (batch_idx == 0 and is_restricted_auth) {
+                        const has_scope = callerHasAuthorizedPartitionScopeForSync(
+                            self,
+                            allocator,
+                            part_id,
+                            gc_floor,
+                            cur_sec_ver,
+                            auth.?,
+                            now_sec,
+                        ) catch |probe_err| {
+                            return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(probe_err), "");
+                        };
+                        if (!has_scope) {
+                            has_more = false;
+                            resp_rev = if (after_rev == std.math.maxInt(u64)) 0 else after_rev;
+                            gc_floor = 0;
+                            last_ordinal = after_ordinal orelse std.math.maxInt(u32);
+                            break;
+                        }
+                    }
+                    return encodeErrorFrame(allocator, request_id, .cursor_expired, "change journal retention expired", "");
+                },
+                else => return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), ""),
+            };
+            defer scan_res.deinit(allocator);
+
+            // When truncated by scan budget, track the highest scanned (revision, ordinal) so the caller can
+            // paginate forward without skipping events or holding `engine_mutex` across unbounded history.
+            has_more = scan_res.truncated;
+            resp_rev = if (scan_res.truncated) scan_res.last_revision else cur_rev;
+            last_ordinal = if (scan_res.truncated) scan_res.last_ordinal else std.math.maxInt(u32);
+
+            total_raw_events +|= scan_res.events.len;
+            for (scan_res.events) |ev| {
+                total_raw_bytes +|= estimateChangeEventBytes(ev);
+                if (auth) |ctx| {
+                    const exp_opt: ?i64 = ctx.effectiveExpSec();
+                    // sync_pull enumerates partition-wide change history, so it MUST require `.list`
+                    // authorization (never `.get`) and independently redact unauthorized `before_indexed_fields`.
+                    const sanitized = try security.sanitizeOutboundChangeEvent(
+                        allocator,
+                        &self.rls,
+                        .list,
+                        ev,
+                        ctx,
+                        ctx.security_version,
+                        cur_sec_ver,
+                        self.membership_store.lookup(),
+                        exp_opt,
+                        now_sec,
+                    ) orelse continue;
+                    try filtered.append(allocator, sanitized);
+                } else {
+                    try filtered.append(allocator, try ev.clone(allocator));
+                }
             }
+
+            // If an authenticated scan was truncated but every event in the batch was filtered out,
+            // advance internally within tight batch/event/byte ceilings before returning so private
+            // partition pagination cursors and gc_floor are never exposed without authorized data.
+            if (auth != null and filtered.items.len == 0 and scan_res.truncated) {
+                const prev_ord = cur_after_ord orelse std.math.maxInt(u32);
+                const made_progress = scan_res.events.len > 0 and
+                    (scan_res.last_revision != cur_after_rev or scan_res.last_ordinal != prev_ord);
+                if (!made_progress or
+                    batch_idx + 1 >= max_batches or
+                    total_raw_events >= max_total_raw_events or
+                    total_raw_bytes >= max_total_raw_bytes)
+                {
+                    break;
+                }
+                cur_after_rev = scan_res.last_revision;
+                cur_after_ord = if (scan_res.last_ordinal < std.math.maxInt(u32)) scan_res.last_ordinal else null;
+                continue;
+            }
+            break;
         }
-        // Do not disclose private partition revision or GC floor when an authenticated
-        // sync_pull yields zero authorized events.
-        if (auth != null and filtered.items.len == 0 and !has_more) {
+
+        // Unconditionally redact history metadata whenever an authenticated sync_pull yields zero authorized events.
+        if (auth != null and filtered.items.len == 0) {
+            has_more = false;
             resp_rev = if (after_rev == std.math.maxInt(u64)) 0 else after_rev;
             gc_floor = 0;
             last_ordinal = after_ordinal orelse std.math.maxInt(u32);

@@ -1637,4 +1637,290 @@ struct ZdbSwiftTests {
         #expect(rMsg.subpath == "")
         #expect(reg.resolve("/tasks/t2")?.partitionId == "tasks")
     }
+
+    private final class AuthTransitionGatedTransport: ZdbTransport, @unchecked Sendable {
+        let defaultClientId = "swift-auth-race"
+        private let lock = NSLock()
+        private var seq: UInt64 = 1
+        private var currentSubject: String = ""
+        private var _sentMutations: [(subject: String, env: MutationEnvelope)] = []
+        private var _sentTxs: [(subject: String, tx: TxRequest)] = []
+
+        private var holdNextAuth = false
+        private var failNextAuth = false
+        private var authEnteredCont: CheckedContinuation<Void, Never>?
+        private var authReleaseCont: CheckedContinuation<AuthResp, Error>?
+
+        var sentMutations: [(subject: String, env: MutationEnvelope)] {
+            lock.withLock { _sentMutations }
+        }
+
+        var sentTxs: [(subject: String, tx: TxRequest)] {
+            lock.withLock { _sentTxs }
+        }
+
+        func armHoldNextAuth() {
+            lock.withLock { holdNextAuth = true }
+        }
+
+        func armFailNextAuth() {
+            lock.withLock { failNextAuth = true }
+        }
+
+        func waitUntilAuthEntered() async {
+            await withCheckedContinuation { cont in
+                lock.withLock {
+                    if authReleaseCont != nil {
+                        cont.resume()
+                    } else {
+                        authEnteredCont = cont
+                    }
+                }
+            }
+        }
+
+        func releaseAuth(with resp: AuthResp) {
+            let cont: CheckedContinuation<AuthResp, Error>? = lock.withLock {
+                let c = authReleaseCont
+                authReleaseCont = nil
+                return c
+            }
+            cont?.resume(returning: resp)
+        }
+
+        func nextMutationId() -> String {
+            lock.withLock {
+                let id = "auth-race-\(seq)"
+                seq += 1
+                return id
+            }
+        }
+
+        func authenticate(_ token: String) async throws -> AuthResp {
+            let claims = OfflineIdentityBinding.decodeJwtClaims(token)
+            let sub = claims.subject.isEmpty ? token : claims.subject
+            let (shouldFail, shouldHold): (Bool, Bool) = lock.withLock {
+                // Simulate server switching active principal to `sub` BEFORE response returns
+                currentSubject = sub
+                if failNextAuth {
+                    failNextAuth = false
+                    return (true, false)
+                }
+                if holdNextAuth {
+                    holdNextAuth = false
+                    return (false, true)
+                }
+                return (false, false)
+            }
+            if shouldFail {
+                throw ZdbError(code: .internalError, message: "Simulated transport drop after AUTH_REQ(\(sub))")
+            }
+            if shouldHold {
+                return try await withCheckedThrowingContinuation { cont in
+                    let notify: CheckedContinuation<Void, Never>? = lock.withLock {
+                        authReleaseCont = cont
+                        let n = authEnteredCont
+                        authEnteredCont = nil
+                        return n
+                    }
+                    notify?.resume()
+                }
+            }
+            return AuthResp(authenticated: true, subject: sub, securityVersion: 1)
+        }
+
+        func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
+            QueryResponse(snapshotRevision: 1, databaseEpoch: 1, count: 0, items: [], nextPageCursor: nil, includedRefs: [])
+        }
+
+        func executeExplain(_ req: QueryRequest) async throws -> ExplainReport {
+            ExplainReport(planKind: 0, indexId: nil, indexName: "", recordsScanned: 0, resultsReturned: 0, rlsFiltered: 0, elapsedUs: 0, estimatedCost: 0)
+        }
+
+        func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt {
+            lock.withLock {
+                _sentMutations.append((currentSubject, env))
+            }
+            return MutationReceipt(revision: 10, generation: 1, status: .ok, result: env.payload)
+        }
+
+        func executeTx(_ tx: TxRequest) async throws -> MutationReceipt {
+            lock.withLock {
+                _sentTxs.append((currentSubject, tx))
+            }
+            return MutationReceipt(revision: 11, generation: 1, status: .ok, result: .absent)
+        }
+
+        func pullChanges(partitionId: String, afterRevision: UInt64) async throws -> SyncPullResp {
+            SyncPullResp(databaseEpoch: 1, currentRevision: 1, gcFloorRevision: 0, securityVersion: 1, events: [])
+        }
+    }
+
+    @Test("Concurrent authenticate() locks OfflineStore and blocks previous-user outbox replay as next user")
+    func testConcurrentAuthTransitionBlocksPreviousUserOutboxReplay() async throws {
+        let tokenAlice = try Self.makeFakeJwt([
+            "iss": "https://auth.example.com",
+            "aud": "zdb-api",
+            "tenant_id": "tenant-1",
+            "sub": "alice",
+        ])
+        let tokenBob = try Self.makeFakeJwt([
+            "iss": "https://auth.example.com",
+            "aud": "zdb-api",
+            "tenant_id": "tenant-1",
+            "sub": "bob",
+        ])
+        let tokenCharlie = try Self.makeFakeJwt([
+            "iss": "https://auth.example.com",
+            "aud": "zdb-api",
+            "tenant_id": "tenant-1",
+            "sub": "charlie",
+        ])
+
+        let transport = AuthTransitionGatedTransport()
+        let store = try OfflineStore()
+        let client = try ZdbClient(
+            transport: transport,
+            store: store,
+            isOnline: true,
+            endpoint: "ws://127.0.0.1:7654/v1/ws",
+            database: "prod"
+        )
+
+        // 1. Alice authenticates, caches a secret, goes offline, and queues a planted write to a Bob-writable path
+        _ = try await client.authenticate(tokenAlice)
+        try store.putRecord(
+            RecordEnvelope(
+                partitionId: "shared",
+                path: "/shared/alice-secret",
+                revision: 1,
+                generation: 1,
+                deleted: false,
+                payload: .object(["secret": .string("alice-only")])
+            ),
+            databaseEpoch: 1
+        )
+        client.setOnline(false)
+        _ = try await client.at("/shared/bob-only").set(.object(["pwnedBy": .string("alice")]))
+        #expect(store.pendingCount() == 1)
+
+        // 2. Client goes online and starts authenticate(Bob); transport switches principal to Bob and pauses mid-flight
+        client.setOnline(true)
+        transport.armHoldNextAuth()
+        let authTask = Task {
+            try await client.authenticate(tokenBob)
+        }
+        await transport.waitUntilAuthEntered()
+
+        // 3. While authenticate(Bob) is paused mid-flight AFTER transport principal switched to Bob:
+        //    store MUST be locked, and concurrent reconnect(), set(), get(), and transaction() MUST fail closed!
+        #expect(store.isIdentityLocked)
+        #expect(store.isAuthTransitionInProgress)
+        #expect(store.pendingCount() == 0)
+        #expect(store.pendingOutbox().isEmpty)
+        #expect(store.cachedRecord(at: "/shared/alice-secret") == nil)
+
+        var reconnectDenied = false
+        do {
+            _ = try await client.reconnect()
+        } catch let err as ZdbError {
+            reconnectDenied = (err.code == .permissionDenied)
+        }
+        #expect(reconnectDenied, "Concurrent reconnect() during authenticate() must fail closed")
+
+        var mutateDenied = false
+        do {
+            _ = try await client.at("/shared/x").set(.object(["v": .int64(1)]))
+        } catch let err as ZdbError {
+            mutateDenied = (err.code == .permissionDenied)
+        }
+        #expect(mutateDenied, "Concurrent set() during authenticate() must fail closed")
+
+        var getDenied = false
+        do {
+            _ = try await client.at("/shared/alice-secret").get()
+        } catch let err as ZdbError {
+            getDenied = (err.code == .permissionDenied)
+        }
+        #expect(getDenied, "Concurrent get() during authenticate() must fail closed")
+
+        var txDenied = false
+        do {
+            _ = try await client.at("/").transaction(
+                partitionId: "shared",
+                ops: [TxSubOp(op: .set, path: "/shared/tx-x", payload: .object(["v": .int64(1)]))]
+            )
+        } catch let err as ZdbError {
+            txDenied = (err.code == .permissionDenied)
+        }
+        #expect(txDenied, "Concurrent transaction() during authenticate() must fail closed")
+
+        #expect(transport.sentMutations.isEmpty, "ZERO mutations may be sent while authenticate(Bob) is in flight")
+        #expect(transport.sentTxs.isEmpty, "ZERO transactions may be sent while authenticate(Bob) is in flight")
+
+        // 4. Resume authenticate(Bob) -> completes cleanly, quarantines Alice's outbox, wipes Alice's cache
+        transport.releaseAuth(with: AuthResp(authenticated: true, subject: "bob", securityVersion: 1))
+        let bobAuthResp = try await authTask.value
+        #expect(bobAuthResp.authenticated)
+        #expect(bobAuthResp.subject == "bob")
+        #expect(!store.isIdentityLocked)
+        #expect(!store.isAuthTransitionInProgress)
+        #expect(store.boundIdentity()?.subject == "bob")
+        #expect(store.pendingCount() == 0)
+        #expect(store.quarantinedOutbox().count == 1)
+        #expect(store.quarantinedOutbox().first?.entries.first?.path == "/shared/bob-only")
+        #expect(store.cachedRecord(at: "/shared/alice-secret") == nil)
+        #expect(transport.sentMutations.isEmpty, "ZERO of Alice's queued mutations may ever be sent as Bob")
+
+        // 5. Bob's own write now executes cleanly as Bob
+        let bobReceipt = try await client.at("/shared/bob-own").set(.object(["author": .string("bob")]))
+        #expect(bobReceipt.status == .ok)
+        #expect(transport.sentMutations.count == 1)
+        #expect(transport.sentMutations[0].subject == "bob")
+        #expect(transport.sentMutations[0].env.path == "/shared/bob-own")
+
+        // 6. Failed transport.authenticate() MUST keep store locked (fail-closed) until subsequent valid authenticate()
+        client.setOnline(false)
+        _ = try await client.at("/shared/bob-offline").set(.object(["v": .string("bob-pending")]))
+        #expect(store.pendingCount() == 1)
+        client.setOnline(true)
+        transport.armFailNextAuth()
+        var authFailed = false
+        do {
+            _ = try await client.authenticate(tokenCharlie)
+        } catch {
+            authFailed = true
+        }
+        #expect(authFailed)
+        #expect(store.isIdentityLocked, "Store must remain locked after transport.authenticate() throws")
+        #expect(!store.isAuthTransitionInProgress)
+
+        var reconnectAfterFailDenied = false
+        do {
+            _ = try await client.reconnect()
+        } catch let err as ZdbError {
+            reconnectAfterFailDenied = (err.code == .permissionDenied)
+        }
+        #expect(reconnectAfterFailDenied)
+
+        var mutateAfterFailDenied = false
+        do {
+            _ = try await client.at("/shared/after-fail").set(.object(["v": .int64(2)]))
+        } catch let err as ZdbError {
+            mutateAfterFailDenied = (err.code == .permissionDenied)
+        }
+        #expect(mutateAfterFailDenied)
+        #expect(transport.sentMutations.count == 1, "Bob's queued mutation must NOT replay after failed authenticate()")
+
+        // 7. Subsequent valid authenticate(Charlie) succeeds, quarantines Bob's outbox, and unlocks cleanly for Charlie
+        _ = try await client.authenticate(tokenCharlie)
+        #expect(!store.isIdentityLocked)
+        #expect(store.boundIdentity()?.subject == "charlie")
+        #expect(store.pendingCount() == 0)
+        #expect(store.quarantinedOutbox().count == 2)
+        _ = try await client.at("/shared/charlie-own").set(.object(["author": .string("charlie")]))
+        #expect(transport.sentMutations.count == 2)
+        #expect(transport.sentMutations[1].subject == "charlie")
+        #expect(transport.sentMutations[1].env.path == "/shared/charlie-own")
+    }
 }

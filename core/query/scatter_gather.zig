@@ -325,7 +325,7 @@ pub const ScatterGatherExecutor = struct {
             if (st.snapshot_revision > max_snap_rev) max_snap_rev = st.snapshot_revision;
         }
 
-        const sync_cursor = Cursor{
+        var sync_cursor = Cursor{
             .database_epoch = db_epoch,
             .partition_id = primary_pid,
             .revision = primary_rev,
@@ -336,6 +336,10 @@ pub const ScatterGatherExecutor = struct {
         errdefer sync_cursor.deinit(allocator);
 
         if (ast.count_only) {
+            if (auth != null and total_count == 0) {
+                sync_cursor.revision = 0;
+                for (part_cursors) |*pc| pc.revision = 0;
+            }
             const end_ns = targets[0].engine.clock.nowNs();
             const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
             return .{ .ok = .{
@@ -432,10 +436,22 @@ pub const ScatterGatherExecutor = struct {
         errdefer if (next_pc) |pc| pc.deinit(allocator);
 
         // Resolve include_refs across cluster/target engines before applying projection
-        const included_refs = if (cluster_opt) |cl|
-            try resolveRefsAcrossCluster(allocator, cl, merged.items, ast.include_refs, auth)
+        const included_refs = (if (cluster_opt) |cl|
+            resolveRefsAcrossCluster(allocator, cl, merged.items, ast.include_refs, auth)
         else
-            try resolveRefsAcrossTargets(allocator, targets, merged.items, ast.include_refs, auth);
+            resolveRefsAcrossTargets(allocator, targets, merged.items, ast.include_refs, auth)) catch |err| switch (err) {
+            error.QueryTooExpensive => {
+                if (next_pc) |pc| pc.deinit(allocator);
+                sync_cursor.deinit(allocator);
+                for (per_part_explain) |rep| rep.deinit(allocator);
+                allocator.free(per_part_explain);
+                return .{ .err = .{
+                    .code = .query_too_expensive,
+                    .message = try allocator.dupe(u8, "included references exceeded budget"),
+                } };
+            },
+            else => return err,
+        };
         errdefer RefResolver.freeResults(allocator, included_refs);
 
         if (ast.projection.len > 0) {
@@ -450,6 +466,10 @@ pub const ScatterGatherExecutor = struct {
         }
 
         const out_items = try merged.toOwnedSlice(allocator);
+        if (auth != null and out_items.len == 0) {
+            sync_cursor.revision = 0;
+            for (part_cursors) |*pc| pc.revision = 0;
+        }
         const end_ns = targets[0].engine.clock.nowNs();
         const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
 
@@ -591,7 +611,7 @@ fn collectUniqueRefPaths(
     allocator: Allocator,
     items: []const RecordEnvelope,
     include_refs: []const []const u8,
-) Allocator.Error![]Path {
+) (Allocator.Error || error{QueryTooExpensive})![]Path {
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer seen.deinit(allocator);
 
@@ -604,6 +624,9 @@ fn collectUniqueRefPaths(
             switch (v) {
                 .reference => |p| {
                     if (!seen.contains(p.bytes)) {
+                        if (ref_paths.items.len >= ref_mod.max_included_targets) {
+                            return error.QueryTooExpensive;
+                        }
                         try seen.put(allocator, p.bytes, {});
                         try ref_paths.append(allocator, p);
                     }
@@ -613,6 +636,9 @@ fn collectUniqueRefPaths(
                         if (elem == .reference) {
                             const p = elem.reference;
                             if (!seen.contains(p.bytes)) {
+                                if (ref_paths.items.len >= ref_mod.max_included_targets) {
+                                    return error.QueryTooExpensive;
+                                }
                                 try seen.put(allocator, p.bytes, {});
                                 try ref_paths.append(allocator, p);
                             }
@@ -643,15 +669,36 @@ fn resolveRefsAcrossCluster(
         return allocator.alloc(RefResult, 0);
     }
 
+    var seen_resolved: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var kit = seen_resolved.keyIterator();
+        while (kit.next()) |k| allocator.free(k.*);
+        seen_resolved.deinit(allocator);
+    }
+
     var out: std.ArrayList(RefResult) = .empty;
     errdefer {
         for (out.items) |r| r.deinit(allocator);
         out.deinit(allocator);
     }
 
+    var total_retained_bytes: usize = 0;
+
     for (ref_paths) |p| {
-        const res = try resolveSingleRefInCluster(allocator, cluster, p, auth);
-        try out.append(allocator, res);
+        const res = (try resolveSingleRefInCluster(allocator, cluster, p, auth, &seen_resolved)) orelse continue;
+        if (res.record) |rec| {
+            const rec_bytes = ref_mod.estimateRecordBytes(rec);
+            const next_total = total_retained_bytes +| rec_bytes;
+            if (next_total > ref_mod.max_included_bytes) {
+                res.deinit(allocator);
+                return error.QueryTooExpensive;
+            }
+            total_retained_bytes = next_total;
+        }
+        out.append(allocator, res) catch |err| {
+            res.deinit(allocator);
+            return err;
+        };
     }
     return out.toOwnedSlice(allocator);
 }
@@ -661,7 +708,8 @@ fn resolveSingleRefInCluster(
     cluster: *const consensus.MultiRaftCluster,
     p: Path,
     auth: ?AuthContext,
-) anyerror!RefResult {
+    seen_resolved: *std.StringHashMapUnmanaged(void),
+) anyerror!?RefResult {
     const route = cluster.router.resolvePath(allocator, cluster.boundaries, p) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{
@@ -671,6 +719,24 @@ fn resolveSingleRefInCluster(
         },
     };
     defer route.deinit(allocator);
+
+    if (!std.mem.eql(u8, route.boundary_path.bytes, p.bytes)) {
+        return .{
+            .path = try p.clone(allocator),
+            .status = .not_found,
+            .record = null,
+        };
+    }
+
+    const rkey = try ref_mod.makeResolvedKey(allocator, route.storage_partition_id, route.boundary_path.bytes);
+    const gop = seen_resolved.getOrPut(allocator, rkey) catch |err| {
+        allocator.free(rkey);
+        return err;
+    };
+    if (gop.found_existing) {
+        allocator.free(rkey);
+        return null;
+    }
 
     const leader = cluster.findGroupLeader(route.group_id) orelse return .{
         .path = try p.clone(allocator),
@@ -691,7 +757,7 @@ fn resolveSingleRefInCluster(
     }
     primary.deinit(allocator);
 
-    return resolveOnTargetEngine(
+    return try resolveOnTargetEngine(
         allocator,
         &leader.pe,
         route.storage_partition_id,
@@ -718,15 +784,36 @@ fn resolveRefsAcrossTargets(
         return allocator.alloc(RefResult, 0);
     }
 
+    var seen_resolved: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var kit = seen_resolved.keyIterator();
+        while (kit.next()) |k| allocator.free(k.*);
+        seen_resolved.deinit(allocator);
+    }
+
     var out: std.ArrayList(RefResult) = .empty;
     errdefer {
         for (out.items) |r| r.deinit(allocator);
         out.deinit(allocator);
     }
 
+    var total_retained_bytes: usize = 0;
+
     for (ref_paths) |p| {
-        const res = try resolveSingleRefAcrossTargets(allocator, targets, p, auth);
-        try out.append(allocator, res);
+        const res = (try resolveSingleRefAcrossTargets(allocator, targets, p, auth, &seen_resolved)) orelse continue;
+        if (res.record) |rec| {
+            const rec_bytes = ref_mod.estimateRecordBytes(rec);
+            const next_total = total_retained_bytes +| rec_bytes;
+            if (next_total > ref_mod.max_included_bytes) {
+                res.deinit(allocator);
+                return error.QueryTooExpensive;
+            }
+            total_retained_bytes = next_total;
+        }
+        out.append(allocator, res) catch |err| {
+            res.deinit(allocator);
+            return err;
+        };
     }
 
     return out.toOwnedSlice(allocator);
@@ -737,7 +824,8 @@ fn resolveSingleRefAcrossTargets(
     targets: []const PartitionTarget,
     p: Path,
     auth: ?AuthContext,
-) anyerror!RefResult {
+    seen_resolved: *std.StringHashMapUnmanaged(void),
+) anyerror!?RefResult {
     const resolved = targets[0].engine.boundaries.resolve(allocator, p) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{
@@ -748,12 +836,30 @@ fn resolveSingleRefAcrossTargets(
     };
     defer resolved.deinit(allocator);
 
+    if (!std.mem.eql(u8, resolved.boundary_path.bytes, p.bytes)) {
+        return .{
+            .path = try p.clone(allocator),
+            .status = .not_found,
+            .record = null,
+        };
+    }
+
+    const rkey = try ref_mod.makeResolvedKey(allocator, resolved.partition_id, resolved.boundary_path.bytes);
+    const gop = seen_resolved.getOrPut(allocator, rkey) catch |err| {
+        allocator.free(rkey);
+        return err;
+    };
+    if (gop.found_existing) {
+        allocator.free(rkey);
+        return null;
+    }
+
     // 1. Exact partition match
     for (targets) |t| {
         if (std.mem.eql(u8, t.storage_partition_id, resolved.partition_id) or
             std.mem.eql(u8, t.partition_id, resolved.partition_id))
         {
-            return resolveOnTargetEngine(allocator, t.engine, t.storage_partition_id, p, resolved.boundary_path, auth);
+            return try resolveOnTargetEngine(allocator, t.engine, t.storage_partition_id, p, resolved.boundary_path, auth);
         }
     }
 
@@ -771,7 +877,7 @@ fn resolveSingleRefAcrossTargets(
     }
 
     // 3. Fallback to first target engine using standard boundary partition_id
-    return resolveOnTargetEngine(allocator, targets[0].engine, resolved.partition_id, p, resolved.boundary_path, auth);
+    return try resolveOnTargetEngine(allocator, targets[0].engine, resolved.partition_id, p, resolved.boundary_path, auth);
 }
 
 fn resolveOnTargetEngine(
@@ -1366,4 +1472,126 @@ test "ScatterGatherExecutor executeCluster resolves cross-partition include_refs
     // m3 -> /orgs/acme/users/missing (.not_found)
     try testing.expectEqualStrings("/orgs/acme/users/missing", res.ok.included_refs[2].path.bytes);
     try testing.expectEqual(RefStatus.not_found, res.ok.included_refs[2].status);
+}
+
+test "security.scatter_gather: RLS-empty list and count return revision 0 and include_refs enforces target budget" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const storage = @import("../storage/mod.zig");
+
+    var rng = io_mod.Rng.init(9292);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 4);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "record.owner == auth.uid || record.public == true",
+        .can_list = "record.owner == auth.uid || record.public == true",
+        .can_create = "auth.authenticated",
+    });
+
+    var sim1 = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim1.deinit();
+    var lsm1 = try storage.LsmEngine.open(testing.allocator, sim1.storageIO(), clock.clock(), "sg_sec_p1", .{});
+    defer lsm1.close();
+    var pe1 = try PartitionEngine.init(testing.allocator, &lsm1, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe1.deinit();
+
+    var sim2 = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim2.deinit();
+    var lsm2 = try storage.LsmEngine.open(testing.allocator, sim2.storageIO(), clock.clock(), "sg_sec_p2", .{});
+    defer lsm2.close();
+    var pe2 = try PartitionEngine.init(testing.allocator, &lsm2, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe2.deinit();
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const alice = AuthContext{ .uid = "alice", .claims = empty_claims, .security_version = 1, .authenticated = true };
+    const bob = AuthContext{ .uid = "bob", .claims = empty_claims, .security_version = 1, .authenticated = true };
+
+    // Seed private Alice docs on both partitions (rev > 0 on both)
+    var ref_bufs: [ref_mod.max_included_targets + 1][48]u8 = undefined;
+    var ref_vals: [ref_mod.max_included_targets + 1]Value = undefined;
+    for (0..ref_mod.max_included_targets + 1) |i| {
+        const s = try std.fmt.bufPrint(&ref_bufs[i], "/orgs/beta/posts/r{d:0>4}", .{i});
+        ref_vals[i] = .{ .reference = try Path.parse(s) };
+    }
+    const d1 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "links", .value = .{ .array = &ref_vals } },
+        .{ .key = "owner", .value = .{ .string = "alice" } },
+        .{ .key = "public", .value = .{ .boolean = false } },
+    });
+    defer d1.deinit(testing.allocator);
+    (try pe1.mutate(.{
+        .client_id = "alice",
+        .mutation_id = "a1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/a1"),
+        .payload = d1,
+    }, alice)).deinit(testing.allocator);
+
+    const d2 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "owner", .value = .{ .string = "alice" } },
+        .{ .key = "public", .value = .{ .boolean = false } },
+    });
+    defer d2.deinit(testing.allocator);
+    (try pe2.mutate(.{
+        .client_id = "alice",
+        .mutation_id = "b1",
+        .op = .set,
+        .path = try Path.parse("/orgs/beta/posts/b1"),
+        .payload = d2,
+    }, alice)).deinit(testing.allocator);
+
+    const targets = [_]PartitionTarget{
+        .{ .partition_id = "acme", .storage_partition_id = "acme", .engine = &pe1 },
+        .{ .partition_id = "beta", .storage_partition_id = "beta", .engine = &pe2 },
+    };
+
+    // 1. Bob's RLS-filtered empty list query returns revision 0 on sync_cursor AND all partition_cursors
+    {
+        const res = try ScatterGatherExecutor.executeTargets(testing.allocator, &targets, .{
+            .collection_path = try Path.parse("/orgs/*/posts"),
+            .limit = 10,
+        }, bob, .{ .max_partitions = 2 });
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        try testing.expectEqual(@as(usize, 0), res.ok.items.len);
+        try testing.expectEqual(@as(u64, 0), res.ok.sync_cursor.revision);
+        for (res.ok.sync_cursor.partition_cursors) |pc| {
+            try testing.expectEqual(@as(u64, 0), pc.revision);
+        }
+    }
+
+    // 2. Bob's RLS-filtered empty count_only query returns revision 0 on sync_cursor AND all partition_cursors
+    {
+        const res = try ScatterGatherExecutor.executeTargets(testing.allocator, &targets, .{
+            .collection_path = try Path.parse("/orgs/*/posts"),
+            .count_only = true,
+        }, bob, .{ .max_partitions = 2 });
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        try testing.expectEqual(@as(usize, 0), res.ok.count);
+        try testing.expectEqual(@as(u64, 0), res.ok.sync_cursor.revision);
+        for (res.ok.sync_cursor.partition_cursors) |pc| {
+            try testing.expectEqual(@as(u64, 0), pc.revision);
+        }
+    }
+
+    // 3. Scatter-gather include_refs exceeding max_included_targets returns clean `.query_too_expensive`
+    {
+        const res = try ScatterGatherExecutor.executeTargets(testing.allocator, &targets, .{
+            .collection_path = try Path.parse("/orgs/*/posts"),
+            .limit = 1,
+            .include_refs = &.{"links"},
+        }, alice, .{ .max_partitions = 2 });
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .err);
+        try testing.expectEqual(ErrorCode.query_too_expensive, res.err.code);
+    }
 }

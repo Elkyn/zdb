@@ -223,15 +223,15 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
         allocator.free(ft.text);
     };
     if (has_fulltext) {
-        const ft_field_raw = try wire.readBytesDup(input, &pos, allocator);
-        errdefer allocator.free(ft_field_raw);
-        const ft_text = try wire.readBytesDup(input, &pos, allocator);
-        if (ft_field_raw.len == 0) {
-            allocator.free(ft_field_raw);
-            fulltext = .{ .field = null, .text = ft_text, .match_mode = .all_terms };
-        } else {
-            fulltext = .{ .field = ft_field_raw, .text = ft_text, .match_mode = .all_terms };
-        }
+        const ft_field_slice = try wire.readBytesSlice(input, &pos);
+        if (ft_field_slice.len > query.ast.max_fulltext_field_bytes) return error.InvalidEncoding;
+        const ft_text_slice = try wire.readBytesSlice(input, &pos);
+        if (ft_text_slice.len > query.ast.max_fulltext_query_bytes) return error.InvalidEncoding;
+
+        const ft_field: ?[]u8 = if (ft_field_slice.len == 0) null else try allocator.dupe(u8, ft_field_slice);
+        errdefer if (ft_field) |fld| allocator.free(fld);
+        const ft_text = try allocator.dupe(u8, ft_text_slice);
+        fulltext = .{ .field = ft_field, .text = ft_text, .match_mode = .all_terms };
     }
 
     return .{
@@ -394,15 +394,15 @@ pub fn decodeOptionalSubscribeQuerySpec(
     pos.* += 1;
     var fulltext: ?query.ast.FulltextQuery = null;
     if (has_ft) {
-        const ft_field_raw = try wire.readBytesDup(input, pos, allocator);
-        errdefer allocator.free(ft_field_raw);
-        const ft_text = try wire.readBytesDup(input, pos, allocator);
-        if (ft_field_raw.len == 0) {
-            allocator.free(ft_field_raw);
-            fulltext = .{ .field = null, .text = ft_text, .match_mode = .all_terms };
-        } else {
-            fulltext = .{ .field = ft_field_raw, .text = ft_text, .match_mode = .all_terms };
-        }
+        const ft_field_slice = try wire.readBytesSlice(input, pos);
+        if (ft_field_slice.len > query.ast.max_fulltext_field_bytes) return error.InvalidEncoding;
+        const ft_text_slice = try wire.readBytesSlice(input, pos);
+        if (ft_text_slice.len > query.ast.max_fulltext_query_bytes) return error.InvalidEncoding;
+
+        const ft_field: ?[]u8 = if (ft_field_slice.len == 0) null else try allocator.dupe(u8, ft_field_slice);
+        errdefer if (ft_field) |fld| allocator.free(fld);
+        const ft_text = try allocator.dupe(u8, ft_text_slice);
+        fulltext = .{ .field = ft_field, .text = ft_text, .match_mode = .all_terms };
     }
 
     var count_only = false;
@@ -795,5 +795,77 @@ test "decodeQueryPayload and decodeOptionalSubscribeQuerySpec reject excessive f
         try wire.writeBytes(&buf, testing.allocator, &big_field);
         try wire.writeBytes(&buf, testing.allocator, &big_field);
         try testing.expectError(error.InvalidEncoding, decodeQueryPayload(testing.allocator, buf.items));
+    }
+}
+
+test "security.wire_payloads: decodeQueryPayload and decodeOptionalSubscribeQuerySpec cap fulltext query and field bytes" {
+    const testing = std.testing;
+
+    // 1. decodeQueryPayload with fulltext text > max_fulltext_query_bytes (4097 B) -> error.InvalidEncoding
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try wire.writeBytes(&buf, testing.allocator, "/orgs/acme/posts");
+        try buf.append(testing.allocator, 0x80); // has_fulltext
+        try wire.writeU32Le(&buf, testing.allocator, 0); // filters
+        try wire.writeU32Le(&buf, testing.allocator, 0); // order_by
+        try wire.writeU32Le(&buf, testing.allocator, 0); // projection
+        try wire.writeU32Le(&buf, testing.allocator, 0); // include_refs
+        try wire.writeBytes(&buf, testing.allocator, "body");
+        const oversized_text: [query.ast.max_fulltext_query_bytes + 1]u8 = @splat('a');
+        try wire.writeBytes(&buf, testing.allocator, &oversized_text);
+        try testing.expectError(error.InvalidEncoding, decodeQueryPayload(testing.allocator, buf.items));
+    }
+
+    // 2. decodeQueryPayload with fulltext field > max_fulltext_field_bytes (257 B) -> error.InvalidEncoding
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try wire.writeBytes(&buf, testing.allocator, "/orgs/acme/posts");
+        try buf.append(testing.allocator, 0x80); // has_fulltext
+        try wire.writeU32Le(&buf, testing.allocator, 0); // filters
+        try wire.writeU32Le(&buf, testing.allocator, 0); // order_by
+        try wire.writeU32Le(&buf, testing.allocator, 0); // projection
+        try wire.writeU32Le(&buf, testing.allocator, 0); // include_refs
+        const oversized_field: [query.ast.max_fulltext_field_bytes + 1]u8 = @splat('f');
+        try wire.writeBytes(&buf, testing.allocator, &oversized_field);
+        try wire.writeBytes(&buf, testing.allocator, "hello");
+        try testing.expectError(error.InvalidEncoding, decodeQueryPayload(testing.allocator, buf.items));
+    }
+
+    // 3. decodeQueryPayload at exact max_fulltext_query_bytes (4096 B) succeeds cleanly
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try wire.writeBytes(&buf, testing.allocator, "/orgs/acme/posts");
+        try buf.append(testing.allocator, 0x80); // has_fulltext
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeBytes(&buf, testing.allocator, "");
+        const max_text: [query.ast.max_fulltext_query_bytes]u8 = @splat('a');
+        try wire.writeBytes(&buf, testing.allocator, &max_text);
+        var dec = try decodeQueryPayload(testing.allocator, buf.items);
+        defer dec.deinit(testing.allocator);
+        try testing.expect(dec.ast.fulltext != null);
+        try testing.expectEqual(query.ast.max_fulltext_query_bytes, dec.ast.fulltext.?.text.len);
+    }
+
+    // 4. decodeOptionalSubscribeQuerySpec rejects oversized fulltext text & field
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try buf.append(testing.allocator, 1); // has_spec
+        try wire.writeU32Le(&buf, testing.allocator, 0); // filters
+        try wire.writeU32Le(&buf, testing.allocator, 0); // order_by
+        try buf.append(testing.allocator, 0); // has_limit
+        try wire.writeU32Le(&buf, testing.allocator, 0); // or_groups
+        try buf.append(testing.allocator, 1); // has_ft
+        try wire.writeBytes(&buf, testing.allocator, "body");
+        const oversized_text: [query.ast.max_fulltext_query_bytes + 1]u8 = @splat('x');
+        try wire.writeBytes(&buf, testing.allocator, &oversized_text);
+        var pos: usize = 0;
+        try testing.expectError(error.InvalidEncoding, decodeOptionalSubscribeQuerySpec(testing.allocator, buf.items, &pos));
     }
 }

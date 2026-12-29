@@ -274,6 +274,22 @@ pub const Planner = struct {
                 } };
             }
         }
+        if (ast.fulltext) |ftq| {
+            if (ftq.text.len > ast_mod.max_fulltext_query_bytes) {
+                return .{ .err = .{
+                    .code = .query_too_expensive,
+                    .message = try allocator.dupe(u8, "fulltext query text exceeds max_fulltext_query_bytes"),
+                } };
+            }
+            if (ftq.field) |fld| {
+                if (fld.len > ast_mod.max_fulltext_field_bytes) {
+                    return .{ .err = .{
+                        .code = .invalid_argument,
+                        .message = try allocator.dupe(u8, "fulltext field exceeds max_fulltext_field_bytes"),
+                    } };
+                }
+            }
+        }
 
         if (budget.max_partitions == 0) {
             return .{ .err = .{

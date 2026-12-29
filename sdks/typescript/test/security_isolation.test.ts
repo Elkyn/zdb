@@ -1210,3 +1210,155 @@ test("Cross-instance shared persistence isolates stale Alice client from Bob acr
   await clientB.close();
   await clientA.close();
 });
+
+test("Concurrent authenticate() locks OfflineZdbClient and blocks previous-user outbox replay as next user", async () => {
+  const tokenAlice = makeFakeJwt({
+    iss: "https://auth.example.com",
+    aud: "zdb-api",
+    tenant_id: "tenant-1",
+    sub: "alice",
+  });
+  const tokenBob = makeFakeJwt({
+    iss: "https://auth.example.com",
+    aud: "zdb-api",
+    tenant_id: "tenant-1",
+    sub: "bob",
+  });
+  const tokenCharlie = makeFakeJwt({
+    iss: "https://auth.example.com",
+    aud: "zdb-api",
+    tenant_id: "tenant-1",
+    sub: "charlie",
+  });
+
+  const transport = new AuthAwareMockTransport();
+  let authEntered: ReturnType<typeof createDeferred<void>> | null = null;
+  let authRelease: ReturnType<typeof createDeferred<AuthResp>> | null = null;
+  let failNextAuth = false;
+
+  const origAuth = transport.authenticate.bind(transport);
+  transport.authenticate = async (token: string): Promise<AuthResp> => {
+    const parts = token.split(".");
+    let sub = token;
+    if (parts.length === 3) {
+      const parsed = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as { sub?: string };
+      sub = parsed.sub ?? token;
+    }
+    // Simulate server switching active principal to `sub` BEFORE AUTH_RESP returns
+    transport.currentSubject = sub;
+    if (failNextAuth) {
+      failNextAuth = false;
+      throw new ZdbError(ErrorCode.INTERNAL_ERROR, `Simulated transport drop after AUTH_REQ(${sub})`);
+    }
+    if (authRelease) {
+      const entered = authEntered;
+      const release = authRelease;
+      authEntered = null;
+      authRelease = null;
+      entered?.resolve();
+      return release.promise;
+    }
+    return origAuth(token);
+  };
+
+  const client = new OfflineZdbClient({
+    url: "ws://127.0.0.1:7654/v1/ws",
+    database: "prod",
+    transport,
+    storage: new MemoryPersistenceAdapter(),
+    online: true,
+  });
+
+  // 1. Alice authenticates, caches a secret, goes offline, and queues a planted write to a Bob-writable path
+  await client.authenticate(tokenAlice);
+  await client.getCache().putRecord({
+    partitionId: "shared",
+    path: "/shared/alice-secret",
+    revision: 1n,
+    generation: 1n,
+    deleted: false,
+    payload: { secret: "alice-only" },
+  });
+  await client.simulateOffline();
+  await client.at("/shared/bob-only").set({ pwnedBy: "alice" });
+  assert.equal(client.getOutbox().pendingCount(), 1);
+
+  // 2. Start authenticate(Bob) which pauses mid-flight AFTER transport principal switched to Bob
+  const enteredAuth = createDeferred<void>();
+  const releaseAuth = createDeferred<AuthResp>();
+  authEntered = enteredAuth;
+  authRelease = releaseAuth;
+  const authPromise = client.authenticate(tokenBob);
+  await enteredAuth.promise;
+
+  // 3. While authenticate(Bob) is in flight, store MUST be locked and concurrent reconnect()/set()/getSync()/get() MUST fail closed!
+  assert.equal(client.isIdentityLocked(), true);
+  assert.equal(client.isAuthTransitionInProgress(), true);
+
+  await assert.rejects(
+    () => client.reconnect(),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED,
+  );
+  await assert.rejects(
+    () => client.at("/shared/x").set({ v: 1 }),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED,
+  );
+  await assert.rejects(
+    () => client.at("/shared/alice-secret").get(),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED,
+  );
+  assert.throws(
+    () => client.at("/shared/alice-secret").getSync(),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED,
+  );
+  assert.equal(transport.sentMutations.length, 0, "ZERO mutations may be sent while authenticate(Bob) is in flight");
+
+  // 4. Resume authenticate(Bob) -> completes cleanly, quarantines Alice's outbox, wipes Alice's cache
+  releaseAuth.resolve({ authenticated: true, subject: "bob", securityVersion: 1n });
+  const bobResp = await authPromise;
+  assert.equal(bobResp.authenticated, true);
+  assert.equal(bobResp.subject, "bob");
+  assert.equal(client.isIdentityLocked(), false);
+  assert.equal(client.isAuthTransitionInProgress(), false);
+  assert.equal(client.getBoundIdentity()?.subject, "bob");
+  assert.equal(client.getOutbox().pendingCount(), 0);
+  assert.equal(client.getCache().getRecord("/shared/alice-secret"), undefined);
+  assert.equal(transport.sentMutations.length, 0, "ZERO of Alice's queued mutations may ever be sent as Bob");
+
+  // 5. Bob reconnects / writes cleanly as Bob
+  await client.connect();
+  await client.at("/shared/bob-own").set({ author: "bob" });
+  assert.equal(transport.sentMutations.length, 1);
+  assert.equal(transport.sentMutations[0].subject, "bob");
+  assert.equal(transport.sentMutations[0].env.path, "/shared/bob-own");
+
+  // 6. Failed transport.authenticate() MUST keep store locked (fail-closed) until subsequent valid authenticate()
+  await client.simulateOffline();
+  await client.at("/shared/bob-offline").set({ v: "bob-pending" });
+  assert.equal(client.getOutbox().pendingCount(), 1);
+  failNextAuth = true;
+  await assert.rejects(
+    () => client.authenticate(tokenCharlie),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INTERNAL_ERROR,
+  );
+  assert.equal(client.isIdentityLocked(), true, "Store must remain locked after transport.authenticate() throws");
+  assert.equal(client.isAuthTransitionInProgress(), false);
+  await assert.rejects(
+    () => client.at("/shared/after-fail").set({ v: 2 }),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED,
+  );
+  assert.equal(transport.sentMutations.length, 1, "Bob's queued mutation must NOT replay after failed authenticate()");
+
+  // 7. Subsequent valid authenticate(Charlie) succeeds, quarantines Bob's outbox, and unlocks cleanly for Charlie
+  await client.authenticate(tokenCharlie);
+  assert.equal(client.isIdentityLocked(), false);
+  assert.equal(client.getBoundIdentity()?.subject, "charlie");
+  assert.equal(client.getOutbox().pendingCount(), 0);
+  await client.connect();
+  await client.at("/shared/charlie-own").set({ author: "charlie" });
+  assert.equal(transport.sentMutations.length, 2);
+  assert.equal(transport.sentMutations[1].subject, "charlie");
+  assert.equal(transport.sentMutations[1].env.path, "/shared/charlie-own");
+
+  await client.close();
+});

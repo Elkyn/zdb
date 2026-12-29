@@ -571,6 +571,7 @@ public final class OfflineStore: @unchecked Sendable {
     private var conflicts: [PendingConflict] = []
     private var meta = OfflineSyncMetadata()
     private var identityLocked: Bool = false
+    private var authTransitionInProgress: Bool = false
     private var hadPersistedDataOnInit: Bool = false
     private var _authGeneration: UInt64 = 1
 
@@ -641,6 +642,10 @@ public final class OfflineStore: @unchecked Sendable {
         try data.write(to: file, options: [.atomic])
     }
 
+    private var isLockedLocked: Bool {
+        identityLocked || authTransitionInProgress
+    }
+
     @discardableResult
     private func advanceAuthGenerationLocked() -> UInt64 {
         _authGeneration &+= 1
@@ -651,7 +656,7 @@ public final class OfflineStore: @unchecked Sendable {
     }
 
     private func isSessionCurrentLocked(_ session: OfflineSessionToken) -> Bool {
-        guard !identityLocked, _authGeneration == session.authGeneration else {
+        guard !isLockedLocked, _authGeneration == session.authGeneration else {
             return false
         }
         let currentId = meta.identity?.isBound == true ? meta.identity : nil
@@ -660,6 +665,12 @@ public final class OfflineStore: @unchecked Sendable {
     }
 
     private func assertGenerationLocked(_ expectedGeneration: UInt64?) throws {
+        if authTransitionInProgress {
+            throw ZdbError(
+                code: .permissionDenied,
+                message: "Offline store authentication transition is in progress; refusing offline store mutation"
+            )
+        }
         if let expectedGen = expectedGeneration {
             if identityLocked || _authGeneration != expectedGen {
                 throw ZdbError(
@@ -667,6 +678,12 @@ public final class OfflineStore: @unchecked Sendable {
                     message: "Stale auth generation (\(expectedGen) != \(_authGeneration)); refusing offline store mutation"
                 )
             }
+        }
+        if identityLocked {
+            throw ZdbError(
+                code: .permissionDenied,
+                message: "Offline store identity is locked; authenticate before mutating offline store"
+            )
         }
     }
 
@@ -683,6 +700,30 @@ public final class OfflineStore: @unchecked Sendable {
         return advanceAuthGenerationLocked()
     }
 
+    /// Atomically advances `authGeneration` AND locks the store before `transport.authenticate()` starts.
+    /// While in flight, all cached reads, offline writes, outbox peeks/drains, and session acquisitions
+    /// fail closed until `reconcileAuthenticatedIdentity()` verifies and reconciles the new identity.
+    @discardableResult
+    public func beginAuthTransition() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        authTransitionInProgress = true
+        return advanceAuthGenerationLocked()
+    }
+
+    /// Marks an in-flight auth transition as failed without unlocking the store.
+    /// Because `transport.authenticate()` may have already mutated or invalidated the server-side
+    /// session before failing, the store remains locked (`identityLocked = true`) until a subsequent
+    /// `authenticate()` succeeds and reconciles identity.
+    public func failAuthTransition(expectedTransitionGeneration: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if _authGeneration == expectedTransitionGeneration {
+            authTransitionInProgress = false
+            identityLocked = true
+        }
+    }
+
     public func captureSession() -> OfflineSessionToken {
         lock.lock()
         defer { lock.unlock() }
@@ -693,6 +734,12 @@ public final class OfflineStore: @unchecked Sendable {
     public func requireUnlockedSession(_ operation: String) throws -> OfflineSessionToken {
         lock.lock()
         defer { lock.unlock() }
+        if authTransitionInProgress {
+            throw ZdbError(
+                code: .permissionDenied,
+                message: "Offline store authentication transition is in progress; wait for authenticate() before \(operation)"
+            )
+        }
         if identityLocked {
             throw ZdbError(
                 code: .permissionDenied,
@@ -740,15 +787,22 @@ public final class OfflineStore: @unchecked Sendable {
         meta.databaseEpoch = 0
         meta.securityVersion = 0
         meta.identity = next?.isBound == true ? next : nil
-        identityLocked = false
         hadPersistedDataOnInit = false
         try persistLocked()
+        identityLocked = false
+        authTransitionInProgress = false
     }
 
     public var isIdentityLocked: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return identityLocked
+        return isLockedLocked
+    }
+
+    public var isAuthTransitionInProgress: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return authTransitionInProgress
     }
 
     public func boundIdentity() -> OfflineIdentityBinding? {
@@ -784,48 +838,55 @@ public final class OfflineStore: @unchecked Sendable {
             )
         }
         _ = advanceAuthGenerationLocked()
-
-        let persisted = meta.identity?.isBound == true ? meta.identity : nil
-        guard authResp.authenticated else {
-            if persisted != nil {
+        do {
+            let persisted = meta.identity?.isBound == true ? meta.identity : nil
+            guard authResp.authenticated else {
+                authTransitionInProgress = false
                 identityLocked = true
+                throw ZdbError(code: .permissionDenied, message: "Authentication failed; refusing access to offline store")
             }
-            throw ZdbError(code: .permissionDenied, message: "Authentication failed; refusing access to offline store")
-        }
 
-        let derived = OfflineIdentityBinding.derive(
-            endpoint: endpoint,
-            database: database,
-            base: baseIdentity,
-            token: token,
-            authResp: authResp
-        )
+            let derived = OfflineIdentityBinding.derive(
+                endpoint: endpoint,
+                database: database,
+                base: baseIdentity,
+                token: token,
+                authResp: authResp
+            )
 
-        if persisted == nil {
-            if hadPersistedDataOnInit {
-                try isolateForIdentityMismatchLocked(previous: nil, next: derived.isBound ? derived : nil)
-                return true
+            if persisted == nil {
+                if hadPersistedDataOnInit {
+                    try isolateForIdentityMismatchLocked(previous: nil, next: derived.isBound ? derived : nil)
+                    return true
+                }
+                meta.identity = derived.isBound ? derived : nil
+                try persistLocked()
+                identityLocked = false
+                authTransitionInProgress = false
+                return false
             }
-            meta.identity = derived.isBound ? derived : nil
-            identityLocked = false
-            try persistLocked()
-            return false
-        }
 
-        if persisted == derived {
-            identityLocked = false
-            return false
-        }
+            if persisted == derived {
+                identityLocked = false
+                authTransitionInProgress = false
+                return false
+            }
 
-        if !hadPersistedDataOnInit && !persisted!.conflicts(with: derived) {
-            meta.identity = derived.isBound ? derived : nil
-            identityLocked = false
-            try persistLocked()
-            return false
-        }
+            if !hadPersistedDataOnInit && !persisted!.conflicts(with: derived) {
+                meta.identity = derived.isBound ? derived : nil
+                try persistLocked()
+                identityLocked = false
+                authTransitionInProgress = false
+                return false
+            }
 
-        try isolateForIdentityMismatchLocked(previous: persisted, next: derived.isBound ? derived : nil)
-        return true
+            try isolateForIdentityMismatchLocked(previous: persisted, next: derived.isBound ? derived : nil)
+            return true
+        } catch {
+            authTransitionInProgress = false
+            identityLocked = true
+            throw error
+        }
     }
 
     // MARK: - Metadata & Epoch Reset
@@ -954,7 +1015,7 @@ public final class OfflineStore: @unchecked Sendable {
     public func enqueueMutation(_ mutation: PendingMutation, expectedGeneration: UInt64? = nil) throws {
         lock.lock()
         defer { lock.unlock() }
-        if identityLocked {
+        if isLockedLocked {
             throw ZdbError(code: .permissionDenied, message: "Offline store identity is locked; authenticate before mutating")
         }
         try assertGenerationLocked(expectedGeneration)
@@ -967,14 +1028,14 @@ public final class OfflineStore: @unchecked Sendable {
     public func pendingOutbox() -> [PendingMutation] {
         lock.lock()
         defer { lock.unlock() }
-        if identityLocked { return [] }
+        if isLockedLocked { return [] }
         return outbox
     }
 
     public func pendingCount() -> Int {
         lock.lock()
         defer { lock.unlock() }
-        if identityLocked { return 0 }
+        if isLockedLocked { return 0 }
         return outbox.count
     }
 
@@ -985,7 +1046,7 @@ public final class OfflineStore: @unchecked Sendable {
     ) throws {
         lock.lock()
         defer { lock.unlock() }
-        if identityLocked {
+        if isLockedLocked {
             throw ZdbError(code: .permissionDenied, message: "Offline store identity is locked")
         }
         try assertGenerationLocked(expectedGeneration)
@@ -1001,7 +1062,7 @@ public final class OfflineStore: @unchecked Sendable {
     public func recordConflict(_ conflict: PendingConflict, expectedGeneration: UInt64? = nil) throws {
         lock.lock()
         defer { lock.unlock() }
-        if identityLocked {
+        if isLockedLocked {
             throw ZdbError(code: .permissionDenied, message: "Offline store identity is locked")
         }
         try assertGenerationLocked(expectedGeneration)
@@ -1020,7 +1081,7 @@ public final class OfflineStore: @unchecked Sendable {
     public func pendingConflicts() -> [PendingConflict] {
         lock.lock()
         defer { lock.unlock() }
-        if identityLocked { return [] }
+        if isLockedLocked { return [] }
         return conflicts
     }
 
@@ -1031,7 +1092,7 @@ public final class OfflineStore: @unchecked Sendable {
     ) throws {
         lock.lock()
         defer { lock.unlock() }
-        if identityLocked {
+        if isLockedLocked {
             throw ZdbError(code: .permissionDenied, message: "Offline store identity is locked")
         }
         try assertGenerationLocked(expectedGeneration)
@@ -1045,7 +1106,7 @@ public final class OfflineStore: @unchecked Sendable {
     public func clearPendingConflicts(expectedGeneration: UInt64? = nil) throws {
         lock.lock()
         defer { lock.unlock() }
-        if identityLocked {
+        if isLockedLocked {
             throw ZdbError(code: .permissionDenied, message: "Offline store identity is locked")
         }
         try assertGenerationLocked(expectedGeneration)
@@ -1058,7 +1119,7 @@ public final class OfflineStore: @unchecked Sendable {
     public func hasPendingWrites(at path: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if identityLocked { return false }
+        if isLockedLocked { return false }
         let targetBoundary = boundaries.resolve(path)?.boundaryPath ?? path
         return outbox.contains { mut in
             let mutBoundary = boundaries.resolve(mut.path)?.boundaryPath ?? mut.path
@@ -1309,7 +1370,7 @@ public final class OfflineStore: @unchecked Sendable {
     public func cachedRecord(at path: String) -> RecordEnvelope? {
         lock.lock()
         defer { lock.unlock() }
-        if identityLocked { return nil }
+        if isLockedLocked { return nil }
         guard let rec = records[path], !rec.deleted else { return nil }
         return rec
     }
@@ -1317,7 +1378,7 @@ public final class OfflineStore: @unchecked Sendable {
     public func cachedEnvelopeIncludingTombstone(at path: String) -> RecordEnvelope? {
         lock.lock()
         defer { lock.unlock() }
-        if identityLocked { return nil }
+        if isLockedLocked { return nil }
         return records[path]
     }
 
@@ -1326,7 +1387,7 @@ public final class OfflineStore: @unchecked Sendable {
     public func readWithOverlay(at path: String, includeRefs: [String] = []) -> ResultEnvelope<ZdbValue> {
         lock.lock()
         defer { lock.unlock() }
-        if identityLocked {
+        if isLockedLocked {
             return ResultEnvelope(
                 data: .absent,
                 source: .cache,
@@ -1368,7 +1429,7 @@ public final class OfflineStore: @unchecked Sendable {
     public func queryWithOverlay(_ req: QueryRequest) -> ResultEnvelope<[RecordEnvelope]> {
         lock.lock()
         defer { lock.unlock() }
-        if identityLocked {
+        if isLockedLocked {
             return ResultEnvelope(
                 data: [],
                 source: .cache,
@@ -1402,6 +1463,7 @@ public final class OfflineStore: @unchecked Sendable {
     public func overlayServerList(_ serverItems: [RecordEnvelope], req: QueryRequest) -> [RecordEnvelope] {
         lock.lock()
         defer { lock.unlock() }
+        if isLockedLocked { return [] }
 
         var base = records
         for item in serverItems {

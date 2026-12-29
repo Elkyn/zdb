@@ -1080,4 +1080,211 @@ class ZdbClientTest {
         assertEquals("", rMsg.subpath)
         assertEquals("tasks", reg.resolve("/tasks/t2")?.partitionId)
     }
+
+    @Test
+    fun concurrentAuthTransitionLocksStoreAndPreventsPreviousUserOutboxReplayAsNextUser() {
+        val tokenAlice = makeFakeJwt("""{"iss":"https://auth.example.com","aud":"zdb-api","tenant_id":"tenant-1","sub":"alice"}""")
+        val tokenBob = makeFakeJwt("""{"iss":"https://auth.example.com","aud":"zdb-api","tenant_id":"tenant-1","sub":"bob"}""")
+        val tokenCharlie = makeFakeJwt("""{"iss":"https://auth.example.com","aud":"zdb-api","tenant_id":"tenant-1","sub":"charlie"}""")
+
+        val authEntered = CountDownLatch(1)
+        val authRelease = CountDownLatch(1)
+        val holdNextAuth = AtomicBoolean(false)
+        val failNextAuth = AtomicBoolean(false)
+
+        val transport = object : ZdbTransport {
+            override val defaultClientId: String = "kt-auth-race"
+            private val lock = Any()
+            private var seq = 1L
+            private var currentSubject = ""
+            val sentMutations = ArrayList<Pair<String, MutationEnvelope>>()
+            val sentTxs = ArrayList<Pair<String, TxRequest>>()
+
+            override fun close() {}
+            override fun nextMutationId(): String = synchronized(lock) { "auth-race-${seq++}" }
+
+            override fun authenticate(token: String): AuthResp {
+                val claims = OfflineIdentityBinding.decodeJwtClaims(token)
+                val sub = claims.subject.ifEmpty { token }
+                // Simulate server switching the transport session to the new principal BEFORE response returns
+                synchronized(lock) { currentSubject = sub }
+                if (failNextAuth.compareAndSet(true, false)) {
+                    throw ZdbException(ZdbStatus.INTERNAL_ERROR, "Simulated transport drop after AUTH_REQ($sub)")
+                }
+                if (holdNextAuth.compareAndSet(true, false)) {
+                    authEntered.countDown()
+                    assertTrue(authRelease.await(5, TimeUnit.SECONDS))
+                }
+                return AuthResp(authenticated = true, subject = sub, securityVersion = 1L)
+            }
+
+            override fun executeQuery(req: QueryRequest): QueryResponse {
+                return QueryResponse(1L, 1L, 0L, emptyList(), null, emptyList())
+            }
+
+            override fun executeExplain(req: QueryRequest): ExplainReport =
+                ExplainReport(0, null, "", 0L, 0L, 0L, 0L, 0L)
+
+            override fun executeMutate(env: MutationEnvelope): MutationReceipt {
+                synchronized(lock) {
+                    sentMutations.add(currentSubject to env)
+                }
+                return MutationReceipt(10L, 1L, ZdbStatus.OK, env.payload)
+            }
+
+            override fun executeTx(tx: TxRequest): MutationReceipt {
+                synchronized(lock) {
+                    sentTxs.add(currentSubject to tx)
+                }
+                return MutationReceipt(11L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+            }
+
+            override fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp =
+                SyncPullResp(1L, 1L, 0L, 1L, emptyList())
+        }
+
+        val store = OfflineStore()
+        val client = ZdbClient(
+            transport = transport,
+            store = store,
+            online = true,
+            endpoint = "ws://127.0.0.1:7654/v1/ws",
+            database = "prod"
+        )
+
+        // 1. Alice authenticates, caches a secret, goes offline, and queues a planted write to a Bob-writable path
+        client.authenticate(tokenAlice)
+        store.putRecord(
+            RecordEnvelope(
+                partitionId = "shared",
+                path = "/shared/alice-secret",
+                revision = 1L,
+                generation = 1L,
+                deleted = false,
+                payload = ZdbValue.ObjectVal(mapOf("secret" to ZdbValue.Str("alice-only")))
+            ),
+            databaseEpoch = 1L
+        )
+        client.isOnline = false
+        client.at("/shared/bob-only").set(ZdbValue.ObjectVal(mapOf("pwnedBy" to ZdbValue.Str("alice"))))
+        assertEquals(1, store.pendingCount())
+
+        // 2. Client goes online and starts authenticate(Bob); transport switches principal to Bob and pauses mid-flight
+        client.isOnline = true
+        holdNextAuth.set(true)
+        val authErr = AtomicReference<Throwable?>(null)
+        val authThread = Thread {
+            try {
+                client.authenticate(tokenBob)
+            } catch (t: Throwable) {
+                authErr.set(t)
+            }
+        }
+        authThread.start()
+        assertTrue(authEntered.await(5, TimeUnit.SECONDS))
+
+        // 3. While authenticate(Bob) is paused mid-flight AFTER transport principal switched to Bob:
+        //    store MUST be locked, and concurrent reconnect(), put/set, get, and transaction MUST fail closed!
+        assertTrue(store.isIdentityLocked)
+        assertTrue(store.isAuthTransitionInProgress)
+        assertEquals(0, store.pendingCount())
+        assertTrue(store.pendingOutbox().isEmpty())
+        assertNull(store.cachedRecord("/shared/alice-secret"))
+
+        val reconnectErr = AtomicReference<Throwable?>(null)
+        val reconnectThread = Thread {
+            try {
+                client.reconnect()
+            } catch (t: Throwable) {
+                reconnectErr.set(t)
+            }
+        }
+        val mutateErr = AtomicReference<Throwable?>(null)
+        val mutateThread = Thread {
+            try {
+                client.at("/shared/x").set(ZdbValue.ObjectVal(mapOf("v" to ZdbValue.Int64(1L))))
+            } catch (t: Throwable) {
+                mutateErr.set(t)
+            }
+        }
+        reconnectThread.start()
+        mutateThread.start()
+        reconnectThread.join(5000)
+        mutateThread.join(5000)
+
+        val rEx = reconnectErr.get() as? ZdbException
+        assertNotNull(rEx, "Concurrent reconnect() during authenticate() must fail closed")
+        assertEquals(ZdbStatus.PERMISSION_DENIED, rEx!!.status)
+
+        val mEx = mutateErr.get() as? ZdbException
+        assertNotNull(mEx, "Concurrent set() during authenticate() must fail closed")
+        assertEquals(ZdbStatus.PERMISSION_DENIED, mEx!!.status)
+
+        val getEx = assertThrows(ZdbException::class.java) {
+            client.at("/shared/alice-secret").get()
+        }
+        assertEquals(ZdbStatus.PERMISSION_DENIED, getEx.status)
+
+        val txEx = assertThrows(ZdbException::class.java) {
+            client.at("/").transaction(
+                partitionId = "shared",
+                ops = listOf(TxSubOp(MutationOp.SET, "/shared/tx-x", payload = ZdbValue.ObjectVal(mapOf("v" to ZdbValue.Int64(1L)))))
+            )
+        }
+        assertEquals(ZdbStatus.PERMISSION_DENIED, txEx.status)
+
+        assertTrue(transport.sentMutations.isEmpty(), "ZERO mutations may be sent while authenticate(Bob) is in flight")
+        assertTrue(transport.sentTxs.isEmpty(), "ZERO transactions may be sent while authenticate(Bob) is in flight")
+
+        // 4. Resume authenticate(Bob) -> completes cleanly, quarantines Alice's outbox, wipes Alice's cache
+        authRelease.countDown()
+        authThread.join(5000)
+        assertNull(authErr.get(), "authenticate(Bob) should complete cleanly")
+        assertFalse(store.isIdentityLocked)
+        assertFalse(store.isAuthTransitionInProgress)
+        assertEquals("bob", store.boundIdentity()?.subject)
+        assertEquals(0, store.pendingCount())
+        assertEquals(1, store.quarantinedOutbox().size)
+        assertEquals("/shared/bob-only", store.quarantinedOutbox()[0].entries[0].path)
+        assertNull(store.cachedRecord("/shared/alice-secret"))
+        assertTrue(transport.sentMutations.isEmpty(), "ZERO of Alice's queued mutations may ever be sent as Bob")
+
+        // 5. Bob's own write now executes cleanly as Bob
+        val bobReceipt = client.at("/shared/bob-own").set(ZdbValue.ObjectVal(mapOf("author" to ZdbValue.Str("bob"))))
+        assertEquals(ZdbStatus.OK, bobReceipt.status)
+        assertEquals(1, transport.sentMutations.size)
+        assertEquals("bob", transport.sentMutations[0].first)
+        assertEquals("/shared/bob-own", transport.sentMutations[0].second.path)
+
+        // 6. Failed transport.authenticate() MUST keep store locked (fail-closed) until subsequent valid authenticate()
+        client.isOnline = false
+        client.at("/shared/bob-offline").set(ZdbValue.ObjectVal(mapOf("v" to ZdbValue.Str("bob-pending"))))
+        assertEquals(1, store.pendingCount())
+        client.isOnline = true
+        failNextAuth.set(true)
+        assertThrows(ZdbException::class.java) {
+            client.authenticate(tokenCharlie)
+        }
+        assertTrue(store.isIdentityLocked, "Store must remain locked after transport.authenticate() throws")
+        assertFalse(store.isAuthTransitionInProgress)
+        assertEquals(ZdbStatus.PERMISSION_DENIED, assertThrows(ZdbException::class.java) { client.reconnect() }.status)
+        assertEquals(
+            ZdbStatus.PERMISSION_DENIED,
+            assertThrows(ZdbException::class.java) {
+                client.at("/shared/after-fail").set(ZdbValue.ObjectVal(mapOf("v" to ZdbValue.Int64(2L))))
+            }.status
+        )
+        assertEquals(1, transport.sentMutations.size, "Bob's queued mutation must NOT replay after failed authenticate()")
+
+        // 7. Subsequent valid authenticate(Charlie) succeeds, quarantines Bob's outbox, and unlocks cleanly for Charlie
+        client.authenticate(tokenCharlie)
+        assertFalse(store.isIdentityLocked)
+        assertEquals("charlie", store.boundIdentity()?.subject)
+        assertEquals(0, store.pendingCount())
+        assertEquals(2, store.quarantinedOutbox().size)
+        client.at("/shared/charlie-own").set(ZdbValue.ObjectVal(mapOf("author" to ZdbValue.Str("charlie"))))
+        assertEquals(2, transport.sentMutations.size)
+        assertEquals("charlie", transport.sentMutations[1].first)
+        assertEquals("/shared/charlie-own", transport.sentMutations[1].second.path)
+    }
 }

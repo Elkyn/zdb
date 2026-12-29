@@ -1004,7 +1004,15 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
             const text_str = getJsonOptStr(ftv.object, "text") orelse getJsonOptStr(ftv.object, "query") orelse {
                 return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"fulltext requires text\"}") };
             };
+            if (text_str.len > 4096) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"query_too_expensive\",\"message\":\"fulltext query text exceeds max bytes (4096)\"}") };
+            }
             const field_str = getJsonOptStr(ftv.object, "field");
+            if (field_str) |fs| {
+                if (fs.len > 256) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"query_too_expensive\",\"message\":\"fulltext field name exceeds max bytes (256)\"}") };
+                }
+            }
             const mode_str = getJsonOptStr(ftv.object, "match_mode") orelse "all";
             const match_mode: query.ast.FulltextMatchMode = if (std.ascii.eqlIgnoreCase(mode_str, "any") or std.ascii.eqlIgnoreCase(mode_str, "any_term"))
                 .any_term
@@ -1302,10 +1310,11 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
                     res.explain.elapsed_us,
                 });
             } else {
-                // Omit/coarsen forbidden-row-influenced explain fields for ordinary users
+                // Omit/coarsen forbidden-row-influenced explain fields and empty snapshot_revision for ordinary users
+                const exposed_snap_rev: u64 = if (res.count > 0 or res.items.len > 0) res.snapshot_revision else 0;
                 try out.print(allocator, "{{\"count\":{d},\"snapshot_revision\":{d},\"unindexed_scan_warning\":false,\"impersonated_uid\":null,\"next_cursor\":", .{
                     res.count,
-                    res.snapshot_revision,
+                    exposed_snap_rev,
                 });
                 if (res.next_page_cursor) |npc| {
                     var pc_wire: std.ArrayList(u8) = .empty;

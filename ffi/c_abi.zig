@@ -380,9 +380,13 @@ pub const ZdbHandle = struct {
             };
             defer gm.deinit(abi_alloc);
 
-            const snap_rev = self.partition_engine.currentRevision(gm.partition_id, snap.seq) catch |err| {
-                return .{ .status = .internal_error, .frame = encodeErrFrame(hdr.request_id, .internal_error, @errorName(err), "") };
-            };
+            // Do not disclose private partition revision when an authenticated exact-get returns no authorized record.
+            const snap_rev: u64 = if ((gm.found or auth == null) and gm.partition_id.len > 0)
+                (self.partition_engine.currentRevision(gm.partition_id, snap.seq) catch |err| {
+                    return .{ .status = .internal_error, .frame = encodeErrFrame(hdr.request_id, .internal_error, @errorName(err), "") };
+                })
+            else
+                0;
 
             var items_buf: [1]RecordEnvelope = undefined;
             var items_len: usize = 0;
@@ -399,8 +403,15 @@ pub const ZdbHandle = struct {
             }
 
             const refs = if (items_len == 1 and dec.ast.include_refs.len > 0 and gm.value == .object)
-                (query.RefResolver.resolveIncludedRefs(abi_alloc, &self.partition_engine, items_buf[0..1], dec.ast.include_refs, auth, snap.seq) catch |err| {
-                    return .{ .status = .internal_error, .frame = encodeErrFrame(hdr.request_id, .internal_error, @errorName(err), "") };
+                (query.RefResolver.resolveIncludedRefs(abi_alloc, &self.partition_engine, items_buf[0..1], dec.ast.include_refs, auth, snap.seq) catch |err| switch (err) {
+                    error.QueryTooExpensive => return .{
+                        .status = .query_too_expensive,
+                        .frame = encodeErrFrame(hdr.request_id, .query_too_expensive, "included references exceeded budget", ""),
+                    },
+                    else => return .{
+                        .status = .internal_error,
+                        .frame = encodeErrFrame(hdr.request_id, .internal_error, @errorName(err), ""),
+                    },
                 })
             else
                 (abi_alloc.alloc(query.RefResult, 0) catch return .{ .status = .internal_error, .frame = null });
@@ -1552,6 +1563,159 @@ test "Native zdb_explain_auth redacts rls_filtered & records_scanned for non-adm
     const a_filtered = try wire.readU64Le(abytes, &apos);
     try testing.expect(a_scanned >= 1);
     try testing.expectEqual(@as(u64, 1), a_filtered);
+}
+
+test "security.c_abi: zdb_query_auth exact-get hides partition revision on RLS-denied or missing path and bounds include_refs" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_z = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/cabi_exact_rev", .{&tmp.sub_path}, 0);
+    defer testing.allocator.free(dir_z);
+
+    var handle: ?*ZdbHandle = null;
+    try testing.expectEqual(cStatus(.ok), zdb_open(dir_z.ptr, "{\"allow_anonymous\":false}", &handle));
+    defer zdb_close(handle);
+
+    const rules =
+        \\{"can_get":"record.owner == auth.uid","can_list":"record.owner == auth.uid","can_create":"auth.authenticated","can_update":"record.owner == auth.uid"}
+    ;
+    try testing.expectEqual(cStatus(.ok), zdb_register_policy(handle, "/orgs/$orgId/posts/$postId", rules));
+
+    const alice_auth = "{\"uid\":\"alice\",\"authenticated\":true,\"claims\":{}}";
+    const bob_auth = "{\"uid\":\"bob\",\"authenticated\":true,\"claims\":{}}";
+
+    // Seed two Alice-private records (advancing partition revision to 2)
+    {
+        var ref_bufs: [query.ref_resolver.max_included_targets + 1][48]u8 = undefined;
+        var ref_vals: [query.ref_resolver.max_included_targets + 1]Value = undefined;
+        for (0..query.ref_resolver.max_included_targets + 1) |i| {
+            const s = try std.fmt.bufPrint(&ref_bufs[i], "/orgs/acme/posts/r{d:0>4}", .{i});
+            ref_vals[i] = .{ .reference = try Path.parse(s) };
+        }
+        const doc1 = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "links", .value = .{ .array = &ref_vals } },
+            .{ .key = "owner", .value = .{ .string = "alice" } },
+        });
+        defer doc1.deinit(testing.allocator);
+
+        var m1: std.ArrayList(u8) = .empty;
+        defer m1.deinit(testing.allocator);
+        try wire.writeBytes(&m1, testing.allocator, "alice");
+        try wire.writeBytes(&m1, testing.allocator, "m1");
+        try wire.writeU64Le(&m1, testing.allocator, 0);
+        try m1.append(testing.allocator, 0);
+        try m1.append(testing.allocator, @backingInt(MutationOp.set));
+        try wire.writeBytes(&m1, testing.allocator, "/orgs/acme/posts/p1");
+        try wire.encodeValue(&m1, testing.allocator, doc1);
+        try wire.writeU64Le(&m1, testing.allocator, 0);
+        try wire.writeU64Le(&m1, testing.allocator, 0);
+        const f1 = try wire.encodeFrame(testing.allocator, .mutate_req, 0, 1, m1.items);
+        defer testing.allocator.free(f1);
+        var out_buf: ZdbBuffer = .{};
+        try testing.expectEqual(cStatus(.ok), zdb_mutate_auth(handle, f1.ptr, f1.len, alice_auth.ptr, alice_auth.len, &out_buf));
+        zdb_buffer_free(&out_buf);
+
+        const doc2 = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "owner", .value = .{ .string = "alice" } },
+        });
+        defer doc2.deinit(testing.allocator);
+        var m2: std.ArrayList(u8) = .empty;
+        defer m2.deinit(testing.allocator);
+        try wire.writeBytes(&m2, testing.allocator, "alice");
+        try wire.writeBytes(&m2, testing.allocator, "m2");
+        try wire.writeU64Le(&m2, testing.allocator, 0);
+        try m2.append(testing.allocator, 0);
+        try m2.append(testing.allocator, @backingInt(MutationOp.set));
+        try wire.writeBytes(&m2, testing.allocator, "/orgs/acme/posts/p2");
+        try wire.encodeValue(&m2, testing.allocator, doc2);
+        try wire.writeU64Le(&m2, testing.allocator, 0);
+        try wire.writeU64Le(&m2, testing.allocator, 0);
+        const f2 = try wire.encodeFrame(testing.allocator, .mutate_req, 0, 2, m2.items);
+        defer testing.allocator.free(f2);
+        try testing.expectEqual(cStatus(.ok), zdb_mutate_auth(handle, f2.ptr, f2.len, alice_auth.ptr, alice_auth.len, &out_buf));
+        zdb_buffer_free(&out_buf);
+    }
+
+    const buildExactGetFrame = struct {
+        fn build(alloc: Allocator, path_s: []const u8, include_ref: ?[]const u8) ![]u8 {
+            var q: std.ArrayList(u8) = .empty;
+            defer q.deinit(alloc);
+            try wire.writeBytes(&q, alloc, path_s);
+            try q.append(alloc, 0x20); // exact_get
+            try wire.writeU32Le(&q, alloc, 0); // filters
+            try wire.writeU32Le(&q, alloc, 0); // order_by
+            try wire.writeU32Le(&q, alloc, 0); // projection
+            if (include_ref) |rf| {
+                try wire.writeU32Le(&q, alloc, 1);
+                try wire.writeBytes(&q, alloc, rf);
+            } else {
+                try wire.writeU32Le(&q, alloc, 0);
+            }
+            return wire.encodeFrame(alloc, .query_req, 0, 10, q.items);
+        }
+    }.build;
+
+    // 1. Bob exact-get on RLS-denied `/orgs/acme/posts/p1` -> snapshot_revision == 0, count == 0
+    {
+        const qf = try buildExactGetFrame(testing.allocator, "/orgs/acme/posts/p1", null);
+        defer testing.allocator.free(qf);
+        var out_buf: ZdbBuffer = .{};
+        try testing.expectEqual(cStatus(.ok), zdb_query_auth(handle, qf.ptr, qf.len, bob_auth.ptr, bob_auth.len, &out_buf));
+        defer zdb_buffer_free(&out_buf);
+        const raw = out_buf.ptr.?[0..out_buf.len];
+        var pos: usize = wire.header_size;
+        const snap_rev = try wire.readU64Le(raw, &pos);
+        _ = try wire.readU64Le(raw, &pos); // epoch
+        const count = try wire.readU64Le(raw, &pos);
+        const items_len = try wire.readU32Le(raw, &pos);
+        try testing.expectEqual(@as(u64, 0), snap_rev);
+        try testing.expectEqual(@as(u64, 0), count);
+        try testing.expectEqual(@as(u32, 0), items_len);
+    }
+
+    // 2. Bob exact-get on missing `/orgs/acme/posts/missing` -> snapshot_revision == 0, count == 0
+    {
+        const qf = try buildExactGetFrame(testing.allocator, "/orgs/acme/posts/missing", null);
+        defer testing.allocator.free(qf);
+        var out_buf: ZdbBuffer = .{};
+        try testing.expectEqual(cStatus(.ok), zdb_query_auth(handle, qf.ptr, qf.len, bob_auth.ptr, bob_auth.len, &out_buf));
+        defer zdb_buffer_free(&out_buf);
+        const raw = out_buf.ptr.?[0..out_buf.len];
+        var pos: usize = wire.header_size;
+        const snap_rev = try wire.readU64Le(raw, &pos);
+        _ = try wire.readU64Le(raw, &pos); // epoch
+        const count = try wire.readU64Le(raw, &pos);
+        try testing.expectEqual(@as(u64, 0), snap_rev);
+        try testing.expectEqual(@as(u64, 0), count);
+    }
+
+    // 3. Alice authorized exact-get on `/orgs/acme/posts/p2` -> real snapshot_revision == 2, count == 1
+    {
+        const qf = try buildExactGetFrame(testing.allocator, "/orgs/acme/posts/p2", null);
+        defer testing.allocator.free(qf);
+        var out_buf: ZdbBuffer = .{};
+        try testing.expectEqual(cStatus(.ok), zdb_query_auth(handle, qf.ptr, qf.len, alice_auth.ptr, alice_auth.len, &out_buf));
+        defer zdb_buffer_free(&out_buf);
+        const raw = out_buf.ptr.?[0..out_buf.len];
+        var pos: usize = wire.header_size;
+        const snap_rev = try wire.readU64Le(raw, &pos);
+        _ = try wire.readU64Le(raw, &pos); // epoch
+        const count = try wire.readU64Le(raw, &pos);
+        const items_len = try wire.readU32Le(raw, &pos);
+        try testing.expectEqual(@as(u64, 2), snap_rev);
+        try testing.expectEqual(@as(u64, 1), count);
+        try testing.expectEqual(@as(u32, 1), items_len);
+    }
+
+    // 4. Alice exact-get with include_refs exceeding max_included_targets -> `.query_too_expensive`
+    {
+        const qf = try buildExactGetFrame(testing.allocator, "/orgs/acme/posts/p1", "links");
+        defer testing.allocator.free(qf);
+        var out_buf: ZdbBuffer = .{};
+        try testing.expectEqual(cStatus(.query_too_expensive), zdb_query_auth(handle, qf.ptr, qf.len, alice_auth.ptr, alice_auth.len, &out_buf));
+        zdb_buffer_free(&out_buf);
+    }
 }
 
 test "C-ABI ZdbStatus exports match 32-bit c_int enum ABI" {

@@ -430,8 +430,44 @@ pub const RealtimeEngine = struct {
         const qhash = computeClassAHash(target_path, kind);
 
         if (resume_cursor) |cur| {
-            if (try self.validateResumeCursor(cur, part_id, cur_epoch, cur_sec_ver, false)) |resync| {
-                return .{ .resync = resync };
+            const cur_rev = try self.partition_engine.currentRevision(part_id, null);
+            const is_restricted_auth = if (auth) |a| !security.isAdminClaims(a) else false;
+            switch (try self.validateResumeCursor(cur, part_id, target_path, kind == .exact_path, cur_epoch, cur_sec_ver, false, auth)) {
+                .resync => |resync| return .{ .resync = resync },
+                .redacted_empty => {
+                    const sub_id = try self.registerActiveSub(
+                        conn_id,
+                        .class_a,
+                        kind,
+                        target_path,
+                        part_id,
+                        auth,
+                        cur_sec_ver,
+                        qhash,
+                        cur_rev,
+                        kind == .direct_collection,
+                        null,
+                        false,
+                        &.{},
+                    );
+                    errdefer _ = self.unsubscribe(sub_id);
+                    try self.coalescer.registerSub(sub_id, cur_rev);
+                    return .{ .ok = .{
+                        .subscription_id = sub_id,
+                        .class = .class_a,
+                        .cursor = .{
+                            .database_epoch = cur_epoch,
+                            .partition_id = try self.allocator.dupe(u8, part_id),
+                            .revision = cur.revision,
+                            .query_hash = qhash,
+                            .security_version = cur_sec_ver,
+                        },
+                        .snapshot = try self.allocator.alloc(RecordEnvelope, 0),
+                        .deltas = try self.allocator.alloc(ChangeEvent, 0),
+                        .view_deltas = try self.allocator.alloc(ViewDelta, 0),
+                    } };
+                },
+                .ok => {},
             }
 
             const scan_res = ChangeJournal.scanFromBounded(
@@ -446,15 +482,89 @@ pub const RealtimeEngine = struct {
                     .max_scanned_keys = types.max_replay_scanned_keys,
                 },
             ) catch |err| switch (err) {
-                error.CursorExpired => return .{ .resync = .{
-                    .code = .cursor_expired,
-                    .reason = .cursor_expired,
-                    .message = "change journal retention expired",
-                } },
+                error.CursorExpired => {
+                    if (is_restricted_auth) {
+                        const gc_floor = try self.partition_engine.gcFloorRevision(part_id, null);
+                        if (!try self.hasAuthorizedVisibilityForResume(part_id, target_path, kind == .exact_path, gc_floor, cur_sec_ver, auth.?)) {
+                            const sub_id = try self.registerActiveSub(
+                                conn_id,
+                                .class_a,
+                                kind,
+                                target_path,
+                                part_id,
+                                auth,
+                                cur_sec_ver,
+                                qhash,
+                                cur_rev,
+                                kind == .direct_collection,
+                                null,
+                                false,
+                                &.{},
+                            );
+                            errdefer _ = self.unsubscribe(sub_id);
+                            try self.coalescer.registerSub(sub_id, cur_rev);
+                            return .{ .ok = .{
+                                .subscription_id = sub_id,
+                                .class = .class_a,
+                                .cursor = .{
+                                    .database_epoch = cur_epoch,
+                                    .partition_id = try self.allocator.dupe(u8, part_id),
+                                    .revision = cur.revision,
+                                    .query_hash = qhash,
+                                    .security_version = cur_sec_ver,
+                                },
+                                .snapshot = try self.allocator.alloc(RecordEnvelope, 0),
+                                .deltas = try self.allocator.alloc(ChangeEvent, 0),
+                                .view_deltas = try self.allocator.alloc(ViewDelta, 0),
+                            } };
+                        }
+                    }
+                    return .{ .resync = .{
+                        .code = .cursor_expired,
+                        .reason = .cursor_expired,
+                        .message = "change journal retention expired",
+                    } };
+                },
                 else => return err,
             };
             defer scan_res.deinit(self.allocator);
             if (scan_res.truncated) {
+                if (is_restricted_auth) {
+                    const gc_floor = try self.partition_engine.gcFloorRevision(part_id, null);
+                    if (!try self.hasAuthorizedVisibilityForResume(part_id, target_path, kind == .exact_path, gc_floor, cur_sec_ver, auth.?)) {
+                        const sub_id = try self.registerActiveSub(
+                            conn_id,
+                            .class_a,
+                            kind,
+                            target_path,
+                            part_id,
+                            auth,
+                            cur_sec_ver,
+                            qhash,
+                            cur_rev,
+                            kind == .direct_collection,
+                            null,
+                            false,
+                            &.{},
+                        );
+                        errdefer _ = self.unsubscribe(sub_id);
+                        try self.coalescer.registerSub(sub_id, cur_rev);
+                        return .{ .ok = .{
+                            .subscription_id = sub_id,
+                            .class = .class_a,
+                            .cursor = .{
+                                .database_epoch = cur_epoch,
+                                .partition_id = try self.allocator.dupe(u8, part_id),
+                                .revision = cur.revision,
+                                .query_hash = qhash,
+                                .security_version = cur_sec_ver,
+                            },
+                            .snapshot = try self.allocator.alloc(RecordEnvelope, 0),
+                            .deltas = try self.allocator.alloc(ChangeEvent, 0),
+                            .view_deltas = try self.allocator.alloc(ViewDelta, 0),
+                        } };
+                    }
+                }
                 return .{ .resync = .{
                     .code = .force_resync,
                     .reason = .backpressure,
@@ -487,7 +597,6 @@ pub const RealtimeEngine = struct {
                 deltas.deinit(self.allocator);
             }
 
-            const cur_rev = try self.partition_engine.currentRevision(part_id, null);
             var latest_rev = @max(cur.revision, cur_rev);
             for (raw_events) |ev| {
                 if (!matchesClassATarget(sub.target_path, sub.class_a_kind, ev.record_path)) continue;
@@ -504,13 +613,16 @@ pub const RealtimeEngine = struct {
 
             try self.coalescer.registerSub(sub_id, latest_rev);
 
+            // Do not advance caller-visible cursor revision to private partition activity when zero authorized deltas were delivered.
+            const ack_rev: u64 = if (auth != null and deltas.items.len == 0) cur.revision else latest_rev;
+
             return .{ .ok = .{
                 .subscription_id = sub_id,
                 .class = .class_a,
                 .cursor = .{
                     .database_epoch = cur_epoch,
                     .partition_id = try self.allocator.dupe(u8, part_id),
-                    .revision = latest_rev,
+                    .revision = ack_rev,
                     .query_hash = qhash,
                     .security_version = cur_sec_ver,
                 },
@@ -689,13 +801,17 @@ pub const RealtimeEngine = struct {
 
         try self.coalescer.registerSub(sub_id, cursor_rev);
 
+        // Do not disclose private partition revision when an authenticated fresh subscribe returns zero authorized data.
+        const has_authorized_data = snapshot_items.items.len > 0 or deltas.items.len > 0;
+        const ack_rev: u64 = if (auth != null and !has_authorized_data) 0 else cursor_rev;
+
         return .{ .ok = .{
             .subscription_id = sub_id,
             .class = .class_a,
             .cursor = .{
                 .database_epoch = cur_epoch,
                 .partition_id = try self.allocator.dupe(u8, part_id),
-                .revision = cursor_rev,
+                .revision = ack_rev,
                 .query_hash = qhash,
                 .security_version = cur_sec_ver,
             },
@@ -727,9 +843,6 @@ pub const RealtimeEngine = struct {
         const qhash = query.queryHash(ast);
 
         if (resume_cursor) |cur| {
-            if (try self.validateResumeCursor(cur, part_id, cur_epoch, cur_sec_ver, true)) |resync| {
-                return .{ .resync = resync };
-            }
             if (cur.query_hash != qhash) {
                 return .{ .resync = .{
                     .code = .force_resync,
@@ -737,7 +850,13 @@ pub const RealtimeEngine = struct {
                     .message = "cursor query_hash mismatch",
                 } };
             }
+            switch (try self.validateResumeCursor(cur, part_id, ast.collection_path, false, cur_epoch, cur_sec_ver, true, auth)) {
+                .resync => |resync| return .{ .resync = resync },
+                .ok, .redacted_empty => {},
+            }
         }
+
+        const pre_attach_rev = try self.partition_engine.currentRevision(part_id, null);
 
         const sub_id = try self.registerActiveSub(
             conn_id,
@@ -766,16 +885,18 @@ pub const RealtimeEngine = struct {
         var att_owned = true;
         errdefer if (att_owned) attachment.deinit(self.allocator);
 
+        const replay_from_rev: u64 = if (attachment.snapshot_revision > 0) attachment.snapshot_revision else pre_attach_rev;
+
         const sub = self.subs.get(sub_id).?;
-        sub.last_revision = attachment.snapshot_revision;
-        sub.has_last_event = attachment.snapshot_revision > 0;
+        sub.last_revision = replay_from_rev;
+        sub.has_last_event = replay_from_rev > 0;
 
         // Replay R+1..live that committed concurrently with snapshot (bounded)
         const replay_scan = ChangeJournal.scanFromBounded(
             self.allocator,
             self.partition_engine.lsm,
             part_id,
-            attachment.snapshot_revision,
+            replay_from_rev,
             null,
             .{
                 .max_events = types.max_replay_events,
@@ -814,7 +935,7 @@ pub const RealtimeEngine = struct {
             view_deltas.deinit(self.allocator);
         }
 
-        var cursor_rev = attachment.snapshot_revision;
+        var cursor_rev = replay_from_rev;
         for (replay_raw) |ev| {
             if (ev.revision > cursor_rev) cursor_rev = ev.revision;
             if (try self.view_maintainer.applyEventToViewForSub(self.allocator, sub_id, ev)) |eval_out| {
@@ -829,13 +950,19 @@ pub const RealtimeEngine = struct {
         const snap_items = attachment.snapshot_items;
         att_owned = false; // snapshot_items ownership transferred to UnifiedSubscribeAck
 
+        const has_authorized_data = snap_items.len > 0 or view_deltas.items.len > 0;
+        const ack_rev: u64 = if (auth != null and !has_authorized_data)
+            (if (resume_cursor) |cur| cur.revision else 0)
+        else
+            cursor_rev;
+
         return .{ .ok = .{
             .subscription_id = sub_id,
             .class = .class_b,
             .cursor = .{
                 .database_epoch = cur_epoch,
                 .partition_id = try self.allocator.dupe(u8, part_id),
-                .revision = cursor_rev,
+                .revision = ack_rev,
                 .query_hash = qhash,
                 .security_version = cur_sec_ver,
             },
@@ -868,8 +995,9 @@ pub const RealtimeEngine = struct {
         const qhash = query.queryHash(ast);
 
         if (resume_cursor) |cur| {
-            if (try self.validateResumeCursor(cur, part_id, cur_epoch, cur_sec_ver, true)) |resync| {
-                return .{ .resync = resync };
+            switch (try self.validateResumeCursor(cur, part_id, ast.collection_path, false, cur_epoch, cur_sec_ver, true, auth)) {
+                .resync => |resync| return .{ .resync = resync },
+                .ok, .redacted_empty => {},
             }
         }
 
@@ -882,7 +1010,8 @@ pub const RealtimeEngine = struct {
         );
         defer out.deinit(self.allocator);
 
-        var snap_rev: u64 = try self.partition_engine.currentRevision(part_id, null);
+        const cur_part_rev: u64 = try self.partition_engine.currentRevision(part_id, null);
+        var snap_rev: u64 = cur_part_rev;
         var snap_count: usize = 0;
         var snap_items: std.ArrayList(RecordEnvelope) = .empty;
         errdefer {
@@ -923,6 +1052,7 @@ pub const RealtimeEngine = struct {
             },
         }
 
+        const internal_rev: u64 = if (snap_rev > 0) snap_rev else cur_part_rev;
         const sub_id = try self.registerActiveSub(
             conn_id,
             .class_c,
@@ -932,7 +1062,7 @@ pub const RealtimeEngine = struct {
             auth,
             cur_sec_ver,
             qhash,
-            snap_rev,
+            internal_rev,
             ast.shallow,
             ast.depth,
             ast.count_only,
@@ -942,13 +1072,19 @@ pub const RealtimeEngine = struct {
 
         try self.view_maintainer.registerClassC(sub_id, part_id, self.config.class_c_throttle_ns);
 
+        const has_authorized_data = snap_items.items.len > 0 or snap_count > 0;
+        const ack_rev: u64 = if (auth != null and !has_authorized_data)
+            (if (resume_cursor) |cur| cur.revision else 0)
+        else
+            snap_rev;
+
         return .{ .ok = .{
             .subscription_id = sub_id,
             .class = .class_c,
             .cursor = .{
                 .database_epoch = cur_epoch,
                 .partition_id = try self.allocator.dupe(u8, part_id),
-                .revision = snap_rev,
+                .revision = ack_rev,
                 .query_hash = qhash,
                 .security_version = cur_sec_ver,
             },
@@ -2157,52 +2293,161 @@ pub const RealtimeEngine = struct {
         };
     }
 
+    const ResumeValidation = union(enum) {
+        ok,
+        resync: ResyncSignal,
+        redacted_empty,
+    };
+
+    fn hasAuthorizedVisibilityForResume(
+        self: *const RealtimeEngine,
+        part_id: []const u8,
+        target_path: Path,
+        exact_get_target: bool,
+        gc_floor: u64,
+        cur_sec_ver: u64,
+        ctx: AuthContext,
+    ) anyerror!bool {
+        if (self.isAuthExpired(ctx)) return false;
+
+        const now_sec = @divFloor(self.partition_engine.clock.nowNs(), std.time.ns_per_s);
+        const exp_opt = ctx.effectiveExpSec();
+
+        // 0. For exact_path subscriptions, check canGet on the target record itself
+        // because a policy may grant canGet without canList.
+        if (exact_get_target) {
+            if (try self.partition_engine.getEnvelopeDirect(part_id, target_path, null)) |rec| {
+                defer rec.deinit(self.allocator);
+                if (!rec.deleted and self.partition_engine.rls.canGet(rec.path, ctx, rec.payload, self.partition_engine.membership)) {
+                    return true;
+                }
+            }
+        }
+
+        // 1. Scan a bounded window of retained journal events starting from gc_floor.
+        if (ChangeJournal.scanFromBoundedCursor(
+            self.allocator,
+            self.partition_engine.lsm,
+            part_id,
+            gc_floor,
+            null,
+            null,
+            .{
+                .max_events = types.max_replay_events,
+                .max_bytes = types.max_replay_bytes,
+                .max_scanned_keys = types.max_replay_scanned_keys,
+            },
+        )) |probe_scan| {
+            defer probe_scan.deinit(self.allocator);
+            for (probe_scan.events) |ev| {
+                const op: security.Operation = if (exact_get_target and ev.record_path.eql(target_path)) .get else .list;
+                if (try security.sanitizeOutboundChangeEvent(
+                    self.allocator,
+                    self.partition_engine.rls,
+                    op,
+                    ev,
+                    ctx,
+                    ctx.security_version,
+                    cur_sec_ver,
+                    self.partition_engine.membership,
+                    exp_opt,
+                    now_sec,
+                )) |sanitized| {
+                    sanitized.deinit(self.allocator);
+                    return true;
+                }
+            }
+        } else |err| switch (err) {
+            error.CursorExpired => {},
+            else => return err,
+        }
+
+        // 2. Scan a bounded window of live records in part_id (up to 512 keys).
+        const range = try storage_codec.encodeRecordPrefixRange(self.allocator, part_id, Path.root);
+        defer range.deinit(self.allocator);
+        var it = try self.partition_engine.lsm.iterator(range.start, range.end, null);
+        defer it.deinit();
+
+        var scanned: usize = 0;
+        const max_probe_records: usize = 512;
+        while (scanned < max_probe_records) {
+            const kv = (try it.next()) orelse break;
+            scanned += 1;
+            const parsed = partition.partition_engine.decodeRecordKey(self.allocator, kv.key) catch continue;
+            defer {
+                self.allocator.free(parsed.partition_id);
+                parsed.path.deinit(self.allocator);
+            }
+            const rec = storage_codec.decodeRecordValue(self.allocator, parsed.partition_id, parsed.path, kv.value) catch continue;
+            defer rec.deinit(self.allocator);
+            if (rec.deleted) continue;
+            if (self.partition_engine.rls.canList(rec.path, ctx, rec.payload, self.partition_engine.membership)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn validateResumeCursor(
         self: *const RealtimeEngine,
         cur: Cursor,
         part_id: []const u8,
+        target_path: Path,
+        exact_get_target: bool,
         cur_epoch: u64,
         cur_sec_ver: u64,
         strict_sec_ver: bool,
-    ) anyerror!?ResyncSignal {
+        auth: ?AuthContext,
+    ) anyerror!ResumeValidation {
         if (cur.database_epoch != cur_epoch) {
-            return .{
+            return .{ .resync = .{
                 .code = .force_resync,
                 .reason = .epoch_changed,
                 .message = "database_epoch changed; full resync required",
-            };
+            } };
         }
         if (!std.mem.eql(u8, cur.partition_id, part_id)) {
-            return .{
+            return .{ .resync = .{
                 .code = .force_resync,
                 .reason = .partition_moved,
                 .message = "partition_id mismatch",
-            };
+            } };
         }
         if (strict_sec_ver and cur.security_version < cur_sec_ver) {
-            return .{
+            return .{ .resync = .{
                 .code = .force_resync,
                 .reason = .security_revoked,
                 .message = "security_version changed; full resync required",
-            };
+            } };
         }
         const cur_rev = try self.partition_engine.currentRevision(part_id, null);
         const gc_floor = try self.partition_engine.gcFloorRevision(part_id, null);
+        const is_restricted_auth = if (auth) |a| !security.isAdminClaims(a) else false;
         if (cur.revision < gc_floor) {
-            return .{
+            if (is_restricted_auth) {
+                if (!try self.hasAuthorizedVisibilityForResume(part_id, target_path, exact_get_target, gc_floor, cur_sec_ver, auth.?)) {
+                    return .redacted_empty;
+                }
+            }
+            return .{ .resync = .{
                 .code = .cursor_expired,
                 .reason = .cursor_expired,
                 .message = "change journal retention expired for cursor revision",
-            };
+            } };
         }
         if (cur.revision > cur_rev) {
-            return .{
+            if (is_restricted_auth) {
+                if (!try self.hasAuthorizedVisibilityForResume(part_id, target_path, exact_get_target, gc_floor, cur_sec_ver, auth.?)) {
+                    return .redacted_empty;
+                }
+            }
+            return .{ .resync = .{
                 .code = .force_resync,
                 .reason = .epoch_changed,
                 .message = "cursor revision ahead of partition state",
-            };
+            } };
         }
-        return null;
+        return .ok;
     }
 
     fn registerActiveSub(
@@ -3882,5 +4127,281 @@ test "Downgraded Class B subscription detaches from stale SharedView and never l
         try testing.expectEqual(@as(usize, 0), b1_after.view_deltas.len);
         try testing.expectEqual(@as(usize, 0), b1_after.events.len);
         try testing.expectEqual(@as(usize, 0), b1_after.invalidates.len);
+    }
+}
+
+test "RealtimeEngine redacts cursor.revision on empty authenticated Class A/B/C subscribes and hardens resume probes while preserving live deltas" {
+    const testing = std.testing;
+    const storage = @import("../storage/mod.zig");
+
+    var rng = io_mod.Rng.init(9911);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "rt_redact", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    try boundaries.addRule("/orgs/$orgId/posts/$postId", "orgId", false, null, 0);
+    try boundaries.addRule("/orgs/$orgId/logs/$logId", "orgId", false, null, 0);
+
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var tracker = security.SecurityVersionTracker.init(1);
+    var store = security.MembershipStore.init(testing.allocator, &tracker);
+    defer store.deinit();
+    _ = try store.grantMembership("victim", "alice", "member");
+    _ = try store.grantMembership("other", "bob", "member");
+
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "isMember($orgId)",
+        .can_list = "isMember($orgId)",
+        .can_create = "isMember($orgId)",
+    });
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/logs/$logId",
+        .can_get = "isMember($orgId)",
+        .can_list = "isMember($orgId)",
+        .can_create = "isMember($orgId)",
+    });
+
+    var pe = try PartitionEngine.init(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        store.lookup(),
+        &tracker,
+        .{},
+        clock.clock(),
+    );
+    defer pe.deinit();
+
+    try pe.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "posts_score_desc",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .desc }},
+        .state = .ready,
+    });
+
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{
+        .coalesce_window_ns = 0,
+        .class_c_throttle_ns = 0,
+    });
+    defer rt.deinit();
+    try rt.attachListener();
+
+    try rt.registerConnection(1, "u:alice");
+    try rt.registerConnection(2, "u:bob");
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const alice = AuthContext{
+        .uid = "alice",
+        .claims = empty_claims,
+        .security_version = tracker.currentVersion(),
+        .authenticated = true,
+    };
+    const bob = AuthContext{
+        .uid = "bob",
+        .claims = empty_claims,
+        .security_version = tracker.currentVersion(),
+        .authenticated = true,
+    };
+
+    // Seed 5 victim documents (cur_rev = 5 on partition "victim")
+    for (1..6) |i| {
+        const pstr = try std.fmt.allocPrint(testing.allocator, "/orgs/victim/posts/p{d}", .{i});
+        defer testing.allocator.free(pstr);
+        const mid = try std.fmt.allocPrint(testing.allocator, "vm{d}", .{i});
+        defer testing.allocator.free(mid);
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "score", .value = .{ .int64 = @intCast(i * 10) } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "alice",
+            .mutation_id = mid,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, alice)).deinit(testing.allocator);
+    }
+    const victim_rev = try pe.currentRevision("victim", null);
+    try testing.expectEqual(@as(u64, 5), victim_rev);
+
+    // Advance gc_floor on victim to 3
+    try pe.advanceGcFloor("victim", 3);
+
+    // 1. Unauthorized Bob fresh Class A exact_path (existing & nonexistent) -> cursor.revision == 0!
+    {
+        const s1 = try rt.subscribeClassA(2, try Path.parse("/orgs/victim/posts/p1"), .exact_path, bob, null);
+        defer s1.deinit(testing.allocator);
+        try testing.expect(s1 == .ok);
+        try testing.expectEqual(@as(usize, 0), s1.ok.snapshot.len);
+        try testing.expectEqual(@as(usize, 0), s1.ok.deltas.len);
+        try testing.expectEqual(@as(u64, 0), s1.ok.cursor.revision);
+        _ = rt.unsubscribe(s1.ok.subscription_id);
+
+        const s2 = try rt.subscribeClassA(2, try Path.parse("/orgs/victim/posts/probe"), .exact_path, bob, null);
+        defer s2.deinit(testing.allocator);
+        try testing.expect(s2 == .ok);
+        try testing.expectEqual(@as(usize, 0), s2.ok.snapshot.len);
+        try testing.expectEqual(@as(u64, 0), s2.ok.cursor.revision);
+        _ = rt.unsubscribe(s2.ok.subscription_id);
+    }
+
+    // 2. Unauthorized Bob fresh Class A direct_collection -> cursor.revision == 0!
+    {
+        const s = try rt.subscribeClassA(2, try Path.parse("/orgs/victim/posts"), .direct_collection, bob, null);
+        defer s.deinit(testing.allocator);
+        try testing.expect(s == .ok);
+        try testing.expectEqual(@as(usize, 0), s.ok.snapshot.len);
+        try testing.expectEqual(@as(u64, 0), s.ok.cursor.revision);
+        _ = rt.unsubscribe(s.ok.subscription_id);
+    }
+
+    // 3. Unauthorized Bob fresh Class B and Class C -> cursor.revision == 0!
+    {
+        const q_b = QueryAst{
+            .collection_path = try Path.parse("/orgs/victim/posts"),
+            .order_by = &.{.{ .field = "score", .direction = .desc }},
+            .limit = 3,
+        };
+        const sb = try rt.subscribeClassB(2, q_b, bob, null);
+        defer sb.deinit(testing.allocator);
+        try testing.expect(sb == .ok);
+        try testing.expectEqual(@as(usize, 0), sb.ok.snapshot.len);
+        try testing.expectEqual(@as(usize, 0), sb.ok.view_deltas.len);
+        try testing.expectEqual(@as(u64, 0), sb.ok.cursor.revision);
+        _ = rt.unsubscribe(sb.ok.subscription_id);
+
+        const q_c = QueryAst{
+            .collection_path = try Path.parse("/orgs/victim/posts"),
+            .count_only = true,
+        };
+        const sc = try rt.subscribeClassC(2, q_c, bob, null);
+        defer sc.deinit(testing.allocator);
+        try testing.expect(sc == .ok);
+        try testing.expectEqual(@as(usize, 0), sc.ok.count);
+        try testing.expectEqual(@as(u64, 0), sc.ok.cursor.revision);
+        _ = rt.unsubscribe(sc.ok.subscription_id);
+    }
+
+    // 4. Unauthorized Bob resumed Class A with 0 authorized deltas does NOT advance cursor.revision
+    //    and probing cur.revision < gc_floor or > cur_rev does NOT oracle gc_floor/cur_rev!
+    {
+        const cur_in_window = Cursor{
+            .database_epoch = pe.databaseEpoch(),
+            .partition_id = "victim",
+            .revision = 4,
+            .query_hash = 0,
+            .security_version = tracker.currentVersion(),
+        };
+        const r_win = try rt.subscribeClassA(2, try Path.parse("/orgs/victim/posts"), .direct_collection, bob, cur_in_window);
+        defer r_win.deinit(testing.allocator);
+        try testing.expect(r_win == .ok);
+        try testing.expectEqual(@as(usize, 0), r_win.ok.deltas.len);
+        try testing.expectEqual(@as(u64, 4), r_win.ok.cursor.revision);
+        _ = rt.unsubscribe(r_win.ok.subscription_id);
+
+        const cur_below_gc = Cursor{
+            .database_epoch = pe.databaseEpoch(),
+            .partition_id = "victim",
+            .revision = 0,
+            .query_hash = 0,
+            .security_version = tracker.currentVersion(),
+        };
+        const r_low = try rt.subscribeClassA(2, try Path.parse("/orgs/victim/posts"), .direct_collection, bob, cur_below_gc);
+        defer r_low.deinit(testing.allocator);
+        try testing.expect(r_low == .ok);
+        try testing.expectEqual(@as(u64, 0), r_low.ok.cursor.revision);
+        _ = rt.unsubscribe(r_low.ok.subscription_id);
+
+        const cur_ahead = Cursor{
+            .database_epoch = pe.databaseEpoch(),
+            .partition_id = "victim",
+            .revision = 999,
+            .query_hash = 0,
+            .security_version = tracker.currentVersion(),
+        };
+        const r_high = try rt.subscribeClassA(2, try Path.parse("/orgs/victim/posts"), .direct_collection, bob, cur_ahead);
+        defer r_high.deinit(testing.allocator);
+        try testing.expect(r_high == .ok);
+        try testing.expectEqual(@as(u64, 999), r_high.ok.cursor.revision);
+        _ = rt.unsubscribe(r_high.ok.subscription_id);
+    }
+
+    // 5. Authorized Alice STILL receives real revision on fresh subscribe and cursor_expired on expired resume!
+    {
+        const sa = try rt.subscribeClassA(1, try Path.parse("/orgs/victim/posts"), .direct_collection, alice, null);
+        defer sa.deinit(testing.allocator);
+        try testing.expect(sa == .ok);
+        try testing.expectEqual(@as(usize, 5), sa.ok.snapshot.len);
+        try testing.expectEqual(victim_rev, sa.ok.cursor.revision);
+        _ = rt.unsubscribe(sa.ok.subscription_id);
+
+        const cur_expired = Cursor{
+            .database_epoch = pe.databaseEpoch(),
+            .partition_id = "victim",
+            .revision = 1,
+            .query_hash = 0,
+            .security_version = tracker.currentVersion(),
+        };
+        const ra_exp = try rt.subscribeClassA(1, try Path.parse("/orgs/victim/posts"), .direct_collection, alice, cur_expired);
+        defer ra_exp.deinit(testing.allocator);
+        try testing.expect(ra_exp == .resync);
+        try testing.expectEqual(ErrorCode.cursor_expired, ra_exp.resync.code);
+    }
+
+    // 6. Empty authorized fresh subscribe returns cursor.revision == 0, yet internal tracking stays at
+    //    true snap_rev so future live deltas STILL arrive without replaying older history!
+    {
+        const log_doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "msg", .value = .{ .string = "prior" } },
+        });
+        defer log_doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "bob",
+            .mutation_id = "blog1",
+            .op = .set,
+            .path = try Path.parse("/orgs/other/logs/l1"),
+            .payload = log_doc,
+        }, bob)).deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 1), try pe.currentRevision("other", null));
+
+        const sub_empty = try rt.subscribeClassA(2, try Path.parse("/orgs/other/posts"), .direct_collection, bob, null);
+        defer sub_empty.deinit(testing.allocator);
+        try testing.expect(sub_empty == .ok);
+        try testing.expectEqual(@as(usize, 0), sub_empty.ok.snapshot.len);
+        try testing.expectEqual(@as(u64, 0), sub_empty.ok.cursor.revision);
+
+        // Now write a new post in /orgs/other/posts -> MUST arrive live!
+        const post_doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "score", .value = .{ .int64 = 77 } },
+        });
+        defer post_doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "bob",
+            .mutation_id = "bpost1",
+            .op = .set,
+            .path = try Path.parse("/orgs/other/posts/bp1"),
+            .payload = post_doc,
+        }, bob)).deinit(testing.allocator);
+
+        const drained = try rt.drainSubscriptionEvents(testing.allocator, sub_empty.ok.subscription_id);
+        defer drained.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), drained.events.len);
+        try testing.expectEqualStrings("/orgs/other/posts/bp1", drained.events[0].record_path.bytes);
+        try testing.expectEqual(@as(u64, 2), drained.events[0].revision);
+        _ = rt.unsubscribe(sub_empty.ok.subscription_id);
     }
 }

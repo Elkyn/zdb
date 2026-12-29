@@ -3302,3 +3302,457 @@ test "http_ws: per-principal realtime subscription tenant isolation prevents Ali
     try testing.expectEqual(@as(usize, 3), rt.realtime_engine.backpressure.tenants.get("u:alice").?.sub_count);
     try testing.expectEqual(@as(usize, 2), rt.realtime_engine.backpressure.tenants.get("u:bob").?.sub_count);
 }
+
+test "security: sync_pull redacts truncated unauthorized scans (>2048 events) and suppresses unauthorized cursor_expired probes" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/sync_redact_sec", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+    }, null);
+    defer cfg.deinit();
+
+    const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer rt.destroy();
+
+    try rt.boundaries.addRule("/orgs/$orgId/posts/$postId", "orgId", false, null, 0);
+    try rt.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "isMember($orgId) || record.owner == auth.uid",
+        .can_list = "isMember($orgId) || record.owner == auth.uid",
+        .can_create = "auth.authenticated",
+    });
+
+    _ = try rt.membership_store.grantMembership("victim", "alice", "member");
+    _ = try rt.membership_store.grantMembership("other", "bob", "member");
+
+    const user_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer user_claims.deinit(testing.allocator);
+    const alice = AuthContext{
+        .uid = "alice",
+        .claims = user_claims,
+        .security_version = rt.security_tracker.currentVersion(),
+        .authenticated = true,
+    };
+    const bob = AuthContext{
+        .uid = "bob",
+        .claims = user_claims,
+        .security_version = rt.security_tracker.currentVersion(),
+        .authenticated = true,
+    };
+
+    // Seed 2,400 retained victim events across 12 multi-op transactions (200 ops each, revisions 1..12)
+    // so ChangeJournal.scanFromBoundedCursor (default max_events = 2048) MUST truncate!
+    const victim_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "owner", .value = .{ .string = "alice" } },
+    });
+    defer victim_doc.deinit(testing.allocator);
+
+    for (0..12) |batch| {
+        var ops: [200]model.TxSubOp = undefined;
+        var paths: [200][]u8 = undefined;
+        var init_paths: usize = 0;
+        defer {
+            for (paths[0..init_paths]) |ps| testing.allocator.free(ps);
+        }
+        for (0..200) |j| {
+            const ps = try std.fmt.allocPrint(testing.allocator, "/orgs/victim/posts/v{d}_{d}", .{ batch, j });
+            paths[j] = ps;
+            init_paths += 1;
+            ops[j] = .{
+                .op = .set,
+                .path = try Path.parse(ps),
+                .payload = victim_doc,
+            };
+        }
+        const mid = try std.fmt.allocPrint(testing.allocator, "vtx-{d}", .{batch});
+        defer testing.allocator.free(mid);
+        const res = try rt.partition_engine.mutate(.{
+            .client_id = "alice",
+            .mutation_id = mid,
+            .op = .tx,
+            .path = Path.root,
+            .tx = .{
+                .partition_id = "victim",
+                .ops = &ops,
+            },
+        }, alice);
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+    }
+
+    // Advance gc_floor to 1 so Vector A (after_rev = 1, >2048 retained events follow) has a non-zero gc_floor
+    // and Vector B (after_rev = 0 < gc_floor = 1) tests cursor_expired probing!
+    try rt.partition_engine.advanceGcFloor("victim", 1);
+
+    const doSyncPull = struct {
+        fn call(r: *ServerRuntime, part: []const u8, after_rev: u64, auth: AuthContext) ![]u8 {
+            var req: std.ArrayList(u8) = .empty;
+            defer req.deinit(testing.allocator);
+            try wire.writeBytes(&req, testing.allocator, part);
+            try wire.writeU64Le(&req, testing.allocator, after_rev);
+            try req.append(testing.allocator, 0); // has_expected_epoch = 0
+            const frame = try wire.encodeFrame(testing.allocator, .sync_pull_req, 0, 1, req.items);
+            defer testing.allocator.free(frame);
+            return r.handleWireFrame(testing.allocator, frame, null, auth);
+        }
+    }.call;
+
+    // Vector A: Unauthorized Bob pulls victim after_rev=1 where 2,200 victim events follow (> 2,048 scan budget).
+    // MUST return events.len == 0, has_more == false, resp_rev == 1 (after_rev), gc_floor == 0!
+    {
+        const resp = try doSyncPull(rt, "victim", 1, bob);
+        defer testing.allocator.free(resp);
+        const hdr = try wire.FrameHeader.decode(resp);
+        try testing.expectEqual(wire.MsgType.sync_pull_resp, hdr.msg_type);
+
+        var pos: usize = wire.header_size;
+        _ = try wire.readU64Le(resp, &pos); // epoch
+        const resp_rev = try wire.readU64Le(resp, &pos);
+        const gc_floor = try wire.readU64Le(resp, &pos);
+        _ = try wire.readU64Le(resp, &pos); // sec_ver
+        const count = try wire.readU32Le(resp, &pos);
+        const has_more = resp[pos];
+        pos += 1;
+        const last_ord = try wire.readU32Le(resp, &pos);
+
+        try testing.expectEqual(@as(u32, 0), count);
+        try testing.expectEqual(@as(u8, 0), has_more);
+        try testing.expectEqual(@as(u64, 1), resp_rev);
+        try testing.expectEqual(@as(u64, 0), gc_floor);
+        try testing.expectEqual(std.math.maxInt(u32), last_ord);
+    }
+
+    // Vector B: Unauthorized Bob probes after_rev=0 (< gc_floor=1) on victim partition.
+    // MUST NOT return cursor_expired — returns redacted empty sync_pull_resp!
+    {
+        const resp = try doSyncPull(rt, "victim", 0, bob);
+        defer testing.allocator.free(resp);
+        const hdr = try wire.FrameHeader.decode(resp);
+        try testing.expectEqual(wire.MsgType.sync_pull_resp, hdr.msg_type);
+
+        var pos: usize = wire.header_size;
+        _ = try wire.readU64Le(resp, &pos); // epoch
+        const resp_rev = try wire.readU64Le(resp, &pos);
+        const gc_floor = try wire.readU64Le(resp, &pos);
+        _ = try wire.readU64Le(resp, &pos); // sec_ver
+        const count = try wire.readU32Le(resp, &pos);
+        const has_more = resp[pos];
+        pos += 1;
+        const last_ord = try wire.readU32Le(resp, &pos);
+
+        try testing.expectEqual(@as(u32, 0), count);
+        try testing.expectEqual(@as(u8, 0), has_more);
+        try testing.expectEqual(@as(u64, 0), resp_rev);
+        try testing.expectEqual(@as(u64, 0), gc_floor);
+        try testing.expectEqual(std.math.maxInt(u32), last_ord);
+    }
+
+    // Authorized Alice with live/retained records in victim probing after_rev=0 (< gc_floor=1)
+    // MUST still receive cursor_expired so legitimate clients resync cleanly!
+    {
+        const resp = try doSyncPull(rt, "victim", 0, alice);
+        defer testing.allocator.free(resp);
+        const hdr = try wire.FrameHeader.decode(resp);
+        try testing.expectEqual(wire.MsgType.error_resp, hdr.msg_type);
+        var pos: usize = wire.header_size;
+        const code_int = try wire.readU16Le(resp, &pos);
+        try testing.expectEqual(@backingInt(ErrorCode.cursor_expired), code_int);
+    }
+
+    // Now seed 1 Bob-owned record at rev 13 (AFTER >2,048 Alice events):
+    // 1. Bob pulling from after_rev=1 advances internally across batch 1 (all Alice events) and finds Bob's event in batch 2!
+    // 2. Bob probing after_rev=0 (< gc_floor=1) now HAS authorized scope and receives cursor_expired!
+    {
+        const bob_doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "owner", .value = .{ .string = "bob" } },
+        });
+        defer bob_doc.deinit(testing.allocator);
+        const m_bob = try rt.partition_engine.mutate(.{
+            .client_id = "bob",
+            .mutation_id = "bob-p1",
+            .op = .set,
+            .path = try Path.parse("/orgs/victim/posts/bob1"),
+            .payload = bob_doc,
+        }, bob);
+        defer m_bob.deinit(testing.allocator);
+        try testing.expect(m_bob == .ok);
+
+        const resp = try doSyncPull(rt, "victim", 1, bob);
+        defer testing.allocator.free(resp);
+        const hdr = try wire.FrameHeader.decode(resp);
+        try testing.expectEqual(wire.MsgType.sync_pull_resp, hdr.msg_type);
+
+        var pos: usize = wire.header_size;
+        _ = try wire.readU64Le(resp, &pos); // epoch
+        const resp_rev = try wire.readU64Le(resp, &pos);
+        const gc_floor = try wire.readU64Le(resp, &pos);
+        _ = try wire.readU64Le(resp, &pos); // sec_ver
+        const count = try wire.readU32Le(resp, &pos);
+        try testing.expectEqual(@as(u32, 1), count);
+        try testing.expectEqual(m_bob.ok.revision, resp_rev);
+        try testing.expectEqual(@as(u64, 1), gc_floor);
+
+        const ev = try decodeChangeEventWire(resp, &pos, testing.allocator);
+        defer testing.allocator.free(ev.path);
+        try testing.expectEqualStrings("/orgs/victim/posts/bob1", ev.path);
+
+        // Authorized Bob with after_rev=0 (< gc_floor=1) now receives cursor_expired
+        const exp_resp = try doSyncPull(rt, "victim", 0, bob);
+        defer testing.allocator.free(exp_resp);
+        const ehdr = try wire.FrameHeader.decode(exp_resp);
+        try testing.expectEqual(wire.MsgType.error_resp, ehdr.msg_type);
+        var epos: usize = wire.header_size;
+        try testing.expectEqual(@backingInt(ErrorCode.cursor_expired), try wire.readU16Le(exp_resp, &epos));
+    }
+}
+
+test "security: empty authenticated WS subscriptions redact cursor.revision and /admin/query enforces fulltext caps and empty snapshot_revision redaction" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/ws_sub_redact", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    const jwt_secret = "zdb-ws-sub-redact-secret-key-32bytes!";
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+        "--jwt-hs256-secret",
+        jwt_secret,
+    }, null);
+    defer cfg.deinit();
+
+    const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer rt.destroy();
+
+    try rt.boundaries.addRule("/orgs/$orgId/posts/$postId", "orgId", false, null, 0);
+    try rt.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "isMember($orgId)",
+        .can_list = "isMember($orgId)",
+        .can_create = "isMember($orgId)",
+    });
+    _ = try rt.membership_store.grantMembership("victim", "alice", "member");
+    _ = try rt.membership_store.grantMembership("other", "bob", "member");
+
+    const now_sec: i64 = @divFloor(rt.clock.clock().nowNs(), std.time.ns_per_s);
+    const alice_claims_json = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"alice\",\"role\":\"member\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(alice_claims_json);
+    const alice_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", alice_claims_json, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(alice_jwt);
+
+    const bob_claims_json = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"bob\",\"role\":\"member\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(bob_claims_json);
+    const bob_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", bob_claims_json, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(bob_jwt);
+
+    // Seed 3 victim records as Alice (cur_rev = 3 on partition "victim")
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const alice_ctx = AuthContext{
+        .uid = "alice",
+        .claims = empty_claims,
+        .security_version = rt.security_tracker.currentVersion(),
+        .authenticated = true,
+    };
+    for (1..4) |i| {
+        const pstr = try std.fmt.allocPrint(testing.allocator, "/orgs/victim/posts/p{d}", .{i});
+        defer testing.allocator.free(pstr);
+        const mid = try std.fmt.allocPrint(testing.allocator, "am{d}", .{i});
+        defer testing.allocator.free(mid);
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "score", .value = .{ .int64 = @intCast(i * 10) } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try rt.partition_engine.mutate(.{
+            .client_id = "alice",
+            .mutation_id = mid,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, alice_ctx)).deinit(testing.allocator);
+    }
+
+    var srv = try HttpWsServer.bind(rt);
+    const th = try std.Thread.spawn(.{}, HttpWsServer.serve, .{&srv});
+    defer {
+        srv.requestStop();
+        th.join();
+        srv.deinit();
+    }
+    const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(srv.bound_port) };
+
+    // 1. /admin/query fulltext caps: text > 4096 bytes and field > 256 bytes MUST return 400 query_too_expensive!
+    {
+        const long_text = try testing.allocator.alloc(u8, 4097);
+        defer testing.allocator.free(long_text);
+        @memset(long_text, 'a');
+        const body_text = try std.fmt.allocPrint(
+            testing.allocator,
+            "{{\"collection\":\"/orgs/other/posts\",\"fulltext\":{{\"text\":\"{s}\"}}}}",
+            .{long_text},
+        );
+        defer testing.allocator.free(body_text);
+        const r1 = try sendHttpJsonBearer(testing.allocator, testing.io, addr, "POST", "/admin/query", bob_jwt, body_text);
+        defer r1.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 400), r1.status);
+        try testing.expect(std.mem.find(u8, r1.body, "query_too_expensive") != null);
+
+        const long_field = try testing.allocator.alloc(u8, 257);
+        defer testing.allocator.free(long_field);
+        @memset(long_field, 'f');
+        const body_field = try std.fmt.allocPrint(
+            testing.allocator,
+            "{{\"collection\":\"/orgs/other/posts\",\"fulltext\":{{\"field\":\"{s}\",\"text\":\"hello\"}}}}",
+            .{long_field},
+        );
+        defer testing.allocator.free(body_field);
+        const r2 = try sendHttpJsonBearer(testing.allocator, testing.io, addr, "POST", "/admin/query", bob_jwt, body_field);
+        defer r2.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 400), r2.status);
+        try testing.expect(std.mem.find(u8, r2.body, "query_too_expensive") != null);
+    }
+
+    // 2. /admin/query by non-admin Bob against victim partition returns count=0 AND snapshot_revision=0
+    {
+        const r = try sendHttpJsonBearer(
+            testing.allocator,
+            testing.io,
+            addr,
+            "POST",
+            "/admin/query",
+            bob_jwt,
+            "{\"collection\":\"/orgs/victim/posts\"}",
+        );
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expect(std.mem.find(u8, r.body, "\"count\":0,\"snapshot_revision\":0") != null);
+    }
+
+    // 3. Authenticated WS SUBSCRIBE_REQ by Bob on victim partition -> SUBSCRIBE_ACK cursor.revision == 0!
+    {
+        const s = try addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer s.close(testing.io);
+        var rx: std.ArrayList(u8) = .empty;
+        defer rx.deinit(testing.allocator);
+
+        const upgrade = try std.fmt.allocPrint(
+            testing.allocator,
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            .{srv.bound_port},
+        );
+        defer testing.allocator.free(upgrade);
+        try sendAll(s, testing.io, upgrade);
+        {
+            var tmp_b: [1024]u8 = undefined;
+            while (std.mem.find(u8, rx.items, "\r\n\r\n") == null) {
+                var iov = [_][]u8{&tmp_b};
+                const n = try s.read(testing.io, &iov);
+                try testing.expect(n > 0);
+                try rx.appendSlice(testing.allocator, tmp_b[0..n]);
+            }
+            const hend = std.mem.find(u8, rx.items, "\r\n\r\n").?;
+            consumeHead(&rx, hend + 4);
+        }
+
+        // Auth as Bob
+        var ap: std.ArrayList(u8) = .empty;
+        defer ap.deinit(testing.allocator);
+        try wire.writeBytes(&ap, testing.allocator, bob_jwt);
+        const af = try wire.encodeFrame(testing.allocator, .auth_req, 0, 1, ap.items);
+        defer testing.allocator.free(af);
+        try sendMaskedWsBinary(s, testing.io, af);
+        const aresp = try readNextWsPayload(&rx, testing.allocator, s, testing.io);
+        defer testing.allocator.free(aresp);
+        try testing.expectEqual(wire.MsgType.auth_resp, (try wire.FrameHeader.decode(aresp)).msg_type);
+
+        // Fresh exact_path subscribe to victim doc -> cursor.revision == 0!
+        var sp: std.ArrayList(u8) = .empty;
+        defer sp.deinit(testing.allocator);
+        try wire.writeBytes(&sp, testing.allocator, "/orgs/victim/posts/p1");
+        try sp.append(testing.allocator, @backingInt(core.realtime.SubscriptionKind.exact_path));
+        try sp.append(testing.allocator, 0); // has_cursor = false
+        const sf = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, 2, sp.items);
+        defer testing.allocator.free(sf);
+        try sendMaskedWsBinary(s, testing.io, sf);
+
+        const sresp = try readNextWsPayload(&rx, testing.allocator, s, testing.io);
+        defer testing.allocator.free(sresp);
+        const shdr = try wire.FrameHeader.decode(sresp);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, shdr.msg_type);
+        var pos: usize = wire.header_size;
+        _ = try wire.readU64Le(sresp, &pos); // sub_id
+        const cur = try wire.decodeCursor(sresp, &pos, testing.allocator);
+        defer cur.deinit(testing.allocator);
+        const snap_len = try wire.readU32Le(sresp, &pos);
+        const delta_len = try wire.readU32Le(sresp, &pos);
+        try testing.expectEqual(@as(u32, 0), snap_len);
+        try testing.expectEqual(@as(u32, 0), delta_len);
+        try testing.expectEqual(@as(u64, 0), cur.revision);
+    }
+
+    // 4. Authenticated WS SUBSCRIBE_REQ by Alice on victim partition -> real cursor.revision == 3!
+    {
+        const s = try addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer s.close(testing.io);
+        var rx: std.ArrayList(u8) = .empty;
+        defer rx.deinit(testing.allocator);
+
+        const upgrade = try std.fmt.allocPrint(
+            testing.allocator,
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            .{srv.bound_port},
+        );
+        defer testing.allocator.free(upgrade);
+        try sendAll(s, testing.io, upgrade);
+        {
+            var tmp_b: [1024]u8 = undefined;
+            while (std.mem.find(u8, rx.items, "\r\n\r\n") == null) {
+                var iov = [_][]u8{&tmp_b};
+                const n = try s.read(testing.io, &iov);
+                try testing.expect(n > 0);
+                try rx.appendSlice(testing.allocator, tmp_b[0..n]);
+            }
+            const hend = std.mem.find(u8, rx.items, "\r\n\r\n").?;
+            consumeHead(&rx, hend + 4);
+        }
+
+        var ap: std.ArrayList(u8) = .empty;
+        defer ap.deinit(testing.allocator);
+        try wire.writeBytes(&ap, testing.allocator, alice_jwt);
+        const af = try wire.encodeFrame(testing.allocator, .auth_req, 0, 1, ap.items);
+        defer testing.allocator.free(af);
+        try sendMaskedWsBinary(s, testing.io, af);
+        const aresp = try readNextWsPayload(&rx, testing.allocator, s, testing.io);
+        defer testing.allocator.free(aresp);
+        try testing.expectEqual(wire.MsgType.auth_resp, (try wire.FrameHeader.decode(aresp)).msg_type);
+
+        var sp: std.ArrayList(u8) = .empty;
+        defer sp.deinit(testing.allocator);
+        try wire.writeBytes(&sp, testing.allocator, "/orgs/victim/posts/p1");
+        try sp.append(testing.allocator, @backingInt(core.realtime.SubscriptionKind.exact_path));
+        try sp.append(testing.allocator, 0); // has_cursor = false
+        const sf = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, 2, sp.items);
+        defer testing.allocator.free(sf);
+        try sendMaskedWsBinary(s, testing.io, sf);
+
+        const sresp = try readNextWsPayload(&rx, testing.allocator, s, testing.io);
+        defer testing.allocator.free(sresp);
+        const shdr = try wire.FrameHeader.decode(sresp);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, shdr.msg_type);
+        var pos: usize = wire.header_size;
+        _ = try wire.readU64Le(sresp, &pos); // sub_id
+        const cur = try wire.decodeCursor(sresp, &pos, testing.allocator);
+        defer cur.deinit(testing.allocator);
+        const snap_len = try wire.readU32Le(sresp, &pos);
+        try testing.expectEqual(@as(u32, 1), snap_len);
+        try testing.expectEqual(@as(u64, 3), cur.revision);
+    }
+}

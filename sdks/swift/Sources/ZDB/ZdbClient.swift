@@ -564,6 +564,47 @@ private struct WatcherEntry {
     let callback: @Sendable (ResultEnvelope<[RecordEnvelope]>) -> Void
 }
 
+private final class AsyncAuthGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var locked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        let acquiredImmediately: Bool = lock.withLock {
+            if !locked {
+                locked = true
+                return true
+            }
+            return false
+        }
+        if acquiredImmediately { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let resumeNow: Bool = lock.withLock {
+                if !locked {
+                    locked = true
+                    return true
+                }
+                waiters.append(cont)
+                return false
+            }
+            if resumeNow {
+                cont.resume()
+            }
+        }
+    }
+
+    func release() {
+        let next: CheckedContinuation<Void, Never>? = lock.withLock {
+            if !waiters.isEmpty {
+                return waiters.removeFirst()
+            }
+            locked = false
+            return nil
+        }
+        next?.resume()
+    }
+}
+
 public final class ZdbClient: @unchecked Sendable {
     public let transport: ZdbTransport
     public let store: OfflineStore
@@ -571,6 +612,7 @@ public final class ZdbClient: @unchecked Sendable {
     public let database: String
     private let baseIdentity: OfflineIdentityBinding?
     private let lock = NSLock()
+    private let authGate = AsyncAuthGate()
 
     private var _isOnline: Bool = true
     private var watchers: [UUID: WatcherEntry] = [:]
@@ -615,20 +657,40 @@ public final class ZdbClient: @unchecked Sendable {
         )
     }
 
+    private func performAuthentication(_ token: String) async throws -> (resp: AuthResp, identityReset: Bool) {
+        await authGate.acquire()
+        defer { authGate.release() }
+
+        // Atomically advance authGeneration AND lock OfflineStore BEFORE awaiting transport.authenticate()
+        // so concurrent reconnect()/outbox flushes/mutations/reads immediately fail closed while auth is in flight.
+        let transitionGen = store.beginAuthTransition()
+        let resp: AuthResp
+        do {
+            resp = try await transport.authenticate(token)
+        } catch {
+            store.failAuthTransition(expectedTransitionGeneration: transitionGen)
+            throw error
+        }
+        let didReset: Bool
+        do {
+            didReset = try store.reconcileAuthenticatedIdentity(
+                resp,
+                endpoint: endpoint,
+                database: database,
+                baseIdentity: baseIdentity,
+                token: token,
+                expectedTransitionGeneration: transitionGen
+            )
+        } catch {
+            store.failAuthTransition(expectedTransitionGeneration: transitionGen)
+            throw error
+        }
+        return (resp, didReset)
+    }
+
     @discardableResult
     public func authenticate(_ token: String) async throws -> AuthResp {
-        // Advance authGeneration BEFORE awaiting transport.authenticate() so any in-flight
-        // previous-account queries or outbox flushes are immediately invalidated.
-        let transitionGen = store.advanceAuthGeneration()
-        let resp = try await transport.authenticate(token)
-        let didReset = try store.reconcileAuthenticatedIdentity(
-            resp,
-            endpoint: endpoint,
-            database: database,
-            baseIdentity: baseIdentity,
-            token: token,
-            expectedTransitionGeneration: transitionGen
-        )
+        let (resp, didReset) = try await performAuthentication(token)
         if didReset {
             notifyWatchers(affectedPath: nil)
         }
@@ -1212,27 +1274,37 @@ public final class ZdbClient: @unchecked Sendable {
     /// 4. Pull deltas from Cursor (clean snapshot reset on `databaseEpoch` change or `CURSOR_EXPIRED`)
     /// 5. Re-apply remaining pending outbox mutations to optimistic overlay
     /// 6. Emit updated snapshots to UI subscribers
+    internal func executeExplain(_ req: QueryRequest) async throws -> ExplainReport {
+        _ = try store.requireUnlockedSession("explaining query")
+        return try await transport.executeExplain(req)
+    }
+
+    internal func executeTx(_ tx: TxRequest) async throws -> MutationReceipt {
+        let session = try store.requireUnlockedSession("executing transaction")
+        let receipt = try await transport.executeTx(tx)
+        try store.assertSessionCurrent(session, operation: "executing transaction")
+        return receipt
+    }
+
     public func reconnect(
         partitions: [String] = [],
         onTokenRefresh: (@Sendable () async throws -> String?)? = nil
     ) async throws -> ReconnectReport {
+        if store.isAuthTransitionInProgress {
+            throw ZdbError(
+                code: .permissionDenied,
+                message: "Offline store authentication transition is in progress; cannot reconnect while authenticate() is in flight"
+            )
+        }
         // 1. Refresh JWT & reconcile identity BEFORE flushing outbox
         var identityReset = false
         let refresher = onTokenRefresh ?? getTokenRefresher()
         if let token = try await refresher?() {
-            let transitionGen = store.advanceAuthGeneration()
-            let authResp = try await transport.authenticate(token)
-            identityReset = try store.reconcileAuthenticatedIdentity(
-                authResp,
-                endpoint: endpoint,
-                database: database,
-                baseIdentity: baseIdentity,
-                token: token,
-                expectedTransitionGeneration: transitionGen
-            )
+            let (_, didReset) = try await performAuthentication(token)
+            identityReset = didReset
         }
 
-        // Never replay outbox if identity is still locked!
+        // Never replay outbox if identity is still locked or an auth transition is in progress!
         let session = try store.requireUnlockedSession("reconnecting and replaying outbox")
 
         setOnline(true)
@@ -1594,7 +1666,7 @@ public final class ZdbBuilder: @unchecked Sendable {
     }
 
     public func explain() async throws -> ExplainReport {
-        try await client.transport.executeExplain(buildRequest(exactGet: false))
+        try await client.executeExplain(buildRequest(exactGet: false))
     }
 
     public func watch(_ callback: @escaping @Sendable (ResultEnvelope<[RecordEnvelope]>) -> Void) async throws -> () -> Void {
@@ -1695,7 +1767,7 @@ public final class ZdbBuilder: @unchecked Sendable {
         ops: [TxSubOp],
         options: MutationOptions = MutationOptions()
     ) async throws -> MutationReceipt {
-        try await client.transport.executeTx(TxRequest(
+        try await client.executeTx(TxRequest(
             clientId: options.clientId ?? client.transport.defaultClientId,
             mutationId: options.mutationId ?? client.transport.nextMutationId(),
             baseRevision: options.baseRevision ?? 0,

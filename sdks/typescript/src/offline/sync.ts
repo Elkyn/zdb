@@ -250,6 +250,8 @@ export class OfflineZdbClient implements ZdbTransport {
   private readonly reconnectOpts: ReconnectOptions;
   private readonly baseIdentity: PartialOfflineIdentity;
   private identityLocked = false;
+  private authTransitionInProgress = false;
+  private authGateTail: Promise<void> = Promise.resolve();
   private hadPersistedDataOnInit = false;
   private lastAuthenticatedIdentity: OfflineIdentityBinding | null = null;
   private _connectionState: ConnectionState = "disconnected";
@@ -419,7 +421,11 @@ export class OfflineZdbClient implements ZdbTransport {
   }
 
   isIdentityLocked(): boolean {
-    return this.identityLocked;
+    return this.identityLocked || this.authTransitionInProgress;
+  }
+
+  isAuthTransitionInProgress(): boolean {
+    return this.authTransitionInProgress;
   }
 
   getBoundIdentity(): OfflineIdentityBinding | null {
@@ -455,6 +461,34 @@ export class OfflineZdbClient implements ZdbTransport {
     return isIdentityBound(this.lastAuthenticatedIdentity) ? this.lastAuthenticatedIdentity : null;
   }
 
+  private async withAuthGate<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.authGateTail;
+    let release!: () => void;
+    this.authGateTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private beginAuthTransition(): number {
+    this.authTransitionInProgress = true;
+    return this.advanceAuthGeneration();
+  }
+
+  private failAuthTransition(expectedTransitionGen: number): void {
+    if (this.cache.getAuthGeneration() === expectedTransitionGen) {
+      this.authTransitionInProgress = false;
+      this.identityLocked = true;
+      this.mirror.clear();
+      this.detachRemoteWatches();
+    }
+  }
+
   private advanceAuthGeneration(): number {
     this.outbox.advanceGeneration();
     const nextGen = this.cache.advanceAuthGeneration();
@@ -471,7 +505,7 @@ export class OfflineZdbClient implements ZdbTransport {
   }
 
   private isSessionCurrent(session: CapturedOfflineSession): boolean {
-    if (this.identityLocked) return false;
+    if (this.identityLocked || this.authTransitionInProgress) return false;
     if (this.cache.getAuthGeneration() !== session.authGeneration) return false;
     if (this.outbox.getGeneration() !== session.outboxGeneration) return false;
     return identitiesEqual(this.getEffectiveIdentity(), session.identity);
@@ -508,6 +542,12 @@ export class OfflineZdbClient implements ZdbTransport {
   }
 
   private assertIdentityUnlocked(operation: string): void {
+    if (this.authTransitionInProgress) {
+      throw new ZdbError(
+        ErrorCode.PERMISSION_DENIED,
+        `Offline store authentication transition is in progress; refusing ${operation}`,
+      );
+    }
     if (this.identityLocked) {
       throw new ZdbError(
         ErrorCode.PERMISSION_DENIED,
@@ -564,6 +604,7 @@ export class OfflineZdbClient implements ZdbTransport {
     }
     this.mirror.clear();
     this.identityLocked = false;
+    this.authTransitionInProgress = false;
     this.hadPersistedDataOnInit = false;
     this.onIdentityMismatch?.({
       previousIdentity,
@@ -585,105 +626,131 @@ export class OfflineZdbClient implements ZdbTransport {
       );
     }
     const commitGen = this.advanceAuthGeneration();
-    const localPersisted = this.cache.getIdentityBinding();
-    const storagePersisted = await readPersistedIdentity(this.storage);
-    if (this.cache.getAuthGeneration() !== commitGen) {
-      throw new ZdbError(
-        ErrorCode.PERMISSION_DENIED,
-        "Concurrent identity transition superseded reconcileAuthenticatedIdentity",
-      );
-    }
-    if (!authResp.authenticated) {
-      if (isIdentityBound(localPersisted) || isIdentityBound(storagePersisted)) {
+    try {
+      const localPersisted = this.cache.getIdentityBinding();
+      const storagePersisted = await readPersistedIdentity(this.storage);
+      if (this.cache.getAuthGeneration() !== commitGen) {
+        throw new ZdbError(
+          ErrorCode.PERMISSION_DENIED,
+          "Concurrent identity transition superseded reconcileAuthenticatedIdentity",
+        );
+      }
+      if (!authResp.authenticated) {
+        this.authTransitionInProgress = false;
         this.identityLocked = true;
         this.mirror.clear();
         this.detachRemoteWatches();
+        throw new ZdbError(ErrorCode.PERMISSION_DENIED, "Authentication failed; refusing access to offline store");
       }
-      throw new ZdbError(ErrorCode.PERMISSION_DENIED, "Authentication failed; refusing access to offline store");
-    }
 
-    const derived = deriveIdentityFromAuth(this.baseIdentity, tokenUsed ?? this.currentToken, authResp);
-    this.lastAuthenticatedIdentity = derived;
+      const derived = deriveIdentityFromAuth(this.baseIdentity, tokenUsed ?? this.currentToken, authResp);
+      this.lastAuthenticatedIdentity = derived;
 
-    // If another live client instance rebound the shared persistence store externally, always isolate!
-    if (!identitiesEqual(localPersisted, storagePersisted)) {
-      await this.isolateForIdentityMismatch(
-        storagePersisted,
-        isIdentityBound(derived) ? derived : null,
-        commitGen,
-      );
-      return { identityReset: true, identity: derived };
-    }
-
-    const persisted = localPersisted;
-    if (!isIdentityBound(persisted)) {
-      if (this.hadPersistedDataOnInit) {
-        // Prior persisted data/outbox came from an unauthenticated session -> isolate before binding!
-        await this.isolateForIdentityMismatch(null, isIdentityBound(derived) ? derived : null, commitGen);
+      // If another live client instance rebound the shared persistence store externally, always isolate!
+      if (!identitiesEqual(localPersisted, storagePersisted)) {
+        await this.isolateForIdentityMismatch(
+          storagePersisted,
+          isIdentityBound(derived) ? derived : null,
+          commitGen,
+        );
         return { identityReset: true, identity: derived };
       }
-      if (isIdentityBound(derived)) {
+
+      const persisted = localPersisted;
+      if (!isIdentityBound(persisted)) {
+        if (this.hadPersistedDataOnInit) {
+          // Prior persisted data/outbox came from an unauthenticated session -> isolate before binding!
+          await this.isolateForIdentityMismatch(null, isIdentityBound(derived) ? derived : null, commitGen);
+          return { identityReset: true, identity: derived };
+        }
+        if (isIdentityBound(derived)) {
+          await this.cache.setIdentityBinding(derived, commitGen);
+          const nextKey = this.cache.getIdentityKey();
+          await this.cache.adoptIdentityKey(commitGen);
+          await this.outbox.adoptOwnerIdentityKey(nextKey);
+        }
+        if (this.cache.getAuthGeneration() !== commitGen) {
+          throw new ZdbError(
+            ErrorCode.PERMISSION_DENIED,
+            "Concurrent identity transition superseded reconcileAuthenticatedIdentity",
+          );
+        }
+        this.identityLocked = false;
+        this.authTransitionInProgress = false;
+        this.mirror.reconcile(this.outbox.getPending());
+        return { identityReset: false, identity: derived };
+      }
+
+      if (identitiesEqual(persisted, derived)) {
+        this.outbox.setOwnerIdentityKey(this.cache.getIdentityKey());
+        this.identityLocked = false;
+        this.authTransitionInProgress = false;
+        this.mirror.reconcile(this.outbox.getPending());
+        return { identityReset: false, identity: derived };
+      }
+
+      if (!this.hadPersistedDataOnInit && !identitiesConflict(persisted!, derived)) {
+        // Fresh session initialized with endpoint/database only before first AuthResp -> bind full identity
         await this.cache.setIdentityBinding(derived, commitGen);
         const nextKey = this.cache.getIdentityKey();
         await this.cache.adoptIdentityKey(commitGen);
         await this.outbox.adoptOwnerIdentityKey(nextKey);
+        if (this.cache.getAuthGeneration() !== commitGen) {
+          throw new ZdbError(
+            ErrorCode.PERMISSION_DENIED,
+            "Concurrent identity transition superseded reconcileAuthenticatedIdentity",
+          );
+        }
+        this.identityLocked = false;
+        this.authTransitionInProgress = false;
+        this.mirror.reconcile(this.outbox.getPending());
+        return { identityReset: false, identity: derived };
       }
-      if (this.cache.getAuthGeneration() !== commitGen) {
+
+      await this.isolateForIdentityMismatch(persisted, isIdentityBound(derived) ? derived : null, commitGen);
+      return { identityReset: true, identity: derived };
+    } catch (err) {
+      if (this.cache.getAuthGeneration() === commitGen) {
+        this.authTransitionInProgress = false;
+        this.identityLocked = true;
+      }
+      throw err;
+    }
+  }
+
+  private async performTransportAuthenticate(
+    token: string,
+    callerLabel: string,
+  ): Promise<{ resp: AuthResp; identityReset: boolean }> {
+    return this.withAuthGate(async () => {
+      if (!this.transport?.authenticate) {
+        throw new ZdbError(ErrorCode.INTERNAL_ERROR, "Transport does not support authenticate()");
+      }
+      // Atomically lock store & advance authGeneration BEFORE awaiting transport.authenticate()
+      // so concurrent reconnect()/outbox drains/mutations/reads immediately fail closed.
+      const startGen = this.beginAuthTransition();
+      this.currentToken = token;
+      let resp: AuthResp;
+      try {
+        resp = await this.transport.authenticate(token);
+      } catch (err) {
+        this.failAuthTransition(startGen);
+        throw err;
+      }
+      if (this.cache.getAuthGeneration() !== startGen) {
         throw new ZdbError(
           ErrorCode.PERMISSION_DENIED,
-          "Concurrent identity transition superseded reconcileAuthenticatedIdentity",
+          `Concurrent identity transition superseded ${callerLabel}`,
         );
       }
-      this.identityLocked = false;
-      this.mirror.reconcile(this.outbox.getPending());
-      return { identityReset: false, identity: derived };
-    }
-
-    if (identitiesEqual(persisted, derived)) {
-      this.outbox.setOwnerIdentityKey(this.cache.getIdentityKey());
-      this.identityLocked = false;
-      this.mirror.reconcile(this.outbox.getPending());
-      return { identityReset: false, identity: derived };
-    }
-
-    if (!this.hadPersistedDataOnInit && !identitiesConflict(persisted!, derived)) {
-      // Fresh session initialized with endpoint/database only before first AuthResp -> bind full identity
-      await this.cache.setIdentityBinding(derived, commitGen);
-      const nextKey = this.cache.getIdentityKey();
-      await this.cache.adoptIdentityKey(commitGen);
-      await this.outbox.adoptOwnerIdentityKey(nextKey);
-      if (this.cache.getAuthGeneration() !== commitGen) {
-        throw new ZdbError(
-          ErrorCode.PERMISSION_DENIED,
-          "Concurrent identity transition superseded reconcileAuthenticatedIdentity",
-        );
-      }
-      this.identityLocked = false;
-      this.mirror.reconcile(this.outbox.getPending());
-      return { identityReset: false, identity: derived };
-    }
-
-    await this.isolateForIdentityMismatch(persisted, isIdentityBound(derived) ? derived : null, commitGen);
-    return { identityReset: true, identity: derived };
+      const rec = await this.reconcileAuthenticatedIdentity(resp, token, startGen);
+      return { resp, identityReset: rec.identityReset };
+    });
   }
 
   async authenticate(token: string): Promise<AuthResp> {
     await this.ensureInit();
-    // Advance authGeneration BEFORE awaiting transport.authenticate() so any in-flight
-    // previous-account queries, watch callbacks, or outbox drains are invalidated immediately.
-    const startGen = this.advanceAuthGeneration();
-    this.currentToken = token;
-    if (!this.transport?.authenticate) {
-      throw new ZdbError(ErrorCode.INTERNAL_ERROR, "Transport does not support authenticate()");
-    }
-    const resp = await this.transport.authenticate(token);
-    if (this.cache.getAuthGeneration() !== startGen) {
-      throw new ZdbError(
-        ErrorCode.PERMISSION_DENIED,
-        "Concurrent identity transition superseded authenticate()",
-      );
-    }
-    await this.reconcileAuthenticatedIdentity(resp, token, startGen);
+    const { resp } = await this.performTransportAuthenticate(token, "authenticate()");
     this.emitAuthChange(this.cache.getAuthGeneration(), "ready");
     return resp;
   }
@@ -773,15 +840,7 @@ export class OfflineZdbClient implements ZdbTransport {
       if (lastAuth) {
         await this.reconcileAuthenticatedIdentity(lastAuth, this.currentToken);
       } else if (this.currentToken && this.transport?.authenticate) {
-        const startGen = this.advanceAuthGeneration();
-        const resp = await this.transport.authenticate(this.currentToken);
-        if (this.cache.getAuthGeneration() !== startGen) {
-          throw new ZdbError(
-            ErrorCode.PERMISSION_DENIED,
-            "Concurrent identity transition superseded connect()",
-          );
-        }
-        await this.reconcileAuthenticatedIdentity(resp, this.currentToken, startGen);
+        await this.performTransportAuthenticate(this.currentToken, "connect()");
       }
       this.reconnectAttempt = 0;
       this.setConnectionState("connected");
@@ -1147,6 +1206,8 @@ export class OfflineZdbClient implements ZdbTransport {
   }
 
   async executeExplain(req: QueryRequest): Promise<ExplainReport> {
+    await this.ensureInit();
+    this.assertIdentityUnlocked("explain");
     if (!this.transport) {
       throw new ZdbError(ErrorCode.INTERNAL_ERROR, "explain() requires an online transport");
     }
@@ -1281,6 +1342,12 @@ export class OfflineZdbClient implements ZdbTransport {
    */
   async reconnect(): Promise<OfflineSyncReport> {
     await this.ensureInit();
+    if (this.authTransitionInProgress) {
+      throw new ZdbError(
+        ErrorCode.PERMISSION_DENIED,
+        "Offline store authentication transition is in progress; cannot reconnect while authenticate() is in flight",
+      );
+    }
     if (!this.transport) {
       throw new ZdbError(ErrorCode.INTERNAL_ERROR, "No transport configured for reconnect()");
     }
@@ -1312,6 +1379,12 @@ export class OfflineZdbClient implements ZdbTransport {
   }
 
   private async reconnectConnectedBody(): Promise<OfflineSyncReport> {
+    if (this.authTransitionInProgress) {
+      throw new ZdbError(
+        ErrorCode.PERMISSION_DENIED,
+        "Offline store authentication transition is in progress; cannot reconnect while authenticate() is in flight",
+      );
+    }
     if (!this.transport) {
       throw new ZdbError(ErrorCode.INTERNAL_ERROR, "No transport configured for reconnect()");
     }
@@ -1321,30 +1394,21 @@ export class OfflineZdbClient implements ZdbTransport {
     let identityReset = false;
     if (this.refreshTokenFn) {
       const nextToken = await this.refreshTokenFn();
-      this.currentToken = nextToken;
-      if (this.transport.authenticate) {
-        const startGen = this.advanceAuthGeneration();
-        const authResp = await this.transport.authenticate(nextToken);
-        if (this.cache.getAuthGeneration() !== startGen) {
-          throw new ZdbError(
-            ErrorCode.PERMISSION_DENIED,
-            "Concurrent identity transition superseded reconnect()",
-          );
-        }
-        refreshedJwt = true;
-        const rec = await this.reconcileAuthenticatedIdentity(authResp, nextToken, startGen);
-        identityReset = rec.identityReset;
-      }
-    } else if (this.currentToken && this.transport.authenticate) {
-      const startGen = this.advanceAuthGeneration();
-      const authResp = await this.transport.authenticate(this.currentToken);
-      if (this.cache.getAuthGeneration() !== startGen) {
+      if (this.authTransitionInProgress) {
         throw new ZdbError(
           ErrorCode.PERMISSION_DENIED,
-          "Concurrent identity transition superseded reconnect()",
+          "Offline store authentication transition is in progress; cannot reconnect while authenticate() is in flight",
         );
       }
-      const rec = await this.reconcileAuthenticatedIdentity(authResp, this.currentToken, startGen);
+      if (this.transport.authenticate) {
+        const rec = await this.performTransportAuthenticate(nextToken, "reconnect()");
+        refreshedJwt = true;
+        identityReset = rec.identityReset;
+      } else {
+        this.currentToken = nextToken;
+      }
+    } else if (this.currentToken && this.transport.authenticate) {
+      const rec = await this.performTransportAuthenticate(this.currentToken, "reconnect()");
       identityReset = rec.identityReset;
     } else if (this.transport.getLastAuthResp?.()) {
       const rec = await this.reconcileAuthenticatedIdentity(
@@ -2572,7 +2636,7 @@ export class OfflineZdbClient implements ZdbTransport {
       exitedPaths: new Map(),
     };
 
-    const emitInitial = !this.identityLocked && (opts.emitInitialCache ?? true);
+    const emitInitial = !this.isIdentityLocked() && (opts.emitInitialCache ?? true);
     handle.unsubscribeLocal = this.mirror.subscribe(
       request,
       exactGet,
@@ -2581,7 +2645,7 @@ export class OfflineZdbClient implements ZdbTransport {
     );
     this.activeWatches.set(watchId, handle);
 
-    if (!this.identityLocked && this.isOnline() && this.transport) {
+    if (!this.isIdentityLocked() && this.isOnline() && this.transport) {
       const session = this.captureSession();
       // Fetch initial server snapshot so cache and subscriber converge immediately
       try {
