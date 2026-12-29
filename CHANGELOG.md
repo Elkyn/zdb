@@ -34,9 +34,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ZDB-ENC2` Peer Identity & 4-Phase Helm Rotation**: Validated expected `peer_node_id` during `ZDB-ENC2` cluster handshakes, wired `secrets.gatewaySecretPrevKey` / `secrets.raftSecretPrevKey` (`optional: true`) into the Helm StatefulSet chart, and corrected the rolling key-rotation runbook to the cluster-safe 4-phase order (accept `NEW` via `*_PREV` before promoting `NEW` to primary).
 - **Fail-Closed Split Gateway Symmetric HS256 Rejection (`CWE-269`)**: Refused symmetric `ZDB_JWT_HS256_SECRET` in `--mode=gateway` by default (`error.UnsafeGatewayHs256` in both `ServerConfig.validate` and `GatewayServer.create`, with dev/testing opt-in `--unsafe-gateway-hs256` / `ZDB_UNSAFE_GATEWAY_HS256`), and removed `ZDB_JWT_HS256_SECRET` from Gateway services in `deploy/docker-compose.yml` so compromised stateless Gateways cannot forge Core admin JWTs.
 - **Admin HTTP Query Parse-Error Leak Fix (`CWE-401/CWE-400`)**: Fixed memory leaks on handled HTTP `400` parse errors in `POST /admin/query` (`or_groups` filter arrays and `impersonate` UID/claims) and added `errdefer` cleanup for `jsonValueToModelValue` in `server/admin_http.zig`.
+- **Write-Only `.increment` Error Masking**: Masked internal target-type error details on unauthorized write-only `.increment` mutations to prevent blind type-probing oracle leaks.
+- **Class B Role-Downgrade View Detachment & `sameAuthIdentity` Claims Parity**: Detached Class B shared live views on auth role downgrades and extended `sameAuthIdentity` to compare non-ephemeral JWT claims so privilege changes never reuse stale cached view state.
+- **Scatter-Gather Ref-Inclusion Parity (`CWE-203`)**: Normalized unauthorized or missing scatter-gather `include` references to `.not_found` so cross-partition queries do not leak target existence.
+- **Core RPC Bounded Write Timeout**: Added a bounded write timeout on Core RPC outbound sends to isolate stalled Gateways without blocking Core dispatch.
 
 ### Changed
-- **Storage & Hot-Path Performance**: Added backwards-compatible versioned SSTable Bloom filter v2 (`v2_hash_flag`, preserving full `v1` read support on upgrade) alongside compaction, query executor, and Gateway/HTTP-WS hot-path performance improvements.
+- **Storage & Hot-Path Performance**: Added backwards-compatible versioned SSTable Bloom filter v2 (`v2_hash_flag`, preserving full `v1` read support on upgrade) alongside compaction, query executor (including sort-then-unique projection deduplication), and Gateway/HTTP-WS hot-path performance improvements.
+- **Reproducible CI Benchmark Qualification**: Added `.github/workflows/benchmark.yml` (`workflow_dispatch` with `standard`/`quick` modes + weekly Monday schedule) running the ReleaseFast 12-workload embedded suite and live-server E2E suite with peak RSS telemetry, step summary tables, and `benchmark-report.txt` artifact uploads.
 - **Standardized Real-Time Subscription Taxonomy**: Reconciled subscription class naming across docs and engine — `Class A` covers `exact_path` & `direct_collection`, `Class B` covers filtered/sorted `ORDER BY ... LIMIT K` top-K live views, and `Class C` covers `count_only` / aggregations (superseding the earlier `0.1.0` changelog phrasing that listed `direct_collection` as Class B and top-K as Class C).
 - **Deployment, Docs & Release CI**:
   - Gated `.github/workflows/release.yml` on the full reusable `.github/workflows/ci.yml` suite (`workflow_call`) prior to cross-compiled binary and multi-arch Docker builds.
@@ -44,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Updated `docs/DEPLOY_TOPOLOGIES.md` (`backup_meta.bin`, Browser Origin Policy, 4-phase Raft/Gateway rolling key-rotation runbook, crash-recovery walkthrough), `SECURITY.md` threat model and receipt-scope clarifications, and Helm 4-phase rolling key-rotation commands.
 
 ### Fixed
+- **`admin_http.zig` OOM Double-Free Fix**: Fixed a potential out-of-memory double-free in `server/admin_http.zig`.
 - **SDKs & Byte-Exact UTF-8 Codecs**:
   - Enforced byte-exact UTF-8 decoding across TypeScript (`ignoreBOM: true`), Kotlin (strict `CharsetDecoder`), and Swift (`String(decoding:as:UTF8.self)` byte-equality check preserving leading `U+FEFF` on macOS 14+).
   - Fixed Kotlin FNV-1a test constant and offline cache empty exact-read crash.

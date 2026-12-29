@@ -1770,9 +1770,12 @@ pub const PartitionEngine = struct {
     pub const max_tx_range_reads: usize = 64;
     pub const max_tx_staged_bytes: usize = 8 * 1024 * 1024;
 
-    /// Returns true iff `ctx` has read or write visibility into the existing/absent record so
+    /// Returns true iff `ctx` has read visibility (`canGet`) into the existing/absent record so
     /// semantic write errors (numeric_overflow, type_mismatch, cas_conflict, not_found, generation_mismatch)
-    /// are safe to return; otherwise callers receive uniform `.permission_denied` (prevents field/existence oracles).
+    /// are safe to return; otherwise callers receive uniform `.permission_denied`.
+    /// Write permission (`canUpdate`/`canCreate`) MUST NOT disclose unreadable preimage contents
+    /// via semantic mutation errors (prevents write-only `.increment` binary-search overflow oracles
+    /// and field-type/existence oracles on write-only or immutable-field policies; CWE-209/CWE-863).
     fn canInspectRecordForWriteError(
         self: *const PartitionEngine,
         boundary_path: Path,
@@ -1781,11 +1784,9 @@ pub const PartitionEngine = struct {
         prev_payload: Value,
     ) bool {
         if (prev_live) {
-            return self.rls.canGet(boundary_path, ctx, prev_payload, self.membership) or
-                self.rls.canUpdate(boundary_path, ctx, prev_payload, prev_payload, self.membership);
+            return self.rls.canGet(boundary_path, ctx, prev_payload, self.membership);
         }
-        return self.rls.canGet(boundary_path, ctx, null, self.membership) or
-            self.rls.canCreate(boundary_path, ctx, Value{ .object = &.{} }, self.membership);
+        return self.rls.canGet(boundary_path, ctx, null, self.membership);
     }
 
     fn precheckTxWriteOpsRls(

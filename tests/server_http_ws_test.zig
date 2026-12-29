@@ -2648,8 +2648,35 @@ test "http: split HTTP POST with large body growth does not trigger header-slice
     try testing.expect(std.mem.find(u8, rx.items[0..hend], "200 OK") != null);
     const body = rx.items[hend + 4 ..];
     const rhdr = try wire.FrameHeader.decode(body);
-    try testing.expectEqual(wire.MsgType.pong, rhdr.msg_type);
+    // Wire Ping payloads > 1024 bytes are rejected with invalid_argument (while the 128 KiB HTTP body
+    // still exercises raw_buf reallocation without header-slice UAF).
+    try testing.expectEqual(wire.MsgType.error_resp, rhdr.msg_type);
     try testing.expectEqual(@as(u32, 777), rhdr.request_id);
+    var epos: usize = wire.header_size;
+    const err_code_u16 = try wire.readU16Le(body, &epos);
+    try testing.expectEqual(@backingInt(ErrorCode.invalid_argument), err_code_u16);
+
+    // Verify 1024-byte Ping succeeds with Pong while 1025-byte Ping is rejected with invalid_argument.
+    {
+        var ok_buf: [1024]u8 = @splat('K');
+        const ok_ping = try wire.encodeFrame(testing.allocator, .ping, 0, 778, &ok_buf);
+        defer testing.allocator.free(ok_ping);
+        const ok_resp = try rt.handleWireFrame(testing.allocator, ok_ping, null, null);
+        defer testing.allocator.free(ok_resp);
+        const ok_hdr = try wire.FrameHeader.decode(ok_resp);
+        try testing.expectEqual(wire.MsgType.pong, ok_hdr.msg_type);
+        try testing.expectEqual(@as(u32, 778), ok_hdr.request_id);
+        try testing.expectEqual(@as(u32, 1024), ok_hdr.payload_len);
+
+        var big_buf: [1025]u8 = @splat('X');
+        const big_ping = try wire.encodeFrame(testing.allocator, .ping, 0, 779, &big_buf);
+        defer testing.allocator.free(big_ping);
+        const big_resp = try rt.handleWireFrame(testing.allocator, big_ping, null, null);
+        defer testing.allocator.free(big_resp);
+        const big_hdr = try wire.FrameHeader.decode(big_resp);
+        try testing.expectEqual(wire.MsgType.error_resp, big_hdr.msg_type);
+        try testing.expectEqual(@as(u32, 779), big_hdr.request_id);
+    }
 }
 
 test "http: allowed_origins permits configured cross-origin SPA while rejecting evil origins, and /admin/query enforces clause caps" {
@@ -2773,6 +2800,7 @@ test "http: allowed_origins permits configured cross-origin SPA while rejecting 
         const r1 = try sendHttpJsonWithHost(testing.allocator, testing.io, addr, "POST", "/admin/query", valid_host, "", body1);
         defer r1.deinit(testing.allocator);
         try testing.expectEqual(@as(u16, 400), r1.status);
+        try testing.expect(std.mem.find(u8, r1.body, "malformed or_groups filter") != null);
 
         // 4b. Valid first or_group + malformed second or_group -> HTTP 400, 0 leaks
         const body2 = try std.fmt.allocPrint(
@@ -2784,6 +2812,7 @@ test "http: allowed_origins permits configured cross-origin SPA while rejecting 
         const r2 = try sendHttpJsonWithHost(testing.allocator, testing.io, addr, "POST", "/admin/query", valid_host, "", body2);
         defer r2.deinit(testing.allocator);
         try testing.expectEqual(@as(u16, 400), r2.status);
+        try testing.expect(std.mem.find(u8, r2.body, "malformed or_groups filter") != null);
 
         // 4c. Malformed `impersonate` claims & roles (`$ref` invalid path) -> HTTP 400, 0 leaks (imp_uid_dup freed)
         const r3 = try sendHttpJsonWithHost(
@@ -2798,6 +2827,7 @@ test "http: allowed_origins permits configured cross-origin SPA while rejecting 
         );
         defer r3.deinit(testing.allocator);
         try testing.expectEqual(@as(u16, 400), r3.status);
+        try testing.expect(std.mem.find(u8, r3.body, "invalid impersonate claims") != null);
 
         const r4 = try sendHttpJsonWithHost(
             testing.allocator,
@@ -2811,5 +2841,297 @@ test "http: allowed_origins permits configured cross-origin SPA while rejecting 
         );
         defer r4.deinit(testing.allocator);
         try testing.expectEqual(@as(u16, 400), r4.status);
+        try testing.expect(std.mem.find(u8, r4.body, "invalid impersonate roles") != null);
+    }
+}
+
+test "http_ws: sameAuthIdentity preserves subscriptions on ephemeral JWT refresh and revokes on same-sub claim downgrade" {
+    // 1. Unit checks on sameAuthIdentity
+    {
+        const c1 = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "exp", .value = .{ .int64 = 1000 } },
+            .{ .key = "iat", .value = .{ .int64 = 900 } },
+            .{ .key = "jti", .value = .{ .string = "tok-1" } },
+            .{ .key = "role", .value = .{ .string = "reader" } },
+            .{ .key = "tenant_id", .value = .{ .string = "acme" } },
+        });
+        defer c1.deinit(testing.allocator);
+
+        const c2_refresh = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "auth_time", .value = .{ .int64 = 950 } },
+            .{ .key = "exp", .value = .{ .int64 = 2000 } },
+            .{ .key = "iat", .value = .{ .int64 = 1100 } },
+            .{ .key = "jti", .value = .{ .string = "tok-2" } },
+            .{ .key = "nbf", .value = .{ .int64 = 1099 } },
+            .{ .key = "role", .value = .{ .string = "reader" } },
+            .{ .key = "tenant_id", .value = .{ .string = "acme" } },
+        });
+        defer c2_refresh.deinit(testing.allocator);
+
+        const c3_downgrade = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "exp", .value = .{ .int64 = 2000 } },
+            .{ .key = "iat", .value = .{ .int64 = 1100 } },
+            .{ .key = "jti", .value = .{ .string = "tok-3" } },
+            .{ .key = "role", .value = .{ .string = "guest" } },
+            .{ .key = "tenant_id", .value = .{ .string = "acme" } },
+        });
+        defer c3_downgrade.deinit(testing.allocator);
+
+        const a1 = AuthContext{ .uid = "alice", .claims = c1, .security_version = 1, .authenticated = true };
+        const a2 = AuthContext{ .uid = "alice", .claims = c2_refresh, .security_version = 1, .authenticated = true };
+        const a3 = AuthContext{ .uid = "alice", .claims = c3_downgrade, .security_version = 1, .authenticated = true };
+
+        try testing.expect(http_ws.sameAuthIdentity(a1, a2));
+        try testing.expect(!http_ws.sameAuthIdentity(a1, a3));
+    }
+
+    // 2. End-to-end WS Class B subscription test:
+    //    (a) normal JWT refresh with same role & newer exp preserves subscription and delivers deltas,
+    //    (b) same-sub JWT downgrade (role: "reader" -> "guest") revokes subscription so zero future
+    //        view_exit or private-path deltas leak!
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/ws_claim_downgrade", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    const jwt_secret = "zdb-ws-claim-downgrade-fence-secret-32b";
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+        "--jwt-hs256-secret",
+        jwt_secret,
+    }, null);
+    defer cfg.deinit();
+
+    const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer rt.destroy();
+
+    var srv = try HttpWsServer.bind(rt);
+    const th = try std.Thread.spawn(.{}, HttpWsServer.serve, .{&srv});
+    defer {
+        srv.requestStop();
+        th.join();
+        srv.deinit();
+    }
+    const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(srv.bound_port) };
+
+    const now_sec: i64 = @divFloor(rt.clock.clock().nowNs(), std.time.ns_per_s);
+    const admin_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"admin1\",\"role\":\"admin\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(admin_claims);
+    const admin_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", admin_claims, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(admin_jwt);
+
+    const reader_claims_1 = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"alice\",\"role\":\"reader\",\"iat\":{d},\"jti\":\"r1\",\"exp\":{d}}}", .{ now_sec, now_sec + 600 });
+    defer testing.allocator.free(reader_claims_1);
+    const reader_jwt_1 = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", reader_claims_1, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(reader_jwt_1);
+
+    const reader_claims_2 = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"alice\",\"role\":\"reader\",\"iat\":{d},\"jti\":\"r2\",\"auth_time\":{d},\"exp\":{d}}}", .{ now_sec + 5, now_sec, now_sec + 1800 });
+    defer testing.allocator.free(reader_claims_2);
+    const reader_jwt_2 = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", reader_claims_2, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(reader_jwt_2);
+
+    const guest_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"alice\",\"role\":\"guest\",\"iat\":{d},\"jti\":\"g1\",\"exp\":{d}}}", .{ now_sec + 10, now_sec + 2400 });
+    defer testing.allocator.free(guest_claims);
+    const guest_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", guest_claims, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(guest_jwt);
+
+    // Register RLS policy granting read/list to `role == 'reader'` or `role == 'admin'`,
+    // plus a secondary index on `status` so production-mode Class B filtered queries execute indexed.
+    {
+        const p = try sendHttpJsonBearer(
+            testing.allocator,
+            testing.io,
+            addr,
+            "POST",
+            "/admin/rls",
+            admin_jwt,
+            "{\"pattern\":\"/orgs/$orgId/secret/$id\",\"can_get\":\"auth.claims.role == 'reader' || auth.claims.role == 'admin'\",\"can_list\":\"auth.claims.role == 'reader' || auth.claims.role == 'admin'\",\"can_create\":\"auth.claims.role == 'admin'\",\"can_update\":\"auth.claims.role == 'admin'\",\"can_delete\":\"auth.claims.role == 'admin'\"}",
+        );
+        defer p.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), p.status);
+
+        const idx = try sendHttpJsonBearer(
+            testing.allocator,
+            testing.io,
+            addr,
+            "POST",
+            "/admin/index",
+            admin_jwt,
+            "{\"name\":\"secret_status_idx\",\"collection_pattern\":\"/orgs/$orgId/secret/$id\",\"fields\":[{\"name\":\"status\",\"direction\":\"asc\"}]}",
+        );
+        defer idx.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), idx.status);
+    }
+
+    // Seed initial matching record `/orgs/acme/secret/d1`
+    {
+        const m = try sendHttpJsonBearer(
+            testing.allocator,
+            testing.io,
+            addr,
+            "POST",
+            "/admin/mutate",
+            admin_jwt,
+            "{\"path\":\"/orgs/acme/secret/d1\",\"op\":\"set\",\"payload\":{\"status\":\"active\",\"secret\":\"s1\"}}",
+        );
+        defer m.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), m.status);
+    }
+
+    // Open WebSocket connection
+    const ws_stream = try addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+    defer ws_stream.close(testing.io);
+    const ws_req = try std.fmt.allocPrint(
+        testing.allocator,
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        .{srv.bound_port},
+    );
+    defer testing.allocator.free(ws_req);
+    try sendAll(ws_stream, testing.io, ws_req);
+
+    var rx_buf: std.ArrayList(u8) = .empty;
+    defer rx_buf.deinit(testing.allocator);
+    {
+        var tmp_b: [1024]u8 = undefined;
+        while (std.mem.find(u8, rx_buf.items, "\r\n\r\n") == null) {
+            var iov = [_][]u8{&tmp_b};
+            const n = try ws_stream.read(testing.io, &iov);
+            try testing.expect(n > 0);
+            try rx_buf.appendSlice(testing.allocator, tmp_b[0..n]);
+        }
+        const hend = std.mem.find(u8, rx_buf.items, "\r\n\r\n").?;
+        try testing.expect(std.mem.find(u8, rx_buf.items[0..hend], "101 Switching Protocols") != null);
+        consumeHead(&rx_buf, hend + 4);
+    }
+
+    // Helper: send AuthReq over WS and assert AuthResp
+    const sendWsAuth = struct {
+        fn call(s: std.Io.net.Stream, rx: *std.ArrayList(u8), req_id: u32, tok: []const u8) !void {
+            var p: std.ArrayList(u8) = .empty;
+            defer p.deinit(testing.allocator);
+            try wire.writeBytes(&p, testing.allocator, tok);
+            const f = try wire.encodeFrame(testing.allocator, .auth_req, 0, req_id, p.items);
+            defer testing.allocator.free(f);
+            try sendMaskedWsBinary(s, testing.io, f);
+            const resp = try readNextWsPayload(rx, testing.allocator, s, testing.io);
+            defer testing.allocator.free(resp);
+            const hdr = try wire.FrameHeader.decode(resp);
+            try testing.expectEqual(wire.MsgType.auth_resp, hdr.msg_type);
+            try testing.expectEqual(req_id, hdr.request_id);
+        }
+    }.call;
+
+    // Authenticate as alice (role: reader)
+    try sendWsAuth(ws_stream, &rx_buf, 1, reader_jwt_1);
+
+    // Subscribe Class B filtered view: status == "active"
+    {
+        var sp: std.ArrayList(u8) = .empty;
+        defer sp.deinit(testing.allocator);
+        try wire.writeBytes(&sp, testing.allocator, "/orgs/acme/secret");
+        try sp.append(testing.allocator, @backingInt(core.realtime.SubscriptionKind.direct_collection));
+        try sp.append(testing.allocator, 0); // has_cursor = false
+        try sp.append(testing.allocator, 1); // has_spec = true
+        try wire.writeU32Le(&sp, testing.allocator, 1); // 1 filter
+        try wire.writeBytes(&sp, testing.allocator, "status");
+        try sp.append(testing.allocator, @backingInt(wire.FilterOp.eq));
+        try wire.encodeValue(&sp, testing.allocator, .{ .string = "active" });
+        try wire.writeU32Le(&sp, testing.allocator, 0); // order_by_len = 0
+        try sp.append(testing.allocator, 0); // has_limit = false
+        try wire.writeU32Le(&sp, testing.allocator, 0); // or_groups_len = 0
+        try sp.append(testing.allocator, 0); // has_fulltext = false
+        try sp.append(testing.allocator, 0); // count_only = false
+
+        const sub_f = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, 2, sp.items);
+        defer testing.allocator.free(sub_f);
+        try sendMaskedWsBinary(ws_stream, testing.io, sub_f);
+        const ack = try readNextWsPayload(&rx_buf, testing.allocator, ws_stream, testing.io);
+        defer testing.allocator.free(ack);
+        const ahdr = try wire.FrameHeader.decode(ack);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, ahdr.msg_type);
+    }
+
+    rt.lockEngineShared();
+    try testing.expectEqual(@as(usize, 1), rt.realtime_engine.activeCount());
+    rt.unlockEngineShared();
+
+    // (a) Normal JWT refresh: same sub & role ("reader"), newer exp/iat/jti -> subscription MUST be preserved!
+    try sendWsAuth(ws_stream, &rx_buf, 3, reader_jwt_2);
+
+    rt.lockEngineShared();
+    try testing.expectEqual(@as(usize, 1), rt.realtime_engine.activeCount());
+    rt.unlockEngineShared();
+
+    // Mutate `/orgs/acme/secret/d2` and confirm the preserved subscription delivers a subscribe_delta!
+    {
+        const m = try sendHttpJsonBearer(
+            testing.allocator,
+            testing.io,
+            addr,
+            "POST",
+            "/admin/mutate",
+            admin_jwt,
+            "{\"path\":\"/orgs/acme/secret/d2\",\"op\":\"set\",\"payload\":{\"status\":\"active\",\"secret\":\"after-refresh\"}}",
+        );
+        defer m.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), m.status);
+    }
+    {
+        const delta = try readNextWsPayload(&rx_buf, testing.allocator, ws_stream, testing.io);
+        defer testing.allocator.free(delta);
+        const dhdr = try wire.FrameHeader.decode(delta);
+        try testing.expectEqual(wire.MsgType.subscribe_delta, dhdr.msg_type);
+        try testing.expect(std.mem.find(u8, delta, "after-refresh") != null);
+    }
+
+    // (b) Same-sub JWT claim downgrade (`role: "reader"` -> `role: "guest"`):
+    //     subscription MUST be immediately revoked so zero future view_exit or private paths leak!
+    try sendWsAuth(ws_stream, &rx_buf, 4, guest_jwt);
+
+    rt.lockEngineShared();
+    try testing.expectEqual(@as(usize, 0), rt.realtime_engine.activeCount());
+    rt.unlockEngineShared();
+
+    // Mutate d1 so it would have caused a Class B `view_exit`, and insert d3 matching the old filter.
+    {
+        const m1 = try sendHttpJsonBearer(
+            testing.allocator,
+            testing.io,
+            addr,
+            "POST",
+            "/admin/mutate",
+            admin_jwt,
+            "{\"path\":\"/orgs/acme/secret/d1\",\"op\":\"set\",\"payload\":{\"status\":\"archived\",\"secret\":\"leaked-exit\"}}",
+        );
+        defer m1.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), m1.status);
+
+        const m2 = try sendHttpJsonBearer(
+            testing.allocator,
+            testing.io,
+            addr,
+            "POST",
+            "/admin/mutate",
+            admin_jwt,
+            "{\"path\":\"/orgs/acme/secret/d3\",\"op\":\"set\",\"payload\":{\"status\":\"active\",\"secret\":\"leaked-insert\"}}",
+        );
+        defer m2.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), m2.status);
+    }
+
+    // Barrier Ping: verify the ONLY frame returned is Pong (zero subscribe_delta / view_exit frames!).
+    {
+        const ping_f = try wire.encodeFrame(testing.allocator, .ping, 0, 99, "barrier");
+        defer testing.allocator.free(ping_f);
+        try sendMaskedWsBinary(ws_stream, testing.io, ping_f);
+
+        const next_frame = try readNextWsPayload(&rx_buf, testing.allocator, ws_stream, testing.io);
+        defer testing.allocator.free(next_frame);
+        const nhdr = try wire.FrameHeader.decode(next_frame);
+        try testing.expectEqual(wire.MsgType.pong, nhdr.msg_type);
+        try testing.expectEqual(@as(u32, 99), nhdr.request_id);
     }
 }

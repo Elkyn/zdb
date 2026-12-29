@@ -347,6 +347,41 @@ pub const SecureChannel = struct {
         try w.interface.flush();
     }
 
+    /// Encrypts `buf` IN-PLACE and writes one framed AEAD record using non-blocking scatter-gather I/O
+    /// bounded by `timeout_ms` and cooperative `stop`. Callers must close the stream on error because
+    /// a timed-out write may leave a partial record on the wire.
+    pub fn sendRecordInPlaceBounded(
+        self: *SecureChannel,
+        stream: std.Io.net.Stream,
+        io: std.Io,
+        buf: []u8,
+        timeout_ms: u32,
+        stop: ?*const std.atomic.Value(bool),
+    ) anyerror!void {
+        @setRuntimeSafety(true);
+        if (!self.enabled) {
+            const iovs = [_]std.posix.iovec_const{.{ .base = buf.ptr, .len = buf.len }};
+            try net_util.writeIovecsBoundedWithStop(stream.socket.handle, io, &iovs, timeout_ms, stop);
+            return;
+        }
+        if (self.tx_nonce == std.math.maxInt(u64)) return error.NonceOverflow;
+        const nonce = makeNonce(self.tx_nonce);
+        self.tx_nonce += 1;
+
+        var len_le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_le, @intCast(buf.len), .little);
+
+        var tag: [tag_len]u8 = undefined;
+        ChaCha20Poly1305.encrypt(buf, &tag, buf, &len_le, nonce, self.tx_key);
+
+        const iovs = [_]std.posix.iovec_const{
+            .{ .base = &len_le, .len = len_le.len },
+            .{ .base = buf.ptr, .len = buf.len },
+            .{ .base = &tag, .len = tag.len },
+        };
+        try net_util.writeIovecsBoundedWithStop(stream.socket.handle, io, &iovs, timeout_ms, stop);
+    }
+
     /// Encrypts and writes one framed AEAD record using a 4 KiB stack fast-path for small frames.
     /// Caller must serialize concurrent sends on `stream`.
     pub fn sendRecord(

@@ -135,6 +135,7 @@ const ConnQueue = struct {
     queue: std.ArrayList(OutboundItem) = .empty,
     pending_bytes: usize = 0,
     force_resync_pending: bool = false,
+    force_resync_signal: ?ResyncSignal = null,
 
     fn deinit(self: *ConnQueue, allocator: Allocator) void {
         allocator.free(self.tenant_id);
@@ -206,6 +207,27 @@ pub const BackpressureManager = struct {
     pub fn clearForceResync(self: *BackpressureManager, conn_id: u64) void {
         const conn = self.connections.get(conn_id) orelse return;
         conn.force_resync_pending = false;
+        conn.force_resync_signal = null;
+    }
+
+    /// Marks the connection owning `sub_id` for mandatory `FORCE_RESYNC` with an explicit
+    /// `ResyncSignal`, immediately purging all queued outbound items on that connection so
+    /// no stale pre-downgrade deltas or `view_exit` paths can be delivered.
+    pub fn markForceResyncForSub(self: *BackpressureManager, sub_id: u64, signal: ResyncSignal) bool {
+        const conn_id = self.sub_to_conn.get(sub_id) orelse return false;
+        const cq = self.connections.get(conn_id) orelse return false;
+        if (cq.queue.items.len > 0) {
+            self.dropped_events_count += @intCast(cq.queue.items.len);
+            for (cq.queue.items) |it| it.deinit(self.allocator);
+            cq.queue.clearRetainingCapacity();
+            self.releaseBytes(cq, cq.pending_bytes);
+        }
+        if (!cq.force_resync_pending) {
+            self.resync_triggered_count += 1;
+        }
+        cq.force_resync_pending = true;
+        cq.force_resync_signal = signal;
+        return true;
     }
 
     /// Single-pass O(M) drain of all queued outbound items for `conn_id`.
@@ -432,13 +454,15 @@ pub const BackpressureManager = struct {
 
         if (cq.force_resync_pending) {
             cq.force_resync_pending = false;
+            const sig = cq.force_resync_signal orelse ResyncSignal{
+                .code = .force_resync,
+                .reason = .backpressure,
+                .message = "outbound queue exceeded max_pending_bytes; resync required",
+            };
+            cq.force_resync_signal = null;
             return .{
                 .items = try allocator.alloc(OutboundItem, 0),
-                .force_resync = .{
-                    .code = .force_resync,
-                    .reason = .backpressure,
-                    .message = "outbound queue exceeded max_pending_bytes; resync required",
-                },
+                .force_resync = sig,
             };
         }
 

@@ -607,16 +607,15 @@ fn handleRlsSimulate(self: *ServerRuntime, allocator: Allocator, obj: std.json.O
                     while (cit.next()) |ce| {
                         if (std.mem.eql(u8, ce.key_ptr.*, "role")) has_role_claim = true;
                         if (std.mem.eql(u8, ce.key_ptr.*, "roles")) has_roles_claim = true;
-                        const k = try allocator.dupe(u8, ce.key_ptr.*);
-                        errdefer allocator.free(k);
                         const v = jsonValueToModelValue(allocator, ce.value_ptr.*) catch {
-                            allocator.free(k);
                             return .{
                                 .status_code = 400,
                                 .body = try formatRlsSimulateResp(allocator, false, null, null, "invalid auth.claims value"),
                             };
                         };
                         errdefer v.deinit(allocator);
+                        const k = try allocator.dupe(u8, ce.key_ptr.*);
+                        errdefer allocator.free(k);
                         try claim_fields.append(allocator, .{ .key = k, .value = v });
                     }
                 }
@@ -633,16 +632,15 @@ fn handleRlsSimulate(self: *ServerRuntime, allocator: Allocator, obj: std.json.O
             if (!has_roles_claim) {
                 if (av.object.get("roles")) |rv| {
                     if (rv == .array) {
-                        const k = try allocator.dupe(u8, "roles");
-                        errdefer allocator.free(k);
                         const v = jsonValueToModelValue(allocator, rv) catch {
-                            allocator.free(k);
                             return .{
                                 .status_code = 400,
                                 .body = try formatRlsSimulateResp(allocator, false, null, null, "invalid auth.roles value"),
                             };
                         };
                         errdefer v.deinit(allocator);
+                        const k = try allocator.dupe(u8, "roles");
+                        errdefer allocator.free(k);
                         try claim_fields.append(allocator, .{ .key = k, .value = v });
                     }
                 }
@@ -1167,13 +1165,12 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
                     var cit = cv.object.iterator();
                     while (cit.next()) |ce| {
                         if (std.mem.eql(u8, ce.key_ptr.*, "roles")) has_roles_claim = true;
-                        const k = try allocator.dupe(u8, ce.key_ptr.*);
-                        errdefer allocator.free(k);
                         const v = jsonValueToModelValue(allocator, ce.value_ptr.*) catch {
-                            allocator.free(k);
                             return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid impersonate claims\"}") };
                         };
                         errdefer v.deinit(allocator);
+                        const k = try allocator.dupe(u8, ce.key_ptr.*);
+                        errdefer allocator.free(k);
                         try claim_fields.append(allocator, .{ .key = k, .value = v });
                     }
                 }
@@ -1181,13 +1178,12 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
             if (!has_roles_claim) {
                 if (impv.object.get("roles")) |rv| {
                     if (rv == .array) {
-                        const k = try allocator.dupe(u8, "roles");
-                        errdefer allocator.free(k);
                         const v = jsonValueToModelValue(allocator, rv) catch {
-                            allocator.free(k);
                             return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid impersonate roles\"}") };
                         };
                         errdefer v.deinit(allocator);
+                        const k = try allocator.dupe(u8, "roles");
+                        errdefer allocator.free(k);
                         try claim_fields.append(allocator, .{ .key = k, .value = v });
                     }
                 }

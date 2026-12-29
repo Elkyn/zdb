@@ -2584,18 +2584,34 @@ pub const HttpWsServer = struct {
 
 // --- Helpers: Socket / HTTP / WebSocket Framing ---
 
+fn isEphemeralJwtClaim(key: []const u8) bool {
+    return std.mem.eql(u8, key, "exp") or
+        std.mem.eql(u8, key, "iat") or
+        std.mem.eql(u8, key, "nbf") or
+        std.mem.eql(u8, key, "jti") or
+        std.mem.eql(u8, key, "auth_time");
+}
+
 pub fn sameAuthIdentity(a: AuthContext, b: AuthContext) bool {
     if (a.authenticated != b.authenticated) return false;
     if (!std.mem.eql(u8, a.uid, b.uid)) return false;
-    if (a.claims == .object and b.claims == .object) {
-        const keys = [_][]const u8{ "iss", "tenant_id", "tenant", "org_id" };
-        for (keys) |k| {
-            const va = a.claims.getField(k);
-            const vb = b.claims.getField(k);
-            if (!va.eql(vb)) return false;
-        }
+    if (a.claims != .object or b.claims != .object) {
+        return a.claims.eql(b.claims);
     }
-    return true;
+    const fa = a.claims.object;
+    const fb = b.claims.object;
+    var ia: usize = 0;
+    var ib: usize = 0;
+    while (true) {
+        while (ia < fa.len and isEphemeralJwtClaim(fa[ia].key)) ia += 1;
+        while (ib < fb.len and isEphemeralJwtClaim(fb[ib].key)) ib += 1;
+        if (ia == fa.len and ib == fb.len) return true;
+        if (ia == fa.len or ib == fb.len) return false;
+        if (!std.mem.eql(u8, fa[ia].key, fb[ib].key)) return false;
+        if (!fa[ia].value.eql(fb[ib].value)) return false;
+        ia += 1;
+        ib += 1;
+    }
 }
 
 const parseListenAddress = net_util.parseListenAddress;

@@ -82,6 +82,19 @@ tasks.test {
     useJUnitPlatform()
     dependsOn("compileZdbJni")
     systemProperty("java.library.path", jniNativeLibDir.get().asFile.absolutePath)
+    testLogging {
+        events("passed", "failed", "skipped")
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+    afterSuite(
+        KotlinClosure2<org.gradle.api.tasks.testing.TestDescriptor, org.gradle.api.tasks.testing.TestResult, Unit>({ desc, result ->
+            if (desc.parent == null) {
+                println(
+                    "Kotlin Gradle Test Summary: ${result.testCount} tests (${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped)"
+                )
+            }
+        })
+    )
 }
 
 publishing {

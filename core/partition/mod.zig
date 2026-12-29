@@ -1017,3 +1017,238 @@ test "checkMutationRls validates envelope and secondary-index range_reads enforc
     );
     try testing.expectEqual(model.ErrorCode.ok, st_alice);
 }
+
+test "Write-only and immutable-field policies mask .increment overflow with uniform permission_denied" {
+    const std = @import("std");
+    const testing = std.testing;
+    const model = @import("../model/mod.zig");
+    const io_mod = @import("../io/mod.zig");
+    const storage = @import("../storage/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(9915);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "write_only_inc_oracle", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    // Policy 1: Write-only collection (`can_get = false`, `can_update = true`) for non-readers
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "auth.uid == 'reader'",
+        .can_create = "true",
+        .can_update = "true",
+        .can_delete = "false",
+    });
+
+    // Policy 2: Immutable-field write-only collection (`can_get = false`, `can_update = "newRecord.secret == record.secret"`)
+    // Also serves as a same-partition ("acme") rollback trigger when mutated in a multi-op transaction.
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/users/$userId",
+        .can_get = "auth.uid == 'reader'",
+        .can_create = "true",
+        .can_update = "newRecord.secret == record.secret",
+        .can_delete = "false",
+    });
+
+    var pe = try PartitionEngine.init(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        null,
+        null,
+        .{},
+        clock.clock(),
+    );
+    defer pe.deinit();
+
+    const claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer claims.deinit(testing.allocator);
+    const writer = security.AuthContext{ .uid = "writer", .claims = claims, .authenticated = true };
+    const reader = security.AuthContext{ .uid = "reader", .claims = claims, .authenticated = true };
+
+    // Seed secret integer records (bypass RLS via null auth)
+    const secret_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "secret", .value = .{ .int64 = 12345 } },
+    });
+    defer secret_doc.deinit(testing.allocator);
+
+    (try pe.mutate(.{
+        .client_id = "seed",
+        .mutation_id = "s1",
+        .op = .set,
+        .path = try model.Path.parse("/orgs/acme/posts/p1"),
+        .payload = secret_doc,
+    }, null)).deinit(testing.allocator);
+
+    (try pe.mutate(.{
+        .client_id = "seed",
+        .mutation_id = "s2",
+        .op = .set,
+        .path = try model.Path.parse("/orgs/acme/users/u1"),
+        .payload = secret_doc,
+    }, null)).deinit(testing.allocator);
+
+    // 1. Write-only policy (`can_get = false`, `can_update = true`):
+    //    Single overflowing `.increment` MUST return `.permission_denied`, NOT `.numeric_overflow`!
+    {
+        const res_ovf = try pe.mutate(.{
+            .client_id = "w1",
+            .mutation_id = "wo-single-ovf",
+            .op = .increment,
+            .path = try model.Path.parse("/orgs/acme/posts/p1/secret"),
+            .payload = .{ .int64 = std.math.maxInt(i64) },
+        }, writer);
+        defer res_ovf.deinit(testing.allocator);
+        try testing.expect(res_ovf == .err);
+        try testing.expectEqual(model.ErrorCode.permission_denied, res_ovf.err);
+    }
+
+    //    Rolled-back tx on write-only policy: BOTH overflowing (+maxInt) AND non-overflowing (+1)
+    //    MUST return uniform `.permission_denied` (eliminating the non-mutating binary-search oracle)!
+    {
+        const tx_ovf = try pe.mutate(.{
+            .client_id = "w1",
+            .mutation_id = "wo-tx-ovf",
+            .op = .tx,
+            .path = model.Path.root,
+            .tx = .{
+                .partition_id = "acme",
+                .ops = &.{
+                    .{
+                        .op = .increment,
+                        .path = try model.Path.parse("/orgs/acme/posts/p1/secret"),
+                        .payload = .{ .int64 = std.math.maxInt(i64) },
+                    },
+                    .{
+                        .op = .set,
+                        .path = try model.Path.parse("/orgs/acme/users/u1/secret"),
+                        .payload = .{ .int64 = 0 },
+                    },
+                },
+            },
+        }, writer);
+        defer tx_ovf.deinit(testing.allocator);
+        try testing.expect(tx_ovf == .err);
+        try testing.expectEqual(model.ErrorCode.permission_denied, tx_ovf.err);
+
+        const tx_ok_inc = try pe.mutate(.{
+            .client_id = "w1",
+            .mutation_id = "wo-tx-inc1",
+            .op = .tx,
+            .path = model.Path.root,
+            .tx = .{
+                .partition_id = "acme",
+                .ops = &.{
+                    .{
+                        .op = .increment,
+                        .path = try model.Path.parse("/orgs/acme/posts/p1/secret"),
+                        .payload = .{ .int64 = 1 },
+                    },
+                    .{
+                        .op = .set,
+                        .path = try model.Path.parse("/orgs/acme/users/u1/secret"),
+                        .payload = .{ .int64 = 0 },
+                    },
+                },
+            },
+        }, writer);
+        defer tx_ok_inc.deinit(testing.allocator);
+        try testing.expect(tx_ok_inc == .err);
+        try testing.expectEqual(model.ErrorCode.permission_denied, tx_ok_inc.err);
+
+        // Verify secret remained unmodified after both rolled-back transactions
+        const v_after = try pe.get(try model.Path.parse("/orgs/acme/posts/p1/secret"), reader, null);
+        defer v_after.deinit(testing.allocator);
+        try testing.expectEqual(@as(i64, 12345), v_after.int64);
+    }
+
+    // 2. Immutable-field policy (`can_get = false`, `can_update = "newRecord.secret == record.secret"`):
+    //    BOTH single mutations and rolled-back txs with overflowing (+maxInt) AND non-overflowing (+1)
+    //    `.increment` MUST return uniform `.permission_denied`!
+    {
+        const imm_ovf = try pe.mutate(.{
+            .client_id = "w1",
+            .mutation_id = "imm-single-ovf",
+            .op = .increment,
+            .path = try model.Path.parse("/orgs/acme/users/u1/secret"),
+            .payload = .{ .int64 = std.math.maxInt(i64) },
+        }, writer);
+        defer imm_ovf.deinit(testing.allocator);
+        try testing.expect(imm_ovf == .err);
+        try testing.expectEqual(model.ErrorCode.permission_denied, imm_ovf.err);
+
+        const imm_inc1 = try pe.mutate(.{
+            .client_id = "w1",
+            .mutation_id = "imm-single-inc1",
+            .op = .increment,
+            .path = try model.Path.parse("/orgs/acme/users/u1/secret"),
+            .payload = .{ .int64 = 1 },
+        }, writer);
+        defer imm_inc1.deinit(testing.allocator);
+        try testing.expect(imm_inc1 == .err);
+        try testing.expectEqual(model.ErrorCode.permission_denied, imm_inc1.err);
+
+        const imm_tx_ovf = try pe.mutate(.{
+            .client_id = "w1",
+            .mutation_id = "imm-tx-ovf",
+            .op = .tx,
+            .path = model.Path.root,
+            .tx = .{
+                .partition_id = "acme",
+                .ops = &.{.{
+                    .op = .increment,
+                    .path = try model.Path.parse("/orgs/acme/users/u1/secret"),
+                    .payload = .{ .int64 = std.math.maxInt(i64) },
+                }},
+            },
+        }, writer);
+        defer imm_tx_ovf.deinit(testing.allocator);
+        try testing.expect(imm_tx_ovf == .err);
+        try testing.expectEqual(model.ErrorCode.permission_denied, imm_tx_ovf.err);
+
+        const imm_tx_inc1 = try pe.mutate(.{
+            .client_id = "w1",
+            .mutation_id = "imm-tx-inc1",
+            .op = .tx,
+            .path = model.Path.root,
+            .tx = .{
+                .partition_id = "acme",
+                .ops = &.{.{
+                    .op = .increment,
+                    .path = try model.Path.parse("/orgs/acme/users/u1/secret"),
+                    .payload = .{ .int64 = 1 },
+                }},
+            },
+        }, writer);
+        defer imm_tx_inc1.deinit(testing.allocator);
+        try testing.expect(imm_tx_inc1 == .err);
+        try testing.expectEqual(model.ErrorCode.permission_denied, imm_tx_inc1.err);
+    }
+
+    // 3. Authorized reader (`can_get = true`) STILL receives `.numeric_overflow` on overflowing `.increment`
+    {
+        const reader_ovf = try pe.mutate(.{
+            .client_id = "r1",
+            .mutation_id = "reader-ovf",
+            .op = .increment,
+            .path = try model.Path.parse("/orgs/acme/posts/p1/secret"),
+            .payload = .{ .int64 = std.math.maxInt(i64) },
+        }, reader);
+        defer reader_ovf.deinit(testing.allocator);
+        try testing.expect(reader_ovf == .err);
+        try testing.expectEqual(model.ErrorCode.numeric_overflow, reader_ovf.err);
+    }
+}

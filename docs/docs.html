@@ -489,7 +489,7 @@ export ZDB_ARCHIVE_SIGNING_KEY=<span class="str">"$(openssl rand -hex 32)"</span
 ADMIN_TOKEN=$(node dev-token.mjs alice admin)
 
 <span class="cm"># 1. Run server with JWT auth, local file-backed archive &amp; signed backups</span>
-<span class="cm">#    ZDB_JWT_HS256_SECRET and ZDB_ARCHIVE_SIGNING_KEY are read automatically from the environment (avoiding `ps` exposure)</span>
+<span class="cm">#    Prefer --archive-signing-key-file / ZDB_ARCHIVE_SIGNING_KEY_FILE (or ZDB_ARCHIVE_SIGNING_KEY env) to avoid `ps` exposure</span>
 zdb-server --data-dir ./zdb_data \
   --archive-endpoint ./archive \
   --archive-bucket zdb-backups \
@@ -505,7 +505,7 @@ BACKUP_ID=$(curl -fsS -X POST http://127.0.0.1:7654/admin/backup \
 kill <span class="str">"$ZDB_PID"</span> &amp;&amp; wait <span class="str">"$ZDB_PID"</span>
 
 <span class="cm"># 4. Restore the SHA-256 / HMAC-verified backup into an ISOLATED directory (atomically bumps database_epoch)</span>
-<span class="cm">#    ZDB_ARCHIVE_SIGNING_KEY is read automatically from the environment</span>
+<span class="cm">#    Pass --archive-signing-key-file / --signing-key-file, ZDB_ARCHIVE_SIGNING_KEY_FILE, or ZDB_ARCHIVE_SIGNING_KEY</span>
 zdb-server restore <span class="str">"$BACKUP_ID"</span> \
   --data-dir ./zdb_restored \
   --archive-endpoint ./archive \
@@ -518,6 +518,16 @@ zdb-server restore <span class="str">"$BACKUP_ID"</span> \
   --archive-endpoint ./archive \
   --archive-bucket zdb-backups \
   --target-time <span class="str">"$TARGET_UTC"</span></code></pre>
+        </div>
+
+        <div class="callout">
+          <strong>Archive Integrity, Rollback Scope &amp; Operational Security Notes:</strong>
+          <ul>
+            <li><strong>Restore Signing Key Files:</strong> Pass <code>--archive-signing-key-file</code> (or <code>ZDB_ARCHIVE_SIGNING_KEY_FILE</code> / <code>ZDB_ARCHIVE_SIGNING_KEY</code>) to <code>zdb-server</code>, and <code>--archive-signing-key-file</code> / <code>--signing-key-file</code> (or <code>ZDB_ARCHIVE_SIGNING_KEY_FILE</code> / <code>ZDB_ARCHIVE_SIGNING_KEY</code>) to <code>zdb-server restore</code> so keys are never exposed in <code>ps</code>.</li>
+            <li><strong>Archive Rollback-Scope Clarification:</strong> HMAC-SHA256 authentication rejects tampered or unsigned backups (<code>backup_meta.bin</code>), SSTables, and archived WAL manifests/segments (and fails closed if a signed backup is restored without a signing key). Rollback/freshness protection against an object-store attacker substituting an older validly-signed manifest requires bucket-level immutability / <strong>Object Lock</strong>.</li>
+            <li><strong>Browser <code>Origin</code> Allowlist:</strong> HTTP and WebSocket endpoints accept same-host <code>http://</code> and <code>https://</code> origins (for TLS-terminating reverse proxies); cross-origin browser SPAs must be explicitly allowlisted via <code>--allowed-origins</code> / <code>ZDB_ALLOWED_ORIGINS</code>, and wildcard <code>*</code> origins are rejected.</li>
+            <li><strong>Post-Upgrade Principal-Scoped Receipts:</strong> Post-upgrade mutation idempotency receipts are isolated per authenticated principal <code>sub</code> (with a safe legacy fallback strictly for pre-upgrade raw-key receipts where <code>request_hash == null</code>; anonymous <code>--dev</code> callers share the anonymous namespace).</li>
+          </ul>
         </div>
       </section>
 
@@ -536,8 +546,10 @@ zdb-server restore <span class="str">"$BACKUP_ID"</span> \
               <tr><td><code>--jwt-hs256-secret</code> / <code>ZDB_JWT_HS256_SECRET</code></td><td>—</td><td>HMAC-SHA256 JWT secret (<code>single-node</code> / <code>core</code>; refused by default in <code>--mode=gateway</code> unless <code>--unsafe-gateway-hs256</code> is set)</td></tr>
               <tr><td><code>--raft-groups</code> / <code>ZDB_RAFT_GROUPS</code></td><td><code>1</code></td><td>Number of Multi-Raft consensus groups</td></tr>
               <tr><td><code>--archive-endpoint</code> / <code>--archive-bucket</code></td><td>— / <code>zdb-backups</code></td><td>S3 / GCS / local directory archive store for backups &amp; WAL archival (effective bucket default: <code>zdb-backups</code>)</td></tr>
+              <tr><td><code>--archive-signing-key-file</code> / <code>ZDB_ARCHIVE_SIGNING_KEY_FILE</code> (or <code>ZDB_ARCHIVE_SIGNING_KEY</code>)</td><td>—</td><td>HMAC-SHA256 key authenticating <code>backup_meta.bin</code> and archived WAL manifests/segments (<code>zdb-server restore</code> also accepts <code>--signing-key-file</code>; bucket-level immutability / Object Lock is required for rollback/freshness protection against older validly-signed manifests)</td></tr>
+              <tr><td><code>--allowed-origins</code> / <code>ZDB_ALLOWED_ORIGINS</code></td><td>—</td><td>Comma-separated cross-origin browser SPA allowlist alongside same-host <code>http://</code> &amp; <code>https://</code> origins (rejects wildcard <code>*</code>)</td></tr>
               <tr><td><code>--backup-interval-sec</code> / <code>--gc-interval-sec</code></td><td><code>0</code> (disabled)</td><td>Scheduled periodic backup &amp; tombstone/receipt GC intervals in seconds</td></tr>
-              <tr><td><code>--gc-retention-sec</code> / <code>ZDB_GC_RETENTION_SEC</code></td><td><code>86400</code></td><td>Tombstone &amp; idempotency receipt retention window in seconds (24h)</td></tr>
+              <tr><td><code>--gc-retention-sec</code> / <code>ZDB_GC_RETENTION_SEC</code></td><td><code>86400</code></td><td>Tombstone &amp; post-upgrade principal-scoped idempotency receipt retention window in seconds (24h; legacy fallback applies strictly to pre-upgrade raw-key receipts with <code>request_hash == null</code>)</td></tr>
               <tr><td><code>--unindexed-scan-threshold</code> / <code>ZDB_UNINDEXED_SCAN_THRESHOLD</code></td><td><code>0</code> (<code>1000</code> in <code>--dev</code>)</td><td>Max scanned records before rejecting unindexed queries (<code>0</code> = strict production mode)</td></tr>
               <tr><td><code>--log-format</code> / <code>ZDB_LOG_FORMAT</code></td><td><code>json</code> (<code>pretty</code> in <code>--dev</code>)</td><td>Structured log output format: <code>json</code> or <code>pretty</code></td></tr>
               <tr><td><code>--unsafe-dev-bind</code> / <code>ZDB_UNSAFE_DEV_BIND</code></td><td><code>false</code></td><td>Explicit override allowing <code>--allow-anonymous-dev</code> on non-loopback addresses (test harnesses only)</td></tr>

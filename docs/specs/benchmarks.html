@@ -175,6 +175,11 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
 </table>
 </div>
 
+<div class="callout cyan" role="note">
+  <p style="margin:0 0 6px"><strong>Tip</strong></p>
+  <p>Reproducible CI performance qualification runs automatically every week and on demand via <code>.github/workflows/benchmark.yml</code> (<code>workflow_dispatch</code> with <code>standard</code> / <code>quick</code> modes and <code>-Doptimize=ReleaseFast</code>), executing the 12-workload embedded suite and live-server E2E suite (<code>bench/e2e_server_bench.zig</code>) and uploading <code>benchmark-report.txt</code> plus peak RSS metrics.</p>
+</div>
+
 <hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
 
 </section>

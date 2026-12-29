@@ -1167,3 +1167,200 @@ test "security: transaction op/staged-bytes caps and decodePageCursor DecodeBudg
         try testing.expectError(error.InvalidEncoding, wire.decodePageCursorWithBudget(pc_buf.items, &pos, testing.allocator, &budget));
     }
 }
+
+test "security: write-only and immutable-field increment mutations return uniform permission_denied without overflow oracle" {
+    var rng = io_mod.Rng.init(2007);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "p2_writeonly_inc_oracle", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/writeonly/$id", "orgId", false, null, 0);
+    try b.addRule("/orgs/$orgId/accounts/$id", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    // Policy 1: pure write-only (can_get = false, can_update = true)
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/writeonly/$id",
+        .can_get = "false",
+        .can_list = "false",
+        .can_create = "false",
+        .can_update = "true",
+    });
+    // Policy 2: write-only with immutable-field predicate (can_get = false, can_update = newRecord.balance == record.balance)
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/accounts/$id",
+        .can_get = "false",
+        .can_list = "false",
+        .can_create = "false",
+        .can_update = "newRecord.balance == record.balance",
+    });
+
+    var tr = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tr);
+    defer ms.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
+    defer pe.deinit();
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const bob = AuthContext{ .uid = "bob", .claims = empty_claims, .security_version = 1, .authenticated = true };
+
+    const init_balance: i64 = std.math.maxInt(i64) - 5;
+    const seed_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "balance", .value = .{ .int64 = init_balance } },
+        .{ .key = "note", .value = .{ .string = "hidden" } },
+    });
+    defer seed_doc.deinit(testing.allocator);
+
+    // Seed both records via internal (null) auth
+    {
+        const s1 = try pe.mutate(.{
+            .client_id = "admin",
+            .mutation_id = "seed-wo",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/writeonly/w1"),
+            .payload = seed_doc,
+        }, null);
+        defer s1.deinit(testing.allocator);
+        try testing.expect(s1 == .ok);
+
+        const s2 = try pe.mutate(.{
+            .client_id = "admin",
+            .mutation_id = "seed-acct",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/accounts/a1"),
+            .payload = seed_doc,
+        }, null);
+        defer s2.deinit(testing.allocator);
+        try testing.expect(s2 == .ok);
+    }
+
+    // 1. Write-only policy (can_get = false, can_update = true):
+    //    overflowing increment (maxInt) & type-mismatch increment MUST return permission_denied (no overflow/type oracle!)
+    {
+        const wo_ovf = try pe.mutate(.{
+            .client_id = "bob",
+            .mutation_id = "wo-ovf-max",
+            .op = .increment,
+            .path = try Path.parse("/orgs/acme/writeonly/w1/balance"),
+            .payload = .{ .int64 = std.math.maxInt(i64) },
+        }, bob);
+        defer wo_ovf.deinit(testing.allocator);
+        try testing.expect(wo_ovf == .err and wo_ovf.err == .permission_denied);
+
+        const wo_type = try pe.mutate(.{
+            .client_id = "bob",
+            .mutation_id = "wo-type-probe",
+            .op = .increment,
+            .path = try Path.parse("/orgs/acme/writeonly/w1/note"),
+            .payload = .{ .int64 = 1 },
+        }, bob);
+        defer wo_type.deinit(testing.allocator);
+        try testing.expect(wo_type == .err and wo_type.err == .permission_denied);
+
+        // Rolled-back tx with overflowing increment on write-only record -> permission_denied
+        const wo_tx_ovf = try pe.mutate(.{
+            .client_id = "bob",
+            .mutation_id = "wo-tx-ovf",
+            .op = .tx,
+            .path = Path.root,
+            .tx = .{
+                .partition_id = "acme",
+                .ops = &.{
+                    .{ .op = .increment, .path = try Path.parse("/orgs/acme/writeonly/w1/balance"), .payload = .{ .int64 = std.math.maxInt(i64) } },
+                },
+            },
+        }, bob);
+        defer wo_tx_ovf.deinit(testing.allocator);
+        try testing.expect(wo_tx_ovf == .err and wo_tx_ovf.err == .permission_denied);
+
+        // Rolled-back tx with non-overflowing (+1) increment on write-only record paired with a denied op -> uniform permission_denied
+        const wo_tx_rollback = try pe.mutate(.{
+            .client_id = "bob",
+            .mutation_id = "wo-tx-rb",
+            .op = .tx,
+            .path = Path.root,
+            .tx = .{
+                .partition_id = "acme",
+                .ops = &.{
+                    .{ .op = .increment, .path = try Path.parse("/orgs/acme/writeonly/w1/balance"), .payload = .{ .int64 = 1 } },
+                    .{ .op = .increment, .path = try Path.parse("/orgs/acme/accounts/a1/balance"), .payload = .{ .int64 = 1 } },
+                },
+            },
+        }, bob);
+        defer wo_tx_rollback.deinit(testing.allocator);
+        try testing.expect(wo_tx_rollback == .err and wo_tx_rollback.err == .permission_denied);
+    }
+
+    // 2. Write-only immutable-field policy (can_get = false, can_update = "newRecord.balance == record.balance"):
+    //    BOTH overflowing (maxInt) and non-overflowing (+1) increments (standalone AND tx) MUST return uniform permission_denied!
+    {
+        const acc_ovf = try pe.mutate(.{
+            .client_id = "bob",
+            .mutation_id = "acc-ovf-max",
+            .op = .increment,
+            .path = try Path.parse("/orgs/acme/accounts/a1/balance"),
+            .payload = .{ .int64 = std.math.maxInt(i64) },
+        }, bob);
+        defer acc_ovf.deinit(testing.allocator);
+        try testing.expect(acc_ovf == .err and acc_ovf.err == .permission_denied);
+
+        const acc_inc1 = try pe.mutate(.{
+            .client_id = "bob",
+            .mutation_id = "acc-inc-1",
+            .op = .increment,
+            .path = try Path.parse("/orgs/acme/accounts/a1/balance"),
+            .payload = .{ .int64 = 1 },
+        }, bob);
+        defer acc_inc1.deinit(testing.allocator);
+        try testing.expect(acc_inc1 == .err and acc_inc1.err == .permission_denied);
+
+        const acc_tx_ovf = try pe.mutate(.{
+            .client_id = "bob",
+            .mutation_id = "acc-tx-ovf",
+            .op = .tx,
+            .path = Path.root,
+            .tx = .{
+                .partition_id = "acme",
+                .ops = &.{
+                    .{ .op = .increment, .path = try Path.parse("/orgs/acme/accounts/a1/balance"), .payload = .{ .int64 = std.math.maxInt(i64) } },
+                },
+            },
+        }, bob);
+        defer acc_tx_ovf.deinit(testing.allocator);
+        try testing.expect(acc_tx_ovf == .err and acc_tx_ovf.err == .permission_denied);
+
+        const acc_tx_inc1 = try pe.mutate(.{
+            .client_id = "bob",
+            .mutation_id = "acc-tx-inc1",
+            .op = .tx,
+            .path = Path.root,
+            .tx = .{
+                .partition_id = "acme",
+                .ops = &.{
+                    .{ .op = .increment, .path = try Path.parse("/orgs/acme/accounts/a1/balance"), .payload = .{ .int64 = 1 } },
+                },
+            },
+        }, bob);
+        defer acc_tx_inc1.deinit(testing.allocator);
+        try testing.expect(acc_tx_inc1 == .err and acc_tx_inc1.err == .permission_denied);
+    }
+
+    // 3. Verify neither hidden record was mutated by any denied or rolled-back probe
+    {
+        const w_val = try pe.get(try Path.parse("/orgs/acme/writeonly/w1/balance"), null, null);
+        defer w_val.deinit(testing.allocator);
+        try testing.expectEqual(init_balance, w_val.int64);
+
+        const a_val = try pe.get(try Path.parse("/orgs/acme/accounts/a1/balance"), null, null);
+        defer a_val.deinit(testing.allocator);
+        try testing.expectEqual(init_balance, a_val.int64);
+    }
+}

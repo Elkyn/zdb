@@ -82,6 +82,9 @@ zig build -Doptimize=ReleaseFast bench -- --all --json
 | `--io=<posix\|sim>` | `posix` | `posix` | Storage backend: `posix` (real OS files + `fsync` in `.zig-cache/zdb_bench_*`, cleaned up on exit) or `sim` (`SimStorageIO`). |
 | `--seed=<u64>` | `0x5A4442B34C4` | `0x5A4442B34C4` | Deterministic PRNG seed for key selection and simulated workloads. |
 
+> [!TIP]
+> Reproducible CI performance qualification runs automatically every week and on demand via `.github/workflows/benchmark.yml` (`workflow_dispatch` with `standard` / `quick` modes and `-Doptimize=ReleaseFast`), executing the 12-workload embedded suite and live-server E2E suite (`bench/e2e_server_bench.zig`) and uploading `benchmark-report.txt` plus peak RSS metrics.
+
 ---
 
 ## 3. The 12 Application Workloads

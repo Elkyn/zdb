@@ -135,6 +135,9 @@ pub fn handleWireFrame(
             if (ws_conn != null and ws_conn.?.auth == null and !self.config.allow_anonymous_dev) {
                 break :blk encodeErrorFrame(allocator, hdr.request_id, .permission_denied, "authentication required", "");
             }
+            if (payload.len > 1024) {
+                break :blk encodeErrorFrame(allocator, hdr.request_id, .invalid_argument, "ping payload exceeds 1024 bytes", "");
+            }
             break :blk wire.encodeFrame(allocator, .pong, 0, hdr.request_id, payload);
         },
         .auth_req => handleAuthReq(self, allocator, hdr.request_id, payload, ws_conn),

@@ -800,7 +800,9 @@ fn resolveOnTargetEngine(
     if (auth) |ctx| {
         if (!engine.rls.canGet(boundary_path, ctx, rec.payload, engine.membership)) {
             rec.deinit(allocator);
-            return .{ .path = cloned_path, .status = .permission_denied, .record = null };
+            // Report `.not_found` identically to absent/deleted targets so `include_refs`
+            // cannot act as an existence oracle for protected records (CWE-203), matching RefResolver.
+            return .{ .path = cloned_path, .status = .not_found, .record = null };
         }
     }
 
@@ -885,22 +887,19 @@ fn dedupSortProjectionFields(
     }.cmp;
 
     if (fields.len <= ast_mod.max_query_projections) {
-        var count: usize = 0;
-        for (fields) |f| {
-            var dup = false;
-            for (stack_buf[0..count]) |existing| {
-                if (std.mem.eql(u8, existing, f)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) {
-                stack_buf[count] = f;
-                count += 1;
+        if (fields.len == 0) {
+            return .{ .items = stack_buf[0..0], .heap_owned = false };
+        }
+        @memcpy(stack_buf[0..fields.len], fields);
+        std.mem.sort([]const u8, stack_buf[0..fields.len], {}, lessThan);
+        var unique_len: usize = 1;
+        for (stack_buf[1..fields.len]) |f| {
+            if (!std.mem.eql(u8, stack_buf[unique_len - 1], f)) {
+                stack_buf[unique_len] = f;
+                unique_len += 1;
             }
         }
-        std.mem.sort([]const u8, stack_buf[0..count], {}, lessThan);
-        return .{ .items = stack_buf[0..count], .heap_owned = false };
+        return .{ .items = stack_buf[0..unique_len], .heap_owned = false };
     }
 
     var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -1177,7 +1176,9 @@ test "ScatterGatherExecutor skewed GC floors with PageCursor and cross-partition
     // Cross-partition array refs resolved against pe2!
     try testing.expectEqual(@as(usize, 2), p1.ok.included_refs.len);
     try testing.expectEqual(RefStatus.ok, p1.ok.included_refs[0].status);
-    try testing.expectEqual(RefStatus.permission_denied, p1.ok.included_refs[1].status);
+    // CWE-203 masking parity with RefResolver: RLS-denied target returns .not_found with record == null
+    try testing.expectEqual(RefStatus.not_found, p1.ok.included_refs[1].status);
+    try testing.expect(p1.ok.included_refs[1].record == null);
     try testing.expect(p1.ok.next_page_cursor != null);
 
     // Page 2 MUST NOT falsely fail with CURSOR_EXPIRED even though acme rev=1 < beta gc_floor=4!
@@ -1357,9 +1358,9 @@ test "ScatterGatherExecutor executeCluster resolves cross-partition include_refs
     try testing.expectEqual(RefStatus.ok, res.ok.included_refs[0].status);
     try testing.expectEqualStrings("Alice", res.ok.included_refs[0].record.?.payload.getField("name").string);
 
-    // m2 -> /orgs/acme/users/bob (.permission_denied)
+    // m2 -> /orgs/acme/users/bob (RLS-denied, masked as .not_found for CWE-203 parity with RefResolver)
     try testing.expectEqualStrings("/orgs/acme/users/bob", res.ok.included_refs[1].path.bytes);
-    try testing.expectEqual(RefStatus.permission_denied, res.ok.included_refs[1].status);
+    try testing.expectEqual(RefStatus.not_found, res.ok.included_refs[1].status);
     try testing.expect(res.ok.included_refs[1].record == null);
 
     // m3 -> /orgs/acme/users/missing (.not_found)

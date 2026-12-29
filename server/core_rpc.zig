@@ -186,6 +186,9 @@ fn resolveCoreRpcAuth(runtime: *ServerRuntime, allocator: Allocator, bytes: []co
     return error.InvalidEncoding;
 }
 
+const rpc_write_timeout_ms: u32 = 2_000;
+const rpc_push_write_timeout_ms: u32 = 500;
+
 fn sendRpcPacket(
     allocator: Allocator,
     stream: std.Io.net.Stream,
@@ -196,6 +199,9 @@ fn sendRpcPacket(
     rpc_id: u64,
     auth_bytes: []const u8,
     payload: []const u8,
+    timeout_ms: u32,
+    stop: ?*const std.atomic.Value(bool),
+    peer_closed: ?*const std.atomic.Value(bool),
 ) !void {
     const hdr = (RpcHeader{
         .op = op,
@@ -204,8 +210,32 @@ fn sendRpcPacket(
         .payload_len = @intCast(payload.len),
     }).encode();
 
-    write_mutex.lockUncancelable(io);
+    const deadline_ns: i96 = std.Io.Clock.awake.now(io).nanoseconds +
+        @as(i96, timeout_ms) * std.time.ns_per_ms;
+
+    while (!write_mutex.tryLock()) {
+        if (stop) |s| {
+            if (s.load(.acquire)) return error.ConnectionClosed;
+        }
+        if (peer_closed) |c| {
+            if (c.load(.acquire)) return error.ConnectionClosed;
+        }
+        if (std.Io.Clock.awake.now(io).nanoseconds >= deadline_ns) return error.WriteTimeout;
+        io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
     defer write_mutex.unlock(io);
+
+    if (stop) |s| {
+        if (s.load(.acquire)) return error.ConnectionClosed;
+    }
+    if (peer_closed) |c| {
+        if (c.load(.acquire)) return error.ConnectionClosed;
+    }
+
+    const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    if (now_ns >= deadline_ns) return error.WriteTimeout;
+    const rem_ms_i96 = @divTrunc(deadline_ns - now_ns + (std.time.ns_per_ms - 1), std.time.ns_per_ms);
+    const rem_ms: u32 = @intCast(@min(@max(rem_ms_i96, @as(i96, 1)), @as(i96, timeout_ms)));
 
     if (channel.enabled) {
         const total = rpc_header_size + auth_bytes.len + payload.len;
@@ -216,16 +246,16 @@ fn sendRpcPacket(
         @memcpy(buf[0..rpc_header_size], &hdr);
         if (auth_bytes.len > 0) @memcpy(buf[rpc_header_size .. rpc_header_size + auth_bytes.len], auth_bytes);
         if (payload.len > 0) @memcpy(buf[rpc_header_size + auth_bytes.len ..], payload);
-        try channel.sendRecordInPlace(stream, io, buf);
+        try channel.sendRecordInPlaceBounded(stream, io, buf, rem_ms, stop);
         return;
     }
 
-    var wbuf: [4096]u8 = undefined;
-    var w = stream.writer(io, &wbuf);
-    try w.interface.writeAll(&hdr);
-    if (auth_bytes.len > 0) try w.interface.writeAll(auth_bytes);
-    if (payload.len > 0) try w.interface.writeAll(payload);
-    try w.interface.flush();
+    const iovs = [_]std.posix.iovec_const{
+        .{ .base = &hdr, .len = hdr.len },
+        .{ .base = auth_bytes.ptr, .len = auth_bytes.len },
+        .{ .base = payload.ptr, .len = payload.len },
+    };
+    try net_util.writeIovecsBoundedWithStop(stream.socket.handle, io, &iovs, rem_ms, stop);
 }
 
 const RecvPacket = struct {
@@ -588,6 +618,13 @@ pub const CoreRpcServer = struct {
 
             const stream = self.net_server.accept(self.io) catch continue;
             net_util.enableTcpNoDelay(stream.socket.handle);
+            const snd_tv = std.posix.timeval{ .sec = 2, .usec = 0 };
+            std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
+            if (builtin.os.tag == .linux) {
+                const TCP_USER_TIMEOUT: u32 = 18;
+                const user_timeout_ms: c_uint = 2500;
+                std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, TCP_USER_TIMEOUT, std.mem.asBytes(&user_timeout_ms)) catch {};
+            }
             self.threads_mutex.lockUncancelable(self.io);
             const active_conns = self.conn_threads.items.len;
             self.threads_mutex.unlock(self.io);
@@ -697,27 +734,27 @@ pub const CoreRpcServer = struct {
                     var resp_buf: [16]u8 = undefined;
                     std.mem.writeInt(u64, resp_buf[0..8], epoch, .little);
                     std.mem.writeInt(u64, resp_buf[8..16], cur_seq, .little);
-                    sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .ping_resp, pkt.hdr.rpc_id, &.{}, &resp_buf) catch break;
+                    sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .ping_resp, pkt.hdr.rpc_id, &.{}, &resp_buf, rpc_write_timeout_ms, &self.stop_requested, &peer.closed) catch break;
                 },
                 .admin_backup_req => {
                     const auth = resolveCoreRpcAuth(self.runtime, allocator, pkt.auth_bytes) catch {
                         const denied = encodeBackupResp(allocator, false, 0, 0);
                         defer allocator.free(denied);
-                        sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_backup_resp, pkt.hdr.rpc_id, &.{}, denied) catch break;
+                        sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_backup_resp, pkt.hdr.rpc_id, &.{}, denied, rpc_write_timeout_ms, &self.stop_requested, &peer.closed) catch break;
                         continue;
                     };
                     defer if (auth) |a| a.deinit(allocator);
                     if (!isAdminAuth(auth, self.runtime.config.allow_anonymous_dev)) {
                         const denied = encodeBackupResp(allocator, false, 0, 0);
                         defer allocator.free(denied);
-                        sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_backup_resp, pkt.hdr.rpc_id, &.{}, denied) catch break;
+                        sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_backup_resp, pkt.hdr.rpc_id, &.{}, denied, rpc_write_timeout_ms, &self.stop_requested, &peer.closed) catch break;
                         continue;
                     }
                     var pos: usize = 0;
                     const backup_name = wire.readBytesSlice(pkt.payload, &pos) catch "manual";
                     const resp = self.handleBackupRpc(allocator, backup_name);
                     defer allocator.free(resp);
-                    sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_backup_resp, pkt.hdr.rpc_id, &.{}, resp) catch break;
+                    sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_backup_resp, pkt.hdr.rpc_id, &.{}, resp, rpc_write_timeout_ms, &self.stop_requested, &peer.closed) catch break;
                 },
                 .admin_security_req => {
                     const auth = resolveCoreRpcAuth(self.runtime, allocator, pkt.auth_bytes) catch {
@@ -725,7 +762,7 @@ pub const CoreRpcServer = struct {
                         defer resp_buf.deinit(allocator);
                         wire.writeU16Le(&resp_buf, allocator, 403) catch break;
                         resp_buf.appendSlice(allocator, "{\"error\":\"permission_denied\",\"message\":\"unverified rpc credentials\"}") catch break;
-                        sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_security_resp, pkt.hdr.rpc_id, &.{}, resp_buf.items) catch break;
+                        sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_security_resp, pkt.hdr.rpc_id, &.{}, resp_buf.items, rpc_write_timeout_ms, &self.stop_requested, &peer.closed) catch break;
                         continue;
                     };
                     defer if (auth) |a| a.deinit(allocator);
@@ -753,14 +790,14 @@ pub const CoreRpcServer = struct {
                     defer resp_buf.deinit(allocator);
                     wire.writeU16Le(&resp_buf, allocator, res.status_code) catch break;
                     resp_buf.appendSlice(allocator, res.body) catch break;
-                    sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_security_resp, pkt.hdr.rpc_id, &.{}, resp_buf.items) catch break;
+                    sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_security_resp, pkt.hdr.rpc_id, &.{}, resp_buf.items, rpc_write_timeout_ms, &self.stop_requested, &peer.closed) catch break;
                     // Reconcile any Gateway Class B/C subscriptions affected by RLS/membership changes or JSON mutations
                     self.broadcastCoreDeltas();
                 },
                 .refresh_sub_auth_req => {
                     const auth = resolveCoreRpcAuth(self.runtime, allocator, pkt.auth_bytes) catch {
                         const out = [_]u8{0};
-                        sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .refresh_sub_auth_resp, pkt.hdr.rpc_id, &.{}, &out) catch break;
+                        sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .refresh_sub_auth_resp, pkt.hdr.rpc_id, &.{}, &out, rpc_write_timeout_ms, &self.stop_requested, &peer.closed) catch break;
                         continue;
                     };
                     defer if (auth) |a| a.deinit(allocator);
@@ -777,7 +814,7 @@ pub const CoreRpcServer = struct {
                         } else |_| {}
                     }
                     const out = [_]u8{ok_byte};
-                    sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .refresh_sub_auth_resp, pkt.hdr.rpc_id, &.{}, &out) catch break;
+                    sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .refresh_sub_auth_resp, pkt.hdr.rpc_id, &.{}, &out, rpc_write_timeout_ms, &self.stop_requested, &peer.closed) catch break;
                 },
                 .wire_req => {
                     const auth = resolveCoreRpcAuth(self.runtime, allocator, pkt.auth_bytes) catch {
@@ -787,14 +824,14 @@ pub const CoreRpcServer = struct {
                             0;
                         const err_frame = http_ws.encodeErrorFrame(allocator, req_id, .permission_denied, "invalid or unverified credentials", "") catch break;
                         defer allocator.free(err_frame);
-                        sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .wire_resp, pkt.hdr.rpc_id, &.{}, err_frame) catch break;
+                        sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .wire_resp, pkt.hdr.rpc_id, &.{}, err_frame, rpc_write_timeout_ms, &self.stop_requested, &peer.closed) catch break;
                         continue;
                     };
                     defer if (auth) |a| a.deinit(allocator);
 
                     const resp_frame = self.dispatchCoreWireFrame(allocator, peer, pkt.payload, auth) catch break;
                     defer allocator.free(resp_frame);
-                    sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .wire_resp, pkt.hdr.rpc_id, &.{}, resp_frame) catch break;
+                    sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .wire_resp, pkt.hdr.rpc_id, &.{}, resp_frame, rpc_write_timeout_ms, &self.stop_requested, &peer.closed) catch break;
 
                     // If mutation/tx succeeded, push deltas both to direct WS clients and Gateway peers
                     if (pkt.payload.len >= wire.header_size) {
@@ -1214,7 +1251,15 @@ pub const CoreRpcServer = struct {
                 item.sub_id,
                 &.{},
                 item.frame,
-            ) catch {};
+                rpc_push_write_timeout_ms,
+                &self.stop_requested,
+                &item.peer.closed,
+            ) catch {
+                // Immediately isolate stalled or broken Gateway peers so they cannot
+                // block the periodic flush thread or healthy peers' delta delivery.
+                item.peer.closed.store(true, .release);
+                item.peer.stream.shutdown(self.io, .both) catch {};
+            };
         }
     }
 };
@@ -1578,7 +1623,7 @@ pub const CoreRpcClient = struct {
         try self.pending.put(self.allocator, rpc_id, &call);
         self.pending_mutex.unlock(self.io);
 
-        sendRpcPacket(self.allocator, self.stream, self.io, &self.write_mutex, &self.channel, op, rpc_id, auth_bytes, payload) catch |err| {
+        sendRpcPacket(self.allocator, self.stream, self.io, &self.write_mutex, &self.channel, op, rpc_id, auth_bytes, payload, rpc_write_timeout_ms, &self.stop_requested, &self.disconnected) catch |err| {
             self.pending_mutex.lockUncancelable(self.io);
             _ = self.pending.remove(rpc_id);
             self.pending_mutex.unlock(self.io);
@@ -2248,4 +2293,213 @@ test "CoreRpcServer broadcastCoreDeltas and flushLoop drain Phase 2 and never pu
     const dirty_remaining = rpc_srv.realtime_engine.dirtySubsCount();
     rt.unlockEngineExclusive();
     try testing.expect(dirty_remaining > 0);
+}
+
+test "CoreRpcServer isolates stalled peer socket on bounded write timeout without blocking healthy peer" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const data_dir = dir_buf[0..dir_len];
+
+    const cluster_secret = "zdb-stalled-peer-isolation-test-secret-32b";
+    var cfg = try http_ws.ServerConfig.parseSlice(alloc, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--data-dir",
+        data_dir,
+        "--allow-anonymous-dev",
+        "--cluster-secret",
+        cluster_secret,
+    }, null);
+    defer cfg.deinit();
+
+    const rt = try ServerRuntime.create(alloc, io, cfg);
+    defer rt.destroy();
+
+    var rpc_srv = try CoreRpcServer.bind(rt);
+    const srv_th = try std.Thread.spawn(.{}, CoreRpcServer.serve, .{&rpc_srv});
+    defer {
+        rpc_srv.requestStop();
+        srv_th.join();
+        rpc_srv.deinit();
+    }
+
+    const DeltaCollector = struct {
+        alloc: Allocator,
+        io: std.Io,
+        mutex: std.Io.Mutex = .init,
+        count_val: usize = 0,
+
+        fn onDelta(ptr: *anyopaque, _: []const u8, _: u64, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.mutex.lockUncancelable(self.io);
+            self.count_val += 1;
+            self.mutex.unlock(self.io);
+        }
+
+        fn count(self: *@This()) usize {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            return self.count_val;
+        }
+    };
+
+    var ep_buf: [64]u8 = undefined;
+    const ep = try std.fmt.bufPrint(&ep_buf, "127.0.0.1:{d}", .{rpc_srv.bound_port});
+
+    // 1. Connect stalled peer via raw TCP + SecureChannel handshake, subscribe, read ACK, then STOP reading!
+    const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(rpc_srv.bound_port) };
+    const stalled_stream = try addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+    defer stalled_stream.close(io);
+    const small_rcv: c_int = 4096;
+    std.posix.setsockopt(stalled_stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small_rcv)) catch {};
+
+    var stalled_ch = try SecureChannel.handshakeInitiatorForRole(stalled_stream, io, cluster_secret, .gateway_rpc, 0);
+    defer stalled_ch.deinit();
+    var stalled_wmu: std.Io.Mutex = .init;
+    var never_stop = std.atomic.Value(bool).init(false);
+
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(alloc);
+        try wire.writeBytes(&p, alloc, "/orgs/acme/posts");
+        try p.append(alloc, @backingInt(SubscriptionKind.direct_collection));
+        try p.append(alloc, 0); // has_cursor = false
+        try p.append(alloc, 0); // has_spec = false
+        const sub_frame = try wire.encodeFrame(alloc, .subscribe_req, 0, 1, p.items);
+        defer alloc.free(sub_frame);
+
+        try sendRpcPacket(alloc, stalled_stream, io, &stalled_wmu, &stalled_ch, .wire_req, 1, &.{}, sub_frame, 2_000, &never_stop, null);
+        const ack_pkt = try recvRpcPacket(alloc, stalled_stream, io, &never_stop, &stalled_ch);
+        defer ack_pkt.deinit(alloc);
+        const rh = try wire.FrameHeader.decode(ack_pkt.payload);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, rh.msg_type);
+    }
+    // From this point on, `stalled_stream` NEVER reads another byte!
+
+    // Shrink server-side SO_SNDBUF on the stalled peer to ensure kernel send buffer fills rapidly & deterministically.
+    {
+        rpc_srv.peers_mutex.lockUncancelable(io);
+        for (rpc_srv.peers.items) |p| {
+            const small_snd: c_int = 4096;
+            std.posix.setsockopt(p.stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&small_snd)) catch {};
+        }
+        rpc_srv.peers_mutex.unlock(io);
+    }
+
+    // 2. Connect healthy Gateway peer and subscribe to the same collection.
+    var collector = DeltaCollector{ .alloc = alloc, .io = io };
+    const healthy_client = try CoreRpcClient.connectSecure(alloc, io, ep, cluster_secret, .{
+        .ptr = &collector,
+        .onDelta = DeltaCollector.onDelta,
+    }, null);
+    defer healthy_client.release();
+
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(alloc);
+        try wire.writeBytes(&p, alloc, "/orgs/acme/posts");
+        try p.append(alloc, @backingInt(SubscriptionKind.direct_collection));
+        try p.append(alloc, 0);
+        try p.append(alloc, 0);
+        const sub_frame = try wire.encodeFrame(alloc, .subscribe_req, 0, 2, p.items);
+        defer alloc.free(sub_frame);
+        const resp = try healthy_client.callWireFrame(alloc, null, sub_frame);
+        defer alloc.free(resp);
+        const rh = try wire.FrameHeader.decode(resp);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, rh.msg_type);
+    }
+
+    // 3. Emit large mutations (64 KiB each) and broadcast until the stalled peer's send buffer fills,
+    //    times out in <= 500ms, and gets isolated/evicted without stalling the healthy peer!
+    const blob = try alloc.alloc(u8, 64 * 1024);
+    defer alloc.free(blob);
+    @memset(blob, 'Z');
+
+    const t0_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    var evicted = false;
+    var expected_deltas: usize = 0;
+    for (0..64) |i| {
+        var path_buf: [64]u8 = undefined;
+        const doc_path = try std.fmt.bufPrint(&path_buf, "/orgs/acme/posts/big_{d}", .{i});
+        var mid_buf: [32]u8 = undefined;
+        const mid = try std.fmt.bufPrint(&mid_buf, "stall-m-{d}", .{i});
+
+        const doc = try model.buildCanonicalObject(alloc, &.{
+            .{ .key = "blob", .value = .{ .string = blob } },
+            .{ .key = "seq", .value = .{ .int64 = @intCast(i) } },
+        });
+        defer doc.deinit(alloc);
+
+        rt.lockEngineExclusiveDrained();
+        const mres = try rt.partition_engine.mutate(.{
+            .client_id = "stall-test",
+            .mutation_id = mid,
+            .op = .set,
+            .path = try Path.parse(doc_path),
+            .payload = doc,
+        }, null);
+        rt.unlockEngineExclusive();
+        defer mres.deinit(rt.allocator);
+        try testing.expect(mres == .ok);
+
+        expected_deltas += 1;
+        rpc_srv.broadcastCoreDeltas();
+
+        // Check if the stalled peer has been marked closed / evicted
+        rpc_srv.peers_mutex.lockUncancelable(io);
+        var open_peers: usize = 0;
+        for (rpc_srv.peers.items) |p| {
+            if (!p.closed.load(.acquire)) open_peers += 1;
+        }
+        rpc_srv.peers_mutex.unlock(io);
+        if (open_peers == 1) {
+            evicted = true;
+            break;
+        }
+    }
+    const elapsed_ms = @divFloor(std.Io.Clock.awake.now(io).nanoseconds - t0_ns, std.time.ns_per_ms);
+    try testing.expect(evicted);
+    // Bounded write timeout is 500ms; total eviction must complete well under 4 seconds.
+    try testing.expect(elapsed_ms < 4_000);
+
+    // 4. Subsequent mutation is delivered to the healthy peer immediately (without any stall).
+    {
+        const t1_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        const small_doc = try model.buildCanonicalObject(alloc, &.{
+            .{ .key = "status", .value = .{ .string = "healthy-after-evict" } },
+        });
+        defer small_doc.deinit(alloc);
+
+        rt.lockEngineExclusiveDrained();
+        const mres = try rt.partition_engine.mutate(.{
+            .client_id = "stall-test",
+            .mutation_id = "after-evict",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/after_evict"),
+            .payload = small_doc,
+        }, null);
+        rt.unlockEngineExclusive();
+        defer mres.deinit(rt.allocator);
+        try testing.expect(mres == .ok);
+
+        expected_deltas += 1;
+        rpc_srv.broadcastCoreDeltas();
+        const post_evict_ms = @divFloor(std.Io.Clock.awake.now(io).nanoseconds - t1_ns, std.time.ns_per_ms);
+        try testing.expect(post_evict_ms < 500);
+
+        // Wait briefly for healthy_client's reader thread to invoke onDelta
+        var waited_ms: usize = 0;
+        while (collector.count() < expected_deltas and waited_ms < 1000) : (waited_ms += 10) {
+            io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+        }
+        try testing.expect(collector.count() >= expected_deltas);
+    }
 }

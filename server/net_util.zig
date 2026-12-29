@@ -98,6 +98,96 @@ pub fn writeStreamAll(stream: std.Io.net.Stream, io: std.Io, data: []const u8) !
     try w.interface.flush();
 }
 
+/// Non-blocking scatter-gather socket write with a bounded wall-clock deadline (`timeout_ms`)
+/// and optional cooperative `stop` flag. Uses `MSG_DONTWAIT | MSG_NOSIGNAL` + `poll(POLLOUT)`
+/// so a stalled peer socket can never block a shared thread indefinitely.
+pub fn writeIovecsBoundedWithStop(
+    fd: std.posix.fd_t,
+    io: std.Io,
+    iovs_in: []const std.posix.iovec_const,
+    timeout_ms: u32,
+    stop: ?*const std.atomic.Value(bool),
+) error{ WriteTimeout, ConnectionClosed }!void {
+    @setRuntimeSafety(true);
+    var iovs: [4]std.posix.iovec_const = undefined;
+    std.debug.assert(iovs_in.len <= iovs.len);
+    var count: usize = 0;
+    for (iovs_in) |v| {
+        if (v.len > 0) {
+            iovs[count] = v;
+            count += 1;
+        }
+    }
+    if (count == 0) return;
+
+    const deadline_ns: i96 = std.Io.Clock.awake.now(io).nanoseconds +
+        @as(i96, timeout_ms) * std.time.ns_per_ms;
+
+    var idx: usize = 0;
+    var need_poll = false;
+    while (idx < count) {
+        if (stop) |s| {
+            if (s.load(.acquire)) return error.ConnectionClosed;
+        }
+        const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        if (now_ns >= deadline_ns) return error.WriteTimeout;
+        if (need_poll) {
+            const rem_ns = deadline_ns - now_ns;
+            const rem_ms_i96 = @divFloor(rem_ns, std.time.ns_per_ms);
+            const rem_ms: i32 = @intCast(@min(@max(rem_ms_i96, @as(i96, 1)), @as(i96, 50)));
+            var fds = [_]std.posix.pollfd{.{
+                .fd = fd,
+                .events = std.posix.POLL.OUT,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&fds, rem_ms) catch return error.ConnectionClosed;
+            if (ready == 0) continue;
+            if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0 and
+                (fds[0].revents & std.posix.POLL.OUT) == 0)
+            {
+                return error.ConnectionClosed;
+            }
+            need_poll = false;
+        }
+
+        const msg: std.posix.msghdr_const = .{
+            .name = null,
+            .namelen = 0,
+            .iov = @ptrCast(&iovs[idx]),
+            .iovlen = @intCast(count - idx),
+            .control = null,
+            .controllen = 0,
+            .flags = 0,
+        };
+        const flags = std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT;
+        const rc = std.posix.system.sendmsg(fd, &msg, flags);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                var n: usize = @intCast(rc);
+                if (n == 0) return error.ConnectionClosed;
+                while (idx < count and n > 0) {
+                    if (n >= iovs[idx].len) {
+                        n -= iovs[idx].len;
+                        idx += 1;
+                    } else {
+                        iovs[idx].base += n;
+                        iovs[idx].len -= n;
+                        n = 0;
+                    }
+                }
+                if (idx < count) {
+                    need_poll = true;
+                }
+            },
+            .AGAIN => {
+                need_poll = true;
+            },
+            .INTR => continue,
+            else => return error.ConnectionClosed,
+        }
+    }
+}
+
 /// Reads exactly `buf.len` bytes from `stream`, polling periodically so `stop` can interrupt cleanly.
 pub fn readExactPoll(
     stream: std.Io.net.Stream,

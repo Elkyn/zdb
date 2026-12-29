@@ -870,7 +870,60 @@ function runChecks() {
   // 5. Verify zero duplicate YAML keys in deploy/docker-compose.yml
   verifyNoDuplicateYamlKeys(path.join(REPO_ROOT, "deploy", "docker-compose.yml"), errors);
 
+  // 6. Verify operational reference parity in docs/docs.html (HTML <-> Markdown security/ops parity)
+  verifyDocsHtmlOperationalParity(errors);
+
   return { errors, checkedHtmlCount: htmlFiles.length, checkedSpecCount: specResults.length };
+}
+
+function verifyDocsHtmlOperationalParity(errors) {
+  const docsHtmlPath = path.join(DOCS_DIR, "docs.html");
+  if (!fs.existsSync(docsHtmlPath)) {
+    errors.push("MISSING FILE: docs/docs.html not found for operational parity check");
+    return;
+  }
+
+  const decodedText = htmlToDecodedTextPreservingLines(fs.readFileSync(docsHtmlPath, "utf8"));
+  const requiredTokens = [
+    {
+      token: "--archive-signing-key-file",
+      reason: "Restore/server archive signing key-file CLI flag missing from docs/docs.html",
+    },
+    {
+      token: "--signing-key-file",
+      reason: "Restore --signing-key-file alias missing from docs/docs.html",
+    },
+    {
+      token: "ZDB_ARCHIVE_SIGNING_KEY_FILE",
+      reason: "ZDB_ARCHIVE_SIGNING_KEY_FILE env var missing from docs/docs.html",
+    },
+    {
+      token: "--allowed-origins",
+      reason: "Browser Origin allowlist CLI flag --allowed-origins missing from docs/docs.html",
+    },
+    {
+      token: "ZDB_ALLOWED_ORIGINS",
+      reason: "Browser Origin allowlist env var ZDB_ALLOWED_ORIGINS missing from docs/docs.html",
+    },
+    {
+      token: "Object Lock",
+      reason: "Archive rollback/freshness Object Lock clarification missing from docs/docs.html",
+    },
+    {
+      token: "post-upgrade",
+      reason: "Post-upgrade principal-scoped receipt isolation wording missing from docs/docs.html",
+    },
+    {
+      token: "request_hash == null",
+      reason: "Pre-upgrade legacy receipt fallback condition (request_hash == null) missing from docs/docs.html",
+    },
+  ];
+
+  for (const req of requiredTokens) {
+    if (!decodedText.toLowerCase().includes(req.token.toLowerCase())) {
+      errors.push(`HTML PARITY MISSING: docs/docs.html must document "${req.token}" — ${req.reason}`);
+    }
+  }
 }
 
 function verifyDocsZdbJsonMatchesSnippet(errors) {
@@ -1016,7 +1069,7 @@ function main() {
       process.exit(1);
     }
     console.log(
-      `Docs verification PASSED: ${checkedSpecCount} spec pages up-to-date, ${checkedHtmlCount} HTML files verified (links + anchors + decoded stale-API scan), zdb.json matches rls_example.json, 0 duplicate docker-compose YAML keys.`,
+      `Docs verification PASSED: ${checkedSpecCount} spec pages up-to-date, ${checkedHtmlCount} HTML files verified (links + anchors + decoded stale-API scan + HTML operational parity), zdb.json matches rls_example.json, 0 duplicate docker-compose YAML keys.`,
     );
     return;
   }

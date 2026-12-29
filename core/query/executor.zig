@@ -1138,22 +1138,19 @@ fn dedupSortProjectionFields(
     }.cmp;
 
     if (fields.len <= ast_mod.max_query_projections) {
-        var count: usize = 0;
-        for (fields) |f| {
-            var dup = false;
-            for (stack_buf[0..count]) |existing| {
-                if (std.mem.eql(u8, existing, f)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) {
-                stack_buf[count] = f;
-                count += 1;
+        if (fields.len == 0) {
+            return .{ .items = stack_buf[0..0], .heap_owned = false };
+        }
+        @memcpy(stack_buf[0..fields.len], fields);
+        std.mem.sort([]const u8, stack_buf[0..fields.len], {}, lessThan);
+        var unique_len: usize = 1;
+        for (stack_buf[1..fields.len]) |f| {
+            if (!std.mem.eql(u8, stack_buf[unique_len - 1], f)) {
+                stack_buf[unique_len] = f;
+                unique_len += 1;
             }
         }
-        std.mem.sort([]const u8, stack_buf[0..count], {}, lessThan);
-        return .{ .items = stack_buf[0..count], .heap_owned = false };
+        return .{ .items = stack_buf[0..unique_len], .heap_owned = false };
     }
 
     var seen: std.StringHashMapUnmanaged(void) = .empty;

@@ -1,0 +1,150 @@
+name: Benchmark Qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Benchmark profile ('standard' runs full pinned 12-workload + full E1-E8 E2E; 'quick' runs --smoke)"
+        type: choice
+        default: "standard"
+        options:
+          - standard
+          - quick
+      release_optimize:
+        description: "Zig optimization mode for zdb-bench and zdb-server"
+        type: choice
+        default: "ReleaseFast"
+        options:
+          - ReleaseFast
+          - ReleaseSafe
+  schedule:
+    # Weekly reproducible qualification run every Monday at 04:00 UTC
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark-linux:
+    name: Reproducible Performance Qualification (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BENCH_MODE: ${{ inputs.mode || 'standard' }}
+      RELEASE_OPTIMIZE: ${{ inputs.release_optimize || 'ReleaseFast' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          use-cache: true
+
+      - name: Build benchmark and server binaries
+        run: |
+          zig build bench-build -Doptimize="${RELEASE_OPTIMIZE}"
+          zig build server -Doptimize="${RELEASE_OPTIMIZE}"
+          ls -lh ./zig-out/bin/zdb-bench ./zig-out/bin/zdb-server
+
+      - name: Run 12-workload embedded suite and live-server E2E suite
+        run: |
+          set -euo pipefail
+
+          REPORT="benchmark-report.txt"
+          EMBED_TIME="embed-time.txt"
+          E2E_TIME="e2e-time.txt"
+          EMBED_OUT="embed-out.txt"
+          E2E_OUT="e2e-out.txt"
+
+          {
+            echo "================================================================================"
+            echo "ZDB Reproducible Performance Qualification Report"
+            echo "================================================================================"
+            echo "Date (UTC):      $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "Git SHA:         ${GITHUB_SHA:-local}"
+            echo "Git Ref:         ${GITHUB_REF_NAME:-local}"
+            echo "Mode:            ${BENCH_MODE}"
+            echo "Optimize:        ${RELEASE_OPTIMIZE}"
+            echo "Zig Version:     $(zig version)"
+            echo "Kernel:          $(uname -srmo)"
+            echo "CPU:             $(lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}') ($(nproc) vCPU)"
+            echo "Memory:          $(free -h | awk '/^Mem:/{print $2}')"
+            echo "================================================================================"
+            echo ""
+          } > "${REPORT}"
+
+          if [ "${BENCH_MODE}" = "quick" ]; then
+            EMBED_ARGS=(--smoke --json)
+            E2E_ARGS=(--e2e --smoke --server-bin=./zig-out/bin/zdb-server --json)
+          else
+            EMBED_ARGS=(--duration=5s --connections=100000 --records=2000 --json)
+            E2E_ARGS=(--e2e --server-bin=./zig-out/bin/zdb-server --json)
+          fi
+
+          run_with_rss() {
+            local time_file="$1"
+            local out_file="$2"
+            shift 2
+            if [ -x /usr/bin/time ]; then
+              /usr/bin/time -f "elapsed_sec=%e user_sec=%U sys_sec=%S max_rss_kb=%M" -o "${time_file}" "$@" > "${out_file}"
+            else
+              "$@" > "${out_file}"
+              echo "elapsed_sec=n/a user_sec=n/a sys_sec=n/a max_rss_kb=n/a" > "${time_file}"
+            fi
+          }
+
+          echo "Running embedded 12-workload benchmark suite: ./zig-out/bin/zdb-bench ${EMBED_ARGS[*]}"
+          run_with_rss "${EMBED_TIME}" "${EMBED_OUT}" ./zig-out/bin/zdb-bench "${EMBED_ARGS[@]}"
+
+          echo "Running live-server E2E benchmark suite (bench/e2e_server_bench.zig): ./zig-out/bin/zdb-bench ${E2E_ARGS[*]}"
+          run_with_rss "${E2E_TIME}" "${E2E_OUT}" ./zig-out/bin/zdb-bench "${E2E_ARGS[@]}"
+
+          {
+            echo "## 1. Embedded 12-Workload Suite (zdb-bench ${EMBED_ARGS[*]})"
+            echo "Resource Usage: $(cat "${EMBED_TIME}")"
+            echo ""
+            cat "${EMBED_OUT}"
+            echo ""
+            echo "## 2. Live-Server E2E Suite (bench/e2e_server_bench.zig: zdb-bench ${E2E_ARGS[*]})"
+            echo "Resource Usage: $(cat "${E2E_TIME}")"
+            echo ""
+            cat "${E2E_OUT}"
+            echo ""
+            echo "## 3. Memory / Peak RSS Summary"
+            echo "- Embedded 12-workload suite: $(cat "${EMBED_TIME}")"
+            echo "- Live-server E2E suite:      $(cat "${E2E_TIME}")"
+          } >> "${REPORT}"
+
+          # Publish concise Markdown summary to GitHub Actions Step Summary
+          {
+            echo "## ZDB Performance Qualification (\`${BENCH_MODE}\` / \`${RELEASE_OPTIMIZE}\`)"
+            echo ""
+            echo "- **Zig**: \`$(zig version)\` | **Commit**: \`${GITHUB_SHA:-local}\` | **Host**: \`$(nproc) vCPU\`"
+            echo "- **Embedded 12-Workload Resource Usage**: \`$(cat "${EMBED_TIME}")\`"
+            echo "- **Live-Server E2E Resource Usage**: \`$(cat "${E2E_TIME}")\`"
+            echo ""
+            echo "### Embedded 12-Workload Table"
+            echo '```text'
+            sed '/^=== JSON SUMMARY ===$/,$d' "${EMBED_OUT}"
+            echo '```'
+            echo ""
+            echo "### Live-Server E2E Table (E1-E8)"
+            echo '```text'
+            sed '/^=== E2E JSON SUMMARY ===$/,$d' "${E2E_OUT}"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          cat "${REPORT}"
+
+      - name: Upload benchmark report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zdb-benchmark-report-${{ inputs.mode || 'standard' }}-${{ inputs.release_optimize || 'ReleaseFast' }}
+          path: benchmark-report.txt
+          retention-days: 90

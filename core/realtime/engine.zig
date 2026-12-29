@@ -969,17 +969,121 @@ pub const RealtimeEngine = struct {
         return true;
     }
 
+    /// Returns true iff `a_opt` and `b_opt` represent identical authorization identity and claims,
+    /// ignoring ONLY standard ephemeral JWT timestamp/token-ID fields (`exp`, `iat`, `nbf`, `jti`,
+    /// `auth_time`). Every role, tenant, org, scope, or custom claim MUST match identically.
+    pub fn authClaimsEquivalent(a_opt: ?AuthContext, b_opt: ?AuthContext) bool {
+        if (a_opt == null and b_opt == null) return true;
+        const a = a_opt orelse return false;
+        const b = b_opt orelse return false;
+        if (a.authenticated != b.authenticated) return false;
+        if (!std.mem.eql(u8, a.uid, b.uid)) return false;
+        if (a.claims != .object or b.claims != .object) {
+            return Value.eql(a.claims, b.claims);
+        }
+        for (a.claims.object) |af| {
+            if (isEphemeralJwtClaim(af.key)) continue;
+            var matched = false;
+            for (b.claims.object) |bf| {
+                if (std.mem.eql(u8, af.key, bf.key)) {
+                    if (!Value.eql(af.value, bf.value)) return false;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
+        }
+        for (b.claims.object) |bf| {
+            if (isEphemeralJwtClaim(bf.key)) continue;
+            var matched = false;
+            for (a.claims.object) |af| {
+                if (std.mem.eql(u8, af.key, bf.key)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
+        }
+        return true;
+    }
+
+    fn isEphemeralJwtClaim(key: []const u8) bool {
+        return std.mem.eql(u8, key, "exp") or
+            std.mem.eql(u8, key, "iat") or
+            std.mem.eql(u8, key, "nbf") or
+            std.mem.eql(u8, key, "jti") or
+            std.mem.eql(u8, key, "auth_time");
+    }
+
     /// Updates an active subscription's `AuthContext` on explicit same-subject JWT refresh.
     /// Returns `false` if `sub_id` does not exist or the authenticated subject differs.
+    /// When authorization claims change (beyond ephemeral JWT timestamp/ID fields), Class B
+    /// subscriptions are immediately detached from their stale `SharedView` (whose cloned
+    /// `view.auth` still carries the old claims) and marked for mandatory `FORCE_RESYNC`
+    /// (`security_revoked`) so future private records can never leak via `view_exit`.
     pub fn rebindSubscriptionAuth(self: *RealtimeEngine, sub_id: u64, new_auth: AuthContext) Allocator.Error!bool {
         const sub = self.subs.get(sub_id) orelse return false;
         if (sub.auth) |old| {
             if (!std.mem.eql(u8, old.uid, new_auth.uid)) return false;
         }
+        const claims_equiv = authClaimsEquivalent(sub.auth, new_auth);
         const cloned = try new_auth.clone(self.allocator);
         if (sub.auth) |old| old.deinit(self.allocator);
         sub.auth = cloned;
-        sub.sub_security_version = self.partition_engine.currentSecurityVersion();
+        const cur_sec_ver = self.partition_engine.currentSecurityVersion();
+        sub.sub_security_version = cur_sec_ver;
+
+        if (!claims_equiv) {
+            switch (sub.class) {
+                .class_b => {
+                    _ = self.view_maintainer.detachClassB(sub_id);
+                    _ = self.sub_index.unregisterSubscription(sub_id);
+                    _ = self.backpressure.markForceResyncForSub(sub_id, .{
+                        .code = .force_resync,
+                        .reason = .security_revoked,
+                        .message = "subscription authorization claims changed; resync required",
+                    });
+                    try self.dirty_subs.put(self.allocator, sub_id, {});
+                },
+                .class_a => {
+                    const CoalCtx = struct {
+                        engine: *const RealtimeEngine,
+                        sub: *const ActiveSub,
+                        sec_ver: u64,
+                        fn keep(ctx_ptr: *anyopaque, ev: ChangeEvent) bool {
+                            const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                            return ctx.engine.passesOutboundRls(ctx.sub, ev, ctx.sec_ver);
+                        }
+                    };
+                    var cctx = CoalCtx{ .engine = self, .sub = sub, .sec_ver = cur_sec_ver };
+                    self.coalescer.filterPending(sub_id, &cctx, CoalCtx.keep);
+
+                    const BpCtx = struct {
+                        engine: *const RealtimeEngine,
+                        sec_ver: u64,
+                        fn keep(ctx_ptr: *anyopaque, item: OutboundItem) bool {
+                            const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                            return ctx.engine.passesOutboundItemRls(item, ctx.sec_ver);
+                        }
+                    };
+                    var bctx = BpCtx{ .engine = self, .sec_ver = cur_sec_ver };
+                    self.backpressure.filterConnectionQueued(sub.conn_id, &bctx, BpCtx.keep);
+                },
+                .class_c => {
+                    const BpCtx = struct {
+                        engine: *const RealtimeEngine,
+                        sec_ver: u64,
+                        fn keep(ctx_ptr: *anyopaque, item: OutboundItem) bool {
+                            const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                            return ctx.engine.passesOutboundItemRls(item, ctx.sec_ver);
+                        }
+                    };
+                    var bctx = BpCtx{ .engine = self, .sec_ver = cur_sec_ver };
+                    self.backpressure.filterConnectionQueued(sub.conn_id, &bctx, BpCtx.keep);
+                },
+            }
+        }
+
         return true;
     }
 
@@ -1430,6 +1534,12 @@ pub const RealtimeEngine = struct {
 
         if (cq.force_resync_pending) {
             cq.force_resync_pending = false;
+            const sig = cq.force_resync_signal orelse ResyncSignal{
+                .code = .force_resync,
+                .reason = .backpressure,
+                .message = "outbound queue exceeded max_pending_bytes; resync required",
+            };
+            cq.force_resync_signal = null;
             return .{
                 .sub_id = sub_id,
                 .conn_id = sub.conn_id,
@@ -1437,11 +1547,7 @@ pub const RealtimeEngine = struct {
                 .events = try allocator.alloc(ChangeEvent, 0),
                 .view_deltas = try allocator.alloc(ViewDelta, 0),
                 .invalidates = try allocator.alloc(InvalidateSignal, 0),
-                .resync = .{
-                    .code = .force_resync,
-                    .reason = .backpressure,
-                    .message = "outbound queue exceeded max_pending_bytes; resync required",
-                },
+                .resync = sig,
             };
         }
 
@@ -3588,4 +3694,185 @@ test "RealtimeEngine Class C 16 count subscriptions with 64 KiB docs never bypas
         try testing.expect(b.invalidates[0].trigger_doc == null);
     }
     try testing.expectEqual(@as(usize, 0), rt.pendingSocketBytes());
+}
+
+test "Downgraded Class B subscription detaches from stale SharedView and never leaks future private view_exit paths" {
+    const testing = std.testing;
+    const storage = @import("../storage/mod.zig");
+
+    var rng = io_mod.Rng.init(4244);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "rt_class_b_downgrade", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    try schemas.addIndex(.{
+        .id = 1,
+        .name = "posts_score",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .desc }},
+        .state = .ready,
+    });
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    // Only callers with `auth.claims.role == 'reader'` can list/get private posts
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "record.visibility == 'public' || auth.claims.role == 'reader'",
+        .can_list = "record.visibility == 'public' || auth.claims.role == 'reader'",
+        .can_create = "true",
+        .can_update = "true",
+        .can_delete = "true",
+    });
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{});
+    defer rt.deinit();
+    try rt.attachListener();
+    try rt.registerConnection(1, "acme");
+    try rt.registerConnection(2, "acme");
+
+    const reader_claims_v1 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "role", .value = .{ .string = "reader" } },
+        .{ .key = "exp", .value = .{ .int64 = 1_700_000_600 } },
+        .{ .key = "iat", .value = .{ .int64 = 1_700_000_000 } },
+        .{ .key = "jti", .value = .{ .string = "tok-1" } },
+    });
+    defer reader_claims_v1.deinit(testing.allocator);
+    const reader_v1 = AuthContext{ .uid = "alice", .claims = reader_claims_v1, .authenticated = true, .exp_sec = 1_700_000_600 };
+
+    const reader_claims_v2 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "role", .value = .{ .string = "reader" } },
+        .{ .key = "exp", .value = .{ .int64 = 1_700_001_200 } },
+        .{ .key = "iat", .value = .{ .int64 = 1_700_000_600 } },
+        .{ .key = "nbf", .value = .{ .int64 = 1_700_000_500 } },
+        .{ .key = "jti", .value = .{ .string = "tok-2" } },
+        .{ .key = "auth_time", .value = .{ .int64 = 1_700_000_000 } },
+    });
+    defer reader_claims_v2.deinit(testing.allocator);
+    const reader_v2 = AuthContext{ .uid = "alice", .claims = reader_claims_v2, .authenticated = true, .exp_sec = 1_700_001_200 };
+
+    const guest_claims = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "role", .value = .{ .string = "guest" } },
+        .{ .key = "exp", .value = .{ .int64 = 1_700_001_800 } },
+        .{ .key = "jti", .value = .{ .string = "tok-3" } },
+    });
+    defer guest_claims.deinit(testing.allocator);
+    const guest = AuthContext{ .uid = "alice", .claims = guest_claims, .authenticated = true, .exp_sec = 1_700_001_800 };
+
+    // Sanity check authClaimsEquivalent: ephemeral JWT fields ignored, role change detected
+    try testing.expect(RealtimeEngine.authClaimsEquivalent(reader_v1, reader_v2));
+    try testing.expect(!RealtimeEngine.authClaimsEquivalent(reader_v1, guest));
+
+    const q = QueryAst{
+        .collection_path = try Path.parse("/orgs/acme/posts"),
+        .order_by = &.{.{ .field = "score", .direction = .desc }},
+        .limit = 1,
+    };
+
+    // Conn 1 (target) and Conn 2 (sibling keeping the SharedView alive!) both subscribe as role="reader"
+    const sub1 = try rt.subscribeClassB(1, q, reader_v1, null);
+    defer sub1.deinit(testing.allocator);
+    try testing.expect(sub1 == .ok);
+    const sid1 = sub1.ok.subscription_id;
+
+    const sub2 = try rt.subscribeClassB(2, q, reader_v1, null);
+    defer sub2.deinit(testing.allocator);
+    try testing.expect(sub2 == .ok);
+    const sid2 = sub2.ok.subscription_id;
+    try testing.expectEqual(@as(usize, 1), rt.sharedViewsCount());
+
+    // 1. Routine JWT refresh (only exp/iat/nbf/jti/auth_time changed) MUST keep Class B attached with no resync
+    try testing.expect(try rt.rebindSubscriptionAuth(sid1, reader_v2));
+    try testing.expect(!rt.subNeedsResync(sid1));
+    try testing.expect(rt.view_maintainer.getViewForSub(sid1) != null);
+
+    // 2. Downgrade Conn 1 from role="reader" -> role="guest" (same uid "alice"):
+    //    MUST immediately detach sid1 from SharedView and arm FORCE_RESYNC (.security_revoked)!
+    try testing.expect(try rt.rebindSubscriptionAuth(sid1, guest));
+    try testing.expect(rt.subNeedsResync(sid1));
+    try testing.expect(rt.view_maintainer.getViewForSub(sid1) == null);
+    // Sibling Conn 2 still keeps the SharedView alive
+    try testing.expect(rt.view_maintainer.getViewForSub(sid2) != null);
+
+    // First drain delivers mandatory FORCE_RESYNC (.security_revoked) with zero deltas
+    {
+        const b1 = try rt.drainSubscriptionEvents(testing.allocator, sid1);
+        defer b1.deinit(testing.allocator);
+        try testing.expect(b1.resync != null);
+        try testing.expectEqual(ErrorCode.force_resync, b1.resync.?.code);
+        try testing.expectEqual(SubscribeResyncReason.security_revoked, b1.resync.?.reason);
+        try testing.expectEqual(@as(usize, 0), b1.view_deltas.len);
+        try testing.expectEqual(@as(usize, 0), b1.events.len);
+    }
+
+    // 3. Insert a high-score PRIVATE record (enters the old SharedView) and then delete/evict it
+    //    so the old SharedView emits a `view_exit` carrying `/orgs/acme/posts/secret-salary-42`!
+    const private_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "score", .value = .{ .int64 = 999 } },
+        .{ .key = "visibility", .value = .{ .string = "private" } },
+    });
+    defer private_doc.deinit(testing.allocator);
+
+    (try pe.mutate(.{
+        .client_id = "admin",
+        .mutation_id = "m-priv-1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/secret-salary-42"),
+        .payload = private_doc,
+    }, null)).deinit(testing.allocator);
+
+    // Evict via higher-scoring public record AND delete private record
+    const public_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "score", .value = .{ .int64 = 2000 } },
+        .{ .key = "visibility", .value = .{ .string = "public" } },
+    });
+    defer public_doc.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "admin",
+        .mutation_id = "m-pub-evict",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/pub-top"),
+        .payload = public_doc,
+    }, null)).deinit(testing.allocator);
+
+    (try pe.mutate(.{
+        .client_id = "admin",
+        .mutation_id = "m-priv-del",
+        .op = .delete,
+        .path = try Path.parse("/orgs/acme/posts/secret-salary-42"),
+    }, null)).deinit(testing.allocator);
+
+    // Authorized sibling (sid2, still role="reader") DID see enter + exit on the SharedView
+    {
+        const b2 = try rt.drainSubscriptionEvents(testing.allocator, sid2);
+        defer b2.deinit(testing.allocator);
+        try testing.expect(b2.view_deltas.len >= 2);
+        var saw_exit = false;
+        for (b2.view_deltas) |vd| {
+            if (vd.kind == .exit and std.mem.eql(u8, vd.record_path.bytes, "/orgs/acme/posts/secret-salary-42")) {
+                saw_exit = true;
+            }
+        }
+        try testing.expect(saw_exit);
+    }
+
+    // Downgraded subscriber (sid1, role="guest") MUST receive ZERO view_exit or private record paths!
+    {
+        const b1_after = try rt.drainSubscriptionEvents(testing.allocator, sid1);
+        defer b1_after.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), b1_after.view_deltas.len);
+        try testing.expectEqual(@as(usize, 0), b1_after.events.len);
+        try testing.expectEqual(@as(usize, 0), b1_after.invalidates.len);
+    }
 }
