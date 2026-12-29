@@ -5,6 +5,7 @@ const codec = @import("../codec/mod.zig");
 const partition = @import("../partition/mod.zig");
 const query = @import("../query/mod.zig");
 const security = @import("../security/mod.zig");
+const types = @import("types.zig");
 
 const Path = model.Path;
 const Value = model.Value;
@@ -301,11 +302,13 @@ pub const SharedView = struct {
     budget: CostBudget,
     limit_k: usize,
     items: std.ArrayList(RecordEnvelope) = .empty,
+    retained_bytes: usize = 0,
     last_revision: u64 = 0,
     last_ordinal: u32 = 0,
     has_last_event: bool = false,
     security_version: u64 = 1,
     subscribers: std.ArrayList(u64) = .empty,
+    tenant_refcounts: std.StringHashMapUnmanaged(usize) = .empty,
 
     fn deinit(self: *SharedView, allocator: Allocator) void {
         allocator.free(self.security_context_key);
@@ -317,6 +320,9 @@ pub const SharedView = struct {
         for (self.items.items) |r| r.deinit(allocator);
         self.items.deinit(allocator);
         self.subscribers.deinit(allocator);
+        var tit = self.tenant_refcounts.keyIterator();
+        while (tit.next()) |k| allocator.free(k.*);
+        self.tenant_refcounts.deinit(allocator);
     }
 
     fn shouldAcceptEvent(self: *const SharedView, revision: u64, ordinal: u32) bool {
@@ -370,6 +376,7 @@ pub const ViewEvalOutput = struct {
     view_id: u64,
     subscriber_ids: []const u64,
     deltas: []ViewDelta,
+    budget_exceeded: bool = false,
 
     pub fn deinit(self: ViewEvalOutput, allocator: Allocator) void {
         for (self.deltas) |d| d.deinit(allocator);
@@ -377,18 +384,51 @@ pub const ViewEvalOutput = struct {
     }
 };
 
+const SubViewBinding = struct {
+    view_id: u64,
+    tenant_key: []u8,
+};
+
+const TenantViewStats = struct {
+    retained_bytes: usize = 0,
+    view_count: usize = 0,
+};
+
+/// Estimates the decoded in-memory byte footprint of a retained `RecordEnvelope`
+/// inside `SharedView.items`, including struct headers, partition/path slices, keys,
+/// strings, bytes, references, and nested arrays/objects.
+pub fn estimateRecordEnvelopeBytes(rec: RecordEnvelope) usize {
+    return query.ref_resolver.estimateRecordBytes(rec);
+}
+
+fn estimateItemsBytes(items: []const RecordEnvelope) usize {
+    var total: usize = 0;
+    for (items) |rec| {
+        total +|= estimateRecordEnvelopeBytes(rec);
+    }
+    return total;
+}
+
 /// Maintains:
 /// - Bounded Class B sorted top-K views (`LIMIT K`) with view mutualization/sharing across
 ///   identical `(query_hash, security_context_key)` and bounded K+1 / re-scan refill.
+/// - Per-view, per-tenant, and global retained payload byte budgets on `SharedView.items`.
 /// - Class C throttled invalidation token emission (`InvalidateSignal`).
 pub const ViewMaintainer = struct {
     allocator: Allocator,
     partition_engine: *PartitionEngine,
     next_view_id: u64 = 1,
 
+    max_view_retained_bytes: usize = types.default_max_view_retained_bytes,
+    max_tenant_view_bytes: usize = types.default_max_tenant_view_bytes,
+    max_total_view_bytes: usize = types.default_max_total_view_bytes,
+
+    total_retained_bytes: usize = 0,
+    tenant_view_stats: std.StringHashMapUnmanaged(TenantViewStats) = .empty,
+
     views: std.AutoHashMapUnmanaged(u64, *SharedView) = .empty,
     by_view_key: std.StringHashMapUnmanaged(u64) = .empty,
-    sub_to_view: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    sub_to_view: std.AutoHashMapUnmanaged(u64, SubViewBinding) = .empty,
 
     class_c_subs: std.AutoHashMapUnmanaged(u64, *ClassCSub) = .empty,
     pending_class_c_subs: std.AutoHashMapUnmanaged(u64, void) = .empty,
@@ -412,7 +452,14 @@ pub const ViewMaintainer = struct {
         while (kit.next()) |k| self.allocator.free(k.*);
         self.by_view_key.deinit(self.allocator);
 
+        var sit = self.sub_to_view.valueIterator();
+        while (sit.next()) |binding| self.allocator.free(binding.tenant_key);
         self.sub_to_view.deinit(self.allocator);
+
+        var tit = self.tenant_view_stats.keyIterator();
+        while (tit.next()) |k| self.allocator.free(k.*);
+        self.tenant_view_stats.deinit(self.allocator);
+        self.total_retained_bytes = 0;
 
         var cit = self.class_c_subs.valueIterator();
         while (cit.next()) |cp| {
@@ -427,9 +474,66 @@ pub const ViewMaintainer = struct {
         return self.views.count();
     }
 
+    pub fn totalRetainedBytes(self: *const ViewMaintainer) usize {
+        return self.total_retained_bytes;
+    }
+
+    pub fn tenantRetainedBytes(self: *const ViewMaintainer, tenant_key: []const u8) usize {
+        const st = self.tenant_view_stats.get(tenant_key) orelse return 0;
+        return st.retained_bytes;
+    }
+
     pub fn getViewForSub(self: *const ViewMaintainer, sub_id: u64) ?*SharedView {
-        const vid = self.sub_to_view.get(sub_id) orelse return null;
-        return self.views.get(vid);
+        const binding = self.sub_to_view.get(sub_id) orelse return null;
+        return self.views.get(binding.view_id);
+    }
+
+    /// Checks whether moving `sub_ids` (any Class B subs on a rebinding connection) to
+    /// `new_tenant_key` fits within `max_tenant_view_bytes`.
+    pub fn canRebindSubsTenant(
+        self: *const ViewMaintainer,
+        sub_ids: []const u64,
+        new_tenant_key: []const u8,
+    ) Allocator.Error!bool {
+        if (self.max_tenant_view_bytes == 0 or sub_ids.len == 0) return true;
+        var seen_views: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen_views.deinit(self.allocator);
+
+        var extra_bytes: usize = 0;
+        for (sub_ids) |sid| {
+            const binding = self.sub_to_view.get(sid) orelse continue;
+            if (std.mem.eql(u8, binding.tenant_key, new_tenant_key)) continue;
+            const gop = try seen_views.getOrPut(self.allocator, binding.view_id);
+            if (gop.found_existing) continue;
+            const view = self.views.get(binding.view_id) orelse continue;
+            if (!view.tenant_refcounts.contains(new_tenant_key)) {
+                extra_bytes +|= view.retained_bytes;
+            }
+        }
+        return (self.tenantRetainedBytes(new_tenant_key) +| extra_bytes) <= self.max_tenant_view_bytes;
+    }
+
+    /// Transfers tenant view-memory accounting for all Class B subscriptions in `sub_ids`
+    /// to `new_tenant_key` after `canRebindSubsTenant` succeeds.
+    pub fn rebindSubsTenant(
+        self: *ViewMaintainer,
+        sub_ids: []const u64,
+        new_tenant_key: []const u8,
+    ) Allocator.Error!void {
+        for (sub_ids) |sid| {
+            const binding = self.sub_to_view.getPtr(sid) orelse continue;
+            if (std.mem.eql(u8, binding.tenant_key, new_tenant_key)) continue;
+            const view = self.views.get(binding.view_id) orelse continue;
+
+            const new_t_dup = try self.allocator.dupe(u8, new_tenant_key);
+            errdefer self.allocator.free(new_t_dup);
+            try self.addTenantRefToView(view, new_tenant_key);
+
+            const old_t = binding.tenant_key;
+            self.removeTenantRefFromView(view, old_t);
+            self.allocator.free(old_t);
+            binding.tenant_key = new_t_dup;
+        }
     }
 
     /// Updates `view.auth`'s effective expiration timestamp on a valid non-ephemeral JWT
@@ -457,9 +561,11 @@ pub const ViewMaintainer = struct {
 
     /// Attaches a Class B subscription to an existing mutualized view (if `query_hash` +
     /// `security_context_key` match) or creates a new bounded top-K view from `Executor`.
+    /// Enforces per-view, per-tenant (`tenant_key`), and global retained payload byte budgets.
     pub fn attachClassB(
         self: *ViewMaintainer,
         sub_id: u64,
+        tenant_key: []const u8,
         partition_id: []const u8,
         ast: QueryAst,
         auth: ?AuthContext,
@@ -475,6 +581,33 @@ pub const ViewMaintainer = struct {
 
         if (self.by_view_key.get(composite_key)) |vid| {
             const view = self.views.get(vid).?;
+            if (view.security_version < cur_sec_ver) {
+                const deltas = try self.refreshViewFromStorage(self.allocator, view, cur_sec_ver);
+                for (deltas) |d| d.deinit(self.allocator);
+                self.allocator.free(deltas);
+            }
+            if (!self.canAttachTenantToExistingView(view, tenant_key)) {
+                return error.ViewMemoryBudgetExceeded;
+            }
+            const snap_items = try cloneProjectedItems(self.allocator, view.items.items, view.spec.projection);
+            errdefer {
+                for (snap_items) |r| r.deinit(self.allocator);
+                self.allocator.free(snap_items);
+            }
+            const sub_tenant_dup = try self.allocator.dupe(u8, tenant_key);
+            errdefer self.allocator.free(sub_tenant_dup);
+
+            try self.addTenantRefToView(view, tenant_key);
+            errdefer self.removeTenantRefFromView(view, tenant_key);
+
+            try view.subscribers.append(self.allocator, sub_id);
+            errdefer _ = view.subscribers.pop();
+
+            try self.sub_to_view.put(self.allocator, sub_id, .{
+                .view_id = vid,
+                .tenant_key = sub_tenant_dup,
+            });
+
             if (auth) |a| {
                 if (view.auth) |*va| {
                     if (a.effectiveExpSec()) |ne| {
@@ -484,15 +617,7 @@ pub const ViewMaintainer = struct {
                     }
                 }
             }
-            if (view.security_version < cur_sec_ver) {
-                const deltas = try self.refreshViewFromStorage(self.allocator, view, cur_sec_ver);
-                for (deltas) |d| d.deinit(self.allocator);
-                self.allocator.free(deltas);
-            }
-            try view.subscribers.append(self.allocator, sub_id);
-            try self.sub_to_view.put(self.allocator, sub_id, vid);
 
-            const snap_items = try cloneProjectedItems(self.allocator, view.items.items, view.spec.projection);
             return .{
                 .view_id = vid,
                 .snapshot_items = snap_items,
@@ -562,6 +687,11 @@ pub const ViewMaintainer = struct {
                         };
                     },
                     .ok => |res| {
+                        const initial_bytes = estimateItemsBytes(res.items);
+                        if (!self.canAdmitNewView(tenant_key, initial_bytes)) {
+                            return error.ViewMemoryBudgetExceeded;
+                        }
+
                         const vid = self.next_view_id;
                         self.next_view_id += 1;
 
@@ -590,6 +720,18 @@ pub const ViewMaintainer = struct {
                         errdefer subs_list.deinit(self.allocator);
                         try subs_list.append(self.allocator, sub_id);
 
+                        const snap_items = try cloneProjectedItems(self.allocator, items_list.items, spec.projection);
+                        errdefer {
+                            for (snap_items) |r| r.deinit(self.allocator);
+                            self.allocator.free(snap_items);
+                        }
+
+                        const sub_tenant_dup = try self.allocator.dupe(u8, tenant_key);
+                        errdefer self.allocator.free(sub_tenant_dup);
+
+                        const ckey_dup = try self.allocator.dupe(u8, composite_key);
+                        errdefer self.allocator.free(ckey_dup);
+
                         view.* = .{
                             .view_id = vid,
                             .query_hash = qhash,
@@ -601,13 +743,30 @@ pub const ViewMaintainer = struct {
                             .budget = budget,
                             .limit_k = lim_k,
                             .items = items_list,
+                            .retained_bytes = initial_bytes,
                             .last_revision = res.snapshot_revision,
                             .last_ordinal = std.math.maxInt(u32),
                             .has_last_event = res.snapshot_revision > 0,
                             .security_version = cur_sec_ver,
                             .subscribers = subs_list,
                         };
-                        // spec ownership moved into view
+
+                        try self.addTenantRefToView(view, tenant_key);
+                        errdefer self.removeTenantRefFromView(view, tenant_key);
+
+                        try self.views.put(self.allocator, vid, view);
+                        errdefer _ = self.views.remove(vid);
+
+                        try self.by_view_key.put(self.allocator, ckey_dup, vid);
+                        errdefer _ = self.by_view_key.remove(ckey_dup);
+
+                        try self.sub_to_view.put(self.allocator, sub_id, .{
+                            .view_id = vid,
+                            .tenant_key = sub_tenant_dup,
+                        });
+
+                        // No more fallible operations: commit ownership transfer & global bytes.
+                        self.total_retained_bytes += initial_bytes;
                         spec = .{
                             .collection_path = Path.root,
                             .filters = &.{},
@@ -624,17 +783,6 @@ pub const ViewMaintainer = struct {
                             .include_refs = &.{},
                         };
 
-                        try self.views.put(self.allocator, vid, view);
-                        errdefer _ = self.views.remove(vid);
-
-                        const ckey_dup = try self.allocator.dupe(u8, composite_key);
-                        errdefer self.allocator.free(ckey_dup);
-                        try self.by_view_key.put(self.allocator, ckey_dup, vid);
-                        errdefer if (self.by_view_key.fetchRemove(composite_key)) |rem| self.allocator.free(rem.key);
-
-                        try self.sub_to_view.put(self.allocator, sub_id, vid);
-
-                        const snap_items = try cloneProjectedItems(self.allocator, view.items.items, view.spec.projection);
                         return .{
                             .view_id = vid,
                             .snapshot_items = snap_items,
@@ -649,7 +797,10 @@ pub const ViewMaintainer = struct {
 
     pub fn detachClassB(self: *ViewMaintainer, sub_id: u64) bool {
         const kv = self.sub_to_view.fetchRemove(sub_id) orelse return false;
-        const vid = kv.value;
+        const vid = kv.value.view_id;
+        const tenant_key = kv.value.tenant_key;
+        defer self.allocator.free(tenant_key);
+
         const view = self.views.get(vid) orelse return true;
 
         for (view.subscribers.items, 0..) |sid, i| {
@@ -658,8 +809,11 @@ pub const ViewMaintainer = struct {
                 break;
             }
         }
+        self.removeTenantRefFromView(view, tenant_key);
 
         if (view.subscribers.items.len == 0) {
+            self.total_retained_bytes -|= view.retained_bytes;
+            view.retained_bytes = 0;
             if (buildCompositeViewKey(self.allocator, view.query_hash, view.security_context_key)) |ckey| {
                 defer self.allocator.free(ckey);
                 if (self.by_view_key.fetchRemove(ckey)) |rem| {
@@ -682,12 +836,21 @@ pub const ViewMaintainer = struct {
         sub_id: u64,
         ev: ChangeEvent,
     ) anyerror!?ViewEvalOutput {
-        const vid = self.sub_to_view.get(sub_id) orelse return null;
+        const binding = self.sub_to_view.get(sub_id) orelse return null;
+        const vid = binding.view_id;
         const view = self.views.get(vid) orelse return null;
 
         if (!std.mem.eql(u8, view.partition_id, ev.partition_id)) return null;
         if (!view.shouldAcceptEvent(ev.revision, ev.ordinal)) return null;
+        const prev_last_rev = view.last_revision;
+        const prev_last_ord = view.last_ordinal;
+        const prev_has_last = view.has_last_event;
         view.markEventSeen(ev.revision, ev.ordinal);
+        errdefer {
+            view.last_revision = prev_last_rev;
+            view.last_ordinal = prev_last_ord;
+            view.has_last_event = prev_has_last;
+        }
 
         const cur_sec_ver = self.partition_engine.currentSecurityVersion();
         view.security_version = cur_sec_ver;
@@ -716,11 +879,19 @@ pub const ViewMaintainer = struct {
                 .deleted = false,
                 .payload = try ev.after_or_delta.clone(self.allocator),
             };
-            errdefer new_rec.deinit(self.allocator);
+            var new_rec_owned = true;
+            errdefer if (new_rec_owned) new_rec.deinit(self.allocator);
+            const new_rec_bytes = estimateRecordEnvelopeBytes(new_rec);
 
             if (view.items.items.len < view.limit_k) {
+                const next_bytes = view.retained_bytes +| new_rec_bytes;
+                if (!self.canResizeView(view, next_bytes)) {
+                    return error.ViewMemoryBudgetExceeded;
+                }
                 const pos = findInsertPos(view.items.items, new_rec, view.eff_order_by);
                 try view.items.insert(self.allocator, pos, new_rec);
+                new_rec_owned = false;
+                self.applyViewRetainedBytes(view, next_bytes);
                 const proj_rec = try cloneWithProjection(allocator, new_rec, view.spec.projection);
                 errdefer proj_rec.deinit(allocator);
                 const full_p: ?Value = if (view.spec.projection.len > 0) try new_rec.payload.clone(allocator) else null;
@@ -737,8 +908,14 @@ pub const ViewMaintainer = struct {
                 const last_idx = view.items.items.len - 1;
                 const last_rec = view.items.items[last_idx];
                 if (compareRecords(new_rec, last_rec, view.eff_order_by) == .lt) {
+                    const evicted_bytes = estimateRecordEnvelopeBytes(last_rec);
+                    const next_bytes = (view.retained_bytes -| evicted_bytes) +| new_rec_bytes;
+                    if (!self.canResizeView(view, next_bytes)) {
+                        return error.ViewMemoryBudgetExceeded;
+                    }
                     // Evict worst item and insert new_rec
                     const evicted = view.items.orderedRemove(last_idx);
+                    self.applyViewRetainedBytes(view, view.retained_bytes -| evicted_bytes);
                     try deltas.append(allocator, .{
                         .kind = .exit,
                         .record_path = try evicted.path.clone(allocator),
@@ -750,6 +927,8 @@ pub const ViewMaintainer = struct {
 
                     const pos = findInsertPos(view.items.items, new_rec, view.eff_order_by);
                     try view.items.insert(self.allocator, pos, new_rec);
+                    new_rec_owned = false;
+                    self.applyViewRetainedBytes(view, view.retained_bytes +| new_rec_bytes);
                     const proj_rec = try cloneWithProjection(allocator, new_rec, view.spec.projection);
                     errdefer proj_rec.deinit(allocator);
                     const full_p: ?Value = if (view.spec.projection.len > 0) try new_rec.payload.clone(allocator) else null;
@@ -764,6 +943,7 @@ pub const ViewMaintainer = struct {
                     });
                 } else {
                     new_rec.deinit(self.allocator);
+                    new_rec_owned = false;
                     return null;
                 }
             }
@@ -780,6 +960,8 @@ pub const ViewMaintainer = struct {
             const idx = old_idx.?;
             const was_full = (view.items.items.len == view.limit_k and view.limit_k > 0);
             const removed = view.items.orderedRemove(idx);
+            const removed_bytes = estimateRecordEnvelopeBytes(removed);
+            self.applyViewRetainedBytes(view, view.retained_bytes -| removed_bytes);
             try deltas.append(allocator, .{
                 .kind = .exit,
                 .record_path = try removed.path.clone(allocator),
@@ -797,9 +979,15 @@ pub const ViewMaintainer = struct {
                     defer if (!transferred) owned_refill.deinit(self.allocator);
 
                     if (findRecordIndex(view.items.items, owned_refill.path) == null) {
+                        const refill_bytes = estimateRecordEnvelopeBytes(owned_refill);
+                        const next_bytes = view.retained_bytes +| refill_bytes;
+                        if (!self.canResizeView(view, next_bytes)) {
+                            return error.ViewMemoryBudgetExceeded;
+                        }
                         const pos = findInsertPos(view.items.items, owned_refill, view.eff_order_by);
                         try view.items.insert(self.allocator, pos, owned_refill);
                         transferred = true;
+                        self.applyViewRetainedBytes(view, next_bytes);
                         const proj_rec = try cloneWithProjection(allocator, owned_refill, view.spec.projection);
                         errdefer proj_rec.deinit(allocator);
                         const full_p: ?Value = if (view.spec.projection.len > 0) try owned_refill.payload.clone(allocator) else null;
@@ -836,6 +1024,8 @@ pub const ViewMaintainer = struct {
             .deleted = false,
             .payload = try ev.after_or_delta.clone(self.allocator),
         };
+        var new_rec_owned = true;
+        errdefer if (new_rec_owned) new_rec.deinit(self.allocator);
 
         const rank_ord = compareRecords(old_rec, new_rec, view.eff_order_by);
         const worsened = (rank_ord == .lt);
@@ -844,6 +1034,7 @@ pub const ViewMaintainer = struct {
             // Item's sort key worsened while view was full: a (K+1)-th item in storage might outrank it.
             // Bounded re-scan of top-K via Executor reconciles exact top-K.
             new_rec.deinit(self.allocator);
+            new_rec_owned = false;
             const rec_deltas = try self.reconcileViewWithRescan(allocator, view, ev.revision, ev.ordinal);
             for (rec_deltas) |d| try deltas.append(allocator, d);
             allocator.free(rec_deltas);
@@ -859,11 +1050,20 @@ pub const ViewMaintainer = struct {
         }
 
         // Update in place and re-sort
+        const old_bytes = estimateRecordEnvelopeBytes(old_rec);
+        const new_bytes = estimateRecordEnvelopeBytes(new_rec);
+        const next_bytes = (view.retained_bytes -| old_bytes) +| new_bytes;
+        if (!self.canResizeView(view, next_bytes)) {
+            return error.ViewMemoryBudgetExceeded;
+        }
         const prev = view.items.orderedRemove(idx);
+        self.applyViewRetainedBytes(view, view.retained_bytes -| old_bytes);
         prev.deinit(self.allocator);
 
         const new_pos = findInsertPos(view.items.items, new_rec, view.eff_order_by);
         try view.items.insert(self.allocator, new_pos, new_rec);
+        new_rec_owned = false;
+        self.applyViewRetainedBytes(view, view.retained_bytes +| new_bytes);
         const proj_rec = try cloneWithProjection(allocator, new_rec, view.spec.projection);
         errdefer proj_rec.deinit(allocator);
         const full_p: ?Value = if (view.spec.projection.len > 0) try new_rec.payload.clone(allocator) else null;
@@ -902,7 +1102,21 @@ pub const ViewMaintainer = struct {
         while (vit.next()) |vp| {
             const view = vp.*;
             if (view.security_version >= new_security_version) continue;
-            const deltas = try self.refreshViewFromStorage(allocator, view, new_security_version);
+            const deltas = self.refreshViewFromStorage(allocator, view, new_security_version) catch |err| switch (err) {
+                error.ViewMemoryBudgetExceeded => {
+                    for (view.items.items) |r| r.deinit(self.allocator);
+                    view.items.clearRetainingCapacity();
+                    self.applyViewRetainedBytes(view, 0);
+                    try out.append(allocator, .{
+                        .view_id = view.view_id,
+                        .subscriber_ids = view.subscribers.items,
+                        .deltas = try allocator.alloc(ViewDelta, 0),
+                        .budget_exceeded = true,
+                    });
+                    continue;
+                },
+                else => return err,
+            };
             if (deltas.len > 0) {
                 try out.append(allocator, .{
                     .view_id = view.view_id,
@@ -1070,6 +1284,113 @@ pub const ViewMaintainer = struct {
 
     // --- Internal Helpers ---
 
+    fn canAdmitNewView(self: *const ViewMaintainer, tenant_key: []const u8, view_bytes: usize) bool {
+        if (self.max_view_retained_bytes > 0 and view_bytes > self.max_view_retained_bytes) return false;
+        if (self.max_total_view_bytes > 0 and (self.total_retained_bytes +| view_bytes) > self.max_total_view_bytes) return false;
+        if (self.max_tenant_view_bytes > 0) {
+            if ((self.tenantRetainedBytes(tenant_key) +| view_bytes) > self.max_tenant_view_bytes) return false;
+        }
+        return true;
+    }
+
+    fn canAttachTenantToExistingView(self: *const ViewMaintainer, view: *const SharedView, tenant_key: []const u8) bool {
+        if (view.tenant_refcounts.contains(tenant_key)) return true;
+        if (self.max_tenant_view_bytes > 0) {
+            if ((self.tenantRetainedBytes(tenant_key) +| view.retained_bytes) > self.max_tenant_view_bytes) return false;
+        }
+        return true;
+    }
+
+    fn canResizeView(self: *const ViewMaintainer, view: *const SharedView, new_bytes: usize) bool {
+        if (new_bytes <= view.retained_bytes) return true;
+        const growth = new_bytes - view.retained_bytes;
+        if (self.max_view_retained_bytes > 0 and new_bytes > self.max_view_retained_bytes) return false;
+        if (self.max_total_view_bytes > 0 and (self.total_retained_bytes +| growth) > self.max_total_view_bytes) return false;
+        if (self.max_tenant_view_bytes > 0) {
+            var tit = view.tenant_refcounts.keyIterator();
+            while (tit.next()) |tkey_ptr| {
+                if ((self.tenantRetainedBytes(tkey_ptr.*) +| growth) > self.max_tenant_view_bytes) return false;
+            }
+        }
+        return true;
+    }
+
+    fn applyViewRetainedBytes(self: *ViewMaintainer, view: *SharedView, new_bytes: usize) void {
+        const old_bytes = view.retained_bytes;
+        if (new_bytes == old_bytes) return;
+        if (new_bytes > old_bytes) {
+            const growth = new_bytes - old_bytes;
+            self.total_retained_bytes += growth;
+            var tit = view.tenant_refcounts.keyIterator();
+            while (tit.next()) |tkey_ptr| {
+                if (self.tenant_view_stats.getPtr(tkey_ptr.*)) |st| {
+                    st.retained_bytes += growth;
+                }
+            }
+        } else {
+            const shrink = old_bytes - new_bytes;
+            self.total_retained_bytes -|= shrink;
+            var tit = view.tenant_refcounts.keyIterator();
+            while (tit.next()) |tkey_ptr| {
+                if (self.tenant_view_stats.getPtr(tkey_ptr.*)) |st| {
+                    st.retained_bytes -|= shrink;
+                }
+            }
+        }
+        view.retained_bytes = new_bytes;
+    }
+
+    fn getOrCreateTenantStats(self: *ViewMaintainer, tenant_key: []const u8) Allocator.Error!*TenantViewStats {
+        if (self.tenant_view_stats.getPtr(tenant_key)) |st| return st;
+        const tkey_dup = try self.allocator.dupe(u8, tenant_key);
+        errdefer self.allocator.free(tkey_dup);
+        try self.tenant_view_stats.put(self.allocator, tkey_dup, .{});
+        return self.tenant_view_stats.getPtr(tkey_dup).?;
+    }
+
+    fn pruneTenantStatsIfEmpty(self: *ViewMaintainer, tenant_key: []const u8) void {
+        const st = self.tenant_view_stats.get(tenant_key) orelse return;
+        if (st.view_count == 0 and st.retained_bytes == 0) {
+            if (self.tenant_view_stats.fetchRemove(tenant_key)) |rem| {
+                self.allocator.free(rem.key);
+            }
+        }
+    }
+
+    fn addTenantRefToView(self: *ViewMaintainer, view: *SharedView, tenant_key: []const u8) Allocator.Error!void {
+        if (view.tenant_refcounts.getPtr(tenant_key)) |rc| {
+            rc.* += 1;
+            return;
+        }
+        const stats_ptr = try self.getOrCreateTenantStats(tenant_key);
+        errdefer self.pruneTenantStatsIfEmpty(tenant_key);
+
+        const vkey_dup = try self.allocator.dupe(u8, tenant_key);
+        errdefer self.allocator.free(vkey_dup);
+        try view.tenant_refcounts.put(self.allocator, vkey_dup, 1);
+
+        stats_ptr.view_count += 1;
+        stats_ptr.retained_bytes += view.retained_bytes;
+    }
+
+    fn removeTenantRefFromView(self: *ViewMaintainer, view: *SharedView, tenant_key: []const u8) void {
+        const rc = view.tenant_refcounts.getPtr(tenant_key) orelse return;
+        if (rc.* > 1) {
+            rc.* -= 1;
+            return;
+        }
+        if (view.tenant_refcounts.fetchRemove(tenant_key)) |rem| {
+            self.allocator.free(rem.key);
+        }
+        if (self.tenant_view_stats.getPtr(tenant_key)) |st| {
+            st.retained_bytes -|= view.retained_bytes;
+            st.view_count -|= 1;
+            if (st.view_count == 0) {
+                self.pruneTenantStatsIfEmpty(tenant_key);
+            }
+        }
+    }
+
     fn fetchNextKPlusOne(self: *ViewMaintainer, view: *SharedView) anyerror!?RecordEnvelope {
         if (self.isViewAuthExpired(view)) return null;
         const epoch = self.partition_engine.databaseEpoch();
@@ -1205,6 +1526,7 @@ pub const ViewMaintainer = struct {
         if (self.isViewAuthExpired(view)) {
             for (view.items.items) |r| r.deinit(self.allocator);
             view.items.clearRetainingCapacity();
+            self.applyViewRetainedBytes(view, 0);
             return try allocator.alloc(ViewDelta, 0);
         }
         const ast = view.spec.asFullQueryAst(null, null);
@@ -1214,16 +1536,22 @@ pub const ViewMaintainer = struct {
             if (out.err.code == .permission_denied) {
                 for (view.items.items) |r| r.deinit(self.allocator);
                 view.items.clearRetainingCapacity();
+                self.applyViewRetainedBytes(view, 0);
             }
             return try allocator.alloc(ViewDelta, 0);
         }
         if (out.ok.explain.plan_kind == .short_circuit_denied) {
             for (view.items.items) |r| r.deinit(self.allocator);
             view.items.clearRetainingCapacity();
+            self.applyViewRetainedBytes(view, 0);
             return try allocator.alloc(ViewDelta, 0);
         }
 
         const new_items = out.ok.items;
+        const new_view_bytes = estimateItemsBytes(new_items);
+        if (!self.canResizeView(view, new_view_bytes)) {
+            return error.ViewMemoryBudgetExceeded;
+        }
         var deltas: std.ArrayList(ViewDelta) = .empty;
         errdefer {
             for (deltas.items) |d| d.deinit(allocator);
@@ -1292,6 +1620,7 @@ pub const ViewMaintainer = struct {
         for (view.items.items) |r| r.deinit(self.allocator);
         view.items.deinit(self.allocator);
         view.items = replacement;
+        self.applyViewRetainedBytes(view, new_view_bytes);
 
         return deltas.toOwnedSlice(allocator);
     }
@@ -1755,9 +2084,9 @@ test "ViewMaintainer mutualization, top-K enter/exit, K+1 refill on delete & ran
     };
 
     // Sub 1 and Sub 2 share the exact same mutualized view!
-    const att1 = try vm.attachClassB(101, "acme", q, null, .{});
+    const att1 = try vm.attachClassB(101, "acme", "acme", q, null, .{});
     defer att1.deinit(testing.allocator);
-    const att2 = try vm.attachClassB(102, "acme", q, null, .{});
+    const att2 = try vm.attachClassB(102, "acme", "acme", q, null, .{});
     defer att2.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), vm.sharedViewCount());
     try testing.expectEqual(att1.view_id, att2.view_id);
@@ -1827,6 +2156,8 @@ test "ViewMaintainer mutualization, top-K enter/exit, K+1 refill on delete & ran
     try testing.expectEqual(@as(usize, 1), vm.sharedViewCount());
     try testing.expect(vm.detachClassB(102));
     try testing.expectEqual(@as(usize, 0), vm.sharedViewCount());
+    try testing.expectEqual(@as(usize, 0), vm.totalRetainedBytes());
+    try testing.expectEqual(@as(usize, 0), vm.tenantRetainedBytes("acme"));
 }
 
 test "ViewMaintainer K+1 refill with projection, include_refs, and implicit index order" {
@@ -1905,7 +2236,7 @@ test "ViewMaintainer K+1 refill with projection, include_refs, and implicit inde
         .include_refs = &.{"author"},
     };
 
-    const att = try vm.attachClassB(301, "acme", q_ordered, null, .{});
+    const att = try vm.attachClassB(301, "acme", "acme", q_ordered, null, .{});
     defer att.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 2), att.snapshot_items.len);
     try testing.expectEqualStrings("/orgs/acme/posts/p3", att.snapshot_items[0].path.bytes);
@@ -1920,7 +2251,7 @@ test "ViewMaintainer K+1 refill with projection, include_refs, and implicit inde
         .limit = 2,
         .projection = &.{"title"},
     };
-    const att_imp = try vm.attachClassB(302, "acme", q_implicit, null, .{});
+    const att_imp = try vm.attachClassB(302, "acme", "acme", q_implicit, null, .{});
     defer att_imp.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 2), att_imp.snapshot_items.len);
     try testing.expectEqualStrings("/orgs/acme/posts/p1", att_imp.snapshot_items[0].path.bytes);

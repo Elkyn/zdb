@@ -1417,6 +1417,7 @@ pub const PartitionEngine = struct {
             base_revision,
             null,
         );
+        var receipt_expired = false;
         switch (rcheck) {
             .hit => |receipt| {
                 if (receipt.request_hash) |stored_hash| {
@@ -1427,7 +1428,10 @@ pub const PartitionEngine = struct {
                 }
                 return .{ .ok = receipt };
             },
-            .expired => return .{ .err = .receipt_expired },
+            .expired => {
+                if (auth == null) return .{ .err = .receipt_expired };
+                receipt_expired = true;
+            },
             .miss => {},
         }
 
@@ -1441,6 +1445,12 @@ pub const PartitionEngine = struct {
         // Include exact prefix_path if it is a live boundary record
         if (try self.getEnvelopeDirect(part_id, prefix_path, null)) |rec| {
             if (!rec.deleted) {
+                if (auth) |ctx| {
+                    if (!self.rls.canDelete(rec.path, ctx, rec.payload, self.membership)) {
+                        rec.deinit(self.allocator);
+                        return .{ .err = .permission_denied };
+                    }
+                }
                 try targets.append(self.allocator, rec);
             } else {
                 rec.deinit(self.allocator);
@@ -1464,6 +1474,12 @@ pub const PartitionEngine = struct {
                 rec.deinit(self.allocator);
                 continue;
             }
+            if (auth) |ctx| {
+                if (!self.rls.canDelete(rec.path, ctx, rec.payload, self.membership)) {
+                    rec.deinit(self.allocator);
+                    return .{ .err = .permission_denied };
+                }
+            }
             if (targets.items.len >= self.record_config.max_sync_delete_records) {
                 rec.deinit(self.allocator);
                 return .{ .err = .batch_limit_exceeded };
@@ -1472,11 +1488,12 @@ pub const PartitionEngine = struct {
         }
 
         if (auth) |ctx| {
-            for (targets.items) |rec| {
-                if (!self.rls.canDelete(rec.path, ctx, rec.payload, self.membership)) {
-                    return .{ .err = .permission_denied };
-                }
+            if (targets.items.len == 0 and !self.canDeleteEmptySubtree(prefix_path, ctx)) {
+                return .{ .err = .permission_denied };
             }
+        }
+        if (receipt_expired) {
+            return .{ .err = .receipt_expired };
         }
 
         const new_rev = try self.nextRevision(part_id, null);
@@ -1796,6 +1813,25 @@ pub const PartitionEngine = struct {
         return self.rls.canGet(boundary_path, ctx, null, self.membership);
     }
 
+    fn canDeleteEmptySubtree(self: *const PartitionEngine, prefix_path: Path, ctx: AuthContext) bool {
+        if (self.rls.canDelete(prefix_path, ctx, null, self.membership)) return true;
+        // If `prefix_path` is a collection prefix (e.g. `/orgs/acme/posts`), authorize against a
+        // synthetic child record path (`/orgs/acme/posts/_`) with `old_record = null` so rules
+        // relying solely on path/auth/membership (e.g. `isMember($orgId)`) succeed while rules
+        // requiring an existing record (e.g. `record.owner == auth.uid`) fail closed.
+        if (self.rls.findPolicyForPath(prefix_path) == null and prefix_path.bytes.len > 1) {
+            const buf = self.allocator.alloc(u8, prefix_path.bytes.len + 2) catch return false;
+            defer self.allocator.free(buf);
+            @memcpy(buf[0..prefix_path.bytes.len], prefix_path.bytes);
+            buf[prefix_path.bytes.len] = '/';
+            buf[prefix_path.bytes.len + 1] = '_';
+            if (Path.parse(buf)) |child_path| {
+                if (self.rls.canDelete(child_path, ctx, null, self.membership)) return true;
+            } else |_| {}
+        }
+        return false;
+    }
+
     fn precheckTxWriteOpsRls(
         self: *const PartitionEngine,
         tx: model.TxPayload,
@@ -1886,6 +1922,7 @@ pub const PartitionEngine = struct {
                     @intCast(idx),
                     auth,
                     null,
+                    false,
                 );
                 switch (step) {
                     .err => |code| switch (code) {
@@ -1990,7 +2027,10 @@ pub const PartitionEngine = struct {
         const rcpt_client_id = Receipts.scopedClientId(&scoped_cid_buf, env.client_id, auth);
         const req_hash = Receipts.computeMutationHash(env);
 
-        // 1. Idempotency receipt & GC floor check (principal-scoped + legacy upgrade fallback + request fingerprint verified)
+        // 1. Idempotency receipt & GC floor check (principal-scoped + legacy upgrade fallback + request fingerprint verified).
+        // When `auth != null`, defer `.expired` until AFTER write RLS succeeds in `applySingleOp`
+        // so unauthorized callers can never binary-search a partition's `gc_floor` via `receipt_expired`
+        // vs `permission_denied` (CWE-209/CWE-863).
         const rcheck = try Receipts.checkIdempotencyOrExpiredScoped(
             self.allocator,
             self.lsm,
@@ -2001,6 +2041,7 @@ pub const PartitionEngine = struct {
             env.base_revision,
             null,
         );
+        var receipt_expired = false;
         switch (rcheck) {
             .hit => |receipt| {
                 if (receipt.request_hash) |stored_hash| {
@@ -2011,7 +2052,10 @@ pub const PartitionEngine = struct {
                 }
                 return .{ .ok = receipt };
             },
-            .expired => return .{ .err = .receipt_expired },
+            .expired => {
+                if (auth == null) return .{ .err = .receipt_expired };
+                receipt_expired = true;
+            },
             .miss => {},
         }
 
@@ -2054,6 +2098,7 @@ pub const PartitionEngine = struct {
             0,
             auth,
             exact_schema_version,
+            receipt_expired,
         );
 
         switch (step) {
@@ -2106,7 +2151,9 @@ pub const PartitionEngine = struct {
         const rcpt_client_id = Receipts.scopedClientId(&scoped_cid_buf, env.client_id, auth);
         const req_hash = Receipts.computeMutationHash(env);
 
-        // 1. Idempotency & GC floor (principal-scoped + legacy upgrade fallback + request fingerprint verified)
+        // 1. Idempotency & GC floor (principal-scoped + legacy upgrade fallback + request fingerprint verified).
+        // When `auth != null`, defer `.expired` until AFTER full write + OCC RLS authorization so
+        // unauthorized callers can never probe `gc_floor` via `receipt_expired` vs `permission_denied`.
         const rcheck = try Receipts.checkIdempotencyOrExpiredScoped(
             self.allocator,
             self.lsm,
@@ -2117,6 +2164,7 @@ pub const PartitionEngine = struct {
             env.base_revision,
             null,
         );
+        var receipt_expired = false;
         switch (rcheck) {
             .hit => |receipt| {
                 if (receipt.request_hash) |stored_hash| {
@@ -2127,7 +2175,10 @@ pub const PartitionEngine = struct {
                 }
                 return .{ .ok = receipt };
             },
-            .expired => return .{ .err = .receipt_expired },
+            .expired => {
+                if (auth == null) return .{ .err = .receipt_expired };
+                receipt_expired = true;
+            },
             .miss => {},
         }
 
@@ -2196,11 +2247,16 @@ pub const PartitionEngine = struct {
                 @intCast(idx),
                 auth,
                 exact_schema_version,
+                false,
             );
             switch (step) {
                 .err => |code| return .{ .err = code },
                 .ok => |gen| last_gen = gen,
             }
+        }
+
+        if (receipt_expired) {
+            return .{ .err = .receipt_expired };
         }
 
         const receipt = MutationReceipt{
@@ -2253,6 +2309,7 @@ pub const PartitionEngine = struct {
         ordinal: u32,
         auth: ?AuthContext,
         exact_schema_version: ?u64,
+        return_receipt_expired_after_rls: bool,
     ) anyerror!StepResult {
         var resolved_owned: ?ResolvedBoundary = null;
         defer if (resolved_owned) |r| r.deinit(self.allocator);
@@ -2506,6 +2563,12 @@ pub const PartitionEngine = struct {
                 payload_owned = false;
                 return .{ .err = .permission_denied };
             }
+        }
+
+        if (return_receipt_expired_after_rls) {
+            new_payload.deinit(self.allocator);
+            payload_owned = false;
+            return .{ .err = .receipt_expired };
         }
 
         // Enforce payload depth limit, size limit, schemas, and bounded array indexing

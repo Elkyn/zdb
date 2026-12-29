@@ -21,3 +21,6 @@ pub const max_replay_scanned_keys: usize = 8192;
 pub const max_snapshot_scanned_keys: usize = 4096;
 pub const max_snapshot_records: usize = 1024;
 pub const max_snapshot_bytes: usize = 4 * 1024 * 1024;
+pub const default_max_view_retained_bytes: usize = 4 * 1024 * 1024;
+pub const default_max_tenant_view_bytes: usize = 16 * 1024 * 1024;
+pub const default_max_total_view_bytes: usize = 128 * 1024 * 1024;

@@ -1364,3 +1364,341 @@ test "security: write-only and immutable-field increment mutations return unifor
         try testing.expectEqual(init_balance, a_val.int64);
     }
 }
+
+test "security: unauthorized mutation/tx/deleteSubtree never leaks gc_floor via receipt_expired" {
+    var sim_clk = io.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    const clk = sim_clk.clock();
+    var rng = io.Rng.init(20260401);
+    var sim_io = io.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clk, "sec_gc_floor_oracle", .{});
+    defer lsm.close();
+
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    try boundaries.addRule("/orgs/$orgId/private/$docId", "orgId", false, null, 0);
+    var schemas = SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+
+    var tracker = SecurityVersionTracker.init(1);
+    var mstore = MembershipStore.init(testing.allocator, &tracker);
+    defer mstore.deinit();
+    _ = try mstore.grantMembership("acme", "alice", "editor");
+    _ = try mstore.grantMembership("acme", "former", "editor");
+
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "isMember($orgId)",
+        .can_list = "isMember($orgId)",
+        .can_create = "isMember($orgId)",
+        .can_update = "isMember($orgId)",
+        .can_delete = "isMember($orgId)",
+    });
+    // Data-dependent policy where static feasibility passes for any authenticated user
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/private/$docId",
+        .can_get = "record.owner == auth.uid",
+        .can_list = "record.owner == auth.uid",
+        .can_create = "newRecord.owner == auth.uid",
+        .can_update = "record.owner == auth.uid",
+        .can_delete = "record.owner == auth.uid",
+    });
+
+    var pe = try PartitionEngine.init(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        mstore.lookup(),
+        &tracker,
+        .{},
+        clk,
+    );
+    defer pe.deinit();
+
+    const claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer claims.deinit(testing.allocator);
+    const alice = AuthContext{ .uid = "alice", .claims = claims, .security_version = 1, .authenticated = true };
+    const former = AuthContext{ .uid = "former", .claims = claims, .security_version = 1, .authenticated = true };
+    const mallory = AuthContext{ .uid = "mallory", .claims = claims, .security_version = 1, .authenticated = true };
+
+    // 1. Seed victim partition "acme" with >15 commits (including a commit by `former` before revocation
+    //    and a data-dependent record owned by `alice`), then advance gc_floor > 10.
+    {
+        const priv_doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "owner", .value = .{ .string = "alice" } },
+            .{ .key = "secret", .value = .{ .int64 = 42 } },
+        });
+        defer priv_doc.deinit(testing.allocator);
+        const r_priv = try pe.mutate(.{
+            .client_id = "alice-c",
+            .mutation_id = "seed-priv",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/private/d1"),
+            .payload = priv_doc,
+        }, alice);
+        defer r_priv.deinit(testing.allocator);
+        try testing.expect(r_priv == .ok);
+    }
+    {
+        const former_doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "title", .value = .{ .string = "from-former" } },
+        });
+        defer former_doc.deinit(testing.allocator);
+        const r_former = try pe.mutate(.{
+            .client_id = "former-c",
+            .mutation_id = "former-old-mut",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p1"),
+            .payload = former_doc,
+        }, former);
+        defer r_former.deinit(testing.allocator);
+        try testing.expect(r_former == .ok);
+    }
+
+    var last_live_rev: u64 = 0;
+    for (0..18) |i| {
+        var mid_buf: [32]u8 = undefined;
+        const mid = try std.fmt.bufPrint(&mid_buf, "seed-post-{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "title", .value = .{ .string = "v" } },
+            .{ .key = "views", .value = .{ .int64 = @intCast(i) } },
+        });
+        defer doc.deinit(testing.allocator);
+        const res = try pe.mutate(.{
+            .client_id = "alice-c",
+            .mutation_id = mid,
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p1"),
+            .payload = doc,
+        }, alice);
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        last_live_rev = res.ok.revision;
+    }
+
+    // Revoke `former` so they are now unauthorized against "acme"
+    _ = try mstore.revokeMembership("acme", "former");
+
+    // Advance gc_floor > 10 (leaving recent revisions live)
+    var gc_eng = partition.GcManager.init(testing.allocator, &pe, .{
+        .retain_revisions = 5,
+        .retention_ns = 0,
+    });
+    defer gc_eng.deinit();
+    const gc_stats = try gc_eng.sweepAll("acme", 12);
+    const gc_floor = try pe.gcFloorRevision("acme", null);
+    try testing.expect(gc_stats.new_gc_floor == gc_floor);
+    try testing.expect(gc_floor > 10);
+    try testing.expect(last_live_rev > gc_floor);
+
+    // 2. Unauthorized caller (`mallory`) probing base_revision = 0, 5, gc_floor, gc_floor+1, 100
+    //    across single-op mutations, transactions, and deleteSubtree MUST ALWAYS get permission_denied!
+    const probe_revs = [_]u64{ 0, 5, gc_floor, gc_floor + 1, 100 };
+    const mallory_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "probe" } },
+    });
+    defer mallory_doc.deinit(testing.allocator);
+    const mallory_priv_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "owner", .value = .{ .string = "alice" } },
+        .{ .key = "secret", .value = .{ .int64 = 99 } },
+    });
+    defer mallory_priv_doc.deinit(testing.allocator);
+
+    for (probe_revs, 0..) |base_rev, idx| {
+        var mid_buf: [32]u8 = undefined;
+
+        // 2a. Single-op .set on existing record (membership policy)
+        const m_set_existing = try pe.mutate(.{
+            .client_id = "mallory-c",
+            .mutation_id = try std.fmt.bufPrint(&mid_buf, "mal-set-ex-{d}", .{idx}),
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p1"),
+            .payload = mallory_doc,
+            .base_revision = base_rev,
+        }, mallory);
+        defer m_set_existing.deinit(testing.allocator);
+        try testing.expect(m_set_existing == .err and m_set_existing.err == .permission_denied);
+
+        // 2b. Single-op .set on absent record (membership policy)
+        const m_set_new = try pe.mutate(.{
+            .client_id = "mallory-c",
+            .mutation_id = try std.fmt.bufPrint(&mid_buf, "mal-set-new-{d}", .{idx}),
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p_new"),
+            .payload = mallory_doc,
+            .base_revision = base_rev,
+        }, mallory);
+        defer m_set_new.deinit(testing.allocator);
+        try testing.expect(m_set_new == .err and m_set_new.err == .permission_denied);
+
+        // 2c. Single-op .set on existing record with data-dependent policy (record.owner == auth.uid)
+        const m_priv = try pe.mutate(.{
+            .client_id = "mallory-c",
+            .mutation_id = try std.fmt.bufPrint(&mid_buf, "mal-priv-{d}", .{idx}),
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/private/d1"),
+            .payload = mallory_priv_doc,
+            .base_revision = base_rev,
+        }, mallory);
+        defer m_priv.deinit(testing.allocator);
+        try testing.expect(m_priv == .err and m_priv.err == .permission_denied);
+
+        // 2d. Multi-op .tx on membership policy
+        const m_tx = try pe.mutate(.{
+            .client_id = "mallory-c",
+            .mutation_id = try std.fmt.bufPrint(&mid_buf, "mal-tx-{d}", .{idx}),
+            .op = .tx,
+            .path = Path.root,
+            .base_revision = base_rev,
+            .tx = .{
+                .partition_id = "acme",
+                .ops = &.{
+                    .{ .op = .set, .path = try Path.parse("/orgs/acme/posts/p1"), .payload = mallory_doc },
+                },
+            },
+        }, mallory);
+        defer m_tx.deinit(testing.allocator);
+        try testing.expect(m_tx == .err and m_tx.err == .permission_denied);
+
+        // 2e. Multi-op .tx on data-dependent policy (passes static precheck, denied at per-op RLS!)
+        const m_tx_priv = try pe.mutate(.{
+            .client_id = "mallory-c",
+            .mutation_id = try std.fmt.bufPrint(&mid_buf, "mal-tx-priv-{d}", .{idx}),
+            .op = .tx,
+            .path = Path.root,
+            .base_revision = base_rev,
+            .tx = .{
+                .partition_id = "acme",
+                .ops = &.{
+                    .{ .op = .set, .path = try Path.parse("/orgs/acme/private/d1"), .payload = mallory_priv_doc },
+                },
+            },
+        }, mallory);
+        defer m_tx_priv.deinit(testing.allocator);
+        try testing.expect(m_tx_priv == .err and m_tx_priv.err == .permission_denied);
+
+        // 2f. deleteSubtree on populated prefix AND empty prefix
+        const m_del_pop = try pe.deleteSubtree(
+            try Path.parse("/orgs/acme/posts"),
+            "mallory-c",
+            try std.fmt.bufPrint(&mid_buf, "mal-del-pop-{d}", .{idx}),
+            base_rev,
+            mallory,
+        );
+        defer m_del_pop.deinit(testing.allocator);
+        try testing.expect(m_del_pop == .err and m_del_pop.err == .permission_denied);
+
+        const m_del_empty = try pe.deleteSubtree(
+            try Path.parse("/orgs/acme/posts/nonexistent"),
+            "mallory-c",
+            try std.fmt.bufPrint(&mid_buf, "mal-del-emp-{d}", .{idx}),
+            base_rev,
+            mallory,
+        );
+        defer m_del_empty.deinit(testing.allocator);
+        try testing.expect(m_del_empty == .err and m_del_empty.err == .permission_denied);
+    }
+
+    // 2g. Revoked former member replaying their own expired mutation_id also gets permission_denied
+    {
+        const former_retry = try pe.mutate(.{
+            .client_id = "former-c",
+            .mutation_id = "former-old-mut",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p1"),
+            .payload = mallory_doc,
+            .base_revision = 5,
+        }, former);
+        defer former_retry.deinit(testing.allocator);
+        try testing.expect(former_retry == .err and former_retry.err == .permission_denied);
+    }
+
+    // 3. Authorized writer (`alice`) with base_revision = 5 (< gc_floor) STILL gets receipt_expired
+    //    across single-op, tx, and deleteSubtree — without mutating storage!
+    const rev_before_alice_expired = try pe.currentRevision("acme", null);
+    {
+        const alice_doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "title", .value = .{ .string = "stale-offline-write" } },
+        });
+        defer alice_doc.deinit(testing.allocator);
+
+        const a_set_exp = try pe.mutate(.{
+            .client_id = "alice-c",
+            .mutation_id = "alice-stale-set",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p1"),
+            .payload = alice_doc,
+            .base_revision = 5,
+        }, alice);
+        defer a_set_exp.deinit(testing.allocator);
+        try testing.expect(a_set_exp == .err and a_set_exp.err == .receipt_expired);
+
+        const a_tx_exp = try pe.mutate(.{
+            .client_id = "alice-c",
+            .mutation_id = "alice-stale-tx",
+            .op = .tx,
+            .path = Path.root,
+            .base_revision = 5,
+            .tx = .{
+                .partition_id = "acme",
+                .ops = &.{
+                    .{ .op = .set, .path = try Path.parse("/orgs/acme/posts/p1"), .payload = alice_doc },
+                },
+            },
+        }, alice);
+        defer a_tx_exp.deinit(testing.allocator);
+        try testing.expect(a_tx_exp == .err and a_tx_exp.err == .receipt_expired);
+
+        const a_del_exp = try pe.deleteSubtree(
+            try Path.parse("/orgs/acme/posts"),
+            "alice-c",
+            "alice-stale-del",
+            5,
+            alice,
+        );
+        defer a_del_exp.deinit(testing.allocator);
+        try testing.expect(a_del_exp == .err and a_del_exp.err == .receipt_expired);
+
+        // Verify none of the expired calls mutated storage or bumped partition revision
+        try testing.expectEqual(rev_before_alice_expired, try pe.currentRevision("acme", null));
+    }
+
+    // 4. Authorized writer's live idempotent replay (rev > gc_floor) STILL returns cached receipt,
+    //    and hash mismatch STILL returns invalid_argument.
+    {
+        const replay_doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "title", .value = .{ .string = "v" } },
+            .{ .key = "views", .value = .{ .int64 = 17 } },
+        });
+        defer replay_doc.deinit(testing.allocator);
+        const replay = try pe.mutate(.{
+            .client_id = "alice-c",
+            .mutation_id = "seed-post-17",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p1"),
+            .payload = replay_doc,
+            .base_revision = 5,
+        }, alice);
+        defer replay.deinit(testing.allocator);
+        try testing.expect(replay == .ok and replay.ok.revision == last_live_rev);
+
+        const conflict_doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "title", .value = .{ .string = "tampered" } },
+        });
+        defer conflict_doc.deinit(testing.allocator);
+        const conflict = try pe.mutate(.{
+            .client_id = "alice-c",
+            .mutation_id = "seed-post-17",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p1"),
+            .payload = conflict_doc,
+        }, alice);
+        defer conflict.deinit(testing.allocator);
+        try testing.expect(conflict == .err and conflict.err == .invalid_argument);
+    }
+}

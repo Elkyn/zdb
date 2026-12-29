@@ -39,6 +39,9 @@ pub const max_replay_scanned_keys = types.max_replay_scanned_keys;
 pub const max_snapshot_scanned_keys = types.max_snapshot_scanned_keys;
 pub const max_snapshot_records = types.max_snapshot_records;
 pub const max_snapshot_bytes = types.max_snapshot_bytes;
+pub const default_max_view_retained_bytes = types.default_max_view_retained_bytes;
+pub const default_max_tenant_view_bytes = types.default_max_tenant_view_bytes;
+pub const default_max_total_view_bytes = types.default_max_total_view_bytes;
 pub const SubscriptionClass = sub_idx_mod.SubscriptionClass;
 pub const SubscriptionIndex = sub_idx_mod.SubscriptionIndex;
 pub const ViewMaintainer = vm_mod.ViewMaintainer;
@@ -58,6 +61,9 @@ pub const RealtimeConfig = struct {
     class_c_throttle_ns: u64 = 50 * std.time.ns_per_ms,
     backpressure: BackpressureConfig = .{},
     default_budget: CostBudget = .{},
+    max_view_retained_bytes: usize = types.default_max_view_retained_bytes,
+    max_tenant_view_bytes: usize = types.default_max_tenant_view_bytes,
+    max_total_view_bytes: usize = types.default_max_total_view_bytes,
 };
 
 pub const UnifiedSubscribeAck = struct {
@@ -327,13 +333,17 @@ pub const RealtimeEngine = struct {
         partition_engine: *PartitionEngine,
         config: RealtimeConfig,
     ) RealtimeEngine {
+        var vm = ViewMaintainer.init(allocator, partition_engine);
+        vm.max_view_retained_bytes = config.max_view_retained_bytes;
+        vm.max_tenant_view_bytes = config.max_tenant_view_bytes;
+        vm.max_total_view_bytes = config.max_total_view_bytes;
         return .{
             .allocator = allocator,
             .partition_engine = partition_engine,
             .config = config,
             .last_seen_security_version = partition_engine.currentSecurityVersion(),
             .sub_index = SubscriptionIndex.init(allocator),
-            .view_maintainer = ViewMaintainer.init(allocator, partition_engine),
+            .view_maintainer = vm,
             .coalescer = Coalescer.init(allocator, config.coalesce_window_ns, partition_engine.clock),
             .backpressure = BackpressureManager.init(allocator, config.backpressure),
         };
@@ -377,7 +387,19 @@ pub const RealtimeEngine = struct {
         conn_id: u64,
         new_tenant_id: []const u8,
     ) error{ ConnectionNotFound, QuotaExceeded, OutOfMemory }!void {
+        const cq = self.backpressure.connections.get(conn_id) orelse return error.ConnectionNotFound;
+        if (std.mem.eql(u8, cq.tenant_id, new_tenant_id)) return;
+
+        if (!try self.view_maintainer.canRebindSubsTenant(cq.sub_ids.items, new_tenant_id)) {
+            return error.QuotaExceeded;
+        }
+        const old_tenant_dup = try self.allocator.dupe(u8, cq.tenant_id);
+        defer self.allocator.free(old_tenant_dup);
+
         try self.backpressure.rebindConnectionTenant(conn_id, new_tenant_id);
+        errdefer self.backpressure.rebindConnectionTenant(conn_id, old_tenant_dup) catch {};
+
+        try self.view_maintainer.rebindSubsTenant(cq.sub_ids.items, new_tenant_id);
     }
 
     pub fn unregisterConnection(self: *RealtimeEngine, conn_id: u64) void {
@@ -900,13 +922,26 @@ pub const RealtimeEngine = struct {
         );
         errdefer _ = self.unsubscribe(sub_id);
 
-        const attachment = try self.view_maintainer.attachClassB(
+        const tenant_key: []const u8 = if (self.backpressure.connections.get(conn_id)) |cq| cq.tenant_id else "anon";
+
+        const attachment = self.view_maintainer.attachClassB(
             sub_id,
+            tenant_key,
             part_id,
             ast,
             auth,
             self.config.default_budget,
-        );
+        ) catch |err| switch (err) {
+            error.ViewMemoryBudgetExceeded => {
+                _ = self.unsubscribe(sub_id);
+                return .{ .resync = .{
+                    .code = .query_too_expensive,
+                    .reason = .backpressure,
+                    .message = "live query view memory budget exceeded",
+                } };
+            },
+            else => return err,
+        };
         var att_owned = true;
         errdefer if (att_owned) attachment.deinit(self.allocator);
 
@@ -966,7 +1001,20 @@ pub const RealtimeEngine = struct {
         var cursor_rev = replay_from_rev;
         for (replay_raw) |ev| {
             if (ev.revision > cursor_rev) cursor_rev = ev.revision;
-            if (try self.view_maintainer.applyEventToViewForSub(self.allocator, sub_id, ev)) |eval_out| {
+            if (self.view_maintainer.applyEventToViewForSub(self.allocator, sub_id, ev) catch |err| switch (err) {
+                error.ViewMemoryBudgetExceeded => {
+                    attachment.deinit(self.allocator);
+                    att_owned = false;
+                    try self.forceResyncViewSubscribersExcept(sub_id, "live query view memory budget exceeded; resync required");
+                    _ = self.unsubscribe(sub_id);
+                    return .{ .resync = .{
+                        .code = .query_too_expensive,
+                        .reason = .backpressure,
+                        .message = "live query view memory budget exceeded",
+                    } };
+                },
+                else => return err,
+            }) |eval_out| {
                 defer eval_out.deinit(self.allocator);
                 for (eval_out.deltas) |vd| {
                     if (vd.kind == .exit) {
@@ -1407,7 +1455,13 @@ pub const RealtimeEngine = struct {
                             if (evaluated_views.contains(view.view_id)) continue;
                             try evaluated_views.put(self.allocator, view.view_id, {});
                         }
-                        const eval_out = (try self.view_maintainer.applyEventToViewForSub(self.allocator, sid, ev)) orelse continue;
+                        const eval_out = (self.view_maintainer.applyEventToViewForSub(self.allocator, sid, ev) catch |err| switch (err) {
+                            error.ViewMemoryBudgetExceeded => {
+                                try self.forceResyncViewSubscribers(sid, "live query view memory budget exceeded; resync required");
+                                continue;
+                            },
+                            else => return err,
+                        }) orelse continue;
                         defer eval_out.deinit(self.allocator);
 
                         for (eval_out.deltas) |vd| {
@@ -1959,6 +2013,14 @@ pub const RealtimeEngine = struct {
         return self.view_maintainer.sharedViewCount();
     }
 
+    pub fn retainedViewBytes(self: *const RealtimeEngine) usize {
+        return self.view_maintainer.totalRetainedBytes();
+    }
+
+    pub fn tenantRetainedViewBytes(self: *const RealtimeEngine, tenant_id: []const u8) usize {
+        return self.view_maintainer.tenantRetainedBytes(tenant_id);
+    }
+
     pub fn pendingSocketBytes(self: *const RealtimeEngine) usize {
         return self.backpressure.pendingSocketBytes();
     }
@@ -2018,6 +2080,10 @@ pub const RealtimeEngine = struct {
             self.allocator.free(view_outputs);
         }
         for (view_outputs) |vo| {
+            if (vo.budget_exceeded) {
+                try self.forceResyncViewSubscribersByViewId(vo.view_id, "live query view memory budget exceeded; resync required");
+                continue;
+            }
             for (vo.subscriber_ids) |sid| {
                 const target_sub = self.subs.get(sid) orelse continue;
                 for (vo.deltas) |vd| {
@@ -2686,6 +2752,50 @@ pub const RealtimeEngine = struct {
         });
 
         return sub_id;
+    }
+
+    fn forceResyncViewSubscribers(self: *RealtimeEngine, sub_id: u64, message: []const u8) Allocator.Error!void {
+        const view = self.view_maintainer.getViewForSub(sub_id) orelse return;
+        try self.forceResyncViewSubscribersByViewId(view.view_id, message);
+    }
+
+    fn forceResyncViewSubscribersByViewId(self: *RealtimeEngine, view_id: u64, message: []const u8) Allocator.Error!void {
+        const view = self.view_maintainer.views.get(view_id) orelse return;
+        const sids = try self.allocator.dupe(u64, view.subscribers.items);
+        defer self.allocator.free(sids);
+        for (sids) |target_sid| {
+            _ = self.view_maintainer.detachClassB(target_sid);
+            if (self.subs.get(target_sid)) |target_sub| {
+                target_sub.clearDeliveredPaths(self.allocator);
+            }
+            _ = self.sub_index.unregisterSubscription(target_sid);
+            _ = try self.backpressure.markForceResyncForSub(target_sid, .{
+                .code = .force_resync,
+                .reason = .backpressure,
+                .message = message,
+            });
+            try self.dirty_subs.put(self.allocator, target_sid, {});
+        }
+    }
+
+    fn forceResyncViewSubscribersExcept(self: *RealtimeEngine, excluded_sub_id: u64, message: []const u8) Allocator.Error!void {
+        const view = self.view_maintainer.getViewForSub(excluded_sub_id) orelse return;
+        const sids = try self.allocator.dupe(u64, view.subscribers.items);
+        defer self.allocator.free(sids);
+        for (sids) |target_sid| {
+            if (target_sid == excluded_sub_id) continue;
+            _ = self.view_maintainer.detachClassB(target_sid);
+            if (self.subs.get(target_sid)) |target_sub| {
+                target_sub.clearDeliveredPaths(self.allocator);
+            }
+            _ = self.sub_index.unregisterSubscription(target_sid);
+            _ = try self.backpressure.markForceResyncForSub(target_sid, .{
+                .code = .force_resync,
+                .reason = .backpressure,
+                .message = message,
+            });
+            try self.dirty_subs.put(self.allocator, target_sid, {});
+        }
     }
 
     fn resolveTargetPartition(self: *const RealtimeEngine, target_path: Path) ![]u8 {
@@ -4932,4 +5042,245 @@ test "JWT refresh with RLS-referenced jti detaches Class B view and delivered_pa
 
     const view_after_exp = rt.view_maintainer.getViewForSub(sid3).?;
     try testing.expectEqual(@as(usize, 0), view_after_exp.items.items.len);
+}
+
+test "Class B retained view memory budgets enforce per-view, per-tenant, global, and live-growth caps cleanly" {
+    const testing = std.testing;
+    const storage = @import("../storage/mod.zig");
+
+    var rng = io_mod.Rng.init(7711);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "rt_view_mem_budget", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    try boundaries.addRule("/orgs/$orgId/items/$itemId", "orgId", false, null, 0);
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    try schemas.addIndex(.{
+        .id = 1,
+        .name = "items_score_desc",
+        .collection_pattern = "/orgs/$orgId/items/$itemId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .desc }},
+        .state = .ready,
+    });
+
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/items/$itemId",
+        .can_get = "true",
+        .can_list = "true",
+        .can_create = "true",
+        .can_update = "true",
+        .can_delete = "true",
+    });
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Seed 4 records of ~7 KiB each -> a top-3 view retains ~22 KiB (< 32 KiB per-view),
+    // while a top-4 view retains ~29 KiB and a top-5 view exceeds 32 KiB per-view!
+    const blob_7k = try testing.allocator.alloc(u8, 7 * 1024);
+    defer testing.allocator.free(blob_7k);
+    @memset(blob_7k, 'A');
+
+    for (1..6) |i| {
+        const path_s = try std.fmt.allocPrint(testing.allocator, "/orgs/acme/items/i{d}", .{i});
+        defer testing.allocator.free(path_s);
+        const mid = try std.fmt.allocPrint(testing.allocator, "seed-item-{d}", .{i});
+        defer testing.allocator.free(mid);
+        const obj = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "score", .value = .{ .int64 = @intCast(i * 10) } },
+            .{ .key = "blob", .value = .{ .string = blob_7k } },
+        });
+        defer obj.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "admin",
+            .mutation_id = mid,
+            .op = .set,
+            .path = try Path.parse(path_s),
+            .payload = obj,
+        }, null)).deinit(testing.allocator);
+    }
+
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{
+        .max_view_retained_bytes = 32 * 1024, // 32 KiB per SharedView
+        .max_tenant_view_bytes = 64 * 1024, // 64 KiB per tenant
+        .max_total_view_bytes = 96 * 1024, // 96 KiB global cap
+    });
+    defer rt.deinit();
+    try rt.attachListener();
+
+    try rt.registerConnection(1, "tenant_a");
+    try rt.registerConnection(2, "tenant_a");
+    try rt.registerConnection(3, "tenant_b");
+    try rt.registerConnection(4, "tenant_c");
+
+    const auth_a = AuthContext{ .uid = "alice", .claims = .null, .authenticated = true };
+    const auth_b = AuthContext{ .uid = "bob", .claims = .null, .authenticated = true };
+    const auth_c = AuthContext{ .uid = "carol", .claims = .null, .authenticated = true };
+
+    // 1. Single oversized view (5 × ~7 KiB > 32 KiB) is rejected cleanly with .resync!
+    const q_oversized = QueryAst{
+        .collection_path = try Path.parse("/orgs/acme/items"),
+        .order_by = &.{.{ .field = "score", .direction = .desc }},
+        .limit = 5,
+    };
+    const over_out = try rt.subscribeClassB(1, q_oversized, auth_a, null);
+    defer over_out.deinit(testing.allocator);
+    try testing.expect(over_out == .resync);
+    try testing.expectEqual(ErrorCode.query_too_expensive, over_out.resync.code);
+    try testing.expectEqual(SubscribeResyncReason.backpressure, over_out.resync.reason);
+    try testing.expectEqual(@as(usize, 0), rt.activeSubscriptionsCount());
+    try testing.expectEqual(@as(usize, 0), rt.sharedViewsCount());
+    try testing.expectEqual(@as(usize, 0), rt.retainedViewBytes());
+    try testing.expectEqual(@as(usize, 0), rt.tenantRetainedViewBytes("tenant_a"));
+
+    // 2. Distinct Class B subscriptions from tenant_a (defeating view deduplication via distinct
+    //    always-true predicates: score >= 1, score >= 2, score >= 3) each retain ~22 KiB (limit=3).
+    //    2 views = ~44 KiB <= 64 KiB -> succeed; 3rd view = ~66 KiB > 64 KiB -> rejected!
+    const q_a1 = QueryAst{
+        .collection_path = try Path.parse("/orgs/acme/items"),
+        .filters = &.{.{ .field = "score", .op = .gt, .value = .{ .int64 = 1 } }},
+        .order_by = &.{.{ .field = "score", .direction = .desc }},
+        .limit = 3,
+    };
+    const q_a2 = QueryAst{
+        .collection_path = try Path.parse("/orgs/acme/items"),
+        .filters = &.{.{ .field = "score", .op = .gt, .value = .{ .int64 = 2 } }},
+        .order_by = &.{.{ .field = "score", .direction = .desc }},
+        .limit = 3,
+    };
+    const q_a3 = QueryAst{
+        .collection_path = try Path.parse("/orgs/acme/items"),
+        .filters = &.{.{ .field = "score", .op = .gt, .value = .{ .int64 = 3 } }},
+        .order_by = &.{.{ .field = "score", .direction = .desc }},
+        .limit = 3,
+    };
+
+    const s_a1 = try rt.subscribeClassB(1, q_a1, auth_a, null);
+    defer s_a1.deinit(testing.allocator);
+    try testing.expect(s_a1 == .ok);
+    const single_view_bytes = rt.retainedViewBytes();
+    try testing.expect(single_view_bytes > 21 * 1024 and single_view_bytes < 32 * 1024);
+    try testing.expectEqual(single_view_bytes, rt.tenantRetainedViewBytes("tenant_a"));
+
+    // Mutualized share from conn 2 (same tenant_a, same query+auth) does NOT double-charge bytes!
+    const s_a1_dup = try rt.subscribeClassB(2, q_a1, auth_a, null);
+    defer s_a1_dup.deinit(testing.allocator);
+    try testing.expect(s_a1_dup == .ok);
+    try testing.expectEqual(@as(usize, 1), rt.sharedViewsCount());
+    try testing.expectEqual(single_view_bytes, rt.retainedViewBytes());
+    try testing.expectEqual(single_view_bytes, rt.tenantRetainedViewBytes("tenant_a"));
+
+    const s_a2 = try rt.subscribeClassB(1, q_a2, auth_a, null);
+    defer s_a2.deinit(testing.allocator);
+    try testing.expect(s_a2 == .ok);
+    try testing.expectEqual(@as(usize, 2), rt.sharedViewsCount());
+    try testing.expectEqual(single_view_bytes * 2, rt.retainedViewBytes());
+    try testing.expectEqual(single_view_bytes * 2, rt.tenantRetainedViewBytes("tenant_a"));
+
+    // 3rd distinct view for tenant_a exceeds max_tenant_view_bytes (64 KiB) -> fails closed!
+    const s_a3 = try rt.subscribeClassB(1, q_a3, auth_a, null);
+    defer s_a3.deinit(testing.allocator);
+    try testing.expect(s_a3 == .resync);
+    try testing.expectEqual(ErrorCode.query_too_expensive, s_a3.resync.code);
+    try testing.expectEqual(SubscribeResyncReason.backpressure, s_a3.resync.reason);
+    try testing.expectEqual(@as(usize, 2), rt.sharedViewsCount());
+    try testing.expectEqual(single_view_bytes * 2, rt.tenantRetainedViewBytes("tenant_a"));
+
+    // 3. Independent tenant_b is unaffected by tenant_a hitting max_tenant_view_bytes,
+    //    succeeding within max_total_view_bytes (96 KiB): 2 + 2 = 4 views (~88 KiB <= 96 KiB).
+    const s_b1 = try rt.subscribeClassB(3, q_a1, auth_b, null);
+    defer s_b1.deinit(testing.allocator);
+    try testing.expect(s_b1 == .ok);
+    const s_b2 = try rt.subscribeClassB(3, q_a2, auth_b, null);
+    defer s_b2.deinit(testing.allocator);
+    try testing.expect(s_b2 == .ok);
+    try testing.expectEqual(single_view_bytes * 2, rt.tenantRetainedViewBytes("tenant_b"));
+    try testing.expectEqual(single_view_bytes * 4, rt.retainedViewBytes());
+
+    // 5th distinct view globally (tenant_c) exceeds max_total_view_bytes (96 KiB) -> fails closed!
+    const s_c1 = try rt.subscribeClassB(4, q_a1, auth_c, null);
+    defer s_c1.deinit(testing.allocator);
+    try testing.expect(s_c1 == .resync);
+    try testing.expectEqual(ErrorCode.query_too_expensive, s_c1.resync.code);
+    try testing.expectEqual(SubscribeResyncReason.backpressure, s_c1.resync.reason);
+
+    // 4. Unsubscribing tenant_a releases tenant_a's bytes back to 0 (and total bytes drop cleanly)
+    //    so tenant_a and tenant_c can subscribe again!
+    try testing.expect(rt.unsubscribe(s_a1.ok.subscription_id));
+    // Conn 2 still holds s_a1_dup, so view 1 stays alive until s_a1_dup unsubscribes!
+    try testing.expectEqual(single_view_bytes * 2, rt.tenantRetainedViewBytes("tenant_a"));
+    try testing.expect(rt.unsubscribe(s_a1_dup.ok.subscription_id));
+    try testing.expectEqual(single_view_bytes, rt.tenantRetainedViewBytes("tenant_a"));
+    try testing.expect(rt.unsubscribe(s_a2.ok.subscription_id));
+    try testing.expectEqual(@as(usize, 0), rt.tenantRetainedViewBytes("tenant_a"));
+    try testing.expectEqual(single_view_bytes * 2, rt.retainedViewBytes());
+
+    const s_a3_retry = try rt.subscribeClassB(1, q_a3, auth_a, null);
+    defer s_a3_retry.deinit(testing.allocator);
+    try testing.expect(s_a3_retry == .ok);
+    try testing.expectEqual(single_view_bytes, rt.tenantRetainedViewBytes("tenant_a"));
+
+    // 5. Live mutation growth that would push an existing view over max_view_retained_bytes (32 KiB)
+    //    triggers FORCE_RESYNC (.backpressure) and immediately reclaims the view's memory!
+    const q_live_grow = QueryAst{
+        .collection_path = try Path.parse("/orgs/acme/items"),
+        .filters = &.{.{ .field = "score", .op = .gt, .value = .{ .int64 = 45 } }},
+        .order_by = &.{.{ .field = "score", .direction = .desc }},
+        .limit = 4,
+    };
+    // Initially only i5 (score=50) matches (~7 KiB <= 32 KiB)
+    const s_grow = try rt.subscribeClassB(4, q_live_grow, auth_c, null);
+    defer s_grow.deinit(testing.allocator);
+    try testing.expect(s_grow == .ok);
+    const sid_grow = s_grow.ok.subscription_id;
+    try testing.expect(rt.tenantRetainedViewBytes("tenant_c") > 7 * 1024);
+
+    // Insert a 28 KiB doc matching score >= 45 -> 7 + 28 = 35 KiB > 32 KiB per-view budget!
+    const blob_28k = try testing.allocator.alloc(u8, 28 * 1024);
+    defer testing.allocator.free(blob_28k);
+    @memset(blob_28k, 'Z');
+    const big_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "score", .value = .{ .int64 = 100 } },
+        .{ .key = "blob", .value = .{ .string = blob_28k } },
+    });
+    defer big_doc.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "admin",
+        .mutation_id = "grow-oversize",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/items/i_huge"),
+        .payload = big_doc,
+    }, null)).deinit(testing.allocator);
+
+    // View must be detached and reclaimed, and subscriber must receive FORCE_RESYNC (.backpressure)!
+    try testing.expect(rt.view_maintainer.getViewForSub(sid_grow) == null);
+    try testing.expectEqual(@as(usize, 0), rt.tenantRetainedViewBytes("tenant_c"));
+    try testing.expect(rt.subNeedsResync(sid_grow));
+    {
+        const b_grow = try rt.drainSubscriptionEvents(testing.allocator, sid_grow);
+        defer b_grow.deinit(testing.allocator);
+        try testing.expect(b_grow.resync != null);
+        try testing.expectEqual(SubscribeResyncReason.backpressure, b_grow.resync.?.reason);
+    }
+
+    // 6. Unregistering all connections brings global and per-tenant view bytes cleanly back to 0!
+    rt.unregisterConnection(1);
+    rt.unregisterConnection(2);
+    rt.unregisterConnection(3);
+    rt.unregisterConnection(4);
+    try testing.expectEqual(@as(usize, 0), rt.activeSubscriptionsCount());
+    try testing.expectEqual(@as(usize, 0), rt.sharedViewsCount());
+    try testing.expectEqual(@as(usize, 0), rt.retainedViewBytes());
+    try testing.expectEqual(@as(usize, 0), rt.tenantRetainedViewBytes("tenant_a"));
+    try testing.expectEqual(@as(usize, 0), rt.tenantRetainedViewBytes("tenant_b"));
+    try testing.expectEqual(@as(usize, 0), rt.tenantRetainedViewBytes("tenant_c"));
 }
