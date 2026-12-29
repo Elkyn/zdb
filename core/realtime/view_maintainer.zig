@@ -1512,8 +1512,17 @@ pub const ViewMaintainer = struct {
         view: *SharedView,
         new_sec_ver: u64,
     ) anyerror![]ViewDelta {
+        const deltas = self.reconcileViewWithRescan(allocator, view, view.last_revision, view.last_ordinal) catch |err| {
+            // Fail closed on any refresh failure (e.g. ViewMemoryBudgetExceeded or OOM):
+            // immediately purge stale cached items so no retry can serve revoked rows,
+            // and keep `view.security_version` un-advanced so subsequent reconciliation still runs.
+            for (view.items.items) |r| r.deinit(self.allocator);
+            view.items.clearRetainingCapacity();
+            self.applyViewRetainedBytes(view, 0);
+            return err;
+        };
         view.security_version = new_sec_ver;
-        return self.reconcileViewWithRescan(allocator, view, view.last_revision, view.last_ordinal);
+        return deltas;
     }
 
     fn reconcileViewWithRescan(
@@ -1533,11 +1542,9 @@ pub const ViewMaintainer = struct {
         const out = try Executor.execute(self.allocator, self.partition_engine, ast, view.auth, view.budget);
         defer out.deinit(self.allocator);
         if (out != .ok) {
-            if (out.err.code == .permission_denied) {
-                for (view.items.items) |r| r.deinit(self.allocator);
-                view.items.clearRetainingCapacity();
-                self.applyViewRetainedBytes(view, 0);
-            }
+            for (view.items.items) |r| r.deinit(self.allocator);
+            view.items.clearRetainingCapacity();
+            self.applyViewRetainedBytes(view, 0);
             return try allocator.alloc(ViewDelta, 0);
         }
         if (out.ok.explain.plan_kind == .short_circuit_denied) {
@@ -2291,4 +2298,143 @@ test "ViewMaintainer K+1 refill with projection, include_refs, and implicit inde
     defer out_imp.deinit(testing.allocator);
     try testing.expectEqual(ViewDeltaKind.exit, out_imp.deltas[0].kind);
     try testing.expectEqualStrings("/orgs/acme/posts/p1", out_imp.deltas[0].record_path.bytes);
+}
+
+test "security.realtime.view_maintainer: failed RLS refresh purges cached rows and leaves security_version un-advanced" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const storage = @import("../storage/mod.zig");
+
+    var rng = io_mod.Rng.init(2029);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "vm_rls_refresh_fail", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "record.tag == \"small\"",
+        .can_list = "record.tag == \"small\"",
+        .can_create = "true",
+        .can_update = "true",
+        .can_delete = "true",
+    });
+
+    var sec_tracker = security.SecurityVersionTracker.init(0);
+    var ms = security.MembershipStore.init(testing.allocator, &sec_tracker);
+    defer ms.deinit();
+
+    var pe = try PartitionEngine.init(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        ms.lookup(),
+        &sec_tracker,
+        .{},
+        clock.clock(),
+    );
+    defer pe.deinit();
+
+    try pe.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "posts_tag",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "tag", .direction = .asc }},
+        .state = .ready,
+    });
+
+    const small_payload = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "secret-before-revocation" } },
+        .{ .key = "tag", .value = .{ .string = "small" } },
+    });
+    defer small_payload.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m-small",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p1"),
+        .payload = small_payload,
+    }, null)).deinit(testing.allocator);
+
+    const big_buf = try testing.allocator.alloc(u8, 6 * 1024);
+    defer testing.allocator.free(big_buf);
+    @memset(big_buf, 'x');
+    const big_payload = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = big_buf } },
+        .{ .key = "tag", .value = .{ .string = "big" } },
+    });
+    defer big_payload.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m-big",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p2"),
+        .payload = big_payload,
+    }, null)).deinit(testing.allocator);
+
+    var vm = ViewMaintainer.init(testing.allocator, &pe);
+    defer vm.deinit();
+    vm.max_view_retained_bytes = 4 * 1024;
+    vm.max_tenant_view_bytes = 16 * 1024;
+    vm.max_total_view_bytes = 64 * 1024;
+
+    const auth = AuthContext{ .uid = "alice", .claims = .{ .object = &.{} }, .authenticated = true };
+    const q = QueryAst{
+        .collection_path = try Path.parse("/orgs/acme/posts"),
+        .limit = 10,
+    };
+
+    // Initial subscribe succeeds and caches p1 under security_version 0.
+    const att1 = try vm.attachClassB(1, "u:alice", "acme", q, auth, .{});
+    defer att1.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), att1.snapshot_items.len);
+    try testing.expectEqualStrings("/orgs/acme/posts/p1", att1.snapshot_items[0].path.bytes);
+
+    // Revoke access to "small" and promote "big" (which exceeds 4 KiB view budget).
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "record.tag == \"big\"",
+        .can_list = "record.tag == \"big\"",
+        .can_create = "true",
+        .can_update = "true",
+        .can_delete = "true",
+    });
+    const rev_ev = try ms.recordRuleUpdate("/orgs/$orgId/posts/$postId");
+
+    // 1. Concurrent resubscribe triggers refreshViewFromStorage -> ViewMemoryBudgetExceeded.
+    try testing.expectError(
+        error.ViewMemoryBudgetExceeded,
+        vm.attachClassB(2, "u:alice", "acme", q, auth, .{}),
+    );
+    // 2. View MUST have purged cached revoked rows AND kept security_version < rev_ev.new_security_version!
+    try testing.expectEqual(@as(usize, 0), vm.totalRetainedBytes());
+    const view = vm.views.get(att1.view_id).?;
+    try testing.expectEqual(@as(usize, 0), view.items.items.len);
+    try testing.expect(view.security_version < rev_ev.new_security_version);
+
+    // 3. A second retry MUST STILL fail with ViewMemoryBudgetExceeded (never serving stale p1!).
+    try testing.expectError(
+        error.ViewMemoryBudgetExceeded,
+        vm.attachClassB(3, "u:alice", "acme", q, auth, .{}),
+    );
+
+    // 4. Subsequent reconcileSecurityVersion MUST NOT skip the view (still sees stale security_version).
+    const evals = try vm.reconcileSecurityVersion(testing.allocator, rev_ev.new_security_version);
+    defer {
+        for (evals) |e| e.deinit(testing.allocator);
+        testing.allocator.free(evals);
+    }
+    try testing.expectEqual(@as(usize, 1), evals.len);
+    try testing.expect(evals[0].budget_exceeded);
 }
