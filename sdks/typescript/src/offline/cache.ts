@@ -1257,6 +1257,20 @@ export class NormalizedRecordCache {
         const { _ownerIdentityKey: _ignoredOwner, ...cov } = rawCov;
         this.coverage.set(cov.queryKey, cov);
       }
+      if (this.coverage.size > NormalizedRecordCache.MAX_COVERAGE_ENTRIES) {
+        const sorted = Array.from(this.coverage.values()).sort(
+          (a, b) => (a.updatedAtMs ?? 0) - (b.updatedAtMs ?? 0),
+        );
+        const excess = sorted.length - NormalizedRecordCache.MAX_COVERAGE_ENTRIES;
+        this.coverage.clear();
+        for (let i = 0; i < sorted.length; i++) {
+          if (i < excess) {
+            await this.storage.delete("queryCoverage", sorted[i].queryKey).catch(() => {});
+          } else {
+            this.coverage.set(sorted[i].queryKey, sorted[i]);
+          }
+        }
+      }
 
       return { evicted: false, report };
     } catch (err) {
@@ -1803,6 +1817,9 @@ export class NormalizedRecordCache {
     const qKey = canonicalQueryKey(req);
     const cov = this.coverage.get(qKey);
     if (cov) {
+      // Refresh LRU recency on read
+      this.coverage.delete(qKey);
+      this.coverage.set(qKey, cov);
       return {
         covered: true,
         complete: cov.complete,

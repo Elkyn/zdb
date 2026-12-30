@@ -2769,6 +2769,7 @@ export class OfflineZdbClient implements ZdbTransport {
                     pendingWrites: false,
                     revision: resp.snapshotRevision,
                     databaseEpoch: resp.databaseEpoch,
+                    nextPageCursor: resp.nextPageCursor ?? undefined,
                     includedRefs: resp.includedRefs,
                   };
               callback(this.applyWatchExitFilter(handle, projectedEnv));
