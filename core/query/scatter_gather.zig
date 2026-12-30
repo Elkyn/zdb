@@ -789,52 +789,12 @@ pub const ScatterGatherExecutor = struct {
                 allocator.free(all_leaf);
             };
             if (single_pid_opt == null) {
-                // Walk top-level/parent split routes via `collectRouterSplitLeaves` so split children
-                // always retain their root parent's `storage_partition_id`.
-                var child_pids: std.StringHashMapUnmanaged(void) = .empty;
-                defer child_pids.deinit(allocator);
-                var cit = cluster.router.routes.valueIterator();
-                while (cit.next()) |rp| {
-                    const r = rp.*;
-                    if (r.state == .splitting and r.split_children != null) {
-                        const ch = r.split_children.?;
-                        try child_pids.put(allocator, ch[0], {});
-                        try child_pids.put(allocator, ch[1], {});
-                    }
-                }
-                var leaf_to_spid: std.StringHashMapUnmanaged([]const u8) = .empty;
-                defer leaf_to_spid.deinit(allocator);
-                var rit = cluster.router.routes.valueIterator();
-                while (rit.next()) |rp| {
-                    const r = rp.*;
-                    if (child_pids.contains(r.partition_id)) continue;
-                    if (r.state == .splitting and r.split_children != null) {
-                        var split_leaves: std.StringHashMapUnmanaged(void) = .empty;
-                        defer split_leaves.deinit(allocator);
-                        try collectRouterSplitLeaves(&cluster.router, allocator, &split_leaves, r.partition_id, 0);
-                        var lit = split_leaves.keyIterator();
-                        while (lit.next()) |leaf_pid| {
-                            try leaf_to_spid.put(allocator, leaf_pid.*, r.partition_id);
-                        }
-                    }
-                }
-                for (all_leaf) |*r| {
-                    if (leaf_to_spid.get(r.partition_id)) |root_spid| {
-                        if (!std.mem.eql(u8, r.storage_partition_id, root_spid)) {
-                            const dup_spid = try allocator.dupe(u8, root_spid);
-                            allocator.free(r.storage_partition_id);
-                            r.storage_partition_id = dup_spid;
-                        }
-                    }
-                }
+                // `PartitionRouter.resolveCollectionPartitions(..., Path.root)` already expands
+                // every split tree from its root parent and preserves exact root `storage_partition_id`.
                 all_leaf_owned = false;
                 break :blk_cg all_leaf;
             }
             const spid = single_pid_opt.?;
-            var split_leaves: std.StringHashMapUnmanaged(void) = .empty;
-            defer split_leaves.deinit(allocator);
-            try collectRouterSplitLeaves(&cluster.router, allocator, &split_leaves, spid, 0);
-
             const LeafType = @TypeOf(all_leaf[0]);
             var filtered: std.ArrayList(LeafType) = .empty;
             errdefer {
@@ -842,14 +802,12 @@ pub const ScatterGatherExecutor = struct {
                 filtered.deinit(allocator);
             }
             for (all_leaf) |r| {
-                const is_split_leaf = split_leaves.contains(r.partition_id);
                 if (std.mem.eql(u8, r.partition_id, spid) or
-                    std.mem.eql(u8, r.storage_partition_id, spid) or
-                    is_split_leaf)
+                    std.mem.eql(u8, r.storage_partition_id, spid))
                 {
                     const pid_dup = try allocator.dupe(u8, r.partition_id);
                     errdefer allocator.free(pid_dup);
-                    const spid_dup = try allocator.dupe(u8, if (is_split_leaf) spid else r.storage_partition_id);
+                    const spid_dup = try allocator.dupe(u8, r.storage_partition_id);
                     errdefer allocator.free(spid_dup);
                     const gid_dup = try allocator.dupe(u8, r.group_id);
                     errdefer allocator.free(gid_dup);
@@ -887,24 +845,6 @@ pub const ScatterGatherExecutor = struct {
         return executeTargetsWithCluster(allocator, targets.items, cluster, ast, auth, budget);
     }
 };
-
-fn collectRouterSplitLeaves(
-    router: *const consensus.PartitionRouter,
-    allocator: Allocator,
-    leaf_set: *std.StringHashMapUnmanaged(void),
-    pid: []const u8,
-    depth: usize,
-) anyerror!void {
-    if (depth > 32) return error.SplitCycleDetected;
-    const r = router.getRoute(pid) orelse return;
-    if (r.state == .splitting and r.split_children != null) {
-        const ch = r.split_children.?;
-        try collectRouterSplitLeaves(router, allocator, leaf_set, ch[0], depth + 1);
-        try collectRouterSplitLeaves(router, allocator, leaf_set, ch[1], depth + 1);
-        return;
-    }
-    try leaf_set.put(allocator, r.partition_id, {});
-}
 
 fn instantiateWildcardCollectionPath(
     allocator: Allocator,

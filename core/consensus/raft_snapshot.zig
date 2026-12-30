@@ -815,7 +815,7 @@ fn readSnapshotTail(allocator: Allocator, reader: *StagingReader, ver: u8) anyer
                 fields[fi] = .{ .name = fname, .direction = dir };
                 f_init += 1;
             }
-            var collection_group = false;
+            var collection_group = std.mem.startsWith(u8, pat, "**/");
             var vector_dims: u32 = 0;
             var vector_metric: VectorMetric = .cosine;
             var vector_m: u16 = model.default_vector_m;
@@ -1481,7 +1481,7 @@ pub const RaftSnapshot = struct {
                     fields[fi] = .{ .name = fname, .direction = dir };
                     f_init += 1;
                 }
-                var collection_group = false;
+                var collection_group = std.mem.startsWith(u8, pat, "**/");
                 var vector_dims: u32 = 0;
                 var vector_metric: VectorMetric = .cosine;
                 var vector_m: u16 = model.default_vector_m;
@@ -2499,7 +2499,16 @@ fn applyCatalogMetadataFromParts(
         _ = pe.index_mgr.removeIndex(pe.index_mgr.indexes.items[0].id);
     }
     for (indexes) |si| {
-        try pe.index_mgr.addIndex(si.asIndexDef());
+        pe.index_mgr.addIndex(si.asIndexDef()) catch |err| switch (err) {
+            error.InvalidIndexDef => {
+                std.log.warn("skipping invalid legacy snapshot index id={d} name='{s}' kind={s}", .{
+                    si.id,
+                    si.name,
+                    @tagName(si.kind),
+                });
+            },
+            else => return err,
+        };
     }
 
     if (boundaries_mut) |breg| {
@@ -3245,7 +3254,8 @@ test "RaftSnapshot preserves v3 IndexDef metadata (geo, vector, collection_group
     try testing.expectEqual(@as(u16, 200), dst_defs[1].vector_ef_construction);
     try testing.expect(dst_defs[2].collection_group);
 
-    // 3. Backwards compatibility: decode a v3 snapshot (without v4 13-byte index trailer)
+    // 3. Backwards compatibility: decode and install a v3 snapshot (without v4 13-byte index trailer),
+    //    verifying `**/` collection_group inference and graceful skipping of invalid legacy vector entries.
     var v3_buf: std.ArrayList(u8) = .empty;
     defer v3_buf.deinit(testing.allocator);
     try wire.writeU32Le(&v3_buf, testing.allocator, snapshot_magic);
@@ -3257,7 +3267,8 @@ test "RaftSnapshot preserves v3 IndexDef metadata (geo, vector, collection_group
     try wire.writeU32Le(&v3_buf, testing.allocator, 0); // kv_count
     try wire.writeU32Le(&v3_buf, testing.allocator, 0); // member_count
     try wire.writeU32Le(&v3_buf, testing.allocator, 0); // policy_count
-    try wire.writeU32Le(&v3_buf, testing.allocator, 1); // index_count
+    try wire.writeU32Le(&v3_buf, testing.allocator, 3); // index_count
+    // Index 1: normal scalar
     try wire.writeU32Le(&v3_buf, testing.allocator, 1); // id
     try wire.writeBytes(&v3_buf, testing.allocator, "legacy_idx");
     try wire.writeBytes(&v3_buf, testing.allocator, "/orgs/$orgId/posts/$postId");
@@ -3267,6 +3278,24 @@ test "RaftSnapshot preserves v3 IndexDef metadata (geo, vector, collection_group
     try wire.writeU32Le(&v3_buf, testing.allocator, 1);
     try wire.writeBytes(&v3_buf, testing.allocator, "score");
     try v3_buf.append(testing.allocator, @backingInt(SortDirection.asc));
+    // Index 2: legacy collection_group pattern "**/" -> must infer collection_group=true
+    try wire.writeU32Le(&v3_buf, testing.allocator, 2); // id
+    try wire.writeBytes(&v3_buf, testing.allocator, "legacy_cg");
+    try wire.writeBytes(&v3_buf, testing.allocator, "**/comments/$commentId");
+    try v3_buf.append(testing.allocator, @backingInt(IndexKind.scalar));
+    try v3_buf.append(testing.allocator, @backingInt(IndexState.ready));
+    try wire.writeU32Le(&v3_buf, testing.allocator, 64);
+    try wire.writeU32Le(&v3_buf, testing.allocator, 0);
+    // Index 3: legacy vector without v4 trailer -> vector_dims==0, skipped on install instead of aborting
+    try wire.writeU32Le(&v3_buf, testing.allocator, 3); // id
+    try wire.writeBytes(&v3_buf, testing.allocator, "legacy_vec_zero_dims");
+    try wire.writeBytes(&v3_buf, testing.allocator, "/orgs/$orgId/docs/$docId");
+    try v3_buf.append(testing.allocator, @backingInt(IndexKind.vector));
+    try v3_buf.append(testing.allocator, @backingInt(IndexState.ready));
+    try wire.writeU32Le(&v3_buf, testing.allocator, 64);
+    try wire.writeU32Le(&v3_buf, testing.allocator, 1);
+    try wire.writeBytes(&v3_buf, testing.allocator, "embedding");
+    try v3_buf.append(testing.allocator, @backingInt(SortDirection.asc));
     try wire.writeU32Le(&v3_buf, testing.allocator, 0); // group_index
     try wire.writeU32Le(&v3_buf, testing.allocator, 1); // group_count
     try wire.writeU32Le(&v3_buf, testing.allocator, 0); // boundary_count
@@ -3275,10 +3304,22 @@ test "RaftSnapshot preserves v3 IndexDef metadata (geo, vector, collection_group
 
     const v3_dec = try RaftSnapshot.decode(testing.allocator, v3_buf.items);
     defer v3_dec.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 1), v3_dec.indexes.len);
+    try testing.expectEqual(@as(usize, 3), v3_dec.indexes.len);
     try testing.expectEqualStrings("legacy_idx", v3_dec.indexes[0].name);
     try testing.expect(!v3_dec.indexes[0].collection_group);
     try testing.expectEqual(model.default_vector_m, v3_dec.indexes[0].vector_m);
     try testing.expectEqual(model.default_geo_min_level, v3_dec.indexes[0].geo_min_level);
     try testing.expectEqual(model.default_geo_max_level, v3_dec.indexes[0].geo_max_level);
+    try testing.expect(v3_dec.indexes[1].collection_group);
+
+    // Installing v3 snapshot succeeds, installs valid indexes (including inferred collection_group),
+    // and skips the invalid zero-dim vector entry without aborting.
+    try installSnapshot(testing.allocator, &pe_dst, null, null, &v3_dec, true);
+    const v3_installed = try pe_dst.index_mgr.listIndexesAlloc(testing.allocator);
+    defer testing.allocator.free(v3_installed);
+    try testing.expectEqual(@as(usize, 2), v3_installed.len);
+    try testing.expectEqual(@as(u32, 1), v3_installed[0].id);
+    try testing.expect(!v3_installed[0].collection_group);
+    try testing.expectEqual(@as(u32, 2), v3_installed[1].id);
+    try testing.expect(v3_installed[1].collection_group);
 }

@@ -290,6 +290,7 @@ pub const PartitionSnapshot = struct {
         const sec_ver = wire.readU64Le(body, &pos) catch return error.UnexpectedEof;
 
         const rec_count = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
+        if (@as(u64, rec_count) * 8 > body.len - pos) return error.CorruptMigrationSnapshot;
         const records = try allocator.alloc(RecordEnvelope, rec_count);
         var rec_init: usize = 0;
         errdefer {
@@ -316,6 +317,7 @@ pub const PartitionSnapshot = struct {
         }
 
         const ev_count = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
+        if (@as(u64, ev_count) * 16 > body.len - pos) return error.CorruptMigrationSnapshot;
         const events = try allocator.alloc(ChangeEvent, ev_count);
         var ev_init: usize = 0;
         errdefer {
@@ -338,6 +340,7 @@ pub const PartitionSnapshot = struct {
         }
 
         const r_count = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
+        if (@as(u64, r_count) * 12 > body.len - pos) return error.CorruptMigrationSnapshot;
         const receipts = try allocator.alloc(OwnedReceiptEntry, r_count);
         var r_init: usize = 0;
         errdefer {
@@ -369,6 +372,7 @@ pub const PartitionSnapshot = struct {
         }
 
         const m_count = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
+        if (@as(u64, m_count) * 8 > body.len - pos) return error.CorruptMigrationSnapshot;
         const metas = try allocator.alloc(OwnedMetaEntry, m_count);
         var m_init: usize = 0;
         errdefer {
@@ -390,6 +394,8 @@ pub const PartitionSnapshot = struct {
         }
 
         const idx_count = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
+        const min_idx_bytes: u64 = if (ver >= 2) 35 else 22;
+        if (@as(u64, idx_count) * min_idx_bytes > body.len - pos) return error.CorruptMigrationSnapshot;
         const indexes = try allocator.alloc(OwnedIndexDef, idx_count);
         var idx_init: usize = 0;
         errdefer {
@@ -414,6 +420,7 @@ pub const PartitionSnapshot = struct {
             pos += 2;
             const max_arr = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
             const fcount = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
+            if (@as(u64, fcount) * 5 > body.len - pos) return error.CorruptMigrationSnapshot;
             const fields = try allocator.alloc(IndexField, fcount);
             var f_init: usize = 0;
             errdefer {
@@ -437,7 +444,7 @@ pub const PartitionSnapshot = struct {
                 fields[fi] = .{ .name = fname, .direction = dir };
                 f_init += 1;
             }
-            var collection_group = false;
+            var collection_group = std.mem.startsWith(u8, pat, "**/");
             var vector_dims: u32 = 0;
             var vector_metric: VectorMetric = .cosine;
             var vector_m: u16 = model.default_vector_m;
@@ -641,6 +648,13 @@ pub const PartitionMigrator = struct {
             dst_pe.index_mgr.addIndex(idx.asDef()) catch |err| switch (err) {
                 error.DuplicateIndexId => {
                     try dst_pe.index_mgr.setIndexState(idx.id, idx.state);
+                },
+                error.InvalidIndexDef => {
+                    std.log.warn("skipping invalid legacy migration snapshot index id={d} name='{s}' kind={s}", .{
+                        idx.id,
+                        idx.name,
+                        @tagName(idx.kind),
+                    });
                 },
                 else => return err,
             };
@@ -1697,7 +1711,8 @@ test "PartitionMigrator preserves v3 IndexDef metadata (geo, vector, collection_
     try testing.expectEqual(@as(u16, 200), dst_defs[1].vector_ef_construction);
     try testing.expect(dst_defs[2].collection_group);
 
-    // Backwards compatibility: decode a v1 migration snapshot (without 13-byte index trailer)
+    // Backwards compatibility: decode and install a v1 migration snapshot (without 13-byte index trailer),
+    // verifying `**/` collection_group inference and graceful skipping of invalid legacy vector entries.
     var v1_buf: std.ArrayList(u8) = .empty;
     defer v1_buf.deinit(testing.allocator);
     try wire.writeU32Le(&v1_buf, testing.allocator, mig_snapshot_magic);
@@ -1711,7 +1726,8 @@ test "PartitionMigrator preserves v3 IndexDef metadata (geo, vector, collection_
     try wire.writeU32Le(&v1_buf, testing.allocator, 0); // change_events
     try wire.writeU32Le(&v1_buf, testing.allocator, 0); // receipts
     try wire.writeU32Le(&v1_buf, testing.allocator, 0); // metas
-    try wire.writeU32Le(&v1_buf, testing.allocator, 1); // indexes
+    try wire.writeU32Le(&v1_buf, testing.allocator, 3); // indexes
+    // Index 1: normal scalar
     try wire.writeU32Le(&v1_buf, testing.allocator, 1); // id
     try wire.writeBytes(&v1_buf, testing.allocator, "legacy_mig_idx");
     try wire.writeBytes(&v1_buf, testing.allocator, "/orgs/$orgId/posts/$postId");
@@ -1721,15 +1737,64 @@ test "PartitionMigrator preserves v3 IndexDef metadata (geo, vector, collection_
     try wire.writeU32Le(&v1_buf, testing.allocator, 1);
     try wire.writeBytes(&v1_buf, testing.allocator, "likes");
     try v1_buf.append(testing.allocator, @backingInt(SortDirection.asc));
+    // Index 2: legacy collection_group pattern "**/" -> infer collection_group=true
+    try wire.writeU32Le(&v1_buf, testing.allocator, 2); // id
+    try wire.writeBytes(&v1_buf, testing.allocator, "legacy_mig_cg");
+    try wire.writeBytes(&v1_buf, testing.allocator, "**/notes/$noteId");
+    try v1_buf.append(testing.allocator, @backingInt(IndexKind.scalar));
+    try v1_buf.append(testing.allocator, @backingInt(IndexState.ready));
+    try wire.writeU32Le(&v1_buf, testing.allocator, 64);
+    try wire.writeU32Le(&v1_buf, testing.allocator, 0);
+    // Index 3: legacy vector without v2 trailer -> vector_dims==0, skipped on install instead of aborting
+    try wire.writeU32Le(&v1_buf, testing.allocator, 3); // id
+    try wire.writeBytes(&v1_buf, testing.allocator, "legacy_mig_vec_zero_dims");
+    try wire.writeBytes(&v1_buf, testing.allocator, "/orgs/$orgId/docs/$docId");
+    try v1_buf.append(testing.allocator, @backingInt(IndexKind.vector));
+    try v1_buf.append(testing.allocator, @backingInt(IndexState.ready));
+    try wire.writeU32Le(&v1_buf, testing.allocator, 64);
+    try wire.writeU32Le(&v1_buf, testing.allocator, 1);
+    try wire.writeBytes(&v1_buf, testing.allocator, "embedding");
+    try v1_buf.append(testing.allocator, @backingInt(SortDirection.asc));
     const v1_crc = Crc32c.hash(v1_buf.items);
     try wire.writeU32Le(&v1_buf, testing.allocator, v1_crc);
 
     const v1_dec = try PartitionSnapshot.decode(testing.allocator, v1_buf.items);
     defer v1_dec.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 1), v1_dec.indexes.len);
+    try testing.expectEqual(@as(usize, 3), v1_dec.indexes.len);
     try testing.expectEqualStrings("legacy_mig_idx", v1_dec.indexes[0].name);
     try testing.expect(!v1_dec.indexes[0].collection_group);
     try testing.expectEqual(model.default_vector_m, v1_dec.indexes[0].vector_m);
     try testing.expectEqual(model.default_geo_min_level, v1_dec.indexes[0].geo_min_level);
     try testing.expectEqual(model.default_geo_max_level, v1_dec.indexes[0].geo_max_level);
+    try testing.expect(v1_dec.indexes[1].collection_group);
+
+    // Install legacy v1 snapshot into a fresh PartitionEngine: valid indexes install and zero-dim vector is skipped
+    var sim3 = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim3.deinit();
+    var lsm3 = try LsmEngine.open(testing.allocator, sim3.storageIO(), clock.clock(), "mig_v1_dst", .{});
+    defer lsm3.close();
+    var pe3 = try PartitionEngine.init(testing.allocator, &lsm3, &b, &s, &rls, null, null, .{}, clock.clock());
+    defer pe3.deinit();
+    try PartitionMigrator.installPartitionSnapshot(testing.allocator, &pe3, "acme", &v1_dec, true);
+    const v1_defs = try pe3.index_mgr.listIndexesAlloc(testing.allocator);
+    defer testing.allocator.free(v1_defs);
+    try testing.expectEqual(@as(usize, 2), v1_defs.len);
+    try testing.expectEqual(@as(u32, 1), v1_defs[0].id);
+    try testing.expect(!v1_defs[0].collection_group);
+    try testing.expectEqual(@as(u32, 2), v1_defs[1].id);
+    try testing.expect(v1_defs[1].collection_group);
+
+    // Count-bounds validation rejects inflated record/index counts before allocating
+    var bad_buf: std.ArrayList(u8) = .empty;
+    defer bad_buf.deinit(testing.allocator);
+    try wire.writeU32Le(&bad_buf, testing.allocator, mig_snapshot_magic);
+    try bad_buf.append(testing.allocator, mig_snapshot_version);
+    try wire.writeBytes(&bad_buf, testing.allocator, "acme");
+    try wire.writeU64Le(&bad_buf, testing.allocator, 0);
+    try wire.writeU64Le(&bad_buf, testing.allocator, 0);
+    try wire.writeU64Le(&bad_buf, testing.allocator, 1);
+    try wire.writeU64Le(&bad_buf, testing.allocator, 1);
+    try wire.writeU32Le(&bad_buf, testing.allocator, 0x7FFF_FFFF); // inflated rec_count
+    try wire.writeU32Le(&bad_buf, testing.allocator, Crc32c.hash(bad_buf.items));
+    try testing.expectError(error.CorruptMigrationSnapshot, PartitionSnapshot.decode(testing.allocator, bad_buf.items));
 }

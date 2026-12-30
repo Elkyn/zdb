@@ -547,6 +547,7 @@ export class ReactiveMirror {
       ...req,
       exactGet: false,
       countOnly: false,
+      orderBy: undefined,
       limit: undefined,
       pageCursor: undefined,
     });

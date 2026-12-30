@@ -102,16 +102,20 @@ fn removePostingEntry(
     }
 }
 
-fn insertTermsIntoPostings(
+fn stageTermsIntoPostings(
     allocator: Allocator,
     postings: *std.StringHashMapUnmanaged(PostingSet),
     path_bytes: []const u8,
     terms: []const TermTf,
 ) Allocator.Error!void {
-    var inserted: usize = 0;
+    var staged: usize = 0;
     errdefer {
-        for (terms[0..inserted]) |tt| {
-            removePostingEntry(allocator, postings, tt.token, path_bytes);
+        for (terms[0..staged]) |tt| {
+            if (postings.getPtr(tt.token)) |pset| {
+                if (pset.get(path_bytes)) |tf| {
+                    if (tf == 0) removePostingEntry(allocator, postings, tt.token, path_bytes);
+                }
+            }
         }
     }
     for (terms) |tt| {
@@ -135,40 +139,57 @@ fn insertTermsIntoPostings(
         if (!gop.found_existing) {
             errdefer _ = pset.remove(path_bytes);
             gop.key_ptr.* = try allocator.dupe(u8, path_bytes);
+            // Sentinel 0 marks newly staged entries (all committed TFs are >= 1) so rollback
+            // removes only newly added postings and leaves existing entries untouched.
+            gop.value_ptr.* = 0;
         }
-        gop.value_ptr.* = tt.tf;
-        inserted += 1;
+        staged += 1;
     }
 }
 
-fn addDocToCollectionInverted(
+fn rollbackStagedTerms(
     allocator: Allocator,
-    by_collection: *std.StringHashMapUnmanaged(CollectionInverted),
+    postings: *std.StringHashMapUnmanaged(PostingSet),
     path_bytes: []const u8,
-    stats: DocTermStats,
-) Allocator.Error!void {
-    if (stats.terms.len == 0 or stats.dl == 0) return;
-    const direct_col = extractDirectCollection(path_bytes);
-    if (direct_col.len == 0) return;
-
-    const gop = try by_collection.getOrPut(allocator, direct_col);
-    const created_col = !gop.found_existing;
-    if (created_col) {
-        errdefer _ = by_collection.remove(direct_col);
-        gop.key_ptr.* = try allocator.dupe(u8, direct_col);
-        gop.value_ptr.* = .{};
-    }
-    errdefer if (created_col) {
-        if (by_collection.fetchRemove(direct_col)) |rm| {
-            var removed_col = rm.value;
-            removed_col.deinit(allocator);
-            allocator.free(rm.key);
+    terms: []const TermTf,
+) void {
+    for (terms) |tt| {
+        if (postings.getPtr(tt.token)) |pset| {
+            if (pset.get(path_bytes)) |tf| {
+                if (tf == 0) removePostingEntry(allocator, postings, tt.token, path_bytes);
+            }
         }
-    };
+    }
+}
 
-    try insertTermsIntoPostings(allocator, &gop.value_ptr.postings, path_bytes, stats.terms);
-    gop.value_ptr.doc_count += 1;
-    gop.value_ptr.total_tokens += stats.dl;
+fn commitStagedTerms(
+    allocator: Allocator,
+    postings: *std.StringHashMapUnmanaged(PostingSet),
+    path_bytes: []const u8,
+    old_terms: []const TermTf,
+    new_terms: []const TermTf,
+) void {
+    for (old_terms) |ot| {
+        if (postings.getPtr(ot.token)) |pset| {
+            if (pset.getPtr(path_bytes)) |tf_ptr| {
+                tf_ptr.* = 0;
+            }
+        }
+    }
+    for (new_terms) |tt| {
+        if (postings.getPtr(tt.token)) |pset| {
+            if (pset.getPtr(path_bytes)) |tf_ptr| {
+                tf_ptr.* = tt.tf;
+            }
+        }
+    }
+    for (old_terms) |ot| {
+        if (postings.getPtr(ot.token)) |pset| {
+            if (pset.get(path_bytes)) |tf| {
+                if (tf == 0) removePostingEntry(allocator, postings, ot.token, path_bytes);
+            }
+        }
+    }
 }
 
 fn removeDocFromCollectionInverted(
@@ -254,27 +275,6 @@ const ScopedInverted = struct {
             removePostingEntry(allocator, &self.postings, tt.token, path_bytes);
         }
         return old_stats;
-    }
-
-    fn insertDoc(self: *ScopedInverted, allocator: Allocator, path_bytes: []const u8, stats: DocTermStats) Allocator.Error!void {
-        if (stats.terms.len == 0 or stats.dl == 0) return;
-
-        try insertTermsIntoPostings(allocator, &self.postings, path_bytes, stats.terms);
-        errdefer {
-            for (stats.terms) |tt| {
-                removePostingEntry(allocator, &self.postings, tt.token, path_bytes);
-            }
-        }
-
-        try addDocToCollectionInverted(allocator, &self.by_collection, path_bytes, stats);
-        errdefer removeDocFromCollectionInverted(allocator, &self.by_collection, path_bytes, stats);
-
-        const pkey = try allocator.dupe(u8, path_bytes);
-        errdefer allocator.free(pkey);
-        try self.doc_entries.put(allocator, pkey, stats);
-
-        self.doc_count += 1;
-        self.total_tokens += stats.dl;
     }
 };
 
@@ -991,6 +991,8 @@ pub const FulltextIndex = struct {
             } else {
                 var cit = scope_collections.iterator();
                 while (cit.next()) |ce| {
+                    comparisons += 1;
+                    if (comparisons > max_search_comparisons) return error.BudgetExceeded;
                     const k = ce.key_ptr.*;
                     if (std.mem.eql(u8, k, lookup_cp) or (k.len > lookup_cp.len and std.mem.startsWith(u8, k, lookup_cp) and k[lookup_cp.len] == '/')) {
                         try multi_maps.append(allocator, &ce.value_ptr.postings);
@@ -1251,6 +1253,7 @@ pub const FulltextIndex = struct {
         const scope_postings: *const std.StringHashMapUnmanaged(PostingSet) = if (scope_opt) |sc| &sc.postings else &part.postings;
         const scope_collections: *const std.StringHashMapUnmanaged(CollectionInverted) = if (scope_opt) |sc| &sc.by_collection else &part.by_collection;
 
+        var comparisons: usize = 0;
         var single_map: [1]*const std.StringHashMapUnmanaged(PostingSet) = undefined;
         var multi_maps: std.ArrayList(*const std.StringHashMapUnmanaged(PostingSet)) = .empty;
         defer multi_maps.deinit(allocator);
@@ -1274,6 +1277,8 @@ pub const FulltextIndex = struct {
             } else {
                 var cit = scope_collections.iterator();
                 while (cit.next()) |ce| {
+                    comparisons += 1;
+                    if (comparisons > max_comparisons) return error.BudgetExceeded;
                     const k = ce.key_ptr.*;
                     if (std.mem.eql(u8, k, lookup_cp) or (k.len > lookup_cp.len and std.mem.startsWith(u8, k, lookup_cp) and k[lookup_cp.len] == '/')) {
                         try multi_maps.append(allocator, &ce.value_ptr.postings);
@@ -1288,7 +1293,6 @@ pub const FulltextIndex = struct {
         defer result_paths.deinit(allocator);
 
         const q_toks = uniq_toks.items;
-        var comparisons: usize = 0;
 
         switch (match_mode) {
             .all_terms => {
@@ -1421,10 +1425,18 @@ pub const FulltextIndex = struct {
         const FieldStatPair = struct {
             name: []const u8,
             stats: DocTermStats,
+            created_field: bool = false,
+            created_col: bool = false,
+            staged_postings: bool = false,
+            staged_col: bool = false,
+            new_pkey: ?[]u8 = null,
         };
         var field_stats: std.ArrayList(FieldStatPair) = .empty;
         defer {
-            for (field_stats.items) |fs| fs.stats.deinit(self.allocator);
+            for (field_stats.items) |fs| {
+                if (fs.new_pkey) |pk| self.allocator.free(pk);
+                fs.stats.deinit(self.allocator);
+            }
             field_stats.deinit(self.allocator);
         }
 
@@ -1549,30 +1561,224 @@ pub const FulltextIndex = struct {
             }
         }
 
-        // 3. Remove old tokens from global postings + by_collection + doc_tokens (infallible)
+        // 3. Fallible staging phase: allocate and stage all new postings, collections, fields,
+        //    and doc_tokens/doc_entries capacity BEFORE mutating or removing any existing entries.
+        //    Any OOM here rolls back with zero allocations and leaves any existing document intact!
+        const new_global_non_empty = new_global.terms.len > 0 and new_global.dl > 0;
+        const direct_col = extractDirectCollection(record_path.bytes);
+
+        var staged_global_postings = false;
+        var created_global_col = false;
+        var staged_global_col = false;
+        var new_global_pkey: ?[]u8 = null;
+        errdefer {
+            for (field_stats.items) |*fs| {
+                if (fs.new_pkey) |pk| {
+                    self.allocator.free(pk);
+                    fs.new_pkey = null;
+                }
+                if (part.by_field.getPtr(fs.name)) |sc| {
+                    if (fs.staged_col) {
+                        if (sc.by_collection.getPtr(direct_col)) |col| {
+                            rollbackStagedTerms(self.allocator, &col.postings, record_path.bytes, fs.stats.terms);
+                        }
+                    }
+                    if (fs.created_col) {
+                        if (sc.by_collection.fetchRemove(direct_col)) |rm_c| {
+                            var empty_col = rm_c.value;
+                            empty_col.deinit(self.allocator);
+                            self.allocator.free(rm_c.key);
+                        }
+                    }
+                    if (fs.staged_postings) {
+                        rollbackStagedTerms(self.allocator, &sc.postings, record_path.bytes, fs.stats.terms);
+                    }
+                    if (fs.created_field) {
+                        if (part.by_field.fetchRemove(fs.name)) |rm_f| {
+                            var empty_sc = rm_f.value;
+                            empty_sc.deinit(self.allocator);
+                            self.allocator.free(rm_f.key);
+                        }
+                    }
+                }
+            }
+            if (new_global_pkey) |pk| {
+                self.allocator.free(pk);
+                new_global_pkey = null;
+            }
+            if (staged_global_col) {
+                if (part.by_collection.getPtr(direct_col)) |col| {
+                    rollbackStagedTerms(self.allocator, &col.postings, record_path.bytes, new_global.terms);
+                }
+            }
+            if (created_global_col) {
+                if (part.by_collection.fetchRemove(direct_col)) |rm_c| {
+                    var empty_col = rm_c.value;
+                    empty_col.deinit(self.allocator);
+                    self.allocator.free(rm_c.key);
+                }
+            }
+            if (staged_global_postings) {
+                rollbackStagedTerms(self.allocator, &part.postings, record_path.bytes, new_global.terms);
+            }
+        }
+
+        if (new_global_non_empty) {
+            try stageTermsIntoPostings(self.allocator, &part.postings, record_path.bytes, new_global.terms);
+            staged_global_postings = true;
+
+            if (direct_col.len > 0) {
+                const cgop = try part.by_collection.getOrPut(self.allocator, direct_col);
+                if (!cgop.found_existing) {
+                    errdefer _ = part.by_collection.remove(direct_col);
+                    cgop.key_ptr.* = try self.allocator.dupe(u8, direct_col);
+                    cgop.value_ptr.* = .{};
+                    created_global_col = true;
+                }
+                try stageTermsIntoPostings(self.allocator, &cgop.value_ptr.postings, record_path.bytes, new_global.terms);
+                staged_global_col = true;
+            }
+
+            if (!part.doc_tokens.contains(record_path.bytes)) {
+                try part.doc_tokens.ensureUnusedCapacity(self.allocator, 1);
+                new_global_pkey = try self.allocator.dupe(u8, record_path.bytes);
+            }
+        }
+
+        for (field_stats.items) |*fs| {
+            if (fs.stats.terms.len == 0 or fs.stats.dl == 0) continue;
+            const sgop = try part.by_field.getOrPut(self.allocator, fs.name);
+            if (!sgop.found_existing) {
+                errdefer _ = part.by_field.remove(fs.name);
+                sgop.key_ptr.* = try self.allocator.dupe(u8, fs.name);
+                sgop.value_ptr.* = .{};
+                fs.created_field = true;
+            }
+            const sc = sgop.value_ptr;
+            try stageTermsIntoPostings(self.allocator, &sc.postings, record_path.bytes, fs.stats.terms);
+            fs.staged_postings = true;
+
+            if (direct_col.len > 0) {
+                const cgop = try sc.by_collection.getOrPut(self.allocator, direct_col);
+                if (!cgop.found_existing) {
+                    errdefer _ = sc.by_collection.remove(direct_col);
+                    cgop.key_ptr.* = try self.allocator.dupe(u8, direct_col);
+                    cgop.value_ptr.* = .{};
+                    fs.created_col = true;
+                }
+                try stageTermsIntoPostings(self.allocator, &cgop.value_ptr.postings, record_path.bytes, fs.stats.terms);
+                fs.staged_col = true;
+            }
+
+            if (!sc.doc_entries.contains(record_path.bytes)) {
+                try sc.doc_entries.ensureUnusedCapacity(self.allocator, 1);
+                fs.new_pkey = try self.allocator.dupe(u8, record_path.bytes);
+            }
+        }
+
+        // 4. Infallible commit phase (zero allocations): swap doc_tokens/doc_entries, commit
+        //    staged postings & collection stats, and prune removed old tokens and stale fields.
         var old_global: DocTermStats = .{};
         var old_global_owned = false;
         defer if (old_global_owned) old_global.deinit(self.allocator);
 
-        if (part.doc_tokens.fetchRemove(record_path.bytes)) |removed| {
-            self.allocator.free(removed.key);
-            old_global = removed.value;
-            old_global_owned = true;
-            part.doc_count -|= 1;
-            part.total_tokens -|= old_global.dl;
-            removeDocFromCollectionInverted(self.allocator, &part.by_collection, record_path.bytes, old_global);
-            for (old_global.terms) |tt| {
-                removePostingEntry(self.allocator, &part.postings, tt.token, record_path.bytes);
+        if (new_global_non_empty) {
+            if (part.doc_tokens.getPtr(record_path.bytes)) |entry_ptr| {
+                old_global = entry_ptr.*;
+                old_global_owned = true;
+                entry_ptr.* = new_global;
+                new_global_owned = false;
+            } else {
+                part.doc_tokens.putAssumeCapacityNoClobber(new_global_pkey.?, new_global);
+                new_global_pkey = null;
+                new_global_owned = false;
+            }
+        } else {
+            if (part.doc_tokens.fetchRemove(record_path.bytes)) |removed| {
+                self.allocator.free(removed.key);
+                old_global = removed.value;
+                old_global_owned = true;
             }
         }
 
-        // 3b. Remove old per-field stats ONLY when an existing doc entry existed for this path (infallible)
+        if (old_global_owned) {
+            part.doc_count -|= 1;
+            part.total_tokens -|= old_global.dl;
+        }
+        if (new_global_non_empty) {
+            part.doc_count += 1;
+            part.total_tokens += new_global.dl;
+        }
+
+        const old_global_terms: []const TermTf = if (old_global_owned) old_global.terms else &.{};
+        const new_global_terms: []const TermTf = if (new_global_non_empty) new_global.terms else &.{};
+        commitStagedTerms(self.allocator, &part.postings, record_path.bytes, old_global_terms, new_global_terms);
+
+        if (new_global_non_empty and direct_col.len > 0) {
+            const col = part.by_collection.getPtr(direct_col).?;
+            commitStagedTerms(self.allocator, &col.postings, record_path.bytes, old_global_terms, new_global_terms);
+            if (old_global_owned) {
+                col.doc_count -|= 1;
+                col.total_tokens -|= old_global.dl;
+            }
+            col.doc_count += 1;
+            col.total_tokens += new_global.dl;
+        } else if (old_global_owned) {
+            removeDocFromCollectionInverted(self.allocator, &part.by_collection, record_path.bytes, old_global);
+        }
+
+        // 4b. Commit staged per-field stats and remove stale fields from previous document version
+        for (field_stats.items) |*fs| {
+            if (fs.stats.terms.len == 0 or fs.stats.dl == 0) continue;
+            const sc = part.by_field.getPtr(fs.name).?;
+            var old_fs: DocTermStats = .{};
+            var has_old_fs = false;
+            if (sc.doc_entries.getPtr(record_path.bytes)) |entry_ptr| {
+                old_fs = entry_ptr.*;
+                has_old_fs = true;
+                entry_ptr.* = fs.stats;
+            } else {
+                sc.doc_entries.putAssumeCapacityNoClobber(fs.new_pkey.?, fs.stats);
+                fs.new_pkey = null;
+            }
+            if (has_old_fs) {
+                sc.doc_count -|= 1;
+                sc.total_tokens -|= old_fs.dl;
+            }
+            sc.doc_count += 1;
+            sc.total_tokens += fs.stats.dl;
+
+            const old_f_terms: []const TermTf = if (has_old_fs) old_fs.terms else &.{};
+            commitStagedTerms(self.allocator, &sc.postings, record_path.bytes, old_f_terms, fs.stats.terms);
+            if (direct_col.len > 0) {
+                const col = sc.by_collection.getPtr(direct_col).?;
+                commitStagedTerms(self.allocator, &col.postings, record_path.bytes, old_f_terms, fs.stats.terms);
+                if (has_old_fs) {
+                    col.doc_count -|= 1;
+                    col.total_tokens -|= old_fs.dl;
+                }
+                col.doc_count += 1;
+                col.total_tokens += fs.stats.dl;
+            }
+            if (has_old_fs) old_fs.deinit(self.allocator);
+            fs.stats = .{};
+        }
+
         if (old_global_owned and part.by_field.count() > 0) {
             var has_empty_field = false;
             var fit = part.by_field.iterator();
             while (fit.next()) |fe| {
-                if (fe.value_ptr.removeDoc(self.allocator, record_path.bytes)) |old_fs| {
-                    old_fs.deinit(self.allocator);
+                var updated_this_field = false;
+                for (field_stats.items) |fs| {
+                    if (std.mem.eql(u8, fs.name, fe.key_ptr.*)) {
+                        updated_this_field = true;
+                        break;
+                    }
+                }
+                if (!updated_this_field) {
+                    if (fe.value_ptr.removeDoc(self.allocator, record_path.bytes)) |old_fs| {
+                        old_fs.deinit(self.allocator);
+                    }
                 }
                 if (fe.value_ptr.doc_count == 0 and fe.value_ptr.postings.count() == 0) {
                     has_empty_field = true;
@@ -1594,81 +1800,6 @@ pub const FulltextIndex = struct {
                     }
                 }
             }
-        }
-
-        // 4. Insert new global tokens into postings + by_collection + doc_tokens (atomic OOM rollback)
-        var global_inserted = false;
-        errdefer if (global_inserted) {
-            if (part.doc_tokens.fetchRemove(record_path.bytes)) |rm| {
-                self.allocator.free(rm.key);
-                part.doc_count -|= 1;
-                part.total_tokens -|= rm.value.dl;
-                removeDocFromCollectionInverted(self.allocator, &part.by_collection, record_path.bytes, rm.value);
-                for (rm.value.terms) |tt| {
-                    removePostingEntry(self.allocator, &part.postings, tt.token, record_path.bytes);
-                }
-                rm.value.deinit(self.allocator);
-            }
-        };
-
-        if (new_global.terms.len > 0 and new_global.dl > 0) {
-            try insertTermsIntoPostings(self.allocator, &part.postings, record_path.bytes, new_global.terms);
-            errdefer {
-                for (new_global.terms) |tt| {
-                    removePostingEntry(self.allocator, &part.postings, tt.token, record_path.bytes);
-                }
-            }
-            try addDocToCollectionInverted(self.allocator, &part.by_collection, record_path.bytes, new_global);
-            errdefer removeDocFromCollectionInverted(self.allocator, &part.by_collection, record_path.bytes, new_global);
-            const pkey = try self.allocator.dupe(u8, record_path.bytes);
-            errdefer self.allocator.free(pkey);
-            try part.doc_tokens.put(self.allocator, pkey, new_global);
-            part.doc_count += 1;
-            part.total_tokens += new_global.dl;
-            new_global_owned = false;
-            global_inserted = true;
-        }
-
-        // 4b. Insert pre-tokenized per-field stats (no second tokenization pass, atomic OOM rollback)
-        var inserted_fields: usize = 0;
-        errdefer {
-            for (field_stats.items[0..inserted_fields]) |fs| {
-                if (part.by_field.getPtr(fs.name)) |sc| {
-                    if (sc.removeDoc(self.allocator, record_path.bytes)) |rm_fs| {
-                        rm_fs.deinit(self.allocator);
-                    }
-                    if (sc.doc_count == 0 and sc.postings.count() == 0) {
-                        if (part.by_field.fetchRemove(fs.name)) |rm_f| {
-                            var empty_sc = rm_f.value;
-                            empty_sc.deinit(self.allocator);
-                            self.allocator.free(rm_f.key);
-                        }
-                    }
-                }
-            }
-        }
-        for (field_stats.items) |*fs| {
-            if (fs.stats.terms.len == 0 or fs.stats.dl == 0) {
-                inserted_fields += 1;
-                continue;
-            }
-            const sgop = try part.by_field.getOrPut(self.allocator, fs.name);
-            const created_field = !sgop.found_existing;
-            if (created_field) {
-                errdefer _ = part.by_field.remove(fs.name);
-                sgop.key_ptr.* = try self.allocator.dupe(u8, fs.name);
-                sgop.value_ptr.* = .{};
-            }
-            errdefer if (created_field) {
-                if (part.by_field.fetchRemove(fs.name)) |rm_f| {
-                    var empty_sc = rm_f.value;
-                    empty_sc.deinit(self.allocator);
-                    self.allocator.free(rm_f.key);
-                }
-            };
-            try sgop.value_ptr.insertDoc(self.allocator, record_path.bytes, fs.stats);
-            fs.stats = .{};
-            inserted_fields += 1;
         }
 
         if (changed.items.len == 0 or self.hooks.items.len == 0) {
@@ -2878,6 +3009,7 @@ test "FulltextIndex direct-collection postings skip 10k shared-token sibling doc
         try testing.expectEqual(@as(usize, 2), shallow_any_cands.len);
 
         // shallow=false includes subcollection /orgs/acme/articles/a1/sub/s1 while STILL skipping 10,000 sibling postings!
+        // Note: scanning the 3 by_collection entries counts against max_comparisons (3 collections + 3 docs = 6 <= 10 << 10,000).
         const rec_cands = try ft.collectStrictRlsCandidatesScoped(
             testing.allocator,
             "acme",
@@ -2888,7 +3020,7 @@ test "FulltextIndex direct-collection postings skip 10k shared-token sibling doc
             false,
             false,
             10,
-            5,
+            10,
         );
         defer {
             for (rec_cands) |p| testing.allocator.free(p);
@@ -2898,6 +3030,20 @@ test "FulltextIndex direct-collection postings skip 10k shared-token sibling doc
         try testing.expectEqualStrings("/orgs/acme/articles/a1", rec_cands[0]);
         try testing.expectEqualStrings("/orgs/acme/articles/a1/sub/s1", rec_cands[1]);
         try testing.expectEqualStrings("/orgs/acme/articles/a2", rec_cands[2]);
+
+        // Recursive by_collection scan itself is strictly bounded by max_comparisons (< 3 collections -> BudgetExceeded)
+        try testing.expectError(error.BudgetExceeded, ft.collectStrictRlsCandidatesScoped(
+            testing.allocator,
+            "acme",
+            "body",
+            &q_shared,
+            .all_terms,
+            "/orgs/acme/articles",
+            false,
+            false,
+            10,
+            2,
+        ));
     }
 
     // Exact BM25 scores for shallow (2 docs: dl=2 tf=1, dl=4 tf=2 -> avgdl=3.0, df=2)
@@ -3063,4 +3209,115 @@ test "FulltextIndex OOM rollback atomicity across PartitionInverted and ScopedIn
         }
         try testing.expect(hit_oom_count > 10);
     }
+}
+
+test "FulltextIndex OOM rollback preserves existing document intact on replacement" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(9911);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "ft_oom_repl", .{});
+    defer lsm.close();
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    const old_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "shared oldtitle legacy" } },
+        .{ .key = "body", .value = .{ .string = "shared oldbody alpha" } },
+    });
+    defer old_doc.deinit(testing.allocator);
+
+    // Replacement changes tf of "shared", removes "oldtitle"/"oldbody"/"legacy"/"alpha",
+    // drops "title" field, updates "body", and adds a brand-new "summary" field.
+    const repl_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "shared shared shared newbody omega" } },
+        .{ .key = "summary", .value = .{ .string = "fresh summary zeta" } },
+    });
+    defer repl_doc.deinit(testing.allocator);
+
+    const doc_path = try Path.parse("/orgs/acme/articles/a1");
+    var fail_offset: usize = 0;
+    var hit_oom_count: usize = 0;
+    while (true) : (fail_offset += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var ft = FulltextIndex.init(failing.allocator(), &pe);
+        defer {
+            failing.fail_index = std.math.maxInt(usize);
+            ft.deinit();
+        }
+
+        try ft.registerIndex(.{
+            .id = 1,
+            .name = "articles_ft",
+            .collection_pattern = "/orgs/$orgId/articles/$articleId",
+            .kind = .fulltext,
+            .fields = &.{ .{ .name = "title" }, .{ .name = "body" }, .{ .name = "summary" } },
+            .state = .ready,
+        });
+
+        try ft.indexDocumentDirect("acme", doc_path, old_doc, 1);
+
+        const part = ft.partitions.get("acme").?;
+        const orig_part_tokens = part.total_tokens;
+        const orig_shared_tf = part.postings.get("shared").?.get(doc_path.bytes).?;
+        const orig_body_shared_tf = part.by_field.getPtr("body").?.postings.get("shared").?.get(doc_path.bytes).?;
+
+        failing.fail_index = failing.alloc_index + fail_offset;
+        const res = ft.indexDocumentDirect("acme", doc_path, repl_doc, 2);
+        failing.fail_index = std.math.maxInt(usize);
+
+        if (res) |_| {
+            // Replacement succeeded: verify new fields/tokens committed and stale field/tokens pruned
+            try testing.expectEqual(@as(u64, 1), part.doc_count);
+            try testing.expect(part.by_field.get("title") == null);
+            try testing.expect(part.postings.get("oldbody") == null);
+            try testing.expect(part.postings.get("oldtitle") == null);
+            try testing.expectEqual(@as(u32, 3), part.postings.get("shared").?.get(doc_path.bytes).?);
+            try testing.expectEqual(@as(u32, 3), part.by_field.getPtr("body").?.postings.get("shared").?.get(doc_path.bytes).?);
+            try testing.expect(part.by_field.getPtr("summary").?.postings.get("zeta") != null);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            hit_oom_count += 1;
+
+            // Existing document MUST remain 100% intact across global, collection, and per-field scopes!
+            try testing.expectEqual(@as(u64, 1), part.doc_count);
+            try testing.expectEqual(orig_part_tokens, part.total_tokens);
+            try testing.expectEqual(orig_shared_tf, part.postings.get("shared").?.get(doc_path.bytes).?);
+            try testing.expect(part.postings.get("oldtitle") != null);
+            try testing.expect(part.postings.get("oldbody") != null);
+            try testing.expect(part.postings.get("newbody") == null);
+            try testing.expect(part.postings.get("zeta") == null);
+
+            const art_col = part.by_collection.getPtr("/orgs/acme/articles").?;
+            try testing.expectEqual(@as(u64, 1), art_col.doc_count);
+            try testing.expectEqual(orig_part_tokens, art_col.total_tokens);
+            try testing.expectEqual(orig_shared_tf, art_col.postings.get("shared").?.get(doc_path.bytes).?);
+            try testing.expect(art_col.postings.get("newbody") == null);
+
+            const title_sc = part.by_field.getPtr("title").?;
+            try testing.expectEqual(@as(u64, 1), title_sc.doc_count);
+            try testing.expect(title_sc.postings.get("oldtitle") != null);
+
+            const body_sc = part.by_field.getPtr("body").?;
+            try testing.expectEqual(@as(u64, 1), body_sc.doc_count);
+            try testing.expectEqual(orig_body_shared_tf, body_sc.postings.get("shared").?.get(doc_path.bytes).?);
+            try testing.expect(body_sc.postings.get("oldbody") != null);
+            try testing.expect(body_sc.postings.get("newbody") == null);
+
+            try testing.expect(part.by_field.get("summary") == null);
+        }
+    }
+    try testing.expect(hit_oom_count > 10);
 }

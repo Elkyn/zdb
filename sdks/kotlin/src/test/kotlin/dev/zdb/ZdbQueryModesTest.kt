@@ -1170,6 +1170,44 @@ class ZdbQueryModesTest {
         assertTrue(completeOverlaid.complete)
         assertTrue(completeOverlaid.pendingWrites)
 
+        // Projected query MUST NOT overwrite existing cached full records or mark coverage complete!
+        val projectedClient = ZdbClient(
+            CoverageCountMockTransport(
+                serverCount = 1L,
+                snapshotRevision = 15L,
+                listItems = listOf(
+                    RecordEnvelope(
+                        "items",
+                        "/items/a",
+                        15L,
+                        1L,
+                        false,
+                        ZdbValue.ObjectVal(mapOf("onlyTitle" to ZdbValue.Str("partial")))
+                    )
+                )
+            ),
+            store,
+            online = true
+        )
+        projectedClient.at("/items").select("onlyTitle").list()
+        assertEquals(
+            ZdbValue.ObjectVal(mapOf("status" to ZdbValue.Str("active"))),
+            store.cachedRecord("/items/a")?.payload
+        )
+        assertFalse(store.hasCompleteCoverage(QueryRequest(path = "/items")))
+
+        // completedCoverageKeys MUST cap at 256 entries, evicting oldest entry on 257th insert!
+        val capStore = OfflineStore()
+        for (i in 0 until 257) {
+            capStore.markQueryCoverageComplete(
+                req = QueryRequest(path = "/cap_$i"),
+                snapshotRevision = 1L
+            )
+        }
+        assertFalse(capStore.hasCompleteCoverage(QueryRequest(path = "/cap_0")))
+        assertTrue(capStore.hasCompleteCoverage(QueryRequest(path = "/cap_1")))
+        assertTrue(capStore.hasCompleteCoverage(QueryRequest(path = "/cap_256")))
+
         // Stale complete baseline: server advances snapshotRevision (10L -> 20L, e.g. deleted A and inserted B, count still 1L)
         // -> MUST preserve authoritative 1L with source=SERVER, complete=false, pendingWrites=true!
         covTransport.snapshotRevision = 20L
@@ -1206,8 +1244,9 @@ class ZdbQueryModesTest {
         val offlineCursor = requireNotNull(offPage.nextPageCursor)
         assertEquals(0L, offlineCursor.queryHash)
 
-        // Register watch while offline with offline cursor (succeeds offline)
-        val unsub = watchClient.at("/notes").orderBy("rank", SortDirection.ASC).limit(1).cursor(offlineCursor).watch {}
+        // Register BOTH an offline-cursor watcher (queryHash == 0L) AND a healthy sibling watcher while offline
+        val unsubOfflineCursor = watchClient.at("/notes").orderBy("rank", SortDirection.ASC).limit(1).cursor(offlineCursor).watch {}
+        val unsubHealthy = watchClient.at("/notes").orderBy("rank", SortDirection.ASC).watch {}
 
         // Going online: direct watch() with offlineCursor MUST throw INVALID_ARGUMENT without hitting transport
         watchClient.isOnline = true
@@ -1217,14 +1256,14 @@ class ZdbQueryModesTest {
         assertEquals(ZdbStatus.INVALID_ARGUMENT, watchInitEx.status)
         assertEquals(0, watchTransport.queryCalls)
 
-        // Reconnect CURSOR_EXPIRED resync path MUST throw INVALID_ARGUMENT (NOT swallow it in runCatching) without calling executeQuery for the watcher!
+        // Reconnect CURSOR_EXPIRED resync path MUST skip the queryHash == 0L watcher without calling transport
+        // AND still complete reconnect() + resync healthy sibling watchers cleanly!
         watchTransport.expirePullOnce = true
-        val resyncEx = assertThrows(ZdbException::class.java) {
-            watchClient.reconnect(partitions = listOf("notes"))
-        }
-        assertEquals(ZdbStatus.INVALID_ARGUMENT, resyncEx.status)
+        watchClient.reconnect(partitions = listOf("notes"))
         assertEquals(0, watchTransport.watcherCursorQueryCalls)
-        unsub()
+        assertTrue(watchTransport.healthyCollectionQueryCalls >= 1)
+        unsubOfflineCursor()
+        unsubHealthy()
     }
 
     private class CoverageCountMockTransport(
@@ -1256,6 +1295,7 @@ class ZdbQueryModesTest {
     private class CountingCursorMockTransport : ZdbTransport {
         var queryCalls: Int = 0
         var watcherCursorQueryCalls: Int = 0
+        var healthyCollectionQueryCalls: Int = 0
         var explainCalls: Int = 0
         var expirePullOnce: Boolean = false
         override val defaultClientId: String = "mock-cursor"
@@ -1265,6 +1305,8 @@ class ZdbQueryModesTest {
             queryCalls += 1
             if (req.pageCursor != null) {
                 watcherCursorQueryCalls += 1
+            } else if (!req.exactGet && req.path == "/notes") {
+                healthyCollectionQueryCalls += 1
             }
             return QueryResponse(10L, 1L, 0L, emptyList(), null, emptyList())
         }

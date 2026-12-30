@@ -1060,6 +1060,31 @@ struct ZdbQueryModesTests {
         #expect(completeOverlaid.complete == true)
         #expect(completeOverlaid.pendingWrites == true)
 
+        // Projected query MUST NOT overwrite existing cached full records or mark coverage complete!
+        let projectedTransport = CoverageCountMockTransport(
+            serverCount: 1,
+            snapshotRevision: 15,
+            listItems: [
+                RecordEnvelope(partitionId: "items", path: "/items/a", revision: 15, generation: 1, deleted: false, payload: .object(["onlyTitle": .string("partial")]))
+            ]
+        )
+        let projectedClient = try ZdbClient(transport: projectedTransport, store: store, isOnline: true)
+        _ = try await projectedClient.at("/items").select("onlyTitle").list()
+        #expect(store.cachedRecord(at: "/items/a")?.payload == .object(["status": .string("active")]))
+        #expect(store.hasCompleteCoverage(QueryRequest(path: "/items")) == false)
+
+        // completedCoverageKeys MUST cap at 256 entries, evicting oldest entry on 257th insert!
+        let capStore = try OfflineStore()
+        for i in 0..<257 {
+            try capStore.markQueryCoverageComplete(
+                req: QueryRequest(path: "/cap_\(i)"),
+                snapshotRevision: 1
+            )
+        }
+        #expect(capStore.hasCompleteCoverage(QueryRequest(path: "/cap_0")) == false)
+        #expect(capStore.hasCompleteCoverage(QueryRequest(path: "/cap_1")) == true)
+        #expect(capStore.hasCompleteCoverage(QueryRequest(path: "/cap_256")) == true)
+
         // Stale complete baseline: server advances snapshotRevision (10 -> 20, e.g. deleted A and inserted B, count still 1)
         // -> MUST preserve authoritative 1 with source=.server, complete=false, pendingWrites=true!
         covTransport.snapshotRevision = 20
@@ -1093,8 +1118,9 @@ struct ZdbQueryModesTests {
         let offlineCursor = try #require(offPage.nextPageCursor)
         #expect(offlineCursor.queryHash == 0)
 
-        // Register watch while offline with offline cursor (succeeds offline)
-        let unsub = try await watchClient.at("/notes").orderBy("rank", .asc).limit(1).cursor(offlineCursor).watch { _ in }
+        // Register BOTH an offline-cursor watcher (queryHash == 0) AND a healthy sibling watcher while offline
+        let unsubOfflineCursor = try await watchClient.at("/notes").orderBy("rank", .asc).limit(1).cursor(offlineCursor).watch { _ in }
+        let unsubHealthy = try await watchClient.at("/notes").orderBy("rank", .asc).watch { _ in }
 
         // Going online: direct watch() with offlineCursor MUST throw .invalidArgument without hitting transport
         watchClient.setOnline(true)
@@ -1106,16 +1132,14 @@ struct ZdbQueryModesTests {
         }
         #expect(watchTransport.queryCalls == 0)
 
-        // Reconnect .cursorExpired resync path MUST throw .invalidArgument (NOT swallow it in try?) without calling executeQuery for the watcher!
+        // Reconnect .cursorExpired resync path MUST skip the queryHash == 0 watcher without calling transport
+        // AND still complete reconnect() + resync healthy sibling watchers cleanly!
         watchTransport.expirePullOnce = true
-        do {
-            _ = try await watchClient.reconnect(partitions: ["notes"])
-            Issue.record("Expected ZdbError.invalidArgument during reconnect resync with offline cursor watcher")
-        } catch let err as ZdbError {
-            #expect(err.code == .invalidArgument)
-        }
+        _ = try await watchClient.reconnect(partitions: ["notes"])
         #expect(watchTransport.watcherCursorQueryCalls == 0)
-        unsub()
+        #expect(watchTransport.healthyCollectionQueryCalls >= 1)
+        unsubOfflineCursor()
+        unsubHealthy()
     }
 }
 
@@ -1159,6 +1183,7 @@ private final class CountingCursorMockTransport: ZdbTransport, @unchecked Sendab
     let defaultClientId = "mock-cursor"
     var queryCalls = 0
     var watcherCursorQueryCalls = 0
+    var healthyCollectionQueryCalls = 0
     var explainCalls = 0
     var expirePullOnce = false
     func nextMutationId() -> String { "mc-cur-1" }
@@ -1169,6 +1194,8 @@ private final class CountingCursorMockTransport: ZdbTransport, @unchecked Sendab
         queryCalls += 1
         if req.pageCursor != nil {
             watcherCursorQueryCalls += 1
+        } else if !req.exactGet && req.path == "/notes" {
+            healthyCollectionQueryCalls += 1
         }
         return QueryResponse(snapshotRevision: 10, databaseEpoch: 1, count: 0, items: [])
     }

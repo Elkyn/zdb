@@ -434,7 +434,9 @@ class ZdbClient(
         store.assertSessionCurrent(session, "reading cached records")
         store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration = session.authGeneration)
         if (resp.items.isNotEmpty()) {
-            store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
+            if (req.projection.isEmpty()) {
+                store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
+            }
         } else {
             store.markAbsentFromServer(
                 req.path,
@@ -477,7 +479,7 @@ class ZdbClient(
         val resp = transport.executeQuery(req)
         store.assertSessionCurrent(session, "listing cached records")
         store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration = session.authGeneration)
-        if (resp.items.isNotEmpty()) {
+        if (resp.items.isNotEmpty() && req.projection.isEmpty()) {
             store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
         }
         if (resp.nextPageCursor == null) {
@@ -1193,13 +1195,17 @@ class ZdbClient(
         for (w in currentWatchers) {
             store.assertSessionCurrent(session, "resyncing partition")
             if (w.isCollection && w.query != null) {
-                validateOnlinePageCursor(w.query)
+                if (w.query.pageCursor?.queryHash == 0L) {
+                    // Offline-generated cursors cannot be resumed on server; keep this watcher local-only
+                    // without calling transport or aborting reconnect() for healthy sibling watchers.
+                    continue
+                }
                 val resp = runCatching { transport.executeQuery(w.query) }.getOrNull()
                 store.assertSessionCurrent(session, "resyncing partition")
                 if (resp != null) {
                     latestEpoch = maxOf(latestEpoch, resp.databaseEpoch)
                     latestRevision = maxOf(latestRevision, resp.snapshotRevision)
-                    if (resp.items.isNotEmpty()) {
+                    if (resp.items.isNotEmpty() && w.query.projection.isEmpty()) {
                         store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
                     }
                     if (resp.nextPageCursor == null) {

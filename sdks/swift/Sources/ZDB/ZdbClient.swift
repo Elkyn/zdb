@@ -843,7 +843,9 @@ public final class ZdbClient: @unchecked Sendable {
         try store.assertSessionCurrent(session, operation: "reading cached records")
         try store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
         if !resp.items.isEmpty {
-            try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
+            if req.projection.isEmpty {
+                try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
+            }
         } else {
             try store.markAbsentFromServer(
                 path: req.path,
@@ -886,7 +888,7 @@ public final class ZdbClient: @unchecked Sendable {
         let resp = try await transport.executeQuery(req)
         try store.assertSessionCurrent(session, operation: "listing cached records")
         try store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
-        if !resp.items.isEmpty {
+        if !resp.items.isEmpty && req.projection.isEmpty {
             try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
         }
         if resp.nextPageCursor == nil {
@@ -1646,12 +1648,16 @@ public final class ZdbClient: @unchecked Sendable {
         for w in getWatcherSnapshotList() {
             try store.assertSessionCurrent(session, operation: "resyncing partition")
             if w.isCollection, let q = w.query {
-                try Self.validateOnlinePageCursor(q)
+                if q.pageCursor?.queryHash == 0 {
+                    // Offline-generated cursors cannot be resumed on server; keep this watcher local-only
+                    // without calling transport or aborting reconnect() for healthy sibling watchers.
+                    continue
+                }
                 if let resp = try? await transport.executeQuery(q) {
                     try store.assertSessionCurrent(session, operation: "resyncing partition")
                     latestEpoch = max(latestEpoch, resp.databaseEpoch)
                     latestRevision = max(latestRevision, resp.snapshotRevision)
-                    if !resp.items.isEmpty {
+                    if !resp.items.isEmpty && q.projection.isEmpty {
                         try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
                     }
                     if resp.nextPageCursor == nil {

@@ -954,7 +954,7 @@ export function canonicalQueryKey(req: QueryRequest): string {
     aggregate: req.aggregate ?? null,
     geo: req.geo ?? null,
     collectionGroup: req.collectionGroup ?? null,
-    orderBy: req.orderBy ?? [],
+    orderBy: req.limit !== undefined ? (req.orderBy ?? []) : [],
     limit: req.limit ?? null,
     countOnly: Boolean(req.countOnly),
   };
@@ -1516,25 +1516,30 @@ export class NormalizedRecordCache {
       }
     }
 
-    // Store normalized primary items (strip query-specific metadata so unrelated queries never inherit stale scores/distances)
-    for (const item of resp.items) {
-      await this.assertStorageOwnership(gen);
-      const cloned = stripQueryMetadata(item);
-      const existing = this.records.get(cloned.path);
-      if (existing && existing.revision > cloned.revision) {
-        continue;
+    const isProjected = Boolean(req.projection && req.projection.length > 0);
+
+    // Store normalized primary items (strip query-specific metadata so unrelated queries never inherit stale scores/distances).
+    // Never overwrite normalized cached records with partial projected payloads.
+    if (!isProjected) {
+      for (const item of resp.items) {
+        await this.assertStorageOwnership(gen);
+        const cloned = stripQueryMetadata(item);
+        const existing = this.records.get(cloned.path);
+        if (existing && existing.revision > cloned.revision) {
+          continue;
+        }
+        await this.persistRecord(cloned, gen);
+        this.records.set(cloned.path, cloned);
+        const itemRev = this.partitionRevisions.get(cloned.partitionId) ?? 0n;
+        if (cloned.revision > itemRev) {
+          this.partitionRevisions.set(cloned.partitionId, cloned.revision);
+        }
+        this.clampBootstrappedCheckpointForPath(
+          cloned.partitionId,
+          cloned.path,
+          !isCollectionGroup && resp.snapshotRevision > 0n ? resp.snapshotRevision : cloned.revision,
+        );
       }
-      await this.persistRecord(cloned, gen);
-      this.records.set(cloned.path, cloned);
-      const itemRev = this.partitionRevisions.get(cloned.partitionId) ?? 0n;
-      if (cloned.revision > itemRev) {
-        this.partitionRevisions.set(cloned.partitionId, cloned.revision);
-      }
-      this.clampBootstrappedCheckpointForPath(
-        cloned.partitionId,
-        cloned.path,
-        !isCollectionGroup && resp.snapshotRevision > 0n ? resp.snapshotRevision : cloned.revision,
-      );
     }
 
     // Store normalized includedRefs records
@@ -1586,7 +1591,7 @@ export class NormalizedRecordCache {
       this.bootstrapPartitionCheckpointFromCollectionQuery(pid, req, resp.snapshotRevision);
     }
 
-    if (!req.pageCursor && !req.countOnly) {
+    if (!req.pageCursor && !req.countOnly && !isProjected) {
       await this.assertStorageOwnership(gen);
       const qKey = canonicalQueryKey(req);
       const cov: QueryCoverageEntry = {
@@ -1694,20 +1699,8 @@ export class NormalizedRecordCache {
       this.records.set(updated.path, updated);
     }
 
-    // Update revision on matching query coverage entries in this partition
-    for (const [k, cov] of this.coverage.entries()) {
-      await this.assertStorageOwnership(gen);
-      if (cov.partitionId === ev.partitionId && ev.revision > cov.revision) {
-        const updatedCov: QueryCoverageEntry = {
-          ...cov,
-          revision: ev.revision,
-          securityVersion: this.securityVersion,
-          updatedAtMs: Date.now(),
-        };
-        await this.persistCoverage(updatedCov, gen);
-        this.coverage.set(k, updatedCov);
-      }
-    }
+    // Do NOT blindly advance unrelated query coverage revisions on individual watch/change deltas;
+    // coverage revisions only advance on authoritative query snapshots so stale baselines never appear fresh.
 
     if (!opts?.skipPersistMeta) {
       await this.persistMeta(gen);
@@ -1857,6 +1850,9 @@ export class NormalizedRecordCache {
   ): Promise<void> {
     const gen = expectedGeneration ?? this.authGeneration;
     await this.assertStorageOwnership(gen);
+    if (req.projection && req.projection.length > 0) {
+      return;
+    }
     if (this.databaseEpoch === 0n && databaseEpoch !== 0n) {
       this.databaseEpoch = databaseEpoch;
     }

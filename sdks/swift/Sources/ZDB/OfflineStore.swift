@@ -591,8 +591,10 @@ public final class OfflineStore: @unchecked Sendable {
     private let stateFileURL: URL?
     public let boundaries: BoundaryRegistry
 
+    private static let maxCompletedCoverageKeys = 256
     private var records: [String: RecordEnvelope] = [:]
     private var completedCoverageKeys: [String: CoverageRecord] = [:]
+    private var completedCoverageOrder: [String] = []
     private var outbox: [PendingMutation] = []
     private var quarantinedBatches: [QuarantinedOutboxBatch] = []
     private var conflicts: [PendingConflict] = []
@@ -794,6 +796,11 @@ public final class OfflineStore: @unchecked Sendable {
         }
     }
 
+    private func clearCompletedCoverageLocked() {
+        completedCoverageKeys.removeAll()
+        completedCoverageOrder.removeAll()
+    }
+
     private func isolateForIdentityMismatchLocked(
         previous: OfflineIdentityBinding?,
         next: OfflineIdentityBinding?
@@ -808,7 +815,7 @@ public final class OfflineStore: @unchecked Sendable {
             outbox.removeAll()
         }
         records.removeAll()
-        completedCoverageKeys.removeAll()
+        clearCompletedCoverageLocked()
         conflicts.removeAll()
         meta.partitionRevisions.removeAll()
         meta.partitionCheckpoints.removeAll()
@@ -933,7 +940,7 @@ public final class OfflineStore: @unchecked Sendable {
         try assertGenerationLocked(expectedGeneration)
         if meta.databaseEpoch != 0 && serverEpoch != 0 && meta.databaseEpoch != serverEpoch {
             records.removeAll()
-            completedCoverageKeys.removeAll()
+            clearCompletedCoverageLocked()
             meta.partitionRevisions.removeAll()
             meta.partitionCheckpoints.removeAll()
             meta.databaseEpoch = serverEpoch
@@ -952,7 +959,7 @@ public final class OfflineStore: @unchecked Sendable {
         defer { lock.unlock() }
         try assertGenerationLocked(expectedGeneration)
         records.removeAll()
-        completedCoverageKeys.removeAll()
+        clearCompletedCoverageLocked()
         meta.partitionRevisions.removeAll()
         meta.partitionCheckpoints.removeAll()
         if let e = newEpoch {
@@ -975,6 +982,7 @@ public final class OfflineStore: @unchecked Sendable {
             records.removeValue(forKey: path)
         }
         completedCoverageKeys = completedCoverageKeys.filter { !$0.value.partitionId.isEmpty && $0.value.partitionId != partitionId }
+        completedCoverageOrder.removeAll { completedCoverageKeys[$0] == nil }
         meta.partitionRevisions.removeValue(forKey: partitionId)
         meta.partitionCheckpoints.removeValue(forKey: partitionId)
         try persistLocked()
@@ -1246,7 +1254,7 @@ public final class OfflineStore: @unchecked Sendable {
     private func updateEpochLocked(_ databaseEpoch: UInt64?) throws {
         if let e = databaseEpoch, meta.databaseEpoch != 0 && e != 0 && e != meta.databaseEpoch {
             records.removeAll()
-            completedCoverageKeys.removeAll()
+            clearCompletedCoverageLocked()
             meta.partitionRevisions.removeAll()
             meta.partitionCheckpoints.removeAll()
             meta.databaseEpoch = e
@@ -1288,7 +1296,7 @@ public final class OfflineStore: @unchecked Sendable {
         try assertGenerationLocked(expectedGeneration)
         if meta.databaseEpoch != 0 && resp.databaseEpoch != 0 && meta.databaseEpoch != resp.databaseEpoch {
             records.removeAll()
-            completedCoverageKeys.removeAll()
+            clearCompletedCoverageLocked()
             meta.partitionRevisions.removeAll()
             meta.partitionCheckpoints.removeAll()
         }
@@ -1324,7 +1332,7 @@ public final class OfflineStore: @unchecked Sendable {
         try assertGenerationLocked(expectedGeneration)
         if let e = databaseEpoch, meta.databaseEpoch != 0 && e != 0 && e != meta.databaseEpoch {
             records.removeAll()
-            completedCoverageKeys.removeAll()
+            clearCompletedCoverageLocked()
             meta.partitionRevisions.removeAll()
             meta.partitionCheckpoints.removeAll()
         }
@@ -1585,7 +1593,16 @@ public final class OfflineStore: @unchecked Sendable {
         guard !req.countOnly && req.limit == nil && req.projection.isEmpty else { return }
         guard let key = canonicalCoverageKey(req) else { return }
         let pid = boundaries.resolveCollectionPartition(req.path) ?? partitionIdHint ?? ""
+        if completedCoverageKeys[key] != nil {
+            completedCoverageOrder.removeAll { $0 == key }
+        } else if completedCoverageKeys.count >= Self.maxCompletedCoverageKeys {
+            while completedCoverageKeys.count >= Self.maxCompletedCoverageKeys, !completedCoverageOrder.isEmpty {
+                let oldest = completedCoverageOrder.removeFirst()
+                completedCoverageKeys.removeValue(forKey: oldest)
+            }
+        }
         completedCoverageKeys[key] = CoverageRecord(snapshotRevision: snapshotRevision, partitionId: pid)
+        completedCoverageOrder.append(key)
     }
 
     public func hasCompleteCoverage(_ req: QueryRequest, serverSnapshotRevision: UInt64 = 0) -> Bool {

@@ -1435,6 +1435,14 @@ class OfflineStore(
         if (req.countOnly || req.limit != null || req.projection.isNotEmpty()) return@synchronized
         val key = canonicalCoverageKey(req) ?: return@synchronized
         val pid = boundaries.resolveCollectionPartition(req.path) ?: partitionIdHint.orEmpty()
+        if (completedCoverageKeys.containsKey(key)) {
+            completedCoverageKeys.remove(key)
+        } else if (completedCoverageKeys.size >= MAX_COMPLETED_COVERAGE_KEYS) {
+            val oldestKey = completedCoverageKeys.keys.firstOrNull()
+            if (oldestKey != null) {
+                completedCoverageKeys.remove(oldestKey)
+            }
+        }
         completedCoverageKeys[key] = CoverageRecord(snapshotRevision = snapshotRevision, partitionId = pid)
     }
 
@@ -1883,6 +1891,8 @@ class OfflineStore(
     }
 
     companion object {
+        private const val MAX_COMPLETED_COVERAGE_KEYS = 256
+
         internal fun isCheckpointAhead(
             candidate: PartitionJournalCheckpoint,
             prev: PartitionJournalCheckpoint?

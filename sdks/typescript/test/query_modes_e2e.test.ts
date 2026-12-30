@@ -15,6 +15,7 @@ import {
   tokenizeFulltext,
   ZdbBuilder,
   ZdbCollectionGroupRef,
+  type WatchCallback,
   type ZdbTransport,
 } from "../src/builder.ts";
 import {
@@ -45,7 +46,6 @@ import {
   type QueryRequest,
   type QueryResponse,
   type RecordEnvelope,
-  type WatchEvent,
 } from "../src/types.ts";
 import {
   ByteWriter,
@@ -1765,9 +1765,12 @@ test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fu
     assert.equal(staleUncoveredCount.complete, false);
     assert.equal(staleUncoveredCount.pendingWrites, true);
 
-    // Complete baseline case: execute full un-truncated query for the filtered scope so coverage is complete,
-    // then count() at matching snapshotRevision -> MUST return overlaid 2n with source: "cache", complete: true, pendingWrites: true!
-    await offline.executeQuery({ path: "/items", filters: activeFilter });
+    // Complete baseline case: ordered unlimited list() + unordered count() MUST share coverage key!
+    await offline.executeQuery({
+      path: "/items",
+      filters: activeFilter,
+      orderBy: [{ field: "status", direction: SortDirection.ASC }],
+    });
     const completeCount = await offline.executeCountEnvelope({
       path: "/items",
       filters: activeFilter,
@@ -1777,8 +1780,48 @@ test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fu
     assert.equal(completeCount.complete, true);
     assert.equal(completeCount.pendingWrites, true);
 
+    // Projected read MUST NOT overwrite existing cached full records or mark coverage complete!
+    const cache = (offline as unknown as { cache: NormalizedRecordCache }).cache;
+    await cache.applyQueryResponse(
+      { path: "/items", projection: ["onlyTitle"] },
+      {
+        snapshotRevision: 55n,
+        databaseEpoch: 1n,
+        count: 1n,
+        items: [
+          {
+            partitionId: "items",
+            path: "/items/a",
+            revision: 55n,
+            generation: 1n,
+            deleted: false,
+            payload: { onlyTitle: "partial" },
+          },
+        ],
+        nextPageCursor: null,
+        includedRefs: [],
+      },
+    );
+    const cachedAfterProj = cache.getRecord("/items/a");
+    assert.deepEqual(cachedAfterProj?.payload, { status: "active" });
+    assert.equal(cache.checkQueryCoverage({ path: "/items" }).covered, false);
+
+    // Unrelated watch delta in the same partition MUST NOT advance stale QueryCoverage revision!
+    await cache.applyChangeEvent({
+      partitionId: "items",
+      revision: 60n,
+      ordinal: 0,
+      txId: 60n,
+      mutationId: "m-unrelated-60",
+      recordPath: "/items/unrelated",
+      op: ChangeOp.UPDATE,
+      changedFields: ["status"],
+      beforeIndexedFields: ABSENT,
+      afterOrDelta: { status: "archived" },
+    });
+
     // Stale complete baseline case: server advances snapshotRevision (50n -> 60n, e.g. deleted A and inserted B, count still 1n)
-    // -> MUST NOT overlay stale baseline; preserve authoritative 1n with source: "server", complete: false, pendingWrites: true!
+    // Even after an unrelated rev-60 watch delta in the same partition, stale rev-50 baseline MUST NOT appear fresh at rev 60!
     serverRev = 60n;
     const staleRevCount = await offline.executeCountEnvelope({
       path: "/items",
@@ -1837,7 +1880,7 @@ test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fu
   {
     let wireQueries = 0;
     let subscribeCalls = 0;
-    let pushedWatchCb: ((ev: WatchEvent) => void) | null = null;
+    let pushedWatchCb: WatchCallback | null = null;
     const transport: ZdbTransport = {
       defaultClientId: "t-tour3-cursor",
       nextMutationId: () => "m-c1",
@@ -2006,15 +2049,22 @@ test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fu
     for (const h of activeWatches.values()) {
       h.request = { ...h.request, pageCursor: offlineCursor };
     }
-    assert.ok(pushedWatchCb !== null);
-    pushedWatchCb!({
+    const fireWatch = pushedWatchCb as WatchCallback | null;
+    assert.ok(fireWatch !== null);
+    fireWatch({
       type: "delta",
+      subscriptionId: 1n,
       deltas: [
         {
           partitionId: "notes",
           revision: 11n,
+          ordinal: 0,
+          txId: 11n,
+          mutationId: "m-inv-11",
           op: ChangeOp.VIEW_INVALIDATE,
           recordPath: "/notes",
+          changedFields: [],
+          beforeIndexedFields: ABSENT,
           afterOrDelta: ABSENT,
         },
       ],
