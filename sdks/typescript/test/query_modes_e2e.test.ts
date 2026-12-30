@@ -2074,3 +2074,128 @@ test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fu
     await validWatchUnsub();
   }
 });
+
+
+test("Tour 6: TS projected watch emits server items, CURSOR_EXPIRED resync strips projection, and coverage is capped at 256", async () => {
+  const seenProjections: Array<string[] | undefined> = [];
+  let failSyncPull = false;
+  const transport = {
+    defaultClientId: "c-t6",
+    nextMutationId: () => "m-t6",
+    async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+      seenProjections.push(req.projection);
+      const payload: Record<string, string> =
+        req.projection && req.projection.length > 0
+          ? { title: "ProjectedOnly" }
+          : { title: "FullTitle", body: "FullBody" };
+      return {
+        snapshotRevision: 10n,
+        databaseEpoch: 1n,
+        count: 1n,
+        items: [
+          {
+            partitionId: "notes",
+            path: "/notes/n1",
+            revision: 10n,
+            generation: 1n,
+            deleted: false,
+            payload,
+          },
+        ],
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeMutate(): Promise<any> {
+      throw new Error("not used");
+    },
+    async executeTx(): Promise<any> {
+      throw new Error("not used");
+    },
+    async executeExplain(): Promise<any> {
+      throw new Error("not used");
+    },
+    async pullChanges(): Promise<any> {
+      if (failSyncPull) {
+        throw new ZdbError(ErrorCode.CURSOR_EXPIRED, "cursor expired");
+      }
+      return {
+        partitionId: "notes",
+        lastRevision: 10n,
+        lastOrdinal: 0,
+        databaseEpoch: 1n,
+        hasMore: false,
+        events: [],
+      };
+    },
+    async subscribe() {
+      return {
+        ack: {
+          subscriptionId: 1n,
+          snapshot: [],
+          deltas: [],
+          cursor: {
+            partitionId: "notes",
+            revision: 10n,
+            databaseEpoch: 1n,
+            securityVersion: 0n,
+            queryHash: 0n,
+            partitionCursors: [],
+          },
+        },
+        unsubscribe: async () => {},
+      };
+    },
+  };
+
+  const client = new OfflineZdbClient({ storage: new MemoryStorage(), transport });
+  await client.init();
+  await client.connect();
+
+  // 1. Projected watch MUST emit the server's projected record (NOT empty!)
+  const watchEnvelopes: any[] = [];
+  const unsub = await client.watchRequest(
+    { path: "/notes", projection: ["title"] },
+    false,
+    (env) => watchEnvelopes.push(env),
+  );
+  const serverEnv = watchEnvelopes.find((e) => e.source === "server");
+  assert.ok(serverEnv, "Expected initial server envelope for projected watch");
+  assert.equal(Array.isArray(serverEnv.data) ? serverEnv.data.length : 0, 1);
+  assert.equal(serverEnv.data[0].payload.title, "ProjectedOnly");
+
+  // 2. Seed baseline revision then reconnect under CURSOR_EXPIRED -> resync strips projection so full record is durably cached
+  await client.executeQuery({ path: "/notes" });
+  seenProjections.length = 0;
+  await client.simulateOffline();
+  failSyncPull = true;
+  const report = await client.reconnect();
+  assert.equal(report.resynced, true);
+  assert.ok(
+    seenProjections.some((p) => p === undefined),
+    "Expected CURSOR_EXPIRED resync query to strip projection for durable caching",
+  );
+  const cachedFull = client.getCache().getRecord("/notes/n1");
+  assert.ok(cachedFull && (cachedFull.payload as any).body === "FullBody");
+
+  await unsub();
+
+  // 3. Coverage map is capped at 256 entries (LRU eviction)
+  const cache = client.getCache();
+  for (let i = 0; i < 270; i++) {
+    await cache.applyQueryResponse(
+      { path: `/cap_${i}` },
+      {
+        snapshotRevision: 1n,
+        databaseEpoch: 1n,
+        count: 0n,
+        items: [],
+        nextPageCursor: null,
+        includedRefs: [],
+      },
+    );
+  }
+  assert.equal(cache.listCoveredQueries().length, 256);
+  assert.equal(cache.checkQueryCoverage({ path: "/cap_0" }).covered, false);
+  assert.equal(cache.checkQueryCoverage({ path: "/cap_269" }).covered, true);
+});

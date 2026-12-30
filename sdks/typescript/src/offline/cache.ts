@@ -1608,8 +1608,7 @@ export class NormalizedRecordCache {
         recordPaths: resp.items.map((it) => it.path),
         updatedAtMs: Date.now(),
       };
-      await this.persistCoverage(cov, gen);
-      this.coverage.set(qKey, cov);
+      await this.setCoverageCapped(qKey, cov, gen);
     }
 
     await this.persistMeta(gen);
@@ -1885,9 +1884,28 @@ export class NormalizedRecordCache {
       recordPaths,
       updatedAtMs: Date.now(),
     };
-    await this.persistCoverage(cov, gen);
-    this.coverage.set(qKey, cov);
+    await this.setCoverageCapped(qKey, cov, gen);
     await this.persistMeta(gen);
+  }
+
+  private static readonly MAX_COVERAGE_ENTRIES = 256;
+
+  private async setCoverageCapped(
+    qKey: string,
+    cov: QueryCoverageEntry,
+    gen: number,
+  ): Promise<void> {
+    await this.persistCoverage(cov, gen);
+    if (this.coverage.has(qKey)) {
+      this.coverage.delete(qKey);
+    }
+    this.coverage.set(qKey, cov);
+    while (this.coverage.size > NormalizedRecordCache.MAX_COVERAGE_ENTRIES) {
+      const oldestKey = this.coverage.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.coverage.delete(oldestKey);
+      await this.storage.delete("queryCoverage", oldestKey);
+    }
   }
 
   listCoveredQueries(): QueryCoverageEntry[] {

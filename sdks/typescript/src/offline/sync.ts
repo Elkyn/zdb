@@ -2069,16 +2069,22 @@ export class OfflineZdbClient implements ZdbTransport {
         return { count: totalItems, completed: false, writtenPaths: collectedPaths };
       }
 
+      const isProjected = Boolean(baseReq.projection && baseReq.projection.length > 0);
       await this.cache.applyQueryResponse(pageReq, resp, session.authGeneration);
       totalItems += resp.items.length;
-      for (const it of resp.items) {
-        collectedPaths.push(it.path);
-        if (!resolvedPid && it.partitionId) resolvedPid = it.partitionId;
+      if (!isProjected) {
+        for (const it of resp.items) {
+          collectedPaths.push(it.path);
+          if (!resolvedPid && it.partitionId) resolvedPid = it.partitionId;
+        }
       }
       if (resp.snapshotRevision > highestSnapRev) highestSnapRev = resp.snapshotRevision;
       if (resp.databaseEpoch > 0n) snapEpoch = resp.databaseEpoch;
 
       if (!resp.nextPageCursor) {
+        if (isProjected) {
+          return { count: totalItems, completed: false, writtenPaths: [] };
+        }
         if (!resolvedPid) {
           const segs = baseReq.path.split("/").filter(Boolean);
           if (segs.length > 0) resolvedPid = segs[0];
@@ -2253,28 +2259,33 @@ export class OfflineZdbClient implements ZdbTransport {
           incomplete: true,
         };
       }
-      const key = canonicalQueryKey({ ...handle.request, pageCursor: undefined });
+      // Strip projection during durable CURSOR_EXPIRED cache resync so full records are durably cached.
+      const resyncReq: QueryRequest =
+        handle.request.projection && handle.request.projection.length > 0
+          ? { ...handle.request, projection: undefined, pageCursor: undefined }
+          : { ...handle.request, pageCursor: undefined };
+      const key = canonicalQueryKey(resyncReq);
       if (fetchedQueries.has(key)) continue;
       fetchedQueries.add(key);
       try {
-        const res = await this.executePaginatedSnapshotQuery(handle.request, session);
+        const res = await this.executePaginatedSnapshotQuery(resyncReq, session);
         totalResynced += res.count;
         for (const p of res.writtenPaths) {
           durablyWrittenPaths.add(p);
           this.pendingResyncPaths.delete(p);
         }
         if (res.completed) {
-          if (handle.request.exactGet) {
-            succeededExactPaths.add(handle.request.path);
-            this.pendingResyncPaths.delete(handle.request.path);
-          } else if (this.isFullDepthUnfilteredCollectionQuery(handle.request)) {
-            coveredCollectionPrefixes.add(handle.request.path);
+          if (resyncReq.exactGet) {
+            succeededExactPaths.add(resyncReq.path);
+            this.pendingResyncPaths.delete(resyncReq.path);
+          } else if (this.isFullDepthUnfilteredCollectionQuery(resyncReq)) {
+            coveredCollectionPrefixes.add(resyncReq.path);
           }
         } else {
-          if (handle.request.exactGet) {
-            attemptedExactPaths.add(handle.request.path);
+          if (resyncReq.exactGet) {
+            attemptedExactPaths.add(resyncReq.path);
           } else {
-            failedSet.add(handle.request.path);
+            failedSet.add(resyncReq.path);
           }
         }
       } catch (err) {
@@ -2518,8 +2529,9 @@ export class OfflineZdbClient implements ZdbTransport {
       return;
     }
     this.mirror.reconcile(this.outbox.getPending());
+    const isProjected = Boolean(handle.request.projection && handle.request.projection.length > 0);
     const pending = this.mirror.hasPendingWriteAt(handle.request.path, handle.exactGet);
-    if (!pending) {
+    if (!pending || isProjected) {
       if (handle.exactGet) {
         const val: ZdbValue = resp.items.length > 0 ? resp.items[0].payload : ABSENT;
         handle.callback({
@@ -2735,20 +2747,44 @@ export class OfflineZdbClient implements ZdbTransport {
         assertOnlinePageCursorAllowed(request);
         const resp = await this.transport.executeQuery(request);
         if (this.isSessionCurrent(session) && this.activeWatches.has(watchId)) {
+          const isProjected = Boolean(request.projection && request.projection.length > 0);
           await this.cache.applyQueryResponse(request, resp, session.authGeneration);
           if (this.isSessionCurrent(session) && this.activeWatches.has(watchId)) {
             this.mirror.reconcile(this.outbox.getPending());
-            callback(
-              this.applyWatchExitFilter(
-                handle,
-                this.mirror.evaluateSubscription(
-                  request,
-                  exactGet,
-                  "server",
-                  resp.snapshotRevision,
+            if (isProjected) {
+              const projectedEnv: ResultEnvelope<any> = exactGet
+                ? {
+                    data: resp.items.length > 0 ? resp.items[0].payload : ABSENT,
+                    source: "server",
+                    complete: true,
+                    pendingWrites: false,
+                    revision: resp.snapshotRevision,
+                    databaseEpoch: resp.databaseEpoch,
+                    includedRefs: resp.includedRefs,
+                  }
+                : {
+                    data: resp.items,
+                    source: "server",
+                    complete: resp.nextPageCursor === null,
+                    pendingWrites: false,
+                    revision: resp.snapshotRevision,
+                    databaseEpoch: resp.databaseEpoch,
+                    includedRefs: resp.includedRefs,
+                  };
+              callback(this.applyWatchExitFilter(handle, projectedEnv));
+            } else {
+              callback(
+                this.applyWatchExitFilter(
+                  handle,
+                  this.mirror.evaluateSubscription(
+                    request,
+                    exactGet,
+                    "server",
+                    resp.snapshotRevision,
+                  ),
                 ),
-              ),
-            );
+              );
+            }
           }
         }
       } catch {
