@@ -25,6 +25,12 @@ The logs contain human-readable rows and delimited JSON summaries. The checker v
 
 Choose `--workload=5` to isolate one embedded workload or `--e2e` to run only the server tests. The default server binary is `build/bin/hemefox`. Set `--server-bin=PATH` to use another build. Use a disposable server for `--server-url` because the tests write fixtures. E8 starts a managed server with its own policy.
 
+## Verify a build
+
+Install the [TypeScript SDK](../sdks/typescript/README.md) development dependencies. From a clean checkout, run `node bench/compare/build_release.mjs` and `node bench/compare/verify_release.mjs`. The latter writes `build/evidence/verification.json`. It records command arguments, exit status, output and timestamps, with local paths replaced by `$ROOT` and `$TMPDIR`. Check the [saved output](../bench/results/verification.json) with `node bench/compare/verify_release.mjs --verify bench/results/verification.json`.
+
+The verifier checks uncached Blood release results, SDK type checking and tests, both durability modes across all 26 smoke workloads, and five forced resyncs. Each executable has its own digest and checksum verification result. The offline check examines recorded data. To reproduce the measurements, check out the recorded commit in a fresh working directory and run the commands there.
+
 ## Embedded workloads
 
 | ID | Timed work | Interpretation |
@@ -82,10 +88,10 @@ The [raw results](../bench/results/index-partitions.json) measure one authentica
 
 | Partitions | Writes | Partition visits | p50 ms | p95 ms | p99 ms |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 512 | 512 | 4.145 | 5.062 | 5.390 |
-| 32 | 512 | 512 | 4.119 | 4.934 | 5.124 |
-| 256 | 512 | 512 | 4.143 | 4.929 | 5.793 |
-| 1,024 | 512 | 512 | 4.072 | 4.999 | 5.817 |
+| 1 | 512 | 512 | 4.171 | 5.189 | 5.880 |
+| 32 | 512 | 512 | 4.123 | 5.033 | 5.356 |
+| 256 | 512 | 512 | 4.063 | 4.961 | 5.562 |
+| 1,024 | 512 | 512 | 4.171 | 5.188 | 6.783 |
 
 Each trial starts a fresh server, seeds one row per partition, checks a denied write and warms the active row with 32 updates. The driver runs 256 sequential updates at each partition count in ascending order and repeats in descending order. Percentiles use the nearest rank across both runs. Each timed update visited one partition for search maintenance. Replaying the last receipt added no visits. Both search error counters stayed at zero. The other partitions were idle. These measurements exclude TLS, concurrent writers, cold starts and index creation.
 

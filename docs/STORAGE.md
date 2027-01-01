@@ -115,6 +115,29 @@ These calls depend on the filesystem and device honoring flush requests. A disk 
 | Restore interrupted | `ZDB_STATUS_INTERRUPTED_RESTORE` (257) | `ZDB_INTERRUPTED_RESTORE` | Follow the recovery steps above. |
 | Corrupt write-ahead log | `ZDB_STATUS_CORRUPT_WAL` (258) | `ZDB_CORRUPT_WAL` | Preserve the directory. Restore a verified copy to a new path. |
 
+### Range coverage cost
+
+The [range measurements](../bench/results/range-coverage.json) time one in-memory check for a covering deletion at a snapshot. The data is from an Apple M5 Max, 48 GiB, macOS arm64, Blood 0.0.28 release build. Values are median nanoseconds per lookup over six paired trials of 4,096 probes each, with alternating execution order. At eight ranges the engine scans directly. The comparison loop scans every interval at every size.
+
+| Ranges | Shape | Engine ns | Direct scan ns |
+| ---: | --- | ---: | ---: |
+| 8 | Disjoint | 25.5 | 22.4 |
+| 8 | Overlapping | 26.4 | 24.6 |
+| 128 | Disjoint | 53.7 | 331.3 |
+| 128 | Overlapping | 154.6 | 366.6 |
+| 2,048 | Disjoint | 118.1 | 5604.2 |
+| 2,048 | Overlapping | 1064.4 | 6702.4 |
+| 8,192 | Disjoint | 163.1 | 21652.1 |
+| 8,192 | Overlapping | 2486.2 | 25340.1 |
+
+Each range has a different start key and sequence. Disjoint ranges cover every other key. Overlapping ranges each cover half the key space. One third of probes use an earlier snapshot. The timed loop includes generating the key, selecting the snapshot and accumulating a checksum. Insertion, disk I/O and document lookup are excluded. The report records one construction time per fixture. The checker recomputes the sums independently.
+
+```sh
+node bench/compare/build_release.mjs
+node bench/compare/run_range_coverage.mjs > build/range-coverage.json
+node bench/compare/run_range_coverage.mjs --verify build/range-coverage.json
+```
+
 ## Batch and entry sizes
 
 The maximum encoded WAL batch is 32 MiB. A smaller frame limit can be set when opening an embedded database. It applies to new writes. Recovery uses the format limit to validate earlier frames, including later sync markers after a damaged frame. The segment rotation target defaults to 16 MiB. A single commit group can exceed this target. The WAL, archiver and restore reader share a 64 MiB file limit. Recovery rejects oversized files before reading frames. Group commit splits its queue before assigning sequences, at 64 batches or 64 MiB minus 64 bytes of header space. It never splits an individual batch. A caller assembling a group explicitly must stay within the same byte limit or handle `FrameTooLarge`.
@@ -157,16 +180,16 @@ W10 measures asynchronous offline processing, including receipt hits and conflic
 
 ### WAL rollover
 
-Run `node bench/compare/build_release.mjs` and `node bench/compare/run_wal_rollover.mjs` from the repository root. Verify saved measurements with `node bench/compare/run_wal_rollover.mjs --verify bench/results/wal-rollover.json`. The driver checks segment counts, WAL byte totals and barrier counts. Run from a clean commit and redirect the report outside the checkout. The `--allow-dirty` flag is for local diagnostics. Each inline append requires one file barrier and each separate-watermark append requires two. A rollover adds three more in these preallocated workloads. The benchmark checks each append after stopping its timer, then verifies the setup and replay counts independently. It computes nearest-rank percentiles from the pooled observations. The [build record](BENCHMARKS.md) links the compiler and executable hashes to a Git archive. It runs four pairs per workload, alternating the first mode in each pair. The benchmark times synchronous, single-key WAL appends. Each batch overwrites a five-byte key with a fixed-size value. It excludes opening the first segment, building the input and replay verification. Reopening each log must reproduce the contents and order of every batch.
+Run `node bench/compare/build_release.mjs` and `node bench/compare/run_wal_rollover.mjs` from the repository root. Verify saved measurements with `node bench/compare/run_wal_rollover.mjs --verify bench/results/wal-rollover.json`. The driver checks segment counts, WAL byte totals and barrier counts. Run from a clean commit and save the report under `build/`. The `--allow-dirty` flag is for local diagnostics. Each inline append requires one file barrier and each separate-watermark append requires two. A rollover adds three more in these preallocated workloads. The benchmark checks each append after stopping its timer, then verifies the setup and replay counts independently. It computes nearest-rank percentiles from the pooled observations. The [build record](BENCHMARKS.md) links the compiler and executable hashes to a Git archive. It runs four pairs per workload, alternating the first mode in each pair. The benchmark times synchronous, single-key WAL appends. Each batch overwrites a five-byte key with a fixed-size value. It excludes opening the first segment, building the input and replay verification. Reopening each log must reproduce the contents and order of every batch.
 
 The [raw samples](../bench/results/wal-rollover.json) come from one Apple M5 Max with 48 GiB RAM and an internal 2 TB SSD using APFS. The host ran macOS, Darwin 25.4.0 arm64, with Blood 0.0.28 in release mode. All 23,412 file barriers completed with `F_FULLFSYNC`. There were no fallbacks or failed barriers. The smaller segments exercise frequent rotation. The larger segments use the server default. The two workloads also have different value sizes. Only compare durability modes within the same workload.
 
 | Segment | Value | Watermark | Appends | Rotations | Ordinary p50 / p95 / p99 (ms) | Rotating p50 / p95 / p99 (ms) |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| 64 KiB | 16 KiB | Inline | 616 | 204 | 3.78 / 4.23 / 4.29 | 19.75 / 20.22 / 21.26 |
-| 64 KiB | 16 KiB | Separate | 616 | 204 | 6.99 / 8.05 / 8.15 | 23.02 / 24.15 / 27.71 |
-| 16 MiB | 256 KiB | Inline | 6,556 | 104 | 3.88 / 4.23 / 4.33 | 28.05 / 32.91 / 36.02 |
-| 16 MiB | 256 KiB | Separate | 6,556 | 104 | 7.05 / 8.06 / 8.18 | 32.12 / 35.12 / 38.94 |
+| 64 KiB | 16 KiB | Inline | 616 | 204 | 3.87 / 4.19 / 4.31 | 19.83 / 20.22 / 21.24 |
+| 64 KiB | 16 KiB | Separate | 616 | 204 | 6.97 / 8.05 / 8.13 | 23.08 / 25.12 / 27.89 |
+| 16 MiB | 256 KiB | Inline | 6,556 | 104 | 3.93 / 4.25 / 5.73 | 28.99 / 31.09 / 32.85 |
+| 16 MiB | 256 KiB | Separate | 6,556 | 104 | 7.95 / 8.08 / 8.40 | 32.78 / 34.97 / 36.01 |
 
 Rollover includes sealing the previous file, preparing and syncing the next segment, publishing its marker and committing the incoming frame. Tail percentiles come from a single host and can vary with other disk activity. These timings exclude document processing, network requests and replication.
 
