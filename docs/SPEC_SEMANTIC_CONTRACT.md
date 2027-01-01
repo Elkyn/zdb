@@ -41,6 +41,8 @@ Paths start with `/`. The root is `/`. A non-root path has up to 32 UTF-8 segmen
 
 With automatic boundaries, even depths identify records. Under `/tasks/t1`, `/tasks/t1/title` addresses a field and `/tasks/t1/notes/n1` addresses another record. The first segment supplies the automatic partition ID. Explicit rules take priority. The longest matching rule wins, with more literal segments taking precedence at the same depth.
 
+Repeating the same `POST /admin/boundaries` registration is safe. Changing the partition assignment for an existing pattern returns HTTP 409 with `boundary_conflict` and leaves the original rule in place.
+
 For example, a rule for `/orgs/$orgId/messages/$messageId` can partition by `orgId` and bucket by `messageId`. With `N` buckets the suffix is `#b` followed by the 64-bit FNV-1a hash of the UTF-8 message ID modulo `N`. Transaction planning must account for the resulting partition ID.
 
 A live record carries its path, partition ID, revision, generation and object payload. The default payload limit is 256 KiB. The hard limit is 1 MiB. A new record starts at generation 1. Deletion preserves its generation in a tombstone. Recreation increments the generation, even after physical cleanup has replaced the tombstone with a generation watermark.

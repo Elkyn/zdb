@@ -2805,7 +2805,7 @@ test "Live Multi-Raft 3-node Core cluster (--raft-groups=4) + Gateway per-partit
                     gw_addr, "POST", "/admin/boundaries", .None,
                     r#"{"pattern":"/orgs/$orgId/posts/$postId","partition_source":"postId","partition_is_literal":false}"#,
                 )?
-                assert changed.status == 400u16
+                assert changed.status == 409u16 && changed.body_str().contains("boundary_conflict")
                 let same = send_admin_http(
                     gw_addr, "POST", "/admin/boundaries", .None,
                     r#"{"pattern":"/orgs/$orgId/posts/$postId","partition_source":"orgId","partition_is_literal":false}"#,
