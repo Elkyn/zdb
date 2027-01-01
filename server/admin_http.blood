@@ -39,9 +39,15 @@ pub fn HttpResponseData.error_json(status: u16, code: str, msg: str) -> HttpResp
     }
 }
 
+priv fn boundary_conflict() -> HttpResponseData {
+    HttpResponseData.error_json(409u16, "boundary_conflict", "pattern already has a different partition assignment")
+}
+
 priv fn proposal_error(e: zdb_server.raft_net.RaftNetError) -> HttpResponseData {
     match e {
         .NotLeader(_) => HttpResponseData.error_json(503u16, "not_leader", "not leader"),
+        .WriteBusy => HttpResponseData.error_json(503u16, "write_busy", "write capacity reached, command not submitted"),
+        .RaftFailed(.BoundaryConflict) => boundary_conflict(),
         .RaftFailed(.PermissionDenied) => HttpResponseData.error_json(403u16, "permission_denied", "permission denied"),
         .RaftFailed(.IndexNotFound) => HttpResponseData.error_json(404u16, "not_found", "index not found"),
         .RaftFailed(.InvalidIndexDef) | .RaftFailed(.InvalidPattern) | .RaftFailed(.InvalidArgument) |
@@ -67,8 +73,10 @@ priv fn submit_admin(
     raft: zdb_server.raft_net.CoreRaftHandle, move cmd: zdb_core.consensus.raft.RaftCommand,
     group: u32 = 0u32,
 ) -> Option<HttpResponseData> needs { std.sys.Clock } {
+    let boundary = cmd is .RegisterBoundary(_)
     let outcome = try { raft.propose_command(group, move cmd, 5000u64)? }
         catch { e => return .Some(proposal_error(e)) }
+    if boundary && outcome.status == .CasConflict { return .Some(boundary_conflict()) }
     applied_error(outcome.status)
 }
 
@@ -2409,6 +2417,7 @@ priv fn handle_json_mutate(
         }
         .Err(.InvalidRequest) => HttpResponseData.error_json(400u16, "invalid_request", "invalid mutation"),
         .Err(.Timeout) => HttpResponseData.error_json(504u16, "outcome_unknown", "retry with the same client ID and mutation ID"),
+        .Err(.WriteBusy) => proposal_error(.WriteBusy),
         .Err(.StorageFailed) => HttpResponseData.error_json(500u16, "storage_failed", "storage error"),
     }
 }
@@ -3090,7 +3099,7 @@ priv fn handle_admin_boundaries_http(
         if !rt.lock_exclusive_for_write() { return admission_failed() }
         if rt.partition_engine.boundary_registration(pat, psrc, is_lit, bvar, bcount) is .Conflict {
             rt.engine_lock.unlock_exclusive()
-            return HttpResponseData.error_json(409u16, "boundary_conflict", "pattern already has a different partition assignment")
+            return boundary_conflict()
         }
         let persist_ok = try {
             zdb_core.partition.security_catalog.SecurityCatalog.persist_boundary(
@@ -4050,6 +4059,8 @@ test "replicated GC cannot redirect a partially committed multi-partition floor 
     assert check_gc_scope(true, .None, .None) is .None
     assert check_gc_scope(false, .None, .Some(1u64)) is .None
     assert proposal_error(.NotLeader(.None)).status == 503u16
+    assert proposal_error(.WriteBusy).status == 503u16
+    assert proposal_error(.RaftFailed(.BoundaryConflict)).status == 409u16
     assert applied_error(.Ok) is .None
     assert applied_error(.InvalidArgument).get()?.status == 400u16
     assert applied_error(.PermissionDenied).get()?.status == 403u16
@@ -4468,6 +4479,9 @@ test "durable search catchup visits each changed partition once and skips receip
             let request = r#"{"op":"set","path":"/p33/k","value":{"text":"copper","v":[1,2]},"client_id":"change","mutation_id":"one"}"#
             for _ in 0..2u64 { assert handle_json_mutate(rt, request, .None).status == 200u16 }
             let stats = rt.metrics.snapshot()
+            let unrelated = r#"{"op":"set","path":"/p34/k","value":{"text":"copper","v":[1,2]},"client_id":"change","mutation_id":"other"}"#
+            assert handle_json_mutate(rt, unrelated, .None).status == 200u16
+            assert rt.metrics.snapshot().search_partitions_total == 1u64
             assert stats.search_partitions_total == 1u64
             assert stats.vector_catchup_errors_total == 0 && stats.fulltext_catchup_errors_total == 0
             rt.catchup_secondary_indexes_after_durable(["p33", "p66", "p33", "p66"])

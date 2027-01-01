@@ -73,7 +73,10 @@ export interface ZdbClientOptions {
   url: string;
   clientId?: string;
   token?: string;
+  /** Ordinary RPC timeout in milliseconds. Defaults to 15 seconds. */
   requestTimeoutMs?: number;
+  /** Index RPC timeout. Uses an explicit requestTimeoutMs, otherwise 75 seconds. */
+  maintenanceTimeoutMs?: number;
   /** Maximum time to wait for the WebSocket upgrade handshake before failing (default: 10000ms). */
   handshakeTimeoutMs?: number;
   onError?: (err: Error) => void;
@@ -246,10 +249,15 @@ interface PendingRpc {
   reject: (err: Error) => void;
   deadlineMs: number;
   allowResync: boolean;
+  indexChange: boolean;
   connGen: number;
 }
 
 function lostReply(entry: PendingRpc, err: Error): Error {
+  if (entry.indexChange) {
+    return new ZdbError(ErrorCode.OUTCOME_UNKNOWN,
+      err.message + ". Check listIndexes() before retrying the index change.");
+  }
   if (entry.expectedMsgType !== MsgType.MUTATE_RESP && entry.expectedMsgType !== MsgType.TX_RESP) return err;
   return new ZdbError(ErrorCode.OUTCOME_UNKNOWN,
     err.message + ". Check the receipt or retry with the same client ID and mutation ID.");
@@ -320,6 +328,7 @@ export class ZdbClient implements ZdbTransport {
   readonly url: string;
   readonly defaultClientId: string;
   private readonly requestTimeoutMs: number;
+  private readonly maintenanceTimeoutMs: number;
   private readonly handshakeTimeoutMs: number;
   private initialToken?: string;
   private readonly onError?: (err: Error) => void;
@@ -361,6 +370,7 @@ export class ZdbClient implements ZdbTransport {
     // 32-char (128-bit) instance prefix + monotonic seq + 16-char (64-bit) per-mutation CSPRNG entropy.
     this.mutPrefix = generateUniqueToken();
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 15_000;
+    this.maintenanceTimeoutMs = opts.maintenanceTimeoutMs ?? opts.requestTimeoutMs ?? 75_000;
     this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? 10_000;
     this.initialToken = opts.token;
     this.onError = opts.onError;
@@ -960,6 +970,7 @@ export class ZdbClient implements ZdbTransport {
     decode: (payload: Uint8Array) => T,
     allowResync = false,
     onDecoded?: (decoded: T) => void,
+    indexChange = false,
   ): Promise<T> {
     const ws = this.ws;
     if (!ws || ws.readyState !== WS_OPEN) {
@@ -969,9 +980,11 @@ export class ZdbClient implements ZdbTransport {
     const wireFrame = this.wsCopiesOnSend ? frame : frame.slice();
     const socketGen = this.connGen;
     return new Promise<T>((resolve, reject) => {
-      const deadlineMs = Date.now() + this.requestTimeoutMs;
+      const timeout = expectedMsgType === MsgType.ADMIN_INDEX_RESP ? this.maintenanceTimeoutMs : this.requestTimeoutMs;
+      const deadlineMs = Date.now() + timeout;
       this.pending.set(requestId, {
         expectedMsgType,
+        indexChange,
         decode,
         onDecoded: onDecoded ? (decoded: unknown) => onDecoded(decoded as T) : undefined,
         resolve: (value: unknown) => resolve(value as T),
@@ -1210,7 +1223,7 @@ export class ZdbClient implements ZdbTransport {
     try {
       const reqId = this.allocReqId();
       const frame = encodeAdminIndexReqInto(this.frameWriter, reqId, 0, def);
-      return this.sendTypedRpc(reqId, frame, MsgType.ADMIN_INDEX_RESP, decodeAdminIndexResp);
+      return this.sendTypedRpc(reqId, frame, MsgType.ADMIN_INDEX_RESP, decodeAdminIndexResp, false, undefined, true);
     } catch (err) {
       return Promise.reject(err instanceof Error ? err : new Error(String(err)));
     }
@@ -1231,7 +1244,7 @@ export class ZdbClient implements ZdbTransport {
     try {
       return await this.registerIndex(normalized);
     } catch (err) {
-      if (!(err instanceof ZdbError)) throw err;
+      if (!(err instanceof ZdbError) || err.code === ErrorCode.OUTCOME_UNKNOWN) throw err;
       const msgLower = err.message.toLowerCase();
       const maybeExists =
         err.code === ErrorCode.INVALID_ARGUMENT ||

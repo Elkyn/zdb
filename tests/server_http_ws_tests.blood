@@ -630,7 +630,7 @@ test "server: binary wire auto-ID admin_index_req ensureIndex, OR/fulltext query
                 path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p2")?, payload: move d2,
             }, .None)?
 
-            // 1. Binary admin_index_req with id=0 (auto-ID) called twice -> idempotent!
+            // Concurrent auto-ID requests must all observe the same single index.
             let pl: Vec<u8> = Vec.new()
             pl.push(0u8)
             zdb_core.codec.wire_codec.write_u32_le(mut pl, 0u32)
@@ -644,6 +644,32 @@ test "server: binary wire auto-ID admin_index_req ensureIndex, OR/fulltext query
             pl.push(zdb_core.model.schema.SortDirection.Asc.to_u8())
 
             let frame = zdb_core.codec.wire_codec.encode_frame(.AdminIndexReq, 0u16, 10u32, pl.view_of())
+            let inputs = std.sync.Channel.new<zdb_server.http_ws.ServerRuntime>(8u64)
+            defer std.sync.Channel.close_drain(move inputs) { move r => r.close() }
+            for _ in 0..8u64 {
+                match move inputs.try_send(rt.share()) {
+                    .Ok(()) => {}
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { item.close(); assert false }
+                }
+            }
+            scope {
+                let calls = Vec.new()
+                for _ in 0..8u64 {
+                    calls.push(fork {
+                        if try { inputs.recv()? } is .Ok(r) {
+                            defer r.close()
+                            let d = zdb_server.wire_handlers.handle_wire_frame(r, .None, .None, .None, true, frame.view_of())
+                            move d.response_frame
+                        } else { Vec.new<u8>() }
+                    })
+                }
+                let first_reply: Vec<u8> = Vec.new()
+                for call in move calls {
+                    let response = std.tasks.Task.join_ok(move call)
+                    if first_reply.len() == 0u64 { first_reply = response.clone() }
+                    assert response.len() > 0u64 && std.bytes.eq(first_reply.view_of(), response.view_of())
+                }
+            }
             let d_r1 = zdb_server.wire_handlers.handle_wire_frame(rt, .None, .None, .None, true, frame.view_of())
             let r1 = d_r1.response_frame.view_of()
             assert zdb_core.codec.wire_codec.FrameHeader.decode(r1)?.msg_type == .AdminIndexResp

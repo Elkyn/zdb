@@ -112,7 +112,55 @@ priv struct BuildJob {
 priv struct BuilderState {
     config: BuildConfig,
     jobs: Vec<BuildJob>,
+    // Slot IDs stay stable except on swap_remove. Group by partition so a
+    // lookup can borrow the partition name without allocating a compound key.
+    positions: Map<str, Map<u32, u64>>,
     rr_cursor: u64,
+}
+
+priv fn job_position(st: BuilderState, pid: str, id: u32) -> Option<u64> {
+    if st.positions.get_view_str(pid) is .Some(slots) {
+        if slots.get_view(id) is .Some(pos) { return .Some(pos) }
+    }
+    .None
+}
+
+priv fn record_position(mut positions: Map<str, Map<u32, u64>>, pid: str, id: u32, slot: u64) {
+    if positions.index_of_str_opt(pid) is .Some(i) {
+        positions.with_value_mut(i) { mut slots => slots.insert(id, slot) }
+    } else {
+        let slots: Map<u32, u64> = Map.new()
+        slots.insert(id, slot)
+        positions.insert(pid.clone(), move slots)
+    }
+}
+
+priv fn install_job(mut st: BuilderState, move job: BuildJob) -> Option<zdb_core.storage.mvcc.Snapshot> {
+    if job_position(st, job.partition_id, job.def.id) is .Some(slot) {
+        let prior = st.jobs[slot].snapshot
+        st.jobs[slot] = move job
+        return prior
+    }
+    record_position(mut st.positions, job.partition_id, job.def.id, st.jobs.len())
+    st.jobs.push(move job)
+    .None
+}
+
+priv fn remove_job(mut st: BuilderState, pid: str, id: u32) -> Option<zdb_core.storage.mvcc.Snapshot> {
+    let .Some(slot) = job_position(st, pid, id) else { return .None }
+    let old = st.jobs.swap_remove(slot) catch { std.NotFound => return .None }
+    if st.positions.index_of_str_opt(pid) is .Some(i) {
+        let empty = false
+        st.positions.with_value_mut(i) { mut slots =>
+            let _ = slots.remove(id)
+            empty = slots.len() == 0u64
+        }
+        if empty { let _ = st.positions.remove(pid) }
+    }
+    if slot < st.jobs.len() {
+        record_position(mut st.positions, st.jobs[slot].partition_id, st.jobs[slot].def.id, slot)
+    }
+    old.snapshot
 }
 
 pub linear struct OnlineIndexBuilder {
@@ -129,6 +177,7 @@ pub fn OnlineIndexBuilder.new(
         inner: std.sync.Shared.new_mutex(BuilderState {
             config: config,
             jobs: Vec.new(),
+            positions: Map.new(),
             rr_cursor: 0u64,
         }),
     }
@@ -302,15 +351,9 @@ priv fn start_partition(
         _ => fail OnlineBuildError.InvalidIndexDef
     }
 
-    let dup = std.sync.Shared.with_mutex(b.inner) { mut st =>
-        for j in st.jobs.view_of() {
-            if j.partition_id == partition_id && j.def.id == def.id &&
-               (j.phase == .Backfilling || j.phase == .CatchingUp || j.phase == .Validating || j.phase == .CheckingKeys) {
-                break true
-            }
-        } else {
-            false
-        }
+    let dup = match b.active_job_phase_for_partition(partition_id, def.id) {
+        .Some(.Backfilling) | .Some(.CatchingUp) | .Some(.Validating) | .Some(.CheckingKeys) => true,
+        _ => false,
     }
     if dup {
         fail OnlineBuildError.DuplicateJob
@@ -361,24 +404,7 @@ priv fn start_partition(
 
     std.sync.Shared.with_mutex(b.inner) { mut st =>
         b.pe.index_mgr.note_build_started(def.id)
-        let replace_idx: Option<u64> = .None
-        let i: u64 = 0u64
-        while i < st.jobs.len() {
-            if st.jobs[i].partition_id == partition_id && st.jobs[i].def.id == def.id {
-                replace_idx = .Some(i)
-                break
-            }
-            i = i + 1u64
-        }
-        match replace_idx {
-            .Some(ri) => {
-                if st.jobs[ri].snapshot is .Some(old_snap) {
-                    b.pe.lsm.release_snapshot(old_snap)
-                }
-                st.jobs[ri] = move job
-            }
-            .None => st.jobs.push(move job),
-        }
+        if install_job(mut st, move job) is .Some(prior) { b.pe.lsm.release_snapshot(prior) }
     }
 }
 
@@ -391,16 +417,20 @@ priv fn release_pending_pins(
 pub fn OnlineIndexBuilder.resume_from_disk(
     b: OnlineIndexBuilder,
     partition_id: str,
+    only_id: Option<u32> = .None,
 ) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { OnlineBuildError } {
+    // A worker reconciling one index must not parse or restart unrelated
+    // jobs. The full prefix remains available for explicit recovery.
     let start: Vec<u8> = Vec.new()
-    start.push(zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8())
-    zdb_core.codec.storage_codec.encode_bytes(mut start, partition_id)
-    zdb_core.codec.storage_codec.encode_bytes_no_term(mut start, build_checkpoint_prefix)
-    let end: Vec<u8> = Vec.with_capacity(start.len() + 1u64)
-    for byte in start.view_of() {
-        end.push(byte)
+    if only_id is .Some(id) {
+        start = checkpoint_key(partition_id, id)
+    } else {
+        start.push(zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8())
+        zdb_core.codec.storage_codec.encode_bytes(mut start, partition_id)
+        zdb_core.codec.storage_codec.encode_bytes_no_term(mut start, build_checkpoint_prefix)
     }
-    end.push(0xFFu8)
+    let end = start.clone()
+    end.push(if only_id is .Some(_) { 0u8 } else { 0xFFu8 })
 
     let iter = try {
         b.pe.lsm.iterator(start.view_of(), end.view_of(), .None)?
@@ -552,24 +582,7 @@ pub fn OnlineIndexBuilder.resume_from_disk(
     std.sync.Shared.with_mutex(b.inner) { mut st =>
         for rj in move resumed {
             b.pe.index_mgr.note_build_started(rj.def.id)
-            let replace_idx: Option<u64> = .None
-            let i: u64 = 0u64
-            while i < st.jobs.len() {
-                if st.jobs[i].partition_id == rj.partition_id && st.jobs[i].def.id == rj.def.id {
-                    replace_idx = .Some(i)
-                    break
-                }
-                i = i + 1u64
-            }
-            match replace_idx {
-                .Some(ri) => {
-                    if st.jobs[ri].snapshot is .Some(old_s) {
-                        b.pe.lsm.release_snapshot(old_s)
-                    }
-                    st.jobs[ri] = move rj
-                }
-                .None => st.jobs.push(move rj),
-            }
+            if install_job(mut st, move rj) is .Some(prior) { b.pe.lsm.release_snapshot(prior) }
         }
     }
     n
@@ -581,12 +594,10 @@ pub fn OnlineIndexBuilder.active_job_phase_for_partition(
     index_id: u32,
 ) -> Option<BuildPhase> {
     std.sync.Shared.with_mutex(b.inner) { mut st =>
-        for j in st.jobs.view_of() {
-            if j.partition_id == partition_id && j.def.id == index_id {
-                return .Some(j.phase)
-            }
+        match job_position(st, partition_id, index_id) {
+            .Some(i) => .Some(st.jobs[i].phase),
+            .None => .None,
         }
-        .None
     }
 }
 
@@ -607,12 +618,10 @@ pub fn OnlineIndexBuilder.job_progress_for_partition(
     index_id: u32,
 ) -> Option<JobProgress> {
     std.sync.Shared.with_mutex(b.inner) { mut st =>
-        for j in st.jobs.view_of() {
-            if j.partition_id == partition_id && j.def.id == index_id {
-                return .Some(clone_job_progress(j))
-            }
+        match job_position(st, partition_id, index_id) {
+            .Some(i) => .Some(clone_job_progress(st.jobs[i])),
+            .None => .None,
         }
-        .None
     }
 }
 
@@ -849,16 +858,6 @@ pub fn OnlineIndexBuilder.validate_and_repair_index(
     (checked, repaired)
 }
 
-priv fn job_matches_key(j: BuildJob, pid_opt: Option<str>, index_id: u32) -> bool {
-    if j.def.id != index_id {
-        return false
-    }
-    match pid_opt {
-        .None => true,
-        .Some(pid) => j.partition_id == pid,
-    }
-}
-
 // Publish progress in memory only after the matching index keys and
 // checkpoint have committed. A retry must never skip an unwritten chunk.
 // The caller serializes builder mutations with catalog changes.
@@ -877,13 +876,10 @@ priv fn commit_progress(
     try { let _ = b.pe.lsm.apply_write_batch(batch, true)? } catch { _ => fail OnlineBuildError.StorageFailure }
     let release: Option<zdb_core.storage.mvcc.Snapshot> = .None
     std.sync.Shared.with_mutex(b.inner) { mut st =>
-        for i in 0..st.jobs.len() {
-            if st.jobs[i].partition_id == p.partition_id && st.jobs[i].def.id == p.index_id {
-                if p.phase == .Backfilling { next.snapshot = st.jobs[i].snapshot }
-                else { release = st.jobs[i].snapshot }
-                st.jobs[i] = move next
-                break
-            }
+        if job_position(st, p.partition_id, p.index_id) is .Some(i) {
+            if p.phase == .Backfilling { next.snapshot = st.jobs[i].snapshot }
+            else { release = st.jobs[i].snapshot }
+            st.jobs[i] = move next
         }
     }
     if release is .Some(snap) { b.pe.lsm.release_snapshot(snap) }
@@ -906,13 +902,11 @@ priv fn restart_search(
         catchup_rev: rev + 1u64, catchup_ord: 0u32, last_error: .None,
     }
     save_checkpoint(b.pe.lsm, fresh)?
-    let (installed, old) = std.sync.Shared.with_mutex(b.inner) { mut st =>
-        for i in 0..st.jobs.len() {
-            if st.jobs[i].partition_id == p.partition_id && st.jobs[i].def.id == def.id {
-                let prev = st.jobs[i].snapshot
-                st.jobs[i] = move fresh
-                break (true, prev)
-            }
+    let (installed, old): (bool, Option<zdb_core.storage.mvcc.Snapshot>) = std.sync.Shared.with_mutex(b.inner) { mut st =>
+        if job_position(st, p.partition_id, def.id) is .Some(i) {
+            let prev = st.jobs[i].snapshot
+            st.jobs[i] = move fresh
+            (true, prev)
         } else { (false, .None) }
     }
     if !installed { fail OnlineBuildError.IndexNotFound }
@@ -940,14 +934,11 @@ priv fn complete_job(
         .Empty => {},
     }
     std.sync.Shared.with_mutex(b.inner) { mut st =>
-        for i in 0..st.jobs.len() {
-            if st.jobs[i].partition_id == p.partition_id && st.jobs[i].def.id == p.index_id {
-                st.jobs[i].phase = .Ready
-                st.jobs[i].last_error = .None
-                st.jobs[i].cursor_key = .None
-                st.jobs[i].catchup_events = p.catchup_events
-                break
-            }
+        if job_position(st, p.partition_id, p.index_id) is .Some(i) {
+            st.jobs[i].phase = .Ready
+            st.jobs[i].last_error = .None
+            st.jobs[i].cursor_key = .None
+            st.jobs[i].catchup_events = p.catchup_events
         }
     }
     .Completed(p.index_id)
@@ -967,18 +958,20 @@ priv fn step_chunk_internal(
         let def_opt: Option<zdb_core.model.schema.IndexDef> = .None
         let cu_rev: u64 = 0u64
         let cu_ord: u32 = 0u32
-        for j in st.jobs.view_of() {
-            if job_matches_key(j, pid_opt, index_id) {
-                found = .Some(clone_job_progress(j))
-                snap_seq = match j.snapshot {
-                    .Some(s) => .Some(s.seq),
-                    .None => .None,
-                }
-                def_opt = .Some(zdb_core.partition.index_manager.clone_index_def(j.def))
-                cu_rev = j.catchup_rev
-                cu_ord = j.catchup_ord
-                break
+        let slot: Option<u64> = .None
+        if pid_opt is .Some(pid) {
+            slot = job_position(st, pid, index_id)
+        } else {
+            for i in 0..st.jobs.len() {
+                if st.jobs[i].def.id == index_id { slot = .Some(i); break }
             }
+        }
+        if slot is .Some(i) {
+            found = .Some(clone_job_progress(st.jobs[i]))
+            snap_seq = match st.jobs[i].snapshot { .Some(s) => .Some(s.seq), .None => .None }
+            def_opt = .Some(zdb_core.partition.index_manager.clone_index_def(st.jobs[i].def))
+            cu_rev = st.jobs[i].catchup_rev
+            cu_ord = st.jobs[i].catchup_ord
         }
         (st.config, (found, snap_seq, def_opt, cu_rev, cu_ord))
     }
@@ -1008,15 +1001,10 @@ priv fn step_chunk_internal(
         stage_delete_checkpoint(mut batch, prog.partition_id, index_id)
         try { let _ = b.pe.lsm.apply_write_batch(batch, true)? }
             catch { _ => fail OnlineBuildError.StorageFailure }
-        std.sync.Shared.with_mutex(b.inner) { mut st =>
-            for i in 0..st.jobs.len() {
-                if st.jobs[i].partition_id == prog.partition_id && st.jobs[i].def.id == index_id {
-                    if st.jobs[i].snapshot is .Some(snap) { b.pe.lsm.release_snapshot(snap) }
-                    let _ = st.jobs.swap_remove(i) catch { std.NotFound => break }
-                    break
-                }
-            }
+        let snap = std.sync.Shared.with_mutex(b.inner) { mut st =>
+            remove_job(mut st, prog.partition_id, index_id)
         }
+        if snap is .Some(pin) { b.pe.lsm.release_snapshot(pin) }
         return .Progressed
     }
 
@@ -1024,11 +1012,10 @@ priv fn step_chunk_internal(
     let image: SearchImage = .Empty
     if search {
         image = std.sync.Shared.with_mutex(b.inner) { mut st =>
-            for i in 0..st.jobs.len() {
-                if st.jobs[i].partition_id == prog.partition_id && st.jobs[i].def.id == index_id {
-                    break std.mem.replace(mut st.jobs[i].image, .Empty)
-                }
-            } else { SearchImage.Empty }
+            match job_position(st, prog.partition_id, index_id) {
+                .Some(i) => std.mem.replace(mut st.jobs[i].image, .Empty),
+                .None => SearchImage.Empty,
+            }
         }
         if image is .Empty {
             if prog.phase != .Backfilling || prog.cursor_key is .Some(_) || snap_seq is .None {
@@ -1852,6 +1839,25 @@ test "partition_online_builder_duplicate_job_and_progress_listing" {
         assert dup is .Err(.DuplicateJob)
         assert OnlineIndexBuilder.all_job_progress(builder).len() == 1u64
         assert OnlineIndexBuilder.job_progress(builder, 6u32) is .Some(_)
+        for n in 0u64..256u64 {
+            builder.start_registered("partition-${n}", 6u32)?
+        }
+        for n in 0u64..256u64 {
+            let pid = "partition-${n}"
+            let prog = builder.job_progress_for_partition(pid, 6u32).get()?.partition_id
+            assert prog == pid
+        }
+        for n in 0u64..128u64 {
+            let pid = "partition-${n}"
+            let released = std.sync.Shared.with_mutex(builder.inner) { mut st => remove_job(mut st, pid, 6u32) }
+            if released is .Some(snap) { lsm.release_snapshot(snap) }
+        }
+        for n in 0u64..256u64 {
+            let pid = "partition-${n}"
+            let progress = builder.job_progress_for_partition(pid, 6u32)
+            if n < 128u64 { assert progress is .None }
+            else { assert progress.get()?.partition_id == pid }
+        }
     }
 }
 
@@ -1950,6 +1956,11 @@ test "Online index checkpoint decode failure releases snapshots acquired for ear
         assert (try { next.resume_from_disk("a")? }) is .Err(.CorruptCheckpoint)
         assert lsm.stats().active_snapshots == 0u64
         assert !next.has_active_jobs()
+        assert next.resume_from_disk("a", .Some(1u32))? == 1u64
+        assert next.resume_from_disk("a", .Some(1u32))? == 0u64
+        assert next.active_job_phase_for_partition("a", 1u32) is .Some(.Backfilling)
+        assert (try { next.resume_from_disk("a", .Some(2u32))? }) is .Err(.CorruptCheckpoint)
+        assert next.active_job_phase_for_partition("a", 2u32) is .None
     }
 }
 

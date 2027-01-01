@@ -91,21 +91,7 @@ pub fn RealtimeAuth.effective_exp_sec(auth: RealtimeAuth) -> Option<i64> {
 }
 
 pub fn RealtimeAuth.is_admin_claims(auth: RealtimeAuth) -> bool {
-    if !auth.authenticated {
-        return false
-    }
-    if !(auth.claims is .Object(_)) {
-        return false
-    }
-    let role = auth.claims.get_field("role")
-    if role is .String(rs) && rs == "admin" {
-        return true
-    }
-    let admin = auth.claims.get_field("admin")
-    if admin is .Boolean(ab) && ab {
-        return true
-    }
-    false
+    zdb_core.security.jwt.has_admin_claim(auth.authenticated, auth.claims)
 }
 
 @derive(Show)

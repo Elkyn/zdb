@@ -450,6 +450,26 @@ pub fn IndexManager.active_search_kinds(im: IndexManager) -> (bool, bool) {
     }
 }
 
+/// Use the same path matcher as index maintenance. A transaction can touch
+/// different collections, and its envelope path need not name a record.
+pub fn IndexManager.touches_search(
+    im: IndexManager, env: zdb_core.model.mutation.MutationEnvelope,
+) -> bool {
+    std.sync.Shared.with_mutex(im.inner) { st =>
+        for def in st.defs.view_of() {
+            if def.state == .Dropping || (def.kind != .Fulltext && def.kind != .Vector) { continue }
+            if env.op == .Tx {
+                if env.tx is .Some(tx) {
+                    for op in tx.ops.view_of() {
+                        if IndexManager.matches_path(def, op.path) { return true }
+                    }
+                }
+            } else if IndexManager.matches_path(def, env.path) { return true }
+        }
+        false
+    }
+}
+
 pub fn IndexManager.list_indexes(im: IndexManager) -> Vec<zdb_core.model.schema.IndexDef> {
     std.sync.Shared.with_mutex(im.inner) { mut st =>
         let out: Vec<zdb_core.model.schema.IndexDef> = Vec.with_capacity(st.defs.len())

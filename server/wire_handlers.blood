@@ -12,6 +12,7 @@ pub struct WireDispatchResult {
 pub enum WireHandlerError {
     NotLeader(Option<u32>),
     StorageFailed,
+    WriteBusy,
     Timeout,
     PermissionDenied,
     InvalidRequest,
@@ -599,7 +600,8 @@ priv fn execute_mutate_single_node_moved(
         let (request, ch) = zdb_server.http_ws.GroupCommitEntry.into_parts(move entry)
         let result = std.mem.replace(mut batch_results[wi], .Err(.Timeout))
         if result is .Ok(out) {
-            if (has_ft || has_vec) && committed_delta != 0u64 && !out.replayed && out.status == .Ok {
+            if (has_ft || has_vec) && committed_delta != 0u64 && !out.replayed && out.status == .Ok &&
+                rt.partition_engine.index_mgr.touches_search(request.env) {
                 touched.push(out.partition_id.clone())
             }
             successful = true
@@ -689,6 +691,7 @@ pub fn execute_mutate(
             rt.engine_lock.unlock_shared()
             sv
         }
+        let update_search = rt.partition_engine.index_mgr.touches_search(env)
         let cmd = zdb_core.consensus.raft.RaftCommand.Mutate(zdb_core.consensus.raft.MutateCmd {
             env: move env,
             auth: move auth_opt,
@@ -700,6 +703,7 @@ pub fn execute_mutate(
             ref_r.propose_command(gid, move cmd, 5000u64)?
         } catch {
             zdb_server.raft_net.RaftNetError.NotLeader(h) => fail .NotLeader(h),
+            zdb_server.raft_net.RaftNetError.WriteBusy => fail .WriteBusy,
             zdb_server.raft_net.RaftNetError.RaftFailed(re) => fail wire_err_from_raft_err(re),
             _ => fail .Timeout,
         }
@@ -708,7 +712,7 @@ pub fn execute_mutate(
         }
         let dur_us = (std.sys.Clock.now() - t0_ns) / 1000u64
         rt.metrics.record_commit(dur_us)
-        if !out.replayed { rt.catchup_secondary_indexes_after_durable([out.partition_id.clone()]) }
+        if update_search && !out.replayed { rt.catchup_secondary_indexes_after_durable([out.partition_id.clone()]) }
         if (std.sync.Shared.with_mutex(rt.realtime) { r => r.active_count() > 0u64 }) {
             zdb_server.http_ws.broadcast_pending_deltas(rt)
         }
@@ -1229,6 +1233,7 @@ priv fn handle_mutate_req(
         execute_mutate(rt, env, auth_opt.clone())?
     } catch {
         WireHandlerError.NotLeader(h) => return encode_not_leader_frame(req_id, h),
+        WireHandlerError.WriteBusy => return encode_error_frame(req_id, .BatchLimitExceeded, "write capacity reached, command not submitted"),
         WireHandlerError.PermissionDenied => return encode_error_frame(req_id, .PermissionDenied, "permission denied"),
         WireHandlerError.InvalidRequest => return encode_error_frame(req_id, .InvalidArgument, "invalid mutation"),
         WireHandlerError.CasConflict => return encode_error_frame(req_id, .CasConflict, "cas conflict"),
@@ -1999,70 +2004,38 @@ priv fn handle_admin_index_req(
     }
 
     let eff_max_arr: u64 = if max_arr > 0u32 { max_arr.to_u64() } else { zdb_core.model.schema.default_max_array_index_elements }
-    let resolved_id: u32 = id
-    let already_exists_idempotent = false
-    let eff_name = name.clone()
-
-    if action == 0u8 && id == 0u32 && rt.raft is .None {
-        rt.engine_lock.lock_shared()
-        let probe_def = zdb_core.model.schema.IndexDef {
-            id: 0u32,
-            name: name.clone(),
-            collection_pattern: pat.clone(),
-            kind: kind,
-            fields: clone_index_fields(fields.view_of()),
-            state: state,
-            max_array_index_elements: eff_max_arr,
-            vector_dims: vector_dims,
-            vector_metric: vector_metric,
-            vector_m: vector_m,
-            vector_ef_construction: vector_ef_c,
-            geo_curve: geo_curve,
-            geo_min_level: geo_min_level,
-            geo_max_level: geo_max_level,
-            collection_group: collection_group,
-        }
-        if find_matching_index_in_mgr(rt.partition_engine.index_mgr, probe_def) is .Some(existing) {
-            resolved_id = existing.id
-            already_exists_idempotent = true
-        } else {
-            // Allocate only while holding the exclusive catalog lock.
-            resolved_id = 0u32
-        }
-        rt.engine_lock.unlock_shared()
-    } else if action == 0u8 && eff_name.len() == 0u64 && id != 0u32 {
-        eff_name = "idx_${id}"
+    if action == 3u8 { return index_catalog_reply(rt, req_id) }
+    let requested = zdb_core.model.schema.IndexDef {
+        id,
+        name: if action == 0u8 && name.len() == 0u64 && id != 0u32 { "idx_${id}" } else { name.clone() },
+        collection_pattern: pat.clone(),
+        kind,
+        fields: move fields,
+        state,
+        max_array_index_elements: eff_max_arr,
+        vector_dims,
+        vector_metric,
+        vector_m,
+        vector_ef_construction: vector_ef_c,
+        geo_curve,
+        geo_min_level,
+        geo_max_level,
+        collection_group,
     }
 
     if rt.raft is .Some(ref_r) {
-        if (action == 0u8 && !already_exists_idempotent) || action == 1u8 || action == 2u8 {
+        {
             let cmd = if action == 0u8 {
-                zdb_core.consensus.raft.RaftCommand.AddIndex(zdb_core.model.schema.IndexDef {
-                    id: id,
-                    name: eff_name.clone(),
-                    collection_pattern: pat.clone(),
-                    kind: kind,
-                    fields: clone_index_fields(fields.view_of()),
-                    state: state,
-                    max_array_index_elements: eff_max_arr,
-                    vector_dims: vector_dims,
-                    vector_metric: vector_metric,
-                    vector_m: vector_m,
-                    vector_ef_construction: vector_ef_c,
-                    geo_curve: geo_curve,
-                    geo_min_level: geo_min_level,
-                    geo_max_level: geo_max_level,
-                    collection_group: collection_group,
-                })
+                zdb_core.consensus.raft.RaftCommand.AddIndex(clone_index_def(requested, .None))
             } else if action == 1u8 {
                 zdb_core.consensus.raft.RaftCommand.SetIndexState(zdb_core.consensus.raft.SetIndexStateCmd {
                     partition_id: "__catalog__",
-                    index_id: resolved_id,
+                    index_id: id,
                     state: state,
                 })
             } else {
                 zdb_core.consensus.raft.RaftCommand.DropIndex(zdb_core.consensus.raft.DropIndexCmd {
-                    index_id: resolved_id,
+                    index_id: id,
                 })
             }
             let rres: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_server.raft_net.RaftNetError> = try {
@@ -2076,6 +2049,7 @@ priv fn handle_admin_index_req(
                     if result.status != .Ok { return encode_error_frame(req_id, .InvalidArgument, "index command rejected") }
                 }
                 .Err(.NotLeader(h)) => return encode_not_leader_frame(req_id, h),
+                .Err(.WriteBusy) => return encode_error_frame(req_id, .BatchLimitExceeded, "write capacity reached, command not submitted"),
                 .Err(.RaftFailed(.InvalidIndexDef)) => return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef"),
                 .Err(.RaftFailed(.InvalidArgument)) => return encode_error_frame(req_id, .InvalidArgument, "InvalidArgument"),
                 .Err(.RaftFailed(.IndexNotFound)) => return encode_error_frame(req_id, .NotFound, "IndexNotFound"),
@@ -2086,33 +2060,16 @@ priv fn handle_admin_index_req(
             }
             if action == 0u8 && state == .Building {
                 let should_wake_raft_builder = false
-                rt.engine_lock.lock_exclusive_drained(rt.lsm)
-                let probe_def = zdb_core.model.schema.IndexDef {
-                    id: id,
-                    name: name.clone(),
-                    collection_pattern: pat.clone(),
-                    kind: kind,
-                    fields: clone_index_fields(fields.view_of()),
-                    state: state,
-                    max_array_index_elements: eff_max_arr,
-                    vector_dims: vector_dims,
-                    vector_metric: vector_metric,
-                    vector_m: vector_m,
-                    vector_ef_construction: vector_ef_c,
-                    geo_curve: geo_curve,
-                    geo_min_level: geo_min_level,
-                    geo_max_level: geo_max_level,
-                    collection_group: collection_group,
-                }
+                rt.engine_lock.lock_shared()
                 let applied_opt: Option<zdb_core.model.schema.IndexDef> = if id != 0u32 {
                     rt.partition_engine.index_mgr.get_index(id)
                 } else {
-                    find_matching_index_in_mgr(rt.partition_engine.index_mgr, probe_def)
+                    find_matching_index_in_mgr(rt.partition_engine.index_mgr, requested)
                 }
                 if applied_opt is .Some(def_to_build) {
                     should_wake_raft_builder = def_to_build.state == .Building
                 }
-                rt.engine_lock.unlock_exclusive()
+                rt.engine_lock.unlock_shared()
                 if should_wake_raft_builder {
                     rt.index_wake.notify()
                     std.sync.Shared.with_mutex(rt.worker_rt) { wr =>
@@ -2121,10 +2078,10 @@ priv fn handle_admin_index_req(
                 }
             }
         }
-    } else if !already_exists_idempotent {
+    } else {
         let should_wake_builder = false
         let coverage: Option<zdb_core.partition.online_index_builder.Coverage> = if action == 1u8 && state == .Ready {
-            try { rt.online_index_builder.inspect_coverage(resolved_id)? } catch {
+            try { rt.online_index_builder.inspect_coverage(id)? } catch {
                 _ => return encode_error_frame(req_id, .InternalError, "index validation failed")
             }
         } else { .None }
@@ -2132,8 +2089,13 @@ priv fn handle_admin_index_req(
             return encode_error_frame(req_id, .InternalError, "write admission failed")
         }
         if action == 0u8 {
-            let final_id = resolved_id
+            let final_id = id
             if id == 0u32 {
+                // Lookup, allocation and publication use the same exclusive catalog lock.
+                if find_matching_index_in_mgr(rt.partition_engine.index_mgr, requested) is .Some(_) {
+                    rt.engine_lock.unlock_exclusive()
+                    return index_catalog_reply(rt, req_id)
+                }
                 final_id = try { rt.partition_engine.index_mgr.next_catalog_id(rt.lsm)? } catch {
                     _ => {
                         rt.engine_lock.unlock_exclusive()
@@ -2141,7 +2103,7 @@ priv fn handle_admin_index_req(
                     }
                 }
                 if name.len() == 0u64 {
-                    eff_name = "idx_${final_id}"
+                    requested.name = "idx_${final_id}"
                 }
             }
             let retired = try { zdb_core.partition.index_manager.IndexManager.is_retired(rt.lsm, final_id)? } catch {
@@ -2154,23 +2116,8 @@ priv fn handle_admin_index_req(
                 rt.engine_lock.unlock_exclusive()
                 return encode_error_frame(req_id, .InvalidArgument, "index ID retired")
             }
-            let new_def = zdb_core.model.schema.IndexDef {
-                id: final_id,
-                name: eff_name.clone(),
-                collection_pattern: pat.clone(),
-                kind: kind,
-                fields: clone_index_fields(fields.view_of()),
-                state: state,
-                max_array_index_elements: eff_max_arr,
-                vector_dims: vector_dims,
-                vector_metric: vector_metric,
-                vector_m: vector_m,
-                vector_ef_construction: vector_ef_c,
-                geo_curve: geo_curve,
-                geo_min_level: geo_min_level,
-                geo_max_level: geo_max_level,
-                collection_group: collection_group,
-            }
+            let new_def = move requested
+            new_def.id = final_id
             let add_ok = try {
                 rt.partition_engine.index_mgr.add_index(clone_index_def(new_def, .None))?
                 true
@@ -2206,7 +2153,7 @@ priv fn handle_admin_index_req(
             }
             should_wake_builder = state == .Building
         } else if action == 1u8 {
-            let prev = match rt.partition_engine.index_mgr.get_index(resolved_id) {
+            let prev = match rt.partition_engine.index_mgr.get_index(id) {
                 .Some(d) => move d,
                 .None => {
                     rt.engine_lock.unlock_exclusive()
@@ -2218,7 +2165,7 @@ priv fn handle_admin_index_req(
                 return encode_error_frame(req_id, .InvalidArgument, "invalid index state change")
             }
             if state == .Ready && prev.state != .Ready {
-                if !rt.online_index_builder.accept_coverage(resolved_id, coverage) {
+                if !rt.online_index_builder.accept_coverage(id, coverage) {
                     rt.engine_lock.unlock_exclusive()
                     return encode_error_frame(req_id, .InvalidArgument, "index validation is incomplete")
                 }
@@ -2229,7 +2176,7 @@ priv fn handle_admin_index_req(
                     rt.lsm, zdb_core.partition.security_catalog.catalog_partition_id, prev,
                 )?
             }
-            if persisted is .Ok(_) && !rt.partition_engine.index_mgr.set_index_state(resolved_id, state) {
+            if persisted is .Ok(_) && !rt.partition_engine.index_mgr.set_index_state(id, state) {
                 rt.engine_lock.unlock_exclusive()
                 return encode_error_frame(req_id, .OutcomeUnknown, "verify index state before retrying")
             }
@@ -2240,7 +2187,7 @@ priv fn handle_admin_index_req(
             }
             should_wake_builder = state == .Building
         } else if action == 2u8 {
-            let res = try { rt.partition_engine.index_mgr.drop_catalog_index(rt.lsm, resolved_id)? }
+            let res = try { rt.partition_engine.index_mgr.drop_catalog_index(rt.lsm, id)? }
             if res is .Err(_) {
                 let code = rt.catalog_failure()
                 rt.engine_lock.unlock_exclusive()
@@ -2256,6 +2203,10 @@ priv fn handle_admin_index_req(
         }
     }
 
+    index_catalog_reply(rt, req_id)
+}
+
+priv fn index_catalog_reply(rt: zdb_server.http_ws.ServerRuntime, req_id: u32) -> Vec<u8> {
     rt.engine_lock.lock_shared()
     let defs = rt.partition_engine.index_mgr.list_indexes()
     rt.engine_lock.unlock_shared()

@@ -1762,11 +1762,22 @@ test("resync retires before delivery and a stale unsubscribe cannot detach a rep
   assert.deepEqual(events, ["resync", "delta", "delta"]);
 
   const isUncertain = (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.OUTCOME_UNKNOWN;
+  const createdAt = Date.now();
+  const definition = { collectionPattern: "/items/*", fields: [{ name: "age", direction: "asc" as const }] };
+  const change = client.ensureIndex(definition);
+  const catalog = client.listIndexes();
+  const pending = (client as unknown as { pending: Map<number, {deadlineMs: number}> }).pending;
+  assert.equal(pending.size, 2);
+  for (const entry of pending.values()) assert.ok(entry.deadlineMs >= createdAt + 75_000);
+  expire();
+  await assert.rejects(change, (error) => isUncertain(error) && /listIndexes/.test(String(error)));
+  await assert.rejects(catalog, (error) => !isUncertain(error) && /RPC timeout/.test(String(error)));
   const slowWrite = client.at("/items/one").set({ x: 1 });
   expire();
   await assert.rejects(slowWrite, isUncertain);
   const lost = client.at("/items/two").set({ x: 2 });
   const check = assert.rejects(lost, isUncertain);
+  const abandonedIndex = assert.rejects(client.ensureIndex(definition), isUncertain);
   await client.close();
-  await check;
+  await Promise.all([check, abandonedIndex]);
 });

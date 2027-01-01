@@ -80,6 +80,7 @@ pub enum RaftError {
     InvalidPath,
     InvalidIndexDef,
     InvalidPattern,
+    BoundaryConflict,
     InvalidArgument,
     DuplicateIndexId,
     IndexNotFound,
@@ -106,6 +107,7 @@ pub fn RaftError.label(e: RaftError) -> str {
         .DuplicateIndexId => "DuplicateIndexId",
         .IndexNotFound => "IndexNotFound",
         .IndexIdConflict => "IndexIdConflict",
+        .BoundaryConflict => "BoundaryConflict",
         .PermissionDenied => "PermissionDenied",
         .FrameTooLarge => "FrameTooLarge",
         .SchemaVersionLagging => "SchemaVersionLagging",
@@ -1114,6 +1116,10 @@ pub linear struct RaftNode {
     pub commit_index: u64,
     pub applied_index: u64,
     apply_fault: Option<RaftError> = .None,
+    // At most one message leaves the bounded inbox while durable writes are paused.
+    deferred_rpc: Option<zdb_core.consensus.raft_transport.DecodedEnvelope> = .None,
+    pub retry_storage: bool = false,
+    snapshot_pending: bool = false,
     pub term_start_index: u64,
 
     // Election & pre-vote tracking
@@ -1284,7 +1290,7 @@ pub fn RaftNode.close(move rn: RaftNode) needs { zdb_core.io.storage_io.StorageI
         leader_id: _,
         commit_index: _,
         applied_index: _,
-        apply_fault: _,
+        apply_fault: _, deferred_rpc: _, retry_storage: _, snapshot_pending: _,
         term_start_index: _,
         in_pre_vote: _,
         votes_received: _,
@@ -1361,6 +1367,90 @@ pub fn RaftNode.flush_realtime_revocations(
     }
 }
 
+pub fn RaftNode.has_deferred_input(rn: RaftNode) -> bool { rn.deferred_rpc is .Some(_) }
+
+pub fn RaftNode.pause_for_storage(rn: RaftNode) -> bool {
+    // Faults must reach the normal step path even when the L0 flag is set.
+    rn.apply_fault is .None && !rn.pe.lsm.is_poisoned() && rn.pe.lsm.write_capacity_blocked()
+}
+
+priv fn RaftNode.next_rpc(
+    mut rn: RaftNode,
+) -> Option<zdb_core.consensus.raft_transport.DecodedEnvelope>
+    needs { zdb_core.io.network_io.NetworkIo } fails { RaftError }
+{
+    if rn.deferred_rpc is .Some(_) {
+        return std.mem.replace(mut rn.deferred_rpc, .None)
+    }
+    loop {
+        let received: Option<zdb_core.consensus.raft_transport.DecodedEnvelope> = try {
+            zdb_core.consensus.raft_transport.poll_recv_rpc(rn.node_id)?
+        } catch {
+            zdb_core.consensus.raft_transport.PollRpcError.Transport(_) => {
+                rn.rpc_decode_errors = rn.rpc_decode_errors + 1u64
+                continue
+            }
+            zdb_core.consensus.raft_transport.PollRpcError.Network(_) => fail RaftError.NetworkFailure,
+        }
+        return move received
+    }
+}
+
+/// During write pressure the ticker can exchange current-term heartbeats
+/// without the engine lock. Leave every message that could change durable
+/// state in order for an admitted step. Never acknowledge an unpersisted entry.
+pub fn RaftNode.step_while_blocked(
+    mut rn: RaftNode,
+) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { RaftError } {
+    if rn.apply_fault is .Some(e) { fail e }
+    if rn.pe.lsm.is_poisoned() { rn.step_down(); fail .StorageFailure }
+    rn.retry_storage = true
+    if rn.deferred_rpc is .None {
+        for _ in 0..64u64 {
+            let env = rn.next_rpc()? ?? { break }
+            if !rn.is_known_peer(env.from) { continue }
+            let safe = match env.msg {
+                .AppendEntriesReq(req) => req.leader_id == env.from && req.term == rn.log.current_term() && req.entries.len() == 0u64,
+                .AppendEntriesResp(resp) => resp.term == rn.log.current_term() && resp.success,
+                _ => false,
+            }
+            if !safe {
+                rn.deferred_rpc = .Some(move env)
+                break
+            }
+            rn.handle_rpc(env.from, env.msg)?
+        }
+    }
+    let now = zdb_core.io.clock.Clock.now_ns()
+    if rn.role == .Leader && now - rn.last_heartbeat_sent_ns >= rn.config.heartbeat_interval_ns {
+        rn.send_empty_heartbeats()
+        rn.last_heartbeat_sent_ns = now
+    }
+}
+
+priv fn RaftNode.send_empty_heartbeats(
+    mut rn: RaftNode,
+) needs { zdb_core.io.network_io.NetworkIo } {
+    let last = rn.log.last_index()
+    let term = if last == 0u64 { 0u64 } else { rn.log.term_at(last) ?? { return } }
+    rn.next_heartbeat_seq = rn.next_heartbeat_seq + 1u64
+    for peer in rn.peers.view_of() {
+        // Send the last durable prefix only. The normal replication path can
+        // prepare and persist a snapshot, which requires write admission.
+        let _ = try {
+            zdb_core.consensus.raft_transport.send_rpc(rn.node_id, peer,
+                .AppendEntriesReq(zdb_core.consensus.raft_transport.AppendEntriesReq {
+                    term: rn.log.current_term(), leader_id: rn.node_id,
+                    prev_log_index: last, prev_log_term: term,
+                    leader_commit: rn.commit_index,
+                    security_version: rn.pe.current_security_version(),
+                    heartbeat_seq: rn.next_heartbeat_seq, entries: Vec.new(),
+                }),
+            )?
+        }
+    }
+}
+
 pub fn RaftNode.step(
     mut rn: RaftNode,
 ) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { RaftError } {
@@ -1372,21 +1462,12 @@ pub fn RaftNode.step(
         fail RaftError.StorageFailure
     }
 
-    // 1. Drain inbound RPCs with per-frame decode resilience
+    rn.retry_storage = false
+    // Process deferred input before later traffic, including votes and log appends.
     while true {
-        let env_opt: Option<zdb_core.consensus.raft_transport.DecodedEnvelope> = try {
-            zdb_core.consensus.raft_transport.poll_recv_rpc(rn.node_id)?
-        } catch {
-            zdb_core.consensus.raft_transport.PollRpcError.Transport(_) => {
-                rn.rpc_decode_errors = rn.rpc_decode_errors + 1u64
-                continue
-            }
-            zdb_core.consensus.raft_transport.PollRpcError.Network(_) => fail RaftError.NetworkFailure,
-        }
-        match move env_opt {
-            .None => break,
-            .Some(env) => rn.handle_rpc(env.from, env.msg)?,
-        }
+        if rn.pause_for_storage() { return rn.step_while_blocked()? }
+        let env = rn.next_rpc()? ?? { break }
+        rn.handle_rpc(env.from, env.msg)?
     }
 
     // 1b. Expire incomplete inbound snapshot staging if stalled
@@ -1402,7 +1483,8 @@ pub fn RaftNode.step(
     match rn.role {
         .Leader => {
             rn.evict_stale_snap_peers()
-            if (now - rn.last_heartbeat_sent_ns) >= rn.config.heartbeat_interval_ns {
+            if rn.snapshot_pending || (now - rn.last_heartbeat_sent_ns) >= rn.config.heartbeat_interval_ns {
+                rn.snapshot_pending = false
                 rn.send_append_entries_to_all()
                 rn.last_heartbeat_sent_ns = now
             }
@@ -1422,6 +1504,7 @@ pub fn RaftNode.step(
     rn.apply_committed()?
 
     // 4. Optional auto log compaction
+    if rn.pause_for_storage() { rn.retry_storage = true; return }
     rn.maybe_auto_compact_log()?
 }
 
@@ -1505,7 +1588,7 @@ pub fn RaftNode.validate_command(rn: RaftNode, cmd: RaftCommand) fails { RaftErr
         .RegisterBoundary(rb) => {
             if rb.partition_source.len() == 0u64 { fail RaftError.InvalidPattern }
             if rn.pe.boundary_registration(rb.pattern, rb.partition_source, rb.partition_is_literal,
-                rb.bucket_var, rb.bucket_count) is .Conflict { fail RaftError.InvalidPattern }
+                rb.bucket_var, rb.bucket_count) is .Conflict { fail RaftError.BoundaryConflict }
             let check_reg = zdb_core.model.path.BoundaryRegistry.new()
             try {
                 check_reg.add_rule(
@@ -1600,6 +1683,8 @@ pub fn RaftNode.propose_command_batch(
     mut rn: RaftNode,
     cmds: [RaftCommand],
 ) -> Vec<BatchProposalOutcome> needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { RaftError } {
+    if rn.apply_fault is .Some(e) { fail e }
+    if rn.pe.lsm.is_poisoned() { fail .StorageFailure }
     let out: Vec<BatchProposalOutcome> = Vec.with_capacity(cmds.len())
     if cmds.len() == 0u64 {
         return out
@@ -1717,7 +1802,7 @@ pub fn RaftNode.propose_command_batch(
     }
 
     if total_appended > 0u64 {
-        rn.send_append_entries_to_all()
+        if rn.pause_for_storage() { rn.send_empty_heartbeats() } else { rn.send_append_entries_to_all(false) }
         rn.last_heartbeat_sent_ns = zdb_core.io.clock.Clock.now_ns()
         rn.advance_leader_commit_index()
     }
@@ -1939,7 +2024,7 @@ pub fn RaftNode.start_read_index(
     })
 
     if rn.peers.len() > 0u64 {
-        rn.send_append_entries_to_all()
+        if rn.pause_for_storage() { rn.send_empty_heartbeats() } else { rn.send_append_entries_to_all(false) }
         rn.last_heartbeat_sent_ns = zdb_core.io.clock.Clock.now_ns()
     }
     .Started { request_id: rid, read_index: read_idx }
@@ -3257,11 +3342,12 @@ priv fn RaftNode.on_client_proposal_req(
 
 priv fn RaftNode.send_append_entries_to_all(
     mut rn: RaftNode,
+    allow_snapshot: bool = true,
 ) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } {
     rn.next_heartbeat_seq = rn.next_heartbeat_seq + 1u64
     for peer in rn.peers.view_of() {
         let _sent: Result<(), RaftError> = try {
-            rn.send_replication_to_peer(peer)?
+            rn.send_replication_to_peer(peer, allow_snapshot)?
             .Ok(())
         } catch {
             e => .Err(e)
@@ -3272,17 +3358,18 @@ priv fn RaftNode.send_append_entries_to_all(
 priv fn RaftNode.send_replication_to_peer(
     mut rn: RaftNode,
     peer: u32,
+    allow_snapshot: bool = true,
 ) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { RaftError } {
     let next_idx = get_peer_u64(rn.next_index.view_of(), peer) ?? (rn.log.last_index() + 1u64)
     if next_idx <= rn.log.snapshot_index() {
-        rn.send_snapshot_to_peer(peer)?
+        if allow_snapshot { rn.send_snapshot_to_peer(peer)? } else { rn.snapshot_pending = true }
         return
     }
     let prev_idx = if next_idx > 1u64 { next_idx - 1u64 } else { 0u64 }
     let prev_term = match rn.log.term_at(prev_idx) {
         .Some(t) => t,
         .None => {
-            rn.send_snapshot_to_peer(peer)?
+            if allow_snapshot { rn.send_snapshot_to_peer(peer)? } else { rn.snapshot_pending = true }
             return
         }
     }
@@ -3312,6 +3399,7 @@ priv fn RaftNode.send_snapshot_to_peer(
     peer: u32,
 ) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { RaftError } {
     rn.apply_committed()?
+    if rn.applied_index < rn.commit_index || rn.pause_for_storage() { return }
 
     let now = zdb_core.io.clock.Clock.now_ns()
     let resend_throttle_ns = rn.config.heartbeat_interval_ns * 4i64
@@ -3638,6 +3726,8 @@ priv fn RaftNode.apply_committed_loop(
     mut rn: RaftNode,
 ) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { RaftError } {
     while rn.applied_index < rn.commit_index {
+        // apply_committed syncs even a partial prefix before it can be polled.
+        if rn.pause_for_storage() { rn.retry_storage = true; break }
         let next_idx = rn.applied_index + 1u64
         let entry = match rn.log.get_entry(next_idx) {
             .Some(e) => move e,
@@ -3656,7 +3746,7 @@ priv fn RaftNode.apply_committed_loop(
                             .SchemaVersionEvicted => zdb_core.model.record.ErrorCode.SchemaValidationFailed,
                             .IndexNotFound => .NotFound,
                             .FrameTooLarge => .RecordTooLarge,
-                            .IndexIdConflict => .CasConflict,
+                            .IndexIdConflict | .BoundaryConflict => .CasConflict,
                             .InvalidIndexDef | .InvalidPattern | .DuplicateIndexId |
                             .InvalidPath | .InvalidArgument | .InvalidPolicy => .InvalidArgument,
                             .PermissionDenied => .PermissionDenied,
@@ -3851,9 +3941,9 @@ priv fn RaftNode.apply_decoded_command(
             wb.put(mkey.view_of(), mval.view_of())
 
             // Mirror into SecurityCatalog (`__catalog__|mem:*`) so snapshots also preserve memberships
-            let cat_key = encode_catalog_member_key(g.org_id, g.uid)
-            let cat_val = encode_catalog_member_val(g.org_id, g.uid, g.role)
-            wb.put(cat_key.view_of(), cat_val.view_of())
+            zdb_core.partition.security_catalog.SecurityCatalog.stage_membership(
+                mut wb, g.org_id, g.uid, .Some(g.role.clone()),
+            )
 
             if rn.membership_store.is_some() || rn.security_tracker.is_some() {
                 rn.stage_security_version(mut wb, g.partition_id, new_ver)
@@ -3897,8 +3987,7 @@ priv fn RaftNode.apply_decoded_command(
             let zero_b: [u8; 1] = [0u8]
             wb.put(mkey.view_of(), zero_b)
 
-            let cat_key = encode_catalog_member_key(r.org_id, r.uid)
-            wb.delete(cat_key.view_of())
+            zdb_core.partition.security_catalog.SecurityCatalog.stage_membership(mut wb, r.org_id, r.uid, .None)
 
             if will_bump {
                 rn.stage_security_version(mut wb, r.partition_id, new_ver)
@@ -4164,7 +4253,7 @@ priv fn RaftNode.apply_decoded_command(
         }
         .RegisterBoundary(rb) => {
             if rn.pe.boundary_registration(rb.pattern, rb.partition_source, rb.partition_is_literal,
-                rb.bucket_var, rb.bucket_count) is .Conflict { fail RaftError.InvalidPattern }
+                rb.bucket_var, rb.bucket_count) is .Conflict { fail RaftError.BoundaryConflict }
             let check_reg = zdb_core.model.path.BoundaryRegistry.new()
             try {
                 check_reg.add_rule(
@@ -4684,7 +4773,11 @@ priv fn RaftNode.sync_acl_members_from_lsm(
             match move opt {
                 .None => break,
                 .Some(kv) => {
-                    if kv.value.len() == 0u64 { continue }
+                    if kv.value.len() == 0u64 || kv.value[0] > 1u8 ||
+                        (kv.value[0] == 0u8 && kv.value.len() != 1u64) {
+                        it_mem.close()
+                        fail RaftError.CorruptRaftState
+                    }
                     let (org_id, uid) = try {
                         decode_acl_member_storage_key(kv.key.view_of())?
                     } catch {
@@ -4693,18 +4786,19 @@ priv fn RaftNode.sync_acl_members_from_lsm(
                             fail e
                         }
                     }
-                    if kv.value[0] == 1u8 {
-                        let role = try {
-                            std.text.from_utf8(clone_bytes(kv.value.view_of()[1u64..kv.value.len()]))?
-                        } catch {
-                            _ => {
-                                it_mem.close()
-                                fail RaftError.CorruptRaftState
-                            }
+                    let current = try {
+                        zdb_core.partition.security_catalog.SecurityCatalog.persisted_role(rn.pe.lsm, org_id, uid, .None)?
+                    } catch {
+                        e => {
+                            it_mem.close()
+                            if e is .StorageFailure { fail RaftError.StorageFailure }
+                            fail RaftError.CorruptRaftState
                         }
+                    }
+                    if current is .Some(role) {
                         ms.put_membership_silent(org_id, uid, role)
-                    } else if kv.value[0] == 0u8 {
-                        let _ = ms.revoke_membership(org_id, uid)
+                    } else {
+                        ms.remove_membership_silent(org_id, uid)
                     }
                 }
             }
@@ -4809,30 +4903,6 @@ priv fn decode_acl_member_storage_key(key: [u8]) -> (str, str) fails { RaftError
     let org_s = try { std.text.from_utf8(org_b)? } catch { _ => fail RaftError.CorruptRaftState }
     let uid_s = try { std.text.from_utf8(uid_b)? } catch { _ => fail RaftError.CorruptRaftState }
     (move org_s, move uid_s)
-}
-
-priv fn encode_catalog_member_key(org_id: str, uid: str) -> Vec<u8> {
-    let inner: Vec<u8> = Vec.new()
-    inner.push_bytes(zdb_core.partition.security_catalog.member_prefix)
-    zdb_core.codec.storage_codec.encode_bytes(mut inner, org_id)
-    zdb_core.codec.storage_codec.encode_bytes(mut inner, uid)
-    let buf: Vec<u8> = Vec.new()
-    buf.push(zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8())
-    zdb_core.codec.storage_codec.encode_bytes(mut buf, zdb_core.partition.security_catalog.catalog_partition_id)
-    zdb_core.codec.storage_codec.encode_bytes(mut buf, inner.view_of())
-    buf
-}
-
-priv fn encode_catalog_member_val(org_id: str, uid: str, role: str) -> Vec<u8> {
-    let val: Vec<u8> = Vec.with_capacity(32u64)
-    val.push(zdb_core.partition.security_catalog.catalog_format_v1)
-    zdb_core.codec.storage_codec.encode_u32_be(mut val, org_id.len().to_u32())
-    val.push_bytes(org_id)
-    zdb_core.codec.storage_codec.encode_u32_be(mut val, uid.len().to_u32())
-    val.push_bytes(uid)
-    zdb_core.codec.storage_codec.encode_u32_be(mut val, role.len().to_u32())
-    val.push_bytes(role)
-    val
 }
 
 priv fn encode_rls_policy_storage_key(group_id: str, pattern: str) -> Vec<u8> {
@@ -5497,6 +5567,21 @@ test "RaftNode crash recovery persists ACLs, RLS policies, IndexDefs, IndexState
                 }
                 .None => assert false,
             }
+            // A stale group-local grant must never override a newer
+            // standalone catalog revocation. Replay must not bump again.
+            assert zdb_core.partition.security_catalog.SecurityCatalog.persisted_role(lsm, "acme", "alice", .None)? == .Some("admin")
+            let next = zdb_core.partition.security_catalog.SecurityCatalog.persist_revoke_membership(
+                lsm, ms, "acme", "alice",
+            )?
+            ms.put_membership_silent("acme", "alice", "admin")
+            node.sync_acl_members_from_lsm(.None)?
+            assert !ms.has_membership("acme", "alice")
+            assert t.current_version() == next
+            let _ = zdb_core.partition.security_catalog.SecurityCatalog.persist_grant_membership(
+                lsm, ms, "acme", "bob", "reader",
+            )?
+            node.sync_acl_members_from_lsm(.None)?
+            assert ms.is_member("acme", "bob", .Some("reader"))
         }
     }
 }
@@ -6256,7 +6341,7 @@ test "RaftNode RegisterBoundary updates PartitionEngine boundaries and survives 
                     partition_is_literal: true, bucket_var: .None, bucket_count: 0u32,
                 }))?
             }
-            assert changed is .Err(.InvalidPattern)
+            assert changed is .Err(.BoundaryConflict)
             assert node.log.last_index() == prev
             let snap_breg = pe.boundaries_snapshot()
             let res = snap_breg.resolve(zdb_core.model.path.Path.parse("/orgs/org_42/items/i1")?)?

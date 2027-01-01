@@ -150,6 +150,17 @@ pub fn MembershipStore.put_membership_silent(
     }
 }
 
+/// Restore an absent record without creating a new security version.
+pub fn MembershipStore.remove_membership_silent(s: MembershipStore, org_id: str, uid: str) {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        if st.entries.index_of_str_opt(org_id) is .Some(idx) {
+            st.entries.with_value_mut(idx) { mut org_map =>
+                let _ = org_map.remove(uid)
+            }
+        }
+    }
+}
+
 /// Clears all stored memberships without bumping `security_version` or recording a
 /// revocation event (used when restoring persisted snapshot catalog state).
 pub fn MembershipStore.clear_silent(s: MembershipStore) {

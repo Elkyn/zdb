@@ -1959,56 +1959,11 @@ pub fn ServerRuntime.refresh_engine_metrics(rt: ServerRuntime) {
 // ============================================================================
 
 pub fn is_metrics_claims(auth: zdb_core.security.jwt.AuthContext) -> bool {
-    if !auth.authenticated { return false }
-    if is_admin_claims(auth) { return true }
-    match auth.claims {
-        .Object(fields) => {
-            for f in fields.view_of() {
-                if f.key == "role" && f.value == .String("metrics") { return true }
-                if f.key == "scope" {
-                    if f.value is .String(sv) {
-                        for sp_tok in sv.split(" ") {
-                            for tok in sp_tok.split(",") {
-                                if tok == "metrics" || tok == "zdb:metrics" { return true }
-                            }
-                        }
-                    }
-                }
-                if f.key == "roles" {
-                    if f.value is .Array(arr) {
-                        for el in arr.view_of() {
-                            if el == .String("metrics") { return true }
-                        }
-                    }
-                }
-            }
-            false
-        }
-        _ => false,
-    }
+    zdb_core.security.jwt.is_metrics_authorized(auth)
 }
 
 pub fn is_admin_claims(auth: zdb_core.security.jwt.AuthContext) -> bool {
-    if !auth.authenticated { return false }
-    match auth.claims {
-        .Object(fields) => {
-            for f in fields.view_of() {
-                if f.key == "admin" {
-                    if f.value == .Boolean(true) { return true }
-                } else if f.key == "role" {
-                    if f.value == .String("admin") { return true }
-                } else if f.key == "roles" {
-                    if f.value is .Array(arr) {
-                        for el in arr.view_of() {
-                            if el == .String("admin") { return true }
-                        }
-                    }
-                }
-            }
-            false
-        }
-        _ => false,
-    }
+    zdb_core.security.jwt.is_admin_claims(auth)
 }
 
 pub fn is_admin_auth(
@@ -4352,4 +4307,33 @@ test "WS subscription activation holds the first bounded batch until the acknowl
     conn.finish_reply(true, false)
     let (_, stopped) = conn.take_batch(mut batch)
     assert stopped && batch.len() == 0u64
+}
+
+test "verified admin and metrics claims agree across HTTP, WebSocket, realtime and embedded checks" {
+    for variant in 0u64..6u64 {
+        let roles: Vec<zdb_core.model.value.Value> = Vec.new()
+        roles.push(.String("admin"))
+        roles.push(.String("metrics"))
+        let field = match variant {
+            0u64 => zdb_core.model.value.Field { key: "role", value: .String("admin") },
+            1u64 => zdb_core.model.value.Field { key: "admin", value: .Boolean(true) },
+            2u64 => zdb_core.model.value.Field { key: "role", value: .String("metrics") },
+            3u64 => zdb_core.model.value.Field { key: "roles", value: .Array(move roles) },
+            4u64 => zdb_core.model.value.Field { key: "scope", value: .String("metrics") },
+            _ => zdb_core.model.value.Field { key: "admin", value: .String("true") },
+        }
+        let claims = zdb_core.model.value.build_canonical_object([field])?
+        for authenticated in [false, true] {
+            let principal = zdb_core.security.jwt.AuthContext {
+                uid: "user", authenticated, security_version: 42u64, claims: claims.clone(),
+            }
+            let live = zdb_core.realtime.types.RealtimeAuth {
+                uid: "user", authenticated, security_version: 42u64, claims: claims.clone(),
+            }
+            assert is_admin_claims(principal) == (authenticated && variant < 2u64)
+            assert is_metrics_claims(principal) == (authenticated && variant < 3u64)
+            assert live.is_admin_claims() == is_admin_claims(principal)
+            assert zdb_core.security.jwt.is_admin_claims(principal) == is_admin_claims(principal)
+        }
+    }
 }

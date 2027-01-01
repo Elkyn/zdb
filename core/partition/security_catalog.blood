@@ -89,30 +89,79 @@ priv fn catalog_prefix_range(prefix: str) -> zdb_core.codec.storage_codec.KeyRan
     zdb_core.codec.storage_codec.KeyRange { start: move start, end: move end }
 }
 
-priv fn membership_meta_key(org_id: str, uid: str) -> Vec<u8> {
+// Membership values and the canonical key use length-prefixed components.
+// Older Raft mirrors encoded the two key components separately. Retire
+// that spelling in the same WAL batch as each grant or revocation.
+priv fn membership_meta_key(org_id: str, uid: str, escaped: bool = false) -> Vec<u8> {
+    let inner: Vec<u8> = Vec.new()
+    inner.push_bytes(member_prefix)
+    if escaped {
+        zdb_core.codec.storage_codec.encode_bytes(mut inner, org_id)
+        zdb_core.codec.storage_codec.encode_bytes(mut inner, uid)
+    } else {
+        push_str(mut inner, org_id)
+        push_str(mut inner, uid)
+    }
     let buf: Vec<u8> = Vec.new()
     buf.push(zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8())
     zdb_core.codec.storage_codec.encode_bytes(mut buf, catalog_partition_id)
-    let inner: Vec<u8> = Vec.new()
-    let i: u64 = 0u64
-    while i < member_prefix.len() {
-        inner.push(member_prefix.byte(i))
-        i = i + 1u64
-    }
-    zdb_core.codec.storage_codec.encode_u32_be(mut inner, org_id.len().to_u32())
-    let oi: u64 = 0u64
-    while oi < org_id.len() {
-        inner.push(org_id.byte(oi))
-        oi = oi + 1u64
-    }
-    zdb_core.codec.storage_codec.encode_u32_be(mut inner, uid.len().to_u32())
-    let ui: u64 = 0u64
-    while ui < uid.len() {
-        inner.push(uid.byte(ui))
-        ui = ui + 1u64
-    }
     zdb_core.codec.storage_codec.encode_bytes(mut buf, inner.view_of())
     buf
+}
+
+priv fn membership_value(org_id: str, uid: str, role: str) -> Vec<u8> {
+    let val: Vec<u8> = Vec.with_capacity(32u64)
+    val.push(catalog_format_v1)
+    push_str(mut val, org_id)
+    push_str(mut val, uid)
+    push_str(mut val, role)
+    val
+}
+
+pub fn SecurityCatalog.stage_membership(
+    mut batch: zdb_core.storage.wal.WriteBatch, org_id: str, uid: str, role: Option<str>,
+) {
+    let key = membership_meta_key(org_id, uid)
+    let old_key = membership_meta_key(org_id, uid, true)
+    if !std.bytes.eq(old_key.view_of(), key.view_of()) { batch.delete(old_key.view_of()) }
+    if role is .Some(name) {
+        let value = membership_value(org_id, uid, name)
+        batch.put_owned(move key, move value)
+    } else {
+        batch.delete(key.view_of())
+    }
+}
+
+pub fn SecurityCatalog.decode_membership(
+    key: [u8], val: [u8],
+) -> (str, str, str) fails { SecurityCatalogError } {
+    if val.len == 0u64 || val[0] != catalog_format_v1 { fail .CorruptCatalogEntry }
+    let off: u64 = 1u64
+    let org = read_str(val, mut off)?
+    let uid = read_str(val, mut off)?
+    let role = read_str(val, mut off)?
+    if off != val.len || (!std.bytes.eq(key, membership_meta_key(org, uid).view_of()) &&
+        !std.bytes.eq(key, membership_meta_key(org, uid, true).view_of())) { fail .CorruptCatalogEntry }
+    (move org, move uid, move role)
+}
+
+/// Group-local ACL rows are a replay aid. They cannot independently grant
+/// access when the catalog was changed while the group was offline.
+pub fn SecurityCatalog.persisted_role(
+    lsm: zdb_core.storage.lsm.LsmEngine, org_id: str, uid: str, seq: Option<u64>,
+) -> Option<str> needs { zdb_core.io.storage_io.StorageIo } fails { SecurityCatalogError } {
+    let result: Option<str> = .None
+    for escaped in [false, true] {
+        let key = membership_meta_key(org_id, uid, escaped)
+        let raw = try { lsm.get(key.view_of(), seq)? } catch { _ => fail SecurityCatalogError.StorageFailure }
+        if raw is .Some(bytes) {
+            let (org, user, role) = SecurityCatalog.decode_membership(key.view_of(), bytes.view_of())?
+            if org != org_id || user != uid { fail .CorruptCatalogEntry }
+            if result is .Some(other) && other != role { fail .CorruptCatalogEntry }
+            result = .Some(move role)
+        }
+    }
+    result
 }
 
 pub fn SecurityCatalog.encode_raw_policy(raw: zdb_core.security.rls_parser.RawPolicy) -> Vec<u8> {
@@ -252,19 +301,12 @@ pub fn SecurityCatalog.persist_grant_membership(
     needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { SecurityCatalogError }
 {
-    let val: Vec<u8> = Vec.with_capacity(32u64)
-    val.push(catalog_format_v1)
-    push_str(mut val, org_id)
-    push_str(mut val, uid)
-    push_str(mut val, role)
-
     let prev = std.num.max(read_persisted_security_version(lsm, .None)?, store.current_version())
     if prev == std.u64.MAX { fail SecurityCatalogError.CorruptCatalogEntry }
     let next_ver = prev + 1u64
 
     let batch = zdb_core.storage.wal.WriteBatch.new()
-    let key = membership_meta_key(org_id, uid)
-    batch.put_owned(move key, move val)
+    SecurityCatalog.stage_membership(mut batch, org_id, uid, .Some(role.clone()))
     SecurityCatalog.stage_security_version(mut batch, next_ver)
 
     try {
@@ -293,8 +335,7 @@ pub fn SecurityCatalog.persist_revoke_membership(
     let next_ver = if changed { prev + 1u64 } else { prev }
 
     let batch = zdb_core.storage.wal.WriteBatch.new()
-    let key = membership_meta_key(org_id, uid)
-    batch.delete(key.view_of())
+    SecurityCatalog.stage_membership(mut batch, org_id, uid, .None)
     SecurityCatalog.stage_security_version(mut batch, next_ver)
 
     try {
@@ -379,16 +420,12 @@ pub fn SecurityCatalog.load_security_catalog(
         match move opt_entry {
             .None => break,
             .Some(entry) => {
-                let val = entry.value.view_of()
-                if val.len == 0u64 || val[0u64] != catalog_format_v1 {
-                    iter_mem.close()
-                    fail SecurityCatalogError.CorruptCatalogEntry
+                let (org_id, uid, role) = try {
+                    SecurityCatalog.decode_membership(entry.key.view_of(), entry.value.view_of())?
+                } catch {
+                    e => { iter_mem.close(); fail e }
                 }
-                let off: u64 = 1u64
-                let org_id = try { read_str(val, mut off)? } catch { e => { iter_mem.close(); fail e } }
-                let uid = try { read_str(val, mut off)? } catch { e => { iter_mem.close(); fail e } }
-                let role = try { read_str(val, mut off)? } catch { e => { iter_mem.close(); fail e } }
-                if off != val.len {
+                if store.get_role(org_id, uid) is .Some(other) && other != role {
                     iter_mem.close()
                     fail SecurityCatalogError.CorruptCatalogEntry
                 }
@@ -636,5 +673,51 @@ test "security_catalog publishes version changes only after persistence" {
         let rls = zdb_core.security.rls_compiler.RlsEngine.new()
         let _ = SecurityCatalog.load_security_catalog(reopened, mut rls, store, tracker, .None)?
         assert tracker.current_version() == 2u64 && rls.find_policy_for_path(path) is .None
+    }
+}
+
+test "membership changes retire both catalog key formats atomically and remain revoked on reopen" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(438u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let old = membership_meta_key("alpha", "user", true)
+        let canonical = membership_meta_key("alpha", "user")
+        assert !std.bytes.eq(old.view_of(), canonical.view_of())
+        {
+            let lsm = zdb_core.storage.lsm.LsmEngine.open("migration", zdb_core.storage.lsm.LsmConfig {})?
+            defer lsm.close()
+            let tracker = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+            defer tracker.close()
+            let store = zdb_core.security.revocation.MembershipStore.new(tracker)
+            defer store.close()
+            let seed = zdb_core.storage.wal.WriteBatch.new()
+            let prior = membership_value("alpha", "user", "reader")
+            seed.put(old.view_of(), prior.view_of())
+            let _ = lsm.apply_write_batch(seed, true)?
+            let snap = lsm.open_snapshot()
+            defer lsm.release_snapshot(snap)
+            let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+            let _ = SecurityCatalog.load_security_catalog(lsm, mut rls, store, tracker, .None)?
+            assert store.get_role("alpha", "user") == .Some("reader")
+            let _ = SecurityCatalog.persist_grant_membership(lsm, store, "alpha", "user", "editor")?
+            assert lsm.get(old.view_of(), .None)? is .None
+            assert SecurityCatalog.persisted_role(lsm, "alpha", "user", .Some(snap.seq))? == .Some("reader")
+            assert SecurityCatalog.persisted_role(lsm, "alpha", "user", .None)? == .Some("editor")
+            let mixed = zdb_core.storage.wal.WriteBatch.new()
+            mixed.put(old.view_of(), prior.view_of())
+            let _ = lsm.apply_write_batch(mixed, true)?
+            assert (try { SecurityCatalog.persisted_role(lsm, "alpha", "user", .None)? }) is .Err(.CorruptCatalogEntry)
+            let _ = SecurityCatalog.persist_revoke_membership(lsm, store, "alpha", "user")?
+            assert lsm.get(old.view_of(), .None)? is .None && lsm.get(canonical.view_of(), .None)? is .None
+        }
+        sim.crash()
+        let reopened = zdb_core.storage.lsm.LsmEngine.open("migration", zdb_core.storage.lsm.LsmConfig {})?
+        defer reopened.close()
+        assert SecurityCatalog.persisted_role(reopened, "alpha", "user", .None)? is .None
     }
 }

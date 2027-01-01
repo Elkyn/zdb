@@ -2257,38 +2257,15 @@ priv fn read_persisted_members_from_lsm(
         match move opt {
             .None => break,
             .Some(kv) => {
-                let v = kv.value.view_of()
-                if v.len() == 0u64 || v[0] != zdb_core.partition.security_catalog.catalog_format_v1 {
-                    continue
-                }
-                let off: u64 = 1u64
-                let org_id = try { read_str_be_cat(v, mut off)? } catch { e => { it.close(); fail e } }
-                let uid = try { read_str_be_cat(v, mut off)? } catch { e => { it.close(); fail e } }
-                let role = try { read_str_be_cat(v, mut off)? } catch { e => { it.close(); fail e } }
+                let (org_id, uid, role) = try {
+                    zdb_core.partition.security_catalog.SecurityCatalog.decode_membership(kv.key.view_of(), kv.value.view_of())?
+                } catch { _ => { it.close(); fail SnapshotError.CorruptSnapshot } }
                 out.push(SnapshotMember { org_id: move org_id, uid: move uid, role: move role })
             }
         }
     }
     it.close()
     out
-}
-
-priv fn read_str_be_cat(data: [u8], mut off: u64) -> str fails { SnapshotError } {
-    let n = try {
-        zdb_core.codec.storage_codec.read_u32_be(data, mut off)?.to_u64()
-    } catch {
-        _ => fail SnapshotError.CorruptSnapshot
-    }
-    if off + n > data.len() {
-        fail SnapshotError.CorruptSnapshot
-    }
-    let out = clone_bytes(data[off..(off + n)])
-    off = off + n
-    try {
-        std.text.from_utf8(out)?
-    } catch {
-        _ => fail SnapshotError.CorruptSnapshot
-    }
 }
 
 pub fn capture_snapshot(

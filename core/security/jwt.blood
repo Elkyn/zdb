@@ -168,21 +168,15 @@ pub fn AuthContext.effective_exp_sec(auth: AuthContext) -> Option<i64> {
 /// Canonical admin claim check shared across Single-Node, Core, CoreRPC, Gateway, and C-ABI:
 /// requires an authenticated context whose claims contain `role: "admin"` or `admin: true`.
 pub fn is_admin_claims(auth: AuthContext) -> bool {
-    if !auth.authenticated {
-        return false
-    }
-    if !(auth.claims is .Object(_)) {
-        return false
-    }
-    let role = auth.claims.get_field("role")
-    if role is .String(rs) && rs == "admin" {
-        return true
-    }
-    let admin = auth.claims.get_field("admin")
-    if admin is .Boolean(ab) && ab {
-        return true
-    }
-    false
+    has_admin_claim(auth.authenticated, auth.claims)
+}
+
+/// Realtime sessions carry a compact principal. Keep the authorization
+/// rule here so role lists, scope strings and nested values never imply
+/// access to admin endpoints or unredacted cursor errors.
+pub fn has_admin_claim(authenticated: bool, claims: zdb_core.model.value.Value) -> bool {
+    if !authenticated || !(claims is .Object(_)) { return false }
+    claims.get_field("role") == .String("admin") || claims.get_field("admin") == .Boolean(true)
 }
 
 /// Canonical monitoring/metrics claim check shared across Single-Node, Core, and Gateway:

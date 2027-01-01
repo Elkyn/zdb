@@ -20,6 +20,7 @@ pub enum RaftNetError {
     ConnectFailed,
     GroupNotFound,
     NotLeader(Option<u32>),
+    WriteBusy,
     Timeout,
     Stopped,
     CryptoFailed,
@@ -1274,7 +1275,7 @@ priv fn release_raft_group_state(move st: RaftGroupState) needs { zdb_core.io.st
 pub fn RaftGroupState.has_pending_work_locked(
     st: RaftGroupState,
 ) -> bool needs { zdb_core.io.clock.Clock } {
-    if st.consecutive_step_errors > 0u32 { return true }
+    if st.consecutive_step_errors > 0u32 || st.raft.retry_storage { return true }
     if st.pending_batch.len() > 0u64 { return true }
     if st.in_flight.len() > 0u64 { return true }
     if st.active_reads > 0u64 { return true }
@@ -1311,7 +1312,7 @@ pub fn RaftGroupState.has_pending_work_locked(
 priv fn is_catalog_fresh_locked(
     g0: zdb_core.consensus.raft.RaftNode,
 ) -> bool needs { zdb_core.io.clock.Clock } {
-    if g0.applied_index < g0.commit_index { return false }
+    if g0.applied_index < g0.commit_index || g0.has_deferred_input() { return false }
     if g0.role == .Leader { return true }
     if g0.leader_id is .None { return false }
     let now_ns = zdb_core.io.clock.Clock.now_ns()
@@ -1376,7 +1377,7 @@ priv fn update_g0_atomics(
         .Leader => 2u64,
     }
     atomic_store_u64(g0_role, r)
-    if st.raft.role == .Leader {
+    if st.raft.role == .Leader && is_catalog_fresh_locked(st.raft) {
         let until = zdb_core.io.clock.Clock.now_ns() + st.raft.config.election_timeout_max_ns
         atomic_store_u64(g0_fresh_until_ns, if until > 0i64 { until.to_u64() } else { 0u64 })
     } else if is_catalog_fresh_locked(st.raft) {
@@ -1476,6 +1477,25 @@ priv fn step_group_locked(
     }
 }
 
+priv fn admitted_step(
+    mut st: RaftGroupState,
+    acquisitions: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Result<(), zdb_core.consensus.raft.RaftError>
+    needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo, RaftEngineLockHost }
+{
+    if !st.raft.pause_for_storage() {
+        let _ = atomic_fetch_add_u64(acquisitions, 1u64)
+        RaftEngineLockHost.lock_exclusive()
+        if !st.raft.pause_for_storage() {
+            let result = try { st.raft.step()? }
+            RaftEngineLockHost.unlock_exclusive()
+            return result
+        }
+        RaftEngineLockHost.unlock_exclusive()
+    }
+    try { st.raft.step_while_blocked()? }
+}
+
 priv fn step_group_inner(
     mut st: RaftGroupState,
     engine_mutex: Option<std.sync.Shared<std.sync.Mutex<u8>>>,
@@ -1484,7 +1504,7 @@ priv fn step_group_inner(
     g0_fresh_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> bool needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo, RaftEngineLockHost } {
     let prev_applied = st.raft.applied_index
-    if st.pending_batch.len() > 0u64 {
+    if st.pending_batch.len() > 0u64 && !st.raft.pause_for_storage() && !st.raft.has_deferred_input() {
         let batch_items = std.mem.take(mut st.pending_batch)
         let cmds: Vec<zdb_core.consensus.raft.RaftCommand> = Vec.with_capacity(batch_items.len())
         for slot in batch_items.view_of() {
@@ -1559,30 +1579,12 @@ priv fn step_group_inner(
         st.last_inbound_activity_ns = 0i64
     }
 
-    let step_res: Result<(), zdb_core.consensus.raft.RaftError> = if engine_mutex is .Some(em) {
-        std.sync.Shared.with_mutex(em) { _ =>
-            let _ = atomic_fetch_add_u64(engine_lock_acquisitions, 1u64)
-            RaftEngineLockHost.lock_exclusive()
-            let r: Result<(), zdb_core.consensus.raft.RaftError> = try {
-                st.raft.step()?
-                .Ok(())
-            } catch {
-                e => .Err(e)
-            }
-            RaftEngineLockHost.unlock_exclusive()
-            r
-        }
+    let step_res: Result<(), zdb_core.consensus.raft.RaftError> = if st.raft.pause_for_storage() {
+        try { st.raft.step_while_blocked()? }
+    } else if engine_mutex is .Some(em) {
+        std.sync.Shared.with_mutex(em) { _ => admitted_step(mut st, engine_lock_acquisitions) }
     } else {
-        let _ = atomic_fetch_add_u64(engine_lock_acquisitions, 1u64)
-        RaftEngineLockHost.lock_exclusive()
-        let r: Result<(), zdb_core.consensus.raft.RaftError> = try {
-            st.raft.step()?
-            .Ok(())
-        } catch {
-            e => .Err(e)
-        }
-        RaftEngineLockHost.unlock_exclusive()
-        r
+        admitted_step(mut st, engine_lock_acquisitions)
     }
     st.record_step(step_res, zdb_core.io.clock.Clock.now_ns())
 
@@ -2081,6 +2083,21 @@ pub fn CoreRaftHandle.with_group_locked<R: ?Discard>(
     .Some(move out)
 }
 
+/// Do not let callers accumulate an unbounded queue behind a stalled disk.
+/// An admitted proposal keeps its ticket until the durable result is known.
+priv fn RaftGroupState.admit_proposal(
+    mut st: RaftGroupState, move cmd: zdb_core.consensus.raft.RaftCommand,
+    done_flag: std.sync.Shared<std.sync.WaitFlag>,
+    result: std.sync.Shared<std.sync.Mutex<ProposalResultSlot>>,
+) -> bool {
+    let limit = std.num.max(1u64, st.raft.config.max_cached_results)
+    if st.raft.pause_for_storage() || st.pending_batch.len() + st.in_flight.len() >= limit { return false }
+    st.pending_batch.push(PendingBatchSlot {
+        cmd: move cmd, done_flag: std.sync.Shared.share(done_flag), result: std.sync.Shared.share(result),
+    })
+    true
+}
+
 pub fn CoreRaftHandle.propose_command(
     h: CoreRaftHandle,
     group_id: u32,
@@ -2095,13 +2112,10 @@ pub fn CoreRaftHandle.propose_command(
     defer std.sync.Shared.release_with(move done_flag) { move wf => std.sync.WaitFlag.close(move wf) }
     defer std.sync.Shared.release_mutex(move result)
 
-    std.sync.Shared.with_mutex(h.groups[gid].state) { mut st =>
-        st.pending_batch.push(PendingBatchSlot {
-            cmd: move cmd,
-            done_flag: std.sync.Shared.share(done_flag),
-            result: std.sync.Shared.share(result),
-        })
+    let submitted = std.sync.Shared.with_mutex(h.groups[gid].state) { mut st =>
+        st.admit_proposal(move cmd, done_flag, result)
     }
+    if !submitted { fail .WriteBusy }
     h.groups[gid].wake.notify()
 
     let timeout_ns = timeout_ms.saturating_mul(1_000_000u64)
@@ -2161,7 +2175,7 @@ pub fn CoreRaftHandle.propose_advance_gc_floor(
     } catch {
         e => .Err(e)
     }
-    res is .Ok(_)
+    match res { .Ok(out) => out.status == .Ok, .Err(_) => false }
 }
 
 priv fn await_single_group_read(
@@ -2726,13 +2740,10 @@ pub fn CoreRaftEngine.propose_command(
     defer std.sync.Shared.release_with(move done_flag) { move wf => std.sync.WaitFlag.close(move wf) }
     defer std.sync.Shared.release_mutex(move result)
 
-    std.sync.Shared.with_mutex(eng.groups[gid].state) { mut st =>
-        st.pending_batch.push(PendingBatchSlot {
-            cmd: move cmd,
-            done_flag: std.sync.Shared.share(done_flag),
-            result: std.sync.Shared.share(result),
-        })
+    let submitted = std.sync.Shared.with_mutex(eng.groups[gid].state) { mut st =>
+        st.admit_proposal(move cmd, done_flag, result)
     }
+    if !submitted { fail .WriteBusy }
     eng.groups[gid].wake.notify()
 
     let timeout_ns = timeout_ms.saturating_mul(1_000_000u64)
@@ -2792,7 +2803,7 @@ pub fn CoreRaftEngine.propose_advance_gc_floor(
     } catch {
         e => .Err(e)
     }
-    res is .Ok(_)
+    match res { .Ok(out) => out.status == .Ok, .Err(_) => false }
 }
 
 pub fn CoreRaftEngine.await_linearizable_read(
@@ -2842,11 +2853,11 @@ pub fn CoreRaftEngine.trigger_election_timeout(
 // Unit tests
 // ============================================================================
 
-priv fn open_test_pe_inner() -> zdb_core.partition.partition_engine.PartitionEngine
+priv fn open_test_pe_inner(config: zdb_core.storage.lsm.LsmConfig = zdb_core.storage.lsm.LsmConfig {}) -> zdb_core.partition.partition_engine.PartitionEngine
     needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftNetError }
 {
     let lsm = try {
-        zdb_core.storage.lsm.LsmEngine.open("raftnet_test", zdb_core.storage.lsm.LsmConfig {})?
+        zdb_core.storage.lsm.LsmEngine.open("raftnet_test", config)?
     } catch { _ => fail .IoFailed }
     defer lsm.close()
     let boundaries = try { zdb_core.model.path.BoundaryRegistry.init_default(4u32)? } catch { _ => fail .IoFailed }
@@ -3152,6 +3163,72 @@ test "raft_net apply barrier rejects success on a failed WAL sync or corrupt com
                 } ?? false
                 assert ran
             }
+        }
+    }
+}
+
+test "Raft apply defers under L0 pressure while ordinary reads and heartbeats progress" {
+    provide { std.sys.Host, std.tasks.PoolTasks, NoopRaftEngineLockHost } {
+        let sim = zdb_core.io.sim_io.SimStorageIo.new(4828u64, zdb_core.io.sim_io.StorageFaultConfig {})
+        defer sim.close()
+        let clock = zdb_core.io.clock.SimClock.new(5_000_000_000i64)
+        defer clock.close()
+        provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()), zdb_core.io.clock.SimClockLayer(clock.handle()) } {
+            let pe = open_test_pe_inner(zdb_core.storage.lsm.LsmConfig {
+                background_compaction: true, l0_stall_count: 2u64, l0_compaction_trigger: 2u64,
+                compaction_bytes_per_sec: 64u64, sstable_target_file_bytes: 64u64,
+            })?
+            defer pe.close()
+            let eng = CoreRaftEngine.init(RaftEngineConfig { all_nodes: [1u32, 2u32].to_vec(), sync_writes: true }, pe, .None)?
+            defer eng.close()
+            let staged = eng.with_group_locked(0u32) { mut st =>
+                st.raft.role = .Leader
+                let entry = try { st.raft.log.append_entry(st.raft.current_term(), .Noop, [])? } catch { _ => return false }
+                st.raft.commit_index = entry.index
+                st.raft.last_heartbeat_sent_ns = 0i64
+                true
+            }
+            assert staged == .Some(true)
+            // The first two flushes spend the compaction burst. At a fixed
+            // clock the next two tables therefore remain in L0.
+            for key in ["seed1", "seed2", "readable", "second"] {
+                let _ = pe.lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put(key, "value")], [], true)?
+                pe.lsm.flush()?
+            }
+            assert pe.lsm.write_capacity_blocked()
+            let durable = pe.lsm.latest_durable_seq()
+            let before = eng.engine_lock_acquisitions_count()
+            let blocked = eng.with_group_locked(0u32) { mut st =>
+                let prev = st.raft.applied_index
+                let applied = step_group_locked(mut st, 1u32, eng.tcp_shared, eng.engine_mutex, eng.engine_lock_acquisitions, eng.g0_role, eng.g0_fresh_until_ns)
+                assert !applied && st.raft.applied_index == prev && st.raft.retry_storage && st.healthy()
+                assert st.has_pending_work_locked()
+                provide { zdb_core.consensus.raft_transport.ChannelNetworkLayer(st.inbox.handle()) } {
+                    let msg = try { zdb_core.consensus.raft_transport.poll_recv_rpc(2u32)? }
+                    if move msg is .Ok(.Some(env)) && env.msg is .AppendEntriesReq(hb) {
+                        return hb.entries.len() == 0u64 && hb.prev_log_index == st.raft.log.last_index()
+                    }
+                    false
+                }
+            }
+            assert blocked == .Some(true)
+            assert eng.engine_lock_acquisitions_count() == before
+            assert pe.lsm.latest_durable_seq() == durable && pe.lsm.get("readable", .None)? is .Some(_)
+            let proposal = try { eng.propose_command(0u32, .AdvanceGcFloor(zdb_core.consensus.raft.AdvanceGcFloorCmd {
+                partition_id: "org", new_gc_floor: 1u64,
+            }), 1u64)? }
+            assert proposal is .Err(.WriteBusy)
+            clock.advance_ms(1_000_000i64)
+            let _ = pe.lsm.compact_step()?
+            assert !pe.lsm.write_capacity_blocked()
+            let resumed = eng.with_group_locked(0u32) { mut st =>
+                let advanced = step_group_locked(mut st, 1u32, eng.tcp_shared, eng.engine_mutex, eng.engine_lock_acquisitions, eng.g0_role, eng.g0_fresh_until_ns)
+                advanced && st.raft.applied_index == st.raft.commit_index && !st.raft.retry_storage &&
+                    st.raft.log.applied_index() == st.raft.applied_index && st.healthy()
+            }
+            assert resumed == .Some(true)
+            assert eng.engine_lock_acquisitions_count() == before + 1u64
+            assert pe.lsm.latest_durable_seq() > durable
         }
     }
 }

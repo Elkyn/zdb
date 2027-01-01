@@ -622,23 +622,35 @@ priv fn index_partition_page(
 }
 
 // A definition can be durable before any partition checkpoint exists.
+// Compaction needs no engine gate. Wait before taking the gate and recheck
+// after draining any writer that raced the initial capacity observation.
+priv fn admit_background_write(rt: WorkerRuntime) -> bool needs { WorkerHost } {
+    while !rt.is_stopping() {
+        if (try { rt.lsm.wait_for_write_capacity()? }) is .Err(_) { return false }
+        WorkerHost.lock_exclusive_drained()
+        if !rt.lsm.is_poisoned() && !rt.lsm.write_capacity_blocked() && !rt.is_stopping() { return true }
+        WorkerHost.unlock_exclusive()
+        if rt.lsm.is_poisoned() { return false }
+    }
+    false
+}
+
 // Every pass considers every partition, including those missed by an
 // interrupted enumeration. Only one job is registered per (partition, ID).
 priv fn ensure_partition_jobs(
     rt: WorkerRuntime, pid: str, ids: [u32],
 ) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, WorkerHost } fails { WorkerError } {
-    WorkerHost.lock_exclusive_drained()
-    defer WorkerHost.unlock_exclusive()
-    let resumed = false
     for id in ids {
+        // Fast path only observes builder state. A changing definition
+        // cannot become visible until coverage is rechecked at publication.
+        if rt.online_index_builder.active_job_phase_for_partition(pid, id) is .Some(_) { continue }
+        if !admit_background_write(rt) { fail WorkerError.OnlineBuildFailure }
+        defer WorkerHost.unlock_exclusive()
         let .Some(def) = rt.partition_engine.index_mgr.get_index(id) else { continue }
         if def.state != .Building { continue }
         if rt.online_index_builder.active_job_phase_for_partition(pid, id) is .Some(_) { continue }
-        if !resumed {
-            try { let _ = rt.online_index_builder.resume_from_disk(pid)? }
-                catch { _ => fail WorkerError.OnlineBuildFailure }
-            resumed = true
-        }
+        try { let _ = rt.online_index_builder.resume_from_disk(pid, .Some(id))? }
+            catch { _ => fail WorkerError.OnlineBuildFailure }
         if rt.online_index_builder.active_job_phase_for_partition(pid, id) is .None {
             try { rt.online_index_builder.start_registered(pid, id)? }
                 catch { _ => fail WorkerError.OnlineBuildFailure }
@@ -675,7 +687,7 @@ priv fn publish_index(
         }
     }
     if coverage is .None { return }
-    WorkerHost.lock_exclusive_drained()
+    if !admit_background_write(rt) { return }
     if !rt.online_index_builder.accept_coverage(id, coverage) {
         WorkerHost.unlock_exclusive()
         wake_index_builder(rt)
@@ -759,7 +771,7 @@ pub fn index_builder_loop(
         // Dropping an index can leave work to retire even when no
         // Building definition remains. Run those jobs through cancellation.
         while !rt.is_stopping() && rt.online_index_builder.has_active_jobs() {
-            WorkerHost.lock_exclusive_drained()
+            if !admit_background_write(rt) { break }
             let step = try { rt.online_index_builder.run_step()? }
             WorkerHost.unlock_exclusive()
             match step {
@@ -927,7 +939,7 @@ priv fn run_gc_page(rt: WorkerRuntime, mut cursor: GcCursor)
             }
 
             // Physically sweep ONLY up to the Raft-replicated `gc_floor_revision`.
-            WorkerHost.lock_exclusive_drained()
+            if !admit_background_write(rt) { cursor.sweep_failed = true; break }
             let rep_floor = try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.lsm, pid, .None)? } catch {
                 _ => {
                     WorkerHost.unlock_exclusive()
@@ -981,7 +993,7 @@ priv fn run_gc_page(rt: WorkerRuntime, mut cursor: GcCursor)
     let dr = 0u64
     for pid in pids.view_of() {
         if rt.is_stopping() { break }
-        WorkerHost.lock_exclusive_drained()
+        if !admit_background_write(rt) { cursor.sweep_failed = true; break }
         let stats = try { rt.gc_manager.run_cycle_step(pid, .None, false)? }
         WorkerHost.refresh_health_snapshot()
         WorkerHost.unlock_exclusive()
@@ -1356,6 +1368,7 @@ priv fn open_test_pe(
 }
 
 priv struct MockClusterHostState {
+    write_locks: u64 = 0u64,
     step_failure: bool = false,
     lock_held: bool = false,
     raft_proposals: u64 = 0u64,
@@ -1374,7 +1387,10 @@ priv layer MockClusterHostLayer(st: std.sync.Shared<std.sync.Mutex<MockClusterHo
         std.sync.Shared.with_mutex(st) { mut s => s.lock_held = false }
     }
     fn lock_exclusive_drained() {
-        std.sync.Shared.with_mutex(st) { mut s => s.lock_held = true }
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.write_locks = s.write_locks + 1u64
+            s.lock_held = true
+        }
     }
     fn unlock_exclusive() {
         std.sync.Shared.with_mutex(st) { mut s => s.lock_held = false }
@@ -1708,6 +1724,9 @@ test "index_builder_loop cooperates with wake/stop, builds index to Ready in sta
 
                 rt.online_index_builder.start_build("acme", def)?
 
+                for _ in 0u64..1024u64 { ensure_partition_jobs(rt, "acme", [88u32])? }
+                assert (std.sync.Shared.with_mutex(host) { s => s.write_locks }) == 0u64
+
                 let ch = std.sync.Channel.new<WorkerRuntime>(1u64)
                 defer std.sync.Channel.close_drain(move ch) { move r_rem => r_rem.close() }
                 match move ch.send(rt.share()) {
@@ -1944,5 +1963,108 @@ test "worker discovery resumes after a failed second page and includes record-on
         assert !cursor.finish_page(false)
         assert cursor.next_delay_ms(false, 60000u64) == 60000u64
         assert cursor.next_delay_ms(true, 60000u64) == 10u64
+    }
+}
+
+test "GC and index enrollment wait outside the engine lock at a stalled L0" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sim = zdb_core.io.sim_io.SimStorageIo.new(9134u64, zdb_core.io.sim_io.StorageFaultConfig {})
+        defer sim.close()
+        let clk = zdb_core.io.clock.SimClock.new(5_000_000_000i64)
+        defer clk.close()
+        let host = std.sync.Shared.new_mutex(MockClusterHostState {})
+        defer std.sync.Shared.release_mutex(move host)
+        let mh = host.share()
+        defer std.sync.Shared.release_mutex(move mh)
+        provide {
+            zdb_core.io.sim_io.SimStorageLayer(sim.handle()), zdb_core.io.clock.SimClockLayer(clk.handle()),
+            MockClusterHostLayer(mh),
+        } {
+            let lsm = zdb_core.storage.lsm.LsmEngine.open("admission", zdb_core.storage.lsm.LsmConfig {
+                background_compaction: true, l0_stall_count: 2u64, l0_compaction_trigger: 2u64,
+                compaction_bytes_per_sec: 64u64, sstable_target_file_bytes: 64u64,
+            })?
+            defer lsm.close()
+            let pe = open_test_pe(lsm, zdb_core.model.schema.SchemaRegistry.new())
+            defer pe.close()
+            let ob = zdb_core.partition.online_index_builder.OnlineIndexBuilder.new(
+                pe,
+                zdb_core.partition.online_index_builder.BuildConfig {},
+            )
+            defer ob.close()
+            let gc = zdb_core.partition.gc.GcManager.new(pe, zdb_core.partition.gc.GcConfig {})
+            defer gc.close()
+            let metrics = zdb_server.metrics.MetricsRegistry.new()
+            defer metrics.close()
+            let logger = zdb_server.logger.Logger.new(.Json, .Err)
+            defer logger.close()
+
+            let def = zdb_core.model.schema.IndexDef {
+                id: 88u32,
+                name: "idx_raft",
+                collection_pattern: "/orgs/*/posts/*",
+                kind: .Scalar,
+                fields: [zdb_core.model.schema.IndexField { name: "title", direction: .Asc }],
+                state: .Building,
+            }
+            zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, def.clone())?
+
+            let rt = WorkerRuntime.new(
+                zdb_server.config.ServerConfig { data_dir: "admission" },
+                lsm,
+                pe,
+                ob,
+                gc,
+                metrics,
+                logger,
+            )
+            defer rt.close()
+
+            // The first compaction spends the initial burst at this clock.
+            for key in ["seed1", "seed2", "next_revision", "probe"] {
+                let mk = zdb_core.codec.storage_codec.encode_meta_key("acme", key)
+                let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put(mk.view_of(), [0u8; 8])], [], true)?
+                lsm.flush()?
+            }
+            assert lsm.write_capacity_blocked()
+            let ch = std.sync.Channel.new<WorkerRuntime>(2u64)
+            defer std.sync.Channel.close_drain(move ch) { move item => item.close() }
+            for _ in 0..2u64 {
+                match move ch.try_send(rt.share()) {
+                    .Ok(()) => {}
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { item.close(); assert false }
+                }
+            }
+            scope {
+                let build = fork {
+                    if try { ch.recv()? } is .Ok(worker) {
+                        defer worker.close()
+                        let ensured = try { ensure_partition_jobs(worker, "acme", [88u32])? }
+                        ensured is .Ok(())
+                    } else { false }
+                }
+                let sweep = fork {
+                    if try { ch.recv()? } is .Ok(worker) {
+                        defer worker.close()
+                        run_gc_pass_once(worker)
+                    }
+                }
+                let end = std.sys.Clock.now() + 2_000_000_000u64
+                while lsm.pending_capacity_waiters() < 2u64 && std.sys.Clock.now() < end {}
+                let waiting = lsm.pending_capacity_waiters()
+                let free = std.sync.Shared.with_mutex(host) { h => !h.lock_held && h.write_locks == 0u64 }
+                let mk = zdb_core.codec.storage_codec.encode_meta_key("acme", "probe")
+                let read = try { lsm.get(mk.view_of(), .None)? }
+                clk.advance_ms(1_000_000i64)
+                let compacted = try { lsm.compact_step()? }
+                if lsm.write_capacity_blocked() { rt.request_stop(); lsm.stop_background_worker() }
+                let success = std.tasks.Task.join_ok(move build)
+                std.tasks.Task.join_ok(move sweep)
+                assert waiting == 2u64 && free && read is .Ok(.Some(_))
+                assert compacted is .Ok(_) && success
+                assert std.sync.Shared.with_mutex(host) { h => h.write_locks >= 2u64 }
+                assert ob.active_job_phase_for_partition("acme", 88u32) is .Some(_)
+            }
+        }
     }
 }

@@ -35,6 +35,7 @@ pub enum GatewayError {
     BindFailed,
     JwksInitFailed,
     CoreRpcFailed,
+    MaintenanceBusy,
     InvalidRequest,
 }
 
@@ -1061,7 +1062,11 @@ priv fn GatewayHandle.acquire_rpc_client_for_route(
     let until_ns = std.sys.Clock.now().saturating_add(2_000_000_000u64)
     loop {
         let result = try { h.acquire_request_slot(target_ep, maintenance)? }
-        if move result is .Ok(client) { return move client }
+        match move result {
+            .Ok(client) => return move client,
+            .Err(.MaintenanceBusy) => fail .MaintenanceBusy,
+            .Err(_) => {}
+        }
         let pending = std.sync.Shared.with_mutex(h.clients_mu) { st =>
             pending_dial(st.pool_dials.view_of(), target_ep, maintenance)
         }
@@ -1103,7 +1108,7 @@ priv fn GatewayHandle.acquire_request_slot(
     let dead_cleanup: Vec<zdb_server.core_rpc.CoreRpcClient> = Vec.new_linear()
     defer { for dc in move dead_cleanup { dc.request_stop(); dc.close() } }
 
-    let (best_opt, dial): (Option<zdb_server.core_rpc.CoreRpcClient>, bool) =
+    let (best_opt, dial, occupied): (Option<zdb_server.core_rpc.CoreRpcClient>, bool, bool) =
         std.sync.Shared.with_mutex(h.clients_mu) { mut st =>
             let best_in: u64 = std.u64.MAX
             let picked_idx: Option<u64> = .None
@@ -1117,6 +1122,13 @@ priv fn GatewayHandle.acquire_request_slot(
                 }
                 if st.rpc_pool[pi].endpoint == target_ep && st.rpc_pool[pi].maintenance == maintenance {
                     ep_cnt = ep_cnt + 1u64
+                    // A maintenance borrower owns its slot across both the
+                    // readiness probe and the command, including the gap between
+                    // them. Sharing the handle below reserves it under clients_mu.
+                    if maintenance && !st.rpc_pool[pi].idle_since(std.u64.MAX) {
+                        pi = pi + 1u64
+                        continue
+                    }
                     let inf = st.rpc_pool[pi].in_flight_count()
                     if inf < best_in {
                         best_in = inf
@@ -1170,7 +1182,7 @@ priv fn GatewayHandle.acquire_request_slot(
                 }
             }
             if reserve { st.pool_dials.push(PoolDial { endpoint: target_ep.clone(), maintenance }) }
-            (move picked, reserve)
+            (move picked, reserve, maintenance && ep_cnt > 0u64)
         }
 
     for c in dead_cleanup.view_of() { c.request_stop() }
@@ -1179,7 +1191,10 @@ priv fn GatewayHandle.acquire_request_slot(
             .Some(b) => {
                 return move b
             }
-            .None => fail GatewayError.CoreRpcFailed,
+            .None => {
+                if occupied { fail .MaintenanceBusy }
+                fail .CoreRpcFailed
+            }
         }
     }
 
@@ -1720,6 +1735,9 @@ priv fn GatewayHandle.handle_gw_wire_frame(
                         hdr.msg_type == .AdminBackupReq || hdr.msg_type == .AdminIndexReq)?
                 }
             } catch {
+                GatewayError.MaintenanceBusy => return zdb_server.wire_handlers.encode_error_frame(
+                    hdr.request_id, .BatchLimitExceeded, "maintenance busy, command not submitted",
+                ),
                 _ => break
             }
             let c_ep = client.endpoint.clone()
@@ -1728,7 +1746,7 @@ priv fn GatewayHandle.handle_gw_wire_frame(
             if changes_state && ep_count > 1u64 &&
                 !(try { client.ping()?.ready } catch { _ => false }) {
                 h.clear_route_leader_if(route_hash, c_ep)
-                h.evict_client(c_ep, client)
+                if client.is_closed() { h.evict_client(c_ep, client) }
                 tried_nl.push(c_ep)
                 client.close()
                 attempts = attempts + 1u64
@@ -1833,6 +1851,7 @@ priv fn GatewayHandle.handle_gw_admin_security(
                 let maintenance = action == 8u8 || action == 9u8 || action == 12u8 || action == 13u8
                 h.acquire_rpc_client_for_route(true, route_hash, tried_nl.view_of(), maintenance)?
             } catch {
+                GatewayError.MaintenanceBusy => fail .MaintenanceBusy,
                 _ => break
             }
             let c_ep = client.endpoint.clone()
@@ -1842,7 +1861,7 @@ priv fn GatewayHandle.handle_gw_admin_security(
             if changes_state && ep_count > 1u64 &&
                 !(try { client.ping()?.ready } catch { _ => false }) {
                 h.clear_route_leader_if(route_hash, c_ep)
-                h.evict_client(c_ep, client)
+                if client.is_closed() { h.evict_client(c_ep, client) }
                 tried_nl.push(c_ep)
                 client.close()
                 attempts = attempts + 1u64
@@ -1971,7 +1990,7 @@ priv fn GatewayHandle.dispatch_http(
                     }
                     return zdb_server.admin_http.HttpResponseData.json(200u16, "{\"ready\":true}")
                 } else {
-                    h.evict_client(cep, client)
+                    if client.is_closed() { h.evict_client(cep, client) }
                     client.close()
                 }
             } else { break }
@@ -2155,6 +2174,9 @@ priv fn GatewayHandle.dispatch_http(
         let (status, rbody, version) = try {
             h.handle_gw_admin_security(http_auth, head.bearer_token, act, eff_body)?
         } catch {
+            GatewayError.MaintenanceBusy => return zdb_server.admin_http.HttpResponseData.error_json(
+                503u16, "maintenance_busy", "another maintenance request is running, command not submitted",
+            ),
             _ => return zdb_server.admin_http.HttpResponseData.error_json(503u16, "core_rpc_failed", "core rpc failed"),
         }
         // Use the core's observation through the final check. A different
@@ -3531,4 +3553,42 @@ test "gateway fourth busy endpoint cannot consume the last maintenance socket or
     assert pool_admission(true, 8u64, 1u64, .Some(4u64), .None) == .Replace(4u64)
     assert pool_admission(false, 8u64, 1u64, .None, .Some(7u64)) == .Busy
     assert pool_admission(false, 8u64, 2u64, .None, .Some(7u64)) == .Replace(7u64)
+}
+
+test "gateway maintenance slot excludes a second probe without blocking another endpoint" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, zdb_core_posix.real_clock.RealClock } {
+        let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move second)
+        let a = "127.0.0.1:${std.sys.Net.local_port(first)?}"
+        let b = "127.0.0.1:${std.sys.Net.local_port(second)?}"
+        let gw = GatewayServer.start(zdb_server.config.ServerConfig {
+            mode: .Gateway, listen: "127.0.0.1:0", allow_anonymous_dev: true,
+            core_endpoints: [a.clone(), b.clone()].to_vec(),
+        })?
+        defer gw.close()
+        let owner_id = {
+            let owner = gw.handle.acquire_rpc_client_for_route(true, .None, [b.clone()], true)?
+            defer owner.close()
+            assert owner.endpoint == a
+            // Both pending maps are empty between acquiring a slot and sending
+            // the probe. The owner still has an exclusive maintenance lease.
+            assert owner.in_flight_count() == 0u64
+            gw.handle.set_route_leader(.None, a)
+            let busy = try { gw.handle.handle_gw_admin_security(.None, .None, 8u8, "{}")? }
+            assert busy is .Err(.MaintenanceBusy)
+            let other = gw.handle.acquire_rpc_client_for_route(true, .None, [a.clone()], true)?
+            defer other.close()
+            assert other.endpoint == b
+            let request = gw.handle.acquire_rpc_client_for_route(true, .None, [b.clone()], false)?
+            defer request.close()
+            assert request.endpoint == a && request.session_id != owner.session_id
+            assert !owner.is_closed() && !other.is_closed()
+            owner.session_id
+        }
+        let reused = gw.handle.acquire_rpc_client_for_route(true, .None, [b.clone()], true)?
+        defer reused.close()
+        assert reused.session_id == owner_id
+    }
 }
