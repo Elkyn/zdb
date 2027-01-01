@@ -6420,3 +6420,51 @@ test "Storage streams frozen range metadata over multiple chunks and retries aft
         assert std.bytes.eq(db.get("mid", .Some(1u64))?.get()?.view_of(), "old")
     }
 }
+
+test "RangeSet keeps snapshot, SST, iterator and compaction results identical after reverse range deletes" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(931u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let cfg = LsmConfig { auto_compact_on_flush: false, l0_compaction_trigger: 2u64 }
+        {
+            let db = LsmEngine.open("ranges", cfg)?
+            defer db.close()
+            let seed = zdb_core.storage.wal.WriteBatch.new()
+            for n in 0u64..192u64 { seed.put([n.to_u8()], "present") }
+            let _ = db.apply_write_batch(seed, true)?
+            db.flush()?
+            let before = db.open_snapshot()
+            defer db.release_snapshot(before)
+            let remove = zdb_core.storage.wal.WriteBatch.new()
+            for n in 0u64..96u64 {
+                let k = (95u64 - n) * 2u64
+                remove.delete_range([k.to_u8()], [(k + 1u64).to_u8()])
+            }
+            let _ = db.apply_write_batch(remove, true)?
+            for stage in 0u64..3u64 {
+                if stage == 1u64 { db.flush()? }
+                if stage == 2u64 { let _ = db.compact_step()? }
+                let it = db.iterator("", "", .None)?
+                defer it.close()
+                for i in 0u64..192u64 {
+                    let key = [i.to_u8()]
+                    assert db.get(key, .Some(before.seq))? is .Some(_)
+                    assert (db.get(key, .None)? is .Some(_)) == (i % 2u64 == 1u64)
+                    if i % 2u64 == 1u64 { assert std.bytes.eq(it.next()?.get()?.key.view_of(), key) }
+                }
+                assert it.next()? is .None
+            }
+        }
+        sim.crash()
+        let db = LsmEngine.open("ranges", cfg)?
+        defer db.close()
+        for i in 0u64..192u64 {
+            assert (db.get([i.to_u8()], .None)? is .Some(_)) == (i % 2u64 == 1u64)
+        }
+    }
+}

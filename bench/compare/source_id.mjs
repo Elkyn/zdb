@@ -11,15 +11,20 @@ const root = fileURLToPath(new URL("../..", import.meta.url));
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 export function inputDigest(root) {
-  const files = ["workspace.blood", "package.lock", "scripts/build.sh"];
+  const files = ["workspace.blood", "package.lock", "scripts/build.sh", "scripts/setup_blood.sh",
+    ".github/workflows/ci.yml", "ffi/include/zdb.h", "tests/embedded.c", "tests/embedded.mjs",
+    "sdks/typescript/package.json", "sdks/typescript/tsconfig.json", "sdks/typescript/tsconfig.build.json"];
   for (const pkg of ["core", "core_posix", "cmd", "server", "bench", "ffi", "sim", "tests"]) {
     for (const name of readdirSync(join(root, pkg), { recursive: true })) {
       if (name.endsWith(".blood") || (pkg === "bench" && name.startsWith("compare/") &&
           name.endsWith(".mjs") && !name.includes("/node_modules/"))) files.push(join(pkg, name));
     }
   }
-  for (const name of readdirSync(join(root, "sdks/typescript/src"), { recursive: true })) {
-    if (name.endsWith(".ts")) files.push(join("sdks/typescript/src", name));
+  for (const directory of ["sdks/typescript/src", "sdks/typescript/test", "cli"]) {
+    for (const name of readdirSync(join(root, directory), { recursive: true })) {
+      if (name.split("/").includes("node_modules")) continue;
+      if (/\.(ts|mjs|json)$/.test(name)) files.push(join(directory, name));
+    }
   }
   const hash = createHash("sha256");
   for (const path of files.sort()) {
@@ -69,6 +74,14 @@ export function verifyBuild(report, name) {
   assert.equal(build.command, "bash scripts/build.sh tools");
   assert.ok(Date.parse(build.started) <= Date.parse(build.completed));
   assert.ok(Date.parse(build.completed) <= Date.parse(report.started ?? report.storage.observed_at));
-  for (const tool of ["hemefox", "hemefox-bench"]) assert.match(build.binaries[tool], /^[a-f0-9]{64}$/);
+  assert.equal(build.format, 2, "Rebuild to capture checksum verification output");
+  for (const tool of ["hemefox", "hemefox-bench"]) {
+    assert.match(build.binaries[tool], /^[a-f0-9]{64}$/);
+    const check = build.checks[tool];
+    assert.deepEqual(check.args, ["--verify-crc"]);
+    assert.equal(check.sha256, build.binaries[tool]);
+    assert.equal(check.status, 0);
+    assert.match(check.stderr, /CRC-32C, WAL and SST format verification passed/);
+  }
   assert.equal(build.binaries[name], binary_sha256);
 }

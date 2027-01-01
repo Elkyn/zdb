@@ -1,0 +1,70 @@
+namespace zdb_bench.range_coverage
+
+priv fn direct(
+    entries: [zdb_core.storage.memtable.RangeTombstone], key: [u8], snapshot: u64,
+) -> Option<u64> {
+    let best: Option<u64> = .None
+    for rt in entries {
+        if rt.seq <= snapshot && rt.covers(key) {
+            best = .Some(std.num.max(rt.seq, best.unwrap_or(0u64)))
+        }
+    }
+    best
+}
+
+priv fn encode(n: u64) -> [u8; 2] {
+    [(n >> 8u64).to_u8(), (n & 255u64).to_u8()]
+}
+
+priv fn measure(
+    mem: zdb_core.storage.memtable.MemTable, count: u64, probes: u64,
+    trial: u64, indexed: bool, verify: bool,
+) -> (u64, u64) {
+    let digest = 0u64
+    let started = zdb_bench.stats.now_ns()
+    for i in 0u64..probes {
+        let n = (i * 7919u64 + trial * 271u64) % (2u64 * count)
+        let key = encode(n)
+        let snapshot = if i % 3u64 == 0u64 { (i * 229u64) % count } else { count }
+        let seq = if indexed { mem.max_covering_range_tombstone(key, snapshot) }
+            else { direct(mem.range_tombstones_view(), key, snapshot) }
+        if verify { assert seq == direct(mem.range_tombstones_view(), key, snapshot) }
+        digest = digest + seq.unwrap_or(0u64)
+    }
+    (zdb_bench.stats.elapsed_ns_since(started), digest)
+}
+
+priv fn run_size(count: u64, overlap: bool) needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let probes = 4096u64
+    let mem = zdb_core.storage.memtable.MemTable.new(8_388_608u64, 531u64)
+    let start = zdb_bench.stats.now_ns()
+    mem.reserve_range_tombstones(count)
+    for i in 0u64..count {
+        let offset = (i * 313u64) % count
+        let lo = if overlap { offset } else { offset * 2u64 }
+        let hi = if overlap { offset + count } else { lo + 1u64 }
+        mem.add_range_tombstone(encode(lo), encode(hi), i + 1u64)
+    }
+    let build_ns = zdb_bench.stats.elapsed_ns_since(start)
+    let shape = if overlap { "overlap" } else { "disjoint" }
+    let _ = measure(mem, count, probes, 0u64, true, true)
+    for trial in 0u64..6u64 {
+        let first = trial % 2u64 == 0u64
+        let (a, checksum_a) = measure(mem, count, probes, trial, first, false)
+        let (b, checksum_b) = measure(mem, count, probes, trial, !first, false)
+        assert checksum_a == checksum_b
+        let indexed = if first { a } else { b }
+        let linear = if first { b } else { a }
+        let line = "{\"shape\":\"${shape}\",\"ranges\":${count},\"probes\":${probes},\"trial\":${trial},\"build_ns\":${build_ns},\"indexed_ns\":${indexed},\"linear_ns\":${linear},\"sum\":${checksum_a}}\n"
+        std.sys.Stdio.write_out_no_sigpipe(line)?
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Stdio, std.os.Libc } {
+    for count in [8u64, 128u64, 2048u64, 8192u64] {
+        for overlap in [false, true] {
+            run_size(count, overlap) catch { e => { std.sys.Stdio.eprintln("Range measurement I/O failed: ${e}"); return 1u8 } }
+        }
+    }
+    0u8
+}

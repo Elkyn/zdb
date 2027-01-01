@@ -764,15 +764,8 @@ pub fn build_compaction_outputs(
         if setup_err is .None {
             bytes_read = bytes_read + reader.file_size()
             let rts = reader.range_tombstones_copy()
-            let j: u64 = 0
-            while j < rts.len() {
-                all_rts.push(zdb_core.storage.memtable.RangeTombstone {
-                    start_key: clone_bytes(rts[j].start_key.view_of()),
-                    end_key: clone_bytes(rts[j].end_key.view_of()),
-                    seq: rts[j].seq,
-                })
-                j = j + 1
-            }
+            all_rts.reserve(rts.len())
+            for rt in move rts { all_rts.push(move rt) }
             let it = reader.iterator_with_options(zdb_core.storage.sstable.IteratorOptions { fill_cache: false })
             let init_res: Result<Option<zdb_core.storage.memtable.InternalEntry>, zdb_core.storage.sstable.SstableError> = try {
                 it.seek_to_first()?
@@ -835,6 +828,7 @@ pub fn build_compaction_outputs(
     let has_last = false
     let emitted_le_snap_for_key = false
 
+    let ranges = zdb_core.storage.memtable.RangeSet.from_entries(move all_rts)
     let merge_sel = CompactionMergeSelector.init(input_metas.view_of())
 
     let merge_err: Option<CompactionError> = .None
@@ -847,30 +841,14 @@ pub fn build_compaction_outputs(
             emitted_le_snap_for_key = false
         }
 
-        let max_rt_le_snap: Option<u64> = .None
-        let ai: u64 = 0
-        while ai < all_rts.len() {
-            let rt_seq = all_rts[ai].seq
-            if rt_seq <= oldest_snap && all_rts[ai].covers(entry.key.view_of()) {
-                match max_rt_le_snap {
-                    .None => { max_rt_le_snap = .Some(rt_seq) }
-                    .Some(b) => {
-                        if rt_seq > b {
-                            max_rt_le_snap = .Some(rt_seq)
-                        }
-                    }
-                }
-            }
-            ai = ai + 1
-        }
-
         let keep = true
         if entry.seq <= oldest_snap {
             if emitted_le_snap_for_key {
                 keep = false
             } else {
                 emitted_le_snap_for_key = true
-                if max_rt_le_snap is .Some(rseq) {
+                // Only the first visible version of a user key can survive.
+                if ranges.covering(entry.key.view_of(), oldest_snap) is .Some(rseq) {
                     if rseq > entry.seq {
                         keep = false
                     }

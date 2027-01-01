@@ -127,6 +127,8 @@ A flush or compaction error after a confirmed commit does not reverse the commit
 
 The active MemTable uses a skip list. Each node has a 24-byte header, one 8-byte offset per level, and adjacent key and value bytes. Offsets survive growth of the arena. Entries with the same user key are ordered by descending sequence. A point tombstone removes a particular key. A range tombstone covers a half-open interval.
 
+Range deletes cover a half-open interval. An empty end deletes through the last key. A read uses the highest covering sequence visible to its snapshot. Up to eight ranges use a linear scan. Larger sets use an AVL tree ordered by start key, with a maximum end and sequence bounds for each subtree. The tree contains offsets into the owned entries and is rebuilt when opening a table. Overlapping intervals can require visiting several subtrees. MemTables, SST readers, iterators and compaction use the same coverage check.
+
 Flush writes frozen entries and range tombstones in chunks of at most 256 records, targeting 128 KiB. A larger record can occupy its own chunk. The writer releases the table lock before checksumming or writing the chunk. A table containing only range tombstones still records its sequence bounds and participates in snapshot reads. Empty batches advance the log sequence without discarding the segments needed to recover it.
 
 A manifest change publishes a new `SstView` under the engine state lock. The view maps each manifest file to its open reader slot. A lookup checks the file ID before retaining the reader. Disk reads run after the state lock is released. Compaction can retire an old file while a reader still holds it. Its last reader closes the file.

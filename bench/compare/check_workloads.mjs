@@ -1,6 +1,7 @@
 // Validate counters independently of the benchmark's human-readable text.
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
+import { pathToFileURL } from 'node:url'
 
 function readSummary(log, prefix = '') {
   const start = '=== ' + prefix + 'JSON SUMMARY ==='
@@ -126,15 +127,7 @@ function checkEmbedded(data) {
   return rows.size
 }
 
-const files = process.argv.slice(2)
-const paired = files[0] === '--both'
-const full = paired || files[0] === '--all'
-if (full) files.shift()
-if (paired) assert.equal(files.length, 2, 'supply inline.log followed by separate.log')
-else if (full) assert.equal(files.length, 1, 'use --both for a paired durability check')
-assert(files.length, 'usage: node check_workloads.mjs [--all] benchmark.log or --both inline.log separate.log')
-for (const [index, file] of files.entries()) {
-  const log = await readFile(file, 'utf8')
+export function checkWorkloadLog(log, file, index, paired, full) {
   const data = readSummary(log)
   assert.equal(typeof data.wal_sync_durable_meta_per_commit, 'boolean')
   if (paired) {
@@ -158,5 +151,19 @@ for (const [index, file] of files.entries()) {
     assert.equal(embedded, 18)
     assert.equal(clients, 8)
   }
-  console.log(file, 'passed', embedded, 'embedded and', clients, 'end-to-end workloads')
+  return { embedded, clients }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const files = process.argv.slice(2)
+  const paired = files[0] === '--both'
+  const full = paired || files[0] === '--all'
+  if (full) files.shift()
+  if (paired) assert.equal(files.length, 2, 'supply inline.log followed by separate.log')
+  else if (full) assert.equal(files.length, 1, 'use --both for a paired durability check')
+  assert(files.length, 'usage: node check_workloads.mjs [--all] benchmark.log or --both inline.log separate.log')
+  for (const [index, file] of files.entries()) {
+    const { embedded, clients } = checkWorkloadLog(await readFile(file, 'utf8'), file, index, paired, full)
+    console.log(file, 'passed', embedded, 'embedded and', clients, 'end-to-end workloads')
+  }
 }

@@ -1,0 +1,211 @@
+namespace zdb_core.storage.memtable
+
+// One-based links into a contiguous AVL tree. Nodes occupy the same
+// positions as their intervals, preserving insertion order for iteration
+// and storage. Zero is a missing child. An empty end sorts after every key.
+priv const small_range_limit: u64 = 8u64
+priv struct RangeBranch {
+    left: u64 = 0,
+    right: u64 = 0,
+    height: u64 = 1,
+    farthest: u64,
+    oldest: u64,
+    newest: u64,
+}
+
+pub struct RangeSet {
+    priv entries: Vec<RangeTombstone>,
+    priv tree: Vec<RangeBranch>,
+    priv root: u64 = 0,
+}
+
+pub fn RangeSet.new() -> RangeSet {
+    RangeSet { entries: Vec.new(), tree: Vec.new() }
+}
+
+pub fn RangeSet.len(set: RangeSet) -> u64 { set.entries.len() }
+
+pub fn RangeSet.view_of(set: RangeSet) -> [RangeTombstone] from { set } {
+    set.entries.view_of()
+}
+
+pub fn RangeSet.reserve(mut set: RangeSet, extra: u64) {
+    set.entries.reserve(extra)
+    let final_count = set.entries.len() + extra
+    if final_count > small_range_limit {
+        set.tree.reserve(final_count - set.tree.len())
+    }
+}
+
+priv fn branch_height(set: RangeSet, id: u64) -> u64 {
+    if id == 0u64 { 0u64 } else { set.tree[id - 1u64].height }
+}
+
+priv fn farther(set: RangeSet, a: u64, b: u64) -> u64 {
+    let left = set.entries[a - 1u64].end_key.view_of()
+    let right = set.entries[b - 1u64].end_key.view_of()
+    if left.len == 0u64 { return a }
+    if right.len == 0u64 || std.bytes.cmp(left, right) == .Less { b } else { a }
+}
+
+priv fn refresh_branch(mut set: RangeSet, id: u64) {
+    let pos = id - 1u64
+    let left = set.tree[pos].left
+    let right = set.tree[pos].right
+    let height = 1u64 + std.num.max(branch_height(set, left), branch_height(set, right))
+    let end_id = id
+    let lo = set.entries[pos].seq
+    let hi = lo
+    if left != 0u64 {
+        let child = left - 1u64
+        end_id = farther(set, end_id, set.tree[child].farthest)
+        lo = std.num.min(lo, set.tree[child].oldest)
+        hi = std.num.max(hi, set.tree[child].newest)
+    }
+    if right != 0u64 {
+        let child = right - 1u64
+        end_id = farther(set, end_id, set.tree[child].farthest)
+        lo = std.num.min(lo, set.tree[child].oldest)
+        hi = std.num.max(hi, set.tree[child].newest)
+    }
+    set.tree[pos].height = height
+    set.tree[pos].farthest = end_id
+    set.tree[pos].oldest = lo
+    set.tree[pos].newest = hi
+}
+
+priv fn rotate_branch(mut set: RangeSet, id: u64, promote_left: bool) -> u64 {
+    let pos = id - 1u64
+    let top = if promote_left { set.tree[pos].left } else { set.tree[pos].right }
+    let head = top - 1u64
+    if promote_left {
+        let middle = set.tree[head].right
+        set.tree[pos].left = middle
+        set.tree[head].right = id
+    } else {
+        let middle = set.tree[head].left
+        set.tree[pos].right = middle
+        set.tree[head].left = id
+    }
+    refresh_branch(mut set, id)
+    refresh_branch(mut set, top)
+    top
+}
+
+priv fn link_range(mut set: RangeSet, id: u64, added: u64) -> u64 {
+    if id == 0u64 { return added }
+    let pos = id - 1u64
+    let is_left = std.bytes.cmp(
+        set.entries[added - 1u64].start_key.view_of(), set.entries[pos].start_key.view_of(),
+    ) == .Less
+    let child = if is_left { set.tree[pos].left } else { set.tree[pos].right }
+    let opposite = if is_left { set.tree[pos].right } else { set.tree[pos].left }
+    let sub = link_range(mut set, child, added)
+    if is_left { set.tree[pos].left = sub } else { set.tree[pos].right = sub }
+    if branch_height(set, sub) <= branch_height(set, opposite) + 1u64 {
+        refresh_branch(mut set, id)
+        return id
+    }
+    let lh = branch_height(set, set.tree[sub - 1u64].left)
+    let rh = branch_height(set, set.tree[sub - 1u64].right)
+    if (is_left && rh > lh) || (!is_left && lh > rh) {
+        let middle = rotate_branch(mut set, sub, !is_left)
+        if is_left { set.tree[pos].left = middle } else { set.tree[pos].right = middle }
+    }
+    rotate_branch(mut set, id, is_left)
+}
+
+priv fn index_appended(mut set: RangeSet) {
+    if set.entries.len() <= small_range_limit { return }
+    set.tree.reserve(set.entries.len() - set.tree.len())
+    while set.tree.len() < set.entries.len() {
+        let seq = set.entries[set.tree.len()].seq
+        let id = set.tree.len() + 1u64
+        set.tree.push(RangeBranch { farthest: id, oldest: seq, newest: seq })
+        let root = set.root
+        let top = link_range(mut set, root, id)
+        set.root = top
+    }
+}
+
+pub fn RangeSet.from_entries(move entries: Vec<RangeTombstone>) -> RangeSet {
+    let out = RangeSet { entries: move entries, tree: Vec.new() }
+    index_appended(mut out)
+    out
+}
+
+pub fn RangeSet.push(mut set: RangeSet, move rt: RangeTombstone) {
+    set.entries.push(move rt)
+    index_appended(mut set)
+}
+
+priv fn find_cover(
+    set: RangeSet, id: u64, key: [u8], snapshot: u64, prior: Option<u64>,
+) -> Option<u64> {
+    if id == 0u64 { return prior }
+    let pos = id - 1u64
+    if set.tree[pos].oldest > snapshot { return prior }
+    if prior is .Some(seen) {
+        if seen == snapshot || seen >= set.tree[pos].newest { return prior }
+    }
+    let end = set.entries[set.tree[pos].farthest - 1u64].end_key.view_of()
+    if end.len > 0u64 && std.bytes.cmp(key, end) != .Less { return prior }
+
+    // All starts to the right are at least as large as this one.
+    let best = prior
+    if std.bytes.cmp(key, set.entries[pos].start_key.view_of()) != .Less {
+        let seq = set.entries[pos].seq
+        if seq <= snapshot && (best is .None || seq > best.unwrap_or(0u64)) {
+            let hi = set.entries[pos].end_key.view_of()
+            if hi.len == 0u64 || std.bytes.cmp(key, hi) == .Less { best = .Some(seq) }
+        }
+        best = find_cover(set, set.tree[pos].right, key, snapshot, best)
+    }
+    find_cover(set, set.tree[pos].left, key, snapshot, best)
+}
+
+pub fn RangeSet.covering(set: RangeSet, key: [u8], snapshot: u64) -> Option<u64> {
+    if set.root != 0u64 { return find_cover(set, set.root, key, snapshot, .None) }
+    let best: Option<u64> = .None
+    for rt in set.entries.view_of() {
+        if rt.seq <= snapshot && (best is .None || rt.seq > best.unwrap_or(0u64)) && rt.covers(key) {
+            best = .Some(rt.seq)
+        }
+    }
+    best
+}
+
+test "RangeSet AVL index matches exhaustive MVCC coverage for duplicates, infinite ends, rotations and sequence zero" {
+    for pattern in 0u64..4u64 {
+        let mem = MemTable.new(4_194_304u64, 42u64)
+        mem.reserve_range_tombstones(513u64)
+        for i in 0u64..513u64 {
+            let a = if pattern == 0u64 { i } else if pattern == 1u64 { 512u64 - i }
+                else if pattern == 2u64 { (i * 293u64 + 31u64) % 503u64 } else { 99u64 }
+            let b = a + 1u64 + (i * 17u64) % 103u64
+            let lo = [(a >> 8u64).to_u8(), (a & 255u64).to_u8()]
+            let hi = [(b >> 8u64).to_u8(), (b & 255u64).to_u8()]
+            let seq = (i * 53u64) % 121u64
+            if i % 51u64 == 33u64 { mem.add_range_tombstone(lo, "", seq) }
+            else if i % 37u64 == 34u64 { mem.add_range_tombstone("", hi, seq) }
+            else { mem.add_range_tombstone(lo, hi, seq) }
+
+            if i < 10u64 || i % 83u64 == 0u64 || i == 512u64 {
+                assert mem.range_tombstones_view().len == i + 1u64
+                for n in 0u64..211u64 {
+                    let k = n * 3u64
+                    let key = [(k >> 8u64).to_u8(), (k & 255u64).to_u8()]
+                    for snap in [0u64, 1u64, 32u64, 53u64, 106u64, 121u64, 500u64] {
+                        let expected: Option<u64> = .None
+                        for rt in mem.range_tombstones_view() {
+                            if rt.seq <= snap && rt.covers(key) {
+                                expected = .Some(std.num.max(rt.seq, expected.unwrap_or(0u64)))
+                            }
+                        }
+                        assert mem.max_covering_range_tombstone(key, snap) == expected
+                    }
+                }
+            }
+        }
+    }
+}

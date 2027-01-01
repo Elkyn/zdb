@@ -291,6 +291,7 @@ fn print_help() needs { std.sys.Stdio } {
     b.push_str("  --e2e                     Run only E2E WebSocket suite (E1-E8)\n")
     b.push_str("  --smoke                   Fast smoke configuration\n")
     b.push_str("  --json                    Emit === JSON SUMMARY === / === E2E JSON SUMMARY === blocks\n")
+    b.push_str("  --range-coverage          Compare snapshot range coverage with exhaustive scans (standalone JSON lines)\n")
     b.push_str("  --wal-rollover            Measure ordinary and rotating WAL writes in both modes (standalone JSON lines)\n")
     b.push_str("  --verify-crc              Verify hardware and portable CRC data compatibility\n")
     b.push_str("  --workload=N              Run only embedded workload W<N> (1..18)\n")
@@ -381,6 +382,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net,
 
 pub fn run() -> u8 needs { zdb_core_posix.checksum.CrcInstructions, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
     let args = std.os.args()
+    if args.len() == 1u64 && args[0u64] == "--range-coverage" { return zdb_bench.range_coverage.run() }
     if args.len() == 1u64 && args[0u64] == "--wal-rollover" { return zdb_bench.wal_rollover.run() }
     if args.len() == 1u64 && args[0u64] == "--verify-crc" {
         if !zdb_core_posix.checksum.verify() || !zdb_core_posix.checksum.verify_storage() { return 1u8 }

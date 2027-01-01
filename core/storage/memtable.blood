@@ -126,7 +126,7 @@ pub struct MemTable {
     entry_count: u64 = 0,
     frozen: bool = false,
     priv prng_state: u64,
-    range_tombstones: Vec<RangeTombstone>,
+    priv range_tombstones: RangeSet,
 }
 
 pub fn MemTable.new(max_bytes: u64, rng_seed: u64) -> MemTable {
@@ -138,7 +138,7 @@ pub fn MemTable.new(max_bytes: u64, rng_seed: u64) -> MemTable {
         entry_count: 0,
         frozen: false,
         prng_state: if rng_seed == 0 { 0x9e3779b97f4a7c15u64 } else { rng_seed },
-        range_tombstones: Vec.new(),
+        range_tombstones: RangeSet.new(),
     }
 }
 
@@ -308,28 +308,18 @@ pub fn MemTable.add_range_tombstone(mut m: MemTable, start_key: [u8], end_key: [
         end_key: move ek,
         seq: seq,
     })
-    m.approx_bytes = m.approx_bytes + 32 + start_key.len() + end_key.len()
+    // Two owned byte vectors and a sequence number, plus one tree node
+    // above the inline scan threshold. Account for the first nodes together.
+    m.approx_bytes = m.approx_bytes + 56u64 + start_key.len() + end_key.len()
+    let count = m.range_tombstones.len()
+    if count > small_range_limit {
+        let added = if count == small_range_limit + 1u64 { count } else { 1u64 }
+        m.approx_bytes = m.approx_bytes + 48u64 * added
+    }
 }
 
 pub fn MemTable.max_covering_range_tombstone(m: MemTable, user_key: [u8], snapshot_seq: u64) -> Option<u64> {
-    let best: Option<u64> = .None
-    for rt in m.range_tombstones {
-        if rt.seq > snapshot_seq {
-            continue
-        }
-        if !rt.covers(user_key) {
-            continue
-        }
-        match best {
-            .None => { best = .Some(rt.seq) }
-            .Some(b) => {
-                if rt.seq > b {
-                    best = .Some(rt.seq)
-                }
-            }
-        }
-    }
-    best
+    m.range_tombstones.covering(user_key, snapshot_seq)
 }
 
 priv fn find_first_visible_node(m: MemTable, user_key: [u8], snapshot_seq: u64) -> u64 {

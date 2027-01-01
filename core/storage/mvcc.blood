@@ -508,7 +508,7 @@ pub linear struct SnapshotIterator {
     priv mem_iters: Vec<MemIterHolder>,
     priv sst_iters: Vec<zdb_core.storage.sstable.SstableIterator>,
     priv level_concats: Vec<LevelConcatSource>,
-    priv range_tombstones: Vec<zdb_core.storage.memtable.RangeTombstone>,
+    priv range_tombstones: zdb_core.storage.memtable.RangeSet,
     priv last_user_key: Vec<u8>,
     priv has_last_key: bool,
 }
@@ -553,7 +553,7 @@ pub fn SnapshotIterator.init_extended(
         mem_iters: Vec.new_linear(),
         sst_iters: Vec.new_linear(),
         level_concats: Vec.new_linear(),
-        range_tombstones: Vec.new(),
+        range_tombstones: zdb_core.storage.memtable.RangeSet.new(),
         last_user_key: Vec.new(),
         has_last_key: false,
     }
@@ -562,12 +562,8 @@ pub fn SnapshotIterator.init_extended(
 
     if move live_mem is .Some(lm_cfg) {
         let LiveMemConfig { mem, snapshot_seq: lm_seq, range_tombstones: lm_rts } = move lm_cfg
-        let rti: u64 = 0
-        while rti < lm_rts.len() {
-            if lm_rts[rti].seq <= snapshot_seq {
-                it.range_tombstones.push(clone_rt(lm_rts[rti]))
-            }
-            rti = rti + 1
+        for rt in move lm_rts {
+            if rt.seq <= snapshot_seq { it.range_tombstones.push(move rt) }
         }
         let lm = LiveMemSource.create(move mem, lm_seq, start_key, it.end_key.view_of())
         let first = lm.next(end_key)
@@ -602,10 +598,8 @@ pub fn SnapshotIterator.init_extended(
             }
             (cur_it, move f, move collected_rts)
         }
-        let j: u64 = 0
-        while j < rts.len() {
-            it.range_tombstones.push(clone_rt(rts[j]))
-            j = j + 1
+        for rt in move rts {
+            if rt.seq <= snapshot_seq { it.range_tombstones.push(move rt) }
         }
         std.Vec.push_linear(mut it.mem_iters, MemIterHolder { mem: move m, iter: mit })
         it.sources.push(SourceMeta {
@@ -624,12 +618,8 @@ pub fn SnapshotIterator.init_extended(
     std.Vec.drain_with(move sst_readers) { move reader =>
         if setup_err is .None {
             let rts = reader.range_tombstones_copy()
-            let j: u64 = 0
-            while j < rts.len() {
-                if rts[j].seq <= snapshot_seq {
-                    it.range_tombstones.push(clone_rt(rts[j]))
-                }
-                j = j + 1
+            for rt in move rts {
+                if rt.seq <= snapshot_seq { it.range_tombstones.push(move rt) }
             }
             let sit = reader.iterator()
             let step_res: Result<Option<zdb_core.storage.memtable.InternalEntry>, zdb_core.storage.sstable.SstableError> = try {
@@ -673,12 +663,8 @@ pub fn SnapshotIterator.init_extended(
             let ri: u64 = 0
             while ri < lvl_readers.len() {
                 let rts = lvl_readers[ri].range_tombstones_copy()
-                let j: u64 = 0
-                while j < rts.len() {
-                    if rts[j].seq <= snapshot_seq {
-                        it.range_tombstones.push(clone_rt(rts[j]))
-                    }
-                    j = j + 1
+                for rt in move rts {
+                    if rt.seq <= snapshot_seq { it.range_tombstones.push(move rt) }
                 }
                 ri = ri + 1
             }
@@ -749,23 +735,7 @@ pub fn SnapshotIterator.close(move it: SnapshotIterator) needs { zdb_core.io.sto
 }
 
 priv fn max_covering_rt(it: SnapshotIterator, user_key: [u8]) -> Option<u64> {
-    let best: Option<u64> = .None
-    let i: u64 = 0
-    while i < it.range_tombstones.len() {
-        if it.range_tombstones[i].covers(user_key) {
-            let s = it.range_tombstones[i].seq
-            match best {
-                .None => { best = .Some(s) }
-                .Some(b) => {
-                    if s > b {
-                        best = .Some(s)
-                    }
-                }
-            }
-        }
-        i = i + 1
-    }
-    best
+    it.range_tombstones.covering(user_key, it.snapshot_seq)
 }
 
 priv fn pick_smallest_source(it: SnapshotIterator) -> Option<u64> {

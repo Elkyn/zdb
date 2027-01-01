@@ -801,7 +801,7 @@ priv struct SstableReaderInner {
     blocks: Vec<BlockHandle>,
     bloom: zdb_core.storage.bloom.BloomFilter,
     prefix_bloom: zdb_core.storage.bloom.BloomFilter,
-    range_tombstones: Vec<zdb_core.storage.memtable.RangeTombstone>,
+    range_tombstones: zdb_core.storage.memtable.RangeSet,
     min_seq: u64,
     max_seq: u64,
     entry_count: u64,
@@ -1078,7 +1078,7 @@ pub fn SstableReader.open_with_cache(
             blocks: move blocks,
             bloom: move bf,
             prefix_bloom: move pbf,
-            range_tombstones: move rts,
+            range_tombstones: zdb_core.storage.memtable.RangeSet.from_entries(move rts),
             min_seq: min_seq,
             max_seq: max_seq,
             entry_count: entry_count,
@@ -1301,9 +1301,9 @@ pub fn SstableReader.range_tombstones_copy(r: SstableReader) -> Vec<zdb_core.sto
         let i: u64 = 0
         while i < s.range_tombstones.len() {
             out.push(zdb_core.storage.memtable.RangeTombstone {
-                start_key: clone_bytes(s.range_tombstones[i].start_key.view_of()),
-                end_key: clone_bytes(s.range_tombstones[i].end_key.view_of()),
-                seq: s.range_tombstones[i].seq,
+                start_key: clone_bytes(s.range_tombstones.view_of()[i].start_key.view_of()),
+                end_key: clone_bytes(s.range_tombstones.view_of()[i].end_key.view_of()),
+                seq: s.range_tombstones.view_of()[i].seq,
             })
             i = i + 1
         }
@@ -1356,23 +1356,7 @@ pub fn SstableReader.max_covering_range_tombstone(
     snapshot_seq: u64,
 ) -> Option<u64> {
     std.sync.Shared.with(r.inner) { s =>
-        let best: Option<u64> = .None
-        let i: u64 = 0
-        while i < s.range_tombstones.len() {
-            let rt_seq = s.range_tombstones[i].seq
-            if rt_seq <= snapshot_seq && s.range_tombstones[i].covers(user_key) {
-                match best {
-                    .None => { best = .Some(rt_seq) }
-                    .Some(b) => {
-                        if rt_seq > b {
-                            best = .Some(rt_seq)
-                        }
-                    }
-                }
-            }
-            i = i + 1
-        }
-        best
+        s.range_tombstones.covering(user_key, snapshot_seq)
     }
 }
 
