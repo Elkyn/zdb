@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "blood-port"]
   pull_request:
   workflow_call:
 
@@ -14,67 +14,49 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  zig-core-linux:
-    name: Zig Core & Benchmarks (Linux)
-    runs-on: ubuntu-latest
+  engine:
+    name: Blood 0.0.28 on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      BLOOD_NO_VERDICT_CACHE: "1"
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Zig 0.17.1
-        uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          version: "0.17.1"
-          use-cache: true
-
-      - name: Enforce zero @cImport inside core/
+          node-version: "24"
+      - name: Install pinned Blood compiler
+        run: scripts/setup_blood.sh "$RUNNER_TEMP"
+      - name: Type and ownership checks
+        run: blood check --all-errors
+      - name: Run uncached release tests
+        run: blood test --release --timeout 600 --slowest 10
+      - name: Verify stored rollover samples
+        run: node bench/compare/run_wal_rollover.mjs --verify bench/results/wal-rollover.json
+      - name: Run all tests with runtime guards
+        run: blood test --guard --timeout 600 --slowest 10
+      - name: Check the portable server and benchmark
+        run: BLOOD_CPU=generic scripts/build.sh tools
+      - name: Build server, benchmarks and bindings
+        run: scripts/build.sh all
+      - name: Validate both durability modes
         run: |
-          if grep -rn '@cImport' core/; then
-            echo "ERROR: @cImport is forbidden in core/ (must remain 100% pure Zig)" >&2
-            exit 1
-          fi
-
-      - name: Check Zig formatting
-        run: zig fmt --check build.zig build.zig.zon core server ffi bench tests
-
-      - name: Run full Zig test suite
-        run: zig build test
-
-      - name: Run dedicated security test suite
-        run: zig build test-security
-
-      - name: Build server, C-ABI, Node-API, WASM, and benchmark binaries
-        run: zig build server c-abi napi wasm bench-build
-
-      - name: Run smoke benchmark suite
-        run: zig build bench -- --smoke
-
-  zig-core-macos:
-    name: Zig Core & Storage (macOS)
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Zig 0.17.1
-        uses: mlugg/setup-zig@v2
-        with:
-          version: "0.17.1"
-          use-cache: true
-
-      - name: Build server and C-ABI libraries
-        run: zig build server c-abi
-
-      - name: Run full Zig test suite
-        run: zig build test
-
-      - name: Run dedicated security test suite
-        run: zig build test-security
-
-      - name: Run Swift SDK tests
+          for mode in inline separate; do
+            flags=(--all --smoke --json)
+            if [[ "$mode" == separate ]]; then flags+=(--durable-watermark); fi
+            build/bin/hemefox-bench --server-bin="$PWD/build/bin/hemefox" "${flags[@]}" > "$RUNNER_TEMP/$mode.log"
+          done
+          node bench/compare/check_workloads.mjs --all "$RUNNER_TEMP/inline.log" "$RUNNER_TEMP/separate.log"
+      - name: Test Swift bindings
+        if: runner.os == 'macOS'
         working-directory: sdks/swift
         run: swift test
+      - name: Lint workspace
+        run: blood lint
 
   sdks-and-cli:
     name: TypeScript SDK, React SDK & CLI
@@ -83,19 +65,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
-      - name: Setup Zig 0.17.1
-        uses: mlugg/setup-zig@v2
-        with:
-          version: "0.17.1"
-          use-cache: true
+      - name: Install pinned Blood compiler
+        run: scripts/setup_blood.sh "$RUNNER_TEMP"
 
       - name: Build server, Node-API, and WASM artifacts for SDK tests
-        run: zig build server napi wasm
+        run: scripts/build.sh server && scripts/build.sh bindings
 
       - name: Install TypeScript and React SDK devDependencies
         run: |
@@ -190,11 +169,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Zig 0.17.1
-        uses: mlugg/setup-zig@v2
-        with:
-          version: "0.17.1"
-          use-cache: true
+      - name: Install pinned Blood compiler
+        run: scripts/setup_blood.sh "$RUNNER_TEMP"
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -208,21 +184,21 @@ jobs:
           gradle-version: "8.10.2"
 
       - name: Build C-ABI libzdb libraries
-        run: zig build c-abi
+        run: scripts/build.sh bindings
 
       - name: Compile and run C JNI smoke test
         run: |
           clang -O2 -Wall -Wextra -Werror \
             -Iffi/include -Isdks/kotlin/src/test/c/jni_stub \
             sdks/kotlin/src/main/c/zdb_jni.c sdks/kotlin/src/test/c/zdb_jni_test.c \
-            zig-out/lib/libzdb.a -lpthread -ldl -lm \
+            build/lib/libzdb.a -lpthread -ldl -lm \
             -o /tmp/zdb_jni_test
           /tmp/zdb_jni_test
 
       - name: Compile JNI shared library and run Kotlin Gradle tests
         working-directory: sdks/kotlin
         env:
-          LD_LIBRARY_PATH: ${{ github.workspace }}/zig-out/lib
+          LD_LIBRARY_PATH: ${{ github.workspace }}/build/lib
         run: gradle compileZdbJni test
 
   deploy-validate:

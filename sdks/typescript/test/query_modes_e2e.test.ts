@@ -60,7 +60,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
-const SERVER_BIN = path.join(REPO_ROOT, "zig-out", "bin", "zdb-server");
+const SERVER_BIN = process.env.HEMEFOX_SERVER_BIN ?? path.join(REPO_ROOT, "build", "bin", "hemefox");
 
 function base64url(input: string | Buffer): string {
   return Buffer.from(input).toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
@@ -82,7 +82,7 @@ async function waitReady(port: number, timeoutMs = 10000): Promise<void> {
     } catch {}
     await new Promise((r) => setTimeout(r, 60));
   }
-  throw new Error(`zdb-server on port ${port} did not become ready`);
+  throw new Error(`hemefox on port ${port} did not become ready`);
 }
 
 async function adminPost(port: number, route: string, body: unknown, token?: string) {
@@ -644,7 +644,7 @@ test("Offline evaluation: real Mode 4 Geo & Mode 5 CollectionGroup, and explicit
 });
 
 // ============================================================================
-// Live E2E Tests against real zdb-server (All 5 Query Modes + Wire + HTTP + RLS)
+// Live E2E Tests against real hemefox (All 5 Query Modes + Wire + HTTP + RLS)
 // ============================================================================
 
 test(

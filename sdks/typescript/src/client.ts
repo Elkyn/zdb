@@ -332,7 +332,10 @@ export class ZdbClient implements ZdbTransport {
   private readonly frameWriter = new ByteWriter(512);
   private readonly pending = new Map<number, PendingRpc>();
   private timeoutSweepTimer: ReturnType<typeof setInterval> | null = null;
-  private readonly watchers = new Map<bigint, WatchCallback<ZdbValue>>();
+  private readonly watchers = new Map<bigint, {
+    deliver: WatchCallback<ZdbValue>;
+    retire: () => Promise<void>;
+  }>();
   private authGeneration = 0;
   private readonly authListeners = new Set<AuthChangeListener>();
   private _connectionState: ConnectionState = "disconnected";
@@ -563,6 +566,7 @@ export class ZdbClient implements ZdbTransport {
       return;
     }
 
+    this.watchers.clear();
     const myGen = ++this.connGen;
     if (this.cancelConnecting) {
       const prevCancel = this.cancelConnecting;
@@ -737,6 +741,7 @@ export class ZdbClient implements ZdbTransport {
       }
       const wasCurrent = this.ws === ws;
       if (wasCurrent) {
+        this.watchers.clear();
         this.ws = null;
       }
       if (this.intentionallyClosed) {
@@ -770,6 +775,7 @@ export class ZdbClient implements ZdbTransport {
 
     const wasCurrent = this.ws === ws;
     if (wasCurrent) {
+      this.watchers.clear();
       this.ws = null;
       this.setConnectionState("disconnected");
     }
@@ -791,7 +797,7 @@ export class ZdbClient implements ZdbTransport {
 
     if (msgType === MsgType.SUBSCRIBE_DELTA) {
       const delta = decodeSubscribeDelta(payload);
-      const cb = this.watchers.get(delta.subscriptionId);
+      const cb = this.watchers.get(delta.subscriptionId)?.deliver;
       if (cb) {
         try {
           cb({
@@ -808,12 +814,15 @@ export class ZdbClient implements ZdbTransport {
 
     const entry = this.pending.get(header.requestId);
     if (!entry || entry.connGen !== socketGen) {
-      if (!entry && msgType === MsgType.SUBSCRIBE_RESYNC) {
+      if (!entry && header.requestId === 0 && msgType === MsgType.SUBSCRIBE_RESYNC) {
         const resync = decodeSubscribeResync(payload);
-        const cb = this.watchers.get(resync.subscriptionId);
-        if (cb) {
+        const watcher = this.watchers.get(resync.subscriptionId);
+        if (watcher) {
+          // Remove the old route synchronously, before a callback can
+          // start a new watch or throw. Late deltas cannot reach it.
+          this.retireWatcher(watcher);
           try {
-            cb({
+            watcher.deliver({
               type: "resync",
               subscriptionId: resync.subscriptionId,
               resync,
@@ -863,6 +872,7 @@ export class ZdbClient implements ZdbTransport {
 
   async close(): Promise<void> {
     this.intentionallyClosed = true;
+    this.watchers.clear();
     this.connGen++;
     this.clearReconnectTimer();
 
@@ -956,7 +966,7 @@ export class ZdbClient implements ZdbTransport {
     // Advance auth generation & clear prior watchers synchronously BEFORE sending AuthReq so
     // cached UI stores (e.g., ZdbReactiveStore) purge prior-account data immediately.
     if (prevAuth !== null || prevToken !== token) {
-      this.watchers.clear();
+      for (const watcher of [...this.watchers.values()]) this.retireWatcher(watcher);
       this.emitAuthChange("pending");
     }
     if (!this.ws || this.ws.readyState !== WS_OPEN) {
@@ -1072,6 +1082,13 @@ export class ZdbClient implements ZdbTransport {
     }
   }
 
+  private retireWatcher(watcher: { retire: () => Promise<void> }): void {
+    void watcher.retire().catch((err: unknown) => {
+      // The server may already have retired the route when it sent resync.
+      if (!(err instanceof ZdbError && err.code === ErrorCode.NOT_FOUND)) this.reportCallbackError(err);
+    });
+  }
+
   async subscribe(
     path: string,
     kind: SubscriptionKind,
@@ -1082,6 +1099,18 @@ export class ZdbClient implements ZdbTransport {
     if (!this.ws || this.ws.readyState !== WS_OPEN) {
       throw new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket is not connected");
     }
+    const generation = this.connGen;
+    const auth = this.authGeneration;
+    let id: bigint | undefined;
+    const unsubscribe = async (): Promise<void> => {
+      if (id === undefined || this.watchers.get(id) !== watcher) return;
+      this.watchers.delete(id);
+      if (this.connGen !== generation || !this.ws || this.ws.readyState !== WS_OPEN) return;
+      const uReqId = this.allocReqId();
+      const uFrame = encodeUnsubscribeReqInto(this.frameWriter, uReqId, id);
+      await this.sendTypedRpc(uReqId, uFrame, 0, noopDecoder);
+    };
+    const watcher = { deliver: cb, retire: unsubscribe };
     const reqId = this.allocReqId();
     const frame = encodeSubscribeReqInto(this.frameWriter, reqId, path, kind, cursor, querySpec);
     const ack = await this.sendTypedRpc(
@@ -1091,18 +1120,21 @@ export class ZdbClient implements ZdbTransport {
       decodeSubscribeAck,
       true,
       (decodedAck) => {
-        this.watchers.set(decodedAck.subscriptionId, cb);
+        id = decodedAck.subscriptionId;
+        if (this.watchers.has(id)) {
+          throw new ZdbError(ErrorCode.INTERNAL_ERROR, "Duplicate active subscription ID");
+        }
+        this.watchers.set(id, watcher);
+        if (generation !== this.connGen || auth !== this.authGeneration) {
+          this.retireWatcher(watcher);
+          throw new ZdbError(ErrorCode.PERMISSION_DENIED, "Authentication changed during subscription");
+        }
       },
     );
-
-    const unsubscribe = async (): Promise<void> => {
-      this.watchers.delete(ack.subscriptionId);
-      if (!this.ws || this.ws.readyState !== WS_OPEN) return;
-      const uReqId = this.allocReqId();
-      const uFrame = encodeUnsubscribeReqInto(this.frameWriter, uReqId, ack.subscriptionId);
-      await this.sendTypedRpc(uReqId, uFrame, 0, noopDecoder);
-    };
-
+    if (generation !== this.connGen || auth !== this.authGeneration) {
+      this.retireWatcher(watcher);
+      throw new ZdbError(ErrorCode.PERMISSION_DENIED, "Authentication changed during subscription");
+    }
     return { ack, unsubscribe };
   }
 
@@ -1200,3 +1232,6 @@ function toUint8Array(data: unknown): Uint8Array | null {
 export * from "./types.ts";
 export * from "./wire.ts";
 export * from "./builder.ts";
+
+export { ZdbClient as HemefoxClient };
+export type HemefoxClientOptions = ZdbClientOptions;

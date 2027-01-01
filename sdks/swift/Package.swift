@@ -3,7 +3,7 @@ import PackageDescription
 import Foundation
 
 let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-let zdbStaticLib = packageDir.appendingPathComponent("../../zig-out/lib/libzdb.a").standardizedFileURL.path
+let zdbStaticLib = packageDir.appendingPathComponent("../../build/lib/libzdb.a").standardizedFileURL.path
 let ffiIncludeDir = packageDir.appendingPathComponent("../../ffi/include").standardizedFileURL.path
 let cltFrameworksDir = "/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
 let cltUsrLibDir = "/Library/Developer/CommandLineTools/Library/Developer/usr/lib"

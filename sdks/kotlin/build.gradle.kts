@@ -40,7 +40,7 @@ tasks.register<Exec>("compileZdbJni") {
     val outFile = File(outDir, libName)
     val javaHome = System.getProperty("java.home")
     val osInclude = if (isMac) "darwin" else "linux"
-    val libzdbDir = File(zdbRoot, "zig-out/lib")
+    val libzdbDir = File(zdbRoot, "build/lib")
     val libzdbArchive = File(libzdbDir, "libzdb.a")
     val libzdbShared = File(libzdbDir, if (isMac) "libzdb.dylib" else "libzdb.so")
 
@@ -54,7 +54,7 @@ tasks.register<Exec>("compileZdbJni") {
 
     doFirst {
         require(libzdbArchive.exists() || libzdbShared.exists()) {
-            "Missing native libzdb archive in ${libzdbDir.absolutePath}. Run `zig build c-abi` from the repository root first."
+            "Missing native libzdb archive in ${libzdbDir.absolutePath}. Run `scripts/build.sh bindings` from the repository root first."
         }
         outDir.mkdirs()
     }

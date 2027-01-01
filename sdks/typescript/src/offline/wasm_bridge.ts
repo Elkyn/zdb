@@ -601,11 +601,11 @@ async function resolveDefaultWasmBytes(opts: LoadWasmOptions): Promise<Uint8Arra
       return new Uint8Array(await fs.readFile(opts.wasmPath));
     }
     const here = pathMod.dirname(fileURLToPath(import.meta.url));
-    const defaultPath = pathMod.resolve(here, "../../../../zig-out/bin/zdb_wasm.wasm");
+    const defaultPath = pathMod.resolve(here, "../../../../build/bin/zdb_wasm.wasm");
     return new Uint8Array(await fs.readFile(defaultPath));
   }
 
-  const url = opts.wasmUrl ?? new URL("../../../../zig-out/bin/zdb_wasm.wasm", import.meta.url);
+  const url = opts.wasmUrl ?? new URL("../../../../build/bin/zdb_wasm.wasm", import.meta.url);
   const resp = await fetch(url);
   if (!resp.ok) {
     throw new Error(`Failed to fetch ZDB WASM module (${resp.status}): ${String(url)}`);

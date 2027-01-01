@@ -1655,3 +1655,96 @@ test("NormalizedRecordCache.putRecords never overwrites a higher-revision cached
   assert.equal(cache.getRecord("/items/a")?.revision, 1n);
   assert.deepEqual(cache.getRecord("/items/a")?.payload, { v: "new-epoch-rev-1" });
 });
+
+test("resync retires before delivery and a stale unsubscribe cannot detach a replacement", async () => {
+  const sockets: WatchSocket[] = [];
+  const errors: Error[] = [];
+  class WatchSocket implements WebSocketLike {
+    readyState = 1;
+    onmessage: ((ev: { data: unknown }) => void) | null = null;
+    onclose: ((ev: WebSocketCloseEvent) => void) | null = null;
+    retired = 0;
+    pendingSub = 0;
+    hold = false;
+    constructor() { sockets.push(this); }
+    send(bytes: Uint8Array | string): void {
+      if (typeof bytes === "string") throw new Error("binary frame expected");
+      const { header } = decodeFrame(bytes);
+      if (header.msgType === MsgType.SUBSCRIBE_REQ) {
+        this.pendingSub = header.requestId;
+        if (!this.hold) this.ack();
+      } else if (header.msgType === MsgType.UNSUBSCRIBE_REQ) {
+        this.retired++;
+        this.emit(MsgType.PONG, header.requestId, new Uint8Array());
+      } else if (header.msgType === MsgType.AUTH_REQ) {
+        const w = new ByteWriter(32);
+        w.writeU8(1);
+        w.writeString("new-user");
+        w.writeU64Le(1n);
+        this.emit(MsgType.AUTH_RESP, header.requestId, w.finish());
+      }
+    }
+    emit(type: MsgType, id: number, payload: Uint8Array): void {
+      this.onmessage?.({ data: encodeFrame(type, id, payload) });
+    }
+    ack(): void {
+      this.emit(MsgType.SUBSCRIBE_ACK, this.pendingSub, buildSubscribeAckPayload(7n, []));
+    }
+    resync(): void {
+      const w = new ByteWriter(64);
+      w.writeU64Le(7n);
+      w.writeU16Le(ErrorCode.FORCE_RESYNC);
+      w.writeU8(3);
+      w.writeString("refresh");
+      this.emit(MsgType.SUBSCRIBE_RESYNC, 0, w.finish());
+    }
+    delta(): void {
+      this.emit(MsgType.SUBSCRIBE_DELTA, 0, buildSubscribeDeltaPayload(7n, "/items/a", 11n, { age: 7 }));
+    }
+    close(): void {
+      this.readyState = 3;
+      this.onclose?.({ code: 1000, reason: "", wasClean: true });
+    }
+  }
+
+  const client = new ZdbClient({ url: "ws://fake/ws", WebSocket: WatchSocket, onError: e => errors.push(e) });
+  await client.connect();
+  const events: string[] = [];
+  const watch = await client.subscribe("/items", SubscriptionKind.DIRECT_COLLECTION, (e) => {
+    events.push(e.type);
+    if (e.type === "resync") {
+      assert.equal(sockets[0].retired, 1);
+      sockets[0].delta();
+      throw new Error("user callback");
+    }
+  });
+  sockets[0].resync();
+  sockets[0].resync();
+  sockets[0].delta();
+  assert.deepEqual(events, ["resync"]);
+  assert.deepEqual(errors.map(e => e.message), ["user callback"]);
+  const second = await client.subscribe("/items", SubscriptionKind.DIRECT_COLLECTION, e => events.push(e.type));
+  await watch.unsubscribe();
+  sockets[0].delta();
+  assert.deepEqual(events, ["resync", "delta"]);
+  assert.equal(sockets[0].retired, 1);
+  await client.close();
+  await client.connect();
+  const third = await client.subscribe("/items", SubscriptionKind.DIRECT_COLLECTION, e => events.push(e.type));
+  await second.unsubscribe();
+  assert.equal(sockets[1].retired, 0);
+  sockets[1].delta();
+  assert.deepEqual(events, ["resync", "delta", "delta"]);
+  await Promise.all([third.unsubscribe(), third.unsubscribe()]);
+  assert.equal(sockets[1].retired, 1);
+
+  sockets[1].hold = true;
+  const waiting = client.subscribe("/items", SubscriptionKind.DIRECT_COLLECTION, e => events.push(e.type));
+  await client.authenticate("fresh-token");
+  sockets[1].ack();
+  await assert.rejects(waiting, (e: unknown) => e instanceof ZdbError && e.code === ErrorCode.PERMISSION_DENIED);
+  assert.equal(sockets[1].retired, 2);
+  sockets[1].delta();
+  assert.deepEqual(events, ["resync", "delta", "delta"]);
+  await client.close();
+});

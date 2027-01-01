@@ -71,7 +71,7 @@ function loadAddon(customPath?: string): NativeNapiAddon {
     return require(customPath) as NativeNapiAddon;
   }
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const defaultAddon = path.resolve(here, "../../../zig-out/lib/zdb_napi.node");
+  const defaultAddon = path.resolve(here, "../../../build/lib/zdb_napi.node");
   return require(defaultAddon) as NativeNapiAddon;
 }
 

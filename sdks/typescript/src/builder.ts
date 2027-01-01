@@ -566,6 +566,7 @@ function createFilteredWatchHandler<T>(
       allRecords.clear();
       emittedMap.clear();
       emittedPaths = [];
+      lastKnownGeneration.clear();
       cb(ev as WatchEvent<T>);
       return;
     }
@@ -1181,6 +1182,10 @@ export class ZdbBuilder<T = ZdbValue> {
           else earlyOverflow = true;
           return;
         }
+        if (ev.type === "resync") {
+          active = false;
+          aborted = true;
+        }
         onTransportEvent(ev);
       };
       const { ack, unsubscribe } = await this.transport.subscribe(
@@ -1203,7 +1208,7 @@ export class ZdbBuilder<T = ZdbValue> {
           const queued = earlyEvents;
           earlyEvents = [];
           for (let i = 0; i < queued.length; i++) {
-            onTransportEvent(queued[i]);
+            queuedHandler(queued[i]);
           }
         }
       } catch (err) {
@@ -1229,6 +1234,7 @@ export class ZdbBuilder<T = ZdbValue> {
         else earlyOverflow = true;
         return;
       }
+      if (ev.type === "resync") aborted = true;
       rawCb(ev);
     };
     const { ack, unsubscribe } = await this.transport.subscribe(
@@ -1256,7 +1262,7 @@ export class ZdbBuilder<T = ZdbValue> {
         const queued = earlyEvents;
         earlyEvents = [];
         for (let i = 0; i < queued.length; i++) {
-          rawCb(queued[i]);
+          queuedCb(queued[i]);
         }
       }
     } catch (err) {

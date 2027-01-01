@@ -165,6 +165,7 @@ export const ErrorCode = {
   NOT_LEADER: 22,
   PARTITION_MOVED: 23,
   PARTITION_SPLIT: 24,
+  OUTCOME_UNKNOWN: 25,
   INTERNAL_ERROR: 255,
 } as const;
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];

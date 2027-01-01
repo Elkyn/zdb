@@ -791,9 +791,9 @@ test("Transferable ArrayBuffer Web Worker roundtrip over MessageChannel", async 
   channel.port2.close();
 });
 
-test("E2E live zdb-server WebSocket + batch include ref resolution + offline reconnect", async () => {
+test("E2E live hemefox WebSocket + batch include ref resolution + offline reconnect", async () => {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const serverBin = path.resolve(here, "../../../zig-out/bin/zdb-server");
+  const serverBin = process.env.HEMEFOX_SERVER_BIN ?? path.resolve(here, "../../../build/bin/hemefox");
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "zdb-e2e-srv-"));
 
   const child = spawn(
@@ -821,7 +821,7 @@ test("E2E live zdb-server WebSocket + batch include ref resolution + offline rec
       });
       child.on("exit", (code) => {
         clearTimeout(timer);
-        reject(new Error(`zdb-server exited early (${code}): ${stderrText}`));
+        reject(new Error(`hemefox exited early (${code}): ${stderrText}`));
       });
     });
 
@@ -911,13 +911,13 @@ test("E2E live zdb-server WebSocket + batch include ref resolution + offline rec
     assert.equal(cachedQ.includedRefs?.[0].status, RefStatus.OK);
     assert.deepEqual(cachedQ.includedRefs?.[0].record?.payload, { name: "Alice", tier: "pro" });
 
-    // Reconnect and flush p3 to live zdb-server
+    // Reconnect and flush p3 to live hemefox
     const syncReport = await offline.reconnect();
     assert.equal(syncReport.drain.acked.length, 1);
     assert.equal(offline.getOutbox().pendingCount(), 0);
     await offline.close();
 
-    // Verify with a fresh online ZdbClient that p3 is durably committed on zdb-server
+    // Verify with a fresh online ZdbClient that p3 is durably committed on hemefox
     const verifier = new ZdbClient({ url: wsUrl, clientId: "verifier" });
     await verifier.connect();
     const serverP3 = await verifier.at("/orgs/acme/posts/p3").get();

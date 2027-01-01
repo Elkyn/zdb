@@ -1,0 +1,150 @@
+// Validate counters independently of the benchmark's human-readable text.
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+
+function readSummary(log, prefix = '') {
+  const start = '=== ' + prefix + 'JSON SUMMARY ==='
+  const stop = '=== END ' + prefix + 'JSON SUMMARY ==='
+  const chunks = log.split(start)
+  assert.equal(chunks.length, 2, 'expected one ' + prefix + 'JSON summary')
+  const [json, rest] = chunks[1].split(stop)
+  assert.notEqual(rest, undefined, 'incomplete JSON summary')
+  return JSON.parse(json)
+}
+
+function checkQuantiles(row, last = 'p999_us') {
+  let previous = 0
+  for (const column of ['p50_us', 'p95_us', 'p99_us', last]) {
+    const value = row[column]
+    assert(Number.isFinite(value) && previous <= value, 'invalid ' + column)
+    previous = value
+  }
+}
+
+const counters = ['setup_physical_bytes', 'measured_physical_bytes', 'measured_logical_bytes']
+
+function checkVolume(row) {
+  for (const column of counters) {
+    assert(Number.isSafeInteger(row[column]) && row[column] >= 0, 'invalid ' + column)
+  }
+  assertRatio(row.write_amplification, row.measured_physical_bytes, row.measured_logical_bytes)
+}
+
+function checkTotals(total, parts) {
+  checkVolume(total)
+  for (const part of parts) {
+    checkVolume(part)
+    assert(part.measured_physical_bytes > 0 && part.measured_logical_bytes > 0)
+  }
+  for (const column of counters) {
+    assert.equal(total[column], parts.reduce((sum, row) => sum + row[column], 0), column)
+  }
+}
+
+function checkRows(rows, size) {
+  const indexed = new Map()
+  for (const row of rows) {
+    assert(Number.isInteger(row.id) && row.id >= 1 && row.id <= size)
+    assert(!indexed.has(row.id), 'duplicate workload ID')
+    assert(Number.isSafeInteger(row.ops) && row.ops > 0)
+    assert(Number.isFinite(row.ops_per_sec) && row.ops_per_sec > 0)
+    checkQuantiles(row, size === 18 ? 'p999_us' : 'max_us')
+    indexed.set(row.id, row)
+  }
+  assert(indexed.size > 0)
+  return indexed
+}
+
+function assertRatio(actual, numerator, denominator) {
+  if (denominator === 0) assert.equal(actual, null)
+  else {
+    assert(Number.isFinite(actual))
+    assert(Math.abs(actual - numerator / denominator) <= 0.000051, 'inconsistent ratio')
+  }
+}
+
+function checkEmbedded(data) {
+  const {primary, fallback, failed} = data.file_barriers
+  assert(Number.isSafeInteger(primary) && primary >= 0)
+  assert(Number.isSafeInteger(fallback) && fallback >= 0)
+  assert.equal(failed, 0)
+  if (data.io_backend === 'sim') assert.equal(primary + fallback, 0)
+  if (data.io_backend === 'posix' && data.workloads.some(w => [1, 2, 3, 10, 11, 12].includes(w.id))) {
+    assert(primary + fallback > 0, 'no successful file barrier recorded')
+  }
+  const rows = checkRows(data.workloads, 18)
+  const metrics = data.observability_metrics
+  const mixed = rows.get(12)?.ops ?? 0
+  const writes = 6 * Math.floor(mixed / 10) + Math.min(mixed % 10, 6)
+  const samples = (rows.get(2)?.ops ?? 0) + (rows.get(3)?.ops ?? 0) + writes
+  assert.equal(metrics.commit_latency_samples, samples)
+  let lastLatency = 0
+  for (const quantile of ['p50', 'p95', 'p99', 'p999']) {
+    const latency = metrics['commit_latency_' + quantile]
+    if (samples === 0) assert.equal(latency, null)
+    else {
+      assert(Number.isSafeInteger(latency) && latency >= lastLatency)
+      lastLatency = latency
+    }
+  }
+  if (rows.has(10)) {
+    assert.equal(rows.get(10).durability_tier, 'async_apply_with_barriers')
+    assert.equal(rows.get(10).ops, data.config.offline_mutations)
+    assert.equal(metrics.w10_explicit_wal_syncs, 1)
+    assert(Number.isSafeInteger(metrics.w10_automatic_wal_syncs) && metrics.w10_automatic_wal_syncs >= 0)
+    assert(Number.isSafeInteger(metrics.w10_watermark_syncs) && metrics.w10_watermark_syncs >= 0)
+    if (rows.get(10).ops === 1000) {
+      // The fixed 64 KiB MemTable and deterministic 50-task dataset.
+      assert.equal(metrics.w10_automatic_wal_syncs, 8)
+      assert.equal(metrics.w10_watermark_syncs, data.wal_sync_durable_meta_per_commit ? 9 : 0)
+    } else if (rows.get(10).ops > 1000) assert(metrics.w10_automatic_wal_syncs > 0)
+    if (data.wal_sync_durable_meta_per_commit) {
+      assert(metrics.w10_watermark_syncs > 0)
+      assert(metrics.w10_watermark_syncs <= metrics.w10_automatic_wal_syncs + metrics.w10_explicit_wal_syncs)
+    } else assert.equal(metrics.w10_watermark_syncs, 0)
+  }
+  if (rows.has(12)) {
+    const keys = data.config.records > 2000 ? data.config.records : 100
+    assert.equal(metrics.w12_working_set, keys)
+  }
+  if (rows.has(2)) {
+    for (const point of data.index_sweep) checkQuantiles(point)
+    checkTotals(rows.get(2), data.index_sweep)
+    assert.deepEqual(data.index_sweep.map(p => p.index_count), [0, 5, 20, 30])
+    assert.equal(data.index_sweep.reduce((sum, p) => sum + p.ops, 0), rows.get(2).ops)
+  } else assert.equal(data.index_sweep.length, 0)
+  const lookups = metrics.block_cache_hits + metrics.block_cache_misses
+  assertRatio(metrics.cache_hit_ratio, metrics.block_cache_hits, lookups)
+  if (rows.has(1)) assert(lookups > 0, 'W1 must exercise the block cache')
+  else assert.equal(lookups, 0)
+  const writers = [2, 3, 11, 12].filter(id => rows.has(id)).map(id => rows.get(id))
+  checkTotals(metrics, writers)
+  if (writers.length) assert(metrics.setup_physical_bytes > 0)
+  for (const row of rows.values()) {
+    if (!writers.includes(row)) assert(!('write_amplification' in row))
+  }
+  return rows.size
+}
+
+const files = process.argv.slice(2)
+const full = files[0] === '--all'
+if (full) files.shift()
+assert(files.length, 'usage: node check_workloads.mjs [--all] benchmark.log ...')
+for (const file of files) {
+  const log = await readFile(file, 'utf8')
+  const data = readSummary(log)
+  const embedded = checkEmbedded(data)
+  let clients = 0
+  if (full || log.includes('=== E2E JSON SUMMARY ===')) {
+    const network = readSummary(log, 'E2E ')
+    clients = checkRows(network.e2e_benchmarks, 8).size
+    if (network.auto_spawned) {
+      assert.equal(network.managed_watermark_requested, data.wal_sync_durable_meta_per_commit)
+    }
+  }
+  if (full) {
+    assert.equal(embedded, 18)
+    assert.equal(clients, 8)
+  }
+  console.log(file, 'passed', embedded, 'embedded and', clients, 'end-to-end workloads')
+}
