@@ -43,7 +43,10 @@ function token(secret, role, sub) {
   return value + "." + createHmac("sha256", secret).update(value).digest("base64url");
 }
 
-async function run(dir, n) {
+const scopes = ["/p0000", "/$bucket/$id"];
+const seedVisits = (scope, n) => scope === scopes[0] ? 1 : n;
+
+async function run(dir, n, scope) {
   const socket = createServer();
   socket.listen(0, "127.0.0.1");
   await once(socket, "listening");
@@ -86,7 +89,7 @@ async function run(dir, n) {
       { name: "vectors", id: 42, kind: "vector", fields: ["emb"], dimensions: 16, m: 8,
         ef_construction: 32, metric: "cosine" },
     ]) {
-      const result = await send("/admin/index", JSON.stringify({ collection_pattern: "/p0000", ...definition }));
+      const result = await send("/admin/index", JSON.stringify({ collection_pattern: scope, ...definition }));
       assert.equal(result.id, definition.id);
       assert.equal(result.state, "ready");
     }
@@ -114,12 +117,30 @@ async function run(dir, n) {
     assert.equal(replay.replayed, true);
     assert.equal(replay.revision, rounds + warmup + 1);
     assert.equal((await reader.at(path(0)).get()).data.text, row(warmup + rounds).text);
-    assert.equal(before.search_partitions_total, n + warmup);
+    assert.equal(before.search_partitions_total, seedVisits(scope, n) + warmup);
     assert.equal(after.search_partitions_total - before.search_partitions_total, rounds);
     assert.equal(final.search_partitions_total, after.search_partitions_total);
     assert.equal(final.fulltext_catchup_errors_total, 0);
     assert.equal(final.vector_catchup_errors_total, 0);
-    return { partitions: n, visits: after.search_partitions_total - before.search_partitions_total,
+    // These checks run outside the timed loop. Read the last update by
+    // both indexes and, for a wildcard definition, an idle partition too.
+    const checked = [];
+    for (const bucket of new Set([0, seedVisits(scope, n) - 1])) {
+      const expected = row(bucket ? 0 : rounds + warmup);
+      const collection = reader.collection(path(bucket).split("/item")[0]);
+      const textHits = await collection.fulltext("text", expected.text).get();
+      const vectorHits = await collection.nearVector("emb", expected.emb, { metric: "cosine" }).get();
+      for (const hits of [textHits, vectorHits]) {
+        assert.deepEqual(hits.map(hit => hit.path), [path(bucket)]);
+        assert.equal(hits[0].payload.text, expected.text);
+        assert.deepEqual(hits[0].payload.emb, expected.emb);
+      }
+      checked.push(path(bucket));
+    }
+    return { partitions: n, scope, checked, before: before.search_partitions_total,
+      after: after.search_partitions_total, replay: final.search_partitions_total,
+      visits: after.search_partitions_total - before.search_partitions_total,
+      errors: [final.fulltext_catchup_errors_total, final.vector_catchup_errors_total],
       revision: replay.revision, us: summarize(samples), samples_us: samples };
   } finally {
     await reader.close().catch(() => {});
@@ -135,8 +156,16 @@ function verify(report, smoke) {
   assert.equal(report.rounds, smoke ? 16 : 256);
   assert.equal(report.warmup, smoke ? 4 : 32);
   assert.equal(report.request_bytes, size);
-  assert.deepEqual(report.runs.map(r => r.partitions), smoke ? [1, 65] : [1, 32, 256, 1024, 1024, 256, 32, 1]);
+  const expected = smoke ? [1, 65] : [1, 32, 256, 1024, 1024, 256, 32, 1];
+  assert.deepEqual(report.runs.map(r => [r.scope, r.partitions]),
+    scopes.flatMap(scope => expected.map(n => [scope, n])));
   for (const item of report.runs) {
+    const seeded = seedVisits(item.scope, item.partitions);
+    assert.deepEqual(item.checked, [...new Set([path(0), path(seeded - 1)])]);
+    assert.deepEqual(item.errors, [0, 0]);
+    assert.equal(item.before, seeded + report.warmup);
+    assert.equal(item.after - item.before, item.visits);
+    assert.equal(item.replay, item.after);
     assert.equal(item.samples_us.length, report.rounds);
     assert.equal(item.visits, report.rounds);
     assert.equal(item.revision, report.rounds + report.warmup + 1);
@@ -162,9 +191,9 @@ if (process.argv[2] === "--verify") {
     cpu: cpus()[0].model, platform: [platform(), arch(), release()], storage: storageInfo(join(root, "build")),
     transport: "loopback HTTP JSON, HS256, owner RLS", node: process.version,
     durability: platform() === "darwin" ? "F_FULLFSYNC" : "fdatasync", rounds, warmup, request_bytes: size, runs: [] };
-  for (const n of counts) {
+  for (const scope of scopes) for (const n of counts) {
     const dir = await mkdtemp(join(root, "build/index-load-"));
-    try { report.runs.push(await run(dir, n)); } finally { await rm(dir, { recursive: true, force: true }); }
+    try { report.runs.push(await run(dir, n, scope)); } finally { await rm(dir, { recursive: true, force: true }); }
   }
   assert.deepEqual(binaryInfo(bin, "hemefox", sourceId()), binary);
   verify(report, small);
