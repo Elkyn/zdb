@@ -234,6 +234,7 @@ pub const RlsEngine = struct {
         collection_path: Path,
         policy: ?*const CompiledPolicy = null,
         rule: ?*const CompiledRule = null,
+        effective_root: ?*const Expr = null,
         prefix_vars: [model.path.max_depth]PathVar = undefined,
         prefix_var_count: usize = 0,
         last_var_name: ?[]const u8 = null,
@@ -564,13 +565,16 @@ pub const RlsEngine = struct {
         const uses_last_var = if (raw_last_var) |vname| usesPathVar(&rule.root, vname) else false;
         prep.last_var_name = if (uses_last_var) raw_last_var else null;
 
-        prep.static_decision = evalStaticDecision(
+        switch (simplifyStaticDecision(
             &rule.root,
             auth,
             prep.prefix_vars[0..prep.prefix_var_count],
             prep.last_var_name,
             membership,
-        );
+        )) {
+            .const_bool => |v| prep.static_decision = v,
+            .residual => |node| prep.effective_root = node,
+        }
         return prep;
     }
 
@@ -591,13 +595,14 @@ pub const RlsEngine = struct {
             return decision;
         }
         const rule = prepared.rule orelse return false;
+        const eval_root = prepared.effective_root orelse &rule.root;
         if (prepared.last_var_name) |vname| {
             var vars_buf: [model.path.max_depth]PathVar = undefined;
             @memcpy(vars_buf[0..prepared.prefix_var_count], prepared.prefix_vars[0..prepared.prefix_var_count]);
             vars_buf[prepared.prefix_var_count] = .{ .name = vname, .value = record_path.basename() };
-            return rule.evaluate(auth, vars_buf[0 .. prepared.prefix_var_count + 1], record, null, membership);
+            return evalBool(eval_root, auth, vars_buf[0 .. prepared.prefix_var_count + 1], record, null, membership);
         }
-        return rule.evaluate(auth, prepared.prefix_vars[0..prepared.prefix_var_count], record, null, membership);
+        return evalBool(eval_root, auth, prepared.prefix_vars[0..prepared.prefix_var_count], record, null, membership);
     }
 
     pub fn canCreate(self: *const RlsEngine, path: Path, auth: AuthContext, new_record: ?Value, membership: ?MembershipLookup) bool {
@@ -1038,6 +1043,51 @@ fn evalStaticDecisionForPattern(
     };
 }
 
+const StaticSimplify = union(enum) {
+    const_bool: bool,
+    residual: *const Expr,
+};
+
+fn simplifyStaticDecision(
+    expr: *const Expr,
+    auth: AuthContext,
+    prefix_vars: []const PathVar,
+    last_var_name: ?[]const u8,
+    membership: ?MembershipLookup,
+) StaticSimplify {
+    if (!usesRecord(expr) and (last_var_name == null or !usesPathVar(expr, last_var_name.?))) {
+        return .{ .const_bool = evalBool(expr, auth, prefix_vars, null, null, membership) };
+    }
+    return switch (expr.*) {
+        .not => |inner| switch (simplifyStaticDecision(inner, auth, prefix_vars, last_var_name, membership)) {
+            .const_bool => |v| .{ .const_bool = !v },
+            .residual => .{ .residual = expr },
+        },
+        .binary => |b| switch (b.op) {
+            .and_op => blk: {
+                const l = simplifyStaticDecision(b.lhs, auth, prefix_vars, last_var_name, membership);
+                if (l == .const_bool and !l.const_bool) break :blk .{ .const_bool = false };
+                const r = simplifyStaticDecision(b.rhs, auth, prefix_vars, last_var_name, membership);
+                if (r == .const_bool and !r.const_bool) break :blk .{ .const_bool = false };
+                if (l == .const_bool and l.const_bool) break :blk r;
+                if (r == .const_bool and r.const_bool) break :blk l;
+                break :blk .{ .residual = expr };
+            },
+            .or_op => blk: {
+                const l = simplifyStaticDecision(b.lhs, auth, prefix_vars, last_var_name, membership);
+                if (l == .const_bool and l.const_bool) break :blk .{ .const_bool = true };
+                const r = simplifyStaticDecision(b.rhs, auth, prefix_vars, last_var_name, membership);
+                if (r == .const_bool and r.const_bool) break :blk .{ .const_bool = true };
+                if (l == .const_bool and !l.const_bool) break :blk r;
+                if (r == .const_bool and !r.const_bool) break :blk l;
+                break :blk .{ .residual = expr };
+            },
+            else => .{ .residual = expr },
+        },
+        else => .{ .residual = expr },
+    };
+}
+
 fn evalStaticDecision(
     expr: *const Expr,
     auth: AuthContext,
@@ -1045,31 +1095,9 @@ fn evalStaticDecision(
     last_var_name: ?[]const u8,
     membership: ?MembershipLookup,
 ) ?bool {
-    if (!usesRecord(expr) and (last_var_name == null or !usesPathVar(expr, last_var_name.?))) {
-        return evalBool(expr, auth, prefix_vars, null, null, membership);
-    }
-    return switch (expr.*) {
-        .not => |inner| if (evalStaticDecision(inner, auth, prefix_vars, last_var_name, membership)) |v| !v else null,
-        .binary => |b| switch (b.op) {
-            .and_op => blk: {
-                const l = evalStaticDecision(b.lhs, auth, prefix_vars, last_var_name, membership);
-                if (l == false) break :blk false;
-                const r = evalStaticDecision(b.rhs, auth, prefix_vars, last_var_name, membership);
-                if (r == false) break :blk false;
-                if (l == true and r == true) break :blk true;
-                break :blk null;
-            },
-            .or_op => blk: {
-                const l = evalStaticDecision(b.lhs, auth, prefix_vars, last_var_name, membership);
-                if (l == true) break :blk true;
-                const r = evalStaticDecision(b.rhs, auth, prefix_vars, last_var_name, membership);
-                if (r == true) break :blk true;
-                if (l == false and r == false) break :blk false;
-                break :blk null;
-            },
-            else => null,
-        },
-        else => null,
+    return switch (simplifyStaticDecision(expr, auth, prefix_vars, last_var_name, membership)) {
+        .const_bool => |v| v,
+        .residual => null,
     };
 }
 

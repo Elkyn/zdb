@@ -626,8 +626,55 @@ pub const Executor = struct {
         const max_arena_wasted_decodes: usize = 8;
 
         // Once-per-query RLS policy resolution (O(1) per-row fast path for direct children).
-        // CRITICAL SECURITY INVARIANT (Mode 5): NEVER reuse single-parent PreparedListPolicy
-        // across parents in a collectionGroup query — always evaluate full `engine.rls.canList`!
+        // For single-collection queries, prepare once for `plan.collection_path`.
+        // For collectionGroup queries (Mode 5), use a bounded per-parent fail-closed cache so
+        // each distinct parent collection resolves its own policy (and literal child overrides
+        // return `null` from `prepareListPolicy` and fall back to exact per-row `canList`).
+        const CgParentRlsCache = struct {
+            const max_entries = 16;
+            const max_parent_bytes = 256;
+            const Entry = struct {
+                parent_buf: [max_parent_bytes]u8 = undefined,
+                parent_len: usize = 0,
+                prep: ?security.RlsEngine.PreparedListPolicy = null,
+            };
+            entries: [max_entries]Entry = undefined,
+            len: usize = 0,
+
+            fn eval(
+                self: *@This(),
+                rls: *const security.RlsEngine,
+                a: security.AuthContext,
+                rec_path: Path,
+                rec_payload: model.Value,
+                membership: ?security.MembershipLookup,
+            ) bool {
+                const parent = rec_path.parent() orelse return rls.canList(rec_path, a, rec_payload, membership);
+                for (0..self.len) |i| {
+                    const ent = &self.entries[i];
+                    if (std.mem.eql(u8, ent.parent_buf[0..ent.parent_len], parent.bytes)) {
+                        if (ent.prep) |*p| {
+                            return rls.evalPreparedList(p, a, rec_path, rec_payload, membership);
+                        }
+                        return rls.canList(rec_path, a, rec_payload, membership);
+                    }
+                }
+                if (self.len < max_entries and parent.bytes.len <= max_parent_bytes) {
+                    const ent = &self.entries[self.len];
+                    @memcpy(ent.parent_buf[0..parent.bytes.len], parent.bytes);
+                    ent.parent_len = parent.bytes.len;
+                    const stable_parent = Path{ .bytes = ent.parent_buf[0..ent.parent_len] };
+                    ent.prep = rls.prepareListPolicy(stable_parent, a, membership);
+                    self.len += 1;
+                    if (ent.prep) |*p| {
+                        return rls.evalPreparedList(p, a, rec_path, rec_payload, membership);
+                    }
+                    return rls.canList(rec_path, a, rec_payload, membership);
+                }
+                return rls.canList(rec_path, a, rec_payload, membership);
+            }
+        };
+        var cg_rls_cache = CgParentRlsCache{};
         const prepared_rls: ?security.RlsEngine.PreparedListPolicy = if (plan.apply_rls_residual and auth != null and plan.collection_group == null)
             engine.rls.prepareListPolicy(plan.collection_path, auth.?, engine.membership)
         else
@@ -1318,6 +1365,8 @@ pub const Executor = struct {
                             if (rls_residual_active) {
                                 const allowed = if (prepared_rls) |*prep|
                                     engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
+                                else if (plan.collection_group != null)
+                                    cg_rls_cache.eval(engine.rls, auth.?, rec.path, rec.payload, engine.membership)
                                 else
                                     engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
                                 if (!allowed) {
@@ -1507,6 +1556,8 @@ pub const Executor = struct {
                         if (rls_residual_active) {
                             const allowed = if (prepared_rls) |*prep|
                                 engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
+                            else if (plan.collection_group != null)
+                                cg_rls_cache.eval(engine.rls, auth.?, rec.path, rec.payload, engine.membership)
                             else
                                 engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
                             if (!allowed) {

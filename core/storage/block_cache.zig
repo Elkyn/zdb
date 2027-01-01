@@ -241,6 +241,9 @@ const CacheShard = struct {
     used_bytes: usize = 0,
     max_bytes: usize = 0,
     protected_max_bytes: usize = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
 
     fn deinit(self: *CacheShard, allocator: Allocator) void {
         var it = self.map.valueIterator();
@@ -286,17 +289,16 @@ const CacheShard = struct {
 };
 
 /// Thread-safe sharded SLRU (Segmented LRU: Probationary + Protected) global SSTable block cache.
-/// Keyed by `(file_id, block_offset)` with atomic hit/miss/eviction/byte accounting and zero-UAF copies.
+/// Keyed by `(file_id, block_offset)` with per-shard hit/miss/eviction/byte accounting (zero global
+/// atomic cache-line contention across shards) and zero-UAF refcounted `PinnedBlock` handles.
 pub const BlockCache = struct {
     allocator: Allocator,
     max_bytes: usize,
     active_shards: usize,
-    shards: [num_shards]CacheShard,
+    shards: [num_shards]CacheShard align(std.atomic.cache_line),
 
-    hits: std.atomic.Value(u64) = .init(0),
-    misses: std.atomic.Value(u64) = .init(0),
-    evictions: std.atomic.Value(u64) = .init(0),
-    current_bytes: std.atomic.Value(usize) = .init(0),
+    // Used only when `max_bytes == 0` (cache disabled).
+    disabled_misses: std.atomic.Value(u64) = .init(0),
 
     pub fn init(allocator: Allocator, max_bytes: usize) BlockCache {
         const use_shards: usize = if (max_bytes >= multi_shard_min_bytes) num_shards else 1;
@@ -345,7 +347,6 @@ pub const BlockCache = struct {
             shard.deinit(self.allocator);
             shard.mutex.unlock();
         }
-        self.current_bytes.store(0, .monotonic);
     }
 
     inline fn shardIndex(self: *const BlockCache, key: BlockKey) usize {
@@ -369,7 +370,7 @@ pub const BlockCache = struct {
     /// Avoids per-read 8 KiB heap allocation and `memcpy` on hot SSTable reads.
     pub fn getPinned(self: *BlockCache, file_id: u64, block_offset: u64) ?PinnedBlock {
         if (self.max_bytes == 0) {
-            _ = self.misses.fetchAdd(1, .monotonic);
+            _ = self.disabled_misses.fetchAdd(1, .monotonic);
             return null;
         }
         const key = BlockKey{ .file_id = file_id, .block_offset = block_offset };
@@ -379,13 +380,13 @@ pub const BlockCache = struct {
         defer shard.mutex.unlock();
 
         const node = shard.map.get(key) orelse {
-            _ = self.misses.fetchAdd(1, .monotonic);
+            shard.misses += 1;
             return null;
         };
 
         node.retain();
         shard.promoteToProtected(node);
-        _ = self.hits.fetchAdd(1, .monotonic);
+        shard.hits += 1;
         return .{ .node = node, .allocator = self.allocator };
     }
 
@@ -448,7 +449,6 @@ pub const BlockCache = struct {
                     if (shard.map.put(self.allocator, key, node)) |_| {
                         shard.probationary.pushFront(node);
                         shard.used_bytes += owned_buf.len;
-                        _ = self.current_bytes.fetchAdd(owned_buf.len, .monotonic);
                         self.evictOverBudgetLocked(shard, &evicted);
                         result = .{ .node = node, .allocator = self.allocator };
                     } else |_| {
@@ -520,7 +520,6 @@ pub const BlockCache = struct {
 
                 shard.probationary.pushFront(node);
                 shard.used_bytes += owned_data.len;
-                _ = self.current_bytes.fetchAdd(owned_data.len, .monotonic);
                 self.evictOverBudgetLocked(shard, &evicted);
                 result = .{ .node = node, .allocator = self.allocator };
             }
@@ -580,11 +579,6 @@ pub const BlockCache = struct {
             evicted.append(self.allocator, existing);
 
             shard.used_bytes = shard.used_bytes - old_len + new_data.len;
-            if (new_data.len >= old_len) {
-                _ = self.current_bytes.fetchAdd(new_data.len - old_len, .monotonic);
-            } else {
-                _ = self.current_bytes.fetchSub(old_len - new_data.len, .monotonic);
-            }
             if (seg == .protected) {
                 while (shard.protected.bytes > shard.protected_max_bytes) {
                     const demoted = shard.protected.popBack() orelse break;
@@ -618,7 +612,6 @@ pub const BlockCache = struct {
 
         shard.probationary.pushFront(node);
         shard.used_bytes += dup.len;
-        _ = self.current_bytes.fetchAdd(dup.len, .monotonic);
 
         self.evictOverBudgetLocked(shard, &evicted);
     }
@@ -629,8 +622,7 @@ pub const BlockCache = struct {
             _ = shard.map.remove(victim.key);
             const vlen = victim.data.len;
             shard.used_bytes -= vlen;
-            _ = self.current_bytes.fetchSub(vlen, .monotonic);
-            _ = self.evictions.fetchAdd(1, .monotonic);
+            shard.evictions += 1;
             evicted.append(self.allocator, victim);
         }
     }
@@ -672,7 +664,6 @@ pub const BlockCache = struct {
                         shard.listFor(node.segment).remove(node);
                         const nlen = node.data.len;
                         shard.used_bytes -= nlen;
-                        _ = self.current_bytes.fetchSub(nlen, .monotonic);
                         evicted.append(self.allocator, node);
                     }
                 }
@@ -685,12 +676,25 @@ pub const BlockCache = struct {
         self.invalidateFiles(&.{file_id});
     }
 
-    pub fn stats(self: *const BlockCache) BlockCacheStats {
+    pub fn stats(self: *BlockCache) BlockCacheStats {
+        var hits: u64 = 0;
+        var misses: u64 = self.disabled_misses.load(.monotonic);
+        var evictions: u64 = 0;
+        var cur_bytes: usize = 0;
+        for (0..self.active_shards) |i| {
+            const shard = &self.shards[i];
+            shard.mutex.lock();
+            hits += shard.hits;
+            misses += shard.misses;
+            evictions += shard.evictions;
+            cur_bytes += shard.used_bytes;
+            shard.mutex.unlock();
+        }
         return .{
-            .hits = self.hits.load(.monotonic),
-            .misses = self.misses.load(.monotonic),
-            .evictions = self.evictions.load(.monotonic),
-            .current_bytes = self.current_bytes.load(.monotonic),
+            .hits = hits,
+            .misses = misses,
+            .evictions = evictions,
+            .current_bytes = cur_bytes,
             .max_bytes = self.max_bytes,
         };
     }
@@ -705,8 +709,8 @@ test "BlockCache SLRU hit/miss, protected promotion, scan-resistant eviction, in
 
     // Miss on empty cache
     try testing.expect(cache.get(testing.allocator, 1, 0) == null);
-    try testing.expectEqual(@as(u64, 0), cache.hits.load(.monotonic));
-    try testing.expectEqual(@as(u64, 1), cache.misses.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), cache.stats().hits);
+    try testing.expectEqual(@as(u64, 1), cache.stats().misses);
 
     const b1: [100]u8 = @splat('A');
     const b2: [100]u8 = @splat('B');
@@ -718,7 +722,7 @@ test "BlockCache SLRU hit/miss, protected promotion, scan-resistant eviction, in
     cache.put(1, 0, &b1);
     cache.put(1, 100, &b2);
     cache.put(2, 0, &b3);
-    try testing.expectEqual(@as(usize, 300), cache.current_bytes.load(.monotonic));
+    try testing.expectEqual(@as(usize, 300), cache.stats().current_bytes);
 
     // Read (1, 0) twice -> promotes (1, 0) into protected segment!
     {
@@ -726,7 +730,7 @@ test "BlockCache SLRU hit/miss, protected promotion, scan-resistant eviction, in
         defer testing.allocator.free(got);
         try testing.expectEqualSlices(u8, &b1, got);
     }
-    try testing.expectEqual(@as(u64, 1), cache.hits.load(.monotonic));
+    try testing.expectEqual(@as(u64, 1), cache.stats().hits);
 
     // Now flood with one-time scan blocks (b4, b5, b6) -> total would exceed 500 bytes.
     // Probationary blocks (1, 100), (2, 0) should be evicted BEFORE protected hot block (1, 0)!
@@ -734,8 +738,8 @@ test "BlockCache SLRU hit/miss, protected promotion, scan-resistant eviction, in
     cache.put(3, 100, &b5);
     cache.put(3, 200, &b6);
 
-    try testing.expect(cache.evictions.load(.monotonic) >= 1);
-    try testing.expect(cache.current_bytes.load(.monotonic) <= 500);
+    try testing.expect(cache.stats().evictions >= 1);
+    try testing.expect(cache.stats().current_bytes <= 500);
 
     // Hot protected block (1, 0) MUST still be cached (SLRU scan resistance!)
     {
@@ -748,9 +752,9 @@ test "BlockCache SLRU hit/miss, protected promotion, scan-resistant eviction, in
     try testing.expect(cache.get(testing.allocator, 1, 100) == null);
 
     // Invalidate file 3 -> removes all file 3 blocks while preserving file 1
-    const bytes_before_inv = cache.current_bytes.load(.monotonic);
+    const bytes_before_inv = cache.stats().current_bytes;
     cache.invalidateFile(3);
-    try testing.expect(cache.current_bytes.load(.monotonic) < bytes_before_inv);
+    try testing.expect(cache.stats().current_bytes < bytes_before_inv);
     try testing.expect(cache.get(testing.allocator, 3, 200) == null);
     {
         const still_there = cache.get(testing.allocator, 1, 0).?;
@@ -761,7 +765,7 @@ test "BlockCache SLRU hit/miss, protected promotion, scan-resistant eviction, in
     // Invalidate file 1 -> cache empty
     cache.invalidateFile(1);
     cache.invalidateFile(2);
-    try testing.expectEqual(@as(usize, 0), cache.current_bytes.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), cache.stats().current_bytes);
 }
 
 test "BlockCache multi-threaded sharded concurrent get/put/invalidate stress test" {
@@ -830,8 +834,8 @@ test "BlockCache hasBlock, invalidateFiles, and putOwnedSliceAndPin zero-copy sl
 
     // hasBlock does not mutate hits or misses
     try testing.expect(!cache.hasBlock(10, 0));
-    try testing.expectEqual(@as(u64, 0), cache.hits.load(.monotonic));
-    try testing.expectEqual(@as(u64, 0), cache.misses.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), cache.stats().hits);
+    try testing.expectEqual(@as(u64, 0), cache.stats().misses);
 
     // putOwnedSliceAndPin exposes exact [5..5+len] subslice while freeing whole owned_buf on release
     const raw = try testing.allocator.alloc(u8, 25);
@@ -844,14 +848,14 @@ test "BlockCache hasBlock, invalidateFiles, and putOwnedSliceAndPin zero-copy sl
     pinned.release();
 
     try testing.expect(cache.hasBlock(10, 128));
-    try testing.expectEqual(@as(u64, 0), cache.hits.load(.monotonic));
-    try testing.expectEqual(@as(u64, 0), cache.misses.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), cache.stats().hits);
+    try testing.expectEqual(@as(u64, 0), cache.stats().misses);
 
     // Re-read via getPinned returns the exact subslice
     const pinned2 = cache.getPinned(10, 128).?;
     try testing.expectEqualStrings("0123456789ABCDEF", pinned2.bytes());
     pinned2.release();
-    try testing.expectEqual(@as(u64, 1), cache.hits.load(.monotonic));
+    try testing.expectEqual(@as(u64, 1), cache.stats().hits);
 
     // invalidateFiles removes multiple file IDs in a single pass while keeping others intact
     cache.put(11, 0, "file-11");
