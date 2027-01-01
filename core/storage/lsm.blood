@@ -5668,8 +5668,11 @@ test "Storage background compaction reports one failed step to every waiting wri
                 }
             }
             let attempts = 0u64
-            while db.pending_capacity_waiters() < 2u64 && attempts < 3_000_000u64 {
+            let probe = std.sync.Channel.new<()>(1u64)
+            defer std.sync.Channel.release(move probe)
+            while db.pending_capacity_waiters() < 2u64 && attempts < 10_000u64 {
                 attempts = attempts + 1u64
+                let _ = probe.recv_timeout(1_000_000u64)
             }
             let both_waiting = db.pending_capacity_waiters() == 2u64
             clk.advance_ms(1000i64)
@@ -5745,11 +5748,14 @@ test "Storage background compaction wakes a stalled writer after a throttle time
             }
             let blocked = false
             let attempts = 0u64
-            while !blocked && attempts < 2_000_000u64 {
+            let probe = std.sync.Channel.new<()>(1u64)
+            defer std.sync.Channel.release(move probe)
+            while !blocked && attempts < 10_000u64 {
                 blocked = std.sync.Shared.with_mutex(db.bg_signal) { bs =>
                     !std.Vec.is_empty_linear(bs.bp_waiters) && !std.Vec.is_empty_linear(bs.bg_waiters)
                 }
                 attempts = attempts + 1u64
+                if !blocked { let _ = probe.recv_timeout(1_000_000u64) }
             }
             clk.advance_ms(1000i64)
             let result = completed.recv_timeout(3_000_000_000u64)
@@ -5795,12 +5801,11 @@ test "WAL engine ticket abort wakes a concurrent later sync and drain without pu
             .Ok(()) => {}
             .Err(.Full { item }) | .Err(.Closed { item }) => { first.abort(); item.abort(); assert false; return }
         }
-        let started = std.sync.Shared.new_atomic(false)
-        defer std.sync.Shared.release_atomic(move started)
+        let probe = std.sync.Channel.new<()>(1u64)
+        defer std.sync.Channel.release(move probe)
         scope {
             let writer = fork {
                 if move try { input.recv()? } is .Ok(t) {
-                    std.sync.Shared.with(started) { a => a.store(true, .Release) }
                     (try { t.sync()? }) is .Err(_)
                 } else { false }
             }
@@ -5813,16 +5818,21 @@ test "WAL engine ticket abort wakes a concurrent later sync and drain without pu
             }
             let waiting = false
             let probes = 0u64
-            while !waiting && probes < 2_000_000u64 {
-                waiting = atomic_load_bool(started) && std.sync.Shared.with_mutex(db.wal_pipeline_state) { ps =>
+            // Observe both queues before aborting. Yield between probes so
+            // parallel tests cannot exhaust a CPU-speed-dependent spin limit.
+            while !waiting && probes < 10_000u64 {
+                waiting = db.wal.has_pending_io_waiters() && std.sync.Shared.with_mutex(db.wal_pipeline_state) { ps =>
                     ps.inflight == 2u64 && !std.Vec.is_empty_linear(ps.waiters)
                 }
                 probes = probes + 1u64
+                if !waiting { let _ = probe.recv_timeout(1_000_000u64) }
             }
             first.abort()
             let saw_error = std.tasks.Task.join_ok(move writer)
             let saw_poison = std.tasks.Task.join_ok(move drain)
-            assert waiting && saw_error && saw_poison
+            assert waiting
+            assert saw_error
+            assert saw_poison
         }
         db.wait_for_wal_pipeline_quiesce()
         assert !db.is_wal_pipeline_active() && db.latest_seq() == 0u64
