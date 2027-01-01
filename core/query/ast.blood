@@ -350,16 +350,15 @@ pub fn query_hash(ast: zdb_core.codec.wire_payloads.QueryAst) -> u64 {
         }
     }
 
-    if ast.hybrid is .Some(_) || ast.fulltext_score {
+    if ast.fulltext_score && ast.hybrid is .None {
+        // A standalone score cursor carries raw BM25. Bind the page size and
+        // reject cursor tokens issued with a different scoring convention.
+        h.update_u8(0x4du8)
+        h.update_u32(ast.limit ?? 0u32)
+    }
+    if ast.hybrid is .Some(eff_hyb) {
         h.update_u8(0x0bu8)
         h.update_u8(if ast.fulltext_score { 1u8 } else { 0u8 })
-        let eff_hyb = match ast.hybrid {
-            .Some(hyb) => hyb,
-            .None => zdb_core.codec.wire_payloads.HybridRrfSpec {
-                bm25_only: true,
-                vector_weight: 0.0f32,
-            },
-        }
         let eff_lim = match ast.limit {
             .Some(l) => std.num.min(l, max_hybrid_k).to_u64(),
             .None => max_hybrid_k.to_u64(),

@@ -834,19 +834,14 @@ priv fn handle_query_req(
     } catch {
         _ => return encode_error_frame(req_id, .InvalidArgument, "invalid QueryReq payload")
     }
-    let qb = zdb_core.query.budgets.QueryBudget {
-        max_partitions: if decoded.ast.collection_group is .Some(_) {
+    let qb = zdb_core.query.budgets.QueryBudget.for_server(
+        if decoded.ast.collection_group is .Some(_) {
             zdb_core.query.budgets.default_collection_group_max_partitions
         } else {
             zdb_core.query.budgets.default_max_partitions
         },
-        max_scan_records: if rt.config.unindexed_scan_threshold > 0u32 {
-            rt.config.unindexed_scan_threshold.to_u64()
-        } else {
-            zdb_core.query.budgets.default_max_scan_records
-        },
-        allow_fallback_scan: rt.config.unindexed_scan_threshold > 0u32,
-    }
+        rt.config.unindexed_scan_threshold,
+    )
     if !decoded.exact_get {
         let vres: Result<(), zdb_core.query.planner.PlanError> = try {
             zdb_core.query.planner.Planner.validate_ast(decoded.ast, qb)?
@@ -964,6 +959,10 @@ priv fn handle_query_req(
                     .Err(.QueryTooExpensive) => {
                         rt.engine_lock.unlock_shared()
                         return encode_error_frame(req_id, .QueryTooExpensive, "included references budget exceeded")
+                    }
+                    .Err(.CorruptData) | .Err(.StorageFailure) => {
+                        rt.engine_lock.unlock_shared()
+                        return encode_error_frame(req_id, .InternalError, "included reference read failed")
                     }
                     .Ok(raw_refs) => {
                         for rr in raw_refs.view_of() {
@@ -1113,19 +1112,14 @@ priv fn handle_explain_req(
     } catch {
         _ => return encode_error_frame(req_id, .InvalidArgument, "malformed ExplainReq")
     }
-    let qb = zdb_core.query.budgets.QueryBudget {
-        max_partitions: if decoded.ast.collection_group is .Some(_) {
+    let qb = zdb_core.query.budgets.QueryBudget.for_server(
+        if decoded.ast.collection_group is .Some(_) {
             zdb_core.query.budgets.default_collection_group_max_partitions
         } else {
             zdb_core.query.budgets.default_max_partitions
         },
-        max_scan_records: if rt.config.unindexed_scan_threshold > 0u32 {
-            rt.config.unindexed_scan_threshold.to_u64()
-        } else {
-            zdb_core.query.budgets.default_max_scan_records
-        },
-        allow_fallback_scan: rt.config.unindexed_scan_threshold > 0u32,
-    }
+        rt.config.unindexed_scan_threshold,
+    )
     let vres: Result<(), zdb_core.query.planner.PlanError> = try {
         zdb_core.query.planner.Planner.validate_ast(decoded.ast, qb)?
         .Ok(())

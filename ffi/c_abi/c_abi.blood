@@ -1101,15 +1101,25 @@ pub fn execute_query_with_auth(
                 }
 
                 let wire_refs: Vec<zdb_core.codec.wire_payloads.RefResult> = if items.len() == 1u64 && dec.ast.include_refs.len() > 0u64 && (items[0].payload is .Object(_)) {
-                    let rr = zdb_core.query.ref_resolver.RefResolver.resolve_included_refs(
-                        eng.pe,
-                        items.view_of(),
-                        dec.ast.include_refs.view_of(),
-                        auth,
-                        .Some(snap.seq),
-                        zdb_core.query.ref_resolver.max_included_targets,
-                        zdb_core.query.ref_resolver.max_included_bytes,
-                    )
+                    let rr = try {
+                        zdb_core.query.ref_resolver.RefResolver.resolve_included_refs_checked(
+                            eng.pe,
+                            items.view_of(),
+                            dec.ast.include_refs.view_of(),
+                            auth,
+                            .Some(snap.seq),
+                            zdb_core.query.ref_resolver.max_included_targets,
+                            zdb_core.query.ref_resolver.max_included_bytes,
+                        )?
+                    } catch {
+                        err => {
+                            let code = if err is .QueryTooExpensive { zdb_core.model.record.ErrorCode.QueryTooExpensive } else { zdb_core.model.record.ErrorCode.InternalError }
+                            return FrameOutcome {
+                                status: code,
+                                frame: encode_err_frame(hdr.request_id, code, "included reference read failed", ""),
+                            }
+                        }
+                    }
                     let conv_res: Result<Vec<zdb_core.codec.wire_payloads.RefResult>, zdb_core.model.record.ErrorCode> = try {
                         convert_wire_refs(move rr)?
                     }

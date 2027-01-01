@@ -1420,6 +1420,51 @@ pub fn RlsEngine.is_collection_pattern_list_feasible(
     false
 }
 
+/// Only push constraints that hold for every possible row. A literal
+/// child or a nested policy can grant access independently of the wildcard
+/// selected at the collection. In that case defer to exact per-row rules.
+pub fn RlsEngine.extract_query_list_predicates(
+    engine: RlsEngine,
+    collection: zdb_core.model.path.Path,
+    auth: zdb_core.security.jwt.AuthContext,
+    membership: Option<MembershipLookup>,
+    shallow: bool,
+    depth: Option<u16>,
+) -> ListPlanConstraint {
+    let base = find_policy_index_for_list(engine, collection)
+    let selected_child = match base {
+        .Some(idx) => match_collection_prefix(engine.policies[idx].pattern, collection),
+        .None => false,
+    }
+    let level = collection.depth()
+    let levels = if shallow { 1u64 } else { match depth {
+        .Some(n) => n.to_u64(),
+        .None => zdb_core.model.path.max_depth,
+    } }
+    for i in 0u64..engine.policies.len() {
+        if base == .Some(i) { continue }
+        let p = engine.policies[i]
+        if !pattern_could_match_under(p.pattern, collection) { continue }
+        let .Some(parts) = split_pattern_segments(p.pattern) else { continue }
+        if parts.len() <= level { continue }
+        let last = parts[parts.len() - 1u64]
+        let wildcard = last == "*" || (last.len() > 0u64 && last.byte(0u64) == '$')
+        if parts.len() == level + 1u64 && wildcard && selected_child { continue }
+        if parts.len() > level + levels {
+            // Lists on a record with no exact policy may fall back to
+            // the wildcard policy of its immediate children.
+            if !wildcard || parts.len() != level + levels + 1u64 || (levels == 1u64 && selected_child) { continue }
+        }
+        let .Some(rule) = p.rule_for(.List) else { continue }
+        let vars = extract_path_vars(p.pattern, collection)
+        let fixed = eval_static_decision_for_pattern(rule.parsed.nodes.view_of(), rule.parsed.root, auth, vars.view_of(), membership)
+        if !(fixed is .Some(false)) {
+            return ListPlanConstraint { allowed: true, predicates: Vec.new(), has_residual: true }
+        }
+    }
+    engine.extract_list_predicates(collection, auth, membership)
+}
+
 /// Extracts planner-injectable predicates for `canList` against `collection_or_record_path`.
 pub fn RlsEngine.extract_list_predicates(
     engine: RlsEngine,

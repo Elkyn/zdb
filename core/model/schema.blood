@@ -225,7 +225,7 @@ pub fn FieldType.matches(ft: FieldType, val: zdb_core.model.value.Value) -> bool
         .Reference => val is .Reference(_),
         .Array => val is .Array(_),
         .Object => val is .Object(_),
-        .Geo => is_valid_geo_value(val),
+        .Geo => geo_coordinates(val) is .Some(_),
     }
 }
 
@@ -237,42 +237,23 @@ priv fn val_to_f64(v: zdb_core.model.value.Value) -> Option<f64> {
     }
 }
 
-priv fn is_valid_geo_value(val: zdb_core.model.value.Value) -> bool {
-    if !(val is .Object(_)) {
-        return false
+/// Shared validation and extraction for schema fields, spatial indexes
+/// and exact distance checks. Return latitude first for both representations.
+pub fn geo_coordinates(val: zdb_core.model.value.Value) -> Option<(f64, f64)> {
+    if !(val is .Object(_)) { return .None }
+    let (lat, lng): (f64, f64) = if val.get_field_view("lat") is .Some(a) {
+        let b = val.get_field_view("lng") ?? val.get_field_view("lon") ?? { return .None }
+        (val_to_f64(a) ?? { return .None }, val_to_f64(b) ?? { return .None })
+    } else {
+        let .Some(.String(kind)) = val.get_field_view("type") else { return .None }
+        if kind != "Point" { return .None }
+        let .Some(.Array(coords)) = val.get_field_view("coordinates") else { return .None }
+        if coords.len() < 2u64 { return .None }
+        (val_to_f64(coords[1]) ?? { return .None }, val_to_f64(coords[0]) ?? { return .None })
     }
-    let lat_v = val.get_field("lat")
-    if !(lat_v is .Absent) {
-        let a = val.get_field("lng")
-        let lng_v = if !(a is .Absent) { a } else { val.get_field("lon") }
-        let lat = match val_to_f64(lat_v) {
-            .Some(x) => x,
-            .None => return false,
-        }
-        let lng = match val_to_f64(lng_v) {
-            .Some(x) => x,
-            .None => return false,
-        }
-        return std.f64.is_finite(lat) && std.f64.is_finite(lng) &&
-            lat >= -90.0 && lat <= 90.0 && lng >= -180.0 && lng <= 180.0
-    }
-    let type_v = val.get_field("type")
-    if type_v is .String(ts) && ts == "Point" {
-        let coords_v = val.get_field("coordinates")
-        if coords_v is .Array(coords) && coords.len() >= 2 {
-            let lng = match val_to_f64(coords[0]) {
-                .Some(x) => x,
-                .None => return false,
-            }
-            let lat = match val_to_f64(coords[1]) {
-                .Some(x) => x,
-                .None => return false,
-            }
-            return std.f64.is_finite(lat) && std.f64.is_finite(lng) &&
-                lat >= -90.0 && lat <= 90.0 && lng >= -180.0 && lng <= 180.0
-        }
-    }
-    false
+    if !std.f64.is_finite(lat) || !std.f64.is_finite(lng) || lat < -90.0 || lat > 90.0 ||
+        lng < -180.0 || lng > 180.0 { return .None }
+    .Some((lat, lng))
 }
 
 @derive(Eq, Show)

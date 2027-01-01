@@ -24,7 +24,7 @@ Strings, bytes and reference paths compare lexicographically by byte. Arrays com
 
 ### Missing fields
 
-Stored objects omit `absent`. A patch with that marker removes the field. A patch with `null` stores a null. Only `exists` tests presence. Other field comparisons, including `!=` and `not_in`, return false for a missing field.
+Stored objects omit `absent`. A patch with that marker removes the field. A patch with `null` stores a null. Only `exists` tests presence. Other field comparisons, including `!=` and `not_in`, return false for a missing field. The range operators `<`, `<=`, `>` and `>=` also skip explicit nulls.
 
 | Document | `age == null` | `age != 18` | `exists(age, false)` |
 | --- | --- | --- | --- |
@@ -33,7 +33,7 @@ Stored objects omit `absent`. A patch with that marker removes the field. A patc
 | `{"age":18}` | false | false | false |
 | `{"age":20}` | false | true | false |
 
-Scalar and composite indexes are sparse. A document that lacks an indexed field has no entry for that index. To query `exists(age, false)`, use another indexed predicate or enable a bounded primary scan.
+Scalar and composite indexes are sparse. A document that lacks an indexed field has no entry for that index. Each branch of a query must establish the presence of every field in the chosen index. For example, an index on `(owner, priority)` cannot list all posts by owner because it would omit posts without a priority. To query `exists(age, false)`, use another indexed predicate or enable a bounded primary scan.
 
 ## Paths and partitioning
 
@@ -52,7 +52,7 @@ A live record carries its path, partition ID, revision, generation and object pa
 | Operation | Result |
 | --- | --- |
 | `set` | Replaces a record or assigns a field. Missing intermediate objects can be created. Descending through a scalar fails with `TYPE_MISMATCH`. |
-| `patch` | Replaces the supplied top-level fields of a live record. Missing and deleted records reject the operation. |
+| `patch` | Recursively merges object fields into a live record. Arrays and scalars replace their old values. Omitted fields stay unchanged. Missing and deleted records reject the operation. |
 | `increment` | Adds to a number, starting at zero for an absent field. Integer overflow returns `NUMERIC_OVERFLOW`. A mixed numeric operation uses floating point. |
 | `compareAndSet` | Requires the expected revision and generation. The pair `(0, 0)` requests creation. A mismatch returns `CAS_CONFLICT`. |
 | `delete` | At a record boundary, writes a tombstone. At a subpath, removes the field and keeps the record generation. |
@@ -93,9 +93,11 @@ Collection-group scans check whether a policy could grant access in the requeste
 
 The server runs a query on one engine. A collection-group scan visits partitions in sequence. It pins one MVCC snapshot for discovery, rows and included references. The embedded `ScatterGatherExecutor` can instead target several engines. Each target reads its own snapshot. If the merged page includes references, the executor keeps those snapshots pinned until it resolves the references. A cross-engine response carries partition revisions. There is no global transaction timestamp.
 
-Each page starts a new read. Keep the complete cursor, query and principal together. Epoch and policy changes can invalidate a cursor. Revisions are local to a partition. A merged cursor stores the snapshot revision of the partition that returned its last row. Only that partition checks the revision against its retention floor. All partitions resume strictly after the same sort tuple and path. Concurrent edits can move a row across that position.
+Supply disjoint targets to `execute_targets`. The executor rejects overlapping prefixes of the same storage partition and directory. Independent stores must have disjoint document paths. The executor cannot check for copies in other engines without scanning those engines. Counts and aggregates add the per-target results. They assume that each document belongs to exactly one target.
 
-Explicit sort fields take priority. Ties break by ascending path. With no sort fields, ordinary results use path order, near and vector queries use increasing distance, and text and hybrid queries use decreasing score. The executor returns near distances even with a field order.
+Each page starts a new read. Keep the complete cursor, query and principal together. Epoch and policy changes can invalidate a cursor. Revisions are local to a partition. A merged cursor stores the snapshot revision of the partition that returned its last row. Only that partition checks the revision against its retention floor. All partitions resume strictly after the same sort tuple and path. Concurrent edits can move a row across that position. With multiple Raft groups or repeated partition names the cursor fingerprint includes the producing target. A route change or a change to an embedded store’s directory or prefix can invalidate it. Restart the query if the cursor no longer matches.
+
+Explicit sort fields take priority. A document must contain each named sort field. Explicit nulls qualify. Ties break by ascending path. With no sort fields, ordinary results use path order, near and vector queries use increasing distance, and text and hybrid queries use decreasing score. The executor returns near distances even with a field order.
 
 An ordered scan can stop after one extra match. Unordered scalar and geographic scans keep a heap of up to `limit + 1` rows per target. The merge retains per-target pages and reads their sorted heads. Ranked searches also retain bounded candidate lists, paths, sort values and scores. Large documents, large sort fields and many partitions can increase memory use.
 
@@ -103,7 +105,7 @@ For a caller under RLS, an empty result reports `snapshot_revision = 0`. This in
 
 ### Work limits
 
-The server defaults below apply when no stricter scan threshold is configured. The embedded `QueryBudget` defaults to one partition. Server collection-group queries allow up to 32. A count or aggregate over a collection group retains the collection group's total scan limit.
+The server defaults below apply when no scan threshold is configured. An explicit `max_scan_records` applies to all three modes, including zero. For an aggregate the smaller of that limit and `max_agg_scan_records` applies. The embedded `QueryBudget` defaults to one partition. Server collection-group queries allow up to 32. A count or aggregate over a collection group retains the collection group's total scan limit.
 
 | Query | Authorized rows per partition | Authorized rows per request | Denials per logical branch | Denials per request |
 | --- | ---: | ---: | ---: | ---: |
@@ -121,11 +123,11 @@ In parallel mode the embedded scatter-gather executor can run four ordinary or g
 
 Choose a page size that leaves room for lookahead across every partition. For example, 16 partitions with at least 1,001 matches each can require 16,016 authorized reads for a page of 1,000. A page of 999 fits the default 16,000 total for ordered scans when every candidate matches. Residual filters or a different sort order can require more work.
 
-A query can contain 64 filters, 16 order fields, 16 OR groups, 16 includes and 64 projections with 4,096 projection bytes. Expansion defaults to at most 32 branches. `include_refs` resolves one level with limits of 256 distinct canonical targets and 4 MiB cumulative decoded bytes. Missing, noncanonical and unauthorized targets appear as missing.
+A query can contain 64 filters, 16 order fields, 16 OR groups, 16 includes and 64 projections with 4,096 projection bytes. Expansion defaults to at most 32 branches. `include_refs` resolves one level. Each distinct input path costs one of 256 slots, including aliases and references to records already on the page. Repeated paths cost one slot in total. The executor allows up to 4 MiB of estimated decoded records across all targets. A missing, deleted, noncanonical or unauthorized target appears as missing. A reference to a row already on the page also appears as missing on the wire. The embedded resolver marks it `CycleSkipped`. Storage and decoding failures fail the query.
 
 ### Indexes and filters
 
-Only ready indexes participate in planning. Scalar, composite, array, geo, full-text and vector definitions serve different predicates. A collection-group index uses a pattern such as `**/comments/$id` and `collection_group: true`. Production queries without a necessary index return `INDEX_REQUIRED` with a suggested definition. A configured fallback threshold permits bounded primary scans.
+Only ready indexes participate in planning. Scalar, composite, array, geo, full-text and vector definitions serve different predicates. A collection-group index uses a pattern such as `**/comments/$id` and `collection_group: true`. Production queries without a necessary index return `INDEX_REQUIRED` with a suggested definition. A positive `--unindexed-scan-threshold` permits fallback and sets the authorized scan limit per partition. A fallback that needs another authorized row returns `INDEX_REQUIRED`. Independent request and denial limits still apply. A zero threshold disables fallback.
 
 - `starts_with` accepts a UTF-8 string prefix. Compatible ordered indexes narrow the scan to that prefix.
 - `array_contains_any` matches at least one common element. An empty candidate list matches nothing. Multiple matching index entries produce one document.
@@ -144,19 +146,25 @@ By default the executor allows 1,000 distinct groups, with a hard ceiling of 4,0
 
 ### Full-text, vector and hybrid search
 
-Full-text filtering has a 4096-byte text limit, a 256-byte field-name limit and a cap of 64 unique query tokens. The analyzer considers up to 256 query tokens before deduplication and retains up to 128 bytes per token. Documents contribute at most 4,096 tokens. For authenticated requests the engine computes BM25 statistics on permitted matching candidates. Indexed queries enforce a default limit of 16,384 raw candidates before field checks, authorization and pagination, including trusted queries, counts and aggregates. The index limits traversal to 1,000,000 posting comparisons and 65,536 candidates. Exceeding a limit fails the query instead of returning a partial page or total.
+Full-text filtering has a 4,096-byte text limit, a 256-byte field-name limit and a cap of 64 unique query tokens. The analyzer considers up to 256 query tokens before deduplication and retains up to 128 bytes per token. Each document contributes at most 4,096 tokens to an index. A field query applies that limit to the requested field. If a broader index filled its token allowance, the executor also checks the field in the original record. These additional candidates count toward the same limits. For authenticated requests the engine computes BM25 statistics on permitted matching candidates. Indexed queries enforce a default limit of 16,384 raw candidates before field checks, authorization and pagination, including trusted queries, counts and aggregates. The index limits traversal to 1,000,000 posting comparisons and 65,536 candidates. The smaller authorized-row limit still applies after policy checks. Exceeding either limit fails the query.
+
+A standalone `fulltext_score` request returns BM25 scores. Scores, ordering and the page cursor use the same units. An explicit `hybrid` request uses reciprocal rank fusion, including a BM25-only hybrid request.
 
 Full-text, vector and hybrid search require a concrete collection. The embedded scatter-gather API can apply such a query to a collection on each target. Scores are local to each target. These search modes cannot be combined with `collection_group`.
 
-Vector indexes support up to 4,096 dimensions. Search is exact through 256 active vectors. Larger indexes use approximate HNSW. The default graph degree parameter is 16 and the construction search width is 100. Increasing either raises indexing work. Graph search returns at most 1,000 neighbors and caps its search width at 1,024. Distance ties use path order.
+Vector indexes support up to 4,096 dimensions. Search is exact through 256 active vectors. Larger indexes use approximate HNSW. The default graph degree parameter is 16 and the construction search width is 100. Increasing either raises indexing work. Graph search returns at most 1,000 neighbors and caps its search width at 1,024. Distance ties use path order. The index must match the field, dimensions and distance metric. Cosine queries require a nonzero norm. A vector count or explicit field sort scans matching primary records at the pinned snapshot. The plan reports `primary_scan` when a suitable index exists and `fallback_scan` for a permitted unindexed scan. The scan must fit the work limits even when only one row is requested.
+
+Distance-ranked index pages cover a candidate window. `has_more` describes that window. A final page cannot certify the absence of more distant rows outside the 1,000-neighbor window. Use a count to get the number of matching rows within the scan budget.
 
 Full-text and vector indexes keep a current image per partition. When an embedded reader pins an older snapshot and an index advances, the executor can return `QueryError.IndexError`. Retry the whole query with a fresh snapshot. A single query never substitutes a newer candidate list for the pinned revision.
 
-Hybrid search ranks each leg starting at 1 after authorization. Each leg contributes `weight / (rrf_k + rank)` for a document in that leg. The final score is the sum of its contributions. The default `rrf_k` is 60. BM25 defaults to `k1 = 1.2` and `b = 0.75`. A strict RLS hybrid response omits the raw BM25 score. Candidate limits and approximate vector search can affect recall.
+Hybrid search ranks each leg starting at 1 after authorization. Each leg contributes `weight / (rrf_k + rank)` for a document in that leg. The final score is the sum of its contributions. The default `rrf_k` is 60. BM25 defaults to `k1 = 1.2` and `b = 0.75`. A strict RLS hybrid response omits the raw BM25 score. The executor reads and authorizes a shared candidate once for both legs. It counts a reused index hit against the duplicate allowance.
+
+Each leg keeps its top `k` matches. By default `k` is four times the page size, with a minimum of 64 and maximum of 1,000. `bm25_k` and `vector_k` can set the two window sizes explicitly. A final hybrid page exhausts the union of those windows. Increasing the page size or a window can change ranks, so start with a fresh cursor after changing either.
 
 ### Geographic search
 
-A point uses latitude and longitude in degrees. GeoJSON `Point` coordinates use longitude first. The index maps points to a 64-bit Hilbert key. Box coverings may include extra cells, so the executor checks the exact box or great-circle distance after authorization. The distance calculation uses a spherical radius of 6,371,000 metres.
+A point uses latitude and longitude in degrees. The object forms `{"lat":48.86,"lng":2.34}` and `{"lat":48.86,"lon":2.34}` are equivalent. GeoJSON `Point` coordinates use longitude first. The index maps points to a 64-bit Hilbert key. Box coverings may include extra cells, so the executor checks the exact box or great-circle distance after authorization. The distance calculation uses a spherical radius of 6,371,000 metres.
 
 A radius query defaults to a maximum of 200,000 metres, with a hard cap of 20,015,086 metres. Covering uses at most 32 intervals per branch and 64 across the plan. A box whose west longitude exceeds its east longitude crosses the antimeridian. Near queries sort by increasing distance unless an order is supplied.
 

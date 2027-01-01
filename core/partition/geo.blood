@@ -45,36 +45,9 @@ priv fn deg_to_rad(deg: f64) -> f64 {
     deg * (std.f64.PI / 180.0)
 }
 
-priv fn extract_number_f64(v: zdb_core.model.value.Value) -> Option<f64> {
-    match v {
-        .Int64(n) => .Some(n.to_f64()),
-        .Float64(f) => if std.f64.is_finite(f) { .Some(f) } else { .None },
-        _ => .None,
-    }
-}
-
 pub fn extract_geo_point(val: zdb_core.model.value.Value) -> Option<GeoPoint> {
-    match val {
-        .Object(_) => {}
-        _ => return .None,
-    }
-    let lat_val = val.get_field("lat")
-    let lng_val = val.get_field("lng")
-    let lat = match extract_number_f64(lat_val) {
-        .Some(v) => v,
-        .None => return .None,
-    }
-    let lng = match extract_number_f64(lng_val) {
-        .Some(v) => v,
-        .None => return .None,
-    }
-    if lat < -90.0 || lat > 90.0 {
-        return .None
-    }
-    if lng < -180.0 || lng > 180.0 {
-        return .None
-    }
-    .Some(GeoPoint { lat: lat, lng: lng })
+    let (lat, lng) = zdb_core.model.schema.geo_coordinates(val) ?? { return .None }
+    .Some(GeoPoint { lat, lng })
 }
 
 pub fn quantize_lat_lng(lat: f64, lng: f64) -> (u32, u32) fails { GeoError } {
@@ -584,6 +557,20 @@ test "partition_geo_hilbert_haversine_near_covering" {
     bad_fields.push(zdb_core.model.value.Field { key: "lat", value: .Float64(95.0) })
     bad_fields.push(zdb_core.model.value.Field { key: "lng", value: .Float64(0.0) })
     assert extract_geo_point(.Object(move bad_fields)) is .None
+
+    for name in ["Point", "Polygon"] {
+        let shape = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "type", value: .String(name.clone()) },
+            zdb_core.model.value.Field { key: "coordinates", value: .Array([
+                zdb_core.model.value.Value.Float64(-122.0), .Int64(38), .Int64(90),
+            ].to_vec()) },
+        ])?
+        let parsed = extract_geo_point(shape)
+        if name == "Point" {
+            let .Some(point) = parsed else { assert false; return }
+            assert point.lat == 38.0 && point.lng == -122.0
+        } else { assert parsed is .None }
+    }
 }
 
 test "Hilbert quadrant orientation agrees with the independent point decoder at every depth" {

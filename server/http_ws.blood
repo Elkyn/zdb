@@ -980,6 +980,7 @@ pub layer PartitionRealtimeHostLayer(
             max_results: budget.max_results.to_u32(),
             max_scan_records: if allow_fb { budget.unindexed_scan_threshold } else { budget.max_scan_records },
             allow_fallback_scan: allow_fb,
+            unindexed_scan_threshold: budget.unindexed_scan_threshold,
         }
         let qres: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {
             .Ok(zdb_core.query.executor.Executor.execute(pe, eff_ast, auth_ctx, qbudget)?)

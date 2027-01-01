@@ -399,6 +399,9 @@ priv struct ScopedInverted {
     docs: Vec<DocEntry>,
     free_slots: Vec<u32>,
     postings: std.Map<str, PostingList>,
+    // A narrower field search can see tokens beyond the shared prefix.
+    // Keep just those doc IDs for a bounded recheck against their records.
+    saturated: PostingList = PostingList {},
     active_docs: u64,
     total_tokens: u64,
 }
@@ -419,6 +422,7 @@ priv fn ScopedInverted.clear(mut inv: ScopedInverted) {
     inv.docs.clear()
     inv.free_slots.clear()
     inv.postings.clear()
+    inv.saturated = PostingList {}
     inv.active_docs = 0u64
     inv.total_tokens = 0u64
 }
@@ -429,6 +433,7 @@ priv fn remove_doc_from_postings(
     old_terms: [TermTf],
     old_len: u32,
 ) {
+    if old_len.to_u64() >= max_tokens_per_doc { inv.saturated.erase(doc_id) }
     for tt in old_terms {
         let opt_idx: Option<u64> = try {
             Option.Some(inv.postings.index_of_str(tt.term)?)
@@ -520,6 +525,9 @@ priv fn ScopedInverted.upsert_doc(
 
     // Commit postings & doc slot together
     stage_terms_into_postings(mut inv, doc_id, stats.terms.view_of())
+    if stats.doc_len.to_u64() >= max_tokens_per_doc {
+        inv.saturated.add(PostingEntry { doc_id, tf: 1u32 })
+    }
     inv.active_docs = inv.active_docs + 1u64
     inv.total_tokens = inv.total_tokens + stats.doc_len.to_u64()
     inv.doc_ids.insert(path.bytes.clone(), doc_id)
@@ -575,8 +583,10 @@ priv fn ScopedInverted.search_bm25(
     candidate_limit: u64 = max_search_candidates,
     score_hits: bool = true,
     comparison_limit: u64 = max_search_comparisons,
+    include_saturated: bool = false,
 ) -> Vec<Bm25Hit> fails { FulltextError } {
     if terms.len == 0u64 || inv.active_docs == 0u64 { return Vec.new() }
+    let check_tail = include_saturated && inv.saturated.rows.len() > 0u64
     let avgdl = inv.total_tokens.to_f64() / inv.active_docs.to_f64()
     let comparisons = std.num.min(comparison_limit, max_search_comparisons)
     let cap = std.num.min(candidate_limit, max_search_candidates)
@@ -588,35 +598,36 @@ priv fn ScopedInverted.search_bm25(
             .Some(list) => list.rows.len(),
             .None => 0u64,
         }
-        if df == 0u64 && match_mode == .AllTerms { return Vec.new() }
+        if df == 0u64 && match_mode == .AllTerms && !check_tail { return Vec.new() }
         if df < smallest { smallest = df; rare = ti }
         idfs.push(if score_hits { bm25_idf(df, inv.active_docs) } else { 0.0 })
     }
     let scores: Vec<ScoredId> = Vec.new()
     if match_mode == .AllTerms || terms.len == 1u64 {
-        let .Some(seed) = inv.postings.get_view_str(terms[rare]) else { return Vec.new() }
-        for row in seed.rows.view_of() {
-            charge_comparison(mut comparisons)?
-            let doc = inv.docs[row.doc_id.to_u64()]
-            if doc.deleted { continue }
-            let score = 0.0
-            let matched = true
-            for ti in 0u64..terms.len {
-                let tf = if ti == rare {
-                    row.tf
-                } else {
-                    charge_comparison(mut comparisons)?
-                    let .Some(other) = inv.postings.get_view_str(terms[ti]) else { return Vec.new() }
-                    let .Some(slot) = other.slot(row.doc_id) else { matched = false; break }
-                    other.rows[slot].tf
+        if inv.postings.get_view_str(terms[rare]) is .Some(seed) {
+            for row in seed.rows.view_of() {
+                charge_comparison(mut comparisons)?
+                let doc = inv.docs[row.doc_id.to_u64()]
+                if doc.deleted || (check_tail && doc.doc_len.to_u64() >= max_tokens_per_doc) { continue }
+                let score = 0.0
+                let matched = true
+                for ti in 0u64..terms.len {
+                    let tf = if ti == rare {
+                        row.tf
+                    } else {
+                        charge_comparison(mut comparisons)?
+                        let .Some(other) = inv.postings.get_view_str(terms[ti]) else { return Vec.new() }
+                        let .Some(slot) = other.slot(row.doc_id) else { matched = false; break }
+                        other.rows[slot].tf
+                    }
+                    if score_hits {
+                        score = score + compute_bm25_term(tf.to_u64(), idfs[ti], doc.doc_len.to_u64(), avgdl, k1, b)
+                    }
                 }
-                if score_hits {
-                    score = score + compute_bm25_term(tf.to_u64(), idfs[ti], doc.doc_len.to_u64(), avgdl, k1, b)
+                if matched {
+                    if scores.len() >= cap { fail FulltextError.BudgetExceeded }
+                    scores.push(ScoredId { id: row.doc_id, score })
                 }
-            }
-            if matched {
-                if scores.len() >= cap { fail FulltextError.BudgetExceeded }
-                scores.push(ScoredId { id: row.doc_id, score })
             }
         }
     } else {
@@ -626,7 +637,7 @@ priv fn ScopedInverted.search_bm25(
             for row in list.rows.view_of() {
                 charge_comparison(mut comparisons)?
                 let doc = inv.docs[row.doc_id.to_u64()]
-                if doc.deleted { continue }
+                if doc.deleted || (check_tail && doc.doc_len.to_u64() >= max_tokens_per_doc) { continue }
                 let contribution = if score_hits {
                     compute_bm25_term(row.tf.to_u64(), idfs[ti], doc.doc_len.to_u64(), avgdl, k1, b)
                 } else { 0.0 }
@@ -638,6 +649,13 @@ priv fn ScopedInverted.search_bm25(
                     scores.push(ScoredId { id: row.doc_id, score: contribution })
                 }
             }
+        }
+    }
+    if check_tail {
+        for row in inv.saturated.rows.view_of() {
+            charge_comparison(mut comparisons)?
+            if scores.len() >= cap { fail FulltextError.BudgetExceeded }
+            scores.push(ScoredId { id: row.doc_id, score: 0.0 })
         }
     }
     if score_hits && scores.len() > 1u64 {
@@ -1312,6 +1330,8 @@ pub fn FulltextIndex.search_bm25(
     expected_revision: Option<u64> = .None,
     candidate_limit: u64 = max_search_candidates,
     score_hits: bool = true,
+    // Candidate mode only. The caller must filter and score the selected field.
+    include_saturated: bool = false,
 ) -> Vec<Bm25Hit> fails { FulltextError } {
     let terms = tokenize_query_unique(query_text)?
     if terms.len() == 0u64 {
@@ -1336,11 +1356,11 @@ pub fn FulltextIndex.search_bm25(
             if !st.initialized || st.indexed_revision != rev { fail FulltextError.IndexNotFound }
         }
         match index_id_opt {
-            .None => ScopedInverted.search_bm25(st.global, terms.view_of(), match_mode, k1, b, limit, candidate_limit, score_hits)?,
+            .None => ScopedInverted.search_bm25(st.global, terms.view_of(), match_mode, k1, b, limit, candidate_limit, score_hits, max_search_comparisons, include_saturated)?,
             .Some(iid) => {
                 match st.per_index.get_view(iid) {
                     .None => Vec.new(),
-                    .Some(inv) => ScopedInverted.search_bm25(inv, terms.view_of(), match_mode, k1, b, limit, candidate_limit, score_hits)?,
+                    .Some(inv) => ScopedInverted.search_bm25(inv, terms.view_of(), match_mode, k1, b, limit, candidate_limit, score_hits, max_search_comparisons, include_saturated)?,
                 }
             }
         }

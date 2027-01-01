@@ -576,11 +576,11 @@ priv fn effective_hybrid_spec(ast: zdb_core.codec.wire_payloads.QueryAst) -> Opt
         }
         return .Some(hyb)
     }
-    if ast.fulltext_score {
-        return .Some(zdb_core.codec.wire_payloads.HybridRrfSpec {
-            bm25_only: true,
-            vector_weight: 0.0f32,
-        })
+    // Returning a BM25 score leaves the ranking, candidate set and cursor
+    // in BM25 units. Reciprocal rank fusion is an explicit query mode.
+    if ast.fulltext_score && (ast.fulltext is .None || ast.vector is .Some(_) ||
+       ast.count_only || ast.aggregate is .Some(_)) {
+        fail PlanError.InvalidQueryAst
     }
     .None
 }
@@ -714,6 +714,10 @@ pub fn Planner.validate_ast(
             if !std.f32.is_finite(qv) {
                 fail PlanError.InvalidQueryAst
             }
+        }
+        if vec.metric == .Cosine {
+            let magnitude = zdb_core.partition.vector_index.dot_simd(vec.values.view_of(), vec.values.view_of())
+            if magnitude <= 0.0f32 || !std.f32.is_finite(magnitude) { fail PlanError.InvalidQueryAst }
         }
         if vec.max_distance is .Some(md) {
             if !std.f32.is_finite(md) || md < 0.0f32 {
@@ -1293,7 +1297,6 @@ priv fn compute_index_eq_and_range_for_fields(
     filters: [zdb_core.codec.wire_codec.QueryFilter],
     order_by: [zdb_core.codec.wire_codec.QueryOrderBy],
     is_collection_group: bool,
-    require_all_non_absent: bool,
 ) -> Option<(ScanRange, u32)> fails { PlanError } {
     if def.kind != .Scalar && def.kind != .Composite && def.kind != .ArrayContains {
         return Option.None
@@ -1316,13 +1319,10 @@ priv fn compute_index_eq_and_range_for_fields(
         return Option.None
     }
 
-    // Sparse-index completeness for aggregate / count_only (and collection_group allow_presence)
-    if require_all_non_absent {
-        for idx_f in def.fields.view_of() {
-            if !is_field_guaranteed_non_absent(filters, idx_f.name) {
-                return Option.None
-            }
-        }
+    // Every component must be present on every matching row, including
+    // unused trailing fields. Check each union branch independently.
+    for idx_f in def.fields.view_of() {
+        if !is_field_guaranteed_non_absent(filters, idx_f.name) { return Option.None }
     }
 
     // ArrayContains index: only usable on single field with ArrayContains predicate
@@ -1751,12 +1751,6 @@ priv fn expand_or_branches(
         }
         branches = move next
     }
-    if branches.len() <= 1u64 && !has_in && or_groups.len() == 0u64 {
-        // Flattened single conjunction (e.g. AndNodes only)
-        if branches.len() == 1u64 {
-            return Option.Some(move branches)
-        }
-    }
     Option.Some(move branches)
 }
 
@@ -1864,6 +1858,12 @@ pub fn Planner.plan_with_indexes(
     )?
 }
 
+priv fn matches_vector(idx: OwnedIndexMeta, query: zdb_core.codec.wire_payloads.VectorQuery) -> bool {
+    idx.kind == .Vector && idx.fields.len() == 1u64 &&
+        idx.fields[0].name == query.field && idx.vector_dims == query.values.len().to_u32() &&
+        idx.vector_metric == query.metric
+}
+
 priv fn match_fulltext_index_for_query(idx: OwnedIndexMeta, field_opt: Option<str>) -> bool {
     if idx.kind != .Fulltext {
         return false
@@ -1961,8 +1961,18 @@ pub fn Planner.plan_with_indexes_in_partition(
     // Copy base AST slices
     let user_filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(ast.filters.len())
     for f in ast.filters.view_of() { user_filters.push(f.clone()) }
-    let eff_filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(ast.filters.len())
-    for f in ast.filters.view_of() { eff_filters.push(f.clone()) }
+    // Explicit sort fields select rows containing those fields. Use the
+    // same predicate for primary scans, ranked queries and every OR branch.
+    // Aggregate planning hints are not user sort fields.
+    for ob in ast.order_by.view_of() {
+        if ob.field != "__path__" && !is_field_guaranteed_non_absent(user_filters.view_of(), ob.field) {
+            user_filters.push(zdb_core.codec.wire_codec.QueryFilter {
+                field: ob.field.clone(), op: .Exists, value: .Boolean(true),
+            })
+        }
+    }
+    let eff_filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(user_filters.len())
+    for f in user_filters.view_of() { eff_filters.push(f.clone()) }
     let rls_pushed: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new()
     let rls_residual = false
 
@@ -2023,7 +2033,7 @@ pub fn Planner.plan_with_indexes_in_partition(
             }
             rls_residual = true
         } else {
-            let constraint = rls.extract_list_predicates(ast.collection_path, ctx, membership)
+            let constraint = rls.extract_query_list_predicates(ast.collection_path, ctx, membership, ast.shallow, ast.depth)
             if !constraint.allowed {
                 return PlanOutcome.Ok(PhysicalPlan {
                     kind: .ShortCircuitDenied,
@@ -2072,6 +2082,40 @@ pub fn Planner.plan_with_indexes_in_partition(
     }
 
     // Filter candidate READY indexes matching collection pattern (or collection_group)
+    // Apply one branch limit before selecting an access path. A predicate
+    // with no possible matches needs no index, ranking or candidate scan.
+    let expanded = expand_or_branches(eff_filters.view_of(), ast.filter_tree, base_or_grps.view_of(), budget.max_or_branches)?
+    if expanded is .Some(branches) {
+        if branches.len() == 0u64 {
+            return PlanOutcome.Ok(PhysicalPlan {
+                kind: .OrUnion,
+                partition_id: partition_id,
+                collection_path: ast.collection_path.clone(),
+                collection_prefix: col_prefix,
+                filters: move eff_filters,
+                filter_tree: match ast.filter_tree { .Some(v) => .Some(zdb_core.query.ast.clone_filter_node(v)), .None => .None },
+                or_groups: move base_or_grps,
+                collection_group: match ast.collection_group { .Some(v) => .Some(v.clone()), .None => .None },
+                aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
+                order_by: move obs,
+                limit: ast.limit,
+                effective_limit: eff_limit,
+                shallow: ast.shallow,
+                depth: ast.depth,
+                projection: move proj,
+                count_only: ast.count_only,
+                include_refs: move irefs,
+                page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
+                query_hash: qhash,
+                primary_range: .Some(move primary_range),
+                rls_pushed_predicates: move rls_pushed,
+                rls_residual_needed: rls_residual,
+                explain_only: budget.explain_only,
+                estimated_cost: 1u64,
+                budget: budget.duplicate(),
+            })
+        }
+    }
     let is_cg = ast.collection_group is .Some(_)
     let ready_indexes: Vec<OwnedIndexMeta> = Vec.new()
     match ast.collection_group {
@@ -2095,7 +2139,7 @@ pub fn Planner.plan_with_indexes_in_partition(
 
     let allow_fb = budget.allow_fallback_scan || budget.unindexed_scan_threshold > 0u64
 
-    // 2. Hybrid RRF (Fulltext + Vector, or bm25_only / fulltext_score)
+    // 2. Explicit reciprocal rank fusion
     if effective_hybrid_spec(ast)? is .Some(hyb) {
         let ft_q = match ast.fulltext {
             .Some(v) => v.clone(),
@@ -2121,7 +2165,7 @@ pub fn Planner.plan_with_indexes_in_partition(
         if !hyb.bm25_only {
             if ast.vector is .Some(vq) {
                 for idx in ready_indexes.view_of() {
-                    if idx.kind == .Vector && idx.fields.len() >= 1u64 && idx.fields[0].name == vq.field && idx.vector_dims == vq.values.len().to_u32() {
+                    if matches_vector(idx, vq) {
                         matched_vec = Option.Some(idx.duplicate())
                         break
                     }
@@ -2195,7 +2239,7 @@ pub fn Planner.plan_with_indexes_in_partition(
     if ast.vector is .Some(vq) {
         let matched_vec: Option<OwnedIndexMeta> = .None
         for idx in ready_indexes.view_of() {
-            if idx.kind == .Vector && idx.fields.len() >= 1u64 && idx.fields[0].name == vq.field && idx.vector_dims == vq.values.len().to_u32() {
+            if matches_vector(idx, vq) {
                 matched_vec = Option.Some(idx.duplicate())
                 break
             }
@@ -2204,9 +2248,12 @@ pub fn Planner.plan_with_indexes_in_partition(
             return PlanOutcome.Rejected(PlanFailure {
                 code: .IndexRequired,
                 message: "Vector query requires a ready Vector index",
-                suggested_indexes: [build_vector_suggested_index(ast.collection_path, vq)],
+                suggested_indexes: [with_boundary_pattern(build_vector_suggested_index(ast.collection_path, vq), boundaries, ast.collection_path)],
             })
         }
+        // Counts and field order require every matching vector. The
+        // nearest-neighbor window cannot prove either result is complete.
+        let exact = ast.count_only || obs.len() > 0u64
         let used_fb = matched_vec is .None
         let suggs: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = if used_fb {
             [with_boundary_pattern(build_vector_suggested_index(ast.collection_path, vq), boundaries, ast.collection_path)]
@@ -2214,7 +2261,7 @@ pub fn Planner.plan_with_indexes_in_partition(
             Vec.new()
         }
         return PlanOutcome.Ok(PhysicalPlan {
-            kind: if used_fb { .FallbackScan } else { .IndexVector },
+            kind: if used_fb { .FallbackScan } else if exact { .PrimaryScan } else { .IndexVector },
             partition_id: partition_id,
             collection_path: ast.collection_path.clone(),
             collection_prefix: col_prefix,
@@ -2234,12 +2281,12 @@ pub fn Planner.plan_with_indexes_in_partition(
             page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
             query_hash: qhash,
             primary_range: .Some(move primary_range),
-            vector_index: move matched_vec,
+            vector_index: if exact { .None } else { move matched_vec },
             rls_pushed_predicates: move rls_pushed,
             rls_residual_needed: rls_residual,
             used_fallback: used_fb,
             explain_only: budget.explain_only,
-            estimated_cost: if used_fb { 1000u64 } else { 50u64 },
+            estimated_cost: if used_fb || exact { 1000u64 } else { 50u64 },
             suggested_indexes: move suggs,
             budget: budget.duplicate(),
         })
@@ -2305,39 +2352,7 @@ pub fn Planner.plan_with_indexes_in_partition(
 
     // 5. Geo Query (single-collection or collection_group, with OR/IN/FilterTree expansion)
     if ast.geo is .Some(gq) {
-        let geo_branches: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = if expand_or_branches(
-            eff_filters.view_of(), ast.filter_tree, base_or_grps.view_of(), budget.max_or_branches,
-        )? is .Some(branches) {
-            if branches.len() == 0u64 {
-                return PlanOutcome.Ok(PhysicalPlan {
-                    kind: .OrUnion,
-                    partition_id: partition_id,
-                    collection_path: ast.collection_path.clone(),
-                    collection_prefix: col_prefix,
-                    filters: move user_filters,
-                    filter_tree: match ast.filter_tree { .Some(v) => .Some(zdb_core.query.ast.clone_filter_node(v)), .None => .None },
-                    or_groups: move base_or_grps,
-                    geo: .Some(gq.clone()),
-                    collection_group: match ast.collection_group { .Some(v) => .Some(v.clone()), .None => .None },
-                    aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
-                    order_by: move obs,
-                    limit: ast.limit,
-                    effective_limit: eff_limit,
-                    shallow: ast.shallow,
-                    depth: ast.depth,
-                    projection: move proj,
-                    count_only: ast.count_only,
-                    include_refs: move irefs,
-                    page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
-                    query_hash: qhash,
-                    primary_range: .Some(move primary_range),
-                    rls_pushed_predicates: move rls_pushed,
-                    rls_residual_needed: rls_residual,
-                    explain_only: budget.explain_only,
-                    estimated_cost: 1u64,
-                    budget: budget.duplicate(),
-                })
-            }
+        let geo_branches: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = if move expanded is .Some(branches) {
             branches
         } else {
             let single_br: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(eff_filters.len())
@@ -2531,47 +2546,15 @@ pub fn Planner.plan_with_indexes_in_partition(
         })
     }
 
-    let require_non_absent_base = ast.aggregate is .Some(_) || ast.count_only
-
     // 6. OR / IN / FilterTree Union Expansion
-    if expand_or_branches(eff_filters.view_of(), ast.filter_tree, base_or_grps.view_of(), budget.max_or_branches)? is .Some(branches) {
-        if branches.len() == 0u64 {
-            return PlanOutcome.Ok(PhysicalPlan {
-                kind: .OrUnion,
-                partition_id: partition_id,
-                collection_path: ast.collection_path.clone(),
-                collection_prefix: col_prefix,
-                filters: move eff_filters,
-                filter_tree: match ast.filter_tree { .Some(v) => .Some(zdb_core.query.ast.clone_filter_node(v)), .None => .None },
-                or_groups: move base_or_grps,
-                collection_group: match ast.collection_group { .Some(v) => .Some(v.clone()), .None => .None },
-                aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
-                order_by: move obs,
-                limit: ast.limit,
-                effective_limit: eff_limit,
-                shallow: ast.shallow,
-                depth: ast.depth,
-                projection: move proj,
-                count_only: ast.count_only,
-                include_refs: move irefs,
-                page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
-                query_hash: qhash,
-                primary_range: .Some(move primary_range),
-                rls_pushed_predicates: move rls_pushed,
-                rls_residual_needed: rls_residual,
-                explain_only: budget.explain_only,
-                estimated_cost: 1u64,
-                budget: budget.duplicate(),
-            })
-        }
+    if move expanded is .Some(branches) {
         let branch_plans: Vec<OrBranchPlan> = Vec.with_capacity(branches.len())
         let all_indexed = for br in branches.view_of() {
             let best_idx: Option<OwnedIndexMeta> = .None
             let best_range: Option<ScanRange> = .None
             let best_score: u32 = 0u32
-            let req_na = require_non_absent_base || (is_cg && can_use_cg_presence_index(br.view_of(), obs.view_of()))
             for idx in ready_indexes.view_of() {
-                if compute_index_eq_and_range_for_fields(partition_id, idx, br.view_of(), [], is_cg, req_na)? is .Some(pair) {
+                if compute_index_eq_and_range_for_fields(partition_id, idx, br.view_of(), [], is_cg)? is .Some(pair) {
                     if pair.1 > best_score {
                         best_score = pair.1
                         best_range = Option.Some(move pair.0)
@@ -2716,10 +2699,8 @@ pub fn Planner.plan_with_indexes_in_partition(
     let best_score: u32 = 0u32
 
     if needs_secondary {
-        let allow_cg_presence = is_cg && can_use_cg_presence_index(eff_filters.view_of(), agg_order_hints.view_of())
-        let req_na = require_non_absent_base || allow_cg_presence
         for idx in ready_indexes.view_of() {
-            if compute_index_eq_and_range_for_fields(partition_id, idx, eff_filters.view_of(), agg_order_hints.view_of(), is_cg, req_na)? is .Some(pair) {
+            if compute_index_eq_and_range_for_fields(partition_id, idx, eff_filters.view_of(), agg_order_hints.view_of(), is_cg)? is .Some(pair) {
                 let better = if pair.1 > best_score {
                     true
                 } else if pair.1 == best_score && best_idx is .Some(cur) {

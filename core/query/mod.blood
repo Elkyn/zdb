@@ -99,8 +99,8 @@ pub fn resolve_included_refs(
     base_records: [zdb_core.model.record.RecordEnvelope],
     include_refs: [str],
     auth: Option<zdb_core.security.jwt.AuthContext>,
-) -> Vec<zdb_core.query.ref_resolver.RefResult> needs { zdb_core.io.storage_io.StorageIo } {
-    zdb_core.query.ref_resolver.RefResolver.resolve_included_refs(
+) -> Vec<zdb_core.query.ref_resolver.RefResult> needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.ref_resolver.RefError } {
+    zdb_core.query.ref_resolver.RefResolver.resolve_included_refs_checked(
         pe,
         base_records,
         include_refs,
@@ -108,7 +108,7 @@ pub fn resolve_included_refs(
         .None,
         max_included_targets,
         max_included_bytes,
-    )
+    )?
 }
 
 // ============================================================================

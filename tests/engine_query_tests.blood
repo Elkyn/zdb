@@ -1586,6 +1586,7 @@ test "query: OR predicates and Fulltext queries enforce RLS before LIMIT" {
         let lsm = zdb_core.storage.lsm.LsmEngine.open("w2_or_ft_rls", zdb_core.storage.lsm.LsmConfig {})?
         defer lsm.close()
         let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        boundaries.add_rule(r#"/orgs/$orgId/posts/$postId/comments/$commentId"#, "orgId", false, .None, 0u32)?
         let schemas = zdb_core.model.schema.SchemaRegistry.new()
         let tracker = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
         defer tracker.close()
@@ -1639,6 +1640,18 @@ test "query: OR predicates and Fulltext queries enforce RLS before LIMIT" {
             collection_pattern: r#"/orgs/$orgId/posts/$postId"#,
             kind: .Fulltext,
             fields: Vec.new(),
+            state: .Ready,
+        })?
+
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 4u32,
+            name: "posts_owner_title",
+            collection_pattern: r#"/orgs/$orgId/posts/$postId"#,
+            kind: .Composite,
+            fields: [
+                zdb_core.model.schema.IndexField { name: "owner", direction: .Asc },
+                zdb_core.model.schema.IndexField { name: "title", direction: .Asc },
+            ].to_vec(),
             state: .Ready,
         })?
 
@@ -1758,6 +1771,50 @@ test "query: OR predicates and Fulltext queries enforce RLS before LIMIT" {
         }, .Some(eve), zdb_core.query.budgets.QueryBudget {})?)
         assert ft_eve.explain.kind == .ShortCircuitDenied
         assert ft_eve.records.len() == 0u64
+
+        // A denied list cannot distinguish journal retention windows.
+        let one = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+            limit: .Some(1u32), shallow: true,
+        }
+        let qb = zdb_core.query.budgets.QueryBudget {}
+        let first = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, one, .None, qb)?)
+        assert first.has_more
+        one.page_cursor = move first.page_cursor
+        let floor = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut floor, "acme", 5u64)
+        let _ = pe.lsm.apply_write_batch(floor, true)?
+        assert (try { zdb_core.query.executor.Executor.execute(pe, one, .None, qb)? }) is .Err(.CursorExpired)
+        let denied = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, one, .Some(make_auth("eve", sv)), qb)?)
+        assert denied.explain.kind == .ShortCircuitDenied && denied.explain.snapshot_revision == 0u64
+        assert denied.explain.records_scanned == 0u64 && denied.records.len() == 0u64
+
+        // A literal grant can override both a wildcard denial and an
+        // owner predicate. Per-row evaluation must still omit its siblings.
+        pe.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: "/orgs/acme/posts/p0", can_list: .Some("true"),
+        })?
+        pe.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: "/orgs/acme/posts/p3", can_list: .Some("false"),
+        })?
+        pe.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/acme/posts/$post/comments/$comment"#, can_list: .Some("true"),
+        })?
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c", mutation_id: "reply", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/comments/first")?,
+            payload: zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "text", value: .String("reply") }])?,
+        }, .None)?
+        one.page_cursor = .None
+        one.limit = .Some(8u32)
+        let shallow_eve = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, one, .Some(make_auth("eve", sv)), qb)?)
+        assert shallow_eve.records.len() == 1u64 && shallow_eve.records[0].path.bytes == "/orgs/acme/posts/p0"
+        let shallow_alice = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, one, .Some(make_auth("alice", sv)), qb)?)
+        assert shallow_alice.records.len() == 3u64 && shallow_alice.records[0].path.bytes == "/orgs/acme/posts/p0"
+        one.shallow = false
+        let deep = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, one, .Some(make_auth("eve", sv)), qb)?)
+        assert deep.records.len() == 2u64 && deep.records[1].path.bytes == "/orgs/acme/posts/p1/comments/first"
+
     }
 }
 
@@ -2130,21 +2187,28 @@ test "query: composite index prefix orderBy with PageCursor does not skip tie-br
         let alice = make_auth("alice", 1u64)
         let q1 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, zdb_core.codec.wire_payloads.QueryAst {
             collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
-            filters: [zdb_core.codec.wire_codec.QueryFilter { field: "a", op: .Eq, value: .Int64(1) }].to_vec(),
+            filters: [
+                zdb_core.codec.wire_codec.QueryFilter { field: "a", op: .Eq, value: .Int64(1) },
+                zdb_core.codec.wire_codec.QueryFilter { field: "b", op: .Exists, value: .Boolean(true) },
+            ].to_vec(),
             order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "a", direction: .Asc }].to_vec(),
             limit: .Some(1u32),
         }, .Some(alice.clone()), zdb_core.query.budgets.QueryBudget {})?)
-        assert q1.records.len() == 1u64
+        assert q1.explain.kind == .CompositeScan
+        assert q1.records.len() == 1u64 && q1.records[0].path.bytes == "/orgs/acme/posts/p1"
         assert q1.page_cursor is .Some(_)
 
         let q2 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, zdb_core.codec.wire_payloads.QueryAst {
             collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
-            filters: [zdb_core.codec.wire_codec.QueryFilter { field: "a", op: .Eq, value: .Int64(1) }].to_vec(),
+            filters: [
+                zdb_core.codec.wire_codec.QueryFilter { field: "a", op: .Eq, value: .Int64(1) },
+                zdb_core.codec.wire_codec.QueryFilter { field: "b", op: .Exists, value: .Boolean(true) },
+            ].to_vec(),
             order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "a", direction: .Asc }].to_vec(),
             limit: .Some(1u32),
             page_cursor: .Some(clone_page_cursor(q1.page_cursor.get()?)),
         }, .Some(alice), zdb_core.query.budgets.QueryBudget {})?)
-        assert q2.records.len() == 1u64
+        assert q2.records.len() == 1u64 && q2.records[0].path.bytes == "/orgs/acme/posts/p2"
     }
 }
 
@@ -3114,10 +3178,21 @@ test "query.mode4: Geo / Spatial search (nearGeo Haversine, withinBox anti-merid
 
         let pi: u64 = 0u64
         while pi < 6u64 {
-            let loc = zdb_core.model.value.build_canonical_object([
-                zdb_core.model.value.Field { key: "lat", value: .Float64(p_lats[pi]) },
-                zdb_core.model.value.Field { key: "lng", value: .Float64(p_lngs[pi]) },
-            ])?
+            // Exercise the same coordinate formats through index maintenance,
+            // exact distance filtering, authorization and antimeridian boxes.
+            let loc = if pi == 0u64 || pi == 4u64 {
+                zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "type", value: .String("Point") },
+                    zdb_core.model.value.Field { key: "coordinates", value: .Array([
+                        zdb_core.model.value.Value.Float64(p_lngs[pi]), .Float64(p_lats[pi]),
+                    ].to_vec()) },
+                ])?
+            } else {
+                zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "lat", value: .Float64(p_lats[pi]) },
+                    zdb_core.model.value.Field { key: if pi == 1u64 || pi == 5u64 { "lon" } else { "lng" }, value: .Float64(p_lngs[pi]) },
+                ])?
+            }
             let doc = zdb_core.model.value.build_canonical_object([
                 zdb_core.model.value.Field { key: "category", value: .String(p_cats[pi].clone()) },
                 zdb_core.model.value.Field { key: "location", value: move loc },
@@ -4446,6 +4521,32 @@ test "query.audit: field-scoped BM25 on all-fields fulltext index, dev bm25_only
 
         let alice = make_auth("alice", 1u64)
 
+        // HNSW candidates from one metric cannot answer another metric.
+        for hybrid in [false, true] {
+            let mismatch = zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+                vector: .Some(zdb_core.codec.wire_payloads.VectorQuery { field: "emb", values: [1.0f32, 0.0f32].to_vec(), metric: .L2 }),
+            }
+            if hybrid {
+                mismatch.fulltext = .Some(zdb_core.codec.wire_payloads.FulltextQuery { text: "zig" })
+                mismatch.hybrid = .Some(zdb_core.codec.wire_payloads.HybridRrfSpec { rrf_k: 60u32, bm25_weight: 1.0f32, vector_weight: 1.0f32 })
+            }
+            let prod = unwrap_q_rej(zdb_core.query.executor.Executor.execute(pe, mismatch, .None, zdb_core.query.budgets.QueryBudget {})?)
+            assert prod.code == .IndexRequired
+            let fallback = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, mismatch, .None, zdb_core.query.budgets.QueryBudget { allow_fallback_scan: true })?)
+            assert fallback.explain.used_fallback && fallback.records.len() > 0u64
+            mismatch.filters = [zdb_core.codec.wire_codec.QueryFilter {
+                field: "color", op: .In, value: .Array(Vec.new()),
+            }].to_vec()
+            let empty = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, mismatch, .Some(alice.clone()), zdb_core.query.budgets.QueryBudget {})?)
+            assert empty.records.len() == 0u64 && empty.explain.records_scanned == 0u64 && empty.explain.snapshot_revision == 0u64
+            mismatch.vector = .None
+            mismatch.hybrid = .None
+            mismatch.fulltext = .Some(zdb_core.codec.wire_payloads.FulltextQuery { text: "zig" })
+            let no_text = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, mismatch, .None, zdb_core.query.budgets.QueryBudget {})?)
+            assert no_text.records.len() == 0u64 && no_text.explain.records_scanned == 0u64
+        }
+
         // 1. Field-scoped BM25 on all-fields fulltext index returns only title matches (7, excludes p6)
         let auths: [Option<zdb_core.security.jwt.AuthContext>; 2] = [.None, .Some(alice)]
         for auth_opt in auths {
@@ -4562,6 +4663,53 @@ test "query.audit: field-scoped BM25 on all-fields fulltext index, dev bm25_only
             assert totals.count == 2u64
             assert (try { zdb_core.query.executor.Executor.execute(pe, query, auth, small)? }) is .Err(.QueryTooExpensive)
         }
+
+        // A shared all-fields prefix can end before the first title token.
+        // An AnyTerm match in both the prefix and title costs a single slot.
+        let prefix = std.bytes.Bytes.new()
+        for _ in 0u64..zdb_core.partition.fulltext.max_tokens_per_doc { prefix.push_str("acorn ") }
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c", mutation_id: "sharedprefix", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/posts/tail")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "body", value: .String(prefix.into_str_lossy()) },
+                zdb_core.model.value.Field { key: "title", value: .String("acorn pine") },
+            ])?,
+        }, .None)?
+        let one = zdb_core.query.budgets.QueryBudget { max_bm25_rls_candidates: 1u64 }
+        for auth in auths {
+            for mode in [zdb_core.codec.wire_payloads.FulltextMatchMode.AllTerms, .AnyTerm] {
+                let query = zdb_core.codec.wire_payloads.QueryAst {
+                    collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+                    fulltext: .Some(zdb_core.codec.wire_payloads.FulltextQuery { field: .Some("title"), text: "pine acorn", match_mode: mode }),
+                    fulltext_score: true, limit: .Some(1u32),
+                }
+                let scoped = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, auth, one)?)
+                assert scoped.records.len() == 1u64 && !scoped.has_more
+                assert scoped.records[0].path.bytes == "/orgs/acme/posts/tail"
+                assert scoped.fulltext_scores.len() == 1u64 && scoped.fulltext_scores[0] > 0.0
+                query.fulltext_score = false
+                query.limit = .None
+                query.count_only = true
+                assert unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, auth, one)?).count == 1u64
+                query.fulltext = .Some(zdb_core.codec.wire_payloads.FulltextQuery { text: "pine" })
+                assert unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, auth, one)?).count == 0u64
+            }
+        }
+        for j in 0u64..2u64 {
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c", mutation_id: "short${j}", op: .Set,
+                path: zdb_core.model.path.Path.parse(if j == 0u64 { "/orgs/acme/posts/tail" } else { "/orgs/acme/posts/short" })?,
+                payload: zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "title", value: .String(if j == 0u64 { "gone" } else { "pine" }) },
+                ])?,
+            }, .None)?
+        }
+        let replaced = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+            fulltext: .Some(zdb_core.codec.wire_payloads.FulltextQuery { field: .Some("title"), text: "pine" }),
+        }, auths[1], one)?)
+        assert replaced.records.len() == 1u64 && replaced.records[0].path.bytes == "/orgs/acme/posts/short"
 
         // Ranking favors acme, but the requested order favors west.
         for org in ["acme", "west"] {
@@ -5159,6 +5307,27 @@ test "query.tour2: cg exists(false) presence index + cursor seek, cg range empty
                 count_only: true,
             }, .None, zdb_core.query.budgets.QueryBudget { allow_fallback_scan: true })?)
             assert cnt_dev.count == 2u64
+            for use_or in [false, true] {
+                let query = zdb_core.codec.wire_payloads.QueryAst {
+                    collection_path: zdb_core.model.path.Path.parse("/orgs/orgA/posts")?,
+                    limit: .Some(1u32),
+                }
+                let open = zdb_core.codec.wire_codec.QueryFilter { field: "status", op: .Eq, value: .String("open") }
+                if use_or {
+                    query.or_groups = [[open].to_vec(), [zdb_core.codec.wire_codec.QueryFilter {
+                        field: "status", op: .Eq, value: .String("closed"),
+                    }].to_vec()].to_vec()
+                } else { query.filters = [open].to_vec() }
+                let rejected = unwrap_q_rej(zdb_core.query.executor.Executor.execute(pe, query, .None, zdb_core.query.budgets.QueryBudget {})?)
+                assert rejected.code == .IndexRequired
+                for page in 1u64..3u64 {
+                    let batch = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, .None,
+                        zdb_core.query.budgets.QueryBudget { allow_fallback_scan: true })?)
+                    assert batch.records.len() == 1u64 && batch.records[0].path.bytes == "/orgs/orgA/posts/sp${page}"
+                    assert batch.has_more == (page == 1u64)
+                    query.page_cursor = move batch.page_cursor
+                }
+            }
         }
 
         // 6. Zero-config auto_boundary scoped collection_group collapses to 1 partition!
@@ -5542,5 +5711,96 @@ priv fn assert_complete_pages(
         }
         if i + 1u64 == expected { assert cursor is .None } else { assert cursor is .Some(_) }
         ast.page_cursor = move cursor
+    }
+}
+
+test "query: exact vector counts and field order beyond the neighbor window, hybrid overlap and budgets" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(51943u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let db = zdb_core.storage.lsm.LsmEngine.open("count_vectors", zdb_core.storage.lsm.LsmConfig {})?
+        defer db.close()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/docs/$id"#, can_get: .Some("record.owner == auth.uid"),
+            can_list: .Some("record.owner == auth.uid"),
+        })?
+        let members: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let versions: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            db, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            move rls, members, versions, zdb_core.model.record.RecordConfig {},
+        )
+        if move members is .Some(m) { m.close() }
+        if move versions is .Some(t) { t.close() }
+        defer pe.close()
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 531u32, name: "docs_location", collection_pattern: "/docs",
+            kind: .Vector, fields: [zdb_core.model.schema.IndexField { name: "embedding", direction: .Asc }].to_vec(),
+            vector_metric: .L2, vector_dims: 2u32, vector_m: 8u16, vector_ef_construction: 32u16, state: .Ready,
+        })?
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 532u32, name: "docs_text", collection_pattern: "/docs",
+            kind: .Fulltext, fields: [zdb_core.model.schema.IndexField { name: "text", direction: .Asc }].to_vec(),
+            state: .Ready,
+        })?
+        let visible = 0u64
+        for n in 0u64..1106u64 {
+            let denied = n % 23u64 == 0u64
+            if !denied { visible = visible + 1u64 }
+            let doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "embedding", value: .Array([zdb_core.model.value.Value.Int64(n.to_i64()), .Int64(1)].to_vec()) },
+                zdb_core.model.value.Field { key: "ordinal", value: .Int64(n.to_i64()) },
+                zdb_core.model.value.Field { key: "owner", value: .String(if denied { "bob" } else { "alice" }) },
+                zdb_core.model.value.Field { key: "text", value: .String(if n % 5u64 == 0u64 { "copper" } else { "tin" }) },
+            ])?
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "bulk", mutation_id: "insert${n}", op: .Set,
+                path: zdb_core.model.path.Path.parse("/docs/r${n}")?, payload: move doc,
+            }, .None)?
+        }
+        let auth = make_auth("alice")
+        let standard = zdb_core.query.budgets.QueryBudget {}
+        let limited = zdb_core.query.budgets.QueryBudget { max_scan_records: 1000u64 }
+        let wider = zdb_core.query.budgets.QueryBudget { max_scan_records: 1200u64 }
+        let query = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/docs")?,
+            vector: .Some(zdb_core.codec.wire_payloads.VectorQuery {
+                field: "embedding", values: [0.0f32, 1.0f32].to_vec(), metric: .L2,
+            }),
+            count_only: true,
+        }
+        let counted = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, .Some(auth.clone()), standard)?)
+        assert counted.count == visible && counted.count > 1000u64 && counted.records.len() == 0u64
+        assert counted.explain.kind == .PrimaryScan && counted.explain.rls_filtered == 1106u64 - visible
+        assert (try { zdb_core.query.executor.Executor.execute(pe, query, .Some(auth.clone()), limited)? }) is .Err(.QueryTooExpensive)
+        query.count_only = false
+        query.order_by = [zdb_core.codec.wire_codec.QueryOrderBy { field: "ordinal", direction: .Desc }].to_vec()
+        query.limit = .Some(2u32)
+        let ordered = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, .Some(auth.clone()), wider)?)
+        assert ordered.has_more && ordered.records.len() == 2u64
+        assert ordered.records[0].path.bytes == "/docs/r1105" && ordered.records[1].path.bytes == "/docs/r1103"
+        query.page_cursor = move ordered.page_cursor
+        let next = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, .Some(auth.clone()), wider)?)
+        assert next.records.len() == 2u64 && next.records[0].path.bytes == "/docs/r1102"
+        query.page_cursor = .None
+        query.order_by = Vec.new()
+        query.limit = .Some(64u32)
+        query.hybrid = .Some(zdb_core.codec.wire_payloads.HybridRrfSpec {})
+        query.fulltext = .Some(zdb_core.codec.wire_payloads.FulltextQuery { field: .Some("text"), text: "copper" })
+        let mixed = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, .Some(auth.clone()), standard)?)
+        assert mixed.has_more && mixed.records.len() == 64u64
+        assert mixed.explain.duplicates > 0u64 && mixed.explain.authorized_scanned < 500u64
+        assert mixed.explain.rls_filtered > 0u64 && mixed.explain.rls_filtered <= 1106u64 - visible
+        for rec in mixed.records.view_of() {
+            assert zdb_core.model.schema.get_field_by_path(rec.payload, "owner") == .String("alice")
+        }
+        let tight = zdb_core.query.budgets.QueryBudget { max_scan_records: 150u64 }
+        assert (try { zdb_core.query.executor.Executor.execute(pe, query, .Some(auth), tight)? }) is .Err(.QueryTooExpensive)
     }
 }

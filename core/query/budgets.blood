@@ -74,8 +74,7 @@ pub enum QueryCostMode {
     Aggregate,
 }
 
-/// Select mode defaults before executing the first job. Explicit limits,
-/// including zero, apply unchanged to a direct call or a routed call.
+// Reserve the sentinel for an omitted limit. Zero disables the work.
 priv const automatic: u64 = std.u64.MAX
 
 @derive(Copy, Eq, Show)
@@ -119,10 +118,16 @@ pub fn CostBudget.for_query(
     is_collection_group: bool,
     remaining: Option<FanoutBudget> = .None,
 ) -> CostBudget {
-    let max_scan = match mode {
-        .Standard => budget.max_scan_records,
-        .CountOnly => std.num.max(budget.max_scan_records, default_max_count_scan_records),
-        .Aggregate => budget.max_agg_scan_records,
+    let max_scan = if budget.max_scan_records == automatic {
+        match mode {
+            .Standard => default_max_scan_records,
+            .CountOnly => default_max_count_scan_records,
+            .Aggregate => budget.max_agg_scan_records,
+        }
+    } else if mode == .Aggregate {
+        std.num.min(budget.max_scan_records, budget.max_agg_scan_records)
+    } else {
+        budget.max_scan_records
     }
     let max_rls_branch = if budget.max_rls_filtered_per_branch != automatic {
         budget.max_rls_filtered_per_branch
@@ -199,7 +204,7 @@ pub fn CostBudget.check_total_scan(b: CostBudget) fails { BudgetError } {
 
 @derive(Show)
 pub struct QueryBudget {
-    pub max_scan_records: u64 = default_max_scan_records,
+    pub max_scan_records: u64 = automatic,
     pub max_rls_filtered_per_branch: u64 = automatic,
     pub max_total_rls_filtered: u64 = automatic,
     pub max_results: u32 = default_max_results,
@@ -215,6 +220,15 @@ pub struct QueryBudget {
     pub max_bm25_rls_candidates: u64 = default_max_bm25_rls_candidates,
     pub strict_rls_bm25_idf: bool = false,
     pub unindexed_scan_threshold: u64 = 0u64,
+}
+
+pub fn QueryBudget.for_server(max_partitions: u32, threshold: u32) -> QueryBudget {
+    QueryBudget {
+        max_partitions,
+        max_scan_records: if threshold > 0u32 { threshold.to_u64() } else { automatic },
+        unindexed_scan_threshold: threshold.to_u64(),
+        allow_fallback_scan: threshold > 0u32,
+    }
 }
 
 pub fn QueryBudget.default() -> QueryBudget {
@@ -282,4 +296,26 @@ test "budgets_effective_clamps" {
         e => .Err(e)
     }
     assert over is .Err(.BudgetExceeded)
+}
+
+
+test "Query budgets honor explicit scan caps in all modes, including zero" {
+    for mode in [QueryCostMode.Standard, .CountOnly, .Aggregate] {
+        for limit in [0u64, 1u64, 3u64] {
+            let budget = QueryBudget { max_scan_records: limit }
+            let work = CostBudget.for_query(budget, mode, false)
+            assert work.max_scan_records == limit
+            for _ in 0u64..limit { work.record_authorized_doc(false)? }
+            assert (try { work.record_authorized_doc(false)? }) is .Err(.BudgetExceeded)
+        }
+        let prod = QueryBudget.for_server(1u32, 0u32)
+        assert !prod.allow_fallback_scan && prod.unindexed_scan_threshold == 0u64
+        let configured = QueryBudget.for_server(1u32, 3u32)
+        assert configured.allow_fallback_scan && configured.unindexed_scan_threshold == 3u64
+        assert CostBudget.for_query(configured, mode, false).max_scan_records == 3u64
+        let ordinary = if mode == .Standard { 1000u64 } else { 100000u64 }
+        assert CostBudget.for_query(prod, mode, false).max_scan_records == ordinary
+    }
+    let agg = QueryBudget { max_scan_records: 20u64, max_agg_scan_records: 4u64 }
+    assert CostBudget.for_query(agg, .Aggregate, false).max_scan_records == 4u64
 }

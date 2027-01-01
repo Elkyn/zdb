@@ -515,6 +515,7 @@ priv fn validate_page_cursor(
     plan: zdb_core.query.planner.PhysicalPlan,
     snap_seq: Option<u64>,
     multi_part: bool,
+    target_hash: Option<u64>,
 ) needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
     let pc = match plan.page_cursor {
         .Some(c) => c,
@@ -531,12 +532,14 @@ priv fn validate_page_cursor(
     }
     // Revisions are local to a partition. A merged cursor carries the
     // watermark of its last visible row, never a maximum across shards.
-    let owns_cursor = if multi_part {
+    let owns_cursor = if target_hash is .Some(tag) {
+        tag == pc.query_hash
+    } else if multi_part {
         let owner = try { pe.boundaries_snapshot().resolve(pc.last_path)? }
             catch { _ => fail QueryError.InvalidQueryAst }
         owner.partition_id == plan.partition_id
     } else { true }
-    if owns_cursor {
+    if owns_cursor && plan.kind != .ShortCircuitDenied {
         let gc_floor = try {
             zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, plan.partition_id, snap_seq)?
         } catch {
@@ -806,7 +809,7 @@ priv fn compute_cursor_seek_bounds(
                 if comps2.len() == idx_meta.fields.len() {
                     let pfx_opt: Option<Vec<u8>> = try {
                         let tmp_buf = zdb_core.codec.storage_codec.encode_index_key(plan.partition_id, idx_meta.id, comps2.view_of(), zdb_core.model.path.Path.root())?
-                        let tail_len = 2u64 + 1u64 // empty root path "/" encoded as length-prefixed
+                        let tail_len = 2u64 + 1u64 // root path "/" followed by two NUL bytes
                         let trim_len = if tmp_buf.len() > tail_len { tmp_buf.len() - tail_len } else { tmp_buf.len() }
                         let pfx: Vec<u8> = Vec.with_capacity(trim_len)
                         let k: u64 = 0u64
@@ -1170,10 +1173,10 @@ priv fn record_authorized_with_threshold(
     mut cb: zdb_core.query.budgets.CostBudget,
     allow_lookahead: bool,
 ) fails { QueryError } {
-    try { cb.record_authorized_doc(allow_lookahead)? } catch { e => fail map_budget_err(e) }
-    if plan.used_fallback && plan.budget.unindexed_scan_threshold > 0u64 && cb.authorized_scanned > plan.budget.unindexed_scan_threshold {
+    if plan.used_fallback && plan.budget.unindexed_scan_threshold > 0u64 && cb.authorized_scanned >= plan.budget.unindexed_scan_threshold {
         fail QueryError.UnindexedScanExceeded
     }
+    try { cb.record_authorized_doc(allow_lookahead)? } catch { e => fail map_budget_err(e) }
 }
 
 // A tombstone or a missing index target is not a policy rejection.
@@ -1447,6 +1450,8 @@ priv fn finalize_projection_and_refs(
             )?
         } catch {
             zdb_core.query.ref_resolver.RefError.QueryTooExpensive => fail QueryError.QueryTooExpensive,
+            zdb_core.query.ref_resolver.RefError.StorageFailure => fail QueryError.StorageFailure,
+            zdb_core.query.ref_resolver.RefError.CorruptData => fail QueryError.CorruptData,
         }
     } else {
         Vec.new()
@@ -1593,6 +1598,21 @@ priv struct RankedRow {
     distance: f32,
 }
 
+priv fn candidate_distance(
+    payload: zdb_core.model.value.Value,
+    vq: zdb_core.codec.wire_payloads.VectorQuery,
+) -> Option<f32> {
+    let .Some(raw) = zdb_core.partition.vector_index.extract_vector_from_value(payload, vq.field, vq.values.len().to_u32()) else { return .None }
+    if vq.metric == .Cosine {
+        let magnitude = zdb_core.partition.vector_index.dot_simd(raw.view_of(), raw.view_of())
+        if magnitude <= 0.0f32 || !std.f32.is_finite(magnitude) { return .None }
+    }
+    let d = zdb_core.partition.vector_index.compute_raw_distance(vq.metric, vq.values.view_of(), raw.view_of())
+    if !std.f32.is_finite(d) { return .None }
+    if vq.max_distance is .Some(limit) { if d > limit { return .None } }
+    .Some(d)
+}
+
 priv fn ranking_row(
     move rec: zdb_core.model.record.RecordEnvelope,
     plan: zdb_core.query.planner.PhysicalPlan,
@@ -1625,6 +1645,34 @@ priv fn ranked_before(
     a: RankedRow, b: RankedRow, order_by: [zdb_core.codec.wire_codec.QueryOrderBy],
 ) -> Ordering {
     compare_rank(a, b.path, b.tuple.view_of(), b.score, order_by)
+}
+
+priv fn vector_rank(
+    rec: zdb_core.model.record.RecordEnvelope,
+    vq: zdb_core.codec.wire_payloads.VectorQuery,
+    plan: zdb_core.query.planner.PhysicalPlan,
+) -> Option<RankedRow> {
+    let .Some(dist) = candidate_distance(rec.payload, vq) else { return .None }
+    .Some(RankedRow {
+        path: rec.path.clone(), tuple: extract_sort_tuple(rec, plan.order_by.view_of()),
+        score: -dist.to_f64(), distance: dist,
+    })
+}
+
+priv fn hybrid_neighbors(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    plan: zdb_core.query.planner.PhysicalPlan,
+    k: u64, rev: u64, snap_seq: Option<u64>,
+) -> Vec<zdb_core.partition.vector_index.VectorHit> needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
+    let .Some(vq) = plan.vector else { fail QueryError.InvalidQueryAst }
+    let .Some(meta) = plan.vector_index else { fail QueryError.IndexError }
+    let vi = pe.vector_for(plan.partition_id)
+    defer vi.close()
+    let ef: Option<u64> = if vq.ef_search > 0u16 { .Some(vq.ef_search.to_u64()) } else { .None }
+    try {
+        vi.catch_up_to_revision(rev, snap_seq)?
+        vi.search(meta.id, vq.values.view_of(), k * 4u64, ef, .Some(rev))?
+    } catch { _ => fail QueryError.IndexError }
 }
 
 priv fn rank_leg(move rows: Vec<RankedRow>, k: u64) -> Vec<RankedRow> {
@@ -1949,7 +1997,12 @@ priv fn execute_cg_on_pe(
                 .Ok(.Rejected(fi)) => return QueryOutcome.Rejected(move fi),
                 .Ok(.Ok(p)) => p,
             }
-            let pres = execute_plan_aggregate_partials_at_snapshot(pe, pl, auth, .Some(remaining), snap_seq)?
+            let pres = try {
+                execute_plan_aggregate_partials_at_snapshot(pe, pl, auth, .Some(remaining), snap_seq)?
+            } catch {
+                QueryError.UnindexedScanExceeded => return unindexed_rejection(pl),
+                other => fail other,
+            }
             try { remaining.consume(pres.explain)? }
                 catch { _ => fail zdb_core.query.executor.QueryError.QueryTooExpensive }
             total_rec_scan = total_rec_scan + pres.explain.records_scanned
@@ -2173,54 +2226,16 @@ priv fn execute_cg_on_pe(
         .None
     }
 
-    let included_refs: Vec<zdb_core.query.ref_resolver.RefResult> = if ast.include_refs.len() > 0u64 && page_recs.len() > 0u64 {
-        let ref_paths: Vec<zdb_core.model.path.Path> = Vec.new()
-        let seen_rpath: Map<str, bool> = Map.new()
-        for r in page_recs.view_of() {
-            for fn_name in ast.include_refs.view_of() {
-                let fv = zdb_core.model.schema.get_field_by_path(r.payload, fn_name)
-                match fv {
-                    .Reference(p) => {
-                        if !(seen_rpath.get_view_str(p.bytes) is .Some(_)) {
-                            seen_rpath.insert(p.bytes.clone(), true)
-                            ref_paths.push(p.clone())
-                        }
-                    }
-                    .Array(items) => {
-                        for it in items {
-                            if it is .Reference(p) {
-                                if !(seen_rpath.get_view_str(p.bytes) is .Some(_)) {
-                                    seen_rpath.insert(p.bytes.clone(), true)
-                                    ref_paths.push(p.clone())
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if ref_paths.len() > zdb_core.query.ref_resolver.max_included_targets {
-            fail QueryError.QueryTooExpensive
-        }
-        if ref_paths.len() > 0u64 {
-            try {
-                zdb_core.query.ref_resolver.RefResolver.get_many_checked(
-                    pe,
-                    ref_paths.view_of(),
-                    auth,
-                    snap_seq,
-                    zdb_core.query.ref_resolver.max_included_targets,
-                    zdb_core.query.ref_resolver.max_included_bytes,
-                )?
-            } catch {
-                zdb_core.query.ref_resolver.RefError.QueryTooExpensive => fail QueryError.QueryTooExpensive,
-            }
-        } else {
-            Vec.new()
-        }
-    } else {
-        Vec.new()
+    let included_refs = try {
+        zdb_core.query.ref_resolver.RefResolver.resolve_included_refs_checked(
+            pe, page_recs.view_of(), ast.include_refs.view_of(), auth, snap_seq,
+            zdb_core.query.ref_resolver.max_included_targets,
+            zdb_core.query.ref_resolver.max_included_bytes,
+        )?
+    } catch {
+        zdb_core.query.ref_resolver.RefError.QueryTooExpensive => fail QueryError.QueryTooExpensive,
+        zdb_core.query.ref_resolver.RefError.StorageFailure => fail QueryError.StorageFailure,
+        zdb_core.query.ref_resolver.RefError.CorruptData => fail QueryError.CorruptData,
     }
 
     let final_recs: Vec<zdb_core.model.record.RecordEnvelope> = if ast.projection.len() > 0u64 {
@@ -2361,17 +2376,28 @@ pub fn Executor.execute_plan(
     shared: Option<view std.sync.Shared<std.sync.Mutex<zdb_core.query.budgets.FanoutBudget>>> = .None,
     multi_part: bool = false,
     pinned: Option<zdb_core.storage.mvcc.Snapshot> = .None,
+    target_hash: Option<u64> = .None,
 ) -> QueryResult needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
     if pinned is .Some(snap) {
-        return execute_plan_at_snapshot(pe, plan, auth, remaining, .Some(snap.seq), shared, multi_part)?
+        return execute_plan_at_snapshot(pe, plan, auth, remaining, .Some(snap.seq), shared, multi_part, target_hash)?
     }
     let snap = pe.lsm.open_snapshot()
     defer pe.lsm.release_snapshot(snap)
-    execute_plan_at_snapshot(pe, plan, auth, remaining, .Some(snap.seq), shared, multi_part)?
+    execute_plan_at_snapshot(pe, plan, auth, remaining, .Some(snap.seq), shared, multi_part, target_hash)?
 }
 
 // Filtering and authorization can discard an entire first page of hits.
 // Require a complete candidate set before certifying any page or total.
+priv fn needs_field_recheck(
+    plan: zdb_core.query.planner.PhysicalPlan,
+    ftq: zdb_core.codec.wire_payloads.FulltextQuery,
+) -> bool {
+    let .Some(field) = ftq.field else { return false }
+    if field.len() == 0u64 { return false }
+    let .Some(index) = plan.fulltext_index else { return true }
+    index.fields.len() != 1u64 || index.fields[0].name != field
+}
+
 priv fn bounded_fulltext_hits(
     ft: zdb_core.partition.fulltext.FulltextIndex,
     plan: zdb_core.query.planner.PhysicalPlan,
@@ -2386,8 +2412,9 @@ priv fn bounded_fulltext_hits(
         .None => .None,
     }
     let budget = plan.budget.max_bm25_rls_candidates
+    let recheck = needs_field_recheck(plan, ftq)
     try {
-        ft.search_bm25(index_id, ftq.text, ftq.match_mode, k1, b, 0u64, .Some(revision), budget, score_hits)?
+        ft.search_bm25(index_id, ftq.text, ftq.match_mode, k1, b, 0u64, .Some(revision), budget, score_hits && !recheck, recheck)?
     } catch {
         zdb_core.partition.fulltext.FulltextError.TooManyQueryTerms |
         zdb_core.partition.fulltext.FulltextError.BudgetExceeded => fail QueryError.QueryTooExpensive,
@@ -2582,13 +2609,14 @@ priv fn execute_plan_at_snapshot(
     snap_seq: Option<u64>,
     shared: Option<view std.sync.Shared<std.sync.Mutex<zdb_core.query.budgets.FanoutBudget>>> = .None,
     multi_part: bool = false,
+    target_hash: Option<u64> = .None,
 ) -> QueryResult needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
-    validate_page_cursor(pe, plan, snap_seq, multi_part)?
+    validate_page_cursor(pe, plan, snap_seq, multi_part, target_hash)?
 
-    let rev = try {
-        pe.current_revision(plan.partition_id, snap_seq)?
-    } catch {
-        _ => fail QueryError.StorageFailure
+    let rev = if plan.kind == .ShortCircuitDenied {
+        0u64
+    } else {
+        try { pe.current_revision(plan.partition_id, snap_seq)? } catch { _ => fail QueryError.StorageFailure }
     }
 
     if plan.explain_only {
@@ -2895,150 +2923,101 @@ priv fn execute_plan_at_snapshot(
             auto_k
         }
 
-        // A. Fulltext BM25 candidates
+        let want_text = hyb.bm25_weight > 0.0f32
+        let want_vectors = !hyb.bm25_only && hyb.vector_weight > 0.0f32
         let bm25_docs: Vec<RankedRow> = Vec.new()
-        if hyb.bm25_weight > 0.0f32 {
-            let ft = pe.fulltext_for(plan.partition_id)
-            defer ft.close()
-            let corpus = LiveBm25 {}
-            let rescore = strict_rls_bm25_idf || plan.used_fallback || plan.fulltext_index is .None
-            let q_terms = try { zdb_core.partition.fulltext.tokenize_query_unique(ftq.text)? } catch { _ => fail QueryError.InvalidQueryAst }
-            let flds: Vec<str> = match ftq.field { .Some(f) => [f.clone()].to_vec(), .None => Vec.new() }
-            if plan.fulltext_index is .Some(_) && !plan.used_fallback {
-                try {
-                    zdb_core.partition.fulltext.FulltextIndex.catch_up_to_revision(ft, rev, snap_seq)?
-                } catch {
-                    _ => fail QueryError.IndexError
+        let vec_docs: Vec<RankedRow> = Vec.new()
+        let corpus = LiveBm25 {}
+        let rescore = strict_rls_bm25_idf || plan.used_fallback || needs_field_recheck(plan, ftq)
+        let q_terms = try { zdb_core.partition.fulltext.tokenize_query_unique(ftq.text)? } catch { _ => fail QueryError.InvalidQueryAst }
+        let flds: Vec<str> = match ftq.field { .Some(f) => [f.clone()].to_vec(), .None => Vec.new() }
+
+        if plan.used_fallback {
+            // Visit a primary record once even when both legs need it.
+            let .Some(pr) = plan.primary_range else { fail QueryError.InvalidQueryAst }
+            let seen: Map<str, bool> = Map.new()
+            let it = try { pe.lsm.iterator(pr.start_key.view_of(), pr.end_key.view_of(), snap_seq)? }
+                catch { _ => fail QueryError.StorageFailure }
+            defer it.close()
+            while true {
+                let next = try { it.next_borrowed()? } catch {
+                    zdb_core.storage.sstable.SstableError.CorruptSstable => fail QueryError.CorruptData,
+                    _ => fail QueryError.StorageFailure,
                 }
-                let hits = bounded_fulltext_hits(ft, plan, ftq, rev, !strict_rls_bm25_idf, hyb.bm25_k1.to_f64(), hyb.bm25_b.to_f64())?
+                let .Some(ent) = move next else { break }
+                let .Some(rec) = scan_candidate(
+                    pe, plan, boundaries, false, .None, ent, snap_seq, seen,
+                    auth, mut rls_cache, mut cb, mut rls_branch, false,
+                )? else { continue }
+                if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
+                if want_vectors && plan.vector is .Some(vq) {
+                    if vector_rank(rec, vq, plan) is .Some(row) {
+                        offer_candidate(mut vec_docs, move row, vec_k) { a, b => ranked_before(a, b, []) }
+                    }
+                }
+                if !want_text { continue }
+                let (ft_ok, stats) = match_fulltext(rec.payload, flds.view_of(), q_terms.view_of(), ftq.match_mode)
+                if !ft_ok { continue }
+                if bm25_docs.len() >= plan.budget.max_bm25_rls_candidates { fail QueryError.QueryTooExpensive }
+                corpus.add(stats, q_terms.len())
+                bm25_docs.push(ranking_row(move rec, plan, 0.0))
+            }
+        } else {
+            // Index at most the bounded neighbor window. Mark overlaps
+            // before authorization so a denial cannot be retried by leg two.
+            let nearest: Vec<zdb_core.partition.vector_index.VectorHit> = if want_vectors {
+                hybrid_neighbors(pe, plan, vec_k, rev, snap_seq)?
+            } else { Vec.new() }
+            let by_path: Map<str, u64> = Map.new()
+            let checked: Vec<bool> = Vec.with_capacity(nearest.len())
+            let saved: Vec<Option<RankedRow>> = Vec.with_capacity(nearest.len())
+            for i in 0u64..nearest.len() {
+                if want_text { by_path.insert(nearest[i].path.bytes.clone(), i) }
+                checked.push(false)
+                saved.push(.None)
+            }
+            if want_text {
+                let ft = pe.fulltext_for(plan.partition_id)
+                defer ft.close()
+                try { ft.catch_up_to_revision(rev, snap_seq)? } catch { _ => fail QueryError.IndexError }
+                let hits = bounded_fulltext_hits(ft, plan, ftq, rev, !rescore, hyb.bm25_k1.to_f64(), hyb.bm25_b.to_f64())?
                 for h in hits.view_of() {
+                    let pos = by_path.get_view_str(h.path.bytes)
+                    if pos is .Some(i) { checked[i] = true }
                     let .Some(rec) = ranked_candidate(
                         pe, plan, boundaries, h.path, snap_seq, auth, mut rls_cache, mut cb, mut rls_branch,
                     )? else { continue }
+                    if pos is .Some(i) && plan.vector is .Some(vq) {
+                        saved[i] = vector_rank(rec, vq, plan)
+                    }
                     let (ft_ok, stats) = match_fulltext(rec.payload, flds.view_of(), q_terms.view_of(), ftq.match_mode)
                     if !ft_ok { continue }
                     if rescore { corpus.add(stats, q_terms.len()) }
                     bm25_docs.push(ranking_row(move rec, plan, h.score))
                 }
-            } else {
-                let pr = match plan.primary_range {
-                    .Some(r) => r.duplicate(),
-                    .None => zdb_core.query.planner.ScanRange { start_key: [], end_key: [] },
-                }
-                let seen_ft: Map<str, bool> = Map.new()
-                let it = try {
-                    pe.lsm.iterator(pr.start_key.view_of(), pr.end_key.view_of(), snap_seq)?
-                } catch {
-                    _ => fail QueryError.StorageFailure
-                }
-                defer it.close()
-                while true {
-                    let next_opt = try {
-                        it.next_borrowed()?
-                    } catch {
-                        zdb_core.storage.sstable.SstableError.CorruptSstable => fail QueryError.CorruptData,
-                        _ => fail QueryError.StorageFailure,
-                    }
-                    let ent = match move next_opt {
-                        .Some(e) => e,
-                        .None => break,
-                    }
-                    let rec = match scan_candidate(
-                        pe, plan, boundaries, false, .None, ent, snap_seq, seen_ft,
-                        auth, mut rls_cache, mut cb, mut rls_branch, false,
-                    )? {
-                        .Some(r) => move r,
-                        .None => continue,
-                    }
-                    let (ft_ok, stats) = match_fulltext(rec.payload, flds.view_of(), q_terms.view_of(), ftq.match_mode)
-                    if !ft_ok { continue }
-                    if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                    seen_ft.insert(rec.path.bytes.clone(), true)
-                    if bm25_docs.len() >= plan.budget.max_bm25_rls_candidates { fail QueryError.QueryTooExpensive }
-                    corpus.add(stats, q_terms.len())
-                    bm25_docs.push(ranking_row(move rec, plan, 0.0))
-                }
             }
-            if rescore {
-                let scores = corpus.scores(q_terms.len(), hyb.bm25_k1.to_f64(), hyb.bm25_b.to_f64())
-                for i in 0u64..bm25_docs.len() { bm25_docs[i].score = scores[i] }
+            if plan.vector is .Some(vq) {
+                for i in 0u64..nearest.len() {
+                    if vec_docs.len() == vec_k { break }
+                    if checked[i] {
+                        rls_cache.charge(.Duplicate)?
+                        cb.duplicates = cb.duplicates + 1u64
+                        if cb.duplicates > cb.max_duplicates { fail QueryError.QueryTooExpensive }
+                        let reused = std.mem.replace(mut saved[i], .None)
+                        if move reused is .Some(row) { vec_docs.push(move row) }
+                        continue
+                    }
+                    let .Some(rec) = ranked_candidate(
+                        pe, plan, boundaries, nearest[i].path, snap_seq, auth, mut rls_cache, mut cb, mut rls_branch,
+                    )? else { continue }
+                    let .Some(dist) = candidate_distance(rec.payload, vq) else { continue }
+                    vec_docs.push(ranking_row(move rec, plan, -dist.to_f64()))
+                }
             }
         }
-
-        // B. Vector candidates (unless bm25_only)
-        let vec_docs: Vec<RankedRow> = Vec.new()
-        if !hyb.bm25_only && hyb.vector_weight > 0.0f32 {
-            if plan.vector is .Some(vq) {
-                if plan.vector_index is .Some(vi_meta) {
-                    let vi = pe.vector_for(plan.partition_id)
-                    defer vi.close()
-                    try {
-                        zdb_core.partition.vector_index.VectorIndex.catch_up_to_revision(vi, rev, snap_seq)?
-                    } catch {
-                        _ => fail QueryError.IndexError
-                    }
-                    let ef_opt: Option<u64> = if vq.ef_search > 0u16 { .Some(vq.ef_search.to_u64()) } else { .None }
-                    let hits = try {
-                        zdb_core.partition.vector_index.VectorIndex.search(
-                            vi, vi_meta.id, vq.values.view_of(), vec_k * 4u64, ef_opt, .Some(rev),
-                        )?
-                    } catch {
-                        _ => fail QueryError.IndexError
-                    }
-                    for h in hits.view_of() {
-                        let .Some(rec) = ranked_candidate(
-                            pe, plan, boundaries, h.path, snap_seq, auth, mut rls_cache, mut cb, mut rls_branch,
-                        )? else { continue }
-                        let rv = match zdb_core.partition.vector_index.extract_vector_from_value(rec.payload, vq.field, vq.values.len().to_u32()) {
-                            .Some(vec_vals) => vec_vals,
-                            .None => continue,
-                        }
-                        let dist = zdb_core.partition.vector_index.compute_raw_distance(vq.metric, vq.values.view_of(), rv.view_of())
-                        if vq.max_distance is .Some(md) { if dist > md { continue } }
-                        vec_docs.push(ranking_row(move rec, plan, -dist.to_f64()))
-                    }
-                } else if plan.budget.allow_fallback_scan || plan.budget.unindexed_scan_threshold > 0u64 {
-                    let pr = match plan.primary_range {
-                        .Some(r) => r.duplicate(),
-                        .None => zdb_core.query.planner.ScanRange { start_key: [], end_key: [] },
-                    }
-                    let seen_vf: Map<str, bool> = Map.new()
-                    let it = try {
-                        pe.lsm.iterator(pr.start_key.view_of(), pr.end_key.view_of(), snap_seq)?
-                    } catch {
-                        _ => fail QueryError.StorageFailure
-                    }
-                    defer it.close()
-                    while true {
-                        let next_opt = try {
-                            it.next_borrowed()?
-                        } catch {
-                            zdb_core.storage.sstable.SstableError.CorruptSstable => fail QueryError.CorruptData,
-                            _ => fail QueryError.StorageFailure,
-                        }
-                        let ent = match move next_opt {
-                            .Some(e) => e,
-                            .None => break,
-                        }
-                        let rec = match scan_candidate(
-                            pe, plan, boundaries, false, .None, ent, snap_seq, seen_vf,
-                            auth, mut rls_cache, mut cb, mut rls_branch, false,
-                        )? {
-                            .Some(r) => move r,
-                            .None => continue,
-                        }
-                        let rv = match zdb_core.partition.vector_index.extract_vector_from_value(rec.payload, vq.field, vq.values.len().to_u32()) {
-                            .Some(vec_vals) => vec_vals,
-                            .None => continue,
-                        }
-                        let dist = zdb_core.partition.vector_index.compute_raw_distance(vq.metric, vq.values.view_of(), rv.view_of())
-                        if vq.max_distance is .Some(md) { if dist > md { continue } }
-                        if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                        seen_vf.insert(rec.path.bytes.clone(), true)
-                        vec_docs.push(ranking_row(move rec, plan, -dist.to_f64()))
-                    }
-                }
-            }
+        if rescore && want_text {
+            let scores = corpus.scores(q_terms.len(), hyb.bm25_k1.to_f64(), hyb.bm25_b.to_f64())
+            for i in 0u64..bm25_docs.len() { bm25_docs[i].score = scores[i] }
         }
 
         let fused = fuse_ranks(
@@ -3198,7 +3177,7 @@ priv fn execute_plan_at_snapshot(
             .None => zdb_core.codec.wire_payloads.FulltextMatchMode.AllTerms,
         }
 
-        if plan.vector_index is .Some(vi_meta) && !plan.used_fallback {
+        if plan.vector_index is .Some(vi_meta) && !plan.used_fallback && !plan.count_only && by_distance {
             let vi = pe.vector_for(plan.partition_id)
             defer vi.close()
             try {
@@ -3206,12 +3185,13 @@ priv fn execute_plan_at_snapshot(
             } catch {
                 _ => fail QueryError.IndexError
             }
-            let target_k = if plan.count_only { 1000u64 } else { std.num.min(plan.effective_limit.to_u64() + 1u64, 1000u64) }
+            let ceiling = zdb_core.partition.vector_index.max_vector_k
+            let target_k = std.num.min(plan.effective_limit.to_u64() + 1u64, ceiling)
             let has_filters_or_rls = plan.rls_residual_needed || plan.rls_pushed_predicates.len() > 0u64 || plan.filters.len() > 0u64 || plan.or_groups.len() > 0u64 || plan.filter_tree is .Some(_) || plan.fulltext is .Some(_) || plan.page_cursor is .Some(_)
-            let fetch_k = if has_filters_or_rls || plan.count_only {
-                std.num.min(std.num.max(target_k * 4u64, 64u64), 1000u64)
+            let fetch_k = if has_filters_or_rls {
+                std.num.min(std.num.max(target_k * 4u64, 64u64), ceiling)
             } else {
-                std.num.min(std.num.max(target_k, 1u64), 1000u64)
+                target_k
             }
             let seen_vec_paths: Map<str, bool> = Map.new()
             let post_cursor_hits: u64 = 0u64
@@ -3229,27 +3209,19 @@ priv fn execute_plan_at_snapshot(
                     let .Some(rec) = ranked_candidate(
                         pe, plan, boundaries, h.path, snap_seq, auth, mut rls_cache, mut cb, mut rls_branch,
                     )? else { continue }
-                    let rv = match zdb_core.partition.vector_index.extract_vector_from_value(rec.payload, vq.field, vq.values.len().to_u32()) {
-                        .Some(vv) => vv,
-                        .None => continue,
-                    }
-                    let dist = zdb_core.partition.vector_index.compute_raw_distance(vq.metric, vq.values.view_of(), rv.view_of())
-                    if vq.max_distance is .Some(md) { if dist > md { continue } }
+                    let .Some(dist) = candidate_distance(rec.payload, vq) else { continue }
                     if plan.fulltext is .Some(_) {
                         let (ft_ok, _) = match_fulltext(rec.payload, vec_ft_flds.view_of(), vec_ft_terms.view_of(), vec_ft_mode)
                         if !ft_ok { continue }
                     }
-                    if plan.count_only {
-                        total = total + 1u64
-                    } else if offer_distance(mut rows, move rec, dist.to_f64(), plan, by_distance) {
+                    if offer_distance(mut rows, move rec, dist.to_f64(), plan, by_distance) {
                         post_cursor_hits = post_cursor_hits + 1u64
                     }
                 }
-                let enough = if plan.count_only { total >= target_k } else { post_cursor_hits >= target_k }
-                if enough || hits.len() < fetch_k || fetch_k >= 1000u64 {
+                if post_cursor_hits >= target_k || hits.len() < fetch_k || fetch_k >= ceiling {
                     break
                 }
-                fetch_k = std.num.min(fetch_k * 4u64, 1000u64)
+                fetch_k = std.num.min(fetch_k * 4u64, ceiling)
                 expansion_attempt = expansion_attempt + 1u64
             }
         } else {
@@ -3282,12 +3254,7 @@ priv fn execute_plan_at_snapshot(
                     .Some(r) => move r,
                     .None => continue,
                 }
-                let rv = match zdb_core.partition.vector_index.extract_vector_from_value(rec.payload, vq.field, vq.values.len().to_u32()) {
-                    .Some(vv) => vv,
-                    .None => continue,
-                }
-                let dist = zdb_core.partition.vector_index.compute_raw_distance(vq.metric, vq.values.view_of(), rv.view_of())
-                if vq.max_distance is .Some(md) { if dist > md { continue } }
+                let .Some(dist) = candidate_distance(rec.payload, vq) else { continue }
                 if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
                 if plan.fulltext is .Some(_) {
                     let (ft_ok, _) = match_fulltext(rec.payload, vec_ft_flds.view_of(), vec_ft_terms.view_of(), vec_ft_mode)
@@ -3354,7 +3321,7 @@ priv fn execute_plan_at_snapshot(
         let total = 0u64
         let ft_recs: Vec<RankedRow> = Vec.new()
         let corpus = LiveBm25 {}
-        let rescore = auth is .Some(_) || plan.budget.strict_rls_bm25_idf || plan.used_fallback
+        let rescore = auth is .Some(_) || plan.budget.strict_rls_bm25_idf || plan.used_fallback || needs_field_recheck(plan, ftq)
 
         let q_terms = try { zdb_core.partition.fulltext.tokenize_query_unique(ftq.text)? } catch { _ => fail QueryError.InvalidQueryAst }
         let flds: Vec<str> = match ftq.field { .Some(f) => [f.clone()].to_vec(), .None => Vec.new() }
@@ -3669,10 +3636,10 @@ priv fn execute_plan_aggregate_partials_at_snapshot(
         .Some(s) => s,
         .None => fail QueryError.InvalidQueryAst,
     }
-    let rev = try {
-        pe.current_revision(plan.partition_id, snap_seq)?
-    } catch {
-        _ => fail QueryError.StorageFailure
+    let rev = if plan.kind == .ShortCircuitDenied {
+        0u64
+    } else {
+        try { pe.current_revision(plan.partition_id, snap_seq)? } catch { _ => fail QueryError.StorageFailure }
     }
 
     if plan.explain_only || plan.kind == .ShortCircuitDenied {
@@ -4520,6 +4487,26 @@ test "executor_r4_path_filter_cursor_expiry_rls_budget_and_hybrid_scores" {
         match move thresh_out {
             .Ok(_) => assert false,
             .Rejected(fi) => assert fi.code == .IndexRequired,
+        }
+
+        for kind in 0u64..3u64 {
+            let q = thresh_ast.clone()
+            if kind == 1u64 { q.count_only = true }
+            if kind == 2u64 {
+                q.aggregate = .Some(zdb_core.codec.wire_payloads.AggregateSpec {
+                    aggs: [zdb_core.codec.wire_payloads.AggExpr { alias: "rows", op: .Count }].to_vec(),
+                })
+            }
+            let trial = Executor.execute(pe, q, .None, zdb_core.query.budgets.QueryBudget.for_server(1u32, 2u32))?
+            match trial {
+                .Ok(_) => assert false,
+                .Rejected(info) => {
+                    assert info.code == .IndexRequired
+                    assert info.suggested_indexes.len() > 0u64
+                }
+            }
+            let too_small = zdb_core.query.budgets.QueryBudget { allow_fallback_scan: true, max_scan_records: 2u64 }
+            assert (try { Executor.execute(pe, q, .None, too_small)? }) is .Err(.QueryTooExpensive)
         }
 
         // Vector PageCursor pagination
