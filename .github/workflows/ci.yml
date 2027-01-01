@@ -50,7 +50,7 @@ jobs:
             if [[ "$mode" == separate ]]; then flags+=(--durable-watermark); fi
             build/bin/hemefox-bench --server-bin="$PWD/build/bin/hemefox" "${flags[@]}" > "$RUNNER_TEMP/$mode.log"
           done
-          node bench/compare/check_workloads.mjs --all "$RUNNER_TEMP/inline.log" "$RUNNER_TEMP/separate.log"
+          node bench/compare/check_workloads.mjs --both "$RUNNER_TEMP/inline.log" "$RUNNER_TEMP/separate.log"
       - name: Test Swift bindings
         if: runner.os == 'macOS'
         working-directory: sdks/swift

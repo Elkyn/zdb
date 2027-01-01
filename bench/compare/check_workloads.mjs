@@ -127,17 +127,29 @@ function checkEmbedded(data) {
 }
 
 const files = process.argv.slice(2)
-const full = files[0] === '--all'
+const paired = files[0] === '--both'
+const full = paired || files[0] === '--all'
 if (full) files.shift()
-assert(files.length, 'usage: node check_workloads.mjs [--all] benchmark.log ...')
-for (const file of files) {
+if (paired) assert.equal(files.length, 2, 'supply inline.log followed by separate.log')
+else if (full) assert.equal(files.length, 1, 'use --both for a paired durability check')
+assert(files.length, 'usage: node check_workloads.mjs [--all] benchmark.log or --both inline.log separate.log')
+for (const [index, file] of files.entries()) {
   const log = await readFile(file, 'utf8')
   const data = readSummary(log)
+  assert.equal(typeof data.wal_sync_durable_meta_per_commit, 'boolean')
+  if (paired) {
+    assert.equal(data.io_backend, 'posix')
+    assert.equal(data.wal_sync_durable_meta_per_commit, index === 1, file + ' embedded watermark mode')
+  }
   const embedded = checkEmbedded(data)
   let clients = 0
   if (full || log.includes('=== E2E JSON SUMMARY ===')) {
     const network = readSummary(log, 'E2E ')
     clients = checkRows(network.e2e_benchmarks, 8).size
+    if (paired) {
+      assert.equal(network.auto_spawned, true, file + ' must use a managed server')
+      assert.equal(network.managed_watermark_requested, index === 1, file + ' managed watermark mode')
+    }
     if (network.auto_spawned) {
       assert.equal(network.managed_watermark_requested, data.wal_sync_durable_meta_per_commit)
     }

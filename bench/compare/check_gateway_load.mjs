@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
+import { verifyBuild } from "./source_id.mjs";
 import { readFile } from "node:fs/promises";
 
 export function summarize(values) {
@@ -84,6 +85,7 @@ if (import.meta.main) {
     assert.match(run.source.commit, /^[a-f0-9]{40}$/);
     assert.match(run.source.inputs_sha256, /^[a-f0-9]{64}$/);
     assert.match(run.binary_sha256, /^[a-f0-9]{64}$/);
+    if (!allowDirty) verifyBuild(run, "hemefox");
     checkGatewayLoad(run);
     console.log(file, run.latency.individual_delivery.n, "deliveries verified");
   }

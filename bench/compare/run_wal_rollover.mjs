@@ -2,12 +2,11 @@
 // Capture the raw observations before computing nearest-rank percentiles.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { arch, cpus, platform, release, totalmem } from "node:os";
 import { resolve } from "node:path";
 import { storageInfo } from "./host_info.mjs";
-import { sourceId } from "./source_id.mjs";
+import { sourceId, binaryInfo, verifyBuild } from "./source_id.mjs";
 
 const allowDirty = process.argv.includes("--allow-dirty");
 const args = process.argv.slice(2).filter(arg => arg !== "--allow-dirty");
@@ -18,6 +17,8 @@ const storage = saved?.storage ?? storageInfo();
 const started = saved?.started ?? new Date().toISOString();
 const source = saved?.source ?? sourceId();
 if (!allowDirty) assert.equal(source.dirty, false, "Published results require a clean source checkout");
+const binary = saved ? null : binaryInfo(executable, "hemefox-bench", source);
+if (!allowDirty) verifyBuild(saved ?? { started, source, ...binary }, "hemefox-bench");
 const runs = saved?.runs ?? execFileSync(executable, ["--wal-rollover"], { encoding: "utf8" })
   .trim().split("\n").map(row => JSON.parse(row));
 const order = ["inline", "sidecar", "sidecar", "inline", "inline", "sidecar", "sidecar", "inline"];
@@ -88,9 +89,10 @@ if (saved) {
   assert.equal(saved.quantiles, "nearest rank");
   console.log(args[1], runs.length, "runs verified");
 } else {
+  assert.deepEqual(binaryInfo(executable, "hemefox-bench", sourceId()), binary);
   console.log(JSON.stringify({
     started, storage, source, platform: platform(), release: release(), arch: arch(), cpu: cpus()[0].model,
-    memory_bytes: totalmem(), binary_sha256: createHash("sha256").update(readFileSync(executable)).digest("hex"),
+    memory_bytes: totalmem(), ...binary,
     quantiles: "nearest rank", order, pooled, runs,
   }, null, 2));
 }

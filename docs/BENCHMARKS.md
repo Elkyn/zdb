@@ -18,7 +18,7 @@ Remove `--smoke` to collect measurements. Use a quiet machine and run the two sy
 ```sh
 build/bin/hemefox-bench --all --json > build/results/inline.log
 build/bin/hemefox-bench --all --durable-watermark --json > build/results/separate.log
-node bench/compare/check_workloads.mjs --all build/results/inline.log build/results/separate.log
+node bench/compare/check_workloads.mjs --both build/results/inline.log build/results/separate.log
 ```
 
 The logs contain human-readable rows and delimited JSON summaries. The checker validates operation counts, percentile ordering, durability labels, byte totals and sync counters. Keep the entire log, including the run settings. A smoke run checks the harness. Its sample counts are too small for a speed claim.
@@ -38,7 +38,7 @@ Choose `--workload=5` to isolate one embedded workload or `--e2e` to run only th
 | W9 | Reconnect after a retention gap | Journal catch-up and a fallback snapshot for an expired cursor. |
 | W10 | Offline mutation replay | Asynchronous apply, receipt hits and conflicts. Throughput includes automatic WAL barriers and one final explicit sync. Individual operation timings exclude the final sync. |
 | W11 | Subtree deletion | A synchronous range deletion and flush followed by compaction. Throughput counts covered records. Latency samples describe the delete and individual maintenance steps. |
-| W12 | Continuous load | Synchronous commits with compaction and garbage collection. |
+| W12 | Continuous load | 60% synchronous writes, 30% point reads and 10% queries with compaction and garbage collection. |
 | W13 | Vector retrieval | In-memory 128-dimensional cosine search for ten neighbors. |
 | W14 | Field filters | Prefix, tag and existence predicates. |
 | W15 | Aggregation | Grouping, sum and average with row filtering. |
@@ -68,3 +68,10 @@ Use the [comparison drivers](../bench/compare/README.md) for other databases. Ke
 For local disk tests the default mode syncs the WAL with its inline sequence watermark. The `--durable-watermark` mode syncs a separate sequence file after the WAL. On macOS the storage layer requests `F_FULLFSYNC`. On Linux it requests `fdatasync`. See [file synchronization](STORAGE.md#file-synchronization) for fallback behavior.
 
 Report median throughput from repeated runs alongside latency percentiles and operation counts. Alternate engine order. If a run loses a reply, returns the wrong row count or fails the durability checks, keep the error and exclude the run from speed comparisons. Do not infer a cold-cache result from restarting the database process. The operating system can retain file pages.
+
+
+## Reproduce a recorded build
+
+From a clean checkout, run `node bench/compare/build_release.mjs`. It archives the current commit, builds both release executables in a fresh directory and puts them in `build/bin`. Keep `measured-build.json` beside them. Build output goes under `build/`, which Git ignores. Redirect new measurements there too.
+
+The record contains the commit and tree IDs, SHA-256 digests of the archive, inputs and executables, Blood version, CPU setting, build command, times and checksum test output. The input digest includes the workspace manifest and lock file, build script, Blood sources, TypeScript client sources and comparison drivers. The WAL, gateway and partition verifiers check the recorded build against the report, including the executable hash and timing order. This checks internal consistency. Independent reproduction still requires the source commit and compiler. A locally supplied executable with no matching build record is suitable for diagnosis only.

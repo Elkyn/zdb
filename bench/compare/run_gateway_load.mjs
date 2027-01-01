@@ -2,8 +2,8 @@
 // Two loopback gateways use encrypted core RPC. Add --raft for three core processes.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { createHmac, randomBytes, createHash } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHmac, randomBytes } from "node:crypto";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { promisify } from "node:util";
 import { once } from "node:events";
@@ -12,7 +12,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { storageInfo } from "./host_info.mjs";
-import { sourceId } from "./source_id.mjs";
+import { sourceId, binaryInfo } from "./source_id.mjs";
 import { checkGatewayLoad, summarize } from "./check_gateway_load.mjs";
 import { ErrorCode, SubscribeResyncReason, SubscriptionKind, HemefoxClient } from "../../sdks/typescript/src/client.ts";
 
@@ -40,6 +40,7 @@ await mkdir(join(root, "build"), { recursive: true });
 const dir = await mkdtemp(join(root, "build/gateway-load-"));
 const storage = storageInfo(dir);
 const source = sourceId();
+const binary = binaryInfo(bin, "hemefox", source);
 const processes = [];
 const clients = [];
 const watchers = [];
@@ -455,7 +456,7 @@ async function run() {
   const result = {
     storage, source,
     node: process.version, os: platform() + " " + release(), cpu: cpus()[0]?.model, arch: arch(),
-    binary_sha256: createHash("sha256").update(await readFile(bin)).digest("hex"),
+    ...binary,
     configuration: {
       gateways: 2, cores: size, groups: raft ? 2 : 0, perGateway, rounds, warmup, seedCount,
       indexes: prebuilt ? "prebuilt" : maintenance ? "online" : "none",
@@ -472,6 +473,7 @@ async function run() {
     writes: allSamples,
     samples_us: metrics,
   };
+  assert.deepEqual(binaryInfo(bin, "hemefox", sourceId()), binary);
   checkGatewayLoad(result);
   return result;
 }

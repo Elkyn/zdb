@@ -2079,7 +2079,7 @@ pub fn run_e2e_suite(cfg_in: E2eConfig) -> zdb_bench.stats.E2eBenchSummary needs
 
 pub fn render_e2e_human_report(mut buf: std.bytes.Bytes, s: zdb_bench.stats.E2eBenchSummary) {
     buf.push_str("\n================================================================================\n")
-    buf.push_str("ZDB End-to-End Server WebSocket Benchmark (")
+    buf.push_str("Hemefox WebSocket benchmarks (")
     buf.push_str(if s.smoke { "SMOKE" } else { "FULL" })
     buf.push_str(", target=")
     buf.push_str(s.target_url)
