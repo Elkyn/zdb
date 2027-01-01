@@ -36,7 +36,10 @@ jobs:
       - name: Run uncached release tests
         run: blood test --release --timeout 600 --slowest 10
       - name: Verify stored rollover samples
-        run: node bench/compare/run_wal_rollover.mjs --verify bench/results/wal-rollover.json
+        run: |
+          node bench/compare/run_wal_rollover.mjs --verify bench/results/wal-rollover.json
+          node bench/compare/run_range_coverage.mjs --verify bench/results/range-coverage.json
+          node bench/compare/verify_release.mjs --verify bench/results/verification.json
       - name: Run all tests with runtime guards
         run: blood test --guard --timeout 600 --slowest 10
       - name: Check the portable server and benchmark

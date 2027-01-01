@@ -29,7 +29,7 @@ Choose `--workload=5` to isolate one embedded workload or `--e2e` to run only th
 
 Install the [TypeScript SDK](../sdks/typescript/README.md) development dependencies. From a clean checkout, run `node bench/compare/build_release.mjs` and `node bench/compare/verify_release.mjs`. The latter writes `build/evidence/verification.json`. It records command arguments, exit status, output and timestamps, with local paths replaced by `$ROOT` and `$TMPDIR`. Check the [saved output](../bench/results/verification.json) with `node bench/compare/verify_release.mjs --verify bench/results/verification.json`.
 
-The verifier checks uncached Blood release results, SDK type checking and tests, both durability modes across all 26 smoke workloads, and five forced resyncs. Each executable has its own digest and checksum verification result. The offline check examines recorded data. To reproduce the measurements, check out the recorded commit in a fresh working directory and run the commands there.
+The verifier rebuilds the native bindings, records their digests, and runs static C, dynamic C and Node checks. It also checks uncached Blood release results, SDK type checking and tests, both durability modes across all 26 smoke workloads, and five forced resyncs. Each executable has its own digest and checksum verification result. The offline check examines recorded data. To reproduce the measurements, check out the recorded commit in a fresh working directory and run the commands there.
 
 ## Embedded workloads
 

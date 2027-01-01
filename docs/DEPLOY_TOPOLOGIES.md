@@ -105,7 +105,9 @@ An explicit archive endpoint enables continuous WAL uploads. `--backup-interval-
 
 Use a new checkpoint name on each attempt. Reserve a separate bucket or namespace per database and require conditional PUT support on HTTP backends. A partial upload can reserve its name without publishing a backup. Check for `backup_meta.bin` and perform a test restore before counting a checkpoint as usable. See [backup publication and upload volume](STORAGE.md#backup-names-and-publication) for the storage requirements, monitoring counters and `--archive-min-bytes` setting.
 
-Restore to an unused path. Select the archive node that produced the checkpoint if it differs from the default. Use `--target-seq` for an inclusive sequence bound, `--target-time` for a UTC observation time, or `--replay-wal` for the available log. Omit all three for the checkpoint alone.
+Restore to an unused directory outside the local archive. Keep the archive outside the destination too. For a backup ID, supply `--endpoint` or `HEMEFOX_BACKUP_ENDPOINT`. You can also give a local checkpoint path such as `/mnt/archive/documents/backups/nightly-20270101` in place of the ID and omit the endpoint.
+
+Select the archive node that produced the checkpoint if it differs from the default. Use `--target-seq` for an inclusive sequence bound, `--target-time` for a UTC observation time, or `--replay-wal` for the available log. Omit all three for the checkpoint alone.
 
 ```sh
 build/bin/hemefox restore nightly-20270101 \

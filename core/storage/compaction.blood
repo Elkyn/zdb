@@ -658,6 +658,7 @@ priv fn finalize_stream_builder(
     mut new_metas: Vec<zdb_core.storage.manifest.SstableMeta>,
     mut new_readers: Vec<zdb_core.storage.sstable.SstableReader>,
     owner: Option<view zdb_core.io.storage_io.DirectoryLease>,
+    completed: (u64) -> (),
 ) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { CompactionError } {
     let is_first_chunk = new_metas.len() == 0
     let rti: u64 = 0
@@ -694,6 +695,7 @@ priv fn finalize_stream_builder(
         }
     }
     b.close()
+    completed(stats.file_size)
 
     let reader = try {
         zdb_core.storage.sstable.SstableReader.open_with_cache(
@@ -740,6 +742,7 @@ pub fn build_compaction_outputs(
     config: CompactionConfig,
     move block_cache: Option<zdb_core.storage.block_cache.BlockCache>,
     alloc_id: () -> u64,
+    completed: (u64) -> (),
     owner: Option<view zdb_core.io.storage_io.DirectoryLease> = .None,
 ) -> CompactionBuiltOutputs needs { zdb_core.io.storage_io.StorageIo } fails { CompactionError } {
     let CompactionPlan {
@@ -897,6 +900,7 @@ pub fn build_compaction_outputs(
                             mut new_metas,
                             mut new_readers,
                             owner,
+                            completed,
                         )?)
                     } catch {
                         e => Result.Err(e)
@@ -1032,6 +1036,7 @@ pub fn build_compaction_outputs(
                     mut new_metas,
                     mut new_readers,
                     owner,
+                    completed,
                 )?)
             } catch {
                 e => Result.Err(e)
@@ -1092,6 +1097,7 @@ pub fn build_compaction_outputs(
                         mut new_metas,
                         mut new_readers,
                         owner,
+                        completed,
                     )?)
                 } catch {
                     e => Result.Err(e)
@@ -1303,6 +1309,7 @@ pub fn run_compaction_step(
             config,
             move bc_build,
             { => manifest.alloc_sst_id() },
+            { _size => () },
         )?)
     } catch {
         e => {

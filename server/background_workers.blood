@@ -1266,7 +1266,6 @@ pub fn run_scheduled_backup_once(
             zdb_server.archive.backup_restore.BackupOptions {
                 node_id: rt.config.node_id.clone(),
                 lineage_id: .Some(lineage_id),
-                data_dir: rt.config.data_dir.clone(),
             },
         )?
     }
@@ -1766,8 +1765,8 @@ test "refresh_raft_status_snapshot, realtime_tick_step, and run_scheduled_backup
         tls.Unaudited,
         std.tasks.PoolTasks,
     } {
-        let base = "/tmp/zdb_workers_all_${std.sys.Clock.now()}"
-        std.sys.Fs.make_dir_all(base)?
+        let base = "./.hemefox-workers-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir(base)?
         defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
 
         let db_dir = "${base}/db"
@@ -1855,6 +1854,19 @@ test "refresh_raft_status_snapshot, realtime_tick_step, and run_scheduled_backup
             std.sync.Shared.with_mutex(host) { mut s => s.is_leader = true }
             run_scheduled_backup_once(rt, 2u64)
             assert metrics.snapshot().backup_success_total == 1u64
+
+            let client = open_archive_client(rt.config, rt.config.archive_bucket)?
+            let entries = std.sys.Fs.list("${arch_dir}/wkr-bkt/backups")?
+            assert entries.len() == 1u64
+            let name = entries[0].name
+            let raw_meta = client.get_object("backups/${name}/backup_meta.bin")?
+            let desc = zdb_server.archive.backup_restore.decode_backup_meta(
+                raw_meta.view_of(), .None, zdb_server.archive.backup_restore.default_max_total_backup_bytes,
+            )?
+            assert desc.sst_entries.len() > 0u64 && desc.lineage_id.len() == 32u64
+            assert zdb_server.archive.wal_archiver.read_lineage_id_optional(db_dir)? == .Some(desc.lineage_id)
+            let restored = zdb_server.archive.backup_restore.BackupManager.restore_from_store(client, name, "${base}/restored")?
+            assert restored.new_epoch == restored.previous_epoch + 1u64
 
             // 4. WAL archiver + cooperative stop
             let arch = start_wal_archiver(rt)?

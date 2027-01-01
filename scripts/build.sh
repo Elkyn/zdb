@@ -108,6 +108,10 @@ if [[ "$selection" == all || "$selection" == bindings ]]; then
     )
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Ibuild/include tests/embedded.c build/lib/libzdb.a -lpthread -lm -ldl -o "$stage/check"
     "$stage/check" "$expected" "$stage/database"
+    echo "Embedded static C directory ownership and reopen checks passed"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Ibuild/include tests/embedded.c "$output/libzdb.$extension" -Wl,-rpath,"$output" -o "$stage/check-dynamic"
+    "$stage/check-dynamic" "$expected" "$stage/dynamic-database"
+    echo "Embedded dynamic C directory ownership and reopen checks passed"
     env -u BLOOD_CPU blood build zdb_wasm --target wasm32-unknown-unknown --emit cdylib --opt s -o build/bin/zdb_wasm.wasm
     case "$os" in
         Darwin)
@@ -117,4 +121,5 @@ if [[ "$selection" == all || "$selection" == bindings ]]; then
             "${CC:-cc}" -shared -Wl,--whole-archive build/lib/libzdb_napi.a -Wl,--no-whole-archive -Wl,--allow-shlib-undefined -lpthread -lm -ldl -o build/lib/zdb_napi.node
             ;;
     esac
+    node tests/embedded.mjs
 fi

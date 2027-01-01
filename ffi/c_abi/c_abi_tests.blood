@@ -221,6 +221,8 @@ test "C-ABI distinguishes directory ownership, cutover markers and corrupt log s
         assert zdb_open(.Some(dir), .None, .Some(out)) == 257i32
         assert out.read().is_null()
         assert open_status(open_error(.Wal(.CorruptWal))) == 258i32
+        assert open_status(open_error(.Manifest(.CorruptManifest))) == 259i32
+        assert open_status(open_error(.Sstable(.CorruptSstable))) == 259i32
         assert open_status(open_error(.Io(.InputOutput))) == 255i32
     }
 }

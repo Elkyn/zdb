@@ -3361,7 +3361,6 @@ priv fn handle_admin_backup_http(
     let opts = zdb_server.archive.backup_restore.BackupOptions {
         node_id: rt.config.node_id.clone(),
         lineage_id: .Some(lineage_id),
-        data_dir: rt.config.data_dir.clone(),
     }
     let summary_res: Result<zdb_server.archive.backup_restore.BackupSummary, zdb_server.archive.backup_restore.BackupError> = try {
         .Ok(zdb_server.archive.backup_restore.BackupManager.stream_backup_from_checkpoint_with_options(
@@ -3408,148 +3407,6 @@ priv fn handle_admin_backup_http(
     }
 }
 
-priv fn has_invalid_restore_path(raw: str) -> bool {
-    if raw.len() == 0u64 || raw.contains("\0") || raw.contains("\\") { return true }
-    for seg in raw.split("/") {
-        if seg == ".." { return true }
-    }
-    false
-}
-
-priv fn join_path_segs(is_abs: bool, segs: [str]) -> str {
-    let sb = std.bytes.Bytes.new()
-    if is_abs { sb.push_byte(47u8) }
-    let i: u64 = 0u64
-    for s in segs {
-        if i > 0u64 { sb.push_byte(47u8) }
-        sb.push_str(s)
-        i = i + 1u64
-    }
-    if !is_abs && segs.len == 0u64 { return "." }
-    sb.into_str_lossy()
-}
-
-priv fn canonicalize_path_no_symlinks(
-    raw: str,
-    must_exist: bool,
-) -> str needs { std.sys.Fs } fails { JsonParseErr } {
-    if has_invalid_restore_path(raw) {
-        fail JsonParseErr.Invalid("invalid path")
-    }
-    let norm = std.path.OsPath.from_str(raw).normalize().to_str_lossy()
-    let is_abs = norm.starts_with("/")
-    let queue: Vec<str> = Vec.new()
-    for part in norm.split("/") {
-        if part.len() > 0u64 && part != "." {
-            queue.push(part.clone())
-        }
-    }
-    let resolved: Vec<str> = Vec.new()
-    if !is_abs {
-        let cwd_canon = try { std.sys.Fs.resolve(".")? } catch { _ => fail JsonParseErr.Invalid("resolve cwd failed") }
-        is_abs = true
-        for cp in cwd_canon.split("/") {
-            if cp.len() > 0u64 && cp != "." {
-                resolved.push(cp.clone())
-            }
-        }
-    }
-    let idx: u64 = 0u64
-    let hops: u32 = 0u32
-    while idx < queue.len() {
-        let seg = queue[idx].clone()
-        if seg == "." || seg.len() == 0u64 {
-            idx = idx + 1u64
-            continue
-        }
-        if seg == ".." {
-            if resolved.len() > 0u64 {
-                let _ = try { resolved.pop()? }
-            } else if is_abs {
-                // ignore .. at root
-            } else {
-                fail JsonParseErr.Invalid("path escapes root")
-            }
-            idx = idx + 1u64
-            continue
-        }
-        let next_list = resolved.clone()
-        next_list.push(seg.clone())
-        let probe = join_path_segs(is_abs, next_list.view_of())
-        let lst: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.lstat(probe)?) } catch { e => .Err(e) }
-        match lst {
-            .Ok(st) => {
-                if st.kind == .Symlink {
-                    hops = hops + 1u32
-                    if hops > 32u32 { fail JsonParseErr.Invalid("symlink loop") }
-                    let tgt = try { std.sys.Fs.read_link(probe)? } catch { _ => fail JsonParseErr.Invalid("read_link failed") }
-                    if tgt.len() == 0u64 || tgt.contains("\0") {
-                        fail JsonParseErr.Invalid("invalid symlink target")
-                    }
-                    let new_q: Vec<str> = Vec.new()
-                    if tgt.starts_with("/") {
-                        is_abs = true
-                        resolved.clear()
-                    }
-                    for tp in tgt.split("/") {
-                        if tp.len() > 0u64 && tp != "." {
-                            new_q.push(tp.clone())
-                        }
-                    }
-                    let rem = idx + 1u64
-                    while rem < queue.len() {
-                        new_q.push(queue[rem].clone())
-                        rem = rem + 1u64
-                    }
-                    queue = move new_q
-                    idx = 0u64
-                    continue
-                }
-                resolved.push(move seg)
-                idx = idx + 1u64
-            }
-            .Err(_) => {
-                resolved.push(move seg)
-                idx = idx + 1u64
-            }
-        }
-    }
-    let out = join_path_segs(is_abs, resolved.view_of())
-    if must_exist {
-        let st_res: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(out)?) } catch { e => .Err(e) }
-        if st_res is .Err(_) {
-            fail JsonParseErr.Invalid("path does not exist")
-        }
-    }
-    out
-}
-
-priv fn trim_trailing_slashes(s: str) -> str {
-    let end = s.len()
-    while end > 1u64 && s.byte(end - 1u64) == 47u8 {
-        end = end - 1u64
-    }
-    if end == 1u64 && s.byte(0u64) == 47u8 { return "/" }
-    s[0u64..end].clone()
-}
-
-priv fn is_path_strictly_inside(canon_child: str, canon_root: str) -> bool {
-    let clean_child = trim_trailing_slashes(canon_child)
-    let clean_root = trim_trailing_slashes(canon_root)
-    if clean_root == "/" {
-        return clean_child.len() > 1u64 && clean_child.starts_with("/")
-    }
-    if clean_child.len() <= clean_root.len() { return false }
-    clean_child.starts_with(clean_root) && clean_child.byte(clean_root.len()) == 47u8
-}
-
-priv fn is_path_same_or_nested(a: str, b: str) -> bool {
-    let ca = trim_trailing_slashes(a)
-    let cb = trim_trailing_slashes(b)
-    if ca == cb { return true }
-    is_path_strictly_inside(ca, cb) || is_path_strictly_inside(cb, ca)
-}
-
 priv fn handle_admin_restore_http(
     rt: zdb_server.http_ws.ServerRuntime,
     body: [u8],
@@ -3587,28 +3444,31 @@ priv fn handle_admin_restore_http(
     let backup_id = j_str(root, "backup_id") ?? j_str(root, "backup") ?? {
         return HttpResponseData.error_json(400u16, "missing_backup_id", "missing backup_id")
     }
-    if backup_id.len() == 0u64 || backup_id.contains("/") || backup_id.contains("\\") || has_invalid_restore_path(backup_id) {
+    if backup_id.len() == 0u64 || backup_id.contains("/") || backup_id.contains("\\") || zdb_server.archive.paths.invalid(backup_id) {
         return HttpResponseData.error_json(400u16, "invalid_argument", "invalid backup_id")
     }
     let target_dir = j_str(root, "target_data_dir") ?? j_str(root, "target_dir") ?? j_str(root, "data_dir") ?? {
         return HttpResponseData.error_json(400u16, "missing_target_dir", "missing target_dir")
     }
-    if has_invalid_restore_path(target_dir) {
+    if zdb_server.archive.paths.invalid(target_dir) {
         return HttpResponseData.error_json(400u16, "invalid_argument", "target_data_dir contains invalid path traversal")
     }
-    let canon_root = try { canonicalize_path_no_symlinks(rt.config.restore_root, true)? } catch {
+    let canon_root = try { zdb_server.archive.paths.canonical(rt.config.restore_root, true)? } catch {
         _ => return HttpResponseData.error_json(403u16, "forbidden", "configured restore_root does not exist")
     }
-    let canon_data = try { canonicalize_path_no_symlinks(rt.config.data_dir, true)? } catch {
+    let canon_data = try { zdb_server.archive.paths.canonical(rt.config.data_dir, true)? } catch {
         _ => return HttpResponseData.error_json(500u16, "internal_error", "failed to canonicalize live data_dir")
     }
-    let canon_target = try { canonicalize_path_no_symlinks(target_dir, false)? } catch {
+    let canon_target = try { zdb_server.archive.paths.destination(target_dir)? } catch {
         _ => return HttpResponseData.error_json(400u16, "invalid_argument", "failed to canonicalize target_data_dir")
     }
-    if !is_path_strictly_inside(canon_target, canon_root) {
+    if !zdb_server.archive.paths.strictly_inside(canon_target, canon_root) {
         return HttpResponseData.error_json(403u16, "forbidden", "target_data_dir must be strictly inside configured restore_root")
     }
-    if is_path_same_or_nested(canon_target, canon_data) {
+    let overlaps_live = try { zdb_server.archive.paths.overlap(canon_target, canon_data)? } catch {
+        _ => return HttpResponseData.error_json(400u16, "invalid_argument", "cannot verify target_data_dir")
+    }
+    if overlaps_live {
         return HttpResponseData.error_json(400u16, "invalid_argument", "cannot restore directly over live running data_dir")
     }
 
@@ -3622,6 +3482,9 @@ priv fn handle_admin_restore_http(
         rt.config.archive_secret_access_key.len() > 0u64 &&
         (effective_ep.starts_with("http://") || effective_ep.starts_with("https://"))
 
+    if use_sigv4 && (j_bool(root, "allow_legacy_lineage") ?? false) {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "SigV4 restore requires lineage metadata")
+    }
     let res: Result<zdb_server.archive.backup_restore.RestoreSummary, zdb_server.archive.backup_restore.BackupError> = if use_sigv4 {
         let client_res: Result<zdb_server.archive.local_object_store.ObjectStoreClient, zdb_server.background_workers.WorkerError> = try {
             .Ok(zdb_server.background_workers.open_archive_client(rt.config, archive_bucket)?)
@@ -3648,7 +3511,7 @@ priv fn handle_admin_restore_http(
     } else {
         let opts = zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
             backup_id_or_path: backup_id,
-            target_data_dir: canon_target,
+            target_data_dir: canon_target.clone(),
             archive_endpoint: effective_ep,
             archive_bucket: archive_bucket,
             signing_key: if rt.config.archive_signing_key.len() > 0u64 { .Some(rt.config.archive_signing_key.clone()) } else { .None },
@@ -3665,6 +3528,18 @@ priv fn handle_admin_restore_http(
     }
     match move res {
         .Ok(s) => HttpResponseData.json(200u16, "{\"ok\":true,\"status\":\"ok\",\"previous_epoch\":${s.previous_epoch},\"new_epoch\":${s.new_epoch},\"sst_count\":${s.sst_count},\"wal_count\":${s.wal_count}}"),
+        .Err(.DirSyncFailed) | .Err(.RestoreRollbackIncomplete) => HttpResponseData.error_json(
+            500u16, "outcome_unknown", "Check the target and its restore markers before retrying. Inspect ${canon_target}",
+        ),
+        .Err(.DirectoryBusy) => HttpResponseData.error_json(
+            409u16, "directory_busy", "Another process owns the restore destination or its parent.",
+        ),
+        .Err(.InterruptedRestore) => HttpResponseData.error_json(
+            409u16, "interrupted_restore", "Inspect restore markers before retrying. Inspect ${canon_target}",
+        ),
+        .Err(.InvalidTargetDir) => HttpResponseData.error_json(
+            400u16, "invalid_argument", "Use a restore directory separate from the archive and live data.",
+        ),
         .Err(.RestoredCleanupRequired(path)) => HttpResponseData.error_json(
             500u16, "restored_cleanup_required",
             "Restored data is installed. Verify cleanup before starting the database. Inspect ${path}",

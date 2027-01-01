@@ -42,7 +42,8 @@ typedef enum ZdbStatus {
     ZDB_STATUS_INTERNAL_ERROR = 255,
     ZDB_STATUS_DIRECTORY_BUSY = 256,
     ZDB_STATUS_INTERRUPTED_RESTORE = 257,
-    ZDB_STATUS_CORRUPT_WAL = 258
+    ZDB_STATUS_CORRUPT_WAL = 258,
+    ZDB_STATUS_CORRUPT_STORAGE = 259
 } ZdbStatus;
 
 /**
@@ -56,7 +57,7 @@ typedef struct ZdbBuffer {
     void* arena_handle;
 } ZdbBuffer;
 
-/** Opaque handle to an open local ZDB engine instance. */
+/** Opaque handle to an open local Hemefox database. */
 typedef struct ZdbHandle ZdbHandle;
 
 /** Returns the C-ABI version number (currently 1). */
@@ -65,13 +66,22 @@ uint32_t zdb_abi_version(void);
 /** Run a checksum self-test. Returns -1 on failure, 0 for portable, 1 for ARM CRC32C or 2 for SSE4.2. */
 int32_t zdb_crc32c_provider(void);
 
-/** Releases an arena-backed buffer returned by any ZDB C-ABI function. */
+/** Releases a buffer returned by the C API, including error responses.
+ * Every buffer-returning call initializes a valid output slot even on failure.
+ * Free the previous result before reusing its slot. A cleared slot is safe to free. */
 void zdb_buffer_free(ZdbBuffer* buf);
 
 /**
  * Opens an embedded Hemefox database at `data_dir`. On failure a valid
  * output slot receives NULL. Only DIRECTORY_BUSY suggests retrying.
- * INTERRUPTED_RESTORE and CORRUPT_WAL require operator recovery.
+ * INTERRUPTED_RESTORE, CORRUPT_WAL and CORRUPT_STORAGE require operator recovery.
+ * Anonymous access and synchronous WAL writes both default to true. Use the
+ * defaults only with trusted local callers. Without an HS256 secret the caller
+ * can supply JSON identities. To require a token set allow_anonymous to false,
+ * supply a secret, and configure the expected issuer and audience.
+ * Unknown or duplicate keys, wrong types and empty JWT strings are rejected.
+ * Issuer and audience require a secret. Configuration and auth inputs are
+ * limited to 64 KiB each. Wire requests are limited to 16 MiB.
  * `config_json_or_null` may be NULL or a UTF-8 JSON object string supporting:
  *   { "allow_anonymous": true, "sync_wal": true,
  *     "max_payload_bytes": 262144, "jwt_hs256_secret": "...",

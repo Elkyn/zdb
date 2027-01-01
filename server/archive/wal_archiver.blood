@@ -724,12 +724,28 @@ pub fn read_lineage_id_optional(data_dir: str) -> Option<str> needs { std.sys.Fs
     }
     defer std.sys.Fs.close_quiet(move fd)
 
-    let buf = std.bytes.Bytes.with_capacity(256u64)
-    let n = try { std.sys.Fs.read_at(fd, 0u64, 256u64, mut buf)? } catch { e => fail wrap_sys_io(e) }
-    let s = try { std.bytes.to_str(buf.view_of()[0u64..n])? } catch { std.Malformed { .. } => return .None }
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail wrap_sys_io(e) }
+    if st.kind != .File || st.len == 0u64 || st.len > 256u64 { fail .CorruptWalArchive }
+    let raw: Vec<u8> = Vec.with_capacity(st.len)
+    let buf = std.bytes.Bytes.with_capacity(st.len)
+    while raw.len() < st.len {
+        buf.clear()
+        let n = try { std.sys.Fs.read_at(fd, raw.len(), st.len - raw.len(), mut buf)? } catch { e => fail wrap_sys_io(e) }
+        if n == 0u64 { fail .CorruptWalArchive }
+        raw.push_bytes(buf.view_of()[0u64..n])
+    }
+    .Some(parse_lineage(raw.view_of())?)
+}
+
+priv fn parse_lineage(raw: [u8]) -> str fails { WalArchiveError } {
+    let s = try { std.bytes.to_str(raw)? } catch { std.Malformed { .. } => fail WalArchiveError.CorruptWalArchive }
     let trimmed = trim_ascii_whitespace(s)
-    if !is_safe_lineage_id(trimmed) { return .None }
-    .Some(move trimmed)
+    if !is_safe_lineage_id(trimmed) { fail .CorruptWalArchive }
+    move trimmed
+}
+
+priv fn sync_lineage_dir(data_dir: str) needs { std.sys.Fs } fails { WalArchiveError } {
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(data_dir))? } catch { e => fail wrap_sys_io(e) }
 }
 
 /// Loads the persistent 16-byte random hex archive lineage ID from `{data_dir}/wal_lineage.id`,
@@ -738,6 +754,8 @@ pub fn load_or_create_lineage_id(
     data_dir: str,
 ) -> str needs { std.sys.Fs, std.sys.Random } fails { WalArchiveError } {
     if read_lineage_id_optional(data_dir)? is .Some(existing) {
+        // A previous attempt may have linked the file but failed its directory barrier.
+        sync_lineage_dir(data_dir)?
         return existing
     }
     try { std.sys.Fs.make_dir_all(data_dir)? } catch { e => fail wrap_sys_io(e) }
@@ -745,9 +763,8 @@ pub fn load_or_create_lineage_id(
     let rand_bytes = try { std.sys.Random.bytes(16u64)? } catch { _ => fail WalArchiveError.CorruptWalArchive }
     let hex = std.enc.hex_str(rand_bytes.view_of())
 
-    let tmp_path = "${data_dir}/${wal_lineage_filename}.tmp"
+    let tmp_path = "${data_dir}/${wal_lineage_filename}.${hex}.tmp"
     let target_path = "${data_dir}/${wal_lineage_filename}"
-    let _ = try { std.sys.Fs.remove(tmp_path)? }
     let fd = try { std.sys.Fs.open(tmp_path, .ReadWriteCreateNew)? } catch { e => fail wrap_sys_io(move e) }
     let wr: Result<(), std.sys.IoError> = try {
         std.sys.Fs.write_all(fd, hex)?
@@ -758,14 +775,17 @@ pub fn load_or_create_lineage_id(
         let _ = try { std.sys.Fs.remove(tmp_path)? }
         fail wrap_sys_io(move we)
     }
-    try { std.sys.Fs.rename(tmp_path, target_path)? } catch {
-        e => {
-            let _ = try { std.sys.Fs.remove(tmp_path)? }
-            fail wrap_sys_io(move e)
-        }
+    // Concurrent first backups must publish the same identity. A rename
+    // would replace the winner between checkpoint and WAL publication.
+    let linked = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(tmp_path), std.path.OsPath.from_str(target_path))?
     }
-    let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(data_dir))? }
-    hex
+    let removed = try { std.sys.Fs.remove(tmp_path)? }
+    if linked is .Err(e) && e.kind != .Exists { fail wrap_sys_io(e) }
+    if removed is .Err(e) { fail wrap_sys_io(e) }
+    sync_lineage_dir(data_dir)?
+    if read_lineage_id_optional(data_dir)? is .Some(winner) { return winner }
+    fail .CorruptWalArchive
 }
 
 /// Reads `{data_dir}/wal_lineage.id` through a `StorageIo` interface, returning `None` if missing.
@@ -787,21 +807,22 @@ pub fn read_lineage_id_from_storage_io(
     }
     defer zdb_core.io.storage_io.StorageIo.close(h)
 
+    let size = try { zdb_core.io.storage_io.StorageIo.file_size(h)? } catch {
+        _ => fail WalArchiveError.CorruptWalArchive
+    }
+    if size == 0u64 || size > 256u64 { fail .CorruptWalArchive }
     let buf: [u8; 256] = [0u8; 256]
     let total: u64 = 0u64
-    while total < 256u64 {
+    while total < size {
         let n = try {
-            zdb_core.io.storage_io.StorageIo.pread(h, mut buf[total..256u64], total)?
+            zdb_core.io.storage_io.StorageIo.pread(h, mut buf[total..size], total)?
         } catch {
             _ => fail WalArchiveError.CorruptWalArchive
         }
-        if n == 0u64 { break }
+        if n == 0u64 { fail .CorruptWalArchive }
         total = total + n
     }
-    let s = try { std.bytes.to_str(buf[0u64..total])? } catch { std.Malformed { .. } => return .None }
-    let trimmed = trim_ascii_whitespace(s)
-    if !is_safe_lineage_id(trimmed) { return .None }
-    .Some(move trimmed)
+    .Some(parse_lineage(buf[0u64..total])?)
 }
 
 /// Legacy epoch-only WAL segment object key (`wal/<epoch>/<segment_id>.wal`).
@@ -3370,5 +3391,26 @@ test "WalArchiver signs a paged timeline larger than the manifest limit and read
             WalArchiver.load_manifest_for_node(client, epoch, "other")?
         }
         assert mismatch is .Err(.InvalidWalManifest)
+    }
+}
+
+
+test "concurrent first checkpoints agree on one persistent lineage and reject corrupt identity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hemefox-lineage-")?
+        defer { let _ = try { tmp.close()? } }
+        let path = tmp.path()
+        scope {
+            let first = fork { try { load_or_create_lineage_id(path)? } }
+            let second = try { load_or_create_lineage_id(path)? }
+            let from_task = std.tasks.Task.join_ok(move first)
+            assert second is .Ok(_) && from_task == second
+        }
+        let id_path = "${path}/${wal_lineage_filename}"
+        assert std.sys.Fs.list(path)?.len() == 1u64
+        std.sys.Fs.write(id_path, std.bytes.of_str("bad/id"))?
+        let invalid = try { load_or_create_lineage_id(path)? }
+        assert invalid is .Err(.CorruptWalArchive)
+        assert std.bytes.eq(std.sys.Fs.read(id_path)?.view_of(), "bad/id")
     }
 }

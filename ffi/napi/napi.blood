@@ -334,7 +334,10 @@ pub fn zdb_napi_open(env: u64, cbinfo: u64) -> u64 {
         }
         let cfg_opt: Option<str> = if argc >= 2u64 {
             let vt: i32 = 0i32
-            if Napi.napi_typeof(env, argv[1], mut vt) == NAPI_OK && vt == NAPI_STRING {
+            if Napi.napi_typeof(env, argv[1], mut vt) != NAPI_OK || (vt != NAPI_STRING && vt != NAPI_UNDEFINED && vt != NAPI_NULL) {
+                return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"configJson must be a UTF-8 JSON string, null or undefined")
+            }
+            if vt == NAPI_STRING {
                 match read_utf8_string(env, argv[1]) {
                     .Some(s) => .Some(s),
                     .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"configJson must be a UTF-8 string"),
@@ -357,9 +360,10 @@ pub fn zdb_napi_open(env: u64, cbinfo: u64) -> u64 {
         }
         let h_tok = match h_res {
             .Ok(tok) => tok,
-            .Err(.InvalidArgument) => return throw_err(env, c"ZDB_OPEN_FAILED", c"invalid open configuration"),
+            .Err(.InvalidArgument) => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"invalid open configuration"),
             .Err(.DirectoryBusy) => return throw_err(env, c"ZDB_DIRECTORY_BUSY", c"database directory in use"),
             .Err(.InterruptedRestore) => return throw_err(env, c"ZDB_INTERRUPTED_RESTORE", c"restore requires operator recovery"),
+            .Err(.CorruptStorage) => return throw_err(env, c"ZDB_CORRUPT_STORAGE", c"manifest or table failed recovery checks"),
             .Err(.CorruptWal) => return throw_err(env, c"ZDB_CORRUPT_WAL", c"write-ahead log failed recovery checks"),
             .Err(.InternalError) => return throw_err(env, c"ZDB_OPEN_FAILED", c"failed to open database"),
         }

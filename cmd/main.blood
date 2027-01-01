@@ -46,8 +46,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  hemefox --dev                              Start single-node dev server + Studio UI\n")
     b.push_str("  hemefox --mode=core --peers=...            Start Raft Core node\n")
     b.push_str("  hemefox --mode=gateway --core-endpoints=.. Start stateless HTTP/WS edge Gateway\n")
-    b.push_str("  hemefox restore auto-1-... --data-dir ./db Restore verified backup & bump epoch\n")
-    b.push_str("  hemefox restore auto-1-... --data-dir ./db --target-time 2026-12-27T18:00:00Z\n")
+    b.push_str("  hemefox restore auto-1-... --endpoint ./archive --target-dir ./db\n")
+    b.push_str("  hemefox restore auto-1-... --endpoint ./archive --target-dir ./db --target-time 2026-12-27T18:00:00Z\n")
     b.push_str("                                                Point-in-time recovery (PITR) via archived WAL\n\n")
     b.push_str("OPTIONS (CLI flag / Environment variable):\n")
     b.push_str("  --mode <single-node|core|gateway>   HEMEFOX_MODE                     Server role (default: single-node)\n")
@@ -990,6 +990,10 @@ pub fn run() -> u8 needs {
                         if e is .BackupFailed(.RestoredCleanupRequired(path)) {
                             log.err("restore", "restored data is installed, verify cleanup before starting the database", [
                                 zdb_server.logger.Field.str("path", path),
+                            ])
+                        } else if e is .BackupFailed(.RestoreRollbackIncomplete) || e is .BackupFailed(.DirSyncFailed) {
+                            log.err("restore", "restore outcome unknown, keep the target offline and check its restore markers", [
+                                zdb_server.logger.Field.str("path", parsed_dir),
                             ])
                         } else {
                             log.err("restore", "restore failed: ${e}", [])

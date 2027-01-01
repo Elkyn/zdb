@@ -531,6 +531,7 @@ pub enum OpenError {
     DirectoryBusy,
     InterruptedRestore,
     CorruptWal,
+    CorruptStorage,
     InternalError,
 }
 
@@ -540,6 +541,7 @@ priv fn open_status(code: OpenError) -> i32 {
         .DirectoryBusy => 256i32,
         .InterruptedRestore => 257i32,
         .CorruptWal => 258i32,
+        .CorruptStorage => 259i32,
         .InternalError => status_int(.InternalError),
     }
 }
@@ -549,8 +551,59 @@ priv fn open_error(reason: zdb_core.storage.lsm.LsmError) -> OpenError {
         .Io(.DirectoryBusy) => .DirectoryBusy,
         .Io(.InterruptedRestore) => .InterruptedRestore,
         .Wal(.CorruptWal) => .CorruptWal,
+        .Manifest(.CorruptManifest) | .Sstable(.CorruptSstable) |
+        .Sstable(.Bloom(_)) | .Sstable(.Compress(_)) => .CorruptStorage,
         _ => .InternalError,
     }
+}
+
+priv struct EmbeddedOptions {
+    allow_anon: bool = true,
+    sync_wal: bool = true,
+    max_payload: u64 = zdb_core.model.record.default_max_payload_bytes,
+    jwt_secret: Option<str> = .None,
+    jwt_issuer: Option<str> = .None,
+    jwt_audience: Option<str> = .None,
+}
+
+priv fn option_string(v: std.json.Value) -> str fails { OpenError } {
+    let text = v.as_str() ?? { fail .InvalidArgument }
+    if text.trim().len() == 0u64 || text.contains("\0") { fail .InvalidArgument }
+    text.clone()
+}
+
+/// Reject ambiguous settings before opening any files. JSON preserves duplicate keys.
+priv fn parse_open_options(raw: Option<str>) -> EmbeddedOptions fails { OpenError } {
+    let opts = EmbeddedOptions {}
+    let src = raw ?? { return opts }
+    if src.len() > 65536u64 { fail .InvalidArgument }
+    let parsed = try { std.json.Value.parse(src)? } catch { _ => fail OpenError.InvalidArgument }
+    if parsed is .Object { keys, values } {
+        if keys.len() > 6u64 { fail .InvalidArgument }
+        for i in 0..keys.len() {
+            for j in 0..i {
+                if keys[j] == keys[i] { fail .InvalidArgument }
+            }
+            let value = values[i]
+            match keys[i] {
+                "allow_anonymous" => opts.allow_anon = value.as_bool() ?? { fail .InvalidArgument },
+                "sync_wal" => opts.sync_wal = value.as_bool() ?? { fail .InvalidArgument },
+                "max_payload_bytes" => {
+                    let bytes = value.as_i64() ?? { fail .InvalidArgument }
+                    if bytes <= 0i64 { fail .InvalidArgument }
+                    opts.max_payload = bytes.to_u64()
+                }
+                "jwt_hs256_secret" => opts.jwt_secret = .Some(option_string(value)?),
+                "jwt_issuer" => opts.jwt_issuer = .Some(option_string(value)?),
+                "jwt_audience" => opts.jwt_audience = .Some(option_string(value)?),
+                _ => fail .InvalidArgument,
+            }
+        }
+    } else { fail .InvalidArgument }
+    if opts.jwt_secret is .None && (opts.jwt_issuer is .Some(_) || opts.jwt_audience is .Some(_)) {
+        fail .InvalidArgument
+    }
+    opts
 }
 
 pub fn open_handle_with_posix(
@@ -558,80 +611,15 @@ pub fn open_handle_with_posix(
     config_json: Option<str>,
     move posix: zdb_core_posix.posix_io.PosixStorageIo,
 ) -> u64 needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo } fails { OpenError } {
-    if data_dir.len() == 0u64 {
+    if data_dir.len() == 0u64 || data_dir.contains("\0") {
         posix.close()
-        fail OpenError.InvalidArgument
+        fail .InvalidArgument
     }
 
-    let allow_anon = true
-    let sync_wal = true
-    let max_payload = zdb_core.model.record.default_max_payload_bytes
-    let jwt_secret: Option<str> = .None
-    let jwt_issuer: Option<str> = .None
-    let jwt_audience: Option<str> = .None
-
-    if config_json is .Some(raw) {
-        let trimmed = raw.trim()
-        if trimmed.len() > 0u64 {
-            let parsed = try {
-                std.json.Value.parse(trimmed)?
-            } catch {
-                _ => {
-                    posix.close()
-                    fail OpenError.InvalidArgument
-                }
-            }
-            if !parsed.is_object() {
-                posix.close()
-                fail OpenError.InvalidArgument
-            }
-            if parsed.get_view("allow_anonymous") is .Some(v) {
-                if v.as_bool() is .Some(b) {
-                    allow_anon = b
-                }
-            }
-            if parsed.get_view("sync_wal") is .Some(v) {
-                if v.as_bool() is .Some(b) {
-                    sync_wal = b
-                }
-            }
-            if parsed.get_view("max_payload_bytes") is .Some(v) {
-                match v.as_i64() {
-                    .Some(iv) => {
-                        if iv <= 0i64 {
-                            posix.close()
-                            fail OpenError.InvalidArgument
-                        }
-                        max_payload = iv.to_u64()
-                    }
-                    .None => {
-                        posix.close()
-                        fail OpenError.InvalidArgument
-                    }
-                }
-            }
-            if parsed.get_view("jwt_hs256_secret") is .Some(v) {
-                if v.as_str() is .Some(s) {
-                    if s.len() > 0u64 {
-                        jwt_secret = .Some(s)
-                    }
-                }
-            }
-            if parsed.get_view("jwt_issuer") is .Some(v) {
-                if v.as_str() is .Some(s) {
-                    if s.len() > 0u64 {
-                        jwt_issuer = .Some(s)
-                    }
-                }
-            }
-            if parsed.get_view("jwt_audience") is .Some(v) {
-                if v.as_str() is .Some(s) {
-                    if s.len() > 0u64 {
-                        jwt_audience = .Some(s)
-                    }
-                }
-            }
-        }
+    let EmbeddedOptions { allow_anon, sync_wal, max_payload, jwt_secret, jwt_issuer, jwt_audience } = try {
+        parse_open_options(config_json)?
+    } catch {
+        err => { posix.close(); fail err }
     }
 
     let lsm_res: Result<zdb_core.storage.lsm.LsmEngine, zdb_core.storage.lsm.LsmError> = try {
@@ -2302,16 +2290,16 @@ pub fn zdb_open(
     config_json_or_null: Option<std.ffi.CStr>,
     out: Option<std.ffi.MutPtr<std.ffi.MutPtr<u8>>>,
 ) -> i32 {
-    let dir_cstr = match data_dir {
-        .Some(c) => c,
-        .None => return status_int(.InvalidArgument),
-    }
     let out_ptr = match out {
         .Some(o) => o,
         .None => return status_int(.InvalidArgument),
     }
     provide { std.Unsafe, std.sys.SystemFs, std.sys.Clock.Live } {
         out_ptr.write(std.ffi.MutPtr.null<u8>())
+        let dir_cstr = match data_dir {
+            .Some(c) => c,
+            .None => return status_int(.InvalidArgument),
+        }
 
         let dir_str = match (try { dir_cstr.to_str()? }) {
             .Ok(s) => s,
@@ -2371,20 +2359,26 @@ pub fn zdb_mutate_auth(
     auth_len: std.ffi.CSize,
     out: Option<std.ffi.MutPtr<ZdbBuffer>>,
 ) -> i32 {
-    let h = match handle {
-        .Some(p) => p,
-        .None => return status_int(.InvalidArgument),
-    }
-    let req_ptr = match wire_req {
-        .Some(p) => p,
-        .None => return status_int(.InvalidArgument),
-    }
     let out_buf = match out {
         .Some(o) => o,
         .None => return status_int(.InvalidArgument),
     }
     provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.Clock.Live } {
         out_buf.write(ZdbBuffer { ptr: 0u64, len: 0u64, cap: 0u64, arena_handle: 0u64 })
+        let h = match handle {
+            .Some(p) => p,
+            .None => return status_int(.InvalidArgument),
+        }
+        let req_ptr = match wire_req {
+            .Some(p) => p,
+            .None => return status_int(.InvalidArgument),
+        }
+        if (auth_ctx_or_null is .None && auth_len.to_u64() != 0u64) || auth_len.to_u64() > 65536u64 {
+            return status_int(.InvalidArgument)
+        }
+        if req_len.to_u64() > zdb_core.codec.wire_codec.max_decoded_bytes {
+            return status_int(.InvalidArgument)
+        }
         let psh = match acquire_posix_handle(h.raw()) {
             .Some(s) => s,
             .None => {
@@ -2439,20 +2433,26 @@ pub fn zdb_query_auth(
     auth_len: std.ffi.CSize,
     out: Option<std.ffi.MutPtr<ZdbBuffer>>,
 ) -> i32 {
-    let h = match handle {
-        .Some(p) => p,
-        .None => return status_int(.InvalidArgument),
-    }
-    let req_ptr = match wire_req {
-        .Some(p) => p,
-        .None => return status_int(.InvalidArgument),
-    }
     let out_buf = match out {
         .Some(o) => o,
         .None => return status_int(.InvalidArgument),
     }
     provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.Clock.Live } {
         out_buf.write(ZdbBuffer { ptr: 0u64, len: 0u64, cap: 0u64, arena_handle: 0u64 })
+        let h = match handle {
+            .Some(p) => p,
+            .None => return status_int(.InvalidArgument),
+        }
+        let req_ptr = match wire_req {
+            .Some(p) => p,
+            .None => return status_int(.InvalidArgument),
+        }
+        if (auth_ctx_or_null is .None && auth_len.to_u64() != 0u64) || auth_len.to_u64() > 65536u64 {
+            return status_int(.InvalidArgument)
+        }
+        if req_len.to_u64() > zdb_core.codec.wire_codec.max_decoded_bytes {
+            return status_int(.InvalidArgument)
+        }
         let psh = match acquire_posix_handle(h.raw()) {
             .Some(s) => s,
             .None => {
@@ -2507,20 +2507,26 @@ pub fn zdb_explain_auth(
     auth_len: std.ffi.CSize,
     out: Option<std.ffi.MutPtr<ZdbBuffer>>,
 ) -> i32 {
-    let h = match handle {
-        .Some(p) => p,
-        .None => return status_int(.InvalidArgument),
-    }
-    let req_ptr = match wire_req {
-        .Some(p) => p,
-        .None => return status_int(.InvalidArgument),
-    }
     let out_buf = match out {
         .Some(o) => o,
         .None => return status_int(.InvalidArgument),
     }
     provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.Clock.Live } {
         out_buf.write(ZdbBuffer { ptr: 0u64, len: 0u64, cap: 0u64, arena_handle: 0u64 })
+        let h = match handle {
+            .Some(p) => p,
+            .None => return status_int(.InvalidArgument),
+        }
+        let req_ptr = match wire_req {
+            .Some(p) => p,
+            .None => return status_int(.InvalidArgument),
+        }
+        if (auth_ctx_or_null is .None && auth_len.to_u64() != 0u64) || auth_len.to_u64() > 65536u64 {
+            return status_int(.InvalidArgument)
+        }
+        if req_len.to_u64() > zdb_core.codec.wire_codec.max_decoded_bytes {
+            return status_int(.InvalidArgument)
+        }
         let psh = match acquire_posix_handle(h.raw()) {
             .Some(s) => s,
             .None => {
@@ -2574,20 +2580,23 @@ pub fn zdb_get(
     auth_len: std.ffi.CSize,
     out: Option<std.ffi.MutPtr<ZdbBuffer>>,
 ) -> i32 {
-    let h = match handle {
-        .Some(p) => p,
-        .None => return status_int(.InvalidArgument),
-    }
-    let path_cstr = match path {
-        .Some(p) => p,
-        .None => return status_int(.InvalidArgument),
-    }
     let out_buf = match out {
         .Some(o) => o,
         .None => return status_int(.InvalidArgument),
     }
     provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.Clock.Live } {
         out_buf.write(ZdbBuffer { ptr: 0u64, len: 0u64, cap: 0u64, arena_handle: 0u64 })
+        let h = match handle {
+            .Some(p) => p,
+            .None => return status_int(.InvalidArgument),
+        }
+        let path_cstr = match path {
+            .Some(p) => p,
+            .None => return status_int(.InvalidArgument),
+        }
+        if (auth_ctx_or_null is .None && auth_len.to_u64() != 0u64) || auth_len.to_u64() > 65536u64 {
+            return status_int(.InvalidArgument)
+        }
         let psh = match acquire_posix_handle(h.raw()) {
             .Some(s) => s,
             .None => return status_int(.InvalidArgument),
@@ -2703,20 +2712,20 @@ pub fn zdb_pull_changes(
     after_rev: u64,
     out: Option<std.ffi.MutPtr<ZdbBuffer>>,
 ) -> i32 {
-    let h = match handle {
-        .Some(p) => p,
-        .None => return status_int(.InvalidArgument),
-    }
-    let pid_cstr = match partition_id {
-        .Some(p) => p,
-        .None => return status_int(.InvalidArgument),
-    }
     let out_buf = match out {
         .Some(o) => o,
         .None => return status_int(.InvalidArgument),
     }
     provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.Clock.Live } {
         out_buf.write(ZdbBuffer { ptr: 0u64, len: 0u64, cap: 0u64, arena_handle: 0u64 })
+        let h = match handle {
+            .Some(p) => p,
+            .None => return status_int(.InvalidArgument),
+        }
+        let pid_cstr = match partition_id {
+            .Some(p) => p,
+            .None => return status_int(.InvalidArgument),
+        }
         let psh = match acquire_posix_handle(h.raw()) {
             .Some(s) => s,
             .None => {
@@ -2755,16 +2764,16 @@ pub fn zdb_stats_json(
     handle: Option<std.ffi.MutPtr<u8>>,
     out: Option<std.ffi.MutPtr<ZdbBuffer>>,
 ) -> i32 {
-    let h = match handle {
-        .Some(p) => p,
-        .None => return status_int(.InvalidArgument),
-    }
     let out_buf = match out {
         .Some(o) => o,
         .None => return status_int(.InvalidArgument),
     }
     provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.Clock.Live } {
         out_buf.write(ZdbBuffer { ptr: 0u64, len: 0u64, cap: 0u64, arena_handle: 0u64 })
+        let h = match handle {
+            .Some(p) => p,
+            .None => return status_int(.InvalidArgument),
+        }
         let psh = match acquire_posix_handle(h.raw()) {
             .Some(s) => s,
             .None => return status_int(.InvalidArgument),
@@ -2796,19 +2805,20 @@ pub fn zdb_value_compare(
     b_len: std.ffi.CSize,
     out_cmp: Option<std.ffi.MutPtr<i32>>,
 ) -> i32 {
-    let ap = match a_enc {
-        .Some(p) => p,
-        .None => return status_int(.InvalidArgument),
-    }
-    let bp = match b_enc {
-        .Some(p) => p,
-        .None => return status_int(.InvalidArgument),
-    }
     let cmp_ptr = match out_cmp {
         .Some(p) => p,
         .None => return status_int(.InvalidArgument),
     }
     provide { std.Unsafe } {
+        cmp_ptr.write(0i32)
+        let ap = match a_enc {
+            .Some(p) => p,
+            .None => return status_int(.InvalidArgument),
+        }
+        let bp = match b_enc {
+            .Some(p) => p,
+            .None => return status_int(.InvalidArgument),
+        }
         let a_vec = read_ptr_bytes(ap, a_len.to_u64())
         let b_vec = read_ptr_bytes(bp, b_len.to_u64())
         let res: Result<i32, zdb_core.model.record.ErrorCode> = try {

@@ -1214,10 +1214,17 @@ priv fn handle_backup_rpc(
         }
     }
     defer cp.close()
+    let lineage = try {
+        zdb_server.archive.wal_archiver.load_or_create_lineage_id(cfg.data_dir)?
+    } catch {
+        _ => {
+            h.runtime.metrics.record_backup_failure()
+            return encode_backup_resp(false, 0u64, 0u32)
+        }
+    }
     let opts = zdb_server.archive.backup_restore.BackupOptions {
         node_id: cfg.node_id.clone(),
-        lineage_id: .None,
-        data_dir: cfg.data_dir.clone(),
+        lineage_id: .Some(lineage),
     }
     let sres: Result<zdb_server.archive.backup_restore.BackupSummary, zdb_server.archive.backup_restore.BackupError> = try {
         .Ok(zdb_server.archive.backup_restore.BackupManager.stream_backup_from_checkpoint_with_options(

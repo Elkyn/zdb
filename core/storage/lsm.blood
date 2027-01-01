@@ -1898,6 +1898,11 @@ priv fn flush_one_imm_step(
         },
     }
 
+    // Count completed output even if reopening the reader or publishing
+    // the new manifest fails. A retry writes another complete table.
+    std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
+        st.sst_bytes_written = st.sst_bytes_written + sst_stats.file_size
+    }
     let r_res: Result<zdb_core.storage.sstable.SstableReader, LsmError> = try {
         Result.Ok(zdb_core.storage.sstable.SstableReader.open_with_cache(
             sst_path,
@@ -1981,7 +1986,6 @@ priv fn flush_one_imm_step(
     rollback_next_id = false
 
     let evicted_r = std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
-        st.sst_bytes_written = st.sst_bytes_written + meta.file_size
         let prev_r = st.readers.replace(sst_id, move reader)
         st.manifest.add_sstable(move meta)
         st.manifest.next_seq = new_next_seq
@@ -2056,6 +2060,11 @@ priv fn compact_step_internal(
             { =>
                 std.sync.Shared.with_mutex(eng.state_lock) { mut st => st.manifest.alloc_sst_id() }
             },
+            { file_size =>
+                std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
+                    st.sst_bytes_written = st.sst_bytes_written + file_size
+                }
+            },
             .Some(eng.owner),
         )?)
     } catch {
@@ -2111,7 +2120,6 @@ priv fn compact_step_internal(
             mut st.readers,
             move built,
         )
-        st.sst_bytes_written = st.sst_bytes_written + out.bytes_written
         st.throttler.record_bytes(out.bytes_written)
         atomic_store_bool(eng.l0_stalled, zdb_core.storage.compaction.is_write_stalled(st.manifest, comp_cfg))
         atomic_store_u64(eng.total_sstable_bytes_cached, st.manifest.total_storage_bytes())
@@ -2323,6 +2331,12 @@ priv fn prepare_space_for_write_locked(
                 let _ = compact_step_internal(eng, false)?
             }
         }
+        // This writer can itself publish the table that reaches the L0
+        // count or debt cap. Recheck before sequence allocation and append.
+        let now_stalled = std.sync.Shared.with_mutex(eng.state_lock) { st =>
+            zdb_core.storage.compaction.is_write_stalled(st.manifest, comp_cfg)
+        }
+        if now_stalled { fail LsmError.WriteStall }
     }
 }
 
@@ -3739,6 +3753,9 @@ pub fn LsmEngine.compact_step(
     compact_step_internal(eng, false)?
 }
 
+/// Path relative to the configured StorageIo provider.
+pub fn LsmEngine.storage_dir(eng: LsmEngine) -> str { eng.dir.clone() }
+
 pub fn LsmEngine.create_checkpoint(
     eng: LsmEngine,
 ) -> Checkpoint needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { LsmError } {
@@ -3762,7 +3779,7 @@ pub fn LsmEngine.create_checkpoint(
                 let mi: u64 = 0
                 while mi < st.manifest.levels[li].len() {
                     let sid = st.manifest.levels[li][mi].id
-                    if st.readers.get_retained(sid) is .Some(r) {
+                    if st.retain_file(li, mi, false) is .Some(r) {
                         paths.push(format_sst_rel_path(sid))
                         std.Vec.push_linear(mut pinned_readers, move r)
                     } else {
@@ -6466,5 +6483,67 @@ test "RangeSet keeps snapshot, SST, iterator and compaction results identical af
         for i in 0u64..192u64 {
             assert (db.get([i.to_u8()], .None)? is .Some(_)) == (i % 2u64 == 1u64)
         }
+    }
+}
+
+test "Storage foreground flush crossing an L0 limit stalls before sequence assignment and WAL append" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(53421u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let db = LsmEngine.open("foreground-cap", LsmConfig {
+            background_compaction: false, auto_compact_on_flush: false,
+            max_memtable_bytes: 1u64, l0_stall_count: 2u64, l0_compaction_trigger: 2u64,
+        })?
+        defer db.close()
+        assert db.apply_batch([zdb_core.storage.wal.BatchEntry.put("a", "1")], [], true)? == 1u64
+        assert db.apply_batch([zdb_core.storage.wal.BatchEntry.put("b", "2")], [], true)? == 2u64
+        assert db.stats().l0_count == 1u64
+        let before = db.wal.bytes_written()
+        let incoming = [zdb_core.storage.wal.BatchEntry.put("c", "3")]
+        assert (try { db.apply_batch(incoming, [], true)? }) is .Err(.WriteStall)
+        assert db.stats().l0_count == 2u64 && db.stats().write_stall_active
+        assert db.wal.bytes_written() == before && db.latest_applied_seq() == 2u64
+        assert db.get("c", .None)? is .None
+        let _ = db.compact_step()?
+        assert db.apply_batch(incoming, [], true)? == 3u64
+    }
+}
+
+test "Storage counts every finished flush and compaction table even when the manifest barrier fails" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(53422u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let db = LsmEngine.open("physical", LsmConfig { auto_compact_on_flush: false, l0_compaction_trigger: 2u64 })?
+        defer db.close()
+        for key in ["a", "b"] {
+            let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put(key, "row")], [], true)?
+            let prior = db.stats().physical_bytes_written
+            sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { fail_file_sync_after: .Some(2u64) })
+            assert (try { db.flush()? }) is .Err(.Io(.InputOutput))
+            sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
+            let failed = db.stats().physical_bytes_written
+            assert failed > prior
+            db.flush()?
+            assert db.stats().physical_bytes_written - failed == failed - prior
+        }
+        let before = db.stats().physical_bytes_written
+        sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { fail_file_sync_after: .Some(1u64) })
+        assert (try { db.compact_step()? }) is .Err(.Io(.InputOutput))
+        sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
+        let failed = db.stats().physical_bytes_written
+        assert failed > before && db.stats().l0_count == 2u64
+        let _ = db.compact_step()?
+        assert db.stats().physical_bytes_written - failed == failed - before
+        assert db.get("a", .None)? is .Some(_) && db.get("b", .None)? is .Some(_)
     }
 }

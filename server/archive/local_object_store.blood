@@ -1534,6 +1534,37 @@ priv fn parse_client_resp_head(head_bytes: [u8]) -> ParsedRespHead fails { Objec
     ParsedRespHead { status, content_length, is_chunked }
 }
 
+/// One response per connection. The last TLS record can contain bytes
+/// beyond the declared body. Neither the sink nor the digest owns them.
+priv fn write_body_piece(
+    incoming: [u8],
+    offset: u64,
+    expected: Option<u64>,
+    maximum: u64,
+    sink: ClientSink,
+    mut mem_out: Vec<u8>,
+    mut hasher: std.crypto.Sha256,
+) -> u64 needs { std.sys.Fs } fails { ObjectStoreError } {
+    let count = incoming.len
+    if expected is .Some(limit) {
+        if limit > maximum { fail .ResponseTooLarge }
+        if offset > limit { fail .HttpError }
+        count = std.num.min(count, limit - offset)
+    }
+    if offset > maximum || count > maximum - offset { fail .ResponseTooLarge }
+    if count == 0u64 { return offset }
+    let piece = incoming[0u64..count]
+    match sink {
+        .Discard => {}
+        .Memory => mem_out.push_bytes(piece),
+        .File { raw_fd } => {
+            if write_raw_fd_at(raw_fd, offset, piece) is .Err(e) { fail map_fs_err(e) }
+            hasher.update(piece)
+        }
+    }
+    offset + count
+}
+
 priv fn step_chunked_body(
     raw: std.bytes.Bytes,
     mut pos: u64,
@@ -1589,7 +1620,7 @@ priv fn step_chunked_body(
             return false
         }
 
-        if chunk_sz > max_bytes || total_decoded + chunk_sz > max_bytes {
+        if total_decoded > max_bytes || chunk_sz > max_bytes - total_decoded {
             fail .ResponseTooLarge
         }
         let data_start = pos + line_len + 2u64
@@ -1599,18 +1630,7 @@ priv fn step_chunked_body(
             fail .HttpError
         }
         let piece = rv[data_start..(data_start + chunk_sz)]
-        match sink {
-            .Discard => {}
-            .Memory => mem_out.push_bytes(piece),
-            .File { raw_fd } => {
-                hasher.update(piece)
-                match write_raw_fd_at(raw_fd, total_decoded, piece) {
-                    .Ok(()) => {}
-                    .Err(e) => fail map_fs_err(e),
-                }
-            }
-        }
-        total_decoded = total_decoded + chunk_sz
+        total_decoded = write_body_piece(piece, total_decoded, .None, max_bytes, sink, mut mem_out, mut hasher)?
         pos = needed
     }
     false
@@ -1859,27 +1879,10 @@ priv fn execute_http_plain_core(
     let total_read: u64 = 0u64
     if rx.len() > body_start {
         let initial = rx.view_of()[body_start..rx.len()]
-        let take_len = if head.content_length is .Some(exp) {
-            std.num.min(initial.len, exp)
-        } else {
-            initial.len
-        }
-        if take_len > effective_max_body { fail .ResponseTooLarge }
-        if take_len > 0u64 {
-            let piece = initial[0u64..take_len]
-            match sink {
-                .Discard => {}
-                .Memory => mem_out.push_bytes(piece),
-                .File { raw_fd } => {
-                    hasher.update(piece)
-                    match write_raw_fd_at(raw_fd, total_read, piece) {
-                        .Ok(()) => {}
-                        .Err(e) => fail map_fs_err(e),
-                    }
-                }
-            }
-            total_read = take_len
-        }
+        total_read = write_body_piece(
+            initial, total_read, head.content_length, effective_max_body,
+            sink, mut mem_out, mut hasher,
+        )?
     }
 
     if head.content_length is .Some(expected) {
@@ -1891,20 +1894,10 @@ priv fn execute_http_plain_core(
             match r_res {
                 .Ok(n) => {
                     if n == 0u64 { fail .UnexpectedEof }
-                    if total_read + n > effective_max_body { fail .ResponseTooLarge }
-                    let piece = tmp.view_of()[0u64..n]
-                    match sink {
-                        .Discard => {}
-                        .Memory => mem_out.push_bytes(piece),
-                        .File { raw_fd } => {
-                            hasher.update(piece)
-                            match write_raw_fd_at(raw_fd, total_read, piece) {
-                                .Ok(()) => {}
-                                .Err(e) => fail map_fs_err(e),
-                            }
-                        }
-                    }
-                    total_read = total_read + n
+                    total_read = write_body_piece(
+                        tmp.view_of()[0u64..n], total_read, head.content_length, effective_max_body,
+                        sink, mut mem_out, mut hasher,
+                    )?
                 }
                 .Err(e) => {
                     if e.kind == .WouldBlock {
@@ -1930,20 +1923,10 @@ priv fn execute_http_plain_core(
         match r_res {
             .Ok(n) => {
                 if n == 0u64 { break }
-                if total_read + n > effective_max_body { fail .ResponseTooLarge }
-                let piece = tmp.view_of()[0u64..n]
-                match sink {
-                    .Discard => {}
-                    .Memory => mem_out.push_bytes(piece),
-                    .File { raw_fd } => {
-                        hasher.update(piece)
-                        match write_raw_fd_at(raw_fd, total_read, piece) {
-                            .Ok(()) => {}
-                            .Err(e) => fail map_fs_err(e),
-                        }
-                    }
-                }
-                total_read = total_read + n
+                total_read = write_body_piece(
+                    tmp.view_of()[0u64..n], total_read, head.content_length, effective_max_body,
+                    sink, mut mem_out, mut hasher,
+                )?
             }
             .Err(e) => {
                 if e.kind == .WouldBlock {
@@ -2225,32 +2208,13 @@ priv fn execute_https_tls_core(
     let total_read: u64 = 0u64
     if rx.len() > body_start {
         let initial = rx.view_of()[body_start..rx.len()]
-        let take_len = if head.content_length is .Some(exp) {
-            std.num.min(initial.len, exp)
-        } else {
-            initial.len
-        }
-        if take_len > effective_max_body {
-            cur_stream.close()
-            fail .ResponseTooLarge
-        }
-        if take_len > 0u64 {
-            let piece = initial[0u64..take_len]
-            match sink {
-                .Discard => {}
-                .Memory => mem_out.push_bytes(piece),
-                .File { raw_fd } => {
-                    hasher.update(piece)
-                    match write_raw_fd_at(raw_fd, total_read, piece) {
-                        .Ok(()) => {}
-                        .Err(we) => {
-                            cur_stream.close()
-                            fail map_fs_err(we)
-                        }
-                    }
-                }
-            }
-            total_read = take_len
+        total_read = try {
+            write_body_piece(
+                initial, total_read, head.content_length, effective_max_body,
+                sink, mut mem_out, mut hasher,
+            )?
+        } catch {
+            err => { cur_stream.close(); fail err }
         }
     }
 
@@ -2265,26 +2229,14 @@ priv fn execute_https_tls_core(
             cur_stream = move s2
             match flow {
                 .Moved { n } => {
-                    if total_read + n > effective_max_body {
-                        cur_stream.close()
-                        fail .ResponseTooLarge
+                    total_read = try {
+                        write_body_piece(
+                            tmp.view_of()[0u64..n], total_read, head.content_length, effective_max_body,
+                            sink, mut mem_out, mut hasher,
+                        )?
+                    } catch {
+                        err => { cur_stream.close(); fail err }
                     }
-                    let piece = tmp.view_of()[0u64..n]
-                    match sink {
-                        .Discard => {}
-                        .Memory => mem_out.push_bytes(piece),
-                        .File { raw_fd } => {
-                            hasher.update(piece)
-                            match write_raw_fd_at(raw_fd, total_read, piece) {
-                                .Ok(()) => {}
-                                .Err(we) => {
-                                    cur_stream.close()
-                                    fail map_fs_err(we)
-                                }
-                            }
-                        }
-                    }
-                    total_read = total_read + n
                 }
                 .Blocked => {
                     let want_w = cur_stream.wants_write()
@@ -2321,26 +2273,14 @@ priv fn execute_https_tls_core(
         cur_stream = move s2
         match flow {
             .Moved { n } => {
-                if total_read + n > effective_max_body {
-                    cur_stream.close()
-                    fail .ResponseTooLarge
+                total_read = try {
+                    write_body_piece(
+                        tmp.view_of()[0u64..n], total_read, head.content_length, effective_max_body,
+                        sink, mut mem_out, mut hasher,
+                    )?
+                } catch {
+                    err => { cur_stream.close(); fail err }
                 }
-                let piece = tmp.view_of()[0u64..n]
-                match sink {
-                    .Discard => {}
-                    .Memory => mem_out.push_bytes(piece),
-                    .File { raw_fd } => {
-                        hasher.update(piece)
-                        match write_raw_fd_at(raw_fd, total_read, piece) {
-                            .Ok(()) => {}
-                            .Err(we) => {
-                                cur_stream.close()
-                                fail map_fs_err(we)
-                            }
-                        }
-                    }
-                }
-                total_read = total_read + n
             }
             .Blocked => {
                 let want_w = cur_stream.wants_write()
@@ -2997,5 +2937,32 @@ test "local_dir archive containment rejects planted .tmp symlinks, target symlin
         // 5. Verify external sentinel file remains 100% intact
         let sentinel_bytes = read_file_all_bounded_nofollow(outside, "sentinel.txt", 1024u64)?
         assert std.bytes.eq(sentinel_bytes.view_of(), "UNTOUCHED-SENTINEL")
+    }
+}
+
+test "response limits cover final TLS records for memory, file and digest" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hemefox-body-")?
+        defer { let _ = try { tmp.close()? } }
+        let path = "${tmp.path()}/out"
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let mem: Vec<u8> = Vec.new()
+        let hash = std.crypto.Sha256.new()
+        for sink in [ClientSink.Memory, ClientSink.File { raw_fd: fd.borrow().raw_fd() }] {
+            let offset = write_body_piece("ab", 0u64, .Some(5u64), 5u64, sink, mut mem, mut hash)?
+            assert offset == 2u64
+            assert write_body_piece("cdeextra", offset, .Some(5u64), 5u64, sink, mut mem, mut hash)? == 5u64
+            assert write_body_piece("extra", 5u64, .Some(5u64), 5u64, sink, mut mem, mut hash)? == 5u64
+            let big = try { write_body_piece("a", 0u64, .Some(6u64), 5u64, sink, mut mem, mut hash)? }
+            assert big is .Err(.ResponseTooLarge)
+            let long = try { write_body_piece("abc", 3u64, .None, 5u64, sink, mut mem, mut hash)? }
+            assert long is .Err(.ResponseTooLarge)
+        }
+        assert std.bytes.eq(mem.view_of(), "abcde")
+        assert std.bytes.eq(std.sys.Fs.read(path)?.view_of(), "abcde")
+        let expected = std.crypto.Sha256.new()
+        expected.update("abcde")
+        assert hash.finish() == expected.finish()
     }
 }

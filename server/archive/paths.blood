@@ -1,0 +1,71 @@
+namespace zdb_server.archive.paths
+
+@derive(Eq, Show)
+pub enum PathError { Invalid }
+
+pub fn invalid(raw: str) -> bool {
+    if raw.len() == 0u64 || raw.contains("\0") || raw.contains("\\") { return true }
+    for seg in raw.split("/") {
+        if seg == ".." { return true }
+    }
+    false
+}
+
+/// Resolve existing prefixes, including aliases such as /tmp on Darwin,
+/// and preserve missing trailing directory names. Only ENOENT is optional.
+pub fn canonical(raw: str, must_exist: bool) -> str needs { std.sys.Fs } fails { PathError } {
+    if invalid(raw) { fail .Invalid }
+    let path = try { std.sys.Fs.resolve(raw)? } catch { _ => fail PathError.Invalid }
+    let found = directory_id(path)?
+    if must_exist && found is .None { fail .Invalid }
+    path
+}
+
+priv fn directory_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { PathError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        e => {
+            if e.kind == .NotFound { return .None }
+            fail PathError.Invalid
+        }
+    }
+    if st.kind != .Dir { fail .Invalid }
+    if st.file_id() is .Some(id) { return .Some(id) }
+    fail .Invalid
+}
+
+pub fn strictly_inside(child: str, root: str) -> bool {
+    if root == "/" { return child.len() > 1u64 && child.starts_with("/") }
+    child.len() > root.len() && child.starts_with(root) && child.byte(root.len()) == '/'
+}
+
+/// Canonical spellings may still differ on case-insensitive volumes or
+/// through bind mounts. Compare the identity of each existing ancestor.
+priv fn contains(root: str, child: str) -> bool needs { std.sys.Fs } fails { PathError } {
+    if child == root || strictly_inside(child, root) { return true }
+    let root_id = directory_id(root)? ?? { return false }
+    let probe = child.clone()
+    loop {
+        if directory_id(probe)? is .Some(id) && id == root_id { return true }
+        if probe == "/" { return false }
+        probe = zdb_core.io.storage_io.directory_parent(probe)
+    }
+}
+
+pub fn overlap(a: str, b: str) -> bool needs { std.sys.Fs } fails { PathError } {
+    contains(a, b)? || contains(b, a)?
+}
+
+pub fn destination(raw: str) -> str needs { std.sys.Fs } fails { PathError } {
+    if invalid(raw) { fail .Invalid }
+    let clean = raw.clone()
+    while clean.len() > 1u64 && clean.ends_with("/") { clean = clean[0u64..clean.len() - 1u64].clone() }
+    if clean == "/" || clean == "." || clean.ends_with("/.") { fail .Invalid }
+    let leaf = try { std.sys.Fs.lstat(clean)? }
+    match leaf {
+        .Ok(st) => if st.kind != .Dir { fail .Invalid },
+        .Err(e) => if e.kind != .NotFound { fail .Invalid },
+    }
+    let resolved = canonical(clean, false)?
+    if contains(resolved, canonical(".", true)?)? { fail .Invalid }
+    resolved
+}

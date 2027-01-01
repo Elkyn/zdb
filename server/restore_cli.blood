@@ -441,7 +441,7 @@ pub fn print_restore_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("OPTIONS:")
     std.sys.Stdio.eprintln("  --backup <id|path>           Backup ID in archive or local backup directory path (required)")
     std.sys.Stdio.eprintln("  --target-dir <dir>           Target directory (default ./hemefox_data)")
-    std.sys.Stdio.eprintln("  --endpoint <url|dir>         Archive endpoint (http(s)://... or directory) (env: HEMEFOX_BACKUP_ENDPOINT)")
+    std.sys.Stdio.eprintln("  --endpoint <url|dir>         Required for a bare ID, or set HEMEFOX_BACKUP_ENDPOINT")
     std.sys.Stdio.eprintln("  --bucket <name>              Archive bucket name (default: hemefox-backups, env: HEMEFOX_BACKUP_BUCKET)")
     std.sys.Stdio.eprintln("  --signing-key <key>          Backup metadata HMAC signing key (env: HEMEFOX_BACKUP_SIGNING_KEY)")
     std.sys.Stdio.eprintln("  --signing-key-file <path>    Read HMAC signing key from file (env: HEMEFOX_BACKUP_SIGNING_KEY_FILE)")
@@ -525,6 +525,11 @@ pub fn run_restore_subcommand(
     if parsed.help {
         print_restore_usage()
         return 0i32
+    }
+
+    if parsed.archive_endpoint.len() == 0u64 && !parsed.backup_id_or_path.contains("/") {
+        std.sys.Stdio.eprintln("Specify --endpoint for a backup ID or give the local checkpoint path.")
+        fail .InvalidArgs
     }
 
     let effective_signing_key: Option<str> = match parsed.signing_key_file {

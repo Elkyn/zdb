@@ -16,6 +16,7 @@ const sdk = "sdks/typescript";
 const sdkEnv = { HEMEFOX_SERVER_BIN: "$ROOT/" + server };
 const commands = tests => [
   ["blood", ".", { BLOOD_NO_VERDICT_CACHE: "1" }, "blood", "test", "--release", "--timeout", "600", "--slowest", "10"],
+  ["bindings", ".", {}, "bash", "scripts/build.sh", "bindings"],
   ["ts-version", sdk, {}, "node_modules/.bin/tsc", "--version"],
   ["ts-check", sdk, {}, "node_modules/.bin/tsc", "--noEmit"],
   ["ts-test", sdk, sdkEnv, "node", "--test", "--test-reporter=tap", "--test-timeout=60000", ...tests],
@@ -24,6 +25,16 @@ const commands = tests => [
   ...Array.from({ length: 5 }, (_, n) => ["resync-" + (n + 1), ".", sdkEnv,
     "node", "bench/compare/run_gateway_load.mjs", "--check-resync"]),
 ];
+
+function bindingFiles(os) {
+  assert(["darwin", "linux"].includes(os));
+  return ["build/include/zdb.h", "build/lib/libzdb.a", "build/lib/libzdb." + (os === "darwin" ? "dylib" : "so"),
+    "build/lib/libzdb_napi.a", "build/lib/zdb_napi.node", "build/bin/zdb_wasm.wasm"];
+}
+
+function bindingHashes() {
+  return Object.fromEntries(bindingFiles(process.platform).map(name => [name, sha256(readFileSync(name))]));
+}
 
 function verify(report) {
   const { source, build, started, finished, steps, tests } = report;
@@ -47,6 +58,19 @@ function verify(report) {
   const both = name => get(name).stdout + "\n" + get(name).stderr;
   const release = both("blood").match(/\bpicked=(\d+) executed=(\d+) passed=(\d+) failed=0 skipped=0 refused=0\b/);
   assert(release && +release[1] > 0 && release[1] === release[2] && release[1] === release[3]);
+  const checks = both("bindings");
+  const names = bindingFiles(build.platform);
+  assert.deepEqual(Object.keys(report.bindings), names);
+  for (const name of names) assert.match(report.bindings[name], /^[0-9a-f]{64}$/);
+  for (const kind of ["static", "dynamic"]) {
+    assert(checks.includes("Embedded " + kind + " C directory ownership and reopen checks passed"));
+  }
+  assert(checks.includes("Embedded Node directory ownership and restore checks passed"));
+  const providers = [...checks.matchAll(/Embedded CRC32C self-test passed \(provider=([012])\)/g)].map(r => +r[1]);
+  assert.equal(providers.length, 2);
+  const selected = checks.match(/CRC provider (arm_crc|sse42|main)\b/)?.[1];
+  assert(selected);
+  assert.deepEqual(providers, Array(2).fill({ arm_crc: 1, sse42: 2, main: 0 }[selected]));
   assert.match(both("ts-version"), /Version \d+\.\d+/);
   const ts = both("ts-test");
   const total = ts.match(/^# tests (\d+)$/m);
@@ -112,8 +136,10 @@ function capture() {
         writeFileSync(join(output, "failed.json"), JSON.stringify(report, null, 2) + "\n");
         throw Error([name, status, signal, stdout.slice(-4000), stderr.slice(-4000)].join("\n"));
       }
+      if (name === "bindings") report.bindings = bindingHashes();
     }
     verifyFiles();
+    assert.deepEqual(bindingHashes(), report.bindings);
     report.finished = new Date().toISOString();
     writeFileSync(join(output, "verification.json"), JSON.stringify(report, null, 2) + "\n");
     verify(report);

@@ -74,9 +74,20 @@ Each manifest or page must fit within 8 MiB and the configured object response l
 
 Point-in-time restore validates each downloaded segment before replay in a private directory. It groups up to 64 frames or 1 MiB of payload per sync. A larger frame receives its own barrier. Restore syncs the final group in each segment, checks the durable sequence and stops at the requested target before publishing the restored directory. A failed barrier aborts publication.
 
+### Choosing a restore destination
+
+Pass a checkpoint ID and `--endpoint`, set `HEMEFOX_BACKUP_ENDPOINT`, or supply the full local path ending in `<bucket>/backups/<id>`. A bare ID never selects an archive under the destination. Choose a fresh directory outside the local archive root. Neither path may contain the other. Hemefox checks these paths before downloading and again under the publication lock. Keep the parent directories under the operator's control throughout restore.
+
 ### Interrupted restore
 
-A `RestoredCleanupRequired` result means the new directory was installed and synced, but removing a scratch directory or syncing its parent failed. The CLI reports the path. HTTP administration returns `restored_cleanup_required`. Keep the service stopped and inspect the destination, staging and previous paths before proceeding. Do not repeat the restore against that target automatically.
+| HTTP status | Code | Next step |
+| --- | --- | --- |
+| 409 | `directory_busy` | Stop the process using the destination or wait for another publication to finish. |
+| 409 | `interrupted_restore` | Inspect the staging and previous directories before proceeding. |
+| 500 | `outcome_unknown` | A directory sync or rollback failed. The target may have changed. Keep it offline and inspect the reported path. |
+| 500 | `restored_cleanup_required` | The new directory is durable. Check the remaining files and the parent directory before starting the service. |
+
+The CLI reports `RestoredCleanupRequired` and the path when cleanup fails. After either HTTP 500 result, do not repeat the restore against that target automatically.
 
 Restore into an unused path whenever possible. Stop any process using the target before replacing it. A restore takes the parent lock exclusively during publication and also locks the existing target. An open on a sibling can briefly return `DirectoryBusy` during this interval.
 
@@ -107,13 +118,17 @@ These calls depend on the filesystem and device honoring flush requests. A disk 
 
 ### Embedded builds
 
-`scripts/build.sh bindings` selects the same CRC provider for C and Node, compiles a C client and checks the provider, exclusive directory ownership and reopening. The WebAssembly library and direct `blood build zdb_cabi` builds use portable checksums. Call `zdb_crc32c_provider()` to verify the linked C library. It returns 0 for portable, 1 for Arm, 2 for SSE4.2 and −1 on a failed self-test.
+`scripts/build.sh bindings` selects the same CRC provider for C and Node, links static and dynamic C clients and checks the provider, configuration errors, exclusive ownership and reopening. It runs the Node binding tests as well. The WebAssembly library and direct `blood build zdb_cabi` builds use portable checksums. Call `zdb_crc32c_provider()` to verify the linked C library. It returns 0 for portable, 1 for Arm, 2 for SSE4.2 and −1 on a failed self-test.
+
+Embedded access defaults to `allow_anonymous=true` and `sync_wal=true`. Without a JWT secret the caller can supply a JSON identity directly. Only trusted local code should construct those identities. To require signed tokens, set `allow_anonymous=false`, supply `jwt_hs256_secret`, and configure `jwt_issuer` and `jwt_audience`. Store the secret outside source control. The embedded API rejects unknown or duplicate settings, mistyped values and issuer or audience settings without a secret.
 
 | Embedded open failure | C status | Node error code | Action |
 |---|---|---|---|
+| Invalid directory or configuration | `ZDB_STATUS_INVALID_ARGUMENT` (20) | `ZDB_INVALID_ARGUMENT` | Check the directory and options in [zdb.h](../ffi/include/zdb.h). |
 | Directory in use | `ZDB_STATUS_DIRECTORY_BUSY` (256) | `ZDB_DIRECTORY_BUSY` | Close the other handle or retry later. |
 | Restore interrupted | `ZDB_STATUS_INTERRUPTED_RESTORE` (257) | `ZDB_INTERRUPTED_RESTORE` | Follow the recovery steps above. |
 | Corrupt write-ahead log | `ZDB_STATUS_CORRUPT_WAL` (258) | `ZDB_CORRUPT_WAL` | Preserve the directory. Restore a verified copy to a new path. |
+| Failed manifest or table integrity check | `ZDB_STATUS_CORRUPT_STORAGE` (259) | `ZDB_CORRUPT_STORAGE` | Preserve the files and restore to a separate directory. |
 
 ### Range coverage cost
 

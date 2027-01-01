@@ -63,7 +63,6 @@ priv fn wrap_sys_io(move e: std.sys.IoError) -> BackupError {
 pub struct BackupOptions {
     pub node_id: str = zdb_server.archive.wal_archiver.default_node_id,
     pub lineage_id: Option<str> = .None,
-    pub data_dir: str = ".",
 }
 
 @derive(Eq, Show)
@@ -375,21 +374,33 @@ priv struct ChunkedReadResult {
     pub sha256: [u8; 32],
 }
 
-priv fn read_storage_file_chunked(
-    path: str,
-) -> ChunkedReadResult needs { zdb_core.io.storage_io.StorageIo } fails { BackupError } {
-    let h = try {
-        zdb_core.io.storage_io.StorageIo.open(path, zdb_core.io.storage_io.OpenFlags { read: true })?
-    } catch {
-        _ => fail BackupError.BackupIntegrityMismatch
+priv fn check_snapshot_size(
+    cp: zdb_core.storage.lsm.Checkpoint,
+) -> () fails { BackupError } {
+    if cp.segment_paths.len() + 1u64 > max_backup_files { fail .CorruptBackupMeta }
+    if cp.segment_paths.len() != cp.pinned_readers.len() { fail .BackupIntegrityMismatch }
+    let available = default_max_total_backup_bytes - 16u64
+    if cp.manifest_bytes.len() > available { fail .BackupBudgetExceeded }
+    available = available - cp.manifest_bytes.len()
+    for i in 0..cp.segment_paths.len() {
+        if !is_safe_backup_entry_path(cp.segment_paths[i], "sst/") { fail .InvalidBackupPath }
+        let sz = cp.pinned_readers[i].file_size()
+        if sz > available { fail .BackupBudgetExceeded }
+        available = available - sz
     }
-    defer zdb_core.io.storage_io.StorageIo.close(h)
+}
 
+/// The checkpoint pins the exact file through upload, including during compaction.
+priv fn read_storage_file_chunked(
+    reader: zdb_core.storage.sstable.SstableReader,
+) -> ChunkedReadResult needs { zdb_core.io.storage_io.StorageIo } fails { BackupError } {
+    let h = reader.file_handle()
     let sz = try {
         zdb_core.io.storage_io.StorageIo.file_size(h)?
     } catch {
         _ => fail BackupError.BackupIntegrityMismatch
     }
+    if sz != reader.file_size() { fail .BackupIntegrityMismatch }
     let out: Vec<u8> = Vec.with_capacity(sz)
     let hasher = std.crypto.Sha256.new()
     let offset: u64 = 0u64
@@ -1636,7 +1647,7 @@ pub fn BackupManager.prepare_backup_snapshot_with_options(
         .Some(lid) => if lid.len() > 0u64 { lid.clone() } else { "" },
         .None => {
             let l_opt = try {
-                zdb_server.archive.wal_archiver.read_lineage_id_from_storage_io(opts.data_dir)?
+                zdb_server.archive.wal_archiver.read_lineage_id_from_storage_io(lsm.storage_dir())?
             } catch {
                 e => fail BackupError.WalArchive(move e)
             }
@@ -1644,17 +1655,11 @@ pub fn BackupManager.prepare_backup_snapshot_with_options(
         },
     }
 
-    let base_prefix = if opts.data_dir.len() == 0u64 || opts.data_dir == "." {
-        ""
-    } else {
-        "${opts.data_dir}/"
-    }
-
+    check_snapshot_size(cp)?
     let sst_files: Vec<PreparedFile> = Vec.with_capacity(cp.segment_paths.len())
-    for rel in cp.segment_paths {
-        if !is_safe_backup_entry_path(rel, "sst/") { fail .InvalidBackupPath }
-        let disk_rel = "${base_prefix}${rel}"
-        let read_res = read_storage_file_chunked(disk_rel)?
+    for i in 0..cp.segment_paths.len() {
+        let rel = cp.segment_paths[i]
+        let read_res = read_storage_file_chunked(cp.pinned_readers[i])?
         sst_files.push(PreparedFile {
             rel_path: rel.clone(),
             bytes: move read_res.bytes,
@@ -1840,7 +1845,6 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
     zdb_core.io.storage_io.StorageIo,
     zdb_core.io.clock.Clock,
 } fails { BackupError } {
-    let _ = lsm
     if !is_safe_backup_name(backup_name) { fail .InvalidBackupName }
 
     let effective_node = if opts.node_id.len() > 0u64 {
@@ -1854,7 +1858,7 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
         .Some(lid) => if lid.len() > 0u64 { lid.clone() } else { "" },
         .None => {
             let l_opt = try {
-                zdb_server.archive.wal_archiver.read_lineage_id_from_storage_io(opts.data_dir)?
+                zdb_server.archive.wal_archiver.read_lineage_id_from_storage_io(lsm.storage_dir())?
             } catch {
                 e => fail BackupError.WalArchive(move e)
             }
@@ -1862,7 +1866,7 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
         },
     }
 
-    if cp.segment_paths.len() + 1u64 > max_backup_files { fail .CorruptBackupMeta }
+    check_snapshot_size(cp)?
 
     try { client.ensure_bucket()? } catch { e => fail wrap_obj(e) }
     let total_bytes: u64 = 0u64
@@ -1874,17 +1878,10 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
     create_backup_object(client, man_key, cp.manifest_bytes.view_of())?
     total_bytes = total_bytes + cp.manifest_bytes.len()
 
-    let base_prefix = if opts.data_dir.len() == 0u64 || opts.data_dir == "." {
-        ""
-    } else {
-        "${opts.data_dir}/"
-    }
-
     let sst_entries: Vec<BackupFileEntry> = Vec.with_capacity(cp.segment_paths.len())
-    for rel in cp.segment_paths {
-        if !is_safe_backup_entry_path(rel, "sst/") { fail .InvalidBackupPath }
-        let disk_rel = "${base_prefix}${rel}"
-        let read_res = read_storage_file_chunked(disk_rel)?
+    for i in 0..cp.segment_paths.len() {
+        let rel = cp.segment_paths[i]
+        let read_res = read_storage_file_chunked(cp.pinned_readers[i])?
         let obj_key = "backups/${backup_name}/${rel}"
         create_backup_object(client, obj_key, read_res.bytes.view_of())?
         total_bytes = total_bytes + read_res.bytes.len()
@@ -2134,10 +2131,7 @@ priv fn restore_from_store_pitr_for_node_internal(
 } fails { BackupError } {
     if !is_safe_backup_name(backup_name) { fail .InvalidBackupName }
 
-    let clean_target = trim_trailing_slashes(target_data_dir)
-    if clean_target.len() == 0u64 || clean_target == "." || clean_target == ".." {
-        fail .InvalidTargetDir
-    }
+    let clean_target = checked_destination(client, target_data_dir)?
 
     // Reject a busy or interrupted target before fetching even the
     // descriptor. Never hold the parent lock during remote downloads.
@@ -2325,6 +2319,7 @@ priv fn restore_from_store_pitr_for_node_internal(
     // 4. Atomically replace `clean_target` with the verified staging directory
     let ownership = claim_restore_destination(clean_target)?
     defer ownership.close()
+    if checked_destination(client, target_data_dir)? != clean_target { fail .InvalidTargetDir }
     let marker = "${clean_target}.restore_staging.${ts_ms}_${rand_hex}"
     try { std.sys.Fs.rename(staging_path, marker)? } catch { e => fail wrap_sys_io(move e) }
     remove_stage = false
@@ -2408,12 +2403,7 @@ pub fn BackupManager.restore_from_archive(
                 name_part,
             )
         } else {
-            let clean_target = trim_trailing_slashes(opts.target_data_dir)
-            let default_arch = "${clean_target}/archive"
-            (
-                zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(default_arch, bucket_default),
-                opts.backup_id_or_path.clone(),
-            )
+            fail .InvalidBackupPath
         }
 
     if opts.signing_key is .Some(sk) {
@@ -2941,6 +2931,33 @@ test "generateImmutableBackupId produces collision-resistant safe IDs and restor
             zdb_core_posix.posix_io.PosixStorageLayer(root_posix.handle()),
             zdb_core_posix.real_clock.RealClock,
         } {
+            // The archive has a valid checkpoint. Replacing a parent, the
+            // archive itself, or any part of it must leave the source intact.
+            let sentinel = "${arch_dir}/preserve"
+            std.sys.Fs.write(sentinel, std.bytes.of_str("original"))?
+            let alias = "${arch_dir}.alias"
+            std.sys.Fs.symlink(arch_dir, alias)?
+            for dest in [arch_dir.clone(), "${arch_dir}/new", "${alias}/other", direct_path.clone()] {
+                let refused = try { BackupManager.restore_from_store(client, id1, dest)? }
+                assert refused is .Err(.InvalidTargetDir)
+            }
+            let parent = zdb_core.io.storage_io.directory_parent(arch_dir)
+            let nested = try {
+                BackupManager.restore_from_archive(RestoreFromArchiveOptions {
+                    backup_id_or_path: direct_path.clone(),
+                    target_data_dir: parent.clone(),
+                })?
+            }
+            assert nested is .Err(.InvalidTargetDir)
+            let inferred = try {
+                BackupManager.restore_from_archive(RestoreFromArchiveOptions {
+                    backup_id_or_path: id1.clone(),
+                    target_data_dir: parent,
+                })?
+            }
+            assert inferred is .Err(.InvalidBackupPath)
+            assert std.bytes.eq(std.sys.Fs.read(sentinel)?.view_of(), "original")
+            assert !std.sys.Fs.exists("${arch_dir}/new")?
             BackupManager.restore_from_archive(RestoreFromArchiveOptions {
                 backup_id_or_path: direct_path.clone(),
                 target_data_dir: dst_dir,
@@ -4552,6 +4569,23 @@ test "backup name reservation across writers preserves the winning descriptor an
             assert std.bytes.eq(client.get_object("backups/partial/sst/sst_00000001.sst")?.view_of(), "reserved")
         }
     }
+}
+
+priv fn checked_destination(
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    raw: str,
+) -> str needs { std.sys.Fs } fails { BackupError } {
+    let target = try { zdb_server.archive.paths.destination(raw)? } catch {
+        _ => fail BackupError.InvalidTargetDir
+    }
+    if client.mode is .LocalDir { root_path, .. } {
+        let both = try {
+            let root = zdb_server.archive.paths.canonical(root_path, false)?
+            zdb_server.archive.paths.overlap(root, target)?
+        } catch { _ => fail BackupError.InvalidTargetDir }
+        if both { fail .InvalidTargetDir }
+    }
+    target
 }
 
 priv fn claim_restore_destination(

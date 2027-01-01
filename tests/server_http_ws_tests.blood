@@ -434,7 +434,9 @@ test "server: auto-boundary discovery in /admin/schema, SchemaRegistry strict/wa
         let tmp = std.r#test.TempDir.with_prefix("zdb_shw_schema_readyz_")?
         defer { let _ = try { tmp.close()? } }
         let root_path = tmp.path()
-        let data_path = "${root_path}/db"
+        let data_path = "./.hemefox-http-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir(data_path)?
+        defer { let _ = try { std.sys.Fs.remove_tree(data_path)? } }
         let restore_path = "${root_path}/restored_db"
         std.sys.Fs.make_dir_all(data_path)?
 
@@ -554,6 +556,12 @@ test "server: auto-boundary discovery in /admin/schema, SchemaRegistry strict/wa
                 let bp = std.json.Value.parse_bytes(bres.body_slice())?
                 let backup_id = bp.get_view("backup_id").get()?.as_str().get()?
                 assert backup_id.starts_with("auto-")
+                let raw_meta = std.sys.Fs.read("${data_path}/archive/hemefox-backups/backups/${backup_id}/backup_meta.bin")?
+                let desc = zdb_server.archive.backup_restore.decode_backup_meta(
+                    raw_meta.view_of(), .None, zdb_server.archive.backup_restore.default_max_total_backup_bytes,
+                )?
+                assert desc.sst_entries.len() > 0u64 && desc.lineage_id.len() == 32u64
+                assert zdb_server.archive.wal_archiver.read_lineage_id_optional(data_path)? == .Some(desc.lineage_id)
 
                 let mres = zdb_tests.support.http_helpers.send_http_json_bearer(addr, "GET", "/metrics?format=json", .None, "")?
                 assert mres.status == 200u16

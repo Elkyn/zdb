@@ -468,7 +468,9 @@ test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup
         defer { let _ = try { tmp.close()? } }
         let base = tmp.path()
         let store_dir = "${base}/objstore"
-        let core_data_dir = "${base}/core_data"
+        let core_data_dir = "./.hemefox-rpc-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir(core_data_dir)?
+        defer { let _ = try { std.sys.Fs.remove_tree(core_data_dir)? } }
         let restored_data_dir = "${base}/restored_data"
         std.sys.Fs.make_dir_all(core_data_dir)?
         std.sys.Fs.make_dir_all(restored_data_dir)?
@@ -755,6 +757,12 @@ test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup
 
                     // Restore into restored_data_dir
                     let obj_client = zdb_server.archive.local_object_store.ObjectStoreClient.init_http(archive_ep, "zdb-backups")?
+                    let meta = obj_client.get_object("backups/e2e-snap-1/backup_meta.bin")?
+                    let desc = zdb_server.archive.backup_restore.decode_backup_meta(
+                        meta.view_of(), .None, zdb_server.archive.backup_restore.default_max_total_backup_bytes,
+                    )?
+                    assert desc.sst_entries.len() > 0u64 && desc.lineage_id.len() == 32u64
+                    assert zdb_server.archive.wal_archiver.read_lineage_id_optional(core_data_dir)? == .Some(desc.lineage_id)
                     let rsum = zdb_server.archive.backup_restore.BackupManager.restore_from_store(
                         obj_client, "e2e-snap-1", restored_data_dir,
                     )?
