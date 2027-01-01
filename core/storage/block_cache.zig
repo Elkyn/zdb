@@ -21,8 +21,22 @@ pub const SyncMutex = struct {
 
     pub inline fn lock(self: *SyncMutex) void {
         if (comptime can_use_threads) {
-            self.inner.lockUncancelable(syncIo());
+            if (self.inner.tryLock()) {
+                @branchHint(.likely);
+                return;
+            }
+            self.lockContended();
         }
+    }
+
+    fn lockContended(self: *SyncMutex) void {
+        @branchHint(.cold);
+        var spins: u32 = 0;
+        while (spins < 64) : (spins += 1) {
+            std.atomic.spinLoopHint();
+            if (self.inner.tryLock()) return;
+        }
+        self.inner.lockUncancelable(syncIo());
     }
 
     pub inline fn unlock(self: *SyncMutex) void {
@@ -214,7 +228,11 @@ const LruList = struct {
 
 const BlockKeyContext = struct {
     pub fn hash(_: @This(), key: BlockKey) u64 {
-        return hashBlockKey(key);
+        const h = hashBlockKey(key);
+        // Low bits [31..0] drive HashMapUnmanaged slot indexing (independent of shardIndex's
+        // top-4 / upper-32 bit selection). Replace top 7 fingerprint bits [63..57] with
+        // independent mixed bits so neither slots nor fingerprints cluster inside a shard.
+        return (h & 0x01FF_FFFF_FFFF_FFFF) | (((h >> 25) ^ (h >> 53)) << 57);
     }
 
     pub fn eql(_: @This(), a: BlockKey, b: BlockKey) bool {
@@ -234,7 +252,7 @@ fn hashBlockKey(key: BlockKey) u64 {
 }
 
 const CacheShard = struct {
-    mutex: SyncMutex = .init,
+    mutex: SyncMutex align(std.atomic.cache_line) = .init,
     map: std.HashMapUnmanaged(BlockKey, *CacheNode, BlockKeyContext, 80) = .empty,
     probationary: LruList = .{},
     protected: LruList = .{},
@@ -244,6 +262,12 @@ const CacheShard = struct {
     hits: u64 = 0,
     misses: u64 = 0,
     evictions: u64 = 0,
+
+    comptime {
+        std.debug.assert(num_shards == 16);
+        std.debug.assert(@alignOf(CacheShard) >= std.atomic.cache_line);
+        std.debug.assert(@sizeOf(CacheShard) % std.atomic.cache_line == 0);
+    }
 
     fn deinit(self: *CacheShard, allocator: Allocator) void {
         var it = self.map.valueIterator();
@@ -265,12 +289,14 @@ const CacheShard = struct {
 
     fn promoteToProtected(self: *CacheShard, node: *CacheNode) void {
         if (node.segment == .protected) {
+            if (self.protected.head == node) return;
             self.protected.remove(node);
             self.protected.pushFront(node);
             return;
         }
         if (self.protected_max_bytes == 0 or node.data.len > self.protected_max_bytes) {
             // Keep in probationary MRU if protected segment cannot fit this block
+            if (self.probationary.head == node) return;
             self.probationary.remove(node);
             self.probationary.pushFront(node);
             return;
@@ -351,7 +377,9 @@ pub const BlockCache = struct {
 
     inline fn shardIndex(self: *const BlockCache, key: BlockKey) usize {
         if (self.active_shards == 1) return 0;
-        return @intCast(hashBlockKey(key) % self.active_shards);
+        const h = hashBlockKey(key);
+        if (self.active_shards == num_shards) return @intCast(h >> 60);
+        return @intCast((h >> 32) % self.active_shards);
     }
 
     /// Fast read-only check whether a block is currently cached, without mutating LRU or hit/miss counters.
@@ -867,4 +895,50 @@ test "BlockCache hasBlock, invalidateFiles, and putOwnedSliceAndPin zero-copy sl
     try testing.expect(cache.hasBlock(11, 0));
     try testing.expect(!cache.hasBlock(12, 0));
     try testing.expect(cache.hasBlock(13, 0));
+}
+
+test "BlockCache shard distribution, orthogonal HashMap low bits, and MRU head guard" {
+    const testing = std.testing;
+
+    var cache16 = BlockCache.initWithShards(testing.allocator, 256 * 1024, num_shards);
+    defer cache16.deinit();
+
+    // Keys landing in shard 0 must spread across all 16 low-4-bit HashMap buckets (no clustering!)
+    var low4_counts: [16]usize = @splat(0);
+    var shard_counts: [num_shards]usize = @splat(0);
+    for (0..4096) |i| {
+        const key = BlockKey{ .file_id = (i / 64) + 1, .block_offset = (i % 64) * 4096 };
+        const s = cache16.shardIndex(key);
+        shard_counts[s] += 1;
+        if (s == 0) {
+            const mh = BlockKeyContext.hash(.{}, key);
+            low4_counts[@intCast(mh & 0xF)] += 1;
+        }
+    }
+    for (shard_counts) |c| {
+        try testing.expect(c > 100);
+    }
+    for (low4_counts) |c| {
+        try testing.expect(c > 0);
+    }
+
+    // General shard count (e.g. 5 shards) stays in bounds [0..5)
+    var cache5 = BlockCache.initWithShards(testing.allocator, 256 * 1024, 5);
+    defer cache5.deinit();
+    var counts5: [5]usize = @splat(0);
+    for (0..500) |i| {
+        const s = cache5.shardIndex(.{ .file_id = 1, .block_offset = i * 4096 });
+        try testing.expect(s < 5);
+        counts5[s] += 1;
+    }
+    for (counts5) |c| try testing.expect(c > 30);
+
+    // Repeated hits on the MRU head in protected segment keep LRU links intact
+    cache16.put(1, 0, "hot-block-bytes");
+    for (0..5) |_| {
+        const p = cache16.getPinned(1, 0).?;
+        try testing.expectEqualStrings("hot-block-bytes", p.bytes());
+        p.release();
+    }
+    try testing.expectEqual(@as(u64, 5), cache16.stats().hits);
 }

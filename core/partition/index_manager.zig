@@ -502,21 +502,23 @@ pub const IndexManager = struct {
     }
 
     pub fn stageIndexDef(self: *const IndexManager, wb: *WriteBatch, def: IndexDef) Allocator.Error!void {
-        const meta_name = try std.fmt.allocPrint(self.allocator, "{s}{d:0>10}", .{ index_def_meta_prefix, def.id });
-        defer self.allocator.free(meta_name);
-        const key = try storage_codec.encodeMetaKey(self.allocator, catalog_partition_id, meta_name);
-        defer self.allocator.free(key);
-        const encoded = try encodeIndexDefAlloc(self.allocator, def);
-        defer self.allocator.free(encoded);
-        try wb.put(key, encoded);
+        _ = self;
+        var meta_name_buf: [index_def_meta_prefix.len + 10]u8 = undefined;
+        const meta_name = std.fmt.bufPrint(&meta_name_buf, "{s}{d:0>10}", .{ index_def_meta_prefix, def.id }) catch unreachable;
+        const key = try storage_codec.encodeMetaKey(wb.allocator, catalog_partition_id, meta_name);
+        errdefer wb.allocator.free(key);
+        const encoded = try encodeIndexDefAlloc(wb.allocator, def);
+        errdefer wb.allocator.free(encoded);
+        try wb.putOwned(key, encoded);
     }
 
     pub fn stageDeleteIndexDef(self: *const IndexManager, wb: *WriteBatch, index_id: u32) Allocator.Error!void {
-        const meta_name = try std.fmt.allocPrint(self.allocator, "{s}{d:0>10}", .{ index_def_meta_prefix, index_id });
-        defer self.allocator.free(meta_name);
-        const key = try storage_codec.encodeMetaKey(self.allocator, catalog_partition_id, meta_name);
-        defer self.allocator.free(key);
-        try wb.delete(key);
+        _ = self;
+        var meta_name_buf: [index_def_meta_prefix.len + 10]u8 = undefined;
+        const meta_name = std.fmt.bufPrint(&meta_name_buf, "{s}{d:0>10}", .{ index_def_meta_prefix, index_id }) catch unreachable;
+        const key = try storage_codec.encodeMetaKey(wb.allocator, catalog_partition_id, meta_name);
+        errdefer wb.allocator.free(key);
+        try wb.deleteOwned(key);
     }
 
     /// Durably persists a full `IndexDef` under `0x05 | "__catalog__" | "index_def:<id>"`
@@ -755,24 +757,68 @@ pub const IndexManager = struct {
             if (!matched) continue;
 
             const def = idx.asView();
-            const old_keys = try buildRecordIndexKeys(allocator, partition_id, record_path, old_doc_opt, def);
-            defer freeKeys(allocator, old_keys);
+            const old_keys = try buildRecordIndexKeys(batch.allocator, partition_id, record_path, old_doc_opt, def);
+            defer freeKeys(batch.allocator, old_keys);
 
-            const new_keys = try buildRecordIndexKeys(allocator, partition_id, record_path, new_doc_opt, def);
-            defer freeKeys(allocator, new_keys);
+            const new_keys = try buildRecordIndexKeys(batch.allocator, partition_id, record_path, new_doc_opt, def);
+            defer freeKeys(batch.allocator, new_keys);
 
-            for (old_keys) |ok| {
-                if (!containsKey(new_keys, ok)) {
-                    try batch.delete(ok);
-                    staged_count += 1;
-                    del_count += 1;
+            if (old_keys.len *| new_keys.len <= 64) {
+                for (old_keys, 0..) |ok, i| {
+                    if (!containsKey(new_keys, ok)) {
+                        try batch.deleteOwned(ok);
+                        old_keys[i] = &.{};
+                        staged_count += 1;
+                        del_count += 1;
+                    }
                 }
-            }
-            for (new_keys) |nk| {
-                if (!containsKey(old_keys, nk)) {
-                    try batch.put(nk, &.{});
-                    staged_count += 1;
-                    put_count += 1;
+                for (new_keys, 0..) |nk, i| {
+                    if (!containsKey(old_keys, nk)) {
+                        try batch.putOwned(nk, &.{});
+                        new_keys[i] = &.{};
+                        staged_count += 1;
+                        put_count += 1;
+                    }
+                }
+            } else {
+                var new_set: std.StringHashMapUnmanaged(void) = .empty;
+                defer new_set.deinit(allocator);
+                try new_set.ensureTotalCapacity(allocator, @intCast(new_keys.len));
+                for (new_keys) |nk| {
+                    new_set.putAssumeCapacity(nk, {});
+                }
+
+                for (old_keys, 0..) |ok, i| {
+                    if (!new_set.contains(ok)) {
+                        try batch.deleteOwned(ok);
+                        old_keys[i] = &.{};
+                        staged_count += 1;
+                        del_count += 1;
+                    }
+                }
+
+                // Remaining non-empty slices in `old_keys` are exactly the unchanged keys
+                // (every deleted `ok` was already absent from `new_keys`).
+                var old_set: std.StringHashMapUnmanaged(void) = .empty;
+                defer old_set.deinit(allocator);
+                var retained_old: usize = 0;
+                for (old_keys) |ok| {
+                    if (ok.len > 0) retained_old += 1;
+                }
+                if (retained_old > 0) {
+                    try old_set.ensureTotalCapacity(allocator, @intCast(retained_old));
+                    for (old_keys) |ok| {
+                        if (ok.len > 0) old_set.putAssumeCapacity(ok, {});
+                    }
+                }
+
+                for (new_keys, 0..) |nk, i| {
+                    if (!old_set.contains(nk)) {
+                        try batch.putOwned(nk, &.{});
+                        new_keys[i] = &.{};
+                        staged_count += 1;
+                        put_count += 1;
+                    }
                 }
             }
         }
@@ -950,6 +996,8 @@ pub const IndexManager = struct {
         def: IndexDef,
     ) anyerror!Path {
         const view = try extractIndexKeyPathView(key, &def, allocator);
+        errdefer if (view.owned) allocator.free(view.path);
+        _ = Path.parse(view.path) catch return error.InvalidPath;
         if (view.owned) {
             return Path{ .bytes = view.path };
         }
@@ -1033,7 +1081,9 @@ fn containsKey(haystack: []const []u8, needle: []const u8) bool {
 }
 
 fn freeKeys(allocator: Allocator, keys: [][]u8) void {
-    for (keys) |k| allocator.free(k);
+    for (keys) |k| {
+        if (k.len > 0) allocator.free(k);
+    }
     allocator.free(keys);
 }
 
@@ -1470,4 +1520,100 @@ test "IndexManager.setIndexState no-op preserves catalog_generation and findMatc
     var arr_diff = arr_def;
     arr_diff.max_array_index_elements = 128;
     try testing.expect(mgr.findMatchingIndex(arr_diff) == null);
+}
+
+test "IndexManager.stageRecordIndexUpdates large array_contains hash-set diff matches exact semantics" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var mgr = IndexManager.init(alloc);
+    defer mgr.deinit();
+
+    try mgr.addIndex(.{
+        .id = 30,
+        .name = "big_tags",
+        .collection_pattern = "/orgs/$orgId/items/$itemId",
+        .kind = .array_contains,
+        .fields = &.{.{ .name = "tags", .direction = .asc }},
+        .state = .ready,
+        .max_array_index_elements = 256,
+    });
+
+    // Old tags: 0..20 (20 elements); New tags: 10..30 (20 elements) -> 20 * 20 = 400 > 64 (hash-set path)
+    // Expect exactly 10 deletes (0..10) and 10 puts (20..30), with 10..20 unchanged.
+    var old_arr: [20]Value = undefined;
+    for (0..20) |i| old_arr[i] = .{ .int64 = @intCast(i) };
+    var new_arr: [20]Value = undefined;
+    for (0..20) |i| new_arr[i] = .{ .int64 = @intCast(i + 10) };
+
+    const old_fields = [_]model.Field{.{ .key = "tags", .value = .{ .array = &old_arr } }};
+    const new_fields = [_]model.Field{.{ .key = "tags", .value = .{ .array = &new_arr } }};
+    const old_doc = Value{ .object = &old_fields };
+    const new_doc = Value{ .object = &new_fields };
+
+    var wb = WriteBatch.init(alloc);
+    defer wb.deinit();
+
+    const p = try Path.parse("/orgs/acme/items/i1");
+    const staged = try mgr.stageRecordIndexUpdates(alloc, &wb, "acme", p, old_doc, new_doc);
+    try testing.expectEqual(@as(usize, 20), staged);
+    try testing.expectEqual(@as(usize, 20), wb.entries.items.len);
+
+    var dels: usize = 0;
+    var puts: usize = 0;
+    for (wb.entries.items) |e| {
+        if (e.is_tombstone) dels += 1 else puts += 1;
+    }
+    try testing.expectEqual(@as(usize, 10), dels);
+    try testing.expectEqual(@as(usize, 10), puts);
+}
+
+test "IndexManager.extractIndexKeyPathView validates unescaped borrowed paths without allocating" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const def = IndexDef{
+        .id = 42,
+        .name = "idx_score",
+        .collection_pattern = "/orgs/$orgId/items/$itemId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .asc }},
+        .state = .ready,
+    };
+
+    const makeRawIndexKey = struct {
+        fn build(a: Allocator, raw_path: []const u8) ![]u8 {
+            const comps = [_]storage_codec.IndexKeyComponent{.{
+                .value = .{ .int64 = 7 },
+                .direction = .asc,
+            }};
+            return storage_codec.encodeIndexKey(a, "acme", 42, &comps, Path{ .bytes = raw_path });
+        }
+    }.build;
+
+    // Valid unescaped path -> zero-copy borrowed view (failing_allocator proves zero allocations)
+    {
+        const key = try makeRawIndexKey(alloc, "/orgs/acme/items/i1");
+        defer alloc.free(key);
+        const view = try IndexManager.extractIndexKeyPathView(key, &def, testing.failing_allocator);
+        try testing.expect(!view.owned);
+        try testing.expectEqualStrings("/orgs/acme/items/i1", view.path);
+    }
+
+    // Malformed unescaped paths -> rejected with error.InvalidPath without allocating
+    const bad_paths = [_][]const u8{
+        "/a//b",
+        "/a/./b",
+        "/a/../b",
+        "/a/\xff/b",
+        "/1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17/18/19/20/21/22/23/24/25/26/27/28/29/30/31/32/33",
+    };
+    for (bad_paths) |bad| {
+        const key = try makeRawIndexKey(alloc, bad);
+        defer alloc.free(key);
+        try testing.expectError(
+            error.InvalidPath,
+            IndexManager.extractIndexKeyPathView(key, &def, testing.failing_allocator),
+        );
+    }
 }

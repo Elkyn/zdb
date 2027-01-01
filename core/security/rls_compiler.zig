@@ -6,7 +6,6 @@ const parser = @import("rls_parser.zig");
 
 const Value = model.Value;
 const Path = model.Path;
-const BoundaryRegistry = model.BoundaryRegistry;
 const AuthContext = jwt.AuthContext;
 const Expr = parser.Expr;
 const BinaryOp = parser.BinaryOp;
@@ -169,6 +168,8 @@ pub const CompiledRule = struct {
 
 pub const CompiledPolicy = struct {
     pattern: []const u8,
+    literal_count: usize = 0,
+    segments: []const []const u8 = &.{},
     can_get: ?CompiledRule = null,
     can_list: ?CompiledRule = null,
     can_create: ?CompiledRule = null,
@@ -178,6 +179,28 @@ pub const CompiledPolicy = struct {
     pub fn compile(allocator: Allocator, raw: RawPolicy) ParseError!CompiledPolicy {
         const pat = try allocator.dupe(u8, raw.pattern);
         errdefer allocator.free(pat);
+
+        var segs: []const []const u8 = &.{};
+        var lits: usize = 0;
+        if (pat.len >= 2 and pat[0] == '/') {
+            var count: usize = 0;
+            var count_it = std.mem.splitScalar(u8, pat[1..], '/');
+            while (count_it.next()) |seg| {
+                count += 1;
+                if (seg.len > 0 and seg[0] != '$' and !std.mem.eql(u8, seg, "*")) {
+                    lits += 1;
+                }
+            }
+            const seg_buf = try allocator.alloc([]const u8, count);
+            var idx: usize = 0;
+            var fill_it = std.mem.splitScalar(u8, pat[1..], '/');
+            while (fill_it.next()) |seg| {
+                seg_buf[idx] = seg;
+                idx += 1;
+            }
+            segs = seg_buf;
+        }
+        errdefer if (segs.len > 0) allocator.free(segs);
 
         const cg = if (raw.can_get) |s| try CompiledRule.compile(allocator, s) else null;
         errdefer if (cg) |r| r.deinit(allocator);
@@ -195,6 +218,8 @@ pub const CompiledPolicy = struct {
 
         return .{
             .pattern = pat,
+            .literal_count = lits,
+            .segments = segs,
             .can_get = cg,
             .can_list = cl,
             .can_create = cc,
@@ -204,6 +229,7 @@ pub const CompiledPolicy = struct {
     }
 
     pub fn deinit(self: CompiledPolicy, allocator: Allocator) void {
+        if (self.segments.len > 0) allocator.free(self.segments);
         allocator.free(self.pattern);
         if (self.can_get) |r| r.deinit(allocator);
         if (self.can_list) |r| r.deinit(allocator);
@@ -270,16 +296,46 @@ pub const RlsEngine = struct {
         try self.policies.append(self.allocator, compiled);
     }
 
+    /// Pre-resolved `(policy, rule, path_vars)` for a single `(op, path)` event.
+    /// Policy selection and path-variable extraction depend ONLY on `(op, path)` and can
+    /// be reused across all subscribers fanning out from the same event.
+    pub const ResolvedEventPolicy = struct {
+        policy: ?*const CompiledPolicy = null,
+        rule: ?*const CompiledRule = null,
+        path_vars_buf: [model.path.max_depth]PathVar = undefined,
+        path_var_count: usize = 0,
+
+        pub fn pathVars(self: *const ResolvedEventPolicy) []const PathVar {
+            return self.path_vars_buf[0..self.path_var_count];
+        }
+    };
+
     pub fn findPolicyForPath(self: *const RlsEngine, path: Path) ?*const CompiledPolicy {
+        if (self.policies.items.len == 0) return null;
+        const is_root = path.isRoot();
+        var path_segs: [model.path.max_depth][]const u8 = undefined;
+        var path_len: usize = 0;
+        if (!is_root) {
+            var pit = path.segments();
+            while (pit.next()) |s| {
+                if (path_len >= model.path.max_depth) return null;
+                path_segs[path_len] = s;
+                path_len += 1;
+            }
+        }
+        return self.findPolicyForPathSegments(is_root, path_segs[0..path_len]);
+    }
+
+    fn findPolicyForPathSegments(self: *const RlsEngine, is_root: bool, path_segs: []const []const u8) ?*const CompiledPolicy {
         var best: ?*const CompiledPolicy = null;
         var best_literals: usize = 0;
         for (self.policies.items) |*p| {
-            if (BoundaryRegistry.matchPatternExact(p.pattern, path)) {
-                const lits = countPatternLiterals(p.pattern);
-                if (best == null or lits > best_literals) {
-                    best = p;
-                    best_literals = lits;
-                }
+            // Ties favor the earlier-registered policy (`lits > best_literals`), so a policy
+            // with `literal_count <= best_literals` can never displace `best`.
+            if (best != null and p.literal_count <= best_literals) continue;
+            if (matchPolicyExactSegments(p, is_root, path_segs)) {
+                best = p;
+                best_literals = p.literal_count;
             }
         }
         return best;
@@ -288,19 +344,90 @@ pub const RlsEngine = struct {
     /// Finds the matching policy for a collection `list` query. Accepts either an exact
     /// record path/pattern or a collection prefix (e.g. `/orgs/acme/posts` matching `/orgs/$orgId/posts/$postId`).
     pub fn findPolicyForList(self: *const RlsEngine, target_path: Path) ?*const CompiledPolicy {
-        if (self.findPolicyForPath(target_path)) |exact| return exact;
+        if (self.policies.items.len == 0) return null;
+        const is_root = target_path.isRoot();
+        var path_segs: [model.path.max_depth][]const u8 = undefined;
+        var path_len: usize = 0;
+        if (!is_root) {
+            var pit = target_path.segments();
+            while (pit.next()) |s| {
+                if (path_len >= model.path.max_depth) return null;
+                path_segs[path_len] = s;
+                path_len += 1;
+            }
+        }
+        if (self.findPolicyForPathSegments(is_root, path_segs[0..path_len])) |exact| return exact;
         var best: ?*const CompiledPolicy = null;
         var best_literals: usize = 0;
         for (self.policies.items) |*p| {
-            if (matchCollectionPrefix(p.pattern, target_path)) {
-                const lits = countPatternLiterals(p.pattern);
-                if (best == null or lits > best_literals) {
-                    best = p;
-                    best_literals = lits;
-                }
+            if (best != null and p.literal_count <= best_literals) continue;
+            if (matchPolicyCollectionPrefixSegments(p, path_segs[0..path_len])) {
+                best = p;
+                best_literals = p.literal_count;
             }
         }
         return best;
+    }
+
+    /// Resolves `(policy, rule, path_vars)` ONCE for `(op, path)` independent of subscriber `auth`.
+    pub fn resolveEventPolicy(self: *const RlsEngine, op: Operation, path: Path) ResolvedEventPolicy {
+        if (self.policies.items.len == 0) return .{};
+        const is_root = path.isRoot();
+        var path_segs: [model.path.max_depth][]const u8 = undefined;
+        var path_len: usize = 0;
+        if (!is_root) {
+            var pit = path.segments();
+            while (pit.next()) |s| {
+                if (path_len >= model.path.max_depth) return .{};
+                path_segs[path_len] = s;
+                path_len += 1;
+            }
+        }
+        const policy: *const CompiledPolicy = blk: {
+            if (self.findPolicyForPathSegments(is_root, path_segs[0..path_len])) |exact| break :blk exact;
+            if (op == .list) {
+                var best: ?*const CompiledPolicy = null;
+                var best_literals: usize = 0;
+                for (self.policies.items) |*p| {
+                    if (best != null and p.literal_count <= best_literals) continue;
+                    if (matchPolicyCollectionPrefixSegments(p, path_segs[0..path_len])) {
+                        best = p;
+                        best_literals = p.literal_count;
+                    }
+                }
+                if (best) |b| break :blk b;
+            }
+            return .{};
+        };
+        const rule = policy.ruleFor(op) orelse return .{ .policy = policy };
+        var resolved = ResolvedEventPolicy{
+            .policy = policy,
+            .rule = rule,
+        };
+        var count: usize = 0;
+        const n = @min(policy.segments.len, path_len);
+        for (0..n) |i| {
+            const p_seg = policy.segments[i];
+            if (p_seg.len > 1 and p_seg[0] == '$') {
+                resolved.path_vars_buf[count] = .{ .name = p_seg[1..], .value = path_segs[i] };
+                count += 1;
+            }
+        }
+        resolved.path_var_count = count;
+        return resolved;
+    }
+
+    /// Evaluates a pre-resolved `ResolvedEventPolicy` against `(auth, old_record, new_record, membership)`.
+    /// Fail-closed: returns `false` when no matching policy or rule exists.
+    pub fn evaluateResolvedPolicy(
+        resolved: *const ResolvedEventPolicy,
+        auth: AuthContext,
+        old_record: ?Value,
+        new_record: ?Value,
+        membership: ?MembershipLookup,
+    ) bool {
+        const rule = resolved.rule orelse return false;
+        return rule.evaluate(auth, resolved.pathVars(), old_record, new_record, membership);
     }
 
     pub fn evaluate(
@@ -312,12 +439,8 @@ pub const RlsEngine = struct {
         new_record: ?Value,
         membership: ?MembershipLookup,
     ) bool {
-        const policy = (if (op == .list) self.findPolicyForList(path) else self.findPolicyForPath(path)) orelse return false;
-        const rule = policy.ruleFor(op) orelse return false;
-
-        var vars_buf: [model.path.max_depth]PathVar = undefined;
-        const path_vars = extractPathVarsInto(policy.pattern, path, &vars_buf);
-        return rule.evaluate(auth, path_vars, old_record, new_record, membership);
+        const resolved = self.resolveEventPolicy(op, path);
+        return evaluateResolvedPolicy(&resolved, auth, old_record, new_record, membership);
     }
 
     pub fn canGet(self: *const RlsEngine, path: Path, auth: AuthContext, record: ?Value, membership: ?MembershipLookup) bool {
@@ -415,12 +538,12 @@ pub const RlsEngine = struct {
             // under `(scope_prefix, collection_id)`, then `p` is completely shadowed and can
             // never win `findPolicyForPath`; the covering policy (and any even-more-specific
             // sub-policies) are evaluated directly by this outer loop.
-            const p_lits = countPatternLiterals(p.pattern);
+            const p_lits = p.literal_count;
             var shadowed = false;
             for (self.policies.items, 0..) |*q, q_idx| {
                 if (q_idx == p_idx) continue;
                 if (q.pattern.len < 2 or q.pattern[0] != '/') continue;
-                const q_lits = countPatternLiterals(q.pattern);
+                const q_lits = q.literal_count;
                 if (q_lits < p_lits or (q_lits == p_lits and q_idx > p_idx)) continue;
 
                 var q_segs: [model.path.max_depth][]const u8 = undefined;
@@ -516,7 +639,7 @@ pub const RlsEngine = struct {
                     return null;
                 }
 
-                const lits = countPatternLiterals(p.pattern);
+                const lits = p.literal_count;
                 if (best == null or lits > best_literals) {
                     best = p;
                     best_literals = lits;
@@ -721,7 +844,7 @@ pub const RlsEngine = struct {
             if (!overlaps) continue;
 
             if (covers_all) {
-                const lits = countPatternLiterals(p.pattern);
+                const lits = p.literal_count;
                 if (best_covering == null or lits > best_covering_lits) {
                     best_covering = p;
                     best_covering_lits = lits;
@@ -746,7 +869,7 @@ pub const RlsEngine = struct {
         // Check whether any strictly more-specific overlapping literal sub-policy can allow listing.
         for (self.policies.items) |*p| {
             if (p.pattern.len < 2 or p.pattern[0] != '/') continue;
-            const lits = countPatternLiterals(p.pattern);
+            const lits = p.literal_count;
             if (best_covering != null and lits <= best_covering_lits) continue;
 
             var pat_segs: [model.path.max_depth][]const u8 = undefined;
@@ -912,33 +1035,26 @@ fn extractPathVarsInto(pattern: []const u8, path: Path, buf: *[model.path.max_de
     return buf[0..count];
 }
 
-fn matchCollectionPrefix(pattern: []const u8, collection_path: Path) bool {
-    if (pattern.len < 2 or pattern[0] != '/') return false;
-    var pat_segs: [model.path.max_depth][]const u8 = undefined;
-    var pat_len: usize = 0;
-    var pat_it = std.mem.splitScalar(u8, pattern[1..], '/');
-    while (pat_it.next()) |s| {
-        if (pat_len >= model.path.max_depth) return false;
-        pat_segs[pat_len] = s;
-        pat_len += 1;
+fn matchPolicyExactSegments(p: *const CompiledPolicy, path_is_root: bool, path_segs: []const []const u8) bool {
+    if (p.pattern.len == 0 or p.pattern[0] != '/') return false;
+    if (p.pattern.len == 1) return path_is_root;
+    if (p.segments.len != path_segs.len) return false;
+    for (p.segments, path_segs) |ps, vs| {
+        if (ps.len > 0 and ps[0] == '$') continue;
+        if (std.mem.eql(u8, ps, "*")) continue;
+        if (!std.mem.eql(u8, ps, vs)) return false;
     }
-    if (pat_len < 2) return false;
-    // Collection prefix omits the final `$docId` param segment
-    const last_seg = pat_segs[pat_len - 1];
+    return true;
+}
+
+fn matchPolicyCollectionPrefixSegments(p: *const CompiledPolicy, col_segs: []const []const u8) bool {
+    if (p.pattern.len < 2 or p.pattern[0] != '/') return false;
+    if (p.segments.len < 2 or p.segments.len > model.path.max_depth) return false;
+    if (col_segs.len != p.segments.len - 1) return false;
+    const last_seg = p.segments[p.segments.len - 1];
     if (last_seg.len == 0 or last_seg[0] != '$') return false;
-
-    var col_segs: [model.path.max_depth][]const u8 = undefined;
-    var col_len: usize = 0;
-    var col_it = collection_path.segments();
-    while (col_it.next()) |s| {
-        if (col_len >= model.path.max_depth) return false;
-        col_segs[col_len] = s;
-        col_len += 1;
-    }
-    if (col_len != pat_len - 1) return false;
-
-    for (0..col_len) |i| {
-        const ps = pat_segs[i];
+    for (0..col_segs.len) |i| {
+        const ps = p.segments[i];
         if (ps.len > 0 and ps[0] == '$') continue;
         if (std.mem.eql(u8, ps, "*")) continue;
         if (!std.mem.eql(u8, ps, col_segs[i])) return false;
@@ -1099,18 +1215,6 @@ fn evalStaticDecision(
         .const_bool => |v| v,
         .residual => null,
     };
-}
-
-fn countPatternLiterals(pattern: []const u8) usize {
-    if (pattern.len < 2 or pattern[0] != '/') return 0;
-    var count: usize = 0;
-    var it = std.mem.splitScalar(u8, pattern[1..], '/');
-    while (it.next()) |seg| {
-        if (seg.len > 0 and seg[0] != '$' and !std.mem.eql(u8, seg, "*")) {
-            count += 1;
-        }
-    }
-    return count;
 }
 
 fn collectConjunctivePredicates(

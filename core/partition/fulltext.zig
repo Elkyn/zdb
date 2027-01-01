@@ -30,7 +30,7 @@ pub const max_search_comparisons: usize = 1_000_000;
 pub const max_fulltext_tokens_per_doc: usize = 16_384;
 pub const SearchError = Allocator.Error || error{BudgetExceeded};
 
-const PostingSet = std.StringHashMapUnmanaged(u32);
+const PostingSet = std.AutoHashMapUnmanaged(u32, u32);
 
 pub const TermTf = struct {
     token: []const u8,
@@ -65,8 +65,6 @@ const CollectionInverted = struct {
         var pit = self.postings.iterator();
         while (pit.next()) |e| {
             allocator.free(e.key_ptr.*);
-            var kit = e.value_ptr.keyIterator();
-            while (kit.next()) |p| allocator.free(p.*);
             e.value_ptr.deinit(allocator);
         }
         self.postings.deinit(allocator);
@@ -86,12 +84,10 @@ fn removePostingEntry(
     allocator: Allocator,
     postings: *std.StringHashMapUnmanaged(PostingSet),
     token: []const u8,
-    path_bytes: []const u8,
+    doc_id: u32,
 ) void {
     if (postings.getPtr(token)) |pset| {
-        if (pset.fetchRemove(path_bytes)) |rm| {
-            allocator.free(rm.key);
-        }
+        _ = pset.remove(doc_id);
         if (pset.count() == 0) {
             if (postings.fetchRemove(token)) |rm_tok| {
                 var empty_set = rm_tok.value;
@@ -105,15 +101,15 @@ fn removePostingEntry(
 fn stageTermsIntoPostings(
     allocator: Allocator,
     postings: *std.StringHashMapUnmanaged(PostingSet),
-    path_bytes: []const u8,
+    doc_id: u32,
     terms: []const TermTf,
 ) Allocator.Error!void {
     var staged: usize = 0;
     errdefer {
         for (terms[0..staged]) |tt| {
             if (postings.getPtr(tt.token)) |pset| {
-                if (pset.get(path_bytes)) |tf| {
-                    if (tf == 0) removePostingEntry(allocator, postings, tt.token, path_bytes);
+                if (pset.get(doc_id)) |tf| {
+                    if (tf == 0) removePostingEntry(allocator, postings, tt.token, doc_id);
                 }
             }
         }
@@ -135,10 +131,8 @@ fn stageTermsIntoPostings(
         };
 
         const pset = gop_tok.value_ptr;
-        const gop = try pset.getOrPut(allocator, path_bytes);
+        const gop = try pset.getOrPut(allocator, doc_id);
         if (!gop.found_existing) {
-            errdefer _ = pset.remove(path_bytes);
-            gop.key_ptr.* = try allocator.dupe(u8, path_bytes);
             // Sentinel 0 marks newly staged entries (all committed TFs are >= 1) so rollback
             // removes only newly added postings and leaves existing entries untouched.
             gop.value_ptr.* = 0;
@@ -150,13 +144,13 @@ fn stageTermsIntoPostings(
 fn rollbackStagedTerms(
     allocator: Allocator,
     postings: *std.StringHashMapUnmanaged(PostingSet),
-    path_bytes: []const u8,
+    doc_id: u32,
     terms: []const TermTf,
 ) void {
     for (terms) |tt| {
         if (postings.getPtr(tt.token)) |pset| {
-            if (pset.get(path_bytes)) |tf| {
-                if (tf == 0) removePostingEntry(allocator, postings, tt.token, path_bytes);
+            if (pset.get(doc_id)) |tf| {
+                if (tf == 0) removePostingEntry(allocator, postings, tt.token, doc_id);
             }
         }
     }
@@ -165,28 +159,28 @@ fn rollbackStagedTerms(
 fn commitStagedTerms(
     allocator: Allocator,
     postings: *std.StringHashMapUnmanaged(PostingSet),
-    path_bytes: []const u8,
+    doc_id: u32,
     old_terms: []const TermTf,
     new_terms: []const TermTf,
 ) void {
     for (old_terms) |ot| {
         if (postings.getPtr(ot.token)) |pset| {
-            if (pset.getPtr(path_bytes)) |tf_ptr| {
+            if (pset.getPtr(doc_id)) |tf_ptr| {
                 tf_ptr.* = 0;
             }
         }
     }
     for (new_terms) |tt| {
         if (postings.getPtr(tt.token)) |pset| {
-            if (pset.getPtr(path_bytes)) |tf_ptr| {
+            if (pset.getPtr(doc_id)) |tf_ptr| {
                 tf_ptr.* = tt.tf;
             }
         }
     }
     for (old_terms) |ot| {
         if (postings.getPtr(ot.token)) |pset| {
-            if (pset.get(path_bytes)) |tf| {
-                if (tf == 0) removePostingEntry(allocator, postings, ot.token, path_bytes);
+            if (pset.get(doc_id)) |tf| {
+                if (tf == 0) removePostingEntry(allocator, postings, ot.token, doc_id);
             }
         }
     }
@@ -195,18 +189,18 @@ fn commitStagedTerms(
 fn removeDocFromCollectionInverted(
     allocator: Allocator,
     by_collection: *std.StringHashMapUnmanaged(CollectionInverted),
-    path_bytes: []const u8,
+    direct_col: []const u8,
+    doc_id: u32,
     stats: DocTermStats,
 ) void {
     if (stats.terms.len == 0 or stats.dl == 0) return;
-    const direct_col = extractDirectCollection(path_bytes);
     if (direct_col.len == 0) return;
 
     const col = by_collection.getPtr(direct_col) orelse return;
     col.doc_count -|= 1;
     col.total_tokens -|= stats.dl;
     for (stats.terms) |tt| {
-        removePostingEntry(allocator, &col.postings, tt.token, path_bytes);
+        removePostingEntry(allocator, &col.postings, tt.token, doc_id);
     }
     if (col.doc_count == 0) {
         if (by_collection.fetchRemove(direct_col)) |rm| {
@@ -233,23 +227,20 @@ const ScopedInverted = struct {
     doc_count: u64 = 0,
     total_tokens: u64 = 0,
     postings: std.StringHashMapUnmanaged(PostingSet) = .empty,
-    doc_entries: std.StringHashMapUnmanaged(DocTermStats) = .empty,
+    doc_entries: std.AutoHashMapUnmanaged(u32, DocTermStats) = .empty,
     by_collection: std.StringHashMapUnmanaged(CollectionInverted) = .empty,
 
     fn clear(self: *ScopedInverted, allocator: Allocator) void {
         var pit = self.postings.iterator();
         while (pit.next()) |e| {
             allocator.free(e.key_ptr.*);
-            var kit = e.value_ptr.keyIterator();
-            while (kit.next()) |p| allocator.free(p.*);
             e.value_ptr.deinit(allocator);
         }
         self.postings.clearRetainingCapacity();
 
-        var dit = self.doc_entries.iterator();
-        while (dit.next()) |e| {
-            allocator.free(e.key_ptr.*);
-            e.value_ptr.deinit(allocator);
+        var dit = self.doc_entries.valueIterator();
+        while (dit.next()) |v| {
+            v.deinit(allocator);
         }
         self.doc_entries.clearRetainingCapacity();
         clearCollectionInverted(allocator, &self.by_collection);
@@ -264,15 +255,14 @@ const ScopedInverted = struct {
         self.by_collection.deinit(allocator);
     }
 
-    fn removeDoc(self: *ScopedInverted, allocator: Allocator, path_bytes: []const u8) ?DocTermStats {
-        const removed = self.doc_entries.fetchRemove(path_bytes) orelse return null;
-        allocator.free(removed.key);
+    fn removeDoc(self: *ScopedInverted, allocator: Allocator, doc_id: u32, direct_col: []const u8) ?DocTermStats {
+        const removed = self.doc_entries.fetchRemove(doc_id) orelse return null;
         const old_stats = removed.value;
         self.doc_count -|= 1;
         self.total_tokens -|= old_stats.dl;
-        removeDocFromCollectionInverted(allocator, &self.by_collection, path_bytes, old_stats);
+        removeDocFromCollectionInverted(allocator, &self.by_collection, direct_col, doc_id, old_stats);
         for (old_stats.terms) |tt| {
-            removePostingEntry(allocator, &self.postings, tt.token, path_bytes);
+            removePostingEntry(allocator, &self.postings, tt.token, doc_id);
         }
         return old_stats;
     }
@@ -341,29 +331,50 @@ const PartitionInverted = struct {
     processed_rev: u64 = 0,
     doc_count: u64 = 0,
     total_tokens: u64 = 0,
-    // token -> (owned record path -> term frequency tf)
+    // Dense u32 doc-id interning tables (recycled via free_doc_ids on delete)
+    doc_paths: std.ArrayListUnmanaged(?[]u8) = .empty,
+    doc_lengths: std.ArrayListUnmanaged(u32) = .empty,
+    doc_scopes: std.ArrayListUnmanaged(?u32) = .empty,
+    free_doc_ids: std.ArrayListUnmanaged(u32) = .empty,
+    // path_bytes (borrowed from doc_paths.items[doc_id].?) -> doc_id
+    path_to_id: std.StringHashMapUnmanaged(u32) = .empty,
+    // Interned direct-collection scope IDs (reclaimed via free_scope_ids when live count reaches 0)
+    scope_names: std.ArrayListUnmanaged(?[]u8) = .empty,
+    scope_live_counts: std.ArrayListUnmanaged(u32) = .empty,
+    free_scope_ids: std.ArrayListUnmanaged(u32) = .empty,
+    scope_to_id: std.StringHashMapUnmanaged(u32) = .empty,
+    // token -> (doc_id -> term frequency tf)
     postings: std.StringHashMapUnmanaged(PostingSet) = .empty,
-    // record_path -> DocTermStats (dl + owned (token, tf) slice)
-    doc_tokens: std.StringHashMapUnmanaged(DocTermStats) = .empty,
+    // doc_id -> DocTermStats (dl + owned (token, tf) slice)
+    doc_tokens: std.AutoHashMapUnmanaged(u32, DocTermStats) = .empty,
     // direct-collection inverted index scopes for O(df_collection) BM25 & RLS candidate queries
     by_collection: std.StringHashMapUnmanaged(CollectionInverted) = .empty,
     // per-field inverted index scopes for field-restricted Okapi BM25
     by_field: std.StringHashMapUnmanaged(ScopedInverted) = .empty,
 
+    inline fn docPath(self: *const PartitionInverted, doc_id: u32) []const u8 {
+        return self.doc_paths.items[doc_id].?;
+    }
+
+    inline fn docLength(self: *const PartitionInverted, scope_opt: ?*const ScopedInverted, doc_id: u32) u64 {
+        if (scope_opt) |sc| {
+            return if (sc.doc_entries.get(doc_id)) |ds| ds.dl else 1;
+        }
+        const dl = self.doc_lengths.items[doc_id];
+        return if (dl > 0) dl else 1;
+    }
+
     fn clear(self: *PartitionInverted, allocator: Allocator) void {
         var pit = self.postings.iterator();
         while (pit.next()) |e| {
             allocator.free(e.key_ptr.*);
-            var kit = e.value_ptr.keyIterator();
-            while (kit.next()) |p| allocator.free(p.*);
             e.value_ptr.deinit(allocator);
         }
         self.postings.clearRetainingCapacity();
 
-        var dit = self.doc_tokens.iterator();
-        while (dit.next()) |e| {
-            allocator.free(e.key_ptr.*);
-            e.value_ptr.deinit(allocator);
+        var dit = self.doc_tokens.valueIterator();
+        while (dit.next()) |v| {
+            v.deinit(allocator);
         }
         self.doc_tokens.clearRetainingCapacity();
         clearCollectionInverted(allocator, &self.by_collection);
@@ -374,6 +385,24 @@ const PartitionInverted = struct {
             e.value_ptr.deinit(allocator);
         }
         self.by_field.clearRetainingCapacity();
+
+        self.path_to_id.clearRetainingCapacity();
+        for (self.doc_paths.items) |p_opt| {
+            if (p_opt) |p| allocator.free(p);
+        }
+        self.doc_paths.clearRetainingCapacity();
+        self.doc_lengths.clearRetainingCapacity();
+        self.doc_scopes.clearRetainingCapacity();
+        self.free_doc_ids.clearRetainingCapacity();
+
+        self.scope_to_id.clearRetainingCapacity();
+        for (self.scope_names.items) |s_opt| {
+            if (s_opt) |s| allocator.free(s);
+        }
+        self.scope_names.clearRetainingCapacity();
+        self.scope_live_counts.clearRetainingCapacity();
+        self.free_scope_ids.clearRetainingCapacity();
+
         self.doc_count = 0;
         self.total_tokens = 0;
     }
@@ -384,6 +413,15 @@ const PartitionInverted = struct {
         self.doc_tokens.deinit(allocator);
         self.by_collection.deinit(allocator);
         self.by_field.deinit(allocator);
+        self.path_to_id.deinit(allocator);
+        self.doc_paths.deinit(allocator);
+        self.doc_lengths.deinit(allocator);
+        self.doc_scopes.deinit(allocator);
+        self.free_doc_ids.deinit(allocator);
+        self.scope_to_id.deinit(allocator);
+        self.scope_names.deinit(allocator);
+        self.scope_live_counts.deinit(allocator);
+        self.free_scope_ids.deinit(allocator);
     }
 };
 
@@ -768,13 +806,13 @@ pub const FulltextIndex = struct {
                     var kit = base_set.keyIterator();
                     while (kit.next()) |k| {
                         if (result_paths.items.len >= eff_cap) break;
-                        result_paths.appendAssumeCapacity(k.*);
+                        result_paths.appendAssumeCapacity(part.docPath(k.*));
                     }
                 } else {
                     var comparisons: usize = 0;
                     var kit = base_set.keyIterator();
                     while (kit.next()) |k| {
-                        const p_bytes = k.*;
+                        const doc_id = k.*;
                         var in_all = true;
                         for (posting_sets, 0..) |pset, i| {
                             if (i == min_idx) continue;
@@ -784,7 +822,7 @@ pub const FulltextIndex = struct {
                                 in_all = false;
                                 break;
                             }
-                            if (!pset.contains(p_bytes)) {
+                            if (!pset.contains(doc_id)) {
                                 in_all = false;
                                 break;
                             }
@@ -795,7 +833,7 @@ pub const FulltextIndex = struct {
                                 if (fail_on_budget) return error.BudgetExceeded;
                                 break;
                             }
-                            try result_paths.append(allocator, p_bytes);
+                            try result_paths.append(allocator, part.docPath(doc_id));
                         }
                     }
                 }
@@ -809,11 +847,11 @@ pub const FulltextIndex = struct {
                         var kit = pset.keyIterator();
                         while (kit.next()) |k| {
                             if (result_paths.items.len >= eff_cap) break;
-                            result_paths.appendAssumeCapacity(k.*);
+                            result_paths.appendAssumeCapacity(part.docPath(k.*));
                         }
                     }
                 } else {
-                    var seen: std.StringHashMapUnmanaged(void) = .empty;
+                    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
                     defer seen.deinit(allocator);
                     var comparisons: usize = 0;
                     outer: for (q_tokens) |tok| {
@@ -825,14 +863,14 @@ pub const FulltextIndex = struct {
                                 if (fail_on_budget) return error.BudgetExceeded;
                                 break :outer;
                             }
-                            const p_bytes = k.*;
-                            const gop = try seen.getOrPut(allocator, p_bytes);
+                            const doc_id = k.*;
+                            const gop = try seen.getOrPut(allocator, doc_id);
                             if (!gop.found_existing) {
                                 if (result_paths.items.len >= eff_cap) {
                                     if (fail_on_budget) return error.BudgetExceeded;
                                     break :outer;
                                 }
-                                try result_paths.append(allocator, p_bytes);
+                                try result_paths.append(allocator, part.docPath(doc_id));
                             }
                         }
                     }
@@ -957,7 +995,6 @@ pub const FulltextIndex = struct {
         } else null;
 
         const scope_postings: *const std.StringHashMapUnmanaged(PostingSet) = if (scope_opt) |sc| &sc.postings else &part.postings;
-        const scope_docs: *const std.StringHashMapUnmanaged(DocTermStats) = if (scope_opt) |sc| &sc.doc_entries else &part.doc_tokens;
         const scope_collections: *const std.StringHashMapUnmanaged(CollectionInverted) = if (scope_opt) |sc| &sc.by_collection else &part.by_collection;
 
         var comparisons: usize = 0;
@@ -1007,7 +1044,8 @@ pub const FulltextIndex = struct {
 
         if (n_docs == 0 or total_toks == 0) return try allocator.alloc(Bm25Hit, 0);
         const avgdl: f64 = @as(f64, @floatFromInt(total_toks)) / @as(f64, @floatFromInt(n_docs));
-        const n_f: f64 = @floatFromInt(n_docs);
+        const k1_f: f64 = k1;
+        const b_f: f64 = b;
 
         const ScoredPath = struct {
             path: []const u8,
@@ -1026,26 +1064,35 @@ pub const FulltextIndex = struct {
 
         var top_k: std.PriorityQueue(ScoredPath, void, ScoredPath.worstFirst) = .empty;
         defer top_k.deinit(allocator);
+        const top_k_reserve = @min(max_hits, @as(usize, @intCast(@min(n_docs, 256))));
+        if (top_k_reserve > 0) {
+            try top_k.ensureTotalCapacity(allocator, top_k_reserve);
+        }
 
         const q_toks = uniq_toks.items;
+        const q_dfs = try allocator.alloc(u64, q_toks.len);
+        defer allocator.free(q_dfs);
+        const idfs = try allocator.alloc(f64, q_toks.len);
+        defer allocator.free(idfs);
+
         switch (match_mode) {
             .all_terms => {
-                const idfs = try allocator.alloc(f64, q_toks.len);
-                defer allocator.free(idfs);
                 for (q_toks, 0..) |tok, i| {
-                    var scoped_df: usize = 0;
+                    var scoped_df: u64 = 0;
                     for (posting_maps) |pmap| {
                         if (pmap.getPtr(tok)) |ps| {
                             scoped_df += ps.count();
                         }
                     }
                     if (scoped_df == 0) return try allocator.alloc(Bm25Hit, 0);
-                    const df_f: f64 = @floatFromInt(scoped_df);
-                    idfs[i] = @log(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5));
+                    q_dfs[i] = scoped_df;
                 }
+                precomputeOkapiIdf(q_dfs, n_docs, idfs);
 
                 const psets = try allocator.alloc(*const PostingSet, q_toks.len);
                 defer allocator.free(psets);
+                const doc_tfs = try allocator.alloc(u32, q_toks.len);
+                defer allocator.free(doc_tfs);
                 var matched_count: usize = 0;
                 for (posting_maps) |pmap| {
                     var min_idx: usize = 0;
@@ -1067,25 +1114,23 @@ pub const FulltextIndex = struct {
                     const base_set = psets[min_idx];
                     var it = base_set.iterator();
                     while (it.next()) |e| {
-                        const p_bytes = e.key_ptr.*;
-                        const dl_f: f64 = @floatFromInt(if (scope_docs.get(p_bytes)) |ds| ds.dl else 1);
-                        const denom_base: f64 = @as(f64, k1) * (1.0 - @as(f64, b) + @as(f64, b) * (dl_f / avgdl));
-                        var total_score: f64 = 0.0;
+                        const doc_id = e.key_ptr.*;
                         var in_all = true;
                         for (psets, 0..) |ps, i| {
                             comparisons += 1;
                             if (comparisons > max_search_comparisons) return error.BudgetExceeded;
-                            const tf_u32 = if (i == min_idx) e.value_ptr.* else (ps.get(p_bytes) orelse {
+                            const tf_u32 = if (i == min_idx) e.value_ptr.* else (ps.get(doc_id) orelse {
                                 in_all = false;
                                 break;
                             });
-                            const tf_f: f64 = @floatFromInt(tf_u32);
-                            total_score += idfs[i] * ((tf_f * (@as(f64, k1) + 1.0)) / (tf_f + denom_base));
+                            doc_tfs[i] = tf_u32;
                         }
                         if (in_all) {
                             matched_count += 1;
                             if (matched_count > max_search_candidates) return error.BudgetExceeded;
-                            const cand = ScoredPath{ .path = p_bytes, .score = @floatCast(total_score) };
+                            const dl: u64 = part.docLength(scope_opt, doc_id);
+                            const total_score = computeOkapiBm25WithIdfs(doc_tfs, idfs, avgdl, dl, k1_f, b_f);
+                            const cand = ScoredPath{ .path = part.docPath(doc_id), .score = @floatCast(total_score) };
                             if (top_k.items.len < max_hits) {
                                 try top_k.push(allocator, cand);
                             } else if (ScoredPath.isBetter(cand, top_k.peek().?)) {
@@ -1097,47 +1142,85 @@ pub const FulltextIndex = struct {
                 }
             },
             .any_term => {
-                var acc: std.StringHashMapUnmanaged(f64) = .empty;
-                defer acc.deinit(allocator);
-                for (q_toks) |tok| {
-                    var scoped_df: usize = 0;
+                var max_tok_df: usize = 0;
+                for (q_toks, 0..) |tok, i| {
+                    var scoped_df: u64 = 0;
                     for (posting_maps) |pmap| {
                         if (pmap.getPtr(tok)) |ps| {
                             scoped_df += ps.count();
                         }
                     }
-                    if (scoped_df == 0) continue;
-                    const df_f: f64 = @floatFromInt(scoped_df);
-                    const idf = @log(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5));
-                    for (posting_maps) |pmap| {
-                        const ps = pmap.getPtr(tok) orelse continue;
-                        var it = ps.iterator();
-                        while (it.next()) |e| {
-                            comparisons += 1;
-                            if (comparisons > max_search_comparisons) return error.BudgetExceeded;
-                            const p_bytes = e.key_ptr.*;
-                            const tf_f: f64 = @floatFromInt(e.value_ptr.*);
-                            const dl_f: f64 = @floatFromInt(if (scope_docs.get(p_bytes)) |ds| ds.dl else 1);
-                            const denom_base: f64 = @as(f64, k1) * (1.0 - @as(f64, b) + @as(f64, b) * (dl_f / avgdl));
-                            const contrib = idf * ((tf_f * (@as(f64, k1) + 1.0)) / (tf_f + denom_base));
-                            const gop = try acc.getOrPut(allocator, p_bytes);
-                            if (!gop.found_existing) {
-                                if (acc.count() > max_search_candidates) return error.BudgetExceeded;
-                                gop.value_ptr.* = contrib;
-                            } else {
-                                gop.value_ptr.* += contrib;
+                    q_dfs[i] = scoped_df;
+                    if (scoped_df > max_tok_df) max_tok_df = @intCast(@min(scoped_df, max_search_candidates));
+                }
+                precomputeOkapiIdf(q_dfs, n_docs, idfs);
+
+                if (q_toks.len == 1) {
+                    if (q_dfs[0] > 0) {
+                        var matched_count: usize = 0;
+                        for (posting_maps) |pmap| {
+                            const ps = pmap.getPtr(q_toks[0]) orelse continue;
+                            var it = ps.iterator();
+                            while (it.next()) |e| {
+                                comparisons += 1;
+                                if (comparisons > max_search_comparisons) return error.BudgetExceeded;
+                                matched_count += 1;
+                                if (matched_count > max_search_candidates) return error.BudgetExceeded;
+                                const doc_id = e.key_ptr.*;
+                                const dl: u64 = part.docLength(scope_opt, doc_id);
+                                const single_tf = [_]u32{e.value_ptr.*};
+                                const total_score = computeOkapiBm25WithIdfs(&single_tf, idfs[0..1], avgdl, dl, k1_f, b_f);
+                                const cand = ScoredPath{ .path = part.docPath(doc_id), .score = @floatCast(total_score) };
+                                if (top_k.items.len < max_hits) {
+                                    try top_k.push(allocator, cand);
+                                } else if (ScoredPath.isBetter(cand, top_k.peek().?)) {
+                                    _ = top_k.pop();
+                                    try top_k.push(allocator, cand);
+                                }
                             }
                         }
                     }
-                }
-                var ait = acc.iterator();
-                while (ait.next()) |e| {
-                    const cand = ScoredPath{ .path = e.key_ptr.*, .score = @floatCast(e.value_ptr.*) };
-                    if (top_k.items.len < max_hits) {
-                        try top_k.push(allocator, cand);
-                    } else if (ScoredPath.isBetter(cand, top_k.peek().?)) {
-                        _ = top_k.pop();
-                        try top_k.push(allocator, cand);
+                } else {
+                    var acc: std.AutoHashMapUnmanaged(u32, f64) = .empty;
+                    defer acc.deinit(allocator);
+                    const acc_reserve = @min(max_tok_df, 16_384);
+                    if (acc_reserve > 0) {
+                        try acc.ensureTotalCapacity(allocator, @intCast(acc_reserve));
+                    }
+                    const k1_plus_1 = k1_f + 1.0;
+                    for (q_toks, 0..) |tok, ti| {
+                        if (q_dfs[ti] == 0) continue;
+                        const idf = idfs[ti];
+                        for (posting_maps) |pmap| {
+                            const ps = pmap.getPtr(tok) orelse continue;
+                            var it = ps.iterator();
+                            while (it.next()) |e| {
+                                comparisons += 1;
+                                if (comparisons > max_search_comparisons) return error.BudgetExceeded;
+                                const doc_id = e.key_ptr.*;
+                                const tf_f: f64 = @floatFromInt(e.value_ptr.*);
+                                const dl_f: f64 = @floatFromInt(part.docLength(scope_opt, doc_id));
+                                const denom_base: f64 = k1_f * (1.0 - b_f + b_f * (dl_f / avgdl));
+                                const contrib = idf * ((tf_f * k1_plus_1) / (tf_f + denom_base));
+                                const gop = try acc.getOrPut(allocator, doc_id);
+                                if (!gop.found_existing) {
+                                    if (acc.count() > max_search_candidates) return error.BudgetExceeded;
+                                    gop.value_ptr.* = contrib;
+                                } else {
+                                    gop.value_ptr.* += contrib;
+                                }
+                            }
+                        }
+                    }
+                    var ait = acc.iterator();
+                    while (ait.next()) |e| {
+                        const cand = ScoredPath{ .path = part.docPath(e.key_ptr.*), .score = @floatCast(e.value_ptr.*) };
+                        if (top_k.items.len < max_hits) {
+                            try top_k.push(allocator, cand);
+                        } else if (ScoredPath.isBetter(cand, top_k.peek().?)) {
+                            _ = top_k.pop();
+                            try top_k.push(allocator, cand);
+                        }
                     }
                 }
             },
@@ -1319,26 +1402,26 @@ pub const FulltextIndex = struct {
                     while (kit.next()) |k| {
                         comparisons += 1;
                         if (comparisons > max_comparisons) return error.BudgetExceeded;
-                        const pb = k.*;
+                        const doc_id = k.*;
                         var ok = true;
                         for (psets, 0..) |ps, i| {
                             if (i == min_idx) continue;
                             comparisons += 1;
                             if (comparisons > max_comparisons) return error.BudgetExceeded;
-                            if (!ps.contains(pb)) {
+                            if (!ps.contains(doc_id)) {
                                 ok = false;
                                 break;
                             }
                         }
                         if (ok) {
                             if (result_paths.items.len >= max_candidates) return error.BudgetExceeded;
-                            try result_paths.append(allocator, pb);
+                            try result_paths.append(allocator, part.docPath(doc_id));
                         }
                     }
                 }
             },
             .any_term => {
-                var seen: std.StringHashMapUnmanaged(void) = .empty;
+                var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
                 defer seen.deinit(allocator);
                 for (posting_maps) |pmap| {
                     for (q_toks) |tok| {
@@ -1347,11 +1430,11 @@ pub const FulltextIndex = struct {
                         while (kit.next()) |k| {
                             comparisons += 1;
                             if (comparisons > max_comparisons) return error.BudgetExceeded;
-                            const pb = k.*;
-                            const gop = try seen.getOrPut(allocator, pb);
+                            const doc_id = k.*;
+                            const gop = try seen.getOrPut(allocator, doc_id);
                             if (!gop.found_existing) {
                                 if (result_paths.items.len >= max_candidates) return error.BudgetExceeded;
-                                try result_paths.append(allocator, pb);
+                                try result_paths.append(allocator, part.docPath(doc_id));
                             }
                         }
                     }
@@ -1429,12 +1512,10 @@ pub const FulltextIndex = struct {
             created_col: bool = false,
             staged_postings: bool = false,
             staged_col: bool = false,
-            new_pkey: ?[]u8 = null,
         };
         var field_stats: std.ArrayList(FieldStatPair) = .empty;
         defer {
             for (field_stats.items) |fs| {
-                if (fs.new_pkey) |pk| self.allocator.free(pk);
                 fs.stats.deinit(self.allocator);
             }
             field_stats.deinit(self.allocator);
@@ -1525,13 +1606,22 @@ pub const FulltextIndex = struct {
 
         // 2. Compute symmetric difference of tokens in O(T_old + T_new) only when hooks exist
         //    (done before mutating `part` so OOM here leaves index completely untouched).
+        const existing_doc_id = part.path_to_id.get(record_path.bytes);
+        const new_global_non_empty = new_global.terms.len > 0 and new_global.dl > 0;
+        if (!new_global_non_empty and existing_doc_id == null) {
+            return 0;
+        }
+
         var changed: std.ArrayList([]const u8) = .empty;
         defer changed.deinit(self.allocator);
         var changed_set: std.StringHashMapUnmanaged(void) = .empty;
         defer changed_set.deinit(self.allocator);
 
         if (self.hooks.items.len > 0) {
-            const existing_terms: []const TermTf = if (part.doc_tokens.get(record_path.bytes)) |og| og.terms else &.{};
+            const existing_terms: []const TermTf = if (existing_doc_id) |did|
+                (if (part.doc_tokens.get(did)) |og| og.terms else &.{})
+            else
+                &.{};
 
             var old_set: std.StringHashMapUnmanaged(void) = .empty;
             defer old_set.deinit(self.allocator);
@@ -1561,26 +1651,29 @@ pub const FulltextIndex = struct {
             }
         }
 
-        // 3. Fallible staging phase: allocate and stage all new postings, collections, fields,
-        //    and doc_tokens/doc_entries capacity BEFORE mutating or removing any existing entries.
-        //    Any OOM here rolls back with zero allocations and leaves any existing document intact!
-        const new_global_non_empty = new_global.terms.len > 0 and new_global.dl > 0;
+        // 3. Fallible staging phase: allocate interned doc_id/scope_id and stage all new postings,
+        //    collections, fields, and doc_tokens/doc_entries capacity BEFORE mutating or removing
+        //    any existing entries. Any OOM here rolls back with zero allocations and leaves any
+        //    existing document intact!
         const direct_col = extractDirectCollection(record_path.bytes);
 
+        const old_scope_id: ?u32 = if (existing_doc_id) |did| part.doc_scopes.items[did] else null;
+        var doc_id: u32 = existing_doc_id orelse 0;
+        var new_path_dup: ?[]u8 = null;
+        var staged_reused_id: ?u32 = null;
+        var staged_appended_slot = false;
+        var staged_reused_scope_id: ?u32 = null;
+        var staged_appended_scope = false;
+        var target_scope_id: ?u32 = null;
         var staged_global_postings = false;
         var created_global_col = false;
         var staged_global_col = false;
-        var new_global_pkey: ?[]u8 = null;
         errdefer {
             for (field_stats.items) |*fs| {
-                if (fs.new_pkey) |pk| {
-                    self.allocator.free(pk);
-                    fs.new_pkey = null;
-                }
                 if (part.by_field.getPtr(fs.name)) |sc| {
                     if (fs.staged_col) {
                         if (sc.by_collection.getPtr(direct_col)) |col| {
-                            rollbackStagedTerms(self.allocator, &col.postings, record_path.bytes, fs.stats.terms);
+                            rollbackStagedTerms(self.allocator, &col.postings, doc_id, fs.stats.terms);
                         }
                     }
                     if (fs.created_col) {
@@ -1591,7 +1684,7 @@ pub const FulltextIndex = struct {
                         }
                     }
                     if (fs.staged_postings) {
-                        rollbackStagedTerms(self.allocator, &sc.postings, record_path.bytes, fs.stats.terms);
+                        rollbackStagedTerms(self.allocator, &sc.postings, doc_id, fs.stats.terms);
                     }
                     if (fs.created_field) {
                         if (part.by_field.fetchRemove(fs.name)) |rm_f| {
@@ -1602,13 +1695,9 @@ pub const FulltextIndex = struct {
                     }
                 }
             }
-            if (new_global_pkey) |pk| {
-                self.allocator.free(pk);
-                new_global_pkey = null;
-            }
             if (staged_global_col) {
                 if (part.by_collection.getPtr(direct_col)) |col| {
-                    rollbackStagedTerms(self.allocator, &col.postings, record_path.bytes, new_global.terms);
+                    rollbackStagedTerms(self.allocator, &col.postings, doc_id, new_global.terms);
                 }
             }
             if (created_global_col) {
@@ -1619,12 +1708,84 @@ pub const FulltextIndex = struct {
                 }
             }
             if (staged_global_postings) {
-                rollbackStagedTerms(self.allocator, &part.postings, record_path.bytes, new_global.terms);
+                rollbackStagedTerms(self.allocator, &part.postings, doc_id, new_global.terms);
+            }
+            if (staged_reused_scope_id) |rsid| {
+                const sname = part.scope_names.items[rsid].?;
+                _ = part.scope_to_id.remove(sname);
+                self.allocator.free(sname);
+                part.scope_names.items[rsid] = null;
+                part.scope_live_counts.items[rsid] = 0;
+                part.free_scope_ids.appendAssumeCapacity(rsid);
+            }
+            if (staged_appended_scope) {
+                const popped = part.scope_names.pop().?.?;
+                _ = part.scope_live_counts.pop();
+                _ = part.scope_to_id.remove(popped);
+                self.allocator.free(popped);
+            }
+            if (new_path_dup) |pk| {
+                self.allocator.free(pk);
+                new_path_dup = null;
+            }
+            if (staged_appended_slot) {
+                _ = part.doc_paths.pop();
+                _ = part.doc_lengths.pop();
+                _ = part.doc_scopes.pop();
+            }
+            if (staged_reused_id) |rid| {
+                part.free_doc_ids.appendAssumeCapacity(rid);
             }
         }
 
         if (new_global_non_empty) {
-            try stageTermsIntoPostings(self.allocator, &part.postings, record_path.bytes, new_global.terms);
+            if (existing_doc_id == null) {
+                try part.path_to_id.ensureUnusedCapacity(self.allocator, 1);
+                try part.doc_tokens.ensureUnusedCapacity(self.allocator, 1);
+                new_path_dup = try self.allocator.dupe(u8, record_path.bytes);
+
+                if (part.free_doc_ids.items.len > 0) {
+                    doc_id = part.free_doc_ids.pop().?;
+                    staged_reused_id = doc_id;
+                } else {
+                    try part.doc_paths.ensureUnusedCapacity(self.allocator, 1);
+                    try part.doc_lengths.ensureUnusedCapacity(self.allocator, 1);
+                    try part.doc_scopes.ensureUnusedCapacity(self.allocator, 1);
+                    doc_id = @intCast(part.doc_paths.items.len);
+                    part.doc_paths.appendAssumeCapacity(null);
+                    part.doc_lengths.appendAssumeCapacity(0);
+                    part.doc_scopes.appendAssumeCapacity(null);
+                    staged_appended_slot = true;
+                }
+            }
+
+            if (direct_col.len > 0) {
+                if (part.scope_to_id.get(direct_col)) |sid| {
+                    target_scope_id = sid;
+                } else if (part.free_scope_ids.items.len > 0) {
+                    try part.scope_to_id.ensureUnusedCapacity(self.allocator, 1);
+                    const sdup = try self.allocator.dupe(u8, direct_col);
+                    const sid = part.free_scope_ids.pop().?;
+                    part.scope_names.items[sid] = sdup;
+                    part.scope_live_counts.items[sid] = 0;
+                    part.scope_to_id.putAssumeCapacityNoClobber(sdup, sid);
+                    target_scope_id = sid;
+                    staged_reused_scope_id = sid;
+                } else {
+                    try part.scope_names.ensureUnusedCapacity(self.allocator, 1);
+                    try part.scope_live_counts.ensureUnusedCapacity(self.allocator, 1);
+                    try part.scope_to_id.ensureUnusedCapacity(self.allocator, 1);
+                    const sdup = try self.allocator.dupe(u8, direct_col);
+                    const sid: u32 = @intCast(part.scope_names.items.len);
+                    part.scope_names.appendAssumeCapacity(sdup);
+                    part.scope_live_counts.appendAssumeCapacity(0);
+                    part.scope_to_id.putAssumeCapacityNoClobber(sdup, sid);
+                    target_scope_id = sid;
+                    staged_appended_scope = true;
+                }
+            }
+
+            try stageTermsIntoPostings(self.allocator, &part.postings, doc_id, new_global.terms);
             staged_global_postings = true;
 
             if (direct_col.len > 0) {
@@ -1635,14 +1796,17 @@ pub const FulltextIndex = struct {
                     cgop.value_ptr.* = .{};
                     created_global_col = true;
                 }
-                try stageTermsIntoPostings(self.allocator, &cgop.value_ptr.postings, record_path.bytes, new_global.terms);
+                try stageTermsIntoPostings(self.allocator, &cgop.value_ptr.postings, doc_id, new_global.terms);
                 staged_global_col = true;
             }
+        } else {
+            // Deleting an existing doc: reserve free-list capacity before infallible commit.
+            try part.free_doc_ids.ensureUnusedCapacity(self.allocator, 1);
+        }
 
-            if (!part.doc_tokens.contains(record_path.bytes)) {
-                try part.doc_tokens.ensureUnusedCapacity(self.allocator, 1);
-                new_global_pkey = try self.allocator.dupe(u8, record_path.bytes);
-            }
+        if (old_scope_id != null and old_scope_id != target_scope_id) {
+            // Reserve recycled scope-id capacity before infallible commit in case old scope hits 0 live docs.
+            try part.free_scope_ids.ensureUnusedCapacity(self.allocator, 1);
         }
 
         for (field_stats.items) |*fs| {
@@ -1655,7 +1819,7 @@ pub const FulltextIndex = struct {
                 fs.created_field = true;
             }
             const sc = sgop.value_ptr;
-            try stageTermsIntoPostings(self.allocator, &sc.postings, record_path.bytes, fs.stats.terms);
+            try stageTermsIntoPostings(self.allocator, &sc.postings, doc_id, fs.stats.terms);
             fs.staged_postings = true;
 
             if (direct_col.len > 0) {
@@ -1666,36 +1830,57 @@ pub const FulltextIndex = struct {
                     cgop.value_ptr.* = .{};
                     fs.created_col = true;
                 }
-                try stageTermsIntoPostings(self.allocator, &cgop.value_ptr.postings, record_path.bytes, fs.stats.terms);
+                try stageTermsIntoPostings(self.allocator, &cgop.value_ptr.postings, doc_id, fs.stats.terms);
                 fs.staged_col = true;
             }
 
-            if (!sc.doc_entries.contains(record_path.bytes)) {
+            if (!sc.doc_entries.contains(doc_id)) {
                 try sc.doc_entries.ensureUnusedCapacity(self.allocator, 1);
-                fs.new_pkey = try self.allocator.dupe(u8, record_path.bytes);
             }
         }
 
-        // 4. Infallible commit phase (zero allocations): swap doc_tokens/doc_entries, commit
-        //    staged postings & collection stats, and prune removed old tokens and stale fields.
+        // 4. Infallible commit phase (zero allocations): publish interned doc slot, swap
+        //    doc_tokens/doc_entries, commit staged postings & collection stats, and prune
+        //    removed old tokens, stale fields, and recycled doc IDs.
         var old_global: DocTermStats = .{};
         var old_global_owned = false;
         defer if (old_global_owned) old_global.deinit(self.allocator);
 
         if (new_global_non_empty) {
-            if (part.doc_tokens.getPtr(record_path.bytes)) |entry_ptr| {
+            if (new_path_dup) |pk| {
+                part.doc_paths.items[doc_id] = pk;
+                part.path_to_id.putAssumeCapacityNoClobber(pk, doc_id);
+                new_path_dup = null;
+            }
+            part.doc_lengths.items[doc_id] = new_global.dl;
+            part.doc_scopes.items[doc_id] = target_scope_id;
+            if (old_scope_id != target_scope_id) {
+                if (old_scope_id) |old_sid| {
+                    part.scope_live_counts.items[old_sid] -= 1;
+                    if (part.scope_live_counts.items[old_sid] == 0) {
+                        const old_name = part.scope_names.items[old_sid].?;
+                        _ = part.scope_to_id.remove(old_name);
+                        self.allocator.free(old_name);
+                        part.scope_names.items[old_sid] = null;
+                        part.free_scope_ids.appendAssumeCapacity(old_sid);
+                    }
+                }
+                if (target_scope_id) |new_sid| {
+                    part.scope_live_counts.items[new_sid] += 1;
+                }
+            }
+
+            if (part.doc_tokens.getPtr(doc_id)) |entry_ptr| {
                 old_global = entry_ptr.*;
                 old_global_owned = true;
                 entry_ptr.* = new_global;
                 new_global_owned = false;
             } else {
-                part.doc_tokens.putAssumeCapacityNoClobber(new_global_pkey.?, new_global);
-                new_global_pkey = null;
+                part.doc_tokens.putAssumeCapacityNoClobber(doc_id, new_global);
                 new_global_owned = false;
             }
         } else {
-            if (part.doc_tokens.fetchRemove(record_path.bytes)) |removed| {
-                self.allocator.free(removed.key);
+            if (part.doc_tokens.fetchRemove(doc_id)) |removed| {
                 old_global = removed.value;
                 old_global_owned = true;
             }
@@ -1712,11 +1897,11 @@ pub const FulltextIndex = struct {
 
         const old_global_terms: []const TermTf = if (old_global_owned) old_global.terms else &.{};
         const new_global_terms: []const TermTf = if (new_global_non_empty) new_global.terms else &.{};
-        commitStagedTerms(self.allocator, &part.postings, record_path.bytes, old_global_terms, new_global_terms);
+        commitStagedTerms(self.allocator, &part.postings, doc_id, old_global_terms, new_global_terms);
 
         if (new_global_non_empty and direct_col.len > 0) {
             const col = part.by_collection.getPtr(direct_col).?;
-            commitStagedTerms(self.allocator, &col.postings, record_path.bytes, old_global_terms, new_global_terms);
+            commitStagedTerms(self.allocator, &col.postings, doc_id, old_global_terms, new_global_terms);
             if (old_global_owned) {
                 col.doc_count -|= 1;
                 col.total_tokens -|= old_global.dl;
@@ -1724,7 +1909,7 @@ pub const FulltextIndex = struct {
             col.doc_count += 1;
             col.total_tokens += new_global.dl;
         } else if (old_global_owned) {
-            removeDocFromCollectionInverted(self.allocator, &part.by_collection, record_path.bytes, old_global);
+            removeDocFromCollectionInverted(self.allocator, &part.by_collection, direct_col, doc_id, old_global);
         }
 
         // 4b. Commit staged per-field stats and remove stale fields from previous document version
@@ -1733,13 +1918,12 @@ pub const FulltextIndex = struct {
             const sc = part.by_field.getPtr(fs.name).?;
             var old_fs: DocTermStats = .{};
             var has_old_fs = false;
-            if (sc.doc_entries.getPtr(record_path.bytes)) |entry_ptr| {
+            if (sc.doc_entries.getPtr(doc_id)) |entry_ptr| {
                 old_fs = entry_ptr.*;
                 has_old_fs = true;
                 entry_ptr.* = fs.stats;
             } else {
-                sc.doc_entries.putAssumeCapacityNoClobber(fs.new_pkey.?, fs.stats);
-                fs.new_pkey = null;
+                sc.doc_entries.putAssumeCapacityNoClobber(doc_id, fs.stats);
             }
             if (has_old_fs) {
                 sc.doc_count -|= 1;
@@ -1749,10 +1933,10 @@ pub const FulltextIndex = struct {
             sc.total_tokens += fs.stats.dl;
 
             const old_f_terms: []const TermTf = if (has_old_fs) old_fs.terms else &.{};
-            commitStagedTerms(self.allocator, &sc.postings, record_path.bytes, old_f_terms, fs.stats.terms);
+            commitStagedTerms(self.allocator, &sc.postings, doc_id, old_f_terms, fs.stats.terms);
             if (direct_col.len > 0) {
                 const col = sc.by_collection.getPtr(direct_col).?;
-                commitStagedTerms(self.allocator, &col.postings, record_path.bytes, old_f_terms, fs.stats.terms);
+                commitStagedTerms(self.allocator, &col.postings, doc_id, old_f_terms, fs.stats.terms);
                 if (has_old_fs) {
                     col.doc_count -|= 1;
                     col.total_tokens -|= old_fs.dl;
@@ -1776,7 +1960,7 @@ pub const FulltextIndex = struct {
                     }
                 }
                 if (!updated_this_field) {
-                    if (fe.value_ptr.removeDoc(self.allocator, record_path.bytes)) |old_fs| {
+                    if (fe.value_ptr.removeDoc(self.allocator, doc_id, direct_col)) |old_fs| {
                         old_fs.deinit(self.allocator);
                     }
                 }
@@ -1800,6 +1984,28 @@ pub const FulltextIndex = struct {
                     }
                 }
             }
+        }
+
+        if (!new_global_non_empty) {
+            // Recycle deleted document slot so churn never grows doc_paths/doc_lengths unboundedly
+            _ = part.path_to_id.remove(record_path.bytes);
+            if (part.doc_paths.items[doc_id]) |p| {
+                self.allocator.free(p);
+                part.doc_paths.items[doc_id] = null;
+            }
+            part.doc_lengths.items[doc_id] = 0;
+            part.doc_scopes.items[doc_id] = null;
+            if (old_scope_id) |old_sid| {
+                part.scope_live_counts.items[old_sid] -= 1;
+                if (part.scope_live_counts.items[old_sid] == 0) {
+                    const old_name = part.scope_names.items[old_sid].?;
+                    _ = part.scope_to_id.remove(old_name);
+                    self.allocator.free(old_name);
+                    part.scope_names.items[old_sid] = null;
+                    part.free_scope_ids.appendAssumeCapacity(old_sid);
+                }
+            }
+            part.free_doc_ids.appendAssumeCapacity(doc_id);
         }
 
         if (changed.items.len == 0 or self.hooks.items.len == 0) {
@@ -1932,29 +2138,32 @@ fn tokenizeIntoSet(
     set: *std.StringHashMapUnmanaged(void),
     list: *std.ArrayList([]u8),
 ) Allocator.Error!void {
-    var tok: std.ArrayList(u8) = .empty;
-    defer tok.deinit(allocator);
+    var tok_buf: [128]u8 = undefined;
+    var tok_len: usize = 0;
 
     for (text) |c| {
         const is_alnum = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c >= 0x80;
         if (is_alnum) {
             const lc = if (c >= 'A' and c <= 'Z') c + 32 else c;
-            if (tok.items.len < 128) {
-                try tok.append(allocator, lc);
+            if (tok_len < 128) {
+                tok_buf[tok_len] = lc;
+                tok_len += 1;
             }
-        } else if (tok.items.len > 0) {
-            if (!set.contains(tok.items)) {
-                const dup = try allocator.dupe(u8, tok.items);
+        } else if (tok_len > 0) {
+            const tok_slice = tok_buf[0..tok_len];
+            if (!set.contains(tok_slice)) {
+                const dup = try allocator.dupe(u8, tok_slice);
                 errdefer allocator.free(dup);
                 try set.put(allocator, dup, {});
                 try list.append(allocator, dup);
             }
-            tok.clearRetainingCapacity();
+            tok_len = 0;
         }
     }
-    if (tok.items.len > 0) {
-        if (!set.contains(tok.items)) {
-            const dup = try allocator.dupe(u8, tok.items);
+    if (tok_len > 0) {
+        const tok_slice = tok_buf[0..tok_len];
+        if (!set.contains(tok_slice)) {
+            const dup = try allocator.dupe(u8, tok_slice);
             errdefer allocator.free(dup);
             try set.put(allocator, dup, {});
             try list.append(allocator, dup);
@@ -2005,23 +2214,24 @@ fn tokenizeIntoCounts(
     counts: *std.StringHashMapUnmanaged(u32),
     dl: *u32,
 ) Allocator.Error!void {
-    var tok: std.ArrayList(u8) = .empty;
-    defer tok.deinit(allocator);
+    var tok_buf: [128]u8 = undefined;
+    var tok_len: usize = 0;
 
     for (text) |c| {
         const is_alnum = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c >= 0x80;
         if (is_alnum) {
             const lc = if (c >= 'A' and c <= 'Z') c + 32 else c;
-            if (tok.items.len < 128) {
-                try tok.append(allocator, lc);
+            if (tok_len < 128) {
+                tok_buf[tok_len] = lc;
+                tok_len += 1;
             }
-        } else if (tok.items.len > 0) {
-            try addTokenCount(allocator, tok.items, counts, dl);
-            tok.clearRetainingCapacity();
+        } else if (tok_len > 0) {
+            try addTokenCount(allocator, tok_buf[0..tok_len], counts, dl);
+            tok_len = 0;
         }
     }
-    if (tok.items.len > 0) {
-        try addTokenCount(allocator, tok.items, counts, dl);
+    if (tok_len > 0) {
+        try addTokenCount(allocator, tok_buf[0..tok_len], counts, dl);
     }
 }
 
@@ -2045,6 +2255,116 @@ pub fn collectValueTokenCounts(
         },
         else => {},
     }
+}
+
+fn streamTextQueryTfs(
+    text: []const u8,
+    q_tokens: []const []const u8,
+    out_tfs: []u32,
+    dl: *u32,
+) void {
+    var tok_buf: [128]u8 = undefined;
+    var tok_len: usize = 0;
+
+    for (text) |c| {
+        const is_alnum = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c >= 0x80;
+        if (is_alnum) {
+            const lc = if (c >= 'A' and c <= 'Z') c + 32 else c;
+            if (tok_len < 128) {
+                tok_buf[tok_len] = lc;
+                tok_len += 1;
+            }
+        } else if (tok_len > 0) {
+            dl.* +|= 1;
+            const tok_slice = tok_buf[0..tok_len];
+            for (q_tokens, out_tfs) |qt, *tf| {
+                if (qt.len == tok_slice.len and std.mem.eql(u8, qt, tok_slice)) {
+                    tf.* +|= 1;
+                }
+            }
+            tok_len = 0;
+        }
+    }
+    if (tok_len > 0) {
+        dl.* +|= 1;
+        const tok_slice = tok_buf[0..tok_len];
+        for (q_tokens, out_tfs) |qt, *tf| {
+            if (qt.len == tok_slice.len and std.mem.eql(u8, qt, tok_slice)) {
+                tf.* +|= 1;
+            }
+        }
+    }
+}
+
+/// Zero-allocation streaming query-TF extractor over `val`.
+/// Accumulates total document token length into `dl` and per-query-token frequencies into `out_tfs`
+/// (caller must initialize `out_tfs`, typically `@memset(out_tfs, 0)`, with `out_tfs.len == q_tokens.len`).
+/// Matches `collectValueTokenCounts` tokenization rules (ASCII case-folding, 128-byte cap) without
+/// allocating a per-document token HashMap.
+pub fn collectQueryTokenTfs(
+    val: Value,
+    q_tokens: []const []const u8,
+    out_tfs: []u32,
+    dl: *u32,
+) void {
+    std.debug.assert(q_tokens.len == out_tfs.len);
+    switch (val) {
+        .string => |s| streamTextQueryTfs(s, q_tokens, out_tfs, dl),
+        .array => |items| {
+            for (items) |it| {
+                collectQueryTokenTfs(it, q_tokens, out_tfs, dl);
+            }
+        },
+        .object => |fields| {
+            for (fields) |f| {
+                collectQueryTokenTfs(f.value, q_tokens, out_tfs, dl);
+            }
+        },
+        else => {},
+    }
+}
+
+/// Precomputes Okapi BM25 IDF values for `q_dfs` over a corpus of `n_docs` documents.
+/// Entries with `df == 0` (or when `n_docs == 0`) are set to `0.0`.
+pub fn precomputeOkapiIdf(q_dfs: []const u64, n_docs: u64, out_idfs: []f64) void {
+    std.debug.assert(q_dfs.len == out_idfs.len);
+    if (n_docs == 0) {
+        @memset(out_idfs, 0.0);
+        return;
+    }
+    const n_f: f64 = @floatFromInt(n_docs);
+    for (q_dfs, out_idfs) |df, *out| {
+        if (df == 0) {
+            out.* = 0.0;
+        } else {
+            const df_f: f64 = @floatFromInt(df);
+            out.* = @log(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5));
+        }
+    }
+}
+
+/// Computes exact Okapi BM25 score using precomputed `q_idfs` (from `precomputeOkapiIdf`),
+/// eliminating per-document `@log` calls. Bit-for-bit identical arithmetic to `computeOkapiBm25`.
+pub fn computeOkapiBm25WithIdfs(
+    q_tfs: []const u32,
+    q_idfs: []const f64,
+    avgdl: f64,
+    dl: u64,
+    k1: f64,
+    b: f64,
+) f64 {
+    std.debug.assert(q_tfs.len == q_idfs.len);
+    if (avgdl <= 0.0 or dl == 0) return 0.0;
+    const dl_f: f64 = @floatFromInt(dl);
+    const denom_base = k1 * (1.0 - b + b * (dl_f / avgdl));
+    const k1_plus_1 = k1 + 1.0;
+    var score: f64 = 0.0;
+    for (q_tfs, q_idfs) |tf, idf| {
+        if (tf == 0 or idf == 0.0) continue;
+        const tf_f: f64 = @floatFromInt(tf);
+        score += idf * ((tf_f * k1_plus_1) / (tf_f + denom_base));
+    }
+    return score;
 }
 
 /// Computes exact Okapi BM25 score for a document given query term frequencies `q_tfs`,
@@ -3181,8 +3501,9 @@ test "FulltextIndex OOM rollback atomicity across PartitionInverted and ScopedIn
                 try testing.expectEqual(base_part_tokens, part.total_tokens);
                 try testing.expectEqual(base_part_postings, part.postings.count());
                 try testing.expectEqual(@as(usize, 1), part.doc_tokens.count());
+                try testing.expectEqual(@as(usize, 1), part.path_to_id.count());
                 try testing.expectEqual(@as(usize, 1), part.by_collection.count());
-                try testing.expect(part.doc_tokens.get(target_path_str) == null);
+                try testing.expect(part.path_to_id.get(target_path_str) == null);
                 try testing.expect(part.by_collection.get("/orgs/acme/fresh") == null);
 
                 const art_global = part.by_collection.getPtr("/orgs/acme/articles").?;
@@ -3269,9 +3590,10 @@ test "FulltextIndex OOM rollback preserves existing document intact on replaceme
         try ft.indexDocumentDirect("acme", doc_path, old_doc, 1);
 
         const part = ft.partitions.get("acme").?;
+        const doc_id = part.path_to_id.get(doc_path.bytes).?;
         const orig_part_tokens = part.total_tokens;
-        const orig_shared_tf = part.postings.get("shared").?.get(doc_path.bytes).?;
-        const orig_body_shared_tf = part.by_field.getPtr("body").?.postings.get("shared").?.get(doc_path.bytes).?;
+        const orig_shared_tf = part.postings.get("shared").?.get(doc_id).?;
+        const orig_body_shared_tf = part.by_field.getPtr("body").?.postings.get("shared").?.get(doc_id).?;
 
         failing.fail_index = failing.alloc_index + fail_offset;
         const res = ft.indexDocumentDirect("acme", doc_path, repl_doc, 2);
@@ -3280,11 +3602,12 @@ test "FulltextIndex OOM rollback preserves existing document intact on replaceme
         if (res) |_| {
             // Replacement succeeded: verify new fields/tokens committed and stale field/tokens pruned
             try testing.expectEqual(@as(u64, 1), part.doc_count);
+            try testing.expectEqual(doc_id, part.path_to_id.get(doc_path.bytes).?);
             try testing.expect(part.by_field.get("title") == null);
             try testing.expect(part.postings.get("oldbody") == null);
             try testing.expect(part.postings.get("oldtitle") == null);
-            try testing.expectEqual(@as(u32, 3), part.postings.get("shared").?.get(doc_path.bytes).?);
-            try testing.expectEqual(@as(u32, 3), part.by_field.getPtr("body").?.postings.get("shared").?.get(doc_path.bytes).?);
+            try testing.expectEqual(@as(u32, 3), part.postings.get("shared").?.get(doc_id).?);
+            try testing.expectEqual(@as(u32, 3), part.by_field.getPtr("body").?.postings.get("shared").?.get(doc_id).?);
             try testing.expect(part.by_field.getPtr("summary").?.postings.get("zeta") != null);
             break;
         } else |err| {
@@ -3294,7 +3617,8 @@ test "FulltextIndex OOM rollback preserves existing document intact on replaceme
             // Existing document MUST remain 100% intact across global, collection, and per-field scopes!
             try testing.expectEqual(@as(u64, 1), part.doc_count);
             try testing.expectEqual(orig_part_tokens, part.total_tokens);
-            try testing.expectEqual(orig_shared_tf, part.postings.get("shared").?.get(doc_path.bytes).?);
+            try testing.expectEqual(doc_id, part.path_to_id.get(doc_path.bytes).?);
+            try testing.expectEqual(orig_shared_tf, part.postings.get("shared").?.get(doc_id).?);
             try testing.expect(part.postings.get("oldtitle") != null);
             try testing.expect(part.postings.get("oldbody") != null);
             try testing.expect(part.postings.get("newbody") == null);
@@ -3303,7 +3627,7 @@ test "FulltextIndex OOM rollback preserves existing document intact on replaceme
             const art_col = part.by_collection.getPtr("/orgs/acme/articles").?;
             try testing.expectEqual(@as(u64, 1), art_col.doc_count);
             try testing.expectEqual(orig_part_tokens, art_col.total_tokens);
-            try testing.expectEqual(orig_shared_tf, art_col.postings.get("shared").?.get(doc_path.bytes).?);
+            try testing.expectEqual(orig_shared_tf, art_col.postings.get("shared").?.get(doc_id).?);
             try testing.expect(art_col.postings.get("newbody") == null);
 
             const title_sc = part.by_field.getPtr("title").?;
@@ -3312,7 +3636,7 @@ test "FulltextIndex OOM rollback preserves existing document intact on replaceme
 
             const body_sc = part.by_field.getPtr("body").?;
             try testing.expectEqual(@as(u64, 1), body_sc.doc_count);
-            try testing.expectEqual(orig_body_shared_tf, body_sc.postings.get("shared").?.get(doc_path.bytes).?);
+            try testing.expectEqual(orig_body_shared_tf, body_sc.postings.get("shared").?.get(doc_id).?);
             try testing.expect(body_sc.postings.get("oldbody") != null);
             try testing.expect(body_sc.postings.get("newbody") == null);
 
@@ -3320,4 +3644,286 @@ test "FulltextIndex OOM rollback preserves existing document intact on replaceme
         }
     }
     try testing.expect(hit_oom_count > 10);
+}
+
+test "BM25 precomputeOkapiIdf + computeOkapiBm25WithIdfs bit-for-bit equivalence and streaming collectQueryTokenTfs" {
+    const testing = std.testing;
+
+    // 1. Bit-for-bit equivalence between computeOkapiBm25 and precomputeOkapiIdf + computeOkapiBm25WithIdfs
+    const dfs = [_]u64{ 0, 1, 2, 17, 500, 1000 };
+    const tfs_cases = [_][6]u32{
+        .{ 0, 0, 0, 0, 0, 0 },
+        .{ 5, 1, 0, 3, 2, 1 },
+        .{ 1, 10, 4, 0, 7, 2 },
+        .{ 0, 2, 2, 2, 0, 9 },
+    };
+    const n_docs_cases = [_]u64{ 0, 1, 500, 1000, 10_000 };
+    const dls = [_]u32{ 0, 1, 5, 42, 300 };
+    const k1: f32 = 1.2;
+    const b: f32 = 0.75;
+
+    var idfs: [6]f64 = undefined;
+    for (n_docs_cases) |n_docs| {
+        precomputeOkapiIdf(&dfs, n_docs, &idfs);
+        for (tfs_cases) |tfs| {
+            for (dls) |dl| {
+                const expected = computeOkapiBm25(&tfs, &dfs, n_docs, 24.5, dl, k1, b);
+                const got: f32 = @floatCast(computeOkapiBm25WithIdfs(&tfs, &idfs, 24.5, dl, @as(f64, k1), @as(f64, b)));
+                try testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(got)));
+            }
+        }
+    }
+
+    // 2. Streaming collectQueryTokenTfs matches collectValueTokenCounts across nested Value + 128-byte cap
+    const long_tok: [140]u8 = @splat('a');
+    const long_tok_128: [128]u8 = @splat('a');
+    const tags = [_]Value{
+        .{ .string = "Zig_Lang zig! RUST" },
+        .{ .string = &long_tok },
+    };
+    const nested = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "Database ZIG engine, fast database!" } },
+        .{ .key = "tags", .value = .{ .array = &tags } },
+    });
+    defer nested.deinit(testing.allocator);
+
+    const q_tokens = [_][]const u8{ "zig", "database", "missing", &long_tok_128 };
+    var stream_tfs = [_]u32{ 0, 0, 0, 0 };
+    var stream_dl: u32 = 0;
+    collectQueryTokenTfs(nested, &q_tokens, &stream_tfs, &stream_dl);
+
+    var counts: std.StringHashMapUnmanaged(u32) = .empty;
+    defer {
+        var kit = counts.keyIterator();
+        while (kit.next()) |k| testing.allocator.free(k.*);
+        counts.deinit(testing.allocator);
+    }
+    var ref_dl: u32 = 0;
+    try collectValueTokenCounts(testing.allocator, nested, &counts, &ref_dl);
+
+    try testing.expectEqual(ref_dl, stream_dl);
+    for (q_tokens, 0..) |qt, i| {
+        try testing.expectEqual(counts.get(qt) orelse 0, stream_tfs[i]);
+    }
+}
+
+test "FulltextIndex u32 doc-id interning recycles IDs on churn with exact BM25 and zero leaks" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(9973);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "ft_docid_recycle", .{});
+    defer lsm.close();
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    var ft = FulltextIndex.init(testing.allocator, &pe);
+    defer ft.deinit();
+
+    try ft.registerIndex(.{
+        .id = 1,
+        .name = "articles_ft",
+        .collection_pattern = "/orgs/$orgId/articles/$articleId",
+        .kind = .fulltext,
+        .fields = &.{ .{ .name = "title" }, .{ .name = "body" } },
+        .state = .ready,
+    });
+
+    const doc_v1 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "zig storage engine rocks" } },
+        .{ .key = "title", .value = .{ .string = "zig guide" } },
+    });
+    defer doc_v1.deinit(testing.allocator);
+
+    const doc_v2 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "zig zig fast storage" } },
+        .{ .key = "title", .value = .{ .string = "zig advanced" } },
+    });
+    defer doc_v2.deinit(testing.allocator);
+
+    // Insert 20 docs, update half, delete all 20, then re-insert 20 new docs across 5 rounds.
+    // Recycled u32 doc_id slots keep `doc_paths.items.len` strictly bounded at 20!
+    var rev: u64 = 1;
+    var pbuf: [64]u8 = undefined;
+    for (0..5) |round| {
+        for (0..20) |i| {
+            const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/articles/r{d}_a{d:0>2}", .{ round, i });
+            try ft.indexDocumentDirect("acme", try Path.parse(pstr), doc_v1, rev);
+            rev += 1;
+        }
+        for (0..10) |i| {
+            const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/articles/r{d}_a{d:0>2}", .{ round, i });
+            try ft.indexDocumentDirect("acme", try Path.parse(pstr), doc_v2, rev);
+            rev += 1;
+        }
+        if (round < 4) {
+            for (0..20) |i| {
+                const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/articles/r{d}_a{d:0>2}", .{ round, i });
+                try ft.indexDocumentDirect("acme", try Path.parse(pstr), null, rev);
+                rev += 1;
+            }
+        }
+    }
+
+    const part = ft.partitions.get("acme").?;
+    try testing.expectEqual(@as(u64, 20), part.doc_count);
+    try testing.expectEqual(@as(usize, 20), part.doc_paths.items.len);
+    try testing.expectEqual(@as(usize, 0), part.free_doc_ids.items.len);
+    try testing.expectEqual(@as(usize, 20), part.path_to_id.count());
+
+    // Verify deterministic BM25 ranking: r4_a00..r4_a09 (higher TF for "zig") rank above r4_a10..r4_a19,
+    // with exact lexicographical path tie-breaking.
+    const hits = try ft.searchBm25Bounded("acme", "zig storage", null, .all_terms, 1.2, 0.75, 20, testing.allocator);
+    defer FulltextIndex.freeBm25Hits(testing.allocator, hits);
+    try testing.expectEqual(@as(usize, 20), hits.len);
+    try testing.expectEqualStrings("/orgs/acme/articles/r4_a00", hits[0].path.bytes);
+    try testing.expectEqualStrings("/orgs/acme/articles/r4_a09", hits[9].path.bytes);
+    try testing.expect(hits[0].score > hits[10].score);
+    try testing.expectEqualStrings("/orgs/acme/articles/r4_a10", hits[10].path.bytes);
+    try testing.expectEqualStrings("/orgs/acme/articles/r4_a19", hits[19].path.bytes);
+}
+
+test "FulltextIndex reclaims empty wildcard scopes across 100 distinct parent paths and rolls back reused scope on OOM" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(9981);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "ft_scope_reclaim", .{});
+    defer lsm.close();
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "wildcard scope reclamation test" } },
+    });
+    defer doc.deinit(testing.allocator);
+
+    // 1. Insert & delete across 100 distinct parent paths under a wildcard fulltext index
+    {
+        var ft = FulltextIndex.init(testing.allocator, &pe);
+        defer ft.deinit();
+
+        try ft.registerIndex(.{
+            .id = 1,
+            .name = "wildcard_notes_ft",
+            .collection_pattern = "/orgs/$orgId/projects/$projId/notes/$noteId",
+            .kind = .fulltext,
+            .fields = &.{.{ .name = "body" }},
+            .state = .ready,
+        });
+
+        var rev: u64 = 1;
+        var pbuf: [96]u8 = undefined;
+        for (0..100) |i| {
+            const pstr1 = try std.fmt.bufPrint(&pbuf, "/orgs/acme/projects/p{d:0>3}/notes/n1", .{i});
+            try ft.indexDocumentDirect("acme", try Path.parse(pstr1), doc, rev);
+            rev += 1;
+
+            const part = ft.partitions.get("acme").?;
+            try testing.expectEqual(@as(usize, 1), part.scope_to_id.count());
+            try testing.expectEqual(@as(usize, 1), part.scope_names.items.len);
+            try testing.expectEqual(@as(u32, 1), part.scope_live_counts.items[0]);
+
+            // Add a second doc in the same scope, delete the first -> scope remains alive with count 1
+            var pbuf2: [96]u8 = undefined;
+            const pstr2 = try std.fmt.bufPrint(&pbuf2, "/orgs/acme/projects/p{d:0>3}/notes/n2", .{i});
+            try ft.indexDocumentDirect("acme", try Path.parse(pstr2), doc, rev);
+            rev += 1;
+            try testing.expectEqual(@as(u32, 2), part.scope_live_counts.items[0]);
+
+            try ft.indexDocumentDirect("acme", try Path.parse(pstr1), null, rev);
+            rev += 1;
+            try testing.expectEqual(@as(usize, 1), part.scope_to_id.count());
+            try testing.expectEqual(@as(u32, 1), part.scope_live_counts.items[0]);
+
+            // Delete second doc -> scope count drops to 0 and scope is immediately reclaimed
+            try ft.indexDocumentDirect("acme", try Path.parse(pstr2), null, rev);
+            rev += 1;
+            try testing.expectEqual(@as(usize, 0), part.scope_to_id.count());
+            try testing.expectEqual(@as(usize, 1), part.scope_names.items.len);
+            try testing.expect(part.scope_names.items[0] == null);
+            try testing.expectEqual(@as(u32, 0), part.scope_live_counts.items[0]);
+            try testing.expectEqual(@as(usize, 1), part.free_scope_ids.items.len);
+        }
+
+        const part = ft.partitions.get("acme").?;
+        try testing.expectEqual(@as(u64, 0), part.doc_count);
+        try testing.expectEqual(@as(usize, 0), part.scope_to_id.count());
+        try testing.expectEqual(@as(usize, 1), part.scope_names.items.len);
+        try testing.expectEqual(@as(usize, 1), part.free_scope_ids.items.len);
+    }
+
+    // 2. OOM rollback when reusing a recycled scope slot leaves scope tables clean with zero leaks
+    {
+        var fail_offset: usize = 0;
+        var oom_hits: usize = 0;
+        while (true) : (fail_offset += 1) {
+            var failing = testing.FailingAllocator.init(testing.allocator, .{});
+            var ft = FulltextIndex.init(failing.allocator(), &pe);
+            defer {
+                failing.fail_index = std.math.maxInt(usize);
+                ft.deinit();
+            }
+
+            try ft.registerIndex(.{
+                .id = 1,
+                .name = "wildcard_notes_ft",
+                .collection_pattern = "/orgs/$orgId/projects/$projId/notes/$noteId",
+                .kind = .fulltext,
+                .fields = &.{.{ .name = "body" }},
+                .state = .ready,
+            });
+
+            // Create and delete a scope so slot 0 sits in free_scope_ids
+            try ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/projects/p0/notes/n1"), doc, 1);
+            try ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/projects/p0/notes/n1"), null, 2);
+
+            const part = ft.partitions.get("acme").?;
+            try testing.expectEqual(@as(usize, 0), part.scope_to_id.count());
+            try testing.expectEqual(@as(usize, 1), part.free_scope_ids.items.len);
+
+            failing.fail_index = failing.alloc_index + fail_offset;
+            const res = ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/projects/p1/notes/n1"), doc, 3);
+            failing.fail_index = std.math.maxInt(usize);
+
+            if (res) |_| {
+                try testing.expectEqual(@as(usize, 1), part.scope_to_id.count());
+                try testing.expectEqual(@as(usize, 1), part.scope_names.items.len);
+                try testing.expectEqual(@as(u32, 1), part.scope_live_counts.items[0]);
+                try testing.expectEqual(@as(usize, 0), part.free_scope_ids.items.len);
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                oom_hits += 1;
+                try testing.expectEqual(@as(usize, 0), part.scope_to_id.count());
+                try testing.expectEqual(@as(usize, 1), part.scope_names.items.len);
+                try testing.expect(part.scope_names.items[0] == null);
+                try testing.expectEqual(@as(u32, 0), part.scope_live_counts.items[0]);
+                try testing.expectEqual(@as(usize, 1), part.free_scope_ids.items.len);
+            }
+        }
+        try testing.expect(oom_hits >= 3);
+    }
 }

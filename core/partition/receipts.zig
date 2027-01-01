@@ -197,23 +197,69 @@ pub const Receipts = struct {
         mutation_id: []const u8,
         snapshot_seq: ?u64,
     ) anyerror!?MutationReceipt {
-        const key = try storage_codec.encodeReceiptKey(allocator, partition_id, client_id, mutation_id);
-        defer allocator.free(key);
-        const raw = (try lsm.getWithAllocator(allocator, key, snapshot_seq)) orelse return null;
-        defer allocator.free(raw);
-        return storage_codec.decodeReceiptValue(allocator, raw) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.CorruptReceipt,
+        var key_stack_buf: [256]u8 = undefined;
+        var key_fba = std.heap.FixedBufferAllocator.init(&key_stack_buf);
+        var key_heap: ?[]u8 = null;
+        defer if (key_heap) |kh| allocator.free(kh);
+
+        const key: []const u8 = storage_codec.encodeReceiptKey(key_fba.allocator(), partition_id, client_id, mutation_id) catch blk: {
+            const kh = try storage_codec.encodeReceiptKey(allocator, partition_id, client_id, mutation_id);
+            key_heap = kh;
+            break :blk kh;
         };
+
+        const DecodeCtx = struct {
+            allocator: Allocator,
+            out: ?MutationReceipt = null,
+
+            fn onBytes(ctx: *@This(), raw: []const u8) anyerror!void {
+                ctx.out = storage_codec.decodeReceiptValue(ctx.allocator, raw) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.CorruptReceipt,
+                };
+            }
+        };
+        var ctx = DecodeCtx{ .allocator = allocator };
+        errdefer if (ctx.out) |r| r.deinit(allocator);
+        const found = try lsm.getPinnedWithCallback(key, snapshot_seq, &ctx, DecodeCtx.onBytes);
+        if (!found) return null;
+        return ctx.out;
     }
 
     /// Looks up a receipt under the principal-scoped key for `(raw_client_id, auth)`,
     /// safely falling back to the legacy raw `raw_client_id` key ONLY when:
+    /// - `allow_legacy_fallback == true`,
     /// - `auth != null`,
     /// - no scoped receipt exists yet, and
     /// - the legacy receipt has `request_hash == null` (pre-upgrade legacy receipt;
     ///   post-upgrade writes ALWAYS set `request_hash != null` and authenticated writes
     ///   NEVER store under raw `client_id`, preventing cross-user receipt poisoning).
+    pub fn lookupScoped(
+        allocator: Allocator,
+        lsm: *const LsmEngine,
+        partition_id: []const u8,
+        raw_client_id: []const u8,
+        auth: ?AuthContext,
+        mutation_id: []const u8,
+        snapshot_seq: ?u64,
+        allow_legacy_fallback: bool,
+    ) anyerror!?MutationReceipt {
+        var scoped_buf: [scoped_client_id_len]u8 = undefined;
+        const rcpt_client_id = scopedClientId(&scoped_buf, raw_client_id, auth);
+        if (try lookup(allocator, lsm, partition_id, rcpt_client_id, mutation_id, snapshot_seq)) |receipt| {
+            return receipt;
+        }
+        if (allow_legacy_fallback and auth != null and !std.mem.eql(u8, rcpt_client_id, raw_client_id)) {
+            if (try lookup(allocator, lsm, partition_id, raw_client_id, mutation_id, snapshot_seq)) |legacy| {
+                if (legacy.request_hash == null) {
+                    return legacy;
+                }
+                legacy.deinit(allocator);
+            }
+        }
+        return null;
+    }
+
     pub fn lookupWithLegacyFallback(
         allocator: Allocator,
         lsm: *const LsmEngine,
@@ -223,20 +269,35 @@ pub const Receipts = struct {
         mutation_id: []const u8,
         snapshot_seq: ?u64,
     ) anyerror!?MutationReceipt {
-        var scoped_buf: [scoped_client_id_len]u8 = undefined;
-        const rcpt_client_id = scopedClientId(&scoped_buf, raw_client_id, auth);
-        if (try lookup(allocator, lsm, partition_id, rcpt_client_id, mutation_id, snapshot_seq)) |receipt| {
-            return receipt;
-        }
-        if (auth != null and !std.mem.eql(u8, rcpt_client_id, raw_client_id)) {
-            if (try lookup(allocator, lsm, partition_id, raw_client_id, mutation_id, snapshot_seq)) |legacy| {
-                if (legacy.request_hash == null) {
-                    return legacy;
-                }
-                legacy.deinit(allocator);
+        return lookupScoped(allocator, lsm, partition_id, raw_client_id, auth, mutation_id, snapshot_seq, true);
+    }
+
+    /// Principal-scoped idempotency & GC-floor check using a caller-supplied `gc_floor`
+    /// (e.g. `PartitionEngine`'s seq/epoch-cached `gcFloorRevision`) and optional legacy
+    /// pre-upgrade receipt fallback gating.
+    pub fn checkIdempotencyOrExpiredScopedWithGcFloor(
+        allocator: Allocator,
+        lsm: *const LsmEngine,
+        partition_id: []const u8,
+        raw_client_id: []const u8,
+        auth: ?AuthContext,
+        mutation_id: []const u8,
+        base_revision: u64,
+        snapshot_seq: ?u64,
+        gc_floor: u64,
+        allow_legacy_fallback: bool,
+    ) anyerror!ReceiptCheck {
+        if (try lookupScoped(allocator, lsm, partition_id, raw_client_id, auth, mutation_id, snapshot_seq, allow_legacy_fallback)) |receipt| {
+            if (gc_floor > 0 and receipt.revision <= gc_floor) {
+                receipt.deinit(allocator);
+                return .expired;
             }
+            return .{ .hit = receipt };
         }
-        return null;
+        if (base_revision != 0 and base_revision <= gc_floor) {
+            return .expired;
+        }
+        return .miss;
     }
 
     pub fn checkIdempotencyOrExpiredScoped(
@@ -250,17 +311,18 @@ pub const Receipts = struct {
         snapshot_seq: ?u64,
     ) anyerror!ReceiptCheck {
         const gc_floor = try journal_mod.ChangeJournal.readGcFloor(allocator, lsm, partition_id, snapshot_seq);
-        if (try lookupWithLegacyFallback(allocator, lsm, partition_id, raw_client_id, auth, mutation_id, snapshot_seq)) |receipt| {
-            if (gc_floor > 0 and receipt.revision <= gc_floor) {
-                receipt.deinit(allocator);
-                return .expired;
-            }
-            return .{ .hit = receipt };
-        }
-        if (base_revision != 0 and base_revision <= gc_floor) {
-            return .expired;
-        }
-        return .miss;
+        return checkIdempotencyOrExpiredScopedWithGcFloor(
+            allocator,
+            lsm,
+            partition_id,
+            raw_client_id,
+            auth,
+            mutation_id,
+            base_revision,
+            snapshot_seq,
+            gc_floor,
+            true,
+        );
     }
 
     pub fn checkIdempotencyOrExpired(
@@ -297,11 +359,12 @@ pub const Receipts = struct {
         mutation_id: []const u8,
         receipt: MutationReceipt,
     ) Allocator.Error!void {
-        const key = try storage_codec.encodeReceiptKey(allocator, partition_id, client_id, mutation_id);
-        defer allocator.free(key);
-        const val = try storage_codec.encodeReceiptValue(allocator, receipt);
-        defer allocator.free(val);
-        try batch.put(key, val);
+        _ = allocator;
+        const key = try storage_codec.encodeReceiptKey(batch.allocator, partition_id, client_id, mutation_id);
+        errdefer batch.allocator.free(key);
+        const val = try storage_codec.encodeReceiptValue(batch.allocator, receipt);
+        errdefer batch.allocator.free(val);
+        try batch.putOwned(key, val);
     }
 
     /// Deterministically stages deletions for `0x04` receipts of `partition_id`

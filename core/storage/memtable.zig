@@ -43,20 +43,59 @@ pub fn compareInternalKeys(
 }
 
 const Node = struct {
-    key: []const u8,
     seq: u64,
+    key_len: u32,
+    val_len: u32,
     kind: ValueKind,
-    value: []const u8,
     height: u8,
-    // Flexible trailing array of `next` pointers allocated from arena
-    next_ptr: [*]?*Node,
+    // Contiguous single-allocation arena layout:
+    //   [ Node header | next: [height]?*Node | key: [key_len]u8 | value: [val_len]u8 ]
 
-    fn next(self: *const Node, level: usize) ?*Node {
-        return self.next_ptr[level];
+    comptime {
+        std.debug.assert(@alignOf(Node) >= @alignOf(?*Node));
+        std.debug.assert(@sizeOf(Node) % @alignOf(?*Node) == 0);
     }
 
-    fn setNext(self: *Node, level: usize, node: ?*Node) void {
-        self.next_ptr[level] = node;
+    inline fn keyOffset(height: usize) usize {
+        return @sizeOf(Node) + height * @sizeOf(?*Node);
+    }
+
+    inline fn totalBytes(height: usize, key_len: usize, val_len: usize) usize {
+        return keyOffset(height) + key_len + val_len;
+    }
+
+    inline fn nextSliceConst(self: *const Node) []const ?*Node {
+        const after_header: [*]const Node = @ptrCast(self);
+        const ptr: [*]const ?*Node = @ptrCast(after_header + 1);
+        return ptr[0..self.height];
+    }
+
+    inline fn nextSlice(self: *Node) []?*Node {
+        const after_header: [*]Node = @ptrCast(self);
+        const ptr: [*]?*Node = @ptrCast(after_header + 1);
+        return ptr[0..self.height];
+    }
+
+    inline fn keySlice(self: *const Node) []const u8 {
+        if (self.key_len == 0) return &.{};
+        const base: [*]const u8 = @ptrCast(self);
+        const off = keyOffset(self.height);
+        return base[off .. off + self.key_len];
+    }
+
+    inline fn valueSlice(self: *const Node) []const u8 {
+        if (self.val_len == 0) return &.{};
+        const base: [*]const u8 = @ptrCast(self);
+        const off = keyOffset(self.height) + self.key_len;
+        return base[off .. off + self.val_len];
+    }
+
+    inline fn next(self: *const Node, level: usize) ?*Node {
+        return self.nextSliceConst()[level];
+    }
+
+    inline fn setNext(self: *Node, level: usize, node: ?*Node) void {
+        self.nextSlice()[level] = node;
     }
 };
 
@@ -127,17 +166,30 @@ pub const MemTable = struct {
         value: []const u8,
         height: usize,
     ) Allocator.Error!*Node {
-        const node = try alloc.create(Node);
-        const nexts = try alloc.alloc(?*Node, height);
-        @memset(nexts, null);
+        const eff_val: []const u8 = if (kind == .put) value else &.{};
+        if (key.len > std.math.maxInt(u32) or eff_val.len > std.math.maxInt(u32)) {
+            return error.OutOfMemory;
+        }
+        const k_off = Node.keyOffset(height);
+        const val_off = std.math.add(usize, k_off, key.len) catch return error.OutOfMemory;
+        const total = std.math.add(usize, val_off, eff_val.len) catch return error.OutOfMemory;
+        const raw = try alloc.alignedAlloc(u8, .of(Node), total);
+
+        const node: *Node = @ptrCast(raw.ptr);
         node.* = .{
-            .key = key,
             .seq = seq,
+            .key_len = @intCast(key.len),
+            .val_len = @intCast(eff_val.len),
             .kind = kind,
-            .value = value,
             .height = @intCast(height),
-            .next_ptr = nexts.ptr,
         };
+        @memset(node.nextSlice(), null);
+        if (key.len > 0) {
+            @memcpy(raw[k_off..val_off], key);
+        }
+        if (eff_val.len > 0) {
+            @memcpy(raw[val_off..total], eff_val);
+        }
         return node;
     }
 
@@ -178,7 +230,7 @@ pub const MemTable = struct {
         while (lvl > 0) {
             lvl -= 1;
             while (cur.next(lvl)) |nxt| {
-                const ord = compareInternalKeys(nxt.key, nxt.seq, nxt.kind, key, seq, kind);
+                const ord = compareInternalKeys(nxt.keySlice(), nxt.seq, nxt.kind, key, seq, kind);
                 if (ord == .lt) {
                     cur = nxt;
                 } else {
@@ -190,23 +242,30 @@ pub const MemTable = struct {
 
         // Check if exact (key, seq) already exists at prev[0].next(0) or nearby same-key-same-seq
         if (prev[0].next(0)) |cand| {
-            if (cand.seq == seq and std.mem.eql(u8, cand.key, key)) {
-                cand.kind = kind;
-                cand.value = if (kind == .put) try alloc.dupe(u8, value) else &.{};
-                self.approx_bytes += value.len;
+            if (cand.seq == seq and std.mem.eql(u8, cand.keySlice(), key)) {
+                if (kind == .tombstone) {
+                    cand.kind = .tombstone;
+                    cand.val_len = 0;
+                    return;
+                }
+                const replacement = try allocNode(alloc, key, seq, kind, value, cand.height);
+                for (0..cand.height) |i| {
+                    std.debug.assert(prev[i].next(i) == cand);
+                    replacement.setNext(i, cand.next(i));
+                    prev[i].setNext(i, replacement);
+                }
+                self.approx_bytes +|= Node.totalBytes(cand.height, key.len, value.len);
                 return;
             }
         }
         // Also check if prev[0] itself has same (key, seq) due to kind ordering
-        if (prev[0] != self.head and prev[0].seq == seq and std.mem.eql(u8, prev[0].key, key)) {
-            prev[0].kind = kind;
-            prev[0].value = if (kind == .put) try alloc.dupe(u8, value) else &.{};
-            self.approx_bytes += value.len;
+        // (Only possible when existing node is `.put` and new entry is `.tombstone`.)
+        if (prev[0] != self.head and prev[0].seq == seq and std.mem.eql(u8, prev[0].keySlice(), key)) {
+            std.debug.assert(kind == .tombstone);
+            prev[0].kind = .tombstone;
+            prev[0].val_len = 0;
             return;
         }
-
-        const k_dup = try alloc.dupe(u8, key);
-        const v_dup = if (kind == .put) try alloc.dupe(u8, value) else &.{};
 
         const h = self.randomHeight();
         if (h > self.current_height) {
@@ -216,14 +275,14 @@ pub const MemTable = struct {
             self.current_height = h;
         }
 
-        const node = try allocNode(alloc, k_dup, seq, kind, v_dup, h);
+        const node = try allocNode(alloc, key, seq, kind, value, h);
         for (0..h) |i| {
             node.setNext(i, prev[i].next(i));
             prev[i].setNext(i, node);
         }
 
         self.entry_count += 1;
-        self.approx_bytes += @sizeOf(Node) + h * @sizeOf(?*Node) + k_dup.len + v_dup.len;
+        self.approx_bytes +|= Node.totalBytes(h, key.len, if (kind == .put) value.len else 0);
     }
 
     pub fn addRangeTombstone(self: *MemTable, start_key: []const u8, end_key: []const u8, seq: u64) Allocator.Error!void {
@@ -237,7 +296,7 @@ pub const MemTable = struct {
             .end_key = ek,
             .seq = seq,
         });
-        self.approx_bytes += @sizeOf(RangeTombstone) + sk.len + ek.len;
+        self.approx_bytes +|= @sizeOf(RangeTombstone) +| sk.len +| ek.len;
     }
 
     pub fn maxCoveringRangeTombstone(self: *const MemTable, user_key: []const u8, snapshot_seq: u64) ?u64 {
@@ -271,7 +330,7 @@ pub const MemTable = struct {
         while (lvl > 0) {
             lvl -= 1;
             while (cur.next(lvl)) |nxt| {
-                const ord = compareInternalKeys(nxt.key, nxt.seq, nxt.kind, user_key, snapshot_seq, .put);
+                const ord = compareInternalKeys(nxt.keySlice(), nxt.seq, nxt.kind, user_key, snapshot_seq, .put);
                 if (ord == .lt) {
                     cur = nxt;
                 } else {
@@ -281,7 +340,7 @@ pub const MemTable = struct {
         }
 
         if (cur.next(0)) |cand| {
-            if (std.mem.eql(u8, cand.key, user_key) and cand.seq <= snapshot_seq) {
+            if (std.mem.eql(u8, cand.keySlice(), user_key) and cand.seq <= snapshot_seq) {
                 if (rt_seq) |rseq| {
                     if (rseq > cand.seq) {
                         return .{ .deleted = rseq };
@@ -290,7 +349,7 @@ pub const MemTable = struct {
                 if (cand.kind == .tombstone) {
                     return .{ .deleted = cand.seq };
                 }
-                return .{ .found = .{ .value = cand.value, .seq = cand.seq } };
+                return .{ .found = .{ .value = cand.valueSlice(), .seq = cand.seq } };
             }
         }
 
@@ -307,20 +366,20 @@ pub const MemTable = struct {
             const n = self.current orelse return null;
             self.current = n.next(0);
             return .{
-                .key = n.key,
+                .key = n.keySlice(),
                 .seq = n.seq,
                 .kind = n.kind,
-                .value = n.value,
+                .value = n.valueSlice(),
             };
         }
 
         pub fn peek(self: *const Iterator) ?InternalEntry {
             const n = self.current orelse return null;
             return .{
-                .key = n.key,
+                .key = n.keySlice(),
                 .seq = n.seq,
                 .kind = n.kind,
-                .value = n.value,
+                .value = n.valueSlice(),
             };
         }
     };
@@ -336,7 +395,7 @@ pub const MemTable = struct {
         while (lvl > 0) {
             lvl -= 1;
             while (cur.next(lvl)) |nxt| {
-                const ord = std.mem.order(u8, nxt.key, start_key);
+                const ord = std.mem.order(u8, nxt.keySlice(), start_key);
                 if (ord == .lt) {
                     cur = nxt;
                 } else {
@@ -406,4 +465,56 @@ test "MemTable per-memtable atomic refcounting retains and frees independently" 
     try testing.expectEqualStrings("v", mem.get("k", 1).found.value);
     // Final release frees immediately without leaking.
     mem.release();
+}
+
+test "MemTable contiguous node layout handles multi-height towers and same-seq updates" {
+    const testing = std.testing;
+    const mem = try MemTable.create(testing.allocator, 1024 * 1024, 1337);
+    defer mem.destroy();
+
+    // Insert 256 keys to exercise multi-height towers and verify alignment + ordering.
+    for (0..256) |i| {
+        var kbuf: [24]u8 = undefined;
+        var vbuf: [48]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kbuf, "key-{d:0>4}", .{i});
+        const v = try std.fmt.bufPrint(&vbuf, "val-initial-{d:0>4}", .{i});
+        try mem.put(k, 1, .put, v);
+    }
+    try testing.expect(mem.current_height > 1);
+
+    // Same-(key, seq) updates across all transitions (put->put longer, put->put shorter,
+    // put->tombstone, tombstone->tombstone, tombstone->put) across multiple keys.
+    for ([_]usize{ 0, 17, 64, 128, 255 }) |i| {
+        var kbuf: [24]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kbuf, "key-{d:0>4}", .{i});
+
+        const orig_slice = mem.get(k, 1).found.value;
+        try mem.put(k, 1, .put, "much-longer-replacement-value-for-contiguous-node-check");
+        // Replacement allocates a new contiguous node so the previously borrowed slice is untouched.
+        try testing.expect(std.mem.startsWith(u8, orig_slice, "val-initial-"));
+        try testing.expectEqualStrings("much-longer-replacement-value-for-contiguous-node-check", mem.get(k, 1).found.value);
+
+        try mem.put(k, 1, .put, "short");
+        try testing.expectEqualStrings("short", mem.get(k, 1).found.value);
+
+        try mem.put(k, 1, .tombstone, "");
+        try testing.expectEqual(@as(u64, 1), mem.get(k, 1).deleted);
+
+        try mem.put(k, 1, .tombstone, "");
+        try testing.expectEqual(@as(u64, 1), mem.get(k, 1).deleted);
+
+        try mem.put(k, 1, .put, "resurrected-same-seq");
+        try testing.expectEqualStrings("resurrected-same-seq", mem.get(k, 1).found.value);
+    }
+
+    // Empty value put
+    try mem.put("key-empty-val", 2, .put, "");
+    try testing.expectEqualStrings("", mem.get("key-empty-val", 2).found.value);
+
+    // Full scan & seekIterator verify intact skiplist links at all heights.
+    try testing.expectEqual(@as(usize, 257), mem.entry_count);
+    var it = mem.seekIterator("key-0100");
+    const first = it.next().?;
+    try testing.expectEqualStrings("key-0100", first.key);
+    try testing.expectEqualStrings("val-initial-0100", first.value);
 }

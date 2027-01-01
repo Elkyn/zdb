@@ -8,7 +8,7 @@ const FileHandle = io_mod.FileHandle;
 const SyncMutex = block_cache_mod.SyncMutex;
 const SyncCond = block_cache_mod.SyncCond;
 
-pub const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
+pub const Crc32c = @import("crc32c.zig").Crc32c;
 
 pub const WalError = StorageError || error{
     CorruptWal,
@@ -113,6 +113,16 @@ pub const WriteBatch = struct {
         const k = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(k);
         try self.entries.append(self.allocator, .{ .key = k, .value = &.{}, .is_tombstone = true });
+    }
+
+    pub fn putOwned(self: *WriteBatch, key: []u8, value: []u8) Allocator.Error!void {
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        self.entries.appendAssumeCapacity(.{ .key = key, .value = value, .is_tombstone = false });
+    }
+
+    pub fn deleteOwned(self: *WriteBatch, key: []u8) Allocator.Error!void {
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        self.entries.appendAssumeCapacity(.{ .key = key, .value = &.{}, .is_tombstone = true });
     }
 
     pub fn deleteRange(self: *WriteBatch, start_key: []const u8, end_key: []const u8) Allocator.Error!void {
@@ -3356,4 +3366,57 @@ test "Stale wal_durable.meta in single-fdatasync mode still detects mid-log corr
         try testing.expectEqualSlices(u64, &.{1}, replayed.items);
         try testing.expectEqual(batch2_start_off, wal2.active_offset);
     }
+}
+
+test "WriteBatch putOwned and deleteOwned transfer ownership cleanly and preserve OOM safety" {
+    const testing = std.testing;
+
+    var wb = WriteBatch.init(testing.allocator);
+    defer wb.deinit();
+
+    const k1 = try testing.allocator.dupe(u8, "owned/k1");
+    const v1 = try testing.allocator.dupe(u8, "owned-val-1");
+    try wb.putOwned(k1, v1);
+
+    // Empty value slice `&.{}` is safely handled by `allocator.free(&.{})`
+    const k2 = try testing.allocator.dupe(u8, "owned/k2");
+    try wb.putOwned(k2, &.{});
+
+    const k3 = try testing.allocator.dupe(u8, "owned/k3");
+    try wb.deleteOwned(k3);
+
+    const encoded = try testing.allocator.alloc(u8, encodedWriteBatchSize(&wb));
+    defer testing.allocator.free(encoded);
+    const written = encodeWriteBatchInto(encoded, &wb);
+    try testing.expectEqual(encoded.len, written);
+
+    const decoded = try decodeBatchPayload(testing.allocator, encoded);
+    defer decoded.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 3), decoded.entries.len);
+    try testing.expectEqualStrings("owned/k1", decoded.entries[0].key);
+    try testing.expectEqualStrings("owned-val-1", decoded.entries[0].value);
+    try testing.expect(!decoded.entries[0].is_tombstone);
+    try testing.expectEqualStrings("owned/k2", decoded.entries[1].key);
+    try testing.expectEqual(@as(usize, 0), decoded.entries[1].value.len);
+    try testing.expect(!decoded.entries[1].is_tombstone);
+    try testing.expectEqualStrings("owned/k3", decoded.entries[2].key);
+    try testing.expect(decoded.entries[2].is_tombstone);
+
+    // OOM safety: on ensureUnusedCapacity failure, caller's errdefer frees buffers with zero double-free/leak
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 2 });
+    const fa = failing.allocator();
+    var wb_oom = WriteBatch.init(fa);
+    defer wb_oom.deinit();
+
+    const ok = try fa.dupe(u8, "oom-k");
+    errdefer fa.free(ok);
+    const ov = try fa.dupe(u8, "oom-v");
+    errdefer fa.free(ov);
+    try testing.expectError(error.OutOfMemory, wb_oom.putOwned(ok, ov));
+    fa.free(ov);
+    fa.free(ok);
+}
+
+test {
+    _ = @import("crc32c.zig");
 }

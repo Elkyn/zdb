@@ -48,6 +48,7 @@ const PartitionMetaEntry = struct {
     next_tx_id: ?u64 = null,
     gc_floor: ?u64 = null,
     has_tombstone_watermarks: ?bool = null,
+    has_legacy_receipts: ?bool = null,
 };
 
 const PartitionMetaCache = struct {
@@ -56,6 +57,7 @@ const PartitionMetaCache = struct {
     initialized: bool = false,
     valid_seq: u64 = 0,
     valid_epoch: u64 = 0,
+    known_no_legacy_receipts: bool = false,
     entries: std.StringHashMapUnmanaged(PartitionMetaEntry) = .empty,
 
     fn create(allocator: Allocator) Allocator.Error!*PartitionMetaCache {
@@ -75,12 +77,40 @@ const PartitionMetaCache = struct {
         while (kit.next()) |k| self.allocator.free(k.*);
         self.entries.clearRetainingCapacity();
         self.initialized = false;
+        self.known_no_legacy_receipts = false;
     }
 
     fn invalidate(self: *PartitionMetaCache) void {
         self.rwlock.lock();
         defer self.rwlock.unlock();
         self.clearLocked();
+    }
+
+    fn markEmptyDbNoLegacyAt(self: *PartitionMetaCache, seq: u64, epoch: u64) void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        if (self.initialized) {
+            if (epoch < self.valid_epoch) return;
+            if (epoch == self.valid_epoch and seq < self.valid_seq) return;
+        }
+        if (!self.initialized or self.valid_seq != seq or self.valid_epoch != epoch) {
+            self.clearLocked();
+            self.initialized = true;
+            self.valid_seq = seq;
+            self.valid_epoch = epoch;
+        }
+        self.known_no_legacy_receipts = true;
+    }
+
+    fn getLegacyReceiptStatusIfFresh(self: *PartitionMetaCache, seq: u64, epoch: u64, partition_id: []const u8) ?bool {
+        self.rwlock.lockShared();
+        defer self.rwlock.unlockShared();
+        if (!self.initialized or self.valid_seq != seq or self.valid_epoch != epoch) return null;
+        if (self.known_no_legacy_receipts) return false;
+        if (self.entries.get(partition_id)) |entry| {
+            if (entry.has_legacy_receipts) |v| return v;
+        }
+        return null;
     }
 
     fn getEntryIfFresh(self: *PartitionMetaCache, seq: u64, epoch: u64, partition_id: []const u8) ?PartitionMetaEntry {
@@ -119,6 +149,7 @@ const PartitionMetaCache = struct {
             if (update.next_tx_id) |v| slot.next_tx_id = v;
             if (update.gc_floor) |v| slot.gc_floor = v;
             if (update.has_tombstone_watermarks) |v| slot.has_tombstone_watermarks = v;
+            if (update.has_legacy_receipts) |v| slot.has_legacy_receipts = v;
         } else {
             // Bound cached partition entries so untrusted read/sync requests with arbitrary
             // nonexistent partition IDs cannot grow shared memory unboundedly (CWE-770).
@@ -363,6 +394,10 @@ pub const PartitionEngine = struct {
         }
         if (pe.auto_vector_enabled and pe.vector_index == null and pe.hasActiveVectorDef()) {
             _ = try pe.backfillBuiltInVectorAllPartitions();
+        }
+        const init_se = pe.lsmSeqAndEpoch();
+        if (init_se.seq == 0) {
+            pe.meta_cache.markEmptyDbNoLegacyAt(0, init_se.epoch);
         }
         return pe;
     }
@@ -682,11 +717,13 @@ pub const PartitionEngine = struct {
     ) Allocator.Error!void {
         const meta_name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ schema_meta_prefix, rule.collection_pattern });
         defer allocator.free(meta_name);
-        const key = try storage_codec.encodeMetaKey(allocator, schema_catalog_partition_id, meta_name);
-        defer allocator.free(key);
-        const val = try model.schema.encodeSchemaRuleAlloc(allocator, rule);
-        defer allocator.free(val);
-        try wb.put(key, val);
+        {
+            const key = try storage_codec.encodeMetaKey(wb.allocator, schema_catalog_partition_id, meta_name);
+            errdefer wb.allocator.free(key);
+            const val = try model.schema.encodeSchemaRuleAlloc(wb.allocator, rule);
+            errdefer wb.allocator.free(val);
+            try wb.putOwned(key, val);
+        }
     }
 
     pub fn stageDeleteSchemaRule(
@@ -696,9 +733,11 @@ pub const PartitionEngine = struct {
     ) Allocator.Error!void {
         const meta_name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ schema_meta_prefix, collection_pattern });
         defer allocator.free(meta_name);
-        const key = try storage_codec.encodeMetaKey(allocator, schema_catalog_partition_id, meta_name);
-        defer allocator.free(key);
-        try wb.delete(key);
+        {
+            const key = try storage_codec.encodeMetaKey(wb.allocator, schema_catalog_partition_id, meta_name);
+            errdefer wb.allocator.free(key);
+            try wb.deleteOwned(key);
+        }
     }
 
     pub fn applySchemaRuleInMemory(self: *PartitionEngine, rule: model.schema.SchemaRule) Allocator.Error!void {
@@ -803,38 +842,42 @@ pub const PartitionEngine = struct {
         new_ver: u64,
         rules: []const model.schema.SchemaRule,
     ) Allocator.Error!void {
-        const key = try encodeSchemaHistoryMetaKey(self.allocator, new_ver);
-        defer self.allocator.free(key);
-        const val = try model.schema.encodeSchemaRuleSetAlloc(self.allocator, rules);
-        defer self.allocator.free(val);
-        try wb.put(key, val);
+        {
+            const key = try encodeSchemaHistoryMetaKey(wb.allocator, new_ver);
+            errdefer wb.allocator.free(key);
+            const val = try model.schema.encodeSchemaRuleSetAlloc(wb.allocator, rules);
+            errdefer wb.allocator.free(val);
+            try wb.putOwned(key, val);
+        }
 
         if (new_ver > max_schema_history_versions) {
             const cutoff = new_ver - max_schema_history_versions;
             var hit = self.schema_history.keyIterator();
             while (hit.next()) |ver_ptr| {
                 if (ver_ptr.* <= cutoff) {
-                    const old_key = try encodeSchemaHistoryMetaKey(self.allocator, ver_ptr.*);
-                    defer self.allocator.free(old_key);
-                    try wb.delete(old_key);
+                    const old_key = try encodeSchemaHistoryMetaKey(wb.allocator, ver_ptr.*);
+                    errdefer wb.allocator.free(old_key);
+                    try wb.deleteOwned(old_key);
                 }
             }
             if (!self.schema_history.contains(cutoff)) {
-                const cut_key = try encodeSchemaHistoryMetaKey(self.allocator, cutoff);
-                defer self.allocator.free(cut_key);
-                try wb.delete(cut_key);
+                const cut_key = try encodeSchemaHistoryMetaKey(wb.allocator, cutoff);
+                errdefer wb.allocator.free(cut_key);
+                try wb.deleteOwned(cut_key);
             }
         }
     }
 
     pub fn recordSchemaSnapshotInMemory(self: *PartitionEngine, ver: u64) Allocator.Error!void {
-        const cloned = try model.schema.cloneOwnedSchemaRules(self.allocator, self.owned_schemas.rules.items);
-        errdefer model.schema.deinitOwnedSchemaRules(self.allocator, cloned);
+        {
+            const cloned = try model.schema.cloneOwnedSchemaRules(self.allocator, self.owned_schemas.rules.items);
+            errdefer model.schema.deinitOwnedSchemaRules(self.allocator, cloned);
 
-        if (self.schema_history.fetchRemove(ver)) |old| {
-            model.schema.deinitOwnedSchemaRules(self.allocator, old.value);
+            if (self.schema_history.fetchRemove(ver)) |old| {
+                model.schema.deinitOwnedSchemaRules(self.allocator, old.value);
+            }
+            try self.schema_history.put(self.allocator, ver, cloned);
         }
-        try self.schema_history.put(self.allocator, ver, cloned);
 
         if (ver > max_schema_history_versions) {
             const cutoff = ver - max_schema_history_versions;
@@ -950,11 +993,15 @@ pub const PartitionEngine = struct {
         rev: u64,
         ts_ns: i64,
     ) Allocator.Error!void {
-        const key = try encodeRevTsMetaKey(allocator, partition_id, rev);
-        defer allocator.free(key);
-        var buf: [8]u8 = undefined;
-        std.mem.writeInt(i64, &buf, ts_ns, .big);
-        try batch.put(key, &buf);
+        _ = allocator;
+        {
+            const key = try encodeRevTsMetaKey(batch.allocator, partition_id, rev);
+            errdefer batch.allocator.free(key);
+            const val = try batch.allocator.alloc(u8, 8);
+            errdefer batch.allocator.free(val);
+            std.mem.writeInt(i64, val[0..8], ts_ns, .big);
+            try batch.putOwned(key, val);
+        }
     }
 
     fn readSchemaVersionFromLsm(
@@ -1226,11 +1273,15 @@ pub const PartitionEngine = struct {
         meta_key: []const u8,
         val: u64,
     ) Allocator.Error!void {
-        const key = try storage_codec.encodeMetaKey(allocator, partition_id, meta_key);
-        defer allocator.free(key);
-        var buf: [8]u8 = undefined;
-        std.mem.writeInt(u64, &buf, val, .big);
-        try batch.put(key, &buf);
+        _ = allocator;
+        {
+            const key = try storage_codec.encodeMetaKey(batch.allocator, partition_id, meta_key);
+            errdefer batch.allocator.free(key);
+            const vbuf = try batch.allocator.alloc(u8, 8);
+            errdefer batch.allocator.free(vbuf);
+            std.mem.writeInt(u64, vbuf[0..8], val, .big);
+            try batch.putOwned(key, vbuf);
+        }
     }
 
     pub fn invalidateMetaCache(self: *PartitionEngine) void {
@@ -1301,6 +1352,42 @@ pub const PartitionEngine = struct {
             return val;
         }
         return ChangeJournal.readGcFloor(self.allocator, self.lsm, partition_id, snapshot_seq);
+    }
+
+    fn mayHaveLegacyReceipts(self: *const PartitionEngine, partition_id: []const u8) anyerror!bool {
+        if (self.lsm.isPoisoned()) return error.EnginePoisoned;
+        const se = self.lsmSeqAndEpoch();
+        if (self.meta_cache.getLegacyReceiptStatusIfFresh(se.seq, se.epoch, partition_id)) |has_legacy| {
+            return has_legacy;
+        }
+        if (se.seq == 0) {
+            self.meta_cache.markEmptyDbNoLegacyAt(0, se.epoch);
+            return false;
+        }
+        // Conservative check: if zero `0x04` receipts exist for this partition at `se.seq`,
+        // legacy pre-upgrade receipts cannot exist (and subsequent PartitionEngine commits
+        // always write `request_hash != null`, preserving `has_legacy_receipts = false` across
+        // contiguous `onWriteCommit` advances; any external LSM write invalidates the cache).
+        var start_buf: std.ArrayList(u8) = .empty;
+        defer start_buf.deinit(self.allocator);
+        try start_buf.append(self.allocator, @backingInt(storage_codec.KeyFamily.receipt));
+        try storage_codec.encodeBytes(&start_buf, self.allocator, partition_id);
+
+        var end_buf: std.ArrayList(u8) = .empty;
+        defer end_buf.deinit(self.allocator);
+        try end_buf.append(self.allocator, @backingInt(storage_codec.KeyFamily.receipt));
+        try storage_codec.encodeBytesNoTerm(&end_buf, self.allocator, partition_id);
+        try end_buf.appendSlice(self.allocator, &.{ 0x00, 0x01 });
+
+        var it = try self.lsm.iterator(start_buf.items, end_buf.items, se.seq);
+        defer it.deinit();
+        const has_any = (try it.next()) != null;
+
+        const after = self.lsmSeqAndEpoch();
+        if (after.seq == se.seq and after.epoch == se.epoch) {
+            self.meta_cache.putFieldAt(se.seq, se.epoch, partition_id, .{ .has_legacy_receipts = has_any });
+        }
+        return has_any;
     }
 
     fn hasTombstoneWatermarks(self: *const PartitionEngine, partition_id: []const u8) anyerror!bool {
@@ -1548,6 +1635,95 @@ pub const PartitionEngine = struct {
         );
     }
 
+    /// Scoped zero-copy borrowed record lookup from an already-encoded record key (`0x01 | pid | path`).
+    /// Decodes directly from the pinned MemTable or SSTable BlockCache slice via
+    /// `storage_codec.decodeRecordValueBorrowed(scratch_alloc, ...)` with ZERO string/bytes/key/path copies.
+    ///
+    /// Invokes `cb(ctx, &borrowed_rec)` when a live (`!deleted`) record is found, or `cb(ctx, null)` when
+    /// the record is missing, LSM-tombstoned, or soft-deleted (`rec.deleted == true`).
+    ///
+    /// CRITICAL INVARIANTS:
+    /// - `borrowed_rec` points directly into pinned MemTable/BlockCache bytes and MUST NOT escape `cb`.
+    /// - `cb` MUST be strictly bounded, non-reentrant, and MUST NEVER call back into `LsmEngine` or
+    ///   `PartitionEngine` (because `lsm.sync.rwlock` is held shared during the MemTable branch).
+    pub fn getRecordBorrowedByEncodedKeyWithCallback(
+        self: *const PartitionEngine,
+        scratch_alloc: Allocator,
+        rec_key: []const u8,
+        partition_id: []const u8,
+        boundary_path: Path,
+        snapshot_seq: ?u64,
+        ctx: anytype,
+        comptime cb: fn (@TypeOf(ctx), ?*const RecordEnvelope) anyerror!void,
+    ) anyerror!void {
+        const BorrowedCtx = struct {
+            scratch_alloc: Allocator,
+            partition_id: []const u8,
+            path: Path,
+            user_ctx: @TypeOf(ctx),
+            delivered_live: bool = false,
+
+            fn onBytes(inner: *@This(), raw: []const u8) anyerror!void {
+                const rec = try storage_codec.decodeRecordValueBorrowed(
+                    inner.scratch_alloc,
+                    inner.partition_id,
+                    inner.path,
+                    raw,
+                );
+                if (rec.deleted) return;
+                inner.delivered_live = true;
+                try cb(inner.user_ctx, &rec);
+            }
+        };
+        var borrowed_ctx = BorrowedCtx{
+            .scratch_alloc = scratch_alloc,
+            .partition_id = partition_id,
+            .path = boundary_path,
+            .user_ctx = ctx,
+        };
+        const found = try self.lsm.getPinnedWithCallback(rec_key, snapshot_seq, &borrowed_ctx, BorrowedCtx.onBytes);
+        if (!found or !borrowed_ctx.delivered_live) {
+            try cb(ctx, null);
+        }
+    }
+
+    /// Scoped zero-copy borrowed record lookup for `(partition_id, path)` using a stack-allocated
+    /// record key buffer and `lsm.getPinnedWithCallback`.
+    /// Invokes `cb(ctx, &borrowed_rec)` for live records or `cb(ctx, null)` for missing/deleted records.
+    ///
+    /// CRITICAL INVARIANTS:
+    /// - `borrowed_rec` MUST NOT escape `cb`; serialize or clone inside `cb` if needed beyond its scope.
+    /// - `cb` MUST NEVER re-enter `LsmEngine` or `PartitionEngine`.
+    pub fn getRecordBorrowedWithCallback(
+        self: *const PartitionEngine,
+        scratch_alloc: Allocator,
+        partition_id: []const u8,
+        path: Path,
+        snapshot_seq: ?u64,
+        ctx: anytype,
+        comptime cb: fn (@TypeOf(ctx), ?*const RecordEnvelope) anyerror!void,
+    ) anyerror!void {
+        var key_stack_buf: [256]u8 = undefined;
+        var key_fba = std.heap.FixedBufferAllocator.init(&key_stack_buf);
+        var key_heap: ?[]u8 = null;
+        defer if (key_heap) |kh| self.allocator.free(kh);
+
+        const rec_key: []const u8 = storage_codec.encodeRecordKey(key_fba.allocator(), partition_id, path) catch blk: {
+            const kh = try storage_codec.encodeRecordKey(self.allocator, partition_id, path);
+            key_heap = kh;
+            break :blk kh;
+        };
+        return self.getRecordBorrowedByEncodedKeyWithCallback(
+            scratch_alloc,
+            rec_key,
+            partition_id,
+            path,
+            snapshot_seq,
+            ctx,
+            cb,
+        );
+    }
+
     /// Bounded `shallow`/`depth` subtree read (`max_scan_records`, default 1,000).
     pub fn readTree(
         self: *const PartitionEngine,
@@ -1652,7 +1828,9 @@ pub const PartitionEngine = struct {
         const rcpt_client_id = Receipts.scopedClientId(&scoped_cid_buf, client_id, auth);
         const req_hash = Receipts.computeDeleteSubtreeHash(prefix_path);
 
-        const rcheck = try Receipts.checkIdempotencyOrExpiredScoped(
+        const gc_floor = try self.gcFloorRevision(part_id, null);
+        const allow_legacy_fallback = if (auth != null) try self.mayHaveLegacyReceipts(part_id) else false;
+        const rcheck = try Receipts.checkIdempotencyOrExpiredScopedWithGcFloor(
             self.allocator,
             self.lsm,
             part_id,
@@ -1661,6 +1839,8 @@ pub const PartitionEngine = struct {
             mutation_id,
             base_revision,
             null,
+            gc_floor,
+            allow_legacy_fallback,
         );
         var receipt_expired = false;
         switch (rcheck) {
@@ -1696,7 +1876,10 @@ pub const PartitionEngine = struct {
                         return .{ .err = .permission_denied };
                     }
                 }
-                try targets.append(self.allocator, rec);
+                {
+                    errdefer rec.deinit(self.allocator);
+                    try targets.append(self.allocator, rec);
+                }
             } else {
                 rec.deinit(self.allocator);
             }
@@ -1729,7 +1912,10 @@ pub const PartitionEngine = struct {
                 rec.deinit(self.allocator);
                 return .{ .err = .batch_limit_exceeded };
             }
-            try targets.append(self.allocator, rec);
+            {
+                errdefer rec.deinit(self.allocator);
+                try targets.append(self.allocator, rec);
+            }
         }
 
         if (auth) |ctx| {
@@ -1746,6 +1932,10 @@ pub const PartitionEngine = struct {
 
         var wb = WriteBatch.init(self.allocator);
         defer wb.deinit();
+        try wb.entries.ensureUnusedCapacity(self.allocator, targets.items.len * 2 + 4);
+
+        var journal_prefix = try ChangeJournal.JournalPrefix.init(self.allocator, part_id);
+        defer journal_prefix.deinit(self.allocator);
 
         var events: std.ArrayList(ChangeEvent) = .empty;
         defer {
@@ -1764,11 +1954,13 @@ pub const PartitionEngine = struct {
                 .deleted = true,
                 .payload = empty_obj,
             };
-            const rk = try storage_codec.encodeRecordKey(self.allocator, part_id, rec.path);
-            defer self.allocator.free(rk);
-            const rv = try storage_codec.encodeRecordValue(self.allocator, tomb);
-            defer self.allocator.free(rv);
-            try wb.put(rk, rv);
+            {
+                const rk = try storage_codec.encodeRecordKey(self.allocator, part_id, rec.path);
+                errdefer self.allocator.free(rk);
+                const rv = try storage_codec.encodeRecordValue(self.allocator, tomb);
+                errdefer self.allocator.free(rv);
+                try wb.putOwned(rk, rv);
+            }
 
             _ = try self.index_mgr.stageRecordIndexUpdates(
                 self.allocator,
@@ -1779,25 +1971,37 @@ pub const PartitionEngine = struct {
                 null,
             );
 
-            const cf = try computeChangedFields(self.allocator, rec.payload, empty_obj);
-            errdefer {
-                for (cf) |s| self.allocator.free(s);
-                self.allocator.free(cf);
-            }
-            const ev = ChangeEvent{
-                .partition_id = try self.allocator.dupe(u8, part_id),
-                .revision = new_rev,
-                .ordinal = @intCast(idx),
-                .tx_id = tx_id,
-                .mutation_id = try self.allocator.dupe(u8, mutation_id),
-                .record_path = try rec.path.clone(self.allocator),
-                .op = .delete,
-                .changed_fields = cf,
-                .before_indexed_fields = try rec.payload.clone(self.allocator),
-                .after_or_delta = .absent,
+            const ev = blk: {
+                const cf = try computeChangedFields(self.allocator, rec.payload, empty_obj);
+                errdefer {
+                    for (cf) |s| self.allocator.free(s);
+                    self.allocator.free(cf);
+                }
+                const ev_pid = try self.allocator.dupe(u8, part_id);
+                errdefer self.allocator.free(ev_pid);
+                const ev_mid = try self.allocator.dupe(u8, mutation_id);
+                errdefer self.allocator.free(ev_mid);
+                const ev_path = try rec.path.clone(self.allocator);
+                errdefer ev_path.deinit(self.allocator);
+                const ev_before = try rec.payload.clone(self.allocator);
+                errdefer ev_before.deinit(self.allocator);
+
+                const built_ev = ChangeEvent{
+                    .partition_id = ev_pid,
+                    .revision = new_rev,
+                    .ordinal = @intCast(idx),
+                    .tx_id = tx_id,
+                    .mutation_id = ev_mid,
+                    .record_path = ev_path,
+                    .op = .delete,
+                    .changed_fields = cf,
+                    .before_indexed_fields = ev_before,
+                    .after_or_delta = .absent,
+                };
+                try events.append(self.allocator, built_ev);
+                break :blk built_ev;
             };
-            try events.append(self.allocator, ev);
-            try ChangeJournal.appendToBatch(self.allocator, &wb, ev);
+            try ChangeJournal.appendToBatchWithPrefix(&wb, &journal_prefix, ev);
             last_gen = rec.generation;
         }
 
@@ -2301,7 +2505,9 @@ pub const PartitionEngine = struct {
         // When `auth != null`, defer `.expired` until AFTER write RLS succeeds in `applySingleOp`
         // so unauthorized callers can never binary-search a partition's `gc_floor` via `receipt_expired`
         // vs `permission_denied` (CWE-209/CWE-863).
-        const rcheck = try Receipts.checkIdempotencyOrExpiredScoped(
+        const gc_floor = try self.gcFloorRevision(part_id, null);
+        const allow_legacy_fallback = if (auth != null) try self.mayHaveLegacyReceipts(part_id) else false;
+        const rcheck = try Receipts.checkIdempotencyOrExpiredScopedWithGcFloor(
             self.allocator,
             self.lsm,
             part_id,
@@ -2310,6 +2516,8 @@ pub const PartitionEngine = struct {
             env.mutation_id,
             env.base_revision,
             null,
+            gc_floor,
+            allow_legacy_fallback,
         );
         var receipt_expired = false;
         switch (rcheck) {
@@ -2425,7 +2633,9 @@ pub const PartitionEngine = struct {
         // 1. Idempotency & GC floor (principal-scoped + legacy upgrade fallback + request fingerprint verified).
         // When `auth != null`, defer `.expired` until AFTER full write + OCC RLS authorization so
         // unauthorized callers can never probe `gc_floor` via `receipt_expired` vs `permission_denied`.
-        const rcheck = try Receipts.checkIdempotencyOrExpiredScoped(
+        const gc_floor = try self.gcFloorRevision(part_id, null);
+        const allow_legacy_fallback = if (auth != null) try self.mayHaveLegacyReceipts(part_id) else false;
+        const rcheck = try Receipts.checkIdempotencyOrExpiredScopedWithGcFloor(
             self.allocator,
             self.lsm,
             part_id,
@@ -2434,6 +2644,8 @@ pub const PartitionEngine = struct {
             env.mutation_id,
             env.base_revision,
             null,
+            gc_floor,
+            allow_legacy_fallback,
         );
         var receipt_expired = false;
         switch (rcheck) {
@@ -2467,7 +2679,6 @@ pub const PartitionEngine = struct {
 
         const new_rev = try self.nextRevision(part_id, null);
         const cur_rev = if (new_rev > 0) new_rev - 1 else 0;
-        const gc_floor = try self.gcFloorRevision(part_id, null);
 
         // 2. Authorized OCC validation (single-partition, read_set RLS before OCC, range_reads via ChangeJournal)
         const occ_status = try TxExecutor.validateOccAuthorized(
@@ -2875,7 +3086,11 @@ pub const PartitionEngine = struct {
             // Also validate bounded arrays on any dynamically registered array_contains indexes in IndexManager
             for (self.index_mgr.indexes.items) |*idx| {
                 if (idx.kind != .array_contains or idx.state == .dropping) continue;
-                if (!BoundaryRegistry.matchCollectionOrRecordPattern(idx.collection_pattern, resolved.boundary_path)) continue;
+                const matched = if (idx.collection_group)
+                    BoundaryRegistry.matchCollectionGroupPattern(idx.collection_pattern, resolved.boundary_path)
+                else
+                    BoundaryRegistry.matchCollectionOrRecordPattern(idx.collection_pattern, resolved.boundary_path);
+                if (!matched) continue;
                 if (idx.fields.len == 0) continue;
                 const fv = index_mod.getFieldByName(new_payload, idx.fields[0].name);
                 if (fv == .absent or fv == .null) continue;
@@ -2906,38 +3121,38 @@ pub const PartitionEngine = struct {
 
         // Build ChangeEvent BEFORE replacing/freeing any prior staged RecordEnvelope
         // that `prev_payload` may borrow from.
-        const cf = try computeChangedFields(self.allocator, prev_payload, new_payload);
-        var cf_owned = true;
-        errdefer if (cf_owned) {
-            for (cf) |s| self.allocator.free(s);
-            self.allocator.free(cf);
+        const ev = ev_blk: {
+            const cf = try computeChangedFields(self.allocator, prev_payload, new_payload);
+            errdefer {
+                for (cf) |s| self.allocator.free(s);
+                self.allocator.free(cf);
+            }
+
+            const ev_pid = try self.allocator.dupe(u8, partition_id);
+            errdefer self.allocator.free(ev_pid);
+            const ev_mid = try self.allocator.dupe(u8, mutation_id);
+            errdefer self.allocator.free(ev_mid);
+            const ev_path = try resolved.boundary_path.clone(self.allocator);
+            errdefer ev_path.deinit(self.allocator);
+            const ev_before = if (prev_live) (if (borrow_event_payloads) prev_payload else try prev_payload.clone(self.allocator)) else Value.absent;
+            errdefer if (!borrow_event_payloads) ev_before.deinit(self.allocator);
+            const ev_after = if (new_deleted) Value.absent else (if (borrow_event_payloads) new_payload else try new_payload.clone(self.allocator));
+            errdefer if (!borrow_event_payloads) ev_after.deinit(self.allocator);
+
+            break :ev_blk ChangeEvent{
+                .partition_id = ev_pid,
+                .revision = new_rev,
+                .ordinal = ordinal,
+                .tx_id = tx_id,
+                .mutation_id = ev_mid,
+                .record_path = ev_path,
+                .op = change_op,
+                .changed_fields = cf,
+                .before_indexed_fields = ev_before,
+                .after_or_delta = ev_after,
+            };
         };
-
-        const ev_pid = try self.allocator.dupe(u8, partition_id);
-        errdefer self.allocator.free(ev_pid);
-        const ev_mid = try self.allocator.dupe(u8, mutation_id);
-        errdefer self.allocator.free(ev_mid);
-        const ev_path = try resolved.boundary_path.clone(self.allocator);
-        errdefer ev_path.deinit(self.allocator);
-        const ev_before = if (prev_live) (if (borrow_event_payloads) prev_payload else try prev_payload.clone(self.allocator)) else Value.absent;
-        errdefer if (!borrow_event_payloads) ev_before.deinit(self.allocator);
-        const ev_after = if (new_deleted) Value.absent else (if (borrow_event_payloads) new_payload else try new_payload.clone(self.allocator));
-        errdefer if (!borrow_event_payloads) ev_after.deinit(self.allocator);
-
-        cf_owned = false;
         var ev_owned = true;
-        const ev = ChangeEvent{
-            .partition_id = ev_pid,
-            .revision = new_rev,
-            .ordinal = ordinal,
-            .tx_id = tx_id,
-            .mutation_id = ev_mid,
-            .record_path = ev_path,
-            .op = change_op,
-            .changed_fields = cf,
-            .before_indexed_fields = ev_before,
-            .after_or_delta = ev_after,
-        };
         errdefer if (ev_owned) {
             if (borrow_event_payloads) {
                 deinitBorrowedPayloadEvent(self.allocator, ev);
@@ -2946,21 +3161,23 @@ pub const PartitionEngine = struct {
             }
         };
 
-        const rec_pid = try self.allocator.dupe(u8, partition_id);
-        errdefer self.allocator.free(rec_pid);
-        const rec_path = try resolved.boundary_path.clone(self.allocator);
-        errdefer rec_path.deinit(self.allocator);
+        const new_rec = rec_blk: {
+            const rec_pid = try self.allocator.dupe(u8, partition_id);
+            errdefer self.allocator.free(rec_pid);
+            const rec_path = try resolved.boundary_path.clone(self.allocator);
+            errdefer rec_path.deinit(self.allocator);
 
-        payload_owned = false;
-        var rec_owned = true;
-        const new_rec = RecordEnvelope{
-            .partition_id = rec_pid,
-            .path = rec_path,
-            .revision = new_rev,
-            .generation = new_gen,
-            .deleted = new_deleted,
-            .payload = new_payload,
+            payload_owned = false;
+            break :rec_blk RecordEnvelope{
+                .partition_id = rec_pid,
+                .path = rec_path,
+                .revision = new_rev,
+                .generation = new_gen,
+                .deleted = new_deleted,
+                .payload = new_payload,
+            };
         };
+        var rec_owned = true;
         errdefer if (rec_owned) new_rec.deinit(self.allocator);
 
         if (staged_records.getPtr(resolved.boundary_path.bytes)) |slot| {
@@ -2995,16 +3212,22 @@ pub const PartitionEngine = struct {
     ) anyerror!void {
         var wb = WriteBatch.init(self.allocator);
         defer wb.deinit();
+        try wb.entries.ensureUnusedCapacity(
+            self.allocator,
+            staged_records.count() + events.len + 4 + self.index_mgr.indexes.items.len,
+        );
 
         // 0x01 records + 0x02 index diffs
         var it = staged_records.iterator();
         while (it.next()) |e| {
             const new_rec = e.value_ptr.*;
-            const rk = try storage_codec.encodeRecordKey(self.allocator, partition_id, new_rec.path);
-            defer self.allocator.free(rk);
-            const rv = try storage_codec.encodeRecordValue(self.allocator, new_rec);
-            defer self.allocator.free(rv);
-            try wb.put(rk, rv);
+            {
+                const rk = try storage_codec.encodeRecordKey(self.allocator, partition_id, new_rec.path);
+                errdefer self.allocator.free(rk);
+                const rv = try storage_codec.encodeRecordValue(self.allocator, new_rec);
+                errdefer self.allocator.free(rv);
+                try wb.putOwned(rk, rv);
+            }
 
             const pre_entry = pre_records.get(e.key_ptr.*) orelse PreRecordEntry{};
             const pre_opt = pre_entry.record;
@@ -3025,15 +3248,21 @@ pub const PartitionEngine = struct {
             if (pre_opt == null and pre_entry.tombstone_gen != null) {
                 const meta_name = try std.fmt.allocPrint(self.allocator, "tomb_gen:{s}", .{new_rec.path.bytes});
                 defer self.allocator.free(meta_name);
-                const tomb_key = try storage_codec.encodeMetaKey(self.allocator, partition_id, meta_name);
-                defer self.allocator.free(tomb_key);
-                try wb.delete(tomb_key);
+                {
+                    const tomb_key = try storage_codec.encodeMetaKey(self.allocator, partition_id, meta_name);
+                    errdefer self.allocator.free(tomb_key);
+                    try wb.deleteOwned(tomb_key);
+                }
             }
         }
 
         // 0x03 ChangeEvents
-        for (events) |ev| {
-            try ChangeJournal.appendToBatch(self.allocator, &wb, ev);
+        if (events.len > 0) {
+            var journal_prefix = try ChangeJournal.JournalPrefix.init(self.allocator, partition_id);
+            defer journal_prefix.deinit(self.allocator);
+            for (events) |ev| {
+                try ChangeJournal.appendToBatchWithPrefix(&wb, &journal_prefix, ev);
+            }
         }
 
         // 0x04 MutationReceipt
@@ -3449,12 +3678,16 @@ fn computeChangedFields(allocator: Allocator, before: Value, after: Value) Alloc
     for (bf) |f| {
         const av = after.getField(f.key);
         if (av == .absent or Value.compare(f.value, av) != .eq) {
-            try list.append(allocator, try allocator.dupe(u8, f.key));
+            const kdup = try allocator.dupe(u8, f.key);
+            errdefer allocator.free(kdup);
+            try list.append(allocator, kdup);
         }
     }
     for (af) |f| {
         if (before.getField(f.key) == .absent) {
-            try list.append(allocator, try allocator.dupe(u8, f.key));
+            const kdup = try allocator.dupe(u8, f.key);
+            errdefer allocator.free(kdup);
+            try list.append(allocator, kdup);
         }
     }
     return list.toOwnedSlice(allocator);
@@ -3905,6 +4138,16 @@ test "PartitionMetaCache rejects stale seq regression and invalidates siblings o
         cache.onGcFloorAdvance(13, 1, 15, 1, "pA", 4);
         try testing.expectEqual(@as(?u64, 4), cache.getEntryIfFresh(15, 1, "pA").?.gc_floor);
         try testing.expect(cache.getEntryIfFresh(15, 1, "pB") == null);
+
+        // Legacy receipt status: empty DB marker survives contiguous commits and resets on seq gap
+        cache.invalidate();
+        cache.markEmptyDbNoLegacyAt(0, 1);
+        try testing.expectEqual(@as(?bool, false), cache.getLegacyReceiptStatusIfFresh(0, 1, "pA"));
+        cache.onWriteCommit(0, 1, 1, 1, "pA", 2, 2);
+        try testing.expectEqual(@as(?bool, false), cache.getLegacyReceiptStatusIfFresh(1, 1, "pA"));
+        try testing.expectEqual(@as(?bool, false), cache.getLegacyReceiptStatusIfFresh(1, 1, "pB"));
+        cache.onWriteCommit(1, 1, 3, 1, "pA", 3, 3);
+        try testing.expect(cache.getLegacyReceiptStatusIfFresh(3, 1, "pA") == null);
     }
 
     // 2. defer_fulltext_catchup skips catchUpBuiltInFulltext during mutate until explicitly caught up
@@ -4398,4 +4641,338 @@ test "PartitionEngine.discoverPartitionsBoundedAlloc skips all internal __* part
     try testing.expectEqual(@as(usize, 2), bounded.len);
     try testing.expectEqualStrings("alpha", bounded[0]);
     try testing.expectEqualStrings("beta", bounded[1]);
+}
+
+test "PartitionEngine.getRecordBorrowedWithCallback parity across MemTable, SSTable, delete, missing, and MVCC snapshots" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(8891);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "borrowed_rec_test", .{});
+    defer lsm.close();
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    const p1 = try Path.parse("/orgs/acme/posts/p1");
+    const p_missing = try Path.parse("/orgs/acme/posts/missing");
+    const doc1 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "amount", .value = .{ .int64 = 420 } },
+        .{ .key = "title", .value = .{ .string = "hello borrowed" } },
+    });
+    defer doc1.deinit(testing.allocator);
+
+    (try pe.mutate(.{ .client_id = "c1", .mutation_id = "m1", .op = .set, .path = p1, .payload = doc1 }, null)).deinit(testing.allocator);
+    const snap_live = try pe.openSnapshot();
+    defer pe.releaseSnapshot(snap_live);
+
+    const Capture = struct {
+        alloc: Allocator,
+        calls: usize = 0,
+        cloned: ?RecordEnvelope = null,
+
+        fn cb(self: *@This(), rec_opt: ?*const RecordEnvelope) anyerror!void {
+            self.calls += 1;
+            if (rec_opt) |rec| {
+                self.cloned = try rec.clone(self.alloc);
+            }
+        }
+    };
+
+    // 1. Live record in MemTable (zero heap allocs for decode via stack FBA)
+    {
+        var stack_buf: [2048]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+        var cap = Capture{ .alloc = testing.allocator };
+        defer if (cap.cloned) |r| r.deinit(testing.allocator);
+        try pe.getRecordBorrowedWithCallback(fba.allocator(), "acme", p1, null, &cap, Capture.cb);
+        try testing.expectEqual(@as(usize, 1), cap.calls);
+        try testing.expect(cap.cloned != null);
+        const owned = (try pe.getEnvelopeDirect("acme", p1, null)).?;
+        defer owned.deinit(testing.allocator);
+        try testing.expectEqual(owned.revision, cap.cloned.?.revision);
+        try testing.expectEqual(owned.generation, cap.cloned.?.generation);
+        try testing.expect(Value.eql(owned.payload, cap.cloned.?.payload));
+    }
+
+    // 2. Flush to SSTable and verify SSTable PinnedBlock zero-copy borrowed read
+    try lsm.flush();
+    {
+        var stack_buf: [2048]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+        var cap = Capture{ .alloc = testing.allocator };
+        defer if (cap.cloned) |r| r.deinit(testing.allocator);
+        try pe.getRecordBorrowedWithCallback(fba.allocator(), "acme", p1, null, &cap, Capture.cb);
+        try testing.expectEqual(@as(usize, 1), cap.calls);
+        try testing.expect(cap.cloned != null);
+        try testing.expect(Value.eql(doc1, cap.cloned.?.payload));
+    }
+
+    // 3. Missing record -> cb(ctx, null) called exactly once
+    {
+        var stack_buf: [2048]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+        var cap = Capture{ .alloc = testing.allocator };
+        try pe.getRecordBorrowedWithCallback(fba.allocator(), "acme", p_missing, null, &cap, Capture.cb);
+        try testing.expectEqual(@as(usize, 1), cap.calls);
+        try testing.expect(cap.cloned == null);
+    }
+
+    // 4. Soft-deleted record -> cb(ctx, null) at latest, cb(ctx, &rec) at historical snapshot
+    (try pe.mutate(.{ .client_id = "c1", .mutation_id = "m2", .op = .delete, .path = p1, .payload = .null }, null)).deinit(testing.allocator);
+    {
+        var stack_buf: [2048]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+        var cap_latest = Capture{ .alloc = testing.allocator };
+        try pe.getRecordBorrowedWithCallback(fba.allocator(), "acme", p1, null, &cap_latest, Capture.cb);
+        try testing.expectEqual(@as(usize, 1), cap_latest.calls);
+        try testing.expect(cap_latest.cloned == null);
+
+        fba.reset();
+        var cap_hist = Capture{ .alloc = testing.allocator };
+        defer if (cap_hist.cloned) |r| r.deinit(testing.allocator);
+        try pe.getRecordBorrowedWithCallback(fba.allocator(), "acme", p1, snap_live.seq, &cap_hist, Capture.cb);
+        try testing.expectEqual(@as(usize, 1), cap_hist.calls);
+        try testing.expect(cap_hist.cloned != null);
+        try testing.expect(Value.eql(doc1, cap_hist.cloned.?.payload));
+    }
+}
+
+test "PartitionEngine FailingAllocator OOM after putOwned in commitBatch, deleteSubtree, and stageSchemaHistorySnapshotAndPrune leaves zero double-frees and zero leaks" {
+    const testing = std.testing;
+    const p1 = try Path.parse("/orgs/acme/posts/p1");
+    const p2 = try Path.parse("/orgs/acme/posts/p2");
+    const prefix = try Path.parse("/orgs/acme/posts");
+
+    const doc1 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "score", .value = .{ .int64 = 100 } },
+        .{ .key = "title", .value = .{ .string = "oom test doc 1" } },
+    });
+    defer doc1.deinit(testing.allocator);
+
+    const doc2 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "score", .value = .{ .int64 = 200 } },
+        .{ .key = "title", .value = .{ .string = "oom test doc 2" } },
+    });
+    defer doc2.deinit(testing.allocator);
+
+    // 1. Exhaustive OOM injection across stageSchemaHistorySnapshotAndPrune (including after putOwned)
+    {
+        var rng = io_mod.Rng.init(11001);
+        var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+        var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+        defer sim_io.deinit();
+        var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "oom_schema_hist", .{});
+        defer lsm.close();
+        var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+        defer boundaries.deinit();
+        var schemas = SchemaRegistry.init(testing.allocator);
+        defer schemas.deinit();
+        var rls = RlsEngine.init(testing.allocator);
+        defer rls.deinit();
+        var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+        defer pe.deinit();
+
+        try pe.recordSchemaSnapshotInMemory(1);
+        try pe.recordSchemaSnapshotInMemory(2);
+
+        const target_ver = PartitionEngine.max_schema_history_versions + 5;
+        var fail_offset: usize = 0;
+        var oom_hits: usize = 0;
+        while (true) : (fail_offset += 1) {
+            var failing = testing.FailingAllocator.init(testing.allocator, .{});
+            var wb = WriteBatch.init(failing.allocator());
+            defer {
+                failing.fail_index = std.math.maxInt(usize);
+                wb.deinit();
+            }
+            failing.fail_index = failing.alloc_index + fail_offset;
+            const res = pe.stageSchemaHistorySnapshotAndPrune(&wb, target_ver, &.{});
+            failing.fail_index = std.math.maxInt(usize);
+            if (res) |_| {
+                try testing.expect(wb.entries.items.len >= 3);
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                oom_hits += 1;
+            }
+        }
+        try testing.expect(oom_hits >= 5);
+    }
+
+    // 2. Exhaustive OOM injection across mutate / commitBatch (including after wb.putOwned in commitBatch)
+    {
+        var fail_offset: usize = 0;
+        var oom_hits: usize = 0;
+        while (true) : (fail_offset += 1) {
+            var failing = testing.FailingAllocator.init(testing.allocator, .{});
+            var rng = io_mod.Rng.init(11002);
+            var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+            var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+            defer sim_io.deinit();
+            var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "oom_commit_batch", .{});
+            defer lsm.close();
+            var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+            defer boundaries.deinit();
+            var schemas = SchemaRegistry.init(testing.allocator);
+            defer schemas.deinit();
+            var rls = RlsEngine.init(testing.allocator);
+            defer rls.deinit();
+            var pe = try PartitionEngine.init(failing.allocator(), &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+            defer {
+                failing.fail_index = std.math.maxInt(usize);
+                pe.deinit();
+            }
+
+            try pe.index_mgr.addIndex(.{
+                .id = 1,
+                .name = "posts_score",
+                .collection_pattern = "/orgs/$orgId/posts/$postId",
+                .kind = .scalar,
+                .fields = &.{.{ .name = "score", .direction = .asc }},
+                .state = .ready,
+            });
+            (try pe.mutate(.{ .client_id = "c1", .mutation_id = "setup_1", .op = .set, .path = p1, .payload = doc1 }, null)).deinit(failing.allocator());
+
+            failing.fail_index = failing.alloc_index + fail_offset;
+            const res = pe.mutate(.{ .client_id = "c1", .mutation_id = "m_oom", .op = .set, .path = p1, .payload = doc2 }, null);
+            failing.fail_index = std.math.maxInt(usize);
+
+            if (res) |outcome| {
+                outcome.deinit(failing.allocator());
+                try testing.expect(outcome == .ok);
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                oom_hits += 1;
+            }
+        }
+        try testing.expect(oom_hits >= 10);
+    }
+
+    // 3. Exhaustive OOM injection across deleteSubtree (including after wb.putOwned AND after events.append)
+    {
+        var fail_offset: usize = 0;
+        var oom_hits: usize = 0;
+        while (true) : (fail_offset += 1) {
+            var failing = testing.FailingAllocator.init(testing.allocator, .{});
+            var rng = io_mod.Rng.init(11003);
+            var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+            var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+            defer sim_io.deinit();
+            var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "oom_delete_subtree", .{});
+            defer lsm.close();
+            var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+            defer boundaries.deinit();
+            var schemas = SchemaRegistry.init(testing.allocator);
+            defer schemas.deinit();
+            var rls = RlsEngine.init(testing.allocator);
+            defer rls.deinit();
+            var pe = try PartitionEngine.init(failing.allocator(), &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+            defer {
+                failing.fail_index = std.math.maxInt(usize);
+                pe.deinit();
+            }
+
+            try pe.index_mgr.addIndex(.{
+                .id = 1,
+                .name = "posts_score",
+                .collection_pattern = "/orgs/$orgId/posts/$postId",
+                .kind = .scalar,
+                .fields = &.{.{ .name = "score", .direction = .asc }},
+                .state = .ready,
+            });
+            (try pe.mutate(.{ .client_id = "c1", .mutation_id = "setup_1", .op = .set, .path = p1, .payload = doc1 }, null)).deinit(failing.allocator());
+            (try pe.mutate(.{ .client_id = "c1", .mutation_id = "setup_2", .op = .set, .path = p2, .payload = doc2 }, null)).deinit(failing.allocator());
+
+            failing.fail_index = failing.alloc_index + fail_offset;
+            const res = pe.deleteSubtree(prefix, "c1", "del_sub_oom", 0, null);
+            failing.fail_index = std.math.maxInt(usize);
+
+            if (res) |outcome| {
+                outcome.deinit(failing.allocator());
+                try testing.expect(outcome == .ok);
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                oom_hits += 1;
+            }
+        }
+        try testing.expect(oom_hits >= 15);
+    }
+}
+
+test "PartitionEngine collection_group array_contains index rejects non-array field with type_mismatch at write time" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(11009);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "cg_arr_type_mismatch", .{});
+    defer lsm.close();
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    try boundaries.addRule("/orgs/$orgId/posts/$postId/comments/$commentId", "orgId", false, null, 0);
+    var schemas = SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    try pe.index_mgr.addIndex(.{
+        .id = 77,
+        .name = "cg_comments_tags",
+        .collection_pattern = "**/comments",
+        .collection_group = true,
+        .kind = .array_contains,
+        .fields = &.{.{ .name = "tags", .direction = .asc }},
+        .state = .ready,
+        .max_array_index_elements = 16,
+    });
+
+    const nested_path = try Path.parse("/orgs/acme/posts/p1/comments/c1");
+    const bad_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "tags", .value = .{ .string = "x" } },
+    });
+    defer bad_doc.deinit(testing.allocator);
+
+    // Must cleanly reject at write validation time with `.type_mismatch` (never reaching commitBatch or double-freeing)
+    const bad_out = try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m_bad",
+        .op = .set,
+        .path = nested_path,
+        .payload = bad_doc,
+    }, null);
+    defer bad_out.deinit(testing.allocator);
+    try testing.expect(bad_out == .err);
+    try testing.expectEqual(ErrorCode.type_mismatch, bad_out.err);
+
+    // Valid array document on the same collection_group path must succeed cleanly
+    var ok_tags = [_]Value{ .{ .string = "zig" }, .{ .string = "db" } };
+    const good_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "tags", .value = .{ .array = &ok_tags } },
+    });
+    defer good_doc.deinit(testing.allocator);
+
+    const good_out = try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m_good",
+        .op = .set,
+        .path = nested_path,
+        .payload = good_doc,
+    }, null);
+    defer good_out.deinit(testing.allocator);
+    try testing.expect(good_out == .ok);
 }

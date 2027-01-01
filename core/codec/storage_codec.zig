@@ -35,19 +35,56 @@ pub const StorageCodecError = error{
 
 /// Escapes `0x00` as `0x00, 0xFF` without appending a terminator (for prefix bounds).
 pub fn encodeBytesNoTerm(buf: *std.ArrayList(u8), allocator: Allocator, bytes: []const u8) Allocator.Error!void {
-    for (bytes) |b| {
-        if (b == 0x00) {
-            try buf.appendSlice(allocator, &.{ 0x00, 0xFF });
-        } else {
-            try buf.append(allocator, b);
+    try buf.ensureUnusedCapacity(allocator, bytes.len);
+    var rest = bytes;
+    if (std.mem.findScalar(u8, rest, 0x00)) |first_zero| {
+        if (first_zero > 0) {
+            buf.appendSliceAssumeCapacity(rest[0..first_zero]);
         }
+        try buf.appendSlice(allocator, &.{ 0x00, 0xFF });
+        rest = rest[first_zero + 1 ..];
+        while (std.mem.findScalar(u8, rest, 0x00)) |zero_idx| {
+            if (zero_idx > 0) {
+                try buf.appendSlice(allocator, rest[0..zero_idx]);
+            }
+            try buf.appendSlice(allocator, &.{ 0x00, 0xFF });
+            rest = rest[zero_idx + 1 ..];
+        }
+        if (rest.len > 0) {
+            try buf.appendSlice(allocator, rest);
+        }
+    } else if (rest.len > 0) {
+        buf.appendSliceAssumeCapacity(rest);
     }
 }
 
 /// Escapes `0x00` as `0x00, 0xFF` and appends `0x00, 0x00` terminator.
 pub fn encodeBytes(buf: *std.ArrayList(u8), allocator: Allocator, bytes: []const u8) Allocator.Error!void {
-    try encodeBytesNoTerm(buf, allocator, bytes);
-    try buf.appendSlice(allocator, &.{ 0x00, 0x00 });
+    try buf.ensureUnusedCapacity(allocator, bytes.len + 2);
+    var rest = bytes;
+    if (std.mem.findScalar(u8, rest, 0x00)) |first_zero| {
+        if (first_zero > 0) {
+            buf.appendSliceAssumeCapacity(rest[0..first_zero]);
+        }
+        try buf.appendSlice(allocator, &.{ 0x00, 0xFF });
+        rest = rest[first_zero + 1 ..];
+        while (std.mem.findScalar(u8, rest, 0x00)) |zero_idx| {
+            if (zero_idx > 0) {
+                try buf.appendSlice(allocator, rest[0..zero_idx]);
+            }
+            try buf.appendSlice(allocator, &.{ 0x00, 0xFF });
+            rest = rest[zero_idx + 1 ..];
+        }
+        if (rest.len > 0) {
+            try buf.appendSlice(allocator, rest);
+        }
+        try buf.appendSlice(allocator, &.{ 0x00, 0x00 });
+    } else {
+        if (rest.len > 0) {
+            buf.appendSliceAssumeCapacity(rest);
+        }
+        buf.appendSliceAssumeCapacity(&.{ 0x00, 0x00 });
+    }
 }
 
 pub fn decodeBytes(input: []const u8, pos: *usize, allocator: Allocator) StorageCodecError![]u8 {
@@ -119,7 +156,8 @@ fn readU64Be(input: []const u8, pos: *usize) StorageCodecError!u64 {
 pub fn encodeRecordKey(allocator: Allocator, partition_id: []const u8, path: Path) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, @backingInt(KeyFamily.record));
+    try buf.ensureTotalCapacityPrecise(allocator, 1 + partition_id.len + 2 + path.bytes.len + 2);
+    buf.appendAssumeCapacity(@backingInt(KeyFamily.record));
     try encodeBytes(&buf, allocator, partition_id);
     try encodeBytes(&buf, allocator, path.bytes);
     return buf.toOwnedSlice(allocator);
@@ -231,7 +269,8 @@ pub fn encodeChangeJournalKey(
 ) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, @backingInt(KeyFamily.change_journal));
+    try buf.ensureTotalCapacityPrecise(allocator, 1 + partition_id.len + 2 + 8 + 4);
+    buf.appendAssumeCapacity(@backingInt(KeyFamily.change_journal));
     try encodeBytes(&buf, allocator, partition_id);
     try encodeU64Be(&buf, allocator, revision);
     try encodeU32Be(&buf, allocator, ordinal);
@@ -246,7 +285,8 @@ pub fn encodeReceiptKey(
 ) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, @backingInt(KeyFamily.receipt));
+    try buf.ensureTotalCapacityPrecise(allocator, 1 + partition_id.len + 2 + client_id.len + 2 + mutation_id.len + 2);
+    buf.appendAssumeCapacity(@backingInt(KeyFamily.receipt));
     try encodeBytes(&buf, allocator, partition_id);
     try encodeBytes(&buf, allocator, client_id);
     try encodeBytes(&buf, allocator, mutation_id);
@@ -260,7 +300,8 @@ pub fn encodeMetaKey(
 ) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, @backingInt(KeyFamily.meta));
+    try buf.ensureTotalCapacityPrecise(allocator, 1 + partition_id.len + 2 + meta_key.len + 2);
+    buf.appendAssumeCapacity(@backingInt(KeyFamily.meta));
     try encodeBytes(&buf, allocator, partition_id);
     try encodeBytes(&buf, allocator, meta_key);
     return buf.toOwnedSlice(allocator);
@@ -622,17 +663,50 @@ fn encodePayloadValueDepth(buf: *std.ArrayList(u8), allocator: Allocator, val: V
 }
 
 pub fn decodePayloadValue(input: []const u8, pos: *usize, allocator: Allocator) StorageCodecError!Value {
-    return decodePayloadValueInternal(true, input, pos, allocator, 0);
+    return decodePayloadValueInternal(true, false, input, pos, allocator, 0);
 }
 
 /// Decodes an exact tag-preserving payload from CRC32C-verified internal storage bytes,
 /// preserving all bounds/tag/count checks while skipping redundant UTF-8 re-validation.
 pub fn decodePayloadValueTrusted(input: []const u8, pos: *usize, allocator: Allocator) StorageCodecError!Value {
-    return decodePayloadValueInternal(false, input, pos, allocator, 0);
+    return decodePayloadValueInternal(false, false, input, pos, allocator, 0);
+}
+
+/// Zero-copy borrowed payload decode from CRC32C-verified internal storage bytes.
+/// Slices all `.string`, `.bytes`, `.reference` path bytes, and `.object` field keys directly
+/// into `input` with ZERO `allocator.dupe` calls; only allocates container slices (`[]Value`,
+/// `[]Field`) from `arena_alloc`.
+///
+/// LIFETIME INVARIANT: The returned `Value` is valid ONLY while `input` remains alive and
+/// immutable. NEVER call `Value.deinit` on a borrowed value (reset `arena_alloc` or call
+/// `deinitBorrowedValue`), and clone before letting any value escape the pinned buffer scope.
+pub fn decodePayloadValueBorrowed(input: []const u8, pos: *usize, arena_alloc: Allocator) StorageCodecError!Value {
+    return decodePayloadValueInternal(false, true, input, pos, arena_alloc, 0);
+}
+
+/// Frees ONLY container slices (`[]Value`, `[]Field`) allocated by `decodePayloadValueBorrowed`,
+/// leaving borrowed `.string`, `.bytes`, `.reference`, and field `.key` slices untouched.
+pub fn deinitBorrowedValue(val: Value, allocator: Allocator) void {
+    switch (val) {
+        .absent, .null, .boolean, .int64, .float64, .timestamp, .string, .bytes, .reference => {},
+        .array => |items| {
+            if (items.len > 0) {
+                for (items) |item| deinitBorrowedValue(item, allocator);
+                allocator.free(items);
+            }
+        },
+        .object => |fields| {
+            if (fields.len > 0) {
+                for (fields) |f| deinitBorrowedValue(f.value, allocator);
+                allocator.free(fields);
+            }
+        },
+    }
 }
 
 fn decodePayloadValueInternal(
     comptime validate_utf8: bool,
+    comptime borrowed: bool,
     input: []const u8,
     pos: *usize,
     allocator: Allocator,
@@ -668,6 +742,9 @@ fn decodePayloadValueInternal(
             if (comptime validate_utf8) {
                 if (!std.unicode.utf8ValidateSlice(slice)) return error.InvalidUtf8;
             }
+            if (comptime borrowed) {
+                return .{ .string = slice };
+            }
             return .{ .string = try allocator.dupe(u8, slice) };
         },
         .bytes => {
@@ -675,6 +752,9 @@ fn decodePayloadValueInternal(
             if (len > input.len - pos.*) return error.UnexpectedEof;
             const slice = input[pos.* .. pos.* + len];
             pos.* += len;
+            if (comptime borrowed) {
+                return .{ .bytes = slice };
+            }
             return .{ .bytes = try allocator.dupe(u8, slice) };
         },
         .reference => {
@@ -682,6 +762,10 @@ fn decodePayloadValueInternal(
             if (len > input.len - pos.*) return error.UnexpectedEof;
             const slice = input[pos.* .. pos.* + len];
             pos.* += len;
+            if (comptime borrowed) {
+                const p = Path.parse(slice) catch return error.InvalidPath;
+                return .{ .reference = p };
+            }
             const dup = try allocator.dupe(u8, slice);
             errdefer allocator.free(dup);
             const p = Path.parse(dup) catch return error.InvalidPath;
@@ -690,14 +774,21 @@ fn decodePayloadValueInternal(
         .array => {
             const count = try readU32Be(input, pos);
             try checkDecodeCount(input, pos.*, count, 1);
+            if (count == 0) return .{ .array = &.{} };
             const out = try allocator.alloc(Value, count);
             var init_count: usize = 0;
             errdefer {
-                for (out[0..init_count]) |it| it.deinit(allocator);
+                for (out[0..init_count]) |it| {
+                    if (comptime borrowed) {
+                        deinitBorrowedValue(it, allocator);
+                    } else {
+                        it.deinit(allocator);
+                    }
+                }
                 allocator.free(out);
             }
             for (0..count) |i| {
-                out[i] = try decodePayloadValueInternal(validate_utf8, input, pos, allocator, depth + 1);
+                out[i] = try decodePayloadValueInternal(validate_utf8, borrowed, input, pos, allocator, depth + 1);
                 init_count += 1;
             }
             return .{ .array = out };
@@ -705,12 +796,17 @@ fn decodePayloadValueInternal(
         .object => {
             const count = try readU32Be(input, pos);
             try checkDecodeCount(input, pos.*, count, 5);
+            if (count == 0) return .{ .object = &.{} };
             const out = try allocator.alloc(Field, count);
             var init_count: usize = 0;
             errdefer {
                 for (out[0..init_count]) |f| {
-                    allocator.free(f.key);
-                    f.value.deinit(allocator);
+                    if (comptime borrowed) {
+                        deinitBorrowedValue(f.value, allocator);
+                    } else {
+                        allocator.free(f.key);
+                        f.value.deinit(allocator);
+                    }
                 }
                 allocator.free(out);
             }
@@ -722,10 +818,15 @@ fn decodePayloadValueInternal(
                 if (comptime validate_utf8) {
                     if (!std.unicode.utf8ValidateSlice(kslice)) return error.InvalidUtf8;
                 }
-                const kdup = try allocator.dupe(u8, kslice);
-                errdefer allocator.free(kdup);
-                const val = try decodePayloadValueInternal(validate_utf8, input, pos, allocator, depth + 1);
-                out[i] = .{ .key = kdup, .value = val };
+                if (comptime borrowed) {
+                    const val = try decodePayloadValueInternal(validate_utf8, true, input, pos, allocator, depth + 1);
+                    out[i] = .{ .key = kslice, .value = val };
+                } else {
+                    const kdup = try allocator.dupe(u8, kslice);
+                    errdefer allocator.free(kdup);
+                    const val = try decodePayloadValueInternal(validate_utf8, false, input, pos, allocator, depth + 1);
+                    out[i] = .{ .key = kdup, .value = val };
+                }
                 init_count += 1;
             }
             return .{ .object = out };
@@ -749,7 +850,7 @@ pub fn decodeRecordValue(
     path: Path,
     encoded: []const u8,
 ) StorageCodecError!RecordEnvelope {
-    return decodeRecordValueInternal(true, allocator, partition_id, path, encoded);
+    return decodeRecordValueInternal(true, false, allocator, partition_id, path, encoded);
 }
 
 /// Decodes a `RecordEnvelope` from CRC32C-verified internal storage bytes, preserving all
@@ -760,11 +861,29 @@ pub fn decodeRecordValueTrusted(
     path: Path,
     encoded: []const u8,
 ) StorageCodecError!RecordEnvelope {
-    return decodeRecordValueInternal(false, allocator, partition_id, path, encoded);
+    return decodeRecordValueInternal(false, false, allocator, partition_id, path, encoded);
+}
+
+/// Zero-copy borrowed `RecordEnvelope` decode from CRC32C-verified internal storage bytes.
+/// Borrows `partition_id`, `path.bytes`, and every `.string`, `.bytes`, `.reference`, and
+/// object `Field.key` directly without duplicating them; only container slices (`[]Field`,
+/// `[]Value`) are allocated from `arena_alloc`.
+///
+/// LIFETIME INVARIANT: The returned `RecordEnvelope` MUST NOT outlive `partition_id`, `path.bytes`,
+/// `encoded`, or `arena_alloc`. NEVER call `RecordEnvelope.deinit` on a borrowed envelope; clone
+/// into an owned allocator if the record must escape its pinned scope.
+pub fn decodeRecordValueBorrowed(
+    arena_alloc: Allocator,
+    partition_id: []const u8,
+    path: Path,
+    encoded: []const u8,
+) StorageCodecError!RecordEnvelope {
+    return decodeRecordValueInternal(false, true, arena_alloc, partition_id, path, encoded);
 }
 
 fn decodeRecordValueInternal(
     comptime validate_utf8: bool,
+    comptime borrowed: bool,
     allocator: Allocator,
     partition_id: []const u8,
     path: Path,
@@ -781,7 +900,17 @@ fn decodeRecordValueInternal(
         1 => true,
         else => return error.InvalidEncoding,
     };
-    const payload = try decodePayloadValueInternal(validate_utf8, encoded, &pos, allocator, 0);
+    const payload = try decodePayloadValueInternal(validate_utf8, borrowed, encoded, &pos, allocator, 0);
+    if (comptime borrowed) {
+        return .{
+            .partition_id = partition_id,
+            .path = path,
+            .revision = rev,
+            .generation = gen,
+            .deleted = deleted,
+            .payload = payload,
+        };
+    }
     errdefer payload.deinit(allocator);
     const pid_dup = try allocator.dupe(u8, partition_id);
     errdefer allocator.free(pid_dup);
@@ -1258,5 +1387,184 @@ test "StorageCodec encodePayloadValue and encodeKeyValue enforce max_value_depth
             .payload = obj_too_deep,
         };
         try testing.expectError(error.MaxDepthExceeded, encodeRecordValue(alloc, env));
+    }
+}
+
+test "StorageCodec bulk encodeBytes/encodeBytesNoTerm and encodeRecordKey parity across zero-byte patterns" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const ff64: [64]u8 = @splat(0xFF);
+    const cases = [_][]const u8{
+        "",
+        "plain-ascii-key-without-zeros",
+        "\x00",
+        "\x00\x00",
+        "\x00\x00\x00",
+        "\x00leading",
+        "trailing\x00",
+        "a\x00b",
+        "a\x00\x00b\x00c\x00",
+        &ff64,
+        "long/path/with/many/segments/0123456789abcdef/and/no/nul/bytes",
+    };
+
+    for (cases) |raw| {
+        // Compute reference byte-by-byte encoding
+        var ref_noterm: std.ArrayList(u8) = .empty;
+        defer ref_noterm.deinit(alloc);
+        for (raw) |b| {
+            if (b == 0x00) {
+                try ref_noterm.appendSlice(alloc, &.{ 0x00, 0xFF });
+            } else {
+                try ref_noterm.append(alloc, b);
+            }
+        }
+        var ref_term: std.ArrayList(u8) = .empty;
+        defer ref_term.deinit(alloc);
+        try ref_term.appendSlice(alloc, ref_noterm.items);
+        try ref_term.appendSlice(alloc, &.{ 0x00, 0x00 });
+
+        var got_noterm: std.ArrayList(u8) = .empty;
+        defer got_noterm.deinit(alloc);
+        try encodeBytesNoTerm(&got_noterm, alloc, raw);
+        try testing.expectEqualSlices(u8, ref_noterm.items, got_noterm.items);
+
+        var got_term: std.ArrayList(u8) = .empty;
+        defer got_term.deinit(alloc);
+        try encodeBytes(&got_term, alloc, raw);
+        try testing.expectEqualSlices(u8, ref_term.items, got_term.items);
+
+        var pos: usize = 0;
+        const decoded = try decodeBytes(got_term.items, &pos, alloc);
+        defer alloc.free(decoded);
+        try testing.expectEqual(got_term.items.len, pos);
+        try testing.expectEqualSlices(u8, raw, decoded);
+    }
+
+    // encodeRecordKey with normal and NUL-containing partition_id
+    const p = try Path.parse("/orgs/acme/users/42");
+    for ([_][]const u8{ "acme", "p\x00with\x00nul" }) |pid| {
+        const rk = try encodeRecordKey(alloc, pid, p);
+        defer alloc.free(rk);
+        try testing.expectEqual(@backingInt(KeyFamily.record), rk[0]);
+        var pos: usize = 1;
+        const dec_pid = try decodeBytes(rk, &pos, alloc);
+        defer alloc.free(dec_pid);
+        const dec_path = try decodeBytes(rk, &pos, alloc);
+        defer alloc.free(dec_path);
+        try testing.expectEqual(rk.len, pos);
+        try testing.expectEqualStrings(pid, dec_pid);
+        try testing.expectEqualStrings(p.bytes, dec_path);
+    }
+}
+
+test "StorageCodec decodeRecordValueBorrowed zero-copy parity with decodeRecordValueTrusted across all value types" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const nested_obj = try model.buildCanonicalObject(alloc, &.{
+        .{ .key = "deep_bytes", .value = .{ .bytes = "\x00\x01\xfe\xff" } },
+        .{ .key = "deep_str", .value = .{ .string = "nested utf8 🚀" } },
+        .{ .key = "empty_arr", .value = .{ .array = &.{} } },
+        .{ .key = "empty_obj", .value = .{ .object = &.{} } },
+    });
+    defer nested_obj.deinit(alloc);
+
+    const arr_items = [_]Value{
+        .null,
+        .{ .boolean = false },
+        .{ .boolean = true },
+        .{ .int64 = math.minInt(i64) },
+        .{ .int64 = 42 },
+        .{ .int64 = math.maxInt(i64) },
+        .{ .float64 = -3.141592653589793 },
+        .{ .timestamp = 1_700_000_000_123_456 },
+        .{ .string = "array-elem-str" },
+        .{ .bytes = "raw\x00blob" },
+        .{ .reference = try Path.parse("/orgs/acme/users/u1") },
+        nested_obj,
+    };
+
+    const payload = try model.buildCanonicalObject(alloc, &.{
+        .{ .key = "arr", .value = .{ .array = &arr_items } },
+        .{ .key = "bin", .value = .{ .bytes = "\xde\xad\xbe\xef" } },
+        .{ .key = "bool_f", .value = .{ .boolean = false } },
+        .{ .key = "bool_t", .value = .{ .boolean = true } },
+        .{ .key = "flt", .value = .{ .float64 = 12345.6789 } },
+        .{ .key = "int_neg", .value = .{ .int64 = -9876543210 } },
+        .{ .key = "nested", .value = nested_obj },
+        .{ .key = "nil", .value = .null },
+        .{ .key = "ref", .value = .{ .reference = try Path.parse("/orgs/acme/posts/p99") } },
+        .{ .key = "title", .value = .{ .string = "Zero-copy borrowed decode!" } },
+        .{ .key = "ts", .value = .{ .timestamp = 1_712_345_678_999_000 } },
+    });
+    defer payload.deinit(alloc);
+
+    const pid = "acme-tenant-42";
+    const path = try Path.parse("/orgs/acme-tenant-42/posts/p1");
+    for ([_]bool{ false, true }) |del| {
+        const orig = RecordEnvelope{
+            .partition_id = pid,
+            .path = path,
+            .revision = 777,
+            .generation = 19,
+            .deleted = del,
+            .payload = payload,
+        };
+        const encoded = try encodeRecordValue(alloc, orig);
+        defer alloc.free(encoded);
+
+        const owned = try decodeRecordValueTrusted(alloc, pid, path, encoded);
+        defer owned.deinit(alloc);
+
+        // Decode borrowed strictly inside a stack FixedBufferAllocator (ZERO heap allocations!)
+        var stack_buf: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+        const borrowed = try decodeRecordValueBorrowed(fba.allocator(), pid, path, encoded);
+
+        try testing.expectEqualStrings(owned.partition_id, borrowed.partition_id);
+        try testing.expectEqualStrings(owned.path.bytes, borrowed.path.bytes);
+        try testing.expectEqual(owned.revision, borrowed.revision);
+        try testing.expectEqual(owned.generation, borrowed.generation);
+        try testing.expectEqual(owned.deleted, borrowed.deleted);
+        try testing.expect(Value.eql(owned.payload, borrowed.payload));
+
+        // Verify true zero-copy pointer aliasing: partition_id, path, keys, strings, bytes, references
+        // MUST point directly into input slices, NOT into `stack_buf`.
+        const enc_start = @intFromPtr(encoded.ptr);
+        const enc_end = enc_start + encoded.len;
+        try testing.expectEqual(@intFromPtr(pid.ptr), @intFromPtr(borrowed.partition_id.ptr));
+        try testing.expectEqual(@intFromPtr(path.bytes.ptr), @intFromPtr(borrowed.path.bytes.ptr));
+
+        for (borrowed.payload.object) |f| {
+            const kptr = @intFromPtr(f.key.ptr);
+            try testing.expect(kptr >= enc_start and kptr + f.key.len <= enc_end);
+            switch (f.value) {
+                .string => |s| {
+                    const p = @intFromPtr(s.ptr);
+                    try testing.expect(p >= enc_start and p + s.len <= enc_end);
+                },
+                .bytes => |b| {
+                    const p = @intFromPtr(b.ptr);
+                    try testing.expect(p >= enc_start and p + b.len <= enc_end);
+                },
+                .reference => |r| {
+                    const p = @intFromPtr(r.bytes.ptr);
+                    try testing.expect(p >= enc_start and p + r.bytes.len <= enc_end);
+                },
+                else => {},
+            }
+        }
+
+        // Verify deinitBorrowedValue cleanly frees container slices when using a tracking allocator
+        const borrowed_gpa = try decodeRecordValueBorrowed(alloc, pid, path, encoded);
+        defer deinitBorrowedValue(borrowed_gpa.payload, alloc);
+        try testing.expect(Value.eql(owned.payload, borrowed_gpa.payload));
+
+        // Verify truncated inputs fail cleanly without leaking container slices
+        if (encoded.len > 20) {
+            try testing.expectError(error.UnexpectedEof, decodeRecordValueBorrowed(alloc, pid, path, encoded[0 .. encoded.len - 5]));
+        }
     }
 }

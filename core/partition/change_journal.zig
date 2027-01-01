@@ -39,16 +39,142 @@ pub const security_version_meta_key: []const u8 = "security_version";
 /// Reads and writes `0x03 | enc_bytes(partition_id) | revision (u64 BE) | ordinal (u32 BE) -> ChangeEvent`
 /// and enforces journal retention floor (`gc_floor_revision` in `0x05`).
 pub const ChangeJournal = struct {
+    /// Pre-encoded `0x03 | enc_bytes(partition_id)` prefix with inline stack storage
+    /// (heap fallback only for unusually long partition IDs) so journal appends and scans
+    /// avoid re-encoding/decoding `partition_id` on every entry.
+    pub const JournalPrefix = struct {
+        stack_buf: [128]u8 = undefined,
+        heap_buf: ?[]u8 = null,
+        len: usize = 0,
+
+        pub fn init(allocator: Allocator, partition_id: []const u8) Allocator.Error!JournalPrefix {
+            var self = JournalPrefix{};
+            var escaped_len: usize = 1 + 2; // 0x03 + 0x00, 0x00 terminator
+            for (partition_id) |b| {
+                escaped_len += if (b == 0x00) 2 else 1;
+            }
+            const dst: []u8 = if (escaped_len <= self.stack_buf.len)
+                self.stack_buf[0..escaped_len]
+            else blk: {
+                const h = try allocator.alloc(u8, escaped_len);
+                self.heap_buf = h;
+                break :blk h;
+            };
+            var pos: usize = 0;
+            dst[pos] = @backingInt(storage_codec.KeyFamily.change_journal);
+            pos += 1;
+            for (partition_id) |b| {
+                if (b == 0x00) {
+                    dst[pos] = 0x00;
+                    dst[pos + 1] = 0xFF;
+                    pos += 2;
+                } else {
+                    dst[pos] = b;
+                    pos += 1;
+                }
+            }
+            dst[pos] = 0x00;
+            dst[pos + 1] = 0x00;
+            self.len = escaped_len;
+            return self;
+        }
+
+        pub fn deinit(self: *JournalPrefix, allocator: Allocator) void {
+            if (self.heap_buf) |h| {
+                allocator.free(h);
+                self.heap_buf = null;
+            }
+        }
+
+        pub inline fn bytes(self: *const JournalPrefix) []const u8 {
+            if (self.heap_buf) |h| return h;
+            return self.stack_buf[0..self.len];
+        }
+
+        /// Encodes `0x03 | enc_bytes(partition_id) | revision(u64 BE) | ordinal(u32 BE)`
+        /// in a single exact allocation.
+        pub fn encodeKeyAlloc(self: *const JournalPrefix, allocator: Allocator, revision: u64, ordinal: u32) Allocator.Error![]u8 {
+            const pfx = self.bytes();
+            const out = try allocator.alloc(u8, pfx.len + 12);
+            @memcpy(out[0..pfx.len], pfx);
+            std.mem.writeInt(u64, out[pfx.len..][0..8], revision, .big);
+            std.mem.writeInt(u32, out[pfx.len + 8 ..][0..4], ordinal, .big);
+            return out;
+        }
+
+        /// Encodes `0x03 | enc_bytes(partition_id) | revision(u64 BE) | ordinal(u32 BE)` into
+        /// `stack_buf` when it fits, or allocates into `heap_out` otherwise.
+        fn encodeKeyBuffered(
+            self: *const JournalPrefix,
+            stack_buf: []u8,
+            heap_out: *?[]u8,
+            allocator: Allocator,
+            revision: u64,
+            ordinal: u32,
+        ) Allocator.Error![]const u8 {
+            const pfx = self.bytes();
+            const total = pfx.len + 12;
+            const dst: []u8 = if (total <= stack_buf.len)
+                stack_buf[0..total]
+            else blk: {
+                const h = try allocator.alloc(u8, total);
+                heap_out.* = h;
+                break :blk h;
+            };
+            @memcpy(dst[0..pfx.len], pfx);
+            std.mem.writeInt(u64, dst[pfx.len..][0..8], revision, .big);
+            std.mem.writeInt(u32, dst[pfx.len + 8 ..][0..4], ordinal, .big);
+            return dst;
+        }
+
+        /// Encodes exclusive partition end key `0x03 | enc_bytes_no_term(partition_id) | 0x00 | 0x01`.
+        pub fn encodeEndKeyAlloc(self: *const JournalPrefix, allocator: Allocator) Allocator.Error![]u8 {
+            const pfx = self.bytes();
+            const out = try allocator.dupe(u8, pfx);
+            out[out.len - 1] = 0x01;
+            return out;
+        }
+
+        fn encodeEndKeyBuffered(
+            self: *const JournalPrefix,
+            stack_buf: []u8,
+            heap_out: *?[]u8,
+            allocator: Allocator,
+        ) Allocator.Error![]const u8 {
+            const pfx = self.bytes();
+            const dst: []u8 = if (pfx.len <= stack_buf.len)
+                stack_buf[0..pfx.len]
+            else blk: {
+                const h = try allocator.alloc(u8, pfx.len);
+                heap_out.* = h;
+                break :blk h;
+            };
+            @memcpy(dst, pfx);
+            dst[dst.len - 1] = 0x01;
+            return dst;
+        }
+    };
+
+    pub fn appendToBatchWithPrefix(
+        batch: *WriteBatch,
+        prefix: *const JournalPrefix,
+        ev: ChangeEvent,
+    ) anyerror!void {
+        const key = try prefix.encodeKeyAlloc(batch.allocator, ev.revision, ev.ordinal);
+        errdefer batch.allocator.free(key);
+        const val = try storage_codec.encodeChangeEventValue(batch.allocator, ev);
+        errdefer batch.allocator.free(val);
+        try batch.putOwned(key, val);
+    }
+
     pub fn appendToBatch(
         allocator: Allocator,
         batch: *WriteBatch,
         ev: ChangeEvent,
     ) anyerror!void {
-        const key = try storage_codec.encodeChangeJournalKey(allocator, ev.partition_id, ev.revision, ev.ordinal);
-        defer allocator.free(key);
-        const val = try storage_codec.encodeChangeEventValue(allocator, ev);
-        defer allocator.free(val);
-        try batch.put(key, val);
+        var prefix = try JournalPrefix.init(allocator, ev.partition_id);
+        defer prefix.deinit(allocator);
+        try appendToBatchWithPrefix(batch, &prefix, ev);
     }
 
     pub fn readGcFloor(
@@ -57,12 +183,28 @@ pub const ChangeJournal = struct {
         partition_id: []const u8,
         snapshot_seq: ?u64,
     ) anyerror!u64 {
-        const key = try storage_codec.encodeMetaKey(allocator, partition_id, gc_floor_meta_key);
-        defer allocator.free(key);
-        const raw = (try lsm.getWithAllocator(allocator, key, snapshot_seq)) orelse return 0;
-        defer allocator.free(raw);
-        if (raw.len < 8) return 0;
-        return std.mem.readInt(u64, raw[0..8], .big);
+        var key_stack_buf: [256]u8 = undefined;
+        var key_fba = std.heap.FixedBufferAllocator.init(&key_stack_buf);
+        var key_heap: ?[]u8 = null;
+        defer if (key_heap) |kh| allocator.free(kh);
+
+        const key: []const u8 = storage_codec.encodeMetaKey(key_fba.allocator(), partition_id, gc_floor_meta_key) catch blk: {
+            const kh = try storage_codec.encodeMetaKey(allocator, partition_id, gc_floor_meta_key);
+            key_heap = kh;
+            break :blk kh;
+        };
+
+        const MetaCtx = struct {
+            out: u64 = 0,
+            fn onBytes(ctx: *@This(), raw: []const u8) anyerror!void {
+                if (raw.len >= 8) {
+                    ctx.out = std.mem.readInt(u64, raw[0..8], .big);
+                }
+            }
+        };
+        var ctx = MetaCtx{};
+        _ = try lsm.getPinnedWithCallback(key, snapshot_seq, &ctx, MetaCtx.onBytes);
+        return ctx.out;
     }
 
     pub fn writeGcFloorToBatch(
@@ -71,11 +213,13 @@ pub const ChangeJournal = struct {
         partition_id: []const u8,
         gc_floor_revision: u64,
     ) Allocator.Error!void {
-        const key = try storage_codec.encodeMetaKey(allocator, partition_id, gc_floor_meta_key);
-        defer allocator.free(key);
-        var buf: [8]u8 = undefined;
-        std.mem.writeInt(u64, &buf, gc_floor_revision, .big);
-        try batch.put(key, &buf);
+        _ = allocator;
+        const key = try storage_codec.encodeMetaKey(batch.allocator, partition_id, gc_floor_meta_key);
+        errdefer batch.allocator.free(key);
+        const val = try batch.allocator.alloc(u8, 8);
+        errdefer batch.allocator.free(val);
+        std.mem.writeInt(u64, val[0..8], gc_floor_revision, .big);
+        try batch.putOwned(key, val);
     }
 
     /// Checks if `R+1..live` is retained for a cursor/snapshot at `after_revision = R`.
@@ -148,11 +292,19 @@ pub const ChangeJournal = struct {
         };
         const start_ord: u32 = if (resume_in_revision) after_ordinal.? + 1 else 0;
 
-        const start_key = try storage_codec.encodeChangeJournalKey(allocator, partition_id, start_rev, start_ord);
-        defer allocator.free(start_key);
+        var prefix = try JournalPrefix.init(allocator, partition_id);
+        defer prefix.deinit(allocator);
+        const pfx_bytes = prefix.bytes();
 
-        const end_key = try encodeJournalPartitionEndKey(allocator, partition_id);
-        defer allocator.free(end_key);
+        var start_stack: [144]u8 = undefined;
+        var start_heap: ?[]u8 = null;
+        defer if (start_heap) |h| allocator.free(h);
+        const start_key = try prefix.encodeKeyBuffered(&start_stack, &start_heap, allocator, start_rev, start_ord);
+
+        var end_stack: [144]u8 = undefined;
+        var end_heap: ?[]u8 = null;
+        defer if (end_heap) |h| allocator.free(h);
+        const end_key = try prefix.encodeEndKeyBuffered(&end_stack, &end_heap, allocator);
 
         var it = try lsm.iterator(start_key, end_key, snapshot_seq);
         defer it.deinit();
@@ -175,7 +327,7 @@ pub const ChangeJournal = struct {
                 events.items.len >= budget.max_events or
                 (events.items.len > 0 and (entry_bytes > budget.max_bytes or used_bytes > budget.max_bytes - entry_bytes));
 
-            const parsed = try decodeJournalKeySuffix(allocator, kv.key, partition_id);
+            const parsed = try decodeJournalKeySuffixWithPrefix(kv.key, pfx_bytes);
 
             if (hit_budget) {
                 truncated = true;
@@ -244,11 +396,19 @@ pub const ChangeJournal = struct {
         }
 
         const start_rev = after_revision + 1;
-        const start_key = try storage_codec.encodeChangeJournalKey(allocator, partition_id, start_rev, 0);
-        defer allocator.free(start_key);
+        var prefix = try JournalPrefix.init(allocator, partition_id);
+        defer prefix.deinit(allocator);
+        const pfx_bytes = prefix.bytes();
 
-        const end_key = try encodeJournalPartitionEndKey(allocator, partition_id);
-        defer allocator.free(end_key);
+        var start_stack: [144]u8 = undefined;
+        var start_heap: ?[]u8 = null;
+        defer if (start_heap) |h| allocator.free(h);
+        const start_key = try prefix.encodeKeyBuffered(&start_stack, &start_heap, allocator, start_rev, 0);
+
+        var end_stack: [144]u8 = undefined;
+        var end_heap: ?[]u8 = null;
+        defer if (end_heap) |h| allocator.free(h);
+        const end_key = try prefix.encodeEndKeyBuffered(&end_stack, &end_heap, allocator);
 
         var it = try lsm.iterator(start_key, end_key, snapshot_seq);
         defer it.deinit();
@@ -260,7 +420,7 @@ pub const ChangeJournal = struct {
         }
 
         while (try it.next()) |kv| {
-            const parsed = try decodeJournalKeySuffix(allocator, kv.key, partition_id);
+            const parsed = try decodeJournalKeySuffixWithPrefix(kv.key, pfx_bytes);
             const ev = try storage_codec.decodeChangeEventValue(
                 allocator,
                 partition_id,
@@ -300,7 +460,8 @@ pub const ChangeJournal = struct {
         pub fn next(self: *RangeStream) anyerror!?NextItem {
             const iter = if (self.it) |*i| i else return null;
             const kv = (try iter.next()) orelse return null;
-            const parsed = try decodeJournalKeySuffix(self.allocator, kv.key, self.partition_id);
+            const sk = self.start_key.?;
+            const parsed = try decodeJournalKeySuffixWithPrefix(kv.key, sk[0 .. sk.len - 12]);
             const ev = try storage_codec.decodeChangeEventValue(
                 self.allocator,
                 self.partition_id,
@@ -334,13 +495,16 @@ pub const ChangeJournal = struct {
         }
 
         const start_rev = after_revision + 1;
-        const start_key = try storage_codec.encodeChangeJournalKey(allocator, partition_id, start_rev, 0);
+        var prefix = try JournalPrefix.init(allocator, partition_id);
+        defer prefix.deinit(allocator);
+
+        const start_key = try prefix.encodeKeyAlloc(allocator, start_rev, 0);
         errdefer allocator.free(start_key);
 
         const end_key = if (max_revision_inclusive == std.math.maxInt(u64))
-            try encodeJournalPartitionEndKey(allocator, partition_id)
+            try prefix.encodeEndKeyAlloc(allocator)
         else
-            try storage_codec.encodeChangeJournalKey(allocator, partition_id, max_revision_inclusive + 1, 0);
+            try prefix.encodeKeyAlloc(allocator, max_revision_inclusive + 1, 0);
         errdefer allocator.free(end_key);
 
         const it = try lsm.iterator(start_key, end_key, snapshot_seq);
@@ -368,14 +532,22 @@ pub const ChangeJournal = struct {
         }
 
         const start_rev = after_revision + 1;
-        const start_key = try storage_codec.encodeChangeJournalKey(allocator, partition_id, start_rev, 0);
-        defer allocator.free(start_key);
+        var prefix = try JournalPrefix.init(allocator, partition_id);
+        defer prefix.deinit(allocator);
+        const pfx_bytes = prefix.bytes();
 
+        var start_stack: [144]u8 = undefined;
+        var start_heap: ?[]u8 = null;
+        defer if (start_heap) |h| allocator.free(h);
+        const start_key = try prefix.encodeKeyBuffered(&start_stack, &start_heap, allocator, start_rev, 0);
+
+        var end_stack: [144]u8 = undefined;
+        var end_heap: ?[]u8 = null;
+        defer if (end_heap) |h| allocator.free(h);
         const end_key = if (max_revision_inclusive == std.math.maxInt(u64))
-            try encodeJournalPartitionEndKey(allocator, partition_id)
+            try prefix.encodeEndKeyBuffered(&end_stack, &end_heap, allocator)
         else
-            try storage_codec.encodeChangeJournalKey(allocator, partition_id, max_revision_inclusive + 1, 0);
-        defer allocator.free(end_key);
+            try prefix.encodeKeyBuffered(&end_stack, &end_heap, allocator, max_revision_inclusive + 1, 0);
 
         var it = try lsm.iterator(start_key, end_key, snapshot_seq);
         defer it.deinit();
@@ -387,7 +559,7 @@ pub const ChangeJournal = struct {
         }
 
         while (try it.next()) |kv| {
-            const parsed = try decodeJournalKeySuffix(allocator, kv.key, partition_id);
+            const parsed = try decodeJournalKeySuffixWithPrefix(kv.key, pfx_bytes);
             const ev = try storage_codec.decodeChangeEventValue(
                 allocator,
                 partition_id,
@@ -407,33 +579,21 @@ pub const ChangeJournal = struct {
     }
 };
 
-/// Constructs an exclusive upper bound `0x03 | enc_bytes_no_term(partition_id) | 0x00 | 0x01`,
-/// which is strictly greater than all keys `0x03 | enc_bytes(partition_id) | ...` (which have `0x00, 0x00`)
-/// and strictly less than any longer `partition_id` sharing the same prefix (which have non-zero or `0x00, 0xFF`).
-fn encodeJournalPartitionEndKey(allocator: Allocator, partition_id: []const u8) Allocator.Error![]u8 {
-    var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    try buf.append(allocator, @backingInt(storage_codec.KeyFamily.change_journal));
-    try storage_codec.encodeBytesNoTerm(&buf, allocator, partition_id);
-    try buf.appendSlice(allocator, &.{ 0x00, 0x01 });
-    return buf.toOwnedSlice(allocator);
-}
-
-fn decodeJournalKeySuffix(
-    allocator: Allocator,
+fn decodeJournalKeySuffixWithPrefix(
     key: []const u8,
-    expected_partition_id: []const u8,
-) anyerror!struct { revision: u64, ordinal: u32 } {
-    if (key.len == 0 or key[0] != @backingInt(storage_codec.KeyFamily.change_journal)) {
+    prefix: []const u8,
+) error{ InvalidEncoding, UnexpectedEof }!struct { revision: u64, ordinal: u32 } {
+    if (key.len < prefix.len or !std.mem.eql(u8, key[0..prefix.len], prefix)) {
+        if (key.len == 0 or key[0] != @backingInt(storage_codec.KeyFamily.change_journal)) {
+            return error.InvalidEncoding;
+        }
+        if (key.len < prefix.len and std.mem.eql(u8, key, prefix[0..key.len])) {
+            return error.UnexpectedEof;
+        }
         return error.InvalidEncoding;
     }
-    var pos: usize = 1;
-    const pid = try storage_codec.decodeBytes(key, &pos, allocator);
-    defer allocator.free(pid);
-    if (!std.mem.eql(u8, pid, expected_partition_id)) return error.InvalidEncoding;
-    if (pos + 12 > key.len) return error.UnexpectedEof;
-    const revision = std.mem.readInt(u64, key[pos..][0..8], .big);
-    pos += 8;
-    const ordinal = std.mem.readInt(u32, key[pos..][0..4], .big);
+    if (prefix.len + 12 > key.len) return error.UnexpectedEof;
+    const revision = std.mem.readInt(u64, key[prefix.len..][0..8], .big);
+    const ordinal = std.mem.readInt(u32, key[prefix.len + 8 ..][0..4], .big);
     return .{ .revision = revision, .ordinal = ordinal };
 }

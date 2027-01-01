@@ -189,6 +189,70 @@ pub fn haversineMeters(lat1_deg: f64, lng1_deg: f64, lat2_deg: f64, lng2_deg: f6
     return earth_radius_meters * c;
 }
 
+/// Precomputed query center and monotonic Haversine threshold for repeated radius checks.
+/// Rejects out-of-radius candidates without calling `@sqrt` or `atan2`, while guaranteeing
+/// 100% exact equivalence with `haversineMeters(lat1, lng1, lat2, lng2) <= radius_m`.
+pub const HaversineRadiusQuery = struct {
+    lat1_deg: f64,
+    lng1_deg: f64,
+    cos_lat1: f64,
+    radius_m: f64,
+    a_fast_reject: f64,
+    can_fast_reject: bool,
+    lat1_in_range: bool,
+
+    pub fn init(lat1_deg: f64, lng1_deg: f64, radius_m: f64) HaversineRadiusQuery {
+        const rad = math.pi / 180.0;
+        const max_half_circ = math.pi * earth_radius_meters;
+        const can_fast = radius_m >= 0.0 and radius_m < max_half_circ;
+        const a_fast_reject: f64 = if (can_fast) blk: {
+            const sin_half = @sin(radius_m / (2.0 * earth_radius_meters));
+            const a_thresh = sin_half * sin_half;
+            // Tiny conservative safety margin guarantees zero false negatives on ULP boundaries.
+            break :blk a_thresh * (1.0 + 1e-12) + 1e-15;
+        } else 2.0;
+        return .{
+            .lat1_deg = lat1_deg,
+            .lng1_deg = lng1_deg,
+            .cos_lat1 = @cos(lat1_deg * rad),
+            .radius_m = radius_m,
+            .a_fast_reject = a_fast_reject,
+            .can_fast_reject = can_fast,
+            .lat1_in_range = lat1_deg >= -90.0 and lat1_deg <= 90.0,
+        };
+    }
+
+    pub fn distanceIfWithin(self: HaversineRadiusQuery, lat2_deg: f64, lng2_deg: f64) ?f64 {
+        if (!(self.radius_m >= 0.0)) return null;
+        const rad = math.pi / 180.0;
+        const dlat = (lat2_deg - self.lat1_deg) * rad;
+        const sin_dlat = @sin(dlat * 0.5);
+        const sin_dlat_sq = sin_dlat * sin_dlat;
+
+        if (self.can_fast_reject and self.lat1_in_range and lat2_deg >= -90.0 and lat2_deg <= 90.0) {
+            if (sin_dlat_sq > self.a_fast_reject) return null;
+        }
+
+        const lat2 = lat2_deg * rad;
+        const dlng = (lng2_deg - self.lng1_deg) * rad;
+        const sin_dlng = @sin(dlng * 0.5);
+        const a = sin_dlat_sq + self.cos_lat1 * @cos(lat2) * sin_dlng * sin_dlng;
+        const a_clamped = @min(1.0, @max(0.0, a));
+        if (self.can_fast_reject and a_clamped > self.a_fast_reject) return null;
+
+        const c = 2.0 * math.atan2(@sqrt(a_clamped), @sqrt(1.0 - a_clamped));
+        const dist = earth_radius_meters * c;
+        return if (dist <= self.radius_m) dist else null;
+    }
+};
+
+/// Monotonic Haversine distance check with fast reject before `@sqrt`/`atan2`.
+/// Returns exact `haversineMeters(lat1_deg, lng1_deg, lat2_deg, lng2_deg)` iff `<= radius_m`,
+/// otherwise `null`. Guaranteed 100% equivalent to `haversineMeters(...) <= radius_m`.
+pub fn haversineWithinRadius(lat1_deg: f64, lng1_deg: f64, lat2_deg: f64, lng2_deg: f64, radius_m: f64) ?f64 {
+    return HaversineRadiusQuery.init(lat1_deg, lng1_deg, radius_m).distanceIfWithin(lat2_deg, lng2_deg);
+}
+
 /// Exact bounding box check supporting anti-meridian wrap (`min_lng > max_lng`).
 pub fn pointInGeoBox(pt: GeoPoint, box: GeoBox) bool {
     if (pt.lat < box.min_lat or pt.lat > box.max_lat) return false;
@@ -280,8 +344,35 @@ const QBox = struct {
     max_y: u32,
 };
 
+/// 4-state Hilbert orientation automaton matching `hilbert64FromXY` / `hilbert64ToXY` bit-for-bit.
+/// State encoding: `state = (flip << 1) | swap`:
+/// - 0 (`0b00`): `(x, y) = (X, Y)`
+/// - 1 (`0b01`): `(x, y) = (Y, X)`
+/// - 2 (`0b10`): `(x, y) = (~X, ~Y)`
+/// - 3 (`0b11`): `(x, y) = (~Y, ~X)`
+const HilbertQuadXY = struct { x: u1, y: u1 };
+
+const hilbert_quad_xy: [4][4]HilbertQuadXY = .{
+    // state 0 (swap=0, flip=0)
+    .{ .{ .x = 0, .y = 0 }, .{ .x = 0, .y = 1 }, .{ .x = 1, .y = 1 }, .{ .x = 1, .y = 0 } },
+    // state 1 (swap=1, flip=0)
+    .{ .{ .x = 0, .y = 0 }, .{ .x = 1, .y = 0 }, .{ .x = 1, .y = 1 }, .{ .x = 0, .y = 1 } },
+    // state 2 (swap=0, flip=1)
+    .{ .{ .x = 1, .y = 1 }, .{ .x = 1, .y = 0 }, .{ .x = 0, .y = 0 }, .{ .x = 0, .y = 1 } },
+    // state 3 (swap=1, flip=1)
+    .{ .{ .x = 1, .y = 1 }, .{ .x = 0, .y = 1 }, .{ .x = 0, .y = 0 }, .{ .x = 1, .y = 0 } },
+};
+
+const hilbert_next_state: [4][4]u2 = .{
+    .{ 1, 0, 0, 3 }, // from state 0
+    .{ 0, 1, 1, 2 }, // from state 1
+    .{ 3, 2, 2, 1 }, // from state 2
+    .{ 2, 3, 3, 0 }, // from state 3
+};
+
 const CoverNode = struct {
     level: u8,
+    state: u2,
     // Hilbert interval [h_start, h_end] for this quadtree cell
     h_start: u64,
     h_end: u64,
@@ -330,33 +421,55 @@ fn computeCellOvershoot(x0: u32, x1: u32, y0: u32, y1: u32, qboxes: []const QBox
     return cell_area -| inter_area;
 }
 
-fn makeChildNode(parent_h_start: u64, level: u8, child_idx: u64, qboxes: []const QBox) ?CoverNode {
+inline fn hilbertChildBounds(
+    parent_x0: u32,
+    parent_y0: u32,
+    parent_state: u2,
+    level: u8,
+    child_idx: u2,
+) struct { x0: u32, x1: u32, y0: u32, y1: u32, next_state: u2 } {
+    const coord_shift: u5 = @intCast(32 - @as(u32, level));
+    const xy = hilbert_quad_xy[parent_state][child_idx];
+    const span_u32: u32 = (@as(u32, 1) << coord_shift) - 1;
+    const x0 = parent_x0 | (@as(u32, xy.x) << coord_shift);
+    const y0 = parent_y0 | (@as(u32, xy.y) << coord_shift);
+    return .{
+        .x0 = x0,
+        .x1 = x0 | span_u32,
+        .y0 = y0,
+        .y1 = y0 | span_u32,
+        .next_state = hilbert_next_state[parent_state][child_idx],
+    };
+}
+
+fn makeChildNode(
+    parent_h_start: u64,
+    parent_x0: u32,
+    parent_y0: u32,
+    parent_state: u2,
+    level: u8,
+    child_idx: u2,
+    qboxes: []const QBox,
+) ?CoverNode {
     const shift: u6 = @intCast(64 - 2 * @as(u32, level));
-    const h_start = parent_h_start | (child_idx << shift);
+    const h_start = parent_h_start | (@as(u64, child_idx) << shift);
     const cell_span: u64 = (@as(u64, 1) << shift) - 1;
     const h_end = h_start | cell_span;
 
-    // Decode exact quantized coordinate span of this Hilbert cell from its start/end corners
-    // At level L, a Hilbert cell covers an exact axis-aligned square of side 2^(32-L).
-    const c_start = hilbert64ToXY(h_start);
-    const coord_shift: u5 = @intCast(32 - @as(u32, level));
-    const mask: u32 = if (coord_shift == 0) 0xFFFF_FFFF else (~@as(u32, 0)) << coord_shift;
-    const span_u32: u32 = if (coord_shift == 0) 0 else (@as(u32, 1) << coord_shift) - 1;
-    const x0 = c_start.qx & mask;
-    const y0 = c_start.qy & mask;
-    const x1 = x0 | span_u32;
-    const y1 = y0 | span_u32;
+    // O(1) quantized coordinate span via Hilbert 4-state orientation transition table
+    const b = hilbertChildBounds(parent_x0, parent_y0, parent_state, level, child_idx);
 
-    if (!cellIntersectsAnyBox(x0, x1, y0, y1, qboxes)) return null;
-    const ov: u64 = if (cellFullyInsideAnyBox(x0, x1, y0, y1, qboxes)) 0 else computeCellOvershoot(x0, x1, y0, y1, qboxes);
+    if (!cellIntersectsAnyBox(b.x0, b.x1, b.y0, b.y1, qboxes)) return null;
+    const ov: u64 = if (cellFullyInsideAnyBox(b.x0, b.x1, b.y0, b.y1, qboxes)) 0 else computeCellOvershoot(b.x0, b.x1, b.y0, b.y1, qboxes);
     return .{
         .level = level,
+        .state = b.next_state,
         .h_start = h_start,
         .h_end = h_end,
-        .x0 = x0,
-        .x1 = x1,
-        .y0 = y0,
-        .y1 = y1,
+        .x0 = b.x0,
+        .x1 = b.x1,
+        .y0 = b.y0,
+        .y1 = b.y1,
         .overshoot = ov,
     };
 }
@@ -400,7 +513,7 @@ pub fn coverBoxesHilbert(
 
     // Seed level-1 quadrants
     for (0..4) |ci| {
-        if (makeChildNode(0, 1, @intCast(ci), qboxes)) |child| {
+        if (makeChildNode(0, 0, 0, 0, 1, @intCast(ci), qboxes)) |child| {
             try active.append(allocator, child);
         }
     }
@@ -430,7 +543,7 @@ pub fn coverBoxesHilbert(
         expansions += 1;
         const next_lvl = parent.level + 1;
         for (0..4) |ci| {
-            if (makeChildNode(parent.h_start, next_lvl, @intCast(ci), qboxes)) |child| {
+            if (makeChildNode(parent.h_start, parent.x0, parent.y0, parent.state, next_lvl, @intCast(ci), qboxes)) |child| {
                 try active.append(allocator, child);
             }
         }
@@ -589,4 +702,242 @@ test "geo: Hilbert 64-bit roundtrip, Haversine accuracy, anti-meridian seam & 10
         }
     }
     try testing.expect(fine_covered);
+}
+
+test "geo: O(1) Hilbert child bounds differential test vs hilbert64ToXY across all levels 1..30 and edge regions" {
+    const testing = std.testing;
+
+    // 1. Differential test over 2,000+ random descents across all levels 1..30
+    var prng = std.Random.DefaultPrng.init(0x6E0_411B_E77);
+    const rng = prng.random();
+
+    var checked: usize = 0;
+    for (0..100) |_| {
+        var h_start: u64 = 0;
+        var x0: u32 = 0;
+        var y0: u32 = 0;
+        var state: u2 = 0;
+        for (1..31) |lvl_usize| {
+            const level: u8 = @intCast(lvl_usize);
+            const shift: u6 = @intCast(64 - 2 * @as(u32, level));
+            const coord_shift: u5 = @intCast(32 - @as(u32, level));
+            const mask: u32 = (~@as(u32, 0)) << coord_shift;
+            const span_u32: u32 = (@as(u32, 1) << coord_shift) - 1;
+
+            // Check ALL 4 children at every level along the random path (100 * 30 * 4 = 12,000 checks!)
+            for (0..4) |ci_u| {
+                const ci: u2 = @intCast(ci_u);
+                const child_h = h_start | (@as(u64, ci) << shift);
+                const ref_xy = hilbert64ToXY(child_h);
+                const ref_x0 = ref_xy.qx & mask;
+                const ref_y0 = ref_xy.qy & mask;
+                const ref_x1 = ref_x0 | span_u32;
+                const ref_y1 = ref_y0 | span_u32;
+
+                const got = hilbertChildBounds(x0, y0, state, level, ci);
+                try testing.expectEqual(ref_x0, got.x0);
+                try testing.expectEqual(ref_x1, got.x1);
+                try testing.expectEqual(ref_y0, got.y0);
+                try testing.expectEqual(ref_y1, got.y1);
+                checked += 1;
+            }
+
+            // Advance into a random child for the next level
+            const pick: u2 = @intCast(rng.uintLessThan(u8, 4));
+            const next = hilbertChildBounds(x0, y0, state, level, pick);
+            h_start |= @as(u64, pick) << shift;
+            x0 = next.x0;
+            y0 = next.y0;
+            state = next.next_state;
+        }
+    }
+    try testing.expectEqual(@as(usize, 12_000), checked);
+
+    // 2. Reference hilbert64ToXY-based coverBoxesHilbert must produce 100% identical ranges
+    //    across polar regions, equator, prime meridian, antimeridian, and random boxes.
+    const RefCover = struct {
+        fn makeChildRef(parent_h_start: u64, level: u8, child_idx: u64, qboxes: []const QBox) ?CoverNode {
+            const shift: u6 = @intCast(64 - 2 * @as(u32, level));
+            const h_start = parent_h_start | (child_idx << shift);
+            const cell_span: u64 = (@as(u64, 1) << shift) - 1;
+            const h_end = h_start | cell_span;
+            const c_start = hilbert64ToXY(h_start);
+            const coord_shift: u5 = @intCast(32 - @as(u32, level));
+            const mask: u32 = (~@as(u32, 0)) << coord_shift;
+            const span_u32: u32 = (@as(u32, 1) << coord_shift) - 1;
+            const x0 = c_start.qx & mask;
+            const y0 = c_start.qy & mask;
+            const x1 = x0 | span_u32;
+            const y1 = y0 | span_u32;
+            if (!cellIntersectsAnyBox(x0, x1, y0, y1, qboxes)) return null;
+            const ov: u64 = if (cellFullyInsideAnyBox(x0, x1, y0, y1, qboxes)) 0 else computeCellOvershoot(x0, x1, y0, y1, qboxes);
+            return .{
+                .level = level,
+                .state = 0,
+                .h_start = h_start,
+                .h_end = h_end,
+                .x0 = x0,
+                .x1 = x1,
+                .y0 = y0,
+                .y1 = y1,
+                .overshoot = ov,
+            };
+        }
+
+        fn coverRef(allocator: Allocator, boxes: []const GeoBox, min_level_in: u8, max_level_in: u8, max_ranges_in: usize) ![]HilbertRange {
+            var eff_max_ranges: usize = @min(@max(max_ranges_in, 1), max_geo_ranges);
+            _ = &eff_max_ranges;
+            const max_level: u8 = @min(@max(max_level_in, 1), 30);
+            const min_level: u8 = @min(min_level_in, max_level);
+            var qboxes_buf: [2]QBox = undefined;
+            const qlen = @min(boxes.len, 2);
+            for (boxes[0..qlen], 0..) |b, i| {
+                const qmin = quantizeLatLng(b.min_lat, b.min_lng);
+                const qmax = quantizeLatLng(b.max_lat, b.max_lng);
+                qboxes_buf[i] = .{
+                    .min_x = @min(qmin.qx, qmax.qx),
+                    .max_x = @max(qmin.qx, qmax.qx),
+                    .min_y = @min(qmin.qy, qmax.qy),
+                    .max_y = @max(qmin.qy, qmax.qy),
+                };
+            }
+            const qboxes = qboxes_buf[0..qlen];
+            var active: std.ArrayList(CoverNode) = .empty;
+            defer active.deinit(allocator);
+            for (0..4) |ci| {
+                if (makeChildRef(0, 1, @intCast(ci), qboxes)) |c| try active.append(allocator, c);
+            }
+            const target_cells = @min(max_geo_cover_nodes - 4, eff_max_ranges * 4);
+            var expansions: usize = 0;
+            while (active.items.len > 0 and active.items.len < target_cells and expansions < max_geo_cover_nodes) {
+                var best_idx: ?usize = null;
+                var best_ov: u64 = 0;
+                var best_lvl: u8 = 255;
+                for (active.items, 0..) |node, idx| {
+                    if (node.level >= max_level) continue;
+                    if (node.overshoot == 0 and node.level >= min_level) continue;
+                    if (best_idx == null or (node.level < min_level and best_lvl >= min_level) or (node.overshoot > best_ov)) {
+                        best_idx = idx;
+                        best_ov = node.overshoot;
+                        best_lvl = node.level;
+                    }
+                }
+                const pick = best_idx orelse break;
+                const parent = active.swapRemove(pick);
+                expansions += 1;
+                for (0..4) |ci| {
+                    if (makeChildRef(parent.h_start, parent.level + 1, @intCast(ci), qboxes)) |c| try active.append(allocator, c);
+                }
+            }
+            var ranges: std.ArrayList(HilbertRange) = .empty;
+            errdefer ranges.deinit(allocator);
+            for (active.items) |n| try ranges.append(allocator, .{ .start = n.h_start, .end = n.h_end });
+            std.mem.sort(HilbertRange, ranges.items, {}, struct {
+                fn less(_: void, a: HilbertRange, b: HilbertRange) bool {
+                    return a.start < b.start;
+                }
+            }.less);
+            var w: usize = 0;
+            for (ranges.items) |r| {
+                if (w == 0) {
+                    ranges.items[0] = r;
+                    w = 1;
+                } else {
+                    const prev = &ranges.items[w - 1];
+                    if (r.start <= prev.end or r.start == prev.end +| 1) {
+                        if (r.end > prev.end) prev.end = r.end;
+                    } else {
+                        ranges.items[w] = r;
+                        w += 1;
+                    }
+                }
+            }
+            ranges.items.len = w;
+            while (ranges.items.len > eff_max_ranges) {
+                var min_gap: u64 = math.maxInt(u64);
+                var merge_idx: usize = 0;
+                for (0..ranges.items.len - 1) |i| {
+                    const gap = ranges.items[i + 1].start - ranges.items[i].end;
+                    if (gap < min_gap) {
+                        min_gap = gap;
+                        merge_idx = i;
+                    }
+                }
+                ranges.items[merge_idx].end = ranges.items[merge_idx + 1].end;
+                _ = ranges.orderedRemove(merge_idx + 1);
+            }
+            return ranges.toOwnedSlice(allocator);
+        }
+    };
+
+    const near_cases = [_]struct { lat: f64, lng: f64, radius: f64, min_l: u8, max_l: u8, max_r: usize }{
+        .{ .lat = 89.9, .lng = 0.0, .radius = 50_000.0, .min_l = 4, .max_l = 20, .max_r = 16 }, // North pole
+        .{ .lat = -89.95, .lng = 120.0, .radius = 30_000.0, .min_l = 4, .max_l = 20, .max_r = 32 }, // South pole
+        .{ .lat = 0.0, .lng = 0.0, .radius = 5_000.0, .min_l = 4, .max_l = 24, .max_r = 16 }, // Equator & prime meridian
+        .{ .lat = -17.0, .lng = 179.9, .radius = 50_000.0, .min_l = 4, .max_l = 20, .max_r = 16 }, // Antimeridian
+        .{ .lat = 10.0, .lng = 180.0, .radius = 0.0, .min_l = 6, .max_l = 30, .max_r = 32 }, // Antimeridian seam r=0
+        .{ .lat = 48.8566, .lng = 2.3522, .radius = 10.0, .min_l = 10, .max_l = 30, .max_r = 32 }, // High precision
+        .{ .lat = 35.6762, .lng = 139.6503, .radius = 200_000.0, .min_l = 2, .max_l = 16, .max_r = 8 }, // Large radius
+    };
+
+    for (near_cases) |c| {
+        const boxes = boundingBoxesForNear(c.lat, c.lng, c.radius);
+        const got = try coverBoxesHilbert(testing.allocator, boxes.slice(), c.min_l, c.max_l, c.max_r);
+        defer testing.allocator.free(got);
+        const ref = try RefCover.coverRef(testing.allocator, boxes.slice(), c.min_l, c.max_l, c.max_r);
+        defer testing.allocator.free(ref);
+        try testing.expectEqual(ref.len, got.len);
+        for (ref, got) |r, g| {
+            try testing.expectEqual(r.start, g.start);
+            try testing.expectEqual(r.end, g.end);
+        }
+    }
+}
+
+test "geo: haversineWithinRadius & HaversineRadiusQuery exact equivalence with haversineMeters" {
+    const testing = std.testing;
+    var prng = std.Random.DefaultPrng.init(0x4A7E_511E);
+    const rng = prng.random();
+
+    // Random pairs + exact boundary radii (including +/- 1 ULP)
+    for (0..2000) |_| {
+        const lat1 = rng.float(f64) * 180.0 - 90.0;
+        const lng1 = rng.float(f64) * 360.0 - 180.0;
+        const lat2 = rng.float(f64) * 180.0 - 90.0;
+        const lng2 = rng.float(f64) * 360.0 - 180.0;
+        const exact = haversineMeters(lat1, lng1, lat2, lng2);
+
+        const radii = [_]f64{
+            0.0,
+            exact * 0.5,
+            math.nextAfter(f64, exact, -math.inf(f64)),
+            exact,
+            math.nextAfter(f64, exact, math.inf(f64)),
+            exact * 1.5 + 1.0,
+            hard_max_geo_radius_meters,
+            -1.0,
+            math.nan(f64),
+        };
+        for (radii) |r| {
+            const got = haversineWithinRadius(lat1, lng1, lat2, lng2, r);
+            if (exact <= r) {
+                try testing.expect(got != null);
+                try testing.expectEqual(@as(u64, @bitCast(exact)), @as(u64, @bitCast(got.?)));
+            } else {
+                try testing.expect(got == null);
+            }
+        }
+    }
+
+    // Special cases: identical point, antimeridian seam, antipodes, poles
+    try testing.expectEqual(@as(?f64, 0.0), haversineWithinRadius(48.8566, 2.3522, 48.8566, 2.3522, 0.0));
+    const seam_d = haversineMeters(10.0, 180.0, 10.0, -180.0);
+    try testing.expectEqual(@as(?f64, seam_d), haversineWithinRadius(10.0, 180.0, 10.0, -180.0, 1e-6));
+    try testing.expectEqual(
+        if (seam_d <= 0.0) @as(?f64, seam_d) else null,
+        haversineWithinRadius(10.0, 180.0, 10.0, -180.0, 0.0),
+    );
+    const pole_dist = haversineMeters(90.0, 0.0, -90.0, 0.0);
+    try testing.expect(haversineWithinRadius(90.0, 0.0, -90.0, 0.0, pole_dist) != null);
+    try testing.expect(haversineWithinRadius(90.0, 0.0, -90.0, 0.0, pole_dist - 1.0) == null);
 }

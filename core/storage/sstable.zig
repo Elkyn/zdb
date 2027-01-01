@@ -464,6 +464,7 @@ pub const SstableReader = struct {
     path: []u8 = &.{},
     file_id: u64 = 0,
     file_size: u64,
+    index_block_buf: []u8 = &.{},
     blocks: []BlockHandle,
     shared_block_cache: ?*GlobalBlockCache = null,
     local_block_cache: ?*LocalBlockCache = null,
@@ -543,12 +544,9 @@ pub const SstableReader = struct {
 
         // Read & verify meta blocks
         const idx_raw = try readVerifiedBlock(allocator, io, h, fsize, idx_off, idx_sz);
-        defer allocator.free(idx_raw);
+        errdefer allocator.free(idx_raw);
         const blocks = try parseIndexBlock(allocator, idx_raw);
-        errdefer {
-            for (blocks) |b| allocator.free(b.last_key);
-            allocator.free(blocks);
-        }
+        errdefer allocator.free(blocks);
 
         const bf_raw = try readVerifiedBlock(allocator, io, h, fsize, bf_off, bf_sz);
         defer allocator.free(bf_raw);
@@ -589,6 +587,7 @@ pub const SstableReader = struct {
             .path = path_dup,
             .file_id = file_id,
             .file_size = fsize,
+            .index_block_buf = idx_raw,
             .blocks = blocks,
             .shared_block_cache = shared_cache,
             .local_block_cache = lcache,
@@ -646,8 +645,8 @@ pub const SstableReader = struct {
         }
         if (self.path.len > 0) self.allocator.free(self.path);
         if (self.local_block_cache) |lc| lc.deinit(self.allocator);
-        for (self.blocks) |b| self.allocator.free(b.last_key);
         self.allocator.free(self.blocks);
+        if (self.index_block_buf.len > 0) self.allocator.free(self.index_block_buf);
         self.bloom.deinit(self.allocator);
         self.prefix_bloom.deinit(self.allocator);
         for (self.range_tombstones) |rt| {
@@ -679,18 +678,14 @@ pub const SstableReader = struct {
         return allocator.dupe(u8, raw[0..data_len]);
     }
 
-    fn parseIndexBlock(allocator: Allocator, raw: []const u8) SstableError![]BlockHandle {
+    fn parseIndexBlock(allocator: Allocator, raw: []u8) SstableError![]BlockHandle {
         if (raw.len < 4) return error.CorruptSstable;
         const count = std.mem.readInt(u32, raw[0..4], .little);
         var pos: usize = 4;
         if (@as(u64, count) * 16 > raw.len - pos) return error.CorruptSstable;
 
         const out = try allocator.alloc(BlockHandle, count);
-        var init_n: usize = 0;
-        errdefer {
-            for (out[0..init_n]) |b| allocator.free(b.last_key);
-            allocator.free(out);
-        }
+        errdefer allocator.free(out);
 
         for (0..count) |i| {
             if (raw.len - pos < 16) return error.CorruptSstable;
@@ -699,10 +694,9 @@ pub const SstableReader = struct {
             const sz = std.mem.readInt(u32, raw[pos + 12 ..][0..4], .little);
             pos += 16;
             if (@as(u64, klen) > @as(u64, raw.len - pos)) return error.CorruptSstable;
-            const lk = try allocator.dupe(u8, raw[pos .. pos + klen]);
+            const lk = raw[pos .. pos + klen];
             pos += klen;
             out[i] = .{ .last_key = lk, .offset = off, .size = sz };
-            init_n += 1;
         }
         if (pos != raw.len) return error.CorruptSstable;
         return out;
@@ -1909,4 +1903,58 @@ test "SstableReader reads legacy v1 full-key and prefix Bloom filters with zero 
     const r3 = try r.get(k3, 10, testing.allocator);
     defer r3.deinit(testing.allocator);
     try testing.expectEqualStrings("val-beta-1", r3.found.value);
+}
+
+test "SstableReader index keys slice zero-alloc into retained index_block_buf" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(9090);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    // Multi-block SSTable: verify every BlockHandle.last_key points inside r.index_block_buf.
+    {
+        var b = try SstableBuilder.init(testing.allocator, sio, "sst/zero_alloc_idx.sst", .{ .block_bytes = 256 });
+        defer b.deinit();
+        for (0..64) |i| {
+            var kbuf: [24]u8 = undefined;
+            var vbuf: [48]u8 = undefined;
+            const k = try std.fmt.bufPrint(&kbuf, "k-{d:0>4}", .{i});
+            const v = try std.fmt.bufPrint(&vbuf, "payload-value-{d:0>4}", .{i});
+            try b.addEntry(.{ .key = k, .seq = 1, .kind = .put, .value = v });
+        }
+        const st = try b.finish();
+        defer st.deinit(testing.allocator);
+
+        const r = try SstableReader.open(testing.allocator, sio, "sst/zero_alloc_idx.sst");
+        defer r.close();
+
+        try testing.expect(r.blocks.len > 1);
+        const buf_start = @intFromPtr(r.index_block_buf.ptr);
+        const buf_end = buf_start + r.index_block_buf.len;
+        for (r.blocks) |blk| {
+            const k_start = @intFromPtr(blk.last_key.ptr);
+            try testing.expect(k_start >= buf_start and k_start + blk.last_key.len <= buf_end);
+        }
+
+        const res = try r.get("k-0042", 1, testing.allocator);
+        defer res.deinit(testing.allocator);
+        try testing.expectEqualStrings("payload-value-0042", res.found.value);
+    }
+
+    // Zero-block SSTable (range tombstone only): opens and closes cleanly with zero leaks.
+    {
+        var b = try SstableBuilder.init(testing.allocator, sio, "sst/zero_blocks_rt.sst", .{});
+        defer b.deinit();
+        try b.addRangeTombstone(.{ .start_key = "a", .end_key = "z", .seq = 5 });
+        const st = try b.finish();
+        defer st.deinit(testing.allocator);
+
+        const r = try SstableReader.open(testing.allocator, sio, "sst/zero_blocks_rt.sst");
+        defer r.close();
+        try testing.expectEqual(@as(usize, 0), r.blocks.len);
+        try testing.expectEqual(@as(usize, 4), r.index_block_buf.len);
+        const res = try r.get("m", 5, testing.allocator);
+        try testing.expectEqual(@as(u64, 5), res.deleted);
+    }
 }

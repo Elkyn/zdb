@@ -56,12 +56,13 @@ pub const QueryResult = struct {
     aggregate_result: ?agg_mod.AggregateResult = null,
     agg_partials: ?[]agg_mod.AggPartialGroup = null,
     arena: ?*std.heap.ArenaAllocator = null,
+    external_arena: bool = false,
 
     pub fn deinit(self: QueryResult, allocator: Allocator) void {
         if (self.arena) |a| {
             a.deinit();
             allocator.destroy(a);
-        } else {
+        } else if (!self.external_arena) {
             for (self.items) |item| item.deinit(allocator);
             allocator.free(self.items);
         }
@@ -166,6 +167,188 @@ pub fn matchesAllFilters(doc: Value, rec_path: Path, filters: []const QueryFilte
     return true;
 }
 
+/// Bounded per-parent fail-closed RLS policy cache for CollectionGroup queries (Mode 5).
+/// Resolves each distinct parent collection's `PreparedListPolicy` once per query; literal child
+/// overrides or nested-collection fallbacks return `null` from `prepareListPolicy` and fall back
+/// to exact per-row `canList`.
+const CgParentRlsCache = struct {
+    const max_entries = 16;
+    const max_parent_bytes = 256;
+    const RlsPrecheck = enum(u2) { unknown, denied, allowed };
+    const Entry = struct {
+        parent_buf: [max_parent_bytes]u8 = undefined,
+        parent_len: usize = 0,
+        prep: ?security.RlsEngine.PreparedListPolicy = null,
+    };
+    entries: [max_entries]Entry = undefined,
+    len: usize = 0,
+
+    fn lookupOrPrepare(
+        self: *@This(),
+        rls: *const security.RlsEngine,
+        a: security.AuthContext,
+        parent: Path,
+        membership: ?security.MembershipLookup,
+    ) ?*const security.RlsEngine.PreparedListPolicy {
+        for (0..self.len) |i| {
+            const ent = &self.entries[i];
+            if (std.mem.eql(u8, ent.parent_buf[0..ent.parent_len], parent.bytes)) {
+                return if (ent.prep) |*p| p else null;
+            }
+        }
+        if (self.len < max_entries and parent.bytes.len <= max_parent_bytes) {
+            const ent = &self.entries[self.len];
+            @memcpy(ent.parent_buf[0..parent.bytes.len], parent.bytes);
+            ent.parent_len = parent.bytes.len;
+            const stable_parent = Path{ .bytes = ent.parent_buf[0..ent.parent_len] };
+            ent.prep = rls.prepareListPolicy(stable_parent, a, membership);
+            self.len += 1;
+            return if (ent.prep) |*p| p else null;
+        }
+        return null;
+    }
+
+    /// Pre-fetch static RLS decision for a direct child path under its parent collection.
+    /// Returns `false` ONLY when `prepareListPolicy(parent)` proved all direct children of `parent`
+    /// are statically denied (with ZERO literal child overrides). Returns `true` when statically
+    /// allowed for all direct children, or `null` when record-dependent / override / uncached.
+    fn staticDecisionForPath(
+        self: *@This(),
+        rls: *const security.RlsEngine,
+        a: security.AuthContext,
+        rec_path: Path,
+        membership: ?security.MembershipLookup,
+    ) ?bool {
+        const parent = rec_path.parent() orelse return null;
+        if (self.lookupOrPrepare(rls, a, parent, membership)) |p| {
+            return p.static_decision;
+        }
+        return null;
+    }
+
+    fn eval(
+        self: *@This(),
+        rls: *const security.RlsEngine,
+        a: security.AuthContext,
+        rec_path: Path,
+        rec_payload: model.Value,
+        membership: ?security.MembershipLookup,
+    ) bool {
+        const parent = rec_path.parent() orelse return rls.canList(rec_path, a, rec_payload, membership);
+        if (self.lookupOrPrepare(rls, a, parent, membership)) |p| {
+            return rls.evalPreparedList(p, a, rec_path, rec_payload, membership);
+        }
+        return rls.canList(rec_path, a, rec_payload, membership);
+    }
+};
+
+/// Zero-allocation streaming fulltext tokenizer matching `core/partition/fulltext.zig` rules
+/// (ASCII lowercase, `[a-zA-Z0-9_]` + UTF-8 `>= 0x80`, 128-byte token cap, saturating TF/DL).
+const StreamingBm25Matcher = struct {
+    q_tokens: []const []const u8,
+    q_map: ?*const std.StringHashMapUnmanaged(usize),
+    min_len: usize,
+    max_len: usize,
+
+    fn init(q_tokens: []const []const u8, q_map: ?*const std.StringHashMapUnmanaged(usize)) @This() {
+        var min_l: usize = std.math.maxInt(usize);
+        var max_l: usize = 0;
+        for (q_tokens) |qt| {
+            if (qt.len < min_l) min_l = qt.len;
+            if (qt.len > max_l) max_l = qt.len;
+        }
+        return .{
+            .q_tokens = q_tokens,
+            .q_map = q_map,
+            .min_len = min_l,
+            .max_len = max_l,
+        };
+    }
+
+    inline fn recordToken(self: *const @This(), tok: []const u8, tfs: []u32, dl: *u32) void {
+        dl.* +|= 1;
+        if (tok.len < self.min_len or tok.len > self.max_len) return;
+        if (self.q_map) |qm| {
+            if (qm.get(tok)) |ti| {
+                tfs[ti] +|= 1;
+            }
+        } else {
+            for (self.q_tokens, 0..) |qt, ti| {
+                if (tok.len == qt.len and std.mem.eql(u8, tok, qt)) {
+                    tfs[ti] +|= 1;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn scanString(self: *const @This(), text: []const u8, tfs: []u32, dl: *u32) void {
+        var tok_buf: [128]u8 = undefined;
+        var tok_len: usize = 0;
+        for (text) |c| {
+            const is_alnum = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c >= 0x80;
+            if (is_alnum) {
+                const lc = if (c >= 'A' and c <= 'Z') c + 32 else c;
+                if (tok_len < 128) {
+                    tok_buf[tok_len] = lc;
+                    tok_len += 1;
+                }
+            } else if (tok_len > 0) {
+                self.recordToken(tok_buf[0..tok_len], tfs, dl);
+                tok_len = 0;
+            }
+        }
+        if (tok_len > 0) {
+            self.recordToken(tok_buf[0..tok_len], tfs, dl);
+        }
+    }
+
+    fn scanValue(self: *const @This(), val: Value, tfs: []u32, dl: *u32) void {
+        switch (val) {
+            .string => |s| self.scanString(s, tfs, dl),
+            .array => |items| {
+                for (items) |it| self.scanValue(it, tfs, dl);
+            },
+            .object => |fields| {
+                for (fields) |f| self.scanValue(f.value, tfs, dl);
+            },
+            else => {},
+        }
+    }
+
+    /// Streams `doc` (or `field_opt` inside `doc`) into `out_tfs` (length == `q_tokens.len`) with
+    /// zero heap allocations. Returns `dl` if matched under `mode`, else `null`.
+    fn extractQueryTfs(
+        self: *const @This(),
+        doc: Value,
+        field_opt: ?[]const u8,
+        mode: partition.fulltext.MatchMode,
+        out_tfs: []u32,
+    ) ?u32 {
+        const target_val: Value = if (field_opt) |fld|
+            (if (fld.len > 0) partition.index_manager.getFieldByName(doc, fld) else doc)
+        else
+            doc;
+        if (target_val == .absent) return null;
+
+        @memset(out_tfs, 0);
+        var dl: u32 = 0;
+        self.scanValue(target_val, out_tfs, &dl);
+        if (dl == 0) return null;
+
+        var matched_any = false;
+        for (out_tfs) |tf| {
+            if (tf > 0) {
+                matched_any = true;
+            } else if (mode == .all_terms) {
+                return null;
+            }
+        }
+        if (!matched_any) return null;
+        return dl;
+    }
+};
+
 pub const Executor = struct {
     pub fn execute(
         allocator: Allocator,
@@ -257,7 +440,7 @@ pub const Executor = struct {
                     .err => |fail| return .{ .err = fail },
                     .ok => |plan| {
                         defer plan.deinit(allocator);
-                        return executePlanInternal(allocator, engine, &plan, ast.page_cursor, auth, budget, start_ns, true, false);
+                        return executePlanInternal(allocator, engine, &plan, ast.page_cursor, auth, budget, start_ns, true, false, null);
                     },
                 }
             }
@@ -269,8 +452,13 @@ pub const Executor = struct {
                 } };
             }
 
-            const targets = try allocator.alloc(scatter_mod.PartitionTarget, pids.len);
-            defer allocator.free(targets);
+            var targets_stack: [32]scatter_mod.PartitionTarget = undefined;
+            const targets_heap: ?[]scatter_mod.PartitionTarget = if (pids.len > targets_stack.len)
+                try allocator.alloc(scatter_mod.PartitionTarget, pids.len)
+            else
+                null;
+            defer if (targets_heap) |th| allocator.free(th);
+            const targets: []scatter_mod.PartitionTarget = if (targets_heap) |th| th else targets_stack[0..pids.len];
             for (pids, 0..) |pid, i| {
                 targets[i] = .{
                     .partition_id = pid,
@@ -330,6 +518,7 @@ pub const Executor = struct {
                         .geo_distances = sg.geo_distances,
                         .geo_distances_f64 = sg.geo_distances_f64,
                         .aggregate_result = sg.aggregate_result,
+                        .arena = sg.arena,
                     };
                     sg_owned = false;
                     sg.sync_cursor.deinit(allocator);
@@ -360,7 +549,7 @@ pub const Executor = struct {
             .err => |fail| return .{ .err = fail },
             .ok => |plan| {
                 defer plan.deinit(allocator);
-                return executePlanInternal(allocator, engine, &plan, ast.page_cursor, auth, budget, start_ns, true, false);
+                return executePlanInternal(allocator, engine, &plan, ast.page_cursor, auth, budget, start_ns, true, false, null);
             },
         }
     }
@@ -374,7 +563,20 @@ pub const Executor = struct {
         budget: CostBudget,
         start_ns: i64,
     ) anyerror!QueryOutcome {
-        return executePlanInternal(allocator, engine, plan, page_cursor, auth, budget, start_ns, false, false);
+        return executePlanInternal(allocator, engine, plan, page_cursor, auth, budget, start_ns, false, false, null);
+    }
+
+    pub fn executePlanIntoArena(
+        allocator: Allocator,
+        engine: *PartitionEngine,
+        plan: *const PhysicalPlan,
+        page_cursor: ?PageCursor,
+        auth: ?AuthContext,
+        budget: CostBudget,
+        start_ns: i64,
+        external_result_arena: *std.heap.ArenaAllocator,
+    ) anyerror!QueryOutcome {
+        return executePlanInternal(allocator, engine, plan, page_cursor, auth, budget, start_ns, false, false, external_result_arena);
     }
 
     pub fn executePlanAggregatePartials(
@@ -385,7 +587,7 @@ pub const Executor = struct {
         budget: CostBudget,
         start_ns: i64,
     ) anyerror!QueryOutcome {
-        return executePlanInternal(allocator, engine, plan, null, auth, budget, start_ns, false, true);
+        return executePlanInternal(allocator, engine, plan, null, auth, budget, start_ns, false, true, null);
     }
 
     fn executePlanInternal(
@@ -398,6 +600,7 @@ pub const Executor = struct {
         start_ns: i64,
         use_result_arena: bool,
         emit_agg_partials: bool,
+        external_result_arena: ?*std.heap.ArenaAllocator,
     ) anyerror!QueryOutcome {
         const snap = try engine.openSnapshot();
         defer engine.releaseSnapshot(snap);
@@ -450,7 +653,7 @@ pub const Executor = struct {
             errdefer if (empty_partials) |ep| allocator.free(ep);
             return .{
                 .ok = .{
-                    .items = try allocator.alloc(RecordEnvelope, 0),
+                    .items = if (external_result_arena != null) &.{} else try allocator.alloc(RecordEnvelope, 0),
                     .count = 0,
                     .next_page_cursor = null,
                     // Do not expose private partition activity on statically denied queries.
@@ -468,6 +671,7 @@ pub const Executor = struct {
                     },
                     .aggregate_result = empty_agg,
                     .agg_partials = empty_partials,
+                    .external_arena = external_result_arena != null,
                 },
             };
         }
@@ -503,6 +707,7 @@ pub const Executor = struct {
                 auth,
                 budget,
                 start_ns,
+                use_result_arena,
             );
         }
 
@@ -594,7 +799,11 @@ pub const Executor = struct {
 
         var result_arena_ptr: ?*std.heap.ArenaAllocator = null;
         var result_arena_owned = false;
-        if (use_result_arena and !plan.count_only and !use_bounded_topk) {
+        const direct_external_arena = (external_result_arena != null) and !plan.count_only and !use_bounded_topk;
+        if (direct_external_arena) {
+            result_arena_ptr = external_result_arena;
+            result_arena_owned = false;
+        } else if (use_result_arena and !plan.count_only and !use_bounded_topk) {
             const ptr = try allocator.create(std.heap.ArenaAllocator);
             ptr.* = std.heap.ArenaAllocator.init(allocator);
             result_arena_ptr = ptr;
@@ -625,55 +834,6 @@ pub const Executor = struct {
         var arena_wasted_decodes: usize = 0;
         const max_arena_wasted_decodes: usize = 8;
 
-        // Once-per-query RLS policy resolution (O(1) per-row fast path for direct children).
-        // For single-collection queries, prepare once for `plan.collection_path`.
-        // For collectionGroup queries (Mode 5), use a bounded per-parent fail-closed cache so
-        // each distinct parent collection resolves its own policy (and literal child overrides
-        // return `null` from `prepareListPolicy` and fall back to exact per-row `canList`).
-        const CgParentRlsCache = struct {
-            const max_entries = 16;
-            const max_parent_bytes = 256;
-            const Entry = struct {
-                parent_buf: [max_parent_bytes]u8 = undefined,
-                parent_len: usize = 0,
-                prep: ?security.RlsEngine.PreparedListPolicy = null,
-            };
-            entries: [max_entries]Entry = undefined,
-            len: usize = 0,
-
-            fn eval(
-                self: *@This(),
-                rls: *const security.RlsEngine,
-                a: security.AuthContext,
-                rec_path: Path,
-                rec_payload: model.Value,
-                membership: ?security.MembershipLookup,
-            ) bool {
-                const parent = rec_path.parent() orelse return rls.canList(rec_path, a, rec_payload, membership);
-                for (0..self.len) |i| {
-                    const ent = &self.entries[i];
-                    if (std.mem.eql(u8, ent.parent_buf[0..ent.parent_len], parent.bytes)) {
-                        if (ent.prep) |*p| {
-                            return rls.evalPreparedList(p, a, rec_path, rec_payload, membership);
-                        }
-                        return rls.canList(rec_path, a, rec_payload, membership);
-                    }
-                }
-                if (self.len < max_entries and parent.bytes.len <= max_parent_bytes) {
-                    const ent = &self.entries[self.len];
-                    @memcpy(ent.parent_buf[0..parent.bytes.len], parent.bytes);
-                    ent.parent_len = parent.bytes.len;
-                    const stable_parent = Path{ .bytes = ent.parent_buf[0..ent.parent_len] };
-                    ent.prep = rls.prepareListPolicy(stable_parent, a, membership);
-                    self.len += 1;
-                    if (ent.prep) |*p| {
-                        return rls.evalPreparedList(p, a, rec_path, rec_payload, membership);
-                    }
-                    return rls.canList(rec_path, a, rec_payload, membership);
-                }
-                return rls.canList(rec_path, a, rec_payload, membership);
-            }
-        };
         var cg_rls_cache = CgParentRlsCache{};
         const prepared_rls: ?security.RlsEngine.PreparedListPolicy = if (plan.apply_rls_residual and auth != null and plan.collection_group == null)
             engine.rls.prepareListPolicy(plan.collection_path, auth.?, engine.membership)
@@ -1099,100 +1259,163 @@ pub const Executor = struct {
                 _ = scratch_arena.reset(.retain_capacity);
                 const scratch = scratch_arena.allocator();
 
-                const rec = (try engine.getEnvelopeDirectWithAllocator(scratch, plan.partition_id, cand_path, snap.seq)) orelse {
-                    if (rls_residual_active) {
-                        branch_non_visible_skipped += 1;
-                        if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
-                            return .{ .err = .{
-                                .code = .query_too_expensive,
-                                .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
-                            } };
+                const FtRowCtx = struct {
+                    allocator: Allocator,
+                    engine: *const PartitionEngine,
+                    plan: *const PhysicalPlan,
+                    auth: ?AuthContext,
+                    prepared_rls: ?*const security.RlsEngine.PreparedListPolicy,
+                    rls_residual_active: bool,
+                    can_early_stop: bool,
+                    eff_limit: usize,
+                    eff_max_scan: usize,
+                    eff_max_rls_filtered_per_branch: usize,
+                    eff_needs_sort: bool,
+                    use_bounded_topk: bool,
+                    topk_cap: usize,
+                    eff_sort_fields: []const QueryOrderBy,
+                    page_cursor: ?PageCursor,
+                    ftq: planner_mod.OwnedFulltextQuery,
+                    ft_query_tokens: []const []const u8,
+                    scratch: Allocator,
+                    item_alloc: Allocator,
+                    result_arena_ptr: ?*std.heap.ArenaAllocator,
+                    rls_filtered: *usize,
+                    branch_rls_filtered: *usize,
+                    branch_non_visible_skipped: *usize,
+                    authorized_scanned: *usize,
+                    streamed_count: *usize,
+                    early_stop_has_more: *bool,
+                    candidates: *std.ArrayList(RecordEnvelope),
+                    early_outcome: ?QueryOutcome = null,
+
+                    fn onRecord(ctx: *@This(), rec_opt: ?*const RecordEnvelope) anyerror!void {
+                        const rec = rec_opt orelse {
+                            if (ctx.rls_residual_active) {
+                                ctx.branch_non_visible_skipped.* += 1;
+                                if (ctx.branch_non_visible_skipped.* > ctx.eff_max_rls_filtered_per_branch) {
+                                    ctx.early_outcome = .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try ctx.allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                    } };
+                                }
+                            }
+                            return;
+                        };
+
+                        // Mandatory residual RLS check BEFORE charging authorized_scanned, filters, LIMIT, PageCursor, and count
+                        // so hidden rows can never flip query_too_expensive on authorized padding.
+                        if (ctx.rls_residual_active) {
+                            const allowed = if (ctx.prepared_rls) |prep|
+                                ctx.engine.rls.evalPreparedList(prep, ctx.auth.?, rec.path, rec.payload, ctx.engine.membership)
+                            else
+                                ctx.engine.rls.canList(rec.path, ctx.auth.?, rec.payload, ctx.engine.membership);
+                            if (!allowed) {
+                                ctx.rls_filtered.* += 1;
+                                ctx.branch_rls_filtered.* += 1;
+                                if (ctx.branch_rls_filtered.* > ctx.eff_max_rls_filtered_per_branch) {
+                                    ctx.early_outcome = .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try ctx.allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                    } };
+                                }
+                                return;
+                            }
+                            ctx.authorized_scanned.* += 1;
+                            const is_lookahead = ctx.can_early_stop and ctx.candidates.items.len == ctx.eff_limit;
+                            const scan_limit: usize = if (is_lookahead) ctx.eff_max_scan +| 1 else ctx.eff_max_scan;
+                            if (ctx.authorized_scanned.* > scan_limit) {
+                                ctx.early_outcome = .{ .err = .{
+                                    .code = .query_too_expensive,
+                                    .message = try ctx.allocator.dupe(u8, "max_scan_records budget exceeded"),
+                                } };
+                                return;
+                            }
+                        }
+
+                        // Re-verify fulltext match against live snapshot doc (enforces field restriction & guards against async index lag)
+                        if (!try matchesFulltext(ctx.scratch, rec.payload, ctx.ftq.field, ctx.ftq.match_mode, ctx.ft_query_tokens)) {
+                            return;
+                        }
+                        if (!matchesAnyBranch(rec.payload, rec.path, ctx.plan.scan_ranges)) {
+                            return;
+                        }
+
+                        if (!ctx.eff_needs_sort or ctx.use_bounded_topk) {
+                            if (ctx.page_cursor) |pc| {
+                                if (compareRecordToCursor(rec.*, ctx.eff_sort_fields, pc) != .gt) {
+                                    return;
+                                }
+                            }
+                        }
+
+                        if (ctx.plan.count_only) {
+                            if (ctx.page_cursor) |pc| {
+                                if (compareRecordToCursor(rec.*, ctx.eff_sort_fields, pc) != .gt) {
+                                    return;
+                                }
+                            }
+                            ctx.streamed_count.* += 1;
+                            return;
+                        }
+
+                        if (ctx.can_early_stop and ctx.candidates.items.len == ctx.eff_limit) {
+                            ctx.early_stop_has_more.* = true;
+                            return;
+                        }
+
+                        if (ctx.use_bounded_topk) {
+                            try admitTopKCandidate(ctx.allocator, ctx.candidates, rec.*, ctx.eff_sort_fields, ctx.topk_cap);
+                        } else {
+                            const owned_rec = try rec.clone(ctx.item_alloc);
+                            errdefer if (ctx.result_arena_ptr == null) owned_rec.deinit(ctx.item_alloc);
+                            try ctx.candidates.append(ctx.item_alloc, owned_rec);
                         }
                     }
-                    continue;
                 };
-                if (rec.deleted) {
-                    if (rls_residual_active) {
-                        branch_non_visible_skipped += 1;
-                        if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
-                            return .{ .err = .{
-                                .code = .query_too_expensive,
-                                .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
-                            } };
-                        }
-                    }
-                    continue;
-                }
 
-                // Mandatory residual RLS check BEFORE charging authorized_scanned, filters, LIMIT, PageCursor, and count
-                // so hidden rows can never flip query_too_expensive on authorized padding.
-                if (rls_residual_active) {
-                    const allowed = if (prepared_rls) |*prep|
-                        engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
-                    else
-                        engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
-                    if (!allowed) {
-                        rls_filtered += 1;
-                        branch_rls_filtered += 1;
-                        if (branch_rls_filtered > eff_max_rls_filtered_per_branch) {
-                            return .{ .err = .{
-                                .code = .query_too_expensive,
-                                .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
-                            } };
-                        }
-                        continue;
-                    }
-                    authorized_scanned += 1;
-                    const is_lookahead = can_early_stop and candidates.items.len == eff_limit;
-                    const scan_limit: usize = if (is_lookahead) eff_max_scan +| 1 else eff_max_scan;
-                    if (authorized_scanned > scan_limit) {
-                        return .{ .err = .{
-                            .code = .query_too_expensive,
-                            .message = try allocator.dupe(u8, "max_scan_records budget exceeded"),
-                        } };
-                    }
-                }
-
-                // Re-verify fulltext match against live snapshot doc (enforces field restriction & guards against async index lag)
-                if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) {
-                    continue;
-                }
-                if (!matchesAnyBranch(rec.payload, rec.path, plan.scan_ranges)) {
-                    continue;
-                }
-
-                if (!eff_needs_sort or use_bounded_topk) {
-                    if (page_cursor) |pc| {
-                        if (compareRecordToCursor(rec, eff_sort_fields, pc) != .gt) {
-                            continue;
-                        }
-                    }
-                }
-
-                if (plan.count_only) {
-                    if (page_cursor) |pc| {
-                        if (compareRecordToCursor(rec, eff_sort_fields, pc) != .gt) {
-                            continue;
-                        }
-                    }
-                    streamed_count += 1;
-                    continue;
-                }
-
-                if (can_early_stop and candidates.items.len == eff_limit) {
-                    early_stop_has_more = true;
-                    break;
-                }
-
-                if (use_bounded_topk) {
-                    try admitTopKCandidate(allocator, &candidates, rec, eff_sort_fields, topk_cap);
-                } else {
-                    const owned_rec = try rec.clone(item_alloc);
-                    errdefer if (result_arena_ptr == null) owned_rec.deinit(item_alloc);
-                    try candidates.append(item_alloc, owned_rec);
-                }
+                var ft_row_ctx = FtRowCtx{
+                    .allocator = allocator,
+                    .engine = engine,
+                    .plan = plan,
+                    .auth = auth,
+                    .prepared_rls = if (prepared_rls) |*prep| prep else null,
+                    .rls_residual_active = rls_residual_active,
+                    .can_early_stop = can_early_stop,
+                    .eff_limit = eff_limit,
+                    .eff_max_scan = eff_max_scan,
+                    .eff_max_rls_filtered_per_branch = eff_max_rls_filtered_per_branch,
+                    .eff_needs_sort = eff_needs_sort,
+                    .use_bounded_topk = use_bounded_topk,
+                    .topk_cap = topk_cap,
+                    .eff_sort_fields = eff_sort_fields,
+                    .page_cursor = page_cursor,
+                    .ftq = ftq,
+                    .ft_query_tokens = ft_query_tokens,
+                    .scratch = scratch,
+                    .item_alloc = item_alloc,
+                    .result_arena_ptr = result_arena_ptr,
+                    .rls_filtered = &rls_filtered,
+                    .branch_rls_filtered = &branch_rls_filtered,
+                    .branch_non_visible_skipped = &branch_non_visible_skipped,
+                    .authorized_scanned = &authorized_scanned,
+                    .streamed_count = &streamed_count,
+                    .early_stop_has_more = &early_stop_has_more,
+                    .candidates = &candidates,
+                };
+                try engine.getRecordBorrowedWithCallback(
+                    scratch,
+                    plan.partition_id,
+                    cand_path,
+                    snap.seq,
+                    &ft_row_ctx,
+                    FtRowCtx.onRecord,
+                );
+                if (ft_row_ctx.early_outcome) |out| return out;
+                if (early_stop_has_more) break;
             }
         } else {
+            const has_per_row_rls = rls_residual_active and !(prepared_rls != null and prepared_rls.?.static_decision == true);
             var batch_arena = std.heap.ArenaAllocator.init(allocator);
             defer batch_arena.deinit();
 
@@ -1200,6 +1423,7 @@ pub const Executor = struct {
                 path: []const u8,
                 rec_key: []const u8,
                 skip_fetch: bool,
+                rls_precheck: CgParentRlsCache.RlsPrecheck = .unknown,
             };
 
             for (plan.scan_ranges) |sr| {
@@ -1263,9 +1487,30 @@ pub const Executor = struct {
                                 entry_count += 1;
                                 continue;
                             }
+                            var rls_precheck: CgParentRlsCache.RlsPrecheck = .unknown;
+                            if (rls_residual_active and plan.collection_group != null) {
+                                if (cg_rls_cache.staticDecisionForPath(engine.rls, auth.?, path, engine.membership)) |dec| {
+                                    if (!dec) {
+                                        entries[entry_count] = .{
+                                            .path = &.{},
+                                            .rec_key = &.{},
+                                            .skip_fetch = true,
+                                            .rls_precheck = .denied,
+                                        };
+                                        entry_count += 1;
+                                        continue;
+                                    }
+                                    rls_precheck = .allowed;
+                                }
+                            }
                             const owned_path = if (view.owned) view.path else try batch_alloc.dupe(u8, view.path);
                             const rec_key = try storage_codec.encodeRecordKey(batch_alloc, plan.partition_id, Path{ .bytes = owned_path });
-                            entries[entry_count] = .{ .path = owned_path, .rec_key = rec_key, .skip_fetch = false };
+                            entries[entry_count] = .{
+                                .path = owned_path,
+                                .rec_key = rec_key,
+                                .skip_fetch = false,
+                                .rls_precheck = rls_precheck,
+                            };
                             entry_count += 1;
                         }
 
@@ -1307,6 +1552,17 @@ pub const Executor = struct {
                                     } };
                                 }
                             }
+                            if (ent.rls_precheck == .denied) {
+                                rls_filtered += 1;
+                                branch_rls_filtered += 1;
+                                if (branch_rls_filtered > eff_max_rls_filtered_per_branch) {
+                                    return .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                    } };
+                                }
+                                continue;
+                            }
                             if (ent.skip_fetch or (needs_dedup and seen_paths.contains(ent.path))) {
                                 if (rls_residual_active) {
                                     branch_non_visible_skipped += 1;
@@ -1320,17 +1576,188 @@ pub const Executor = struct {
                                 continue;
                             }
 
-                            const direct_to_result = (result_arena_ptr != null) and
+                            const row_needs_rls = has_per_row_rls and ent.rls_precheck != .allowed;
+                            const direct_to_result = !row_needs_rls and
+                                (result_arena_ptr != null) and
                                 (candidates.items.len < eff_limit) and
                                 (arena_wasted_decodes < max_arena_wasted_decodes);
                             if (!direct_to_result or plan.fulltext != null) {
                                 _ = scratch_arena.reset(.retain_capacity);
                             }
                             const scratch = scratch_arena.allocator();
-                            const decode_alloc = if (direct_to_result) item_alloc else scratch;
+
+                            if (!direct_to_result) {
+                                // Zero-copy borrowed decode path (W5 selective RLS, residual filters, lookahead):
+                                // evaluates RLS + residual predicates on zero-copy borrowed slices and ONLY
+                                // clones into `item_alloc` when the row passes every check.
+                                const BorrowedEarlyStopCtx = struct {
+                                    allocator: Allocator,
+                                    engine: *const PartitionEngine,
+                                    plan: *const PhysicalPlan,
+                                    sr: *const planner_mod.ScanRange,
+                                    ent: *const PrefetchEntry,
+                                    auth: ?AuthContext,
+                                    budget: CostBudget,
+                                    prepared_rls: ?*const security.RlsEngine.PreparedListPolicy,
+                                    cg_rls_cache: *CgParentRlsCache,
+                                    rls_residual_active: bool,
+                                    can_early_stop: bool,
+                                    eff_limit: usize,
+                                    eff_max_scan: usize,
+                                    eff_max_rls_filtered_per_branch: usize,
+                                    eff_sort_fields: []const QueryOrderBy,
+                                    page_cursor: ?PageCursor,
+                                    needs_dedup: bool,
+                                    seen_paths: *std.StringHashMapUnmanaged(void),
+                                    ft_query_tokens: []const []const u8,
+                                    scratch: Allocator,
+                                    item_alloc: Allocator,
+                                    result_arena_ptr: ?*std.heap.ArenaAllocator,
+                                    rls_filtered: *usize,
+                                    branch_rls_filtered: *usize,
+                                    branch_non_visible_skipped: *usize,
+                                    authorized_scanned: *usize,
+                                    early_stop_has_more: *bool,
+                                    candidates: *std.ArrayList(RecordEnvelope),
+                                    early_outcome: ?QueryOutcome = null,
+
+                                    fn onRecord(ctx: *@This(), rec_opt: ?*const RecordEnvelope) anyerror!void {
+                                        const rec = rec_opt orelse {
+                                            if (ctx.rls_residual_active) {
+                                                ctx.branch_non_visible_skipped.* += 1;
+                                                if (ctx.branch_non_visible_skipped.* > ctx.eff_max_rls_filtered_per_branch) {
+                                                    ctx.early_outcome = .{ .err = .{
+                                                        .code = .query_too_expensive,
+                                                        .message = try ctx.allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                                    } };
+                                                }
+                                            }
+                                            return;
+                                        };
+
+                                        // Mandatory residual RLS check BEFORE charging authorized_scanned, filters, deduplication, LIMIT, and PageCursor.
+                                        if (ctx.rls_residual_active) {
+                                            const allowed = if (ctx.ent.rls_precheck == .allowed)
+                                                true
+                                            else if (ctx.prepared_rls) |prep|
+                                                ctx.engine.rls.evalPreparedList(prep, ctx.auth.?, rec.path, rec.payload, ctx.engine.membership)
+                                            else if (ctx.plan.collection_group != null)
+                                                ctx.cg_rls_cache.eval(ctx.engine.rls, ctx.auth.?, rec.path, rec.payload, ctx.engine.membership)
+                                            else
+                                                ctx.engine.rls.canList(rec.path, ctx.auth.?, rec.payload, ctx.engine.membership);
+                                            if (!allowed) {
+                                                ctx.rls_filtered.* += 1;
+                                                ctx.branch_rls_filtered.* += 1;
+                                                if (ctx.branch_rls_filtered.* > ctx.eff_max_rls_filtered_per_branch) {
+                                                    ctx.early_outcome = .{ .err = .{
+                                                        .code = .query_too_expensive,
+                                                        .message = try ctx.allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                                    } };
+                                                }
+                                                return;
+                                            }
+                                            ctx.authorized_scanned.* += 1;
+                                            if (ctx.plan.used_unindexed_scan and ctx.budget.unindexed_scan_threshold > 0 and ctx.authorized_scanned.* > ctx.budget.unindexed_scan_threshold) {
+                                                ctx.early_outcome = .{ .err = .{
+                                                    .code = .index_required,
+                                                    .suggested_index = if (ctx.plan.suggested_index) |si| try si.clone(ctx.allocator) else null,
+                                                    .message = try ctx.allocator.dupe(u8, "unindexed scan exceeded unindexed_scan_threshold"),
+                                                } };
+                                                return;
+                                            }
+                                            const is_lookahead = ctx.can_early_stop and ctx.candidates.items.len == ctx.eff_limit;
+                                            const scan_limit: usize = if (is_lookahead) ctx.eff_max_scan +| 1 else ctx.eff_max_scan;
+                                            if (ctx.authorized_scanned.* > scan_limit) {
+                                                ctx.early_outcome = .{ .err = .{
+                                                    .code = .query_too_expensive,
+                                                    .message = try ctx.allocator.dupe(u8, "max_scan_records budget exceeded"),
+                                                } };
+                                                return;
+                                            }
+                                        }
+
+                                        if (!matchesAllFilters(rec.payload, rec.path, ctx.sr.branch_filters)) {
+                                            return;
+                                        }
+
+                                        if (ctx.plan.fulltext) |ftq| {
+                                            if (!try matchesFulltext(ctx.scratch, rec.payload, ftq.field, ftq.match_mode, ctx.ft_query_tokens)) {
+                                                return;
+                                            }
+                                        }
+
+                                        if (ctx.needs_dedup) {
+                                            if (ctx.seen_paths.contains(rec.path.bytes)) {
+                                                return;
+                                            }
+                                            const path_key = try ctx.allocator.dupe(u8, rec.path.bytes);
+                                            errdefer ctx.allocator.free(path_key);
+                                            try ctx.seen_paths.put(ctx.allocator, path_key, {});
+                                        }
+
+                                        if (ctx.page_cursor) |pc| {
+                                            if (compareRecordToCursor(rec.*, ctx.eff_sort_fields, pc) != .gt) {
+                                                return;
+                                            }
+                                        }
+
+                                        if (ctx.candidates.items.len == ctx.eff_limit) {
+                                            ctx.early_stop_has_more.* = true;
+                                            return;
+                                        }
+
+                                        const owned_rec = try rec.clone(ctx.item_alloc);
+                                        errdefer if (ctx.result_arena_ptr == null) owned_rec.deinit(ctx.item_alloc);
+                                        try ctx.candidates.append(ctx.item_alloc, owned_rec);
+                                    }
+                                };
+
+                                var row_ctx = BorrowedEarlyStopCtx{
+                                    .allocator = allocator,
+                                    .engine = engine,
+                                    .plan = plan,
+                                    .sr = &sr,
+                                    .ent = &ent,
+                                    .auth = auth,
+                                    .budget = budget,
+                                    .prepared_rls = if (prepared_rls) |*prep| prep else null,
+                                    .cg_rls_cache = &cg_rls_cache,
+                                    .rls_residual_active = rls_residual_active,
+                                    .can_early_stop = can_early_stop,
+                                    .eff_limit = eff_limit,
+                                    .eff_max_scan = eff_max_scan,
+                                    .eff_max_rls_filtered_per_branch = eff_max_rls_filtered_per_branch,
+                                    .eff_sort_fields = eff_sort_fields,
+                                    .page_cursor = page_cursor,
+                                    .needs_dedup = needs_dedup,
+                                    .seen_paths = &seen_paths,
+                                    .ft_query_tokens = ft_query_tokens,
+                                    .scratch = scratch,
+                                    .item_alloc = item_alloc,
+                                    .result_arena_ptr = result_arena_ptr,
+                                    .rls_filtered = &rls_filtered,
+                                    .branch_rls_filtered = &branch_rls_filtered,
+                                    .branch_non_visible_skipped = &branch_non_visible_skipped,
+                                    .authorized_scanned = &authorized_scanned,
+                                    .early_stop_has_more = &early_stop_has_more,
+                                    .candidates = &candidates,
+                                };
+                                try engine.getRecordBorrowedByEncodedKeyWithCallback(
+                                    scratch,
+                                    ent.rec_key,
+                                    plan.partition_id,
+                                    Path{ .bytes = ent.path },
+                                    snap.seq,
+                                    &row_ctx,
+                                    BorrowedEarlyStopCtx.onRecord,
+                                );
+                                if (row_ctx.early_outcome) |out| return out;
+                                if (early_stop_has_more) break;
+                                continue;
+                            }
 
                             const rec = (try engine.getEnvelopeByEncodedKeyWithAllocator(
-                                decode_alloc,
+                                item_alloc,
                                 ent.rec_key,
                                 plan.partition_id,
                                 Path{ .bytes = ent.path },
@@ -1348,7 +1775,7 @@ pub const Executor = struct {
                                 continue;
                             };
                             if (rec.deleted) {
-                                if (direct_to_result) arena_wasted_decodes += 1;
+                                arena_wasted_decodes += 1;
                                 if (rls_residual_active) {
                                     branch_non_visible_skipped += 1;
                                     if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
@@ -1363,14 +1790,16 @@ pub const Executor = struct {
 
                             // Mandatory residual RLS check BEFORE charging authorized_scanned, filters, deduplication, LIMIT, and PageCursor.
                             if (rls_residual_active) {
-                                const allowed = if (prepared_rls) |*prep|
+                                const allowed = if (ent.rls_precheck == .allowed)
+                                    true
+                                else if (prepared_rls) |*prep|
                                     engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
                                 else if (plan.collection_group != null)
                                     cg_rls_cache.eval(engine.rls, auth.?, rec.path, rec.payload, engine.membership)
                                 else
                                     engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
                                 if (!allowed) {
-                                    if (direct_to_result) arena_wasted_decodes += 1;
+                                    arena_wasted_decodes += 1;
                                     rls_filtered += 1;
                                     branch_rls_filtered += 1;
                                     if (branch_rls_filtered > eff_max_rls_filtered_per_branch) {
@@ -1400,20 +1829,20 @@ pub const Executor = struct {
                             }
 
                             if (!matchesAllFilters(rec.payload, rec.path, sr.branch_filters)) {
-                                if (direct_to_result) arena_wasted_decodes += 1;
+                                arena_wasted_decodes += 1;
                                 continue;
                             }
 
                             if (plan.fulltext) |ftq| {
                                 if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) {
-                                    if (direct_to_result) arena_wasted_decodes += 1;
+                                    arena_wasted_decodes += 1;
                                     continue;
                                 }
                             }
 
                             if (needs_dedup) {
                                 if (seen_paths.contains(rec.path.bytes)) {
-                                    if (direct_to_result) arena_wasted_decodes += 1;
+                                    arena_wasted_decodes += 1;
                                     continue;
                                 }
                                 const path_key = try allocator.dupe(u8, rec.path.bytes);
@@ -1423,7 +1852,7 @@ pub const Executor = struct {
 
                             if (page_cursor) |pc| {
                                 if (compareRecordToCursor(rec, eff_sort_fields, pc) != .gt) {
-                                    if (direct_to_result) arena_wasted_decodes += 1;
+                                    arena_wasted_decodes += 1;
                                     continue;
                                 }
                             }
@@ -1433,13 +1862,7 @@ pub const Executor = struct {
                                 break;
                             }
 
-                            if (direct_to_result) {
-                                try candidates.append(item_alloc, rec);
-                            } else {
-                                const owned_rec = try rec.clone(item_alloc);
-                                errdefer if (result_arena_ptr == null) owned_rec.deinit(item_alloc);
-                                try candidates.append(item_alloc, owned_rec);
-                            }
+                            try candidates.append(item_alloc, rec);
                         }
                     }
                 } else {
@@ -1466,14 +1889,15 @@ pub const Executor = struct {
 
                         _ = scratch_arena.reset(.retain_capacity);
                         const scratch = scratch_arena.allocator();
-                        const direct_to_result = (result_arena_ptr != null) and
+                        const base_direct_to_result = (result_arena_ptr != null) and
                             !plan.count_only and
                             (!can_early_stop or candidates.items.len < eff_limit) and
                             (arena_wasted_decodes < max_arena_wasted_decodes);
-                        const decode_alloc = if (direct_to_result) item_alloc else scratch;
 
                         var rec: RecordEnvelope = undefined;
                         var skip_non_visible = false;
+                        var cg_precheck: CgParentRlsCache.RlsPrecheck = .unknown;
+                        var row_direct = false;
                         if (sr.index_def) |idx_meta| {
                             const idx_def = idx_meta.asDef();
                             const view = try IndexManager.extractIndexKeyPathView(kv.key, &idx_def, scratch);
@@ -1491,8 +1915,186 @@ pub const Executor = struct {
                             if (!skip_non_visible and needs_dedup and seen_paths.contains(path.bytes)) {
                                 skip_non_visible = true;
                             }
-                            if (!skip_non_visible) {
-                                const rec_opt = try engine.getEnvelopeDirectWithAllocator(decode_alloc, plan.partition_id, path, snap.seq);
+                            if (!skip_non_visible and rls_residual_active and plan.collection_group != null) {
+                                if (cg_rls_cache.staticDecisionForPath(engine.rls, auth.?, path, engine.membership)) |dec| {
+                                    cg_precheck = if (dec) .allowed else .denied;
+                                }
+                            }
+                            if (!skip_non_visible and cg_precheck != .denied) {
+                                row_direct = !(has_per_row_rls and cg_precheck != .allowed) and base_direct_to_result;
+                                if (!row_direct) {
+                                    const BorrowedLoop2Ctx = struct {
+                                        allocator: Allocator,
+                                        engine: *const PartitionEngine,
+                                        plan: *const PhysicalPlan,
+                                        sr: *const planner_mod.ScanRange,
+                                        auth: ?AuthContext,
+                                        budget: CostBudget,
+                                        prepared_rls: ?*const security.RlsEngine.PreparedListPolicy,
+                                        cg_rls_cache: *CgParentRlsCache,
+                                        cg_precheck: CgParentRlsCache.RlsPrecheck,
+                                        rls_residual_active: bool,
+                                        can_early_stop: bool,
+                                        eff_limit: usize,
+                                        eff_max_scan: usize,
+                                        eff_max_rls_filtered_per_branch: usize,
+                                        eff_needs_sort: bool,
+                                        use_bounded_topk: bool,
+                                        topk_cap: usize,
+                                        eff_sort_fields: []const QueryOrderBy,
+                                        page_cursor: ?PageCursor,
+                                        needs_dedup: bool,
+                                        seen_paths: *std.StringHashMapUnmanaged(void),
+                                        ft_query_tokens: []const []const u8,
+                                        scratch: Allocator,
+                                        item_alloc: Allocator,
+                                        result_arena_ptr: ?*std.heap.ArenaAllocator,
+                                        rls_filtered: *usize,
+                                        branch_rls_filtered: *usize,
+                                        branch_non_visible_skipped: *usize,
+                                        authorized_scanned: *usize,
+                                        streamed_count: *usize,
+                                        early_stop_has_more: *bool,
+                                        candidates: *std.ArrayList(RecordEnvelope),
+                                        early_outcome: ?QueryOutcome = null,
+
+                                        fn onRecord(ctx: *@This(), rec_opt: ?*const RecordEnvelope) anyerror!void {
+                                            const r = rec_opt orelse {
+                                                if (ctx.rls_residual_active) {
+                                                    ctx.branch_non_visible_skipped.* += 1;
+                                                    if (ctx.branch_non_visible_skipped.* > ctx.eff_max_rls_filtered_per_branch) {
+                                                        ctx.early_outcome = .{ .err = .{
+                                                            .code = .query_too_expensive,
+                                                            .message = try ctx.allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                                        } };
+                                                    }
+                                                }
+                                                return;
+                                            };
+
+                                            if (ctx.rls_residual_active) {
+                                                const allowed = if (ctx.cg_precheck == .allowed)
+                                                    true
+                                                else if (ctx.prepared_rls) |prep|
+                                                    ctx.engine.rls.evalPreparedList(prep, ctx.auth.?, r.path, r.payload, ctx.engine.membership)
+                                                else if (ctx.plan.collection_group != null)
+                                                    ctx.cg_rls_cache.eval(ctx.engine.rls, ctx.auth.?, r.path, r.payload, ctx.engine.membership)
+                                                else
+                                                    ctx.engine.rls.canList(r.path, ctx.auth.?, r.payload, ctx.engine.membership);
+                                                if (!allowed) {
+                                                    ctx.rls_filtered.* += 1;
+                                                    ctx.branch_rls_filtered.* += 1;
+                                                    if (ctx.branch_rls_filtered.* > ctx.eff_max_rls_filtered_per_branch) {
+                                                        ctx.early_outcome = .{ .err = .{
+                                                            .code = .query_too_expensive,
+                                                            .message = try ctx.allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                                        } };
+                                                    }
+                                                    return;
+                                                }
+                                                ctx.authorized_scanned.* += 1;
+                                                if (ctx.plan.used_unindexed_scan and ctx.budget.unindexed_scan_threshold > 0 and ctx.authorized_scanned.* > ctx.budget.unindexed_scan_threshold) {
+                                                    ctx.early_outcome = .{ .err = .{
+                                                        .code = .index_required,
+                                                        .suggested_index = if (ctx.plan.suggested_index) |si| try si.clone(ctx.allocator) else null,
+                                                        .message = try ctx.allocator.dupe(u8, "unindexed scan exceeded unindexed_scan_threshold"),
+                                                    } };
+                                                    return;
+                                                }
+                                                const is_lookahead = ctx.can_early_stop and ctx.candidates.items.len == ctx.eff_limit;
+                                                const scan_limit: usize = if (is_lookahead) ctx.eff_max_scan +| 1 else ctx.eff_max_scan;
+                                                if (ctx.authorized_scanned.* > scan_limit) {
+                                                    ctx.early_outcome = .{ .err = .{
+                                                        .code = .query_too_expensive,
+                                                        .message = try ctx.allocator.dupe(u8, "max_scan_records budget exceeded"),
+                                                    } };
+                                                    return;
+                                                }
+                                            }
+
+                                            if (!matchesAllFilters(r.payload, r.path, ctx.sr.branch_filters)) return;
+                                            if (ctx.plan.fulltext) |ftq| {
+                                                if (!try matchesFulltext(ctx.scratch, r.payload, ftq.field, ftq.match_mode, ctx.ft_query_tokens)) return;
+                                            }
+                                            if (ctx.needs_dedup) {
+                                                if (ctx.seen_paths.contains(r.path.bytes)) return;
+                                                const path_key = try ctx.allocator.dupe(u8, r.path.bytes);
+                                                errdefer ctx.allocator.free(path_key);
+                                                try ctx.seen_paths.put(ctx.allocator, path_key, {});
+                                            }
+                                            if (!ctx.eff_needs_sort or ctx.use_bounded_topk) {
+                                                if (ctx.page_cursor) |pc| {
+                                                    if (compareRecordToCursor(r.*, ctx.eff_sort_fields, pc) != .gt) return;
+                                                }
+                                            }
+                                            if (ctx.plan.count_only) {
+                                                if (ctx.page_cursor) |pc| {
+                                                    if (compareRecordToCursor(r.*, ctx.eff_sort_fields, pc) != .gt) return;
+                                                }
+                                                ctx.streamed_count.* += 1;
+                                                return;
+                                            }
+                                            if (ctx.can_early_stop and ctx.candidates.items.len == ctx.eff_limit) {
+                                                ctx.early_stop_has_more.* = true;
+                                                return;
+                                            }
+                                            if (ctx.use_bounded_topk) {
+                                                try admitTopKCandidate(ctx.allocator, ctx.candidates, r.*, ctx.eff_sort_fields, ctx.topk_cap);
+                                            } else {
+                                                const owned_rec = try r.clone(ctx.item_alloc);
+                                                errdefer if (ctx.result_arena_ptr == null) owned_rec.deinit(ctx.item_alloc);
+                                                try ctx.candidates.append(ctx.item_alloc, owned_rec);
+                                            }
+                                        }
+                                    };
+
+                                    var l2_ctx = BorrowedLoop2Ctx{
+                                        .allocator = allocator,
+                                        .engine = engine,
+                                        .plan = plan,
+                                        .sr = &sr,
+                                        .auth = auth,
+                                        .budget = budget,
+                                        .prepared_rls = if (prepared_rls) |*prep| prep else null,
+                                        .cg_rls_cache = &cg_rls_cache,
+                                        .cg_precheck = cg_precheck,
+                                        .rls_residual_active = rls_residual_active,
+                                        .can_early_stop = can_early_stop,
+                                        .eff_limit = eff_limit,
+                                        .eff_max_scan = eff_max_scan,
+                                        .eff_max_rls_filtered_per_branch = eff_max_rls_filtered_per_branch,
+                                        .eff_needs_sort = eff_needs_sort,
+                                        .use_bounded_topk = use_bounded_topk,
+                                        .topk_cap = topk_cap,
+                                        .eff_sort_fields = eff_sort_fields,
+                                        .page_cursor = page_cursor,
+                                        .needs_dedup = needs_dedup,
+                                        .seen_paths = &seen_paths,
+                                        .ft_query_tokens = ft_query_tokens,
+                                        .scratch = scratch,
+                                        .item_alloc = item_alloc,
+                                        .result_arena_ptr = result_arena_ptr,
+                                        .rls_filtered = &rls_filtered,
+                                        .branch_rls_filtered = &branch_rls_filtered,
+                                        .branch_non_visible_skipped = &branch_non_visible_skipped,
+                                        .authorized_scanned = &authorized_scanned,
+                                        .streamed_count = &streamed_count,
+                                        .early_stop_has_more = &early_stop_has_more,
+                                        .candidates = &candidates,
+                                    };
+                                    try engine.getRecordBorrowedWithCallback(
+                                        scratch,
+                                        plan.partition_id,
+                                        path,
+                                        snap.seq,
+                                        &l2_ctx,
+                                        BorrowedLoop2Ctx.onRecord,
+                                    );
+                                    if (l2_ctx.early_outcome) |out| return out;
+                                    if (early_stop_has_more) break;
+                                    continue;
+                                }
+                                const rec_opt = try engine.getEnvelopeDirectWithAllocator(item_alloc, plan.partition_id, path, snap.seq);
                                 if (rec_opt) |found| {
                                     rec = found;
                                 } else {
@@ -1514,14 +2116,43 @@ pub const Executor = struct {
                             if (!skip_non_visible and needs_dedup and seen_paths.contains(parsed.path.bytes)) {
                                 skip_non_visible = true;
                             }
-                            if (!skip_non_visible) {
-                                rec = try storage_codec.decodeRecordValueTrusted(
-                                    decode_alloc,
-                                    parsed.partition_id,
-                                    parsed.path,
-                                    kv.value,
-                                );
+                            if (!skip_non_visible and kv.value.len >= 17 and kv.value[16] == 1) {
+                                skip_non_visible = true;
                             }
+                            if (!skip_non_visible and rls_residual_active and plan.collection_group != null) {
+                                if (cg_rls_cache.staticDecisionForPath(engine.rls, auth.?, parsed.path, engine.membership)) |dec| {
+                                    cg_precheck = if (dec) .allowed else .denied;
+                                }
+                            }
+                            if (!skip_non_visible and cg_precheck != .denied) {
+                                row_direct = !(has_per_row_rls and cg_precheck != .allowed) and base_direct_to_result;
+                                rec = if (row_direct)
+                                    try storage_codec.decodeRecordValueTrusted(
+                                        item_alloc,
+                                        parsed.partition_id,
+                                        parsed.path,
+                                        kv.value,
+                                    )
+                                else
+                                    try storage_codec.decodeRecordValueBorrowed(
+                                        scratch,
+                                        parsed.partition_id,
+                                        parsed.path,
+                                        kv.value,
+                                    );
+                            }
+                        }
+
+                        if (cg_precheck == .denied) {
+                            rls_filtered += 1;
+                            branch_rls_filtered += 1;
+                            if (branch_rls_filtered > eff_max_rls_filtered_per_branch) {
+                                return .{ .err = .{
+                                    .code = .query_too_expensive,
+                                    .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                } };
+                            }
+                            continue;
                         }
 
                         if (skip_non_visible) {
@@ -1538,7 +2169,7 @@ pub const Executor = struct {
                         }
 
                         if (rec.deleted) {
-                            if (direct_to_result) arena_wasted_decodes += 1;
+                            if (row_direct) arena_wasted_decodes += 1;
                             if (rls_residual_active) {
                                 branch_non_visible_skipped += 1;
                                 if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
@@ -1554,14 +2185,16 @@ pub const Executor = struct {
                         // Mandatory residual RLS check BEFORE charging authorized_scanned, filters, deduplication, LIMIT, PageCursor, and count
                         // so unauthorized rows in this branch or sibling OR branches can never tip max_scan_records over the limit.
                         if (rls_residual_active) {
-                            const allowed = if (prepared_rls) |*prep|
+                            const allowed = if (cg_precheck == .allowed)
+                                true
+                            else if (prepared_rls) |*prep|
                                 engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
                             else if (plan.collection_group != null)
                                 cg_rls_cache.eval(engine.rls, auth.?, rec.path, rec.payload, engine.membership)
                             else
                                 engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
                             if (!allowed) {
-                                if (direct_to_result) arena_wasted_decodes += 1;
+                                if (row_direct) arena_wasted_decodes += 1;
                                 rls_filtered += 1;
                                 branch_rls_filtered += 1;
                                 if (branch_rls_filtered > eff_max_rls_filtered_per_branch) {
@@ -1591,13 +2224,13 @@ pub const Executor = struct {
                         }
 
                         if (!matchesAllFilters(rec.payload, rec.path, sr.branch_filters)) {
-                            if (direct_to_result) arena_wasted_decodes += 1;
+                            if (row_direct) arena_wasted_decodes += 1;
                             continue;
                         }
 
                         if (plan.fulltext) |ftq| {
                             if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) {
-                                if (direct_to_result) arena_wasted_decodes += 1;
+                                if (row_direct) arena_wasted_decodes += 1;
                                 continue;
                             }
                         }
@@ -1606,7 +2239,7 @@ pub const Executor = struct {
                         // so a record failing branch 1 can still match branch 2 of an OR query!
                         if (needs_dedup) {
                             if (seen_paths.contains(rec.path.bytes)) {
-                                if (direct_to_result) arena_wasted_decodes += 1;
+                                if (row_direct) arena_wasted_decodes += 1;
                                 continue;
                             }
                             const path_key = try allocator.dupe(u8, rec.path.bytes);
@@ -1617,7 +2250,7 @@ pub const Executor = struct {
                         if (!eff_needs_sort or use_bounded_topk) {
                             if (page_cursor) |pc| {
                                 if (compareRecordToCursor(rec, eff_sort_fields, pc) != .gt) {
-                                    if (direct_to_result) arena_wasted_decodes += 1;
+                                    if (row_direct) arena_wasted_decodes += 1;
                                     continue;
                                 }
                             }
@@ -1640,7 +2273,7 @@ pub const Executor = struct {
 
                         if (use_bounded_topk) {
                             try admitTopKCandidate(allocator, &candidates, rec, eff_sort_fields, topk_cap);
-                        } else if (direct_to_result) {
+                        } else if (row_direct) {
                             try candidates.append(item_alloc, rec);
                         } else {
                             const owned_rec = try rec.clone(item_alloc);
@@ -1686,13 +2319,7 @@ pub const Executor = struct {
 
         // In-memory sort + cursor skip if multi-range, array_contains with order_by, or collection_group path ASC
         if (eff_needs_sort and plan.vector == null) {
-            const SortCtx = struct {
-                ob: []const QueryOrderBy,
-                fn lessThan(ctx: @This(), a: RecordEnvelope, b: RecordEnvelope) bool {
-                    return compareRecords(a, b, ctx.ob) == .lt;
-                }
-            };
-            std.mem.sort(RecordEnvelope, candidates.items, SortCtx{ .ob = plan.order_by }, SortCtx.lessThan);
+            try sortRecordsPrecomputed(allocator, candidates.items, plan.order_by);
 
             if (!use_bounded_topk) {
                 if (page_cursor) |pc| {
@@ -1762,9 +2389,25 @@ pub const Executor = struct {
             }
         }
 
-        const items = try candidates.toOwnedSlice(item_alloc);
-        candidates_owned = false;
-        errdefer if (result_arena_ptr == null) {
+        var items: []RecordEnvelope = undefined;
+        const out_in_external_arena = (external_result_arena != null);
+        if (external_result_arena != null and result_arena_ptr == null) {
+            // Bounded top-k built candidates on `allocator`; transfer only the <= eff_limit winners
+            // into the caller-owned external arena so scatter-gather memory ownership stays uniform.
+            const ext_alloc = external_result_arena.?.allocator();
+            const out_slice = try ext_alloc.alloc(RecordEnvelope, candidates.items.len);
+            for (candidates.items, 0..) |r, i| {
+                out_slice[i] = try r.clone(ext_alloc);
+            }
+            for (candidates.items) |r| r.deinit(allocator);
+            candidates.deinit(allocator);
+            candidates_owned = false;
+            items = out_slice;
+        } else {
+            items = try candidates.toOwnedSlice(item_alloc);
+            candidates_owned = false;
+        }
+        errdefer if (result_arena_ptr == null and !out_in_external_arena) {
             for (items) |r| r.deinit(allocator);
             allocator.free(items);
         };
@@ -1776,6 +2419,7 @@ pub const Executor = struct {
             try allocator.dupe(u8, n)
         else
             null;
+        const owned_arena_out: ?*std.heap.ArenaAllocator = if (result_arena_owned) result_arena_ptr else null;
         result_arena_owned = false;
         vector_distances_owned = false;
 
@@ -1801,7 +2445,8 @@ pub const Executor = struct {
                 .unindexed_scan_warning = plan.used_unindexed_scan,
                 .authorized_scanned = authorized_scanned,
                 .distances = vector_distances,
-                .arena = result_arena_ptr,
+                .arena = owned_arena_out,
+                .external_arena = out_in_external_arena,
             },
         };
     }
@@ -1853,10 +2498,57 @@ pub const Executor = struct {
         const sort_by_distance = (gq.kind == .near and plan.order_by.len == 0);
 
         // NEVER reuse single-parent PreparedListPolicy for collectionGroup!
+        var cg_rls_cache = CgParentRlsCache{};
         const prepared_rls: ?security.RlsEngine.PreparedListPolicy = if (rls_residual_active and plan.collection_group == null)
             engine.rls.prepareListPolicy(plan.collection_path, auth.?, engine.membership)
         else
             null;
+
+        // Skip `seen_paths` dedup when all scan ranges are a single range OR belong to one
+        // logical branch of strictly disjoint Hilbert ranges over the same geo index (each doc
+        // emits at most 1 Hilbert index entry per geo index).
+        const needs_geo_dedup: bool = blk_gd: {
+            if (plan.scan_ranges.len <= 1) break :blk_gd false;
+            const br0 = plan.scan_ranges[0].logical_branch_id;
+            const idx0 = plan.scan_ranges[0].index_def orelse break :blk_gd true;
+            for (plan.scan_ranges[1..], 0..) |sr, i| {
+                if (sr.logical_branch_id != br0) break :blk_gd true;
+                const idx = sr.index_def orelse break :blk_gd true;
+                if (idx.id != idx0.id) break :blk_gd true;
+                const prev = plan.scan_ranges[i];
+                if (prev.end_key.len == 0 or std.mem.order(u8, prev.end_key, sr.start_key) == .gt) {
+                    break :blk_gd true;
+                }
+            }
+            break :blk_gd false;
+        };
+
+        // Precompute monotonic Haversine squared-sin threshold once per query so out-of-radius
+        // candidates fast-reject before `atan2`/`sqrt` while preserving exact radius semantics.
+        const NearPrecomp = struct {
+            lat: f64,
+            lng: f64,
+            radius: f64,
+            cos_q_lat: f64,
+            max_dlat_deg_safe: f64,
+            a_reject: f64,
+        };
+        const near_precomp: ?NearPrecomp = if (gq.kind == .near) blk_np: {
+            const gn = gq.near.?;
+            const rad = std.math.pi / 180.0;
+            const ang_dist = gn.radius_meters / partition.geo.earth_radius_meters;
+            const half_ang = ang_dist * 0.5;
+            const sin_half = if (half_ang >= std.math.pi * 0.5) 1.0 else @sin(half_ang);
+            const a_thresh = sin_half * sin_half;
+            break :blk_np .{
+                .lat = gn.lat,
+                .lng = gn.lng,
+                .radius = gn.radius_meters,
+                .cos_q_lat = @cos(gn.lat * rad),
+                .max_dlat_deg_safe = ang_dist * (180.0 / std.math.pi) + 1e-9,
+                .a_reject = a_thresh * (1.0 + 1e-12) + 1e-15,
+            };
+        } else null;
 
         var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
         defer {
@@ -1927,93 +2619,121 @@ pub const Executor = struct {
         var total_rls_filtered: usize = 0;
         var streamed_count: usize = 0;
 
-        for (plan.scan_ranges) |sr| {
-            var it = try engine.lsm.iterator(sr.start_key, sr.end_key, snap_seq);
+        var run_start: usize = 0;
+        while (run_start < plan.scan_ranges.len) {
+            // Group contiguous ascending Hilbert ranges sharing the same logical branch & geo index
+            // so ONE SnapshotIterator is reused across up to 32 Hilbert ranges via `reseek`.
+            var run_end: usize = run_start + 1;
+            if (plan.scan_ranges[run_start].index_def) |idx0| {
+                if (plan.scan_ranges[run_start].end_key.len > 0) {
+                    const br0 = plan.scan_ranges[run_start].logical_branch_id;
+                    while (run_end < plan.scan_ranges.len) : (run_end += 1) {
+                        const prev = plan.scan_ranges[run_end - 1];
+                        const cur = plan.scan_ranges[run_end];
+                        const cidx = cur.index_def orelse break;
+                        if (cur.logical_branch_id != br0 or cidx.id != idx0.id) break;
+                        if (cur.end_key.len == 0) break;
+                        if (std.mem.order(u8, cur.start_key, prev.start_key) == .lt) break;
+                        if (std.mem.order(u8, cur.end_key, prev.end_key) == .lt) break;
+                    }
+                }
+            }
+
+            const first_sr = plan.scan_ranges[run_start];
+            const last_sr = plan.scan_ranges[run_end - 1];
+            var it = try engine.lsm.iterator(first_sr.start_key, last_sr.end_key, snap_seq);
             defer it.deinit();
 
-            const br_rls_gop = try branch_rls_counts.getOrPut(allocator, sr.logical_branch_id);
-            if (!br_rls_gop.found_existing) br_rls_gop.value_ptr.* = 0;
-            const br_nv_gop = try branch_nonvis_counts.getOrPut(allocator, sr.logical_branch_id);
-            if (!br_nv_gop.found_existing) br_nv_gop.value_ptr.* = 0;
-
-            while (try it.next()) |kv| {
-                records_scanned += 1;
-                if (!rls_residual_active) {
-                    authorized_scanned += 1;
-                    if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and authorized_scanned > budget.unindexed_scan_threshold) {
-                        return .{ .err = .{
-                            .code = .index_required,
-                            .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
-                            .message = try allocator.dupe(u8, "unindexed geo scan exceeded unindexed_scan_threshold"),
-                        } };
-                    }
-                    if (authorized_scanned > eff_max_scan) {
-                        return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "max_scan_records budget exceeded") } };
+            for (plan.scan_ranges[run_start..run_end], 0..) |sr, offset| {
+                if (run_end - run_start > 1) {
+                    if (offset == 0) {
+                        try it.setEndKey(sr.end_key);
+                    } else {
+                        try it.reseek(sr.start_key, sr.end_key);
                     }
                 }
 
-                _ = scratch_arena.reset(.retain_capacity);
-                const scratch = scratch_arena.allocator();
+                const br_rls_gop = try branch_rls_counts.getOrPut(allocator, sr.logical_branch_id);
+                if (!br_rls_gop.found_existing) br_rls_gop.value_ptr.* = 0;
+                const br_nv_gop = try branch_nonvis_counts.getOrPut(allocator, sr.logical_branch_id);
+                if (!br_nv_gop.found_existing) br_nv_gop.value_ptr.* = 0;
 
-                var rec: RecordEnvelope = undefined;
-                var skip_nv = false;
-                if (sr.index_def) |idx_meta| {
-                    const idx_def = idx_meta.asDef();
-                    const view = try IndexManager.extractIndexKeyPathView(kv.key, &idx_def, scratch);
-                    const path = Path{ .bytes = view.path };
-                    if (plan.collection_group) |cg| {
-                        if (!matchesCollectionGroupPath(cg, engine.boundaries, path)) skip_nv = true;
-                    } else if (!path.hasPrefix(plan.collection_path) or path.eql(plan.collection_path)) {
-                        skip_nv = true;
-                    } else if (plan.shallow and path.depth() != base_depth + 1) {
-                        skip_nv = true;
-                    } else if (plan.depth) |md| {
-                        const d = path.depth();
-                        if (d < base_depth or (d - base_depth) > md) skip_nv = true;
+                while (try it.next()) |kv| {
+                    records_scanned += 1;
+                    if (!rls_residual_active) {
+                        authorized_scanned += 1;
+                        if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and authorized_scanned > budget.unindexed_scan_threshold) {
+                            return .{ .err = .{
+                                .code = .index_required,
+                                .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
+                                .message = try allocator.dupe(u8, "unindexed geo scan exceeded unindexed_scan_threshold"),
+                            } };
+                        }
+                        if (authorized_scanned > eff_max_scan) {
+                            return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "max_scan_records budget exceeded") } };
+                        }
                     }
-                    if (!skip_nv and seen_paths.contains(path.bytes)) skip_nv = true;
-                    if (!skip_nv) {
-                        if (try engine.getEnvelopeDirectWithAllocator(scratch, plan.partition_id, path, snap_seq)) |found| {
-                            rec = found;
-                        } else {
+
+                    _ = scratch_arena.reset(.retain_capacity);
+                    const scratch = scratch_arena.allocator();
+
+                    var rec: RecordEnvelope = undefined;
+                    var skip_nv = false;
+                    var cg_precheck: CgParentRlsCache.RlsPrecheck = .unknown;
+                    if (sr.index_def) |idx_meta| {
+                        const idx_def = idx_meta.asDef();
+                        const view = try IndexManager.extractIndexKeyPathView(kv.key, &idx_def, scratch);
+                        const path = Path{ .bytes = view.path };
+                        if (plan.collection_group) |cg| {
+                            if (!matchesCollectionGroupPath(cg, engine.boundaries, path)) skip_nv = true;
+                        } else if (!path.hasPrefix(plan.collection_path) or path.eql(plan.collection_path)) {
+                            skip_nv = true;
+                        } else if (plan.shallow and path.depth() != base_depth + 1) {
+                            skip_nv = true;
+                        } else if (plan.depth) |md| {
+                            const d = path.depth();
+                            if (d < base_depth or (d - base_depth) > md) skip_nv = true;
+                        }
+                        if (!skip_nv and needs_geo_dedup and seen_paths.contains(path.bytes)) skip_nv = true;
+                        if (!skip_nv and rls_residual_active and plan.collection_group != null) {
+                            if (cg_rls_cache.staticDecisionForPath(engine.rls, auth.?, path, engine.membership)) |dec| {
+                                cg_precheck = if (dec) .allowed else .denied;
+                            }
+                        }
+                        if (!skip_nv and cg_precheck != .denied) {
+                            if (try engine.getEnvelopeDirectWithAllocator(scratch, plan.partition_id, path, snap_seq)) |found| {
+                                rec = found;
+                            } else {
+                                skip_nv = true;
+                            }
+                        }
+                    } else {
+                        const parsed = try partition.partition_engine.decodeRecordKey(scratch, kv.key);
+                        if (plan.collection_group) |cg| {
+                            if (!matchesCollectionGroupPath(cg, engine.boundaries, parsed.path)) skip_nv = true;
+                        } else if (!parsed.path.hasPrefix(plan.collection_path) or parsed.path.eql(plan.collection_path)) {
+                            skip_nv = true;
+                        } else if (plan.shallow and parsed.path.depth() != base_depth + 1) {
+                            skip_nv = true;
+                        } else if (plan.depth) |md| {
+                            const d = parsed.path.depth();
+                            if (d < base_depth or (d - base_depth) > md) skip_nv = true;
+                        }
+                        if (!skip_nv and needs_geo_dedup and seen_paths.contains(parsed.path.bytes)) skip_nv = true;
+                        if (!skip_nv and kv.value.len >= 17 and kv.value[16] == 1) {
                             skip_nv = true;
                         }
-                    }
-                } else {
-                    const parsed = try partition.partition_engine.decodeRecordKey(scratch, kv.key);
-                    if (plan.collection_group) |cg| {
-                        if (!matchesCollectionGroupPath(cg, engine.boundaries, parsed.path)) skip_nv = true;
-                    } else if (!parsed.path.hasPrefix(plan.collection_path) or parsed.path.eql(plan.collection_path)) {
-                        skip_nv = true;
-                    } else if (plan.shallow and parsed.path.depth() != base_depth + 1) {
-                        skip_nv = true;
-                    } else if (plan.depth) |md| {
-                        const d = parsed.path.depth();
-                        if (d < base_depth or (d - base_depth) > md) skip_nv = true;
-                    }
-                    if (!skip_nv and seen_paths.contains(parsed.path.bytes)) skip_nv = true;
-                    if (!skip_nv) {
-                        rec = try storage_codec.decodeRecordValueTrusted(scratch, parsed.partition_id, parsed.path, kv.value);
-                    }
-                }
-
-                if (skip_nv or rec.deleted) {
-                    if (rls_residual_active) {
-                        br_nv_gop.value_ptr.* += 1;
-                        if (br_nv_gop.value_ptr.* > eff_max_rls_per_branch) {
-                            return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "rls filtered geo scan budget exceeded") } };
+                        if (!skip_nv and rls_residual_active and plan.collection_group != null) {
+                            if (cg_rls_cache.staticDecisionForPath(engine.rls, auth.?, parsed.path, engine.membership)) |dec| {
+                                cg_precheck = if (dec) .allowed else .denied;
+                            }
+                        }
+                        if (!skip_nv and cg_precheck != .denied) {
+                            rec = try storage_codec.decodeRecordValueTrusted(scratch, parsed.partition_id, parsed.path, kv.value);
                         }
                     }
-                    continue;
-                }
 
-                // STRICT RLS BEFORE FILTERS, HAVERSINE, TOP-K, AND LIMIT!
-                if (rls_residual_active) {
-                    const allowed = if (prepared_rls) |*prep|
-                        engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
-                    else
-                        engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
-                    if (!allowed) {
+                    if (cg_precheck == .denied) {
                         total_rls_filtered += 1;
                         br_rls_gop.value_ptr.* += 1;
                         if (br_rls_gop.value_ptr.* > eff_max_rls_per_branch or total_rls_filtered > eff_max_total_rls) {
@@ -2021,80 +2741,124 @@ pub const Executor = struct {
                         }
                         continue;
                     }
-                    authorized_scanned += 1;
-                    if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and authorized_scanned > budget.unindexed_scan_threshold) {
-                        return .{ .err = .{
-                            .code = .index_required,
-                            .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
-                            .message = try allocator.dupe(u8, "unindexed geo scan exceeded unindexed_scan_threshold"),
-                        } };
+
+                    if (skip_nv or rec.deleted) {
+                        if (rls_residual_active) {
+                            br_nv_gop.value_ptr.* += 1;
+                            if (br_nv_gop.value_ptr.* > eff_max_rls_per_branch) {
+                                return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "rls filtered geo scan budget exceeded") } };
+                            }
+                        }
+                        continue;
                     }
-                    if (authorized_scanned > eff_max_scan) {
-                        return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "max_scan_records budget exceeded") } };
+
+                    // STRICT RLS BEFORE FILTERS, HAVERSINE, TOP-K, AND LIMIT!
+                    if (rls_residual_active) {
+                        const allowed = if (cg_precheck == .allowed)
+                            true
+                        else if (prepared_rls) |*prep|
+                            engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
+                        else if (plan.collection_group != null)
+                            cg_rls_cache.eval(engine.rls, auth.?, rec.path, rec.payload, engine.membership)
+                        else
+                            engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
+                        if (!allowed) {
+                            total_rls_filtered += 1;
+                            br_rls_gop.value_ptr.* += 1;
+                            if (br_rls_gop.value_ptr.* > eff_max_rls_per_branch or total_rls_filtered > eff_max_total_rls) {
+                                return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "rls filtered geo scan budget exceeded") } };
+                            }
+                            continue;
+                        }
+                        authorized_scanned += 1;
+                        if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and authorized_scanned > budget.unindexed_scan_threshold) {
+                            return .{ .err = .{
+                                .code = .index_required,
+                                .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
+                                .message = try allocator.dupe(u8, "unindexed geo scan exceeded unindexed_scan_threshold"),
+                            } };
+                        }
+                        if (authorized_scanned > eff_max_scan) {
+                            return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "max_scan_records budget exceeded") } };
+                        }
                     }
-                }
 
-                if (!matchesAllFilters(rec.payload, rec.path, sr.branch_filters)) continue;
+                    if (!matchesAllFilters(rec.payload, rec.path, sr.branch_filters)) continue;
 
-                const gval = partition.index_manager.getFieldByName(rec.payload, gq.field);
-                const gpt = partition.geo.extractGeoPoint(gval) orelse continue;
-                var dist_f64: f64 = 0.0;
-                switch (gq.kind) {
-                    .within_box => {
-                        const gb = gq.box.?;
-                        if (!partition.geo.pointInGeoBox(gpt, .{ .min_lat = gb.min_lat, .min_lng = gb.min_lng, .max_lat = gb.max_lat, .max_lng = gb.max_lng })) continue;
-                    },
-                    .near => {
-                        const gn = gq.near.?;
-                        const d_m = partition.geo.haversineMeters(gn.lat, gn.lng, gpt.lat, gpt.lng);
-                        if (d_m > gn.radius_meters) continue;
-                        dist_f64 = d_m;
-                    },
-                }
+                    const gval = partition.index_manager.getFieldByName(rec.payload, gq.field);
+                    const gpt = partition.geo.extractGeoPoint(gval) orelse continue;
+                    var dist_f64: f64 = 0.0;
+                    switch (gq.kind) {
+                        .within_box => {
+                            const gb = gq.box.?;
+                            if (!partition.geo.pointInGeoBox(gpt, .{ .min_lat = gb.min_lat, .min_lng = gb.min_lng, .max_lat = gb.max_lat, .max_lng = gb.max_lng })) continue;
+                        },
+                        .near => {
+                            const np = near_precomp.?;
+                            if (@abs(gpt.lat - np.lat) > np.max_dlat_deg_safe) continue;
+                            const rad = std.math.pi / 180.0;
+                            const lat2 = gpt.lat * rad;
+                            const dlat = (gpt.lat - np.lat) * rad;
+                            const dlng = (gpt.lng - np.lng) * rad;
+                            const sin_dlat = @sin(dlat * 0.5);
+                            const sin_dlat_sq = sin_dlat * sin_dlat;
+                            if (sin_dlat_sq > np.a_reject) continue;
+                            const sin_dlng = @sin(dlng * 0.5);
+                            const a = sin_dlat_sq + np.cos_q_lat * @cos(lat2) * sin_dlng * sin_dlng;
+                            const a_clamped = @min(1.0, @max(0.0, a));
+                            if (a_clamped > np.a_reject) continue;
+                            const c = 2.0 * std.math.atan2(@sqrt(a_clamped), @sqrt(1.0 - a_clamped));
+                            const d_m = partition.geo.earth_radius_meters * c;
+                            if (d_m > np.radius) continue;
+                            dist_f64 = d_m;
+                        },
+                    }
 
-                if (seen_paths.contains(rec.path.bytes)) continue;
-                {
-                    const pk = try allocator.dupe(u8, rec.path.bytes);
-                    errdefer allocator.free(pk);
-                    try seen_paths.put(allocator, pk, {});
-                }
+                    if (needs_geo_dedup) {
+                        if (seen_paths.contains(rec.path.bytes)) continue;
+                        const pk = try allocator.dupe(u8, rec.path.bytes);
+                        errdefer allocator.free(pk);
+                        try seen_paths.put(allocator, pk, {});
+                    }
 
-                if (page_cursor) |pc| {
-                    const after_c = if (sort_by_distance) blk_dc: {
-                        if (pc.last_sort_tuple.len == 0) break :blk_dc std.mem.order(u8, rec.path.bytes, pc.last_path.bytes) == .gt;
-                        const c_dist: f64 = switch (pc.last_sort_tuple[0]) {
-                            .float64 => |fl| fl,
-                            .int64 => |iv| @floatFromInt(iv),
-                            else => break :blk_dc true,
-                        };
-                        if (dist_f64 > c_dist) break :blk_dc true;
-                        if (dist_f64 < c_dist) break :blk_dc false;
-                        break :blk_dc std.mem.order(u8, rec.path.bytes, pc.last_path.bytes) == .gt;
-                    } else compareRecordToCursor(rec, plan.order_by, pc) == .gt;
-                    if (!after_c) continue;
-                }
+                    if (page_cursor) |pc| {
+                        const after_c = if (sort_by_distance) blk_dc: {
+                            if (pc.last_sort_tuple.len == 0) break :blk_dc std.mem.order(u8, rec.path.bytes, pc.last_path.bytes) == .gt;
+                            const c_dist: f64 = switch (pc.last_sort_tuple[0]) {
+                                .float64 => |fl| fl,
+                                .int64 => |iv| @floatFromInt(iv),
+                                else => break :blk_dc true,
+                            };
+                            if (dist_f64 > c_dist) break :blk_dc true;
+                            if (dist_f64 < c_dist) break :blk_dc false;
+                            break :blk_dc std.mem.order(u8, rec.path.bytes, pc.last_path.bytes) == .gt;
+                        } else compareRecordToCursor(rec, plan.order_by, pc) == .gt;
+                        if (!after_c) continue;
+                    }
 
-                if (plan.count_only) {
-                    streamed_count += 1;
-                    continue;
-                }
+                    if (plan.count_only) {
+                        streamed_count += 1;
+                        continue;
+                    }
 
-                // Bounded Top-K max-heap (at most eff_limit + 1 cloned records in RAM)
-                if (matches.items.len < geo_topk_cap) {
-                    const owned_rec = try rec.clone(allocator);
-                    errdefer owned_rec.deinit(allocator);
-                    try matches.append(allocator, .{ .rec = owned_rec, .dist_f64 = dist_f64 });
-                    GeoCompare.siftUp(matches.items, matches.items.len - 1, sort_by_distance, plan.order_by);
-                } else if (geo_topk_cap > 0) {
-                    const cand_entry = GeoEntry{ .rec = rec, .dist_f64 = dist_f64 };
-                    if (GeoCompare.order(cand_entry, matches.items[0], sort_by_distance, plan.order_by) == .lt) {
+                    // Bounded Top-K max-heap (at most eff_limit + 1 cloned records in RAM)
+                    if (matches.items.len < geo_topk_cap) {
                         const owned_rec = try rec.clone(allocator);
-                        matches.items[0].rec.deinit(allocator);
-                        matches.items[0] = .{ .rec = owned_rec, .dist_f64 = dist_f64 };
-                        GeoCompare.siftDown(matches.items, 0, sort_by_distance, plan.order_by);
+                        errdefer owned_rec.deinit(allocator);
+                        try matches.append(allocator, .{ .rec = owned_rec, .dist_f64 = dist_f64 });
+                        GeoCompare.siftUp(matches.items, matches.items.len - 1, sort_by_distance, plan.order_by);
+                    } else if (geo_topk_cap > 0) {
+                        const cand_entry = GeoEntry{ .rec = rec, .dist_f64 = dist_f64 };
+                        if (GeoCompare.order(cand_entry, matches.items[0], sort_by_distance, plan.order_by) == .lt) {
+                            const owned_rec = try rec.clone(allocator);
+                            matches.items[0].rec.deinit(allocator);
+                            matches.items[0] = .{ .rec = owned_rec, .dist_f64 = dist_f64 };
+                            GeoCompare.siftDown(matches.items, 0, sort_by_distance, plan.order_by);
+                        }
                     }
                 }
             }
+            run_start = run_end;
         }
 
         const end_ns_count = engine.clock.nowNs();
@@ -2259,6 +3023,7 @@ pub const Executor = struct {
         auth: ?AuthContext,
         budget: CostBudget,
         start_ns: i64,
+        use_result_arena: bool,
     ) anyerror!QueryOutcome {
         const ftq = plan.fulltext.?;
         const eff_limit: usize = @min(plan.limit orelse budget.max_results, @min(budget.max_results, ast_mod.max_hybrid_k));
@@ -2284,6 +3049,20 @@ pub const Executor = struct {
             } };
         }
 
+        // Build optional once-per-query lookup table only when query has > 16 unique tokens
+        var q_token_map: std.StringHashMapUnmanaged(usize) = .empty;
+        defer q_token_map.deinit(allocator);
+        if (q_tokens.len > 16) {
+            try q_token_map.ensureTotalCapacity(allocator, @intCast(q_tokens.len));
+            for (q_tokens, 0..) |qt, ti| {
+                q_token_map.putAssumeCapacity(qt, ti);
+            }
+        }
+        const bm25_matcher = StreamingBm25Matcher.init(
+            q_tokens,
+            if (q_tokens.len > 16) &q_token_map else null,
+        );
+
         // Deterministic leg_k independent of page_cursor so Page 1 -> Page 2 ranking stays 100% stable!
         const leg_k_ft: usize = if (hyb.bm25_k > 0)
             @min(@as(usize, hyb.bm25_k), ast_mod.max_hybrid_k)
@@ -2296,6 +3075,9 @@ pub const Executor = struct {
 
         var scratch_arena = std.heap.ArenaAllocator.init(allocator);
         defer scratch_arena.deinit();
+        var leg_arena = std.heap.ArenaAllocator.init(allocator);
+        defer leg_arena.deinit();
+        const leg_alloc = leg_arena.allocator();
 
         var records_scanned: usize = 0;
         var authorized_scanned: usize = 0;
@@ -2328,24 +3110,23 @@ pub const Executor = struct {
             break :blk_ef false;
         };
         const ft_idx_is_field_fallback: bool = (ftq.field != null and ftq.field.?.len > 0 and !ft_idx_has_explicit_field);
+        const needs_live_bm25 = (strict_rls_bm25_idf or ft_idx_is_field_fallback or !use_ft_idx);
 
-        // --- Leg A: BM25 Fulltext (strict post-RLS) ---
+        // --- Leg A: BM25 Fulltext (strict post-RLS, late materialization — paths & TFs only) ---
         const FtAuthEntry = struct {
-            rec: ?RecordEnvelope,
+            path: []const u8,
             dl: u32,
-            q_tfs: []u32,
+            tfs_offset: usize,
             bm25_score: f32 = 0.0,
         };
         var ft_list: std.ArrayList(FtAuthEntry) = .empty;
-        defer {
-            for (ft_list.items) |e| {
-                if (e.rec) |r| r.deinit(allocator);
-                allocator.free(e.q_tfs);
-            }
-            ft_list.deinit(allocator);
-        }
+        defer ft_list.deinit(allocator);
+        var q_tfs_buf: std.ArrayList(u32) = .empty;
+        defer q_tfs_buf.deinit(allocator);
+        var tf_stack: [ast_mod.max_fulltext_query_tokens]u32 = undefined;
 
         if (q_tokens.len > 0) {
+            const tf_slice = tf_stack[0..q_tokens.len];
             if (use_ft_idx) {
                 const fi = @constCast(active_ft.?);
                 const index_field: ?[]const u8 = if (ft_idx_is_field_fallback) null else ftq.field;
@@ -2406,12 +3187,11 @@ pub const Executor = struct {
                         }
                         if (!matchesAnyBranch(rec.payload, rec.path, plan.scan_ranges)) continue;
 
-                        const live_stats = try extractLiveBm25QueryTfs(allocator, scratch, rec.payload, ftq.field, q_tokens, ft_mode);
-                        if (live_stats) |ls| {
-                            errdefer allocator.free(ls.q_tfs);
-                            const owned_rec = try rec.clone(allocator);
-                            errdefer owned_rec.deinit(allocator);
-                            try ft_list.append(allocator, .{ .rec = owned_rec, .dl = ls.dl, .q_tfs = ls.q_tfs });
+                        if (bm25_matcher.extractQueryTfs(rec.payload, ftq.field, ft_mode, tf_slice)) |dl| {
+                            const path_dup = try leg_alloc.dupe(u8, rec.path.bytes);
+                            const off = q_tfs_buf.items.len;
+                            try q_tfs_buf.appendSlice(allocator, tf_slice);
+                            try ft_list.append(allocator, .{ .path = path_dup, .dl = dl, .tfs_offset = off });
                         }
                     }
                 } else {
@@ -2474,12 +3254,9 @@ pub const Executor = struct {
                                 return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "max_scan_records budget exceeded") } };
                             }
                             if (!matchesAnyBranch(rec.payload, rec.path, plan.scan_ranges)) continue;
-                            const live_stats = try extractLiveBm25QueryTfs(allocator, scratch, rec.payload, ftq.field, q_tokens, ft_mode);
-                            if (live_stats) |ls| {
-                                errdefer allocator.free(ls.q_tfs);
-                                const owned_rec = try rec.clone(allocator);
-                                errdefer owned_rec.deinit(allocator);
-                                try ft_list.append(allocator, .{ .rec = owned_rec, .dl = ls.dl, .q_tfs = ls.q_tfs, .bm25_score = hit.score });
+                            if (bm25_matcher.extractQueryTfs(rec.payload, ftq.field, ft_mode, tf_slice)) |dl| {
+                                const path_dup = try leg_alloc.dupe(u8, rec.path.bytes);
+                                try ft_list.append(allocator, .{ .path = path_dup, .dl = dl, .tfs_offset = 0, .bm25_score = hit.score });
                             }
                         }
 
@@ -2534,32 +3311,63 @@ pub const Executor = struct {
                         return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "max_scan_records budget exceeded") } };
                     }
                     if (!matchesAnyBranch(rec.payload, rec.path, plan.scan_ranges)) continue;
-                    const live_stats = try extractLiveBm25QueryTfs(allocator, scratch, rec.payload, ftq.field, q_tokens, ft_mode);
-                    if (live_stats) |ls| {
-                        errdefer allocator.free(ls.q_tfs);
-                        const owned_rec = try rec.clone(allocator);
-                        errdefer owned_rec.deinit(allocator);
-                        try ft_list.append(allocator, .{ .rec = owned_rec, .dl = ls.dl, .q_tfs = ls.q_tfs });
+                    if (bm25_matcher.extractQueryTfs(rec.payload, ftq.field, ft_mode, tf_slice)) |dl| {
+                        const path_dup = try leg_alloc.dupe(u8, rec.path.bytes);
+                        const off = q_tfs_buf.items.len;
+                        try q_tfs_buf.appendSlice(allocator, tf_slice);
+                        try ft_list.append(allocator, .{ .path = path_dup, .dl = dl, .tfs_offset = off });
                     }
                 }
             }
 
-            // Compute strictly post-RLS / per-field-fallback / dev-unindexed BM25 scores from live TFs
-            if (ft_list.items.len > 0 and (strict_rls_bm25_idf or ft_idx_is_field_fallback or !use_ft_idx)) {
-                const q_dfs = try allocator.alloc(u64, q_tokens.len);
-                defer allocator.free(q_dfs);
+            // Compute strictly post-RLS / per-field-fallback / dev-unindexed BM25 scores using
+            // precomputed per-query-token IDF (zero `@log` calls inside the per-doc loop).
+            if (ft_list.items.len > 0 and needs_live_bm25) {
+                var q_dfs_stack: [ast_mod.max_fulltext_query_tokens]u64 = undefined;
+                var q_idfs_stack: [ast_mod.max_fulltext_query_tokens]f64 = undefined;
+                const q_dfs = q_dfs_stack[0..q_tokens.len];
+                const q_idfs = q_idfs_stack[0..q_tokens.len];
                 @memset(q_dfs, 0);
                 var total_dl: u64 = 0;
                 for (ft_list.items) |e| {
                     total_dl += e.dl;
-                    for (e.q_tfs, 0..) |tf, ti| {
+                    const doc_tfs = q_tfs_buf.items[e.tfs_offset .. e.tfs_offset + q_tokens.len];
+                    for (doc_tfs, 0..) |tf, ti| {
                         if (tf > 0) q_dfs[ti] += 1;
                     }
                 }
                 const n_auth: u64 = ft_list.items.len;
-                const avgdl_auth: f64 = @as(f64, @floatFromInt(total_dl)) / @as(f64, @floatFromInt(n_auth));
-                for (ft_list.items) |*e| {
-                    e.bm25_score = partition.fulltext.computeOkapiBm25(e.q_tfs, q_dfs, n_auth, avgdl_auth, e.dl, hyb.bm25_k1, hyb.bm25_b);
+                const n_f: f64 = @floatFromInt(n_auth);
+                const avgdl_auth: f64 = @as(f64, @floatFromInt(total_dl)) / n_f;
+                if (avgdl_auth > 0.0) {
+                    for (q_dfs, 0..) |df, ti| {
+                        if (df == 0) {
+                            q_idfs[ti] = 0.0;
+                        } else {
+                            const df_f: f64 = @floatFromInt(df);
+                            q_idfs[ti] = @log(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5));
+                        }
+                    }
+                    const k1_f: f64 = hyb.bm25_k1;
+                    const b_f: f64 = hyb.bm25_b;
+                    const k1_plus_1: f64 = k1_f + 1.0;
+                    const one_minus_b: f64 = 1.0 - b_f;
+                    for (ft_list.items) |*e| {
+                        if (e.dl == 0) {
+                            e.bm25_score = 0.0;
+                            continue;
+                        }
+                        const dl_f: f64 = @floatFromInt(e.dl);
+                        const denom_base = k1_f * (one_minus_b + b_f * (dl_f / avgdl_auth));
+                        var score: f64 = 0.0;
+                        const doc_tfs = q_tfs_buf.items[e.tfs_offset .. e.tfs_offset + q_tokens.len];
+                        for (doc_tfs, q_dfs, q_idfs) |tf, df, idf| {
+                            if (tf == 0 or df == 0) continue;
+                            const tf_f: f64 = @floatFromInt(tf);
+                            score += idf * ((tf_f * k1_plus_1) / (tf_f + denom_base));
+                        }
+                        e.bm25_score = @floatCast(score);
+                    }
                 }
             }
 
@@ -2567,30 +3375,21 @@ pub const Executor = struct {
             std.mem.sort(FtAuthEntry, ft_list.items, {}, struct {
                 fn lessThan(_: void, a: FtAuthEntry, b: FtAuthEntry) bool {
                     if (a.bm25_score != b.bm25_score) return a.bm25_score > b.bm25_score;
-                    return std.mem.order(u8, a.rec.?.path.bytes, b.rec.?.path.bytes) == .lt;
+                    return std.mem.order(u8, a.path, b.path) == .lt;
                 }
             }.lessThan);
             if (ft_list.items.len > leg_k_ft) {
-                for (ft_list.items[leg_k_ft..]) |e| {
-                    if (e.rec) |r| r.deinit(allocator);
-                    allocator.free(e.q_tfs);
-                }
                 ft_list.items.len = leg_k_ft;
             }
         }
 
-        // --- Leg B: Vector HNSW (strict post-RLS; skipped when bm25_only) ---
+        // --- Leg B: Vector HNSW (strict post-RLS, late materialization — paths & dist only; skipped when bm25_only) ---
         const VecAuthEntry = struct {
-            rec: ?RecordEnvelope,
+            path: []const u8,
             dist: f32,
         };
         var vec_list: std.ArrayList(VecAuthEntry) = .empty;
-        defer {
-            for (vec_list.items) |e| {
-                if (e.rec) |r| r.deinit(allocator);
-            }
-            vec_list.deinit(allocator);
-        }
+        defer vec_list.deinit(allocator);
 
         if (!hyb.bm25_only) {
             const vq = plan.vector.?;
@@ -2672,9 +3471,8 @@ pub const Executor = struct {
                         if (vq.max_distance) |md| {
                             if (live_dist > md) continue;
                         }
-                        const owned_rec = try rec.clone(allocator);
-                        errdefer owned_rec.deinit(allocator);
-                        try vec_list.append(allocator, .{ .rec = owned_rec, .dist = live_dist });
+                        const path_dup = try leg_alloc.dupe(u8, rec.path.bytes);
+                        try vec_list.append(allocator, .{ .path = path_dup, .dist = live_dist });
                     }
                     if (vec_list.items.len >= leg_k_vec or hits.len < fetch_k or fetch_k >= partition.vector_index.max_vector_k) break;
                     fetch_k = @min(fetch_k * 4, partition.vector_index.max_vector_k);
@@ -2730,9 +3528,8 @@ pub const Executor = struct {
                     if (vq.max_distance) |md| {
                         if (live_dist > md) continue;
                     }
-                    const owned_rec = try rec.clone(allocator);
-                    errdefer owned_rec.deinit(allocator);
-                    try vec_list.append(allocator, .{ .rec = owned_rec, .dist = live_dist });
+                    const path_dup = try leg_alloc.dupe(u8, rec.path.bytes);
+                    try vec_list.append(allocator, .{ .path = path_dup, .dist = live_dist });
                 }
             }
 
@@ -2740,22 +3537,18 @@ pub const Executor = struct {
             std.mem.sort(VecAuthEntry, vec_list.items, {}, struct {
                 fn lessThan(_: void, a: VecAuthEntry, b: VecAuthEntry) bool {
                     if (a.dist != b.dist) return a.dist < b.dist;
-                    return std.mem.order(u8, a.rec.?.path.bytes, b.rec.?.path.bytes) == .lt;
+                    return std.mem.order(u8, a.path, b.path) == .lt;
                 }
             }.lessThan);
             if (vec_list.items.len > leg_k_vec) {
-                for (vec_list.items[leg_k_vec..]) |e| {
-                    if (e.rec) |r| r.deinit(allocator);
-                }
                 vec_list.items.len = leg_k_vec;
             }
         }
 
-        // --- Post-RLS Dense Rank Assignment & Reciprocal Rank Fusion ---
-        // Move RecordEnvelope ownership directly from ft_list/vec_list into `fused` (zero redundant cloning,
-        // and pre-allocated capacity prevents any OOM double-free during fusion).
+        // --- Post-RLS Dense Rank Assignment & Reciprocal Rank Fusion (lightweight metadata only) ---
         const FusedItem = struct {
-            rec: RecordEnvelope,
+            path: []const u8,
+            rec: ?RecordEnvelope = null,
             rrf_score: f32,
             bm25_score: f32,
             /// Absent-distance sentinel for lexical-only hybrid hits is `NaN`: wire `distances` requires
@@ -2765,7 +3558,9 @@ pub const Executor = struct {
         };
         var fused: std.ArrayList(FusedItem) = .empty;
         defer {
-            for (fused.items) |fi| fi.rec.deinit(allocator);
+            for (fused.items) |fi| {
+                if (fi.rec) |r| r.deinit(allocator);
+            }
             fused.deinit(allocator);
         }
         var path_to_idx: std.StringHashMapUnmanaged(usize) = .empty;
@@ -2779,50 +3574,57 @@ pub const Executor = struct {
         const w_ft: f64 = hyb.bm25_weight;
         const w_vec: f64 = hyb.vector_weight;
 
-        for (ft_list.items, 0..) |*e, rank0| {
+        for (ft_list.items, 0..) |e, rank0| {
             const rank1: f64 = @floatFromInt(rank0 + 1);
             const rrf_contrib: f32 = @floatCast(w_ft / (rrf_k_f + rank1));
-            const rec = e.rec.?;
             const idx = fused.items.len;
             fused.appendAssumeCapacity(.{
-                .rec = rec,
+                .path = e.path,
                 .rrf_score = rrf_contrib,
                 .bm25_score = e.bm25_score,
                 .dist = std.math.nan(f32),
                 .has_dist = false,
             });
-            e.rec = null; // ownership transferred to `fused`
-            path_to_idx.putAssumeCapacity(fused.items[idx].rec.path.bytes, idx);
+            path_to_idx.putAssumeCapacity(e.path, idx);
         }
 
-        for (vec_list.items, 0..) |*e, rank0| {
+        for (vec_list.items, 0..) |e, rank0| {
             const rank1: f64 = @floatFromInt(rank0 + 1);
             const rrf_contrib: f32 = @floatCast(w_vec / (rrf_k_f + rank1));
-            const rec = e.rec.?;
-            if (path_to_idx.get(rec.path.bytes)) |idx| {
+            if (path_to_idx.get(e.path)) |idx| {
                 fused.items[idx].rrf_score += rrf_contrib;
                 fused.items[idx].dist = e.dist;
                 fused.items[idx].has_dist = true;
             } else {
                 const idx = fused.items.len;
                 fused.appendAssumeCapacity(.{
-                    .rec = rec,
+                    .path = e.path,
                     .rrf_score = rrf_contrib,
                     .bm25_score = 0.0,
                     .dist = e.dist,
                     .has_dist = true,
                 });
-                e.rec = null; // ownership transferred to `fused`
-                path_to_idx.putAssumeCapacity(fused.items[idx].rec.path.bytes, idx);
+                path_to_idx.putAssumeCapacity(e.path, idx);
             }
         }
 
         // Deterministic sort: (rrf_score DESC, path ASC) — or plan.order_by if explicitly supplied
         if (plan.order_by.len > 0) {
+            // Materialize fused candidates at pinned `snap_seq` only when explicit payload `order_by` is requested
+            var mat_write: usize = 0;
+            for (fused.items) |fi| {
+                if (try engine.getEnvelopeDirectWithAllocator(allocator, plan.partition_id, Path{ .bytes = fi.path }, snap_seq)) |found| {
+                    var copy = fi;
+                    copy.rec = found;
+                    fused.items[mat_write] = copy;
+                    mat_write += 1;
+                }
+            }
+            fused.items.len = mat_write;
             const ObCtx = struct {
                 ob: []const QueryOrderBy,
                 fn lessThan(ctx: @This(), a: FusedItem, b: FusedItem) bool {
-                    return compareRecords(a.rec, b.rec, ctx.ob) == .lt;
+                    return compareRecords(a.rec.?, b.rec.?, ctx.ob) == .lt;
                 }
             };
             std.mem.sort(FusedItem, fused.items, ObCtx{ .ob = plan.order_by }, ObCtx.lessThan);
@@ -2830,19 +3632,19 @@ pub const Executor = struct {
             std.mem.sort(FusedItem, fused.items, {}, struct {
                 fn lessThan(_: void, a: FusedItem, b: FusedItem) bool {
                     if (a.rrf_score != b.rrf_score) return a.rrf_score > b.rrf_score;
-                    return std.mem.order(u8, a.rec.path.bytes, b.rec.path.bytes) == .lt;
+                    return std.mem.order(u8, a.path, b.path) == .lt;
                 }
             }.lessThan);
         }
 
-        // Optional PageCursor skip on (rrf_score DESC, path ASC)
+        // Optional PageCursor skip on (rrf_score DESC, path ASC) or plan.order_by
         if (page_cursor) |pc| {
             var write_idx: usize = 0;
             for (fused.items) |fi| {
                 const after_cursor = if (plan.order_by.len > 0)
-                    compareRecordToCursor(fi.rec, plan.order_by, pc) == .gt
+                    compareRecordToCursor(fi.rec.?, plan.order_by, pc) == .gt
                 else blk_c: {
-                    if (pc.last_sort_tuple.len == 0) break :blk_c std.mem.order(u8, fi.rec.path.bytes, pc.last_path.bytes) == .gt;
+                    if (pc.last_sort_tuple.len == 0) break :blk_c std.mem.order(u8, fi.path, pc.last_path.bytes) == .gt;
                     const c_score: f64 = switch (pc.last_sort_tuple[0]) {
                         .float64 => |fl| fl,
                         .int64 => |iv| @floatFromInt(iv),
@@ -2851,13 +3653,13 @@ pub const Executor = struct {
                     const item_score: f64 = fi.rrf_score;
                     if (item_score < c_score) break :blk_c true;
                     if (item_score > c_score) break :blk_c false;
-                    break :blk_c std.mem.order(u8, fi.rec.path.bytes, pc.last_path.bytes) == .gt;
+                    break :blk_c std.mem.order(u8, fi.path, pc.last_path.bytes) == .gt;
                 };
                 if (after_cursor) {
                     fused.items[write_idx] = fi;
                     write_idx += 1;
-                } else {
-                    fi.rec.deinit(allocator);
+                } else if (fi.rec) |r| {
+                    r.deinit(allocator);
                 }
             }
             fused.items.len = write_idx;
@@ -2865,41 +3667,62 @@ pub const Executor = struct {
 
         const has_more = fused.items.len > eff_limit;
         if (fused.items.len > eff_limit) {
-            for (fused.items[eff_limit..]) |fi| fi.rec.deinit(allocator);
+            for (fused.items[eff_limit..]) |fi| {
+                if (fi.rec) |r| r.deinit(allocator);
+            }
             fused.items.len = eff_limit;
         }
 
-        var transferred = false;
-        const items = try allocator.alloc(RecordEnvelope, fused.items.len);
-        var items_initialized = false;
-        defer if (!transferred) {
-            if (items_initialized) {
-                for (items) |r| r.deinit(allocator);
-            }
-            allocator.free(items);
-        };
-        const scores_out = try allocator.alloc(f32, fused.items.len);
-        defer if (!transferred) allocator.free(scores_out);
-        const expose_bm25 = !strict_rls_bm25_idf;
-        const bm25_out: []f32 = if (expose_bm25 and fused.items.len > 0) try allocator.alloc(f32, fused.items.len) else &.{};
-        defer if (!transferred and bm25_out.len > 0) allocator.free(bm25_out);
-        const any_dist = !hyb.bm25_only and fused.items.len > 0;
-        const dists_out: []f32 = if (any_dist) try allocator.alloc(f32, fused.items.len) else &.{};
-        defer if (!transferred and dists_out.len > 0) allocator.free(dists_out);
-
-        for (fused.items, 0..) |fi, i| {
-            items[i] = fi.rec;
-            scores_out[i] = fi.rrf_score;
-            if (bm25_out.len > 0) bm25_out[i] = fi.bm25_score;
-            if (dists_out.len > 0) dists_out[i] = fi.dist;
+        // Late-materialize ONLY the final <= eff_limit winning records at the exact same `snap_seq`!
+        var result_arena_ptr: ?*std.heap.ArenaAllocator = null;
+        if (use_result_arena and plan.order_by.len == 0) {
+            const ptr = try allocator.create(std.heap.ArenaAllocator);
+            ptr.* = std.heap.ArenaAllocator.init(allocator);
+            result_arena_ptr = ptr;
         }
-        items_initialized = true;
-        fused.items.len = 0; // ownership transferred to `items`
+        var transferred = false;
+        defer if (!transferred) {
+            if (result_arena_ptr) |a| {
+                a.deinit();
+                allocator.destroy(a);
+            }
+        };
+        const item_alloc: Allocator = if (result_arena_ptr) |a| a.allocator() else allocator;
+
+        var items_list: std.ArrayList(RecordEnvelope) = .empty;
+        try items_list.ensureTotalCapacity(item_alloc, fused.items.len);
+        defer if (result_arena_ptr == null) {
+            for (items_list.items) |r| r.deinit(allocator);
+            items_list.deinit(allocator);
+        };
+        var scores_list: std.ArrayList(f32) = .empty;
+        try scores_list.ensureTotalCapacity(allocator, fused.items.len);
+        defer scores_list.deinit(allocator);
+        const expose_bm25 = !strict_rls_bm25_idf;
+        var bm25_list: std.ArrayList(f32) = .empty;
+        if (expose_bm25 and fused.items.len > 0) try bm25_list.ensureTotalCapacity(allocator, fused.items.len);
+        defer bm25_list.deinit(allocator);
+        const any_dist = !hyb.bm25_only and fused.items.len > 0;
+        var dists_list: std.ArrayList(f32) = .empty;
+        if (any_dist) try dists_list.ensureTotalCapacity(allocator, fused.items.len);
+        defer dists_list.deinit(allocator);
+
+        for (fused.items) |*fi| {
+            const mat_rec: RecordEnvelope = if (fi.rec) |r| blk_r: {
+                fi.rec = null; // ownership transferred to `items_list`
+                break :blk_r r;
+            } else (try engine.getEnvelopeDirectWithAllocator(item_alloc, plan.partition_id, Path{ .bytes = fi.path }, snap_seq)) orelse continue;
+
+            items_list.appendAssumeCapacity(mat_rec);
+            scores_list.appendAssumeCapacity(fi.rrf_score);
+            if (expose_bm25 and fused.items.len > 0) bm25_list.appendAssumeCapacity(fi.bm25_score);
+            if (any_dist) dists_list.appendAssumeCapacity(fi.dist);
+        }
 
         const included_refs = RefResolver.resolveIncludedRefs(
             allocator,
             engine,
-            items,
+            items_list.items,
             plan.include_refs,
             auth,
             snap_seq,
@@ -2913,20 +3736,20 @@ pub const Executor = struct {
         defer if (!transferred) {
             if (next_pc) |pc| pc.deinit(allocator);
         };
-        if (has_more and items.len > 0) {
+        if (has_more and items_list.items.len > 0) {
             if (plan.order_by.len > 0) {
-                next_pc = try buildPageCursor(allocator, cur_epoch, plan.query_hash, cur_sec_ver, cur_rev, plan.order_by, items[items.len - 1]);
+                next_pc = try buildPageCursor(allocator, cur_epoch, plan.query_hash, cur_sec_ver, cur_rev, plan.order_by, items_list.items[items_list.items.len - 1]);
             } else {
                 const tup = try allocator.alloc(Value, 1);
                 errdefer allocator.free(tup);
-                tup[0] = .{ .float64 = scores_out[items.len - 1] };
+                tup[0] = .{ .float64 = scores_list.items[items_list.items.len - 1] };
                 next_pc = .{
                     .database_epoch = cur_epoch,
                     .query_hash = plan.query_hash,
                     .security_version = cur_sec_ver,
                     .snapshot_revision = cur_rev,
                     .last_sort_tuple = tup,
-                    .last_path = try items[items.len - 1].path.clone(allocator),
+                    .last_path = try items_list.items[items_list.items.len - 1].path.clone(allocator),
                 };
             }
         }
@@ -2935,9 +3758,9 @@ pub const Executor = struct {
             var proj_stack: [ast_mod.max_query_projections][]const u8 = undefined;
             const unique_proj = try projection_mod.dedupSortProjectionFields(allocator, plan.projection, &proj_stack);
             defer unique_proj.deinit(allocator);
-            for (items) |*rec| {
-                const projected = try projection_mod.projectPayload(allocator, rec.payload, unique_proj.items);
-                rec.payload.deinit(allocator);
+            for (items_list.items) |*rec| {
+                const projected = try projection_mod.projectPayload(item_alloc, rec.payload, unique_proj.items);
+                if (result_arena_ptr == null) rec.payload.deinit(allocator);
                 rec.payload = projected;
             }
         }
@@ -2945,21 +3768,34 @@ pub const Executor = struct {
         const end_ns = engine.clock.nowNs();
         const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
         const idx_name_dup = if (plan.primary_index_name) |n| try allocator.dupe(u8, n) else null;
+        errdefer if (idx_name_dup) |n| allocator.free(n);
+
+        const items_owned: []RecordEnvelope = if (items_list.items.len > 0) try items_list.toOwnedSlice(item_alloc) else &.{};
+        errdefer if (result_arena_ptr == null and items_owned.len > 0) {
+            for (items_owned) |r| r.deinit(allocator);
+            allocator.free(items_owned);
+        };
+        const final_scores: []f32 = if (scores_list.items.len > 0) try scores_list.toOwnedSlice(allocator) else &.{};
+        errdefer if (final_scores.len > 0) allocator.free(final_scores);
+        const final_bm25: []f32 = if (bm25_list.items.len > 0) try bm25_list.toOwnedSlice(allocator) else &.{};
+        errdefer if (final_bm25.len > 0) allocator.free(final_bm25);
+        const final_dists: []f32 = if (dists_list.items.len > 0) try dists_list.toOwnedSlice(allocator) else &.{};
+        errdefer if (final_dists.len > 0) allocator.free(final_dists);
 
         transferred = true;
         return .{
             .ok = .{
-                .items = items,
-                .count = items.len,
+                .items = items_owned,
+                .count = items_owned.len,
                 .next_page_cursor = next_pc,
-                .snapshot_revision = if (auth != null and items.len == 0) 0 else cur_rev,
+                .snapshot_revision = if (auth != null and items_owned.len == 0) 0 else cur_rev,
                 .included_refs = included_refs,
                 .explain = .{
                     .plan_kind = .hybrid_rrf_scan,
                     .index_id = plan.primary_index_id,
                     .index_name = idx_name_dup,
                     .records_scanned = records_scanned,
-                    .results_returned = items.len,
+                    .results_returned = items_owned.len,
                     .rls_filtered = rls_filtered,
                     .elapsed_us = elapsed_us,
                     .estimated_cost = plan.estimated_cost,
@@ -2967,51 +3803,13 @@ pub const Executor = struct {
                 },
                 .authorized_scanned = authorized_scanned,
                 .unindexed_scan_warning = plan.used_unindexed_scan,
-                .distances = dists_out,
-                .scores = scores_out,
-                .bm25_scores = bm25_out,
-                .has_bm25_scores = expose_bm25 and bm25_out.len > 0,
+                .distances = final_dists,
+                .scores = final_scores,
+                .bm25_scores = final_bm25,
+                .has_bm25_scores = expose_bm25 and final_bm25.len > 0,
+                .arena = result_arena_ptr,
             },
         };
-    }
-
-    fn extractLiveBm25QueryTfs(
-        allocator: Allocator,
-        scratch: Allocator,
-        doc: Value,
-        field_opt: ?[]const u8,
-        q_tokens: []const []const u8,
-        mode: partition.fulltext.MatchMode,
-    ) Allocator.Error!?struct { dl: u32, q_tfs: []u32 } {
-        const target_val: Value = if (field_opt) |fld|
-            (if (fld.len > 0) partition.index_manager.getFieldByName(doc, fld) else doc)
-        else
-            doc;
-        if (target_val == .absent) return null;
-
-        var counts: std.StringHashMapUnmanaged(u32) = .empty;
-        var dl: u32 = 0;
-        try partition.fulltext.collectValueTokenCounts(scratch, target_val, &counts, &dl);
-        if (dl == 0) return null;
-
-        var matched_any = false;
-        const q_tfs = try allocator.alloc(u32, q_tokens.len);
-        errdefer allocator.free(q_tfs);
-        for (q_tokens, 0..) |qt, i| {
-            const tf = counts.get(qt) orelse 0;
-            q_tfs[i] = tf;
-            if (tf > 0) {
-                matched_any = true;
-            } else if (mode == .all_terms) {
-                allocator.free(q_tfs);
-                return null;
-            }
-        }
-        if (!matched_any) {
-            allocator.free(q_tfs);
-            return null;
-        }
-        return .{ .dl = dl, .q_tfs = q_tfs };
     }
 
     fn executeAggregatePlan(
@@ -3052,6 +3850,7 @@ pub const Executor = struct {
         }
 
         // NEVER reuse single-parent PreparedListPolicy for collectionGroup!
+        var cg_rls_cache = CgParentRlsCache{};
         const prepared_rls: ?security.RlsEngine.PreparedListPolicy = if (rls_residual_active and plan.collection_group == null)
             engine.rls.prepareListPolicy(plan.collection_path, auth.?, engine.membership)
         else
@@ -3114,6 +3913,312 @@ pub const Executor = struct {
         var key_buf: std.ArrayList(u8) = .empty;
         defer key_buf.deinit(allocator);
 
+        // Precompute field-lookup deduplication across `group_by` and `agg_spec.aggs` so e.g.
+        // `SUM(amount), AVG(amount), MIN(amount), MAX(amount)` looks up `"amount"` ONCE per row.
+        const AggFieldSource = union(enum) {
+            none,
+            group_by: u8,
+            prev_agg: u8,
+            lookup: []const u8,
+        };
+        var agg_field_sources: [ast_mod.max_agg_expressions]AggFieldSource = undefined;
+        for (agg_spec.aggs, 0..) |expr, ai| {
+            if (expr.field) |fld| {
+                var src: AggFieldSource = .{ .lookup = fld };
+                if (!std.mem.eql(u8, fld, "__path__")) {
+                    for (agg_spec.group_by, 0..) |gf, gi| {
+                        if (std.mem.eql(u8, gf, fld)) {
+                            src = .{ .group_by = @intCast(gi) };
+                            break;
+                        }
+                    }
+                }
+                if (src == .lookup) {
+                    for (agg_spec.aggs[0..ai], 0..) |prev_expr, aj| {
+                        if (prev_expr.field) |pfld| {
+                            if (std.mem.eql(u8, pfld, fld)) {
+                                src = .{ .prev_agg = @intCast(aj) };
+                                break;
+                            }
+                        }
+                    }
+                }
+                agg_field_sources[ai] = src;
+            } else {
+                agg_field_sources[ai] = .none;
+            }
+        }
+
+        const AggRowCtx = struct {
+            allocator: Allocator,
+            engine: *const PartitionEngine,
+            plan: *const PhysicalPlan,
+            agg_spec: agg_mod.OwnedAggregateSpec,
+            agg_field_sources: []const AggFieldSource,
+            auth: ?AuthContext,
+            budget: CostBudget,
+            prepared_rls: ?*const security.RlsEngine.PreparedListPolicy,
+            cg_rls_cache: *CgParentRlsCache,
+            rls_residual_active: bool,
+            needs_dedup: bool,
+            use_streaming: bool,
+            eff_max_scan: usize,
+            eff_max_rls_filtered: usize,
+            eff_max_total_rls: usize,
+            eff_max_groups: usize,
+            eff_max_mem: usize,
+            ft_query_tokens: []const []const u8,
+            seen_paths: *std.StringHashMapUnmanaged(void),
+            table: *agg_mod.AggTable,
+            stream_groups: *std.ArrayList(agg_mod.AggGroupResult),
+            cur_key_bytes: *?[]u8,
+            cur_key_vals: *?[]Value,
+            cur_accs: *?[]agg_mod.AggAccumulator,
+            stream_mem_bytes: *usize,
+            key_vals_stack: *[ast_mod.max_agg_group_by_fields]Value,
+            key_buf: *std.ArrayList(u8),
+            authorized_scanned: *usize,
+            rls_filtered: *usize,
+            total_authorized_rows: *usize,
+            // Per-row dynamic fields:
+            scratch: Allocator = undefined,
+            branch_filters: []const QueryFilter = &.{},
+            cg_precheck: CgParentRlsCache.RlsPrecheck = .unknown,
+            is_ft_fast_path: bool = false,
+            br_rls_ptr: *usize = undefined,
+            br_nv_ptr: *usize = undefined,
+            early_outcome: ?QueryOutcome = null,
+
+            fn onRecord(ctx: *@This(), rec_opt: ?*const RecordEnvelope) anyerror!void {
+                const rec = rec_opt orelse {
+                    if (ctx.rls_residual_active) {
+                        ctx.br_nv_ptr.* += 1;
+                        if (ctx.br_nv_ptr.* > ctx.eff_max_rls_filtered) {
+                            ctx.early_outcome = .{ .err = .{
+                                .code = .query_too_expensive,
+                                .message = try ctx.allocator.dupe(u8, "rls filtered aggregate scan budget exceeded"),
+                            } };
+                        }
+                    }
+                    return;
+                };
+
+                // STRICT ROW-LEVEL RLS BEFORE FILTERS, DEDUP, ACCUMULATION, OR TYPE/OVERFLOW CHECKS!
+                if (ctx.rls_residual_active) {
+                    const allowed = if (ctx.cg_precheck == .allowed)
+                        true
+                    else if (ctx.prepared_rls) |prep|
+                        ctx.engine.rls.evalPreparedList(prep, ctx.auth.?, rec.path, rec.payload, ctx.engine.membership)
+                    else if (!ctx.is_ft_fast_path and ctx.plan.collection_group != null)
+                        ctx.cg_rls_cache.eval(ctx.engine.rls, ctx.auth.?, rec.path, rec.payload, ctx.engine.membership)
+                    else
+                        ctx.engine.rls.canList(rec.path, ctx.auth.?, rec.payload, ctx.engine.membership);
+                    if (!allowed) {
+                        ctx.rls_filtered.* += 1;
+                        ctx.br_rls_ptr.* += 1;
+                        if (ctx.br_rls_ptr.* > ctx.eff_max_rls_filtered or ctx.rls_filtered.* > ctx.eff_max_total_rls) {
+                            ctx.early_outcome = .{ .err = .{
+                                .code = .query_too_expensive,
+                                .message = try ctx.allocator.dupe(u8, "rls filtered aggregate scan budget exceeded"),
+                            } };
+                        }
+                        return;
+                    }
+                    ctx.authorized_scanned.* += 1;
+                    if (!ctx.is_ft_fast_path and ctx.plan.used_unindexed_scan and ctx.budget.unindexed_scan_threshold > 0 and ctx.authorized_scanned.* > ctx.budget.unindexed_scan_threshold) {
+                        ctx.early_outcome = .{ .err = .{
+                            .code = .index_required,
+                            .suggested_index = if (ctx.plan.suggested_index) |si| try si.clone(ctx.allocator) else null,
+                            .message = try ctx.allocator.dupe(u8, "unindexed aggregate scan exceeded unindexed_scan_threshold"),
+                        } };
+                        return;
+                    }
+                    if (ctx.authorized_scanned.* > ctx.eff_max_scan) {
+                        ctx.early_outcome = .{ .err = .{
+                            .code = .query_too_expensive,
+                            .message = try ctx.allocator.dupe(u8, "max_agg_scan_records budget exceeded"),
+                        } };
+                        return;
+                    }
+                }
+
+                if (ctx.is_ft_fast_path) {
+                    if (!matchesAnyBranch(rec.payload, rec.path, ctx.plan.scan_ranges)) return;
+                    const ftq = ctx.plan.fulltext.?;
+                    if (!try matchesFulltext(ctx.scratch, rec.payload, ftq.field, ftq.match_mode, ctx.ft_query_tokens)) return;
+                } else {
+                    if (!matchesAllFilters(rec.payload, rec.path, ctx.branch_filters)) return;
+                    if (ctx.plan.geo) |gq| {
+                        const gval = partition.index_manager.getFieldByName(rec.payload, gq.field);
+                        const gpt = partition.geo.extractGeoPoint(gval) orelse return;
+                        switch (gq.kind) {
+                            .within_box => {
+                                const gb = gq.box.?;
+                                if (!partition.geo.pointInGeoBox(gpt, .{ .min_lat = gb.min_lat, .min_lng = gb.min_lng, .max_lat = gb.max_lat, .max_lng = gb.max_lng })) return;
+                            },
+                            .near => {
+                                const gn = gq.near.?;
+                                if (partition.geo.haversineMeters(gn.lat, gn.lng, gpt.lat, gpt.lng) > gn.radius_meters) return;
+                            },
+                        }
+                    }
+                    if (ctx.plan.fulltext) |ftq| {
+                        if (!try matchesFulltext(ctx.scratch, rec.payload, ftq.field, ftq.match_mode, ctx.ft_query_tokens)) return;
+                    }
+                    if (ctx.needs_dedup) {
+                        if (ctx.seen_paths.contains(rec.path.bytes)) return;
+                        const pk = try ctx.allocator.dupe(u8, rec.path.bytes);
+                        errdefer ctx.allocator.free(pk);
+                        try ctx.seen_paths.put(ctx.allocator, pk, {});
+                    }
+                }
+
+                ctx.total_authorized_rows.* += 1;
+
+                for (ctx.agg_spec.group_by, 0..) |gf, gi| {
+                    ctx.key_vals_stack[gi] = if (std.mem.eql(u8, gf, "__path__"))
+                        .{ .string = rec.path.bytes }
+                    else
+                        partition.index_manager.getFieldByName(rec.payload, gf);
+                }
+                const g_vals = ctx.key_vals_stack[0..ctx.agg_spec.group_by.len];
+
+                // Stack-buffered group key encoding (256 B) avoids per-row heap allocation;
+                // only duped by AggTable / streaming when inserting a NEW group.
+                var key_stack: [256]u8 = undefined;
+                var empty_fba = std.heap.FixedBufferAllocator.init(&.{});
+                var key_list = std.ArrayList(u8).initBuffer(&key_stack);
+                const encoded_key: []const u8 = blk_gk: {
+                    if (g_vals.len == 0) break :blk_gk "";
+                    if (agg_mod.encodeGroupKey(&key_list, empty_fba.allocator(), g_vals)) |_| {
+                        break :blk_gk key_list.items;
+                    } else |err| switch (err) {
+                        error.OutOfMemory => {
+                            ctx.key_buf.clearRetainingCapacity();
+                            try agg_mod.encodeGroupKey(ctx.key_buf, ctx.allocator, g_vals);
+                            break :blk_gk ctx.key_buf.items;
+                        },
+                        else => return err,
+                    }
+                };
+
+                // Extract each distinct aggregate field ONCE per row and reuse across specs (e.g. SUM + AVG).
+                var agg_vals_stack: [ast_mod.max_agg_expressions]Value = undefined;
+                for (ctx.agg_spec.aggs, 0..) |_, ai| {
+                    agg_vals_stack[ai] = switch (ctx.agg_field_sources[ai]) {
+                        .none => .null,
+                        .group_by => |gi| ctx.key_vals_stack[gi],
+                        .prev_agg => |aj| agg_vals_stack[aj],
+                        .lookup => |fld| partition.index_manager.getFieldByName(rec.payload, fld),
+                    };
+                }
+
+                if (ctx.use_streaming and !ctx.is_ft_fast_path) {
+                    const is_same_group = if (ctx.cur_key_bytes.*) |ck| std.mem.eql(u8, ck, encoded_key) else false;
+                    if (!is_same_group) {
+                        if (ctx.cur_accs.*) |accs| {
+                            const finalized = finalizeStreamingGroup(ctx.allocator, ctx.agg_spec, ctx.cur_key_vals.*.?, accs) catch |err| {
+                                ctx.early_outcome = try mapAggError(ctx.allocator, err);
+                                return;
+                            };
+                            errdefer finalized.deinit(ctx.allocator);
+                            try ctx.stream_groups.append(ctx.allocator, finalized);
+                            for (accs) |*a| a.deinit(ctx.allocator);
+                            ctx.allocator.free(accs);
+                            ctx.cur_accs.* = null;
+                            for (ctx.cur_key_vals.*.?) |v| v.deinit(ctx.allocator);
+                            ctx.allocator.free(ctx.cur_key_vals.*.?);
+                            ctx.cur_key_vals.* = null;
+                            ctx.allocator.free(ctx.cur_key_bytes.*.?);
+                            ctx.cur_key_bytes.* = null;
+                        }
+                        if (ctx.stream_groups.items.len >= ctx.eff_max_groups) {
+                            ctx.early_outcome = .{ .err = .{
+                                .code = .query_too_expensive,
+                                .message = try ctx.allocator.dupe(u8, "aggregate groups exceeded max_agg_groups"),
+                            } };
+                            return;
+                        }
+                        ctx.cur_key_bytes.* = try ctx.allocator.dupe(u8, encoded_key);
+                        const kvs = try ctx.allocator.alloc(Value, g_vals.len);
+                        var ki: usize = 0;
+                        var kvs_owned = true;
+                        defer if (kvs_owned) {
+                            for (kvs[0..ki]) |v| v.deinit(ctx.allocator);
+                            ctx.allocator.free(kvs);
+                        };
+                        for (g_vals, 0..) |gv, i| {
+                            kvs[i] = try gv.clone(ctx.allocator);
+                            ctx.stream_mem_bytes.* +|= agg_mod.estimateValueMemBytes(gv);
+                            ki += 1;
+                        }
+                        if (ctx.stream_mem_bytes.* > ctx.eff_max_mem) {
+                            ctx.early_outcome = .{ .err = .{
+                                .code = .query_too_expensive,
+                                .message = try ctx.allocator.dupe(u8, "aggregate memory exceeded max_agg_memory_bytes"),
+                            } };
+                            return;
+                        }
+                        ctx.cur_key_vals.* = kvs;
+                        kvs_owned = false;
+                        const accs = try ctx.allocator.alloc(agg_mod.AggAccumulator, ctx.agg_spec.aggs.len);
+                        for (accs) |*a| a.* = .{};
+                        ctx.cur_accs.* = accs;
+                    }
+                    for (ctx.agg_spec.aggs, 0..) |expr, ai| {
+                        ctx.cur_accs.*.?.ptr[ai].addValue(ctx.allocator, expr.op, expr.field != null, agg_vals_stack[ai], ctx.stream_mem_bytes, ctx.eff_max_mem) catch |err| {
+                            ctx.early_outcome = try mapAggError(ctx.allocator, err);
+                            return;
+                        };
+                    }
+                } else {
+                    const grp_state = ctx.table.getOrCreateGroup(ctx.allocator, encoded_key, g_vals, ctx.agg_spec.aggs.len) catch |err| {
+                        ctx.early_outcome = try mapAggError(ctx.allocator, err);
+                        return;
+                    };
+                    for (ctx.agg_spec.aggs, 0..) |expr, ai| {
+                        grp_state.accs[ai].addValue(ctx.allocator, expr.op, expr.field != null, agg_vals_stack[ai], &ctx.table.agg_bytes, ctx.eff_max_mem) catch |err| {
+                            ctx.early_outcome = try mapAggError(ctx.allocator, err);
+                            return;
+                        };
+                    }
+                }
+            }
+        };
+
+        var agg_row_ctx = AggRowCtx{
+            .allocator = allocator,
+            .engine = engine,
+            .plan = plan,
+            .agg_spec = agg_spec,
+            .agg_field_sources = agg_field_sources[0..agg_spec.aggs.len],
+            .auth = auth,
+            .budget = budget,
+            .prepared_rls = if (prepared_rls) |*prep| prep else null,
+            .cg_rls_cache = &cg_rls_cache,
+            .rls_residual_active = rls_residual_active,
+            .needs_dedup = needs_dedup,
+            .use_streaming = use_streaming,
+            .eff_max_scan = eff_max_scan,
+            .eff_max_rls_filtered = eff_max_rls_filtered,
+            .eff_max_total_rls = eff_max_total_rls,
+            .eff_max_groups = eff_max_groups,
+            .eff_max_mem = eff_max_mem,
+            .ft_query_tokens = ft_query_tokens,
+            .seen_paths = &seen_paths,
+            .table = &table,
+            .stream_groups = &stream_groups,
+            .cur_key_bytes = &cur_key_bytes,
+            .cur_key_vals = &cur_key_vals,
+            .cur_accs = &cur_accs,
+            .stream_mem_bytes = &stream_mem_bytes,
+            .key_vals_stack = &key_vals_stack,
+            .key_buf = &key_buf,
+            .authorized_scanned = &authorized_scanned,
+            .rls_filtered = &rls_filtered,
+            .total_authorized_rows = &total_authorized_rows,
+        };
+
         // Fast path: when fulltext + aggregate has a READY fulltext index (and no geo),
         // fetch bounded candidate paths from FulltextIndex instead of scanning the entire collection.
         var used_ft_agg_index = false;
@@ -3158,6 +4263,10 @@ pub const Executor = struct {
                         used_ft_agg_index = true;
                         var branch_rls_filtered: usize = 0;
                         var branch_non_visible_skipped: usize = 0;
+                        agg_row_ctx.is_ft_fast_path = true;
+                        agg_row_ctx.cg_precheck = .unknown;
+                        agg_row_ctx.br_rls_ptr = &branch_rls_filtered;
+                        agg_row_ctx.br_nv_ptr = &branch_non_visible_skipped;
                         for (ft_cands) |cand_path_bytes| {
                             records_scanned += 1;
                             if (!rls_residual_active) {
@@ -3179,17 +4288,7 @@ pub const Executor = struct {
                                 const d = cand_path.depth();
                                 if (d < base_depth or (d - base_depth) > md) skip_non_visible = true;
                             }
-                            _ = scratch_arena.reset(.retain_capacity);
-                            const scratch = scratch_arena.allocator();
-                            var rec: RecordEnvelope = undefined;
-                            if (!skip_non_visible) {
-                                if (try engine.getEnvelopeDirectWithAllocator(scratch, plan.partition_id, cand_path, snap_seq)) |found| {
-                                    rec = found;
-                                } else {
-                                    skip_non_visible = true;
-                                }
-                            }
-                            if (skip_non_visible or rec.deleted) {
+                            if (skip_non_visible) {
                                 if (rls_residual_active) {
                                     branch_non_visible_skipped += 1;
                                     if (branch_non_visible_skipped > eff_max_rls_filtered) {
@@ -3201,56 +4300,17 @@ pub const Executor = struct {
                                 }
                                 continue;
                             }
-                            if (rls_residual_active) {
-                                const allowed = if (prepared_rls) |*prep|
-                                    engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
-                                else
-                                    engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
-                                if (!allowed) {
-                                    rls_filtered += 1;
-                                    branch_rls_filtered += 1;
-                                    if (branch_rls_filtered > eff_max_rls_filtered or rls_filtered > eff_max_total_rls) {
-                                        return .{ .err = .{
-                                            .code = .query_too_expensive,
-                                            .message = try allocator.dupe(u8, "rls filtered aggregate scan budget exceeded"),
-                                        } };
-                                    }
-                                    continue;
-                                }
-                                authorized_scanned += 1;
-                                if (authorized_scanned > eff_max_scan) {
-                                    return .{ .err = .{
-                                        .code = .query_too_expensive,
-                                        .message = try allocator.dupe(u8, "max_agg_scan_records budget exceeded"),
-                                    } };
-                                }
-                            }
-                            if (!matchesAnyBranch(rec.payload, rec.path, plan.scan_ranges)) continue;
-                            if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) continue;
-
-                            total_authorized_rows += 1;
-                            for (agg_spec.group_by, 0..) |gf, gi| {
-                                key_vals_stack[gi] = if (std.mem.eql(u8, gf, "__path__"))
-                                    .{ .string = rec.path.bytes }
-                                else
-                                    partition.index_manager.getFieldByName(rec.payload, gf);
-                            }
-                            const g_vals = key_vals_stack[0..agg_spec.group_by.len];
-                            key_buf.clearRetainingCapacity();
-                            try agg_mod.encodeGroupKey(&key_buf, allocator, g_vals);
-
-                            const grp_state = table.getOrCreateGroup(allocator, key_buf.items, g_vals, agg_spec.aggs.len) catch |err| {
-                                return mapAggError(allocator, err);
-                            };
-                            for (agg_spec.aggs, 0..) |expr, ai| {
-                                const fv: Value = if (expr.field) |fld|
-                                    partition.index_manager.getFieldByName(rec.payload, fld)
-                                else
-                                    .null;
-                                grp_state.accs[ai].addValue(allocator, expr.op, expr.field != null, fv, &table.agg_bytes, eff_max_mem) catch |err| {
-                                    return mapAggError(allocator, err);
-                                };
-                            }
+                            _ = scratch_arena.reset(.retain_capacity);
+                            agg_row_ctx.scratch = scratch_arena.allocator();
+                            try engine.getRecordBorrowedWithCallback(
+                                agg_row_ctx.scratch,
+                                plan.partition_id,
+                                cand_path,
+                                snap_seq,
+                                &agg_row_ctx,
+                                AggRowCtx.onRecord,
+                            );
+                            if (agg_row_ctx.early_outcome) |out| return out;
                         }
                     }
                 }
@@ -3258,6 +4318,7 @@ pub const Executor = struct {
         }
 
         if (!used_ft_agg_index) {
+            agg_row_ctx.is_ft_fast_path = false;
             for (plan.scan_ranges) |sr| {
                 var it = try engine.lsm.iterator(sr.start_key, sr.end_key, snap_seq);
                 defer it.deinit();
@@ -3266,6 +4327,10 @@ pub const Executor = struct {
                 if (!br_rls_gop.found_existing) br_rls_gop.value_ptr.* = 0;
                 const br_nv_gop = try branch_nonvis_counts.getOrPut(allocator, sr.logical_branch_id);
                 if (!br_nv_gop.found_existing) br_nv_gop.value_ptr.* = 0;
+
+                agg_row_ctx.branch_filters = sr.branch_filters;
+                agg_row_ctx.br_rls_ptr = br_rls_gop.value_ptr;
+                agg_row_ctx.br_nv_ptr = br_nv_gop.value_ptr;
 
                 while (try it.next()) |kv| {
                     records_scanned += 1;
@@ -3288,9 +4353,10 @@ pub const Executor = struct {
 
                     _ = scratch_arena.reset(.retain_capacity);
                     const scratch = scratch_arena.allocator();
+                    agg_row_ctx.scratch = scratch;
 
-                    var rec: RecordEnvelope = undefined;
                     var skip_non_visible = false;
+                    var cg_precheck: CgParentRlsCache.RlsPrecheck = .unknown;
                     if (sr.index_def) |idx_meta| {
                         const idx_def = idx_meta.asDef();
                         const view = try IndexManager.extractIndexKeyPathView(kv.key, &idx_def, scratch);
@@ -3308,13 +4374,44 @@ pub const Executor = struct {
                         if (!skip_non_visible and needs_dedup and seen_paths.contains(path.bytes)) {
                             skip_non_visible = true;
                         }
-                        if (!skip_non_visible) {
-                            if (try engine.getEnvelopeDirectWithAllocator(scratch, plan.partition_id, path, snap_seq)) |found| {
-                                rec = found;
-                            } else {
-                                skip_non_visible = true;
+                        if (!skip_non_visible and rls_residual_active and plan.collection_group != null) {
+                            if (cg_rls_cache.staticDecisionForPath(engine.rls, auth.?, path, engine.membership)) |dec| {
+                                cg_precheck = if (dec) .allowed else .denied;
                             }
                         }
+                        if (cg_precheck == .denied) {
+                            rls_filtered += 1;
+                            br_rls_gop.value_ptr.* += 1;
+                            if (br_rls_gop.value_ptr.* > eff_max_rls_filtered or rls_filtered > eff_max_total_rls) {
+                                return .{ .err = .{
+                                    .code = .query_too_expensive,
+                                    .message = try allocator.dupe(u8, "rls filtered aggregate scan budget exceeded"),
+                                } };
+                            }
+                            continue;
+                        }
+                        if (skip_non_visible) {
+                            if (rls_residual_active) {
+                                br_nv_gop.value_ptr.* += 1;
+                                if (br_nv_gop.value_ptr.* > eff_max_rls_filtered) {
+                                    return .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try allocator.dupe(u8, "rls filtered aggregate scan budget exceeded"),
+                                    } };
+                                }
+                            }
+                            continue;
+                        }
+                        agg_row_ctx.cg_precheck = cg_precheck;
+                        try engine.getRecordBorrowedWithCallback(
+                            scratch,
+                            plan.partition_id,
+                            path,
+                            snap_seq,
+                            &agg_row_ctx,
+                            AggRowCtx.onRecord,
+                        );
+                        if (agg_row_ctx.early_outcome) |out| return out;
                     } else {
                         const parsed = try partition.partition_engine.decodeRecordKey(scratch, kv.key);
                         if (plan.collection_group) |cg| {
@@ -3330,31 +4427,15 @@ pub const Executor = struct {
                         if (!skip_non_visible and needs_dedup and seen_paths.contains(parsed.path.bytes)) {
                             skip_non_visible = true;
                         }
-                        if (!skip_non_visible) {
-                            rec = try storage_codec.decodeRecordValueTrusted(scratch, parsed.partition_id, parsed.path, kv.value);
+                        if (!skip_non_visible and kv.value.len >= 17 and kv.value[16] == 1) {
+                            skip_non_visible = true;
                         }
-                    }
-
-                    if (skip_non_visible or rec.deleted) {
-                        if (rls_residual_active) {
-                            br_nv_gop.value_ptr.* += 1;
-                            if (br_nv_gop.value_ptr.* > eff_max_rls_filtered) {
-                                return .{ .err = .{
-                                    .code = .query_too_expensive,
-                                    .message = try allocator.dupe(u8, "rls filtered aggregate scan budget exceeded"),
-                                } };
+                        if (!skip_non_visible and rls_residual_active and plan.collection_group != null) {
+                            if (cg_rls_cache.staticDecisionForPath(engine.rls, auth.?, parsed.path, engine.membership)) |dec| {
+                                cg_precheck = if (dec) .allowed else .denied;
                             }
                         }
-                        continue;
-                    }
-
-                    // STRICT ROW-LEVEL RLS BEFORE FILTERS, DEDUP, ACCUMULATION, OR TYPE/OVERFLOW CHECKS!
-                    if (rls_residual_active) {
-                        const allowed = if (prepared_rls) |*prep|
-                            engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
-                        else
-                            engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
-                        if (!allowed) {
+                        if (cg_precheck == .denied) {
                             rls_filtered += 1;
                             br_rls_gop.value_ptr.* += 1;
                             if (br_rls_gop.value_ptr.* > eff_max_rls_filtered or rls_filtered > eff_max_total_rls) {
@@ -3365,129 +4446,22 @@ pub const Executor = struct {
                             }
                             continue;
                         }
-                        authorized_scanned += 1;
-                        if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and authorized_scanned > budget.unindexed_scan_threshold) {
-                            return .{ .err = .{
-                                .code = .index_required,
-                                .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
-                                .message = try allocator.dupe(u8, "unindexed aggregate scan exceeded unindexed_scan_threshold"),
-                            } };
-                        }
-                        if (authorized_scanned > eff_max_scan) {
-                            return .{ .err = .{
-                                .code = .query_too_expensive,
-                                .message = try allocator.dupe(u8, "max_agg_scan_records budget exceeded"),
-                            } };
-                        }
-                    }
-
-                    if (!matchesAllFilters(rec.payload, rec.path, sr.branch_filters)) continue;
-                    if (plan.geo) |gq| {
-                        const gval = partition.index_manager.getFieldByName(rec.payload, gq.field);
-                        const gpt = partition.geo.extractGeoPoint(gval) orelse continue;
-                        switch (gq.kind) {
-                            .within_box => {
-                                const gb = gq.box.?;
-                                if (!partition.geo.pointInGeoBox(gpt, .{ .min_lat = gb.min_lat, .min_lng = gb.min_lng, .max_lat = gb.max_lat, .max_lng = gb.max_lng })) continue;
-                            },
-                            .near => {
-                                const gn = gq.near.?;
-                                if (partition.geo.haversineMeters(gn.lat, gn.lng, gpt.lat, gpt.lng) > gn.radius_meters) continue;
-                            },
-                        }
-                    }
-                    if (plan.fulltext) |ftq| {
-                        if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) continue;
-                    }
-
-                    if (needs_dedup) {
-                        if (seen_paths.contains(rec.path.bytes)) continue;
-                        const pk = try allocator.dupe(u8, rec.path.bytes);
-                        errdefer allocator.free(pk);
-                        try seen_paths.put(allocator, pk, {});
-                    }
-
-                    total_authorized_rows += 1;
-
-                    for (agg_spec.group_by, 0..) |gf, gi| {
-                        key_vals_stack[gi] = if (std.mem.eql(u8, gf, "__path__"))
-                            .{ .string = rec.path.bytes }
-                        else
-                            partition.index_manager.getFieldByName(rec.payload, gf);
-                    }
-                    const g_vals = key_vals_stack[0..agg_spec.group_by.len];
-                    key_buf.clearRetainingCapacity();
-                    try agg_mod.encodeGroupKey(&key_buf, allocator, g_vals);
-
-                    if (use_streaming) {
-                        const is_same_group = if (cur_key_bytes) |ck| std.mem.eql(u8, ck, key_buf.items) else false;
-                        if (!is_same_group) {
-                            if (cur_accs) |accs| {
-                                const finalized = finalizeStreamingGroup(allocator, agg_spec, cur_key_vals.?, accs) catch |err| return mapAggError(allocator, err);
-                                errdefer finalized.deinit(allocator);
-                                try stream_groups.append(allocator, finalized);
-                                for (accs) |*a| a.deinit(allocator);
-                                allocator.free(accs);
-                                cur_accs = null;
-                                for (cur_key_vals.?) |v| v.deinit(allocator);
-                                allocator.free(cur_key_vals.?);
-                                cur_key_vals = null;
-                                allocator.free(cur_key_bytes.?);
-                                cur_key_bytes = null;
+                        if (skip_non_visible) {
+                            if (rls_residual_active) {
+                                br_nv_gop.value_ptr.* += 1;
+                                if (br_nv_gop.value_ptr.* > eff_max_rls_filtered) {
+                                    return .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try allocator.dupe(u8, "rls filtered aggregate scan budget exceeded"),
+                                    } };
+                                }
                             }
-                            if (stream_groups.items.len >= eff_max_groups) {
-                                return .{ .err = .{
-                                    .code = .query_too_expensive,
-                                    .message = try allocator.dupe(u8, "aggregate groups exceeded max_agg_groups"),
-                                } };
-                            }
-                            cur_key_bytes = try allocator.dupe(u8, key_buf.items);
-                            const kvs = try allocator.alloc(Value, g_vals.len);
-                            var ki: usize = 0;
-                            var kvs_owned = true;
-                            defer if (kvs_owned) {
-                                for (kvs[0..ki]) |v| v.deinit(allocator);
-                                allocator.free(kvs);
-                            };
-                            for (g_vals, 0..) |gv, i| {
-                                kvs[i] = try gv.clone(allocator);
-                                stream_mem_bytes +|= agg_mod.estimateValueMemBytes(gv);
-                                ki += 1;
-                            }
-                            if (stream_mem_bytes > eff_max_mem) {
-                                return .{ .err = .{
-                                    .code = .query_too_expensive,
-                                    .message = try allocator.dupe(u8, "aggregate memory exceeded max_agg_memory_bytes"),
-                                } };
-                            }
-                            cur_key_vals = kvs;
-                            kvs_owned = false;
-                            const accs = try allocator.alloc(agg_mod.AggAccumulator, agg_spec.aggs.len);
-                            for (accs) |*a| a.* = .{};
-                            cur_accs = accs;
+                            continue;
                         }
-                        for (agg_spec.aggs, 0..) |expr, ai| {
-                            const fv: Value = if (expr.field) |fld|
-                                partition.index_manager.getFieldByName(rec.payload, fld)
-                            else
-                                .null;
-                            cur_accs.?[ai].addValue(allocator, expr.op, expr.field != null, fv, &stream_mem_bytes, eff_max_mem) catch |err| {
-                                return mapAggError(allocator, err);
-                            };
-                        }
-                    } else {
-                        const grp_state = table.getOrCreateGroup(allocator, key_buf.items, g_vals, agg_spec.aggs.len) catch |err| {
-                            return mapAggError(allocator, err);
-                        };
-                        for (agg_spec.aggs, 0..) |expr, ai| {
-                            const fv: Value = if (expr.field) |fld|
-                                partition.index_manager.getFieldByName(rec.payload, fld)
-                            else
-                                .null;
-                            grp_state.accs[ai].addValue(allocator, expr.op, expr.field != null, fv, &table.agg_bytes, eff_max_mem) catch |err| {
-                                return mapAggError(allocator, err);
-                            };
-                        }
+                        const rec = try storage_codec.decodeRecordValueBorrowed(scratch, parsed.partition_id, parsed.path, kv.value);
+                        agg_row_ctx.cg_precheck = cg_precheck;
+                        try AggRowCtx.onRecord(&agg_row_ctx, if (rec.deleted) null else &rec);
+                        if (agg_row_ctx.early_outcome) |out| return out;
                     }
                 }
             }
@@ -3781,67 +4755,90 @@ fn matchesFulltext(
     match_mode: ast_mod.FulltextMatchMode,
     q_tokens: []const []const u8,
 ) Allocator.Error!bool {
+    _ = allocator;
     if (q_tokens.len == 0) return false;
-
-    const target_val: Value = if (field) |fld| blk: {
-        if (fld.len == 0) break :blk doc;
-        break :blk partition.index_manager.getFieldByName(doc, fld);
-    } else doc;
-    if (target_val == .absent) return false;
-
-    var doc_set: std.StringHashMapUnmanaged(void) = .empty;
-    defer {
-        var kit = doc_set.keyIterator();
-        while (kit.next()) |k| allocator.free(k.*);
-        doc_set.deinit(allocator);
-    }
-    try collectValueTokensIntoSet(allocator, target_val, &doc_set);
-    if (doc_set.count() == 0) return false;
-
-    switch (match_mode) {
-        .all_terms => {
-            for (q_tokens) |qt| {
-                if (!doc_set.contains(qt)) return false;
-            }
-            return true;
-        },
-        .any_term => {
-            for (q_tokens) |qt| {
-                if (doc_set.contains(qt)) return true;
-            }
-            return false;
-        },
-    }
+    var tf_stack: [ast_mod.max_fulltext_query_tokens]u32 = undefined;
+    const matcher = StreamingBm25Matcher.init(q_tokens, null);
+    const ft_mode: partition.fulltext.MatchMode = if (match_mode == .any_term) .any_term else .all_terms;
+    return matcher.extractQueryTfs(doc, field, ft_mode, tf_stack[0..q_tokens.len]) != null;
 }
 
-fn collectValueTokensIntoSet(
+/// Precomputes `order_by` `Value` slices once per record (O(N) field lookups instead of O(N log N))
+/// while preserving exact multi-key, `null`/`.absent`, `"__path__"`, and `path ASC` tie-breaking.
+fn sortRecordsPrecomputed(
     allocator: Allocator,
-    val: Value,
-    set: *std.StringHashMapUnmanaged(void),
+    items: []RecordEnvelope,
+    ob: []const QueryOrderBy,
 ) Allocator.Error!void {
-    switch (val) {
-        .string => |s| {
-            const toks = try partition.fulltext.tokenizeAlloc(allocator, s);
-            defer partition.fulltext.freeTokenSlice(allocator, toks);
-            for (toks) |t| {
-                if (!set.contains(t)) {
-                    const dup = try allocator.dupe(u8, t);
-                    errdefer allocator.free(dup);
-                    try set.put(allocator, dup, {});
+    if (items.len <= 1) return;
+    if (ob.len == 0) {
+        std.mem.sort(RecordEnvelope, items, {}, struct {
+            fn lessThan(_: void, a: RecordEnvelope, b: RecordEnvelope) bool {
+                return std.mem.order(u8, a.path.bytes, b.path.bytes) == .lt;
+            }
+        }.lessThan);
+        return;
+    }
+    if (items.len <= 4) {
+        const SortCtx = struct {
+            ob: []const QueryOrderBy,
+            fn lessThan(ctx: @This(), a: RecordEnvelope, b: RecordEnvelope) bool {
+                return compareRecords(a, b, ctx.ob) == .lt;
+            }
+        };
+        std.mem.sort(RecordEnvelope, items, SortCtx{ .ob = ob }, SortCtx.lessThan);
+        return;
+    }
+
+    const SortSlot = struct {
+        rec: RecordEnvelope,
+        key_off: usize,
+    };
+    const total_keys = items.len * ob.len;
+    var keys_stack: [128]Value = undefined;
+    const keys_heap: ?[]Value = if (total_keys > keys_stack.len)
+        try allocator.alloc(Value, total_keys)
+    else
+        null;
+    defer if (keys_heap) |kh| allocator.free(kh);
+    const keys: []Value = if (keys_heap) |kh| kh else keys_stack[0..total_keys];
+
+    var slots_stack: [64]SortSlot = undefined;
+    const slots_heap: ?[]SortSlot = if (items.len > slots_stack.len)
+        try allocator.alloc(SortSlot, items.len)
+    else
+        null;
+    defer if (slots_heap) |sh| allocator.free(sh);
+    const slots: []SortSlot = if (slots_heap) |sh| sh else slots_stack[0..items.len];
+
+    for (items, 0..) |rec, idx| {
+        const off = idx * ob.len;
+        for (ob, 0..) |item, k| {
+            keys[off + k] = if (std.mem.eql(u8, item.field, "__path__"))
+                .{ .string = rec.path.bytes }
+            else
+                partition.index_manager.getFieldByName(rec.payload, item.field);
+        }
+        slots[idx] = .{ .rec = rec, .key_off = off };
+    }
+
+    const PrecompSortCtx = struct {
+        ob: []const QueryOrderBy,
+        keys: []const Value,
+
+        fn lessThan(ctx: @This(), a: SortSlot, b: SortSlot) bool {
+            for (ctx.ob, 0..) |item, k| {
+                const ord = Value.compare(ctx.keys[a.key_off + k], ctx.keys[b.key_off + k]);
+                if (ord != .eq) {
+                    return (if (item.direction == .asc) ord else invertOrder(ord)) == .lt;
                 }
             }
-        },
-        .array => |items| {
-            for (items) |item| {
-                try collectValueTokensIntoSet(allocator, item, set);
-            }
-        },
-        .object => |fields| {
-            for (fields) |f| {
-                try collectValueTokensIntoSet(allocator, f.value, set);
-            }
-        },
-        else => {},
+            return std.mem.order(u8, a.rec.path.bytes, b.rec.path.bytes) == .lt;
+        }
+    };
+    std.mem.sort(SortSlot, slots, PrecompSortCtx{ .ob = ob, .keys = keys }, PrecompSortCtx.lessThan);
+    for (slots, 0..) |s, i| {
+        items[i] = s.rec;
     }
 }
 
@@ -4877,5 +5874,174 @@ test "security.executor: residual RLS isolates scan budgets from hidden rows acr
         defer over_res.deinit(testing.allocator);
         try testing.expect(over_res == .err);
         try testing.expectEqual(ErrorCode.query_too_expensive, over_res.err.code);
+    }
+}
+
+test "query.executor: collection_group soft-deleted tombstones in statically-denied parent charge non-visible budget not rls_filtered" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+
+    var rng = io_mod.Rng.init(20399);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "exec_cg_tombstone_rls_test", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    try boundaries.addRule("/orgs/$orgId/posts/$postId/comments/$commentId", "orgId", false, null, 0);
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    // Path-only rule so CgParentRlsCache.staticDecisionForPath statically denies `/orgs/acme/posts/alice/comments/*` for bob.
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId/comments/$commentId",
+        .can_get = "$postId == auth.uid",
+        .can_list = "$postId == auth.uid",
+        .can_create = "$postId == auth.uid",
+        .can_delete = "$postId == auth.uid",
+    });
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const alice = AuthContext{ .authenticated = true, .uid = "alice", .claims = empty_claims };
+    const bob = AuthContext{ .authenticated = true, .uid = "bob", .claims = empty_claims };
+
+    const loc_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "lat", .value = .{ .float64 = 37.7749 } },
+        .{ .key = "lng", .value = .{ .float64 = -122.4194 } },
+    });
+    defer loc_doc.deinit(testing.allocator);
+    const body_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "loc", .value = loc_doc },
+        .{ .key = "text", .value = .{ .string = "hi" } },
+    });
+    defer body_doc.deinit(testing.allocator);
+
+    // 1 live record under alice's statically-denied parent
+    (try pe.mutate(.{
+        .client_id = "alice",
+        .mutation_id = "a-live-0",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/alice/comments/live_0"),
+        .payload = body_doc,
+    }, alice)).deinit(testing.allocator);
+
+    // 5 soft-deleted tombstones under alice's statically-denied parent
+    for (0..5) |i| {
+        var pbuf: [96]u8 = undefined;
+        var mbuf1: [32]u8 = undefined;
+        var mbuf2: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/alice/comments/del_{d}", .{i});
+        const mset = try std.fmt.bufPrint(&mbuf1, "a-set-{d}", .{i});
+        const mdel = try std.fmt.bufPrint(&mbuf2, "a-del-{d}", .{i});
+        (try pe.mutate(.{
+            .client_id = "alice",
+            .mutation_id = mset,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = body_doc,
+        }, alice)).deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "alice",
+            .mutation_id = mdel,
+            .op = .delete,
+            .path = try Path.parse(pstr),
+            .payload = .null,
+        }, alice)).deinit(testing.allocator);
+    }
+
+    // 1 live authorized record under bob's parent
+    (try pe.mutate(.{
+        .client_id = "bob",
+        .mutation_id = "b-live-0",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/bob/comments/b_0"),
+        .payload = body_doc,
+    }, bob)).deinit(testing.allocator);
+
+    const scope_acme = try Path.parse("/orgs/acme");
+    const cg = ast_mod.CollectionGroupSpec{ .collection_id = "comments", .scope_prefix = scope_acme };
+
+    // 1. Primary 0x01 scan: 1 live denied row -> rls_filtered=1; 5 tombstones -> branch_non_visible_skipped=5.
+    // With budget=5, BOTH counters (1 <= 5 and 5 <= 5) pass (if tombstones charged rls_filtered, 1+5=6 > 5 would fail!).
+    {
+        const res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = Path.root,
+            .collection_group = cg,
+            .limit = 10,
+        }, bob, .{ .max_rls_filtered_per_branch = 5, .unindexed_scan_threshold = 100 });
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        try testing.expectEqual(@as(usize, 1), res.ok.items.len);
+        try testing.expectEqual(@as(usize, 1), res.ok.explain.rls_filtered);
+
+        // With budget=4, the 5 tombstones exceed branch_non_visible_skipped (5 > 4) -> query_too_expensive.
+        const over = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = Path.root,
+            .collection_group = cg,
+            .limit = 10,
+        }, bob, .{ .max_rls_filtered_per_branch = 4, .unindexed_scan_threshold = 100 });
+        defer over.deinit(testing.allocator);
+        try testing.expect(over == .err);
+        try testing.expectEqual(ErrorCode.query_too_expensive, over.err.code);
+    }
+
+    // 2. Geo primary 0x01 scan: same isolation between rls_filtered (1) and branch_non_visible_skipped (5).
+    {
+        const geo_q = ast_mod.GeoQuery{
+            .field = "loc",
+            .kind = .within_box,
+            .box = .{ .min_lat = 37.0, .min_lng = -123.0, .max_lat = 38.0, .max_lng = -122.0 },
+        };
+        const res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = Path.root,
+            .collection_group = cg,
+            .geo = geo_q,
+            .limit = 10,
+        }, bob, .{ .max_rls_filtered_per_branch = 5, .unindexed_scan_threshold = 100 });
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        try testing.expectEqual(@as(usize, 1), res.ok.items.len);
+        try testing.expectEqual(@as(usize, 1), res.ok.explain.rls_filtered);
+
+        const over = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = Path.root,
+            .collection_group = cg,
+            .geo = geo_q,
+            .limit = 10,
+        }, bob, .{ .max_rls_filtered_per_branch = 4, .unindexed_scan_threshold = 100 });
+        defer over.deinit(testing.allocator);
+        try testing.expect(over == .err);
+        try testing.expectEqual(ErrorCode.query_too_expensive, over.err.code);
+    }
+
+    // 3. Aggregate primary 0x01 scan: same isolation between rls_filtered (1) and branch_non_visible_skipped (5).
+    {
+        const aggs = [_]ast_mod.AggExpr{.{ .op = .count, .field = null, .alias = "n" }};
+        const res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = Path.root,
+            .collection_group = cg,
+            .aggregate = .{ .aggs = &aggs },
+        }, bob, .{ .max_agg_rls_filtered_per_branch = 5, .unindexed_scan_threshold = 100 });
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        try testing.expectEqual(@as(usize, 1), res.ok.explain.rls_filtered);
+        try testing.expectEqual(Value{ .int64 = 1 }, res.ok.aggregate_result.?.groups[0].agg_values[0]);
+
+        const over = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = Path.root,
+            .collection_group = cg,
+            .aggregate = .{ .aggs = &aggs },
+        }, bob, .{ .max_agg_rls_filtered_per_branch = 4, .unindexed_scan_threshold = 100 });
+        defer over.deinit(testing.allocator);
+        try testing.expect(over == .err);
+        try testing.expectEqual(ErrorCode.query_too_expensive, over.err.code);
     }
 }

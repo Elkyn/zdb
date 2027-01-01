@@ -9,6 +9,7 @@ const journal_mod = @import("change_journal.zig");
 const pe_mod = @import("partition_engine.zig");
 
 const SyncRwLock = storage.block_cache.SyncRwLock;
+const SyncMutex = storage.block_cache.SyncMutex;
 
 const Path = model.Path;
 const Value = model.Value;
@@ -53,11 +54,21 @@ pub fn isFiniteVec(v: []const f32) bool {
     return true;
 }
 
-/// SIMD-accelerated dot product between two equal-length `f32` slices.
+/// SIMD-accelerated dot product between two equal-length `f32` slices (4-accumulator unrolled).
 pub fn dotSimd(a: []const f32, b: []const f32) f32 {
     std.debug.assert(a.len == b.len);
-    var acc: SimdLane = @splat(0.0);
+    var acc0: SimdLane = @splat(0.0);
+    var acc1: SimdLane = @splat(0.0);
+    var acc2: SimdLane = @splat(0.0);
+    var acc3: SimdLane = @splat(0.0);
     var i: usize = 0;
+    while (i + 32 <= a.len) : (i += 32) {
+        acc0 += @as(SimdLane, a[i..][0..8].*) * @as(SimdLane, b[i..][0..8].*);
+        acc1 += @as(SimdLane, a[i + 8 ..][0..8].*) * @as(SimdLane, b[i + 8 ..][0..8].*);
+        acc2 += @as(SimdLane, a[i + 16 ..][0..8].*) * @as(SimdLane, b[i + 16 ..][0..8].*);
+        acc3 += @as(SimdLane, a[i + 24 ..][0..8].*) * @as(SimdLane, b[i + 24 ..][0..8].*);
+    }
+    var acc: SimdLane = (acc0 + acc1) + (acc2 + acc3);
     while (i + 8 <= a.len) : (i += 8) {
         const va: SimdLane = a[i..][0..8].*;
         const vb: SimdLane = b[i..][0..8].*;
@@ -70,11 +81,25 @@ pub fn dotSimd(a: []const f32, b: []const f32) f32 {
     return sum;
 }
 
-/// SIMD-accelerated squared Euclidean (L2) distance between two equal-length `f32` slices.
+/// SIMD-accelerated squared Euclidean (L2) distance between two equal-length `f32` slices (4-accumulator unrolled).
 pub fn l2SquaredSimd(a: []const f32, b: []const f32) f32 {
     std.debug.assert(a.len == b.len);
-    var acc: SimdLane = @splat(0.0);
+    var acc0: SimdLane = @splat(0.0);
+    var acc1: SimdLane = @splat(0.0);
+    var acc2: SimdLane = @splat(0.0);
+    var acc3: SimdLane = @splat(0.0);
     var i: usize = 0;
+    while (i + 32 <= a.len) : (i += 32) {
+        const d0 = @as(SimdLane, a[i..][0..8].*) - @as(SimdLane, b[i..][0..8].*);
+        const d1 = @as(SimdLane, a[i + 8 ..][0..8].*) - @as(SimdLane, b[i + 8 ..][0..8].*);
+        const d2 = @as(SimdLane, a[i + 16 ..][0..8].*) - @as(SimdLane, b[i + 16 ..][0..8].*);
+        const d3 = @as(SimdLane, a[i + 24 ..][0..8].*) - @as(SimdLane, b[i + 24 ..][0..8].*);
+        acc0 += d0 * d0;
+        acc1 += d1 * d1;
+        acc2 += d2 * d2;
+        acc3 += d3 * d3;
+    }
+    var acc: SimdLane = (acc0 + acc1) + (acc2 + acc3);
     while (i + 8 <= a.len) : (i += 8) {
         const va: SimdLane = a[i..][0..8].*;
         const vb: SimdLane = b[i..][0..8].*;
@@ -87,6 +112,89 @@ pub fn l2SquaredSimd(a: []const f32, b: []const f32) f32 {
         sum += d * d;
     }
     return if (sum < 0.0) 0.0 else sum;
+}
+
+fn dotAndNormsSimd(a: []const f32, b: []const f32) struct { ab: f32, na: f32, nb: f32 } {
+    std.debug.assert(a.len == b.len);
+    var ab0: SimdLane = @splat(0.0);
+    var ab1: SimdLane = @splat(0.0);
+    var na0: SimdLane = @splat(0.0);
+    var na1: SimdLane = @splat(0.0);
+    var nb0: SimdLane = @splat(0.0);
+    var nb1: SimdLane = @splat(0.0);
+    var i: usize = 0;
+    while (i + 16 <= a.len) : (i += 16) {
+        const a0: SimdLane = a[i..][0..8].*;
+        const b0: SimdLane = b[i..][0..8].*;
+        const a1: SimdLane = a[i + 8 ..][0..8].*;
+        const b1: SimdLane = b[i + 8 ..][0..8].*;
+        ab0 += a0 * b0;
+        na0 += a0 * a0;
+        nb0 += b0 * b0;
+        ab1 += a1 * b1;
+        na1 += a1 * a1;
+        nb1 += b1 * b1;
+    }
+    var ab_v = ab0 + ab1;
+    var na_v = na0 + na1;
+    var nb_v = nb0 + nb1;
+    while (i + 8 <= a.len) : (i += 8) {
+        const va: SimdLane = a[i..][0..8].*;
+        const vb: SimdLane = b[i..][0..8].*;
+        ab_v += va * vb;
+        na_v += va * va;
+        nb_v += vb * vb;
+    }
+    var ab: f32 = @reduce(.Add, ab_v);
+    var na: f32 = @reduce(.Add, na_v);
+    var nb: f32 = @reduce(.Add, nb_v);
+    while (i < a.len) : (i += 1) {
+        ab += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    return .{ .ab = ab, .na = na, .nb = nb };
+}
+
+fn dotAndNormBSimd(q: []const f32, b: []const f32) struct { ab: f32, nb: f32 } {
+    std.debug.assert(q.len == b.len);
+    var ab0: SimdLane = @splat(0.0);
+    var ab1: SimdLane = @splat(0.0);
+    var nb0: SimdLane = @splat(0.0);
+    var nb1: SimdLane = @splat(0.0);
+    var i: usize = 0;
+    while (i + 16 <= q.len) : (i += 16) {
+        const q0: SimdLane = q[i..][0..8].*;
+        const b0: SimdLane = b[i..][0..8].*;
+        const q1: SimdLane = q[i + 8 ..][0..8].*;
+        const b1: SimdLane = b[i + 8 ..][0..8].*;
+        ab0 += q0 * b0;
+        nb0 += b0 * b0;
+        ab1 += q1 * b1;
+        nb1 += b1 * b1;
+    }
+    var ab_v = ab0 + ab1;
+    var nb_v = nb0 + nb1;
+    while (i + 8 <= q.len) : (i += 8) {
+        const vq: SimdLane = q[i..][0..8].*;
+        const vb: SimdLane = b[i..][0..8].*;
+        ab_v += vq * vb;
+        nb_v += vb * vb;
+    }
+    var ab: f32 = @reduce(.Add, ab_v);
+    var nb: f32 = @reduce(.Add, nb_v);
+    while (i < q.len) : (i += 1) {
+        ab += q[i] * b[i];
+        nb += b[i] * b[i];
+    }
+    return .{ .ab = ab, .nb = nb };
+}
+
+/// Precomputes L2 norm `sqrt(dot(v, v))` once for a query vector. Returns `0.0` if zero/non-finite.
+pub fn vectorL2Norm(v: []const f32) f32 {
+    const n2 = dotSimd(v, v);
+    if (!(n2 > 0.0) or !math.isFinite(n2)) return 0.0;
+    return @sqrt(n2);
 }
 
 /// Normalizes `src` into `dst` (L2 unit norm). Returns `false` if the vector has zero norm.
@@ -134,21 +242,39 @@ pub fn computePreparedDistance(
     };
 }
 
-/// Computes distance directly between two raw (un-normalized) vectors.
+/// Computes distance directly between two raw (un-normalized) vectors in a single SIMD pass.
 pub fn computeRawDistance(metric: VectorMetric, a: []const f32, b: []const f32) f32 {
     std.debug.assert(a.len == b.len);
     return switch (metric) {
         .cosine => blk: {
-            const na = dotSimd(a, a);
-            const nb = dotSimd(b, b);
-            if (!(na > 0.0) or !(nb > 0.0)) break :blk 1.0;
-            const denom = @sqrt(na) * @sqrt(nb);
+            const res = dotAndNormsSimd(a, b);
+            if (!(res.na > 0.0) or !(res.nb > 0.0)) break :blk 1.0;
+            const denom = @sqrt(res.na) * @sqrt(res.nb);
             if (!(denom > 0.0) or !math.isFinite(denom)) break :blk 1.0;
-            const d = 1.0 - (dotSimd(a, b) / denom);
+            const d = 1.0 - (res.ab / denom);
             break :blk if (d < 0.0) 0.0 else if (d > 2.0) 2.0 else d;
         },
         .l2 => l2SquaredSimd(a, b),
         .dot => -dotSimd(a, b),
+    };
+}
+
+/// Computes distance between a raw query `q` (with precomputed `q_norm = vectorL2Norm(q)`)
+/// and a raw candidate vector `b` in a single SIMD pass without recomputing `dot(q, q)`.
+pub fn computeRawDistanceWithQueryNorm(metric: VectorMetric, q: []const f32, q_norm: f32, b: []const f32) f32 {
+    std.debug.assert(q.len == b.len);
+    return switch (metric) {
+        .cosine => blk: {
+            if (!(q_norm > 0.0) or !math.isFinite(q_norm)) break :blk 1.0;
+            const res = dotAndNormBSimd(q, b);
+            if (!(res.nb > 0.0)) break :blk 1.0;
+            const denom = q_norm * @sqrt(res.nb);
+            if (!(denom > 0.0) or !math.isFinite(denom)) break :blk 1.0;
+            const d = 1.0 - (res.ab / denom);
+            break :blk if (d < 0.0) 0.0 else if (d > 2.0) 2.0 else d;
+        },
+        .l2 => l2SquaredSimd(q, b),
+        .dot => -dotSimd(q, b),
     };
 }
 
@@ -251,6 +377,87 @@ const NodeMeta = struct {
     }
 };
 
+const max_pooled_visited_lists: usize = 32;
+
+const VisitedList = struct {
+    marks: []u32 = &.{},
+    epoch: u32 = 0,
+
+    fn prepare(self: *VisitedList, allocator: Allocator, min_len: usize) Allocator.Error!void {
+        if (self.marks.len < min_len) {
+            const old_len = self.marks.len;
+            const new_cap = @max(min_len, @max(old_len * 2, 256));
+            self.marks = try allocator.realloc(self.marks, new_cap);
+            @memset(self.marks[old_len..], 0);
+        }
+        self.epoch +%= 1;
+        if (self.epoch == 0) {
+            @memset(self.marks, 0);
+            self.epoch = 1;
+        }
+    }
+
+    inline fn isVisited(self: *const VisitedList, id: u32) bool {
+        return self.marks[id] == self.epoch;
+    }
+
+    inline fn mark(self: *VisitedList, id: u32) void {
+        self.marks[id] = self.epoch;
+    }
+
+    fn deinit(self: *VisitedList, allocator: Allocator) void {
+        if (self.marks.len > 0) {
+            allocator.free(self.marks);
+            self.marks = &.{};
+        }
+        self.epoch = 0;
+    }
+};
+
+const VisitedListPool = struct {
+    mutex: SyncMutex = .init,
+    pool: [max_pooled_visited_lists]VisitedList = undefined,
+    len: usize = 0,
+
+    fn acquire(self: *VisitedListPool, allocator: Allocator, min_len: usize) Allocator.Error!VisitedList {
+        var vl: VisitedList = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.len > 0) {
+                self.len -= 1;
+                break :blk self.pool[self.len];
+            }
+            break :blk .{};
+        };
+        errdefer vl.deinit(allocator);
+        try vl.prepare(allocator, min_len);
+        return vl;
+    }
+
+    fn release(self: *VisitedListPool, allocator: Allocator, vl_in: VisitedList) void {
+        var vl = vl_in;
+        self.mutex.lock();
+        if (self.len < max_pooled_visited_lists) {
+            self.pool[self.len] = vl;
+            self.len += 1;
+            self.mutex.unlock();
+            return;
+        }
+        self.mutex.unlock();
+        vl.deinit(allocator);
+    }
+
+    fn deinit(self: *VisitedListPool, allocator: Allocator) void {
+        self.mutex.lock();
+        const n = self.len;
+        self.len = 0;
+        self.mutex.unlock();
+        for (0..n) |i| {
+            self.pool[i].deinit(allocator);
+        }
+    }
+};
+
 pub const HnswGraph = struct {
     allocator: Allocator,
     index_id: u32,
@@ -267,6 +474,7 @@ pub const HnswGraph = struct {
     nodes: std.ArrayList(NodeMeta) = .empty,
     free_slots: std.ArrayList(u32) = .empty,
     path_to_id: std.StringHashMapUnmanaged(u32) = .empty,
+    visited_pool: VisitedListPool = .{},
 
     active_count: usize = 0,
     entry_point: ?u32 = null,
@@ -296,6 +504,7 @@ pub const HnswGraph = struct {
 
     pub fn deinit(self: *HnswGraph) void {
         self.clear();
+        self.visited_pool.deinit(self.allocator);
         self.vectors.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
         self.free_slots.deinit(self.allocator);
@@ -568,8 +777,26 @@ pub const HnswGraph = struct {
         }
     }
 
+    inline fn distNodeToQueryMetric(
+        self: *const HnswGraph,
+        comptime metric: VectorMetric,
+        id: u32,
+        q: []const f32,
+        q_has_norm: bool,
+    ) f32 {
+        return switch (metric) {
+            .cosine => blk: {
+                if (!q_has_norm or !self.nodes.items[id].has_norm) break :blk 1.0;
+                const d = 1.0 - dotSimd(q, self.nodeVec(id));
+                break :blk if (d < 0.0) 0.0 else if (d > 2.0) 2.0 else d;
+            },
+            .l2 => l2SquaredSimd(q, self.nodeVec(id)),
+            .dot => -dotSimd(q, self.nodeVec(id)),
+        };
+    }
+
     /// Standard HNSW beam search on a single `layer`, returning up to `ef` alive nodes
-    /// sorted ascending by distance to `q_vec`.
+    /// sorted ascending by distance to `q_vec` (tie-broken by ascending `id`).
     fn searchLayer(
         self: *const HnswGraph,
         q_vec: []const f32,
@@ -578,11 +805,27 @@ pub const HnswGraph = struct {
         ef: usize,
         layer: usize,
     ) Allocator.Error![]DistNode {
-        const eff_ef = @max(ef, 1);
+        return switch (self.metric) {
+            .cosine => self.searchLayerMetric(.cosine, q_vec, q_has_norm, ep, ef, layer),
+            .l2 => self.searchLayerMetric(.l2, q_vec, q_has_norm, ep, ef, layer),
+            .dot => self.searchLayerMetric(.dot, q_vec, q_has_norm, ep, ef, layer),
+        };
+    }
 
-        var visited = try self.allocator.alloc(bool, self.nodes.items.len);
-        defer self.allocator.free(visited);
-        @memset(visited, false);
+    fn searchLayerMetric(
+        self: *const HnswGraph,
+        comptime metric: VectorMetric,
+        q_vec: []const f32,
+        q_has_norm: bool,
+        ep: u32,
+        ef: usize,
+        layer: usize,
+    ) Allocator.Error![]DistNode {
+        const eff_ef = @max(ef, 1);
+        const node_count = self.nodes.items.len;
+
+        var visited = try @constCast(&self.visited_pool).acquire(self.allocator, node_count);
+        defer @constCast(&self.visited_pool).release(self.allocator, visited);
 
         // Min-heap of unexplored candidates (pop closest first)
         var candidates: std.PriorityQueue(DistNode, void, struct {
@@ -593,7 +836,8 @@ pub const HnswGraph = struct {
         }.cmp) = .empty;
         defer candidates.deinit(self.allocator);
 
-        // Max-heap of top-ef results (peek worst distance in O(1))
+        // Max-heap of top-ef results (peek worst distance in O(1); larger id pops first on ties
+        // so draining backwards yields exact `lessDistNode` order without a post-sort).
         var results: std.PriorityQueue(DistNode, void, struct {
             fn cmp(_: void, a: DistNode, b: DistNode) math.Order {
                 if (a.dist != b.dist) return math.order(b.dist, a.dist);
@@ -602,9 +846,15 @@ pub const HnswGraph = struct {
         }.cmp) = .empty;
         defer results.deinit(self.allocator);
 
-        if (ep < self.nodes.items.len and self.nodes.items[ep].alive) {
-            visited[ep] = true;
-            const d0 = self.distNodeToQuery(ep, q_vec, q_has_norm);
+        const init_cap = @min(eff_ef + 1, node_count);
+        if (init_cap > 0) {
+            try candidates.ensureTotalCapacity(self.allocator, init_cap);
+            try results.ensureTotalCapacity(self.allocator, init_cap);
+        }
+
+        if (ep < node_count and self.nodes.items[ep].alive) {
+            visited.mark(ep);
+            const d0 = self.distNodeToQueryMetric(metric, ep, q_vec, q_has_norm);
             try candidates.push(self.allocator, .{ .id = ep, .dist = d0 });
             try results.push(self.allocator, .{ .id = ep, .dist = d0 });
         }
@@ -617,10 +867,10 @@ pub const HnswGraph = struct {
             }
             if (layer >= self.nodes.items[c.id].layers.len) continue;
             for (self.nodes.items[c.id].layers[layer].items) |nb| {
-                if (nb >= visited.len or visited[nb]) continue;
-                visited[nb] = true;
+                if (nb >= node_count or visited.isVisited(nb)) continue;
+                visited.mark(nb);
                 if (!self.nodes.items[nb].alive) continue;
-                const d = self.distNodeToQuery(nb, q_vec, q_has_norm);
+                const d = self.distNodeToQueryMetric(metric, nb, q_vec, q_has_norm);
                 if (results.items.len < eff_ef or d < results.peek().?.dist) {
                     try candidates.push(self.allocator, .{ .id = nb, .dist = d });
                     try results.push(self.allocator, .{ .id = nb, .dist = d });
@@ -637,13 +887,114 @@ pub const HnswGraph = struct {
             idx -= 1;
             out[idx] = results.pop().?;
         }
-        std.mem.sort(DistNode, out, {}, lessDistNode);
+        return out;
+    }
+
+    fn greedyDescentToLayer0(
+        self: *const HnswGraph,
+        comptime metric: VectorMetric,
+        q_slice: []const f32,
+        q_has_norm: bool,
+        start_obj: u32,
+    ) u32 {
+        var curr_obj = start_obj;
+        var curr_dist = self.distNodeToQueryMetric(metric, curr_obj, q_slice, q_has_norm);
+        var lc: i32 = @as(i32, self.max_level);
+        while (lc > 0) : (lc -= 1) {
+            const u_lc: usize = @intCast(lc);
+            var changed = true;
+            while (changed) {
+                changed = false;
+                if (u_lc < self.nodes.items[curr_obj].layers.len) {
+                    for (self.nodes.items[curr_obj].layers[u_lc].items) |nb| {
+                        if (!self.nodes.items[nb].alive) continue;
+                        const d = self.distNodeToQueryMetric(metric, nb, q_slice, q_has_norm);
+                        if (d < curr_dist) {
+                            curr_dist = d;
+                            curr_obj = nb;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        return curr_obj;
+    }
+
+    fn exactScanMetric(
+        self: *const HnswGraph,
+        comptime metric: VectorMetric,
+        allocator: Allocator,
+        q_slice: []const f32,
+        q_has_norm: bool,
+        capped_k: usize,
+        max_distance: ?f32,
+    ) Allocator.Error![]DistNode {
+        const SortCtx = struct {
+            nodes: []const NodeMeta,
+            fn less(ctx: @This(), a: DistNode, b: DistNode) bool {
+                if (a.dist != b.dist) return a.dist < b.dist;
+                return std.mem.lessThan(u8, ctx.nodes[a.id].path, ctx.nodes[b.id].path);
+            }
+            fn worstFirst(ctx: @This(), a: DistNode, b: DistNode) math.Order {
+                if (a.dist != b.dist) return math.order(b.dist, a.dist);
+                return std.mem.order(u8, ctx.nodes[b.id].path, ctx.nodes[a.id].path);
+            }
+        };
+        const ctx = SortCtx{ .nodes = self.nodes.items };
+
+        if (self.active_count > capped_k * 2) {
+            var top_k: std.PriorityQueue(DistNode, SortCtx, SortCtx.worstFirst) = .initContext(ctx);
+            defer top_k.deinit(allocator);
+            try top_k.ensureTotalCapacity(allocator, capped_k);
+
+            for (self.nodes.items, 0..) |*n, idx| {
+                if (!n.alive) continue;
+                const d = self.distNodeToQueryMetric(metric, @intCast(idx), q_slice, q_has_norm);
+                if (max_distance) |md| {
+                    if (d > md) continue;
+                }
+                if (top_k.items.len < capped_k) {
+                    try top_k.push(allocator, .{ .id = @intCast(idx), .dist = d });
+                } else {
+                    const worst = top_k.peek().?;
+                    if (d < worst.dist or (d == worst.dist and std.mem.lessThan(u8, n.path, self.nodes.items[worst.id].path))) {
+                        _ = top_k.pop();
+                        try top_k.push(allocator, .{ .id = @intCast(idx), .dist = d });
+                    }
+                }
+            }
+
+            const out = try allocator.alloc(DistNode, top_k.items.len);
+            var pos: usize = out.len;
+            while (top_k.items.len > 0) {
+                pos -= 1;
+                out[pos] = top_k.pop().?;
+            }
+            return out;
+        }
+
+        var scored: std.ArrayList(DistNode) = .empty;
+        defer scored.deinit(allocator);
+        try scored.ensureTotalCapacity(allocator, self.active_count);
+        for (self.nodes.items, 0..) |*n, idx| {
+            if (!n.alive) continue;
+            const d = self.distNodeToQueryMetric(metric, @intCast(idx), q_slice, q_has_norm);
+            if (max_distance) |md| {
+                if (d > md) continue;
+            }
+            scored.appendAssumeCapacity(.{ .id = @intCast(idx), .dist = d });
+        }
+        std.mem.sort(DistNode, scored.items, ctx, SortCtx.less);
+        const out_n = @min(scored.items.len, capped_k);
+        const out = try allocator.alloc(DistNode, out_n);
+        @memcpy(out, scored.items[0..out_n]);
         return out;
     }
 
     /// Searches the graph for up to `k` nearest neighbors to `raw_query`.
     /// Uses 100% exact SIMD flat scan when `active_count <= exact_scan_threshold`,
-    /// and HNSW beam search with `ef = max(ef_search, k * 4, 64)` above that threshold.
+    /// and HNSW beam search with `ef = max(ef_search, k * 8, 96)` above that threshold.
     pub fn search(
         self: *const HnswGraph,
         allocator: Allocator,
@@ -658,51 +1009,28 @@ pub const HnswGraph = struct {
 
         const capped_k = @min(k, max_vector_k);
 
-        // Prepare query vector (normalize once for cosine)
+        // Prepare query vector once per search (normalize once for cosine; zero-copy for l2/dot)
         var q_buf: [max_vector_dimensions]f32 = undefined;
-        const q_slice = q_buf[0..self.dims];
+        var q_slice: []const f32 = raw_query;
         var q_has_norm = true;
         if (self.metric == .cosine) {
-            q_has_norm = normalizeInto(raw_query, q_slice);
-        } else {
-            @memcpy(q_slice, raw_query);
+            const dst = q_buf[0..self.dims];
+            q_has_norm = normalizeInto(raw_query, dst);
+            q_slice = dst;
         }
 
-        var scored: std.ArrayList(DistNode) = .empty;
-        defer scored.deinit(allocator);
-
-        if (self.active_count <= exact_scan_threshold or self.entry_point == null) {
-            try scored.ensureTotalCapacity(allocator, self.active_count);
-            for (self.nodes.items, 0..) |*n, idx| {
-                if (!n.alive) continue;
-                const d = self.distNodeToQuery(@intCast(idx), q_slice, q_has_norm);
-                if (max_distance) |md| {
-                    if (d > md) continue;
-                }
-                scored.appendAssumeCapacity(.{ .id = @intCast(idx), .dist = d });
-            }
-        } else {
-            var curr_obj = self.entry_point.?;
-            var curr_dist = self.distNodeToQuery(curr_obj, q_slice, q_has_norm);
-            var lc: i32 = @as(i32, self.max_level);
-            while (lc > 0) : (lc -= 1) {
-                const u_lc: usize = @intCast(lc);
-                var changed = true;
-                while (changed) {
-                    changed = false;
-                    if (u_lc < self.nodes.items[curr_obj].layers.len) {
-                        for (self.nodes.items[curr_obj].layers[u_lc].items) |nb| {
-                            if (!self.nodes.items[nb].alive) continue;
-                            const d = self.distNodeToQuery(nb, q_slice, q_has_norm);
-                            if (d < curr_dist) {
-                                curr_dist = d;
-                                curr_obj = nb;
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-            }
+        const top_nodes: []DistNode = if (self.active_count <= exact_scan_threshold or self.entry_point == null) blk_exact: {
+            break :blk_exact switch (self.metric) {
+                .cosine => try self.exactScanMetric(.cosine, allocator, q_slice, q_has_norm, capped_k, max_distance),
+                .l2 => try self.exactScanMetric(.l2, allocator, q_slice, q_has_norm, capped_k, max_distance),
+                .dot => try self.exactScanMetric(.dot, allocator, q_slice, q_has_norm, capped_k, max_distance),
+            };
+        } else blk_hnsw: {
+            const curr_obj = switch (self.metric) {
+                .cosine => self.greedyDescentToLayer0(.cosine, q_slice, q_has_norm, self.entry_point.?),
+                .l2 => self.greedyDescentToLayer0(.l2, q_slice, q_has_norm, self.entry_point.?),
+                .dot => self.greedyDescentToLayer0(.dot, q_slice, q_has_norm, self.entry_point.?),
+            };
 
             const base_ef: usize = if (ef_search_opt > 0)
                 @min(@as(usize, ef_search_opt), max_vector_ef_search)
@@ -713,6 +1041,8 @@ pub const HnswGraph = struct {
             const found = try self.searchLayer(q_slice, q_has_norm, curr_obj, eff_ef, 0);
             defer self.allocator.free(found);
 
+            var scored: std.ArrayList(DistNode) = .empty;
+            defer scored.deinit(allocator);
             try scored.ensureTotalCapacity(allocator, found.len);
             for (found) |dn| {
                 if (max_distance) |md| {
@@ -720,26 +1050,30 @@ pub const HnswGraph = struct {
                 }
                 scored.appendAssumeCapacity(dn);
             }
-        }
 
-        // Deterministic sort: distance ascending, then record path ascending
-        const SortCtx = struct {
-            nodes: []const NodeMeta,
-            fn less(ctx: @This(), a: DistNode, b: DistNode) bool {
-                if (a.dist != b.dist) return a.dist < b.dist;
-                return std.mem.lessThan(u8, ctx.nodes[a.id].path, ctx.nodes[b.id].path);
-            }
+            // Deterministic sort: distance ascending, then record path ascending
+            const SortCtx = struct {
+                nodes: []const NodeMeta,
+                fn less(ctx: @This(), a: DistNode, b: DistNode) bool {
+                    if (a.dist != b.dist) return a.dist < b.dist;
+                    return std.mem.lessThan(u8, ctx.nodes[a.id].path, ctx.nodes[b.id].path);
+                }
+            };
+            std.mem.sort(DistNode, scored.items, SortCtx{ .nodes = self.nodes.items }, SortCtx.less);
+            const out_n = @min(scored.items.len, capped_k);
+            const res = try allocator.alloc(DistNode, out_n);
+            @memcpy(res, scored.items[0..out_n]);
+            break :blk_hnsw res;
         };
-        std.mem.sort(DistNode, scored.items, SortCtx{ .nodes = self.nodes.items }, SortCtx.less);
+        defer allocator.free(top_nodes);
 
-        const out_n = @min(scored.items.len, capped_k);
-        const out = try allocator.alloc(VectorHit, out_n);
+        const out = try allocator.alloc(VectorHit, top_nodes.len);
         var init_c: usize = 0;
         errdefer {
             for (out[0..init_c]) |h| h.deinit(allocator);
             allocator.free(out);
         }
-        for (scored.items[0..out_n], 0..) |dn, i| {
+        for (top_nodes, 0..) |dn, i| {
             out[i] = .{
                 .path = try allocator.dupe(u8, self.nodes.items[dn.id].path),
                 .distance = dn.dist,
@@ -1527,4 +1861,117 @@ test "VectorIndex.syncFromIndexManager is an O(1) no-op when catalog_generation 
     const built_in_2 = (try pe.syncBuiltInVectorIndex()).?;
     try testing.expectEqual(built_in, built_in_2);
     try testing.expectEqual(built_in_syncs, built_in.sync_count);
+}
+
+test "VisitedListPool epoch reuse, wrap-around, precomputed query norm, and bounded top-K exact scan" {
+    const testing = std.testing;
+
+    // 1. VisitedListPool reuse, growth, and epoch u32 wrap-around
+    var pool = VisitedListPool{};
+    defer pool.deinit(testing.allocator);
+
+    var vl = try pool.acquire(testing.allocator, 10);
+    try testing.expectEqual(@as(u32, 1), vl.epoch);
+    vl.mark(3);
+    try testing.expect(vl.isVisited(3));
+    try testing.expect(!vl.isVisited(4));
+    // Force epoch wrap-around on next acquire
+    vl.epoch = math.maxInt(u32);
+    pool.release(testing.allocator, vl);
+
+    var vl2 = try pool.acquire(testing.allocator, 500);
+    try testing.expectEqual(@as(u32, 1), vl2.epoch);
+    try testing.expect(vl2.marks.len >= 500);
+    try testing.expect(!vl2.isVisited(3));
+    try testing.expect(!vl2.isVisited(499));
+    vl2.mark(499);
+    try testing.expect(vl2.isVisited(499));
+    pool.release(testing.allocator, vl2);
+
+    // 2. computeRawDistanceWithQueryNorm matches computeRawDistance across metrics & dims
+    const dims_list = [_]usize{ 1, 7, 16, 32, 33, 64, 128 };
+    var prng = std.Random.DefaultPrng.init(0xC051_1E);
+    const rng = prng.random();
+    for (dims_list) |d| {
+        const q = try testing.allocator.alloc(f32, d);
+        defer testing.allocator.free(q);
+        const b = try testing.allocator.alloc(f32, d);
+        defer testing.allocator.free(b);
+        for (0..d) |i| {
+            q[i] = rng.float(f32) * 2.0 - 1.0;
+            b[i] = rng.float(f32) * 2.0 - 1.0;
+        }
+        const q_norm = vectorL2Norm(q);
+        for ([_]VectorMetric{ .cosine, .l2, .dot }) |m| {
+            const d_raw = computeRawDistance(m, q, b);
+            const d_pre = computeRawDistanceWithQueryNorm(m, q, q_norm, b);
+            try testing.expectApproxEqAbs(d_raw, d_pre, 1e-5);
+        }
+    }
+    const zero_v = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    const unit_v = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    try testing.expectEqual(@as(f32, 0.0), vectorL2Norm(&zero_v));
+    try testing.expectEqual(@as(f32, 1.0), computeRawDistanceWithQueryNorm(.cosine, &zero_v, 0.0, &unit_v));
+
+    // 3. Bounded top-K exact scan (active_count = 100 > k * 2 = 20) matches brute force including ties
+    inline for ([_]VectorMetric{ .cosine, .l2, .dot }) |metric| {
+        var g = HnswGraph.init(testing.allocator, 7, 32, metric, 16, 64);
+        defer g.deinit();
+
+        var vecs: [100][32]f32 = undefined;
+        var pbuf: [32]u8 = undefined;
+        for (0..100) |i| {
+            if (i < 6) {
+                // Force identical vectors so path-ASC tie breaking is exercised in top-K heap
+                @memset(&vecs[i], 0.0);
+                vecs[i][0] = 1.0;
+            } else {
+                for (0..32) |j| vecs[i][j] = rng.float(f32) * 2.0 - 1.0;
+            }
+            const p = try std.fmt.bufPrint(&pbuf, "/items/doc_{d:0>3}", .{99 - i});
+            try g.upsert(p, &vecs[i]);
+        }
+
+        var q: [32]f32 = @splat(0.0);
+        q[0] = 1.0;
+        const hits = try g.search(testing.allocator, &q, 10, 0, null);
+        defer {
+            for (hits) |h| h.deinit(testing.allocator);
+            testing.allocator.free(hits);
+        }
+        try testing.expectEqual(@as(usize, 10), hits.len);
+        // Verify strictly sorted by (dist ASC, path ASC)
+        for (1..hits.len) |i| {
+            if (hits[i - 1].distance == hits[i].distance) {
+                try testing.expect(std.mem.lessThan(u8, hits[i - 1].path, hits[i].path));
+            } else {
+                try testing.expect(hits[i - 1].distance < hits[i].distance);
+            }
+        }
+        // First 6 hits are the tied unit vectors ordered by path ASC: doc_094 .. doc_099
+        try testing.expectEqualStrings("/items/doc_094", hits[0].path);
+        try testing.expectEqualStrings("/items/doc_099", hits[5].path);
+    }
+
+    // 4. Verify searchLayer backward heap drain produces exact lessDistNode order without post-sort
+    {
+        var g = HnswGraph.init(testing.allocator, 9, 32, .l2, 16, 64);
+        defer g.deinit();
+        var pbuf: [32]u8 = undefined;
+        for (0..300) |i| {
+            var v: [32]f32 = undefined;
+            // Create deliberate duplicate distances across groups of 5 vectors
+            const grp = i / 5;
+            for (0..32) |j| v[j] = @as(f32, @floatFromInt((grp * 7 + j) % 19)) * 0.1;
+            const p = try std.fmt.bufPrint(&pbuf, "/g/v_{d:0>3}", .{i});
+            try g.upsert(p, &v);
+        }
+        var q: [32]f32 = @splat(0.5);
+        const found = try g.searchLayer(&q, true, g.entry_point.?, 64, 0);
+        defer testing.allocator.free(found);
+        try testing.expect(found.len > 10);
+        for (1..found.len) |i| {
+            try testing.expect(lessDistNode({}, found[i - 1], found[i]));
+        }
+    }
 }

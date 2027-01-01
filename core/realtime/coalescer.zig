@@ -175,6 +175,7 @@ pub const Coalescer = struct {
         ctx: *anyopaque,
         pred: *const fn (ctx: *anyopaque, ev: ChangeEvent) bool,
     ) void {
+        if (self.total_buffered == 0) return;
         const sub = self.subs.get(sub_id) orelse return;
 
         // Filter passthrough
@@ -213,6 +214,7 @@ pub const Coalescer = struct {
     }
 
     pub fn bufferedCount(self: *const Coalescer, sub_id: u64) usize {
+        if (self.total_buffered == 0) return 0;
         const sub = self.subs.get(sub_id) orelse return 0;
         return sub.passthrough.items.len + sub.by_path.count();
     }

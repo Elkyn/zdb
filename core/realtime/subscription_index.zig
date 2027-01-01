@@ -268,9 +268,11 @@ pub const SubscriptionIndex = struct {
         const has_field_preds = self.watched_fields_by_col.count() > 0;
         const has_wildcards = self.by_wildcard_prefix.count() > 0;
 
+        const exact_bucket = self.by_exact_path.get(ev.record_path.bytes);
+
         // Fast-path: exact-path subscribers only (no dedup hashmap or ancestor key allocs needed)
         if (!has_collection and !has_field_preds and !has_wildcards) {
-            if (self.by_exact_path.get(ev.record_path.bytes)) |bucket| {
+            if (exact_bucket) |bucket| {
                 const dup = try allocator.dupe(u64, bucket.items);
                 self.total_candidates_evaluated += @intCast(dup.len);
                 return dup;
@@ -278,83 +280,107 @@ pub const SubscriptionIndex = struct {
             return try allocator.alloc(u64, 0);
         }
 
-        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
-        defer seen.deinit(allocator);
+        // Note: `registerSubscription` places every subscription into exclusively ONE of
+        // {by_exact_path, by_collection, by_field_predicate, by_wildcard_prefix}.
+        // Furthermore, exact_path, collection, and wildcard ancestor buckets are each
+        // internally deduplicated and visited at most once per unique key, so they are
+        // mutually disjoint and NEVER require a `seen` HashSet. Only `by_field_predicate`
+        // can hit the same subscription across multiple predicate buckets (e.g. `in`,
+        // `array_contains`, or before+after image matches), so `seen` is lazily initialized
+        // ONLY when a second matching predicate bucket is encountered.
+        var col_stack_buf: [512]u8 = undefined;
+        var col_key_opt: ?StackKey = null;
+        defer if (col_key_opt) |ck| ck.deinit(self.allocator);
+
+        var col_bucket: ?std.ArrayList(u64) = null;
+        var wfields_opt: ?std.ArrayList(WatchedFieldCount) = null;
+
+        if (has_collection or has_field_preds) {
+            if (ev.record_path.parent()) |parent| {
+                const ck = try buildCollectionKeyStack(self.allocator, &col_stack_buf, ev.partition_id, parent.bytes);
+                col_key_opt = ck;
+                if (has_collection) {
+                    col_bucket = self.by_collection.get(ck.slice);
+                }
+                if (has_field_preds) {
+                    wfields_opt = self.watched_fields_by_col.get(ck.slice);
+                }
+            }
+        }
+
+        // Fast-path when neither field predicates nor wildcards contribute for this event:
+        // exact_bucket and col_bucket are disjoint, so a single exact-sized allocation suffices.
+        if (wfields_opt == null and !has_wildcards) {
+            const exact_len: usize = if (exact_bucket) |b| b.items.len else 0;
+            const col_len: usize = if (col_bucket) |b| b.items.len else 0;
+            const total = exact_len + col_len;
+            if (total == 0) return try allocator.alloc(u64, 0);
+            const out_slice = try allocator.alloc(u64, total);
+            if (exact_bucket) |b| {
+                @memcpy(out_slice[0..exact_len], b.items);
+            }
+            if (col_bucket) |b| {
+                @memcpy(out_slice[exact_len..][0..col_len], b.items);
+            }
+            self.total_candidates_evaluated += @intCast(total);
+            return out_slice;
+        }
+
         var out: std.ArrayList(u64) = .empty;
         errdefer out.deinit(allocator);
 
-        // 1. Exact-path subscribers (unique within a single bucket)
-        if (self.by_exact_path.get(ev.record_path.bytes)) |bucket| {
-            try out.ensureTotalCapacity(allocator, bucket.items.len);
-            try seen.ensureTotalCapacity(allocator, @intCast(bucket.items.len));
-            for (bucket.items) |sid| {
-                seen.putAssumeCapacity(sid, {});
-                out.appendAssumeCapacity(sid);
-            }
+        // 1. Exact-path subscribers (unique & disjoint from all other index maps)
+        if (exact_bucket) |bucket| {
+            try out.appendSlice(allocator, bucket.items);
         }
 
-        // 2. Direct collection & field-predicate subscribers on parent collection
-        if (has_collection or has_field_preds) {
-            if (ev.record_path.parent()) |parent| {
-                const col_key = try buildCollectionKey(self.allocator, ev.partition_id, parent.bytes);
-                defer self.allocator.free(col_key);
+        // 2. Direct collection subscribers (unique & disjoint from all other index maps)
+        if (col_bucket) |bucket| {
+            try out.appendSlice(allocator, bucket.items);
+        }
 
-                if (has_collection) {
-                    if (self.by_collection.get(col_key)) |bucket| {
-                        try out.ensureUnusedCapacity(allocator, bucket.items.len);
-                        for (bucket.items) |sid| {
-                            if (!seen.contains(sid)) {
-                                try seen.put(allocator, sid, {});
-                                out.appendAssumeCapacity(sid);
-                            }
-                        }
-                    }
+        // 3. Field-predicate subscribers (disjoint from exact/collection/wildcard; lazy dedup
+        // only when >= 2 predicate buckets match)
+        if (wfields_opt) |wfields| {
+            const col_key = col_key_opt.?.slice;
+            var pred_dedup: PredDedupState = .{};
+            defer pred_dedup.deinit(allocator);
+            for (wfields.items) |wf| {
+                // Check before-image values (so exiting items are notified!)
+                if (ev.before_indexed_fields == .object) {
+                    try self.collectFieldCandidates(
+                        allocator,
+                        col_key,
+                        wf.field_name,
+                        partition.index_manager.getFieldByName(ev.before_indexed_fields, wf.field_name),
+                        &pred_dedup,
+                        &out,
+                    );
                 }
-
-                if (has_field_preds) {
-                    if (self.watched_fields_by_col.get(col_key)) |wfields| {
-                        for (wfields.items) |wf| {
-                            // Check before-image values (so exiting items are notified!)
-                            if (ev.before_indexed_fields == .object) {
-                                try self.collectFieldCandidates(
-                                    allocator,
-                                    col_key,
-                                    wf.field_name,
-                                    partition.index_manager.getFieldByName(ev.before_indexed_fields, wf.field_name),
-                                    &seen,
-                                    &out,
-                                );
-                            }
-                            // Check after-image values (so entering/updating items are notified!)
-                            if (ev.after_or_delta == .object) {
-                                try self.collectFieldCandidates(
-                                    allocator,
-                                    col_key,
-                                    wf.field_name,
-                                    partition.index_manager.getFieldByName(ev.after_or_delta, wf.field_name),
-                                    &seen,
-                                    &out,
-                                );
-                            }
-                        }
-                    }
+                // Check after-image values (so entering/updating items are notified!)
+                if (ev.after_or_delta == .object) {
+                    try self.collectFieldCandidates(
+                        allocator,
+                        col_key,
+                        wf.field_name,
+                        partition.index_manager.getFieldByName(ev.after_or_delta, wf.field_name),
+                        &pred_dedup,
+                        &out,
+                    );
                 }
             }
         }
 
-        // 3. Ancestor wide-wildcard subscribers (walk all ancestor paths up to root)
+        // 4. Ancestor wide-wildcard subscribers (each sub registered under a single prefix;
+        // ancestor walk visits strictly distinct prefixes, disjoint from all other index maps)
         if (has_wildcards) {
+            var anc_stack_buf: [512]u8 = undefined;
             var cur_opt: ?Path = ev.record_path.parent();
             while (cur_opt) |anc| {
-                const anc_key = try buildCollectionKey(self.allocator, ev.partition_id, anc.bytes);
-                defer self.allocator.free(anc_key);
-                if (self.by_wildcard_prefix.get(anc_key)) |bucket| {
-                    for (bucket.items) |sid| {
-                        if (!seen.contains(sid)) {
-                            try seen.put(allocator, sid, {});
-                            try out.append(allocator, sid);
-                        }
-                    }
+                const anc_key = try buildCollectionKeyStack(self.allocator, &anc_stack_buf, ev.partition_id, anc.bytes);
+                defer anc_key.deinit(self.allocator);
+                if (self.by_wildcard_prefix.get(anc_key.slice)) |bucket| {
+                    try out.appendSlice(allocator, bucket.items);
                 }
                 cur_opt = anc.parent();
             }
@@ -364,13 +390,50 @@ pub const SubscriptionIndex = struct {
         return out.toOwnedSlice(allocator);
     }
 
+    const PredDedupState = struct {
+        first_bucket: ?[]const u64 = null,
+        seen: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+        fn deinit(self: *PredDedupState, allocator: Allocator) void {
+            self.seen.deinit(allocator);
+        }
+
+        fn appendBucket(
+            self: *PredDedupState,
+            allocator: Allocator,
+            items: []const u64,
+            out: *std.ArrayList(u64),
+        ) Allocator.Error!void {
+            if (items.len == 0) return;
+            if (self.first_bucket == null) {
+                try out.appendSlice(allocator, items);
+                self.first_bucket = items;
+                return;
+            }
+            if (self.seen.count() == 0) {
+                const first = self.first_bucket.?;
+                try self.seen.ensureTotalCapacity(allocator, @intCast(first.len + items.len));
+                for (first) |sid| {
+                    self.seen.putAssumeCapacity(sid, {});
+                }
+            }
+            try out.ensureUnusedCapacity(allocator, items.len);
+            for (items) |sid| {
+                const gop = try self.seen.getOrPut(allocator, sid);
+                if (!gop.found_existing) {
+                    out.appendAssumeCapacity(sid);
+                }
+            }
+        }
+    };
+
     fn collectFieldCandidates(
         self: *const SubscriptionIndex,
         allocator: Allocator,
         col_key: []const u8,
         field_name: []const u8,
         fv: Value,
-        seen: *std.AutoHashMapUnmanaged(u64, void),
+        pred_dedup: *PredDedupState,
         out: *std.ArrayList(u64),
     ) Allocator.Error!void {
         if (fv == .absent) return;
@@ -379,12 +442,7 @@ pub const SubscriptionIndex = struct {
         if (buildPredicateKey(self.allocator, col_key, field_name, fv)) |pkey| {
             defer self.allocator.free(pkey);
             if (self.by_field_predicate.get(pkey)) |bucket| {
-                for (bucket.items) |sid| {
-                    if (!seen.contains(sid)) {
-                        try seen.put(allocator, sid, {});
-                        try out.append(allocator, sid);
-                    }
-                }
+                try pred_dedup.appendBucket(allocator, bucket.items, out);
             }
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -398,12 +456,7 @@ pub const SubscriptionIndex = struct {
                 if (buildPredicateKey(self.allocator, col_key, field_name, elem)) |pkey| {
                     defer self.allocator.free(pkey);
                     if (self.by_field_predicate.get(pkey)) |bucket| {
-                        for (bucket.items) |sid| {
-                            if (!seen.contains(sid)) {
-                                try seen.put(allocator, sid, {});
-                                try out.append(allocator, sid);
-                            }
-                        }
+                        try pred_dedup.appendBucket(allocator, bucket.items, out);
                     }
                 } else |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -458,6 +511,76 @@ pub const SubscriptionIndex = struct {
         }
     }
 };
+
+const StackKey = struct {
+    slice: []const u8,
+    heap_owned: ?[]u8 = null,
+
+    fn deinit(self: StackKey, allocator: Allocator) void {
+        if (self.heap_owned) |h| allocator.free(h);
+    }
+};
+
+fn encodeBytesIntoBuf(dst: []u8, pos: *usize, bytes: []const u8) bool {
+    var rest = bytes;
+    if (std.mem.findScalar(u8, rest, 0x00)) |first_zero| {
+        if (pos.* + first_zero + 2 > dst.len) return false;
+        if (first_zero > 0) {
+            @memcpy(dst[pos.*..][0..first_zero], rest[0..first_zero]);
+            pos.* += first_zero;
+        }
+        dst[pos.*] = 0x00;
+        dst[pos.* + 1] = 0xFF;
+        pos.* += 2;
+        rest = rest[first_zero + 1 ..];
+        while (std.mem.findScalar(u8, rest, 0x00)) |zero_idx| {
+            if (pos.* + zero_idx + 2 > dst.len) return false;
+            if (zero_idx > 0) {
+                @memcpy(dst[pos.*..][0..zero_idx], rest[0..zero_idx]);
+                pos.* += zero_idx;
+            }
+            dst[pos.*] = 0x00;
+            dst[pos.* + 1] = 0xFF;
+            pos.* += 2;
+            rest = rest[zero_idx + 1 ..];
+        }
+        if (pos.* + rest.len + 2 > dst.len) return false;
+        if (rest.len > 0) {
+            @memcpy(dst[pos.*..][0..rest.len], rest);
+            pos.* += rest.len;
+        }
+        dst[pos.*] = 0x00;
+        dst[pos.* + 1] = 0x00;
+        pos.* += 2;
+        return true;
+    } else {
+        if (pos.* + rest.len + 2 > dst.len) return false;
+        if (rest.len > 0) {
+            @memcpy(dst[pos.*..][0..rest.len], rest);
+            pos.* += rest.len;
+        }
+        dst[pos.*] = 0x00;
+        dst[pos.* + 1] = 0x00;
+        pos.* += 2;
+        return true;
+    }
+}
+
+fn buildCollectionKeyStack(
+    allocator: Allocator,
+    stack_buf: *[512]u8,
+    partition_id: []const u8,
+    col_path: []const u8,
+) Allocator.Error!StackKey {
+    var pos: usize = 0;
+    if (encodeBytesIntoBuf(stack_buf, &pos, partition_id) and
+        encodeBytesIntoBuf(stack_buf, &pos, col_path))
+    {
+        return .{ .slice = stack_buf[0..pos], .heap_owned = null };
+    }
+    const heap = try buildCollectionKey(allocator, partition_id, col_path);
+    return .{ .slice = heap, .heap_owned = heap };
+}
 
 fn buildCollectionKey(allocator: Allocator, partition_id: []const u8, col_path: []const u8) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;

@@ -168,16 +168,16 @@ const LsmSync = struct {
 
     /// Protects in-memory LSM state (`active_mem`, `imm_mems`, `manifest`, `readers`, `next_seq`).
     /// NEVER held across WAL `fsync` or SSTable disk I/O!
-    rwlock: SyncRwLock = .init,
+    rwlock: SyncRwLock align(std.atomic.cache_line) = .init,
     /// Serializes foreground writers & WAL appends (acquired outside `rwlock`).
-    write_mutex: SyncMutex = .init,
+    write_mutex: SyncMutex align(std.atomic.cache_line) = .init,
     /// Serializes SSTable flush, compaction, and `MANIFEST.tmp` saves.
     bg_work_mutex: SyncMutex = .init,
     /// Protects `SnapshotRegistry`.
     mvcc_mutex: SyncMutex = .init,
 
     /// Leader-follower group commit queue state (leaf lock).
-    gc_mutex: SyncMutex = .init,
+    gc_mutex: SyncMutex align(std.atomic.cache_line) = .init,
     gc_head: ?*CommitWaiter = null,
     gc_tail: ?*CommitWaiter = null,
     gc_leader_active: bool = false,
@@ -201,6 +201,11 @@ const LsmSync = struct {
     /// Atomic mirrors for lock-order-safe backpressure checks under `bg_signal_mutex`.
     imm_mem_count: std.atomic.Value(usize) = .init(0),
     l0_stalled: std.atomic.Value(bool) = .init(false),
+    /// Non-zero while compaction is in progress: holds the first input SST ID (`src_ids[0]`)
+    /// that compaction will remove from `readers` during its `rwlock`-exclusive manifest swap.
+    /// Readers holding `rwlock.lockShared()` treat `sst_view` as stale the instant this ID
+    /// disappears from `readers`, eliminating any post-swap window before `sst_view` rebuild.
+    compacting_probe_sst_id: std.atomic.Value(u64) = .init(0),
 
     /// Atomic operational metrics.
     group_commit_batches: std.atomic.Value(u64) = .init(0),
@@ -208,6 +213,14 @@ const LsmSync = struct {
     group_commit_max_group_size: std.atomic.Value(u64) = .init(0),
     bg_flushes_completed: std.atomic.Value(u64) = .init(0),
     bg_compactions_completed: std.atomic.Value(u64) = .init(0),
+
+    comptime {
+        const cl = std.atomic.cache_line;
+        std.debug.assert(@offsetOf(LsmSync, "rwlock") / cl != @offsetOf(LsmSync, "write_mutex") / cl);
+        std.debug.assert(@offsetOf(LsmSync, "rwlock") / cl != @offsetOf(LsmSync, "gc_mutex") / cl);
+        std.debug.assert(@offsetOf(LsmSync, "write_mutex") / cl != @offsetOf(LsmSync, "gc_mutex") / cl);
+        std.debug.assert(@offsetOf(LsmSync, "rwlock") / cl != @offsetOf(LsmSync, "gc_head") / cl);
+    }
 
     fn create(allocator: Allocator, raw_io: StorageIO, block_cache_bytes: usize) Allocator.Error!*LsmSync {
         const bc = try BlockCache.create(allocator, block_cache_bytes);
@@ -395,6 +408,156 @@ const IterPin = struct {
     }
 };
 
+const SstViewEntry = struct {
+    reader: *SstableReader,
+    min_key: []const u8,
+    max_key: []const u8,
+    has_unbounded_range_del: bool,
+
+    inline fn overlapsRange(self: SstViewEntry, start_key: []const u8, end_key: []const u8, unbounded_end: bool) bool {
+        if (self.min_key.len == 0 and self.max_key.len == 0 and !self.has_unbounded_range_del) return false;
+        if (!unbounded_end and end_key.len > 0 and self.min_key.len > 0) {
+            if (std.mem.order(u8, self.min_key, end_key) == .gt) return false;
+        }
+        if (!self.has_unbounded_range_del and self.max_key.len > 0 and start_key.len > 0) {
+            if (std.mem.order(u8, self.max_key, start_key) == .lt) return false;
+        }
+        return true;
+    }
+
+    inline fn maxLessThan(self: SstViewEntry, key: []const u8) bool {
+        if (self.has_unbounded_range_del) return false;
+        if (self.max_key.len == 0) return true;
+        return std.mem.order(u8, self.max_key, key) == .lt;
+    }
+};
+
+/// Immutable, atomically refcounted snapshot of all live SSTable levels and pre-retained
+/// `*SstableReader` pointers (`levels[0]` newest-to-oldest, `levels[1..]` sorted by `min_key`).
+/// Point reads retain this single view with ONE atomic increment under `rwlock.lockShared()`
+/// and execute all range checks, binary searches, Bloom probes, and block reads outside `rwlock`.
+const SstView = struct {
+    allocator: Allocator,
+    refcount: std.atomic.Value(usize) = .init(1),
+    entries: []SstViewEntry = &.{},
+    key_buf: []u8 = &.{},
+    levels: [man_mod.max_levels][]const SstViewEntry = @splat(&.{}),
+    total_ssts: usize = 0,
+
+    fn build(
+        allocator: Allocator,
+        manifest: *const Manifest,
+        readers: *const std.AutoHashMapUnmanaged(u64, *SstableReader),
+        extra_l0_id: ?u64,
+        extra_l0_reader: ?*SstableReader,
+    ) LsmError!*SstView {
+        var total_ssts: usize = 0;
+        var total_key_bytes: usize = 0;
+        for (manifest.levels) |lvl| {
+            total_ssts += lvl.items.len;
+            for (lvl.items) |m| {
+                total_key_bytes += m.min_key.len + m.max_key.len;
+            }
+        }
+
+        const view = try allocator.create(SstView);
+        errdefer allocator.destroy(view);
+
+        const entries: []SstViewEntry = if (total_ssts > 0)
+            try allocator.alloc(SstViewEntry, total_ssts)
+        else
+            &.{};
+        errdefer if (entries.len > 0) allocator.free(entries);
+
+        const key_buf: []u8 = if (total_key_bytes > 0)
+            try allocator.alloc(u8, total_key_bytes)
+        else
+            &.{};
+        errdefer if (key_buf.len > 0) allocator.free(key_buf);
+
+        view.* = .{
+            .allocator = allocator,
+            .entries = entries,
+            .key_buf = key_buf,
+            .total_ssts = total_ssts,
+        };
+
+        var entry_pos: usize = 0;
+        var key_pos: usize = 0;
+        errdefer {
+            for (entries[0..entry_pos]) |e| e.reader.release();
+        }
+
+        for (manifest.levels, 0..) |lvl, li| {
+            const items = lvl.items;
+            const start = entry_pos;
+            if (li == 0) {
+                var i: usize = items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const m = items[i];
+                    const r = if (extra_l0_id != null and m.id == extra_l0_id.?)
+                        extra_l0_reader.?
+                    else
+                        (readers.get(m.id) orelse return error.CorruptSstable);
+                    const min_slice = key_buf[key_pos .. key_pos + m.min_key.len];
+                    if (m.min_key.len > 0) @memcpy(min_slice, m.min_key);
+                    key_pos += m.min_key.len;
+                    const max_slice = key_buf[key_pos .. key_pos + m.max_key.len];
+                    if (m.max_key.len > 0) @memcpy(max_slice, m.max_key);
+                    key_pos += m.max_key.len;
+                    r.retain();
+                    entries[entry_pos] = .{
+                        .reader = r,
+                        .min_key = min_slice,
+                        .max_key = max_slice,
+                        .has_unbounded_range_del = m.has_unbounded_range_del,
+                    };
+                    entry_pos += 1;
+                }
+            } else {
+                for (items) |m| {
+                    const r = readers.get(m.id) orelse return error.CorruptSstable;
+                    const min_slice = key_buf[key_pos .. key_pos + m.min_key.len];
+                    if (m.min_key.len > 0) @memcpy(min_slice, m.min_key);
+                    key_pos += m.min_key.len;
+                    const max_slice = key_buf[key_pos .. key_pos + m.max_key.len];
+                    if (m.max_key.len > 0) @memcpy(max_slice, m.max_key);
+                    key_pos += m.max_key.len;
+                    r.retain();
+                    entries[entry_pos] = .{
+                        .reader = r,
+                        .min_key = min_slice,
+                        .max_key = max_slice,
+                        .has_unbounded_range_del = m.has_unbounded_range_del,
+                    };
+                    entry_pos += 1;
+                }
+            }
+            view.levels[li] = entries[start..entry_pos];
+        }
+
+        return view;
+    }
+
+    inline fn retain(self: *SstView) void {
+        _ = self.refcount.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *SstView) void {
+        const prev = self.refcount.fetchSub(1, .acq_rel);
+        std.debug.assert(prev > 0);
+        if (prev == 1) {
+            for (self.entries) |e| {
+                e.reader.release();
+            }
+            if (self.entries.len > 0) self.allocator.free(self.entries);
+            if (self.key_buf.len > 0) self.allocator.free(self.key_buf);
+            self.allocator.destroy(self);
+        }
+    }
+};
+
 const AppliedVisibilityState = if (can_use_threads) struct {
     threadlocal var active_sync: ?*const LsmSync = null;
 
@@ -450,6 +613,7 @@ pub const LsmEngine = struct {
     active_mem: MemSlot,
     imm_mems: std.ArrayList(MemSlot) = .empty,
     readers: std.AutoHashMapUnmanaged(u64, *SstableReader) = .empty,
+    sst_view: ?*SstView = null,
 
     next_seq: u64 = 1,
     applied_seq: std.atomic.Value(u64) = .init(0),
@@ -551,6 +715,8 @@ pub const LsmEngine = struct {
         transferred = true;
         errdefer engine.close();
 
+        engine.sst_view = try SstView.build(allocator, &engine.manifest, &engine.readers, null, null);
+
         // Replay WAL frames >= manifest.next_seq
         const ReplayCtx = struct {
             eng: *LsmEngine,
@@ -594,12 +760,21 @@ pub const LsmEngine = struct {
         return engine;
     }
 
+    /// Shuts down the engine, draining pipelined WAL flushes, joining the background worker,
+    /// releasing `sst_view`, memtables, readers, WAL, manifest, store, and finally `sync`
+    /// (`BlockCache` + locks). Callers must close all open `SnapshotIterator`s, `Checkpoint`s,
+    /// and concurrent reader threads before invoking `close()`.
     pub fn close(self: *LsmEngine) void {
         if (self.pipeline_batch_open) {
             self.abortWalPipelineBatch();
         }
         self.waitForWalPipelineQuiesce();
         self.stopBgWorker();
+
+        if (self.sst_view) |v| {
+            v.release();
+            self.sst_view = null;
+        }
 
         self.active_mem.mem.release();
         for (self.imm_mems.items) |slot| slot.mem.release();
@@ -1226,6 +1401,7 @@ pub const LsmEngine = struct {
             for (&staged.levels) |*lvl| lvl.deinit(self.allocator);
         }
 
+        var new_view: *SstView = undefined;
         {
             self.sync.rwlock.lock();
             defer self.sync.rwlock.unlock();
@@ -1249,7 +1425,9 @@ pub const LsmEngine = struct {
                 try staged.levels[li].appendSlice(self.allocator, lvl.items);
             }
             try staged.levels[0].append(self.allocator, meta);
+            new_view = try SstView.build(self.allocator, &staged, &self.readers, sst_id, reader);
         }
+        errdefer if (!committed) new_view.release();
 
         // Re-verify poison & durability fence right BEFORE atomic Manifest publication.
         if (self.isPoisoned()) return error.EnginePoisoned;
@@ -1263,6 +1441,7 @@ pub const LsmEngine = struct {
                 // NEVER delete the already-referenced SSTable or roll back `next_sst_id`!
                 // Free local handles/meta copy, mark `committed = true`, and poison engine.
                 committed = true;
+                new_view.release();
                 reader.close();
                 meta.deinit(self.allocator);
                 self.setPoisoned();
@@ -1272,6 +1451,7 @@ pub const LsmEngine = struct {
         committed = true;
 
         // 4. Manifest is durable on disk; commit in-memory state infallibly under `rwlock` exclusive
+        var old_view: ?*SstView = null;
         {
             self.sync.rwlock.lock();
             defer self.sync.rwlock.unlock();
@@ -1281,12 +1461,15 @@ pub const LsmEngine = struct {
             self.manifest.levels[0].appendAssumeCapacity(meta);
             self.manifest.next_seq = new_next_seq;
             self.manifest.wal_min_segment = new_wal_min_seg;
+            old_view = self.sst_view;
+            self.sst_view = new_view;
 
             _ = self.imm_mems.orderedRemove(0);
             self.sync.imm_mem_count.store(self.imm_mems.items.len, .release);
             self.sync.l0_stalled.store(comp_mod.isWriteStalled(&self.manifest, self.config.compactionConfig()), .release);
             self.total_sstable_bytes_cached.store(self.manifest.totalStorageBytes(), .release);
         }
+        if (old_view) |v| v.release();
 
         // 5. Release flushed MemTable ref (frees immediately if no iterator pins it), prune obsolete WAL segments
         slot.mem.release();
@@ -1298,14 +1481,57 @@ pub const LsmEngine = struct {
         return true;
     }
 
+    /// Caller MUST hold `self.sync.rwlock` (shared or exclusive).
+    /// Returns the immutable `SstView` when it is guaranteed synchronized with `self.manifest`,
+    /// or `null` during the narrow post-manifest-swap compaction window (after compaction has
+    /// removed input SST IDs from `readers` and invalidated them in `BlockCache`, before
+    /// `compactStepUnderBgLock` installs the rebuilt `SstView`), seamlessly falling back to
+    /// live `self.manifest`/`self.readers`.
+    inline fn activeSstViewLocked(self: *const LsmEngine) ?*SstView {
+        const v = self.sst_view orelse return null;
+        const probe_id = self.sync.compacting_probe_sst_id.load(.acquire);
+        if (probe_id != 0 and !self.readers.contains(probe_id)) {
+            return null;
+        }
+        return v;
+    }
+
     /// Caller MUST hold `self.sync.bg_work_mutex` and MUST NOT hold `self.sync.rwlock`.
     fn compactStepUnderBgLock(self: *LsmEngine, is_bg_worker: bool) anyerror!CompactionStepOutcome {
         if (self.isPoisoned()) return error.EnginePoisoned;
 
-        const cur_seq: u64 = blk: {
+        const comp_cfg = self.config.compactionConfig();
+        const prep: struct { cur_seq: u64, probe_sst_id: u64 } = blk: {
             self.sync.rwlock.lockShared();
             defer self.sync.rwlock.unlockShared();
-            break :blk self.next_seq - 1;
+
+            var probe_id: u64 = 0;
+            if (self.manifest.levels[0].items.len >= comp_cfg.l0_compaction_trigger) {
+                if (self.manifest.levels[0].items.len > 0) {
+                    probe_id = self.manifest.levels[0].items[0].id;
+                } else if (self.manifest.levels[1].items.len > 0) {
+                    probe_id = self.manifest.levels[1].items[0].id;
+                }
+            } else {
+                var target = comp_cfg.l1_max_bytes;
+                var lvl: usize = 1;
+                while (lvl + 1 < man_mod.max_levels) : (lvl += 1) {
+                    if (self.manifest.totalBytesAtLevel(lvl) > target and self.manifest.levels[lvl].items.len > 0) {
+                        probe_id = self.manifest.levels[lvl].items[0].id;
+                        break;
+                    }
+                    target *|= comp_cfg.level_size_multiplier;
+                }
+            }
+            break :blk .{ .cur_seq = self.next_seq - 1, .probe_sst_id = probe_id };
+        };
+
+        var probe_cleared = (prep.probe_sst_id == 0);
+        if (prep.probe_sst_id != 0) {
+            self.sync.compacting_probe_sst_id.store(prep.probe_sst_id, .release);
+        }
+        defer if (!probe_cleared) {
+            self.sync.compacting_probe_sst_id.store(0, .release);
         };
 
         var manifest_renamed = false;
@@ -1317,8 +1543,8 @@ pub const LsmEngine = struct {
             &self.manifest,
             &self.readers,
             &self.mvcc,
-            cur_seq,
-            self.config.compactionConfig(),
+            prep.cur_seq,
+            comp_cfg,
             &self.throttler,
             self.sync.block_cache,
             .{
@@ -1334,11 +1560,19 @@ pub const LsmEngine = struct {
         };
 
         if (res.status == .compacted) {
-            self.sync.rwlock.lock();
-            self.sst_bytes_written += res.bytes_written;
-            self.sync.l0_stalled.store(comp_mod.isWriteStalled(&self.manifest, self.config.compactionConfig()), .release);
-            self.total_sstable_bytes_cached.store(self.manifest.totalStorageBytes(), .release);
-            self.sync.rwlock.unlock();
+            var old_view: ?*SstView = null;
+            {
+                self.sync.rwlock.lock();
+                defer self.sync.rwlock.unlock();
+                self.sst_bytes_written += res.bytes_written;
+                self.sync.l0_stalled.store(comp_mod.isWriteStalled(&self.manifest, comp_cfg), .release);
+                self.total_sstable_bytes_cached.store(self.manifest.totalStorageBytes(), .release);
+                old_view = self.sst_view;
+                self.sst_view = SstView.build(self.allocator, &self.manifest, &self.readers, null, null) catch null;
+                self.sync.compacting_probe_sst_id.store(0, .release);
+                probe_cleared = true;
+            }
+            if (old_view) |v| v.release();
 
             if (is_bg_worker) {
                 _ = self.sync.bg_compactions_completed.fetchAdd(1, .monotonic);
@@ -2037,18 +2271,18 @@ pub const LsmEngine = struct {
     ) LsmError!?[]u8 {
         if (self.isPoisoned()) return error.EnginePoisoned;
 
-        var inline_candidates: [32]*SstableReader = undefined;
-        var inline_len: usize = 0;
-        var heap_candidates: std.ArrayList(*SstableReader) = .empty;
-        defer {
-            for (inline_candidates[0..inline_len]) |r| r.release();
-            for (heap_candidates.items) |r| r.release();
-            heap_candidates.deinit(self.allocator);
-        }
+        var view_opt: ?*SstView = null;
+        defer if (view_opt) |v| v.release();
+
+        var fallback_candidates: std.ArrayList(*SstableReader) = .empty;
+        defer if (fallback_candidates.items.len > 0) {
+            for (fallback_candidates.items) |r| r.release();
+            fallback_candidates.deinit(self.allocator);
+        };
 
         var snap: u64 = 0;
 
-        // 1. Check active & immutable memtables and retain overlapping SSTable readers under shared read lock
+        // 1. Check active & immutable memtables and retain single immutable SstView under brief shared lock
         {
             self.sync.rwlock.lockShared();
             defer self.sync.rwlock.unlockShared();
@@ -2064,68 +2298,63 @@ pub const LsmEngine = struct {
                 .not_found => {},
             }
 
-            // Immutable MemTables (newest to oldest)
-            var i: usize = self.imm_mems.items.len;
-            while (i > 0) {
-                i -= 1;
-                switch (self.imm_mems.items[i].mem.get(key, snap)) {
-                    .found => |f| return try out_allocator.dupe(u8, f.value),
+            // Immutable MemTables (newest to oldest; fast branch when empty)
+            if (self.imm_mems.items.len > 0) {
+                var i: usize = self.imm_mems.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    switch (self.imm_mems.items[i].mem.get(key, snap)) {
+                        .found => |f| return try out_allocator.dupe(u8, f.value),
+                        .deleted => return null,
+                        .not_found => {},
+                    }
+                }
+            }
+
+            if (self.activeSstViewLocked()) |v| {
+                if (v.total_ssts == 0) return null;
+                v.retain();
+                view_opt = v;
+            } else {
+                try self.collectFallbackPointCandidatesLocked(key, &fallback_candidates);
+            }
+        }
+
+        // 2. Search immutable SstView completely OUTSIDE `rwlock` (parallel reads + Bloom + cache hits + pread)
+        if (view_opt) |view| {
+            // L0 SSTables (pre-ordered newest to oldest)
+            for (view.levels[0]) |e| {
+                if (!e.overlapsRange(key, key, false)) continue;
+                if (e.reader.range_tombstones.len == 0 and !e.reader.mayContain(key)) continue;
+                const res = try e.reader.get(key, snap, out_allocator);
+                switch (res) {
+                    .found => |f| return f.value,
                     .deleted => return null,
                     .not_found => {},
                 }
             }
 
-            // Collect & retain overlapping L0 SSTables (newest to oldest)
-            const l0 = self.manifest.levels[0].items;
-            var l0_i: usize = l0.len;
-            while (l0_i > 0) {
-                l0_i -= 1;
-                const meta = l0[l0_i];
-                if (!meta.overlapsRange(key, key, false)) continue;
-                const reader = self.readers.get(meta.id) orelse return error.CorruptSstable;
-                if (inline_len < inline_candidates.len) {
-                    reader.retain();
-                    inline_candidates[inline_len] = reader;
-                    inline_len += 1;
-                } else {
-                    try heap_candidates.ensureUnusedCapacity(self.allocator, 1);
-                    reader.retain();
-                    heap_candidates.appendAssumeCapacity(reader);
-                }
-            }
-
-            // Collect & retain overlapping L1..Ln SSTables via binary search on sorted level
-            for (self.manifest.levels[1..]) |lvl| {
-                const items = lvl.items;
-                var idx = lowerBoundLevel(items, key);
-                while (idx < items.len) : (idx += 1) {
-                    const meta = items[idx];
-                    if (meta.min_key.len > 0 and std.mem.order(u8, meta.min_key, key) == .gt) break;
-                    if (!meta.overlapsRange(key, key, false)) continue;
-                    const reader = self.readers.get(meta.id) orelse return error.CorruptSstable;
-                    if (inline_len < inline_candidates.len) {
-                        reader.retain();
-                        inline_candidates[inline_len] = reader;
-                        inline_len += 1;
-                    } else {
-                        try heap_candidates.ensureUnusedCapacity(self.allocator, 1);
-                        reader.retain();
-                        heap_candidates.appendAssumeCapacity(reader);
+            // L1..Ln SSTables via direct binary search on sorted level
+            for (view.levels[1..]) |lvl| {
+                if (lvl.len == 0) continue;
+                var idx = lowerBoundViewLevel(lvl, key);
+                while (idx < lvl.len) : (idx += 1) {
+                    const e = lvl[idx];
+                    if (e.min_key.len > 0 and std.mem.order(u8, e.min_key, key) == .gt) break;
+                    if (!e.overlapsRange(key, key, false)) continue;
+                    if (e.reader.range_tombstones.len == 0 and !e.reader.mayContain(key)) continue;
+                    const res = try e.reader.get(key, snap, out_allocator);
+                    switch (res) {
+                        .found => |f| return f.value,
+                        .deleted => return null,
+                        .not_found => {},
                     }
                 }
             }
+            return null;
         }
 
-        // 2. Search retained SSTable readers completely OUTSIDE `rwlock` (parallel reads + cache hits + pread)
-        for (inline_candidates[0..inline_len]) |reader| {
-            const res = try reader.get(key, snap, out_allocator);
-            switch (res) {
-                .found => |f| return f.value,
-                .deleted => return null,
-                .not_found => {},
-            }
-        }
-        for (heap_candidates.items) |reader| {
+        for (fallback_candidates.items) |reader| {
             const res = try reader.get(key, snap, out_allocator);
             switch (res) {
                 .found => |f| return f.value,
@@ -2151,18 +2380,18 @@ pub const LsmEngine = struct {
     ) !bool {
         if (self.isPoisoned()) return error.EnginePoisoned;
 
-        var inline_candidates: [32]*SstableReader = undefined;
-        var inline_len: usize = 0;
-        var heap_candidates: std.ArrayList(*SstableReader) = .empty;
-        defer {
-            for (inline_candidates[0..inline_len]) |r| r.release();
-            for (heap_candidates.items) |r| r.release();
-            heap_candidates.deinit(self.allocator);
-        }
+        var view_opt: ?*SstView = null;
+        defer if (view_opt) |v| v.release();
+
+        var fallback_candidates: std.ArrayList(*SstableReader) = .empty;
+        defer if (fallback_candidates.items.len > 0) {
+            for (fallback_candidates.items) |r| r.release();
+            fallback_candidates.deinit(self.allocator);
+        };
 
         var snap: u64 = 0;
 
-        // 1. Check active & immutable memtables (zero-copy callback) and retain overlapping SSTable readers under shared lock
+        // 1. Check active & immutable memtables (zero-copy callback) and retain single immutable SstView under shared lock
         {
             self.sync.rwlock.lockShared();
             defer self.sync.rwlock.unlockShared();
@@ -2181,70 +2410,64 @@ pub const LsmEngine = struct {
                 .not_found => {},
             }
 
-            // Immutable MemTables (newest to oldest)
-            var i: usize = self.imm_mems.items.len;
-            while (i > 0) {
-                i -= 1;
-                switch (self.imm_mems.items[i].mem.get(key, snap)) {
-                    .found => |f| {
-                        try cb(ctx, f.value);
-                        return true;
-                    },
-                    .deleted => return false,
+            // Immutable MemTables (newest to oldest; fast branch when empty)
+            if (self.imm_mems.items.len > 0) {
+                var i: usize = self.imm_mems.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    switch (self.imm_mems.items[i].mem.get(key, snap)) {
+                        .found => |f| {
+                            try cb(ctx, f.value);
+                            return true;
+                        },
+                        .deleted => return false,
+                        .not_found => {},
+                    }
+                }
+            }
+
+            if (self.activeSstViewLocked()) |v| {
+                if (v.total_ssts == 0) return false;
+                v.retain();
+                view_opt = v;
+            } else {
+                try self.collectFallbackPointCandidatesLocked(key, &fallback_candidates);
+            }
+        }
+
+        // 2. Search immutable SstView completely OUTSIDE `rwlock` (zero-copy via PinnedBlock)
+        if (view_opt) |view| {
+            // L0 SSTables (pre-ordered newest to oldest)
+            for (view.levels[0]) |e| {
+                if (!e.overlapsRange(key, key, false)) continue;
+                if (e.reader.range_tombstones.len == 0 and !e.reader.mayContain(key)) continue;
+                switch (try e.reader.getWithCallback(key, snap, ctx, cb)) {
+                    .found => return true,
+                    .tombstone => return false,
                     .not_found => {},
                 }
             }
 
-            // Collect & retain overlapping L0 SSTables (newest to oldest)
-            const l0 = self.manifest.levels[0].items;
-            var l0_i: usize = l0.len;
-            while (l0_i > 0) {
-                l0_i -= 1;
-                const meta = l0[l0_i];
-                if (!meta.overlapsRange(key, key, false)) continue;
-                const reader = self.readers.get(meta.id) orelse return error.CorruptSstable;
-                if (inline_len < inline_candidates.len) {
-                    reader.retain();
-                    inline_candidates[inline_len] = reader;
-                    inline_len += 1;
-                } else {
-                    try heap_candidates.ensureUnusedCapacity(self.allocator, 1);
-                    reader.retain();
-                    heap_candidates.appendAssumeCapacity(reader);
-                }
-            }
-
-            // Collect & retain overlapping L1..Ln SSTables via binary search on sorted level
-            for (self.manifest.levels[1..]) |lvl| {
-                const items = lvl.items;
-                var idx = lowerBoundLevel(items, key);
-                while (idx < items.len) : (idx += 1) {
-                    const meta = items[idx];
-                    if (meta.min_key.len > 0 and std.mem.order(u8, meta.min_key, key) == .gt) break;
-                    if (!meta.overlapsRange(key, key, false)) continue;
-                    const reader = self.readers.get(meta.id) orelse return error.CorruptSstable;
-                    if (inline_len < inline_candidates.len) {
-                        reader.retain();
-                        inline_candidates[inline_len] = reader;
-                        inline_len += 1;
-                    } else {
-                        try heap_candidates.ensureUnusedCapacity(self.allocator, 1);
-                        reader.retain();
-                        heap_candidates.appendAssumeCapacity(reader);
+            // L1..Ln SSTables via direct binary search on sorted level
+            for (view.levels[1..]) |lvl| {
+                if (lvl.len == 0) continue;
+                var idx = lowerBoundViewLevel(lvl, key);
+                while (idx < lvl.len) : (idx += 1) {
+                    const e = lvl[idx];
+                    if (e.min_key.len > 0 and std.mem.order(u8, e.min_key, key) == .gt) break;
+                    if (!e.overlapsRange(key, key, false)) continue;
+                    if (e.reader.range_tombstones.len == 0 and !e.reader.mayContain(key)) continue;
+                    switch (try e.reader.getWithCallback(key, snap, ctx, cb)) {
+                        .found => return true,
+                        .tombstone => return false,
+                        .not_found => {},
                     }
                 }
             }
+            return false;
         }
 
-        // 2. Search retained SSTable readers completely OUTSIDE `rwlock` (zero-copy via PinnedBlock)
-        for (inline_candidates[0..inline_len]) |reader| {
-            switch (try reader.getWithCallback(key, snap, ctx, cb)) {
-                .found => return true,
-                .tombstone => return false,
-                .not_found => {},
-            }
-        }
-        for (heap_candidates.items) |reader| {
+        for (fallback_candidates.items) |reader| {
             switch (try reader.getWithCallback(key, snap, ctx, cb)) {
                 .found => return true,
                 .tombstone => return false,
@@ -2255,20 +2478,56 @@ pub const LsmEngine = struct {
         return false;
     }
 
+    /// Rare OOM fallback when `sst_view == null` after compaction view build failed.
+    /// Caller MUST hold `self.sync.rwlock` (shared or exclusive).
+    fn collectFallbackPointCandidatesLocked(
+        self: *const LsmEngine,
+        key: []const u8,
+        out: *std.ArrayList(*SstableReader),
+    ) LsmError!void {
+        const l0 = self.manifest.levels[0].items;
+        var l0_i: usize = l0.len;
+        while (l0_i > 0) {
+            l0_i -= 1;
+            const meta = l0[l0_i];
+            if (!meta.overlapsRange(key, key, false)) continue;
+            const reader = self.readers.get(meta.id) orelse return error.CorruptSstable;
+            if (reader.range_tombstones.len == 0 and !reader.mayContain(key)) continue;
+            try out.ensureUnusedCapacity(self.allocator, 1);
+            reader.retain();
+            out.appendAssumeCapacity(reader);
+        }
+
+        for (self.manifest.levels[1..]) |lvl| {
+            const items = lvl.items;
+            var idx = lowerBoundLevel(items, key);
+            while (idx < items.len) : (idx += 1) {
+                const meta = items[idx];
+                if (meta.min_key.len > 0 and std.mem.order(u8, meta.min_key, key) == .gt) break;
+                if (!meta.overlapsRange(key, key, false)) continue;
+                const reader = self.readers.get(meta.id) orelse return error.CorruptSstable;
+                if (reader.range_tombstones.len == 0 and !reader.mayContain(key)) continue;
+                try out.ensureUnusedCapacity(self.allocator, 1);
+                reader.retain();
+                out.appendAssumeCapacity(reader);
+            }
+        }
+    }
+
     /// Hints the OS page cache (`fadvise(WILLNEED)`) to prefetch cold SSTable data blocks for `keys`
     /// concurrently. Performs zero syscalls when keys are resolved in MemTables or hot in BlockCache.
     pub fn prefetchKeys(self: *const LsmEngine, keys: []const []const u8, snap_seq: u64) void {
         if (keys.len == 0 or self.isPoisoned()) return;
 
         const PrefetchReq = struct {
-            reader: *SstableReader,
             handle: FileHandle,
             offset: u64,
             size: u32,
         };
 
-        var reqs: [64]PrefetchReq = undefined;
-        var req_len: usize = 0;
+        var pending_keys: [64][]const u8 = undefined;
+        var pending_len: usize = 0;
+        var view_opt: ?*SstView = null;
 
         {
             self.sync.rwlock.lockShared();
@@ -2278,36 +2537,89 @@ pub const LsmEngine = struct {
             const effective_snap = self.effectiveReadSeqLocked(if (snap_seq == 0) null else snap_seq);
             if (effective_snap == 0) return;
 
-            const bc = self.sync.block_cache;
+            const v = self.activeSstViewLocked() orelse return;
+            if (v.total_ssts == 0) return;
 
             outer: for (keys) |key| {
-                if (req_len >= reqs.len) break;
+                if (pending_len >= pending_keys.len) break;
 
                 // Skip keys already resolved in active or immutable memtables
                 if (self.active_mem.mem.get(key, effective_snap) != .not_found) continue;
 
-                var mi: usize = self.imm_mems.items.len;
-                while (mi > 0) {
-                    mi -= 1;
-                    if (self.imm_mems.items[mi].mem.get(key, effective_snap) != .not_found) {
-                        continue :outer;
+                if (self.imm_mems.items.len > 0) {
+                    var mi: usize = self.imm_mems.items.len;
+                    while (mi > 0) {
+                        mi -= 1;
+                        if (self.imm_mems.items[mi].mem.get(key, effective_snap) != .not_found) {
+                            continue :outer;
+                        }
                     }
                 }
 
-                // Check L0 newest to oldest
-                var hit_l0 = false;
-                const l0 = self.manifest.levels[0].items;
-                var l0_i: usize = l0.len;
-                while (l0_i > 0) {
-                    l0_i -= 1;
-                    const meta = l0[l0_i];
-                    if (!meta.overlapsRange(key, key, false)) continue;
-                    const reader = self.readers.get(meta.id) orelse continue;
-                    if (!reader.mayContain(key)) continue;
-                    if (reader.findBlockHandleForKey(key)) |blk| {
-                        hit_l0 = true;
-                        if (!bc.hasBlock(reader.cacheFileId(), blk.offset)) {
-                            const fh = reader.fileHandle();
+                pending_keys[pending_len] = key;
+                pending_len += 1;
+            }
+
+            if (pending_len == 0) return;
+            v.retain();
+            view_opt = v;
+        }
+
+        const view = view_opt.?;
+        defer view.release();
+
+        const bc = self.sync.block_cache;
+        var reqs: [64]PrefetchReq = undefined;
+        var req_len: usize = 0;
+
+        // Run all Bloom checks, block-index binary searches, and cache probes OUTSIDE `rwlock`
+        outer_sst: for (pending_keys[0..pending_len]) |key| {
+            if (req_len >= reqs.len) break;
+
+            // Check L0 newest to oldest
+            var hit_l0 = false;
+            for (view.levels[0]) |e| {
+                if (!e.overlapsRange(key, key, false)) continue;
+                if (!e.reader.mayContain(key)) continue;
+                if (e.reader.findBlockHandleForKey(key)) |blk| {
+                    hit_l0 = true;
+                    if (!bc.hasBlock(e.reader.cacheFileId(), blk.offset)) {
+                        const fh = e.reader.fileHandle();
+                        var dup = false;
+                        for (reqs[0..req_len]) |existing| {
+                            if (existing.handle == fh and existing.offset == blk.offset) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            reqs[req_len] = .{
+                                .handle = fh,
+                                .offset = blk.offset,
+                                .size = blk.size,
+                            };
+                            req_len += 1;
+                            if (req_len >= reqs.len) break :outer_sst;
+                        }
+                    }
+                }
+            }
+            if (hit_l0) continue :outer_sst;
+
+            // Check L1..Ln via binary search; stop on the first level whose Bloom filter hits
+            for (view.levels[1..]) |lvl| {
+                if (lvl.len == 0) continue;
+                var idx = lowerBoundViewLevel(lvl, key);
+                var level_hit = false;
+                while (idx < lvl.len) : (idx += 1) {
+                    const e = lvl[idx];
+                    if (e.min_key.len > 0 and std.mem.order(u8, e.min_key, key) == .gt) break;
+                    if (!e.overlapsRange(key, key, false)) continue;
+                    if (!e.reader.mayContain(key)) continue;
+                    if (e.reader.findBlockHandleForKey(key)) |blk| {
+                        level_hit = true;
+                        if (!bc.hasBlock(e.reader.cacheFileId(), blk.offset)) {
+                            const fh = e.reader.fileHandle();
                             var dup = false;
                             for (reqs[0..req_len]) |existing| {
                                 if (existing.handle == fh and existing.offset == blk.offset) {
@@ -2316,66 +2628,22 @@ pub const LsmEngine = struct {
                                 }
                             }
                             if (!dup) {
-                                reader.retain();
                                 reqs[req_len] = .{
-                                    .reader = reader,
                                     .handle = fh,
                                     .offset = blk.offset,
                                     .size = blk.size,
                                 };
                                 req_len += 1;
-                                if (req_len >= reqs.len) break :outer;
+                                if (req_len >= reqs.len) break :outer_sst;
                             }
                         }
+                        break;
                     }
                 }
-                if (hit_l0) continue :outer;
-
-                // Check L1..Ln via binary search; stop on the first level whose Bloom filter hits
-                for (self.manifest.levels[1..]) |lvl| {
-                    const items = lvl.items;
-                    var idx = lowerBoundLevel(items, key);
-                    var level_hit = false;
-                    while (idx < items.len) : (idx += 1) {
-                        const meta = items[idx];
-                        if (meta.min_key.len > 0 and std.mem.order(u8, meta.min_key, key) == .gt) break;
-                        if (!meta.overlapsRange(key, key, false)) continue;
-                        const reader = self.readers.get(meta.id) orelse continue;
-                        if (!reader.mayContain(key)) continue;
-                        if (reader.findBlockHandleForKey(key)) |blk| {
-                            level_hit = true;
-                            if (!bc.hasBlock(reader.cacheFileId(), blk.offset)) {
-                                const fh = reader.fileHandle();
-                                var dup = false;
-                                for (reqs[0..req_len]) |existing| {
-                                    if (existing.handle == fh and existing.offset == blk.offset) {
-                                        dup = true;
-                                        break;
-                                    }
-                                }
-                                if (!dup) {
-                                    reader.retain();
-                                    reqs[req_len] = .{
-                                        .reader = reader,
-                                        .handle = fh,
-                                        .offset = blk.offset,
-                                        .size = blk.size,
-                                    };
-                                    req_len += 1;
-                                    if (req_len >= reqs.len) break :outer;
-                                }
-                            }
-                            break;
-                        }
-                    }
-                    if (level_hit) break;
-                }
+                if (level_hit) break;
             }
         }
 
-        defer {
-            for (reqs[0..req_len]) |req| req.reader.release();
-        }
         for (reqs[0..req_len]) |req| {
             self.io.advise(req.handle, req.offset, req.size, .willneed);
         }
@@ -2430,6 +2698,9 @@ pub const LsmEngine = struct {
             }
         }
 
+        var view_opt: ?*SstView = null;
+        defer if (view_opt) |v| v.release();
+
         // 1. Brief shared lock: capture snapshot watermark, active range tombstones, and retain refs only!
         {
             self.sync.rwlock.lockShared();
@@ -2462,45 +2733,90 @@ pub const LsmEngine = struct {
                     }
                 }
 
-                // Retain overlapping L0 SSTables (newest to oldest) with prefix Bloom pruning
-                const l0 = self.manifest.levels[0].items;
-                var l0_i: usize = l0.len;
-                while (l0_i > 0) {
-                    l0_i -= 1;
-                    const meta = l0[l0_i];
-                    if (!overlapsScan(meta, start_key, end_key)) continue;
-                    const r = self.readers.get(meta.id) orelse return error.CorruptSstable;
-                    if (scan_prefix) |pfx| {
-                        if (r.range_tombstones.len == 0 and !r.mayContainPrefix(pfx)) continue;
+                if (self.activeSstViewLocked()) |v| {
+                    if (v.total_ssts > 0) {
+                        v.retain();
+                        view_opt = v;
                     }
-                    try direct_ssts.ensureUnusedCapacity(self.allocator, 1);
-                    r.retain();
-                    direct_ssts.appendAssumeCapacity(r);
-                }
-
-                // Retain overlapping L1..Ln SSTables via binary search + prefix Bloom pruning
-                for (self.manifest.levels[1..], 0..) |lvl, li| {
-                    const items = lvl.items;
-                    var idx = lowerBoundLevel(items, start_key);
-                    while (idx < items.len) : (idx += 1) {
-                        const meta = items[idx];
-                        if (end_key.len > 0 and meta.min_key.len > 0 and std.mem.order(u8, meta.min_key, end_key) == .gt) {
-                            break;
-                        }
+                } else {
+                    // Rare OOM fallback when sst_view == null
+                    const l0 = self.manifest.levels[0].items;
+                    var l0_i: usize = l0.len;
+                    while (l0_i > 0) {
+                        l0_i -= 1;
+                        const meta = l0[l0_i];
                         if (!overlapsScan(meta, start_key, end_key)) continue;
                         const r = self.readers.get(meta.id) orelse return error.CorruptSstable;
                         if (scan_prefix) |pfx| {
                             if (r.range_tombstones.len == 0 and !r.mayContainPrefix(pfx)) continue;
                         }
-                        if (r.blocks.len == 0) {
-                            try direct_ssts.ensureUnusedCapacity(self.allocator, 1);
-                            r.retain();
-                            direct_ssts.appendAssumeCapacity(r);
-                        } else {
-                            try level_ssts[li].ensureUnusedCapacity(self.allocator, 1);
-                            r.retain();
-                            level_ssts[li].appendAssumeCapacity(r);
+                        try direct_ssts.ensureUnusedCapacity(self.allocator, 1);
+                        r.retain();
+                        direct_ssts.appendAssumeCapacity(r);
+                    }
+
+                    for (self.manifest.levels[1..], 0..) |lvl, li| {
+                        const items = lvl.items;
+                        var idx = lowerBoundLevel(items, start_key);
+                        while (idx < items.len) : (idx += 1) {
+                            const meta = items[idx];
+                            if (end_key.len > 0 and meta.min_key.len > 0 and std.mem.order(u8, meta.min_key, end_key) == .gt) {
+                                break;
+                            }
+                            if (!overlapsScan(meta, start_key, end_key)) continue;
+                            const r = self.readers.get(meta.id) orelse return error.CorruptSstable;
+                            if (scan_prefix) |pfx| {
+                                if (r.range_tombstones.len == 0 and !r.mayContainPrefix(pfx)) continue;
+                            }
+                            if (r.blocks.len == 0) {
+                                try direct_ssts.ensureUnusedCapacity(self.allocator, 1);
+                                r.retain();
+                                direct_ssts.appendAssumeCapacity(r);
+                            } else {
+                                try level_ssts[li].ensureUnusedCapacity(self.allocator, 1);
+                                r.retain();
+                                level_ssts[li].appendAssumeCapacity(r);
+                            }
                         }
+                    }
+                }
+            }
+        }
+
+        // Filter overlapping SSTables from immutable SstView completely OUTSIDE `rwlock`
+        if (view_opt) |view| {
+            // Overlapping L0 SSTables (pre-ordered newest to oldest) with prefix Bloom pruning
+            for (view.levels[0]) |e| {
+                if (!e.overlapsRange(start_key, end_key, end_key.len == 0)) continue;
+                if (scan_prefix) |pfx| {
+                    if (e.reader.range_tombstones.len == 0 and !e.reader.mayContainPrefix(pfx)) continue;
+                }
+                try direct_ssts.ensureUnusedCapacity(self.allocator, 1);
+                e.reader.retain();
+                direct_ssts.appendAssumeCapacity(e.reader);
+            }
+
+            // Overlapping L1..Ln SSTables via binary search + prefix Bloom pruning
+            for (view.levels[1..], 0..) |lvl, li| {
+                if (lvl.len == 0) continue;
+                var idx = lowerBoundViewLevel(lvl, start_key);
+                while (idx < lvl.len) : (idx += 1) {
+                    const e = lvl[idx];
+                    if (end_key.len > 0 and e.min_key.len > 0 and std.mem.order(u8, e.min_key, end_key) == .gt) {
+                        break;
+                    }
+                    if (!e.overlapsRange(start_key, end_key, end_key.len == 0)) continue;
+                    if (scan_prefix) |pfx| {
+                        if (e.reader.range_tombstones.len == 0 and !e.reader.mayContainPrefix(pfx)) continue;
+                    }
+                    if (e.reader.blocks.len == 0) {
+                        try direct_ssts.ensureUnusedCapacity(self.allocator, 1);
+                        e.reader.retain();
+                        direct_ssts.appendAssumeCapacity(e.reader);
+                    } else {
+                        try level_ssts[li].ensureUnusedCapacity(self.allocator, 1);
+                        e.reader.retain();
+                        level_ssts[li].appendAssumeCapacity(e.reader);
                     }
                 }
             }
@@ -2580,6 +2896,21 @@ pub const LsmEngine = struct {
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             if (metaMaxLessThan(items[mid], target_key)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    fn lowerBoundViewLevel(items: []const SstViewEntry, target_key: []const u8) usize {
+        if (target_key.len == 0) return 0;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].maxLessThan(target_key)) {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -4568,7 +4899,7 @@ test "Pipelined 2-Phase Group Commit — durable visibility barrier, failed fsyn
         var gated = GatedFsyncIO{ .inner = sim.storageIO() };
 
         var db = try LsmEngine.open(testing.allocator, gated.storageIO(), clock.clock(), "w16_flush_inv", .{
-            .max_memtable_bytes = 128,
+            .max_memtable_bytes = 96,
             .background_compaction = true,
             .auto_compact_on_flush = false,
             .wal_sync_durable_meta_per_commit = false,
@@ -4806,7 +5137,7 @@ test "explicit future snapshot_seq clamped during Phase 2, post-poison reader is
         var fio = FaultIO{ .inner = sim.storageIO() };
 
         var db = try LsmEngine.open(testing.allocator, fio.storageIO(), clock.clock(), "k5_poison_iso", .{
-            .max_memtable_bytes = 128,
+            .max_memtable_bytes = 96,
             .wal_sync_durable_meta_per_commit = false,
             .background_compaction = false,
             .auto_compact_on_flush = false,
@@ -4879,7 +5210,7 @@ test "explicit future snapshot_seq clamped during Phase 2, post-poison reader is
         var fio = FaultIO{ .inner = sim.storageIO() };
 
         var db = try LsmEngine.open(testing.allocator, fio.storageIO(), clock.clock(), "k5_bg_refuse", .{
-            .max_memtable_bytes = 128,
+            .max_memtable_bytes = 96,
             .background_compaction = true,
             .auto_compact_on_flush = false,
             .wal_sync_durable_meta_per_commit = false,
@@ -5126,5 +5457,141 @@ test "Phase 1 under L0 stall never deadlocks bgWorkerMain, flush guards open pip
         });
         defer db2.close();
         try testing.expectEqual(@as(u64, 42), db2.stats().database_epoch);
+    }
+}
+
+test "LsmEngine SstView immutable read bundle serves concurrent point reads across flushes and compactions with zero leaks" {
+    if (comptime !can_use_threads) return;
+    const testing = std.testing;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, tmp.dir);
+    defer posix.deinit();
+    var real_clock = io_mod.RealClock.init(testing.io);
+
+    var db = try LsmEngine.open(testing.allocator, posix.storageIO(), real_clock.clock(), "sst_view_concurrent", .{
+        .max_memtable_bytes = 512,
+        .l0_compaction_trigger = 3,
+        .l0_stall_count = 16,
+        .auto_compact_on_flush = true,
+        .background_compaction = true,
+    });
+    defer db.close();
+
+    // Seed initial keys across multiple L0/L1 SSTables
+    const num_keys: usize = 64;
+    for (0..num_keys) |i| {
+        var kbuf: [24]u8 = undefined;
+        var vbuf: [32]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kbuf, "sv_key_{d:0>4}", .{i});
+        const v = try std.fmt.bufPrint(&vbuf, "sv_val_{d:0>4}_v0", .{i});
+        _ = try db.applyBatch(&.{.{ .key = k, .value = v }}, &.{}, true);
+    }
+    try db.flush();
+    try testing.expect(db.sst_view != null);
+    try testing.expect(db.sst_view.?.total_ssts >= 1);
+
+    var stop = std.atomic.Value(bool).init(false);
+    var reader_err = std.atomic.Value(bool).init(false);
+
+    const ReaderCtx = struct {
+        db: *const LsmEngine,
+        stop: *std.atomic.Value(bool),
+        err_flag: *std.atomic.Value(bool),
+        tid: usize,
+
+        fn run(ctx: @This()) void {
+            var kbuf: [24]u8 = undefined;
+            var expected_prefix: [24]u8 = undefined;
+            var iter: usize = 0;
+            while (!ctx.stop.load(.acquire)) : (iter += 1) {
+                const idx = (iter + ctx.tid * 7) % num_keys;
+                const k = std.fmt.bufPrint(&kbuf, "sv_key_{d:0>4}", .{idx}) catch {
+                    ctx.err_flag.store(true, .release);
+                    return;
+                };
+                const exp_pfx = std.fmt.bufPrint(&expected_prefix, "sv_val_{d:0>4}_", .{idx}) catch {
+                    ctx.err_flag.store(true, .release);
+                    return;
+                };
+
+                if ((iter & 1) == 0) {
+                    const got = ctx.db.get(k, null) catch {
+                        ctx.err_flag.store(true, .release);
+                        return;
+                    };
+                    if (got) |v| {
+                        defer ctx.db.allocator.free(v);
+                        if (!std.mem.startsWith(u8, v, exp_pfx)) {
+                            ctx.err_flag.store(true, .release);
+                            return;
+                        }
+                    } else {
+                        ctx.err_flag.store(true, .release);
+                        return;
+                    }
+                } else {
+                    const CbCtx = struct {
+                        pfx: []const u8,
+                        matched: bool = false,
+                    };
+                    var cb_ctx = CbCtx{ .pfx = exp_pfx };
+                    const found = ctx.db.getPinnedWithCallback(k, null, &cb_ctx, struct {
+                        fn onVal(c: *CbCtx, val: []const u8) anyerror!void {
+                            c.matched = std.mem.startsWith(u8, val, c.pfx);
+                        }
+                    }.onVal) catch {
+                        ctx.err_flag.store(true, .release);
+                        return;
+                    };
+                    if (!found or !cb_ctx.matched) {
+                        ctx.err_flag.store(true, .release);
+                        return;
+                    }
+                }
+            }
+        }
+    };
+
+    var threads: [6]std.Thread = undefined;
+    for (0..threads.len) |t| {
+        threads[t] = try std.Thread.spawn(.{}, ReaderCtx.run, .{ReaderCtx{
+            .db = &db,
+            .stop = &stop,
+            .err_flag = &reader_err,
+            .tid = t,
+        }});
+    }
+
+    // Mutate, flush, and compact repeatedly while 6 concurrent readers hit SstView
+    for (1..6) |ver| {
+        for (0..num_keys) |i| {
+            var kbuf: [24]u8 = undefined;
+            var vbuf: [32]u8 = undefined;
+            const k = try std.fmt.bufPrint(&kbuf, "sv_key_{d:0>4}", .{i});
+            const v = try std.fmt.bufPrint(&vbuf, "sv_val_{d:0>4}_v{d}", .{ i, ver });
+            _ = try db.applyBatch(&.{.{ .key = k, .value = v }}, &.{}, true);
+        }
+        try db.flush();
+    }
+    _ = try db.compactStep();
+
+    stop.store(true, .release);
+    for (threads) |th| th.join();
+    try testing.expect(!reader_err.load(.acquire));
+
+    // Verify all keys reflect final version and SstView has refcount == 1
+    try testing.expect(db.sst_view != null);
+    try testing.expectEqual(@as(usize, 1), db.sst_view.?.refcount.load(.acquire));
+    for (0..num_keys) |i| {
+        var kbuf: [24]u8 = undefined;
+        var vbuf: [32]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kbuf, "sv_key_{d:0>4}", .{i});
+        const v_exp = try std.fmt.bufPrint(&vbuf, "sv_val_{d:0>4}_v5", .{i});
+        const got = (try db.get(k, null)).?;
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(v_exp, got);
     }
 }

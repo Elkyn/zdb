@@ -94,10 +94,16 @@ pub const ScatterGatherResult = struct {
     aggregate_result: ?agg_mod.AggregateResult = null,
     geo_distances: []f32 = &.{},
     geo_distances_f64: []f64 = &.{},
+    arena: ?*std.heap.ArenaAllocator = null,
 
     pub fn deinit(self: ScatterGatherResult, allocator: Allocator) void {
-        for (self.items) |item| item.deinit(allocator);
-        allocator.free(self.items);
+        if (self.arena) |a| {
+            a.deinit();
+            allocator.destroy(a);
+        } else {
+            for (self.items) |item| item.deinit(allocator);
+            allocator.free(self.items);
+        }
         if (self.next_page_cursor) |pc| pc.deinit(allocator);
         self.sync_cursor.deinit(allocator);
         RefResolver.freeResults(allocator, self.included_refs);
@@ -130,11 +136,14 @@ const PartitionStream = struct {
     geo_distances: []f32 = &.{},
     geo_distances_f64: []f64 = &.{},
     authorized_count: usize = 0,
+    items_in_arena: bool = false,
 
     fn deinit(self: *PartitionStream, allocator: Allocator) void {
         allocator.free(self.partition_id);
-        for (self.items[self.cursor_idx..]) |it| it.deinit(allocator);
-        allocator.free(self.items);
+        if (!self.items_in_arena) {
+            for (self.items[self.cursor_idx..]) |it| it.deinit(allocator);
+            allocator.free(self.items);
+        }
         self.explain.deinit(allocator);
         if (self.geo_distances.len > 0) allocator.free(self.geo_distances);
         if (self.geo_distances_f64.len > 0) allocator.free(self.geo_distances_f64);
@@ -264,6 +273,39 @@ pub const ScatterGatherExecutor = struct {
         var db_epoch: u64 = 0;
         var max_sec_ver: u64 = 1;
 
+        const use_sg_arena: bool = (!ast.count_only) and
+            (ast.aggregate == null) and
+            (ast.geo == null) and
+            (ast.hybrid == null) and
+            (ast.vector == null) and
+            ((targets.len *| (eff_limit +| 1)) <= 512);
+        var sg_arena_ptr: ?*std.heap.ArenaAllocator = null;
+        var sg_arena_owned = false;
+        if (use_sg_arena) {
+            const ptr = try allocator.create(std.heap.ArenaAllocator);
+            ptr.* = std.heap.ArenaAllocator.init(allocator);
+            sg_arena_ptr = ptr;
+            sg_arena_owned = true;
+        }
+        defer if (sg_arena_owned) {
+            if (sg_arena_ptr) |a| {
+                a.deinit();
+                allocator.destroy(a);
+            }
+        };
+        const item_alloc: Allocator = if (sg_arena_ptr) |a| a.allocator() else allocator;
+
+        // Reuse one compiled PhysicalPlan across partitions sharing the same PartitionEngine
+        // (and identical non-wildcard collection_path, e.g. collection_group or bucketed #bN/#sN),
+        // retargeting only the partition key prefix per target instead of re-planning N times.
+        var cached_plan: ?PhysicalPlan = null;
+        defer if (cached_plan) |p| p.deinit(allocator);
+        var cached_engine: ?*PartitionEngine = null;
+        var old_enc_buf: std.ArrayList(u8) = .empty;
+        defer old_enc_buf.deinit(allocator);
+        var new_enc_buf: std.ArrayList(u8) = .empty;
+        defer new_enc_buf.deinit(allocator);
+
         // Fan out per-partition indexed queries
         for (targets) |t| {
             db_epoch = @max(db_epoch, t.engine.databaseEpoch());
@@ -315,134 +357,169 @@ pub const ScatterGatherExecutor = struct {
                 part_budget.max_agg_scan_records = @intCast(@min(@as(usize, budget.max_agg_scan_records), agg_rem));
             }
 
-            var plan_out = try Planner.plan(
-                allocator,
-                part_ast,
-                t.engine.boundaries,
-                &t.engine.index_mgr,
-                t.engine.rls,
-                auth,
-                t.engine.membership,
-                part_budget,
-            );
-            switch (plan_out) {
-                .err => |fail| {
-                    return .{ .err = fail };
-                },
-                .ok => |*plan| {
-                    defer plan.deinit(allocator);
-                    // Override plan.query_hash to match the original scatter-gather AST query_hash
-                    plan.query_hash = global_qhash;
+            const can_cache_plan = (concrete_path_owned == null);
+            var local_plan: ?PhysicalPlan = null;
+            defer if (local_plan) |lp| lp.deinit(allocator);
 
-                    // Retarget partition_id & scan range key prefixes when storage_partition_id differs (e.g. bucketed #bN)
-                    if (!std.mem.eql(u8, plan.partition_id, t.storage_partition_id)) {
-                        try retargetPlanPartition(allocator, plan, t.storage_partition_id);
+            const plan_ptr: *PhysicalPlan = blk_plan: {
+                if (can_cache_plan and cached_plan != null and cached_engine == t.engine) {
+                    const p = &cached_plan.?;
+                    if (p.plan_kind != .short_circuit_denied) {
+                        p.estimated_cost = if (part_ast.limit) |lim|
+                            @min(@as(usize, lim) * @max(@as(usize, 1), p.scan_ranges.len), part_budget.max_scan_records)
+                        else
+                            part_budget.max_scan_records;
+                    }
+                    break :blk_plan p;
+                }
+                const plan_out = try Planner.plan(
+                    allocator,
+                    part_ast,
+                    t.engine.boundaries,
+                    &t.engine.index_mgr,
+                    t.engine.rls,
+                    auth,
+                    t.engine.membership,
+                    part_budget,
+                );
+                switch (plan_out) {
+                    .err => |fail| return .{ .err = fail },
+                    .ok => |new_plan| {
+                        if (can_cache_plan) {
+                            if (cached_plan) |old_p| old_p.deinit(allocator);
+                            cached_plan = new_plan;
+                            cached_engine = t.engine;
+                            break :blk_plan &cached_plan.?;
+                        } else {
+                            local_plan = new_plan;
+                            break :blk_plan &local_plan.?;
+                        }
+                    },
+                }
+            };
+
+            // Override plan.query_hash to match the original scatter-gather AST query_hash
+            plan_ptr.query_hash = global_qhash;
+
+            // Retarget partition_id & scan range key prefixes when storage_partition_id differs (e.g. bucketed #bN or collection_group)
+            if (!std.mem.eql(u8, plan_ptr.partition_id, t.storage_partition_id)) {
+                try retargetPlanPartitionWithBufs(allocator, plan_ptr, t.storage_partition_id, &old_enc_buf, &new_enc_buf);
+            }
+
+            const exec_out = if (ast.aggregate != null)
+                try Executor.executePlanAggregatePartials(
+                    allocator,
+                    t.engine,
+                    plan_ptr,
+                    auth,
+                    part_budget,
+                    start_ns,
+                )
+            else if (sg_arena_ptr) |sga|
+                try Executor.executePlanIntoArena(
+                    allocator,
+                    t.engine,
+                    plan_ptr,
+                    ast.page_cursor,
+                    auth,
+                    part_budget,
+                    start_ns,
+                    sga,
+                )
+            else
+                try Executor.executePlan(
+                    allocator,
+                    t.engine,
+                    plan_ptr,
+                    ast.page_cursor,
+                    auth,
+                    part_budget,
+                    start_ns,
+                );
+            switch (exec_out) {
+                .err => |fail| return .{ .err = fail },
+                .ok => |res| {
+                    var mut_res = res;
+                    var mut_res_owned = true;
+                    defer if (mut_res_owned) mut_res.deinit(allocator);
+
+                    total_scanned += mut_res.explain.records_scanned;
+                    total_authorized_scanned += mut_res.authorized_scanned;
+                    total_rls_filtered += mut_res.explain.rls_filtered;
+                    total_count += mut_res.count;
+
+                    if (ast.collection_group != null and (total_authorized_scanned > eff_max_total_scan or total_rls_filtered > eff_max_total_rls)) {
+                        return .{ .err = .{
+                            .code = .query_too_expensive,
+                            .message = try allocator.dupe(u8, "collection_group cross-partition scan or RLS budget exceeded"),
+                        } };
+                    }
+                    if (ast.collection_group == null) {
+                        if ((!ast.count_only and ast.aggregate == null and total_authorized_scanned > eff_max_total_scan) or
+                            total_rls_filtered > eff_max_total_rls)
+                        {
+                            return .{ .err = .{
+                                .code = .query_too_expensive,
+                                .message = try allocator.dupe(u8, "cross-partition scan or RLS budget exceeded"),
+                            } };
+                        }
                     }
 
-                    const exec_out = if (ast.aggregate != null)
-                        try Executor.executePlanAggregatePartials(
-                            allocator,
-                            t.engine,
-                            plan,
-                            auth,
-                            part_budget,
-                            start_ns,
-                        )
+                    // Stream-merge this partition's aggregate partials directly into global_agg_table
+                    // and free them immediately before moving to the next partition.
+                    if (mut_res.agg_partials) |partials| {
+                        defer {
+                            for (partials) |*p| p.deinit(allocator);
+                            allocator.free(partials);
+                            mut_res.agg_partials = null;
+                        }
+                        if (agg_owned_spec) |owned_spec| {
+                            for (partials) |pg| {
+                                agg_key_buf.clearRetainingCapacity();
+                                try agg_mod.encodeGroupKey(&agg_key_buf, allocator, pg.key_values);
+                                const grp = global_agg_table.getOrCreateGroup(allocator, agg_key_buf.items, pg.key_values, owned_spec.aggs.len) catch |err| {
+                                    return mapScatterAggError(allocator, err);
+                                };
+                                for (owned_spec.aggs, 0..) |expr, ai| {
+                                    grp.accs[ai].mergeFrom(allocator, expr.op, pg.accs[ai], &global_agg_table.agg_bytes, eff_max_mem) catch |err| {
+                                        return mapScatterAggError(allocator, err);
+                                    };
+                                }
+                            }
+                        }
+                    }
+
+                    const has_more_part = mut_res.next_page_cursor != null;
+                    const part_auth_count: usize = if (ast.count_only or ast.aggregate != null)
+                        mut_res.count
                     else
-                        try Executor.executePlan(
-                            allocator,
-                            t.engine,
-                            plan,
-                            ast.page_cursor,
-                            auth,
-                            part_budget,
-                            start_ns,
-                        );
-                    switch (exec_out) {
-                        .err => |fail| return .{ .err = fail },
-                        .ok => |res| {
-                            var mut_res = res;
-                            var mut_res_owned = true;
-                            defer if (mut_res_owned) mut_res.deinit(allocator);
+                        mut_res.items.len;
 
-                            total_scanned += mut_res.explain.records_scanned;
-                            total_authorized_scanned += mut_res.authorized_scanned;
-                            total_rls_filtered += mut_res.explain.rls_filtered;
-                            total_count += mut_res.count;
-
-                            if (ast.collection_group != null and (total_authorized_scanned > eff_max_total_scan or total_rls_filtered > eff_max_total_rls)) {
-                                return .{ .err = .{
-                                    .code = .query_too_expensive,
-                                    .message = try allocator.dupe(u8, "collection_group cross-partition scan or RLS budget exceeded"),
-                                } };
-                            }
-                            if (ast.collection_group == null) {
-                                if ((!ast.count_only and ast.aggregate == null and total_authorized_scanned > eff_max_total_scan) or
-                                    total_rls_filtered > eff_max_total_rls)
-                                {
-                                    return .{ .err = .{
-                                        .code = .query_too_expensive,
-                                        .message = try allocator.dupe(u8, "cross-partition scan or RLS budget exceeded"),
-                                    } };
-                                }
-                            }
-
-                            // Stream-merge this partition's aggregate partials directly into global_agg_table
-                            // and free them immediately before moving to the next partition.
-                            if (mut_res.agg_partials) |partials| {
-                                defer {
-                                    for (partials) |*p| p.deinit(allocator);
-                                    allocator.free(partials);
-                                    mut_res.agg_partials = null;
-                                }
-                                if (agg_owned_spec) |owned_spec| {
-                                    for (partials) |pg| {
-                                        agg_key_buf.clearRetainingCapacity();
-                                        try agg_mod.encodeGroupKey(&agg_key_buf, allocator, pg.key_values);
-                                        const grp = global_agg_table.getOrCreateGroup(allocator, agg_key_buf.items, pg.key_values, owned_spec.aggs.len) catch |err| {
-                                            return mapScatterAggError(allocator, err);
-                                        };
-                                        for (owned_spec.aggs, 0..) |expr, ai| {
-                                            grp.accs[ai].mergeFrom(allocator, expr.op, pg.accs[ai], &global_agg_table.agg_bytes, eff_max_mem) catch |err| {
-                                                return mapScatterAggError(allocator, err);
-                                            };
-                                        }
-                                    }
-                                }
-                            }
-
-                            const has_more_part = mut_res.next_page_cursor != null;
-                            const part_auth_count: usize = if (ast.count_only or ast.aggregate != null)
-                                mut_res.count
-                            else
-                                mut_res.items.len;
-
-                            if (mut_res.next_page_cursor) |pc| {
-                                pc.deinit(allocator);
-                                mut_res.next_page_cursor = null;
-                            }
-                            if (mut_res.aggregate_result) |ar| {
-                                ar.deinit(allocator);
-                                mut_res.aggregate_result = null;
-                            }
-                            RefResolver.freeResults(allocator, mut_res.included_refs);
-                            mut_res.included_refs = &.{};
-
-                            const pid_dup = try allocator.dupe(u8, t.partition_id);
-                            errdefer allocator.free(pid_dup);
-                            try streams.append(allocator, .{
-                                .partition_id = pid_dup,
-                                .items = mut_res.items,
-                                .snapshot_revision = mut_res.snapshot_revision,
-                                .had_more = has_more_part,
-                                .explain = mut_res.explain,
-                                .geo_distances = mut_res.geo_distances,
-                                .geo_distances_f64 = mut_res.geo_distances_f64,
-                                .authorized_count = part_auth_count,
-                            });
-                            mut_res_owned = false;
-                        },
+                    if (mut_res.next_page_cursor) |pc| {
+                        pc.deinit(allocator);
+                        mut_res.next_page_cursor = null;
                     }
+                    if (mut_res.aggregate_result) |ar| {
+                        ar.deinit(allocator);
+                        mut_res.aggregate_result = null;
+                    }
+                    RefResolver.freeResults(allocator, mut_res.included_refs);
+                    mut_res.included_refs = &.{};
+
+                    const pid_dup = try allocator.dupe(u8, t.partition_id);
+                    errdefer allocator.free(pid_dup);
+                    try streams.append(allocator, .{
+                        .partition_id = pid_dup,
+                        .items = mut_res.items,
+                        .snapshot_revision = mut_res.snapshot_revision,
+                        .had_more = has_more_part,
+                        .explain = mut_res.explain,
+                        .geo_distances = mut_res.geo_distances,
+                        .geo_distances_f64 = mut_res.geo_distances_f64,
+                        .authorized_count = part_auth_count,
+                        .items_in_arena = mut_res.external_arena,
+                    });
+                    mut_res_owned = false;
                 },
             }
         }
@@ -462,7 +539,7 @@ pub const ScatterGatherExecutor = struct {
             for (per_part_explain[0..exp_init]) |rep| rep.deinit(allocator);
             allocator.free(per_part_explain);
         };
-        for (streams.items, 0..) |st, i| {
+        for (streams.items, 0..) |*st, i| {
             const eff_part_rev: u64 = if (ast.collection_group != null and st.authorized_count == 0)
                 0
             else
@@ -472,7 +549,9 @@ pub const ScatterGatherExecutor = struct {
                 .revision = eff_part_rev,
             };
             pc_init += 1;
-            per_part_explain[i] = try st.explain.clone(allocator);
+            // Move ExplainReport ownership directly (avoids per-partition `index_name` clone + free)
+            per_part_explain[i] = st.explain;
+            st.explain.index_name = null;
             exp_init += 1;
         }
 
@@ -578,10 +657,10 @@ pub const ScatterGatherExecutor = struct {
         const eff_sort: []const QueryOrderBy = ast.order_by;
 
         var merged: std.ArrayList(RecordEnvelope) = .empty;
-        defer {
+        defer if (sg_arena_ptr == null) {
             for (merged.items) |r| r.deinit(allocator);
             merged.deinit(allocator);
-        }
+        };
         const merge_geo_dists = (ast.geo != null and ast.geo.?.kind == .near);
         const sort_by_geo_dist = (merge_geo_dists and ast.order_by.len == 0);
         var merged_geo_dists_f64: std.ArrayList(f64) = .empty;
@@ -635,24 +714,28 @@ pub const ScatterGatherExecutor = struct {
             else
                 0.0;
             streams.items[chosen_idx].cursor_idx += 1;
-            var rec_owned = true;
+            var rec_owned = (sg_arena_ptr == null);
             errdefer if (rec_owned) rec.deinit(allocator);
 
             if (seen_paths.contains(rec.path.bytes)) {
-                rec_owned = false;
-                rec.deinit(allocator);
+                if (rec_owned) {
+                    rec_owned = false;
+                    rec.deinit(allocator);
+                }
                 continue;
             }
 
             if (merged.items.len >= eff_limit) {
                 // We have at least one more distinct item beyond eff_limit
-                rec_owned = false;
-                rec.deinit(allocator);
+                if (rec_owned) {
+                    rec_owned = false;
+                    rec.deinit(allocator);
+                }
                 has_more = true;
                 break;
             }
 
-            try merged.ensureUnusedCapacity(allocator, 1);
+            try merged.ensureUnusedCapacity(item_alloc, 1);
             if (merge_geo_dists) try merged_geo_dists_f64.ensureUnusedCapacity(allocator, 1);
             try seen_paths.put(allocator, rec.path.bytes, {});
             merged.appendAssumeCapacity(rec);
@@ -710,14 +793,14 @@ pub const ScatterGatherExecutor = struct {
             const unique_proj = try projection_mod.dedupSortProjectionFields(allocator, ast.projection, &proj_stack);
             defer unique_proj.deinit(allocator);
             for (merged.items) |*rec| {
-                const projected = try projection_mod.projectPayload(allocator, rec.payload, unique_proj.items);
-                rec.payload.deinit(allocator);
+                const projected = try projection_mod.projectPayload(item_alloc, rec.payload, unique_proj.items);
+                if (sg_arena_ptr == null) rec.payload.deinit(allocator);
                 rec.payload = projected;
             }
         }
 
-        const out_items = try merged.toOwnedSlice(allocator);
-        var out_items_owned = true;
+        const out_items = try merged.toOwnedSlice(item_alloc);
+        var out_items_owned = (sg_arena_ptr == null);
         defer if (out_items_owned) {
             for (out_items) |r| r.deinit(allocator);
             allocator.free(out_items);
@@ -746,6 +829,7 @@ pub const ScatterGatherExecutor = struct {
         included_refs_owned = false;
         sync_cursor_owned = false;
         per_part_explain_owned = false;
+        sg_arena_owned = false;
         return .{ .ok = .{
             .items = out_items,
             .count = out_items.len,
@@ -763,6 +847,7 @@ pub const ScatterGatherExecutor = struct {
             },
             .geo_distances = out_geo_dists,
             .geo_distances_f64 = out_geo_dists_f64,
+            .arena = sg_arena_ptr,
         } };
     }
 
@@ -889,16 +974,20 @@ fn instantiateWildcardCollectionPath(
     };
 }
 
-fn retargetPlanPartition(allocator: Allocator, plan: *PhysicalPlan, new_pid: []const u8) Allocator.Error!void {
+fn retargetPlanPartitionWithBufs(
+    allocator: Allocator,
+    plan: *PhysicalPlan,
+    new_pid: []const u8,
+    old_enc: *std.ArrayList(u8),
+    new_enc: *std.ArrayList(u8),
+) Allocator.Error!void {
     const old_pid = plan.partition_id;
 
-    var old_enc: std.ArrayList(u8) = .empty;
-    defer old_enc.deinit(allocator);
-    try storage_codec.encodeBytes(&old_enc, allocator, old_pid);
+    old_enc.clearRetainingCapacity();
+    try storage_codec.encodeBytes(old_enc, allocator, old_pid);
 
-    var new_enc: std.ArrayList(u8) = .empty;
-    defer new_enc.deinit(allocator);
-    try storage_codec.encodeBytes(&new_enc, allocator, new_pid);
+    new_enc.clearRetainingCapacity();
+    try storage_codec.encodeBytes(new_enc, allocator, new_pid);
 
     for (plan.scan_ranges) |*sr| {
         sr.start_key = try replacePartitionPrefix(allocator, sr.start_key, old_enc.items, new_enc.items);

@@ -40,33 +40,53 @@ pub const OutboundPayload = union(enum) {
     }
 };
 
-/// Reference-counted immutable outbound payload for zero-clone 1->N fan-out.
+/// Thread-safe reference-counted immutable outbound payload for zero-clone 1->N fan-out.
 pub const SharedPayload = struct {
     allocator: Allocator,
-    refcount: usize,
+    refcount: std.atomic.Value(usize),
     payload: OutboundPayload,
 
     pub fn create(allocator: Allocator, payload: OutboundPayload) Allocator.Error!*SharedPayload {
         const sp = try allocator.create(SharedPayload);
         sp.* = .{
             .allocator = allocator,
-            .refcount = 1,
+            .refcount = std.atomic.Value(usize).init(1),
             .payload = payload,
         };
         return sp;
     }
 
     pub fn retain(self: *SharedPayload) void {
-        self.refcount += 1;
+        _ = self.refcount.fetchAdd(1, .monotonic);
     }
 
     pub fn release(self: *SharedPayload) void {
-        self.refcount -= 1;
-        if (self.refcount == 0) {
+        if (self.refcount.fetchSub(1, .acq_rel) == 1) {
             const alloc = self.allocator;
             self.payload.deinit(alloc);
             alloc.destroy(self);
         }
+    }
+};
+
+/// Compact 24-byte queued outbound entry stored inside per-connection queues.
+/// Avoids copying ~176-byte `OutboundPayload` values per subscriber on enqueue and drain.
+pub const QueuedEntry = struct {
+    sub_id: u64,
+    byte_size: usize,
+    shared: *SharedPayload,
+
+    pub fn deinit(self: QueuedEntry) void {
+        self.shared.release();
+    }
+
+    pub fn toOutboundItem(self: QueuedEntry) OutboundItem {
+        return .{
+            .sub_id = self.sub_id,
+            .byte_size = self.byte_size,
+            .payload = self.shared.payload,
+            .shared = self.shared,
+        };
     }
 };
 
@@ -115,7 +135,7 @@ pub const DrainResult = struct {
 
     pub fn deinit(self: DrainResult, allocator: Allocator) void {
         for (self.items) |it| it.deinit(allocator);
-        allocator.free(self.items);
+        if (self.items.len > 0) allocator.free(self.items);
     }
 };
 
@@ -139,8 +159,9 @@ const default_backpressure_resync = ResyncSignal{
 const ConnQueue = struct {
     conn_id: u64,
     tenant_id: []u8,
+    tenant_state: *TenantState,
     sub_ids: std.ArrayList(u64) = .empty,
-    queue: std.ArrayList(OutboundItem) = .empty,
+    queue: std.ArrayList(QueuedEntry) = .empty,
     pending_bytes: usize = 0,
     force_resync_pending: bool = false,
     force_resync_signal: ?ResyncSignal = null,
@@ -149,7 +170,7 @@ const ConnQueue = struct {
     fn deinit(self: *ConnQueue, allocator: Allocator) void {
         allocator.free(self.tenant_id);
         self.sub_ids.deinit(allocator);
-        for (self.queue.items) |it| it.deinit(allocator);
+        for (self.queue.items) |it| it.deinit();
         self.queue.deinit(allocator);
         self.resync_subs.deinit(allocator);
     }
@@ -259,7 +280,7 @@ pub const BackpressureManager = struct {
         var freed_bytes: usize = 0;
         for (cq.queue.items) |it| {
             freed_bytes += it.byte_size;
-            it.deinit(self.allocator);
+            it.deinit();
         }
         self.dropped_events_count += @intCast(cq.queue.items.len);
         cq.queue.clearRetainingCapacity();
@@ -291,7 +312,7 @@ pub const BackpressureManager = struct {
             for (cq.queue.items) |it| {
                 if (it.sub_id == sub_id) {
                     freed_bytes += it.byte_size;
-                    it.deinit(self.allocator);
+                    it.deinit();
                     dropped += 1;
                 } else {
                     cq.queue.items[w] = it;
@@ -329,6 +350,7 @@ pub const BackpressureManager = struct {
         cq.* = .{
             .conn_id = conn_id,
             .tenant_id = tid_copy,
+            .tenant_state = t,
         };
         try self.connections.put(self.allocator, conn_id, cq);
         t.conn_count += 1;
@@ -359,30 +381,30 @@ pub const BackpressureManager = struct {
 
         // Infallible atomic transfer from old tenant bucket to new tenant bucket.
         const bytes_moved = cq.pending_bytes;
-        if (self.tenants.get(cq.tenant_id)) |old_t| {
-            old_t.sub_count -|= subs_moved;
-            old_t.pending_bytes -|= bytes_moved;
-            old_t.conn_count -|= 1;
-            self.pruneTenantIfEmpty(cq.tenant_id);
-        }
+        const old_t = cq.tenant_state;
+        const old_tid = cq.tenant_id;
+        old_t.sub_count -|= subs_moved;
+        old_t.pending_bytes -|= bytes_moved;
+        old_t.conn_count -|= 1;
         new_t.sub_count += subs_moved;
         new_t.pending_bytes += bytes_moved;
         new_t.conn_count += 1;
 
-        self.allocator.free(cq.tenant_id);
+        cq.tenant_state = new_t;
         cq.tenant_id = new_tid_dup;
+        self.pruneTenantIfEmpty(old_tid);
+        self.allocator.free(old_tid);
     }
 
     pub fn unregisterConnection(self: *BackpressureManager, conn_id: u64) void {
         const kv = self.connections.fetchRemove(conn_id) orelse return;
         const cq = kv.value;
 
-        if (self.tenants.get(cq.tenant_id)) |t| {
-            t.sub_count -|= cq.sub_ids.items.len;
-            t.pending_bytes -|= cq.pending_bytes;
-            t.conn_count -|= 1;
-            self.pruneTenantIfEmpty(cq.tenant_id);
-        }
+        const t = cq.tenant_state;
+        t.sub_count -|= cq.sub_ids.items.len;
+        t.pending_bytes -|= cq.pending_bytes;
+        t.conn_count -|= 1;
+        self.pruneTenantIfEmpty(cq.tenant_id);
         self.total_pending_socket_bytes -|= cq.pending_bytes;
 
         for (cq.sub_ids.items) |sid| {
@@ -399,7 +421,7 @@ pub const BackpressureManager = struct {
         sub_id: u64,
     ) error{ ConnectionNotFound, QuotaExceeded, OutOfMemory }!void {
         const cq = self.connections.get(conn_id) orelse return error.ConnectionNotFound;
-        const t = self.tenants.get(cq.tenant_id) orelse return error.ConnectionNotFound;
+        const t = cq.tenant_state;
 
         if (self.config.max_subscriptions_per_conn > 0 and
             cq.sub_ids.items.len >= self.config.max_subscriptions_per_conn)
@@ -426,9 +448,7 @@ pub const BackpressureManager = struct {
         for (cq.sub_ids.items, 0..) |sid, i| {
             if (sid == sub_id) {
                 _ = cq.sub_ids.swapRemove(i);
-                if (self.tenants.get(cq.tenant_id)) |t| {
-                    t.sub_count -|= 1;
-                }
+                cq.tenant_state.sub_count -|= 1;
                 break;
             }
         }
@@ -445,7 +465,7 @@ pub const BackpressureManager = struct {
         for (cq.queue.items) |it| {
             if (it.sub_id == sub_id) {
                 freed_bytes += it.byte_size;
-                it.deinit(self.allocator);
+                it.deinit();
             } else {
                 cq.queue.items[w] = it;
                 w += 1;
@@ -487,14 +507,27 @@ pub const BackpressureManager = struct {
         sp: *SharedPayload,
     ) Allocator.Error!EnqueueStatus {
         const conn_id = self.sub_to_conn.get(sub_id) orelse return .connection_not_found;
+        return self.enqueueSharedPayloadForConn(conn_id, sub_id, byte_size, sp);
+    }
+
+    /// Direct `conn_id` zero-clone enqueue avoiding the `sub_to_conn` HashMap lookup and
+    /// `tenants` string-hash lookup on every fan-out subscriber.
+    pub fn enqueueSharedPayloadForConn(
+        self: *BackpressureManager,
+        conn_id: u64,
+        sub_id: u64,
+        byte_size: usize,
+        sp: *SharedPayload,
+    ) Allocator.Error!EnqueueStatus {
         const cq = self.connections.get(conn_id) orelse return .connection_not_found;
 
-        if (cq.resync_subs.contains(sub_id) or (cq.force_resync_pending and cq.resync_subs.count() == 0)) {
+        const has_resync_subs = cq.resync_subs.count() > 0;
+        if ((has_resync_subs and cq.resync_subs.contains(sub_id)) or (cq.force_resync_pending and !has_resync_subs)) {
             self.dropped_events_count += 1;
             return .dropped_force_resync;
         }
 
-        const t = self.tenants.get(cq.tenant_id).?;
+        const t = cq.tenant_state;
         const conn_over = self.config.max_pending_bytes > 0 and
             (cq.pending_bytes +| byte_size > self.config.max_pending_bytes);
         const tenant_over = self.config.max_tenant_pending_bytes > 0 and
@@ -510,13 +543,37 @@ pub const BackpressureManager = struct {
         try cq.queue.append(self.allocator, .{
             .sub_id = sub_id,
             .byte_size = byte_size,
-            .payload = sp.payload,
             .shared = sp,
         });
         cq.pending_bytes += byte_size;
         t.pending_bytes += byte_size;
         self.total_pending_socket_bytes += byte_size;
         return .enqueued;
+    }
+
+    /// Filters queued compact entries for a single connection without copying `OutboundPayload`.
+    pub fn filterConnectionEntries(
+        self: *BackpressureManager,
+        conn_id: u64,
+        ctx: *anyopaque,
+        pred: *const fn (ctx: *anyopaque, entry: QueuedEntry) bool,
+    ) void {
+        const cq = self.connections.get(conn_id) orelse return;
+        if (cq.queue.items.len == 0) return;
+        var w: usize = 0;
+        var freed_bytes: usize = 0;
+        for (cq.queue.items) |it| {
+            if (pred(ctx, it)) {
+                cq.queue.items[w] = it;
+                w += 1;
+            } else {
+                freed_bytes += it.byte_size;
+                it.deinit();
+                self.dropped_events_count += 1;
+            }
+        }
+        cq.queue.items.len = w;
+        self.releaseBytes(cq, freed_bytes);
     }
 
     /// Filters queued items for a single connection (O(conn_queue_len) instead of scanning all connections).
@@ -531,17 +588,44 @@ pub const BackpressureManager = struct {
         var w: usize = 0;
         var freed_bytes: usize = 0;
         for (cq.queue.items) |it| {
-            if (pred(ctx, it)) {
+            if (pred(ctx, it.toOutboundItem())) {
                 cq.queue.items[w] = it;
                 w += 1;
             } else {
                 freed_bytes += it.byte_size;
-                it.deinit(self.allocator);
+                it.deinit();
                 self.dropped_events_count += 1;
             }
         }
         cq.queue.items.len = w;
         self.releaseBytes(cq, freed_bytes);
+    }
+
+    /// Filters all queued compact entries across every connection without copying `OutboundPayload`.
+    pub fn filterAllEntries(
+        self: *BackpressureManager,
+        ctx: *anyopaque,
+        pred: *const fn (ctx: *anyopaque, entry: QueuedEntry) bool,
+    ) void {
+        var cit = self.connections.valueIterator();
+        while (cit.next()) |cp| {
+            const cq = cp.*;
+            if (cq.queue.items.len == 0) continue;
+            var w: usize = 0;
+            var freed_bytes: usize = 0;
+            for (cq.queue.items) |it| {
+                if (pred(ctx, it)) {
+                    cq.queue.items[w] = it;
+                    w += 1;
+                } else {
+                    freed_bytes += it.byte_size;
+                    it.deinit();
+                    self.dropped_events_count += 1;
+                }
+            }
+            cq.queue.items.len = w;
+            self.releaseBytes(cq, freed_bytes);
+        }
     }
 
     /// Filters all queued items across every connection (used on live ACL revocation).
@@ -554,15 +638,16 @@ pub const BackpressureManager = struct {
         var cit = self.connections.valueIterator();
         while (cit.next()) |cp| {
             const cq = cp.*;
+            if (cq.queue.items.len == 0) continue;
             var w: usize = 0;
             var freed_bytes: usize = 0;
             for (cq.queue.items) |it| {
-                if (pred(ctx, it)) {
+                if (pred(ctx, it.toOutboundItem())) {
                     cq.queue.items[w] = it;
                     w += 1;
                 } else {
                     freed_bytes += it.byte_size;
-                    it.deinit(self.allocator);
+                    it.deinit();
                     self.dropped_events_count += 1;
                 }
             }
@@ -571,10 +656,41 @@ pub const BackpressureManager = struct {
         }
     }
 
+    /// Zero-allocation (when `out` has capacity) drain of compact `QueuedEntry`s for `conn_id`.
+    /// Transfers ownership of each `entry.shared` refcount to `out`.
+    /// Returns a `ResyncSignal` (and appends nothing) if `FORCE_RESYNC` is pending.
+    pub fn drainConnectionEntriesInto(
+        self: *BackpressureManager,
+        allocator: Allocator,
+        conn_id: u64,
+        out: *std.ArrayList(QueuedEntry),
+    ) Allocator.Error!?ResyncSignal {
+        const cq = self.connections.get(conn_id) orelse return null;
+
+        if (cq.force_resync_pending or cq.resync_subs.count() > 0) {
+            var sig = cq.force_resync_signal orelse default_backpressure_resync;
+            if (!cq.force_resync_pending and cq.resync_subs.count() > 0) {
+                var vit = cq.resync_subs.valueIterator();
+                if (vit.next()) |s| sig = s.*;
+            }
+            cq.force_resync_pending = false;
+            cq.force_resync_signal = null;
+            cq.resync_subs.clearRetainingCapacity();
+            return sig;
+        }
+
+        if (cq.queue.items.len == 0) return null;
+
+        try out.appendSlice(allocator, cq.queue.items);
+        cq.queue.clearRetainingCapacity();
+        self.releaseBytes(cq, cq.pending_bytes);
+        return null;
+    }
+
     /// Drains outbound items (and any pending `FORCE_RESYNC` signal) for `conn_id`.
     pub fn drainConnection(self: *BackpressureManager, allocator: Allocator, conn_id: u64) Allocator.Error!DrainResult {
         const cq = self.connections.get(conn_id) orelse return .{
-            .items = try allocator.alloc(OutboundItem, 0),
+            .items = &.{},
             .force_resync = null,
         };
 
@@ -588,55 +704,26 @@ pub const BackpressureManager = struct {
             cq.force_resync_signal = null;
             cq.resync_subs.clearRetainingCapacity();
             return .{
-                .items = try allocator.alloc(OutboundItem, 0),
+                .items = &.{},
                 .force_resync = sig,
             };
         }
 
         if (cq.queue.items.len == 0) {
             return .{
-                .items = try allocator.alloc(OutboundItem, 0),
+                .items = &.{},
                 .force_resync = null,
             };
         }
 
+        // Every queued entry owns a ref-counted `*SharedPayload` (freed via `sp.allocator`),
+        // so moving entries into `out` never requires deep cloning even across allocators.
         const out = try allocator.alloc(OutboundItem, cq.queue.items.len);
-        const same_alloc = (allocator.ptr == self.allocator.ptr);
-        var all_movable = same_alloc;
-        if (!all_movable) {
-            all_movable = true;
-            for (cq.queue.items) |it| {
-                if (it.shared == null) {
-                    all_movable = false;
-                    break;
-                }
-            }
+        for (cq.queue.items, 0..) |entry, i| {
+            out[i] = entry.toOutboundItem();
         }
-
-        if (all_movable) {
-            @memcpy(out, cq.queue.items);
-            cq.queue.clearRetainingCapacity();
-            self.releaseBytes(cq, cq.pending_bytes);
-            return .{
-                .items = out,
-                .force_resync = null,
-            };
-        }
-
-        var init_c: usize = 0;
-        errdefer {
-            for (out[0..init_c]) |it| it.deinit(allocator);
-            allocator.free(out);
-        }
-        for (cq.queue.items, 0..) |it, i| {
-            out[i] = try it.clone(allocator);
-            init_c += 1;
-        }
-
-        for (cq.queue.items) |it| it.deinit(self.allocator);
         cq.queue.clearRetainingCapacity();
         self.releaseBytes(cq, cq.pending_bytes);
-
         return .{
             .items = out,
             .force_resync = null,
@@ -645,7 +732,7 @@ pub const BackpressureManager = struct {
 
     fn tripConnectionOverflow(self: *BackpressureManager, cq: *ConnQueue) Allocator.Error!void {
         self.dropped_events_count += @intCast(cq.queue.items.len + 1);
-        for (cq.queue.items) |it| it.deinit(self.allocator);
+        for (cq.queue.items) |it| it.deinit();
         cq.queue.clearRetainingCapacity();
         self.releaseBytes(cq, cq.pending_bytes);
         cq.force_resync_pending = true;
@@ -665,11 +752,12 @@ pub const BackpressureManager = struct {
 
     fn checkAndTripQuota(self: *BackpressureManager, conn_id: u64, sub_id: u64, byte_size: usize) Allocator.Error!?EnqueueStatus {
         const cq = self.connections.get(conn_id) orelse return .connection_not_found;
-        if (cq.resync_subs.contains(sub_id) or (cq.force_resync_pending and cq.resync_subs.count() == 0)) {
+        const has_resync_subs = cq.resync_subs.count() > 0;
+        if ((has_resync_subs and cq.resync_subs.contains(sub_id)) or (cq.force_resync_pending and !has_resync_subs)) {
             self.dropped_events_count += 1;
             return .dropped_force_resync;
         }
-        const t = self.tenants.get(cq.tenant_id).?;
+        const t = cq.tenant_state;
         const conn_over = self.config.max_pending_bytes > 0 and
             (cq.pending_bytes +| byte_size > self.config.max_pending_bytes);
         const tenant_over = self.config.max_tenant_pending_bytes > 0 and
@@ -693,13 +781,14 @@ pub const BackpressureManager = struct {
             return .connection_not_found;
         };
 
-        if (cq.resync_subs.contains(sub_id) or (cq.force_resync_pending and cq.resync_subs.count() == 0)) {
+        const has_resync_subs = cq.resync_subs.count() > 0;
+        if ((has_resync_subs and cq.resync_subs.contains(sub_id)) or (cq.force_resync_pending and !has_resync_subs)) {
             payload.deinit(self.allocator);
             self.dropped_events_count += 1;
             return .dropped_force_resync;
         }
 
-        const t = self.tenants.get(cq.tenant_id).?;
+        const t = cq.tenant_state;
         const conn_over = self.config.max_pending_bytes > 0 and
             (cq.pending_bytes +| byte_size > self.config.max_pending_bytes);
         const tenant_over = self.config.max_tenant_pending_bytes > 0 and
@@ -712,11 +801,15 @@ pub const BackpressureManager = struct {
             return .dropped_force_resync;
         }
 
-        errdefer payload.deinit(self.allocator);
+        const sp = SharedPayload.create(self.allocator, payload) catch |err| {
+            payload.deinit(self.allocator);
+            return err;
+        };
+        errdefer sp.release();
         try cq.queue.append(self.allocator, .{
             .sub_id = sub_id,
             .byte_size = byte_size,
-            .payload = payload,
+            .shared = sp,
         });
         cq.pending_bytes += byte_size;
         t.pending_bytes += byte_size;
@@ -727,9 +820,7 @@ pub const BackpressureManager = struct {
     fn releaseBytes(self: *BackpressureManager, cq: *ConnQueue, bytes: usize) void {
         if (bytes == 0) return;
         cq.pending_bytes -|= bytes;
-        if (self.tenants.get(cq.tenant_id)) |t| {
-            t.pending_bytes -|= bytes;
-        }
+        cq.tenant_state.pending_bytes -|= bytes;
         self.total_pending_socket_bytes -|= bytes;
     }
 

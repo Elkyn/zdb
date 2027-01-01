@@ -167,12 +167,13 @@ fn handleAuthReq(
 
     if (token.len == 0 and self.config.allow_anonymous_dev) {
         if (ws_conn) |conn| {
+            // Revoke prior-identity subscriptions (bumping auth_generation + barriering writer)
+            // BEFORE clearing `auth_exp` so expired prior-identity batches can never slip through.
             self.revokeWsConnSubscriptions(conn);
             if (conn.auth) |old| old.deinit(self.allocator);
             conn.auth = null;
             conn.setAuthExp(null);
-            _ = conn.auth_generation.fetchAdd(1, .acq_rel);
-            self.rebindWsConnTenant(conn.id, null) catch |err| {
+            self.rebindWsConnTenantIfChanged(conn, null) catch |err| {
                 return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
             };
         }
@@ -197,26 +198,38 @@ fn handleAuthReq(
     if (ws_conn) |conn| {
         const exp_sec: ?i64 = auth_ctx.effectiveExpSec();
         const cloned = try auth_ctx.clone(self.allocator);
+        var cloned_owned = true;
+        errdefer if (cloned_owned) cloned.deinit(self.allocator);
 
         const same_identity = if (conn.auth) |old| sameAuthIdentity(old, cloned) else false;
-        if (conn.auth) |old| old.deinit(self.allocator);
-        conn.auth = cloned;
-        conn.setAuthExp(exp_sec);
-
         if (!same_identity) {
-            // Cross-subject or tenant change: terminate all prior-identity subscriptions.
-            _ = conn.auth_generation.fetchAdd(1, .acq_rel);
+            // Cross-subject or tenant change: remove all prior-identity subscriptions,
+            // bump auth_generation, clear outbound queue, and barrier the writer BEFORE
+            // rebinding quota and installing new auth/exp.
             self.revokeWsConnSubscriptions(conn);
-        } else {
-            // Explicit same-subject refresh: rebind active subscriptions with refreshed claims & exp.
-            self.rebindWsConnSubscriptions(conn, cloned);
+            if (conn.auth) |old| old.deinit(self.allocator);
+            conn.auth = null;
+            conn.setAuthExp(null);
         }
 
-        // Bind connection to its principal-isolated realtime backpressure quota bucket.
-        self.rebindWsConnTenant(conn.id, cloned) catch |err| {
+        // Bind connection to its principal-isolated realtime backpressure quota bucket
+        // BEFORE installing `conn.auth` so an error never leaves auth and quota diverged.
+        self.rebindWsConnTenantIfChanged(conn, cloned) catch |err| {
+            cloned.deinit(self.allocator);
+            cloned_owned = false;
             const code: ErrorCode = if (err == error.QuotaExceeded) .batch_limit_exceeded else .internal_error;
             return encodeErrorFrame(allocator, request_id, code, @errorName(err), "");
         };
+
+        if (conn.auth) |old| old.deinit(self.allocator);
+        conn.auth = cloned;
+        cloned_owned = false;
+        conn.setAuthExp(exp_sec);
+
+        if (same_identity) {
+            // Explicit same-subject refresh: rebind active subscriptions with refreshed claims & exp.
+            self.rebindWsConnSubscriptions(conn, cloned);
+        }
     }
 
     var out: std.ArrayList(u8) = .empty;
@@ -430,6 +443,112 @@ fn handleQueryReq(
     if (dec.exact_get) {
         const start_ns = self.clock.clock().nowNs();
         const read_snap_seq = self.lsm.latestSeq();
+
+        // Fast path: zero-copy borrowed decode + RLS canGet + direct wire encoding inside
+        // the pinned callback (zero temporary heap allocations for records fitting in 8 KiB).
+        if (dec.ast.include_refs.len == 0) {
+            var stack_buf: [8192]u8 = undefined;
+            var overflow_arena = std.heap.ArenaAllocator.init(allocator);
+            defer overflow_arena.deinit();
+            var bfa = std.heap.BufferFirstAllocator.init(&stack_buf, overflow_arena.allocator());
+            const scratch = bfa.allocator();
+
+            const resolved = self.partition_engine.boundaries.resolve(scratch, dec.ast.collection_path) catch |err| switch (err) {
+                error.OutOfMemory => return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), ""),
+                else => return encodeErrorFrame(allocator, request_id, .invalid_path, "no matching boundary", ""),
+            };
+
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(allocator);
+            try out.ensureTotalCapacity(allocator, 512);
+            try out.resize(allocator, wire.header_size);
+
+            const ExactGetCtx = struct {
+                pe: *const PartitionEngine,
+                allocator: Allocator,
+                auth: ?AuthContext,
+                req_path: Path,
+                resolved: model.path.ResolvedBoundary,
+                epoch: u64,
+                out: *std.ArrayList(u8),
+                found: bool = false,
+
+                fn onRecord(ctx: *@This(), rec_opt: ?*const RecordEnvelope) anyerror!void {
+                    const rec = rec_opt orelse return;
+                    if (ctx.auth) |auth_ctx| {
+                        if (!ctx.pe.rls.canGet(ctx.resolved.boundary_path, auth_ctx, rec.payload, ctx.pe.membership)) {
+                            // CWE-203: unauthorized point-get indistinguishable from missing/deleted record.
+                            return;
+                        }
+                    }
+                    const val: Value = if (ctx.resolved.subpath.len == 0)
+                        rec.payload
+                    else
+                        rec.projectSubpath(ctx.resolved.subpath);
+                    if (val == .absent) return;
+
+                    const wire_rec = RecordEnvelope{
+                        .partition_id = ctx.resolved.partition_id,
+                        .path = ctx.req_path,
+                        .revision = rec.revision,
+                        .generation = rec.generation,
+                        .deleted = false,
+                        .payload = val,
+                    };
+                    const items = [_]RecordEnvelope{wire_rec};
+                    // Encode with snap_rev = 0 placeholder; patched after callback exits (outside LSM rwlock).
+                    try encodeQueryRespPayload(ctx.out, ctx.allocator, 0, ctx.epoch, 1, &items, null, &.{});
+                    ctx.found = true;
+                }
+            };
+
+            var eg_ctx = ExactGetCtx{
+                .pe = &self.partition_engine,
+                .allocator = allocator,
+                .auth = auth,
+                .req_path = dec.ast.collection_path,
+                .resolved = resolved,
+                .epoch = epoch,
+                .out = &out,
+            };
+
+            self.partition_engine.getRecordBorrowedWithCallback(
+                scratch,
+                resolved.partition_id,
+                resolved.boundary_path,
+                read_snap_seq,
+                &eg_ctx,
+                ExactGetCtx.onRecord,
+            ) catch |err| {
+                out.deinit(allocator);
+                out = .empty;
+                return switch (err) {
+                    error.PermissionDenied => encodeErrorFrame(allocator, request_id, .permission_denied, "permission denied", ""),
+                    error.NoMatchingBoundary => encodeErrorFrame(allocator, request_id, .invalid_path, "no matching boundary", ""),
+                    else => encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), ""),
+                };
+            };
+
+            // Outside LSM rwlock: do not disclose private partition revision when an authenticated
+            // exact-get returns no authorized record.
+            const snap_rev = if ((eg_ctx.found or auth == null) and resolved.partition_id.len > 0)
+                (self.partition_engine.currentRevision(resolved.partition_id, read_snap_seq) catch 0)
+            else
+                0;
+
+            const items_len: usize = if (eg_ctx.found) 1 else 0;
+            if (eg_ctx.found) {
+                std.mem.writeInt(u64, out.items[wire.header_size..][0..8], snap_rev, .little);
+            } else {
+                try encodeQueryRespPayload(&out, allocator, snap_rev, epoch, 0, &.{}, null, &.{});
+            }
+
+            const end_ns = self.clock.clock().nowNs();
+            const lat_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
+            self.metrics.recordQueryWithLatency(self.io, lat_us, 1, items_len);
+            return finishWireFrameInPlace(&out, allocator, .query_resp, 0, request_id);
+        }
+
         const got = self.partition_engine.getWithMetadata(allocator, dec.ast.collection_path, auth, read_snap_seq) catch |err| switch (err) {
             error.PermissionDenied => return encodeErrorFrame(allocator, request_id, .permission_denied, "permission denied", ""),
             error.NoMatchingBoundary => return encodeErrorFrame(allocator, request_id, .invalid_path, "no matching boundary", ""),
@@ -1142,7 +1261,7 @@ fn handleSubscribeReq(
     }
 
     self.lockEngineExclusiveDrained();
-    self.rebindWsConnTenantLocked(conn.id, auth) catch |err| {
+    self.rebindWsConnTenantConnLocked(conn, auth) catch |err| {
         self.unlockEngineExclusive();
         const code: ErrorCode = if (err == error.QuotaExceeded) .batch_limit_exceeded else .internal_error;
         return encodeErrorFrame(allocator, request_id, code, @errorName(err), "");

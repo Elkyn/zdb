@@ -10,19 +10,37 @@ pub const HdrHistogram = struct {
     // Sub-bucket scheme: 24 powers of 2 * 4 sub-buckets = 96 buckets + 1 zero bucket + 1 overflow bucket = 98 buckets.
     pub const num_buckets: usize = 128;
 
-    counts: [num_buckets]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
-    total_count: std.atomic.Value(u64) = .init(0),
-    total_sum_us: std.atomic.Value(u64) = .init(0),
-    min_us: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+    // Separate read-mostly min/max bounds onto their own cache line so hot bucket increments
+    // never cause false sharing on min_us/max_us fast-path loads.
+    min_us: std.atomic.Value(u64) align(64) = .init(std.math.maxInt(u64)),
     max_us: std.atomic.Value(u64) = .init(0),
+    total_sum_us: std.atomic.Value(u64) align(64) = .init(0),
+    counts: [num_buckets]std.atomic.Value(u64) align(64) = @splat(std.atomic.Value(u64).init(0)),
 
     pub fn record(self: *HdrHistogram, value_us: u64) void {
         const idx = bucketIndex(value_us);
-        _ = self.min_us.fetchMin(value_us, .release);
-        _ = self.max_us.fetchMax(value_us, .release);
-        _ = self.counts[idx].fetchAdd(1, .release);
-        _ = self.total_count.fetchAdd(1, .monotonic);
+        const cur_min = self.min_us.load(.monotonic);
+        if (value_us < cur_min) {
+            _ = self.min_us.fetchMin(value_us, .monotonic);
+        }
+        const cur_max = self.max_us.load(.monotonic);
+        if (value_us > cur_max) {
+            _ = self.max_us.fetchMax(value_us, .monotonic);
+            // Release-pair with percentile()'s acquire load on the rare new-maximum path
+            // so a fresh histogram's non-zero bucket is never observed with a stale max_us == 0.
+            _ = self.counts[idx].fetchAdd(1, .release);
+        } else {
+            _ = self.counts[idx].fetchAdd(1, .monotonic);
+        }
         _ = self.total_sum_us.fetchAdd(value_us, .monotonic);
+    }
+
+    pub fn totalCount(self: *const HdrHistogram) u64 {
+        var total: u64 = 0;
+        for (0..num_buckets) |i| {
+            total += self.counts[i].load(.monotonic);
+        }
+        return total;
     }
 
     pub fn percentile(self: *const HdrHistogram, permille: u64) u64 {
@@ -44,6 +62,12 @@ pub const HdrHistogram = struct {
             cumulative += c;
             if (cumulative >= clamped_target) {
                 const upper = bucketUpperBound(idx);
+                if (idx > 0) {
+                    const lower = bucketLowerBound(idx);
+                    if (max_v < lower) {
+                        return if (idx >= num_buckets - 1) lower else upper;
+                    }
+                }
                 return @min(upper, max_v);
             }
         }
@@ -57,6 +81,14 @@ pub const HdrHistogram = struct {
         const sub = @as(usize, @intCast((value_us >> @intCast(msb - 2)) & 0x3));
         const idx = 16 + ((msb - 4) * 4) + sub;
         return @min(idx, num_buckets - 1);
+    }
+
+    fn bucketLowerBound(idx: usize) u64 {
+        if (idx < 16) return @intCast(idx);
+        const rel = idx - 16;
+        const msb: u6 = @intCast(4 + (rel / 4));
+        const sub: u64 = @intCast(rel % 4);
+        return (@as(u64, 1) << msb) | (sub << (msb - 2));
     }
 
     fn bucketUpperBound(idx: usize) u64 {
@@ -121,14 +153,14 @@ pub const MetricsRegistry = struct {
     total_sub_candidates: std.atomic.Value(u64) = .init(0),
     total_sub_fanout_deliveries: std.atomic.Value(u64) = .init(0),
     total_sub_writes: std.atomic.Value(u64) = .init(0),
+    pending_socket_bytes: std.atomic.Value(i64) = .init(0),
+    cache_hits: std.atomic.Value(u64) = .init(0),
+    cache_misses: std.atomic.Value(u64) = .init(0),
 
     write_amplification: f64 = 1.0,
     index_entries_per_write: f64 = 0.0,
     changefeed_lag: u64 = 0,
-    pending_socket_bytes: u64 = 0,
     transaction_conflict_rate: f64 = 0.0,
-    cache_hits: u64 = 0,
-    cache_misses: u64 = 0,
     storage_bytes: u64 = 0,
     approx_record_count: u64 = 0,
     active_ws_connections: u64 = 0,
@@ -198,24 +230,23 @@ pub const MetricsRegistry = struct {
     }
 
     pub fn recordCacheLookup(self: *MetricsRegistry, io: std.Io, hit: bool) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        _ = io;
         if (hit) {
-            self.cache_hits += 1;
+            _ = self.cache_hits.fetchAdd(1, .monotonic);
         } else {
-            self.cache_misses += 1;
+            _ = self.cache_misses.fetchAdd(1, .monotonic);
         }
     }
 
+    pub fn setCacheStats(self: *MetricsRegistry, hits: u64, misses: u64) void {
+        self.cache_hits.store(hits, .monotonic);
+        self.cache_misses.store(misses, .monotonic);
+    }
+
     pub fn addPendingSocketBytes(self: *MetricsRegistry, io: std.Io, delta: i64) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (delta >= 0) {
-            self.pending_socket_bytes +|= @as(u64, @intCast(delta));
-        } else {
-            const sub: u64 = @abs(delta);
-            self.pending_socket_bytes = if (self.pending_socket_bytes > sub) self.pending_socket_bytes - sub else 0;
-        }
+        _ = io;
+        if (delta == 0) return;
+        _ = self.pending_socket_bytes.fetchAdd(delta, .monotonic);
     }
 
     pub fn setConnectionCounts(self: *MetricsRegistry, io: std.Io, ws_conns: u64, subs: u64) void {
@@ -270,11 +301,16 @@ pub const MetricsRegistry = struct {
         else
             @as(f64, @floatFromInt(total_sub_f)) / @as(f64, @floatFromInt(total_sub_w));
 
-        const total_cache = self.cache_hits + self.cache_misses;
+        const cache_hits = self.cache_hits.load(.monotonic);
+        const cache_misses = self.cache_misses.load(.monotonic);
+        const total_cache = cache_hits +| cache_misses;
         const cache_ratio: f64 = if (total_cache == 0)
             1.0
         else
-            @as(f64, @floatFromInt(self.cache_hits)) / @as(f64, @floatFromInt(total_cache));
+            @as(f64, @floatFromInt(cache_hits)) / @as(f64, @floatFromInt(total_cache));
+
+        const pending_raw = self.pending_socket_bytes.load(.monotonic);
+        const pending_socket_bytes: u64 = if (pending_raw > 0) @intCast(pending_raw) else 0;
 
         const bytes_per_rec: f64 = if (self.approx_record_count == 0)
             0.0
@@ -292,7 +328,7 @@ pub const MetricsRegistry = struct {
             .subscription_candidates_per_write = sub_cands,
             .subscription_fanout = sub_fanout,
             .changefeed_lag = self.changefeed_lag,
-            .pending_socket_bytes = self.pending_socket_bytes,
+            .pending_socket_bytes = pending_socket_bytes,
             .offline_replay_latency = self.offline_replay_hist.percentile(950),
             .transaction_conflict_rate = self.transaction_conflict_rate,
             .cache_hit_ratio = cache_ratio,
@@ -524,5 +560,23 @@ test "HdrHistogram concurrent record/percentile release-acquire ordering and min
         try testing.expect(!shared.saw_zero.load(.acquire));
         try testing.expect(shared.hist.percentile(500) > 0);
         try testing.expect(shared.hist.percentile(990) >= sample_us);
+        try testing.expectEqual(@as(u64, 64), shared.hist.totalCount());
     }
+
+    // 3. Lock-free pending_socket_bytes concurrent +/- and atomic cache stats
+    var reg2: MetricsRegistry = .{};
+    reg2.addPendingSocketBytes(testing.io, -500);
+    try testing.expectEqual(@as(u64, 0), reg2.snapshot(testing.io).pending_socket_bytes);
+    reg2.addPendingSocketBytes(testing.io, 750);
+    try testing.expectEqual(@as(u64, 250), reg2.snapshot(testing.io).pending_socket_bytes);
+    reg2.addPendingSocketBytes(testing.io, -250);
+    try testing.expectEqual(@as(u64, 0), reg2.snapshot(testing.io).pending_socket_bytes);
+
+    reg2.recordCacheLookup(testing.io, true);
+    reg2.recordCacheLookup(testing.io, true);
+    reg2.recordCacheLookup(testing.io, false);
+    reg2.recordCacheLookup(testing.io, false);
+    try testing.expectApproxEqAbs(@as(f64, 0.5), reg2.snapshot(testing.io).cache_hit_ratio, 1e-6);
+    reg2.setCacheStats(3, 1);
+    try testing.expectApproxEqAbs(@as(f64, 0.75), reg2.snapshot(testing.io).cache_hit_ratio, 1e-6);
 }

@@ -75,6 +75,12 @@ const http_read_timeout_ms: u32 = 15_000;
 const http_keep_alive_timeout_ms: u32 = 5_000;
 const http_max_keep_alive_requests: usize = 256;
 const ws_write_timeout_ms: i64 = 5_000;
+const ws_writer_max_batch_frames: usize = 32;
+const ws_writer_max_batch_bytes: usize = 256 * 1024;
+const ws_rx_read_chunk: usize = 16 * 1024;
+const ws_rx_max_read_chunk: usize = 64 * 1024;
+const ws_rx_retain_cap: usize = 64 * 1024;
+const ws_rx_compact_min_head: usize = 4096;
 
 pub const WsConnection = struct {
     id: u64,
@@ -83,6 +89,7 @@ pub const WsConnection = struct {
     write_mutex: std.Io.Mutex = .init,
     sub_mutex: std.Io.Mutex = .init,
     sub_ids: std.ArrayList(u64) = .empty,
+    bound_quota_tenant: ?[]u8 = null,
     auth: ?AuthContext = null,
     auth_exp_sec: ?i64 = null,
     has_auth_exp: std.atomic.Value(bool) = .init(false),
@@ -90,7 +97,7 @@ pub const WsConnection = struct {
     auth_generation: std.atomic.Value(u64) = .init(0),
     outbound_mutex: std.Io.Mutex = .init,
     outbound_cond: std.Io.Condition = .init,
-    outbound_queue: std.ArrayList([]u8) = .empty,
+    outbound_queue: std.ArrayList(OutboundFrame) = .empty,
     outbound_head: usize = 0,
     queued_bytes: usize = 0,
     inflight_bytes: usize = 0,
@@ -98,11 +105,22 @@ pub const WsConnection = struct {
     closed: std.atomic.Value(bool) = .init(false),
     ref_count: std.atomic.Value(usize) = .init(1),
 
+    pub const OutboundFrame = struct {
+        payload: []u8,
+        auth_gen: u64,
+    };
+
+    pub const OutboundBatchStatus = enum {
+        ok,
+        stale_dropped,
+        failed,
+    };
+
     pub fn outboundLen(self: *const WsConnection) usize {
         return self.outbound_queue.items.len - self.outbound_head;
     }
 
-    pub fn popOutboundLocked(self: *WsConnection) []u8 {
+    pub fn popOutboundLocked(self: *WsConnection) OutboundFrame {
         const msg = self.outbound_queue.items[self.outbound_head];
         self.outbound_head += 1;
         if (self.outbound_head >= self.outbound_queue.items.len) {
@@ -110,7 +128,7 @@ pub const WsConnection = struct {
             self.outbound_head = 0;
         } else if (self.outbound_head >= 64 and self.outbound_head * 2 >= self.outbound_queue.items.len) {
             const rem = self.outbound_queue.items.len - self.outbound_head;
-            std.mem.copyForwards([]u8, self.outbound_queue.items[0..rem], self.outbound_queue.items[self.outbound_head..]);
+            std.mem.copyForwards(OutboundFrame, self.outbound_queue.items[0..rem], self.outbound_queue.items[self.outbound_head..]);
             self.outbound_queue.items.len = rem;
             self.outbound_head = 0;
         }
@@ -120,8 +138,8 @@ pub const WsConnection = struct {
     pub fn clearOutboundLocked(self: *WsConnection, allocator: Allocator) usize {
         var dropped_bytes: usize = 0;
         for (self.outbound_queue.items[self.outbound_head..]) |item| {
-            dropped_bytes += item.len;
-            allocator.free(item);
+            dropped_bytes += item.payload.len;
+            allocator.free(item.payload);
         }
         self.outbound_queue.clearRetainingCapacity();
         self.outbound_head = 0;
@@ -167,11 +185,29 @@ pub const WsConnection = struct {
     }
 
     pub fn deinit(self: *WsConnection, allocator: Allocator) void {
-        for (self.outbound_queue.items[self.outbound_head..]) |item| allocator.free(item);
+        for (self.outbound_queue.items[self.outbound_head..]) |item| allocator.free(item.payload);
         self.outbound_queue.deinit(allocator);
         self.outbound_head = 0;
         self.sub_ids.deinit(allocator);
+        if (self.bound_quota_tenant) |t| {
+            allocator.free(t);
+            self.bound_quota_tenant = null;
+        }
         if (self.auth) |a| a.deinit(allocator);
+    }
+
+    pub fn isBoundQuotaTenantEqual(self: *WsConnection, tenant: []const u8) bool {
+        self.sub_mutex.lockUncancelable(self.io);
+        defer self.sub_mutex.unlock(self.io);
+        const cur = self.bound_quota_tenant orelse return false;
+        return std.mem.eql(u8, cur, tenant);
+    }
+
+    pub fn clearBoundQuotaTenantLocked(self: *WsConnection, allocator: Allocator) void {
+        if (self.bound_quota_tenant) |old| {
+            allocator.free(old);
+            self.bound_quota_tenant = null;
+        }
     }
 
     pub fn subCount(self: *WsConnection) usize {
@@ -210,6 +246,45 @@ pub const WsConnection = struct {
         defer self.write_mutex.unlock(self.io);
         if (self.closed.load(.acquire)) return error.ConnectionClosed;
         try writeWsFrameBounded(self.stream, 0x2, payload, clock, deadline_ns);
+    }
+
+    pub fn sendWsOutboundBatchBounded(
+        self: *WsConnection,
+        frames: []const OutboundFrame,
+        clock: io_mod.Clock,
+        deadline_ns: i64,
+    ) OutboundBatchStatus {
+        if (frames.len == 0) return .ok;
+        if (self.closed.load(.acquire)) return .failed;
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        if (self.closed.load(.acquire)) return .failed;
+
+        const now_sec: i64 = @divFloor(clock.nowNs(), std.time.ns_per_s);
+        if (self.isAuthExpired(now_sec)) return .failed;
+
+        const cur_gen = self.auth_generation.load(.acquire);
+        var valid_payloads: [ws_writer_max_batch_frames][]const u8 = undefined;
+        var valid_len: usize = 0;
+        for (frames) |frame| {
+            if (frame.auth_gen == cur_gen) {
+                valid_payloads[valid_len] = frame.payload;
+                valid_len += 1;
+            }
+        }
+        if (valid_len == 0) return .stale_dropped;
+
+        writeWsBinaryFramesBoundedGuarded(
+            self,
+            valid_payloads[0..valid_len],
+            cur_gen,
+            clock,
+            deadline_ns,
+        ) catch |err| switch (err) {
+            error.AuthGenerationChanged => return .stale_dropped,
+            error.WriteTimeout, error.ConnectionClosed => return .failed,
+        };
+        return .ok;
     }
 
     pub fn sendWsPongBounded(self: *WsConnection, payload: []const u8, clock: io_mod.Clock, deadline_ns: i64) !void {
@@ -821,12 +896,19 @@ pub const ServerRuntime = struct {
     pub fn registerWsConn(self: *ServerRuntime, conn: *WsConnection) !void {
         var pre_auth_buf: [64]u8 = undefined;
         const pre_auth_tenant = std.fmt.bufPrint(&pre_auth_buf, "unauth:{d}", .{conn.id}) catch "unauth";
+        var pre_auth_dup: ?[]u8 = try self.allocator.dupe(u8, pre_auth_tenant);
+        errdefer if (pre_auth_dup) |d| self.allocator.free(d);
 
         self.lockEngineExclusiveDrained();
         self.realtime_engine.registerConnection(conn.id, pre_auth_tenant) catch |err| {
             self.unlockEngineExclusive();
             return err;
         };
+        conn.sub_mutex.lockUncancelable(self.io);
+        conn.clearBoundQuotaTenantLocked(self.allocator);
+        conn.bound_quota_tenant = pre_auth_dup;
+        pre_auth_dup = null;
+        conn.sub_mutex.unlock(self.io);
         const sub_cnt = self.realtime_engine.activeCount();
         self.unlockEngineExclusive();
 
@@ -835,6 +917,9 @@ pub const ServerRuntime = struct {
             self.ws_mutex.unlock(self.io);
             self.lockEngineExclusiveDrained();
             self.realtime_engine.unsubscribeConnection(conn.id);
+            conn.sub_mutex.lockUncancelable(self.io);
+            conn.clearBoundQuotaTenantLocked(self.allocator);
+            conn.sub_mutex.unlock(self.io);
             self.unlockEngineExclusive();
         }
         try self.ws_conns.append(self.allocator, conn);
@@ -852,6 +937,7 @@ pub const ServerRuntime = struct {
         self.realtime_engine.unsubscribeConnection(conn.id);
         conn.sub_mutex.lockUncancelable(self.io);
         conn.sub_ids.clearRetainingCapacity();
+        conn.clearBoundQuotaTenantLocked(self.allocator);
         conn.sub_mutex.unlock(self.io);
         const sub_cnt = self.realtime_engine.activeCount();
         self.unlockEngineExclusive();
@@ -882,10 +968,7 @@ pub const ServerRuntime = struct {
         const ws_cnt = self.ws_conns.items.len;
         self.ws_mutex.unlock(self.io);
 
-        self.metrics.mutex.lockUncancelable(self.io);
-        self.metrics.cache_hits = pstats.lsm.block_cache_hits;
-        self.metrics.cache_misses = pstats.lsm.block_cache_misses;
-        self.metrics.mutex.unlock(self.io);
+        self.metrics.setCacheStats(pstats.lsm.block_cache_hits, pstats.lsm.block_cache_misses);
         self.metrics.setEngineFulltextCatchupErrors(ft_catchup_errs);
 
         self.metrics.updateEngineGauges(
@@ -1153,29 +1236,113 @@ pub const ServerRuntime = struct {
 
     pub fn rebindWsConnTenantLocked(
         self: *ServerRuntime,
-        conn_id: u64,
+        conn: *WsConnection,
         auth: ?AuthContext,
     ) error{ ConnectionNotFound, QuotaExceeded, OutOfMemory }!void {
-        const tenant_key = try deriveWsQuotaTenantAlloc(self.allocator, auth);
-        defer self.allocator.free(tenant_key);
-        if (self.realtime_engine.backpressure.connections.get(conn_id) == null) {
-            try self.realtime_engine.registerConnection(conn_id, tenant_key);
+        return self.rebindWsConnTenantConnLocked(conn, auth);
+    }
+
+    pub fn rebindWsConnTenantConnLocked(
+        self: *ServerRuntime,
+        conn: *WsConnection,
+        auth: ?AuthContext,
+    ) error{ ConnectionNotFound, QuotaExceeded, OutOfMemory }!void {
+        var stack_buf: [256]u8 = undefined;
+        const tenant = try deriveWsQuotaTenantBuf(&stack_buf, self.allocator, auth);
+        var owned_slice: ?[]u8 = if (tenant.owned) tenant.owned_buf else null;
+        defer if (owned_slice) |s| self.allocator.free(s);
+
+        if (conn.isBoundQuotaTenantEqual(tenant.slice)) return;
+
+        const new_bound: []u8 = if (owned_slice) |s| blk: {
+            owned_slice = null;
+            break :blk s;
+        } else try self.allocator.dupe(u8, tenant.slice);
+        errdefer self.allocator.free(new_bound);
+
+        if (self.realtime_engine.backpressure.connections.get(conn.id) == null) {
+            try self.realtime_engine.registerConnection(conn.id, new_bound);
         } else {
-            try self.realtime_engine.rebindConnectionTenant(conn_id, tenant_key);
+            try self.realtime_engine.rebindConnectionTenant(conn.id, new_bound);
         }
+
+        conn.sub_mutex.lockUncancelable(self.io);
+        const old = conn.bound_quota_tenant;
+        conn.bound_quota_tenant = new_bound;
+        conn.sub_mutex.unlock(self.io);
+        if (old) |o| self.allocator.free(o);
+    }
+
+    pub fn rebindWsConnTenantIfChanged(
+        self: *ServerRuntime,
+        conn: *WsConnection,
+        auth: ?AuthContext,
+    ) error{ ConnectionNotFound, QuotaExceeded, OutOfMemory }!void {
+        var stack_buf: [256]u8 = undefined;
+        const tenant = try deriveWsQuotaTenantBuf(&stack_buf, self.allocator, auth);
+        var owned_slice: ?[]u8 = if (tenant.owned) tenant.owned_buf else null;
+        defer if (owned_slice) |s| self.allocator.free(s);
+
+        // Lock-free fast path: skip exclusive engine lock and WAL pipeline drain when
+        // this connection is already bound to the exact same backpressure quota tenant.
+        if (conn.isBoundQuotaTenantEqual(tenant.slice)) return;
+
+        const new_bound: []u8 = if (owned_slice) |s| blk: {
+            owned_slice = null;
+            break :blk s;
+        } else try self.allocator.dupe(u8, tenant.slice);
+        errdefer self.allocator.free(new_bound);
+
+        self.lockEngineExclusiveDrained();
+        defer self.unlockEngineExclusive();
+
+        if (conn.isBoundQuotaTenantEqual(new_bound)) {
+            self.allocator.free(new_bound);
+            return;
+        }
+
+        if (self.realtime_engine.backpressure.connections.get(conn.id) == null) {
+            try self.realtime_engine.registerConnection(conn.id, new_bound);
+        } else {
+            try self.realtime_engine.rebindConnectionTenant(conn.id, new_bound);
+        }
+
+        conn.sub_mutex.lockUncancelable(self.io);
+        const old = conn.bound_quota_tenant;
+        conn.bound_quota_tenant = new_bound;
+        conn.sub_mutex.unlock(self.io);
+        if (old) |o| self.allocator.free(o);
     }
 
     pub fn rebindWsConnTenant(
         self: *ServerRuntime,
-        conn_id: u64,
+        conn: *WsConnection,
         auth: ?AuthContext,
     ) error{ ConnectionNotFound, QuotaExceeded, OutOfMemory }!void {
-        self.lockEngineExclusiveDrained();
-        defer self.unlockEngineExclusive();
-        try self.rebindWsConnTenantLocked(conn_id, auth);
+        return self.rebindWsConnTenantIfChanged(conn, auth);
     }
 
     pub fn revokeWsConnSubscriptions(self: *ServerRuntime, conn: *WsConnection) void {
+        // 1. Remove ALL prior-identity subscriptions and backpressure state under the
+        //    exclusive engine lock FIRST (infallible, zero heap allocation). No concurrent
+        //    `broadcastPendingDeltas` can observe an old subscription or tag a stale event
+        //    with the new `auth_generation` once this section completes.
+        self.lockEngineExclusiveDrained();
+        conn.sub_mutex.lockUncancelable(self.io);
+        conn.sub_ids.clearRetainingCapacity();
+        const old_bound = conn.bound_quota_tenant;
+        conn.bound_quota_tenant = null;
+        conn.sub_mutex.unlock(self.io);
+        self.realtime_engine.unsubscribeConnection(conn.id);
+        self.unlockEngineExclusive();
+        if (old_bound) |ob| self.allocator.free(ob);
+
+        // 2. Now bump `auth_generation`, purge any already-queued frames from prior
+        //    dispatches, and barrier against the leaf `write_mutex` so any batch already
+        //    popped by `wsWriterWorker` either finishes before this point or observes the
+        //    new generation under `write_mutex` and drops cleanly.
+        _ = conn.auth_generation.fetchAdd(1, .acq_rel);
+
         conn.outbound_mutex.lockUncancelable(self.io);
         const dropped_bytes = conn.clearOutboundLocked(self.allocator);
         conn.outbound_mutex.unlock(self.io);
@@ -1183,14 +1350,10 @@ pub const ServerRuntime = struct {
             self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(dropped_bytes)));
         }
 
-        const sids = conn.popAllSubIds(self.allocator) catch return;
-        defer self.allocator.free(sids);
-        if (sids.len == 0) return;
-        self.lockEngineExclusiveDrained();
-        for (sids) |sid| {
-            _ = self.realtime_engine.unsubscribe(sid);
-        }
-        self.unlockEngineExclusive();
+        // Wait for any in-flight writer batch currently holding `write_mutex` to release.
+        conn.write_mutex.lockUncancelable(self.io);
+        conn.write_mutex.unlock(self.io);
+
         self.refreshEngineMetrics();
     }
 
@@ -1219,6 +1382,8 @@ pub const ServerRuntime = struct {
     fn wsWriterWorker(self: *ServerRuntime, conn: *WsConnection) void {
         defer conn.release(self.allocator);
 
+        var batch: [ws_writer_max_batch_frames]WsConnection.OutboundFrame = undefined;
+
         while (true) {
             conn.outbound_mutex.lockUncancelable(self.io);
             while (conn.outboundLen() == 0 and !conn.closed.load(.acquire)) {
@@ -1233,25 +1398,43 @@ pub const ServerRuntime = struct {
                 return;
             }
 
-            const msg = conn.popOutboundLocked();
-            conn.queued_bytes -= msg.len;
-            conn.inflight_bytes += msg.len;
+            var batch_len: usize = 0;
+            var batch_bytes: usize = 0;
+            while (batch_len < ws_writer_max_batch_frames and conn.outboundLen() > 0) {
+                const next_len = conn.outbound_queue.items[conn.outbound_head].payload.len;
+                if (batch_len > 0 and batch_bytes + next_len > ws_writer_max_batch_bytes) break;
+                const msg = conn.popOutboundLocked();
+                batch[batch_len] = msg;
+                batch_len += 1;
+                batch_bytes += msg.payload.len;
+            }
+            conn.queued_bytes -= batch_bytes;
+            conn.inflight_bytes += batch_bytes;
             conn.outbound_mutex.unlock(self.io);
 
             const now_ns = self.clock.clock().nowNs();
-            const now_sec: i64 = @divFloor(now_ns, std.time.ns_per_s);
-            const expired = conn.isAuthExpired(now_sec);
-            const send_ok = if (expired) false else (if (conn.sendWsBinaryBounded(msg, self.clock.clock(), now_ns + ws_write_timeout_ms * std.time.ns_per_ms)) true else |_| false);
+            const send_status = conn.sendWsOutboundBatchBounded(
+                batch[0..batch_len],
+                self.clock.clock(),
+                now_ns + ws_write_timeout_ms * std.time.ns_per_ms,
+            );
+            const failed = send_status == .failed;
 
             conn.outbound_mutex.lockUncancelable(self.io);
-            conn.inflight_bytes -= msg.len;
+            conn.inflight_bytes -= batch_bytes;
+            var dropped_rem: usize = 0;
+            if (failed) {
+                conn.closed.store(true, .release);
+                dropped_rem = conn.clearOutboundLocked(self.allocator);
+            }
             conn.outbound_mutex.unlock(self.io);
 
-            self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(msg.len)));
-            self.allocator.free(msg);
+            self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(batch_bytes + dropped_rem)));
+            for (batch[0..batch_len]) |msg| {
+                self.allocator.free(msg.payload);
+            }
 
-            if (!send_ok) {
-                conn.closed.store(true, .release);
+            if (failed) {
                 conn.stream.shutdown(self.io, .both) catch {};
                 return;
             }
@@ -1288,7 +1471,7 @@ pub const ServerRuntime = struct {
                 .backpressure,
                 reason_msg,
             )) |resync_frame| {
-                if (conn.outbound_queue.append(self.allocator, resync_frame)) |_| {
+                if (conn.outbound_queue.append(self.allocator, .{ .payload = resync_frame, .auth_gen = expected_auth_gen })) |_| {
                     conn.resync_sent = true;
                     conn.queued_bytes += resync_frame.len;
                     conn.outbound_cond.signal(self.io);
@@ -1310,12 +1493,42 @@ pub const ServerRuntime = struct {
     }
 
     pub fn broadcastPendingDeltas(self: *ServerRuntime) void {
+        const GatheredEvent = union(enum) {
+            shared_change_event: struct {
+                sp: *realtime.backpressure.SharedPayload,
+                scrub_before: bool,
+            },
+            owned: ChangeEvent,
+
+            fn deinit(ev: @This(), allocator: Allocator) void {
+                switch (ev) {
+                    .shared_change_event => |s| s.sp.release(),
+                    .owned => |c| c.deinit(allocator),
+                }
+            }
+        };
         const GatheredDelta = struct {
             conn: *WsConnection,
             sub_id: u64,
             auth_gen: u64,
-            events: std.ArrayList(ChangeEvent) = .empty,
+            first_event: ?GatheredEvent = null,
+            extra_events: std.ArrayList(GatheredEvent) = .empty,
             resync: ?realtime.ResyncSignal = null,
+
+            fn appendEvent(gd: *@This(), allocator: Allocator, ev: GatheredEvent) Allocator.Error!void {
+                if (gd.first_event == null) {
+                    gd.first_event = ev;
+                    return;
+                }
+                try gd.extra_events.append(allocator, ev);
+            }
+
+            fn deinit(gd: *@This(), allocator: Allocator) void {
+                gd.conn.release(allocator);
+                if (gd.first_event) |fe| fe.deinit(allocator);
+                for (gd.extra_events.items) |ev| ev.deinit(allocator);
+                gd.extra_events.deinit(allocator);
+            }
         };
         const FailedDelivery = struct {
             conn: *WsConnection,
@@ -1326,11 +1539,7 @@ pub const ServerRuntime = struct {
 
         var gathered: std.ArrayList(GatheredDelta) = .empty;
         defer {
-            for (gathered.items) |*g| {
-                g.conn.release(self.allocator);
-                for (g.events.items) |ev| ev.deinit(self.allocator);
-                g.events.deinit(self.allocator);
-            }
+            for (gathered.items) |*g| g.deinit(self.allocator);
             gathered.deinit(self.allocator);
         }
 
@@ -1346,8 +1555,9 @@ pub const ServerRuntime = struct {
         var sec_ver: u64 = 0;
         const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
 
-        // Phase 1 (under lock): group dirty subscriptions by conn_id and drain each dirty
-        // connection's queue in a SINGLE O(Q) pass (eliminating O(S*Q) = O(N^2) scanning!).
+        // Phase 1 (under lock): run ONE `tick()` via `takeDirtySubscriptionIds`, group dirty
+        // subscriptions by conn_id, and drain each dirty connection's compact queue in a single
+        // O(Q) pass reusing one buffer, retaining `SharedPayload` refs with ZERO deep clones.
         // Zero wire serialization or socket enqueueing happens while engine locks are held.
         self.ws_mutex.lockUncancelable(self.io);
         self.lockEngineExclusiveDrained();
@@ -1368,6 +1578,12 @@ pub const ServerRuntime = struct {
             return;
         };
         defer if (dirty_ids.len > 0) self.allocator.free(dirty_ids);
+
+        if (dirty_ids.len == 0) {
+            self.unlockEngineExclusive();
+            self.ws_mutex.unlock(self.io);
+            return;
+        }
 
         var dirty_conns: std.AutoArrayHashMapUnmanaged(u64, u64) = .empty;
         defer dirty_conns.deinit(self.allocator);
@@ -1398,6 +1614,18 @@ pub const ServerRuntime = struct {
             }
         }
 
+        var drain_entries: std.ArrayList(realtime.backpressure.QueuedEntry) = .empty;
+        defer drain_entries.deinit(self.allocator);
+        var sub_to_gathered_idx: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+        defer sub_to_gathered_idx.deinit(self.allocator);
+
+        // Cache the resolved RLS policy for the last seen `(*SharedPayload, op)` so 1->N
+        // authenticated broadcasts resolve policy + path vars once instead of N times.
+        var last_get_sp: usize = 0;
+        var last_get_policy: RlsEngine.ResolvedEventPolicy = .{};
+        var last_list_sp: usize = 0;
+        var last_list_policy: RlsEngine.ResolvedEventPolicy = .{};
+
         var dc_it = dirty_conns.iterator();
         while (dc_it.next()) |dc_entry| {
             const conn_id = dc_entry.key_ptr.*;
@@ -1407,15 +1635,30 @@ pub const ServerRuntime = struct {
             if (conn.closed.load(.acquire)) continue;
             if (conn.isAuthExpired(now_sec)) {
                 _ = conn.auth_generation.fetchAdd(1, .acq_rel);
-                self.realtime_engine.unsubscribeConnection(conn.id);
                 conn.sub_mutex.lockUncancelable(self.io);
                 conn.sub_ids.clearRetainingCapacity();
+                conn.clearBoundQuotaTenantLocked(self.allocator);
                 conn.sub_mutex.unlock(self.io);
+                self.realtime_engine.unsubscribeConnection(conn.id);
                 continue;
             }
 
             const auth_gen = conn.auth_generation.load(.acquire);
-            const drained = self.realtime_engine.drainConnection(self.allocator, conn_id) catch {
+            defer {
+                for (drain_entries.items) |de| de.shared.release();
+                drain_entries.clearRetainingCapacity();
+                last_get_sp = 0;
+                last_get_policy = .{};
+                last_list_sp = 0;
+                last_list_policy = .{};
+            }
+            const force_resync = self.realtime_engine.drainConnectionEntriesNoTick(
+                self.allocator,
+                conn_id,
+                &drain_entries,
+                sec_ver,
+                now_sec,
+            ) catch {
                 if (conn.retain()) {
                     failed_deliveries.append(self.allocator, .{
                         .conn = conn,
@@ -1430,9 +1673,8 @@ pub const ServerRuntime = struct {
                 }
                 continue;
             };
-            defer drained.deinit(self.allocator);
 
-            if (drained.force_resync) |sig| {
+            if (force_resync) |sig| {
                 if (!conn.retain()) continue;
                 gathered.append(self.allocator, .{
                     .conn = conn,
@@ -1454,15 +1696,16 @@ pub const ServerRuntime = struct {
                 continue;
             }
 
-            if (drained.items.len == 0) continue;
+            if (drain_entries.items.len == 0) continue;
 
-            var sub_to_gathered_idx: std.AutoHashMapUnmanaged(u64, usize) = .empty;
-            defer sub_to_gathered_idx.deinit(self.allocator);
+            sub_to_gathered_idx.clearRetainingCapacity();
+            var single_sid: ?u64 = null;
+            var single_g_idx: usize = 0;
             var conn_failed = false;
 
-            for (drained.items) |item| {
-                const sid = item.sub_id;
-                const wire_ev_opt: ?ChangeEvent = switch (item.payload) {
+            for (drain_entries.items) |entry| {
+                const sid = entry.sub_id;
+                const gev_opt: ?GatheredEvent = switch (entry.shared.payload) {
                     .change_event => |ev| blk_ce: {
                         const sub = self.realtime_engine.subs.get(sid) orelse break :blk_ce null;
                         if (sub.auth) |auth| {
@@ -1470,34 +1713,97 @@ pub const ServerRuntime = struct {
                                 .exact_path => .get,
                                 .direct_collection => .list,
                             };
-                            break :blk_ce security.sanitizeOutboundChangeEvent(
-                                self.allocator,
-                                self.partition_engine.rls,
-                                op,
-                                ev,
-                                auth,
-                                sub.sub_security_version,
-                                sec_ver,
-                                self.partition_engine.membership,
-                                auth.effectiveExpSec(),
-                                now_sec,
-                            ) catch {
-                                conn_failed = true;
-                                break :blk_ce null;
+                            if (ev.op == .view_exit or ev.op == .view_invalidate) {
+                                const sanitized = security.sanitizeOutboundChangeEvent(
+                                    self.allocator,
+                                    self.partition_engine.rls,
+                                    op,
+                                    ev,
+                                    auth,
+                                    sub.sub_security_version,
+                                    sec_ver,
+                                    self.partition_engine.membership,
+                                    auth.effectiveExpSec(),
+                                    now_sec,
+                                ) catch {
+                                    conn_failed = true;
+                                    break :blk_ce null;
+                                };
+                                break :blk_ce if (sanitized) |s| .{ .owned = s } else null;
+                            }
+
+                            if (auth.effectiveExpSec()) |exp| {
+                                if (now_sec >= exp) break :blk_ce null;
+                            }
+                            const sp_addr = @intFromPtr(entry.shared);
+                            const resolved_ptr: *const RlsEngine.ResolvedEventPolicy = switch (op) {
+                                .get => blk_p: {
+                                    if (last_get_sp != sp_addr) {
+                                        last_get_policy = self.partition_engine.rls.resolveEventPolicy(.get, ev.record_path);
+                                        last_get_sp = sp_addr;
+                                    }
+                                    break :blk_p &last_get_policy;
+                                },
+                                else => blk_p: {
+                                    if (last_list_sp != sp_addr) {
+                                        last_list_policy = self.partition_engine.rls.resolveEventPolicy(.list, ev.record_path);
+                                        last_list_sp = sp_addr;
+                                    }
+                                    break :blk_p &last_list_policy;
+                                },
                             };
+                            var effective_auth = auth;
+                            if (security.shouldInvalidate(sub.sub_security_version, sec_ver)) {
+                                effective_auth.security_version = sec_ver;
+                            }
+                            const doc_opt: ?Value = switch (ev.op) {
+                                .delete => if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null,
+                                .insert, .update => if (ev.after_or_delta == .object) ev.after_or_delta else null,
+                                .view_exit, .view_invalidate => null,
+                            };
+                            if (!RlsEngine.evaluateResolvedPolicy(
+                                resolved_ptr,
+                                effective_auth,
+                                doc_opt,
+                                null,
+                                self.partition_engine.membership,
+                            )) {
+                                break :blk_ce null;
+                            }
+                            var scrub_before = false;
+                            if (ev.op == .update and ev.before_indexed_fields == .object) {
+                                if (!RlsEngine.evaluateResolvedPolicy(
+                                    resolved_ptr,
+                                    effective_auth,
+                                    ev.before_indexed_fields,
+                                    null,
+                                    self.partition_engine.membership,
+                                )) {
+                                    scrub_before = true;
+                                }
+                            }
+                            entry.shared.retain();
+                            break :blk_ce .{ .shared_change_event = .{
+                                .sp = entry.shared,
+                                .scrub_before = scrub_before,
+                            } };
                         }
-                        break :blk_ce ev.clone(self.allocator) catch {
-                            conn_failed = true;
-                            break :blk_ce null;
-                        };
+                        entry.shared.retain();
+                        break :blk_ce .{ .shared_change_event = .{
+                            .sp = entry.shared,
+                            .scrub_before = false,
+                        } };
                     },
-                    .view_delta => |vd| self.realtime_engine.sanitizeViewDeltaToChangeEvent(self.allocator, sid, vd) catch {
-                        conn_failed = true;
-                        break;
+                    .view_delta => |vd| blk_vd: {
+                        const ev = self.realtime_engine.sanitizeViewDeltaToChangeEvent(self.allocator, sid, vd) catch {
+                            conn_failed = true;
+                            break :blk_vd null;
+                        };
+                        break :blk_vd if (ev) |e| .{ .owned = e } else null;
                     },
                     .invalidate => |sig| blk_inv: {
                         const sub = self.realtime_engine.subs.get(sid) orelse break :blk_inv null;
-                        break :blk_inv realtime.engine.invalidateToChangeEvent(
+                        const ev = realtime.engine.invalidateToChangeEvent(
                             self.allocator,
                             sig,
                             sub.target_path,
@@ -1506,15 +1812,27 @@ pub const ServerRuntime = struct {
                             conn_failed = true;
                             break :blk_inv null;
                         };
+                        break :blk_inv .{ .owned = ev };
                     },
                 };
 
                 if (conn_failed) break;
-                const wire_ev = wire_ev_opt orelse continue;
+                const gev = gev_opt orelse continue;
 
-                const g_idx = sub_to_gathered_idx.get(sid) orelse blk_new: {
+                const g_idx: usize = blk_gidx: {
+                    if (single_sid) |s| {
+                        if (s == sid) break :blk_gidx single_g_idx;
+                        if (sub_to_gathered_idx.count() == 0) {
+                            sub_to_gathered_idx.put(self.allocator, s, single_g_idx) catch {
+                                gev.deinit(self.allocator);
+                                conn_failed = true;
+                                break;
+                            };
+                        }
+                        if (sub_to_gathered_idx.get(sid)) |existing| break :blk_gidx existing;
+                    }
                     if (!conn.retain()) {
-                        wire_ev.deinit(self.allocator);
+                        gev.deinit(self.allocator);
                         continue;
                     }
                     const new_idx = gathered.items.len;
@@ -1524,21 +1842,26 @@ pub const ServerRuntime = struct {
                         .auth_gen = auth_gen,
                     }) catch {
                         conn.release(self.allocator);
-                        wire_ev.deinit(self.allocator);
+                        gev.deinit(self.allocator);
                         conn_failed = true;
                         break;
                     };
-                    sub_to_gathered_idx.put(self.allocator, sid, new_idx) catch {
-                        conn_failed = true;
-                        wire_ev.deinit(self.allocator);
-                        break;
-                    };
-                    break :blk_new new_idx;
+                    if (single_sid == null) {
+                        single_sid = sid;
+                        single_g_idx = new_idx;
+                    } else {
+                        sub_to_gathered_idx.put(self.allocator, sid, new_idx) catch {
+                            gev.deinit(self.allocator);
+                            conn_failed = true;
+                            break;
+                        };
+                    }
+                    break :blk_gidx new_idx;
                 };
                 if (conn_failed) break;
 
-                gathered.items[g_idx].events.append(self.allocator, wire_ev) catch {
-                    wire_ev.deinit(self.allocator);
+                gathered.items[g_idx].appendEvent(self.allocator, gev) catch {
+                    gev.deinit(self.allocator);
                     conn_failed = true;
                     break;
                 };
@@ -1563,11 +1886,25 @@ pub const ServerRuntime = struct {
         self.unlockEngineExclusive();
         self.ws_mutex.unlock(self.io);
 
-        // Phase 2 (completely OFF-LOCK): surface Phase 1 failures cleanly, then encode wire frames
-        // and non-blockingly enqueue into each WsConnection's bounded outbound queue.
+        // Phase 2 (completely OFF-LOCK): surface Phase 1 failures cleanly, encode each unique
+        // `(SharedPayload, scrub_before)` event body ONCE across all subscribers, assemble per-sub
+        // delta frames directly in one allocation, and non-blockingly enqueue onto each WsConnection.
         for (failed_deliveries.items) |f| {
             self.handleRealtimeDeliveryFailure(f.conn, f.sub_id, f.auth_gen, f.reason);
         }
+
+        const EncodedEventKey = struct {
+            sp_ptr: usize,
+            scrub_before: bool,
+        };
+        var encoded_cache: std.AutoHashMapUnmanaged(EncodedEventKey, []u8) = .empty;
+        defer {
+            var eit = encoded_cache.valueIterator();
+            while (eit.next()) |bytes| self.allocator.free(bytes.*);
+            encoded_cache.deinit(self.allocator);
+        }
+        var scratch_bodies: std.ArrayList(u8) = .empty;
+        defer scratch_bodies.deinit(self.allocator);
 
         for (gathered.items) |g| {
             const conn = g.conn;
@@ -1591,15 +1928,100 @@ pub const ServerRuntime = struct {
                     self.handleRealtimeDeliveryFailure(conn, sid, g.auth_gen, "resync_encode_oom");
                     continue;
                 };
-            } else if (g.events.items.len > 0) blk_dl: {
+            } else if (g.first_event) |first_ev| blk_dl: {
                 const req_id = self.next_delta_req_id.fetchAdd(1, .monotonic);
-                break :blk_dl encodeDeltaFrame(
+                if (g.extra_events.items.len == 0 and first_ev == .shared_change_event) {
+                    const s = first_ev.shared_change_event;
+                    const key = EncodedEventKey{ .sp_ptr = @intFromPtr(s.sp), .scrub_before = s.scrub_before };
+                    const body: []const u8 = encoded_cache.get(key) orelse blk_enc: {
+                        var tmp: std.ArrayList(u8) = .empty;
+                        var ev = s.sp.payload.change_event;
+                        if (s.scrub_before) ev.before_indexed_fields = .absent;
+                        encodeWireChangeEvent(&tmp, self.allocator, ev) catch {
+                            tmp.deinit(self.allocator);
+                            self.handleRealtimeDeliveryFailure(conn, sid, g.auth_gen, "delta_encode_oom");
+                            continue;
+                        };
+                        const owned = tmp.toOwnedSlice(self.allocator) catch {
+                            tmp.deinit(self.allocator);
+                            self.handleRealtimeDeliveryFailure(conn, sid, g.auth_gen, "delta_encode_oom");
+                            continue;
+                        };
+                        encoded_cache.put(self.allocator, key, owned) catch {
+                            self.allocator.free(owned);
+                            self.handleRealtimeDeliveryFailure(conn, sid, g.auth_gen, "delta_encode_oom");
+                            continue;
+                        };
+                        break :blk_enc owned;
+                    };
+                    break :blk_dl encodeDeltaFrameFromBody(
+                        self.allocator,
+                        req_id,
+                        sid,
+                        epoch,
+                        sec_ver,
+                        1,
+                        body,
+                    ) catch {
+                        self.handleRealtimeDeliveryFailure(conn, sid, g.auth_gen, "delta_encode_oom");
+                        continue;
+                    };
+                }
+
+                scratch_bodies.clearRetainingCapacity();
+                var enc_ok = true;
+                const total_events: usize = 1 + g.extra_events.items.len;
+                for (0..total_events) |idx| {
+                    const gev = if (idx == 0) first_ev else g.extra_events.items[idx - 1];
+                    switch (gev) {
+                        .shared_change_event => |s| {
+                            const key = EncodedEventKey{ .sp_ptr = @intFromPtr(s.sp), .scrub_before = s.scrub_before };
+                            const body: []const u8 = encoded_cache.get(key) orelse blk_enc: {
+                                var tmp: std.ArrayList(u8) = .empty;
+                                var ev = s.sp.payload.change_event;
+                                if (s.scrub_before) ev.before_indexed_fields = .absent;
+                                encodeWireChangeEvent(&tmp, self.allocator, ev) catch {
+                                    tmp.deinit(self.allocator);
+                                    enc_ok = false;
+                                    break;
+                                };
+                                const owned = tmp.toOwnedSlice(self.allocator) catch {
+                                    tmp.deinit(self.allocator);
+                                    enc_ok = false;
+                                    break;
+                                };
+                                encoded_cache.put(self.allocator, key, owned) catch {
+                                    self.allocator.free(owned);
+                                    enc_ok = false;
+                                    break;
+                                };
+                                break :blk_enc owned;
+                            };
+                            scratch_bodies.appendSlice(self.allocator, body) catch {
+                                enc_ok = false;
+                                break;
+                            };
+                        },
+                        .owned => |ev| {
+                            encodeWireChangeEvent(&scratch_bodies, self.allocator, ev) catch {
+                                enc_ok = false;
+                                break;
+                            };
+                        },
+                    }
+                }
+                if (!enc_ok) {
+                    self.handleRealtimeDeliveryFailure(conn, sid, g.auth_gen, "delta_encode_oom");
+                    continue;
+                }
+                break :blk_dl encodeDeltaFrameFromBody(
                     self.allocator,
                     req_id,
                     sid,
                     epoch,
                     sec_ver,
-                    g.events.items,
+                    @intCast(total_events),
+                    scratch_bodies.items,
                 ) catch {
                     self.handleRealtimeDeliveryFailure(conn, sid, g.auth_gen, "delta_encode_oom");
                     continue;
@@ -1636,7 +2058,7 @@ pub const ServerRuntime = struct {
                         "ws max_pending_bytes exceeded",
                     ) catch null;
                     if (resync_frame) |rf| {
-                        if (conn.outbound_queue.append(self.allocator, rf)) |_| {
+                        if (conn.outbound_queue.append(self.allocator, .{ .payload = rf, .auth_gen = g.auth_gen })) |_| {
                             conn.resync_sent = true;
                             conn.queued_bytes += rf.len;
                             conn.outbound_cond.signal(self.io);
@@ -1664,7 +2086,7 @@ pub const ServerRuntime = struct {
                 continue;
             }
 
-            conn.outbound_queue.append(self.allocator, frame) catch {
+            conn.outbound_queue.append(self.allocator, .{ .payload = frame, .auth_gen = g.auth_gen }) catch {
                 conn.outbound_mutex.unlock(self.io);
                 self.allocator.free(frame);
                 self.handleRealtimeDeliveryFailure(conn, sid, g.auth_gen, "outbound_enqueue_oom");
@@ -2420,6 +2842,7 @@ pub const HttpWsServer = struct {
 
         var rx_buf: std.ArrayList(u8) = .empty;
         defer rx_buf.deinit(allocator);
+        var rx_head: usize = 0;
         if (initial_bytes.len > 0) {
             rx_buf.appendSlice(allocator, initial_bytes) catch return;
         }
@@ -2433,8 +2856,7 @@ pub const HttpWsServer = struct {
         const idle_timeout_ns: i64 = @as(i64, @intCast(self.runtime.config.ws_idle_timeout_sec)) *| std.time.ns_per_s;
         const auth_deadline_ns: i64 = connect_ns + @as(i64, self.runtime.config.ws_auth_deadline_ms) * std.time.ns_per_ms;
 
-        var tmp: [4096]u8 = undefined;
-        while (!self.stop_requested.load(.acquire) and !conn.closed.load(.acquire)) {
+        rx_loop: while (!self.stop_requested.load(.acquire) and !conn.closed.load(.acquire)) {
             const loop_now_ns = self.runtime.clock.clock().nowNs();
             const loop_now_sec = @divFloor(loop_now_ns, std.time.ns_per_s);
             if (!self.runtime.config.allow_anonymous_dev and conn.auth == null and loop_now_ns >= auth_deadline_ns) {
@@ -2451,9 +2873,9 @@ pub const HttpWsServer = struct {
                 return;
             }
 
-            // Try parsing complete WS frames already in rx_buf
+            // Try parsing complete WS frames already in rx_buf[rx_head..] without per-frame memmove
             while (true) {
-                const parsed = parseWsFrame(rx_buf.items) catch |err| switch (err) {
+                const parsed = parseWsFrame(rx_buf.items[rx_head..]) catch |err| switch (err) {
                     error.NeedMoreData => break,
                     error.FrameTooLarge, error.InvalidFrame => {
                         conn.sendWsCloseBounded(self.runtime.clock.clock(), self.runtime.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
@@ -2483,7 +2905,7 @@ pub const HttpWsServer = struct {
                 switch (parsed.opcode) {
                     0x8 => { // Close
                         conn.sendWsCloseBounded(self.runtime.clock.clock(), self.runtime.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
-                        consumePrefix(&rx_buf, parsed.total_len);
+                        rx_head += parsed.total_len;
                         return;
                     },
                     0x9 => { // Ping — never extends pre-auth deadline or expired JWT
@@ -2530,7 +2952,11 @@ pub const HttpWsServer = struct {
                             }
                             const resp = self.runtime.handleWireFrame(allocator, frag_buf.items, conn, null) catch return;
                             defer allocator.free(resp);
-                            frag_buf.clearRetainingCapacity();
+                            if (frag_buf.capacity > ws_rx_retain_cap) {
+                                frag_buf.shrinkAndFree(allocator, 0);
+                            } else {
+                                frag_buf.clearRetainingCapacity();
+                            }
                             const post_pre_auth = !self.runtime.config.allow_anonymous_dev and conn.auth == null;
                             const write_deadline = if (post_pre_auth) auth_deadline_ns else self.runtime.clock.clock().nowNs() + ws_write_timeout_ms * std.time.ns_per_ms;
                             conn.sendWsBinaryBounded(resp, self.runtime.clock.clock(), write_deadline) catch return;
@@ -2587,46 +3013,141 @@ pub const HttpWsServer = struct {
                     },
                 }
 
-                consumePrefix(&rx_buf, parsed.total_len);
+                rx_head += parsed.total_len;
             }
 
-            var fds = [_]std.posix.pollfd{.{
-                .fd = stream.socket.handle,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            }};
-            const ready = std.posix.poll(&fds, 50) catch return;
-            if (ready == 0) {
-                const idle_now_ns = self.runtime.clock.clock().nowNs();
-                const idle_now_sec = @divFloor(idle_now_ns, std.time.ns_per_s);
-                if (!self.runtime.config.allow_anonymous_dev and conn.auth == null and idle_now_ns >= auth_deadline_ns) {
-                    conn.sendWsCloseBounded(self.runtime.clock.clock(), idle_now_ns + 250 * std.time.ns_per_ms);
-                    return;
+            // Reset or compact rx_buf once per read batch (zero memmove when fully drained)
+            if (rx_head >= rx_buf.items.len) {
+                rx_head = 0;
+                if (rx_buf.capacity > ws_rx_retain_cap) {
+                    rx_buf.shrinkAndFree(allocator, 0);
+                } else {
+                    rx_buf.clearRetainingCapacity();
                 }
-                if (conn.auth != null and conn.isAuthExpired(idle_now_sec)) {
-                    self.runtime.revokeWsConnSubscriptions(conn);
-                    if (conn.auth) |old| old.deinit(self.runtime.allocator);
-                    conn.auth = null;
-                    conn.setAuthExp(null);
-                    conn.sendWsCloseBounded(self.runtime.clock.clock(), idle_now_ns + 250 * std.time.ns_per_ms);
-                    return;
-                }
-                if (idle_timeout_ns > 0 and (idle_now_ns - last_activity_ns) >= idle_timeout_ns) {
-                    conn.sendWsCloseBounded(self.runtime.clock.clock(), idle_now_ns + 250 * std.time.ns_per_ms);
-                    return;
-                }
-                continue;
+            } else if (rx_head > 0 and (rx_head >= ws_rx_compact_min_head or rx_head * 2 >= rx_buf.items.len)) {
+                const rem = rx_buf.items.len - rx_head;
+                std.mem.copyForwards(u8, rx_buf.items[0..rem], rx_buf.items[rx_head..]);
+                rx_buf.items.len = rem;
+                rx_head = 0;
             }
 
-            var iov = [_][]u8{&tmp};
-            const n = stream.read(self.io, &iov) catch return;
-            if (n == 0) return;
+            const unread_len = rx_buf.items.len - rx_head;
+            const pre_auth = !self.runtime.config.allow_anonymous_dev and conn.auth == null;
+            const pre_auth_max_buf: usize = max_pre_auth_ws_frame_bytes + 16;
+            if (pre_auth and unread_len > pre_auth_max_buf) {
+                conn.sendWsCloseBounded(self.runtime.clock.clock(), self.runtime.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
+                return;
+            }
+
+            const read_reserve: usize = if (pre_auth)
+                @min(ws_rx_read_chunk, (pre_auth_max_buf - unread_len) + 1)
+            else
+                ws_rx_read_chunk;
+
+            if (rx_head > 0 and (rx_buf.capacity - rx_buf.items.len) < read_reserve) {
+                const rem = rx_buf.items.len - rx_head;
+                std.mem.copyForwards(u8, rx_buf.items[0..rem], rx_buf.items[rx_head..]);
+                rx_buf.items.len = rem;
+                rx_head = 0;
+            }
+            rx_buf.ensureUnusedCapacity(allocator, read_reserve) catch return;
+            const spare = rx_buf.unusedCapacitySlice();
+            const max_read: usize = if (pre_auth)
+                @min(spare.len, (pre_auth_max_buf - unread_len) + 1)
+            else
+                @min(spare.len, ws_rx_max_read_chunk);
+            const dst = spare[0..max_read];
+
+            // Fast path: attempt non-blocking recvfrom(MSG_DONTWAIT) directly into rx_buf spare
+            // capacity before falling back to poll() on EAGAIN (eliminates 1 syscall per RPC).
+            var got_bytes: usize = 0;
+            var need_poll = false;
+            while (true) {
+                const rc = std.posix.system.recvfrom(
+                    stream.socket.handle,
+                    @ptrCast(dst.ptr),
+                    dst.len,
+                    std.posix.MSG.DONTWAIT,
+                    null,
+                    null,
+                );
+                switch (std.posix.errno(rc)) {
+                    .SUCCESS => {
+                        got_bytes = @intCast(rc);
+                        if (got_bytes == 0) return;
+                        break;
+                    },
+                    .AGAIN => {
+                        need_poll = true;
+                        break;
+                    },
+                    .INTR => continue,
+                    else => return,
+                }
+            }
+
+            if (need_poll) {
+                var fds = [_]std.posix.pollfd{.{
+                    .fd = stream.socket.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const ready = std.posix.poll(&fds, 50) catch return;
+                if (ready == 0) {
+                    const idle_now_ns = self.runtime.clock.clock().nowNs();
+                    const idle_now_sec = @divFloor(idle_now_ns, std.time.ns_per_s);
+                    if (!self.runtime.config.allow_anonymous_dev and conn.auth == null and idle_now_ns >= auth_deadline_ns) {
+                        conn.sendWsCloseBounded(self.runtime.clock.clock(), idle_now_ns + 250 * std.time.ns_per_ms);
+                        return;
+                    }
+                    if (conn.auth != null and conn.isAuthExpired(idle_now_sec)) {
+                        self.runtime.revokeWsConnSubscriptions(conn);
+                        if (conn.auth) |old| old.deinit(self.runtime.allocator);
+                        conn.auth = null;
+                        conn.setAuthExp(null);
+                        conn.sendWsCloseBounded(self.runtime.clock.clock(), idle_now_ns + 250 * std.time.ns_per_ms);
+                        return;
+                    }
+                    if (idle_timeout_ns > 0 and (idle_now_ns - last_activity_ns) >= idle_timeout_ns) {
+                        conn.sendWsCloseBounded(self.runtime.clock.clock(), idle_now_ns + 250 * std.time.ns_per_ms);
+                        return;
+                    }
+                    continue :rx_loop;
+                }
+
+                while (true) {
+                    const rc = std.posix.system.recvfrom(
+                        stream.socket.handle,
+                        @ptrCast(dst.ptr),
+                        dst.len,
+                        std.posix.MSG.DONTWAIT,
+                        null,
+                        null,
+                    );
+                    switch (std.posix.errno(rc)) {
+                        .SUCCESS => {
+                            got_bytes = @intCast(rc);
+                            if (got_bytes == 0) return;
+                            break;
+                        },
+                        .AGAIN => {
+                            if ((fds[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                                return;
+                            }
+                            continue :rx_loop;
+                        },
+                        .INTR => continue,
+                        else => return,
+                    }
+                }
+            }
+
+            rx_buf.items.len += got_bytes;
             last_activity_ns = self.runtime.clock.clock().nowNs();
-            if (!self.runtime.config.allow_anonymous_dev and conn.auth == null and rx_buf.items.len + n > max_pre_auth_ws_frame_bytes + 16) {
+            if (!self.runtime.config.allow_anonymous_dev and conn.auth == null and (rx_buf.items.len - rx_head) > max_pre_auth_ws_frame_bytes + 16) {
                 conn.sendWsCloseBounded(self.runtime.clock.clock(), last_activity_ns + 250 * std.time.ns_per_ms);
                 return;
             }
-            rx_buf.appendSlice(allocator, tmp[0..n]) catch return;
         }
     }
 };
@@ -2639,6 +3160,160 @@ fn isEphemeralJwtClaim(key: []const u8) bool {
         std.mem.eql(u8, key, "nbf") or
         std.mem.eql(u8, key, "jti") or
         std.mem.eql(u8, key, "auth_time");
+}
+
+const DerivedQuotaTenant = struct {
+    slice: []const u8,
+    owned: bool,
+    owned_buf: []u8 = &.{},
+};
+
+fn deriveWsQuotaTenantBuf(stack_buf: []u8, allocator: Allocator, auth: ?AuthContext) Allocator.Error!DerivedQuotaTenant {
+    if (auth) |ctx| {
+        if (ctx.authenticated) {
+            if (ctx.claims == .object) {
+                const tenant_claim_keys = [_][]const u8{ "tenant", "tenant_id", "org_id", "org" };
+                for (tenant_claim_keys) |k| {
+                    const v = ctx.claims.getField(k);
+                    if (v == .string and v.string.len > 0) {
+                        if (std.fmt.bufPrint(stack_buf, "t:{d}:{s}:u:{s}", .{ v.string.len, v.string, ctx.uid })) |s| {
+                            return .{ .slice = s, .owned = false };
+                        } else |_| {
+                            const alloc = try std.fmt.allocPrint(allocator, "t:{d}:{s}:u:{s}", .{ v.string.len, v.string, ctx.uid });
+                            return .{ .slice = alloc, .owned = true, .owned_buf = alloc };
+                        }
+                    }
+                }
+            }
+            if (std.fmt.bufPrint(stack_buf, "u:{s}", .{ctx.uid})) |s| {
+                return .{ .slice = s, .owned = false };
+            } else |_| {
+                const alloc = try std.fmt.allocPrint(allocator, "u:{s}", .{ctx.uid});
+                return .{ .slice = alloc, .owned = true, .owned_buf = alloc };
+            }
+        }
+    }
+    return .{ .slice = "anon", .owned = false };
+}
+
+fn writeWsBinaryFramesBoundedGuarded(
+    conn: *const WsConnection,
+    payloads: []const []const u8,
+    expected_auth_gen: u64,
+    clock: io_mod.Clock,
+    deadline_ns: i64,
+) error{ WriteTimeout, ConnectionClosed, AuthGenerationChanged }!void {
+    @setRuntimeSafety(true);
+    std.debug.assert(payloads.len <= ws_writer_max_batch_frames);
+    var hdrs: [ws_writer_max_batch_frames][10]u8 = undefined;
+    var iovs: [ws_writer_max_batch_frames * 2]std.posix.iovec_const = undefined;
+    var is_frame_start: [ws_writer_max_batch_frames * 2]bool = @splat(false);
+    var count: usize = 0;
+
+    for (payloads, 0..) |payload, i| {
+        var hlen: usize = 2;
+        hdrs[i][0] = 0x80 | @as(u8, 0x2);
+        if (payload.len < 126) {
+            hdrs[i][1] = @intCast(payload.len);
+        } else if (payload.len <= std.math.maxInt(u16)) {
+            hdrs[i][1] = 126;
+            std.mem.writeInt(u16, hdrs[i][2..4], @intCast(payload.len), .big);
+            hlen = 4;
+        } else {
+            hdrs[i][1] = 127;
+            std.mem.writeInt(u64, hdrs[i][2..10], payload.len, .big);
+            hlen = 10;
+        }
+        is_frame_start[count] = true;
+        iovs[count] = .{ .base = &hdrs[i], .len = hlen };
+        count += 1;
+        if (payload.len > 0) {
+            iovs[count] = .{ .base = payload.ptr, .len = payload.len };
+            count += 1;
+        }
+    }
+    if (count == 0) return;
+
+    const fd = conn.stream.socket.handle;
+    var idx: usize = 0;
+    var in_partial_iov = false;
+    var need_poll = false;
+    while (idx < count) {
+        const now_ns = clock.nowNs();
+        const now_sec: i64 = @divFloor(now_ns, std.time.ns_per_s);
+        if (conn.closed.load(.acquire) or conn.isAuthExpired(now_sec)) {
+            return error.ConnectionClosed;
+        }
+        if (conn.auth_generation.load(.acquire) != expected_auth_gen) {
+            const at_frame_boundary = !in_partial_iov and is_frame_start[idx];
+            return if (at_frame_boundary) error.AuthGenerationChanged else error.ConnectionClosed;
+        }
+        if (now_ns >= deadline_ns) return error.WriteTimeout;
+        if (need_poll) {
+            const rem_ns = deadline_ns - now_ns;
+            const rem_ms: i32 = @intCast(@min(@max(@divFloor(rem_ns, std.time.ns_per_ms), 1), 100));
+            var fds = [_]std.posix.pollfd{.{
+                .fd = fd,
+                .events = std.posix.POLL.OUT,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&fds, rem_ms) catch return error.ConnectionClosed;
+            if (ready == 0) continue;
+            if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0 and
+                (fds[0].revents & std.posix.POLL.OUT) == 0)
+            {
+                return error.ConnectionClosed;
+            }
+            need_poll = false;
+            const post_ns = clock.nowNs();
+            const post_sec: i64 = @divFloor(post_ns, std.time.ns_per_s);
+            if (conn.closed.load(.acquire) or conn.isAuthExpired(post_sec)) {
+                return error.ConnectionClosed;
+            }
+            if (conn.auth_generation.load(.acquire) != expected_auth_gen) {
+                const at_frame_boundary = !in_partial_iov and is_frame_start[idx];
+                return if (at_frame_boundary) error.AuthGenerationChanged else error.ConnectionClosed;
+            }
+        }
+
+        const msg: std.posix.msghdr_const = .{
+            .name = null,
+            .namelen = 0,
+            .iov = @ptrCast(&iovs[idx]),
+            .iovlen = @intCast(count - idx),
+            .control = null,
+            .controllen = 0,
+            .flags = 0,
+        };
+        const flags = std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT;
+        const rc = std.posix.system.sendmsg(fd, &msg, flags);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                var n: usize = @intCast(rc);
+                if (n == 0) return error.ConnectionClosed;
+                while (idx < count and n > 0) {
+                    if (n >= iovs[idx].len) {
+                        n -= iovs[idx].len;
+                        idx += 1;
+                        in_partial_iov = false;
+                    } else {
+                        iovs[idx].base += n;
+                        iovs[idx].len -= n;
+                        in_partial_iov = true;
+                        n = 0;
+                    }
+                }
+                if (idx < count) {
+                    need_poll = true;
+                }
+            },
+            .AGAIN => {
+                need_poll = true;
+            },
+            .INTR => continue,
+            else => return error.ConnectionClosed,
+        }
+    }
 }
 
 /// Derives a principal-isolated realtime backpressure quota tenant key from `auth`.
@@ -2733,24 +3408,37 @@ pub fn encodeResyncFrame(
     return wire.encodeFrame(allocator, .subscribe_resync, 0, request_id, out.items);
 }
 
-fn encodeDeltaFrame(
+fn encodeDeltaFrameFromBody(
     allocator: Allocator,
     request_id: u32,
     sub_id: u64,
     epoch: u64,
     sec_ver: u64,
-    wire_events: []const ChangeEvent,
+    event_count: u32,
+    encoded_events_body: []const u8,
 ) Allocator.Error![]u8 {
-    var payload: std.ArrayList(u8) = .empty;
-    defer payload.deinit(allocator);
-    try wire.writeU64Le(&payload, allocator, sub_id);
-    try wire.writeU64Le(&payload, allocator, epoch);
-    try wire.writeU64Le(&payload, allocator, sec_ver);
-    try wire.writeU32Le(&payload, allocator, @intCast(wire_events.len));
-    for (wire_events) |ev| {
-        try encodeWireChangeEvent(&payload, allocator, ev);
+    const payload_len: usize = 8 + 8 + 8 + 4 + encoded_events_body.len;
+    const out = try allocator.alloc(u8, wire.header_size + payload_len);
+    const hdr = (wire.FrameHeader{
+        .msg_type = .subscribe_delta,
+        .flags = 0,
+        .request_id = request_id,
+        .payload_len = @intCast(payload_len),
+    }).encode();
+    @memcpy(out[0..wire.header_size], &hdr);
+    var pos: usize = wire.header_size;
+    std.mem.writeInt(u64, out[pos..][0..8], sub_id, .little);
+    pos += 8;
+    std.mem.writeInt(u64, out[pos..][0..8], epoch, .little);
+    pos += 8;
+    std.mem.writeInt(u64, out[pos..][0..8], sec_ver, .little);
+    pos += 8;
+    std.mem.writeInt(u32, out[pos..][0..4], event_count, .little);
+    pos += 4;
+    if (encoded_events_body.len > 0) {
+        @memcpy(out[pos..][0..encoded_events_body.len], encoded_events_body);
     }
-    return wire.encodeFrame(allocator, .subscribe_delta, 0, request_id, payload.items);
+    return out;
 }
 
 pub fn encodeErrorFrame(
@@ -3797,4 +4485,64 @@ test "isAdminAuth parity, /metrics JWT auth enforcement, and POST /admin/rls/sim
 
     // Verify simulator mutated ZERO storage!
     try testing.expectEqual(seq_before, rt.lsm.latestSeq());
+}
+
+test "WsConnection.sendWsOutboundBatchBounded drops stale auth_generation frames without closing" {
+    const testing = std.testing;
+    const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var server = try addr.listen(testing.io, .{ .reuse_address = true });
+    defer server.deinit(testing.io);
+
+    const client_stream = try server.socket.address.connect(testing.io, .{ .mode = .stream });
+    defer client_stream.close(testing.io);
+    const server_stream = try server.accept(testing.io);
+
+    var conn = WsConnection{
+        .id = 42,
+        .stream = server_stream,
+        .io = testing.io,
+    };
+    defer {
+        server_stream.close(testing.io);
+        conn.deinit(testing.allocator);
+    }
+
+    var sim_clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    const deadline_ns = sim_clock.clock().nowNs() + 1_000 * std.time.ns_per_ms;
+
+    // Advance auth_generation to 2 (simulating cross-identity re-auth after gen-1 frames were popped).
+    conn.auth_generation.store(2, .release);
+
+    const stale_payload = try testing.allocator.dupe(u8, "alice-secret-delta");
+    defer testing.allocator.free(stale_payload);
+    const fresh_payload = try testing.allocator.dupe(u8, "bob-fresh-delta");
+    defer testing.allocator.free(fresh_payload);
+
+    // 1. All-stale batch is dropped silently without writing to the socket or closing `conn`.
+    const stale_only = [_]WsConnection.OutboundFrame{
+        .{ .payload = stale_payload, .auth_gen = 1 },
+    };
+    try testing.expectEqual(
+        WsConnection.OutboundBatchStatus.stale_dropped,
+        conn.sendWsOutboundBatchBounded(&stale_only, sim_clock.clock(), deadline_ns),
+    );
+    try testing.expect(!conn.closed.load(.acquire));
+
+    // 2. Mixed batch drops gen-1 frame and delivers ONLY gen-2 frame cleanly.
+    const mixed = [_]WsConnection.OutboundFrame{
+        .{ .payload = stale_payload, .auth_gen = 1 },
+        .{ .payload = fresh_payload, .auth_gen = 2 },
+    };
+    try testing.expectEqual(
+        WsConnection.OutboundBatchStatus.ok,
+        conn.sendWsOutboundBatchBounded(&mixed, sim_clock.clock(), deadline_ns),
+    );
+
+    var buf: [256]u8 = undefined;
+    var iov = [_][]u8{&buf};
+    const n = try client_stream.read(testing.io, &iov);
+    const parsed = try parseWsFrame(buf[0..n]);
+    try testing.expectEqual(@as(u4, 0x2), parsed.opcode);
+    try testing.expectEqualStrings("bob-fresh-delta", parsed.payload);
+    try testing.expectEqual(n, parsed.total_len);
 }
