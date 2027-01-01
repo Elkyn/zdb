@@ -48,6 +48,12 @@ When the server reports `WAL recovery refused`, read `segment_id`, `byte_offset`
 
 If recovery refuses to open, preserve the whole directory and restore a verified backup to a fresh directory on healthy storage. Replay verified archives to the desired recovery point. Do not delete a marker, edit the watermark or trim the log by hand.
 
+### Backup names and publication
+
+Give each checkpoint a unique name. The first writer creates `backups/<name>/MANIFEST` to reserve the name. It adds tables, WAL files and a JSON summary before publishing `backup_meta.bin`. Only that final binary descriptor makes the backup available for restore. The server never replaces a checkpoint object. A second writer receives HTTP 409 (`backup_exists`). If an upload fails midway, use a fresh name and retain the incomplete prefix for inspection. Delete abandoned files only after confirming the writer has stopped and no complete backup uses that name.
+
+Local archives require hard links within the archive filesystem. For HTTP storage, require [conditional PUT](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) with `If-None-Match: *`, including when signing with SigV4. An endpoint that ignores this header cannot protect a name from competing writes. This rule applies to checkpoints. A continuous archive has a separate, replaceable WAL manifest and needs a single writer per epoch and node.
+
 ### Continuous archiving
 
 Use the backup API for a running database. It captures a consistent checkpoint. The archiver requires an attached engine or WAL. It samples the retained interval, byte offset and sequence together after all configured syncs complete. It reads through that offset, validates every frame in the prefix and exports immutable segment headers and frames. The mutable local slots stay on the host. It checks that the retained files cover consecutive segment IDs and sequences through the recorded watermark, even if the active segment has no frames. New data must extend the previously archived bytes. A missing file or shortened prefix stops publication and leaves the retention point unchanged.
@@ -55,6 +61,10 @@ Use the backup API for a running database. It captures a consistent checkpoint. 
 While an archive reader holds a segment, cleanup records a pending prune and returns. Appends and rotations continue. The next flush or background archive poll retries with the current retention limits. A crash can leave obsolete files separated by a gap below the manifest floor. The archiver starts with the contiguous suffix and still checks its starting sequence against the remote manifest. A successful manifest upload allows pruning through the last archived sealed segment. Check `wal_prune_errors_total` for cleanup failures. The engine keeps the last error in `LsmStats.last_prune_error` and retries obsolete segments and leftover markers on subsequent passes.
 
 If the durable interval has not changed, the background worker skips scanning until cleanup is due or 30 seconds have elapsed. It checks these conditions once per poll. Explicit archive requests always perform the full check. The worker counts failures to delete superseded objects in `archive_delete_errors_total` and retries in memory. A restart can lose a pending deletion. Configure a retention policy for obsolete objects separately from the active backup set.
+
+The server polls every two seconds. A changed active segment uploads its entire durable prefix, so a small write can trigger a multi-megabyte upload. Compare the increases in `archive_segment_bytes_uploaded_total` (completed segment PUT bodies, including repeats) and `archive_new_bytes_published_total` (new segment bytes in published manifests). Both counters exclude metadata and transport overhead.
+
+Set `--archive-min-bytes=262144` to group small extensions of the same active file. The worker checks for 256 KiB of growth or ten seconds since the previous successful check, whichever comes first. The default is zero, which sends any change at the next poll. Allow for polling, transfer and retry time when planning for a lost host. The interval is a scheduling target, so monitor the published sequence. A rotation, a change to the retained prefix or a failed pass forces revalidation at the next poll. The worker also checks for deferred growth when shutting down. This option never changes local commit durability.
 
 The archive keeps a root manifest under `wal/<epoch>/<node>/wal_manifest.json`. Version 1 stores all entries inline. Version 2 references immutable pages by SHA-256. A history page holds up to 64 complete segments. A timeline page holds up to 4,096 sequence ranges with their archive observation times. An observation records when the archiver saw a durable range, which can be later than the client commit. For an exact batch boundary, select a sequence number.
 
@@ -70,7 +80,9 @@ A `RestoredCleanupRequired` result means the new directory was installed and syn
 
 Restore into an unused path whenever possible. Stop any process using the target before replacing it. A restore takes the parent lock exclusively during publication and also locks the existing target. An open on a sibling can briefly return `DirectoryBusy` during this interval.
 
-A crash between renames can leave the target absent. An interrupted in-place replacement on a mount can leave files from both generations. Opening the database checks for `<target>.restore_prev.*` and `<target>.restore_staging.*` beside it and for `.restore_prev.*` or `.restore_staging.*` inside it. If any remain, `InterruptedRestore` stops startup, including creation of a new empty database. This also applies to abandoned staging directories from a failed download.
+Restore checks ownership before download when the parent already exists. It releases the locks during transfer and verification. A scratch folder named `<target>.restore_download.*` does not block a normal open. If interrupted, remove this folder only after checking that no restore process is using it. Restore rechecks ownership before moving the verified files into staging. A busy directory at either check stops the restore.
+
+A crash between renames can leave the target absent. An interrupted in-place replacement on a mount can leave files from both generations. Opening the database checks for `<target>.restore_prev.*` and `<target>.restore_staging.*` beside it and for `.restore_prev.*` or `.restore_staging.*` inside it. If any remain, `InterruptedRestore` stops startup, including creation of a new empty database.
 
 1. Keep the service stopped. Preserve the target and all staging and previous directories together.
 2. Restore a verified backup and its archived log into a fresh path. Do not combine individual files from different generations.
@@ -92,6 +104,16 @@ When creating a directory Hemefox syncs its entry in the parent. Startup resolve
 These calls depend on the filesystem and device honoring flush requests. A disk benchmark must identify the filesystem, storage type, sync setting and whether the engine also synchronizes a separate durable-sequence metadata file. An asynchronous load or an in-memory simulation has a different durability contract. The benchmark option `--io=sim` uses the compiled checksum provider with a simulated disk. Use POSIX I/O for host storage measurements.
 
 `scripts/build.sh tools` selects Arm CRC or SSE4.2 when the build host advertises the instructions. `BLOOD_CPU=generic scripts/build.sh tools` selects the portable checksum for a binary that must run on other CPUs. Linux x86-64 release builds use `BLOOD_CPU=x86-64-v3 scripts/build.sh tools` on a compatible builder. Both use the same POSIX I/O and disk format. Both executables run `--verify-crc` during the build. This compares the compiled provider with portable CRC32C and checks the WAL and table formats in both directions. A checksum detects accidental corruption. It does not authenticate a backup.
+
+### Embedded builds
+
+`scripts/build.sh bindings` selects the same CRC provider for C and Node, compiles a C client and checks the provider, exclusive directory ownership and reopening. The WebAssembly library and direct `blood build zdb_cabi` builds use portable checksums. Call `zdb_crc32c_provider()` to verify the linked C library. It returns 0 for portable, 1 for Arm, 2 for SSE4.2 and −1 on a failed self-test.
+
+| Embedded open failure | C status | Node error code | Action |
+|---|---|---|---|
+| Directory in use | `ZDB_STATUS_DIRECTORY_BUSY` (256) | `ZDB_DIRECTORY_BUSY` | Close the other handle or retry later. |
+| Restore interrupted | `ZDB_STATUS_INTERRUPTED_RESTORE` (257) | `ZDB_INTERRUPTED_RESTORE` | Follow the recovery steps above. |
+| Corrupt write-ahead log | `ZDB_STATUS_CORRUPT_WAL` (258) | `ZDB_CORRUPT_WAL` | Preserve the directory. Restore a verified copy to a new path. |
 
 ## Batch and entry sizes
 

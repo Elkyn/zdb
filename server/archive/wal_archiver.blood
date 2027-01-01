@@ -975,6 +975,7 @@ pub struct WalArchiveStats {
     pub segments_scanned: u64 = 0u64,
     pub segments_uploaded: u64 = 0u64,
     pub bytes_uploaded: u64 = 0u64,
+    pub new_bytes: u64 = 0u64,
     pub max_archived_seq: u64 = 0u64,
 }
 
@@ -1100,6 +1101,8 @@ priv struct WalArchiverState {
     pub manifest_loaded: bool,
     pub verified_fence: Option<zdb_core.storage.wal.DurableArchiveFence> = .None,
     pub verified_ns: i64 = 0,
+    pub segment_bytes_uploaded: u64 = 0u64,
+    pub new_bytes_published: u64 = 0u64,
     pub delete_errors: u64 = 0u64,
     pub manifest_dirty: bool,
 }
@@ -1289,6 +1292,16 @@ pub fn WalArchiver.is_manifest_dirty(a: WalArchiver) -> bool {
 
 pub fn WalArchiver.superseded_grace_ns(a: WalArchiver) -> i64 {
     std.sync.Shared.with_mutex(a.state) { mut st => st.superseded_grace_ns }
+}
+
+/// Completed segment PUT bodies (including retries) and increases in the
+/// published WAL prefix. Excludes manifest, page and HTTP overhead.
+pub fn WalArchiver.segment_bytes_uploaded(a: WalArchiver) -> u64 {
+    std.sync.Shared.with_mutex(a.state) { st => st.segment_bytes_uploaded }
+}
+
+pub fn WalArchiver.new_bytes_published(a: WalArchiver) -> u64 {
+    std.sync.Shared.with_mutex(a.state) { st => st.new_bytes_published }
 }
 
 pub fn WalArchiver.delete_errors_total(a: WalArchiver) -> u64 {
@@ -2071,6 +2084,8 @@ priv fn archive_once_inner(
             pending_updates.insert(seg.id, move staged)
             stats.segments_uploaded = stats.segments_uploaded + 1u64
             stats.bytes_uploaded = stats.bytes_uploaded + valid_slice.len
+            let previous_len = match prev_opt { .Some(prev) => prev.byte_len, .None => 0u64 }
+            stats.new_bytes = stats.new_bytes + valid_slice.len.saturating_sub(previous_len)
             if scan.max_seq > stats.max_archived_seq { stats.max_archived_seq = scan.max_seq }
             next_dirty = true
             if is_active { active_bytes = move raw }
@@ -2094,6 +2109,9 @@ priv fn archive_once_inner(
                     fail WalArchiveError.CorruptWalSegment
                 }
                 try { client.put_object(upload.key, sealed.view_of())? } catch { e => fail wrap_obj(e) }
+            }
+            std.sync.Shared.with_mutex(state) { mut st =>
+                st.segment_bytes_uploaded = st.segment_bytes_uploaded.saturating_add(upload.length)
             }
         }
     }
@@ -2170,6 +2188,7 @@ priv fn archive_once_inner(
                 st.archived = move published
             }
             if uploaded_manifest {
+                st.new_bytes_published = st.new_bytes_published.saturating_add(stats.new_bytes)
                 st.manifest_dirty = false
                 std.sync.Shared.with(manifest_dirty_atomic) { at => at.store(false, .Release) }
 
@@ -2291,10 +2310,26 @@ pub fn WalArchiver.archive_once(
 // Steady-state polling compares the entire durable interval. An explicit
 // archive request always rereads the files. Idle background checks do so at
 // least every 30 seconds, and earlier if cleanup or a failed pass is due.
-priv fn idle_at(st: WalArchiverState, fence: zdb_core.storage.wal.DurableArchiveFence, now: i64) -> bool {
-    if !st.manifest_loaded || st.manifest_dirty || st.verified_fence != .Some(fence) ||
+priv fn idle_at(
+    st: WalArchiverState, fence: zdb_core.storage.wal.DurableArchiveFence, now: i64,
+    min_bytes: u64 = 0u64,
+) -> bool {
+    if !st.manifest_loaded || st.manifest_dirty ||
        now < st.verified_ns || now >= st.verified_ns.saturating_add(30_000_000_000i64) {
         return false
+    }
+    if st.verified_fence != .Some(fence) {
+        // Coalesce growth only within the same active file. A rotation,
+        // prefix change, first pass, failed pass or clock regression must
+        // trigger revalidation at the next poll. Never move the age anchor
+        // on a skipped poll, even if the WAL grows continuously.
+        if min_bytes == 0u64 || now >= st.verified_ns.saturating_add(10_000_000_000i64) { return false }
+        if st.verified_fence is .Some(prev) {
+            if prev.first_segment_id != fence.first_segment_id || prev.first_base_seq != fence.first_base_seq ||
+               prev.active_base_seq != fence.active_base_seq || prev.segment_id != fence.segment_id ||
+               prev.seq >= fence.seq || prev.byte_offset >= fence.byte_offset ||
+               fence.byte_offset - prev.byte_offset >= min_bytes { return false }
+        } else { return false }
     }
     // A failed deletion returns to the tail of the queue. Its deadline
     // may precede the first item, so inspect all pending deadlines.
@@ -2306,7 +2341,7 @@ priv fn idle_at(st: WalArchiverState, fence: zdb_core.storage.wal.DurableArchive
 }
 
 pub fn WalArchiver.archive_if_changed(
-    a: WalArchiver,
+    a: WalArchiver, min_bytes: u64 = 0u64,
 ) -> bool needs {
     std.sys.Fs,
     std.sys.Net,
@@ -2336,7 +2371,7 @@ pub fn WalArchiver.archive_if_changed(
     }
     if current is .Some(fence) {
         let now = zdb_core.io.clock.Clock.now_ns()
-        if (std.sync.Shared.with_mutex(a.state) { st => idle_at(st, fence, now) }) { return false }
+        if (std.sync.Shared.with_mutex(a.state) { st => idle_at(st, fence, now, min_bytes) }) { return false }
     }
     let _ = a.archive_once()?
     true
@@ -2520,6 +2555,8 @@ test "WalArchiver reloads manifest on restart, namespaces by node_id, skips unch
 
                 let st1 = arch1.archive_once()?
                 assert st1.segments_uploaded >= 2u64
+                assert arch1.segment_bytes_uploaded() == st1.bytes_uploaded
+                assert arch1.new_bytes_published() == st1.bytes_uploaded
                 let cb_val = std.sync.Shared.with(last_sealed_at) { at => at.load(.Acquire) }
                 assert cb_val >= 1u64
                 assert cb_val == lsm.archived_wal_segment_id()
@@ -2538,6 +2575,19 @@ test "WalArchiver reloads manifest on restart, namespaces by node_id, skips unch
                     st.superseded_grace_ns = 10i64
                     st.pending_deletes.push(PendingDelete { object_key: "later", superseded_at_ns: st.verified_ns })
                     assert idle_at(st, f, st.verified_ns)
+                    let growing = f
+                    growing.seq = f.seq + 1u64
+                    growing.byte_offset = f.byte_offset + 100u64
+                    assert !idle_at(st, growing, st.verified_ns)
+                    assert !idle_at(st, growing, st.verified_ns, 100u64)
+                    assert idle_at(st, growing, st.verified_ns, 101u64)
+                    st.superseded_grace_ns = 60_000_000_000i64
+                    assert idle_at(st, growing, st.verified_ns + 9_999_999_999i64, 101u64)
+                    assert !idle_at(st, growing, st.verified_ns + 10_000_000_000i64, 101u64)
+                    assert !idle_at(st, growing, st.verified_ns - 1i64, 101u64)
+                    growing.segment_id = f.segment_id + 1u64
+                    assert !idle_at(st, growing, st.verified_ns, 101u64)
+                    st.superseded_grace_ns = 10i64
                     st.pending_deletes.push(PendingDelete { object_key: "retry", superseded_at_ns: st.verified_ns - 10i64 })
                     assert !idle_at(st, f, st.verified_ns)
                     st.pending_deletes = move prior
@@ -2872,9 +2922,15 @@ test "WalArchiver enforces ownership validation and 60s restore grace window bef
 
                 clk.advance_ns(5_000_000_000i64)
                 let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k2", "v2")], [], true)?
-                let _ = arch.archive_once()?
+                assert !arch.archive_if_changed(262_144u64)?
+                assert arch.segment_bytes_uploaded() == prior.len()
+                assert arch.new_bytes_published() == prior.len()
+                clk.advance_ns(5_000_000_000i64)
+                assert arch.archive_if_changed(262_144u64)?
 
                 let man2 = WalArchiver.load_manifest_for_node(client, epoch, node_id)?
+                assert arch.segment_bytes_uploaded() == prior.len() + man2.segments[0u64].byte_len
+                assert arch.new_bytes_published() == man2.segments[0u64].byte_len
                 let v2_key = man2.segments[0u64].object_key
                 assert v1_key != v2_key
                 assert client.head_object(v2_key)? is .Some(_)

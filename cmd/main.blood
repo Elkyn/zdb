@@ -90,6 +90,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  --archive-region <region>           HEMEFOX_ARCHIVE_REGION           AWS SigV4 region (default: us-east-1; fallback: AWS_REGION)\n")
     b.push_str("  --archive-session-token <token>     HEMEFOX_ARCHIVE_SESSION_TOKEN    Optional AWS STS session token (fallback: AWS_SESSION_TOKEN)\n")
     b.push_str("  --restore-root <dir>                HEMEFOX_RESTORE_ROOT             Allowed root directory for HTTP POST /admin/restore\n")
+    b.push_str("  --archive-min-bytes <n>             HEMEFOX_ARCHIVE_MIN_BYTES        Batch active WAL growth for up to 10s (0=off)\n")
     b.push_str("  --backup-interval-sec <sec>         HEMEFOX_BACKUP_INTERVAL_SEC      Automated periodic backup interval (0=disabled)\n")
     b.push_str("  --gc-interval-sec <sec>             HEMEFOX_GC_INTERVAL_SEC          Automated GC sweep interval (0=disabled)\n")
     b.push_str("  --gc-retention-sec <sec>            HEMEFOX_GC_RETENTION_SEC         MVCC/journal retention window (default: 86400)\n")

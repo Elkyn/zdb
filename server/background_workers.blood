@@ -509,12 +509,14 @@ priv fn archive_error_class(error: zdb_server.archive.wal_archiver.WalArchiveErr
 }
 
 priv fn archive_tick(
-    rt: WorkerRuntime, arch: zdb_server.archive.wal_archiver.WalArchiver, mut next_report: u64,
+    rt: WorkerRuntime, arch: zdb_server.archive.wal_archiver.WalArchiver, mut next_report: u64, min_bytes: u64,
 ) needs {
     std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.Stdio, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock,
 } {
-    let status = try { arch.archive_if_changed()? }
+    let status = try { arch.archive_if_changed(min_bytes)? }
+    rt.metrics.set_archive_segment_bytes_uploaded_total(arch.segment_bytes_uploaded())
+    rt.metrics.set_archive_new_bytes_published_total(arch.new_bytes_published())
     rt.metrics.set_archive_errors_total(arch.archive_errors_total())
     rt.metrics.set_archive_delete_errors_total(arch.delete_errors_total())
     if status is .Err(error) {
@@ -548,12 +550,16 @@ pub fn wal_archiver_loop_for_runtime(
     zdb_core.io.clock.Clock,
 } {
     let next_report = 0u64
+    let min_bytes = rt.config.archive_min_bytes
+    defer {
+        if min_bytes > 0u64 { archive_tick(rt, arch, mut next_report, 0u64) }
+    }
     let poller = match (try { std.sys.Poll.open()? }) {
         .Ok(p) => p,
         .Err(_) => {
             let eff_ms = if interval_ms < 10u64 { 10u64 } else { interval_ms }
             while !rt.is_stopping() {
-                archive_tick(rt, arch, mut next_report)
+                archive_tick(rt, arch, mut next_report, min_bytes)
                 let rem = eff_ms
                 while rem > 0u64 && !rt.is_stopping() {
                     let step = if rem < 50u64 { rem } else { 50u64 }
@@ -575,7 +581,7 @@ pub fn wal_archiver_loop_for_runtime(
 
     let eff_ms = if interval_ms < 10u64 { 10u64 } else { interval_ms }
     while !rt.is_stopping() {
-        archive_tick(rt, arch, mut next_report)
+        archive_tick(rt, arch, mut next_report, min_bytes)
         sleep_poll_interruptible(rt, mut poller, eff_ms)
     }
 }

@@ -1,0 +1,12 @@
+namespace zdb_cabi
+
+// Direct package builds use the portable implementation. The native build
+// selects one provider for both C and Node in an isolated build directory.
+pub layer BindingChecksums: zdb_core_posix.checksum.CrcInstructions needs { zdb_core_posix.checksum.Intrinsics } {
+    fn provider() -> str {
+        provide { zdb_core_posix.checksum.Portable } { zdb_core_posix.checksum.CrcInstructions.provider() }
+    }
+    fn compute(crc: u32, bytes: [u8]) -> u32 {
+        provide { zdb_core_posix.checksum.Portable } { zdb_core_posix.checksum.CrcInstructions.compute(crc, bytes) }
+    }
+}

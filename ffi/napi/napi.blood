@@ -292,13 +292,14 @@ pub fn zdb_napi_finalize_handle_box(_env: u64, data: u64, _hint: u64) {
     if data == 0u64 {
         return
     }
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
         if std.hot.try_box_into_inner<NapiHandleBox>(data) is .Some(bx) {
             let NapiHandleBox { handle: h_opt } = move bx
             if h_opt is .Some(h) {
                 if zdb_cabi.acquire_posix_handle(h) is .Some(psh) {
                     provide {
-                        zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+                        zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+                        zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
                     } {
                         zdb_cabi.close_handle(h)
                     }
@@ -347,16 +348,20 @@ pub fn zdb_napi_open(env: u64, cbinfo: u64) -> u64 {
 
         let posix = zdb_core_posix.posix_io.PosixStorageIo.new(data_dir)
         let psh = posix.handle()
-        let h_res: Result<u64, zdb_core.model.record.ErrorCode> = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+        let h_res: Result<u64, zdb_cabi.OpenError> = provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             try { zdb_cabi.open_handle_with_posix(data_dir, cfg_opt, move posix)? }
         }
         let h_tok = match h_res {
             .Ok(tok) => tok,
-            .Err(.InvalidArgument) => return throw_err(env, c"ZDB_OPEN_FAILED", c"invalid ZDB open config JSON"),
-            .Err(_) => return throw_err(env, c"ZDB_OPEN_FAILED", c"failed to open ZDB handle"),
+            .Err(.InvalidArgument) => return throw_err(env, c"ZDB_OPEN_FAILED", c"invalid open configuration"),
+            .Err(.DirectoryBusy) => return throw_err(env, c"ZDB_DIRECTORY_BUSY", c"database directory in use"),
+            .Err(.InterruptedRestore) => return throw_err(env, c"ZDB_INTERRUPTED_RESTORE", c"restore requires operator recovery"),
+            .Err(.CorruptWal) => return throw_err(env, c"ZDB_CORRUPT_WAL", c"write-ahead log failed recovery checks"),
+            .Err(.InternalError) => return throw_err(env, c"ZDB_OPEN_FAILED", c"failed to open database"),
         }
         let box_tok = match std.hot.try_box_new_shared(NapiHandleBox { handle: .Some(h_tok) }) {
             .Ok(t) => t,
@@ -364,7 +369,8 @@ pub fn zdb_napi_open(env: u64, cbinfo: u64) -> u64 {
                 let NapiHandleBox { handle: h_opt } = move moved_bx
                 if h_opt is .Some(hh) {
                     if zdb_cabi.acquire_posix_handle(hh) is .Some(psh2) {
-                        provide { zdb_core_posix.posix_io.PosixStorageLayer(move psh2) } {
+                        provide { zdb_core_posix.posix_io.PosixStorageLayer(move psh2), zdb_core_posix.checksum.Intrinsics,
+                            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums } {
                             zdb_cabi.close_handle(hh)
                         }
                     }
@@ -378,7 +384,8 @@ pub fn zdb_napi_open(env: u64, cbinfo: u64) -> u64 {
                 let NapiHandleBox { handle: h_opt } = move bx
                 if h_opt is .Some(hh) {
                     if zdb_cabi.acquire_posix_handle(hh) is .Some(psh3) {
-                        provide { zdb_core_posix.posix_io.PosixStorageLayer(move psh3) } {
+                        provide { zdb_core_posix.posix_io.PosixStorageLayer(move psh3), zdb_core_posix.checksum.Intrinsics,
+                            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums } {
                             zdb_cabi.close_handle(hh)
                         }
                     }
@@ -392,7 +399,7 @@ pub fn zdb_napi_open(env: u64, cbinfo: u64) -> u64 {
 
 @c_fn("zdb_napi_close")
 pub fn zdb_napi_close(env: u64, cbinfo: u64) -> u64 {
-    provide { Napi, std.sys.SystemFs } {
+    provide { Napi, std.sys.SystemFs, std.sys.Clock.Live } {
         let (argc, argv) = match get_cb_args(env, cbinfo, 1u64) {
             .Some(pair) => pair,
             .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"close(handle) requires handle"),
@@ -409,7 +416,8 @@ pub fn zdb_napi_close(env: u64, cbinfo: u64) -> u64 {
         }
         if taken_opt is .Some(.Some(h)) {
             if zdb_cabi.acquire_posix_handle(h) is .Some(psh) {
-                provide { zdb_core_posix.posix_io.PosixStorageLayer(move psh) } {
+                provide { zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+                    zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums } {
                     zdb_cabi.close_handle(h)
                 }
             }
@@ -453,7 +461,8 @@ pub fn zdb_napi_mutate(env: u64, cbinfo: u64) -> u64 {
         }
         let auth_slice: Option<[u8]> = if has_auth { .Some(auth_vec.view_of()) } else { .None }
         let res = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             zdb_cabi.execute_mutate_with_auth(h, req.view_of(), auth_slice)
@@ -498,7 +507,8 @@ pub fn zdb_napi_query(env: u64, cbinfo: u64) -> u64 {
         }
         let auth_slice: Option<[u8]> = if has_auth { .Some(auth_vec.view_of()) } else { .None }
         let res = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             zdb_cabi.execute_query_with_auth(h, req.view_of(), auth_slice)
@@ -543,7 +553,8 @@ pub fn zdb_napi_explain(env: u64, cbinfo: u64) -> u64 {
         }
         let auth_slice: Option<[u8]> = if has_auth { .Some(auth_vec.view_of()) } else { .None }
         let res = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             zdb_cabi.execute_explain_with_auth(h, req.view_of(), auth_slice)
@@ -613,7 +624,8 @@ pub fn zdb_napi_get(env: u64, cbinfo: u64) -> u64 {
         }
         let auth_slice: Option<[u8]> = if has_auth { .Some(auth_vec.view_of()) } else { .None }
         let res = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             zdb_cabi.execute_get(h, path_str, auth_slice)
@@ -669,7 +681,8 @@ pub fn zdb_napi_register_index(env: u64, cbinfo: u64) -> u64 {
             .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
         }
         let st = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             zdb_cabi.register_index(h, def_vec.view_of())
@@ -710,7 +723,8 @@ pub fn zdb_napi_register_policy(env: u64, cbinfo: u64) -> u64 {
             .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
         }
         let st = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             zdb_cabi.register_policy(h, pattern, rules_json)
@@ -751,7 +765,8 @@ pub fn zdb_napi_pull_changes(env: u64, cbinfo: u64) -> u64 {
             .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
         }
         let res = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             zdb_cabi.pull_changes(h, pid, after_rev)
@@ -782,7 +797,8 @@ pub fn zdb_napi_stats_json(env: u64, cbinfo: u64) -> u64 {
             .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
         }
         let json_res: Result<str, zdb_core.model.record.ErrorCode> = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             try { zdb_cabi.stats_json(h)? }

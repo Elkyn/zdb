@@ -3393,13 +3393,17 @@ priv fn handle_admin_backup_http(
             b.push_str("}")
             HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
         }
+        .Err(.BackupAlreadyExists) => {
+            rt.metrics.record_backup_failure()
+            HttpResponseData.error_json(409u16, "backup_exists", "backup ID already reserved, use a new ID")
+        }
         .Err(.PublicationUnknown(_)) => {
             rt.metrics.record_backup_failure()
             HttpResponseData.error_json(504u16, "outcome_unknown", "verify the backup manifest before retrying")
         }
         .Err(_) => {
             rt.metrics.record_backup_failure()
-            HttpResponseData.error_json(500u16, "backup_failed", "backup stopped before manifest publication")
+            HttpResponseData.error_json(500u16, "backup_failed", "backup stopped before descriptor publication")
         }
     }
 }

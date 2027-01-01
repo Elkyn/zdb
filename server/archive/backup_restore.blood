@@ -19,6 +19,7 @@ priv const backup_stream_chunk_bytes: u64 = 64u64 * 1024u64
 pub enum BackupError {
     CorruptBackupMeta,
     InvalidBackupName,
+    BackupAlreadyExists,
     InvalidBackupPath,
     DuplicateBackupPath,
     BackupIntegrityMismatch,
@@ -1516,9 +1517,14 @@ pub fn replace_dir_in_place_internal(
     }
 
     preserve_stage = true
-    cleanup_after_restore(local_prev_path, fault_point)?
-    cleanup_after_restore(local_stage_path, fault_point)?
-    cleanup_after_restore(staging_path, fault_point)?
+    // A failure retiring one directory must not strand unrelated copies.
+    // Report the first failure, including its path, after attempting all three.
+    let prior = try { cleanup_after_restore(local_prev_path, fault_point)? }
+    let local = try { cleanup_after_restore(local_stage_path, .None)? }
+    let outer = try { cleanup_after_restore(staging_path, .None)? }
+    if move prior is .Err(e) { fail e }
+    if move local is .Err(e) { fail e }
+    if move outer is .Err(e) { fail e }
 }
 
 pub fn commit_staged_directory_internal(
@@ -1678,6 +1684,25 @@ pub fn BackupManager.prepare_backup_snapshot_with_options(
     }
 }
 
+// The manifest is the first create-only object. It reserves this ID on
+// every backend, including across nodes. No later operation can replace a
+// previously published file. The binary restore descriptor commits the set.
+priv fn create_backup_object(
+    client: zdb_server.archive.local_object_store.ObjectStoreClient, key: str, body: [u8],
+    descriptor: bool = false,
+) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, tls.Tls,
+} fails { BackupError } {
+    try { client.create_object(key, body)? } catch {
+        zdb_server.archive.local_object_store.ObjectStoreError.PathAlreadyExists => fail BackupError.BackupAlreadyExists,
+        e => {
+            if descriptor { fail BackupError.PublicationUnknown(e) }
+            fail wrap_obj(e)
+        }
+    }
+}
+
 pub fn BackupManager.upload_backup_snapshot(
     prep: PreparedBackup,
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
@@ -1701,14 +1726,14 @@ pub fn BackupManager.upload_backup_snapshot(
     mh.update(prep.manifest_bytes.view_of())
     let manifest_sha256 = mh.finish()
     let man_key = "backups/${prep.backup_name}/MANIFEST"
-    try { client.put_object(man_key, prep.manifest_bytes.view_of())? } catch { e => fail wrap_obj(e) }
+    create_backup_object(client, man_key, prep.manifest_bytes.view_of())?
     total_bytes = total_bytes + prep.manifest_bytes.len()
 
     let sst_entries: Vec<BackupFileEntry> = Vec.with_capacity(prep.sst_files.len())
     for f in prep.sst_files {
         if !is_safe_backup_entry_path(f.rel_path, "sst/") { fail .InvalidBackupPath }
         let obj_key = "backups/${prep.backup_name}/${f.rel_path}"
-        try { client.put_object(obj_key, f.bytes.view_of())? } catch { e => fail wrap_obj(e) }
+        create_backup_object(client, obj_key, f.bytes.view_of())?
         total_bytes = total_bytes + f.bytes.len()
         let h = std.crypto.Sha256.new()
         h.update(f.bytes.view_of())
@@ -1723,7 +1748,7 @@ pub fn BackupManager.upload_backup_snapshot(
     for f in prep.wal_files {
         if !is_safe_backup_entry_path(f.rel_path, "wal/") { fail .InvalidBackupPath }
         let obj_key = "backups/${prep.backup_name}/${f.rel_path}"
-        try { client.put_object(obj_key, f.bytes.view_of())? } catch { e => fail wrap_obj(e) }
+        create_backup_object(client, obj_key, f.bytes.view_of())?
         total_bytes = total_bytes + f.bytes.len()
         let h = std.crypto.Sha256.new()
         h.update(f.bytes.view_of())
@@ -1751,10 +1776,6 @@ pub fn BackupManager.upload_backup_snapshot(
         prep.lineage_id,
         client.signing_key,
     )
-    let meta_key = "backups/${prep.backup_name}/backup_meta.bin"
-    try { client.put_object(meta_key, desc_bytes.view_of())? } catch { e => fail BackupError.PublicationUnknown(e) }
-    total_bytes = total_bytes + desc_bytes.len()
-
     let json_meta = encode_backup_meta_json(
         prep.backup_name,
         prep.database_epoch,
@@ -1764,8 +1785,12 @@ pub fn BackupManager.upload_backup_snapshot(
         prep.lineage_id,
     )
     let json_key = "backups/${prep.backup_name}/backup_meta.json"
-    try { client.put_object(json_key, json_meta)? } catch { e => fail BackupError.PublicationUnknown(e) }
+    create_backup_object(client, json_key, json_meta)?
     total_bytes = total_bytes + json_meta.len()
+
+    let meta_key = "backups/${prep.backup_name}/backup_meta.bin"
+    create_backup_object(client, meta_key, desc_bytes.view_of(), true)?
+    total_bytes = total_bytes + desc_bytes.len()
 
     BackupSummary {
         backup_name: prep.backup_name.clone(),
@@ -1846,7 +1871,7 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
     mh.update(cp.manifest_bytes.view_of())
     let manifest_sha256 = mh.finish()
     let man_key = "backups/${backup_name}/MANIFEST"
-    try { client.put_object(man_key, cp.manifest_bytes.view_of())? } catch { e => fail wrap_obj(e) }
+    create_backup_object(client, man_key, cp.manifest_bytes.view_of())?
     total_bytes = total_bytes + cp.manifest_bytes.len()
 
     let base_prefix = if opts.data_dir.len() == 0u64 || opts.data_dir == "." {
@@ -1861,7 +1886,7 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
         let disk_rel = "${base_prefix}${rel}"
         let read_res = read_storage_file_chunked(disk_rel)?
         let obj_key = "backups/${backup_name}/${rel}"
-        try { client.put_object(obj_key, read_res.bytes.view_of())? } catch { e => fail wrap_obj(e) }
+        create_backup_object(client, obj_key, read_res.bytes.view_of())?
         total_bytes = total_bytes + read_res.bytes.len()
         sst_entries.push(BackupFileEntry {
             rel_path: rel.clone(),
@@ -1876,7 +1901,7 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
     let empty_wal_sha256 = wh.finish()
 
     let wal_key = "backups/${backup_name}/${empty_wal_rel}"
-    try { client.put_object(wal_key, empty_wal_hdr)? } catch { e => fail wrap_obj(e) }
+    create_backup_object(client, wal_key, empty_wal_hdr)?
     total_bytes = total_bytes + 16u64
 
     let wal_entries: Vec<BackupFileEntry> = Vec.with_capacity(1u64)
@@ -1899,10 +1924,6 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
         effective_lineage,
         client.signing_key,
     )
-    let meta_key = "backups/${backup_name}/backup_meta.bin"
-    try { client.put_object(meta_key, desc_bytes.view_of())? } catch { e => fail BackupError.PublicationUnknown(e) }
-    total_bytes = total_bytes + desc_bytes.len()
-
     let json_meta = encode_backup_meta_json(
         backup_name,
         cp.database_epoch,
@@ -1912,8 +1933,12 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
         effective_lineage,
     )
     let json_key = "backups/${backup_name}/backup_meta.json"
-    try { client.put_object(json_key, json_meta)? } catch { e => fail BackupError.PublicationUnknown(e) }
+    create_backup_object(client, json_key, json_meta)?
     total_bytes = total_bytes + json_meta.len()
+
+    let meta_key = "backups/${backup_name}/backup_meta.bin"
+    create_backup_object(client, meta_key, desc_bytes.view_of(), true)?
+    total_bytes = total_bytes + desc_bytes.len()
 
     BackupSummary {
         backup_name: backup_name.clone(),
@@ -2114,6 +2139,14 @@ priv fn restore_from_store_pitr_for_node_internal(
         fail .InvalidTargetDir
     }
 
+    // Reject a busy or interrupted target before fetching even the
+    // descriptor. Never hold the parent lock during remote downloads.
+    let parent = zdb_core.io.storage_io.directory_parent(clean_target)
+    let parent_exists = try { std.sys.Fs.exists(parent)? } catch { e => fail wrap_sys_io(move e) }
+    if parent_exists {
+        let gate = claim_restore_destination(clean_target)?
+        gate.close()
+    }
     // 1. Download & verify backup_meta.bin
     let meta_key = "backups/${backup_name}/backup_meta.bin"
     let meta_raw = try {
@@ -2153,7 +2186,9 @@ priv fn restore_from_store_pitr_for_node_internal(
     }
     let ts_ms = now_timestamp_ms()
     let rand_hex = make_random_suffix()
-    let staging_path = "${clean_target}.restore_staging.${ts_ms}_${rand_hex}"
+    // Scratch is not a cutover marker. An interrupted download cannot
+    // prevent opening a healthy database, even if the process exits.
+    let staging_path = "${clean_target}.restore_download.${ts_ms}_${rand_hex}"
     try { std.sys.Fs.create_dir(staging_path)? } catch { e => fail wrap_sys_io(move e) }
 
     let remove_stage = true
@@ -2288,22 +2323,20 @@ priv fn restore_from_store_pitr_for_node_internal(
     fsync_dir_path(staging_path)?
 
     // 4. Atomically replace `clean_target` with the verified staging directory
-    let ownership = try { zdb_core_posix.directory.begin_cutover(clean_target, staging_path)? } catch {
-        zdb_core_posix.directory.OwnerError.Busy => fail .DirectoryBusy,
-        zdb_core_posix.directory.OwnerError.IncompleteRestore => fail .InterruptedRestore,
-        zdb_core_posix.directory.OwnerError.InvalidDirectory => fail .InvalidTargetDir,
-        zdb_core_posix.directory.OwnerError.Io(err) => fail wrap_sys_io(move err),
-    }
+    let ownership = claim_restore_destination(clean_target)?
     defer ownership.close()
-    try { commit_staged_directory_internal(staging_path, clean_target, .None)? } catch {
+    let marker = "${clean_target}.restore_staging.${ts_ms}_${rand_hex}"
+    try { std.sys.Fs.rename(staging_path, marker)? } catch { e => fail wrap_sys_io(move e) }
+    remove_stage = false
+    fsync_parent_dir_path(marker)?
+    try { commit_staged_directory_internal(marker, clean_target, .None)? } catch {
         err => {
-            if err is .RestoredCleanupRequired(_) || err is .RestoreRollbackIncomplete || err is .DirSyncFailed {
-                remove_stage = false
+            if !(err is .RestoredCleanupRequired(_)) && !(err is .RestoreRollbackIncomplete) && !(err is .DirSyncFailed) {
+                try { cleanup_after_restore(marker, .None)? } catch { _ => fail BackupError.InterruptedRestore }
             }
             fail err
         }
     }
-    remove_stage = false
 
     RestoreSummary {
         backup_name: backup_name.clone(),
@@ -2758,6 +2791,13 @@ test "tampered backup objects and invalid HMAC signatures fail restore without c
                     payload: doc,
                 }, .None)?
                 let _bsum = BackupManager.backup_to_store(lsm, client, "signed-snap")?
+                let before = client.get_object("backups/signed-snap/backup_meta.bin")?
+                let before_man = client.get_object("backups/signed-snap/MANIFEST")?
+                let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("later", "ignored")], [], true)?
+                let duplicate = try { BackupManager.backup_to_store(lsm, client, "signed-snap")? }
+                assert duplicate is .Err(.BackupAlreadyExists)
+                assert client.get_object("backups/signed-snap/backup_meta.bin")? == before
+                assert client.get_object("backups/signed-snap/MANIFEST")? == before_man
             }
         }
 
@@ -4397,9 +4437,8 @@ test "restore durability faults preserve recovery files and report post-publicat
                 }
                 cleanup_after_restore(path, .None)?
                 if inplace {
-                    let local_stage = find_prefix_entry(target, ".restore_staging.")? ?? { fail BackupError.BackupIntegrityMismatch }
-                    cleanup_after_restore(local_stage, .None)?
-                    cleanup_after_restore(stage, .None)?
+                    assert find_prefix_entry(target, ".restore_staging.")? is .None
+                    assert !std.sys.Fs.exists(stage)?
                 }
                 assert std.bytes.eq(read_key_from_test_db(target, "k")?.unwrap_or(Vec.new()).view_of(), "new")
             }
@@ -4453,6 +4492,103 @@ test "PITR replay groups enforce byte, count and final barriers and reject faile
                     assert std.bytes.eq(db.get("key", .None)?.get()?.view_of(), "value")
                 }
             }
+        }
+    }
+}
+
+priv fn competing_snapshot(name: str, owner: str) -> PreparedBackup {
+    PreparedBackup {
+        backup_name: name.clone(), database_epoch: 1u64, checkpoint_seq: 11u64,
+        source_node_id: owner.clone(), checkpoint_ts_ns: 1000i64,
+        manifest_bytes: std.bytes.of_str(owner),
+        sst_files: [PreparedFile {
+            rel_path: "sst/sst_00000001.sst", bytes: std.bytes.of_str(owner),
+        }].to_vec(),
+        wal_files: Vec.new(),
+    }
+}
+
+test "backup name reservation across writers preserves the winning descriptor and all objects" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let base = "/tmp/hf-immutable-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base)?
+        defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
+        let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(base, "bucket")
+        client.ensure_bucket()?
+        for n in 1..9u64 {
+            let name = "name-$n"
+            let first = competing_snapshot(name, "first")
+            let second = competing_snapshot(name, "second")
+            let one = client.duplicate()
+            let two = client.duplicate()
+            scope {
+                let task = fork { try { BackupManager.upload_backup_snapshot(first, one)? } }
+                let b = try { BackupManager.upload_backup_snapshot(second, two)? }
+                let a = std.tasks.Task.join_ok(move task)
+                let owner = if a is .Ok(_) {
+                    assert b is .Err(.BackupAlreadyExists)
+                    "first"
+                } else {
+                    assert a is .Err(.BackupAlreadyExists)
+                    assert b is .Ok(_)
+                    "second"
+                }
+                let prefix = "backups/$name"
+                let meta = client.get_object("$prefix/backup_meta.bin")?
+                let parsed = decode_backup_meta(meta.view_of(), .None, default_max_total_backup_bytes)?
+                assert parsed.source_node_id == owner
+                assert std.bytes.eq(client.get_object("$prefix/MANIFEST")?.view_of(), owner)
+                assert std.bytes.eq(client.get_object("$prefix/sst/sst_00000001.sst")?.view_of(), owner)
+                assert (try { BackupManager.upload_backup_snapshot(competing_snapshot(name, "retry"), client)? }) is .Err(.BackupAlreadyExists)
+                assert client.get_object("$prefix/backup_meta.bin")? == meta
+            }
+        }
+        // A failed attempt is never advertised as a complete backup.
+        client.create_object("backups/partial/sst/sst_00000001.sst", "reserved")?
+        for owner in ["one", "two"] {
+            let result = try { BackupManager.upload_backup_snapshot(competing_snapshot("partial", owner), client)? }
+            assert result is .Err(.BackupAlreadyExists)
+            assert client.head_object("backups/partial/backup_meta.bin")? is .None
+            assert std.bytes.eq(client.get_object("backups/partial/sst/sst_00000001.sst")?.view_of(), "reserved")
+        }
+    }
+}
+
+priv fn claim_restore_destination(
+    clean_target: str,
+) -> zdb_core_posix.directory.Cutover needs { std.sys.Fs } fails { BackupError } {
+    try { zdb_core_posix.directory.begin_cutover(clean_target, "")? } catch {
+        zdb_core_posix.directory.OwnerError.Busy => fail .DirectoryBusy,
+        zdb_core_posix.directory.OwnerError.IncompleteRestore => fail .InterruptedRestore,
+        zdb_core_posix.directory.OwnerError.InvalidDirectory => fail .InvalidTargetDir,
+        zdb_core_posix.directory.OwnerError.Io(err) => fail wrap_sys_io(move err),
+    }
+}
+
+test "restore checks active ownership before download and scratch never counts as an interrupted cutover" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, zdb_core_posix.real_clock.RealClock } {
+        let base = std.r#test.TempDir.with_prefix("hemefox_restore_owner_")?
+        defer { let _ = try { base.close()? } }
+        let target = "${base.path()}/data"
+        let scratch = "${target}.restore_download.1"
+        let marker = "${target}.restore_staging.1"
+        let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir("${base.path()}/archive", "none")
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(".")
+        defer posix.close()
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()) } {
+            std.sys.Fs.create_dir(scratch)?
+            let owner = zdb_core_posix.directory.acquire(target)?
+            let busy = try { BackupManager.restore_from_store(client, "not-present", target)? }
+            std.sys.Fs.close_quiet(move owner)
+            assert busy is .Err(.DirectoryBusy)
+            assert std.sys.Fs.exists(scratch)?
+            std.sys.Fs.rename(scratch, marker)?
+            let blocked = try { BackupManager.restore_from_store(client, "not-present", target)? }
+            assert blocked is .Err(.InterruptedRestore)
+            assert std.sys.Fs.exists(marker)?
+            std.sys.Fs.remove_tree(marker)?
+            let missing = try { BackupManager.restore_from_store(client, "not-present", target)? }
+            assert missing is .Err(.ObjectStore(.NotFound))
         }
     }
 }

@@ -355,6 +355,7 @@ pub fn sign_request_at(
     raw_query: str,
     payload: [u8],
     unix_sec: i64,
+    create_only: bool = false,
 ) -> SignedHeaders {
     let amz_date = format_amz_date(unix_sec)
     let content_sha256 = if payload.len == 0u64 {
@@ -363,8 +364,9 @@ pub fn sign_request_at(
         sha256_hex(payload)
     }
 
-    let hdrs: Vec<HeaderEntry> = Vec.with_capacity(4u64)
+    let hdrs: Vec<HeaderEntry> = Vec.with_capacity(5u64)
     hdrs.push(HeaderEntry { name: "host", value: host_header.clone() })
+    if create_only { hdrs.push(HeaderEntry { name: "if-none-match", value: "*" }) }
     hdrs.push(HeaderEntry { name: "x-amz-content-sha256", value: content_sha256.clone() })
     hdrs.push(HeaderEntry { name: "x-amz-date", value: amz_date.clone() })
     if creds.session_token.len() > 0u64 {
@@ -404,10 +406,11 @@ pub fn sign_request(
     raw_path: str,
     raw_query: str,
     payload: [u8],
+    create_only: bool = false,
 ) -> SignedHeaders needs { std.sys.Clock } {
     let ts = std.sys.Clock.wall()
     let now_sec = ts.ns / 1_000_000_000i64
-    sign_request_at(creds, method, host_header, raw_path, raw_query, payload, now_sec)
+    sign_request_at(creds, method, host_header, raw_path, raw_query, payload, now_sec, create_only)
 }
 
 // --- Unit Tests & Official AWS SigV4 Known-Answer Vectors ---
@@ -521,6 +524,12 @@ test "SigV4 sign_request_at includes x-amz-security-token and canonicalizes quer
     assert signed.security_token == .Some("AQoDYXdzEJr///example-token")
     assert signed.authorization.contains("Credential=ASIAIOSFODNN7EXAMPLE/20241227/eu-west-1/s3/aws4_request")
     assert signed.authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token")
+
+    let reserved = sign_request_at(
+        creds, "PUT", "archive.s3.eu-west-1.amazonaws.com",
+        "/backups/snap-1/MANIFEST", "", "manifest-bytes", 1735300000i64, true,
+    )
+    assert reserved.authorization.contains("SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date;x-amz-security-token")
 
     let cq1 = canonical_query_string("prefix=wal/1/&list-type=2")
     let cq2 = canonical_query_string("list-type=2&prefix=wal%2f1%2F")

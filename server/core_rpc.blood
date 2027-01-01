@@ -1235,6 +1235,10 @@ priv fn handle_backup_rpc(
             h.runtime.metrics.record_backup_success()
             encode_backup_resp(true, sum.database_epoch, sum.sst_count.to_u32())
         }
+        .Err(.BackupAlreadyExists) => {
+            h.runtime.metrics.record_backup_failure()
+            backup_conflict()
+        }
         .Err(.PublicationUnknown(_)) => {
             h.runtime.metrics.record_backup_failure()
             withheld_backup()
@@ -1546,6 +1550,10 @@ priv fn dispatch_core_wire_frame(
             let bname = try { read_bytes_str(payload, mut pos)? } catch { _ => "rpc-backup" }
             let resp_p = handle_backup_rpc(h, bname)
             if resp_p.len() == 14u64 {
+                if resp_p[13] == 2u8 {
+                    return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InvalidArgument,
+                        "backup ID already reserved, use a new ID")
+                }
                 return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .OutcomeUnknown,
                     "verify the backup manifest before retrying")
             }
@@ -2466,6 +2474,7 @@ pub struct PingInfo {
 
 @derive(Copy, Eq, Show)
 pub struct BackupRpcResult {
+    pub already_exists: bool = false,
     pub ok: bool,
     pub outcome_unknown: bool = false,
     pub epoch: u64,
@@ -3049,6 +3058,12 @@ priv fn redact_backup(response: [u8]) -> Vec<u8> {
     withheld_backup()
 }
 
+priv fn backup_conflict() -> Vec<u8> {
+    let reply = encode_backup_resp(false, 0u64, 0u32)
+    reply.push(2u8)
+    move reply
+}
+
 priv fn withheld_backup() -> Vec<u8> {
     let reply = encode_backup_resp(false, 0u64, 0u32)
     reply.push(1u8)
@@ -3058,8 +3073,11 @@ priv fn withheld_backup() -> Vec<u8> {
 priv fn decode_backup_result(resp: [u8]) -> BackupRpcResult fails { CoreRpcError } {
     if resp.len != 13u64 && resp.len != 14u64 { fail .InvalidResponse }
     if resp.len == 14u64 {
-        if resp[13] != 1u8 || resp[0] != 0u8 { fail .InvalidResponse }
-        return BackupRpcResult { ok: false, outcome_unknown: true, epoch: 0u64, sst_count: 0u32 }
+        if resp[0] != 0u8 || (resp[13] != 1u8 && resp[13] != 2u8) { fail .InvalidResponse }
+        return BackupRpcResult {
+            ok: false, outcome_unknown: resp[13] == 1u8, already_exists: resp[13] == 2u8,
+            epoch: 0u64, sst_count: 0u32,
+        }
     }
     if resp[0] > 1u8 { fail .InvalidResponse }
     BackupRpcResult {
@@ -3923,7 +3941,9 @@ test "Core RPC backup redaction preserves uncertainty without returning snapshot
     let unknown = decode_backup_result(withheld.view_of())?
     assert !unknown.ok && unknown.outcome_unknown && unknown.epoch == 0u64 && unknown.sst_count == 0u32
     let refused = decode_backup_result(encode_backup_resp(false, 0u64, 0u32).view_of())?
-    assert !refused.ok && !refused.outcome_unknown
+    assert !refused.ok && !refused.outcome_unknown && !refused.already_exists
+    let conflict = decode_backup_result(backup_conflict().view_of())?
+    assert !conflict.ok && !conflict.outcome_unknown && conflict.already_exists
     let definite = redact_backup(encode_backup_resp(false, 0u64, 0u32).view_of())
     assert decode_backup_result(definite.view_of())? == refused
     original.push(1u8)

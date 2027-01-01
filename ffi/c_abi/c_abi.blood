@@ -136,13 +136,17 @@ priv fn payload_err_to_code(e: zdb_core.codec.wire_payloads.PayloadError) -> zdb
 // The slot is held only for an atomic retain or retirement. Never
 // acquire the engine mutex or call user code while the slot is leased.
 // A racing close can distinguish that brief contention from a stale ID.
-priv fn claim_handle(raw: u64) -> Option<(std.hot.BoxLease<ZdbEngineState>, ZdbEngineState)> {
+priv fn claim_handle(raw: u64) -> Option<(std.hot.BoxLease<ZdbEngineState>, ZdbEngineState)> needs { std.sys.Clock } {
     if raw == 0u64 { return .None }
     let key = std.hot.box_key<ZdbEngineState>()
     while true {
         match std.hot.try_box_lease<ZdbEngineState>(raw, key) {
             .Claimed(value) => return .Some(move value),
-            .Busy => continue,
+            .Busy => {
+                // A contended slot may belong to a descheduled thread. No
+                // slot or engine lock is held across this short backoff.
+                std.sys.Clock.sleep(std.time.nanos(10_000u64))
+            }
             .Invalid => return .None,
         }
     }
@@ -151,7 +155,7 @@ priv fn claim_handle(raw: u64) -> Option<(std.hot.BoxLease<ZdbEngineState>, ZdbE
 
 priv fn acquire_engine(
     raw: u64,
-) -> std.sync.Shared<std.sync.Mutex<ZdbEngineInner>> fails { zdb_core.model.record.ErrorCode } {
+) -> std.sync.Shared<std.sync.Mutex<ZdbEngineInner>> needs { std.sys.Clock } fails { zdb_core.model.record.ErrorCode } {
     let (lease, st) = claim_handle(raw) ?? { fail zdb_core.model.record.ErrorCode.InvalidArgument }
     let result = st.inner.share()
     std.hot.box_restore(move lease, move st)
@@ -160,7 +164,7 @@ priv fn acquire_engine(
 
 pub fn acquire_posix_handle(
     handle_raw: u64,
-) -> Option<std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>> {
+) -> Option<std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>> needs { std.sys.Clock } {
     let (lease, st) = claim_handle(handle_raw) ?? { return .None }
     let io = st.io.share()
     std.hot.box_restore(move lease, move st)
@@ -519,14 +523,44 @@ priv fn close_inner(move eng: ZdbEngineInner) needs { std.sys.Fs, zdb_core.io.st
 
 // --- Plain Blood APIs (shared by @export C-ABI, zdb_napi, and zdb_tests) ---
 
+// Local open statuses never go on the wire. Keep the numeric values
+// distinct from protocol status codes and in sync with ffi/include/zdb.h.
+@derive(Eq)
+pub enum OpenError {
+    InvalidArgument,
+    DirectoryBusy,
+    InterruptedRestore,
+    CorruptWal,
+    InternalError,
+}
+
+priv fn open_status(code: OpenError) -> i32 {
+    match code {
+        .InvalidArgument => status_int(.InvalidArgument),
+        .DirectoryBusy => 256i32,
+        .InterruptedRestore => 257i32,
+        .CorruptWal => 258i32,
+        .InternalError => status_int(.InternalError),
+    }
+}
+
+priv fn open_error(reason: zdb_core.storage.lsm.LsmError) -> OpenError {
+    match reason {
+        .Io(.DirectoryBusy) => .DirectoryBusy,
+        .Io(.InterruptedRestore) => .InterruptedRestore,
+        .Wal(.CorruptWal) => .CorruptWal,
+        _ => .InternalError,
+    }
+}
+
 pub fn open_handle_with_posix(
     data_dir: str,
     config_json: Option<str>,
     move posix: zdb_core_posix.posix_io.PosixStorageIo,
-) -> u64 needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo } fails { zdb_core.model.record.ErrorCode } {
+) -> u64 needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo } fails { OpenError } {
     if data_dir.len() == 0u64 {
         posix.close()
-        fail zdb_core.model.record.ErrorCode.InvalidArgument
+        fail OpenError.InvalidArgument
     }
 
     let allow_anon = true
@@ -544,12 +578,12 @@ pub fn open_handle_with_posix(
             } catch {
                 _ => {
                     posix.close()
-                    fail zdb_core.model.record.ErrorCode.InvalidArgument
+                    fail OpenError.InvalidArgument
                 }
             }
             if !parsed.is_object() {
                 posix.close()
-                fail zdb_core.model.record.ErrorCode.InvalidArgument
+                fail OpenError.InvalidArgument
             }
             if parsed.get_view("allow_anonymous") is .Some(v) {
                 if v.as_bool() is .Some(b) {
@@ -566,13 +600,13 @@ pub fn open_handle_with_posix(
                     .Some(iv) => {
                         if iv <= 0i64 {
                             posix.close()
-                            fail zdb_core.model.record.ErrorCode.InvalidArgument
+                            fail OpenError.InvalidArgument
                         }
                         max_payload = iv.to_u64()
                     }
                     .None => {
                         posix.close()
-                        fail zdb_core.model.record.ErrorCode.InvalidArgument
+                        fail OpenError.InvalidArgument
                     }
                 }
             }
@@ -603,8 +637,8 @@ pub fn open_handle_with_posix(
     let lsm_res: Result<zdb_core.storage.lsm.LsmEngine, zdb_core.storage.lsm.LsmError> = try {
         zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {})?
     }
-    let parts_res: Result<OpenParts, zdb_core.model.record.ErrorCode> = match move lsm_res {
-        .Err(_) => .Err(.InternalError),
+    let parts_res: Result<OpenParts, OpenError> = match move lsm_res {
+        .Err(reason) => .Err(open_error(reason)),
         .Ok(lsm) => {
             let boundaries = zdb_core.model.path.BoundaryRegistry.init_auto()
             let b_res: Result<u64, zdb_core.partition.security_catalog.SecurityCatalogError> = try {
@@ -755,18 +789,18 @@ pub fn open_handle_with_posix(
             std.sync.Shared.release_mutex_with(move boxed_inner) { move eng =>
                 close_inner(move eng)
             }
-            fail zdb_core.model.record.ErrorCode.InternalError
+            fail OpenError.InternalError
         }
     }
 }
 
-priv fn retire_handle(raw: u64) -> Option<ZdbEngineState> {
+priv fn retire_handle(raw: u64) -> Option<ZdbEngineState> needs { std.sys.Clock } {
     let (lease, st) = claim_handle(raw) ?? { return .None }
     std.hot.box_retire(move lease)
     .Some(move st)
 }
 
-pub fn close_handle(handle_raw: u64) needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo } {
+pub fn close_handle(handle_raw: u64) needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo } {
     let st = retire_handle(handle_raw) ?? { return }
     let ZdbEngineState { io, inner } = move st
     std.sync.Shared.release_mutex(move io)
@@ -777,7 +811,7 @@ pub fn execute_mutate_with_auth(
     handle_raw: u64,
     wire_req: [u8],
     auth_raw: Option<[u8]>,
-) -> FrameOutcome needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+) -> FrameOutcome needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
     let sh = match (try { acquire_engine(handle_raw)? }) {
         .Ok(s) => s,
         .Err(code) => {
@@ -947,7 +981,7 @@ pub fn execute_query_with_auth(
     handle_raw: u64,
     wire_req: [u8],
     auth_raw: Option<[u8]>,
-) -> FrameOutcome needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+) -> FrameOutcome needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
     let sh = match (try { acquire_engine(handle_raw)? }) {
         .Ok(s) => s,
         .Err(code) => {
@@ -1199,7 +1233,7 @@ pub fn execute_explain_with_auth(
     handle_raw: u64,
     wire_req: [u8],
     auth_raw: Option<[u8]>,
-) -> FrameOutcome needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+) -> FrameOutcome needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
     let sh = match (try { acquire_engine(handle_raw)? }) {
         .Ok(s) => s,
         .Err(code) => {
@@ -1333,7 +1367,7 @@ pub fn execute_get(
     handle_raw: u64,
     raw_path: str,
     auth_raw: Option<[u8]>,
-) -> GetOutcome needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+) -> GetOutcome needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
     let sh = match (try { acquire_engine(handle_raw)? }) {
         .Ok(s) => s,
         .Err(code) => return GetOutcome { status: code, bytes: .None },
@@ -1385,7 +1419,7 @@ pub fn execute_get(
 pub fn register_index(
     handle_raw: u64,
     def_bytes: [u8],
-) -> zdb_core.model.record.ErrorCode needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+) -> zdb_core.model.record.ErrorCode needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
     if def_bytes.len() == 0u64 {
         return .InvalidArgument
     }
@@ -1934,7 +1968,7 @@ pub fn register_policy(
     handle_raw: u64,
     pattern: str,
     rules_json: str,
-) -> zdb_core.model.record.ErrorCode needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+) -> zdb_core.model.record.ErrorCode needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
     let sh = match (try { acquire_engine(handle_raw)? }) {
         .Ok(s) => s,
         .Err(code) => return code,
@@ -2029,7 +2063,7 @@ pub fn pull_changes_with_auth(
     partition_id: str,
     after_rev: u64,
     auth_raw: Option<[u8]>,
-) -> FrameOutcome needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+) -> FrameOutcome needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
     let sh = match (try { acquire_engine(handle_raw)? }) {
         .Ok(s) => s,
         .Err(code) => {
@@ -2157,11 +2191,11 @@ pub fn pull_changes(
     handle_raw: u64,
     partition_id: str,
     after_rev: u64,
-) -> FrameOutcome needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+) -> FrameOutcome needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
     pull_changes_with_auth(handle_raw, partition_id, after_rev, .None)
 }
 
-pub fn stats_json(handle_raw: u64) -> str needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo } fails { zdb_core.model.record.ErrorCode } {
+pub fn stats_json(handle_raw: u64) -> str needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo } fails { zdb_core.model.record.ErrorCode } {
     let sh = acquire_engine(handle_raw)?
     defer release_engine(move sh)
 
@@ -2233,6 +2267,15 @@ pub fn bucket_fnv1a(id_bytes: [u8], n: u32) -> u32 {
 
 // --- Exported C11 ABI Functions (`ffi/include/zdb.h`) ---
 
+@export("zdb_crc32c_provider")
+pub fn zdb_crc32c_provider() -> i32 {
+    provide { zdb_core_posix.checksum.Intrinsics, BindingChecksums } {
+        if !zdb_core_posix.checksum.verify() { return -1i32 }
+        let name = zdb_core_posix.checksum.CrcInstructions.provider()
+        if name == "arm_crc32c" { 1i32 } else if name == "sse4.2" { 2i32 } else { 0i32 }
+    }
+}
+
 @export("zdb_abi_version")
 pub fn zdb_abi_version() -> u32 {
     1u32
@@ -2286,8 +2329,9 @@ pub fn zdb_open(
         }
         let posix = zdb_core_posix.posix_io.PosixStorageIo.new(dir_str)
         let psh = posix.handle()
-        let res: Result<u64, zdb_core.model.record.ErrorCode> = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+        let res: Result<u64, OpenError> = provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             try { open_handle_with_posix(dir_str, cfg_opt, move posix)? }
@@ -2297,7 +2341,7 @@ pub fn zdb_open(
                 out_ptr.write(std.ffi.MutPtr.from_raw<u8>(tok))
                 status_int(.Ok)
             }
-            .Err(code) => status_int(code),
+            .Err(code) => open_status(code),
         }
     }
 }
@@ -2308,11 +2352,12 @@ pub fn zdb_close(handle: Option<std.ffi.MutPtr<u8>>) {
         .Some(p) => p,
         .None => return,
     }
-    let st = retire_handle(h.raw()) ?? { return }
+    let st = (provide { std.sys.Clock.Live } { retire_handle(h.raw()) }) ?? { return }
     let ZdbEngineState { io, inner } = move st
     // In-flight requests hold their own engine and I/O references. The
     // final release closes the LSM and relinquishes the directory lease.
-    provide { std.sys.SystemFs, zdb_core_posix.posix_io.PosixStorageLayer(move io) } {
+    provide { std.sys.SystemFs, zdb_core_posix.posix_io.PosixStorageLayer(move io), zdb_core_posix.checksum.Intrinsics,
+        zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums } {
         release_engine(move inner)
     }
 }
@@ -2360,7 +2405,8 @@ pub fn zdb_mutate_auth(
             }
         }
         let outcome = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             execute_mutate_with_auth(h.raw(), req_vec.view_of(), auth_opt)
@@ -2427,7 +2473,8 @@ pub fn zdb_query_auth(
             }
         }
         let outcome = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             execute_query_with_auth(h.raw(), req_vec.view_of(), auth_opt)
@@ -2494,7 +2541,8 @@ pub fn zdb_explain_auth(
             }
         }
         let outcome = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             execute_explain_with_auth(h.raw(), req_vec.view_of(), auth_opt)
@@ -2547,7 +2595,8 @@ pub fn zdb_get(
         let path_str = match (try { path_cstr.to_str()? }) {
             .Ok(s) => s,
             .Err(_) => {
-                provide { zdb_core_posix.posix_io.PosixStorageLayer(move psh) } {}
+                provide { zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+                    zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums } {}
                 return status_int(.InvalidPath)
             }
         }
@@ -2561,7 +2610,8 @@ pub fn zdb_get(
             }
         }
         let res = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             execute_get(h.raw(), path_str, auth_opt)
@@ -2596,7 +2646,8 @@ pub fn zdb_register_index(
         }
         let def_vec = read_ptr_bytes(def_ptr, def_len.to_u64())
         provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             status_int(register_index(h.raw(), def_vec.view_of()))
@@ -2636,7 +2687,8 @@ pub fn zdb_register_policy(
             .None => return status_int(.InvalidArgument),
         }
         provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             status_int(register_policy(h.raw(), pat_str, rules_str))
@@ -2677,12 +2729,14 @@ pub fn zdb_pull_changes(
         let pid_str = match (try { pid_cstr.to_str()? }) {
             .Ok(s) => s,
             .Err(_) => {
-                provide { zdb_core_posix.posix_io.PosixStorageLayer(move psh) } {}
+                provide { zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+                    zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums } {}
                 return status_int(.InvalidArgument)
             }
         }
         let outcome = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             pull_changes(h.raw(), pid_str, after_rev)
@@ -2716,7 +2770,8 @@ pub fn zdb_stats_json(
             .None => return status_int(.InvalidArgument),
         }
         let res: Result<str, zdb_core.model.record.ErrorCode> = provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
             try { stats_json(h.raw())? }

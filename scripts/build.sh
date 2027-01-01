@@ -87,10 +87,28 @@ fi
 if [[ "$selection" == all || "$selection" == bindings ]]; then
     mkdir -p build/lib build/include
     cp ffi/include/zdb.h build/include/zdb.h
-    blood build zdb_cabi --release --emit staticlib -o build/lib/libzdb.a
-    blood build zdb_cabi --release --emit cdylib -o "build/lib/libzdb.$extension"
+    # Library exports have no executable entry at which to select a layer.
+    # Specialize the two bindings together in a private build workspace.
+    case "$entry" in
+        arm_crc.main) provider=ArmCrc; expected=1 ;;
+        sse42.main) provider=Sse42; expected=2 ;;
+        main) provider=Portable; expected=0 ;;
+    esac
+    stage=$(mktemp -d "$PWD/build/bindings.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    cp -R core core_posix ffi "$stage/"
+    echo 'Workspace { members: ["core", "core_posix", "ffi/c_abi", "ffi/napi", "ffi/wasm"] }' > "$stage/workspace.blood"
+    sed "s/checksum[.]Portable/checksum.$provider/g" ffi/c_abi/provider.blood > "$stage/ffi/c_abi/provider.blood"
+    output=$PWD/build/lib
+    (
+        cd "$stage"
+        blood build zdb_cabi --release --emit staticlib -o "$output/libzdb.a"
+        blood build zdb_cabi --release --emit cdylib -o "$output/libzdb.$extension"
+        blood build zdb_napi --release --emit staticlib -o "$output/libzdb_napi.a"
+    )
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Ibuild/include tests/embedded.c build/lib/libzdb.a -lpthread -lm -ldl -o "$stage/check"
+    "$stage/check" "$expected" "$stage/database"
     env -u BLOOD_CPU blood build zdb_wasm --target wasm32-unknown-unknown --emit cdylib --opt s -o build/bin/zdb_wasm.wasm
-    blood build zdb_napi --release --emit staticlib -o build/lib/libzdb_napi.a
     case "$os" in
         Darwin)
             "${CC:-cc}" -shared -Wl,-undefined,dynamic_lookup -Wl,-all_load build/lib/libzdb_napi.a -o build/lib/zdb_napi.node

@@ -203,6 +203,28 @@ test "C-ABI ABI layout, version, null/invalid-handle safety, value_compare, and 
     }
 }
 
+test "C-ABI distinguishes directory ownership, cutover markers and corrupt log statuses" {
+    provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.mem.Arena } {
+        let tmp = std.r#test.TempDir.with_prefix("hemefox_cabi_owner_")?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/engine"
+        let out = alloc_handle_slot()
+        defer free_handle_slot(out)
+        let dir = std.ffi.CStr.from_str(path)?
+        assert zdb_crc32c_provider() >= 0i32
+        assert zdb_open(.Some(dir), .None, .Some(out)) == 0i32
+        let owner = out.read()
+        assert zdb_open(.Some(dir), .None, .Some(out)) == 256i32
+        assert out.read().is_null()
+        zdb_close(.Some(owner))
+        std.sys.Fs.create_dir("${path}.restore_prev.1")?
+        assert zdb_open(.Some(dir), .None, .Some(out)) == 257i32
+        assert out.read().is_null()
+        assert open_status(open_error(.Wal(.CorruptWal))) == 258i32
+        assert open_status(open_error(.Io(.InputOutput))) == 255i32
+    }
+}
+
 test "C-ABI zdb_open config JSON, auth enforcement, DoS guard, index, stats, and pull_changes" {
     provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.mem.Arena } {
         let tmp = std.r#test.TempDir.with_prefix("zdb_cabi_cfg_")?

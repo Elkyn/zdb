@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 /**
- * Canonical ZDB status codes matching `core/model/record.zig` ErrorCode.
+ * Hemefox embedded status codes. Values 0 through 255 use the wire codes.
  */
 typedef enum ZdbStatus {
     ZDB_STATUS_OK = 0,
@@ -39,7 +39,10 @@ typedef enum ZdbStatus {
     ZDB_STATUS_PARTITION_MOVED = 23,
     ZDB_STATUS_PARTITION_SPLIT = 24,
     ZDB_STATUS_OUTCOME_UNKNOWN = 25,
-    ZDB_STATUS_INTERNAL_ERROR = 255
+    ZDB_STATUS_INTERNAL_ERROR = 255,
+    ZDB_STATUS_DIRECTORY_BUSY = 256,
+    ZDB_STATUS_INTERRUPTED_RESTORE = 257,
+    ZDB_STATUS_CORRUPT_WAL = 258
 } ZdbStatus;
 
 /**
@@ -59,11 +62,16 @@ typedef struct ZdbHandle ZdbHandle;
 /** Returns the C-ABI version number (currently 1). */
 uint32_t zdb_abi_version(void);
 
+/** Run a checksum self-test. Returns -1 on failure, 0 for portable, 1 for ARM CRC32C or 2 for SSE4.2. */
+int32_t zdb_crc32c_provider(void);
+
 /** Releases an arena-backed buffer returned by any ZDB C-ABI function. */
 void zdb_buffer_free(ZdbBuffer* buf);
 
 /**
- * Opens an embedded ZDB database at `data_dir`.
+ * Opens an embedded Hemefox database at `data_dir`. On failure a valid
+ * output slot receives NULL. Only DIRECTORY_BUSY suggests retrying.
+ * INTERRUPTED_RESTORE and CORRUPT_WAL require operator recovery.
  * `config_json_or_null` may be NULL or a UTF-8 JSON object string supporting:
  *   { "allow_anonymous": true, "sync_wal": true,
  *     "max_payload_bytes": 262144, "jwt_hs256_secret": "...",

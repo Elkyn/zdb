@@ -140,6 +140,8 @@ pub struct MetricsSnapshot {
     pub bg_flushes_completed: u64 = 0u64,
     pub bg_compactions_completed: u64 = 0u64,
     pub archive_errors_total: u64 = 0u64,
+    pub archive_segment_bytes_uploaded_total: u64 = 0u64,
+    pub archive_new_bytes_published_total: u64 = 0u64,
     pub archive_delete_errors_total: u64 = 0u64,
 }
 
@@ -158,6 +160,8 @@ priv struct MetricsAtomics {
     engine_fulltext_catchup_errors: std.sync.Atomic<u64>,
     realtime_delivery_errors_total: std.sync.Atomic<u64>,
     archive_errors_total: std.sync.Atomic<u64>,
+    archive_segment_bytes_uploaded_total: std.sync.Atomic<u64>,
+    archive_new_bytes_published_total: std.sync.Atomic<u64>,
     archive_delete_errors_total: std.sync.Atomic<u64>,
     total_records_scanned: std.sync.Atomic<u64>,
     total_query_results: std.sync.Atomic<u64>,
@@ -205,6 +209,8 @@ priv fn MetricsAtomics.new() -> MetricsAtomics {
         engine_fulltext_catchup_errors: std.sync.Atomic.new(0u64),
         realtime_delivery_errors_total: std.sync.Atomic.new(0u64),
         archive_errors_total: std.sync.Atomic.new(0u64),
+        archive_segment_bytes_uploaded_total: std.sync.Atomic.new(0u64),
+        archive_new_bytes_published_total: std.sync.Atomic.new(0u64),
         archive_delete_errors_total: std.sync.Atomic.new(0u64),
         total_records_scanned: std.sync.Atomic.new(0u64),
         total_query_results: std.sync.Atomic.new(0u64),
@@ -349,6 +355,18 @@ pub fn MetricsRegistry.record_archive_error(r: MetricsRegistry) {
 pub fn MetricsRegistry.set_archive_errors_total(r: MetricsRegistry, count: u64) {
     std.sync.Shared.with(r.atomics) { a =>
         a.archive_errors_total.store(count, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.set_archive_segment_bytes_uploaded_total(r: MetricsRegistry, count: u64) {
+    std.sync.Shared.with(r.atomics) { a =>
+        a.archive_segment_bytes_uploaded_total.store(count, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.set_archive_new_bytes_published_total(r: MetricsRegistry, count: u64) {
+    std.sync.Shared.with(r.atomics) { a =>
+        a.archive_new_bytes_published_total.store(count, .Relaxed)
     }
 }
 
@@ -533,6 +551,8 @@ pub fn MetricsRegistry.snapshot(r: MetricsRegistry) -> MetricsSnapshot {
             bg_flushes_completed: bg_flushes_completed,
             bg_compactions_completed: bg_compactions_completed,
             archive_errors_total: a.archive_errors_total.load(.Relaxed),
+            archive_segment_bytes_uploaded_total: a.archive_segment_bytes_uploaded_total.load(.Relaxed),
+            archive_new_bytes_published_total: a.archive_new_bytes_published_total.load(.Relaxed),
             archive_delete_errors_total: a.archive_delete_errors_total.load(.Relaxed),
         }
     }
@@ -621,6 +641,10 @@ pub fn MetricsRegistry.render_prometheus(r: MetricsRegistry) -> str {
     out.push_u64(s.bg_compactions_completed)
     out.push_str("\n# TYPE archive_errors_total counter\narchive_errors_total ")
     out.push_u64(s.archive_errors_total)
+    out.push_str("\n# TYPE archive_segment_bytes_uploaded_total counter\narchive_segment_bytes_uploaded_total ")
+    out.push_u64(s.archive_segment_bytes_uploaded_total)
+    out.push_str("\n# TYPE archive_new_bytes_published_total counter\narchive_new_bytes_published_total ")
+    out.push_u64(s.archive_new_bytes_published_total)
     out.push_str("\n# TYPE archive_delete_errors_total counter\narchive_delete_errors_total ")
     out.push_u64(s.archive_delete_errors_total)
     out.push_byte('\n')
@@ -710,6 +734,10 @@ pub fn MetricsRegistry.render_json(r: MetricsRegistry) -> str {
     out.push_u64(s.bg_compactions_completed)
     out.push_str(",\"archive_errors_total\":")
     out.push_u64(s.archive_errors_total)
+    out.push_str(",\"archive_segment_bytes_uploaded_total\":")
+    out.push_u64(s.archive_segment_bytes_uploaded_total)
+    out.push_str(",\"archive_new_bytes_published_total\":")
+    out.push_u64(s.archive_new_bytes_published_total)
     out.push_str(",\"archive_delete_errors_total\":")
     out.push_u64(s.archive_delete_errors_total)
     out.push_byte('}')
@@ -749,6 +777,8 @@ test "MetricsRegistry records query latency and backup success/failure counters"
     assert prom.contains("zdb_fulltext_catchup_errors_total 4")
     assert prom.contains("query_latency_p99")
     assert prom.contains("archive_errors_total 0")
+    assert prom.contains("archive_segment_bytes_uploaded_total 0")
+    assert prom.contains("archive_new_bytes_published_total 0")
     assert prom.contains("archive_delete_errors_total 0")
     assert prom.contains("block_cache_hits 0")
     assert prom.contains("wal_prune_errors_total 0")
@@ -756,9 +786,13 @@ test "MetricsRegistry records query latency and backup success/failure counters"
 
     reg.record_archive_error()
     reg.set_archive_errors_total(7u64)
+    reg.set_archive_segment_bytes_uploaded_total(7u64)
+    reg.set_archive_new_bytes_published_total(7u64)
     reg.set_archive_delete_errors_total(7u64)
     let json2 = reg.render_json()
     assert json2.contains("\"archive_errors_total\":7")
+    assert json2.contains("\"archive_segment_bytes_uploaded_total\":7")
+    assert json2.contains("\"archive_new_bytes_published_total\":7")
     assert json2.contains("\"archive_delete_errors_total\":7")
     assert json2.contains("\"group_commit_batches\":0")
     assert json2.contains("\"bg_flushes_completed\":0")

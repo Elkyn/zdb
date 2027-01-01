@@ -103,6 +103,8 @@ build/bin/hemefox --data-dir=/var/lib/hemefox \
 
 An explicit archive endpoint enables continuous WAL uploads. `--backup-interval-sec` schedules checkpoints. Its default of zero disables periodic checkpoints. A local archive beneath the data directory shares the same disk failure risk. An administrator can also request a checkpoint with `POST /admin/backup` and a JSON body such as `{"backup_id":"nightly-20270101"}`.
 
+Use a new checkpoint name on each attempt. Reserve a separate bucket or namespace per database and require conditional PUT support on HTTP backends. A partial upload can reserve its name without publishing a backup. Check for `backup_meta.bin` and perform a test restore before counting a checkpoint as usable. See [backup publication and upload volume](STORAGE.md#backup-names-and-publication) for the storage requirements, monitoring counters and `--archive-min-bytes` setting.
+
 Restore to an unused path. Select the archive node that produced the checkpoint if it differs from the default. Use `--target-seq` for an inclusive sequence bound, `--target-time` for a UTC observation time, or `--replay-wal` for the available log. Omit all three for the checkpoint alone.
 
 ```sh

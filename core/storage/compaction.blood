@@ -703,7 +703,12 @@ priv fn finalize_stream_builder(
             owner,
         )?
     } catch {
-        e => fail wrap_sst(e)
+        e => {
+            // No manifest or cleanup list references this finished table yet.
+            // A failed removal remains eligible for the startup orphan sweep.
+            let _ = try { zdb_core.io.storage_io.StorageIo.remove(sst_path)? }
+            fail wrap_sst(e)
+        }
     }
     std.Vec.push_linear(mut new_readers, move reader)
     new_metas.push(zdb_core.storage.manifest.SstableMeta {

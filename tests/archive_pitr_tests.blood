@@ -430,6 +430,10 @@ test "archive: POST /admin/backup streams from pinned checkpoint with source_nod
                             .Some(s) => s.clone(),
                             .None => { assert false; "" }
                         }
+                        let again = zdb_tests.support.http_helpers.send_http_json_with_host(
+                            addr, "POST", "/admin/backup", host, "", "{\"backup_id\":\"${backup_id_res}\"}")?
+                        assert again.status == 409u16
+                        assert again.body_str().contains("backup_exists")
                     }
                 }
 

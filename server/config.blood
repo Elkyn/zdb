@@ -107,6 +107,7 @@ pub struct ServerConfig {
     pub raft_groups: u32 = 1u32,
     pub raft_enabled: bool = false,
     pub raft_enabled_explicit: bool = false,
+    pub archive_min_bytes: u64 = 0u64,
     pub backup_interval_sec: u64 = 0u64,
     pub gc_interval_sec: u64 = 0u64,
     pub gc_retention_sec: u64 = 86400u64,
@@ -450,6 +451,9 @@ priv fn apply_env(
         let g = parse_u32_checked(v, .Env, "HEMEFOX_RAFT_GROUPS", mut diag)?
         cfg.raft_groups = if g == 0u32 { 1u32 } else { g }
     }
+    if env_get(env, "HEMEFOX_ARCHIVE_MIN_BYTES") is .Some(v) {
+        cfg.archive_min_bytes = parse_u64_checked(v, .Env, "HEMEFOX_ARCHIVE_MIN_BYTES", mut diag)?
+    }
     if env_get(env, "HEMEFOX_BACKUP_INTERVAL_SEC") is .Some(v) {
         cfg.backup_interval_sec = parse_u64_checked(v, .Env, "HEMEFOX_BACKUP_INTERVAL_SEC", mut diag)?
     }
@@ -677,6 +681,8 @@ priv fn apply_args(
         } else if key_owned == "raft-groups" {
             let g = parse_u32_checked(val, .Flag, "--raft-groups", mut diag)?
             cfg.raft_groups = if g == 0u32 { 1u32 } else { g }
+        } else if key_owned == "archive-min-bytes" {
+            cfg.archive_min_bytes = parse_u64_checked(val, .Flag, "--archive-min-bytes", mut diag)?
         } else if key_owned == "backup-interval-sec" {
             cfg.backup_interval_sec = parse_u64_checked(val, .Flag, "--backup-interval-sec", mut diag)?
         } else if key_owned == "gc-interval-sec" {
@@ -819,6 +825,7 @@ priv fn is_known_value_flag(key: str) -> bool {
     key == "raft-secret-prev-file" ||
     key == "ws-auth-deadline-ms" ||
     key == "raft-groups" ||
+    key == "archive-min-bytes" ||
     key == "backup-interval-sec" ||
     key == "gc-interval-sec" ||
     key == "gc-retention-sec" ||
@@ -1249,10 +1256,15 @@ test "ServerConfig uses Hemefox settings before aliases and flags before environ
         env.insert("HEMEFOX_HTTP_ADDR", "127.0.0.1:8300")
         env.insert("ZDB_HTTP_ADDR", "127.0.0.1:8400")
         env.insert("HEMEFOX_ARCHIVE_REGION", "eu-central-1")
+        env.insert("HEMEFOX_ARCHIVE_MIN_BYTES", "8192")
         env.insert("AWS_REGION", "other")
         let cfg = ServerConfig.parse_slice(["--listen=127.0.0.1:8000"], .Some(env))?
         assert cfg.data_dir == "primary" && cfg.listen == "127.0.0.1:8000"
         assert cfg.archive_region == "eu-central-1"
+        assert cfg.archive_min_bytes == 8192u64
+        let cli_env: Map<str, str> = Map.new()
+        cli_env.insert("HEMEFOX_ARCHIVE_MIN_BYTES", "8192")
+        assert ServerConfig.parse_slice(["--archive-min-bytes=512"], .Some(cli_env))?.archive_min_bytes == 512u64
         let bad: Map<str, str> = Map.new()
         bad.insert("HEMEFOX_DEV", "oops")
         bad.insert("ZDB_DEV", "true")

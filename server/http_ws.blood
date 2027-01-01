@@ -1192,6 +1192,7 @@ pub fn clone_server_config(c: zdb_server.config.ServerConfig) -> zdb_server.conf
         raft_groups: c.raft_groups,
         raft_enabled: c.raft_enabled,
         raft_enabled_explicit: c.raft_enabled_explicit,
+        archive_min_bytes: c.archive_min_bytes,
         backup_interval_sec: c.backup_interval_sec,
         gc_interval_sec: c.gc_interval_sec,
         gc_retention_sec: c.gc_retention_sec,

@@ -118,6 +118,7 @@ priv fn ensure_dir_chain_nofollow(
     for seg in rel_dir_path.split("/") {
         let seg_str = seg.clone()
         if !is_safe_path_segment(seg_str) { fail .InvalidPath }
+        let parent = cur.clone()
         cur = join_path(cur, seg_str)
         let st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(cur)? }
         match st_res {
@@ -134,6 +135,9 @@ priv fn ensure_dir_chain_nofollow(
                     let mk_res: Result<(), std.sys.IoError> = try { std.sys.Fs.create_dir(cur)? }
                     if mk_res is .Err(mk_e) && mk_e.kind != .Exists {
                         fail map_fs_err(mk_e)
+                    }
+                    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))? } catch {
+                        e => fail map_fs_err(e)
                     }
                     let st2 = try { std.sys.Fs.lstat(cur)? } catch { e2 => fail map_fs_err(e2) }
                     match st2.kind {
@@ -221,6 +225,7 @@ priv fn write_file_atomic_nofollow(
     base_dir: str,
     rel_path: str,
     data: [u8],
+    create_only: bool = false,
 ) needs { std.sys.Fs } fails { ObjectStoreError } {
     let (parent_full, leaf) = resolve_parent_nofollow(base_dir, rel_path, true)?
     let target = join_path(parent_full, leaf)
@@ -231,7 +236,7 @@ priv fn write_file_atomic_nofollow(
         .Ok(st) => match st.kind {
             .Symlink => fail .SymlinkNotAllowed,
             .Dir => fail .IsDir,
-            .File => {}
+            .File => { if create_only { fail .PathAlreadyExists } }
             _ => fail .SymlinkNotAllowed,
         },
         .Err(e) => {
@@ -239,13 +244,15 @@ priv fn write_file_atomic_nofollow(
         }
     }
 
-    let tmp_path = "${target}.tmp"
+    // A conditional writer must never retire another writer's temporary file.
+    let tmp_path = if create_only { "${target}.new.tmp" } else { "${target}.tmp" }
     let tmp_st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(tmp_path)? }
     match tmp_st_res {
         .Ok(st) => match st.kind {
             .Symlink => fail .SymlinkNotAllowed,
             .Dir => fail .IsDir,
             .File => {
+                if create_only { fail .PathAlreadyExists }
                 let rm_res: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(tmp_path)? }
                 if rm_res is .Err(re) && re.kind != .NotFound {
                     fail map_fs_err(re)
@@ -291,13 +298,26 @@ priv fn write_file_atomic_nofollow(
     }
     std.sys.Fs.close_quiet(move fd)
 
-    try { std.sys.Fs.rename(tmp_path, target)? } catch {
-        e => {
-            let _ = try { std.sys.Fs.remove(tmp_path)? }
-            fail map_fs_err(e)
+    if create_only {
+        // A hard link publishes all bytes at once and fails if a competing
+        // process already installed this name. Renaming would replace it.
+        let linked = try {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(tmp_path), std.path.OsPath.from_str(target))?
+        }
+        let removed = try { std.sys.Fs.remove(tmp_path)? }
+        if linked is .Err(e) { fail map_fs_err(e) }
+        if removed is .Err(e) { fail map_fs_err(e) }
+    } else {
+        try { std.sys.Fs.rename(tmp_path, target)? } catch {
+            e => {
+                let _ = try { std.sys.Fs.remove(tmp_path)? }
+                fail map_fs_err(e)
+            }
         }
     }
-    let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_full))? }
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_full))? } catch {
+        e => fail map_fs_err(e)
+    }
 }
 
 pub fn read_file_all_bounded_nofollow(
@@ -498,6 +518,7 @@ priv struct ServerParsedReq {
     path: str,
     query: str,
     content_length: u64,
+    create_only: bool,
 }
 
 priv fn parse_server_http_req(head: str) -> ServerParsedReq fails { ObjectStoreError } {
@@ -507,6 +528,7 @@ priv fn parse_server_http_req(head: str) -> ServerParsedReq fails { ObjectStoreE
     let path = ""
     let query = ""
     let content_length: u64 = 0u64
+    let create_only = false
 
     for line in lines {
         if line_idx == 0u64 {
@@ -533,12 +555,16 @@ priv fn parse_server_http_req(head: str) -> ServerParsedReq fails { ObjectStoreE
         if std.bytes.find_byte_opt(line, ':') is .Some(colon) {
             let k = line[0u64..colon].trim()
             let v = line[(colon + 1u64)..line.len()].trim()
+            if std.text.eq_ignore_ascii_case(k, "if-none-match") {
+                if create_only || v != "*" { fail .HttpError }
+                create_only = true
+            }
             if std.text.eq_ignore_ascii_case(k, "content-length") {
                 content_length = try { std.text.parse_u64(v)? } catch { _ => fail ObjectStoreError.HttpError }
             }
         }
     }
-    ServerParsedReq { method, path, query, content_length }
+    ServerParsedReq { method, path, query, content_length, create_only }
 }
 
 priv fn write_server_http_resp(
@@ -555,6 +581,7 @@ priv fn write_server_http_resp(
         400u16 => "Bad Request",
         404u16 => "Not Found",
         405u16 => "Method Not Allowed",
+        412u16 => "Precondition Failed",
         413u16 => "Payload Too Large",
         431u16 => "Request Header Fields Too Large",
         _ => "Internal Server Error",
@@ -812,7 +839,11 @@ priv fn handle_server_conn(
 
     if req.method == "PUT" {
         let put_res: Result<(), ObjectStoreError> = std.sync.Shared.with_mutex(dir_lock) { _ =>
-            try { write_file_atomic_nofollow(root_path, rel_path, body)? }
+            try { write_file_atomic_nofollow(root_path, rel_path, body, req.create_only)? }
+        }
+        if put_res is .Err(.PathAlreadyExists) && req.create_only {
+            write_server_http_resp(stream, 412u16, "text/plain", "PreconditionFailed", .None, false)
+            return
         }
         if put_res is .Err(_) {
             write_server_http_resp(stream, 500u16, "text/plain", "Put Failed", .None, false)
@@ -1179,17 +1210,35 @@ pub fn ObjectStoreClient.put_object(
     key: str,
     data: [u8],
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
+    c.store_object(key, data, false)?
+}
+
+pub fn ObjectStoreClient.create_object(
+    c: ObjectStoreClient,
+    key: str,
+    data: [u8],
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
+    c.store_object(key, data, true)?
+}
+
+priv fn ObjectStoreClient.store_object(
+    c: ObjectStoreClient,
+    key: str,
+    data: [u8],
+    create_only: bool,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
     if !is_safe_relative_path(key) { fail .InvalidPath }
     match c.mode {
         .Http { bucket, .. } => {
             let path = "/${bucket}/${key}"
-            let meta = c.execute_http_discard("PUT", path, .None, data)?
-            if meta.status >= 400u16 { fail .HttpError }
+            let meta = c.execute_http_discard("PUT", path, .None, data, create_only)?
+            if create_only && (meta.status == 412u16 || meta.status == 409u16) { fail .PathAlreadyExists }
+            if meta.status < 200u16 || meta.status >= 300u16 { fail .HttpError }
         }
         .LocalDir { root_path, bucket } => {
             try { std.sys.Fs.make_dir_all(root_path)? } catch { e => fail map_fs_err(e) }
             let bdir = ensure_dir_chain_nofollow(root_path, bucket, true)?
-            write_file_atomic_nofollow(bdir, key, data)?
+            write_file_atomic_nofollow(bdir, key, data, create_only)?
         }
     }
 }
@@ -1573,6 +1622,7 @@ priv fn ObjectStoreClient.build_http_req(
     path: str,
     query: Option<str>,
     req_body: [u8],
+    create_only: bool = false,
 ) -> std.bytes.Bytes needs { std.sys.Clock } {
     let (is_https, host, port) = match c.mode {
         .Http { scheme, host, port, .. } => (scheme == .Https, host.clone(), port),
@@ -1594,6 +1644,7 @@ priv fn ObjectStoreClient.build_http_req(
             path,
             query ?? "",
             req_body,
+            create_only,
         )
         req.push_str("Host: ${signed.host}\r\n")
         req.push_str("Authorization: ${signed.authorization}\r\n")
@@ -1608,6 +1659,7 @@ priv fn ObjectStoreClient.build_http_req(
             req.push_str("Authorization: ${auth}\r\n")
         }
     }
+    if create_only { req.push_str("If-None-Match: *\r\n") }
     req.push_str("Accept-Encoding: identity\r\nConnection: close\r\n")
     if req_body.len > 0u64 || method == "PUT" {
         req.push_str("Content-Length: ${req_body.len}\r\n")
@@ -1633,8 +1685,9 @@ priv fn ObjectStoreClient.execute_http_discard(
     path: str,
     query: Option<str>,
     req_body: [u8],
+    create_only: bool = false,
 ) -> HttpMeta needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
-    let (meta, _, _) = c.execute_http_core(method, path, query, req_body, .Discard, c.max_body_bytes)?
+    let (meta, _, _) = c.execute_http_core(method, path, query, req_body, .Discard, c.max_body_bytes, create_only)?
     meta
 }
 
@@ -1671,6 +1724,7 @@ priv fn ObjectStoreClient.execute_http_core(
     req_body: [u8],
     sink: ClientSink,
     max_body_override: u64,
+    create_only: bool = false,
 ) -> (HttpMeta, Vec<u8>, StreamDownloadResult) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { ObjectStoreError } {
     let (scheme, host, port) = match c.mode {
         .Http { scheme, host, port, .. } => (scheme, host.clone(), port),
@@ -1696,7 +1750,7 @@ priv fn ObjectStoreClient.execute_http_core(
         e => fail map_net_to_store_err(e)
     }
 
-    let req = c.build_http_req(method, path, query, req_body)
+    let req = c.build_http_req(method, path, query, req_body, create_only)
     if scheme == .Https {
         execute_https_tls_core(move fd, host, method, req, sink, c.max_header_bytes, effective_max_body, deadline_ns)?
     } else {
@@ -2746,7 +2800,8 @@ test "ensure_bucket does NOT fall back to PUT on 401/403/500 and only creates bu
             let client = ObjectStoreClient.init_http(endpoint, "f25-bucket")?
             client.ensure_bucket()?
             client.ensure_bucket()?
-            client.put_object("ok.txt", "hello")?
+            client.create_object("ok.txt", "hello")?
+            assert (try { client.create_object("ok.txt", "changed")? }) is .Err(.PathAlreadyExists)
             let got = client.get_object("ok.txt")?
             assert std.bytes.eq(got.view_of(), "hello")
         }
@@ -2882,6 +2937,15 @@ test "local_dir archive containment rejects planted .tmp symlinks, target symlin
         let client = ObjectStoreClient.init_local_dir(archive_root, "zdb-bkt")
         client.ensure_bucket()?
         let bkt_path = "${archive_root}/zdb-bkt"
+        client.create_object("committed", "one")?
+        assert (try { client.create_object("committed", "two")? }) is .Err(.PathAlreadyExists)
+        assert std.bytes.eq(client.get_object("committed")?.view_of(), "one")
+        std.sys.Fs.write_atomic("${bkt_path}/busy.new.tmp", "pending")?
+        assert (try { client.create_object("busy", "lost")? }) is .Err(.PathAlreadyExists)
+        assert std.bytes.eq(client.get_object("busy.new.tmp")?.view_of(), "pending")
+        assert client.head_object("busy")? is .None
+        client.delete_object("busy.new.tmp")?
+        client.delete_object("committed")?
 
         // 1. Plant a symlink at `<key>.tmp` pointing to external sentinel -> put_object MUST fail closed!
         std.sys.Fs.symlink(sentinel, "${bkt_path}/victim.bin.tmp")?
