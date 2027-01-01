@@ -75,3 +75,22 @@ Report median throughput from repeated runs alongside latency percentiles and op
 From a clean checkout, run `node bench/compare/build_release.mjs`. It archives the current commit, builds both release executables in a fresh directory and puts them in `build/bin`. Keep `measured-build.json` beside them. Build output goes under `build/`, which Git ignores. Redirect new measurements there too.
 
 The record contains the commit and tree IDs, SHA-256 digests of the archive, inputs and executables, Blood version, CPU setting, build command, times and checksum test output. The input digest includes the workspace manifest and lock file, build script, Blood sources, TypeScript client sources and comparison drivers. The WAL, gateway and partition verifiers check the recorded build against the report, including the executable hash and timing order. This checks internal consistency. Independent reproduction still requires the source commit and compiler. A locally supplied executable with no matching build record is suitable for diagnosis only.
+
+## Indexed writes as partition count grows
+
+The [raw results](../bench/results/index-partitions.json) measure one authenticated Node.js v26.13.0 client updating the same row over loopback HTTP on a single server. Each 171-byte JSON request changes the text and a 16-dimensional embedding. Hemefox verifies an HS256 token, enforces an owner policy and maintains full-text and cosine vector indexes. The client measures from the start of the HTTP call through response decoding. Server and client share an Apple M5 Max with 48 GiB RAM, Darwin 25.4.0 arm64 and an internal 2 TB APFS SSD. Each write waits for the WAL barrier using the default macOS mode.
+
+| Partitions | Writes | Partition visits | p50 ms | p95 ms | p99 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 512 | 512 | 4.145 | 5.062 | 5.390 |
+| 32 | 512 | 512 | 4.119 | 4.934 | 5.124 |
+| 256 | 512 | 512 | 4.143 | 4.929 | 5.793 |
+| 1,024 | 512 | 512 | 4.072 | 4.999 | 5.817 |
+
+Each trial starts a fresh server, seeds one row per partition, checks a denied write and warms the active row with 32 updates. The driver runs 256 sequential updates at each partition count in ascending order and repeats in descending order. Percentiles use the nearest rank across both runs. Each timed update visited one partition for search maintenance. Replaying the last receipt added no visits. Both search error counters stayed at zero. The other partitions were idle. These measurements exclude TLS, concurrent writers, cold starts and index creation.
+
+```sh
+node bench/compare/build_release.mjs
+node bench/compare/run_index_partitions.mjs > build/partitions.json
+node bench/compare/run_index_partitions.mjs --verify build/partitions.json
+```
