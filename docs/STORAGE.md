@@ -139,10 +139,10 @@ The [raw samples](../bench/results/wal-rollover.json) come from one Apple M5 Max
 
 | Segment | Value | Watermark | Appends | Rotations | Ordinary p50 / p95 / p99 (ms) | Rotating p50 / p95 / p99 (ms) |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| 64 KiB | 16 KiB | Inline | 616 | 204 | 3.93 / 4.20 / 4.30 | 19.93 / 21.32 / 25.00 |
-| 64 KiB | 16 KiB | Separate | 616 | 204 | 7.04 / 8.08 / 8.16 | 23.94 / 25.01 / 28.70 |
-| 16 MiB | 256 KiB | Inline | 6,556 | 104 | 3.94 / 4.24 / 4.47 | 28.05 / 30.95 / 33.84 |
-| 16 MiB | 256 KiB | Separate | 6,556 | 104 | 7.96 / 8.09 / 8.60 | 33.15 / 37.03 / 38.30 |
+| 64 KiB | 16 KiB | Inline | 616 | 204 | 3.95 / 4.27 / 4.89 | 20.09 / 25.17 / 27.02 |
+| 64 KiB | 16 KiB | Separate | 616 | 204 | 7.02 / 8.04 / 8.09 | 24.00 / 25.06 / 25.96 |
+| 16 MiB | 256 KiB | Inline | 6,556 | 104 | 3.91 / 4.25 / 4.52 | 28.97 / 32.02 / 34.87 |
+| 16 MiB | 256 KiB | Separate | 6,556 | 104 | 7.98 / 8.09 / 8.93 | 32.89 / 34.95 / 37.94 |
 
 Rollover includes sealing the previous file, preparing and syncing the next segment, publishing its marker and committing the incoming frame. Tail percentiles come from a single host and can vary with other disk activity. These timings exclude document processing, network requests and replication.
 
