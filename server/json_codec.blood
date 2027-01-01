@@ -1,0 +1,595 @@
+namespace zdb_server.json_codec
+
+pub const js_max_safe_int: i64 = 9007199254740991
+
+@derive(Copy, Eq, Show)
+pub enum JsonCodecError {
+    InvalidArgument,
+}
+
+pub fn write_json_string(mut out: std.bytes.Bytes, s: str) {
+    let v: Vec<u8> = Vec.with_capacity(s.len() + 2u64)
+    zdb_core.codec.wire_payloads.append_json_string(mut v, s)
+    out.push_bytes(v.view_of())
+}
+
+pub fn build_schema_match_pattern(collection_pattern: str) -> str {
+    if collection_pattern.len() == 0u64 {
+        return collection_pattern.clone()
+    }
+    let body = if collection_pattern.byte(0u64) == '/' {
+        collection_pattern[1u64..collection_pattern.len()].clone()
+    } else {
+        collection_pattern.clone()
+    }
+    let seg_count: u64 = 0u64
+    let last_seg: str = ""
+    for seg in body.split("/") {
+        if seg.len() > 0u64 {
+            seg_count = seg_count + 1u64
+            last_seg = seg.clone()
+        }
+    }
+    if seg_count > 0u64 && (seg_count % 2u64 == 1u64) && !last_seg.starts_with("$$") {
+        let out = std.bytes.Bytes.with_capacity(collection_pattern.len() + 4u64)
+        out.push_str(collection_pattern)
+        out.push_str("/$$id")
+        return out.into_str_lossy()
+    }
+    collection_pattern.clone()
+}
+
+priv fn push_i64_str(mut out: std.bytes.Bytes, v: i64) {
+    if v >= 0 {
+        out.push_u64(v.to_u64())
+    } else if v == std.i64.MIN {
+        out.push_str("-9223372036854775808")
+    } else {
+        out.push_byte('-')
+        out.push_u64((-v).to_u64())
+    }
+}
+
+priv fn push_f64_json(mut out: std.bytes.Bytes, f: f64) {
+    let encoded = std.json.Value.from_f64(f).encode()
+    out.push_str(encoded)
+}
+
+pub fn write_model_value_json(mut out: std.bytes.Bytes, val: zdb_core.model.value.Value) {
+    match val {
+        .Absent | .Null => out.push_str("null"),
+        .Boolean(b) => out.push_str(if b { "true" } else { "false" }),
+        .Int64(i) => {
+            if i > js_max_safe_int || i < -js_max_safe_int {
+                out.push_str("{\"$$i64\":\"")
+                push_i64_str(mut out, i)
+                out.push_str("\"}")
+            } else {
+                push_i64_str(mut out, i)
+            }
+        }
+        .Float64(f) => {
+            if f.is_nan() {
+                out.push_str("{\"$$f64\":\"NaN\"}")
+            } else if f.is_infinite() {
+                if f < 0.0 {
+                    out.push_str("{\"$$f64\":\"-Infinity\"}")
+                } else {
+                    out.push_str("{\"$$f64\":\"Infinity\"}")
+                }
+            } else if std.f64.trunc(f) == f {
+                out.push_str("{\"$$f64\":")
+                push_f64_json(mut out, f)
+                out.push_byte('}')
+            } else {
+                push_f64_json(mut out, f)
+            }
+        }
+        .Timestamp(ts) => {
+            if ts > js_max_safe_int || ts < -js_max_safe_int {
+                out.push_str("{\"$$ts\":\"")
+                push_i64_str(mut out, ts)
+                out.push_str("\"}")
+            } else {
+                out.push_str("{\"$$ts\":")
+                push_i64_str(mut out, ts)
+                out.push_byte('}')
+            }
+        }
+        .String(s) => write_json_string(mut out, s),
+        .Bytes(b) => {
+            let encoded = std.enc.base64_str(b.view_of(), .Standard)
+            out.push_str("{\"$$bytes\":")
+            write_json_string(mut out, encoded)
+            out.push_byte('}')
+        }
+        .Reference(p) => {
+            out.push_str("{\"$$ref\":")
+            write_json_string(mut out, p.bytes)
+            out.push_byte('}')
+        }
+        .Array(arr) => {
+            out.push_byte('[')
+            for i in 0..arr.len() {
+                if i > 0u64 { out.push_byte(',') }
+                write_model_value_json(mut out, arr[i])
+            }
+            out.push_byte(']')
+        }
+        .Object(fields) => {
+            out.push_byte('{')
+            for i in 0..fields.len() {
+                if i > 0u64 { out.push_byte(',') }
+                write_json_string(mut out, fields[i].key)
+                out.push_byte(':')
+                write_model_value_json(mut out, fields[i].value)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn encode_model_value_json(val: zdb_core.model.value.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    write_model_value_json(mut out, val)
+    out.into_str_lossy()
+}
+
+pub fn json_value_to_model_value(jv: std.json.Value) -> zdb_core.model.value.Value fails { JsonCodecError } {
+    json_value_to_model_value_depth(jv, 0u64)?
+}
+
+priv fn parse_i64_json_val(v: view std.json.Value) -> i64 fails { JsonCodecError } {
+    match v {
+        .Number { value } => {
+            try { std.json.decode<i64>(value.text)? } catch { _ => fail JsonCodecError.InvalidArgument }
+        }
+        .Str { value } => {
+            try { std.text.parse_i64(value)? } catch { _ => fail JsonCodecError.InvalidArgument }
+        }
+        _ => fail JsonCodecError.InvalidArgument,
+    }
+}
+
+priv fn json_value_to_model_value_depth(
+    jv: view std.json.Value,
+    depth: u64,
+) -> zdb_core.model.value.Value fails { JsonCodecError } {
+    if depth > zdb_core.model.value.max_value_depth {
+        fail .InvalidArgument
+    }
+    match jv {
+        .Null => .Null,
+        .Bool { value } => .Boolean(value),
+        .Number { value } => {
+            let i_res: Result<i64, std.json.Bad> = try { std.json.decode<i64>(value.text)? }
+            if i_res is .Ok(iv) {
+                return .Int64(iv)
+            }
+            let f_res: Result<f64, std.json.Bad> = try { std.json.decode<f64>(value.text)? }
+            if f_res is .Ok(fv) {
+                return .Float64(fv)
+            }
+            fail .InvalidArgument
+        }
+        .Str { value } => .String(value.clone()),
+        .List { items } => {
+            let out: Vec<zdb_core.model.value.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(json_value_to_model_value_depth(items[i], depth + 1u64)?)
+            }
+            .Array(move out)
+        }
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            if n == 1u64 {
+                let k0 = keys[0u64]
+                let v0 = values[0u64]
+                if k0 == "$$ts" {
+                    return .Timestamp(parse_i64_json_val(v0)?)
+                }
+                if k0 == "$$ref" {
+                    match v0 {
+                        .Str { value } => {
+                            let ref_str = value.clone()
+                            let _ = try { zdb_core.model.path.Path.parse(ref_str)? } catch {
+                                _ => fail JsonCodecError.InvalidArgument
+                            }
+                            return .Reference(zdb_core.model.path.Path { bytes: move ref_str })
+                        }
+                        _ => fail .InvalidArgument,
+                    }
+                }
+                if k0 == "$$bytes" {
+                    match v0 {
+                        .Str { value } => {
+                            let dec = try { std.enc.base64_decode_vec(value, .Standard)? } catch {
+                                _ => fail JsonCodecError.InvalidArgument
+                            }
+                            return .Bytes(move dec)
+                        }
+                        _ => fail .InvalidArgument,
+                    }
+                }
+                if k0 == "$$i64" {
+                    return .Int64(parse_i64_json_val(v0)?)
+                }
+                if k0 == "$$f64" {
+                    match v0 {
+                        .Number { value } => {
+                            let fv = parse_special_or_float64(value.text)?
+                            return .Float64(fv)
+                        }
+                        .Str { value } => {
+                            let fv = parse_special_or_float64(value)?
+                            return .Float64(fv)
+                        }
+                        _ => fail .InvalidArgument,
+                    }
+                }
+            }
+            let kvs: Vec<zdb_core.model.value.Field> = Vec.with_capacity(n)
+            for i in 0..n {
+                let mv = json_value_to_model_value_depth(values[i], depth + 1u64)?
+                kvs.push(zdb_core.model.value.Field {
+                    key: keys[i].clone(),
+                    value: move mv,
+                })
+            }
+            try {
+                zdb_core.model.value.build_canonical_object(kvs.view_of())?
+            } catch {
+                _ => fail JsonCodecError.InvalidArgument
+            }
+        }
+    }
+}
+
+priv fn ascii_eql_icase(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn parse_special_or_float64(s: str) -> f64 fails { JsonCodecError } {
+    if ascii_eql_icase(s, "nan") { return std.f64.NAN }
+    if ascii_eql_icase(s, "infinity") || ascii_eql_icase(s, "+infinity") ||
+        ascii_eql_icase(s, "inf") || ascii_eql_icase(s, "+inf")
+    {
+        return std.f64.INFINITY
+    }
+    if ascii_eql_icase(s, "-infinity") || ascii_eql_icase(s, "-inf") {
+        return std.f64.NEG_INFINITY
+    }
+    let clean = if s.len() > 0u64 && s.byte(0u64) == '+' {
+        s[1u64..s.len()]
+    } else {
+        s
+    }
+    try { std.json.decode<f64>(clean)? } catch { _ => fail JsonCodecError.InvalidArgument }
+}
+
+pub fn get_json_opt_str(obj: view std.json.Value, key: str) -> Option<str> {
+    let v = obj.get_view(key) ?? { return .None }
+    v.as_str()
+}
+
+pub fn parse_rls_operation_str(s: str) -> zdb_core.security.rls_parser.Operation fails { JsonCodecError } {
+    if ascii_eql_icase(s, "get") { return .Get }
+    if ascii_eql_icase(s, "list") { return .List }
+    if ascii_eql_icase(s, "create") { return .Create }
+    if ascii_eql_icase(s, "update") { return .Update }
+    if ascii_eql_icase(s, "delete") { return .Delete }
+    fail .InvalidArgument
+}
+
+pub fn format_rls_expr_buf(
+    mut out: std.bytes.Bytes,
+    rule: zdb_core.security.rls_parser.ParsedRule,
+    node_idx: u32,
+    is_root: bool,
+) {
+    let idx = node_idx.to_u64()
+    if idx >= rule.nodes.len() {
+        out.push_str("null")
+        return
+    }
+    match rule.nodes[idx] {
+        .Literal(v) => match v {
+            .Absent | .Null => out.push_str("null"),
+            .Boolean(b) => out.push_str(if b { "true" } else { "false" }),
+            .Int64(i) => push_i64_str(mut out, i),
+            .Float64(f) => push_f64_json(mut out, f),
+            .Timestamp(ts) => push_i64_str(mut out, ts),
+            .String(s) => {
+                out.push_byte('\'')
+                for i in 0..s.len() {
+                    let c = s.byte(i)
+                    if c == '\'' || c == '\\' { out.push_byte('\\') }
+                    out.push_byte(c)
+                }
+                out.push_byte('\'')
+            }
+            .Reference(p) => {
+                out.push_byte('\'')
+                out.push_str(p.bytes)
+                out.push_byte('\'')
+            }
+            _ => out.push_str("null"),
+        },
+        .AuthObj => out.push_str("auth"),
+        .AuthUid => out.push_str("auth.uid"),
+        .AuthAuthenticated => out.push_str("auth.authenticated"),
+        .AuthClaim(segs) => {
+            out.push_str("auth.claims")
+            for seg in segs {
+                out.push_byte('.')
+                out.push_str(seg)
+            }
+        }
+        .PathVar(name) => {
+            out.push_byte('$')
+            out.push_str(name)
+        }
+        .RecordSelf => out.push_str("record"),
+        .RecordField(segs) => {
+            out.push_str("record")
+            for seg in segs {
+                out.push_byte('.')
+                out.push_str(seg)
+            }
+        }
+        .NewRecordSelf => out.push_str("newRecord"),
+        .NewRecordField(segs) => {
+            out.push_str("newRecord")
+            for seg in segs {
+                out.push_byte('.')
+                out.push_str(seg)
+            }
+        }
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0u64 { out.push_str(", ") }
+                format_rls_expr_buf(mut out, rule, items[i], true)
+            }
+            out.push_byte(']')
+        }
+        .IsMember { org_node, roles } => {
+            out.push_str("isMember(")
+            format_rls_expr_buf(mut out, rule, org_node, true)
+            if roles.len() == 1u64 {
+                out.push_str(", '")
+                out.push_str(roles[0u64])
+                out.push_byte('\'')
+            } else if roles.len() > 1u64 {
+                out.push_str(", [")
+                for ri in 0..roles.len() {
+                    if ri > 0u64 { out.push_str(", ") }
+                    out.push_byte('\'')
+                    out.push_str(roles[ri])
+                    out.push_byte('\'')
+                }
+                out.push_byte(']')
+            }
+            out.push_byte(')')
+        }
+        .Not(inner) => {
+            out.push_str("!(")
+            format_rls_expr_buf(mut out, rule, inner, true)
+            out.push_byte(')')
+        }
+        .Binary { op, lhs, rhs } => {
+            let op_str = match op {
+                .Eq => "==",
+                .Neq => "!=",
+                .Lt => "<",
+                .Lte => "<=",
+                .Gt => ">",
+                .Gte => ">=",
+                .InOp => "in",
+                .AndOp => "&&",
+                .OrOp => "||",
+            }
+            if !is_root { out.push_byte('(') }
+            format_rls_expr_buf(mut out, rule, lhs, false)
+            out.push_byte(' ')
+            out.push_str(op_str)
+            out.push_byte(' ')
+            format_rls_expr_buf(mut out, rule, rhs, false)
+            if !is_root { out.push_byte(')') }
+        }
+    }
+}
+
+pub fn format_rls_expr(rule: zdb_core.security.rls_parser.ParsedRule) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    format_rls_expr_buf(mut out, rule, rule.root, true)
+    out.into_str_lossy()
+}
+
+pub fn format_rls_simulate_resp(
+    allowed: bool,
+    matched_pattern: Option<str>,
+    expression: Option<str>,
+    err_msg: Option<str>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"allowed\":")
+    out.push_str(if allowed { "true" } else { "false" })
+    out.push_str(",\"matched_pattern\":")
+    if matched_pattern is .Some(mp) {
+        write_json_string(mut out, mp)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"expression\":")
+    if expression is .Some(ex) {
+        write_json_string(mut out, ex)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"error\":")
+    if err_msg is .Some(em) {
+        write_json_string(mut out, em)
+    } else {
+        out.push_str("null")
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+pub fn parse_json_filter_op(s: str) -> zdb_core.codec.wire_codec.FilterOp fails { JsonCodecError } {
+    if s == "==" || ascii_eql_icase(s, "eq") { return .Eq }
+    if s == "!=" || ascii_eql_icase(s, "ne") { return .Ne }
+    if s == "<" || ascii_eql_icase(s, "lt") { return .Lt }
+    if s == "<=" || ascii_eql_icase(s, "le") { return .Le }
+    if s == ">" || ascii_eql_icase(s, "gt") { return .Gt }
+    if s == ">=" || ascii_eql_icase(s, "ge") { return .Ge }
+    if ascii_eql_icase(s, "in") { return .In }
+    if ascii_eql_icase(s, "array_contains") || ascii_eql_icase(s, "array-contains") { return .ArrayContains }
+    if ascii_eql_icase(s, "startsWith") || ascii_eql_icase(s, "starts_with") || ascii_eql_icase(s, "prefix") { return .StartsWith }
+    if ascii_eql_icase(s, "array_contains_any") || ascii_eql_icase(s, "array-contains-any") { return .ArrayContainsAny }
+    if ascii_eql_icase(s, "not_in") || ascii_eql_icase(s, "not-in") { return .NotIn }
+    if ascii_eql_icase(s, "exists") { return .Exists }
+    fail .InvalidArgument
+}
+
+pub fn parse_json_filter_list(
+    arr: view std.json.Value,
+    mut out: Vec<zdb_core.codec.wire_codec.QueryFilter>,
+) fails { JsonCodecError } {
+    match arr {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i]
+                if !item.is_object() { fail .InvalidArgument }
+                let field_str = get_json_opt_str(item, "field") ?? { fail JsonCodecError.InvalidArgument }
+                let op_str = get_json_opt_str(item, "op") ?? { fail JsonCodecError.InvalidArgument }
+                let val_jv = item.get_view("value") ?? { fail JsonCodecError.InvalidArgument }
+                let op = parse_json_filter_op(op_str)?
+                let val = json_value_to_model_value_depth(val_jv, 0u64)?
+                out.push(zdb_core.codec.wire_codec.QueryFilter {
+                    field: move field_str,
+                    op,
+                    value: move val,
+                })
+            }
+        }
+        _ => fail .InvalidArgument,
+    }
+}
+
+pub fn parse_json_opt_u64(obj: view std.json.Value, key: str) -> Option<u64> fails { JsonCodecError } {
+    let v = obj.get_view(key) ?? { return .None }
+    match v {
+        .Null => .None,
+        .Number { value } => {
+            let u = try { std.json.decode<u64>(value.text)? } catch {
+                _ => fail JsonCodecError.InvalidArgument
+            }
+            .Some(u)
+        }
+        .Str { value } => {
+            if value.len() == 0u64 { return .None }
+            let u = try { std.text.parse_u64(value)? } catch {
+                _ => fail JsonCodecError.InvalidArgument
+            }
+            .Some(u)
+        }
+        _ => fail .InvalidArgument,
+    }
+}
+
+pub fn parse_field_type_str(s: str) -> zdb_core.model.schema.FieldType fails { JsonCodecError } {
+    if ascii_eql_icase(s, "any") { return .Any }
+    if ascii_eql_icase(s, "null") { return .Null }
+    if ascii_eql_icase(s, "boolean") || ascii_eql_icase(s, "bool") { return .Boolean }
+    if ascii_eql_icase(s, "int64") || ascii_eql_icase(s, "int") || ascii_eql_icase(s, "integer") { return .Int64 }
+    if ascii_eql_icase(s, "float64") || ascii_eql_icase(s, "float") { return .Float64 }
+    if ascii_eql_icase(s, "number") { return .Number }
+    if ascii_eql_icase(s, "timestamp") { return .Timestamp }
+    if ascii_eql_icase(s, "string") { return .String }
+    if ascii_eql_icase(s, "bytes") { return .Bytes }
+    if ascii_eql_icase(s, "reference") || ascii_eql_icase(s, "ref") { return .Reference }
+    if ascii_eql_icase(s, "array") { return .Array }
+    if ascii_eql_icase(s, "object") { return .Object }
+    if ascii_eql_icase(s, "geo") { return .Geo }
+    fail .InvalidArgument
+}
+
+test "json_codec roundtrips typed wrappers, canonical objects, RLS expressions, filters, and schema patterns" {
+    assert build_schema_match_pattern("/notes") == "/notes/$$id"
+    assert build_schema_match_pattern("/orgs/$$orgId/posts") == "/orgs/$$orgId/posts/$$id"
+    assert build_schema_match_pattern("/notes/$$id") == "/notes/$$id"
+
+    let huge: i64 = 9007199254740992
+    assert encode_model_value_json(.Int64(huge)) == "{\"$$i64\":\"9007199254740992\"}"
+    assert encode_model_value_json(.Float64(std.f64.NAN)) == "{\"$$f64\":\"NaN\"}"
+    assert encode_model_value_json(.Float64(std.f64.INFINITY)) == "{\"$$f64\":\"Infinity\"}"
+    assert encode_model_value_json(.Float64(std.f64.NEG_INFINITY)) == "{\"$$f64\":\"-Infinity\"}"
+
+    let raw_doc = "{\"b\":\"hi\",\"ts\":{\"$$ts\":1700000000000000},\"ref\":{\"$$ref\":\"/orgs/a/users/u1\"},\"raw\":{\"$$bytes\":\"AQID\"},\"big\":{\"$$i64\":\"9007199254740993\"},\"nanf\":{\"$$f64\":\"NaN\"},\"inff\":{\"$$f64\":\"-Infinity\"},\"a\":42}"
+    let parsed_jv = std.json.Value.parse(raw_doc)?
+    let mv = json_value_to_model_value(parsed_jv)?
+    match mv {
+        .Object(fields) => {
+            assert fields.len() == 8u64
+            // Canonical sorting: a, b, big, inff, nanf, raw, ref, ts
+            assert fields[0u64].key == "a"
+            assert fields[1u64].key == "b"
+            assert fields[2u64].key == "big"
+            assert fields[3u64].key == "inff"
+            assert fields[4u64].key == "nanf"
+            assert fields[5u64].key == "raw"
+            assert fields[6u64].key == "ref"
+            assert fields[7u64].key == "ts"
+            assert zdb_core.model.value.Value.eql(fields[0u64].value, .Int64(42))
+            assert zdb_core.model.value.Value.eql(fields[2u64].value, .Int64(9007199254740993))
+            assert zdb_core.model.value.Value.eql(fields[4u64].value, .Float64(std.f64.NAN))
+            assert zdb_core.model.value.Value.eql(fields[7u64].value, .Timestamp(1700000000000000))
+        }
+        _ => assert false,
+    }
+    let reencoded = encode_model_value_json(mv)
+    let reparsed = json_value_to_model_value(std.json.Value.parse(reencoded)?)?
+    assert zdb_core.model.value.Value.eql(mv, reparsed)
+
+    // Special float strings & bad inputs
+    assert (parse_special_or_float64("nan")?).is_nan()
+    assert parse_special_or_float64("+Infinity")? == std.f64.INFINITY
+    assert parse_special_or_float64("-inf")? == std.f64.NEG_INFINITY
+    let bad_f: Result<f64, JsonCodecError> = try { parse_special_or_float64("not_a_float")? }
+    assert bad_f is .Err(.InvalidArgument)
+
+    // RLS operation & formatting
+    assert parse_rls_operation_str("UPDATE")? == .Update
+    let rule = zdb_core.security.rls_parser.parse_rule("auth.authenticated && record.owner == auth.uid")?
+    assert format_rls_expr(rule) == "auth.authenticated && (record.owner == auth.uid)"
+    let sim_json = format_rls_simulate_resp(true, .Some("/notes/$$id"), .Some("auth.uid != null"), .None)
+    assert sim_json == "{\"allowed\":true,\"matched_pattern\":\"/notes/$$id\",\"expression\":\"auth.uid != null\",\"error\":null}"
+
+    // Filter ops & list
+    assert parse_json_filter_op("array-contains-any")? == .ArrayContainsAny
+    let fjv = std.json.Value.parse("[{\"field\":\"age\",\"op\":\">=\",\"value\":18}]")?
+    let filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new()
+    parse_json_filter_list(fjv, mut filters)?
+    assert filters.len() == 1u64
+    assert filters[0u64].field == "age"
+    assert filters[0u64].op == .Ge
+
+    // Opt u64 & FieldType
+    let opt_jv = std.json.Value.parse("{\"limit\":\"250\",\"empty\":\"\",\"none\":null}")?
+    assert parse_json_opt_u64(opt_jv, "limit")? == .Some(250u64)
+    assert parse_json_opt_u64(opt_jv, "empty")? == .None
+    assert parse_json_opt_u64(opt_jv, "none")? == .None
+    assert parse_field_type_str("integer")? == .Int64
+    assert parse_field_type_str("ref")? == .Reference
+    assert parse_field_type_str("geo")? == .Geo
+}

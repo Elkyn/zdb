@@ -1,0 +1,5 @@
+namespace zdb_core.codec
+
+pub const wire_magic: u16 = zdb_core.codec.wire_codec.magic_bytes
+pub const wire_protocol_version: u8 = zdb_core.codec.wire_codec.protocol_version
+pub const wire_header_size: u64 = zdb_core.codec.wire_codec.header_size

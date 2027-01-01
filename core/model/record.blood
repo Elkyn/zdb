@@ -1,0 +1,256 @@
+namespace zdb_core.model.record
+
+pub const default_max_payload_bytes: u64 = 256 * 1024 // 256 KiB
+pub const hard_max_payload_bytes: u64 = 1024 * 1024   // 1 MiB hard ceiling
+pub const default_max_scan_records: u64 = 1_000
+pub const default_max_sync_delete_records: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum ErrorCode {
+    Ok,
+    GenerationMismatch,
+    RecordDeleted,
+    CasConflict,
+    TxConflict,
+    CrossPartitionTxNotSupported,
+    TypeMismatch,
+    NumericOverflow,
+    ReceiptExpired,
+    BatchLimitExceeded,
+    IndexRequired,
+    QueryTooExpensive,
+    TooManyPartitions,
+    PermissionDenied,
+    CursorExpired,
+    ForceResync,
+    RecordTooLarge,
+    SchemaValidationFailed,
+    ArrayIndexLimitExceeded,
+    InvalidPath,
+    InvalidArgument,
+    NotFound,
+    NotLeader,
+    PartitionMoved,
+    PartitionSplit,
+    InternalError,
+}
+
+pub fn ErrorCode.to_u16(c: ErrorCode) -> u16 {
+    match c {
+        .Ok => 0u16,
+        .GenerationMismatch => 1u16,
+        .RecordDeleted => 2u16,
+        .CasConflict => 3u16,
+        .TxConflict => 4u16,
+        .CrossPartitionTxNotSupported => 5u16,
+        .TypeMismatch => 6u16,
+        .NumericOverflow => 7u16,
+        .ReceiptExpired => 8u16,
+        .BatchLimitExceeded => 9u16,
+        .IndexRequired => 10u16,
+        .QueryTooExpensive => 11u16,
+        .TooManyPartitions => 12u16,
+        .PermissionDenied => 13u16,
+        .CursorExpired => 14u16,
+        .ForceResync => 15u16,
+        .RecordTooLarge => 16u16,
+        .SchemaValidationFailed => 17u16,
+        .ArrayIndexLimitExceeded => 18u16,
+        .InvalidPath => 19u16,
+        .InvalidArgument => 20u16,
+        .NotFound => 21u16,
+        .NotLeader => 22u16,
+        .PartitionMoved => 23u16,
+        .PartitionSplit => 24u16,
+        .InternalError => 255u16,
+    }
+}
+
+pub fn ErrorCode.from_u16(v: u16) -> Option<ErrorCode> {
+    match v {
+        0u16 => .Some(.Ok),
+        1u16 => .Some(.GenerationMismatch),
+        2u16 => .Some(.RecordDeleted),
+        3u16 => .Some(.CasConflict),
+        4u16 => .Some(.TxConflict),
+        5u16 => .Some(.CrossPartitionTxNotSupported),
+        6u16 => .Some(.TypeMismatch),
+        7u16 => .Some(.NumericOverflow),
+        8u16 => .Some(.ReceiptExpired),
+        9u16 => .Some(.BatchLimitExceeded),
+        10u16 => .Some(.IndexRequired),
+        11u16 => .Some(.QueryTooExpensive),
+        12u16 => .Some(.TooManyPartitions),
+        13u16 => .Some(.PermissionDenied),
+        14u16 => .Some(.CursorExpired),
+        15u16 => .Some(.ForceResync),
+        16u16 => .Some(.RecordTooLarge),
+        17u16 => .Some(.SchemaValidationFailed),
+        18u16 => .Some(.ArrayIndexLimitExceeded),
+        19u16 => .Some(.InvalidPath),
+        20u16 => .Some(.InvalidArgument),
+        21u16 => .Some(.NotFound),
+        22u16 => .Some(.NotLeader),
+        23u16 => .Some(.PartitionMoved),
+        24u16 => .Some(.PartitionSplit),
+        255u16 => .Some(.InternalError),
+        _ => .None,
+    }
+}
+
+pub fn ErrorCode.name(c: ErrorCode) -> str {
+    match c {
+        .Ok => "OK",
+        .GenerationMismatch => "GENERATION_MISMATCH",
+        .RecordDeleted => "RECORD_DELETED",
+        .CasConflict => "CAS_CONFLICT",
+        .TxConflict => "TX_CONFLICT",
+        .CrossPartitionTxNotSupported => "CROSS_PARTITION_TX_NOT_SUPPORTED",
+        .TypeMismatch => "TYPE_MISMATCH",
+        .NumericOverflow => "NUMERIC_OVERFLOW",
+        .ReceiptExpired => "RECEIPT_EXPIRED",
+        .BatchLimitExceeded => "BATCH_LIMIT_EXCEEDED",
+        .IndexRequired => "INDEX_REQUIRED",
+        .QueryTooExpensive => "QUERY_TOO_EXPENSIVE",
+        .TooManyPartitions => "TOO_MANY_PARTITIONS",
+        .PermissionDenied => "PERMISSION_DENIED",
+        .CursorExpired => "CURSOR_EXPIRED",
+        .ForceResync => "FORCE_RESYNC",
+        .RecordTooLarge => "RECORD_TOO_LARGE",
+        .SchemaValidationFailed => "SCHEMA_VALIDATION_FAILED",
+        .ArrayIndexLimitExceeded => "ARRAY_INDEX_LIMIT_EXCEEDED",
+        .InvalidPath => "INVALID_PATH",
+        .InvalidArgument => "INVALID_ARGUMENT",
+        .NotFound => "NOT_FOUND",
+        .NotLeader => "NOT_LEADER",
+        .PartitionMoved => "PARTITION_MOVED",
+        .PartitionSplit => "PARTITION_SPLIT",
+        .InternalError => "INTERNAL_ERROR",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecordConfig {
+    max_payload_bytes: u64 = default_max_payload_bytes,
+    max_scan_records: u64 = default_max_scan_records,
+    max_sync_delete_records: u64 = default_max_sync_delete_records,
+}
+
+pub fn RecordConfig.effective_max_payload_bytes(cfg: RecordConfig) -> u64 {
+    std.num.min(cfg.max_payload_bytes, hard_max_payload_bytes)
+}
+
+@derive(Show)
+pub struct RecordEnvelope {
+    partition_id: str,
+    path: zdb_core.model.path.Path,
+    revision: u64,
+    generation: u64,
+    deleted: bool,
+    payload: zdb_core.model.value.Value, // must be .Object
+}
+
+/// Projects a relative subpath (e.g. "likes" or "author/name") from this record's payload.
+/// Returns `.Absent` if the record is deleted or any segment is missing / non-object.
+pub fn RecordEnvelope.project_subpath(env: RecordEnvelope, subpath: str) -> zdb_core.model.value.Value {
+    if env.deleted {
+        return .Absent
+    }
+    if subpath.len() == 0 {
+        return env.payload.clone()
+    }
+    let cur = env.payload.clone()
+    let pos: u64 = 0
+    let n = subpath.len()
+    while pos <= n {
+        let start = pos
+        while pos < n && subpath.byte(pos) != '/' {
+            pos = pos + 1
+        }
+        let seg = subpath[start..pos]
+        pos = pos + 1
+        if !(cur is .Object(_)) {
+            return .Absent
+        }
+        cur = cur.get_field(seg)
+        if cur is .Absent {
+            return .Absent
+        }
+    }
+    cur
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecordError {
+    RecordTooLarge,
+}
+
+/// Computes deterministic encoded payload byte size for size-limit enforcement.
+pub fn estimate_payload_bytes(val: zdb_core.model.value.Value) -> u64 {
+    match val {
+        .Absent => 1,
+        .Null => 1,
+        .Boolean(_) => 2,
+        .Int64(_) | .Float64(_) | .Timestamp(_) => 9,
+        .String(s) => 5 + s.len(),
+        .Bytes(b) => 5 + b.len(),
+        .Reference(p) => 5 + p.bytes.len(),
+        .Array(items) => {
+            let total: u64 = 5
+            for item in items {
+                total = total + estimate_payload_bytes(item)
+            }
+            total
+        }
+        .Object(fields) => {
+            let total: u64 = 5
+            for f in fields {
+                total = total + 5 + f.key.len() + estimate_payload_bytes(f.value)
+            }
+            total
+        }
+    }
+}
+
+pub fn enforce_payload_limit(payload: zdb_core.model.value.Value, cfg: RecordConfig) fails { RecordError } {
+    let limit = cfg.effective_max_payload_bytes()
+    if estimate_payload_bytes(payload) > limit {
+        fail RecordError.RecordTooLarge
+    }
+}
+
+test "RecordEnvelope subpath projection and payload limits" {
+    let inner = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "name", value: .String("Alice") },
+    ])?
+
+    let payload = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "author", value: move inner },
+        zdb_core.model.value.Field { key: "likes", value: .Int64(42) },
+    ])?
+
+    let env = RecordEnvelope {
+        partition_id: "acme",
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+        revision: 1,
+        generation: 1,
+        deleted: false,
+        payload: move payload,
+    }
+
+    assert zdb_core.model.value.Value.eql(env.project_subpath("likes"), .Int64(42))
+    assert zdb_core.model.value.Value.eql(env.project_subpath("author/name"), .String("Alice"))
+    assert zdb_core.model.value.Value.eql(env.project_subpath("missing/field"), .Absent)
+
+    let big_bytes = Vec.filled(300 * 1024, 0x78u8)
+    let big_obj = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "blob", value: .Bytes(move big_bytes) },
+    ])?
+    let too_large = try {
+        enforce_payload_limit(big_obj, RecordConfig {})?
+        false
+    } catch {
+        RecordError.RecordTooLarge => true
+    }
+    assert too_large
+}

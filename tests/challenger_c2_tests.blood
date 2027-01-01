@@ -1,0 +1,1893 @@
+namespace zdb_tests.challenger_c2_tests
+
+priv fn pack_le_f32(vals: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(vals.len * 4u64)
+    for v in vals {
+        zdb_core.codec.wire_codec.write_u32_le(mut out, std.f32.to_bits(v))
+    }
+    out
+}
+
+priv fn make_auth(uid: str, sec_ver: u64 = 1u64) -> zdb_core.security.jwt.AuthContext {
+    zdb_core.security.jwt.AuthContext {
+        uid: uid.clone(),
+        claims: .Object(Vec.new()),
+        security_version: sec_ver,
+        authenticated: true,
+    }
+}
+
+priv fn clone_page_cursor(pc: zdb_core.codec.wire_codec.PageCursor) -> zdb_core.codec.wire_codec.PageCursor {
+    let tup: Vec<zdb_core.model.value.Value> = Vec.with_capacity(pc.last_sort_tuple.len())
+    for v in pc.last_sort_tuple.view_of() {
+        tup.push(v.clone())
+    }
+    zdb_core.codec.wire_codec.PageCursor {
+        database_epoch: pc.database_epoch,
+        query_hash: pc.query_hash,
+        security_version: pc.security_version,
+        snapshot_revision: pc.snapshot_revision,
+        last_sort_tuple: move tup,
+        last_path: pc.last_path.clone(),
+    }
+}
+
+priv fn unwrap_q_ok(move o: zdb_core.query.executor.QueryOutcome) -> zdb_core.query.executor.QueryResult {
+    match move o {
+        .Ok(r) => move r,
+        .Rejected(_) => {
+            assert false
+            zdb_core.query.executor.QueryResult {
+                explain: zdb_core.query.explain.ExplainReport.new(.PrimaryScan),
+            }
+        }
+    }
+}
+
+priv fn unwrap_sg_ok(move o: zdb_core.query.scatter_gather.ScatterGatherOutcome) -> zdb_core.query.scatter_gather.ScatterGatherResult {
+    match move o {
+        .Ok(r) => move r,
+        .Rejected(_) => {
+            assert false
+            zdb_core.query.scatter_gather.ScatterGatherResult {
+                explain: zdb_core.query.scatter_gather.ScatterExplainReport { kind: .PrimaryScan },
+            }
+        }
+    }
+}
+
+// =============================================================================
+// FOCUS 1: Partition & Indexes
+// =============================================================================
+
+test "c2.partition: packed .Bytes LE f32 vectors, reopen HNSW rebuild, and synced_def_ids" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(20101u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let vec_def1 = zdb_core.model.schema.IndexDef {
+            id: 1u32,
+            name: "items_emb_bytes",
+            collection_pattern: "/items",
+            kind: .Vector,
+            fields: [zdb_core.model.schema.IndexField { name: "emb", direction: .Asc }].to_vec(),
+            vector_dims: 4u32,
+            vector_metric: .Cosine,
+            vector_m: 8u16,
+            vector_ef_construction: 32u16,
+        }
+
+        // Phase 1: open LSM + PartitionEngine, insert packed .Bytes LE f32 vectors + invalid .Bytes
+        {
+            let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_vec_reopen", zdb_core.storage.lsm.LsmConfig {})?
+            defer lsm.close()
+            let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+            let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+            defer {
+                if move mem_n is .Some(m) { m.close() }
+                if move trk_n is .Some(t) { t.close() }
+            }
+            let pe = zdb_core.partition.partition_engine.PartitionEngine.open(
+                lsm,
+                zdb_core.model.path.BoundaryRegistry.init_auto(),
+                zdb_core.model.schema.SchemaRegistry.new(),
+                zdb_core.security.rls_compiler.RlsEngine.new(),
+                mem_n,
+                trk_n,
+                zdb_core.model.record.RecordConfig {},
+            )?
+            defer pe.close()
+
+            zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, vec_def1.clone())?
+            zdb_core.partition.index_manager.IndexManager.persist_index_def(lsm, "items", vec_def1.clone())?
+
+            let d1 = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "emb", value: .Bytes(pack_le_f32([1.0f32, 0.0f32, 0.0f32, 0.0f32])) },
+            ])?
+            let d2 = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "emb", value: .Bytes(pack_le_f32([0.0f32, 1.0f32, 0.0f32, 0.0f32])) },
+            ])?
+            // Unaligned 3-byte .Bytes should be ignored by vector index without crashing
+            let bad_bytes: Vec<u8> = [0x01u8, 0x02u8, 0x03u8].to_vec()
+            let d_bad = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "emb", value: .Bytes(move bad_bytes) },
+            ])?
+            // NaN packed f32 should also be safely ignored
+            let d_nan = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "emb", value: .Bytes(pack_le_f32([std.f32.NAN, 0.0f32, 0.0f32, 0.0f32])) },
+            ])?
+
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "v1", op: .Set,
+                path: zdb_core.model.path.Path.parse("/items/v1")?, payload: move d1,
+            }, .None)?
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "v2", op: .Set,
+                path: zdb_core.model.path.Path.parse("/items/v2")?, payload: move d2,
+            }, .None)?
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "vbad", op: .Set,
+                path: zdb_core.model.path.Path.parse("/items/vbad")?, payload: move d_bad,
+            }, .None)?
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "vnan", op: .Set,
+                path: zdb_core.model.path.Path.parse("/items/vnan")?, payload: move d_nan,
+            }, .None)?
+        }
+
+        // Phase 2: Reopen LSM + PartitionEngine, reload persisted index def, verify HNSW rebuild + synced_def_ids
+        {
+            let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_vec_reopen", zdb_core.storage.lsm.LsmConfig {})?
+            defer lsm.close()
+            let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+            let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+            defer {
+                if move mem_n is .Some(m) { m.close() }
+                if move trk_n is .Some(t) { t.close() }
+            }
+            let pe = zdb_core.partition.partition_engine.PartitionEngine.open(
+                lsm,
+                zdb_core.model.path.BoundaryRegistry.init_auto(),
+                zdb_core.model.schema.SchemaRegistry.new(),
+                zdb_core.security.rls_compiler.RlsEngine.new(),
+                mem_n,
+                trk_n,
+                zdb_core.model.record.RecordConfig {},
+            )?
+            defer pe.close()
+
+            let loaded_cnt = zdb_core.partition.index_manager.IndexManager.load_persisted_indexes(
+                pe.index_mgr, lsm, "items", .None,
+            )?
+            assert loaded_cnt == 1u64
+
+            // Query executes HNSW rebuild from storage on reopen (packed .Bytes vectors!)
+            let q = zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: zdb_core.model.path.Path.parse("/items")?,
+                vector: .Some(zdb_core.codec.wire_payloads.VectorQuery {
+                    field: "emb",
+                    values: [0.0f32, 1.0f32, 0.0f32, 0.0f32].to_vec(),
+                    metric: .Cosine,
+                }),
+                limit: .Some(2u32),
+            }
+            let res = unwrap_q_ok(zdb_core.query.executor.Executor.execute(
+                pe, q, .None, zdb_core.query.budgets.QueryBudget {},
+            )?)
+            assert res.explain.kind == .IndexVector
+            assert res.records.len() == 2u64
+            assert res.records[0].path.bytes == "/items/v2"
+            assert res.records[1].path.bytes == "/items/v1"
+
+            // Add a second vector index def -> synced_def_ids mismatch triggers rebuild on catch_up_to_revision
+            let d3 = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "emb", value: .Bytes(pack_le_f32([1.0f32, 0.0f32, 0.0f32, 0.0f32])) },
+                zdb_core.model.value.Field { key: "emb2", value: .Bytes(pack_le_f32([0.0f32, 0.0f32, 1.0f32, 0.0f32])) },
+            ])?
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "v3", op: .Set,
+                path: zdb_core.model.path.Path.parse("/items/v3")?, payload: move d3,
+            }, .None)?
+
+            let vec_def2 = zdb_core.model.schema.IndexDef {
+                id: 2u32,
+                name: "items_emb2_l2",
+                collection_pattern: "/items",
+                kind: .Vector,
+                fields: [zdb_core.model.schema.IndexField { name: "emb2", direction: .Asc }].to_vec(),
+                vector_dims: 4u32,
+                vector_metric: .L2,
+                vector_m: 8u16,
+                vector_ef_construction: 32u16,
+            }
+            zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, vec_def2)?
+
+            let q2 = zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: zdb_core.model.path.Path.parse("/items")?,
+                vector: .Some(zdb_core.codec.wire_payloads.VectorQuery {
+                    field: "emb2",
+                    values: [0.0f32, 0.0f32, 1.0f32, 0.0f32].to_vec(),
+                    metric: .L2,
+                }),
+                limit: .Some(1u32),
+            }
+            let res2 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(
+                pe, q2, .None, zdb_core.query.budgets.QueryBudget {},
+            )?)
+            assert res2.explain.kind == .IndexVector
+            assert res2.records.len() == 1u64
+            assert res2.records[0].path.bytes == "/items/v3"
+
+            // Drop index 1 -> has_removed_def detects stale synced_def_ids
+            let _ = zdb_core.partition.index_manager.IndexManager.remove_index(pe.index_mgr, 1u32)
+            let vi = pe.vector_for("items")
+            defer vi.close()
+            assert zdb_core.partition.vector_index.VectorIndex.has_removed_def(vi)
+        }
+    }
+}
+
+test "c2.partition: receipt principal isolation, legacy fallback request_hash==None only, unswept expiry, and 4 MiB sweep cap" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(20102u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_rcpt", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+
+        let auth_u1 = make_auth("u1", 1u64)
+        let auth_u2 = make_auth("u2", 1u64)
+        let sc_u1 = zdb_core.partition.receipts.Receipts.scoped_client_id_for_auth("cid-shared", .Some(auth_u1))
+        let sc_u2 = zdb_core.partition.receipts.Receipts.scoped_client_id_for_auth("cid-shared", .Some(auth_u2))
+        assert sc_u1 != sc_u2
+
+        let p = zdb_core.model.path.Path.parse("/items/r1")?
+        let h1 = zdb_core.partition.receipts.Receipts.compute_mutation_hash(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "cid-shared", mutation_id: "m1", base_revision: 1u64, op: .Set, path: p.clone(), payload: .Int64(1i64),
+        })
+        let h2 = zdb_core.partition.receipts.Receipts.compute_mutation_hash(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "cid-shared", mutation_id: "m1", base_revision: 1u64, op: .Set, path: p.clone(), payload: .Int64(2i64),
+        })
+
+        let wb = zdb_core.storage.wal.WriteBatch.new()
+        // u1 scoped receipt at rev 10
+        zdb_core.partition.receipts.Receipts.put_to_batch(mut wb, "p0", sc_u1, "m1", zdb_core.model.mutation.MutationReceipt {
+            revision: 10u64, generation: 1u64, status: .Ok, request_hash: .Some(h1),
+        })
+        // legacy raw receipt with request_hash: .None (should fallback)
+        zdb_core.partition.receipts.Receipts.put_to_batch(mut wb, "p0", "cid-legacy-none", "m-leg1", zdb_core.model.mutation.MutationReceipt {
+            revision: 11u64, generation: 1u64, status: .Ok, request_hash: .None,
+        })
+        // legacy raw receipt WITH request_hash: .Some(h1) (must NOT fallback!)
+        zdb_core.partition.receipts.Receipts.put_to_batch(mut wb, "p0", "cid-legacy-hash", "m-leg2", zdb_core.model.mutation.MutationReceipt {
+            revision: 12u64, generation: 1u64, status: .Ok, request_hash: .Some(h1),
+        })
+        let _ = lsm.apply_write_batch(wb, true)?
+
+        // Principal u2 gets Fresh (cannot hijack or detect u1's receipt)
+        assert zdb_core.partition.receipts.Receipts.check_idempotency_or_expired_scoped(
+            lsm, "p0", zdb_core.partition.receipts.ClientIds { scoped: sc_u2, raw: "cid-shared" },
+            "m1", 0u64, .Some(h1), .None,
+        )? is .Fresh
+        // Principal u1 with same hash gets Replay; different hash gets Conflict
+        assert zdb_core.partition.receipts.Receipts.check_idempotency_or_expired_scoped(
+            lsm, "p0", zdb_core.partition.receipts.ClientIds { scoped: sc_u1.clone(), raw: "cid-shared" },
+            "m1", 0u64, .Some(h1), .None,
+        )? is .Replay(_)
+        assert zdb_core.partition.receipts.Receipts.check_idempotency_or_expired_scoped(
+            lsm, "p0", zdb_core.partition.receipts.ClientIds { scoped: sc_u1.clone(), raw: "cid-shared" },
+            "m1", 0u64, .Some(h2), .None,
+        )? is .Conflict(_)
+
+        // Legacy fallback succeeds only when request_hash is .None
+        let sc_leg_none = zdb_core.partition.receipts.Receipts.scoped_client_id("cid-legacy-none")
+        assert zdb_core.partition.receipts.Receipts.lookup_with_legacy_fallback(
+            lsm, "p0", zdb_core.partition.receipts.ClientIds { scoped: sc_leg_none, raw: "cid-legacy-none" },
+            "m-leg1", .None,
+        )? is .Some(_)
+        let sc_leg_hash = zdb_core.partition.receipts.Receipts.scoped_client_id("cid-legacy-hash")
+        assert zdb_core.partition.receipts.Receipts.lookup_with_legacy_fallback(
+            lsm, "p0", zdb_core.partition.receipts.ClientIds { scoped: sc_leg_hash, raw: "cid-legacy-hash" },
+            "m-leg2", .None,
+        )? is .None
+
+        // Unswept receipt expiry when gc_floor >= rec.revision (10 <= 10)
+        let fwb = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut fwb, "p0", 10u64)
+        let _ = lsm.apply_write_batch(fwb, true)?
+        assert zdb_core.partition.receipts.Receipts.check_idempotency_or_expired_scoped(
+            lsm, "p0", zdb_core.partition.receipts.ClientIds { scoped: sc_u1, raw: "cid-shared" },
+            "m1", 0u64, .Some(h1), .None,
+        )? is .Expired
+
+        // 4 MiB sweep cap verification: seed 5120 receipts (~1 KiB key each -> > 4 MiB total) in "p4m"
+        assert zdb_core.partition.receipts.default_sweep_max_bytes == 4u64 * 1024u64 * 1024u64
+        let pad_buf = std.bytes.Bytes.with_capacity(960u64)
+        let pi: u64 = 0u64
+        while pi < 960u64 { pad_buf.push_byte('x'); pi = pi + 1u64 }
+        let pad_str = pad_buf.into_str_lossy()
+
+        let batch_n: u64 = 0u64
+        let big_wb = zdb_core.storage.wal.WriteBatch.new()
+        let ri: u64 = 0u64
+        while ri < 4600u64 {
+            zdb_core.partition.receipts.Receipts.put_to_batch(
+                mut big_wb, "p4m", "u0", "m-${ri}-${pad_str}",
+                zdb_core.model.mutation.MutationReceipt { revision: 2u64, generation: 1u64, status: .Ok },
+            )
+            batch_n = batch_n + 1u64
+            if batch_n >= 500u64 {
+                let _ = lsm.apply_write_batch(big_wb, false)?
+                big_wb = zdb_core.storage.wal.WriteBatch.new()
+                batch_n = 0u64
+            }
+            ri = ri + 1u64
+        }
+        if batch_n > 0u64 {
+            let _ = lsm.apply_write_batch(big_wb, true)?
+        }
+
+        // Default sweep (max_deletes = 0, default_sweep_max_bytes = 4 MiB) MUST stop with has_more == true
+        let sw_wb = zdb_core.storage.wal.WriteBatch.new()
+        let st1 = zdb_core.partition.receipts.Receipts.stage_sweep_up_to_floor_bounded(
+            lsm, mut sw_wb, "p4m", 5u64, 0u64, .None,
+        )?
+        assert st1.has_more
+        assert st1.deleted > 3000u64 && st1.deleted < 4600u64
+        let _ = lsm.apply_write_batch(sw_wb, true)?
+
+        // Second sweep finishes remaining receipts
+        let sw_wb2 = zdb_core.storage.wal.WriteBatch.new()
+        let st2 = zdb_core.partition.receipts.Receipts.stage_sweep_up_to_floor_bounded(
+            lsm, mut sw_wb2, "p4m", 5u64, 0u64, .None,
+        )?
+        assert !st2.has_more
+        assert st1.deleted + st2.deleted == 4600u64
+    }
+}
+
+test "c2.partition: GcConfig retention_ns = 0 and compute_time_based_floor" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(20103u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(10_000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_gc0", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm,
+            zdb_core.model.path.BoundaryRegistry.init_auto(),
+            zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(),
+            mem_n,
+            trk_n,
+            zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_n is .Some(m) { m.close() }
+        if move trk_n is .Some(t) { t.close() }
+        defer pe.close()
+
+        let gc = zdb_core.partition.gc.GcManager.new(pe, zdb_core.partition.gc.GcConfig {
+            retention_ns: 0i64,
+            min_retained_revisions: 2u64,
+        })
+        defer gc.close()
+
+        // Empty partition -> floor 0
+        assert zdb_core.partition.gc.GcManager.compute_time_based_floor(gc, "items", 10_000i64)? == 0u64
+
+        let i: u64 = 1u64
+        while i <= 5u64 {
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "m${i}", op: .Set,
+                path: zdb_core.model.path.Path.parse("/items/i${i}")?,
+                payload: zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "k", value: .Int64(i.to_i64()) },
+                ])?,
+            }, .None)?
+            clk.advance_ns(1000i64)
+            i = i + 1u64
+        }
+
+        // With retention_ns = 0i64, compute_time_based_floor returns cur_rev (5),
+        // and compute_safe_target_floor caps by min_retained_revisions (5 - 2 = 3).
+        assert zdb_core.partition.gc.GcManager.compute_time_based_floor(gc, "items", 20_000i64)? == 5u64
+        assert zdb_core.partition.gc.GcManager.compute_safe_target_floor(gc, "items", .None)? == 3u64
+    }
+}
+
+test "c2.partition: TxExecutor OCC cross-partition read_set, open/slash range_reads, tombstone rev, and JournalRetentionExpired -> TxConflict" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(20104u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_tx_occ", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/items/$id"#,
+            can_get: .Some("true"),
+            can_list: .Some("true"),
+            can_create: .Some("true"),
+            can_update: .Some("true"),
+            can_delete: .Some("true"),
+        })?
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm,
+            zdb_core.model.path.BoundaryRegistry.init_auto(),
+            zdb_core.model.schema.SchemaRegistry.new(),
+            move rls,
+            mem_n,
+            trk_n,
+            zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_n is .Some(m) { m.close() }
+        if move trk_n is .Some(t) { t.close() }
+        defer pe.close()
+
+        let p1 = zdb_core.model.path.Path.parse("/items/a")?
+        let p_other = zdb_core.model.path.Path.parse("/other/b")?
+        let doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "v", value: .Int64(1i64) },
+        ])?
+
+        let m1 = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set, path: p1.clone(), payload: doc.clone(),
+        }, .None)?
+        // Delete p1 -> creates tombstone at rev = m2.revision, gen = m1.generation
+        let m2 = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m2", op: .Delete, path: p1.clone(), payload: .Absent,
+        }, .None)?
+
+        // 1. Cross-partition read_set -> CrossPartitionTxNotSupported
+        let cross_res: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "tx-cross", op: .Tx, path: p1.clone(), payload: .Absent,
+                tx: .Some(zdb_core.model.mutation.TxPayload {
+                    partition_id: "items",
+                    read_set: [zdb_core.model.mutation.ReadSetEntry {
+                        path: p_other, expected_revision: 0u64, expected_generation: 0u64,
+                    }].to_vec(),
+                    range_reads: Vec.new(),
+                    ops: [zdb_core.model.mutation.TxSubOp { op: .Set, path: p1.clone(), payload: doc.clone() }].to_vec(),
+                }),
+            }, .None)?)
+        } catch { e => .Err(e) }
+        assert cross_res is .Err(.CrossPartitionTxNotSupported)
+
+        // 2. Tombstone read_set with expected_generation == 0 and wrong expected_revision -> TxConflict; exact tombstone rev -> Ok
+        let tomb_bad: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "tx-tomb-bad", op: .Tx, path: p1.clone(), payload: .Absent,
+                tx: .Some(zdb_core.model.mutation.TxPayload {
+                    partition_id: "items",
+                    read_set: [zdb_core.model.mutation.ReadSetEntry {
+                        path: p1.clone(), expected_revision: m1.revision, expected_generation: 0u64,
+                    }].to_vec(),
+                    range_reads: Vec.new(),
+                    ops: [zdb_core.model.mutation.TxSubOp { op: .Set, path: p1.clone(), payload: doc.clone() }].to_vec(),
+                }),
+            }, .None)?)
+        } catch { e => .Err(e) }
+        assert tomb_bad is .Err(.TxConflict)
+
+        let tomb_ok = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "tx-tomb-ok", op: .Tx, path: p1.clone(), payload: .Absent,
+            tx: .Some(zdb_core.model.mutation.TxPayload {
+                partition_id: "items",
+                read_set: [zdb_core.model.mutation.ReadSetEntry {
+                    path: p1.clone(), expected_revision: m2.revision, expected_generation: 0u64,
+                }].to_vec(),
+                range_reads: Vec.new(),
+                ops: [zdb_core.model.mutation.TxSubOp { op: .Set, path: p1.clone(), payload: doc.clone() }].to_vec(),
+            }),
+        }, .None)?
+        assert tomb_ok.status == .Ok
+
+        // 3. Slash "/" range_read: under RLS "/" has no list policy -> PermissionDenied; without auth, stale snapshot -> TxConflict
+        let slash_bytes: Vec<u8> = [47u8].to_vec()
+        let rls_slash: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "tx-slash-rls", op: .Tx, path: p1.clone(), payload: .Absent,
+                tx: .Some(zdb_core.model.mutation.TxPayload {
+                    partition_id: "items",
+                    read_set: Vec.new(),
+                    range_reads: [zdb_core.model.mutation.RangeReadEntry {
+                        index_id: 0u32, start_key: slash_bytes.clone(), end_key: Vec.new(), snapshot_revision: tomb_ok.revision,
+                    }].to_vec(),
+                    ops: [zdb_core.model.mutation.TxSubOp { op: .Set, path: p1.clone(), payload: doc.clone() }].to_vec(),
+                }),
+            }, .Some(make_auth("u1")))?)
+        } catch { e => .Err(e) }
+        assert rls_slash is .Err(.PermissionDenied)
+
+        let unauth_slash_conflict: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "tx-slash-conflict", op: .Tx, path: p1.clone(), payload: .Absent,
+                tx: .Some(zdb_core.model.mutation.TxPayload {
+                    partition_id: "items",
+                    read_set: Vec.new(),
+                    range_reads: [zdb_core.model.mutation.RangeReadEntry {
+                        index_id: 0u32, start_key: slash_bytes.clone(), end_key: Vec.new(), snapshot_revision: m2.revision,
+                    }].to_vec(),
+                    ops: [zdb_core.model.mutation.TxSubOp { op: .Set, path: p1.clone(), payload: doc.clone() }].to_vec(),
+                }),
+            }, .None)?)
+        } catch { e => .Err(e) }
+        assert unauth_slash_conflict is .Err(.TxConflict)
+
+        // 4. Advance GC floor above snapshot_revision -> PartitionEngine.mutate maps JournalRetentionExpired -> TxConflict!
+        let fwb = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut fwb, "items", tomb_ok.revision)
+        let _ = lsm.apply_write_batch(fwb, true)?
+        let items_bytes: Vec<u8> = std.bytes.of_str("/items")
+        let ret_conflict: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "tx-ret-exp", op: .Tx, path: p1.clone(), payload: .Absent,
+                tx: .Some(zdb_core.model.mutation.TxPayload {
+                    partition_id: "items",
+                    read_set: Vec.new(),
+                    range_reads: [zdb_core.model.mutation.RangeReadEntry {
+                        index_id: 0u32, start_key: items_bytes, end_key: Vec.new(), snapshot_revision: m1.revision,
+                    }].to_vec(),
+                    ops: [zdb_core.model.mutation.TxSubOp { op: .Set, path: p1, payload: doc }].to_vec(),
+                }),
+            }, .None)?)
+        } catch { e => .Err(e) }
+        assert ret_conflict is .Err(.TxConflict)
+    }
+}
+
+test "c2.partition: delete_subtree depth-1 RLS partial denial and <prefix>/_ synthetic child" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(20107u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_delsub_d1", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/notes/$noteId"#,
+            can_get: .Some("record.owner == auth.uid"),
+            can_list: .Some("record.owner == auth.uid"),
+            can_create: .Some("true"),
+            can_update: .Some("record.owner == auth.uid"),
+            can_delete: .Some("record.owner == auth.uid"),
+        })?
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/pub/$pubId"#,
+            can_get: .Some("auth.uid == 'alice'"),
+            can_list: .Some("auth.uid == 'alice'"),
+            can_create: .Some("auth.uid == 'alice'"),
+            can_update: .Some("auth.uid == 'alice'"),
+            can_delete: .Some("auth.uid == 'alice'"),
+        })?
+
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(), move rls,
+            mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_n is .Some(m) { m.close() }
+        if move trk_n is .Some(t) { t.close() }
+        defer pe.close()
+
+        let alice = make_auth("alice", 1u64)
+        let bob = make_auth("bob", 1u64)
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "n1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/notes/n1")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+            ])?,
+        }, .Some(alice.clone()))?
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "n2", op: .Set,
+            path: zdb_core.model.path.Path.parse("/notes/n2")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "owner", value: .String("bob") },
+            ])?,
+        }, .Some(bob.clone()))?
+
+        let notes_p = zdb_core.model.path.Path.parse("/notes")?
+        let denied_live: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.delete_subtree(notes_p, .Some(alice.clone()), "c1", "del-notes", 0u64, .None, 100u64)?)
+        } catch { e => .Err(e) }
+        assert denied_live is .Err(.PermissionDenied)
+        assert pe.get_envelope(zdb_core.model.path.Path.parse("/notes/n1")?, .None)?.is_some()
+
+        // Empty /pub uses synthetic /pub/_ check: alice allowed, bob denied
+        let pub_p = zdb_core.model.path.Path.parse("/pub")?
+        let ok_pub = pe.delete_subtree(pub_p.clone(), .Some(alice), "c1", "del-pub-a", 0u64, .None, 100u64)?
+        assert ok_pub.status == .Ok
+        let denied_pub: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.delete_subtree(pub_p, .Some(bob), "c1", "del-pub-b", 0u64, .None, 100u64)?)
+        } catch { e => .Err(e) }
+        assert denied_pub is .Err(.PermissionDenied)
+    }
+}
+
+test "c2.partition: delete_subtree RLS partial denial and <prefix>/_ on explicit nested boundary" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(20105u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_delsub", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+
+        let trk = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+        defer trk.close()
+        let mem = zdb_core.security.revocation.MembershipStore.new(trk)
+        defer mem.close()
+        let _ = mem.grant_membership("acme", "alice", "admin")
+
+        // Explicit 4-segment boundary rule (auto_boundary = false) matching `/orgs/$orgId/posts/$postId`
+        let breg = zdb_core.model.path.BoundaryRegistry.new()
+        breg.add_rule(r#"/orgs/$orgId/posts/$postId"#, "orgId", false, .None, 0u32)?
+        breg.add_rule(r#"/orgs/$orgId/notes/$noteId"#, "orgId", false, .None, 0u32)?
+
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/posts/$postId"#,
+            can_get: .Some(r#"isMember($orgId)"#),
+            can_list: .Some(r#"isMember($orgId)"#),
+            can_create: .Some(r#"isMember($orgId)"#),
+            can_update: .Some(r#"isMember($orgId)"#),
+            can_delete: .Some(r#"isMember($orgId) || record.owner == auth.uid"#),
+        })?
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/notes/$noteId"#,
+            can_get: .Some("record.owner == auth.uid"),
+            can_list: .Some("record.owner == auth.uid"),
+            can_create: .Some("true"),
+            can_update: .Some("record.owner == auth.uid"),
+            can_delete: .Some("record.owner == auth.uid"),
+        })?
+
+        let pe_mem: Option<zdb_core.security.revocation.MembershipStore> = .Some(mem.share())
+        let pe_trk: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(trk.share())
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move breg, zdb_core.model.schema.SchemaRegistry.new(), move rls,
+            pe_mem, pe_trk, zdb_core.model.record.RecordConfig {},
+        )
+        if move pe_mem is .Some(m) { m.close() }
+        if move pe_trk is .Some(t) { t.close() }
+        defer pe.close()
+
+        let alice = make_auth("alice", 1u64)
+        let bob = make_auth("bob", 1u64)
+
+        // 1. Live subtree with mixed ownership under /orgs/acme/notes -> bob denied atomically
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "n1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/notes/n1")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+            ])?,
+        }, .Some(alice.clone()))?
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "n2", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/notes/n2")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "owner", value: .String("bob") },
+            ])?,
+        }, .Some(bob.clone()))?
+
+        let notes_prefix = zdb_core.model.path.Path.parse("/orgs/acme/notes")?
+        let denied_live: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.delete_subtree(notes_prefix, .Some(alice.clone()), "c1", "del-notes", 0u64, .None, 100u64)?)
+        } catch { e => .Err(e) }
+        assert denied_live is .Err(.PermissionDenied)
+        // n1 MUST still exist (atomic denial)
+        assert pe.get_envelope(zdb_core.model.path.Path.parse("/orgs/acme/notes/n1")?, .None)?.is_some()
+
+        // 2. Empty subtree on /orgs/acme/posts: synthetic <prefix>/_ rule allows alice (isMember("acme"))
+        let posts_prefix = zdb_core.model.path.Path.parse("/orgs/acme/posts")?
+        let ok_empty = pe.delete_subtree(posts_prefix.clone(), .Some(alice), "c1", "del-posts-alice", 0u64, .None, 100u64)?
+        assert ok_empty.status == .Ok
+        assert ok_empty.result == .Int64(0i64)
+
+        // Bob (not a member of acme) fails PermissionDenied on empty /orgs/acme/posts
+        let denied_empty: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.delete_subtree(posts_prefix, .Some(bob), "c1", "del-posts-bob", 0u64, .None, 100u64)?)
+        } catch { e => .Err(e) }
+        assert denied_empty is .Err(.PermissionDenied)
+    }
+}
+
+test "c2.partition: GeoBox antimeridian wrap via Planner and Executor" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(20106u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_geo_wrap", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm,
+            zdb_core.model.path.BoundaryRegistry.init_auto(),
+            zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(),
+            mem_n,
+            trk_n,
+            zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_n is .Some(m) { m.close() }
+        if move trk_n is .Some(t) { t.close() }
+        defer pe.close()
+
+        let geo_def = zdb_core.model.schema.IndexDef {
+            id: 1u32,
+            name: "places_loc",
+            collection_pattern: "/places",
+            kind: .Geo,
+            fields: [zdb_core.model.schema.IndexField { name: "loc", direction: .Asc }].to_vec(),
+        }
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, geo_def)?
+
+        let pts: [(str, f64, f64); 3] = [
+            ("/places/fiji_w", -18.0, 179.5),
+            ("/places/fiji_e", -18.0, -179.5),
+            ("/places/null_island", 0.0, 0.0),
+        ]
+        let i: u64 = 0u64
+        while i < 3u64 {
+            let loc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "lat", value: .Float64(pts[i].1) },
+                zdb_core.model.value.Field { key: "lng", value: .Float64(pts[i].2) },
+            ])?
+            let payload = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "loc", value: move loc },
+            ])?
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "p${i}", op: .Set,
+                path: zdb_core.model.path.Path.parse(pts[i].0)?, payload: move payload,
+            }, .None)?
+            i = i + 1u64
+        }
+
+        // WithinBox crossing antimeridian (min_lng: 178.0 > max_lng: -178.0)
+        let q_box = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/places")?,
+            geo: .Some(zdb_core.codec.wire_payloads.GeoQuery {
+                kind: .WithinBox,
+                field: "loc",
+                geo_box: .Some(zdb_core.codec.wire_payloads.GeoBox {
+                    min_lat: -20.0, min_lng: 178.0, max_lat: -16.0, max_lng: -178.0,
+                }),
+            }),
+            limit: .Some(10u32),
+        }
+        let r_box = unwrap_q_ok(zdb_core.query.executor.Executor.execute(
+            pe, q_box, .None, zdb_core.query.budgets.QueryBudget {},
+        )?)
+        assert r_box.explain.kind == .IndexGeo
+        assert r_box.records.len() == 2u64
+        assert r_box.records[0].path.bytes == "/places/fiji_e" || r_box.records[0].path.bytes == "/places/fiji_w"
+        assert r_box.records[1].path.bytes == "/places/fiji_e" || r_box.records[1].path.bytes == "/places/fiji_w"
+
+        // Near crossing antimeridian centered at (-18.0, 179.8) radius 150km
+        let q_near = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/places")?,
+            geo: .Some(zdb_core.codec.wire_payloads.GeoQuery {
+                kind: .Near,
+                field: "loc",
+                near: .Some(zdb_core.codec.wire_payloads.GeoNear {
+                    lat: -18.0, lng: 179.8, radius_meters: 150_000.0,
+                }),
+            }),
+            limit: .Some(10u32),
+        }
+        let r_near = unwrap_q_ok(zdb_core.query.executor.Executor.execute(
+            pe, q_near, .None, zdb_core.query.budgets.QueryBudget {},
+        )?)
+        assert r_near.records.len() == 2u64
+        assert r_near.records[0].path.bytes == "/places/fiji_w"
+        assert r_near.records[1].path.bytes == "/places/fiji_e"
+    }
+}
+
+// =============================================================================
+// FOCUS 2: Query Engine
+// =============================================================================
+
+test "c2.query: VectorScan + .fulltext (non-hybrid) across HNSW expansion and fallback scan" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(20201u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_vec_ft", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm,
+            zdb_core.model.path.BoundaryRegistry.init_auto(),
+            zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(),
+            mem_n,
+            trk_n,
+            zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_n is .Some(m) { m.close() }
+        if move trk_n is .Some(t) { t.close() }
+        defer pe.close()
+
+        // Insert 70 noise docs closer to query vector WITHOUT the target text (with diverse orthogonal components so HNSW stays connected),
+        // and 2 docs slightly farther WITH target text. 70 > initial fetch_k=64, forcing HNSW fetch_k expansion to 256!
+        let i: u64 = 0u64
+        while i < 70u64 {
+            let sign = if (i & 1u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+            let doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "body", value: .String("ordinary filler text") },
+                zdb_core.model.value.Field { key: "vec", value: .Bytes(pack_le_f32([1.0f32, sign * (i.to_f32() + 1.0f32) * 0.002f32, ((i % 7u64).to_f32()) * 0.01f32, 0.0f32])) },
+            ])?
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "n${i}", op: .Set,
+                path: zdb_core.model.path.Path.parse("/docs/n${i}")?, payload: move doc,
+            }, .None)?
+            i = i + 1u64
+        }
+        let m1 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "body", value: .String("quantum consensus protocol") },
+            zdb_core.model.value.Field { key: "vec", value: .Bytes(pack_le_f32([0.8f32, 0.6f32, 0.0f32, 0.0f32])) },
+        ])?
+        let m2 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "body", value: .String("quantum storage engine") },
+            zdb_core.model.value.Field { key: "vec", value: .Bytes(pack_le_f32([0.7f32, 0.7f32, 0.0f32, 0.0f32])) },
+        ])?
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/docs/m1")?, payload: move m1,
+        }, .None)?
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m2", op: .Set,
+            path: zdb_core.model.path.Path.parse("/docs/m2")?, payload: move m2,
+        }, .None)?
+
+        let q = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/docs")?,
+            fulltext: .Some(zdb_core.codec.wire_payloads.FulltextQuery {
+                field: .Some("body"),
+                text: "quantum",
+                match_mode: .AllTerms,
+            }),
+            vector: .Some(zdb_core.codec.wire_payloads.VectorQuery {
+                field: "vec",
+                values: [1.0f32, 0.0f32, 0.0f32, 0.0f32].to_vec(),
+                metric: .Cosine,
+            }),
+            limit: .Some(2u32),
+        }
+
+        // 1. Fallback scan (no vector index yet)
+        let fb_res = unwrap_q_ok(zdb_core.query.executor.Executor.execute(
+            pe, q, .None, zdb_core.query.budgets.QueryBudget { allow_fallback_scan: true },
+        )?)
+        assert fb_res.explain.kind == .FallbackScan
+        assert fb_res.records.len() == 2u64
+        assert fb_res.records[0].path.bytes == "/docs/m1"
+        assert fb_res.records[1].path.bytes == "/docs/m2"
+
+        // 2. HNSW index path (must expand fetch_k past the 70 noise docs to find m1 and m2!)
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 1u32,
+            name: "docs_vec",
+            collection_pattern: "/docs",
+            kind: .Vector,
+            fields: [zdb_core.model.schema.IndexField { name: "vec", direction: .Asc }].to_vec(),
+            vector_dims: 4u32,
+            vector_metric: .Cosine,
+            vector_m: 32u16,
+            vector_ef_construction: 128u16,
+        })?
+        let hnsw_res = unwrap_q_ok(zdb_core.query.executor.Executor.execute(
+            pe, q, .None, zdb_core.query.budgets.QueryBudget {},
+        )?)
+        assert hnsw_res.explain.kind == .IndexVector
+        assert hnsw_res.records.len() == 2u64
+        assert hnsw_res.records[0].path.bytes == "/docs/m1"
+        assert hnsw_res.records[1].path.bytes == "/docs/m2"
+    }
+}
+
+test "c2.query: Hybrid RRF strict_rls_bm25_idf redaction and post-RLS ranking" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(20202u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_hyb_rls", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/docs/$id"#,
+            can_get: .Some("record.owner == auth.uid"),
+            can_list: .Some("record.owner == auth.uid"),
+            can_create: .Some("true"),
+        })?
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, zdb_core.model.path.BoundaryRegistry.init_auto(),
+            zdb_core.model.schema.SchemaRegistry.new(), move rls, mem_n, trk_n,
+            zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_n is .Some(m) { m.close() }
+        if move trk_n is .Some(t) { t.close() }
+        defer pe.close()
+
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 1u32, name: "docs_ft", collection_pattern: "/docs", kind: .Fulltext,
+            fields: [zdb_core.model.schema.IndexField { name: "body", direction: .Asc }].to_vec(),
+        })?
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 2u32, name: "docs_vec", collection_pattern: "/docs", kind: .Vector,
+            fields: [zdb_core.model.schema.IndexField { name: "vec", direction: .Asc }].to_vec(),
+            vector_dims: 4u32, vector_metric: .Cosine, vector_m: 8u16, vector_ef_construction: 32u16,
+        })?
+
+        let docs: [(str, str, str, [f32; 4]); 3] = [
+            ("/docs/a1", "alice", "alpha beta", [1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+            ("/docs/a2", "alice", "alpha gamma", [0.9f32, 0.1f32, 0.0f32, 0.0f32]),
+            ("/docs/b1", "bob", "secret beta", [1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        ]
+        let i: u64 = 0u64
+        while i < 3u64 {
+            let payload = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "body", value: .String(docs[i].2.clone()) },
+                zdb_core.model.value.Field { key: "owner", value: .String(docs[i].1.clone()) },
+                zdb_core.model.value.Field { key: "vec", value: .Bytes(pack_le_f32(docs[i].3)) },
+            ])?
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "d${i}", op: .Set,
+                path: zdb_core.model.path.Path.parse(docs[i].0)?, payload: move payload,
+            }, .None)?
+            i = i + 1u64
+        }
+
+        let q = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/docs")?,
+            fulltext: .Some(zdb_core.codec.wire_payloads.FulltextQuery {
+                field: .Some("body"), text: "alpha beta", match_mode: .AnyTerm,
+            }),
+            vector: .Some(zdb_core.codec.wire_payloads.VectorQuery {
+                field: "vec", values: [1.0f32, 0.0f32, 0.0f32, 0.0f32].to_vec(), metric: .Cosine,
+            }),
+            hybrid: .Some(zdb_core.codec.wire_payloads.HybridRrfSpec {
+                rrf_k: 60u32, bm25_weight: 1.0f32, vector_weight: 1.0f32,
+            }),
+            limit: .Some(5u32),
+        }
+
+        // Unauthenticated without strict_rls_bm25_idf exposes fulltext_scores
+        let unauth_res = unwrap_q_ok(zdb_core.query.executor.Executor.execute(
+            pe, q, .None, zdb_core.query.budgets.QueryBudget { strict_rls_bm25_idf: false },
+        )?)
+        assert unauth_res.records.len() == 3u64
+        assert unauth_res.fulltext_scores.len() == 3u64
+
+        // Unauthenticated WITH strict_rls_bm25_idf = true redacts fulltext_scores
+        let strict_unauth = unwrap_q_ok(zdb_core.query.executor.Executor.execute(
+            pe, q, .None, zdb_core.query.budgets.QueryBudget { strict_rls_bm25_idf: true },
+        )?)
+        assert strict_unauth.records.len() == 3u64
+        assert strict_unauth.fulltext_scores.len() == 0u64
+
+        // Authenticated alice under RLS redacts fulltext_scores AND excludes bob's doc
+        let alice_res = unwrap_q_ok(zdb_core.query.executor.Executor.execute(
+            pe, q, .Some(make_auth("alice")), zdb_core.query.budgets.QueryBudget {},
+        )?)
+        assert alice_res.records.len() == 2u64
+        assert alice_res.fulltext_scores.len() == 0u64
+        assert alice_res.hybrid_scores.len() == 2u64
+        assert alice_res.records[0].path.bytes == "/docs/a1"
+        assert alice_res.records[1].path.bytes == "/docs/a2"
+    }
+}
+
+test "c2.query: PageCursor GC-floor CursorExpired, Vector/Fulltext cursor continuation, and reverse IndexRange bounds" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(20203u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_cursors", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, zdb_core.model.path.BoundaryRegistry.init_auto(),
+            zdb_core.model.schema.SchemaRegistry.new(), zdb_core.security.rls_compiler.RlsEngine.new(),
+            mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_n is .Some(m) { m.close() }
+        if move trk_n is .Some(t) { t.close() }
+        defer pe.close()
+
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 1u32, name: "idx_score_asc", collection_pattern: "/items", kind: .Scalar,
+            fields: [zdb_core.model.schema.IndexField { name: "score", direction: .Asc }].to_vec(),
+        })?
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 2u32, name: "idx_tag_desc", collection_pattern: "/items", kind: .Scalar,
+            fields: [zdb_core.model.schema.IndexField { name: "tag", direction: .Desc }].to_vec(),
+        })?
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 3u32, name: "idx_ft", collection_pattern: "/items", kind: .Fulltext,
+            fields: [zdb_core.model.schema.IndexField { name: "body", direction: .Asc }].to_vec(),
+        })?
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 4u32, name: "idx_vec", collection_pattern: "/items", kind: .Vector,
+            fields: [zdb_core.model.schema.IndexField { name: "vec", direction: .Asc }].to_vec(),
+            vector_dims: 4u32, vector_metric: .Cosine, vector_m: 8u16, vector_ef_construction: 32u16,
+        })?
+
+        // Seed 5 items with tied scores & tied vector distances to exercise tie-break cursor continuation
+        let rows: [(str, i64, str, str, [f32; 4]); 5] = [
+            ("/items/a", 10i64, "a", "rust zdb", [1.0f32, 0.0f32, 0.0f32, 0.0f32]),
+            ("/items/b", 20i64, "ab", "rust zdb fast", [0.9f32, 0.43589f32, 0.0f32, 0.0f32]),
+            ("/items/c", 20i64, "ac", "rust zdb engine", [0.9f32, 0.43589f32, 0.0f32, 0.0f32]),
+            ("/items/d", 30i64, "b", "rust zdb fast engine storage", [0.8f32, 0.6f32, 0.0f32, 0.0f32]),
+            ("/items/e", 40i64, "c", "rust", [0.6f32, 0.8f32, 0.0f32, 0.0f32]),
+        ]
+        let i: u64 = 0u64
+        while i < 5u64 {
+            let payload = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "body", value: .String(rows[i].3.clone()) },
+                zdb_core.model.value.Field { key: "score", value: .Int64(rows[i].1) },
+                zdb_core.model.value.Field { key: "tag", value: .String(rows[i].2.clone()) },
+                zdb_core.model.value.Field { key: "vec", value: .Bytes(pack_le_f32(rows[i].4)) },
+            ])?
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "r${i}", op: .Set,
+                path: zdb_core.model.path.Path.parse(rows[i].0)?, payload: move payload,
+            }, .None)?
+            i = i + 1u64
+        }
+
+        // 1. Reverse IndexRange cursor continuation on .Asc index (order_by score DESC) with ties (/items/b, /items/c at 20)
+        let q_rev_num = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/items")?,
+            filters: [zdb_core.codec.wire_codec.QueryFilter { field: "score", op: .Ge, value: .Int64(10i64) }].to_vec(),
+            order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }].to_vec(),
+            limit: .Some(2u32),
+        }
+        let rp1 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, q_rev_num, .None, zdb_core.query.budgets.QueryBudget {})?)
+        assert rp1.explain.kind == .IndexRange
+        assert rp1.has_more
+        assert rp1.records.len() == 2u64
+        assert rp1.records[0].path.bytes == "/items/e"
+        assert rp1.records[1].path.bytes == "/items/d"
+
+        let q_rev_num2 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: q_rev_num.collection_path.clone(),
+            filters: q_rev_num.filters.clone(),
+            order_by: q_rev_num.order_by.clone(),
+            limit: .Some(2u32),
+            page_cursor: .Some(clone_page_cursor(rp1.page_cursor.get()?)),
+        }
+        let rp2 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, q_rev_num2, .None, zdb_core.query.budgets.QueryBudget {})?)
+        assert rp2.has_more
+        assert rp2.records.len() == 2u64
+        assert rp2.records[0].path.bytes == "/items/b"
+        assert rp2.records[1].path.bytes == "/items/c"
+
+        let q_rev_num3 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: q_rev_num.collection_path.clone(),
+            filters: q_rev_num.filters.clone(),
+            order_by: q_rev_num.order_by.clone(),
+            limit: .Some(2u32),
+            page_cursor: .Some(clone_page_cursor(rp2.page_cursor.get()?)),
+        }
+        let rp3 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, q_rev_num3, .None, zdb_core.query.budgets.QueryBudget {})?)
+        assert !rp3.has_more
+        assert rp3.records.len() == 1u64
+        assert rp3.records[0].path.bytes == "/items/a"
+
+        // 2. Reverse IndexRange on .Desc string index (order_by tag ASC) across prefix-related strings ("a", "ab", "ac", "b", "c")
+        let q_rev_str = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/items")?,
+            filters: [zdb_core.codec.wire_codec.QueryFilter { field: "tag", op: .Ge, value: .String("a") }].to_vec(),
+            order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "tag", direction: .Asc }].to_vec(),
+            limit: .Some(2u32),
+        }
+        let sp1 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, q_rev_str, .None, zdb_core.query.budgets.QueryBudget {})?)
+        assert sp1.has_more
+        assert sp1.records[0].path.bytes == "/items/a"
+        assert sp1.records[1].path.bytes == "/items/b"
+
+        let q_rev_str2 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: q_rev_str.collection_path.clone(),
+            filters: q_rev_str.filters.clone(),
+            order_by: q_rev_str.order_by.clone(),
+            limit: .Some(3u32),
+            page_cursor: .Some(clone_page_cursor(sp1.page_cursor.get()?)),
+        }
+        let sp2 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, q_rev_str2, .None, zdb_core.query.budgets.QueryBudget {})?)
+        assert !sp2.has_more
+        assert sp2.records.len() == 3u64
+        assert sp2.records[0].path.bytes == "/items/c"
+        assert sp2.records[1].path.bytes == "/items/d"
+        assert sp2.records[2].path.bytes == "/items/e"
+
+        // 3. Vector cursor continuation across all 5 docs (2 + 2 + 1)
+        let q_vec = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/items")?,
+            vector: .Some(zdb_core.codec.wire_payloads.VectorQuery {
+                field: "vec", values: [1.0f32, 0.0f32, 0.0f32, 0.0f32].to_vec(), metric: .Cosine,
+            }),
+            limit: .Some(2u32),
+        }
+        let vp1 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, q_vec, .None, zdb_core.query.budgets.QueryBudget {})?)
+        assert vp1.has_more
+        assert vp1.records.len() == 2u64
+        assert vp1.records[0].path.bytes == "/items/a"
+        assert vp1.records[1].path.bytes == "/items/b"
+
+        let vp1_pc = clone_page_cursor(vp1.page_cursor.get()?)
+        let q_vec2 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: q_vec.collection_path.clone(),
+            vector: .Some(zdb_core.codec.wire_payloads.VectorQuery {
+                field: "vec", values: [1.0f32, 0.0f32, 0.0f32, 0.0f32].to_vec(), metric: .Cosine,
+            }),
+            limit: .Some(2u32),
+            page_cursor: .Some(clone_page_cursor(vp1_pc)),
+        }
+        let vp2 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, q_vec2, .None, zdb_core.query.budgets.QueryBudget {})?)
+        assert vp2.has_more
+        assert vp2.records.len() == 2u64
+        assert vp2.records[0].path.bytes == "/items/c"
+        assert vp2.records[1].path.bytes == "/items/d"
+
+        let q_vec3 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: q_vec.collection_path.clone(),
+            vector: .Some(zdb_core.codec.wire_payloads.VectorQuery {
+                field: "vec", values: [1.0f32, 0.0f32, 0.0f32, 0.0f32].to_vec(), metric: .Cosine,
+            }),
+            limit: .Some(2u32),
+            page_cursor: .Some(clone_page_cursor(vp2.page_cursor.get()?)),
+        }
+        let vp3 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, q_vec3, .None, zdb_core.query.budgets.QueryBudget {})?)
+        assert !vp3.has_more
+        assert vp3.records.len() == 1u64
+        assert vp3.records[0].path.bytes == "/items/e"
+
+        // 4. Fulltext cursor continuation (non-hybrid fulltext_score: false)
+        let q_ft = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/items")?,
+            fulltext: .Some(zdb_core.codec.wire_payloads.FulltextQuery {
+                field: .Some("body"), text: "rust", match_mode: .AllTerms,
+            }),
+            limit: .Some(2u32),
+        }
+        let fp1 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, q_ft, .None, zdb_core.query.budgets.QueryBudget {})?)
+        assert fp1.has_more
+        assert fp1.records.len() == 2u64
+        let q_ft2 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: q_ft.collection_path.clone(),
+            fulltext: .Some(zdb_core.codec.wire_payloads.FulltextQuery {
+                field: .Some("body"), text: "rust", match_mode: .AllTerms,
+            }),
+            limit: .Some(2u32),
+            page_cursor: .Some(clone_page_cursor(fp1.page_cursor.get()?)),
+        }
+        let fp2 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, q_ft2, .None, zdb_core.query.budgets.QueryBudget {})?)
+        assert fp2.has_more
+        assert fp2.records.len() == 2u64
+        let q_ft3 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: q_ft.collection_path.clone(),
+            fulltext: .Some(zdb_core.codec.wire_payloads.FulltextQuery {
+                field: .Some("body"), text: "rust", match_mode: .AllTerms,
+            }),
+            limit: .Some(2u32),
+            page_cursor: .Some(clone_page_cursor(fp2.page_cursor.get()?)),
+        }
+        let fp3 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, q_ft3, .None, zdb_core.query.budgets.QueryBudget {})?)
+        assert !fp3.has_more
+        assert fp3.records.len() == 1u64
+        // No duplicates across all 3 pages
+        assert fp1.records[0].path.bytes != fp2.records[0].path.bytes
+        assert fp1.records[1].path.bytes != fp2.records[0].path.bytes
+        assert fp2.records[1].path.bytes != fp3.records[0].path.bytes
+
+        // 5. GC floor CursorExpired
+        let fwb = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut fwb, "items", 10u64)
+        let _ = lsm.apply_write_batch(fwb, true)?
+        let q_exp = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: q_vec.collection_path.clone(),
+            vector: .Some(zdb_core.codec.wire_payloads.VectorQuery {
+                field: "vec", values: [1.0f32, 0.0f32, 0.0f32, 0.0f32].to_vec(), metric: .Cosine,
+            }),
+            limit: .Some(2u32),
+            page_cursor: .Some(clone_page_cursor(vp1_pc)),
+        }
+        let exp_res: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {
+            .Ok(zdb_core.query.executor.Executor.execute(pe, q_exp, .None, zdb_core.query.budgets.QueryBudget {})?)
+        } catch { e => .Err(e) }
+        assert exp_res is .Err(.CursorExpired)
+    }
+}
+
+test "c2.query: CollectionGroup multi-partition limit: .None + depth + scope_prefix" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(20204u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_cg_multi", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, zdb_core.model.path.BoundaryRegistry.init_auto(),
+            zdb_core.model.schema.SchemaRegistry.new(), zdb_core.security.rls_compiler.RlsEngine.new(),
+            mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_n is .Some(m) { m.close() }
+        if move trk_n is .Some(t) { t.close() }
+        defer pe.close()
+
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 1u32,
+            name: "cg_tasks_prio",
+            collection_pattern: r#"**/tasks/$tid"#,
+            kind: .Scalar,
+            fields: [zdb_core.model.schema.IndexField { name: "prio", direction: .Asc }].to_vec(),
+            collection_group: true,
+        })?
+
+        // Partitions "alpha" and "beta" with tasks at even record depths (depth 4 and depth 6)
+        let paths: [(str, i64); 6] = [
+            ("/alpha/c1/tasks/t1", 10i64),
+            ("/alpha/c1/sub/s1/tasks/t2", 20i64),
+            ("/beta/c1/tasks/t3", 5i64),
+            ("/beta/c1/sub/s2/tasks/t4", 15i64),
+            ("/alpha/c1/sub/s1/tasks/t5", 25i64),
+            ("/beta/c1/sub/s2/tasks/t6", 30i64),
+        ]
+        let i: u64 = 0u64
+        while i < 6u64 {
+            let payload = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "prio", value: .Int64(paths[i].1) },
+            ])?
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "t${i}", op: .Set,
+                path: zdb_core.model.path.Path.parse(paths[i].0)?, payload: move payload,
+            }, .None)?
+            i = i + 1u64
+        }
+
+        // 1. Multi-partition limit: .None with min_depth = 6, max_depth = 6
+        let q_depth6 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.root(),
+            filters: [zdb_core.codec.wire_codec.QueryFilter { field: "prio", op: .Gt, value: .Int64(0i64) }].to_vec(),
+            collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec {
+                collection_id: "tasks",
+                min_depth: .Some(6u16),
+                max_depth: .Some(6u16),
+            }),
+            order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "prio", direction: .Asc }].to_vec(),
+            limit: .None,
+        }
+        let r1 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(
+            pe, q_depth6, .None, zdb_core.query.budgets.QueryBudget { max_results: 3u32, max_partitions: 8u32 },
+        )?)
+        assert r1.explain.kind == .CollectionGroupScan
+        assert r1.explain.partitions_scanned == 2u32
+        assert r1.records.len() == 3u64
+        assert r1.has_more
+        assert r1.records[0].path.bytes == "/beta/c1/sub/s2/tasks/t4"
+        assert r1.records[1].path.bytes == "/alpha/c1/sub/s1/tasks/t2"
+        assert r1.records[2].path.bytes == "/alpha/c1/sub/s1/tasks/t5"
+
+        // 2. scope_prefix = "/alpha/c1/sub" narrows to partition "alpha" and prefix "/alpha/c1/sub"
+        let q_scoped = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.root(),
+            filters: [zdb_core.codec.wire_codec.QueryFilter { field: "prio", op: .Gt, value: .Int64(0i64) }].to_vec(),
+            collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec {
+                collection_id: "tasks",
+                scope_prefix: .Some(zdb_core.model.path.Path.parse("/alpha/c1/sub")?),
+            }),
+            order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "prio", direction: .Asc }].to_vec(),
+            limit: .None,
+        }
+        let r2 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(
+            pe, q_scoped, .None, zdb_core.query.budgets.QueryBudget { max_partitions: 8u32 },
+        )?)
+        assert r2.explain.partitions_scanned == 1u32
+        assert r2.records.len() == 2u64
+        assert r2.records[0].path.bytes == "/alpha/c1/sub/s1/tasks/t2"
+        assert r2.records[1].path.bytes == "/alpha/c1/sub/s1/tasks/t5"
+    }
+}
+
+test "c2.query: AggTable empty SUM -> .Null and non-finite Float64 -> NumericOverflow" {
+    let spec = zdb_core.codec.wire_payloads.AggregateSpec {
+        aggs: [
+            zdb_core.codec.wire_payloads.AggExpr { op: .Count, field: .None, alias: "cnt" },
+            zdb_core.codec.wire_payloads.AggExpr { op: .Sum, field: .Some("x"), alias: "s" },
+            zdb_core.codec.wire_payloads.AggExpr { op: .Avg, field: .Some("x"), alias: "a" },
+            zdb_core.codec.wire_payloads.AggExpr { op: .Min, field: .Some("x"), alias: "mn" },
+            zdb_core.codec.wire_payloads.AggExpr { op: .Max, field: .Some("x"), alias: "mx" },
+        ].to_vec(),
+    }
+
+    // Empty AggTable finalize
+    let empty_tbl = zdb_core.query.aggregate.AggTable.init(spec, 16u32, 1024u64 * 1024u64)
+    let empty_res = empty_tbl.finalize(.None)?
+    assert empty_res.groups.len() == 1u64
+    assert empty_res.groups[0].agg_values[0] == .Int64(0i64)
+    assert empty_res.groups[0].agg_values[1] == .Null
+    assert empty_res.groups[0].agg_values[2] == .Null
+    assert empty_res.groups[0].agg_values[3] == .Null
+    assert empty_res.groups[0].agg_values[4] == .Null
+
+    // Non-finite NaN & +Inf -> NumericOverflow
+    let t_nan = zdb_core.query.aggregate.AggTable.init(spec, 16u32, 1024u64 * 1024u64)
+    let nan_doc = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "x", value: .Float64(std.f64.NAN) },
+    ])?
+    let r_nan: Result<(), zdb_core.query.aggregate.AggError> = try {
+        t_nan.add_record(nan_doc)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert r_nan is .Err(.NumericOverflow)
+
+    let t_inf = zdb_core.query.aggregate.AggTable.init(spec, 16u32, 1024u64 * 1024u64)
+    let inf_doc = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "x", value: .Float64(std.f64.INFINITY) },
+    ])?
+    let r_inf: Result<(), zdb_core.query.aggregate.AggError> = try {
+        t_inf.add_record(inf_doc)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    assert r_inf is .Err(.NumericOverflow)
+}
+
+test "c2.query: RefResolver 256-target and 4 MiB byte cap across shards" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(20205u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_refs_sg", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, zdb_core.model.path.BoundaryRegistry.init_auto(),
+            zdb_core.model.schema.SchemaRegistry.new(), zdb_core.security.rls_compiler.RlsEngine.new(),
+            mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_n is .Some(m) { m.close() }
+        if move trk_n is .Some(t) { t.close() }
+        defer pe.close()
+
+        // 1. Seed /s1/src with 257 distinct references spanning /s1/t* and /s2/t* -> QueryTooExpensive
+        let refs_257: Vec<zdb_core.model.value.Value> = Vec.with_capacity(257u64)
+        let i: u64 = 0u64
+        while i < 257u64 {
+            let p_str = if i < 128u64 { "/s1/t${i}" } else { "/s2/t${i}" }
+            refs_257.push(.Reference(zdb_core.model.path.Path.parse(p_str)?))
+            i = i + 1u64
+        }
+        let src_257 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "links", value: .Array(move refs_257) },
+        ])?
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "src257", op: .Set,
+            path: zdb_core.model.path.Path.parse("/s1/src257")?, payload: move src_257,
+        }, .None)?
+
+        let targets: Vec<zdb_core.query.scatter_gather.PartitionTarget> = Vec.new_linear()
+        std.Vec.push_linear(mut targets, zdb_core.query.scatter_gather.PartitionTarget.new("s1", pe.share()))
+        std.Vec.push_linear(mut targets, zdb_core.query.scatter_gather.PartitionTarget.new("s2", pe.share()))
+        defer {
+            std.Vec.drain_with(move targets) { move t => t.close() }
+        }
+        let q_257 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/s1")?,
+            include_refs: ["links"].to_vec(),
+            limit: .Some(1u32),
+        }
+        let over_targets: Result<zdb_core.query.scatter_gather.ScatterGatherOutcome, zdb_core.query.executor.QueryError> = try {
+            .Ok(zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_targets(
+                targets.view_of(), q_257, .None, zdb_core.query.budgets.QueryBudget { max_partitions: 8u32 }, .Sequential,
+            )?)
+        } catch { e => .Err(e) }
+        assert over_targets is .Err(.QueryTooExpensive)
+
+        // 2. Cumulative 4 MiB byte cap across shards: delete src257, seed 2.5 MiB on s1 + 2.5 MiB on s2
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "del257", op: .Delete,
+            path: zdb_core.model.path.Path.parse("/s1/src257")?, payload: .Absent,
+        }, .None)?
+
+        let pad_buf = std.bytes.Bytes.with_capacity(220_000u64)
+        let pi: u64 = 0u64
+        while pi < 220_000u64 { pad_buf.push_byte('a'); pi = pi + 1u64 }
+        let big_str = pad_buf.into_str_lossy()
+
+        // 10 records of ~220 KB on s1 (~2.2 MB) and 10 records of ~220 KB on s2 (~2.2 MB) = 4.4 MB > 4 MiB
+        let ref_20: Vec<zdb_core.model.value.Value> = Vec.with_capacity(20u64)
+        let j: u64 = 0u64
+        while j < 20u64 {
+            let p_str = if j < 10u64 { "/s1/big${j}" } else { "/s2/big${j}" }
+            let p = zdb_core.model.path.Path.parse(p_str)?
+            ref_20.push(.Reference(p.clone()))
+            let big_doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "blob", value: .String(big_str.clone()) },
+            ])?
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "big${j}", op: .Set, path: p, payload: move big_doc,
+            }, .None)?
+            j = j + 1u64
+        }
+        let src_big = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "links", value: .Array(move ref_20) },
+        ])?
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "srcbig", op: .Set,
+            path: zdb_core.model.path.Path.parse("/s1/srcbig")?, payload: move src_big,
+        }, .None)?
+
+        let q_big = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/s1")?,
+            filters: [zdb_core.codec.wire_codec.QueryFilter { field: "links", op: .Ne, value: .Null }].to_vec(),
+            include_refs: ["links"].to_vec(),
+            limit: .Some(10u32),
+        }
+        let over_bytes: Result<zdb_core.query.scatter_gather.ScatterGatherOutcome, zdb_core.query.executor.QueryError> = try {
+            .Ok(zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_targets(
+                targets.view_of(), q_big, .None, zdb_core.query.budgets.QueryBudget { max_partitions: 8u32, allow_fallback_scan: true }, .Sequential,
+            )?)
+        } catch { e => .Err(e) }
+        assert over_bytes is .Err(.QueryTooExpensive)
+    }
+}
+
+test "c2.query: ScatterGatherExecutor parallel wildcard retarget and cursor pagination" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(20206u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_sg_par", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        breg.add_rule(r#"/orgs/$orgId/items/$itemId"#, "orgId", false, .None, 0u32)?
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/items/$itemId"#,
+            can_list: .Some(r#"auth.claims.org == $orgId || record.public == true"#),
+            can_get: .Some(r#"auth.claims.org == $orgId || record.public == true"#),
+        })?
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move breg, zdb_core.model.schema.SchemaRegistry.new(), move rls,
+            mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_n is .Some(m) { m.close() }
+        if move trk_n is .Some(t) { t.close() }
+        defer pe.close()
+
+        let items: [(str, i64, bool); 4] = [
+            ("/orgs/acme/items/i1", 30i64, true),
+            ("/orgs/acme/items/i2", 10i64, true),
+            ("/orgs/beta/items/i3", 20i64, true),
+            ("/orgs/beta/items/i4", 40i64, false),
+        ]
+        let i: u64 = 0u64
+        while i < 4u64 {
+            let payload = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "public", value: .Boolean(items[i].2) },
+                zdb_core.model.value.Field { key: "rank", value: .Int64(items[i].1) },
+            ])?
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "it${i}", op: .Set,
+                path: zdb_core.model.path.Path.parse(items[i].0)?, payload: move payload,
+            }, .None)?
+            i = i + 1u64
+        }
+
+        let auth = zdb_core.security.jwt.AuthContext {
+            uid: "u1",
+            claims: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "org", value: .String("acme") },
+            ])?,
+            security_version: 1u64,
+            authenticated: true,
+        }
+        let targets: Vec<zdb_core.query.scatter_gather.PartitionTarget> = Vec.new_linear()
+        std.Vec.push_linear(mut targets, zdb_core.query.scatter_gather.PartitionTarget.new("acme", pe.share()))
+        std.Vec.push_linear(mut targets, zdb_core.query.scatter_gather.PartitionTarget.new("beta", pe.share()))
+        defer {
+            std.Vec.drain_with(move targets) { move t => t.close() }
+        }
+        let q1 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/*/items")?,
+            order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "rank", direction: .Asc }].to_vec(),
+            limit: .Some(2u32),
+        }
+        let r1 = unwrap_sg_ok(zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_targets(
+            targets.view_of(), q1, .Some(auth.clone()), zdb_core.query.budgets.QueryBudget { max_partitions: 8u32, allow_fallback_scan: true }, .Parallel,
+        )?)
+        assert r1.has_more
+        assert r1.records.len() == 2u64
+        assert r1.records[0].path.bytes == "/orgs/acme/items/i2"
+        assert r1.records[1].path.bytes == "/orgs/beta/items/i3"
+
+        let q2 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: q1.collection_path.clone(),
+            order_by: q1.order_by.clone(),
+            limit: .Some(2u32),
+            page_cursor: .Some(clone_page_cursor(r1.page_cursor.get()?)),
+        }
+        let r2 = unwrap_sg_ok(zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_targets(
+            targets.view_of(), q2, .Some(auth), zdb_core.query.budgets.QueryBudget { max_partitions: 8u32, allow_fallback_scan: true }, .Parallel,
+        )?)
+        assert !r2.has_more
+        assert r2.records.len() == 1u64
+        assert r2.records[0].path.bytes == "/orgs/acme/items/i1"
+    }
+}
+
+test "c2.query: ScatterGatherExecutor multi-shard fulltext ranking with fulltext_score: false" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(20207u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_sg_ft", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        breg.add_rule(r#"/orgs/$orgId/articles/$aid"#, "orgId", false, .None, 0u32)?
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move breg, zdb_core.model.schema.SchemaRegistry.new(), zdb_core.security.rls_compiler.RlsEngine.new(),
+            mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_n is .Some(m) { m.close() }
+        if move trk_n is .Some(t) { t.close() }
+        defer pe.close()
+
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 1u32,
+            name: "articles_ft",
+            collection_pattern: r#"/orgs/$orgId/articles/$aid"#,
+            kind: .Fulltext,
+            fields: [zdb_core.model.schema.IndexField { name: "body", direction: .Asc }].to_vec(),
+        })?
+
+        // In shard "acme", doc a1 has low relevance (1 mention in long text).
+        // In shard "beta", doc b1 has high relevance (3 mentions in short text).
+        // Lexicographically "/orgs/acme/articles/a1" < "/orgs/beta/articles/b1",
+        // so BM25 score ranking MUST put b1 BEFORE a1 even with fulltext_score: false!
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "a1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/articles/a1")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "body", value: .String("quantum filler one two three four five six seven eight nine ten") },
+            ])?,
+        }, .None)?
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "b1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/beta/articles/b1")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "body", value: .String("quantum quantum quantum") },
+            ])?,
+        }, .None)?
+
+        let targets: Vec<zdb_core.query.scatter_gather.PartitionTarget> = Vec.new_linear()
+        std.Vec.push_linear(mut targets, zdb_core.query.scatter_gather.PartitionTarget.new("acme", pe.share()))
+        std.Vec.push_linear(mut targets, zdb_core.query.scatter_gather.PartitionTarget.new("beta", pe.share()))
+        defer {
+            std.Vec.drain_with(move targets) { move t => t.close() }
+        }
+
+        let q = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/*/articles")?,
+            fulltext: .Some(zdb_core.codec.wire_payloads.FulltextQuery {
+                field: .Some("body"), text: "quantum", match_mode: .AllTerms,
+            }),
+            fulltext_score: false,
+            limit: .Some(1u32),
+        }
+        let r1 = unwrap_sg_ok(zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_targets(
+            targets.view_of(), q, .None, zdb_core.query.budgets.QueryBudget { max_partitions: 8u32 }, .Parallel,
+        )?)
+        assert r1.records.len() == 1u64
+        assert r1.records[0].path.bytes == "/orgs/beta/articles/b1"
+    }
+}
+
+// =============================================================================
+// FOCUS 3: Security & Realtime
+// =============================================================================
+
+test "c2.security: JwksCache wipe and rls_compiler injection depth, nested isMember, and type checks" {
+    // 1. JwksCache wipe on overwrite, remove_key, and clear
+    let cache = zdb_core.security.jwt.JwksCache.new()
+    let secret1: Vec<u8> = std.bytes.of_str("super-secret-hs256-key-material!")
+    cache.put_key("k1", .HS256(move secret1), .None)
+    assert cache.get_key("k1", 0i64)? is .HS256(_)
+    let secret2: Vec<u8> = std.bytes.of_str("replacement-secret-key-material!")
+    cache.put_key("k1", .HS256(move secret2), .None)
+    assert cache.remove_key("k1")
+    assert !cache.remove_key("k1")
+    let secret3: Vec<u8> = std.bytes.of_str("third-secret-key-material-12345!")
+    cache.put_key("k2", .HS256(move secret3), .None)
+    cache.clear()
+    let miss: Result<zdb_core.security.jwt.KeyMaterial, zdb_core.security.jwt.JwtError> = try {
+        .Ok(cache.get_key("k2", 0i64)?)
+    } catch { e => .Err(e) }
+    assert miss is .Err(.UnknownKeyId)
+
+    // KeyMaterial.wipe_in_place zeroes HS256 buffer bytes in place
+    let km = zdb_core.security.jwt.KeyMaterial.HS256(std.bytes.of_str("sensitive-key-bytes"))
+    km.wipe_in_place()
+    match km {
+        .HS256(buf) => {
+            for b in buf.view_of() {
+                assert b == 0u8
+            }
+        }
+        _ => assert false,
+    }
+
+    // 2. rls_compiler deep nesting injection protection (> max_ast_depth = 32)
+    let deep_expr = "record.ok == true"
+    let di: u64 = 0u64
+    while di < 40u64 {
+        deep_expr = "(${deep_expr})"
+        di = di + 1u64
+    }
+    let deep_res: Result<zdb_core.security.rls_parser.ParsedRule, zdb_core.security.rls_parser.ParseError> = try {
+        .Ok(zdb_core.security.rls_parser.parse_rule(deep_expr)?)
+    } catch { e => .Err(e) }
+    assert deep_res is .Err(.RuleTooComplex)
+
+    // 3. Nested isMember + strict type checks (no cross-type coercion on <, <=, >, >=; Absent == Absent is false)
+    let trk = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+    defer trk.close()
+    let mem = zdb_core.security.revocation.MembershipStore.new(trk)
+    defer mem.close()
+    let _ = mem.grant_membership("org1", "u1", "editor")
+
+    let eng = zdb_core.security.rls_compiler.RlsEngine.new()
+    eng.register_policy(zdb_core.security.rls_parser.RawPolicy {
+        pattern: r#"/orgs/$orgId/docs/$docId"#,
+        can_get: .Some(r#"(record.level >= 10 && record.level <= 100) && (isMember($orgId, ["admin"]) || (isMember($orgId, ["editor"]) && record.owner == auth.uid))"#),
+        can_list: .Some(r#"record.missing == auth.claims.missing"#),
+    })?
+
+    let auth = make_auth("u1", 1u64)
+    let doc_ok = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "level", value: .Int64(50i64) },
+        zdb_core.model.value.Field { key: "owner", value: .String("u1") },
+    ])?
+    // Type mismatch: level is String "50" instead of Int64 -> level >= 10 MUST evaluate false!
+    let doc_bad_type = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "level", value: .String("50") },
+        zdb_core.model.value.Field { key: "owner", value: .String("u1") },
+    ])?
+    // Type mismatch: level is Boolean true -> true >= 10 MUST evaluate false!
+    let doc_bool_type = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "level", value: .Boolean(true) },
+        zdb_core.model.value.Field { key: "owner", value: .String("u1") },
+    ])?
+
+    let p = zdb_core.model.path.Path.parse("/orgs/org1/docs/d1")?
+    let lookup: Option<zdb_core.security.rls_compiler.MembershipLookup> = .Some(mem.lookup())
+    assert eng.can_get(p, auth, .Some(doc_ok.clone()), lookup)
+    assert !eng.can_get(p, auth, .Some(doc_bad_type), lookup)
+    assert !eng.can_get(p, auth, .Some(doc_bool_type), lookup)
+    // Absent == Absent MUST evaluate false (fail-closed)
+    assert !eng.can_list(p, auth, .Some(doc_ok), lookup)
+}
+
+test "c2.realtime: backpressure bounds and auth-generation revocation" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(20301u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_rt_bp_rev", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/items/$itemId"#,
+            can_get: .Some(r#"isMember($orgId)"#),
+            can_list: .Some(r#"isMember($orgId)"#),
+            can_create: .Some("true"),
+        })?
+        let trk = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+        defer trk.close()
+        let mem = zdb_core.security.revocation.MembershipStore.new(trk)
+        defer mem.close()
+        let _ = mem.grant_membership("acme", "alice", "member")
+
+        let pe_mem: Option<zdb_core.security.revocation.MembershipStore> = .Some(mem.share())
+        let pe_trk: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(trk.share())
+        defer {
+            if move pe_mem is .Some(m) { m.close() }
+            if move pe_trk is .Some(t) { t.close() }
+        }
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, zdb_core.model.path.BoundaryRegistry.init_default(8u32)?,
+            zdb_core.model.schema.SchemaRegistry.new(), move rls, pe_mem, pe_trk,
+            zdb_core.model.record.RecordConfig {},
+        )
+        defer pe.close()
+
+        let prh = zdb_server.http_ws.make_prh_state(pe)
+        provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
+            let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {
+                backpressure: zdb_core.realtime.backpressure.BackpressureConfig {
+                    max_pending_bytes: 512u64,
+                    max_tenant_pending_bytes: 768u64,
+                    max_subscriptions_per_conn: 16u64,
+                    max_subscriptions_per_tenant: 64u64,
+                },
+            })
+
+            rt.register_connection(1u64, "t1")
+            rt.register_connection(2u64, "t1")
+
+            let alice_rt = zdb_core.realtime.types.RealtimeAuth {
+                uid: "alice",
+                claims: .Object(Vec.new()),
+                security_version: trk.current_version(),
+                authenticated: true,
+            }
+
+            // 1. Class A subscribe on conn 1, then revoke alice's membership + bump security_version
+            let sub1 = rt.subscribe_class_a(
+                1u64,
+                zdb_core.model.path.Path.parse("/orgs/acme/items")?,
+                .DirectCollection,
+                .Some(alice_rt.clone()),
+                .None,
+            )?
+            let sid1 = match sub1 {
+                .Ok(ack) => ack.subscription_id,
+                _ => { assert false; 0u64 }
+            }
+
+            // Commit an item while alice is still a member -> ingested into engine
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "i1", op: .Set,
+                path: zdb_core.model.path.Path.parse("/orgs/acme/items/i1")?,
+                payload: zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "v", value: .Int64(1i64) },
+                ])?,
+            }, .None)?
+            let ev1 = zdb_core.model.mutation.ChangeEvent {
+                partition_id: "acme", revision: 1u64, ordinal: 0u32, tx_id: 1u64,
+                mutation_id: "i1", record_path: zdb_core.model.path.Path.parse("/orgs/acme/items/i1")?,
+                op: .Insert, changed_fields: Vec.new(), before_indexed_fields: .Absent,
+                after_or_delta: zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "v", value: .Int64(1i64) },
+                ])?,
+            }
+            rt.ingest_events([ev1])?
+
+            // Revoke membership and bump auth security_version before conn 1 drains!
+            let _ = mem.revoke_membership("acme", "alice")
+            let new_sv = trk.bump()
+            rt.on_revocation(.Some(zdb_core.realtime.types.RealtimeRevocationEvent {
+                org_id: "acme",
+                uid: "alice",
+                new_security_version: new_sv,
+            }))?
+
+            let drained = rt.drain_connection(1u64)?
+            // Revoked alice MUST NOT receive the queued event; resync signal is triggered or items filtered empty
+            assert drained.items.len() == 0u64
+            let _ = sid1
+
+            // 2. Backpressure cap on conn 2 keeps pending_socket_bytes <= max_tenant_pending_bytes (768)
+            let _ = mem.grant_membership("acme", "bob", "member")
+            let bob_rt = zdb_core.realtime.types.RealtimeAuth {
+                uid: "bob", claims: .Object(Vec.new()),
+                security_version: trk.current_version(), authenticated: true,
+            }
+            let _sub2 = rt.subscribe_class_a(
+                2u64,
+                zdb_core.model.path.Path.parse("/orgs/acme/items")?,
+                .DirectCollection,
+                .Some(bob_rt),
+                .None,
+            )?
+
+            let big_buf = std.bytes.Bytes.with_capacity(400u64)
+            let bi: u64 = 0u64
+            while bi < 400u64 { big_buf.push_byte('b'); bi = bi + 1u64 }
+            let big_s = big_buf.into_str_lossy()
+
+            let k: u64 = 2u64
+            while k <= 6u64 {
+                let evk = zdb_core.model.mutation.ChangeEvent {
+                    partition_id: "acme", revision: k, ordinal: 0u32, tx_id: k,
+                    mutation_id: "mk${k}",
+                    record_path: zdb_core.model.path.Path.parse("/orgs/acme/items/i${k}")?,
+                    op: .Insert, changed_fields: Vec.new(), before_indexed_fields: .Absent,
+                    after_or_delta: zdb_core.model.value.build_canonical_object([
+                        zdb_core.model.value.Field { key: "data", value: .String(big_s.clone()) },
+                    ])?,
+                }
+                rt.ingest_events([evk])?
+                rt.flush_coalesced()?
+                assert rt.pending_socket_bytes() <= 768u64
+                k = k + 1u64
+            }
+            let bp_drain = rt.drain_connection(2u64)?
+            assert bp_drain.force_resync is .Some(_)
+            assert rt.pending_socket_bytes() == 0u64
+        }
+    }
+}

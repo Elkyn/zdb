@@ -1,0 +1,685 @@
+namespace zdb_server.cluster_crypto
+
+pub const handshake_magic: [u8; 4] = ['Z', 'E', 'C', '2']
+pub const handshake_msg_len: u64 = 89u64 // 4 + 1 + 4 + 32 + 16 + 32
+pub const tag_len: u64 = 16u64
+pub const min_cluster_secret_len: u64 = 32u64
+
+@derive(Copy, Eq, Show)
+pub enum ClusterRole {
+    Any,
+    GatewayRpc,
+    RaftPeer,
+}
+
+pub fn ClusterRole.to_u8(r: ClusterRole) -> u8 {
+    match r {
+        .Any => 0u8,
+        .GatewayRpc => 1u8,
+        .RaftPeer => 2u8,
+    }
+}
+
+pub fn ClusterRole.from_u8(b: u8) -> Option<ClusterRole> {
+    match b {
+        0u8 => .Some(.Any),
+        1u8 => .Some(.GatewayRpc),
+        2u8 => .Some(.RaftPeer),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClusterCryptoError {
+    InvalidMagic,
+    ClusterAuthFailed,
+    InsecureClusterSecret,
+    KeyExchangeFailed,
+    FrameTooLarge,
+    NonceOverflow,
+    DecryptionFailed,
+    ConnectionClosed,
+    UnexpectedEof,
+    InputOutput,
+    WriteTimeout,
+}
+
+/// Returns true iff `listen` binds strictly to a loopback interface.
+pub fn is_loopback_listen(listen: str) -> bool {
+    zdb_server.config.is_loopback_listen_addr(listen)
+}
+
+/// Refuses to expose Core RPC or Raft listeners on non-loopback interfaces without a
+/// `cluster_secret` of at least `min_cluster_secret_len` (32) bytes.
+pub fn validate_cluster_secret_for_address(listen: str, secret: str) fails { ClusterCryptoError } {
+    if !is_loopback_listen(listen) && secret.len() < min_cluster_secret_len {
+        fail .InsecureClusterSecret
+    }
+}
+
+/// Validates that a non-loopback listener has its own >=32B secret AND does not reuse
+/// another trust domain's secret (e.g. Gateway PSK must differ from Raft PSK).
+pub fn validate_role_separated_secrets(listen: str, secret: str, other_domain_secret: str) fails { ClusterCryptoError } {
+    validate_cluster_secret_for_address(listen, secret)?
+    if !is_loopback_listen(listen) && other_domain_secret.len() > 0u64 && secret == other_domain_secret {
+        fail .InsecureClusterSecret
+    }
+}
+
+/// Forward-secret, mutually-authenticated, role-and-node-bound AEAD channel (`ZDB-ENC2`)
+/// for inter-node Raft (Core<->Core) and internal RPC (Gateway<->Core) traffic.
+pub struct SecureChannel {
+    pub enabled: bool = false,
+    pub peer_role: ClusterRole = .Any,
+    pub peer_node_id: u32 = 0u32,
+    priv tx_key: [u8; 32] = [0u8; 32],
+    priv rx_key: [u8; 32] = [0u8; 32],
+    pub tx_nonce: u64 = 0u64,
+    pub rx_nonce: u64 = 0u64,
+}
+
+pub fn SecureChannel.plaintext() -> SecureChannel {
+    SecureChannel {}
+}
+
+pub fn SecureChannel.wipe(mut sc: SecureChannel) {
+    std.mem.volatile_zero(mut sc.tx_key)
+    std.mem.volatile_zero(mut sc.rx_key)
+    sc.enabled = false
+    sc.peer_role = .Any
+    sc.peer_node_id = 0u32
+    sc.tx_nonce = 0u64
+    sc.rx_nonce = 0u64
+}
+
+priv fn random_32() -> [u8; 32] needs { std.sys.Random } fails { ClusterCryptoError } {
+    let v = try { std.sys.Random.bytes(32u64)? } catch { _ => fail .KeyExchangeFailed }
+    if v.len() < 32u64 { fail .KeyExchangeFailed }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = v[i]
+    }
+    let sv = v.slice_mut(0u64, v.len())
+    std.mem.volatile_zero_slice(mut sv)
+    out
+}
+
+priv fn random_16() -> [u8; 16] needs { std.sys.Random } fails { ClusterCryptoError } {
+    let v = try { std.sys.Random.bytes(16u64)? } catch { _ => fail .KeyExchangeFailed }
+    if v.len() < 16u64 { fail .KeyExchangeFailed }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        out[i] = v[i]
+    }
+    let sv = v.slice_mut(0u64, v.len())
+    std.mem.volatile_zero_slice(mut sv)
+    out
+}
+
+priv fn map_net_err(e: zdb_server.net_util.NetError) -> ClusterCryptoError {
+    match e {
+        .UnexpectedEof => .UnexpectedEof,
+        .WriteTimeout => .WriteTimeout,
+        .ConnectionClosed => .ConnectionClosed,
+        _ => .InputOutput,
+    }
+}
+
+pub fn SecureChannel.handshake_initiator(
+    fd: std.os.Fd,
+    secret: str,
+) -> SecureChannel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClusterCryptoError } {
+    SecureChannel.handshake_initiator_for_role(fd, secret, .Any, 0u32)?
+}
+
+pub fn SecureChannel.handshake_initiator_for_role(
+    fd: std.os.Fd,
+    secret: str,
+    role: ClusterRole,
+    self_node_id: u32,
+) -> SecureChannel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClusterCryptoError } {
+    if secret.len() == 0u64 { return SecureChannel.plaintext() }
+
+    let sk_i = random_32()?
+    defer std.mem.volatile_zero(mut sk_i)
+    let pk_i = std.crypto.x25519_public(sk_i)
+    let nonce_i = random_16()?
+
+    let nid_i_le: [u8; 4] = [0u8; 4]
+    put_u32_le(mut nid_i_le, 0u64, self_node_id)
+    let role_b: [u8; 1] = [role.to_u8()]
+
+    let mac_input = std.bytes.Bytes.with_capacity(64u64)
+    mac_input.push_str("ZDB-ENC2-INIT")
+    mac_input.push_bytes(role_b)
+    mac_input.push_bytes(nid_i_le)
+    mac_input.push_bytes(pk_i)
+    mac_input.push_bytes(nonce_i)
+    let mac_i = std.crypto.hmac_sha256(secret, mac_input.view_of())
+
+    let hello_i: [u8; 89] = [0u8; 89]
+    for k in 0..4u64 { hello_i[k] = handshake_magic[k] }
+    hello_i[4] = role_b[0]
+    for k in 0..4u64 { hello_i[5u64 + k] = nid_i_le[k] }
+    for k in 0..32u64 { hello_i[9u64 + k] = pk_i[k] }
+    for k in 0..16u64 { hello_i[41u64 + k] = nonce_i[k] }
+    for k in 0..32u64 { hello_i[57u64 + k] = mac_i[k] }
+
+    try { zdb_server.net_util.write_stream_all(fd, hello_i)? } catch { e => fail map_net_err(e) }
+
+    let hello_r: [u8; 89] = [0u8; 89]
+    try { zdb_server.net_util.read_exact_poll_timeout(fd, .None, mut hello_r, 5000u32)? } catch {
+        e => fail map_net_err(e)
+    }
+
+    if !std.bytes.eq(hello_r[0..4], handshake_magic) { fail .InvalidMagic }
+    let resp_role = ClusterRole.from_u8(hello_r[4]) ?? { fail .ClusterAuthFailed }
+    if resp_role != role { fail .ClusterAuthFailed }
+    let peer_node_id = std.bytes.load_u32_le(hello_r, 5u64)
+
+    let pub_r: [u8; 32] = [0u8; 32]
+    for k in 0..32u64 { pub_r[k] = hello_r[9u64 + k] }
+    let nonce_r: [u8; 16] = [0u8; 16]
+    for k in 0..16u64 { nonce_r[k] = hello_r[41u64 + k] }
+
+    let exp_input = std.bytes.Bytes.with_capacity(128u64)
+    exp_input.push_str("ZDB-ENC2-RESP")
+    exp_input.push_bytes(role_b)
+    exp_input.push_bytes(nid_i_le)
+    exp_input.push_bytes(hello_r[5..9])
+    exp_input.push_bytes(pk_i)
+    exp_input.push_bytes(nonce_i)
+    exp_input.push_bytes(pub_r)
+    exp_input.push_bytes(nonce_r)
+    let expected_mac_r = std.crypto.hmac_sha256(secret, exp_input.view_of())
+
+    if !std.crypto.ct_eq(hello_r[57..89], expected_mac_r) {
+        fail .ClusterAuthFailed
+    }
+
+    let shared = std.crypto.x25519(sk_i, pub_r)
+    defer std.mem.volatile_zero(mut shared)
+    let zeros: [u8; 32] = [0u8; 32]
+    if std.crypto.ct_eq(shared, zeros) {
+        fail .KeyExchangeFailed
+    }
+
+    let (i2r, r2i) = derive_directional_keys(secret, role, nonce_i, nonce_r, shared)?
+    SecureChannel {
+        enabled: true,
+        peer_role: resp_role,
+        peer_node_id,
+        tx_key: i2r,
+        rx_key: r2i,
+        tx_nonce: 0u64,
+        rx_nonce: 0u64,
+    }
+}
+
+pub fn SecureChannel.handshake_responder(
+    fd: std.os.Fd,
+    move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    secret: str,
+) -> SecureChannel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClusterCryptoError } {
+    SecureChannel.handshake_responder_for_role(fd, move stop, secret, "", .Any, 0u32, .None)?
+}
+
+pub fn SecureChannel.handshake_responder_with_rotation(
+    fd: std.os.Fd,
+    move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    secret: str,
+    prev_secret: str,
+) -> SecureChannel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClusterCryptoError } {
+    SecureChannel.handshake_responder_for_role(fd, move stop, secret, prev_secret, .Any, 0u32, .None)?
+}
+
+pub fn SecureChannel.handshake_responder_for_role(
+    fd: std.os.Fd,
+    move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    secret: str,
+    prev_secret: str,
+    expected_role: ClusterRole,
+    self_node_id: u32,
+    allowed_node_ids: Option<[u32]>,
+) -> SecureChannel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClusterCryptoError } {
+    if secret.len() == 0u64 && prev_secret.len() == 0u64 {
+        zdb_server.net_util.release_stop(move stop)
+        return SecureChannel.plaintext()
+    }
+
+    let hello_i: [u8; 89] = [0u8; 89]
+    try { zdb_server.net_util.read_exact_poll_timeout(fd, move stop, mut hello_i, 5000u32)? } catch {
+        e => fail map_net_err(e)
+    }
+
+    if !std.bytes.eq(hello_i[0..4], handshake_magic) { fail .InvalidMagic }
+    let init_role = ClusterRole.from_u8(hello_i[4]) ?? { fail .ClusterAuthFailed }
+    if init_role != expected_role { fail .ClusterAuthFailed }
+    let peer_node_id = std.bytes.load_u32_le(hello_i, 5u64)
+
+    if allowed_node_ids is .Some(allow) {
+        let found = false
+        for id in allow {
+            if id == peer_node_id {
+                found = true
+                break
+            }
+        }
+        if !found { fail .ClusterAuthFailed }
+    }
+
+    let pub_i: [u8; 32] = [0u8; 32]
+    for k in 0..32u64 { pub_i[k] = hello_i[9u64 + k] }
+    let nonce_i: [u8; 16] = [0u8; 16]
+    for k in 0..16u64 { nonce_i[k] = hello_i[41u64 + k] }
+    let role_b: [u8; 1] = [init_role.to_u8()]
+
+    let check_input = std.bytes.Bytes.with_capacity(64u64)
+    check_input.push_str("ZDB-ENC2-INIT")
+    check_input.push_bytes(role_b)
+    check_input.push_bytes(hello_i[5..9])
+    check_input.push_bytes(pub_i)
+    check_input.push_bytes(nonce_i)
+
+    let matched_secret: Option<str> = .None
+    if secret.len() > 0u64 {
+        let expected_primary = std.crypto.hmac_sha256(secret, check_input.view_of())
+        if std.crypto.ct_eq(hello_i[57..89], expected_primary) {
+            matched_secret = .Some(secret.clone())
+        }
+    }
+    if matched_secret is .None && prev_secret.len() > 0u64 {
+        let expected_prev = std.crypto.hmac_sha256(prev_secret, check_input.view_of())
+        if std.crypto.ct_eq(hello_i[57..89], expected_prev) {
+            matched_secret = .Some(prev_secret.clone())
+        }
+    }
+    let active_secret = matched_secret ?? { fail .ClusterAuthFailed }
+
+    let sk_r = random_32()?
+    defer std.mem.volatile_zero(mut sk_r)
+    let pk_r = std.crypto.x25519_public(sk_r)
+    let nonce_r = random_16()?
+    let nid_r_le: [u8; 4] = [0u8; 4]
+    put_u32_le(mut nid_r_le, 0u64, self_node_id)
+
+    let resp_input = std.bytes.Bytes.with_capacity(128u64)
+    resp_input.push_str("ZDB-ENC2-RESP")
+    resp_input.push_bytes(role_b)
+    resp_input.push_bytes(hello_i[5..9])
+    resp_input.push_bytes(nid_r_le)
+    resp_input.push_bytes(pub_i)
+    resp_input.push_bytes(nonce_i)
+    resp_input.push_bytes(pk_r)
+    resp_input.push_bytes(nonce_r)
+    let mac_r = std.crypto.hmac_sha256(active_secret, resp_input.view_of())
+
+    let hello_r: [u8; 89] = [0u8; 89]
+    for k in 0..4u64 { hello_r[k] = handshake_magic[k] }
+    hello_r[4] = role_b[0]
+    for k in 0..4u64 { hello_r[5u64 + k] = nid_r_le[k] }
+    for k in 0..32u64 { hello_r[9u64 + k] = pk_r[k] }
+    for k in 0..16u64 { hello_r[41u64 + k] = nonce_r[k] }
+    for k in 0..32u64 { hello_r[57u64 + k] = mac_r[k] }
+
+    try { zdb_server.net_util.write_stream_all(fd, hello_r)? } catch { e => fail map_net_err(e) }
+
+    let shared = std.crypto.x25519(sk_r, pub_i)
+    defer std.mem.volatile_zero(mut shared)
+    let zeros: [u8; 32] = [0u8; 32]
+    if std.crypto.ct_eq(shared, zeros) {
+        fail .KeyExchangeFailed
+    }
+
+    let (i2r, r2i) = derive_directional_keys(active_secret, init_role, nonce_i, nonce_r, shared)?
+    SecureChannel {
+        enabled: true,
+        peer_role: init_role,
+        peer_node_id,
+        tx_key: r2i,
+        rx_key: i2r,
+        tx_nonce: 0u64,
+        rx_nonce: 0u64,
+    }
+}
+
+/// Encrypts `buf` in-place and writes one framed AEAD record.
+pub fn SecureChannel.send_record_in_place(
+    mut sc: SecureChannel,
+    fd: std.os.Fd,
+    mut buf: [u8],
+) needs { std.sys.Net } fails { ClusterCryptoError } {
+    if !sc.enabled {
+        try { zdb_server.net_util.write_stream_all(fd, buf)? } catch { e => fail map_net_err(e) }
+        return
+    }
+    if sc.tx_nonce == std.u64.MAX { fail .NonceOverflow }
+    if buf.len > std.u32.MAX.to_u64() { fail .FrameTooLarge }
+    let nonce = make_nonce(sc.tx_nonce)
+    sc.tx_nonce = sc.tx_nonce + 1u64
+
+    let len_le: [u8; 4] = [0u8; 4]
+    put_u32_le(mut len_le, 0u64, buf.len.to_u32())
+
+    let sealed: Vec<u8> = Vec.filled(buf.len + tag_len, 0u8)
+    let sealed_slice = sealed.slice_mut(0u64, sealed.len())
+    try {
+        std.crypto.chacha20_poly1305_seal_into(sc.tx_key, nonce, len_le, buf, mut sealed_slice)?
+    } catch { _ => fail .FrameTooLarge }
+
+    // Overwrite caller's `buf` with ciphertext matching `sendRecordInPlace` contract.
+    for i in 0..buf.len {
+        buf[i] = sealed_slice[i]
+    }
+
+    let wire = std.bytes.Bytes.with_capacity(4u64 + sealed.len())
+    wire.push_bytes(len_le)
+    wire.push_bytes(sealed.view_of())
+    try { zdb_server.net_util.write_stream_all(fd, wire.view_of())? } catch { e => fail map_net_err(e) }
+}
+
+/// Encrypts `buf` in-place and writes one framed AEAD record bounded by `timeout_ms` and `stop`.
+pub fn SecureChannel.send_record_in_place_bounded(
+    mut sc: SecureChannel,
+    fd: std.os.Fd,
+    mut buf: [u8],
+    timeout_ms: u32,
+    move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClusterCryptoError } {
+    defer zdb_server.net_util.release_stop(move stop)
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ms.to_u64().saturating_mul(1_000_000u64))
+    if !sc.enabled {
+        try { zdb_server.net_util.write_all_bounded_with_stop(fd, buf, deadline, zdb_server.net_util.clone_stop(stop))? } catch { e => fail map_net_err(e) }
+        return
+    }
+    if sc.tx_nonce == std.u64.MAX { fail .NonceOverflow }
+    if buf.len > std.u32.MAX.to_u64() { fail .FrameTooLarge }
+    let nonce = make_nonce(sc.tx_nonce)
+    sc.tx_nonce = sc.tx_nonce + 1u64
+
+    let len_le: [u8; 4] = [0u8; 4]
+    put_u32_le(mut len_le, 0u64, buf.len.to_u32())
+
+    let sealed: Vec<u8> = Vec.filled(buf.len + tag_len, 0u8)
+    let sealed_slice = sealed.slice_mut(0u64, sealed.len())
+    try {
+        std.crypto.chacha20_poly1305_seal_into(sc.tx_key, nonce, len_le, buf, mut sealed_slice)?
+    } catch { _ => fail .FrameTooLarge }
+
+    for i in 0..buf.len {
+        buf[i] = sealed_slice[i]
+    }
+
+    try {
+        zdb_server.net_util.write_two_bounded_with_stop(fd, len_le, sealed.view_of(), deadline, zdb_server.net_util.clone_stop(stop))?
+    } catch { e => fail map_net_err(e) }
+}
+
+/// Encrypts and writes one framed AEAD record without mutating `plaintext_bytes`.
+pub fn SecureChannel.send_record(
+    mut sc: SecureChannel,
+    fd: std.os.Fd,
+    plaintext_bytes: [u8],
+) needs { std.sys.Net } fails { ClusterCryptoError } {
+    if !sc.enabled {
+        try { zdb_server.net_util.write_stream_all(fd, plaintext_bytes)? } catch { e => fail map_net_err(e) }
+        return
+    }
+    if sc.tx_nonce == std.u64.MAX { fail .NonceOverflow }
+    if plaintext_bytes.len > std.u32.MAX.to_u64() { fail .FrameTooLarge }
+    let nonce = make_nonce(sc.tx_nonce)
+    sc.tx_nonce = sc.tx_nonce + 1u64
+
+    let len_le: [u8; 4] = [0u8; 4]
+    put_u32_le(mut len_le, 0u64, plaintext_bytes.len.to_u32())
+
+    let wire = Vec.filled(4u64 + plaintext_bytes.len + tag_len, 0u8)
+    let hdr_mut = wire.slice_mut(0u64, 4u64)
+    for i in 0..4u64 { hdr_mut[i] = len_le[i] }
+    let body_mut = wire.slice_mut(4u64, wire.len())
+    try {
+        std.crypto.chacha20_poly1305_seal_into(sc.tx_key, nonce, len_le, plaintext_bytes, mut body_mut)?
+    } catch { _ => fail .FrameTooLarge }
+
+    try { zdb_server.net_util.write_stream_all(fd, wire.view_of())? } catch { e => fail map_net_err(e) }
+}
+
+/// Reads and authenticates/decrypts one AEAD record.
+pub fn SecureChannel.recv_record(
+    mut sc: SecureChannel,
+    fd: std.os.Fd,
+    move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { ClusterCryptoError } {
+    defer zdb_server.net_util.release_stop(move stop)
+    if !sc.enabled { fail .DecryptionFailed }
+    if sc.rx_nonce == std.u64.MAX { fail .NonceOverflow }
+
+    let len_le: [u8; 4] = [0u8; 4]
+    try { zdb_server.net_util.read_exact_poll(fd, zdb_server.net_util.clone_stop(stop), mut len_le)? } catch { e => fail map_net_err(e) }
+    let plen = std.bytes.load_u32_le(len_le, 0u64).to_u64()
+    if plen > max_bytes { fail .FrameTooLarge }
+
+    let sealed = Vec.filled(plen + tag_len, 0u8)
+    let sealed_slice = sealed.slice_mut(0u64, sealed.len())
+    try { zdb_server.net_util.read_exact_poll(fd, zdb_server.net_util.clone_stop(stop), mut sealed_slice)? } catch { e => fail map_net_err(e) }
+
+    let out = Vec.filled(plen, 0u8)
+    let out_slice = out.slice_mut(0u64, out.len())
+    let nonce = make_nonce(sc.rx_nonce)
+    try {
+        std.crypto.chacha20_poly1305_open_into(sc.rx_key, nonce, len_le, sealed.view_of(), mut out_slice)?
+    } catch { _ => fail .DecryptionFailed }
+    sc.rx_nonce = sc.rx_nonce + 1u64
+    out
+}
+
+priv fn derive_directional_keys(
+    secret: str,
+    role: ClusterRole,
+    nonce_i: [u8; 16],
+    nonce_r: [u8; 16],
+    shared: [u8; 32],
+) -> ([u8; 32], [u8; 32]) fails { ClusterCryptoError } {
+    let role_b: [u8; 1] = [role.to_u8()]
+    let salt_in = std.bytes.Bytes.with_capacity(33u64)
+    salt_in.push_bytes(role_b)
+    salt_in.push_bytes(nonce_i)
+    salt_in.push_bytes(nonce_r)
+    let salt = std.crypto.hmac_sha256(secret, salt_in.view_of())
+    defer std.mem.volatile_zero(mut salt)
+
+    let prk = std.crypto.hkdf_sha256_extract(salt, shared)
+    defer std.mem.volatile_zero(mut prk)
+
+    let info_i2r: [u8; 13] = ['z', 'd', 'b', '-', 'e', 'n', 'c', '2', '-', 'i', '2', 'r', role_b[0]]
+    let info_r2i: [u8; 13] = ['z', 'd', 'b', '-', 'e', 'n', 'c', '2', '-', 'r', '2', 'i', role_b[0]]
+
+    let v_i2r = try { std.crypto.hkdf_sha256_expand(prk, info_i2r, 32u64)? } catch { _ => fail .KeyExchangeFailed }
+    let v_r2i = try { std.crypto.hkdf_sha256_expand(prk, info_r2i, 32u64)? } catch { _ => fail .KeyExchangeFailed }
+
+    let i2r: [u8; 32] = [0u8; 32]
+    let r2i: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        i2r[i] = v_i2r[i]
+        r2i[i] = v_r2i[i]
+    }
+    let s_i2r = v_i2r.slice_mut(0u64, v_i2r.len())
+    std.mem.volatile_zero_slice(mut s_i2r)
+    let s_r2i = v_r2i.slice_mut(0u64, v_r2i.len())
+    std.mem.volatile_zero_slice(mut s_r2i)
+    (i2r, r2i)
+}
+
+priv fn put_u32_le(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = (v & 0xFFu32).to_u8()
+    dst[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn put_u64_le(mut dst: [u8], at: u64, v: u64) {
+    for k in 0..8u64 {
+        dst[at + k] = ((v >> (k * 8u64)) & 0xFFu64).to_u8()
+    }
+}
+
+priv fn make_nonce(counter: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    put_u64_le(mut n, 4u64, counter)
+    n
+}
+
+test "SecureChannel X25519 + ChaCha20-Poly1305 mutual auth handshake and wrong-secret rejection" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let srv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move srv)
+        let port = std.sys.Net.local_port(srv)?
+        let connect_addr = std.sys.SocketAddr.localhost(port)
+        let secret = "zdb-test-cluster-secret-256bit-key"
+
+        // 1. Valid mutual-auth encrypted roundtrip
+        let srv_ok = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move srv_ok)
+        scope {
+            let t = fork {
+                let srv_ok_ref = srv_ok.share()
+                defer std.sync.Shared.release_atomic(move srv_ok_ref)
+                let r: Result<(), ClusterCryptoError> = try {
+                    let s = try { std.sys.Net.accept(srv)? } catch { _ => fail ClusterCryptoError.InputOutput }
+                    defer std.sys.Net.close_quiet(move s)
+                    let ch = SecureChannel.handshake_responder(s, .None, secret)?
+                    defer ch.wipe()
+                    let msg = ch.recv_record(s, .None, 4096u64)?
+                    if !std.bytes.eq(msg.view_of(), "hello-raft-encrypted") { fail ClusterCryptoError.InputOutput }
+                    ch.send_record(s, "ack-from-responder")?
+                    std.sync.Shared.with(srv_ok_ref) { a => a.store(true, .Release) }
+                }
+                let _ = r
+            }
+            defer std.tasks.Task.join_ok(move t)
+            let c = std.sys.Net.connect(connect_addr, .None)?
+            defer std.sys.Net.close_quiet(move c)
+            let ch = SecureChannel.handshake_initiator(c, secret)?
+            defer ch.wipe()
+            ch.send_record(c, "hello-raft-encrypted")?
+            let reply = ch.recv_record(c, .None, 4096u64)?
+            assert std.bytes.eq(reply.view_of(), "ack-from-responder")
+        }
+        assert std.sync.Shared.with(srv_ok) { a => a.load(.Acquire) }
+
+        // 2. Wrong secret is rejected immediately on responder side
+        let rejected = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move rejected)
+        scope {
+            let t = fork {
+                let rej_ref = rejected.share()
+                defer std.sync.Shared.release_atomic(move rej_ref)
+                let r: Result<SecureChannel, ClusterCryptoError> = try {
+                    let s = try { std.sys.Net.accept(srv)? } catch { _ => fail ClusterCryptoError.InputOutput }
+                    defer std.sys.Net.close_quiet(move s)
+                    SecureChannel.handshake_responder(s, .None, secret)?
+                }
+                if r is .Err(.ClusterAuthFailed) {
+                    std.sync.Shared.with(rej_ref) { a => a.store(true, .Release) }
+                }
+            }
+            defer std.tasks.Task.join_ok(move t)
+            let c = std.sys.Net.connect(connect_addr, .None)?
+            defer std.sys.Net.close_quiet(move c)
+            let res: Result<SecureChannel, ClusterCryptoError> = try {
+                SecureChannel.handshake_initiator(c, "wrong-secret-attacker")?
+            }
+            assert res is .Err(.UnexpectedEof) || res is .Err(.ConnectionClosed)
+        }
+        assert std.sync.Shared.with(rejected) { a => a.load(.Acquire) }
+
+        // 3. Zero-downtime rotation: dual-secret responder accepts both new_secret and old_secret
+        let old_secret = "zdb-rotation-old-secret-v1"
+        let new_secret = "zdb-rotation-new-secret-v2"
+        let rot_ok = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move rot_ok)
+        scope {
+            let t = fork {
+                let rot_ref = rot_ok.share()
+                defer std.sync.Shared.release_atomic(move rot_ref)
+                for _i in 0..2 {
+                    let r: Result<(), ClusterCryptoError> = try {
+                        let s = try { std.sys.Net.accept(srv)? } catch { _ => fail ClusterCryptoError.InputOutput }
+                        defer std.sys.Net.close_quiet(move s)
+                        let ch = SecureChannel.handshake_responder_with_rotation(s, .None, new_secret, old_secret)?
+                        defer ch.wipe()
+                        let msg = ch.recv_record(s, .None, 4096u64)?
+                        ch.send_record(s, msg.view_of())?
+                        let _ = std.sync.Shared.with(rot_ref) { a => a.fetch_add(1u64, .Relaxed) }
+                    }
+                    let _ = r
+                }
+            }
+            defer std.tasks.Task.join_ok(move t)
+            let secrets = [old_secret.clone(), new_secret.clone()]
+            for sec in secrets {
+                let c = std.sys.Net.connect(connect_addr, .None)?
+                defer std.sys.Net.close_quiet(move c)
+                let ch = SecureChannel.handshake_initiator(c, sec)?
+                defer ch.wipe()
+                ch.send_record(c, "rot-ok")?
+                let echo = ch.recv_record(c, .None, 4096u64)?
+                assert std.bytes.eq(echo.view_of(), "rot-ok")
+            }
+        }
+        assert std.sync.Shared.with(rot_ok) { a => a.load(.Acquire) } == 2u64
+
+        // 4. is_loopback_listen strictly rejects empty strings and spoofed hostnames like 127.example.com
+        assert !is_loopback_listen("")
+        assert !is_loopback_listen("127.example.com:9090")
+        assert !is_loopback_listen("0.0.0.0:9090")
+        assert is_loopback_listen("127.0.0.1:9090")
+        assert is_loopback_listen("localhost:9090")
+        assert is_loopback_listen("[::1]:9090")
+
+        // 5. In-place send_record_in_place + recv_record roundtrip across small and large payloads
+        let ip_ok = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move ip_ok)
+        let sizes = [0u64, 17u64, 4096u64, 8192u64]
+        scope {
+            let t = fork {
+                let ip_ref = ip_ok.share()
+                defer std.sync.Shared.release_atomic(move ip_ref)
+                let r: Result<(), ClusterCryptoError> = try {
+                    let s = try { std.sys.Net.accept(srv)? } catch { _ => fail ClusterCryptoError.InputOutput }
+                    defer std.sys.Net.close_quiet(move s)
+                    let ch = SecureChannel.handshake_responder(s, .None, secret)?
+                    defer ch.wipe()
+                    for sz in sizes {
+                        let msg = ch.recv_record(s, .None, 16384u64)?
+                        if msg.len() != sz { fail ClusterCryptoError.InputOutput }
+                        let ms = msg.slice_mut(0u64, msg.len())
+                        ch.send_record_in_place(s, mut ms)?
+                    }
+                    std.sync.Shared.with(ip_ref) { a => a.store(true, .Release) }
+                }
+                let _ = r
+            }
+            defer std.tasks.Task.join_ok(move t)
+            let c = std.sys.Net.connect(connect_addr, .None)?
+            defer std.sys.Net.close_quiet(move c)
+            let ch = SecureChannel.handshake_initiator(c, secret)?
+            defer ch.wipe()
+            for sz in sizes {
+                let payload = Vec.filled(sz, 0u8)
+                let expected = Vec.filled(sz, 0u8)
+                for idx in 0..sz {
+                    let b = ((idx.wrapping_mul(31u64).wrapping_add(7u64)) & 0xffu64).to_u8()
+                    payload[idx] = b
+                    expected[idx] = b
+                }
+                let ps = payload.slice_mut(0u64, payload.len())
+                ch.send_record_in_place(c, mut ps)?
+                let echoed = ch.recv_record(c, .None, 16384u64)?
+                assert std.bytes.eq(expected.view_of(), echoed.view_of())
+            }
+        }
+        assert std.sync.Shared.with(ip_ok) { a => a.load(.Acquire) }
+    }
+}

@@ -1,0 +1,3447 @@
+namespace zdb_server.core_rpc
+
+// Binary Core<->Gateway multiplexed TCP RPC server & client (`ZCRP` framing, optional
+// `ZDB-ENC2` transport encryption with `GatewayRpc` role separation, dedicated Class A/B/C
+// `RealtimeEngine`, independent Core-side JWT validation, and stalled-peer write isolation).
+
+pub const rpc_magic: u32 = 0x5A435250u32 // "ZCRP"
+pub const rpc_header_size: u64 = 24u64
+pub const max_rpc_packet_bytes: u64 = 16u64 * 1024u64 * 1024u64
+pub const max_rpc_connections: u64 = 512u64
+pub const rpc_write_timeout_ms: u32 = 2_000u32
+pub const rpc_push_write_timeout_ms: u32 = 500u32
+
+@derive(Copy, Eq, Show)
+pub enum CoreRpcOp {
+    WireReq,
+    WireResp,
+    PushDelta,
+    PingReq,
+    PingResp,
+    AdminBackupReq,
+    AdminBackupResp,
+    AdminSecurityReq,
+    AdminSecurityResp,
+    RefreshSubAuthReq,
+    RefreshSubAuthResp,
+}
+
+pub fn CoreRpcOp.to_u8(op: CoreRpcOp) -> u8 {
+    match op {
+        .WireReq => 1u8,
+        .WireResp => 2u8,
+        .PushDelta => 3u8,
+        .PingReq => 4u8,
+        .PingResp => 5u8,
+        .AdminBackupReq => 6u8,
+        .AdminBackupResp => 7u8,
+        .AdminSecurityReq => 8u8,
+        .AdminSecurityResp => 9u8,
+        .RefreshSubAuthReq => 10u8,
+        .RefreshSubAuthResp => 11u8,
+    }
+}
+
+pub fn CoreRpcOp.from_u8(b: u8) -> Option<CoreRpcOp> {
+    match b {
+        1u8 => .Some(.WireReq),
+        2u8 => .Some(.WireResp),
+        3u8 => .Some(.PushDelta),
+        4u8 => .Some(.PingReq),
+        5u8 => .Some(.PingResp),
+        6u8 => .Some(.AdminBackupReq),
+        7u8 => .Some(.AdminBackupResp),
+        8u8 => .Some(.AdminSecurityReq),
+        9u8 => .Some(.AdminSecurityResp),
+        10u8 => .Some(.RefreshSubAuthReq),
+        11u8 => .Some(.RefreshSubAuthResp),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CoreRpcError {
+    UnexpectedEof,
+    InvalidMagic,
+    UnknownMessageType,
+    FrameTooLarge,
+    InvalidEncoding,
+    PermissionDenied,
+    ConnectionClosed,
+    WriteTimeout,
+    InvalidResponse,
+    BindFailed,
+    ConnectFailed,
+    CryptoError,
+    InternalError,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RpcHeader {
+    pub magic: u32 = rpc_magic,
+    pub op: CoreRpcOp,
+    pub flags: u8 = 0u8,
+    pub reserved: u16 = 0u16,
+    pub rpc_id: u64,
+    pub auth_len: u32,
+    pub payload_len: u32,
+}
+
+pub fn RpcHeader.encode(h: RpcHeader) -> [u8; 24] {
+    let out: [u8; 24] = [0u8; 24]
+    let m = h.magic
+    out[0u64] = (m & 0xFFu32).to_u8()
+    out[1u64] = ((m >> 8u32) & 0xFFu32).to_u8()
+    out[2u64] = ((m >> 16u32) & 0xFFu32).to_u8()
+    out[3u64] = ((m >> 24u32) & 0xFFu32).to_u8()
+    out[4u64] = h.op.to_u8()
+    out[5u64] = h.flags
+    out[6u64] = (h.reserved & 0xFFu16).to_u8()
+    out[7u64] = ((h.reserved >> 8u16) & 0xFFu16).to_u8()
+    let rid = h.rpc_id
+    out[8u64] = (rid & 0xFFu64).to_u8()
+    out[9u64] = ((rid >> 8u64) & 0xFFu64).to_u8()
+    out[10u64] = ((rid >> 16u64) & 0xFFu64).to_u8()
+    out[11u64] = ((rid >> 24u64) & 0xFFu64).to_u8()
+    out[12u64] = ((rid >> 32u64) & 0xFFu64).to_u8()
+    out[13u64] = ((rid >> 40u64) & 0xFFu64).to_u8()
+    out[14u64] = ((rid >> 48u64) & 0xFFu64).to_u8()
+    out[15u64] = ((rid >> 56u64) & 0xFFu64).to_u8()
+    let al = h.auth_len
+    out[16u64] = (al & 0xFFu32).to_u8()
+    out[17u64] = ((al >> 8u32) & 0xFFu32).to_u8()
+    out[18u64] = ((al >> 16u32) & 0xFFu32).to_u8()
+    out[19u64] = ((al >> 24u32) & 0xFFu32).to_u8()
+    let pl = h.payload_len
+    out[20u64] = (pl & 0xFFu32).to_u8()
+    out[21u64] = ((pl >> 8u32) & 0xFFu32).to_u8()
+    out[22u64] = ((pl >> 16u32) & 0xFFu32).to_u8()
+    out[23u64] = ((pl >> 24u32) & 0xFFu32).to_u8()
+    out
+}
+
+priv fn read_u16_le_arr(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16()) | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le_arr(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32()) |
+        (b[off + 1u64].to_u32() << 8u32) |
+        (b[off + 2u64].to_u32() << 16u32) |
+        (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le_arr(b: [u8], off: u64) -> u64 {
+    let lo = read_u32_le_arr(b, off).to_u64()
+    let hi = read_u32_le_arr(b, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+pub fn RpcHeader.decode(bytes: [u8]) -> RpcHeader fails { CoreRpcError } {
+    if bytes.len < rpc_header_size { fail .UnexpectedEof }
+    let magic = read_u32_le_arr(bytes, 0u64)
+    if magic != rpc_magic { fail .InvalidMagic }
+    let op = match CoreRpcOp.from_u8(bytes[4u64]) {
+        .Some(o) => o,
+        .None => fail .UnknownMessageType,
+    }
+    RpcHeader {
+        magic: magic,
+        op: op,
+        flags: bytes[5u64],
+        reserved: read_u16_le_arr(bytes, 6u64),
+        rpc_id: read_u64_le_arr(bytes, 8u64),
+        auth_len: read_u32_le_arr(bytes, 16u64),
+        payload_len: read_u32_le_arr(bytes, 20u64),
+    }
+}
+
+pub fn encode_auth_context(auth_opt: Option<zdb_core.security.jwt.AuthContext>) -> Vec<u8> {
+    encode_auth_with_jwt(auth_opt, .None)
+}
+
+/// Tag 0: anonymous; Tag 1: bare AuthContext (loopback dev only);
+/// Tag 2: raw bearer JWT + optional fallback AuthContext (independently verified by Core).
+pub fn encode_auth_with_jwt(
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    raw_jwt_opt: Option<str>,
+) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    if raw_jwt_opt is .Some(jwt_tok) {
+        if jwt_tok.len() > 0u64 {
+            buf.push(2u8)
+            zdb_core.codec.wire_codec.write_bytes(mut buf, jwt_tok)
+            if auth_opt is .Some(auth) {
+                buf.push(1u8)
+                buf.push(if auth.authenticated { 1u8 } else { 0u8 })
+                zdb_core.codec.wire_codec.write_bytes(mut buf, auth.uid)
+                zdb_core.codec.wire_codec.write_u64_le(mut buf, auth.security_version)
+                zdb_core.codec.wire_codec.encode_value(mut buf, auth.claims)
+            } else {
+                buf.push(0u8)
+            }
+            return buf
+        }
+    }
+    if auth_opt is .Some(auth) {
+        buf.push(1u8)
+        buf.push(if auth.authenticated { 1u8 } else { 0u8 })
+        zdb_core.codec.wire_codec.write_bytes(mut buf, auth.uid)
+        zdb_core.codec.wire_codec.write_u64_le(mut buf, auth.security_version)
+        zdb_core.codec.wire_codec.encode_value(mut buf, auth.claims)
+    } else {
+        buf.push(0u8)
+    }
+    buf
+}
+
+priv fn read_bytes_str(input: [u8], mut pos: u64) -> str fails { CoreRpcError } {
+    let sl = try { zdb_core.codec.wire_codec.read_bytes_slice(input, mut pos)? } catch { _ => fail .UnexpectedEof }
+    let s = try { std.text.from_utf8_slice(sl)? } catch { _ => fail .InvalidEncoding }
+    s.clone()
+}
+
+pub fn decode_auth_context(bytes: [u8]) -> Option<zdb_core.security.jwt.AuthContext> fails { CoreRpcError } {
+    if bytes.len == 0u64 || bytes[0u64] == 0u8 {
+        return .None
+    }
+    let pos: u64 = 1u64
+    if bytes[0u64] == 2u8 {
+        let _ = try { zdb_core.codec.wire_codec.read_bytes_slice(bytes, mut pos)? } catch { _ => fail .InvalidEncoding }
+        if pos >= bytes.len || bytes[pos] == 0u8 {
+            return .None
+        }
+        pos = pos + 1u64
+    } else if bytes[0u64] != 1u8 {
+        fail .InvalidEncoding
+    }
+    if pos >= bytes.len { fail .UnexpectedEof }
+    let authenticated = bytes[pos] != 0u8
+    pos = pos + 1u64
+    let uid = read_bytes_str(bytes, mut pos)?
+    let sec_ver = try { zdb_core.codec.wire_codec.read_u64_le(bytes, mut pos)? } catch { _ => fail .UnexpectedEof }
+    let claims = try { zdb_core.codec.wire_codec.decode_value(bytes, mut pos)? } catch { _ => fail .InvalidEncoding }
+    .Some(zdb_core.security.jwt.AuthContext {
+        uid: uid,
+        claims: move claims,
+        security_version: sec_ver,
+        authenticated: authenticated,
+    })
+}
+
+priv fn resolve_core_rpc_auth(
+    rt: zdb_server.http_ws.ServerRuntime,
+    bytes: [u8],
+) -> Option<zdb_core.security.jwt.AuthContext>
+    needs {
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        tls.Tls,
+        zdb_core.io.clock.Clock,
+    }
+    fails { CoreRpcError }
+{
+    let core_verifies_jwt = !rt.config.allow_anonymous_dev ||
+        rt.config.jwt_hs256_secret.len() > 0u64 ||
+        rt.config.jwks_url.len() > 0u64 ||
+        !zdb_server.cluster_crypto.is_loopback_listen(rt.config.core_rpc_listen)
+
+    if bytes.len == 0u64 || bytes[0u64] == 0u8 {
+        return .None
+    }
+    if bytes[0u64] == 2u8 {
+        let pos: u64 = 1u64
+        let jwt_tok = read_bytes_str(bytes, mut pos)?
+        if core_verifies_jwt {
+            let pair = try {
+                zdb_server.http_ws.authenticate_bearer(rt, .Some(jwt_tok))?
+            } catch {
+                _ => fail .PermissionDenied
+            }
+            return pair.0
+        }
+        return decode_auth_context(bytes)?
+    }
+    if bytes[0u64] == 1u8 {
+        if core_verifies_jwt { fail .PermissionDenied }
+        return decode_auth_context(bytes)?
+    }
+    fail .InvalidEncoding
+}
+
+priv fn is_rpc_admin_auth(auth_opt: Option<zdb_core.security.jwt.AuthContext>, allow_anonymous_dev: bool) -> bool {
+    match auth_opt {
+        .Some(auth) => zdb_server.http_ws.is_admin_claims(auth),
+        .None => allow_anonymous_dev,
+    }
+}
+
+pub struct RecvPacket {
+    pub hdr: RpcHeader,
+    pub auth_bytes: Vec<u8>,
+    pub payload: Vec<u8>,
+}
+
+priv fn send_rpc_packet(
+    fd_sh: std.sync.Shared<std.os.Fd>,
+    write_mu: std.sync.Shared<std.sync.Mutex<bool>>,
+    channel_slot: std.sync.Shared<std.sync.Mutex<Option<zdb_server.cluster_crypto.SecureChannel>>>,
+    is_enc: bool,
+    op: CoreRpcOp,
+    rpc_id: u64,
+    auth_bytes: [u8],
+    payload: [u8],
+    timeout_ms: u32,
+    move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    move peer_closed: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { CoreRpcError } {
+    defer zdb_server.net_util.release_stop(move stop)
+    defer { if move peer_closed is .Some(pc) { std.sync.Shared.release_atomic(move pc) } }
+
+    let hdr = (RpcHeader {
+        op: op,
+        rpc_id: rpc_id,
+        auth_len: auth_bytes.len.to_u32(),
+        payload_len: payload.len.to_u32(),
+    }).encode()
+
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ms.to_u64() * 1_000_000u64)
+    let got_lock = false
+    while !got_lock {
+        if stop is .Some(s) {
+            if (std.sync.Shared.with(s) { a => a.load(.Acquire) }) { fail .ConnectionClosed }
+        }
+        if peer_closed is .Some(pc) {
+            if (std.sync.Shared.with(pc) { a => a.load(.Acquire) }) { fail .ConnectionClosed }
+        }
+        let acquired = std.sync.Shared.with_mutex(write_mu) { mut busy =>
+            if !busy {
+                busy = true
+                true
+            } else {
+                false
+            }
+        }
+        if acquired {
+            got_lock = true
+            break
+        }
+        if std.sys.Clock.now() >= deadline_ns { fail .WriteTimeout }
+        let _ = try { std.tasks.sleep(std.time.millis(1))? } catch { _ => fail .ConnectionClosed }
+    }
+    defer {
+        std.sync.Shared.with_mutex(write_mu) { mut busy => busy = false }
+    }
+
+    if stop is .Some(s) {
+        if (std.sync.Shared.with(s) { a => a.load(.Acquire) }) { fail .ConnectionClosed }
+    }
+    if peer_closed is .Some(pc) {
+        if (std.sync.Shared.with(pc) { a => a.load(.Acquire) }) { fail .ConnectionClosed }
+    }
+
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= deadline_ns { fail .WriteTimeout }
+    let rem_ms_u64 = (deadline_ns - now_ns + 999_999u64) / 1_000_000u64
+    let rem_ms: u32 = std.num.min(std.num.max(rem_ms_u64, 1u64), timeout_ms.to_u64()).to_u32()
+
+    if is_enc {
+        let total = rpc_header_size + auth_bytes.len + payload.len
+        let buf: Vec<u8> = Vec.filled(total, 0u8)
+        let i: u64 = 0u64
+        while i < rpc_header_size {
+            buf[i] = hdr[i]
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < auth_bytes.len {
+            buf[rpc_header_size + i] = auth_bytes[i]
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < payload.len {
+            buf[rpc_header_size + auth_bytes.len + i] = payload[i]
+            i = i + 1u64
+        }
+        let sc_opt: Option<zdb_server.cluster_crypto.SecureChannel> = .None
+        while sc_opt is .None {
+            sc_opt = std.sync.Shared.with_mutex(channel_slot) { mut slot =>
+                let cur = move slot
+                slot = .None
+                cur
+            }
+            if sc_opt is .None {
+                if std.sys.Clock.now() >= deadline_ns { fail .WriteTimeout }
+                let _ = try { std.tasks.sleep(std.time.millis(1))? } catch { _ => fail .ConnectionClosed }
+            }
+        }
+        let sc = match move sc_opt {
+            .Some(s) => s,
+            .None => fail .CryptoError,
+        }
+        let send_err: Option<zdb_server.cluster_crypto.ClusterCryptoError> = std.sync.Shared.with(fd_sh) { fd =>
+            try {
+                let stop_copy = zdb_server.net_util.clone_stop(stop)
+                sc.send_record_in_place_bounded(fd, mut buf.slice_mut(0u64, total), rem_ms, move stop_copy)?
+                Option.None
+            } catch {
+                e => Option.Some(e)
+            }
+        }
+        std.sync.Shared.with_mutex(channel_slot) { mut slot => slot = .Some(sc) }
+        match send_err {
+            .None => return,
+            .Some(.WriteTimeout) => fail .WriteTimeout,
+            .Some(.ConnectionClosed) => fail .ConnectionClosed,
+            .Some(_) => fail .CryptoError,
+        }
+    }
+
+    let hdr_slice = hdr[0..24]
+    let net_err: Option<zdb_server.net_util.NetError> = std.sync.Shared.with(fd_sh) { fd =>
+        try {
+            let stop_copy2 = zdb_server.net_util.clone_stop(stop)
+            zdb_server.net_util.write_three_bounded_with_stop(fd, hdr_slice, auth_bytes, payload, deadline_ns, move stop_copy2)?
+            Option.None
+        } catch {
+            e => Option.Some(e)
+        }
+    }
+    match net_err {
+        .None => {},
+        .Some(.WriteTimeout) | .Some(.RequestTimedOut) => fail .WriteTimeout,
+        .Some(_) => fail .ConnectionClosed,
+    }
+}
+
+priv fn is_atomic_flag_set(flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>) -> bool {
+    match flag {
+        .Some(f) => std.sync.Shared.with(f) { a => a.load(.Acquire) },
+        .None => false,
+    }
+}
+
+priv fn read_exact_poll_with_peer_stop(
+    fd: std.os.Fd,
+    move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    move peer_closed: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    mut buf: [u8],
+) needs { std.sys.Net, std.sys.Poll } fails { CoreRpcError } {
+    defer zdb_server.net_util.release_stop(move stop)
+    defer zdb_server.net_util.release_stop(move peer_closed)
+    if buf.len == 0u64 { return }
+
+    let poller = try { std.sys.Poll.open()? } catch { _ => fail .ConnectionClosed }
+    let tok = std.sys.Token { raw: 1u64 }
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))?
+    }
+    if reg_res is .Err(_) {
+        let _ = try { std.sys.Poll.close(mut poller)? }
+        fail .ConnectionClosed
+    }
+    defer {
+        let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())? }
+        let _ = try { std.sys.Poll.close(mut poller)? }
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let tmp = std.bytes.Bytes.with_capacity(buf.len)
+    let filled: u64 = 0u64
+
+    while filled < buf.len {
+        if is_atomic_flag_set(stop) || is_atomic_flag_set(peer_closed) {
+            fail .ConnectionClosed
+        }
+        let w_res: Result<u64, std.sys.IoError> = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000u64))?
+        }
+        match w_res {
+            .Err(_) => fail .ConnectionClosed,
+            .Ok(ready) => {
+                if ready == 0u64 {
+                    continue
+                }
+                let bad = false
+                for ev in events {
+                    if ev.token.raw == tok.raw && (ev.error || ev.hangup) && !ev.readable {
+                        bad = true
+                        break
+                    }
+                }
+                if bad { fail .ConnectionClosed }
+            }
+        }
+
+        let want = buf.len - filled
+        tmp.clear()
+        let r_res: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(fd, mut tmp, want)? }
+        match r_res {
+            .Ok(n) => {
+                if n == 0u64 { fail .UnexpectedEof }
+                let v = tmp.view_of()
+                let k: u64 = 0u64
+                while k < n && filled < buf.len {
+                    buf[filled] = v[k]
+                    filled = filled + 1u64
+                    k = k + 1u64
+                }
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock { continue }
+                fail .ConnectionClosed
+            }
+        }
+    }
+}
+
+priv fn recv_rpc_packet(
+    fd_sh: std.sync.Shared<std.os.Fd>,
+    move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    channel_slot: std.sync.Shared<std.sync.Mutex<Option<zdb_server.cluster_crypto.SecureChannel>>>,
+    is_enc: bool,
+    move peer_closed: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
+) -> RecvPacket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { CoreRpcError } {
+    defer zdb_server.net_util.release_stop(move stop)
+    defer zdb_server.net_util.release_stop(move peer_closed)
+
+    // Wait for socket readability OUTSIDE channel_slot and check both `stop` and `peer_closed`
+    // so evicted/stalled peers abort recv promptly without waiting on idle sockets.
+    let readable = false
+    while !readable {
+        if is_atomic_flag_set(stop) || is_atomic_flag_set(peer_closed) {
+            fail .ConnectionClosed
+        }
+        let wait_res = std.sync.Shared.with(fd_sh) { fd =>
+            try {
+                zdb_server.net_util.wait_socket_readable(fd.borrow(), std.sys.Clock.now().saturating_add(25_000_000u64))?
+                Option.None
+            } catch {
+                e => Option.Some(e)
+            }
+        }
+        match wait_res {
+            .None => { readable = true }
+            .Some(.RequestTimedOut) => continue,
+            .Some(_) => fail .ConnectionClosed,
+        }
+    }
+
+    if is_enc {
+        let sc_opt: Option<zdb_server.cluster_crypto.SecureChannel> = .None
+        while sc_opt is .None {
+            if is_atomic_flag_set(stop) || is_atomic_flag_set(peer_closed) {
+                fail .ConnectionClosed
+            }
+            sc_opt = std.sync.Shared.with_mutex(channel_slot) { mut slot =>
+                let cur = move slot
+                slot = .None
+                cur
+            }
+            if sc_opt is .None {
+                let _ = try { std.tasks.sleep(std.time.millis(1))? } catch { _ => fail .ConnectionClosed }
+            }
+        }
+        let sc = match move sc_opt {
+            .Some(s) => s,
+            .None => fail .CryptoError,
+        }
+        let pres = std.sync.Shared.with(fd_sh) { fd =>
+            try {
+                let stop_copy = zdb_server.net_util.clone_stop(stop)
+                let v = sc.recv_record(fd, move stop_copy, max_rpc_packet_bytes + rpc_header_size)?
+                Result.Ok(move v)
+            } catch {
+                e => Result.Err(e)
+            }
+        }
+        std.sync.Shared.with_mutex(channel_slot) { mut slot => slot = .Some(sc) }
+        let plain = match move pres {
+            .Ok(v) => v,
+            .Err(.FrameTooLarge) => fail .FrameTooLarge,
+            .Err(.ConnectionClosed) => fail .ConnectionClosed,
+            .Err(_) => fail .CryptoError,
+        }
+        if plain.len() < rpc_header_size { fail .UnexpectedEof }
+        let hdr = RpcHeader.decode(plain.view_range(0u64, rpc_header_size))?
+        let total = hdr.auth_len.to_u64() + hdr.payload_len.to_u64()
+        if total > max_rpc_packet_bytes || rpc_header_size + total != plain.len() {
+            fail .FrameTooLarge
+        }
+        let a_end = rpc_header_size + hdr.auth_len.to_u64()
+        let auth_bytes = plain.view_range(rpc_header_size, a_end).to_vec()
+        let payload = plain.view_range(a_end, plain.len()).to_vec()
+        return RecvPacket {
+            hdr: hdr,
+            auth_bytes: move auth_bytes,
+            payload: move payload,
+        }
+    }
+
+    let hdr_buf: Vec<u8> = Vec.filled(rpc_header_size, 0u8)
+    let r1 = std.sync.Shared.with(fd_sh) { fd =>
+        try {
+            read_exact_poll_with_peer_stop(
+                fd,
+                zdb_server.net_util.clone_stop(stop),
+                zdb_server.net_util.clone_stop(peer_closed),
+                mut hdr_buf.slice_mut(0u64, rpc_header_size),
+            )?
+            true
+        } catch {
+            _ => false
+        }
+    }
+    if !r1 { fail .ConnectionClosed }
+    let hdr = RpcHeader.decode(hdr_buf.view_of())?
+    let alen = hdr.auth_len.to_u64()
+    let plen = hdr.payload_len.to_u64()
+    let total = alen + plen
+    if total > max_rpc_packet_bytes { fail .FrameTooLarge }
+
+    let auth_bytes: Vec<u8> = Vec.filled(alen, 0u8)
+    if alen > 0u64 {
+        let r2 = std.sync.Shared.with(fd_sh) { fd =>
+            try {
+                read_exact_poll_with_peer_stop(
+                    fd,
+                    zdb_server.net_util.clone_stop(stop),
+                    zdb_server.net_util.clone_stop(peer_closed),
+                    mut auth_bytes.slice_mut(0u64, alen),
+                )?
+                true
+            } catch {
+                _ => false
+            }
+        }
+        if !r2 { fail .ConnectionClosed }
+    }
+
+    let payload: Vec<u8> = Vec.filled(plen, 0u8)
+    if plen > 0u64 {
+        let r3 = std.sync.Shared.with(fd_sh) { fd =>
+            try {
+                read_exact_poll_with_peer_stop(
+                    fd,
+                    zdb_server.net_util.clone_stop(stop),
+                    zdb_server.net_util.clone_stop(peer_closed),
+                    mut payload.slice_mut(0u64, plen),
+                )?
+                true
+            } catch {
+                _ => false
+            }
+        }
+        if !r3 { fail .ConnectionClosed }
+    }
+
+    RecvPacket {
+        hdr: hdr,
+        auth_bytes: move auth_bytes,
+        payload: move payload,
+    }
+}
+
+// ============================================================================
+// Core-side Peer Connection & Server
+// ============================================================================
+
+priv struct OwnedPeerSub {
+    sub_id: u64,
+    owner_uid: str,
+    principal_key: str,
+    virtual_conn_id: u64,
+}
+
+priv struct VirtualConn {
+    conn_id: u64,
+    active_subs: u64 = 0u64,
+}
+
+priv struct CorePeerSubsState {
+    sub_ids: Vec<OwnedPeerSub>,
+    principal_conns: Map<str, VirtualConn>,
+}
+
+priv enum RemoveSubOutcome {
+    Removed(Option<u64>),
+    Forbidden,
+    NotFound,
+}
+
+priv linear struct CorePeerConn {
+    pub conn_id: u64,
+    pub fd_sh: std.sync.Shared<std.os.Fd>,
+    pub channel_slot: std.sync.Shared<std.sync.Mutex<Option<zdb_server.cluster_crypto.SecureChannel>>>,
+    pub is_enc: bool,
+    pub write_mu: std.sync.Shared<std.sync.Mutex<bool>>,
+    sub_mu: std.sync.Shared<std.sync.Mutex<CorePeerSubsState>>,
+    pub closed: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn CorePeerConn.new(
+    conn_id: u64,
+    move fd: std.os.Fd,
+    move ch: zdb_server.cluster_crypto.SecureChannel,
+) -> CorePeerConn {
+    let enc = ch.enabled
+    CorePeerConn {
+        conn_id: conn_id,
+        fd_sh: std.sync.Shared.new(move fd),
+        channel_slot: std.sync.Shared.new_mutex(.Some(move ch)),
+        is_enc: enc,
+        write_mu: std.sync.Shared.new_mutex(false),
+        sub_mu: std.sync.Shared.new_mutex(CorePeerSubsState {
+            sub_ids: Vec.new(),
+            principal_conns: Map.new(),
+        }),
+        closed: std.sync.Shared.new_atomic(false),
+    }
+}
+
+priv fn CorePeerConn.share(p: CorePeerConn) -> CorePeerConn {
+    CorePeerConn {
+        conn_id: p.conn_id,
+        fd_sh: std.sync.Shared.share(p.fd_sh),
+        channel_slot: std.sync.Shared.share(p.channel_slot),
+        is_enc: p.is_enc,
+        write_mu: std.sync.Shared.share(p.write_mu),
+        sub_mu: std.sync.Shared.share(p.sub_mu),
+        closed: std.sync.Shared.share(p.closed),
+    }
+}
+
+priv fn CorePeerConn.mark_closed(p: CorePeerConn) needs { std.sys.Net } {
+    std.sync.Shared.with(p.closed) { a => a.store(true, .Release) }
+    std.sync.Shared.with(p.fd_sh) { fd =>
+        let _ = try { std.sys.Net.shutdown_write(fd)? }
+    }
+}
+
+priv fn CorePeerConn.close(move p: CorePeerConn) needs { std.sys.Net } {
+    let CorePeerConn { conn_id: _, fd_sh, channel_slot, is_enc: _, write_mu, sub_mu, closed } = move p
+    std.sync.Shared.release_with(move fd_sh) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sync.Shared.release_mutex_with(move channel_slot) { move sc_opt =>
+        if sc_opt is .Some(sc) {
+            let msc = sc
+            msc.wipe()
+        }
+    }
+    std.sync.Shared.release_mutex(move write_mu)
+    std.sync.Shared.release_mutex(move sub_mu)
+    std.sync.Shared.release_atomic(move closed)
+}
+
+priv fn CorePeerConn.acquire_virtual_conn(
+    p: CorePeerConn,
+    principal_key: str,
+    next_conn_id: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> (u64, bool) {
+    std.sync.Shared.with_mutex(p.sub_mu) { mut st =>
+        if st.principal_conns.get_view(principal_key) is .Some(vc) {
+            let cid = vc.conn_id
+            let nsubs = vc.active_subs + 1u64
+            let _ = st.principal_conns.insert(principal_key.clone(), VirtualConn {
+                conn_id: cid,
+                active_subs: nsubs,
+            })
+            return (cid, false)
+        }
+        let cid = std.sync.Shared.with(next_conn_id) { a => a.fetch_add(1u64, .Relaxed) }
+        let _ = st.principal_conns.insert(principal_key.clone(), VirtualConn {
+            conn_id: cid,
+            active_subs: 1u64,
+        })
+        (cid, true)
+    }
+}
+
+priv fn release_vconn_locked(mut st: CorePeerSubsState, principal_key: str) -> Option<u64> {
+    let (cid, cur_subs) = match st.principal_conns.get_view(principal_key) {
+        .Some(vc) => (vc.conn_id, vc.active_subs),
+        .None => return .None,
+    }
+    if cur_subs <= 1u64 {
+        let _ = st.principal_conns.remove(principal_key)
+        return .Some(cid)
+    }
+    let _ = st.principal_conns.insert(principal_key.clone(), VirtualConn {
+        conn_id: cid,
+        active_subs: cur_subs - 1u64,
+    })
+    .None
+}
+
+priv fn CorePeerConn.release_virtual_conn(p: CorePeerConn, principal_key: str) -> Option<u64> {
+    std.sync.Shared.with_mutex(p.sub_mu) { mut st =>
+        release_vconn_locked(mut st, principal_key)
+    }
+}
+
+priv fn CorePeerConn.add_sub_id_with_principal(
+    p: CorePeerConn,
+    sub_id: u64,
+    owner_uid: str,
+    principal_key: str,
+    vconn_id: u64,
+) {
+    std.sync.Shared.with_mutex(p.sub_mu) { mut st =>
+        st.sub_ids.push(OwnedPeerSub {
+            sub_id: sub_id,
+            owner_uid: owner_uid.clone(),
+            principal_key: principal_key.clone(),
+            virtual_conn_id: vconn_id,
+        })
+    }
+}
+
+priv fn CorePeerConn.remove_sub_id_for_owner(
+    p: CorePeerConn,
+    sub_id: u64,
+    caller_uid: Option<str>,
+) -> RemoveSubOutcome {
+    std.sync.Shared.with_mutex(p.sub_mu) { mut st =>
+        let i: u64 = 0u64
+        while i < st.sub_ids.len() {
+            if st.sub_ids[i].sub_id == sub_id {
+                let owner = st.sub_ids[i].owner_uid.clone()
+                if owner.len() > 0u64 {
+                    match caller_uid {
+                        .Some(uid) => if uid != owner { return .Forbidden },
+                        .None => return .Forbidden,
+                    }
+                }
+                let pkey = st.sub_ids[i].principal_key.clone()
+                let _ = try { st.sub_ids.remove(i)? }
+                let exp = release_vconn_locked(mut st, pkey)
+                return .Removed(exp)
+            }
+            i = i + 1u64
+        }
+        .NotFound
+    }
+}
+
+priv fn CorePeerConn.owns_sub_id_for_owner(p: CorePeerConn, sub_id: u64, caller_uid: str) -> bool {
+    std.sync.Shared.with_mutex(p.sub_mu) { st =>
+        for item in st.sub_ids.view_of() {
+            if item.sub_id == sub_id {
+                return item.owner_uid.len() == 0u64 || item.owner_uid == caller_uid
+            }
+        }
+        false
+    }
+}
+
+priv fn CorePeerConn.drain_all_vconn_ids(p: CorePeerConn) -> Vec<u64> {
+    std.sync.Shared.with_mutex(p.sub_mu) { mut st =>
+        let out: Vec<u64> = Vec.with_capacity(st.principal_conns.len())
+        for (_, vc) in st.principal_conns.entries() {
+            out.push(vc.conn_id)
+        }
+        st.principal_conns = Map.new()
+        st.sub_ids = Vec.new()
+        out
+    }
+}
+
+priv linear struct PeerKeyEntry {
+    key: u64,
+    peer: CorePeerConn,
+}
+
+priv linear struct CorePeersTable {
+    peers: Vec<CorePeerConn>,
+    peers_by_id: Vec<PeerKeyEntry>,
+    vconn_to_peer: Vec<PeerKeyEntry>,
+}
+
+priv fn insert_peer_entry(mut list: Vec<PeerKeyEntry>, key: u64, move peer: CorePeerConn) needs { std.sys.Net } {
+    for e in list.view_of() {
+        if e.key == key {
+            peer.close()
+            return
+        }
+    }
+    std.Vec.push_linear(mut list, PeerKeyEntry { key: key, peer: move peer })
+}
+
+priv fn find_peer_entry(list: Vec<PeerKeyEntry>, key: u64) -> Option<CorePeerConn> {
+    for e in list.view_of() {
+        if e.key == key { return .Some(e.peer.share()) }
+    }
+    .None
+}
+
+priv fn remove_peer_entry(mut list: Vec<PeerKeyEntry>, key: u64) needs { std.sys.Net } {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].key == key {
+            let rem = try { list.remove(i)? } catch { _ => return }
+            let PeerKeyEntry { key: _, peer } = move rem
+            peer.close()
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn release_peer_vec(move v: Vec<CorePeerConn>) needs { std.sys.Net } {
+    for p in move v { p.close() }
+}
+
+priv fn release_peer_entry_vec(move v: Vec<PeerKeyEntry>) needs { std.sys.Net } {
+    for e in move v {
+        let PeerKeyEntry { key: _, peer } = move e
+        peer.close()
+    }
+}
+
+priv fn close_peers_table(move t: CorePeersTable) needs { std.sys.Net } {
+    let CorePeersTable { peers, peers_by_id, vconn_to_peer } = move t
+    release_peer_vec(move peers)
+    release_peer_entry_vec(move peers_by_id)
+    release_peer_entry_vec(move vconn_to_peer)
+}
+
+pub linear struct CoreRpcHandle {
+    pub runtime: zdb_server.http_ws.ServerRuntime,
+    pub realtime_engine: std.sync.Shared<std.sync.Mutex<zdb_core.realtime.engine.RealtimeEngine>>,
+    ev_ch: std.sync.Shared<std.sync.Channel<zdb_core.model.mutation.ChangeEvent>>,
+    peers_mu: std.sync.Shared<std.sync.Mutex<CorePeersTable>>,
+    stop_requested: std.sync.Shared<std.sync.Atomic<bool>>,
+    flush_wake: zdb_server.raft_net.WakeSignal,
+    next_delta_req_id: std.sync.Shared<std.sync.Atomic<u32>>,
+    pub listen_port: u16,
+}
+
+pub fn CoreRpcHandle.share(h: CoreRpcHandle) -> CoreRpcHandle {
+    CoreRpcHandle {
+        runtime: h.runtime.share(),
+        realtime_engine: std.sync.Shared.share(h.realtime_engine),
+        ev_ch: std.sync.Shared.share(h.ev_ch),
+        peers_mu: std.sync.Shared.share(h.peers_mu),
+        stop_requested: std.sync.Shared.share(h.stop_requested),
+        flush_wake: h.flush_wake.share(),
+        next_delta_req_id: std.sync.Shared.share(h.next_delta_req_id),
+        listen_port: h.listen_port,
+    }
+}
+
+pub fn CoreRpcHandle.close(move h: CoreRpcHandle) needs { std.sys.Net, std.sys.Poll, zdb_core.io.storage_io.StorageIo } {
+    let CoreRpcHandle {
+        runtime,
+        realtime_engine,
+        ev_ch,
+        peers_mu,
+        stop_requested,
+        flush_wake,
+        next_delta_req_id,
+        listen_port: _,
+    } = move h
+    std.sync.Shared.release_mutex_with(move peers_mu) { move pt => close_peers_table(move pt) }
+    std.sync.Shared.release_mutex(move realtime_engine)
+    std.sync.Shared.release_with(move ev_ch) { move ch =>
+        std.sync.Channel.close_drain(move ch) { move _ => {} }
+    }
+    std.sync.Shared.release_atomic(move stop_requested)
+    flush_wake.release()
+    std.sync.Shared.release_atomic(move next_delta_req_id)
+    runtime.close()
+}
+
+pub fn CoreRpcHandle.request_stop(h: CoreRpcHandle) {
+    std.sync.Shared.with(h.stop_requested) { a => a.store(true, .Release) }
+    h.flush_wake.close_signal()
+}
+
+pub fn CoreRpcHandle.open_peer_count(h: CoreRpcHandle) -> u64 {
+    std.sync.Shared.with_mutex(h.peers_mu) { pt =>
+        let c: u64 = 0u64
+        for p in pt.peers.view_of() {
+            if !(std.sync.Shared.with(p.closed) { a => a.load(.Acquire) }) {
+                c = c + 1u64
+            }
+        }
+        c
+    }
+}
+
+pub fn CoreRpcHandle.dirty_subs_count(h: CoreRpcHandle) -> u64 needs { zdb_core.io.storage_io.StorageIo } {
+    h.runtime.engine_lock.lock_exclusive_drained(h.runtime.lsm)
+    let cnt = std.sync.Shared.with_mutex(h.realtime_engine) { re => re.dirty_subs_count() }
+    h.runtime.engine_lock.unlock_exclusive()
+    cnt
+}
+
+pub fn CoreRpcHandle.last_seen_security_version(h: CoreRpcHandle) -> u64 needs { zdb_core.io.storage_io.StorageIo } {
+    h.runtime.engine_lock.lock_exclusive_drained(h.runtime.lsm)
+    let sv = std.sync.Shared.with_mutex(h.realtime_engine) { re => re.last_seen_security_version }
+    h.runtime.engine_lock.unlock_exclusive()
+    sv
+}
+
+priv fn CoreRpcHandle.ingest_pending_events(
+    h: CoreRpcHandle,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    let drained: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+    std.sync.Shared.with(h.ev_ch) { ch =>
+        let _ = std.sync.Channel.drain(ch, mut drained)
+    }
+    if drained.len() == 0u64 { return }
+    provide {
+        zdb_server.http_ws.PartitionRealtimeHostLayer(h.runtime.prh_state_handle()),
+    } {
+        std.sync.Shared.with_mutex(h.realtime_engine) { mut re =>
+            let _ = try { re.ingest_events(drained.view_of())? }
+        }
+    }
+}
+
+/// Drains pending Class A/B/C deltas for all dirty Gateway-owned subscriptions in O(dirty)
+/// and pushes them over TCP OUTSIDE all mutexes (`peers_mu` & `engine_lock`), isolating stalled peers.
+pub fn CoreRpcHandle.broadcast_core_deltas(
+    h: CoreRpcHandle,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    let to_push: Vec<(CorePeerConn, u64, Vec<u8>)> = Vec.new_linear()
+    defer {
+        for item in move to_push {
+            let (p, _, _) = move item
+            p.close()
+        }
+    }
+
+    // Phase 1: lock peers_mu -> lock engine_lock drained -> drain events -> release BOTH locks before I/O!
+    let should_send = std.sync.Shared.with_mutex(h.peers_mu) { mut pt =>
+        h.runtime.engine_lock.lock_exclusive_drained(h.runtime.lsm)
+        if h.runtime.lsm.is_poisoned() {
+            h.runtime.engine_lock.unlock_exclusive()
+            return false
+        }
+        let drained: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+        std.sync.Shared.with(h.ev_ch) { ch =>
+            let _ = std.sync.Channel.drain(ch, mut drained)
+        }
+        let epoch = h.runtime.partition_engine.database_epoch()
+        let sec_ver = h.runtime.partition_engine.current_security_version()
+
+        provide {
+            zdb_server.http_ws.PartitionRealtimeHostLayer(h.runtime.prh_state_handle()),
+        } {
+            std.sync.Shared.with_mutex(h.realtime_engine) { mut re =>
+                if drained.len() > 0u64 {
+                    let _ = try { re.ingest_events(drained.view_of())? }
+                }
+                let dirty_ids = try { re.take_dirty_subscription_ids()? } catch { _ => Vec.new() }
+                for sid in dirty_ids {
+                    let batch_res: Result<zdb_core.realtime.engine.DrainedSubBatch, ()> = try {
+                        Result.Ok(re.drain_subscription_events(sid)?)
+                    } catch {
+                        _ => Result.Err(())
+                    }
+                    let batch = match move batch_res {
+                        .Ok(b) => move b,
+                        .Err(()) => continue,
+                    }
+                    if batch.events.len() == 0u64 && batch.view_deltas.len() == 0u64 &&
+                       batch.invalidates.len() == 0u64 && batch.resync is .None {
+                        continue
+                    }
+
+                    let peer_opt: Option<CorePeerConn> = match find_peer_entry(pt.vconn_to_peer, batch.conn_id) {
+                        .Some(p) => .Some(move p),
+                        .None => find_peer_entry(pt.peers_by_id, batch.conn_id),
+                    }
+                    let peer = match move peer_opt {
+                        .Some(p) => move p,
+                        .None => continue,
+                    }
+                    if (std.sync.Shared.with(peer.closed) { a => a.load(.Acquire) }) {
+                        peer.close()
+                        continue
+                    }
+
+                    if batch.resync is .Some(sig) {
+                        let out: Vec<u8> = Vec.new()
+                        zdb_core.codec.wire_codec.write_u64_le(mut out, sid)
+                        zdb_core.codec.wire_codec.write_u16_le(mut out, sig.code.to_u16())
+                        out.push(sig.reason.to_u8())
+                        zdb_core.codec.wire_codec.write_bytes(mut out, sig.message)
+                        let req_id = std.sync.Shared.with(h.next_delta_req_id) { a => a.fetch_add(1u32, .Relaxed) }
+                        let frame = zdb_core.codec.wire_codec.encode_frame(.SubscribeResync, 0u16, req_id, out.view_of())
+                        std.Vec.push_linear(mut to_push, (move peer, sid, move frame))
+                        continue
+                    }
+
+                    let fallback_pid = re.get_subscription_partition_id(sid) ?? ""
+                    let wire_events: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+                    for ev in move batch.events {
+                        wire_events.push(move ev)
+                    }
+                    for vd in batch.view_deltas.view_of() {
+                        if re.sanitize_view_delta_to_change_event(sid, vd) is .Some(cev) {
+                            wire_events.push(move cev)
+                        }
+                    }
+                    let inv_path = match batch.target_path {
+                        .Some(tp) => tp,
+                        .None => zdb_core.model.path.Path.root(),
+                    }
+                    for inv in move batch.invalidates {
+                        let pid = if inv.partition_id.len() > 0u64 { inv.partition_id } else { fallback_pid }
+                        wire_events.push(zdb_core.realtime.engine.invalidate_to_change_event(inv, inv_path, pid))
+                    }
+                    if wire_events.len() == 0u64 {
+                        peer.close()
+                        continue
+                    }
+
+                    let payload: Vec<u8> = Vec.new()
+                    zdb_core.codec.wire_codec.write_u64_le(mut payload, sid)
+                    zdb_core.codec.wire_codec.write_u64_le(mut payload, epoch)
+                    zdb_core.codec.wire_codec.write_u64_le(mut payload, sec_ver)
+                    zdb_core.codec.wire_codec.write_u32_le(mut payload, wire_events.len().to_u32())
+                    for ev in wire_events.view_of() {
+                        zdb_core.codec.wire_payloads.encode_wire_change_event(mut payload, ev)
+                    }
+                    let req_id = std.sync.Shared.with(h.next_delta_req_id) { a => a.fetch_add(1u32, .Relaxed) }
+                    let frame = zdb_core.codec.wire_codec.encode_frame(.SubscribeDelta, 0u16, req_id, payload.view_of())
+                    std.Vec.push_linear(mut to_push, (move peer, sid, move frame))
+                }
+            }
+        }
+
+        h.runtime.engine_lock.unlock_exclusive()
+        true
+    }
+    if !should_send { return }
+
+    // Phase 2: Send all queued push packets OUTSIDE ALL MUTEXES!
+    for item in to_push.view_of() {
+        let peer_ref = item.0
+        let sid = item.1
+        let frame_view = item.2.view_of()
+        if (std.sync.Shared.with(peer_ref.closed) { a => a.load(.Acquire) }) { continue }
+        let sres: Result<(), CoreRpcError> = try {
+            send_rpc_packet(
+                peer_ref.fd_sh,
+                peer_ref.write_mu,
+                peer_ref.channel_slot,
+                peer_ref.is_enc,
+                .PushDelta,
+                sid,
+                [],
+                frame_view,
+                rpc_push_write_timeout_ms,
+                .Some(std.sync.Shared.share(h.stop_requested)),
+                .Some(std.sync.Shared.share(peer_ref.closed)),
+            )?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if sres is .Err(_) {
+            // Isolate stalled/broken peer immediately without blocking healthy peers!
+            peer_ref.mark_closed()
+        }
+    }
+}
+
+priv fn encode_backup_resp(ok: bool, epoch: u64, sst_count: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(if ok { 1u8 } else { 0u8 })
+    zdb_core.codec.wire_codec.write_u64_le(mut out, epoch)
+    zdb_core.codec.wire_codec.write_u32_le(mut out, sst_count)
+    out
+}
+
+priv fn handle_backup_rpc(
+    h: CoreRpcHandle,
+    backup_name: str,
+) -> Vec<u8>
+    needs {
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        tls.Tls,
+        zdb_core.io.storage_io.StorageIo,
+        zdb_core.io.clock.Clock,
+    }
+{
+    let cfg = h.runtime.config
+    let eff_name = if backup_name.len() > 0u64 {
+        backup_name.clone()
+    } else {
+        h.runtime.backup_id_gen.next_unique_id(
+            h.runtime.partition_engine.database_epoch(),
+            zdb_core.io.clock.Clock.now_ns() / 1_000_000i64,
+            1u64,
+        )
+    }
+    let client = try {
+        zdb_server.background_workers.open_archive_client(cfg, cfg.archive_bucket)?
+    } catch {
+        _ => {
+            h.runtime.metrics.record_backup_failure()
+            return encode_backup_resp(false, 0u64, 0u32)
+        }
+    }
+    let opts = zdb_server.archive.backup_restore.BackupOptions {
+        node_id: cfg.node_id.clone(),
+        lineage_id: .None,
+        data_dir: cfg.data_dir.clone(),
+    }
+    let sres: Result<zdb_server.archive.backup_restore.BackupSummary, zdb_server.archive.backup_restore.BackupError> = try {
+        .Ok(zdb_server.archive.backup_restore.BackupManager.backup_to_store_with_options(
+            h.runtime.lsm,
+            client,
+            eff_name,
+            opts,
+        )?)
+    } catch {
+        e => .Err(e)
+    }
+    match move sres {
+        .Ok(sum) => {
+            h.runtime.metrics.record_backup_success()
+            encode_backup_resp(true, sum.database_epoch, sum.sst_count.to_u32())
+        }
+        .Err(_) => {
+            h.runtime.metrics.record_backup_failure()
+            encode_backup_resp(false, 0u64, 0u32)
+        }
+    }
+}
+
+priv fn handle_core_subscribe(
+    h: CoreRpcHandle,
+    peer: CorePeerConn,
+    request_id: u32,
+    payload: [u8],
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+{
+    if auth_opt is .None && !h.runtime.config.allow_anonymous_dev {
+        return zdb_server.wire_handlers.encode_error_frame(request_id, .PermissionDenied, "authentication required")
+    }
+    let pos: u64 = 0u64
+    let raw_path = try {
+        read_bytes_str(payload, mut pos)?
+    } catch {
+        _ => return zdb_server.wire_handlers.encode_error_frame(request_id, .InvalidArgument, "malformed SubscribeReq")
+    }
+    let target_path = try {
+        zdb_core.model.path.Path.parse(raw_path)?
+    } catch {
+        _ => return zdb_server.wire_handlers.encode_error_frame(request_id, .InvalidPath, "invalid subscription path")
+    }
+    if pos >= payload.len {
+        return zdb_server.wire_handlers.encode_error_frame(request_id, .InvalidArgument, "missing subscription kind")
+    }
+    let kind: zdb_core.realtime.types.SubscriptionKind = match zdb_core.realtime.types.SubscriptionKind.from_u8(payload[pos]) {
+        .Some(k) => k,
+        .None => return zdb_server.wire_handlers.encode_error_frame(request_id, .InvalidArgument, "invalid subscription kind"),
+    }
+    pos = pos + 1u64
+
+    if pos >= payload.len {
+        return zdb_server.wire_handlers.encode_error_frame(request_id, .InvalidArgument, "missing cursor flag")
+    }
+    let has_cursor = payload[pos] != 0u8
+    pos = pos + 1u64
+
+    let resume_cursor: Option<zdb_core.codec.wire_codec.Cursor> = if has_cursor {
+        let cur = try {
+            zdb_core.codec.wire_codec.decode_cursor(payload, mut pos)?
+        } catch {
+            _ => return zdb_server.wire_handlers.encode_error_frame(request_id, .InvalidArgument, "malformed Cursor")
+        }
+        .Some(move cur)
+    } else {
+        .None
+    }
+
+    let spec_opt = try {
+        zdb_core.codec.wire_payloads.decode_optional_subscribe_query_spec(payload, mut pos)?
+    } catch {
+        _ => return zdb_server.wire_handlers.encode_error_frame(request_id, .InvalidArgument, "malformed SubscribeReq query spec")
+    }
+
+    // Fail closed on Raft followers / partitioned nodes so stale ACL state cannot serve protected reads.
+    if h.runtime.raft is .Some(ref_r) {
+        let breg = h.runtime.partition_engine.boundaries_snapshot()
+        let pid_opt: Option<str> = if kind == .ExactPath {
+            try { .Some(breg.resolve(target_path)?.partition_id) } catch { _ => .None }
+        } else {
+            try { .Some(breg.resolve_collection_partition(target_path)?) } catch { _ => .None }
+        }
+        let gid = match pid_opt {
+            .Some(pid) => ref_r.group_for_partition(pid),
+            .None => 0u32,
+        }
+        match ref_r.await_linearizable_read(gid, 2000u64) {
+            .Ready { .. } => {}
+            .NotLeader { .. } => return zdb_server.wire_handlers.encode_error_frame(request_id, .NotLeader, "not leader"),
+            _ => return zdb_server.wire_handlers.encode_error_frame(request_id, .InternalError, "leader read check failed"),
+        }
+    }
+
+    let is_query_sub = match spec_opt {
+        .Some(s) => s.filters.len() > 0u64 || s.order_by.len() > 0u64 ||
+            s.limit is .Some(_) || s.or_groups.len() > 0u64 ||
+            s.fulltext is .Some(_) || s.count_only,
+        .None => false,
+    }
+    let principal_key = zdb_server.http_ws.derive_ws_quota_tenant(auth_opt)
+    let (vconn_id, created_vconn) = peer.acquire_virtual_conn(principal_key, h.runtime.next_conn_id)
+    if created_vconn {
+        std.sync.Shared.with_mutex(h.peers_mu) { mut pt =>
+            insert_peer_entry(mut pt.vconn_to_peer, vconn_id, peer.share())
+        }
+    }
+
+    let rt_auth: Option<zdb_core.realtime.types.RealtimeAuth> = match auth_opt {
+        .Some(a) => .Some(zdb_server.http_ws.rt_from_auth(a)),
+        .None => .None,
+    }
+
+    h.runtime.engine_lock.lock_exclusive_drained(h.runtime.lsm)
+    let sub_res: Result<zdb_core.realtime.engine.UnifiedSubscribeOutcome, zdb_core.realtime.engine.RealtimeError> =
+        provide {
+            zdb_server.http_ws.PartitionRealtimeHostLayer(h.runtime.prh_state_handle()),
+        } {
+            std.sync.Shared.with_mutex(h.realtime_engine) { mut re =>
+                if !re.backpressure.connection_exists(vconn_id) {
+                    re.register_connection(vconn_id, principal_key.clone())
+                }
+                if is_query_sub {
+                    match spec_opt {
+                        .Some(s) => {
+                            let ast = zdb_core.codec.wire_payloads.QueryAst {
+                                collection_path: target_path,
+                                filters: s.filters,
+                                or_groups: s.or_groups,
+                                fulltext: s.fulltext,
+                                order_by: s.order_by,
+                                limit: s.limit,
+                                count_only: s.count_only,
+                            }
+                            try { .Ok(re.subscribe_query(vconn_id, ast, rt_auth, resume_cursor)?) } catch { e => .Err(e) }
+                        }
+                        .None => try { .Ok(re.subscribe_class_a(vconn_id, target_path, kind, rt_auth, resume_cursor)?) } catch { e => .Err(e) },
+                    }
+                } else {
+                    try { .Ok(re.subscribe_class_a(vconn_id, target_path, kind, rt_auth, resume_cursor)?) } catch { e => .Err(e) }
+                }
+            }
+        }
+    h.runtime.engine_lock.unlock_exclusive()
+
+    match move sub_res {
+        .Err(err) => {
+            if peer.release_virtual_conn(principal_key) is .Some(exp_cid) {
+                std.sync.Shared.with_mutex(h.peers_mu) { mut pt =>
+                    remove_peer_entry(mut pt.vconn_to_peer, exp_cid)
+                }
+                h.runtime.engine_lock.lock_exclusive_drained(h.runtime.lsm)
+                std.sync.Shared.with_mutex(h.realtime_engine) { mut re =>
+                    re.unregister_connection(exp_cid)
+                }
+                h.runtime.engine_lock.unlock_exclusive()
+            }
+            let code: zdb_core.model.record.ErrorCode = match err {
+                .IndexRequired => .IndexRequired,
+                .QueryTooExpensive => .QueryTooExpensive,
+                .TooManyPartitions => .TooManyPartitions,
+                .PermissionDenied => .PermissionDenied,
+                .QuotaExceeded => .BatchLimitExceeded,
+                _ => .InternalError,
+            }
+            zdb_server.wire_handlers.encode_error_frame(request_id, code, "subscribe failed")
+        }
+        .Ok(.Resync(sig)) => {
+            if peer.release_virtual_conn(principal_key) is .Some(exp_cid) {
+                std.sync.Shared.with_mutex(h.peers_mu) { mut pt =>
+                    remove_peer_entry(mut pt.vconn_to_peer, exp_cid)
+                }
+                h.runtime.engine_lock.lock_exclusive_drained(h.runtime.lsm)
+                std.sync.Shared.with_mutex(h.realtime_engine) { mut re =>
+                    re.unregister_connection(exp_cid)
+                }
+                h.runtime.engine_lock.unlock_exclusive()
+            }
+            let out: Vec<u8> = Vec.new()
+            zdb_core.codec.wire_codec.write_u64_le(mut out, 0u64)
+            zdb_core.codec.wire_codec.write_u16_le(mut out, sig.code.to_u16())
+            out.push(sig.reason.to_u8())
+            zdb_core.codec.wire_codec.write_bytes(mut out, sig.message)
+            zdb_core.codec.wire_codec.encode_frame(.SubscribeResync, 0u16, request_id, out.view_of())
+        }
+        .Ok(.Ok(ack)) => {
+            let owner_uid = match auth_opt {
+                .Some(a) => a.uid.clone(),
+                .None => "",
+            }
+            peer.add_sub_id_with_principal(ack.subscription_id, owner_uid, principal_key, vconn_id)
+            let out: Vec<u8> = Vec.new()
+            zdb_core.codec.wire_codec.write_u64_le(mut out, ack.subscription_id)
+            zdb_core.codec.wire_codec.encode_cursor(mut out, ack.cursor)
+            zdb_core.codec.wire_codec.write_u32_le(mut out, ack.snapshot.len().to_u32())
+            for rec in ack.snapshot.view_of() {
+                zdb_core.codec.wire_payloads.encode_wire_record_envelope(mut out, rec)
+            }
+            let total_deltas = ack.deltas.len() + ack.view_deltas.len()
+            zdb_core.codec.wire_codec.write_u32_le(mut out, total_deltas.to_u32())
+            for ev in ack.deltas.view_of() {
+                zdb_core.codec.wire_payloads.encode_wire_change_event(mut out, ev)
+            }
+            for vd in move ack.view_deltas {
+                let ev = zdb_core.realtime.engine.view_delta_to_change_event(vd, ack.cursor.partition_id)
+                zdb_core.codec.wire_payloads.encode_wire_change_event(mut out, ev)
+            }
+            zdb_core.codec.wire_codec.encode_frame(.SubscribeAck, 0u16, request_id, out.view_of())
+        }
+    }
+}
+
+priv fn handle_core_unsubscribe(
+    h: CoreRpcHandle,
+    peer: CorePeerConn,
+    request_id: u32,
+    payload: [u8],
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+) -> Vec<u8> needs { std.sys.Net, zdb_core.io.storage_io.StorageIo } {
+    if auth_opt is .None && !h.runtime.config.allow_anonymous_dev {
+        return zdb_server.wire_handlers.encode_error_frame(request_id, .PermissionDenied, "authentication required")
+    }
+    let pos: u64 = 0u64
+    let sub_id = try {
+        zdb_core.codec.wire_codec.read_u64_le(payload, mut pos)?
+    } catch {
+        _ => return zdb_server.wire_handlers.encode_error_frame(request_id, .InvalidArgument, "malformed UnsubscribeReq")
+    }
+    let caller_uid: Option<str> = match auth_opt {
+        .Some(a) => .Some(a.uid.clone()),
+        .None => .None,
+    }
+    match peer.remove_sub_id_for_owner(sub_id, caller_uid) {
+        .Removed(exp_opt) => {
+            if exp_opt is .Some(exp_cid) {
+                std.sync.Shared.with_mutex(h.peers_mu) { mut pt =>
+                    remove_peer_entry(mut pt.vconn_to_peer, exp_cid)
+                }
+            }
+            h.runtime.engine_lock.lock_exclusive_drained(h.runtime.lsm)
+            std.sync.Shared.with_mutex(h.realtime_engine) { mut re =>
+                let _ = re.unsubscribe(sub_id)
+                if exp_opt is .Some(exp_cid) {
+                    re.unregister_connection(exp_cid)
+                }
+            }
+            h.runtime.engine_lock.unlock_exclusive()
+        }
+        .Forbidden => {
+            return zdb_server.wire_handlers.encode_error_frame(request_id, .PermissionDenied, "cannot unsubscribe another user's subscription")
+        }
+        .NotFound => {}
+    }
+    let out: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_u64_le(mut out, sub_id)
+    zdb_core.codec.wire_codec.encode_frame(.Pong, 0u16, request_id, out.view_of())
+}
+
+priv fn dispatch_core_wire_frame(
+    h: CoreRpcHandle,
+    peer: CorePeerConn,
+    frame_bytes: [u8],
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+) -> Vec<u8>
+    needs {
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        tls.Tls,
+        zdb_core.io.storage_io.StorageIo,
+        zdb_core.io.clock.Clock,
+    }
+{
+    let hdr = try {
+        zdb_core.codec.wire_codec.FrameHeader.decode(frame_bytes)?
+    } catch {
+        _ => return zdb_server.wire_handlers.encode_error_frame(0u32, .InvalidArgument, "invalid wire frame header")
+    }
+    if zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64() > frame_bytes.len {
+        return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InvalidArgument, "truncated frame payload")
+    }
+    let payload = frame_bytes[zdb_core.codec.wire_codec.header_size..(zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64())]
+
+    match hdr.msg_type {
+        .SubscribeReq => handle_core_subscribe(h, peer, hdr.request_id, payload, auth_opt),
+        .UnsubscribeReq => handle_core_unsubscribe(h, peer, hdr.request_id, payload, auth_opt),
+        .AdminIndexReq => {
+            if !is_rpc_admin_auth(auth_opt, h.runtime.config.allow_anonymous_dev) {
+                return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .PermissionDenied, "admin privileges required")
+            }
+            let disp = zdb_server.wire_handlers.handle_wire_frame(h.runtime, .None, .None, auth_opt, true, frame_bytes)
+            move disp.response_frame
+        }
+        .AdminBackupReq => {
+            if !is_rpc_admin_auth(auth_opt, h.runtime.config.allow_anonymous_dev) {
+                return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .PermissionDenied, "admin privileges required")
+            }
+            let pos: u64 = 0u64
+            let bname = try { read_bytes_str(payload, mut pos)? } catch { _ => "rpc-backup" }
+            let resp_p = handle_backup_rpc(h, bname)
+            zdb_core.codec.wire_codec.encode_frame(.AdminBackupResp, 0u16, hdr.request_id, resp_p.view_of())
+        }
+        _ => {
+            let disp = zdb_server.wire_handlers.handle_wire_frame(h.runtime, .None, .None, auth_opt, false, frame_bytes)
+            move disp.response_frame
+        }
+    }
+}
+
+priv fn handle_core_rpc_connection(
+    h: CoreRpcHandle,
+    move fd: std.os.Fd,
+) needs {
+    std.tasks.Tasks,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} {
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)? }
+    let gw_sec = h.runtime.config.effective_gateway_secret()
+    let gw_prev = h.runtime.config.effective_gateway_secret_prev()
+    let ch_res: Result<zdb_server.cluster_crypto.SecureChannel, zdb_server.cluster_crypto.ClusterCryptoError> =
+        if gw_sec.len() > 0u64 {
+            try {
+                .Ok(zdb_server.cluster_crypto.SecureChannel.handshake_responder_for_role(
+                    fd,
+                    .Some(std.sync.Shared.share(h.stop_requested)),
+                    gw_sec,
+                    gw_prev,
+                    .GatewayRpc,
+                    0u32,
+                    .None,
+                )?)
+            } catch {
+                e => .Err(e)
+            }
+        } else {
+            .Ok(zdb_server.cluster_crypto.SecureChannel.plaintext())
+        }
+
+    let channel = match move ch_res {
+        .Ok(c) => move c,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+    }
+
+    let conn_id = std.sync.Shared.with(h.runtime.next_conn_id) { a => a.fetch_add(1u64, .Relaxed) }
+    let peer = CorePeerConn.new(conn_id, move fd, move channel)
+    defer peer.close()
+
+    let registered = std.sync.Shared.with_mutex(h.peers_mu) { mut pt =>
+        if pt.peers.len() >= max_rpc_connections {
+            false
+        } else {
+            pt.peers.push(peer.share())
+            insert_peer_entry(mut pt.peers_by_id, conn_id, peer.share())
+            true
+        }
+    }
+    if !registered { return }
+
+    defer {
+        peer.mark_closed()
+        let vconn_ids = peer.drain_all_vconn_ids()
+        std.sync.Shared.with_mutex(h.peers_mu) { mut pt =>
+            remove_peer_entry(mut pt.peers_by_id, peer.conn_id)
+            for vcid in vconn_ids.view_of() {
+                remove_peer_entry(mut pt.vconn_to_peer, vcid)
+            }
+            let i: u64 = 0u64
+            while i < pt.peers.len() {
+                if pt.peers[i].conn_id == peer.conn_id {
+                    let removed = try { pt.peers.remove(i)? } catch { _ => break }
+                    removed.close()
+                    break
+                }
+                i = i + 1u64
+            }
+        }
+        h.runtime.engine_lock.lock_exclusive_drained(h.runtime.lsm)
+        std.sync.Shared.with_mutex(h.realtime_engine) { mut re =>
+            re.unsubscribe_connection(peer.conn_id)
+            for vcid in vconn_ids.view_of() {
+                re.unregister_connection(vcid)
+            }
+        }
+        h.runtime.engine_lock.unlock_exclusive()
+    }
+
+    while !(std.sync.Shared.with(h.stop_requested) { a => a.load(.Acquire) }) &&
+          !(std.sync.Shared.with(peer.closed) { a => a.load(.Acquire) })
+    {
+        let pkt = try {
+            recv_rpc_packet(
+                peer.fd_sh,
+                .Some(std.sync.Shared.share(h.stop_requested)),
+                peer.channel_slot,
+                peer.is_enc,
+                .Some(std.sync.Shared.share(peer.closed)),
+            )?
+        } catch {
+            _ => break
+        }
+
+        match pkt.hdr.op {
+            .PingReq => {
+                let epoch = h.runtime.partition_engine.database_epoch()
+                let cur_seq = h.runtime.lsm.latest_seq()
+                let resp_buf: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_u64_le(mut resp_buf, epoch)
+                zdb_core.codec.wire_codec.write_u64_le(mut resp_buf, cur_seq)
+                let _ = try {
+                    send_rpc_packet(
+                        peer.fd_sh,
+                        peer.write_mu,
+                        peer.channel_slot,
+                        peer.is_enc,
+                        .PingResp,
+                        pkt.hdr.rpc_id,
+                        [],
+                        resp_buf.view_of(),
+                        rpc_write_timeout_ms,
+                        .Some(std.sync.Shared.share(h.stop_requested)),
+                        .Some(std.sync.Shared.share(peer.closed)),
+                    )?
+                } catch {
+                    _ => break
+                }
+            }
+            .AdminBackupReq => {
+                let ares: Result<Option<zdb_core.security.jwt.AuthContext>, CoreRpcError> = try {
+                    .Ok(resolve_core_rpc_auth(h.runtime, pkt.auth_bytes.view_of())?)
+                } catch {
+                    e => .Err(e)
+                }
+                let auth_opt = match move ares {
+                    .Ok(a) => move a,
+                    .Err(_) => {
+                        let denied = encode_backup_resp(false, 0u64, 0u32)
+                        let _ = try {
+                            send_rpc_packet(
+                                peer.fd_sh, peer.write_mu, peer.channel_slot, peer.is_enc,
+                                .AdminBackupResp, pkt.hdr.rpc_id, [], denied.view_of(),
+                                rpc_write_timeout_ms, .Some(std.sync.Shared.share(h.stop_requested)), .Some(std.sync.Shared.share(peer.closed)),
+                            )?
+                        } catch { _ => break }
+                        continue
+                    }
+                }
+                if !is_rpc_admin_auth(auth_opt, h.runtime.config.allow_anonymous_dev) {
+                    let denied = encode_backup_resp(false, 0u64, 0u32)
+                    let _ = try {
+                        send_rpc_packet(
+                            peer.fd_sh, peer.write_mu, peer.channel_slot, peer.is_enc,
+                            .AdminBackupResp, pkt.hdr.rpc_id, [], denied.view_of(),
+                            rpc_write_timeout_ms, .Some(std.sync.Shared.share(h.stop_requested)), .Some(std.sync.Shared.share(peer.closed)),
+                        )?
+                    } catch { _ => break }
+                    continue
+                }
+                let pos: u64 = 0u64
+                let bname = try { read_bytes_str(pkt.payload.view_of(), mut pos)? } catch { _ => "manual" }
+                let resp = handle_backup_rpc(h, bname)
+                let _ = try {
+                    send_rpc_packet(
+                        peer.fd_sh, peer.write_mu, peer.channel_slot, peer.is_enc,
+                        .AdminBackupResp, pkt.hdr.rpc_id, [], resp.view_of(),
+                        rpc_write_timeout_ms, .Some(std.sync.Shared.share(h.stop_requested)), .Some(std.sync.Shared.share(peer.closed)),
+                    )?
+                } catch { _ => break }
+            }
+            .AdminSecurityReq => {
+                let ares: Result<Option<zdb_core.security.jwt.AuthContext>, CoreRpcError> = try {
+                    .Ok(resolve_core_rpc_auth(h.runtime, pkt.auth_bytes.view_of())?)
+                } catch {
+                    e => .Err(e)
+                }
+                let auth_opt = match move ares {
+                    .Ok(a) => move a,
+                    .Err(_) => {
+                        let resp_buf: Vec<u8> = Vec.new()
+                        zdb_core.codec.wire_codec.write_u16_le(mut resp_buf, 403u16)
+                        let msg = "{\"error\":\"permission_denied\",\"message\":\"unverified rpc credentials\"}"
+                        for b in std.bytes.of_str(msg).view_of() { resp_buf.push(b) }
+                        let _ = try {
+                            send_rpc_packet(
+                                peer.fd_sh, peer.write_mu, peer.channel_slot, peer.is_enc,
+                                .AdminSecurityResp, pkt.hdr.rpc_id, [], resp_buf.view_of(),
+                                rpc_write_timeout_ms, .Some(std.sync.Shared.share(h.stop_requested)), .Some(std.sync.Shared.share(peer.closed)),
+                            )?
+                        } catch { _ => break }
+                        continue
+                    }
+                }
+                if pkt.payload.len() < 1u64 { break }
+                let action = pkt.payload[0u64]
+                let json_body = pkt.payload.view_range(1u64, pkt.payload.len())
+                let res = zdb_server.admin_http.dispatch_admin_security_action(
+                    h.runtime,
+                    auth_opt,
+                    false,
+                    action,
+                    json_body,
+                )
+                if res.status == 200u16 && (action == 1u8 || action == 2u8 || action == 3u8) {
+                    h.runtime.engine_lock.lock_exclusive_drained(h.runtime.lsm)
+                    provide {
+                        zdb_server.http_ws.PartitionRealtimeHostLayer(h.runtime.prh_state_handle()),
+                    } {
+                        std.sync.Shared.with_mutex(h.realtime_engine) { mut re =>
+                            let _ = try { re.on_revocation(.None)? }
+                        }
+                    }
+                    h.runtime.engine_lock.unlock_exclusive()
+                }
+                let resp_buf: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_u16_le(mut resp_buf, res.status)
+                for b in res.body.view_of() { resp_buf.push(b) }
+                let _ = try {
+                    send_rpc_packet(
+                        peer.fd_sh, peer.write_mu, peer.channel_slot, peer.is_enc,
+                        .AdminSecurityResp, pkt.hdr.rpc_id, [], resp_buf.view_of(),
+                        rpc_write_timeout_ms, .Some(std.sync.Shared.share(h.stop_requested)), .Some(std.sync.Shared.share(peer.closed)),
+                    )?
+                } catch { _ => break }
+                h.broadcast_core_deltas()
+            }
+            .RefreshSubAuthReq => {
+                let ares: Result<Option<zdb_core.security.jwt.AuthContext>, CoreRpcError> = try {
+                    .Ok(resolve_core_rpc_auth(h.runtime, pkt.auth_bytes.view_of())?)
+                } catch {
+                    e => .Err(e)
+                }
+                let ok_byte: u8 = match move ares {
+                    .Err(_) | .Ok(.None) => 0u8,
+                    .Ok(.Some(a)) => {
+                        let pos: u64 = 0u64
+                        let sub_opt: Option<u64> = try {
+                            .Some(zdb_core.codec.wire_codec.read_u64_le(pkt.payload.view_of(), mut pos)?)
+                        } catch { _ => .None }
+                        if sub_opt is .Some(sid) {
+                            if peer.owns_sub_id_for_owner(sid, a.uid) {
+                                h.runtime.engine_lock.lock_exclusive_drained(h.runtime.lsm)
+                                let rebound = provide {
+                                    zdb_server.http_ws.PartitionRealtimeHostLayer(h.runtime.prh_state_handle()),
+                                } {
+                                    std.sync.Shared.with_mutex(h.realtime_engine) { mut re =>
+                                        re.rebind_subscription_auth(sid, zdb_server.http_ws.rt_from_auth(a))
+                                    }
+                                }
+                                h.runtime.engine_lock.unlock_exclusive()
+                                if rebound { 1u8 } else { 0u8 }
+                            } else {
+                                0u8
+                            }
+                        } else {
+                            0u8
+                        }
+                    }
+                }
+                let resp_bytes: [u8; 1] = [ok_byte]
+                let _ = try {
+                    send_rpc_packet(
+                        peer.fd_sh, peer.write_mu, peer.channel_slot, peer.is_enc,
+                        .RefreshSubAuthResp, pkt.hdr.rpc_id, [], resp_bytes[0..1],
+                        rpc_write_timeout_ms, .Some(std.sync.Shared.share(h.stop_requested)), .Some(std.sync.Shared.share(peer.closed)),
+                    )?
+                } catch { _ => break }
+                if ok_byte == 1u8 { h.broadcast_core_deltas() }
+            }
+            .WireReq => {
+                let ares: Result<Option<zdb_core.security.jwt.AuthContext>, CoreRpcError> = try {
+                    .Ok(resolve_core_rpc_auth(h.runtime, pkt.auth_bytes.view_of())?)
+                } catch {
+                    e => .Err(e)
+                }
+                let auth_opt = match move ares {
+                    .Ok(a) => move a,
+                    .Err(_) => {
+                        let req_id: u32 = if pkt.payload.len() >= zdb_core.codec.wire_codec.header_size {
+                            try { zdb_core.codec.wire_codec.FrameHeader.decode(pkt.payload.view_of())?.request_id } catch { _ => 0u32 }
+                        } else { 0u32 }
+                        let err_frame = zdb_server.wire_handlers.encode_error_frame(req_id, .PermissionDenied, "invalid or unverified credentials")
+                        let _ = try {
+                            send_rpc_packet(
+                                peer.fd_sh, peer.write_mu, peer.channel_slot, peer.is_enc,
+                                .WireResp, pkt.hdr.rpc_id, [], err_frame.view_of(),
+                                rpc_write_timeout_ms, .Some(std.sync.Shared.share(h.stop_requested)), .Some(std.sync.Shared.share(peer.closed)),
+                            )?
+                        } catch { _ => break }
+                        continue
+                    }
+                }
+                let resp_frame = dispatch_core_wire_frame(h, peer, pkt.payload.view_of(), auth_opt)
+                let _ = try {
+                    send_rpc_packet(
+                        peer.fd_sh, peer.write_mu, peer.channel_slot, peer.is_enc,
+                        .WireResp, pkt.hdr.rpc_id, [], resp_frame.view_of(),
+                        rpc_write_timeout_ms, .Some(std.sync.Shared.share(h.stop_requested)), .Some(std.sync.Shared.share(peer.closed)),
+                    )?
+                } catch { _ => break }
+                if pkt.payload.len() >= zdb_core.codec.wire_codec.header_size {
+                    if try { zdb_core.codec.wire_codec.FrameHeader.decode(pkt.payload.view_of())? } is .Ok(whdr) {
+                        if whdr.msg_type == .MutateReq || whdr.msg_type == .TxReq {
+                            h.broadcast_core_deltas()
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub linear struct CoreRpcStopHandle {
+    stop_requested: std.sync.Shared<std.sync.Atomic<bool>>,
+    accept_waker: Option<std.sys.Waker>,
+    flush_wake: zdb_server.raft_net.WakeSignal,
+}
+
+pub fn CoreRpcStopHandle.request_stop(sh: CoreRpcStopHandle) {
+    std.sync.Shared.with(sh.stop_requested) { a => a.store(true, .Release) }
+    if sh.accept_waker is .Some(w) { w.wake() }
+    sh.flush_wake.close_signal()
+}
+
+pub fn CoreRpcStopHandle.close(move sh: CoreRpcStopHandle) {
+    let CoreRpcStopHandle { stop_requested, accept_waker, flush_wake } = move sh
+    if move accept_waker is .Some(w) { w.release() }
+    flush_wake.release()
+    std.sync.Shared.release_atomic(move stop_requested)
+}
+
+pub linear struct CoreRpcServer {
+    handle: CoreRpcHandle,
+    pub listen_port: u16,
+    listener: Option<std.os.Fd>,
+    poller: Option<std.sys.Poller>,
+    accept_waker: Option<std.sys.Waker>,
+}
+
+pub fn CoreRpcServer.start(
+    rt: zdb_server.http_ws.ServerRuntime,
+) -> CoreRpcServer needs { std.sys.Net, std.sys.Poll } fails { CoreRpcError } {
+    let gw_sec = rt.config.effective_gateway_secret()
+    let raft_sec = rt.config.effective_raft_secret()
+    let _ = try {
+        zdb_server.cluster_crypto.validate_role_separated_secrets(rt.config.core_rpc_listen, gw_sec, raft_sec)?
+    } catch {
+        _ => fail .PermissionDenied
+    }
+    let listen_sa = try {
+        zdb_server.net_util.parse_listen_address(rt.config.core_rpc_listen)?
+    } catch {
+        _ => fail .BindFailed
+    }
+    let listener = try {
+        std.sys.Net.listen(listen_sa, std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?
+    } catch {
+        _ => fail .BindFailed
+    }
+    let actual_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move listener)
+            fail .BindFailed
+        }
+    }
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)? }
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move listener)
+            fail .BindFailed
+        }
+    }
+    let waker = try {
+        poller.waker(std.sys.Token { raw: 2u64 })?
+    } catch {
+        _ => {
+            let _ = try { std.sys.Poll.close(mut poller)? }
+            std.sys.Net.close_quiet(move listener)
+            fail .BindFailed
+        }
+    }
+
+    let cfg = rt.config
+    let per_p_bytes = if cfg.ws_max_pending_bytes > 0u64 { cfg.ws_max_pending_bytes } else { 1024u64 * 1024u64 }
+    let per_p_subs = if cfg.ws_max_subs_per_conn > 0u64 { cfg.ws_max_subs_per_conn } else { 256u64 }
+    let rt_cfg = zdb_core.realtime.engine.RealtimeConfig {
+        coalesce_window_ns: 0u64,
+        backpressure: zdb_core.realtime.backpressure.BackpressureConfig {
+            max_pending_bytes: per_p_bytes,
+            max_tenant_pending_bytes: per_p_bytes.saturating_mul(4u64),
+            max_subscriptions_per_conn: per_p_subs,
+            max_subscriptions_per_tenant: std.num.max(4096u64, per_p_subs.saturating_mul(16u64)),
+        },
+        default_budget: zdb_core.realtime.types.RealtimeBudget {
+            unindexed_scan_threshold: cfg.unindexed_scan_threshold.to_u64(),
+        },
+    }
+    let re = zdb_core.realtime.engine.RealtimeEngine.new_with_security_version(
+        rt_cfg,
+        rt.partition_engine.current_security_version(),
+    )
+    let ev_ch_raw = std.sync.Channel.new<zdb_core.model.mutation.ChangeEvent>(4096u64)
+    rt.partition_engine.add_listener(std.sync.Channel.sink(ev_ch_raw))
+
+    let handle = CoreRpcHandle {
+        runtime: rt.share(),
+        realtime_engine: std.sync.Shared.new_mutex(move re),
+        ev_ch: std.sync.Shared.new(move ev_ch_raw),
+        peers_mu: std.sync.Shared.new_mutex(CorePeersTable {
+            peers: Vec.new_linear(),
+            peers_by_id: Vec.new_linear(),
+            vconn_to_peer: Vec.new_linear(),
+        }),
+        stop_requested: std.sync.Shared.new_atomic(false),
+        flush_wake: zdb_server.raft_net.WakeSignal.new(),
+        next_delta_req_id: std.sync.Shared.new_atomic(2_000_000u32),
+        listen_port: actual_port,
+    }
+
+    CoreRpcServer {
+        handle: move handle,
+        listen_port: actual_port,
+        listener: .Some(move listener),
+        poller: .Some(move poller),
+        accept_waker: .Some(move waker),
+    }
+}
+
+pub fn CoreRpcServer.handle(srv: CoreRpcServer) -> CoreRpcHandle {
+    srv.handle.share()
+}
+
+pub fn CoreRpcServer.stop_handle(srv: CoreRpcServer) -> CoreRpcStopHandle {
+    let w: Option<std.sys.Waker> = match srv.accept_waker {
+        .Some(wk) => .Some(wk.share()),
+        .None => .None,
+    }
+    CoreRpcStopHandle {
+        stop_requested: std.sync.Shared.share(srv.handle.stop_requested),
+        accept_waker: move w,
+        flush_wake: srv.handle.flush_wake.share(),
+    }
+}
+
+pub fn CoreRpcServer.close(move srv: CoreRpcServer) needs { std.sys.Net, std.sys.Poll, zdb_core.io.storage_io.StorageIo } {
+    let CoreRpcServer { handle, listen_port: _, listener, poller, accept_waker } = move srv
+    handle.request_stop()
+    if move accept_waker is .Some(w) { w.release() }
+    if move listener is .Some(l) { std.sys.Net.close_quiet(move l) }
+    if move poller is .Some(p) {
+        let pm = move p
+        let _ = try { std.sys.Poll.close(mut pm)? }
+    }
+    handle.close()
+}
+
+priv fn flush_loop_task(h: CoreRpcHandle) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} {
+    while !(std.sync.Shared.with(h.stop_requested) { a => a.load(.Acquire) }) {
+        let _ = h.flush_wake.wait_timeout(25_000_000u64)
+        if (std.sync.Shared.with(h.stop_requested) { a => a.load(.Acquire) }) { break }
+
+        h.runtime.engine_lock.lock_shared()
+        let maybe_active = std.sync.Shared.with_mutex(h.realtime_engine) { re => re.active_count() > 0u64 }
+        h.runtime.engine_lock.unlock_shared()
+        if !maybe_active { continue }
+
+        h.runtime.engine_lock.lock_exclusive_drained(h.runtime.lsm)
+        if h.runtime.lsm.is_poisoned() {
+            h.runtime.engine_lock.unlock_exclusive()
+            continue
+        }
+        let has_active = std.sync.Shared.with_mutex(h.realtime_engine) { re => re.active_count() > 0u64 }
+        if has_active {
+            h.ingest_pending_events()
+            provide {
+                zdb_server.http_ws.PartitionRealtimeHostLayer(h.runtime.prh_state_handle()),
+            } {
+                std.sync.Shared.with_mutex(h.realtime_engine) { mut re =>
+                    let _ = try { re.tick()? }
+                }
+            }
+        }
+        h.runtime.engine_lock.unlock_exclusive()
+
+        if has_active {
+            h.broadcast_core_deltas()
+        }
+    }
+}
+
+pub fn CoreRpcServer.serve(
+    move srv: CoreRpcServer,
+) needs {
+    std.tasks.Tasks,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} {
+    let CoreRpcServer { handle, listen_port: _, listener: l_opt, poller: p_opt, accept_waker } = move srv
+    defer handle.close()
+    defer { if move accept_waker is .Some(w) { w.release() } }
+
+    let listener = match move l_opt {
+        .Some(fd) => move fd,
+        .None => {
+            if move p_opt is .Some(p) {
+                let pm = move p
+                let _ = try { std.sys.Poll.close(mut pm)? }
+            }
+            return
+        }
+    }
+    let poller = match move p_opt {
+        .Some(p) => move p,
+        .None => {
+            std.sys.Net.close_quiet(move listener)
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    defer { let _ = try { std.sys.Poll.close(mut poller)? } }
+
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(1024u64)
+    defer std.sync.Channel.close_drain(move conn_ch) { move cfd => std.sys.Net.close_quiet(move cfd) }
+
+    let busy_cnt = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move busy_cnt)
+
+    let flush_ch = std.sync.Channel.new<CoreRpcHandle>(1u64)
+    defer std.sync.Channel.close_drain(move flush_ch) { move h => h.close() }
+    match move flush_ch.try_send(handle.share()) {
+        .Ok(()) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+    }
+
+    let worker_ch = std.sync.Channel.new<(CoreRpcHandle, std.sync.Shared<std.sync.Atomic<u64>>)>(64u64)
+    defer std.sync.Channel.close_drain(move worker_ch) { move pair =>
+        let (h, bc) = move pair
+        h.close()
+        std.sync.Shared.release_atomic(move bc)
+    }
+
+    let _ = try { std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))? }
+
+    scope {
+        let flush_task = fork {
+            if try { flush_ch.recv()? } is .Ok(fh) {
+                defer fh.close()
+                flush_loop_task(fh)
+            }
+        }
+        let workers = Vec.new()
+
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+        while !(std.sync.Shared.with(handle.stop_requested) { a => a.load(.Acquire) }) {
+            let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000u64))? }
+            if (std.sync.Shared.with(handle.stop_requested) { a => a.load(.Acquire) }) { break }
+            while !(std.sync.Shared.with(handle.stop_requested) { a => a.load(.Acquire) }) {
+                let acc_res: Result<std.os.Fd, std.sys.IoError> = try {
+                    .Ok(std.sys.Net.accept_nonblocking(listener)?)
+                } catch {
+                    ioe => .Err(ioe)
+                }
+                match move acc_res {
+                    .Ok(cfd) => {
+                        match move conn_ch.try_send(move cfd) {
+                            .Ok(()) => {
+                                let needed = std.sync.Shared.with(busy_cnt) { a => a.fetch_add(1u64, .AcqRel) } + 1u64
+                                if needed > workers.len() && workers.len() < 64u64 {
+                                    match move worker_ch.try_send((handle.share(), std.sync.Shared.share(busy_cnt))) {
+                                        .Ok(()) => {
+                                            workers.push(fork {
+                                                if try { worker_ch.recv()? } is .Ok(pair) {
+                                                    let (wh, bc) = move pair
+                                                    defer wh.close()
+                                                    defer std.sync.Shared.release_atomic(move bc)
+                                                    while true {
+                                                        let fd_c = match try { conn_ch.recv()? } {
+                                                            .Ok(fd) => move fd,
+                                                            .Err(_) => break,
+                                                        }
+                                                        handle_core_rpc_connection(wh, move fd_c)
+                                                        let _ = std.sync.Shared.with(bc) { a => a.fetch_sub(1u64, .AcqRel) }
+                                                    }
+                                                }
+                                            })
+                                        }
+                                        .Err(.Full { item }) | .Err(.Closed { item }) => {
+                                            let (h, bc) = move item
+                                            h.close()
+                                            std.sync.Shared.release_atomic(move bc)
+                                        }
+                                    }
+                                }
+                            }
+                            .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+        }
+
+        handle.request_stop()
+        std.sync.Channel.close(conn_ch)
+        std.sync.Channel.close(worker_ch)
+        std.tasks.Task.join_ok(move flush_task)
+        for w in move workers {
+            std.tasks.Task.join_ok(move w)
+        }
+    }
+}
+
+// ============================================================================
+// CoreNode (--mode=core: HttpWsServer + CoreRpcServer + Workers)
+// ============================================================================
+
+pub linear struct CoreNodeStopHandle {
+    http_stop: zdb_server.http_ws.HttpWsStopHandle,
+    rpc_stop: CoreRpcStopHandle,
+}
+
+pub fn CoreNodeStopHandle.request_stop(sh: CoreNodeStopHandle) {
+    sh.http_stop.request_stop()
+    sh.rpc_stop.request_stop()
+}
+
+pub fn CoreNodeStopHandle.close(move sh: CoreNodeStopHandle) {
+    let CoreNodeStopHandle { http_stop, rpc_stop } = move sh
+    http_stop.close()
+    rpc_stop.close()
+}
+
+pub linear struct CoreNode {
+    pub runtime: zdb_server.http_ws.ServerRuntime,
+    http_srv: zdb_server.http_ws.HttpWsServer,
+    rpc_srv: CoreRpcServer,
+    pub bound_http_port: u16,
+    pub bound_rpc_port: u16,
+}
+
+pub fn CoreNode.start(
+    move rt: zdb_server.http_ws.ServerRuntime,
+) -> CoreNode needs { std.sys.Net, std.sys.Poll, zdb_core.io.storage_io.StorageIo } fails { CoreRpcError } {
+    let http_srv = try {
+        zdb_server.http_ws.HttpWsServer.start(rt.share())?
+    } catch {
+        _ => {
+            rt.close()
+            fail .BindFailed
+        }
+    }
+    let rpc_srv = try {
+        CoreRpcServer.start(rt)?
+    } catch {
+        e => {
+            http_srv.close()
+            rt.close()
+            fail e
+        }
+    }
+    if rt.raft is .Some(ref_r) {
+        ref_r.set_on_core_deltas_wake(rpc_srv.handle.flush_wake.share())
+    }
+    let hp = http_srv.listen_port
+    let rp = rpc_srv.listen_port
+    CoreNode {
+        runtime: move rt,
+        http_srv: move http_srv,
+        rpc_srv: move rpc_srv,
+        bound_http_port: hp,
+        bound_rpc_port: rp,
+    }
+}
+
+pub fn CoreNode.stop_handle(node: CoreNode) -> CoreNodeStopHandle {
+    CoreNodeStopHandle {
+        http_stop: node.http_srv.stop_handle(),
+        rpc_stop: node.rpc_srv.stop_handle(),
+    }
+}
+
+pub fn CoreNode.serve(
+    move node: CoreNode,
+) needs {
+    std.tasks.Tasks,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+    tls.Tls,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+    zdb_server.background_workers.WorkerHost,
+} {
+    let CoreNode { runtime, http_srv, rpc_srv, .. } = move node
+    defer runtime.close()
+    let rpc_stop = rpc_srv.stop_handle()
+    defer rpc_stop.close()
+    let wr = runtime.worker_runtime()
+    defer wr.close()
+
+    let http_ch = std.sync.Channel.new<zdb_server.http_ws.HttpWsServer>(1u64)
+    defer std.sync.Channel.close_drain(move http_ch) { move s => s.close() }
+    match move http_ch.try_send(move http_srv) {
+        .Ok(()) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+    }
+
+    let rpc_ch = std.sync.Channel.new<CoreRpcServer>(1u64)
+    defer std.sync.Channel.close_drain(move rpc_ch) { move s => s.close() }
+    match move rpc_ch.try_send(move rpc_srv) {
+        .Ok(()) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+    }
+
+    let wr_ch = std.sync.Channel.new<zdb_server.background_workers.WorkerRuntime>(1u64)
+    defer std.sync.Channel.close_drain(move wr_ch) { move w => w.close() }
+    match move wr_ch.try_send(wr.share()) {
+        .Ok(()) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+    }
+
+    scope {
+        let t_rpc = fork {
+            if try { rpc_ch.recv()? } is .Ok(rs) {
+                rs.serve()
+            }
+        }
+        let t_wrk = fork {
+            if try { wr_ch.recv()? } is .Ok(w) {
+                defer w.close()
+                zdb_server.http_ws.run_background_workers_until_stop(w)
+            }
+        }
+        if try { http_ch.recv()? } is .Ok(hs) {
+            hs.serve()
+        }
+        runtime.request_stop()
+        rpc_stop.request_stop()
+        std.tasks.Task.join_ok(move t_rpc)
+        std.tasks.Task.join_ok(move t_wrk)
+    }
+}
+
+pub fn CoreNode.close(move node: CoreNode) needs { std.sys.Net, std.sys.Poll, zdb_core.io.storage_io.StorageIo } {
+    let CoreNode { runtime, http_srv, rpc_srv, .. } = move node
+    http_srv.close()
+    rpc_srv.close()
+    runtime.close()
+}
+
+// ============================================================================
+// Gateway Side: CoreRpcClient (Multiplexed RPC + Push Delta / Disconnect Sink)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct PingInfo {
+    pub database_epoch: u64,
+    pub current_seq: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BackupRpcResult {
+    pub ok: bool,
+    pub epoch: u64,
+    pub sst_count: u32,
+}
+
+pub struct CorePushDeltaMsg {
+    pub endpoint: str,
+    pub sub_id: u64,
+    pub frame_bytes: Vec<u8>,
+}
+
+pub struct CoreDisconnectMsg {
+    pub endpoint: str,
+}
+
+priv struct PendingCallState {
+    done: bool = false,
+    failed: bool = false,
+    resp_op: Option<CoreRpcOp> = .None,
+    resp_payload: Vec<u8> = Vec.new(),
+}
+
+priv linear struct PendingSlot {
+    state: std.sync.Shared<std.sync.Mutex<PendingCallState>>,
+    wake: zdb_server.raft_net.WakeSignal,
+}
+
+priv fn PendingSlot.new() -> PendingSlot {
+    PendingSlot {
+        state: std.sync.Shared.new_mutex(PendingCallState {}),
+        wake: zdb_server.raft_net.WakeSignal.new(),
+    }
+}
+
+priv fn PendingSlot.share(p: PendingSlot) -> PendingSlot {
+    PendingSlot {
+        state: std.sync.Shared.share(p.state),
+        wake: p.wake.share(),
+    }
+}
+
+priv fn PendingSlot.close(move p: PendingSlot) {
+    let PendingSlot { state, wake } = move p
+    std.sync.Shared.release_mutex(move state)
+    wake.release()
+}
+
+priv linear struct PendingEntry {
+    rpc_id: u64,
+    slot: PendingSlot,
+}
+
+priv fn insert_pending(mut list: Vec<PendingEntry>, rpc_id: u64, move slot: PendingSlot) {
+    std.Vec.push_linear(mut list, PendingEntry { rpc_id: rpc_id, slot: move slot })
+}
+
+priv fn remove_pending(mut list: Vec<PendingEntry>, rpc_id: u64) -> Option<PendingSlot> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].rpc_id == rpc_id {
+            let rem = try { list.remove(i)? } catch { _ => return .None }
+            let PendingEntry { rpc_id: _, slot } = move rem
+            return .Some(move slot)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn close_pending_list(move list: Vec<PendingEntry>) {
+    for pe in move list {
+        let PendingEntry { rpc_id: _, slot } = move pe
+        slot.close()
+    }
+}
+
+pub linear struct CoreRpcClient {
+    pub endpoint: str,
+    fd_sh: std.sync.Shared<std.os.Fd>,
+    channel_slot: std.sync.Shared<std.sync.Mutex<Option<zdb_server.cluster_crypto.SecureChannel>>>,
+    is_enc: bool,
+    write_mu: std.sync.Shared<std.sync.Mutex<bool>>,
+    pending_mu: std.sync.Shared<std.sync.Mutex<Vec<PendingEntry>>>,
+    next_rpc_id: std.sync.Shared<std.sync.Atomic<u64>>,
+    closed: std.sync.Shared<std.sync.Atomic<bool>>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    delta_sink: Option<std.sync.Shared<std.sync.Channel<CorePushDeltaMsg>>>,
+    disconnect_sink: Option<std.sync.Shared<std.sync.Channel<CoreDisconnectMsg>>>,
+}
+
+pub fn CoreRpcClient.connect(
+    endpoint: str,
+    move delta_sink: Option<std.sync.Shared<std.sync.Channel<CorePushDeltaMsg>>> = .None,
+    move disconnect_sink: Option<std.sync.Shared<std.sync.Channel<CoreDisconnectMsg>>> = .None,
+) -> CoreRpcClient
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { CoreRpcError }
+{
+    CoreRpcClient.connect_secure(endpoint, "", move delta_sink, move disconnect_sink)?
+}
+
+pub fn CoreRpcClient.connect_secure(
+    endpoint: str,
+    cluster_secret: str,
+    move delta_sink: Option<std.sync.Shared<std.sync.Channel<CorePushDeltaMsg>>>,
+    move disconnect_sink: Option<std.sync.Shared<std.sync.Channel<CoreDisconnectMsg>>>,
+) -> CoreRpcClient
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { CoreRpcError }
+{
+    let sa = try {
+        zdb_server.net_util.resolve_connect_address(endpoint)?
+    } catch {
+        _ => {
+            if move delta_sink is .Some(d) { std.sync.Shared.release_with(move d) { move c => std.sync.Channel.close_drain(move c) { move _ => {} } } }
+            if move disconnect_sink is .Some(d) { std.sync.Shared.release_with(move d) { move c => std.sync.Channel.close_drain(move c) { move _ => {} } } }
+            fail .ConnectFailed
+        }
+    }
+    let fd = try {
+        zdb_server.net_util.connect_tcp_with_timeout(sa, 3000u32)?
+    } catch {
+        _ => {
+            if move delta_sink is .Some(d) { std.sync.Shared.release_with(move d) { move c => std.sync.Channel.close_drain(move c) { move _ => {} } } }
+            if move disconnect_sink is .Some(d) { std.sync.Shared.release_with(move d) { move c => std.sync.Channel.close_drain(move c) { move _ => {} } } }
+            fail .ConnectFailed
+        }
+    }
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)? }
+    let channel = if cluster_secret.len() > 0u64 {
+        try {
+            zdb_server.cluster_crypto.SecureChannel.handshake_initiator_for_role(fd, cluster_secret, .GatewayRpc, 0u32)?
+        } catch {
+            _ => {
+                std.sys.Net.close_quiet(move fd)
+                if move delta_sink is .Some(d) { std.sync.Shared.release_with(move d) { move c => std.sync.Channel.close_drain(move c) { move _ => {} } } }
+                if move disconnect_sink is .Some(d) { std.sync.Shared.release_with(move d) { move c => std.sync.Channel.close_drain(move c) { move _ => {} } } }
+                fail .CryptoError
+            }
+        }
+    } else {
+        zdb_server.cluster_crypto.SecureChannel.plaintext()
+    }
+
+    let enc = channel.enabled
+    CoreRpcClient {
+        endpoint: endpoint.clone(),
+        fd_sh: std.sync.Shared.new(move fd),
+        channel_slot: std.sync.Shared.new_mutex(.Some(move channel)),
+        is_enc: enc,
+        write_mu: std.sync.Shared.new_mutex(false),
+        pending_mu: std.sync.Shared.new_mutex(Vec.new_linear()),
+        next_rpc_id: std.sync.Shared.new_atomic(1u64),
+        closed: std.sync.Shared.new_atomic(false),
+        stop_flag: std.sync.Shared.new_atomic(false),
+        delta_sink: move delta_sink,
+        disconnect_sink: move disconnect_sink,
+    }
+}
+
+pub fn CoreRpcClient.share(c: CoreRpcClient) -> CoreRpcClient {
+    let ds: Option<std.sync.Shared<std.sync.Channel<CorePushDeltaMsg>>> = match c.delta_sink {
+        .Some(d) => .Some(std.sync.Shared.share(d)),
+        .None => .None,
+    }
+    let dc: Option<std.sync.Shared<std.sync.Channel<CoreDisconnectMsg>>> = match c.disconnect_sink {
+        .Some(d) => .Some(std.sync.Shared.share(d)),
+        .None => .None,
+    }
+    CoreRpcClient {
+        endpoint: c.endpoint.clone(),
+        fd_sh: std.sync.Shared.share(c.fd_sh),
+        channel_slot: std.sync.Shared.share(c.channel_slot),
+        is_enc: c.is_enc,
+        write_mu: std.sync.Shared.share(c.write_mu),
+        pending_mu: std.sync.Shared.share(c.pending_mu),
+        next_rpc_id: std.sync.Shared.share(c.next_rpc_id),
+        closed: std.sync.Shared.share(c.closed),
+        stop_flag: std.sync.Shared.share(c.stop_flag),
+        delta_sink: move ds,
+        disconnect_sink: move dc,
+    }
+}
+
+pub fn CoreRpcClient.is_closed(c: CoreRpcClient) -> bool {
+    std.sync.Shared.with(c.closed) { a => a.load(.Acquire) }
+}
+
+pub fn CoreRpcClient.in_flight_count(c: CoreRpcClient) -> u64 {
+    std.sync.Shared.with_mutex(c.pending_mu) { pm => pm.len() }
+}
+
+pub fn CoreRpcClient.request_stop(c: CoreRpcClient) {
+    std.sync.Shared.with(c.stop_flag) { a => a.store(true, .Release) }
+    std.sync.Shared.with(c.closed) { a => a.store(true, .Release) }
+    std.sync.Shared.with_mutex(c.pending_mu) { mut pm =>
+        for pe in pm.view_of() {
+            let slot = pe.slot
+            std.sync.Shared.with_mutex(slot.state) { mut st =>
+                st.failed = true
+                st.done = true
+            }
+            slot.wake.close_signal()
+        }
+    }
+}
+
+pub fn CoreRpcClient.close(move c: CoreRpcClient) needs { std.sys.Net } {
+    let CoreRpcClient {
+        endpoint: _,
+        fd_sh,
+        channel_slot,
+        is_enc: _,
+        write_mu,
+        pending_mu,
+        next_rpc_id,
+        closed,
+        stop_flag,
+        delta_sink,
+        disconnect_sink,
+    } = move c
+    std.sync.Shared.release_with(move fd_sh) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sync.Shared.release_mutex_with(move channel_slot) { move sc_opt =>
+        if sc_opt is .Some(sc) {
+            let msc = sc
+            msc.wipe()
+        }
+    }
+    std.sync.Shared.release_mutex(move write_mu)
+    std.sync.Shared.release_mutex_with(move pending_mu) { move pm => close_pending_list(move pm) }
+    std.sync.Shared.release_atomic(move next_rpc_id)
+    std.sync.Shared.release_atomic(move closed)
+    std.sync.Shared.release_atomic(move stop_flag)
+    if move delta_sink is .Some(d) {
+        std.sync.Shared.release_with(move d) { move ch => std.sync.Channel.close_drain(move ch) { move _ => {} } }
+    }
+    if move disconnect_sink is .Some(d) {
+        std.sync.Shared.release_with(move d) { move ch => std.sync.Channel.close_drain(move ch) { move _ => {} } }
+    }
+}
+
+pub fn CoreRpcClient.run_reader(
+    move c: CoreRpcClient,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    defer c.close()
+    while !(std.sync.Shared.with(c.closed) { a => a.load(.Acquire) }) &&
+          !(std.sync.Shared.with(c.stop_flag) { a => a.load(.Acquire) }) {
+        let pkt = try {
+            recv_rpc_packet(c.fd_sh, .Some(std.sync.Shared.share(c.stop_flag)), c.channel_slot, c.is_enc)?
+        } catch {
+            _ => break
+        }
+
+        if pkt.hdr.op == .PushDelta {
+            if c.delta_sink is .Some(ds) {
+                std.sync.Shared.with(ds) { ch =>
+                    let _ = ch.try_send(CorePushDeltaMsg {
+                        endpoint: c.endpoint.clone(),
+                        sub_id: pkt.hdr.rpc_id,
+                        frame_bytes: pkt.payload.clone(),
+                    })
+                }
+            }
+            continue
+        }
+
+        let slot_opt: Option<PendingSlot> = std.sync.Shared.with_mutex(c.pending_mu) { mut pm =>
+            remove_pending(mut pm, pkt.hdr.rpc_id)
+        }
+        if move slot_opt is .Some(slot) {
+            std.sync.Shared.with_mutex(slot.state) { mut st =>
+                st.resp_op = .Some(pkt.hdr.op)
+                st.resp_payload = move pkt.payload
+                st.done = true
+            }
+            slot.wake.notify()
+            slot.close()
+        }
+    }
+
+    let was_stopped = std.sync.Shared.with(c.stop_flag) { a => a.load(.Acquire) }
+    std.sync.Shared.with(c.closed) { a => a.store(true, .Release) }
+    std.sync.Shared.with_mutex(c.pending_mu) { mut pm =>
+        for pe in pm.view_of() {
+            let slot = pe.slot
+            std.sync.Shared.with_mutex(slot.state) { mut st =>
+                st.failed = true
+                st.done = true
+            }
+            slot.wake.close_signal()
+        }
+        close_pending_list(move pm)
+        pm = Vec.new_linear()
+    }
+    if !was_stopped {
+        if c.disconnect_sink is .Some(dc) {
+            let ep_copy = c.endpoint.clone()
+            std.sync.Shared.with(dc) { ch =>
+                let _ = ch.try_send(CoreDisconnectMsg { endpoint: ep_copy.clone() })
+            }
+        }
+    }
+}
+
+priv fn CoreRpcClient.do_rpc(
+    c: CoreRpcClient,
+    op: CoreRpcOp,
+    auth_bytes: [u8],
+    payload: [u8],
+) -> (CoreRpcOp, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { CoreRpcError }
+{
+    if c.is_closed() { fail .ConnectionClosed }
+    let rpc_id = std.sync.Shared.with(c.next_rpc_id) { a => a.fetch_add(1u64, .Relaxed) }
+    let slot = PendingSlot.new()
+    defer slot.close()
+
+    std.sync.Shared.with_mutex(c.pending_mu) { mut pm =>
+        insert_pending(mut pm, rpc_id, slot.share())
+    }
+
+    let sres: Result<(), CoreRpcError> = try {
+        send_rpc_packet(
+            c.fd_sh,
+            c.write_mu,
+            c.channel_slot,
+            c.is_enc,
+            op,
+            rpc_id,
+            auth_bytes,
+            payload,
+            rpc_write_timeout_ms,
+            .Some(std.sync.Shared.share(c.stop_flag)),
+            .Some(std.sync.Shared.share(c.closed)),
+        )?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if sres is .Err(e) {
+        if (std.sync.Shared.with_mutex(c.pending_mu) { mut pm => remove_pending(mut pm, rpc_id) }) is .Some(rem) {
+            rem.close()
+        }
+        fail e
+    }
+
+    let deadline = std.sys.Clock.now().saturating_add(10_000_000_000u64)
+    while true {
+        let done_res: Option<Result<(CoreRpcOp, Vec<u8>), CoreRpcError>> = std.sync.Shared.with_mutex(slot.state) { mut st =>
+            if !st.done {
+                return Option.None
+            }
+            if st.failed {
+                return Option.Some(Result.Err(CoreRpcError.ConnectionClosed))
+            }
+            let rop = st.resp_op ?? CoreRpcOp.WireResp
+            let rpay = st.resp_payload.clone()
+            Option.Some(Result.Ok((rop, move rpay)))
+        }
+        match move done_res {
+            .Some(.Ok(pair)) => return move pair,
+            .Some(.Err(e)) => fail e,
+            .None => {
+                if std.sys.Clock.now() >= deadline {
+                    if (std.sync.Shared.with_mutex(c.pending_mu) { mut pm => remove_pending(mut pm, rpc_id) }) is .Some(rem) {
+                        rem.close()
+                    }
+                    fail .WriteTimeout
+                }
+                let _ = slot.wake.wait_timeout(20_000_000u64)
+            }
+        }
+    }
+    fail .ConnectionClosed
+}
+
+pub fn CoreRpcClient.call_wire_frame(
+    c: CoreRpcClient,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    frame_bytes: [u8],
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { CoreRpcError } {
+    c.call_wire_frame_with_jwt(auth, .None, frame_bytes)?
+}
+
+pub fn CoreRpcClient.call_wire_frame_with_jwt(
+    c: CoreRpcClient,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    raw_jwt: Option<str>,
+    frame_bytes: [u8],
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { CoreRpcError } {
+    let ab = encode_auth_with_jwt(auth, raw_jwt)
+    let (_, resp) = c.do_rpc(.WireReq, ab.view_of(), frame_bytes)?
+    resp
+}
+
+pub fn CoreRpcClient.refresh_sub_auth(
+    c: CoreRpcClient,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    raw_jwt: Option<str>,
+    core_sub_id: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { CoreRpcError } {
+    let ab = encode_auth_with_jwt(auth, raw_jwt)
+    let payload: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_u64_le(mut payload, core_sub_id)
+    let (_, resp) = c.do_rpc(.RefreshSubAuthReq, ab.view_of(), payload.view_of())?
+    resp.len() > 0u64 && resp[0u64] != 0u8
+}
+
+pub fn CoreRpcClient.ping(
+    c: CoreRpcClient,
+) -> PingInfo needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { CoreRpcError } {
+    let (_, resp) = c.do_rpc(.PingReq, [], [])?
+    if resp.len() < 16u64 { fail .InvalidResponse }
+    PingInfo {
+        database_epoch: read_u64_le_arr(resp.view_of(), 0u64),
+        current_seq: read_u64_le_arr(resp.view_of(), 8u64),
+    }
+}
+
+pub fn CoreRpcClient.call_admin_security(
+    c: CoreRpcClient,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    action: u8,
+    json_body: [u8],
+) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { CoreRpcError } {
+    c.call_admin_security_with_jwt(auth, .None, action, json_body)?
+}
+
+pub fn CoreRpcClient.call_admin_security_with_jwt(
+    c: CoreRpcClient,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    raw_jwt: Option<str>,
+    action: u8,
+    json_body: [u8],
+) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { CoreRpcError } {
+    let ab = encode_auth_with_jwt(auth, raw_jwt)
+    let req: Vec<u8> = Vec.with_capacity(1u64 + json_body.len)
+    req.push(action)
+    for b in json_body { req.push(b) }
+    let (_, resp) = c.do_rpc(.AdminSecurityReq, ab.view_of(), req.view_of())?
+    if resp.len() < 2u64 { fail .InvalidResponse }
+    let status = read_u16_le_arr(resp.view_of(), 0u64)
+    let body = resp.view_range(2u64, resp.len()).to_vec()
+    (status, move body)
+}
+
+pub fn CoreRpcClient.trigger_backup_with_jwt(
+    c: CoreRpcClient,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    raw_jwt: Option<str>,
+    backup_name: str,
+) -> BackupRpcResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { CoreRpcError } {
+    let ab = encode_auth_with_jwt(auth, raw_jwt)
+    let payload: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut payload, backup_name)
+    let (_, resp) = c.do_rpc(.AdminBackupReq, ab.view_of(), payload.view_of())?
+    if resp.len() < 13u64 { fail .InvalidResponse }
+    BackupRpcResult {
+        ok: resp[0u64] != 0u8,
+        epoch: read_u64_le_arr(resp.view_of(), 1u64),
+        sst_count: read_u32_le_arr(resp.view_of(), 9u64),
+    }
+}
+
+// ============================================================================
+// Unit Tests (1:1 parity with server/core_rpc.zig: 4 tests)
+// ============================================================================
+
+priv fn test_read_delta_header(frame: [u8], mut pos: u64) -> (str, zdb_core.model.mutation.ChangeOp) fails { CoreRpcError } {
+    let _ = read_bytes_str(frame, mut pos)?
+    let _ = try { zdb_core.codec.wire_codec.read_u64_le(frame, mut pos)? } catch { _ => fail .InvalidEncoding }
+    let _ = try { zdb_core.codec.wire_codec.read_u32_le(frame, mut pos)? } catch { _ => fail .InvalidEncoding }
+    let _ = try { zdb_core.codec.wire_codec.read_u64_le(frame, mut pos)? } catch { _ => fail .InvalidEncoding }
+    let _ = read_bytes_str(frame, mut pos)?
+    let rpath = read_bytes_str(frame, mut pos)?
+    if pos >= frame.len { fail .UnexpectedEof }
+    let op = match zdb_core.model.mutation.ChangeOp.from_u8(frame[pos]) {
+        .Some(o) => o,
+        .None => fail .InvalidEncoding,
+    }
+    (rpath, op)
+}
+
+priv fn test_send_set(
+    client: CoreRpcClient,
+    req_id: u32,
+    mid: str,
+    path_str: str,
+    fields: [zdb_core.model.value.Field],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { CoreRpcError } {
+    let doc = try { zdb_core.model.value.build_canonical_object(fields)? } catch { _ => fail .InvalidEncoding }
+    let p: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut p, "client-1")
+    zdb_core.codec.wire_codec.write_bytes(mut p, mid)
+    zdb_core.codec.wire_codec.write_u64_le(mut p, 0u64)
+    p.push(0u8)
+    p.push(zdb_core.model.mutation.MutationOp.Set.to_u8())
+    zdb_core.codec.wire_codec.write_bytes(mut p, path_str)
+    zdb_core.codec.wire_codec.encode_value(mut p, doc)
+    zdb_core.codec.wire_codec.write_u64_le(mut p, 0u64)
+    zdb_core.codec.wire_codec.write_u64_le(mut p, 0u64)
+    let frame = zdb_core.codec.wire_codec.encode_frame(.MutateReq, 0u16, req_id, p.view_of())
+    let resp = client.call_wire_frame(.None, frame.view_of())?
+    let rh = try { zdb_core.codec.wire_codec.FrameHeader.decode(resp.view_of())? } catch { _ => fail .InvalidResponse }
+    assert rh.msg_type == .MutateResp
+}
+
+test "core_rpc Class B filtered live query suppresses non-matching writes, emits view_exit, and Class C count_only emits view_invalidate" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let dir = "/tmp/zdb_blood_corerpc_t1"
+        let _ = try { std.sys.Fs.remove_tree(dir)? }
+        let _ = try { std.sys.Fs.make_dir_all(dir)? }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(dir)
+        defer posix.close()
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            let cfg = zdb_server.config.ServerConfig {
+                mode: .Core,
+                data_dir: dir.clone(),
+                listen: "127.0.0.1:0",
+                core_rpc_listen: "127.0.0.1:0",
+                dev_mode: true,
+                allow_anonymous_dev: true,
+                unindexed_scan_threshold: 1000u32,
+            }
+            let rt = zdb_server.http_ws.ServerRuntime.init(
+                cfg,
+                zdb_server.logger.Logger.default(),
+                zdb_server.metrics.MetricsRegistry.new(),
+            )?
+            defer rt.close()
+
+            let rpc_srv = CoreRpcServer.start(rt)?
+            let rpc_stop = rpc_srv.stop_handle()
+            defer rpc_stop.close()
+            let port = rpc_srv.listen_port
+
+            let srv_ch = std.sync.Channel.new<CoreRpcServer>(1u64)
+            defer std.sync.Channel.close_drain(move srv_ch) { move s => s.close() }
+            match move srv_ch.try_send(move rpc_srv) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+            }
+
+            let d_ch = std.sync.Shared.new(std.sync.Channel.new<CorePushDeltaMsg>(128u64))
+            defer std.sync.Shared.release_with(move d_ch) { move c => std.sync.Channel.close_drain(move c) { move _ => {} } }
+
+            let client = CoreRpcClient.connect("127.0.0.1:${port}", .Some(std.sync.Shared.share(d_ch)), .None)?
+            let c_stop = client.share()
+            defer c_stop.close()
+
+            let cli_ch = std.sync.Channel.new<CoreRpcClient>(1u64)
+            defer std.sync.Channel.close_drain(move cli_ch) { move cl => cl.close() }
+            match move cli_ch.try_send(move client) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+            }
+
+            scope {
+                let t_srv = fork {
+                    if try { srv_ch.recv()? } is .Ok(rs) { rs.serve() }
+                }
+                let t_cli = fork {
+                    if try { cli_ch.recv()? } is .Ok(cl) { cl.run_reader() }
+                }
+                defer {
+                    rpc_stop.request_stop()
+                    c_stop.request_stop()
+                    std.tasks.Task.join_ok(move t_cli)
+                    std.tasks.Task.join_ok(move t_srv)
+                }
+
+                test_send_set(c_stop, 1u32, "m1", "/orgs/acme/posts/p1", [zdb_core.model.value.Field { key: "status", value: .String("open") }])?
+                test_send_set(c_stop, 2u32, "m2", "/orgs/acme/posts/p2", [zdb_core.model.value.Field { key: "status", value: .String("closed") }])?
+
+                // Class B filtered subscribe: status == "open"
+                let sp: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_bytes(mut sp, "/orgs/acme/posts")
+                sp.push(zdb_core.realtime.types.SubscriptionKind.DirectCollection.to_u8())
+                sp.push(0u8)
+                sp.push(1u8)
+                zdb_core.codec.wire_codec.write_u32_le(mut sp, 1u32)
+                zdb_core.codec.wire_codec.write_bytes(mut sp, "status")
+                sp.push(zdb_core.codec.wire_codec.FilterOp.Eq.to_u8())
+                zdb_core.codec.wire_codec.encode_value(mut sp, .String("open"))
+                zdb_core.codec.wire_codec.write_u32_le(mut sp, 0u32)
+                sp.push(0u8)
+                zdb_core.codec.wire_codec.write_u32_le(mut sp, 0u32)
+                sp.push(0u8)
+                let sf = zdb_core.codec.wire_codec.encode_frame(.SubscribeReq, 0u16, 10u32, sp.view_of())
+                let sresp = c_stop.call_wire_frame(.None, sf.view_of())?
+                let sh = zdb_core.codec.wire_codec.FrameHeader.decode(sresp.view_of())?
+                assert sh.msg_type == .SubscribeAck
+                let rpos = zdb_core.codec.wire_codec.header_size
+                let sub_b_id = zdb_core.codec.wire_codec.read_u64_le(sresp.view_of(), mut rpos)?
+                let _ = zdb_core.codec.wire_codec.decode_cursor(sresp.view_of(), mut rpos)?
+                let snap_len = zdb_core.codec.wire_codec.read_u32_le(sresp.view_of(), mut rpos)?
+                assert snap_len == 1u32
+
+                // Non-matching doc ("closed") must be suppressed
+                test_send_set(c_stop, 3u32, "m3", "/orgs/acme/posts/p3", [zdb_core.model.value.Field { key: "status", value: .String("closed") }])?
+                std.tasks.sleep(std.time.millis(30))?
+                assert std.sync.Shared.with(d_ch) { ch => ch.len() } == 0u64
+
+                // Matching doc p1 updated "open" -> "closed" emits ChangeOp.ViewExit
+                test_send_set(c_stop, 4u32, "m4", "/orgs/acme/posts/p1", [zdb_core.model.value.Field { key: "status", value: .String("closed") }])?
+                let d1 = std.sync.Shared.with(d_ch) { ch => ch.recv_timeout(2_000_000_000u64) }?
+                assert d1.sub_id == sub_b_id
+                let dh1 = zdb_core.codec.wire_codec.FrameHeader.decode(d1.frame_bytes.view_of())?
+                assert dh1.msg_type == .SubscribeDelta
+                let dp = zdb_core.codec.wire_codec.header_size
+                let _ = zdb_core.codec.wire_codec.read_u64_le(d1.frame_bytes.view_of(), mut dp)?
+                let _ = zdb_core.codec.wire_codec.read_u64_le(d1.frame_bytes.view_of(), mut dp)?
+                let _ = zdb_core.codec.wire_codec.read_u64_le(d1.frame_bytes.view_of(), mut dp)?
+                let ev_len = zdb_core.codec.wire_codec.read_u32_le(d1.frame_bytes.view_of(), mut dp)?
+                assert ev_len == 1u32
+                let (rp1, op1) = test_read_delta_header(d1.frame_bytes.view_of(), mut dp)?
+                assert rp1 == "/orgs/acme/posts/p1"
+                assert op1 == .ViewExit
+
+                // Class C count_only = 1 subscribe emits ChangeOp.ViewInvalidate
+                let sp2: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_bytes(mut sp2, "/orgs/acme/posts")
+                sp2.push(zdb_core.realtime.types.SubscriptionKind.DirectCollection.to_u8())
+                sp2.push(0u8)
+                sp2.push(1u8)
+                zdb_core.codec.wire_codec.write_u32_le(mut sp2, 0u32)
+                zdb_core.codec.wire_codec.write_u32_le(mut sp2, 0u32)
+                sp2.push(0u8)
+                zdb_core.codec.wire_codec.write_u32_le(mut sp2, 0u32)
+                sp2.push(0u8)
+                sp2.push(1u8) // count_only = 1
+                let sf2 = zdb_core.codec.wire_codec.encode_frame(.SubscribeReq, 0u16, 11u32, sp2.view_of())
+                let sresp2 = c_stop.call_wire_frame(.None, sf2.view_of())?
+                let sh2 = zdb_core.codec.wire_codec.FrameHeader.decode(sresp2.view_of())?
+                assert sh2.msg_type == .SubscribeAck
+                let rpos2 = zdb_core.codec.wire_codec.header_size
+                let sub_c_id = zdb_core.codec.wire_codec.read_u64_le(sresp2.view_of(), mut rpos2)?
+
+                test_send_set(c_stop, 5u32, "m5", "/orgs/acme/posts/p4", [zdb_core.model.value.Field { key: "status", value: .String("closed") }])?
+                let d2 = std.sync.Shared.with(d_ch) { ch => ch.recv_timeout(2_000_000_000u64) }?
+                assert d2.sub_id == sub_c_id
+                let dp2 = zdb_core.codec.wire_codec.header_size
+                let _ = zdb_core.codec.wire_codec.read_u64_le(d2.frame_bytes.view_of(), mut dp2)?
+                let _ = zdb_core.codec.wire_codec.read_u64_le(d2.frame_bytes.view_of(), mut dp2)?
+                let _ = zdb_core.codec.wire_codec.read_u64_le(d2.frame_bytes.view_of(), mut dp2)?
+                let _ = zdb_core.codec.wire_codec.read_u32_le(d2.frame_bytes.view_of(), mut dp2)?
+                let (_, op2) = test_read_delta_header(d2.frame_bytes.view_of(), mut dp2)?
+                assert op2 == .ViewInvalidate
+            }
+        }
+    }
+}
+
+test "core_rpc background flush delivers throttled Class C view_invalidate during idle and admin_security_req propagates revocation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let dir = "/tmp/zdb_blood_corerpc_t2"
+        let _ = try { std.sys.Fs.remove_tree(dir)? }
+        let _ = try { std.sys.Fs.make_dir_all(dir)? }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(dir)
+        defer posix.close()
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            let cfg = zdb_server.config.ServerConfig {
+                mode: .Core,
+                data_dir: dir.clone(),
+                listen: "127.0.0.1:0",
+                core_rpc_listen: "127.0.0.1:0",
+                dev_mode: true,
+                allow_anonymous_dev: true,
+                unindexed_scan_threshold: 1000u32,
+            }
+            let rt = zdb_server.http_ws.ServerRuntime.init(
+                cfg,
+                zdb_server.logger.Logger.default(),
+                zdb_server.metrics.MetricsRegistry.new(),
+            )?
+            defer rt.close()
+
+            let rpc_srv = CoreRpcServer.start(rt)?
+            let rpc_h = rpc_srv.handle()
+            defer rpc_h.close()
+            let rpc_stop = rpc_srv.stop_handle()
+            defer rpc_stop.close()
+            let port = rpc_srv.listen_port
+
+            let srv_ch = std.sync.Channel.new<CoreRpcServer>(1u64)
+            defer std.sync.Channel.close_drain(move srv_ch) { move s => s.close() }
+            match move srv_ch.try_send(move rpc_srv) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+            }
+
+            let d_ch = std.sync.Shared.new(std.sync.Channel.new<CorePushDeltaMsg>(128u64))
+            defer std.sync.Shared.release_with(move d_ch) { move c => std.sync.Channel.close_drain(move c) { move _ => {} } }
+
+            let client = CoreRpcClient.connect("127.0.0.1:${port}", .Some(std.sync.Shared.share(d_ch)), .None)?
+            let c_stop = client.share()
+            defer c_stop.close()
+
+            let cli_ch = std.sync.Channel.new<CoreRpcClient>(1u64)
+            defer std.sync.Channel.close_drain(move cli_ch) { move cl => cl.close() }
+            match move cli_ch.try_send(move client) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+            }
+
+            scope {
+                let t_srv = fork {
+                    if try { srv_ch.recv()? } is .Ok(rs) { rs.serve() }
+                }
+                let t_cli = fork {
+                    if try { cli_ch.recv()? } is .Ok(cl) { cl.run_reader() }
+                }
+                defer {
+                    rpc_stop.request_stop()
+                    c_stop.request_stop()
+                    std.tasks.Task.join_ok(move t_cli)
+                    std.tasks.Task.join_ok(move t_srv)
+                }
+
+                let sp: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_bytes(mut sp, "/orgs/acme/posts")
+                sp.push(zdb_core.realtime.types.SubscriptionKind.DirectCollection.to_u8())
+                sp.push(0u8)
+                sp.push(1u8)
+                zdb_core.codec.wire_codec.write_u32_le(mut sp, 0u32)
+                zdb_core.codec.wire_codec.write_u32_le(mut sp, 0u32)
+                sp.push(0u8)
+                zdb_core.codec.wire_codec.write_u32_le(mut sp, 0u32)
+                sp.push(0u8)
+                sp.push(1u8) // count_only = 1
+                let sf = zdb_core.codec.wire_codec.encode_frame(.SubscribeReq, 0u16, 100u32, sp.view_of())
+                let sresp = c_stop.call_wire_frame(.None, sf.view_of())?
+                let rpos = zdb_core.codec.wire_codec.header_size
+                let sub_c_id = zdb_core.codec.wire_codec.read_u64_le(sresp.view_of(), mut rpos)?
+
+                // First write emits immediately, burst coalesces and background 25ms flush emits final invalidate!
+                test_send_set(c_stop, 101u32, "b1", "/orgs/acme/posts/p1", [zdb_core.model.value.Field { key: "v", value: .String("1") }])?
+                let d1 = std.sync.Shared.with(d_ch) { ch => ch.recv_timeout(2_000_000_000u64) }?
+                assert d1.sub_id == sub_c_id
+
+                test_send_set(c_stop, 102u32, "b2", "/orgs/acme/posts/p2", [zdb_core.model.value.Field { key: "v", value: .String("2") }])?
+                test_send_set(c_stop, 103u32, "b3", "/orgs/acme/posts/p3", [zdb_core.model.value.Field { key: "v", value: .String("3") }])?
+                test_send_set(c_stop, 104u32, "b4", "/orgs/acme/posts/p4", [zdb_core.model.value.Field { key: "v", value: .String("4") }])?
+
+                // During idle, background flush loop delivers throttled Class C view_invalidate!
+                let d2 = std.sync.Shared.with(d_ch) { ch => ch.recv_timeout(2_000_000_000u64) }?
+                assert d2.sub_id == sub_c_id
+                let dp2 = zdb_core.codec.wire_codec.header_size
+                let _ = zdb_core.codec.wire_codec.read_u64_le(d2.frame_bytes.view_of(), mut dp2)?
+                let _ = zdb_core.codec.wire_codec.read_u64_le(d2.frame_bytes.view_of(), mut dp2)?
+                let _ = zdb_core.codec.wire_codec.read_u64_le(d2.frame_bytes.view_of(), mut dp2)?
+                let _ = zdb_core.codec.wire_codec.read_u32_le(d2.frame_bytes.view_of(), mut dp2)?
+                let (_, op2) = test_read_delta_header(d2.frame_bytes.view_of(), mut dp2)?
+                assert op2 == .ViewInvalidate
+
+                // Verify admin_security_req propagates security_version bump via CoreRpcHandle.realtime_engine.on_revocation
+                let g_body = std.bytes.of_str("{\"org_id\":\"acme\",\"uid\":\"bob\",\"role\":\"member\"}")
+                let (gs, _) = c_stop.call_admin_security(.None, 2u8, g_body.view_of())?
+                assert gs == 200u16
+                let r_body = std.bytes.of_str("{\"org_id\":\"acme\",\"uid\":\"bob\"}")
+                let (rs, _) = c_stop.call_admin_security(.None, 3u8, r_body.view_of())?
+                assert rs == 200u16
+
+                let cur_sec = rt.partition_engine.current_security_version()
+                let seen_sec = rpc_h.last_seen_security_version()
+                assert cur_sec >= 2u64
+                assert seen_sec == cur_sec
+            }
+        }
+    }
+}
+
+test "core_rpc broadcast_core_deltas and flush_loop drain Phase 2 and never push uncommitted deltas when poisoned" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let dir = "/tmp/zdb_blood_corerpc_t3"
+        let _ = try { std.sys.Fs.remove_tree(dir)? }
+        let _ = try { std.sys.Fs.make_dir_all(dir)? }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(dir)
+        defer posix.close()
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            let cfg = zdb_server.config.ServerConfig {
+                mode: .Core,
+                data_dir: dir.clone(),
+                listen: "127.0.0.1:0",
+                core_rpc_listen: "127.0.0.1:0",
+                dev_mode: true,
+                allow_anonymous_dev: true,
+                unindexed_scan_threshold: 1000u32,
+            }
+            let rt = zdb_server.http_ws.ServerRuntime.init(
+                cfg,
+                zdb_server.logger.Logger.default(),
+                zdb_server.metrics.MetricsRegistry.new(),
+            )?
+            defer rt.close()
+
+            let rpc_srv = CoreRpcServer.start(rt)?
+            let rpc_h = rpc_srv.handle()
+            defer rpc_h.close()
+            let rpc_stop = rpc_srv.stop_handle()
+            defer rpc_stop.close()
+            let port = rpc_srv.listen_port
+
+            let srv_ch = std.sync.Channel.new<CoreRpcServer>(1u64)
+            defer std.sync.Channel.close_drain(move srv_ch) { move s => s.close() }
+            match move srv_ch.try_send(move rpc_srv) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+            }
+
+            let d_ch = std.sync.Shared.new(std.sync.Channel.new<CorePushDeltaMsg>(128u64))
+            defer std.sync.Shared.release_with(move d_ch) { move c => std.sync.Channel.close_drain(move c) { move _ => {} } }
+
+            let client = CoreRpcClient.connect("127.0.0.1:${port}", .Some(std.sync.Shared.share(d_ch)), .None)?
+            let c_stop = client.share()
+            defer c_stop.close()
+
+            let cli_ch = std.sync.Channel.new<CoreRpcClient>(1u64)
+            defer std.sync.Channel.close_drain(move cli_ch) { move cl => cl.close() }
+            match move cli_ch.try_send(move client) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+            }
+
+            let h_ch = std.sync.Channel.new<(CoreRpcHandle, std.sync.Shared<std.sync.Atomic<bool>>)>(1u64)
+            defer std.sync.Channel.close_drain(move h_ch) { move item =>
+                let (h, b) = move item
+                h.close()
+                std.sync.Shared.release_atomic(move b)
+            }
+            let bdone = std.sync.Shared.new_atomic(false)
+            defer std.sync.Shared.release_atomic(move bdone)
+            match move h_ch.try_send((rpc_h.share(), std.sync.Shared.share(bdone))) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    let (h, b) = move item
+                    h.close()
+                    std.sync.Shared.release_atomic(move b)
+                }
+            }
+
+            scope {
+                let t_srv = fork {
+                    if try { srv_ch.recv()? } is .Ok(rs) { rs.serve() }
+                }
+                let t_cli = fork {
+                    if try { cli_ch.recv()? } is .Ok(cl) { cl.run_reader() }
+                }
+                defer {
+                    rpc_stop.request_stop()
+                    c_stop.request_stop()
+                    std.tasks.Task.join_ok(move t_cli)
+                    std.tasks.Task.join_ok(move t_srv)
+                }
+
+                // 1. Subscribe to /orgs/acme/posts
+                let sp: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_bytes(mut sp, "/orgs/acme/posts")
+                sp.push(zdb_core.realtime.types.SubscriptionKind.DirectCollection.to_u8())
+                sp.push(0u8)
+                sp.push(0u8)
+                let sf = zdb_core.codec.wire_codec.encode_frame(.SubscribeReq, 0u16, 200u32, sp.view_of())
+                let sresp = c_stop.call_wire_frame(.None, sf.view_of())?
+                let sh = zdb_core.codec.wire_codec.FrameHeader.decode(sresp.view_of())?
+                assert sh.msg_type == .SubscribeAck
+
+                // 2. Hold Phase 2 WAL ticket in-flight
+                let doc = zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "status", value: .String("uncommitted") },
+                ])?
+                rt.engine_lock.lock_exclusive_drained(rt.lsm)
+                let ticket_res = {
+                    defer rt.engine_lock.unlock_exclusive()
+                    let guard = rt.lsm.begin_applied_visibility()
+                    defer guard.close()
+                    rt.lsm.begin_wal_pipeline_batch()
+                    defer rt.lsm.abort_wal_pipeline_batch()
+                    let env = zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "l2-client",
+                        mutation_id: "l2-m1",
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p_uncommitted")?,
+                        payload: move doc,
+                    }
+                    let out = rt.partition_engine.mutate(env, .None)?
+                    assert out.status == .Ok
+                    rt.lsm.detach_pending_wal(1u64)?
+                }
+                let ticket = move ticket_res
+
+                // 3. Concurrent broadcast_core_deltas MUST block in lock_exclusive_drained until Phase 2 drains!
+                let t_bcast = fork {
+                    if try { h_ch.recv()? } is .Ok((bh, bf)) {
+                        defer bh.close()
+                        defer std.sync.Shared.release_atomic(move bf)
+                        bh.broadcast_core_deltas()
+                        std.sync.Shared.with(bf) { a => a.store(true, .Release) }
+                    }
+                }
+                let slept_ok = try {
+                    std.tasks.sleep(std.time.millis(45))?
+                    true
+                } catch {
+                    _ => false
+                }
+                let b4 = std.sync.Shared.with(bdone) { a => a.load(.Acquire) }
+                let dlen4 = std.sync.Shared.with(d_ch) { ch => ch.len() }
+
+                // 4. Poison LSM and finish ticket -> broadcast unblocks, sees is_poisoned(), and skips!
+                rt.lsm.set_poisoned()
+                let tk = move ticket
+                let _ = try {
+                    rt.lsm.sync_detached_wal(mut tk)?
+                }
+                std.tasks.Task.join_ok(move t_bcast)
+
+                assert slept_ok
+                assert !b4
+                assert dlen4 == 0u64
+                assert rt.lsm.is_poisoned()
+                assert std.sync.Shared.with(bdone) { a => a.load(.Acquire) }
+
+                rpc_h.broadcast_core_deltas()
+                std.tasks.sleep(std.time.millis(45))?
+                assert std.sync.Shared.with(d_ch) { ch => ch.len() } == 0u64
+                assert (std.sync.Shared.with(rt.ev_ch) { ch => ch.len() } > 0u64) || (rpc_h.dirty_subs_count() > 0u64)
+            }
+        }
+    }
+}
+
+test "core_rpc isolates stalled peer socket on bounded write timeout without blocking healthy peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let dir = "/tmp/zdb_blood_corerpc_t4"
+        let _ = try { std.sys.Fs.remove_tree(dir)? }
+        let _ = try { std.sys.Fs.make_dir_all(dir)? }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(dir)
+        defer posix.close()
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            let cluster_secret = "zdb-stalled-peer-isolation-test-secret-32b"
+            let cfg = zdb_server.config.ServerConfig {
+                mode: .Core,
+                data_dir: dir.clone(),
+                listen: "127.0.0.1:0",
+                core_rpc_listen: "127.0.0.1:0",
+                allow_anonymous_dev: true,
+                cluster_secret: cluster_secret.clone(),
+            }
+            let rt = zdb_server.http_ws.ServerRuntime.init(
+                cfg,
+                zdb_server.logger.Logger.default(),
+                zdb_server.metrics.MetricsRegistry.new(),
+            )?
+            defer rt.close()
+
+            let rpc_srv = CoreRpcServer.start(rt)?
+            let rpc_h = rpc_srv.handle()
+            defer rpc_h.close()
+            let rpc_stop = rpc_srv.stop_handle()
+            defer rpc_stop.close()
+            let port = rpc_srv.listen_port
+
+            let srv_ch = std.sync.Channel.new<CoreRpcServer>(1u64)
+            defer std.sync.Channel.close_drain(move srv_ch) { move s => s.close() }
+            match move srv_ch.try_send(move rpc_srv) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+            }
+
+            let d_ch = std.sync.Shared.new(std.sync.Channel.new<CorePushDeltaMsg>(128u64))
+            defer std.sync.Shared.release_with(move d_ch) { move c => std.sync.Channel.close_drain(move c) { move _ => {} } }
+
+            scope {
+                let t_srv = fork {
+                    if try { srv_ch.recv()? } is .Ok(rs) { rs.serve() }
+                }
+                defer {
+                    rpc_stop.request_stop()
+                    std.tasks.Task.join_ok(move t_srv)
+                }
+
+                // 1. Stalled peer connects, subscribes, reads ACK, then stops reading!
+                let ep = "127.0.0.1:${port}"
+                let sa = zdb_server.net_util.resolve_connect_address(ep)?
+                let stalled_fd = zdb_server.net_util.connect_tcp_with_timeout(sa, 2000u32)?
+                let stalled_ch_res: Result<zdb_server.cluster_crypto.SecureChannel, zdb_server.cluster_crypto.ClusterCryptoError> = try {
+                    let _ = try { std.sys.Net.set_nonblocking(stalled_fd, true)? }
+                    Result.Ok(zdb_server.cluster_crypto.SecureChannel.handshake_initiator_for_role(
+                        stalled_fd, cluster_secret, .GatewayRpc, 0u32,
+                    )?)
+                } catch {
+                    e => Result.Err(e)
+                }
+                let stalled_ch = match move stalled_ch_res {
+                    .Ok(sc) => sc,
+                    .Err(e) => {
+                        std.sys.Net.close_quiet(move stalled_fd)
+                        fail e
+                    }
+                }
+                let stalled_fd_sh = std.sync.Shared.new(move stalled_fd)
+                defer std.sync.Shared.release_with(move stalled_fd_sh) { move fd => std.sys.Net.close_quiet(move fd) }
+                let stalled_ch_slot: std.sync.Shared<std.sync.Mutex<Option<zdb_server.cluster_crypto.SecureChannel>>> =
+                    std.sync.Shared.new_mutex(.Some(move stalled_ch))
+                defer std.sync.Shared.release_mutex_with(move stalled_ch_slot) { move opt =>
+                    if opt is .Some(sc) {
+                        let msc = sc
+                        msc.wipe()
+                    }
+                }
+                let stalled_wmu = std.sync.Shared.new_mutex(false)
+                defer std.sync.Shared.release_mutex(move stalled_wmu)
+
+                let sp1: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_bytes(mut sp1, "/orgs/acme/posts")
+                sp1.push(zdb_core.realtime.types.SubscriptionKind.DirectCollection.to_u8())
+                sp1.push(0u8)
+                sp1.push(0u8)
+                let sub1 = zdb_core.codec.wire_codec.encode_frame(.SubscribeReq, 0u16, 1u32, sp1.view_of())
+                send_rpc_packet(stalled_fd_sh, stalled_wmu, stalled_ch_slot, true, .WireReq, 1u64, [], sub1.view_of(), 2000u32, .None, .None)?
+                let ack1 = recv_rpc_packet(stalled_fd_sh, .None, stalled_ch_slot, true)?
+                let ah1 = zdb_core.codec.wire_codec.FrameHeader.decode(ack1.payload.view_of())?
+                assert ah1.msg_type == .SubscribeAck
+
+                // 2. Connect healthy peer
+                let healthy = CoreRpcClient.connect_secure(ep, cluster_secret, .Some(std.sync.Shared.share(d_ch)), .None)?
+                let h_stop = healthy.share()
+                defer h_stop.close()
+                let cli_ch = std.sync.Channel.new<CoreRpcClient>(1u64)
+                defer std.sync.Channel.close_drain(move cli_ch) { move cl => cl.close() }
+                match move cli_ch.try_send(move healthy) {
+                    .Ok(()) => {}
+                    .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+                }
+                let t_cli = fork {
+                    if try { cli_ch.recv()? } is .Ok(cl) { cl.run_reader() }
+                }
+                defer {
+                    h_stop.request_stop()
+                    std.tasks.Task.join_ok(move t_cli)
+                }
+
+                let sub2 = zdb_core.codec.wire_codec.encode_frame(.SubscribeReq, 0u16, 2u32, sp1.view_of())
+                let ack2 = h_stop.call_wire_frame(.None, sub2.view_of())?
+                let ah2 = zdb_core.codec.wire_codec.FrameHeader.decode(ack2.view_of())?
+                assert ah2.msg_type == .SubscribeAck
+
+                // 3. Emit large mutations until stalled peer send buffer saturates + times out <= 500ms
+                let blob_vec: Vec<u8> = Vec.filled(200u64 * 1024u64, 0x5Au8)
+                let blob_str = try { std.text.from_utf8_slice(blob_vec.view_of())? } catch { _ => "" }
+                let t0_ns = std.sys.Clock.now()
+                let evicted = false
+                let expected_deltas: u64 = 0u64
+                let i: u64 = 0u64
+                while i < 64u64 {
+                    let doc = zdb_core.model.value.build_canonical_object([
+                        zdb_core.model.value.Field { key: "blob", value: .String(blob_str.clone()) },
+                        zdb_core.model.value.Field { key: "seq", value: .Int64(i.to_i64()) },
+                    ])?
+                    let env = zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "stall-test",
+                        mutation_id: "stall-m-${i}",
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/big_${i}")?,
+                        payload: move doc,
+                    }
+                    let mres = {
+                        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+                        defer rt.engine_lock.unlock_exclusive()
+                        rt.partition_engine.mutate(env, .None)?
+                    }
+                    assert mres.status == .Ok
+                    expected_deltas = expected_deltas + 1u64
+                    rpc_h.broadcast_core_deltas()
+                    if rpc_h.open_peer_count() == 1u64 {
+                        evicted = true
+                        break
+                    }
+                    i = i + 1u64
+                }
+                let elapsed_ms = (std.sys.Clock.now() - t0_ns) / 1_000_000u64
+                assert evicted
+                assert elapsed_ms < 5_000u64
+
+                // 4. Subsequent mutation is delivered to healthy peer immediately without stalling
+                let t1_ns = std.sys.Clock.now()
+                let sdoc = zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "status", value: .String("healthy-after-evict") },
+                ])?
+                let senv = zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "stall-test",
+                    mutation_id: "after-evict",
+                    op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/posts/after_evict")?,
+                    payload: move sdoc,
+                }
+                let smres = {
+                    rt.engine_lock.lock_exclusive_drained(rt.lsm)
+                    defer rt.engine_lock.unlock_exclusive()
+                    rt.partition_engine.mutate(senv, .None)?
+                }
+                assert smres.status == .Ok
+                expected_deltas = expected_deltas + 1u64
+                rpc_h.broadcast_core_deltas()
+                let post_ms = (std.sys.Clock.now() - t1_ns) / 1_000_000u64
+                assert post_ms < 500u64
+
+                let waited: u64 = 0u64
+                while (std.sync.Shared.with(d_ch) { ch => ch.len() }) < expected_deltas && waited < 1000u64 {
+                    std.tasks.sleep(std.time.millis(10))?
+                    waited = waited + 10u64
+                }
+                assert std.sync.Shared.with(d_ch) { ch => ch.len() } >= expected_deltas
+            }
+        }
+    }
+}

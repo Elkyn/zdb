@@ -1,0 +1,1775 @@
+namespace zdb_core.query.scatter_gather
+
+@derive(Copy, Eq, Show)
+pub enum ExecutionMode {
+    Sequential,
+    Parallel,
+}
+
+pub linear struct PartitionTarget {
+    pub partition_id: str,
+    pub engine: zdb_core.partition.partition_engine.PartitionEngine,
+    pub collection_prefix: Option<zdb_core.model.path.Path>,
+    pub snapshot_revision: u64,
+}
+
+pub fn PartitionTarget.new(
+    partition_id: str,
+    move engine: zdb_core.partition.partition_engine.PartitionEngine,
+) -> PartitionTarget {
+    PartitionTarget {
+        partition_id: partition_id.clone(),
+        engine: move engine,
+        collection_prefix: .None,
+        snapshot_revision: 0u64,
+    }
+}
+
+pub fn PartitionTarget.share(t: PartitionTarget) -> PartitionTarget {
+    let cp: Option<zdb_core.model.path.Path> = match t.collection_prefix {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    PartitionTarget {
+        partition_id: t.partition_id.clone(),
+        engine: t.engine.share(),
+        collection_prefix: move cp,
+        snapshot_revision: t.snapshot_revision,
+    }
+}
+
+pub fn PartitionTarget.close(move t: PartitionTarget) needs { zdb_core.io.storage_io.StorageIo } {
+    let PartitionTarget { partition_id: _, engine, collection_prefix: _, snapshot_revision: _ } = move t
+    engine.close()
+}
+
+pub struct ScatterExplainReport {
+    pub kind: zdb_core.query.explain.PlanKind,
+    pub partitions_targeted: u32 = 0u32,
+    pub partitions_scanned: u32 = 0u32,
+    pub records_scanned: u64 = 0u64,
+    pub index_entries_scanned: u64 = 0u64,
+    pub bytes_scanned: u64 = 0u64,
+    pub rls_filtered: u64 = 0u64,
+    pub results_returned: u64 = 0u64,
+    pub used_fallback: bool = false,
+    pub suggested_indexes: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = Vec.new(),
+    pub database_epoch: u64 = 0u64,
+    pub route_epoch: u64 = 0u64,
+    pub explain_only: bool = false,
+    pub partition_revisions: Vec<zdb_core.codec.wire_codec.PartitionRevision> = Vec.new(),
+}
+
+pub struct ScatterGatherResult {
+    pub records: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new(),
+    pub count: u64 = 0u64,
+    pub has_more: bool = false,
+    pub sync_cursor: Vec<zdb_core.codec.wire_codec.PartitionRevision> = Vec.new(),
+    pub page_cursor: Option<zdb_core.codec.wire_codec.PageCursor> = .None,
+    pub explain: ScatterExplainReport,
+    pub included_refs: Vec<zdb_core.query.ref_resolver.RefResult> = Vec.new(),
+    pub aggregate: Option<zdb_core.codec.wire_payloads.AggregateResult> = .None,
+    pub fulltext_scores: Vec<f64> = Vec.new(),
+    pub geo_distances_f64: Vec<f64> = Vec.new(),
+    pub vector_distances: Vec<f32> = Vec.new(),
+    pub hybrid_scores: Vec<f64> = Vec.new(),
+}
+
+pub enum ScatterGatherOutcome {
+    Ok(ScatterGatherResult),
+    Rejected(zdb_core.query.planner.PlanFailure),
+}
+
+// ============================================================================
+// Per-Partition Query Cloning & Plan Retargeting
+// ============================================================================
+
+priv fn clone_query_ast_for_collection(
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    new_col: zdb_core.model.path.Path,
+    clear_cg: bool,
+) -> zdb_core.codec.wire_payloads.QueryAst {
+    let filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(ast.filters.len())
+    for f in ast.filters.view_of() { filters.push(f.clone()) }
+    let ft: Option<zdb_core.codec.wire_payloads.FilterNode> = match ast.filter_tree {
+        .Some(n) => Option.Some(zdb_core.query.ast.clone_filter_node(n)),
+        .None => Option.None,
+    }
+    let or_grps: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = Vec.with_capacity(ast.or_groups.len())
+    for grp in ast.or_groups.view_of() {
+        let g: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(grp.len())
+        for gf in grp.view_of() { g.push(gf.clone()) }
+        or_grps.push(move g)
+    }
+    let obs: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.with_capacity(ast.order_by.len())
+    for ob in ast.order_by.view_of() { obs.push(ob.clone()) }
+    let proj: Vec<str> = Vec.with_capacity(ast.projection.len())
+    for pr in ast.projection.view_of() { proj.push(pr.clone()) }
+    let irefs: Vec<str> = Vec.with_capacity(ast.include_refs.len())
+    for ir in ast.include_refs.view_of() { irefs.push(ir.clone()) }
+
+    zdb_core.codec.wire_payloads.QueryAst {
+        collection_path: new_col.clone(),
+        filters: move filters,
+        filter_tree: move ft,
+        or_groups: move or_grps,
+        fulltext: match ast.fulltext { .Some(v) => Option.Some(v.clone()), .None => Option.None },
+        vector: match ast.vector { .Some(v) => Option.Some(v.clone()), .None => Option.None },
+        hybrid: ast.hybrid,
+        fulltext_score: ast.fulltext_score,
+        aggregate: match ast.aggregate { .Some(v) => Option.Some(v.clone()), .None => Option.None },
+        geo: match ast.geo { .Some(v) => Option.Some(v.clone()), .None => Option.None },
+        collection_group: if clear_cg { Option.None } else { match ast.collection_group { .Some(v) => Option.Some(v.clone()), .None => Option.None } },
+        order_by: move obs,
+        limit: ast.limit,
+        page_cursor: match ast.page_cursor { .Some(v) => Option.Some(v.clone()), .None => Option.None },
+        shallow: ast.shallow,
+        depth: ast.depth,
+        projection: move proj,
+        count_only: ast.count_only,
+        include_refs: move irefs,
+    }
+}
+
+priv fn split_path_segs(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == 47u8 {
+            if i > start {
+                let seg_buf: Vec<u8> = Vec.with_capacity(i - start)
+                let k: u64 = start
+                while k < i {
+                    seg_buf.push(bs[k])
+                    k = k + 1u64
+                }
+                out.push(std.text.from_utf8(seg_buf) ?? "")
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < bs.len() {
+        let seg_buf: Vec<u8> = Vec.with_capacity(bs.len() - start)
+        let k: u64 = start
+        while k < bs.len() {
+            seg_buf.push(bs[k])
+            k = k + 1u64
+        }
+        out.push(std.text.from_utf8(seg_buf) ?? "")
+    }
+    out
+}
+
+/// Replaces any wildcard `*` segments in `collection_path` with the base partition name
+/// extracted from `storage_pid` (stripping `#...` shard/bucket suffixes).
+pub fn instantiate_wildcard_collection_path(
+    collection_path: zdb_core.model.path.Path,
+    storage_pid: str,
+) -> Option<zdb_core.model.path.Path> {
+    if collection_path.is_root() {
+        return .None
+    }
+    let segs = split_path_segs(collection_path.bytes)
+    let has_wild = for s in segs.view_of() {
+        if s == "*" {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_wild {
+        return .None
+    }
+
+    let pid_bytes: [u8] = storage_pid
+    let hash_pos = pid_bytes.len()
+    let pi: u64 = 0u64
+    while pi < pid_bytes.len() {
+        if pid_bytes[pi] == 35u8 {
+            hash_pos = pi
+            break
+        }
+        pi = pi + 1u64
+    }
+    let base_buf: Vec<u8> = Vec.with_capacity(hash_pos)
+    let bi: u64 = 0u64
+    while bi < hash_pos {
+        base_buf.push(pid_bytes[bi])
+        bi = bi + 1u64
+    }
+    let base_pid = std.text.from_utf8(base_buf) ?? storage_pid
+
+    let out_buf: Vec<u8> = Vec.with_capacity(collection_path.bytes.len() + base_pid.len())
+    for s in segs.view_of() {
+        out_buf.push(47u8)
+        if s == "*" {
+            out_buf.push_bytes(base_pid)
+        } else {
+            out_buf.push_bytes(s)
+        }
+    }
+    let path_str = try {
+        std.text.from_utf8(out_buf)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    try {
+        Option.Some(zdb_core.model.path.Path.parse(path_str)?)
+    } catch {
+        zdb_core.model.path.PathError.InvalidPath => Option.None,
+    }
+}
+
+priv fn replace_partition_prefix(
+    key: [u8],
+    old_enc_pid: [u8],
+    new_enc_pid: [u8],
+) -> Vec<u8> {
+    if key.len() < 1u64 + old_enc_pid.len() {
+        let copy: Vec<u8> = Vec.with_capacity(key.len())
+        copy.push_bytes(key)
+        return copy
+    }
+    let i: u64 = 0u64
+    while i < old_enc_pid.len() {
+        if key[1u64 + i] != old_enc_pid[i] {
+            let copy: Vec<u8> = Vec.with_capacity(key.len())
+            copy.push_bytes(key)
+            return copy
+        }
+        i = i + 1u64
+    }
+    let tail_start = 1u64 + old_enc_pid.len()
+    let tail_len = key.len() - tail_start
+    let out: Vec<u8> = Vec.with_capacity(1u64 + new_enc_pid.len() + tail_len)
+    out.push(key[0])
+    out.push_bytes(new_enc_pid)
+    let ti: u64 = tail_start
+    while ti < key.len() {
+        out.push(key[ti])
+        ti = ti + 1u64
+    }
+    out
+}
+
+/// Retargets a compiled `PhysicalPlan` onto a specific concrete `partition_id` and `collection_prefix`
+/// by shifting primary/index/OR scan key partition prefixes and updating cursor validation hash.
+pub fn retarget_plan_partition(
+    plan: zdb_core.query.planner.PhysicalPlan,
+    partition_id: str,
+    col_prefix: zdb_core.model.path.Path,
+    orig_query_hash: u64,
+) -> zdb_core.query.planner.PhysicalPlan {
+    let out = plan.duplicate()
+    let old_pid_bytes: [u8] = plan.partition_id
+    let new_pid_bytes: [u8] = partition_id
+    let old_enc: Vec<u8> = Vec.with_capacity(old_pid_bytes.len() + 2u64)
+    zdb_core.codec.storage_codec.encode_bytes(mut old_enc, old_pid_bytes)
+    let new_enc: Vec<u8> = Vec.with_capacity(new_pid_bytes.len() + 2u64)
+    zdb_core.codec.storage_codec.encode_bytes(mut new_enc, new_pid_bytes)
+
+    if out.primary_range is .Some(pr) {
+        out.primary_range = Option.Some(zdb_core.query.planner.ScanRange {
+            start_key: replace_partition_prefix(pr.start_key.view_of(), old_enc.view_of(), new_enc.view_of()),
+            end_key: replace_partition_prefix(pr.end_key.view_of(), old_enc.view_of(), new_enc.view_of()),
+            reverse: pr.reverse,
+        })
+    }
+    let idx_i: u64 = 0u64
+    while idx_i < out.index_ranges.len() {
+        let sr = out.index_ranges[idx_i]
+        out.index_ranges[idx_i] = zdb_core.query.planner.ScanRange {
+            start_key: replace_partition_prefix(sr.start_key.view_of(), old_enc.view_of(), new_enc.view_of()),
+            end_key: replace_partition_prefix(sr.end_key.view_of(), old_enc.view_of(), new_enc.view_of()),
+            reverse: sr.reverse,
+        }
+        idx_i = idx_i + 1u64
+    }
+    let bp_i: u64 = 0u64
+    while bp_i < out.or_branch_plans.len() {
+        let bp = out.or_branch_plans[bp_i]
+        let bcopy = bp.duplicate()
+        bcopy.range = zdb_core.query.planner.ScanRange {
+            start_key: replace_partition_prefix(bp.range.start_key.view_of(), old_enc.view_of(), new_enc.view_of()),
+            end_key: replace_partition_prefix(bp.range.end_key.view_of(), old_enc.view_of(), new_enc.view_of()),
+            reverse: bp.range.reverse,
+        }
+        out.or_branch_plans[bp_i] = move bcopy
+        bp_i = bp_i + 1u64
+    }
+
+    out.partition_id = partition_id.clone()
+    out.collection_prefix = col_prefix.clone()
+    out.query_hash = orig_query_hash
+    out
+}
+
+priv fn build_concrete_plan_for_target(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    partition_id: str,
+    concrete_ast: zdb_core.codec.wire_payloads.QueryAst,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    budget: zdb_core.query.budgets.QueryBudget,
+    orig_query_hash: u64,
+    strip_projection_and_refs: bool,
+) -> zdb_core.query.planner.PlanOutcome fails { zdb_core.query.executor.QueryError } {
+    let breg = pe.boundaries_snapshot()
+    let has_ft = false
+    let defs = zdb_core.partition.index_manager.IndexManager.list_indexes(pe.index_mgr)
+    for d in defs.view_of() {
+        if d.kind == .Fulltext && d.state == .Ready {
+            has_ft = true
+            break
+        }
+    }
+
+    // Build concrete AST without projection/include_refs on shard if merging across multiple shards
+    let plan_ast = if strip_projection_and_refs {
+        let stripped = clone_query_ast_for_collection(concrete_ast, concrete_ast.collection_path, false)
+        stripped.projection = Vec.new()
+        stripped.include_refs = Vec.new()
+        stripped
+    } else {
+        clone_query_ast_for_collection(concrete_ast, concrete_ast.collection_path, false)
+    }
+
+    let plan_res: Result<zdb_core.query.planner.PlanOutcome, zdb_core.query.planner.PlanError> = std.sync.Shared.with_mutex(pe.rls_shared) { mut rls =>
+        match pe.membership {
+            .Some(ms) => {
+                let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = .Some(ms.lookup())
+                try {
+                    Result.Ok(zdb_core.query.planner.Planner.plan_for_partition(
+                        plan_ast, breg, pe.index_mgr, rls, auth, mem, budget, has_ft, partition_id,
+                    )?)
+                } catch {
+                    pe_err => Result.Err(pe_err)
+                }
+            }
+            .None => {
+                try {
+                    Result.Ok(zdb_core.query.planner.Planner.plan_for_partition(
+                        plan_ast, breg, pe.index_mgr, rls, auth, .None, budget, has_ft, partition_id,
+                    )?)
+                } catch {
+                    pe_err => Result.Err(pe_err)
+                }
+            }
+        }
+    }
+
+    match plan_res {
+        .Err(.BudgetExceeded) => fail zdb_core.query.executor.QueryError.QueryTooExpensive,
+        .Err(.UnsupportedQuery) => fail zdb_core.query.executor.QueryError.UnsupportedQuery,
+        .Err(_) => fail zdb_core.query.executor.QueryError.InvalidQueryAst,
+        .Ok(po) => match po {
+            .Rejected(fi) => {
+                let suggs: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = Vec.with_capacity(fi.suggested_indexes.len())
+                for sg in fi.suggested_indexes.view_of() { suggs.push(sg.clone()) }
+                zdb_core.query.planner.PlanOutcome.Rejected(zdb_core.query.planner.PlanFailure {
+                    code: fi.code,
+                    message: fi.message.clone(),
+                    suggested_indexes: move suggs,
+                })
+            }
+            .Ok(plan) => {
+                let out = plan.duplicate()
+                out.query_hash = orig_query_hash
+                zdb_core.query.planner.PlanOutcome.Ok(move out)
+            }
+        },
+    }
+}
+
+priv fn resolve_included_refs_across_targets(
+    targets: [PartitionTarget],
+    base_records: [zdb_core.model.record.RecordEnvelope],
+    include_refs: [str],
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+) -> Vec<zdb_core.query.ref_resolver.RefResult> needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
+    if include_refs.len() == 0u64 || base_records.len() == 0u64 || targets.len() == 0u64 {
+        return Vec.new()
+    }
+    let collected: Vec<zdb_core.query.ref_resolver.RefResult> = Vec.new()
+    let seen_ok: Map<str, bool> = Map.new()
+    let rem_bytes: u64 = zdb_core.query.ref_resolver.max_included_bytes
+
+    // Resolve from primary target first; propagate QueryTooExpensive and account retained bytes across shards.
+    let primary_refs = try {
+        zdb_core.query.ref_resolver.RefResolver.resolve_included_refs_checked(
+            targets[0].engine,
+            base_records,
+            include_refs,
+            auth,
+            .None,
+            zdb_core.query.ref_resolver.max_included_targets,
+            rem_bytes,
+        )?
+    } catch {
+        zdb_core.query.ref_resolver.RefError.QueryTooExpensive => fail zdb_core.query.executor.QueryError.QueryTooExpensive,
+    }
+
+    let missing_paths: Vec<zdb_core.model.path.Path> = Vec.new()
+    for rr in primary_refs.view_of() {
+        if rr.status == .Ok || rr.status == .CycleSkipped || rr.status == .BudgetExceeded {
+            if rr.status == .Ok {
+                if rr.record is .Some(rec) {
+                    let rb = zdb_core.query.ref_resolver.estimate_record_bytes(rec)
+                    rem_bytes = if rem_bytes > rb { rem_bytes - rb } else { 0u64 }
+                }
+            }
+            seen_ok.insert(rr.path.bytes.clone(), true)
+            collected.push(rr.duplicate())
+        } else {
+            missing_paths.push(rr.path.clone())
+        }
+    }
+
+    if missing_paths.len() > 0u64 && targets.len() > 1u64 {
+        let ti: u64 = 1u64
+        while ti < targets.len() && missing_paths.len() > 0u64 {
+            let sub = try {
+                zdb_core.query.ref_resolver.RefResolver.get_many_checked(
+                    targets[ti].engine,
+                    missing_paths.view_of(),
+                    auth,
+                    .None,
+                    zdb_core.query.ref_resolver.max_included_targets,
+                    rem_bytes,
+                )?
+            } catch {
+                zdb_core.query.ref_resolver.RefError.QueryTooExpensive => fail zdb_core.query.executor.QueryError.QueryTooExpensive,
+            }
+            let next_missing: Vec<zdb_core.model.path.Path> = Vec.new()
+            for rr in sub.view_of() {
+                if rr.status == .Ok {
+                    if !(seen_ok.get_view_str(rr.path.bytes) is .Some(_)) {
+                        if rr.record is .Some(rec) {
+                            let rb = zdb_core.query.ref_resolver.estimate_record_bytes(rec)
+                            rem_bytes = if rem_bytes > rb { rem_bytes - rb } else { 0u64 }
+                        }
+                        seen_ok.insert(rr.path.bytes.clone(), true)
+                        collected.push(rr.duplicate())
+                    }
+                } else if rr.status == .BudgetExceeded {
+                    fail zdb_core.query.executor.QueryError.QueryTooExpensive
+                } else {
+                    next_missing.push(rr.path.clone())
+                }
+            }
+            missing_paths = move next_missing
+            ti = ti + 1u64
+        }
+    }
+    for mp in missing_paths.view_of() {
+        if !(seen_ok.get_view_str(mp.bytes) is .Some(_)) {
+            collected.push(zdb_core.query.ref_resolver.RefResult {
+                path: mp.clone(),
+                status: .NotFound,
+                record: .None,
+            })
+        }
+    }
+    collected
+}
+
+// ============================================================================
+// ScatterGatherExecutor
+// ============================================================================
+
+@derive(Copy)
+pub struct ScatterGatherExecutor {}
+
+pub fn ScatterGatherExecutor.execute_targets(
+    targets: [PartitionTarget],
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    budget: zdb_core.query.budgets.QueryBudget,
+    mode: ExecutionMode,
+) -> ScatterGatherOutcome needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
+    let is_cg = ast.collection_group is .Some(_)
+    if budget.max_partitions == 0u32 || targets.len() > budget.max_partitions.to_u64() {
+        let msg = if is_cg {
+            "collection_group exceeds max_partitions"
+        } else {
+            "target partitions (${targets.len()}) exceed max_partitions budget (${budget.max_partitions})"
+        }
+        return ScatterGatherOutcome.Rejected(zdb_core.query.planner.PlanFailure {
+            code: .TooManyPartitions,
+            message: move msg,
+        })
+    }
+
+    try {
+        zdb_core.query.planner.Planner.validate_ast(ast, budget)?
+    } catch {
+        zdb_core.query.planner.PlanError.BudgetExceeded => fail zdb_core.query.executor.QueryError.QueryTooExpensive,
+        zdb_core.query.planner.PlanError.UnsupportedQuery => fail zdb_core.query.executor.QueryError.UnsupportedQuery,
+        _ => fail zdb_core.query.executor.QueryError.InvalidQueryAst,
+    }
+
+    if targets.len() == 0u64 {
+        let agg_res: Option<zdb_core.codec.wire_payloads.AggregateResult> = match ast.aggregate {
+            .Some(spec) => {
+                let em = try {
+                    zdb_core.query.aggregate.build_empty_aggregate_result(spec)?
+                } catch {
+                    e => fail zdb_core.query.executor.QueryError.AggregateFailed(e)
+                }
+                .Some(move em)
+            }
+            .None => .None,
+        }
+        return ScatterGatherOutcome.Ok(ScatterGatherResult {
+            explain: ScatterExplainReport {
+                kind: if is_cg { .CollectionGroupScan } else { .PrimaryScan },
+                explain_only: budget.explain_only,
+            },
+            aggregate: move agg_res,
+        })
+    }
+
+    let orig_qhash = zdb_core.query.ast.query_hash(ast)
+    let eff_lim: u32 = match ast.limit {
+        .Some(l) => std.num.min(l, budget.max_results),
+        .None => budget.max_results,
+    }
+
+    // CollectionGroup RLS global feasibility check before scanning any partition
+    if ast.collection_group is .Some(cg) {
+        if auth is .Some(ctx) {
+            let feasible = targets[0].engine.rls_is_collection_group_list_feasible(cg.collection_id, cg.scope_prefix, ctx)
+            if !feasible {
+                let agg_res: Option<zdb_core.codec.wire_payloads.AggregateResult> = match ast.aggregate {
+                    .Some(spec) => {
+                        let em = try {
+                            zdb_core.query.aggregate.build_empty_aggregate_result(spec)?
+                        } catch {
+                            e => fail zdb_core.query.executor.QueryError.AggregateFailed(e)
+                        }
+                        .Some(move em)
+                    }
+                    .None => .None,
+                }
+                return ScatterGatherOutcome.Ok(ScatterGatherResult {
+                    explain: ScatterExplainReport {
+                        kind: .ShortCircuitDenied,
+                        partitions_targeted: targets.len().to_u32(),
+                        explain_only: budget.explain_only,
+                        database_epoch: targets[0].engine.database_epoch(),
+                    },
+                    aggregate: move agg_res,
+                })
+            }
+        }
+    }
+
+    // Expand target jobs: 1 job per PartitionTarget (keeping collection_group intact so planner/executor use CG indexes!)
+    let jobs: Vec<(u64, zdb_core.model.path.Path)> = Vec.with_capacity(targets.len())
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        let cp = match targets[ti].collection_prefix {
+            .Some(p) => match instantiate_wildcard_collection_path(p, targets[ti].partition_id) {
+                .Some(wp) => wp,
+                .None => p.clone(),
+            },
+            .None => match ast.collection_group {
+                .Some(cg) => match cg.scope_prefix {
+                    .Some(sp) => sp.clone(),
+                    .None => zdb_core.model.path.Path.root(),
+                },
+                .None => match instantiate_wildcard_collection_path(ast.collection_path, targets[ti].partition_id) {
+                    .Some(wp) => wp,
+                    .None => ast.collection_path.clone(),
+                },
+            },
+        }
+        jobs.push((ti, move cp))
+        ti = ti + 1u64
+    }
+
+    // If collection_group matched 0 collections across all partitions -> empty success
+    if jobs.len() == 0u64 {
+        let sync_cursors: Vec<zdb_core.codec.wire_codec.PartitionRevision> = Vec.with_capacity(targets.len())
+        for t in targets {
+            let rev = try {
+                t.engine.current_revision(t.partition_id, .None)?
+            } catch {
+                zdb_core.partition.partition_engine.PartitionError.NotFound |
+                zdb_core.partition.partition_engine.PartitionError.InvalidPath |
+                zdb_core.partition.partition_engine.PartitionError.InvalidArgument |
+                zdb_core.partition.partition_engine.PartitionError.PermissionDenied |
+                zdb_core.partition.partition_engine.PartitionError.CorruptData |
+                zdb_core.partition.partition_engine.PartitionError.StorageFailure |
+                zdb_core.partition.partition_engine.PartitionError.RecordDeleted |
+                zdb_core.partition.partition_engine.PartitionError.GenerationMismatch |
+                zdb_core.partition.partition_engine.PartitionError.CasConflict |
+                zdb_core.partition.partition_engine.PartitionError.TxConflict |
+                zdb_core.partition.partition_engine.PartitionError.CrossPartitionTxNotSupported |
+                zdb_core.partition.partition_engine.PartitionError.TypeMismatch |
+                zdb_core.partition.partition_engine.PartitionError.NumericOverflow |
+                zdb_core.partition.partition_engine.PartitionError.ReceiptExpired |
+                zdb_core.partition.partition_engine.PartitionError.BatchLimitExceeded |
+                zdb_core.partition.partition_engine.PartitionError.RecordTooLarge |
+                zdb_core.partition.partition_engine.PartitionError.SchemaValidationFailed |
+                zdb_core.partition.partition_engine.PartitionError.ArrayIndexLimitExceeded |
+                zdb_core.partition.partition_engine.PartitionError.JournalRetentionExpired |
+                zdb_core.partition.partition_engine.PartitionError.IdempotencyConflict => 0u64
+            }
+            sync_cursors.push(zdb_core.codec.wire_codec.PartitionRevision {
+                partition_id: t.partition_id.clone(),
+                revision: rev,
+            })
+        }
+        let agg_res: Option<zdb_core.codec.wire_payloads.AggregateResult> = match ast.aggregate {
+            .Some(spec) => {
+                let em = try {
+                    zdb_core.query.aggregate.build_empty_aggregate_result(spec)?
+                } catch {
+                    e => fail zdb_core.query.executor.QueryError.AggregateFailed(e)
+                }
+                .Some(move em)
+            }
+            .None => .None,
+        }
+        return ScatterGatherOutcome.Ok(ScatterGatherResult {
+            sync_cursor: move sync_cursors,
+            explain: ScatterExplainReport {
+                kind: if is_cg { .CollectionGroupScan } else { .PrimaryScan },
+                partitions_targeted: targets.len().to_u32(),
+                partitions_scanned: targets.len().to_u32(),
+                database_epoch: targets[0].engine.database_epoch(),
+                explain_only: budget.explain_only,
+                partition_revisions: Vec.new(),
+            },
+            aggregate: move agg_res,
+        })
+    }
+
+    // 1. Aggregate Scatter-Gather Path (partial group merging)
+    if ast.aggregate is .Some(agg_spec) {
+        let global_tbl = zdb_core.query.aggregate.AggTable.init(
+            agg_spec,
+            budget.effective_max_agg_groups(),
+            budget.max_agg_memory_bytes,
+        )
+        let total_rec_scan: u64 = 0u64
+        let total_idx_scan: u64 = 0u64
+        let total_bytes_scan: u64 = 0u64
+        let total_rls_filt: u64 = 0u64
+        let total_agg_count: u64 = 0u64
+        let any_fallback = false
+        let part_revs: Vec<zdb_core.codec.wire_codec.PartitionRevision> = Vec.new()
+        let first_kind = zdb_core.query.explain.PlanKind.PrimaryScan
+        let has_first = false
+
+        for job in jobs.view_of() {
+            let t_idx = job.0
+            let concrete_ast = clone_query_ast_for_collection(ast, job.1, false)
+            let po = build_concrete_plan_for_target(
+                targets[t_idx].engine,
+                targets[t_idx].partition_id,
+                concrete_ast,
+                auth,
+                budget,
+                orig_qhash,
+                true,
+            )?
+            let plan = match move po {
+                .Rejected(fi) => return ScatterGatherOutcome.Rejected(move fi),
+                .Ok(p) => p,
+            }
+            if !has_first {
+                first_kind = plan.kind
+                has_first = true
+            }
+            let pres = try {
+                zdb_core.query.executor.Executor.execute_plan_aggregate_partials(
+                    targets[t_idx].engine,
+                    plan,
+                    auth,
+                )?
+            } catch {
+                zdb_core.query.executor.QueryError.UnindexedScanExceeded => return ScatterGatherOutcome.Rejected(zdb_core.query.planner.PlanFailure {
+                    code: .IndexRequired,
+                    message: "unindexed scan exceeded unindexed_scan_threshold",
+                }),
+                other => fail other,
+            }
+            total_rec_scan = total_rec_scan + pres.explain.records_scanned
+            total_idx_scan = total_idx_scan + pres.explain.index_entries_scanned
+            total_bytes_scan = total_bytes_scan + pres.explain.bytes_scanned
+            total_rls_filt = total_rls_filt + pres.explain.rls_filtered
+            total_agg_count = total_agg_count + pres.count
+            if pres.explain.used_fallback { any_fallback = true }
+            if total_rec_scan > budget.max_total_scan_records {
+                fail zdb_core.query.executor.QueryError.QueryTooExpensive
+            }
+            part_revs.push(zdb_core.codec.wire_codec.PartitionRevision {
+                partition_id: targets[t_idx].partition_id.clone(),
+                revision: pres.explain.snapshot_revision,
+            })
+            for pg in pres.partials.view_of() {
+                try {
+                    global_tbl.merge_partial(pg.duplicate())?
+                } catch {
+                    e => fail zdb_core.query.executor.QueryError.AggregateFailed(e)
+                }
+            }
+        }
+
+        let agg_res = try {
+            if total_agg_count == 0u64 {
+                zdb_core.query.aggregate.build_empty_aggregate_result(agg_spec)?
+            } else {
+                global_tbl.finalize(agg_spec.group_limit)?
+            }
+        } catch {
+            e => fail zdb_core.query.executor.QueryError.AggregateFailed(e)
+        }
+        let sc_copy: Vec<zdb_core.codec.wire_codec.PartitionRevision> = Vec.with_capacity(part_revs.len())
+        for pr in part_revs.view_of() { sc_copy.push(pr.clone()) }
+        return ScatterGatherOutcome.Ok(ScatterGatherResult {
+            count: total_agg_count,
+            sync_cursor: move sc_copy,
+            explain: ScatterExplainReport {
+                kind: if is_cg { .CollectionGroupScan } else { first_kind },
+                partitions_targeted: targets.len().to_u32(),
+                partitions_scanned: jobs.len().to_u32(),
+                records_scanned: total_rec_scan,
+                index_entries_scanned: total_idx_scan,
+                bytes_scanned: total_bytes_scan,
+                rls_filtered: total_rls_filt,
+                results_returned: agg_res.groups.len(),
+                used_fallback: any_fallback,
+                database_epoch: targets[0].engine.database_epoch(),
+                explain_only: budget.explain_only,
+                partition_revisions: move part_revs,
+            },
+            aggregate: .Some(move agg_res),
+        })
+    }
+
+    // 2. Non-Aggregate Scatter-Gather Path
+    let seen_paths: Map<str, bool> = Map.new()
+    let all_recs: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new()
+    let all_ft_scores: Vec<f64> = Vec.new()
+    let all_geo_dists: Vec<f64> = Vec.new()
+    let all_vec_dists: Vec<f32> = Vec.new()
+    let all_hyb_scores: Vec<f64> = Vec.new()
+
+    let total_count: u64 = 0u64
+    let any_shard_has_more = false
+    let total_rec_scan: u64 = 0u64
+    let total_idx_scan: u64 = 0u64
+    let total_bytes_scan: u64 = 0u64
+    let total_rls_filt: u64 = 0u64
+    let any_fallback = false
+    let first_kind = zdb_core.query.explain.PlanKind.PrimaryScan
+    let has_first = false
+    let max_rev: u64 = 0u64
+    let part_revs: Vec<zdb_core.codec.wire_codec.PartitionRevision> = Vec.new()
+    let all_suggs: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = Vec.new()
+
+    let multi_job = jobs.len() > 1u64
+    let strip_on_shard = multi_job && !ast.count_only
+
+    let prepared_plans: Vec<(u64, zdb_core.query.planner.PhysicalPlan)> = Vec.new()
+    if mode == .Parallel && multi_job {
+        for job in jobs.view_of() {
+            let t_idx = job.0
+            let concrete_ast = clone_query_ast_for_collection(ast, job.1, false)
+            let po = build_concrete_plan_for_target(
+                targets[t_idx].engine,
+                targets[t_idx].partition_id,
+                concrete_ast,
+                auth,
+                budget,
+                orig_qhash,
+                strip_on_shard,
+            )?
+            let plan = match move po {
+                .Rejected(fi) => return ScatterGatherOutcome.Rejected(move fi),
+                .Ok(p) => p,
+            }
+            prepared_plans.push((t_idx, move plan))
+        }
+    }
+
+    let j_idx: u64 = 0u64
+    while j_idx < jobs.len() {
+        let t_idx: u64 = if mode == .Parallel && multi_job {
+            prepared_plans[j_idx].0
+        } else {
+            jobs[j_idx].0
+        }
+        let plan: zdb_core.query.planner.PhysicalPlan = if mode == .Parallel && multi_job {
+            prepared_plans[j_idx].1.duplicate()
+        } else {
+            let concrete_ast = clone_query_ast_for_collection(ast, jobs[j_idx].1, false)
+            let po = build_concrete_plan_for_target(
+                targets[t_idx].engine,
+                targets[t_idx].partition_id,
+                concrete_ast,
+                auth,
+                budget,
+                orig_qhash,
+                strip_on_shard,
+            )?
+            match move po {
+                .Rejected(fi) => return ScatterGatherOutcome.Rejected(move fi),
+                .Ok(p) => p,
+            }
+        }
+        j_idx = j_idx + 1u64
+        if !has_first {
+            first_kind = plan.kind
+            has_first = true
+        }
+        let sugg_copy: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = Vec.with_capacity(plan.suggested_indexes.len())
+        for sg in plan.suggested_indexes.view_of() {
+            sugg_copy.push(sg.clone())
+        }
+        let qres = try {
+            zdb_core.query.executor.Executor.execute_plan(
+                targets[t_idx].engine,
+                plan,
+                auth,
+            )?
+        } catch {
+            zdb_core.query.executor.QueryError.UnindexedScanExceeded => return ScatterGatherOutcome.Rejected(zdb_core.query.planner.PlanFailure {
+                code: .IndexRequired,
+                message: "unindexed scan exceeded unindexed_scan_threshold",
+                suggested_indexes: move sugg_copy,
+            }),
+            other => fail other,
+        }
+
+        total_rec_scan = total_rec_scan + qres.explain.records_scanned
+        total_idx_scan = total_idx_scan + qres.explain.index_entries_scanned
+        total_bytes_scan = total_bytes_scan + qres.explain.bytes_scanned
+        total_rls_filt = total_rls_filt + qres.explain.rls_filtered
+        if qres.explain.used_fallback { any_fallback = true }
+        for sg in qres.explain.suggested_indexes.view_of() {
+            if all_suggs.len() < 4u64 { all_suggs.push(sg.clone()) }
+        }
+        if total_rec_scan > budget.max_total_scan_records && !ast.count_only {
+            fail zdb_core.query.executor.QueryError.QueryTooExpensive
+        }
+        if total_rls_filt > std.num.max(budget.max_total_rls_filtered, zdb_core.query.budgets.default_max_count_total_rls_filtered) {
+            fail zdb_core.query.executor.QueryError.QueryTooExpensive
+        }
+        if qres.explain.snapshot_revision > max_rev {
+            max_rev = qres.explain.snapshot_revision
+        }
+        part_revs.push(zdb_core.codec.wire_codec.PartitionRevision {
+            partition_id: targets[t_idx].partition_id.clone(),
+            revision: qres.explain.snapshot_revision,
+        })
+
+        if ast.count_only {
+            total_count = total_count + qres.count
+            continue
+        }
+        if qres.has_more {
+            any_shard_has_more = true
+        }
+
+        // Single-job fast path preserves shard-exact result
+        if !multi_job {
+            let sc_copy: Vec<zdb_core.codec.wire_codec.PartitionRevision> = Vec.with_capacity(part_revs.len())
+            for pr in part_revs.view_of() { sc_copy.push(pr.clone()) }
+            return ScatterGatherOutcome.Ok(ScatterGatherResult {
+                records: move qres.records,
+                count: qres.count,
+                has_more: qres.has_more,
+                sync_cursor: move sc_copy,
+                page_cursor: move qres.page_cursor,
+                explain: ScatterExplainReport {
+                    kind: if is_cg { .CollectionGroupScan } else { qres.explain.kind },
+                    partitions_targeted: targets.len().to_u32(),
+                    partitions_scanned: if budget.explain_only { 0u32 } else { 1u32 },
+                    records_scanned: total_rec_scan,
+                    index_entries_scanned: total_idx_scan,
+                    bytes_scanned: total_bytes_scan,
+                    rls_filtered: total_rls_filt,
+                    results_returned: qres.count,
+                    used_fallback: any_fallback,
+                    suggested_indexes: move all_suggs,
+                    database_epoch: targets[0].engine.database_epoch(),
+                    explain_only: budget.explain_only,
+                    partition_revisions: move part_revs,
+                },
+                included_refs: move qres.included_refs,
+                fulltext_scores: move qres.fulltext_scores,
+                geo_distances_f64: move qres.geo_distances_f64,
+                vector_distances: move qres.vector_distances,
+                hybrid_scores: move qres.hybrid_scores,
+            })
+        }
+
+        let ri: u64 = 0u64
+        while ri < qres.records.len() {
+            let rec = qres.records[ri]
+            if !(seen_paths.get_view_str(rec.path.bytes) is .Some(_)) {
+                seen_paths.insert(rec.path.bytes.clone(), true)
+                all_recs.push(rec.clone())
+                let ft_s = if ri < qres.fulltext_scores.len() {
+                    qres.fulltext_scores[ri]
+                } else if ri < qres.sort_fulltext_scores.len() {
+                    qres.sort_fulltext_scores[ri]
+                } else {
+                    0.0
+                }
+                all_ft_scores.push(ft_s)
+                all_geo_dists.push(if ri < qres.geo_distances_f64.len() { qres.geo_distances_f64[ri] } else { 0.0 })
+                all_vec_dists.push(if ri < qres.vector_distances.len() { qres.vector_distances[ri] } else { 0.0f32 })
+                all_hyb_scores.push(if ri < qres.hybrid_scores.len() { qres.hybrid_scores[ri] } else { 0.0 })
+            }
+            ri = ri + 1u64
+        }
+    }
+
+    if ast.count_only {
+        let sc_copy: Vec<zdb_core.codec.wire_codec.PartitionRevision> = Vec.with_capacity(part_revs.len())
+        for pr in part_revs.view_of() { sc_copy.push(pr.clone()) }
+        return ScatterGatherOutcome.Ok(ScatterGatherResult {
+            count: total_count,
+            sync_cursor: move sc_copy,
+            explain: ScatterExplainReport {
+                kind: if is_cg { .CollectionGroupScan } else { first_kind },
+                partitions_targeted: targets.len().to_u32(),
+                partitions_scanned: jobs.len().to_u32(),
+                records_scanned: total_rec_scan,
+                index_entries_scanned: total_idx_scan,
+                bytes_scanned: total_bytes_scan,
+                rls_filtered: total_rls_filt,
+                used_fallback: any_fallback,
+                suggested_indexes: move all_suggs,
+                database_epoch: targets[0].engine.database_epoch(),
+                explain_only: budget.explain_only,
+                partition_revisions: move part_revs,
+            },
+        })
+    }
+
+    // Global merge sort across shard results
+    let ord: Vec<u64> = Vec.with_capacity(all_recs.len())
+    let oi: u64 = 0u64
+    while oi < all_recs.len() { ord.push(oi); oi = oi + 1u64 }
+
+    let use_hybrid = ast.hybrid is .Some(_)
+    let use_vec = !use_hybrid && ast.vector is .Some(_)
+    let use_ft = !use_hybrid && !use_vec && ast.fulltext is .Some(_) && ast.order_by.len() == 0u64
+    let use_geo_near = !use_hybrid && !use_vec && !use_ft && match ast.geo {
+        .Some(g) => g.kind == .Near && ast.order_by.len() == 0u64,
+        .None => false,
+    }
+
+    let si: u64 = 1u64
+    while si < ord.len() {
+        let cur = ord[si]
+        let j = si
+        while j > 0u64 {
+            let prev = ord[j - 1u64]
+            let less = if use_hybrid {
+                all_hyb_scores[cur] > all_hyb_scores[prev] ||
+                (all_hyb_scores[cur] == all_hyb_scores[prev] &&
+                 zdb_core.model.path.Path.order(all_recs[cur].path, all_recs[prev].path) is .Less)
+            } else if use_vec {
+                all_vec_dists[cur] < all_vec_dists[prev] ||
+                (all_vec_dists[cur] == all_vec_dists[prev] &&
+                 zdb_core.model.path.Path.order(all_recs[cur].path, all_recs[prev].path) is .Less)
+            } else if use_ft {
+                all_ft_scores[cur] > all_ft_scores[prev] ||
+                (all_ft_scores[cur] == all_ft_scores[prev] &&
+                 zdb_core.model.path.Path.order(all_recs[cur].path, all_recs[prev].path) is .Less)
+            } else if use_geo_near {
+                all_geo_dists[cur] < all_geo_dists[prev] ||
+                (all_geo_dists[cur] == all_geo_dists[prev] &&
+                 zdb_core.model.path.Path.order(all_recs[cur].path, all_recs[prev].path) is .Less)
+            } else {
+                zdb_core.query.executor.compare_records_by_order(all_recs[cur], all_recs[prev], ast.order_by.view_of()) is .Less
+            }
+            if less {
+                ord[j] = prev
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        ord[j] = cur
+        si = si + 1u64
+    }
+
+    let eff_lim_u64 = eff_lim.to_u64()
+    let has_more = ord.len() > eff_lim_u64 || any_shard_has_more
+    let take = std.num.min(ord.len(), eff_lim_u64)
+
+    let is_geo_near = match ast.geo {
+        .Some(g) => g.kind == .Near,
+        .None => false,
+    }
+    let page_recs: Vec<zdb_core.model.record.RecordEnvelope> = Vec.with_capacity(take)
+    let page_ft: Vec<f64> = Vec.new()
+    let page_geo: Vec<f64> = Vec.new()
+    let page_vec: Vec<f32> = Vec.new()
+    let page_hyb: Vec<f64> = Vec.new()
+    let last_ft_score_val: f64 = 0.0
+    let ti2: u64 = 0u64
+    while ti2 < take {
+        let idx = ord[ti2]
+        page_recs.push(all_recs[idx].clone())
+        if ast.fulltext_score { page_ft.push(all_ft_scores[idx]) }
+        if use_ft { last_ft_score_val = all_ft_scores[idx] }
+        if is_geo_near { page_geo.push(all_geo_dists[idx]) }
+        if use_vec || use_hybrid { page_vec.push(all_vec_dists[idx]) }
+        if use_hybrid { page_hyb.push(all_hyb_scores[idx]) }
+        ti2 = ti2 + 1u64
+    }
+
+    let pc_out: Option<zdb_core.codec.wire_codec.PageCursor> = if has_more && page_recs.len() > 0u64 {
+        let last = page_recs[page_recs.len() - 1u64]
+        let tuple: Vec<zdb_core.model.value.Value> = if ast.order_by.len() == 0u64 && use_geo_near && page_geo.len() > 0u64 {
+            [zdb_core.model.value.Value.Float64(page_geo[page_geo.len() - 1u64])].to_vec()
+        } else if ast.order_by.len() == 0u64 && use_hybrid && page_hyb.len() > 0u64 {
+            [zdb_core.model.value.Value.Float64(page_hyb[page_hyb.len() - 1u64])].to_vec()
+        } else if ast.order_by.len() == 0u64 && use_vec && page_vec.len() > 0u64 {
+            [zdb_core.model.value.Value.Float64(page_vec[page_vec.len() - 1u64].to_f64())].to_vec()
+        } else if ast.order_by.len() == 0u64 && use_ft && page_recs.len() > 0u64 {
+            [zdb_core.model.value.Value.Float64(last_ft_score_val)].to_vec()
+        } else {
+            zdb_core.query.executor.extract_sort_tuple(last, ast.order_by.view_of())
+        }
+        .Some(zdb_core.codec.wire_codec.PageCursor {
+            database_epoch: targets[0].engine.database_epoch(),
+            query_hash: orig_qhash,
+            security_version: targets[0].engine.current_security_version(),
+            snapshot_revision: max_rev,
+            last_sort_tuple: move tuple,
+            last_path: last.path.clone(),
+        })
+    } else {
+        .None
+    }
+
+    // Cross-partition include_refs resolution BEFORE projection
+    let refs = if ast.include_refs.len() > 0u64 && page_recs.len() > 0u64 {
+        resolve_included_refs_across_targets(targets, page_recs.view_of(), ast.include_refs.view_of(), auth)?
+    } else {
+        Vec.new()
+    }
+
+    // Apply projection across merged page
+    let final_recs: Vec<zdb_core.model.record.RecordEnvelope> = if ast.projection.len() > 0u64 {
+        let pr_out: Vec<zdb_core.model.record.RecordEnvelope> = Vec.with_capacity(page_recs.len())
+        for r in page_recs.view_of() {
+            let pval = try {
+                zdb_core.query.projection.project_payload(r.payload, ast.projection.view_of())?
+            } catch {
+                _ => fail zdb_core.query.executor.QueryError.CorruptData
+            }
+            pr_out.push(zdb_core.model.record.RecordEnvelope {
+                partition_id: r.partition_id.clone(),
+                path: r.path.clone(),
+                revision: r.revision,
+                generation: r.generation,
+                deleted: r.deleted,
+                payload: move pval,
+            })
+        }
+        pr_out
+    } else {
+        move page_recs
+    }
+
+    let sc_copy: Vec<zdb_core.codec.wire_codec.PartitionRevision> = Vec.with_capacity(part_revs.len())
+    for pr in part_revs.view_of() { sc_copy.push(pr.clone()) }
+
+    ScatterGatherOutcome.Ok(ScatterGatherResult {
+        records: move final_recs,
+        count: take,
+        has_more: has_more,
+        sync_cursor: move sc_copy,
+        page_cursor: move pc_out,
+        explain: ScatterExplainReport {
+            kind: if is_cg { .CollectionGroupScan } else { first_kind },
+            partitions_targeted: targets.len().to_u32(),
+            partitions_scanned: jobs.len().to_u32(),
+            records_scanned: total_rec_scan,
+            index_entries_scanned: total_idx_scan,
+            bytes_scanned: total_bytes_scan,
+            rls_filtered: total_rls_filt,
+            results_returned: take,
+            used_fallback: any_fallback,
+            suggested_indexes: move all_suggs,
+            database_epoch: targets[0].engine.database_epoch(),
+            explain_only: budget.explain_only,
+            partition_revisions: move part_revs,
+        },
+        included_refs: move refs,
+        fulltext_scores: move page_ft,
+        geo_distances_f64: move page_geo,
+        vector_distances: move page_vec,
+        hybrid_scores: move page_hyb,
+    })
+}
+
+priv fn close_targets(move targets: Vec<PartitionTarget>) needs { zdb_core.io.storage_io.StorageIo } {
+    std.Vec.drain_with(move targets) { move t =>
+        t.close()
+    }
+}
+
+pub fn ScatterGatherExecutor.execute_cluster(
+    mut cluster: zdb_core.consensus.multi_raft.MultiRaftCluster,
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    budget: zdb_core.query.budgets.QueryBudget,
+    mode: ExecutionMode,
+) -> ScatterGatherOutcome needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
+    let route_path = match ast.collection_group {
+        .Some(cg) => match cg.scope_prefix {
+            .Some(sp) => sp.clone(),
+            .None => zdb_core.model.path.Path.root(),
+        },
+        .None => ast.collection_path.clone(),
+    }
+
+    let attempt: u32 = 0u32
+    while attempt < 2u32 {
+        let parts = try {
+            cluster.router.resolve_collection_partitions(cluster.boundaries, route_path)?
+        } catch {
+            zdb_core.consensus.partition_router.RouterError.RouteNotFound |
+            zdb_core.consensus.partition_router.RouterError.PartitionRetired |
+            zdb_core.consensus.partition_router.RouterError.InvalidHashRange |
+            zdb_core.consensus.partition_router.RouterError.NoMatchingSplitChild |
+            zdb_core.consensus.partition_router.RouterError.BoundaryResolveFailed |
+            zdb_core.consensus.partition_router.RouterError.InvalidPath => fail zdb_core.query.executor.QueryError.InvalidQueryAst
+        }
+
+        if budget.max_partitions == 0u32 || parts.len() > budget.max_partitions.to_u64() {
+            let msg = if ast.collection_group is .Some(_) {
+                "collection_group exceeds max_partitions"
+            } else {
+                "target partitions (${parts.len()}) exceed max_partitions budget (${budget.max_partitions})"
+            }
+            return ScatterGatherOutcome.Rejected(zdb_core.query.planner.PlanFailure {
+                code: .TooManyPartitions,
+                message: move msg,
+            })
+        }
+
+        let targets: Vec<PartitionTarget> = Vec.new_linear()
+        let need_refresh = for part in parts.view_of() {
+            match cluster.leader_pe_share(part.group_id) {
+                .Some(pe) => {
+                    let pt = PartitionTarget.new(part.storage_partition_id, move pe)
+                    if ast.collection_group is .None {
+                        pt.collection_prefix = .Some(ast.collection_path.clone())
+                    }
+                    std.Vec.push_linear(mut targets, move pt)
+                }
+                .None => {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+
+        if need_refresh {
+            close_targets(move targets)
+            if attempt == 0u32 {
+                attempt = attempt + 1u32
+                continue
+            }
+            fail zdb_core.query.executor.QueryError.StorageFailure
+        }
+
+        let res: Result<ScatterGatherOutcome, zdb_core.query.executor.QueryError> = try {
+            Result.Ok(ScatterGatherExecutor.execute_targets(targets.view_of(), ast, auth, budget, mode)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        close_targets(move targets)
+
+        match move res {
+            .Ok(out) => match move out {
+                .Ok(sg_res) => {
+                    let r = move sg_res
+                    r.explain.route_epoch = cluster.epoch
+                    return ScatterGatherOutcome.Ok(move r)
+                }
+                .Rejected(fi) => return ScatterGatherOutcome.Rejected(move fi),
+            },
+            .Err(err) => {
+                if attempt == 0u32 && err == .StaleCursorEpoch {
+                    attempt = attempt + 1u32
+                    continue
+                }
+                fail err
+            }
+        }
+    }
+    fail zdb_core.query.executor.QueryError.StorageFailure
+}
+
+// ============================================================================
+// Unit Tests (matching scatter_gather.zig)
+// ============================================================================
+
+test "scatter_gather_multi_partition_merge_sort_and_pagination" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1101u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm_a = zdb_core.storage.lsm.LsmEngine.open("sg_a", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm_a.close()
+        let lsm_b = zdb_core.storage.lsm.LsmEngine.open("sg_b", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm_b.close()
+
+        let b_a = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let b_b = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let mem_none: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_none: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe_a = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm_a, move b_a, zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem_none, trk_none, zdb_core.model.record.RecordConfig {},
+        )
+        defer pe_a.close()
+        let pe_b = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm_b, move b_b, zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem_none, trk_none, zdb_core.model.record.RecordConfig {},
+        )
+        defer pe_b.close()
+        match move mem_none { .Some(m) => m.close(), .None => {} }
+        match move trk_none { .Some(t) => t.close(), .None => {} }
+
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe_a, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/a/items/1")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "rank", value: .Int64(10) },
+            ])?,
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe_a, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m2", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/a/items/2")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "rank", value: .Int64(30) },
+            ])?,
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe_b, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m3", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/b/items/1")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "rank", value: .Int64(20) },
+            ])?,
+        }, .None)?
+
+        let pa = zdb_core.model.path.Path.parse("/orgs/a/items")?
+        let pb = zdb_core.model.path.Path.parse("/orgs/b/items")?
+        let targets: Vec<PartitionTarget> = Vec.new_linear()
+        defer close_targets(move targets)
+        let t_a = PartitionTarget.new("orgs", pe_a.share())
+        t_a.collection_prefix = .Some(move pa)
+        let t_b = PartitionTarget.new("orgs", pe_b.share())
+        t_b.collection_prefix = .Some(move pb)
+        std.Vec.push_linear(mut targets, move t_a)
+        std.Vec.push_linear(mut targets, move t_b)
+
+        let ast = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/items")?,
+            order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "rank", direction: .Asc }],
+            limit: .Some(2u32),
+        }
+        let outcome = ScatterGatherExecutor.execute_targets(
+            targets.view_of(), ast, .None,
+            zdb_core.query.budgets.QueryBudget { max_partitions: 4u32, allow_fallback_scan: true },
+            .Sequential,
+        )?
+        let res = match move outcome { .Ok(r) => r, .Rejected(_) => { assert false; return } }
+        assert res.records.len() == 2u64
+        assert res.has_more
+        assert res.records[0].payload.get_field("rank") == .Int64(10)
+        assert res.records[1].payload.get_field("rank") == .Int64(20)
+        assert res.explain.partitions_targeted == 2u32
+    }
+}
+
+test "scatter_gather_collection_group_across_partitions" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1102u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm_a = zdb_core.storage.lsm.LsmEngine.open("cg_a", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm_a.close()
+        let lsm_b = zdb_core.storage.lsm.LsmEngine.open("cg_b", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm_b.close()
+
+        let mem_none: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_none: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe_a = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm_a, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem_none, trk_none, zdb_core.model.record.RecordConfig {},
+        )
+        defer pe_a.close()
+        let pe_b = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm_b, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem_none, trk_none, zdb_core.model.record.RecordConfig {},
+        )
+        defer pe_b.close()
+        match move mem_none { .Some(m) => m.close(), .None => {} }
+        match move trk_none { .Some(t) => t.close(), .None => {} }
+
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe_a, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/tasks/t1")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "pri", value: .Int64(1) },
+            ])?,
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe_b, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m2", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/beta/tasks/t2")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "pri", value: .Int64(2) },
+            ])?,
+        }, .None)?
+
+        let targets: Vec<PartitionTarget> = Vec.new_linear()
+        defer close_targets(move targets)
+        std.Vec.push_linear(mut targets, PartitionTarget.new("orgs", pe_a.share()))
+        std.Vec.push_linear(mut targets, PartitionTarget.new("orgs", pe_b.share()))
+
+        let ast_cg = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.root(),
+            collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec {
+                collection_id: "tasks",
+            }),
+            order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "pri", direction: .Desc }],
+        }
+        let outcome = ScatterGatherExecutor.execute_targets(
+            targets.view_of(), ast_cg, .None,
+            zdb_core.query.budgets.QueryBudget { max_partitions: 4u32, allow_fallback_scan: true },
+            .Parallel,
+        )?
+        let res = match move outcome { .Ok(r) => r, .Rejected(_) => { assert false; return } }
+        assert res.explain.kind == .CollectionGroupScan
+        assert res.records.len() == 2u64
+        assert res.records[0].path.bytes == "/orgs/beta/tasks/t2"
+        assert res.records[1].path.bytes == "/orgs/acme/tasks/t1"
+    }
+}
+
+test "scatter_gather_cross_partition_aggregate_and_include_refs" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1103u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm_a = zdb_core.storage.lsm.LsmEngine.open("agg_a", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm_a.close()
+        let lsm_b = zdb_core.storage.lsm.LsmEngine.open("agg_b", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm_b.close()
+
+        let mem_none: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_none: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe_a = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm_a, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem_none, trk_none, zdb_core.model.record.RecordConfig {},
+        )
+        defer pe_a.close()
+        let pe_b = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm_b, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem_none, trk_none, zdb_core.model.record.RecordConfig {},
+        )
+        defer pe_b.close()
+        match move mem_none { .Some(m) => m.close(), .None => {} }
+        match move trk_none { .Some(t) => t.close(), .None => {} }
+
+        let u_path = zdb_core.model.path.Path.parse("/users/u1")?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe_b, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m0", op: .Set,
+            path: u_path.clone(),
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "name", value: .String("Alice") },
+            ])?,
+        }, .None)?
+
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe_a, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orders/o1")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "amount", value: .Int64(50) },
+                zdb_core.model.value.Field { key: "cat", value: .String("books") },
+                zdb_core.model.value.Field { key: "buyer", value: .Reference(u_path.clone()) },
+            ])?,
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe_b, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m2", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orders/o2")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "amount", value: .Int64(75) },
+                zdb_core.model.value.Field { key: "cat", value: .String("books") },
+                zdb_core.model.value.Field { key: "buyer", value: .Reference(u_path) },
+            ])?,
+        }, .None)?
+
+        let targets: Vec<PartitionTarget> = Vec.new_linear()
+        defer close_targets(move targets)
+        let t_a = PartitionTarget.new("orders", pe_a.share())
+        let t_b = PartitionTarget.new("orders", pe_b.share())
+        std.Vec.push_linear(mut targets, move t_a)
+        std.Vec.push_linear(mut targets, move t_b)
+
+        // Global grouped aggregate across both shards
+        let ast_agg = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orders")?,
+            aggregate: .Some(zdb_core.codec.wire_payloads.AggregateSpec {
+                group_by: ["cat"],
+                aggs: [
+                    zdb_core.codec.wire_payloads.AggExpr { alias: "cnt", op: .Count },
+                    zdb_core.codec.wire_payloads.AggExpr { alias: "total", op: .Sum, field: .Some("amount") },
+                ],
+            }),
+        }
+        let agg_out = ScatterGatherExecutor.execute_targets(
+            targets.view_of(), ast_agg, .None,
+            zdb_core.query.budgets.QueryBudget { max_partitions: 2u32 },
+            .Sequential,
+        )?
+        let agg_r = match move agg_out { .Ok(r) => r, .Rejected(_) => { assert false; return } }
+        let agg = agg_r.aggregate.get()?
+        assert agg.groups[0].agg_values[0] == .Int64(2)
+        assert agg.groups[0].agg_values[1] == .Int64(125)
+
+        // Cross-partition include_refs (orders on A/B -> user on B)
+        let ast_refs = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orders")?,
+            include_refs: ["buyer"],
+        }
+        let ref_out = ScatterGatherExecutor.execute_targets(
+            targets.view_of(), ast_refs, .None,
+            zdb_core.query.budgets.QueryBudget { max_partitions: 2u32 },
+            .Sequential,
+        )?
+        let ref_r = match move ref_out { .Ok(r) => r, .Rejected(_) => { assert false; return } }
+        assert ref_r.records.len() == 2u64
+        assert ref_r.included_refs.len() == 1u64
+        assert ref_r.included_refs[0].status == .Ok
+    }
+}
+
+test "scatter_gather_cluster_single_and_split_routing" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1104u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    let net = zdb_core.io.sim_io.SimNetworkIo.new(clk.share(), 1104u64, zdb_core.io.sim_io.NetworkFaultConfig {})
+    defer net.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.sim_io.SimNetworkLayer(net.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let cluster = zdb_core.consensus.multi_raft.MultiRaftCluster.init_sim(
+            zdb_core.model.path.BoundaryRegistry.init_auto(),
+            clk.share(),
+        )
+        defer cluster.close()
+        cluster.add_node(1u32, "n1", 11u64)?
+        cluster.add_node(2u32, "n2", 22u64)?
+        cluster.add_node(3u32, "n3", 33u64)?
+        cluster.create_partition_group(
+            "g1",
+            "items",
+            [1u32, 2u32, 3u32],
+            zdb_core.consensus.raft.RaftConfig { auto_compact_threshold: 0u64 },
+        )?
+        cluster.wait_for_all_leaders(250u64, 5i64)?
+
+        let _ = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/items/a")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "v", value: .Int64(1) },
+            ])?,
+        }, .None)?
+
+        let ast = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/items")?,
+        }
+        let out = ScatterGatherExecutor.execute_cluster(
+            mut cluster,
+            ast,
+            .None,
+            zdb_core.query.budgets.QueryBudget {},
+            .Sequential,
+        )?
+        let res = match move out { .Ok(r) => r, .Rejected(_) => { assert false; return } }
+        assert res.records.len() == 1u64
+        assert res.explain.route_epoch == cluster.epoch
+    }
+}
+
+test "scatter_gather_too_many_partitions_returns_rejected_plan_failure" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1105u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm_a = zdb_core.storage.lsm.LsmEngine.open("tmp_a", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm_a.close()
+        let lsm_b = zdb_core.storage.lsm.LsmEngine.open("tmp_b", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm_b.close()
+
+        let mem_none: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_none: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe_a = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm_a, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem_none, trk_none, zdb_core.model.record.RecordConfig {},
+        )
+        defer pe_a.close()
+        let pe_b = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm_b, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem_none, trk_none, zdb_core.model.record.RecordConfig {},
+        )
+        defer pe_b.close()
+        match move mem_none { .Some(m) => m.close(), .None => {} }
+        match move trk_none { .Some(t) => t.close(), .None => {} }
+
+        let targets: Vec<PartitionTarget> = Vec.new_linear()
+        defer close_targets(move targets)
+        std.Vec.push_linear(mut targets, PartitionTarget.new("p1", pe_a.share()))
+        std.Vec.push_linear(mut targets, PartitionTarget.new("p2", pe_b.share()))
+
+        let ast = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/items")?,
+        }
+        // max_partitions = 1 (< 2 targets) -> .Rejected(.TooManyPartitions)
+        let out1 = ScatterGatherExecutor.execute_targets(
+            targets.view_of(), ast, .None,
+            zdb_core.query.budgets.QueryBudget { max_partitions: 1u32 },
+            .Sequential,
+        )?
+        match move out1 {
+            .Ok(_) => assert false,
+            .Rejected(fi) => assert fi.code == .TooManyPartitions,
+        }
+
+        // max_partitions = 0 -> .Rejected(.TooManyPartitions)
+        let out0 = ScatterGatherExecutor.execute_targets(
+            targets.view_of(), ast, .None,
+            zdb_core.query.budgets.QueryBudget { max_partitions: 0u32 },
+            .Sequential,
+        )?
+        match move out0 {
+            .Ok(_) => assert false,
+            .Rejected(fi) => assert fi.code == .TooManyPartitions,
+        }
+    }
+}
+
+test "scatter_gather_retarget_wildcard_parallel_and_cross_shard_ref_budget" {
+    // 1. Wildcard collection path instantiation
+    let wild = zdb_core.model.path.Path.parse("/orgs/*/posts")?
+    let inst = instantiate_wildcard_collection_path(wild, "acme#b0")
+    match inst {
+        .Some(p) => assert p.bytes == "/orgs/acme/posts",
+        .None => assert false,
+    }
+    let concrete = zdb_core.model.path.Path.parse("/orgs/acme/posts")?
+    assert instantiate_wildcard_collection_path(concrete, "acme#b0") is .None
+
+    // 2. retarget_plan_partition shifts primary/index/OR scan key partition prefixes
+    let start_a: Vec<u8> = Vec.new()
+    start_a.push(0x01u8)
+    zdb_core.codec.storage_codec.encode_bytes(mut start_a, "p_a")
+    start_a.push_bytes("/items")
+    let end_a: Vec<u8> = Vec.new()
+    end_a.push(0x01u8)
+    zdb_core.codec.storage_codec.encode_bytes(mut end_a, "p_a")
+    end_a.push_bytes("/items")
+    end_a.push(0xFFu8)
+    let p_a = zdb_core.model.path.Path.parse("/items")?
+    let plan_a = zdb_core.query.planner.PhysicalPlan {
+        kind: .PrimaryScan,
+        partition_id: "p_a",
+        collection_path: p_a.clone(),
+        collection_prefix: p_a.clone(),
+        primary_range: .Some(zdb_core.query.planner.ScanRange { start_key: move start_a, end_key: move end_a }),
+        index_ranges: [zdb_core.query.planner.ScanRange {
+            start_key: {
+                let b: Vec<u8> = Vec.new(); b.push(0x02u8)
+                zdb_core.codec.storage_codec.encode_bytes(mut b, "p_a"); b.push(0x01u8); b
+            },
+            end_key: {
+                let b: Vec<u8> = Vec.new(); b.push(0x02u8)
+                zdb_core.codec.storage_codec.encode_bytes(mut b, "p_a"); b.push(0x02u8); b
+            },
+        }],
+    }
+    let retargeted = retarget_plan_partition(plan_a, "p_bb", p_a, 42u64)
+    assert retargeted.partition_id == "p_bb"
+    assert retargeted.query_hash == 42u64
+    let expected_enc_b: Vec<u8> = Vec.new()
+    zdb_core.codec.storage_codec.encode_bytes(mut expected_enc_b, "p_bb")
+    match retargeted.primary_range {
+        .Some(sr) => {
+            assert sr.start_key[0] == 0x01u8
+            let k: u64 = 0u64
+            while k < expected_enc_b.len() {
+                assert sr.start_key[1u64 + k] == expected_enc_b[k]
+                k = k + 1u64
+            }
+            assert sr.end_key[1u64 + expected_enc_b.len()] == 47u8 // '/'
+        }
+        .None => assert false,
+    }
+    assert retargeted.index_ranges.len() == 1u64
+    assert retargeted.index_ranges[0].start_key[0] == 0x02u8
+    let k2: u64 = 0u64
+    while k2 < expected_enc_b.len() {
+        assert retargeted.index_ranges[0].start_key[1u64 + k2] == expected_enc_b[k2]
+        k2 = k2 + 1u64
+    }
+
+    // 3. Parallel mode execution + cross-shard include_refs cumulative byte cap
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1106u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm_a = zdb_core.storage.lsm.LsmEngine.open("sg_par_a", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm_a.close()
+        let lsm_b = zdb_core.storage.lsm.LsmEngine.open("sg_par_b", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm_b.close()
+
+        let breg_a = zdb_core.model.path.BoundaryRegistry.new()
+        breg_a.add_rule(r#"/orgs/$orgId/items/$itemId"#, "orgId", false, .None, 0u32)?
+        let breg_b = zdb_core.model.path.BoundaryRegistry.new()
+        breg_b.add_rule(r#"/orgs/$orgId/items/$itemId"#, "orgId", false, .None, 0u32)?
+
+        let mem_none: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_none: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe_a = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm_a, move breg_a, zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem_none, trk_none, zdb_core.model.record.RecordConfig {},
+        )
+        defer pe_a.close()
+        let pe_b = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm_b, move breg_b, zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem_none, trk_none, zdb_core.model.record.RecordConfig {},
+        )
+        defer pe_b.close()
+        match move mem_none { .Some(m) => m.close(), .None => {} }
+        match move trk_none { .Some(t) => t.close(), .None => {} }
+
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe_a, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "mw1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/a/items/1")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "rank", value: .Int64(1) },
+            ])?,
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe_b, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "mw2", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/b/items/2")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "rank", value: .Int64(2) },
+            ])?,
+        }, .None)?
+
+        let targets: Vec<PartitionTarget> = Vec.new_linear()
+        defer close_targets(move targets)
+        std.Vec.push_linear(mut targets, PartitionTarget.new("a", pe_a.share()))
+        std.Vec.push_linear(mut targets, PartitionTarget.new("b", pe_b.share()))
+
+        let ast = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/*/items")?,
+            order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "rank", direction: .Desc }],
+        }
+        let out = ScatterGatherExecutor.execute_targets(
+            targets.view_of(), ast, .None,
+            zdb_core.query.budgets.QueryBudget { max_partitions: 2u32, allow_fallback_scan: true },
+            .Parallel,
+        )?
+        let res = match move out { .Ok(r) => r, .Rejected(_) => { assert false; return } }
+        assert res.records.len() == 2u64
+        assert res.records[0].path.bytes == "/orgs/b/items/2"
+        assert res.records[1].path.bytes == "/orgs/a/items/1"
+
+        // 4. Multi-shard Fulltext with fulltext_score: false ranks by BM25 score DESC and emits score PageCursor without leaking fulltext_scores
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe_a, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "ft1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/a/items/ft_low")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "body", value: .String("rust other filler words here") },
+            ])?,
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe_b, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "ft2", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/b/items/ft_high")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "body", value: .String("rust rust rust") },
+            ])?,
+        }, .None)?
+        let ft_ast1 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/*/items")?,
+            fulltext: .Some(zdb_core.codec.wire_payloads.FulltextQuery { field: .Some("body"), text: "rust" }),
+            fulltext_score: false,
+            limit: .Some(1u32),
+        }
+        let fto1 = ScatterGatherExecutor.execute_targets(
+            targets.view_of(), ft_ast1, .None,
+            zdb_core.query.budgets.QueryBudget { max_partitions: 2u32, allow_fallback_scan: true },
+            .Sequential,
+        )?
+        let ftr1 = match move fto1 { .Ok(r) => r, .Rejected(_) => { assert false; return } }
+        assert ftr1.records.len() == 1u64
+        // shard "b" ("/orgs/b/items/ft_high") has higher BM25 TF ("rust rust rust") than shard "a" ("/orgs/a/items/ft_low")
+        assert ftr1.records[0].path.bytes == "/orgs/b/items/ft_high"
+        assert ftr1.fulltext_scores.len() == 0u64
+        assert ftr1.has_more
+        let pc1 = match move ftr1.page_cursor { .Some(pc) => pc, .None => { assert false; return } }
+        assert pc1.last_sort_tuple.len() == 1u64
+        let ft_ast2 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/*/items")?,
+            fulltext: .Some(zdb_core.codec.wire_payloads.FulltextQuery { field: .Some("body"), text: "rust" }),
+            fulltext_score: false,
+            limit: .Some(1u32),
+            page_cursor: .Some(move pc1),
+        }
+        let fto2 = ScatterGatherExecutor.execute_targets(
+            targets.view_of(), ft_ast2, .None,
+            zdb_core.query.budgets.QueryBudget { max_partitions: 2u32, allow_fallback_scan: true },
+            .Sequential,
+        )?
+        let ftr2 = match move fto2 { .Ok(r) => r, .Rejected(_) => { assert false; return } }
+        assert ftr2.records.len() == 1u64
+        assert ftr2.records[0].path.bytes == "/orgs/a/items/ft_low"
+        assert ftr2.fulltext_scores.len() == 0u64
+    }
+}

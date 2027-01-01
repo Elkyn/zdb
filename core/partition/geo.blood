@@ -1,0 +1,596 @@
+namespace zdb_core.partition.geo
+
+pub const hilbert_bits: u32 = 32
+pub const hilbert_max_coord: u64 = 0xFFFFFFFFu64
+pub const earth_radius_meters: f64 = 6371008.8
+pub const meters_per_deg_lat: f64 = 111320.0
+pub const min_meters_per_deg_lon: f64 = 1.0
+pub const max_near_radius_meters: f64 = 20015087.0
+pub const default_max_covering_boxes: u64 = 32
+pub const max_covering_ranges: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum GeoError {
+    InvalidLatitude,
+    InvalidLongitude,
+    InvalidRadius,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GeoPoint {
+    pub lat: f64,
+    pub lng: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GeoBox {
+    pub min_lat: f64,
+    pub max_lat: f64,
+    pub min_lng: f64,
+    pub max_lng: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct HilbertRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct SplitBoxes {
+    pub count: u64,
+    pub boxes: [GeoBox; 2],
+}
+
+priv fn deg_to_rad(deg: f64) -> f64 {
+    deg * (std.f64.PI / 180.0)
+}
+
+priv fn extract_number_f64(v: zdb_core.model.value.Value) -> Option<f64> {
+    match v {
+        .Int64(n) => .Some(n.to_f64()),
+        .Float64(f) => if std.f64.is_finite(f) { .Some(f) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn extract_geo_point(val: zdb_core.model.value.Value) -> Option<GeoPoint> {
+    match val {
+        .Object(_) => {}
+        _ => return .None,
+    }
+    let lat_val = val.get_field("lat")
+    let lng_val = val.get_field("lng")
+    let lat = match extract_number_f64(lat_val) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let lng = match extract_number_f64(lng_val) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if lat < -90.0 || lat > 90.0 {
+        return .None
+    }
+    if lng < -180.0 || lng > 180.0 {
+        return .None
+    }
+    .Some(GeoPoint { lat: lat, lng: lng })
+}
+
+pub fn quantize_lat_lng(lat: f64, lng: f64) -> (u32, u32) fails { GeoError } {
+    if !std.f64.is_finite(lat) || lat < -90.0 || lat > 90.0 {
+        fail GeoError.InvalidLatitude
+    }
+    if !std.f64.is_finite(lng) || lng < -180.0 || lng > 180.0 {
+        fail GeoError.InvalidLongitude
+    }
+    let scale: f64 = hilbert_max_coord.to_f64()
+    let nx = (lng + 180.0) / 360.0
+    if nx < 0.0 { nx = 0.0 }
+    if nx > 1.0 { nx = 1.0 }
+    let ny = (lat + 90.0) / 180.0
+    if ny < 0.0 { ny = 0.0 }
+    if ny > 1.0 { ny = 1.0 }
+
+    let qx_f = std.f64.floor(nx * scale)
+    let qy_f = std.f64.floor(ny * scale)
+    let x_u64: u64 = if qx_f <= 0.0 { 0u64 } else { qx_f.to_u64() }
+    let y_u64: u64 = if qy_f <= 0.0 { 0u64 } else { qy_f.to_u64() }
+    if x_u64 > hilbert_max_coord { x_u64 = hilbert_max_coord }
+    if y_u64 > hilbert_max_coord { y_u64 = hilbert_max_coord }
+    (x_u64.to_u32(), y_u64.to_u32())
+}
+
+pub fn hilbert64_from_xy(x_in: u32, y_in: u32) -> u64 {
+    let x: u64 = x_in.to_u64()
+    let y: u64 = y_in.to_u64()
+    let d: u64 = 0u64
+    let s: u64 = 1u64 << 31
+    while s > 0u64 {
+        let rx: u64 = if (x & s) != 0u64 { 1u64 } else { 0u64 }
+        let ry: u64 = if (y & s) != 0u64 { 1u64 } else { 0u64 }
+        let q: u64 = (3u64 * rx) ^ ry
+        d = d + s * s * q
+        if ry == 0u64 {
+            if rx == 1u64 {
+                x = (s - 1u64) - (x & (s - 1u64))
+                y = (s - 1u64) - (y & (s - 1u64))
+            }
+            let tmp = x
+            x = y
+            y = tmp
+        }
+        s = s >> 1
+    }
+    d
+}
+
+pub fn hilbert64_to_xy(d_in: u64) -> (u32, u32) {
+    let t: u64 = d_in
+    let x: u64 = 0u64
+    let y: u64 = 0u64
+    let s: u64 = 1u64
+    let n: u64 = 1u64 << 32
+    while s < n {
+        let rx: u64 = 1u64 & (t >> 1)
+        let ry: u64 = 1u64 & (t ^ rx)
+        if ry == 0u64 {
+            if rx == 1u64 {
+                x = (s - 1u64) - (x & (s - 1u64))
+                y = (s - 1u64) - (y & (s - 1u64))
+            }
+            let tmp = x
+            x = y
+            y = tmp
+        }
+        x = x + s * rx
+        y = y + s * ry
+        t = t >> 2
+        s = s << 1
+    }
+    (x.to_u32(), y.to_u32())
+}
+
+pub fn hilbert64_encode(lat: f64, lng: f64) -> u64 fails { GeoError } {
+    let (x, y) = quantize_lat_lng(lat, lng)?
+    hilbert64_from_xy(x, y)
+}
+
+pub fn haversine_meters(a: GeoPoint, b: GeoPoint) -> f64 {
+    let d_lat = deg_to_rad(b.lat - a.lat)
+    let d_lng = deg_to_rad(b.lng - a.lng)
+    let lat1 = deg_to_rad(a.lat)
+    let lat2 = deg_to_rad(b.lat)
+    let sa = std.f64.sin(d_lat * 0.5)
+    let so = std.f64.sin(d_lng * 0.5)
+    let h = sa * sa + std.f64.cos(lat1) * std.f64.cos(lat2) * so * so
+    if h < 0.0 { h = 0.0 }
+    if h > 1.0 { h = 1.0 }
+    let c = 2.0 * std.f64.atan2(std.f64.sqrt(h), std.f64.sqrt(1.0 - h))
+    earth_radius_meters * c
+}
+
+pub fn point_in_geo_box(p: GeoPoint, box_: GeoBox) -> bool {
+    if p.lat < box_.min_lat || p.lat > box_.max_lat {
+        return false
+    }
+    if box_.min_lng <= box_.max_lng {
+        p.lng >= box_.min_lng && p.lng <= box_.max_lng
+    } else {
+        p.lng >= box_.min_lng || p.lng <= box_.max_lng
+    }
+}
+
+pub fn split_geo_box(box_: GeoBox) -> SplitBoxes {
+    if box_.min_lng <= box_.max_lng {
+        return SplitBoxes {
+            count: 1u64,
+            boxes: [box_, box_],
+        }
+    }
+    let left = GeoBox {
+        min_lat: box_.min_lat,
+        max_lat: box_.max_lat,
+        min_lng: box_.min_lng,
+        max_lng: 180.0,
+    }
+    let right = GeoBox {
+        min_lat: box_.min_lat,
+        max_lat: box_.max_lat,
+        min_lng: -180.0,
+        max_lng: box_.max_lng,
+    }
+    SplitBoxes {
+        count: 2u64,
+        boxes: [left, right],
+    }
+}
+
+pub fn bounding_boxes_for_near(center: GeoPoint, radius_meters: f64) -> Vec<GeoBox> fails { GeoError } {
+    if !std.f64.is_finite(center.lat) || center.lat < -90.0 || center.lat > 90.0 {
+        fail GeoError.InvalidLatitude
+    }
+    if !std.f64.is_finite(center.lng) || center.lng < -180.0 || center.lng > 180.0 {
+        fail GeoError.InvalidLongitude
+    }
+    if !std.f64.is_finite(radius_meters) || radius_meters < 0.0 || radius_meters > max_near_radius_meters {
+        fail GeoError.InvalidRadius
+    }
+
+    let delta_lat = radius_meters / meters_per_deg_lat
+    let min_lat = center.lat - delta_lat
+    let max_lat = center.lat + delta_lat
+    if min_lat < -90.0 { min_lat = -90.0 }
+    if max_lat > 90.0 { max_lat = 90.0 }
+
+    let out: Vec<GeoBox> = Vec.with_capacity(2u64)
+
+    // If circle touches or reaches near either pole, cover full longitude band
+    let abs_min = if min_lat < 0.0 { -min_lat } else { min_lat }
+    let abs_max = if max_lat < 0.0 { -max_lat } else { max_lat }
+    let max_abs_lat = if abs_min > abs_max { abs_min } else { abs_max }
+
+    let cos_lat = std.f64.cos(deg_to_rad(max_abs_lat))
+    let m_per_lon = cos_lat * meters_per_deg_lat
+    if min_lat <= -89.9999 || max_lat >= 89.9999 || m_per_lon <= min_meters_per_deg_lon {
+        out.push(GeoBox {
+            min_lat: min_lat,
+            max_lat: max_lat,
+            min_lng: -180.0,
+            max_lng: 180.0,
+        })
+        return out
+    }
+
+    let delta_lng = radius_meters / m_per_lon
+    if delta_lng >= 180.0 {
+        out.push(GeoBox {
+            min_lat: min_lat,
+            max_lat: max_lat,
+            min_lng: -180.0,
+            max_lng: 180.0,
+        })
+        return out
+    }
+
+    let raw_min_lng = center.lng - delta_lng
+    let raw_max_lng = center.lng + delta_lng
+
+    if raw_min_lng < -180.0 {
+        out.push(GeoBox {
+            min_lat: min_lat,
+            max_lat: max_lat,
+            min_lng: raw_min_lng + 360.0,
+            max_lng: 180.0,
+        })
+        out.push(GeoBox {
+            min_lat: min_lat,
+            max_lat: max_lat,
+            min_lng: -180.0,
+            max_lng: raw_max_lng,
+        })
+    } else if raw_max_lng > 180.0 {
+        out.push(GeoBox {
+            min_lat: min_lat,
+            max_lat: max_lat,
+            min_lng: raw_min_lng,
+            max_lng: 180.0,
+        })
+        out.push(GeoBox {
+            min_lat: min_lat,
+            max_lat: max_lat,
+            min_lng: -180.0,
+            max_lng: raw_max_lng - 360.0,
+        })
+    } else {
+        out.push(GeoBox {
+            min_lat: min_lat,
+            max_lat: max_lat,
+            min_lng: raw_min_lng,
+            max_lng: raw_max_lng,
+        })
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv struct RectU32 {
+    x0: u64,
+    x1: u64,
+    y0: u64,
+    y1: u64,
+}
+
+@derive(Copy, Eq)
+priv struct QuadNode {
+    x0: u64,
+    y0: u64,
+    size: u64,
+    h_start: u64,
+    h_end: u64,
+}
+
+priv fn quantize_box_to_rect(box_: GeoBox) -> Option<RectU32> {
+    let min_lat = box_.min_lat
+    let max_lat = box_.max_lat
+    let min_lng = box_.min_lng
+    let max_lng = box_.max_lng
+    if !std.f64.is_finite(min_lat) || !std.f64.is_finite(max_lat) ||
+       !std.f64.is_finite(min_lng) || !std.f64.is_finite(max_lng) {
+        return .None
+    }
+    if min_lat > max_lat || min_lng > max_lng {
+        return .None
+    }
+    if min_lat < -90.0 { min_lat = -90.0 }
+    if max_lat > 90.0 { max_lat = 90.0 }
+    if min_lng < -180.0 { min_lng = -180.0 }
+    if max_lng > 180.0 { max_lng = 180.0 }
+
+    let res = try {
+        let (x0, y0) = quantize_lat_lng(min_lat, min_lng)?
+        let (x1, y1) = quantize_lat_lng(max_lat, max_lng)?
+        .Some(RectU32 { x0: x0.to_u64(), x1: x1.to_u64(), y0: y0.to_u64(), y1: y1.to_u64() })
+    } catch {
+        GeoError.InvalidLatitude | GeoError.InvalidLongitude | GeoError.InvalidRadius => .None
+    }
+    res
+}
+
+priv fn quad_overlaps_rect(q: QuadNode, r: RectU32) -> bool {
+    let qx1 = q.x0 + q.size - 1u64
+    let qy1 = q.y0 + q.size - 1u64
+    !(qx1 < r.x0 || q.x0 > r.x1 || qy1 < r.y0 || q.y0 > r.y1)
+}
+
+priv fn quad_inside_rect(q: QuadNode, r: RectU32) -> bool {
+    let qx1 = q.x0 + q.size - 1u64
+    let qy1 = q.y0 + q.size - 1u64
+    q.x0 >= r.x0 && qx1 <= r.x1 && q.y0 >= r.y0 && qy1 <= r.y1
+}
+
+priv fn quad_overlaps_any(q: QuadNode, rects: [RectU32]) -> bool {
+    for r in rects {
+        if quad_overlaps_rect(q, r) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn quad_inside_any(q: QuadNode, rects: [RectU32]) -> bool {
+    for r in rects {
+        if quad_inside_rect(q, r) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn merge_and_coalesce_ranges(mut ranges: Vec<HilbertRange>, max_ranges: u64) {
+    if ranges.len() == 0u64 {
+        return
+    }
+    if ranges.len() > 1u64 {
+        ranges.sort_by { (a: HilbertRange, b: HilbertRange) -> Ordering =>
+            if a.start < b.start {
+                .Less
+            } else if a.start > b.start {
+                .Greater
+            } else {
+                a.end.cmp(b.end)
+            }
+        }
+    }
+
+    let merged: Vec<HilbertRange> = Vec.with_capacity(ranges.len())
+    for r in ranges.view_of() {
+        if merged.len() == 0u64 {
+            merged.push(r)
+        } else {
+            let last_idx = merged.len() - 1u64
+            let last = merged[last_idx]
+            if r.start <= last.end || (last.end < std.u64.MAX && r.start == last.end + 1u64) {
+                if r.end > last.end {
+                    merged[last_idx] = HilbertRange { start: last.start, end: r.end }
+                }
+            } else {
+                merged.push(r)
+            }
+        }
+    }
+
+    let limit = if max_ranges == 0u64 { 1u64 } else { max_ranges }
+    while merged.len() > limit {
+        // Coalesce pair with smallest gap
+        let best_idx: u64 = 0u64
+        let best_gap: u64 = std.u64.MAX
+        let i: u64 = 0u64
+        while i + 1u64 < merged.len() {
+            let gap = merged[i + 1u64].start - merged[i].end
+            if gap < best_gap {
+                best_gap = gap
+                best_idx = i
+            }
+            i = i + 1u64
+        }
+        let next_end = merged[best_idx + 1u64].end
+        merged[best_idx] = HilbertRange { start: merged[best_idx].start, end: next_end }
+        let k = best_idx + 1u64
+        while k + 1u64 < merged.len() {
+            merged[k] = merged[k + 1u64]
+            k = k + 1u64
+        }
+        merged.truncate(merged.len() - 1u64)
+    }
+
+    ranges.clear()
+    for m in merged.view_of() {
+        ranges.push(m)
+    }
+}
+
+pub fn cover_boxes_hilbert(boxes: [GeoBox], max_ranges_in: u64) -> Vec<HilbertRange> {
+    let limit = if max_ranges_in == 0u64 { max_covering_ranges } else { max_ranges_in }
+    let rects: Vec<RectU32> = Vec.with_capacity(boxes.len)
+    for b in boxes {
+        let split = split_geo_box(b)
+        let si: u64 = 0u64
+        while si < split.count {
+            match quantize_box_to_rect(split.boxes[si]) {
+                .Some(r) => rects.push(r),
+                .None => {}
+            }
+            si = si + 1u64
+        }
+    }
+    if rects.len() == 0u64 {
+        return Vec.new()
+    }
+
+    let rect_slice = rects.view_of()
+    let root_size: u64 = 1u64 << 32
+    let partial: Vec<QuadNode> = Vec.with_capacity(limit * 4u64)
+    let covered: Vec<HilbertRange> = Vec.with_capacity(limit * 2u64)
+
+    partial.push(QuadNode {
+        x0: 0u64,
+        y0: 0u64,
+        size: root_size,
+        h_start: 0u64,
+        h_end: std.u64.MAX,
+    })
+
+    // Maximum node budget keeps work bounded and merges cleanly to <= limit ranges
+    let max_nodes: u64 = if limit > 256u64 { limit * 2u64 } else { limit * 4u64 }
+    let round: u32 = 0u32
+    while partial.len() > 0u64 && round < 32u32 {
+        if covered.len() + partial.len() >= max_nodes {
+            break
+        }
+        let next_partial: Vec<QuadNode> = Vec.with_capacity(partial.len() * 4u64)
+        for node in partial.view_of() {
+            if node.size <= 1u64 {
+                covered.push(HilbertRange { start: node.h_start, end: node.h_end })
+                continue
+            }
+            let half = node.size >> 1
+            let sub_cells = half * half
+            // Subdivide into 4 geometric quadrants and derive exact Hilbert subintervals using hilbert64_from_xy on cell origin
+            let qx = [node.x0, node.x0 + half, node.x0, node.x0 + half]
+            let qy = [node.y0, node.y0, node.y0 + half, node.y0 + half]
+            let qi: u64 = 0u64
+            while qi < 4u64 {
+                let h_origin = hilbert64_from_xy(qx[qi].to_u32(), qy[qi].to_u32())
+                // Align to quadrant cell boundary
+                let q_start = (h_origin / sub_cells) * sub_cells
+                let q_end = q_start + (sub_cells - 1u64)
+                let child = QuadNode {
+                    x0: qx[qi],
+                    y0: qy[qi],
+                    size: half,
+                    h_start: q_start,
+                    h_end: q_end,
+                }
+                if quad_overlaps_any(child, rect_slice) {
+                    if quad_inside_any(child, rect_slice) || half == 1u64 {
+                        covered.push(HilbertRange { start: child.h_start, end: child.h_end })
+                    } else {
+                        next_partial.push(child)
+                    }
+                }
+                qi = qi + 1u64
+            }
+        }
+        partial = next_partial
+        round = round + 1u32
+    }
+
+    for rem in partial.view_of() {
+        covered.push(HilbertRange { start: rem.h_start, end: rem.h_end })
+    }
+
+    merge_and_coalesce_ranges(mut covered, limit)
+    covered
+}
+
+test "partition_geo_hilbert_haversine_near_covering" {
+    // 1. Hilbert 64-bit roundtrip on boundary and sample coordinates
+    let samples = [
+        GeoPoint { lat: -90.0, lng: -180.0 },
+        GeoPoint { lat: 90.0, lng: 180.0 },
+        GeoPoint { lat: 0.0, lng: 0.0 },
+        GeoPoint { lat: 37.7749, lng: -122.4194 },
+        GeoPoint { lat: 35.6762, lng: 139.6503 },
+        GeoPoint { lat: -33.8688, lng: 151.2093 },
+    ]
+    for p in samples {
+        let (x, y) = quantize_lat_lng(p.lat, p.lng)?
+        let h = hilbert64_from_xy(x, y)
+        let (rx, ry) = hilbert64_to_xy(h)
+        assert rx == x
+        assert ry == y
+        let h2 = hilbert64_encode(p.lat, p.lng)?
+        assert h2 == h
+    }
+
+    // Nearby points should have close Hilbert codes relative to antipodal points
+    let sf1 = hilbert64_encode(37.7749, -122.4194)?
+    let sf2 = hilbert64_encode(37.7750, -122.4195)?
+    let diff_near = if sf1 > sf2 { sf1 - sf2 } else { sf2 - sf1 }
+    assert diff_near < (1u64 << 44)
+
+    // 2. Haversine distance SF <-> NYC (~4129 km)
+    let sf = GeoPoint { lat: 37.7749, lng: -122.4194 }
+    let nyc = GeoPoint { lat: 40.7128, lng: -74.0060 }
+    let d_sf_nyc = haversine_meters(sf, nyc)
+    assert d_sf_nyc > 4100000.0 && d_sf_nyc < 4160000.0
+    assert haversine_meters(sf, sf) < 0.001
+
+    // 3. Bounding boxes near antimeridian wrap around +-180
+    let fiji = GeoPoint { lat: -18.1416, lng: 179.5 }
+    let wrap_boxes = bounding_boxes_for_near(fiji, 200000.0)?
+    assert wrap_boxes.len() == 2u64
+    let test_east = GeoPoint { lat: -18.1416, lng: -179.9 }
+    let covered_east = false
+    for b in wrap_boxes.view_of() {
+        if point_in_geo_box(test_east, b) {
+            covered_east = true
+        }
+    }
+    assert covered_east
+
+    // Antimeridian-wrapping GeoBox direct check (min_lng > max_lng)
+    let raw_wrap = GeoBox { min_lat: -20.0, max_lat: -16.0, min_lng: 178.0, max_lng: -178.0 }
+    assert point_in_geo_box(GeoPoint { lat: -18.0, lng: 179.0 }, raw_wrap)
+    assert point_in_geo_box(GeoPoint { lat: -18.0, lng: -179.5 }, raw_wrap)
+    assert !point_in_geo_box(GeoPoint { lat: -18.0, lng: 0.0 }, raw_wrap)
+
+    // 4. Hilbert covering must contain encoded center point and nearby point
+    let sf_boxes = bounding_boxes_for_near(sf, 5000.0)?
+    let ranges = cover_boxes_hilbert(sf_boxes.view_of(), 16u64)
+    assert ranges.len() >= 1u64 && ranges.len() <= 16u64
+
+    let sf_nearby = GeoPoint { lat: 37.7849, lng: -122.4094 }
+    let h_sf = hilbert64_encode(sf.lat, sf.lng)?
+    let h_near = hilbert64_encode(sf_nearby.lat, sf_nearby.lng)?
+    let found_sf = false
+    let found_near = false
+    for r in ranges.view_of() {
+        if h_sf >= r.start && h_sf <= r.end { found_sf = true }
+        if h_near >= r.start && h_near <= r.end { found_near = true }
+    }
+    assert found_sf
+    assert found_near
+
+    // 5. extract_geo_point validation
+    let fields: Vec<zdb_core.model.value.Field> = Vec.new()
+    fields.push(zdb_core.model.value.Field { key: "lat", value: .Float64(37.7749) })
+    fields.push(zdb_core.model.value.Field { key: "lng", value: .Int64(-122) })
+    assert extract_geo_point(.Object(move fields)) is .Some(_)
+
+    let bad_fields: Vec<zdb_core.model.value.Field> = Vec.new()
+    bad_fields.push(zdb_core.model.value.Field { key: "lat", value: .Float64(95.0) })
+    bad_fields.push(zdb_core.model.value.Field { key: "lng", value: .Float64(0.0) })
+    assert extract_geo_point(.Object(move bad_fields)) is .None
+}

@@ -1,0 +1,1170 @@
+namespace zdb_wasm
+
+extern service WasmRt {
+    fn blood_alloc(bytes: u32, align: u32) -> u32 = "blood_alloc"
+    fn blood_free(ptr: u32, bytes: u32) = "blood_free"
+}
+
+@derive(Copy, Eq, Show)
+pub enum WasmOpError {
+    InvalidPath,
+    InvalidEncoding,
+    InvalidUtf8,
+    UnexpectedEof,
+    InternalError,
+}
+
+pub fn WasmOpError.to_error_code(e: WasmOpError) -> zdb_core.model.record.ErrorCode {
+    match e {
+        .InvalidPath => .InvalidPath,
+        .InvalidEncoding | .InvalidUtf8 | .UnexpectedEof => .InvalidArgument,
+        .InternalError => .InternalError,
+    }
+}
+
+priv fn from_wire_err(e: zdb_core.codec.wire_codec.WireError) -> WasmOpError {
+    match e {
+        .InvalidPath => .InvalidPath,
+        .InvalidUtf8 => .InvalidUtf8,
+        .UnexpectedEof => .UnexpectedEof,
+        _ => .InvalidEncoding,
+    }
+}
+
+priv fn read_input_bytes(in_ptr: u32, in_len: u32) -> Option<Vec<u8>> needs { std.Unsafe } {
+    if in_len == 0u32 {
+        return .Some(Vec.new())
+    }
+    if in_ptr == 0u32 {
+        return .None
+    }
+    let p = std.ffi.Ptr.from_raw<u8>(in_ptr.to_u64())
+    let n = in_len.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(p.read_at(i))
+        i = i + 1u64
+    }
+    .Some(move out)
+}
+
+priv fn pack_result(status: zdb_core.model.record.ErrorCode, payload: [u8]) -> u64 needs { std.Unsafe, WasmRt } {
+    let encoded = zdb_core.codec.ffi_codec.encode_ffi_result(status, payload)
+    if encoded.len() > std.u32.MAX.to_u64() {
+        return 0u64
+    }
+    let total_len = encoded.len().to_u32()
+    let out_ptr = WasmRt.blood_alloc(total_len, 16u32)
+    if out_ptr == 0u32 {
+        return 0u64
+    }
+    let mp = std.ffi.MutPtr.from_raw<u8>(out_ptr.to_u64())
+    let i: u64 = 0u64
+    let n = encoded.len()
+    while i < n {
+        mp.write_at(i, encoded[i])
+        i = i + 1u64
+    }
+    zdb_core.codec.ffi_codec.pack_wasm_result(out_ptr, total_len)
+}
+
+priv fn pack_error(status: zdb_core.model.record.ErrorCode, msg: str) -> u64 needs { std.Unsafe, WasmRt } {
+    pack_result(status, msg)
+}
+
+@export("zdb_wasm_alloc")
+pub fn zdb_wasm_alloc(len: u32) -> u32 {
+    if len == 0u32 {
+        return 0u32
+    }
+    provide { WasmRt } {
+        WasmRt.blood_alloc(len, 16u32)
+    }
+}
+
+@export("zdb_wasm_free")
+pub fn zdb_wasm_free(ptr: u32, len: u32) {
+    if ptr == 0u32 || len == 0u32 {
+        return
+    }
+    provide { WasmRt } {
+        WasmRt.blood_free(ptr, len)
+    }
+}
+
+@export("zdb_wasm_version")
+pub fn zdb_wasm_version() -> u32 {
+    1u32
+}
+
+// --- Plain Blood Implementations ---
+
+pub fn value_compare_bytes(input: [u8]) -> Vec<u8> fails { WasmOpError } {
+    let pos: u64 = 0u64
+    let a = try {
+        zdb_core.codec.wire_codec.decode_value(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+    let b = try {
+        zdb_core.codec.wire_codec.decode_value(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+    let ord = zdb_core.model.value.Value.compare(a, b)
+    let cmp_i32: i32 = match ord {
+        .Less => -1i32,
+        .Equal => 0i32,
+        .Greater => 1i32,
+    }
+    let out: Vec<u8> = Vec.with_capacity(4u64)
+    zdb_core.codec.wire_codec.write_u32_le(mut out, std.i32.cast_unsigned(cmp_i32))
+    out
+}
+
+pub fn bucket_fnv1a_bytes(input: [u8]) -> Vec<u8> fails { WasmOpError } {
+    let pos: u64 = 0u64
+    let num_buckets = try {
+        zdb_core.codec.wire_codec.read_u32_le(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+    let id_bytes = try {
+        zdb_core.codec.wire_codec.read_bytes_slice(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+    let h = zdb_core.model.path.fnv1a64(id_bytes)
+    let b = zdb_core.model.path.bucket(id_bytes, num_buckets)
+    let out: Vec<u8> = Vec.with_capacity(12u64)
+    zdb_core.codec.wire_codec.write_u64_le(mut out, h)
+    zdb_core.codec.wire_codec.write_u32_le(mut out, b)
+    out
+}
+
+priv fn read_u16_le_w(input: [u8], mut pos: u64) -> u16 fails { WasmOpError } {
+    try {
+        zdb_core.codec.wire_codec.read_u16_le(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+priv fn read_u32_le_w(input: [u8], mut pos: u64) -> u32 fails { WasmOpError } {
+    try {
+        zdb_core.codec.wire_codec.read_u32_le(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+priv fn read_u64_le_w(input: [u8], mut pos: u64) -> u64 fails { WasmOpError } {
+    try {
+        zdb_core.codec.wire_codec.read_u64_le(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+priv fn read_bytes_slice_w(input: [u8], mut pos: u64) -> [u8] from { input } fails { WasmOpError } {
+    try {
+        zdb_core.codec.wire_codec.read_bytes_slice(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+priv fn read_str_w(input: [u8], mut pos: u64) -> str fails { WasmOpError } {
+    try {
+        zdb_core.codec.wire_codec.read_str(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+priv fn decode_value_w(input: [u8], mut pos: u64) -> zdb_core.model.value.Value fails { WasmOpError } {
+    try {
+        zdb_core.codec.wire_codec.decode_value(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+priv fn check_count_w(input: [u8], pos: u64, count: u32, min_elem_bytes: u64) fails { WasmOpError } {
+    try {
+        zdb_core.codec.wire_codec.check_decode_count(input, pos, count, min_elem_bytes)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+pub fn eval_query_bytes(input: [u8]) -> Vec<u8> fails { WasmOpError } {
+    let pos: u64 = 0u64
+    let raw_col = read_bytes_slice_w(input, mut pos)?
+    let collection_path = try {
+        zdb_core.model.path.Path.parse_bytes(raw_col)?
+    } catch {
+        zdb_core.model.path.PathError.InvalidPath => fail WasmOpError.InvalidPath
+    }
+
+    if pos + 2u64 > input.len() {
+        fail WasmOpError.UnexpectedEof
+    }
+    let shallow = input[pos] != 0u8
+    pos = pos + 1u64
+    let has_depth = input[pos] != 0u8
+    pos = pos + 1u64
+    let depth: Option<u16> = if has_depth { .Some(read_u16_le_w(input, mut pos)?) } else { .None }
+
+    if pos + 2u64 > input.len() {
+        fail WasmOpError.UnexpectedEof
+    }
+    let count_only = input[pos] != 0u8
+    pos = pos + 1u64
+    let has_limit = input[pos] != 0u8
+    pos = pos + 1u64
+    let limit: Option<u32> = if has_limit { .Some(read_u32_le_w(input, mut pos)?) } else { .None }
+
+    // Filters
+    let filter_count = read_u32_le_w(input, mut pos)?
+    check_count_w(input, pos, filter_count, 6u64)?
+    let filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(filter_count.to_u64())
+    let fi: u32 = 0u32
+    while fi < filter_count {
+        let field = read_str_w(input, mut pos)?
+        if pos >= input.len() {
+            fail WasmOpError.UnexpectedEof
+        }
+        let op = match zdb_core.codec.wire_codec.FilterOp.from_u8(input[pos]) {
+            .Some(o) => o,
+            .None => fail WasmOpError.InvalidEncoding,
+        }
+        pos = pos + 1u64
+        let val = decode_value_w(input, mut pos)?
+        match op {
+            .StartsWith => {
+                match val {
+                    .String(s) => {
+                        try {
+                            std.bytes.validate_utf8(s)?
+                        } catch {
+                            std.Malformed { .. } => fail WasmOpError.InvalidEncoding
+                        }
+                    }
+                    _ => fail WasmOpError.InvalidEncoding,
+                }
+            }
+            .Exists => {
+                if !(val is .Boolean(_)) {
+                    fail WasmOpError.InvalidEncoding
+                }
+            }
+            .ArrayContainsAny | .NotIn => {
+                match val {
+                    .Array(items) => {
+                        if items.len() > 32u64 {
+                            fail WasmOpError.InvalidEncoding
+                        }
+                    }
+                    _ => fail WasmOpError.InvalidEncoding,
+                }
+            }
+            _ => {}
+        }
+        filters.push(zdb_core.codec.wire_codec.QueryFilter {
+            field: move field,
+            op: op,
+            value: move val,
+        })
+        fi = fi + 1u32
+    }
+
+    // Order by
+    let order_count = read_u32_le_w(input, mut pos)?
+    check_count_w(input, pos, order_count, 5u64)?
+    let order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.with_capacity(order_count.to_u64())
+    let oi: u32 = 0u32
+    while oi < order_count {
+        let field = read_str_w(input, mut pos)?
+        if pos >= input.len() {
+            fail WasmOpError.UnexpectedEof
+        }
+        let dir = match zdb_core.model.schema.SortDirection.from_u8(input[pos]) {
+            .Some(d) => d,
+            .None => fail WasmOpError.InvalidEncoding,
+        }
+        pos = pos + 1u64
+        order_by.push(zdb_core.codec.wire_codec.QueryOrderBy {
+            field: move field,
+            direction: dir,
+        })
+        oi = oi + 1u32
+    }
+
+    // Projection
+    let proj_count = read_u32_le_w(input, mut pos)?
+    check_count_w(input, pos, proj_count, 4u64)?
+    let projection: Vec<str> = Vec.with_capacity(proj_count.to_u64())
+    let pi: u32 = 0u32
+    while pi < proj_count {
+        projection.push(read_str_w(input, mut pos)?)
+        pi = pi + 1u32
+    }
+
+    // Records batch
+    let records = try {
+        zdb_core.codec.ffi_codec.decode_record_batch(input[pos..input.len()])?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+
+    let matched: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new()
+    for rec in move records {
+        if rec.deleted {
+            continue
+        }
+        if !rec.path.has_prefix(collection_path) || rec.path.eql(collection_path) {
+            continue
+        }
+        if !zdb_core.query.executor.matches_shallow_and_depth(collection_path, rec.path, shallow, depth) {
+            continue
+        }
+        if !zdb_core.query.executor.matches_all_filters_for_path(rec.payload, rec.path, filters.view_of(), .None, []) {
+            continue
+        }
+        matched.push(move rec)
+    }
+
+    let total_count = matched.len().to_u32()
+    if count_only {
+        let out_buf: Vec<u8> = Vec.with_capacity(8u64)
+        zdb_core.codec.wire_codec.write_u32_le(mut out_buf, total_count)
+        zdb_core.codec.wire_codec.write_u32_le(mut out_buf, 0u32)
+        return out_buf
+    }
+
+    if matched.len() > 1u64 {
+        matched.sort_by { (a: zdb_core.model.record.RecordEnvelope, b: zdb_core.model.record.RecordEnvelope) -> Ordering =>
+            zdb_core.query.executor.compare_records_by_order(a, b, order_by.view_of())
+        }
+    }
+
+    if limit is .Some(lim) {
+        if matched.len() > lim.to_u64() {
+            matched.truncate(lim.to_u64())
+        }
+    }
+
+    if projection.len() > 0u64 {
+        let ri: u64 = 0u64
+        while ri < matched.len() {
+            let projected = try {
+                zdb_core.query.projection.project_payload(matched[ri].payload, projection.view_of())?
+            } catch {
+                _ => fail WasmOpError.InvalidEncoding
+            }
+            matched[ri].payload = move projected
+            ri = ri + 1u64
+        }
+    }
+
+    let batch_bytes = zdb_core.codec.ffi_codec.encode_record_batch(matched.view_of())
+    let out_buf: Vec<u8> = Vec.with_capacity(4u64 + batch_bytes.len())
+    zdb_core.codec.wire_codec.write_u32_le(mut out_buf, matched.len().to_u32())
+    out_buf.push_bytes(batch_bytes.view_of())
+    out_buf
+}
+
+// --- Overlay Mutation Semantics (matching PartitionEngine & wasm32.zig 100%) ---
+
+priv fn split_slash_once(s: str) -> (str, Option<str>) {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == '/' {
+            let head = s[0u64..i].clone()
+            let tail = s[(i + 1u64)..n].clone()
+            return (move head, .Some(move tail))
+        }
+        i = i + 1u64
+    }
+    (s.clone(), .None)
+}
+
+priv fn replace_field_in_object(
+    fields: [zdb_core.model.value.Field],
+    key: str,
+    new_val: zdb_core.model.value.Value,
+) -> zdb_core.model.value.Value {
+    let out: Vec<zdb_core.model.value.Field> = Vec.with_capacity(fields.len() + 1u64)
+    let inserted = false
+    for f in fields {
+        let ord = std.bytes.cmp(f.key, key)
+        if ord == .Greater && !inserted {
+            if !(new_val is .Absent) {
+                out.push(zdb_core.model.value.Field {
+                    key: key.clone(),
+                    value: new_val.clone(),
+                })
+            }
+            inserted = true
+        }
+        if ord == .Equal {
+            inserted = true
+            if !(new_val is .Absent) {
+                out.push(zdb_core.model.value.Field {
+                    key: key.clone(),
+                    value: new_val.clone(),
+                })
+            }
+        } else {
+            out.push(zdb_core.model.value.Field {
+                key: f.key.clone(),
+                value: f.value.clone(),
+            })
+        }
+    }
+    if !inserted && !(new_val is .Absent) {
+        out.push(zdb_core.model.value.Field {
+            key: key.clone(),
+            value: new_val.clone(),
+        })
+    }
+    .Object(move out)
+}
+
+priv fn overlay_set_subpath(
+    root: zdb_core.model.value.Value,
+    subpath: str,
+    new_val: zdb_core.model.value.Value,
+) -> zdb_core.model.value.Value fails { zdb_core.model.record.ErrorCode } {
+    if subpath.len() == 0u64 {
+        return new_val.clone()
+    }
+    let root_fields = match root {
+        .Object(fs) => fs,
+        _ => fail zdb_core.model.record.ErrorCode.TypeMismatch,
+    }
+    let (head, tail_opt) = split_slash_once(subpath)
+    match tail_opt {
+        .None => replace_field_in_object(root_fields.view_of(), head, new_val),
+        .Some(tail) => {
+            if tail.len() == 0u64 {
+                return replace_field_in_object(root_fields.view_of(), head, new_val)
+            }
+            let existing_child = root.get_field(head)
+            let child_base: zdb_core.model.value.Value = match existing_child {
+                .Absent => .Object(Vec.new()),
+                .Object(_) => existing_child,
+                _ => fail zdb_core.model.record.ErrorCode.TypeMismatch,
+            }
+            let updated_child = overlay_set_subpath(child_base, tail, new_val)?
+            replace_field_in_object(root_fields.view_of(), head, updated_child)
+        }
+    }
+}
+
+priv fn overlay_patch_subpath(
+    root: zdb_core.model.value.Value,
+    subpath: str,
+    patch_fields: [zdb_core.model.value.Field],
+) -> zdb_core.model.value.Value fails { zdb_core.model.record.ErrorCode } {
+    if subpath.len() == 0u64 {
+        if !(root is .Object(_)) {
+            fail zdb_core.model.record.ErrorCode.TypeMismatch
+        }
+        let cur = root.clone()
+        for pf in patch_fields {
+            let cur_fields = match cur {
+                .Object(fs) => fs,
+                _ => fail zdb_core.model.record.ErrorCode.TypeMismatch,
+            }
+            cur = replace_field_in_object(cur_fields.view_of(), pf.key, pf.value)
+        }
+        return cur
+    }
+    if !(root is .Object(_)) {
+        fail zdb_core.model.record.ErrorCode.TypeMismatch
+    }
+    let (head, tail_opt) = split_slash_once(subpath)
+    let tail = tail_opt ?? ""
+    let child = root.get_field(head)
+    if child is .Absent {
+        fail zdb_core.model.record.ErrorCode.NotFound
+    }
+    if !(child is .Object(_)) {
+        fail zdb_core.model.record.ErrorCode.TypeMismatch
+    }
+    let updated_child = overlay_patch_subpath(child, tail, patch_fields)?
+    let root_fields = match root {
+        .Object(fs) => fs,
+        _ => fail zdb_core.model.record.ErrorCode.TypeMismatch,
+    }
+    replace_field_in_object(root_fields.view_of(), head, updated_child)
+}
+
+priv fn overlay_increment_subpath(
+    root: zdb_core.model.value.Value,
+    subpath: str,
+    delta: zdb_core.model.value.Value,
+) -> zdb_core.model.value.Value fails { zdb_core.model.record.ErrorCode } {
+    let root_fields = match root {
+        .Object(fs) => fs,
+        _ => fail zdb_core.model.record.ErrorCode.TypeMismatch,
+    }
+    let (head, tail_opt) = split_slash_once(subpath)
+    let tail = tail_opt ?? ""
+    if tail.len() == 0u64 {
+        let cur = root.get_field(head)
+        let next_val: zdb_core.model.value.Value = match (cur, delta) {
+            (.Absent, .Int64(d)) => .Int64(d),
+            (.Absent, .Float64(d)) => .Float64(d),
+            (.Int64(ci), .Int64(di)) => {
+                if di > 0i64 && ci > std.i64.MAX - di {
+                    fail zdb_core.model.record.ErrorCode.NumericOverflow
+                }
+                if di < 0i64 && ci < std.i64.MIN - di {
+                    fail zdb_core.model.record.ErrorCode.NumericOverflow
+                }
+                .Int64(ci + di)
+            }
+            (.Int64(ci), .Float64(df)) => .Float64(ci.to_f64() + df),
+            (.Float64(cf), .Int64(di)) => .Float64(cf + di.to_f64()),
+            (.Float64(cf), .Float64(df)) => .Float64(cf + df),
+            _ => fail zdb_core.model.record.ErrorCode.TypeMismatch,
+        }
+        return replace_field_in_object(root_fields.view_of(), head, next_val)
+    }
+    let existing_child = root.get_field(head)
+    let child_base: zdb_core.model.value.Value = match existing_child {
+        .Absent => .Object(Vec.new()),
+        .Object(_) => existing_child,
+        _ => fail zdb_core.model.record.ErrorCode.TypeMismatch,
+    }
+    let updated_child = overlay_increment_subpath(child_base, tail, delta)?
+    replace_field_in_object(root_fields.view_of(), head, updated_child)
+}
+
+priv fn apply_overlay_mutation(
+    mut rec_map: Map<str, zdb_core.model.record.RecordEnvelope>,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    op: zdb_core.model.mutation.MutationOp,
+    path: zdb_core.model.path.Path,
+    record_generation: Option<u64>,
+    payload: zdb_core.model.value.Value,
+    cas_expected_rev: u64,
+    cas_expected_gen: u64,
+) -> zdb_core.model.record.ErrorCode {
+    if op == .Tx {
+        return .InvalidArgument
+    }
+    let res_b: Result<zdb_core.model.path.ResolvedBoundary, zdb_core.model.path.BoundaryError> = try {
+        boundaries.resolve(path)?
+    }
+    let resolved = match res_b {
+        .Ok(r) => r,
+        .Err(_) => return .InvalidPath,
+    }
+
+    let existing_opt = rec_map.get_cloned_str(resolved.boundary_path.bytes)
+    let is_boundary = resolved.subpath.len() == 0u64
+
+    if op != .CompareAndSet {
+        if record_generation is .Some(expected_gen) {
+            if expected_gen == 0u64 {
+                if existing_opt is .Some(ex) {
+                    if !ex.deleted {
+                        return .GenerationMismatch
+                    }
+                }
+            } else {
+                let ex = match existing_opt {
+                    .Some(e) => e,
+                    .None => return .GenerationMismatch,
+                }
+                if ex.deleted {
+                    return if ex.generation == expected_gen { .RecordDeleted } else { .GenerationMismatch }
+                }
+                if ex.generation != expected_gen {
+                    return .GenerationMismatch
+                }
+            }
+        }
+    }
+
+    let prev_live = match existing_opt {
+        .Some(ex) => !ex.deleted,
+        .None => false,
+    }
+    let prev_payload: zdb_core.model.value.Value = match existing_opt {
+        .Some(ex) => if !ex.deleted { ex.payload.clone() } else { .Object(Vec.new()) },
+        .None => .Object(Vec.new()),
+    }
+
+    let new_payload: zdb_core.model.value.Value = .Object(Vec.new())
+    let new_gen: u64 = 1u64
+    let new_deleted = false
+
+    match op {
+        .Tx => return .InvalidArgument,
+        .Set => {
+            if is_boundary {
+                let fields = match payload {
+                    .Object(fs) => fs,
+                    _ => return .TypeMismatch,
+                }
+                let built: Option<zdb_core.model.value.Value> = try {
+                    zdb_core.model.value.build_canonical_object(fields.view_of())?
+                }
+                new_payload = match move built {
+                    .Some(v) => v,
+                    .None => return .InvalidArgument,
+                }
+            } else {
+                if !(payload is .Absent) {
+                    let v_opt: Option<()> = try { payload.validate()? }
+                    if v_opt is .None {
+                        return .InvalidArgument
+                    }
+                }
+                let sub_res: Result<zdb_core.model.value.Value, zdb_core.model.record.ErrorCode> = try {
+                    overlay_set_subpath(prev_payload, resolved.subpath, payload)?
+                }
+                new_payload = match sub_res {
+                    .Ok(v) => v,
+                    .Err(code) => return code,
+                }
+            }
+            new_gen = match existing_opt {
+                .Some(ex) => if ex.deleted { ex.generation + 1u64 } else { ex.generation },
+                .None => 1u64,
+            }
+        }
+        .Patch => {
+            let patch_fields = match payload {
+                .Object(fs) => fs,
+                _ => return .TypeMismatch,
+            }
+            if !prev_live {
+                if existing_opt is .Some(ex) {
+                    if ex.deleted {
+                        return .RecordDeleted
+                    }
+                }
+                return .NotFound
+            }
+            for f in patch_fields.view_of() {
+                if !(f.value is .Absent) {
+                    let v_opt: Option<()> = try { f.value.validate()? }
+                    if v_opt is .None {
+                        return .InvalidArgument
+                    }
+                }
+            }
+            let patch_res: Result<zdb_core.model.value.Value, zdb_core.model.record.ErrorCode> = try {
+                overlay_patch_subpath(prev_payload, resolved.subpath, patch_fields.view_of())?
+            }
+            new_payload = match patch_res {
+                .Ok(v) => v,
+                .Err(code) => return code,
+            }
+            new_gen = match existing_opt {
+                .Some(ex) => ex.generation,
+                .None => 1u64,
+            }
+        }
+        .Increment => {
+            if is_boundary {
+                return .TypeMismatch
+            }
+            if !(payload is .Int64(_)) && !(payload is .Float64(_)) {
+                return .TypeMismatch
+            }
+            let inc_res: Result<zdb_core.model.value.Value, zdb_core.model.record.ErrorCode> = try {
+                overlay_increment_subpath(prev_payload, resolved.subpath, payload)?
+            }
+            new_payload = match inc_res {
+                .Ok(v) => v,
+                .Err(code) => return code,
+            }
+            new_gen = match existing_opt {
+                .Some(ex) => if ex.deleted { ex.generation + 1u64 } else { ex.generation },
+                .None => 1u64,
+            }
+        }
+        .CompareAndSet => {
+            let (cur_rev, cur_gen) = match existing_opt {
+                .Some(ex) => (ex.revision, ex.generation),
+                .None => (0u64, 0u64),
+            }
+            if cur_rev != cas_expected_rev || cur_gen != cas_expected_gen {
+                return .CasConflict
+            }
+            if existing_opt is .Some(ex) {
+                if ex.deleted {
+                    return .CasConflict
+                }
+            }
+            if is_boundary {
+                let fields = match payload {
+                    .Object(fs) => fs,
+                    _ => return .TypeMismatch,
+                }
+                let built: Option<zdb_core.model.value.Value> = try {
+                    zdb_core.model.value.build_canonical_object(fields.view_of())?
+                }
+                new_payload = match move built {
+                    .Some(v) => v,
+                    .None => return .InvalidArgument,
+                }
+            } else {
+                if !(payload is .Absent) {
+                    let v_opt: Option<()> = try { payload.validate()? }
+                    if v_opt is .None {
+                        return .InvalidArgument
+                    }
+                }
+                let cas_sub_res: Result<zdb_core.model.value.Value, zdb_core.model.record.ErrorCode> = try {
+                    overlay_set_subpath(prev_payload, resolved.subpath, payload)?
+                }
+                new_payload = match cas_sub_res {
+                    .Ok(v) => v,
+                    .Err(code) => return code,
+                }
+            }
+            new_gen = match existing_opt {
+                .Some(ex) => ex.generation,
+                .None => 1u64,
+            }
+        }
+        .Delete => {
+            if is_boundary {
+                new_payload = .Object(Vec.new())
+                new_deleted = true
+                new_gen = match existing_opt {
+                    .Some(ex) => ex.generation,
+                    .None => 0u64,
+                }
+            } else {
+                if !prev_live {
+                    if existing_opt is .Some(ex) {
+                        if ex.deleted {
+                            return .RecordDeleted
+                        }
+                    }
+                    return .NotFound
+                }
+                let del_sub_res: Result<zdb_core.model.value.Value, zdb_core.model.record.ErrorCode> = try {
+                    overlay_set_subpath(prev_payload, resolved.subpath, .Absent)?
+                }
+                new_payload = match del_sub_res {
+                    .Ok(v) => v,
+                    .Err(code) => return code,
+                }
+                new_gen = match existing_opt {
+                    .Some(ex) => ex.generation,
+                    .None => 1u64,
+                }
+            }
+        }
+    }
+
+    let new_rev: u64 = match existing_opt {
+        .Some(ex) => ex.revision + 1u64,
+        .None => 1u64,
+    }
+    let key_s = resolved.boundary_path.bytes.clone()
+    let new_rec = zdb_core.model.record.RecordEnvelope {
+        partition_id: move resolved.partition_id,
+        path: move resolved.boundary_path,
+        revision: new_rev,
+        generation: new_gen,
+        deleted: new_deleted,
+        payload: move new_payload,
+    }
+    rec_map.insert(move key_s, move new_rec)
+    .Ok
+}
+
+pub fn reconcile_overlay_bytes(input: [u8]) -> Vec<u8> fails { WasmOpError } {
+    let pos: u64 = 0u64
+
+    // Decode base records
+    let rec_count = read_u32_le_w(input, mut pos)?
+    check_count_w(input, pos, rec_count, 26u64)?
+    let rec_map: Map<str, zdb_core.model.record.RecordEnvelope> = Map.new()
+
+    let ri: u32 = 0u32
+    while ri < rec_count {
+        let pid = read_str_w(input, mut pos)?
+        let raw_path = read_bytes_slice_w(input, mut pos)?
+        let path = try {
+            zdb_core.model.path.Path.parse_bytes(raw_path)?
+        } catch {
+            zdb_core.model.path.PathError.InvalidPath => fail WasmOpError.InvalidPath
+        }
+        let rev = read_u64_le_w(input, mut pos)?
+        let gen = read_u64_le_w(input, mut pos)?
+        if pos >= input.len() {
+            fail WasmOpError.UnexpectedEof
+        }
+        let deleted = match input[pos] {
+            0u8 => false,
+            1u8 => true,
+            _ => fail WasmOpError.InvalidEncoding,
+        }
+        pos = pos + 1u64
+        let payload = decode_value_w(input, mut pos)?
+        let k = path.bytes.clone()
+        rec_map.insert(move k, zdb_core.model.record.RecordEnvelope {
+            partition_id: move pid,
+            path: move path,
+            revision: rev,
+            generation: gen,
+            deleted: deleted,
+            payload: move payload,
+        })
+        ri = ri + 1u32
+    }
+
+    // Boundary registry: always start with init_auto
+    let rule_count = read_u32_le_w(input, mut pos)?
+    check_count_w(input, pos, rule_count, 10u64)?
+    let boundaries = zdb_core.model.path.BoundaryRegistry.init_auto()
+
+    let rli: u32 = 0u32
+    while rli < rule_count {
+        let pat = read_str_w(input, mut pos)?
+        let psrc = read_str_w(input, mut pos)?
+        if pos + 2u64 > input.len() {
+            fail WasmOpError.UnexpectedEof
+        }
+        let is_lit = input[pos] != 0u8
+        pos = pos + 1u64
+        let has_b = input[pos] != 0u8
+        pos = pos + 1u64
+        let bvar: Option<str> = .None
+        let bcnt: u32 = 0u32
+        if has_b {
+            bvar = .Some(read_str_w(input, mut pos)?)
+            bcnt = read_u32_le_w(input, mut pos)?
+        }
+        try {
+            boundaries.add_rule(pat, psrc, is_lit, bvar, bcnt)?
+        } catch {
+            _ => fail WasmOpError.InvalidEncoding
+        }
+        rli = rli + 1u32
+    }
+
+    // Apply outbox mutations in order
+    let outbox_count = read_u32_le_w(input, mut pos)?
+    check_count_w(input, pos, outbox_count, 39u64)?
+    let op_statuses: Vec<u16> = Vec.with_capacity(outbox_count.to_u64())
+
+    let oi: u32 = 0u32
+    while oi < outbox_count {
+        let _client_id = read_bytes_slice_w(input, mut pos)?
+        let _mutation_id = read_bytes_slice_w(input, mut pos)?
+        let _base_rev = read_u64_le_w(input, mut pos)?
+        if pos >= input.len() {
+            fail WasmOpError.UnexpectedEof
+        }
+        let has_gen = input[pos] != 0u8
+        pos = pos + 1u64
+        let rec_gen: Option<u64> = if has_gen { .Some(read_u64_le_w(input, mut pos)?) } else { .None }
+        if pos >= input.len() {
+            fail WasmOpError.UnexpectedEof
+        }
+        let op = match zdb_core.model.mutation.MutationOp.from_u8(input[pos]) {
+            .Some(o) => o,
+            .None => fail WasmOpError.InvalidEncoding,
+        }
+        pos = pos + 1u64
+        let raw_path = read_bytes_slice_w(input, mut pos)?
+        let path_opt: Option<zdb_core.model.path.Path> = try {
+            .Some(zdb_core.model.path.Path.parse_bytes(raw_path)?)
+        } catch {
+            zdb_core.model.path.PathError.InvalidPath => .None
+        }
+        match move path_opt {
+            .None => {
+                let _tmp_val = decode_value_w(input, mut pos)?
+                let _cas_rev = read_u64_le_w(input, mut pos)?
+                let _cas_gen = read_u64_le_w(input, mut pos)?
+                op_statuses.push(zdb_core.model.record.ErrorCode.InvalidPath.to_u16())
+            }
+            .Some(path) => {
+                let payload = decode_value_w(input, mut pos)?
+                let cas_rev = read_u64_le_w(input, mut pos)?
+                let cas_gen = read_u64_le_w(input, mut pos)?
+                let code = apply_overlay_mutation(
+                    mut rec_map,
+                    boundaries,
+                    op,
+                    path,
+                    rec_gen,
+                    payload,
+                    cas_rev,
+                    cas_gen,
+                )
+                op_statuses.push(code.to_u16())
+            }
+        }
+        oi = oi + 1u32
+    }
+
+    // Sort reconciled records deterministically by path ASC
+    let out_recs: Vec<zdb_core.model.record.RecordEnvelope> = Vec.with_capacity(rec_map.len())
+    for rp in rec_map.values_view() {
+        out_recs.push(rp.clone())
+    }
+    if out_recs.len() > 1u64 {
+        out_recs.sort_by { (a: zdb_core.model.record.RecordEnvelope, b: zdb_core.model.record.RecordEnvelope) -> Ordering =>
+            std.bytes.cmp(a.path.bytes, b.path.bytes)
+        }
+    }
+
+    let batch_bytes = zdb_core.codec.ffi_codec.encode_record_batch(out_recs.view_of())
+    let out_buf: Vec<u8> = Vec.with_capacity(batch_bytes.len() + 4u64 + op_statuses.len() * 2u64)
+    out_buf.push_bytes(batch_bytes.view_of())
+    zdb_core.codec.wire_codec.write_u32_le(mut out_buf, outbox_count)
+    for st in op_statuses {
+        zdb_core.codec.wire_codec.write_u16_le(mut out_buf, st)
+    }
+    out_buf
+}
+
+pub fn encode_storage_key_bytes(input: [u8]) -> Vec<u8> fails { WasmOpError } {
+    if input.len() == 0u64 {
+        fail WasmOpError.UnexpectedEof
+    }
+    let pos: u64 = 0u64
+    let mode = input[pos]
+    pos = pos + 1u64
+
+    match mode {
+        0u8 => {
+            if pos >= input.len() {
+                fail WasmOpError.UnexpectedEof
+            }
+            let dir = match zdb_core.model.schema.SortDirection.from_u8(input[pos]) {
+                .Some(d) => d,
+                .None => fail WasmOpError.InvalidEncoding,
+            }
+            pos = pos + 1u64
+            let val = decode_value_w(input, mut pos)?
+            try {
+                zdb_core.codec.storage_codec.encode_key_value_alloc(val, dir)?
+            } catch {
+                _ => fail WasmOpError.InvalidEncoding
+            }
+        }
+        1u8 => {
+            let pid = read_str_w(input, mut pos)?
+            let raw_path = read_bytes_slice_w(input, mut pos)?
+            let p = try {
+                zdb_core.model.path.Path.parse_bytes(raw_path)?
+            } catch {
+                zdb_core.model.path.PathError.InvalidPath => fail WasmOpError.InvalidPath
+            }
+            zdb_core.codec.storage_codec.encode_record_key(pid, p)
+        }
+        2u8 => {
+            let pid = read_str_w(input, mut pos)?
+            let idx_id = read_u32_le_w(input, mut pos)?
+            let comp_count = read_u32_le_w(input, mut pos)?
+            check_count_w(input, pos, comp_count, 2u64)?
+            let comps: Vec<zdb_core.codec.storage_codec.IndexKeyComponent> = Vec.with_capacity(comp_count.to_u64())
+            let ci: u32 = 0u32
+            while ci < comp_count {
+                if pos >= input.len() {
+                    fail WasmOpError.UnexpectedEof
+                }
+                let dir = match zdb_core.model.schema.SortDirection.from_u8(input[pos]) {
+                    .Some(d) => d,
+                    .None => fail WasmOpError.InvalidEncoding,
+                }
+                pos = pos + 1u64
+                let val = decode_value_w(input, mut pos)?
+                comps.push(zdb_core.codec.storage_codec.IndexKeyComponent {
+                    value: move val,
+                    direction: dir,
+                })
+                ci = ci + 1u32
+            }
+            let raw_path = read_bytes_slice_w(input, mut pos)?
+            let p = try {
+                zdb_core.model.path.Path.parse_bytes(raw_path)?
+            } catch {
+                zdb_core.model.path.PathError.InvalidPath => fail WasmOpError.InvalidPath
+            }
+            try {
+                zdb_core.codec.storage_codec.encode_index_key(pid, idx_id, comps.view_of(), p)?
+            } catch {
+                _ => fail WasmOpError.InvalidEncoding
+            }
+        }
+        _ => fail WasmOpError.InvalidEncoding,
+    }
+}
+
+// --- WASM Export Entrypoints ---
+
+@export("zdb_wasm_value_compare")
+pub fn zdb_wasm_value_compare(in_ptr: u32, in_len: u32) -> u64 {
+    provide { std.Unsafe, WasmRt } {
+        let input = match read_input_bytes(in_ptr, in_len) {
+            .Some(v) => v,
+            .None => return pack_error(.InvalidArgument, "null input"),
+        }
+        let r: Result<Vec<u8>, WasmOpError> = try { value_compare_bytes(input.view_of())? }
+        match r {
+            .Ok(out) => pack_result(.Ok, out.view_of()),
+            .Err(e) => pack_error(e.to_error_code(), "value_compare failed"),
+        }
+    }
+}
+
+@export("zdb_wasm_bucket_fnv1a")
+pub fn zdb_wasm_bucket_fnv1a(in_ptr: u32, in_len: u32) -> u64 {
+    provide { std.Unsafe, WasmRt } {
+        let input = match read_input_bytes(in_ptr, in_len) {
+            .Some(v) => v,
+            .None => return pack_error(.InvalidArgument, "null input"),
+        }
+        let r: Result<Vec<u8>, WasmOpError> = try { bucket_fnv1a_bytes(input.view_of())? }
+        match r {
+            .Ok(out) => pack_result(.Ok, out.view_of()),
+            .Err(e) => pack_error(e.to_error_code(), "bucket_fnv1a failed"),
+        }
+    }
+}
+
+@export("zdb_wasm_eval_query")
+pub fn zdb_wasm_eval_query(in_ptr: u32, in_len: u32) -> u64 {
+    provide { std.Unsafe, WasmRt } {
+        let input = match read_input_bytes(in_ptr, in_len) {
+            .Some(v) => v,
+            .None => return pack_error(.InvalidArgument, "null input"),
+        }
+        let r: Result<Vec<u8>, WasmOpError> = try { eval_query_bytes(input.view_of())? }
+        match r {
+            .Ok(out) => pack_result(.Ok, out.view_of()),
+            .Err(e) => pack_error(e.to_error_code(), "eval_query failed"),
+        }
+    }
+}
+
+@export("zdb_wasm_reconcile_overlay")
+pub fn zdb_wasm_reconcile_overlay(in_ptr: u32, in_len: u32) -> u64 {
+    provide { std.Unsafe, WasmRt } {
+        let input = match read_input_bytes(in_ptr, in_len) {
+            .Some(v) => v,
+            .None => return pack_error(.InvalidArgument, "null input"),
+        }
+        let r: Result<Vec<u8>, WasmOpError> = try { reconcile_overlay_bytes(input.view_of())? }
+        match r {
+            .Ok(out) => pack_result(.Ok, out.view_of()),
+            .Err(e) => pack_error(e.to_error_code(), "reconcile_overlay failed"),
+        }
+    }
+}
+
+@export("zdb_wasm_encode_storage_key")
+pub fn zdb_wasm_encode_storage_key(in_ptr: u32, in_len: u32) -> u64 {
+    provide { std.Unsafe, WasmRt } {
+        let input = match read_input_bytes(in_ptr, in_len) {
+            .Some(v) => v,
+            .None => return pack_error(.InvalidArgument, "null input"),
+        }
+        let r: Result<Vec<u8>, WasmOpError> = try { encode_storage_key_bytes(input.view_of())? }
+        match r {
+            .Ok(out) => pack_result(.Ok, out.view_of()),
+            .Err(e) => pack_error(e.to_error_code(), "encode_storage_key failed"),
+        }
+    }
+}
+
+test "wasm32 value_compare, bucket_fnv1a, and storage_key roundtrips" {
+    assert zdb_wasm_version() == 1u32
+
+    // value_compare: Int64(5) == Float64(5.0)
+    let cmp_in: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.encode_value(mut cmp_in, .Int64(5))
+    zdb_core.codec.wire_codec.encode_value(mut cmp_in, .Float64(5.0))
+    let cmp_out = value_compare_bytes(cmp_in.view_of())?
+    let p: u64 = 0u64
+    assert zdb_core.codec.wire_codec.read_u32_le(cmp_out.view_of(), mut p)? == 0u32
+
+    // bucket_fnv1a("foobar", 16)
+    let b_in: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_u32_le(mut b_in, 16u32)
+    zdb_core.codec.wire_codec.write_bytes(mut b_in, "foobar")
+    let b_out = bucket_fnv1a_bytes(b_in.view_of())?
+    let bp: u64 = 0u64
+    assert zdb_core.codec.wire_codec.read_u64_le(b_out.view_of(), mut bp)? == 0x85944171f73967e8u64
+
+    // encode_storage_key mode 1 (record key)
+    let sk_in: Vec<u8> = Vec.new()
+    sk_in.push(1u8)
+    zdb_core.codec.wire_codec.write_bytes(mut sk_in, "acme")
+    zdb_core.codec.wire_codec.write_bytes(mut sk_in, "/orgs/acme/posts/p1")
+    let sk_out = encode_storage_key_bytes(sk_in.view_of())?
+    assert sk_out[0] == 0x01u8
+}
+
+test "wasm32 eval_query supports __path__ filter against record path" {
+    let q_in: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut q_in, "/notes")
+    q_in.push(0u8) // shallow = false
+    q_in.push(0u8) // has_depth = false
+    q_in.push(0u8) // count_only = false
+    q_in.push(0u8) // has_limit = false
+
+    // 1 filter: __path__ == "/notes/n2"
+    zdb_core.codec.wire_codec.write_u32_le(mut q_in, 1u32)
+    zdb_core.codec.wire_codec.write_bytes(mut q_in, "__path__")
+    q_in.push(zdb_core.codec.wire_codec.FilterOp.Eq.to_u8())
+    zdb_core.codec.wire_codec.encode_value(mut q_in, .String("/notes/n2"))
+
+    // 0 order_by, 0 projection
+    zdb_core.codec.wire_codec.write_u32_le(mut q_in, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut q_in, 0u32)
+
+    let d1 = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "v", value: .Int64(1i64) },
+    ])?
+    let d2 = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "v", value: .Int64(2i64) },
+    ])?
+    let recs: Vec<zdb_core.model.record.RecordEnvelope> = [
+        zdb_core.model.record.RecordEnvelope {
+            partition_id: "notes",
+            path: zdb_core.model.path.Path.parse("/notes/n1")?,
+            revision: 1u64,
+            generation: 1u64,
+            deleted: false,
+            payload: move d1,
+        },
+        zdb_core.model.record.RecordEnvelope {
+            partition_id: "notes",
+            path: zdb_core.model.path.Path.parse("/notes/n2")?,
+            revision: 2u64,
+            generation: 1u64,
+            deleted: false,
+            payload: move d2,
+        },
+    ]
+    let batch = zdb_core.codec.ffi_codec.encode_record_batch(recs.view_of())
+    q_in.push_bytes(batch.view_of())
+
+    let q_out = eval_query_bytes(q_in.view_of())?
+    let pos: u64 = 0u64
+    let total_count = zdb_core.codec.wire_codec.read_u32_le(q_out.view_of(), mut pos)?
+    assert total_count == 1u32
+    let out_recs = zdb_core.codec.ffi_codec.decode_record_batch(q_out[pos..q_out.len()])?
+    assert out_recs.len() == 1u64
+    assert out_recs[0].path.bytes == "/notes/n2"
+}

@@ -1,0 +1,687 @@
+namespace zdb_core.security
+
+// --- Public Constants ---
+
+pub const max_ast_depth: u64 = zdb_core.security.rls_parser.max_ast_depth
+pub const max_ast_nodes: u64 = zdb_core.security.rls_parser.max_ast_nodes
+pub const default_max_buffered_events: u64 = zdb_core.security.revocation.default_max_buffered_events
+
+// --- Public Re-exported Helpers: Asymmetric Crypto ---
+
+pub fn verify_rs256(
+    n: [u8],
+    e: [u8],
+    message: [u8],
+    signature: [u8],
+) fails { zdb_core.security.asym_verify.AsymError } {
+    zdb_core.security.asym_verify.verify_rs256(n, e, message, signature)?
+}
+
+pub fn validate_rsa_public_key(
+    n: [u8],
+    e: [u8],
+) fails { zdb_core.security.asym_verify.AsymError } {
+    zdb_core.security.asym_verify.validate_rsa_public_key(n, e)?
+}
+
+pub fn verify_es256(
+    sec1: [u8],
+    message: [u8],
+    signature: [u8],
+) fails { zdb_core.security.asym_verify.AsymError } {
+    zdb_core.security.asym_verify.verify_es256(sec1, message, signature)?
+}
+
+pub fn validate_p256_public_key(
+    sec1: [u8],
+) fails { zdb_core.security.asym_verify.AsymError } {
+    zdb_core.security.asym_verify.validate_p256_public_key(sec1)?
+}
+
+// --- Public Re-exported Helpers: JWT / OIDC ---
+
+pub fn new_jwks_cache() -> zdb_core.security.jwt.JwksCache {
+    zdb_core.security.jwt.JwksCache.new()
+}
+
+pub fn new_jwt_validator(
+    jwks: zdb_core.security.jwt.JwksCache,
+    config: zdb_core.security.jwt.JwtValidationConfig,
+) -> zdb_core.security.jwt.JwtValidator {
+    zdb_core.security.jwt.JwtValidator.new(jwks, config)
+}
+
+pub fn validate_jwt(
+    jwks: zdb_core.security.jwt.JwksCache,
+    config: zdb_core.security.jwt.JwtValidationConfig,
+    token: str,
+    security_version: u64,
+) -> zdb_core.security.jwt.AuthContext needs { zdb_core.io.clock.Clock } fails { zdb_core.security.jwt.JwtError } {
+    zdb_core.security.jwt.validate_jwt(jwks, config, token, security_version)?
+}
+
+pub fn validate_jwt_at_ns(
+    jwks: zdb_core.security.jwt.JwksCache,
+    config: zdb_core.security.jwt.JwtValidationConfig,
+    token: str,
+    now_ns: i64,
+    security_version: u64,
+) -> zdb_core.security.jwt.AuthContext fails { zdb_core.security.jwt.JwtError } {
+    zdb_core.security.jwt.validate_jwt_at_ns(jwks, config, token, now_ns, security_version)?
+}
+
+pub fn is_admin_claims(auth: zdb_core.security.jwt.AuthContext) -> bool {
+    zdb_core.security.jwt.is_admin_claims(auth)
+}
+
+pub fn is_metrics_authorized(auth: zdb_core.security.jwt.AuthContext) -> bool {
+    zdb_core.security.jwt.is_metrics_authorized(auth)
+}
+
+pub fn verify_signature(
+    alg: zdb_core.security.jwt.Algorithm,
+    key: zdb_core.security.jwt.KeyMaterial,
+    signing_input: [u8],
+    signature: [u8],
+) fails { zdb_core.security.jwt.JwtError } {
+    zdb_core.security.jwt.verify_signature(alg, key, signing_input, signature)?
+}
+
+pub fn encode_base64url(bytes: [u8]) -> str {
+    zdb_core.security.jwt.encode_base64url(bytes)
+}
+
+pub fn decode_base64url(encoded: str) -> Vec<u8> fails { zdb_core.security.jwt.JwtError } {
+    zdb_core.security.jwt.decode_base64url(encoded)?
+}
+
+pub fn sign_compact_jwt(
+    header_json: str,
+    payload_json: str,
+    signer: zdb_core.security.jwt.JwtSigner,
+) -> str {
+    zdb_core.security.jwt.sign_compact_jwt(header_json, payload_json, signer)
+}
+
+// --- Public Re-exported Helpers: RLS Parser & Compiler ---
+
+pub fn parse_rule(
+    expr_src: str,
+) -> zdb_core.security.rls_parser.ParsedRule fails { zdb_core.security.rls_parser.ParseError } {
+    zdb_core.security.rls_parser.parse_rule(expr_src)?
+}
+
+pub fn new_rls_engine() -> zdb_core.security.rls_compiler.RlsEngine {
+    zdb_core.security.rls_compiler.RlsEngine.new()
+}
+
+pub fn extract_path_vars(
+    pattern: str,
+    path: zdb_core.model.path.Path,
+) -> Vec<zdb_core.security.rls_compiler.PathVar> {
+    zdb_core.security.rls_compiler.extract_path_vars(pattern, path)
+}
+
+// --- Public Re-exported Helpers: Revocation & Security Versioning ---
+
+pub fn new_security_version_tracker(
+    initial_version: u64,
+) -> zdb_core.security.revocation.SecurityVersionTracker {
+    zdb_core.security.revocation.SecurityVersionTracker.new(initial_version)
+}
+
+pub fn new_membership_store(
+    tracker: zdb_core.security.revocation.SecurityVersionTracker,
+) -> zdb_core.security.revocation.MembershipStore {
+    zdb_core.security.revocation.MembershipStore.new(tracker)
+}
+
+pub fn should_invalidate(sub_security_version: u64, current_security_version: u64) -> bool {
+    zdb_core.security.revocation.should_invalidate(sub_security_version, current_security_version)
+}
+
+pub fn filter_outbound_event(
+    rls_engine: zdb_core.security.rls_compiler.RlsEngine,
+    record_path: zdb_core.model.path.Path,
+    record_payload: Option<zdb_core.model.value.Value>,
+    auth: zdb_core.security.jwt.AuthContext,
+    sub_security_version: u64,
+    current_security_version: u64,
+    membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+) -> zdb_core.security.revocation.OutboundFilterResult {
+    zdb_core.security.revocation.filter_outbound_event(
+        rls_engine,
+        record_path,
+        record_payload,
+        auth,
+        sub_security_version,
+        current_security_version,
+        membership,
+    )
+}
+
+pub fn filter_outbound_event_for_op(
+    rls_engine: zdb_core.security.rls_compiler.RlsEngine,
+    op: zdb_core.security.rls_parser.Operation,
+    record_path: zdb_core.model.path.Path,
+    record_payload: Option<zdb_core.model.value.Value>,
+    auth: zdb_core.security.jwt.AuthContext,
+    sub_security_version: u64,
+    current_security_version: u64,
+    membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+) -> zdb_core.security.revocation.OutboundFilterResult {
+    zdb_core.security.revocation.filter_outbound_event_for_op(
+        rls_engine,
+        op,
+        record_path,
+        record_payload,
+        auth,
+        sub_security_version,
+        current_security_version,
+        membership,
+    )
+}
+
+pub fn sanitize_outbound_change_event(
+    rls_engine: zdb_core.security.rls_compiler.RlsEngine,
+    op: zdb_core.security.rls_parser.Operation,
+    ev: zdb_core.model.mutation.ChangeEvent,
+    auth: zdb_core.security.jwt.AuthContext,
+    sub_security_version: u64,
+    current_security_version: u64,
+    membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+    auth_exp_sec: Option<i64>,
+    now_sec: Option<i64>,
+) -> Option<zdb_core.model.mutation.ChangeEvent> {
+    zdb_core.security.revocation.sanitize_outbound_change_event(
+        rls_engine,
+        op,
+        ev,
+        auth,
+        sub_security_version,
+        current_security_version,
+        membership,
+        auth_exp_sec,
+        now_sec,
+    )
+}
+
+// =============================================================================
+// Security Integration Unit Tests (ported 1:1 from core/security/mod.zig)
+// =============================================================================
+
+test "security_jwt_hs256_eddsa_es256_validation_and_rfc8725_rejections" {
+    let sim_clock = zdb_core.io.clock.SimClock.new(1_700_000_000i64 * 1_000_000_000i64)
+    defer sim_clock.close()
+
+    let jwks = new_jwks_cache()
+
+    // 1. HS256 key
+    let hmac_secret = "super-secret-zdb-hmac-key-256-bit"
+    let hmac_vec: Vec<u8> = std.bytes.of_str(hmac_secret)
+    jwks.put_key("hs-k1", .HS256(hmac_vec.clone()), .None)
+
+    // 2. EdDSA (Ed25519) keypair
+    let ed_seed: [u8; 32] = [0x11u8; 32]
+    let ed_pk = std.crypto.ed25519_public(ed_seed)
+    jwks.put_key("ed-k1", .EdDSA(ed_pk), .None)
+
+    // 3. ES256 (ECDSA P-256) keypair
+    let ec_kp = zdb_core.security.asym_verify.P256KeyPair.from_seed([0x22u8; 32])
+    let ec_sec1 = ec_kp.public_sec1()
+    let ec_vec: Vec<u8> = ec_sec1.to_vec()
+    jwks.put_key("ec-k1", .ES256(move ec_vec), .None)
+
+    let validator = new_jwt_validator(jwks, zdb_core.security.jwt.JwtValidationConfig {
+        expected_issuer: .Some("https://auth.zdb.local"),
+        expected_audience: .Some("zdb-api"),
+        clock_skew_seconds: 0,
+        require_exp: true,
+        require_kid: true,
+    })
+
+    provide { zdb_core.io.clock.SimClockLayer(sim_clock.handle()) } {
+        // Valid HS256
+        let tok_hs = sign_compact_jwt(
+            r#"{"alg":"HS256","typ":"JWT","kid":"hs-k1"}"#,
+            r#"{"sub":"user-1","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1700000600,"nbf":1700000000,"role":"admin"}"#,
+            .HS256(hmac_vec.clone()),
+        )
+        let ctx_hs = validator.validate(tok_hs, 7u64)?
+        assert ctx_hs.authenticated
+        assert ctx_hs.uid == "user-1"
+        assert ctx_hs.security_version == 7u64
+        assert ctx_hs.claims.get_field("role") == .String("admin")
+        assert is_admin_claims(ctx_hs)
+
+        // Valid EdDSA
+        let tok_ed = sign_compact_jwt(
+            r#"{"alg":"EdDSA","typ":"JWT","kid":"ed-k1"}"#,
+            r#"{"sub":"user-ed","iss":"https://auth.zdb.local","aud":["other","zdb-api"],"exp":1700000600}"#,
+            .EdDSA(ed_seed),
+        )
+        let ctx_ed = validator.validate(tok_ed, 1u64)?
+        assert ctx_ed.uid == "user-ed"
+
+        // Valid ES256
+        let tok_es = sign_compact_jwt(
+            r#"{"alg":"ES256","typ":"JWT","kid":"ec-k1"}"#,
+            r#"{"sub":"user-ec","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1700000600}"#,
+            .ES256(ec_kp.clone()),
+        )
+        let ctx_es = validator.validate(tok_es, 2u64)?
+        assert ctx_es.uid == "user-ec"
+
+        // Reject expired JWT
+        let tok_exp = sign_compact_jwt(
+            r#"{"alg":"HS256","kid":"hs-k1"}"#,
+            r#"{"sub":"user-1","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1699999999}"#,
+            .HS256(hmac_vec.clone()),
+        )
+        let r_exp: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try { validator.validate(tok_exp, 1u64)? }
+        assert r_exp is .Err(.TokenExpired)
+
+        // Reject not-yet-valid JWT (nbf in future)
+        let tok_nbf = sign_compact_jwt(
+            r#"{"alg":"HS256","kid":"hs-k1"}"#,
+            r#"{"sub":"user-1","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1700000600,"nbf":1700000100}"#,
+            .HS256(hmac_vec.clone()),
+        )
+        let r_nbf: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try { validator.validate(tok_nbf, 1u64)? }
+        assert r_nbf is .Err(.TokenNotYetValid)
+
+        // Reject alg=none
+        let h_none = encode_base64url(r#"{"alg":"none","typ":"JWT","kid":"hs-k1"}"#)
+        let p_none = encode_base64url(r#"{"sub":"attacker","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1700000600}"#)
+        let tok_none = "${h_none}.${p_none}."
+        let r_none: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try { validator.validate(tok_none, 1u64)? }
+        assert r_none is .Err(.AlgNoneRejected)
+
+        // Reject unsupported crit header
+        let tok_crit = sign_compact_jwt(
+            r#"{"alg":"HS256","kid":"hs-k1","crit":["exp"]}"#,
+            r#"{"sub":"user-1","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1700000600}"#,
+            .HS256(hmac_vec.clone()),
+        )
+        let r_crit: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try { validator.validate(tok_crit, 1u64)? }
+        assert r_crit is .Err(.UnsupportedCriticalHeader)
+
+        // Reject algorithm confusion (HS256 token claiming EdDSA kid)
+        let ed_pk_vec: Vec<u8> = ed_pk.to_vec()
+        let tok_conf = sign_compact_jwt(
+            r#"{"alg":"HS256","kid":"ed-k1"}"#,
+            r#"{"sub":"attacker","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1700000600}"#,
+            .HS256(move ed_pk_vec),
+        )
+        let r_conf: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try { validator.validate(tok_conf, 1u64)? }
+        assert r_conf is .Err(.AlgorithmMismatch)
+
+        // Reject wrong audience
+        let tok_aud = sign_compact_jwt(
+            r#"{"alg":"HS256","kid":"hs-k1"}"#,
+            r#"{"sub":"user-1","iss":"https://auth.zdb.local","aud":"wrong-aud","exp":1700000600}"#,
+            .HS256(hmac_vec.clone()),
+        )
+        let r_aud: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try { validator.validate(tok_aud, 1u64)? }
+        assert r_aud is .Err(.InvalidAudience)
+
+        // Reject wrong issuer
+        let tok_iss = sign_compact_jwt(
+            r#"{"alg":"HS256","kid":"hs-k1"}"#,
+            r#"{"sub":"user-1","iss":"https://evil.example","aud":"zdb-api","exp":1700000600}"#,
+            .HS256(hmac_vec.clone()),
+        )
+        let r_iss: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try { validator.validate(tok_iss, 1u64)? }
+        assert r_iss is .Err(.InvalidIssuer)
+
+        // Reject tampered signature
+        let tok_tamper = sign_compact_jwt(
+            r#"{"alg":"EdDSA","kid":"ed-k1"}"#,
+            r#"{"sub":"user-ed","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1700000600}"#,
+            .EdDSA(ed_seed),
+        )
+        let t_bytes = std.bytes.of_str(tok_tamper)
+        let flip_idx = t_bytes.len() - 2
+        t_bytes[flip_idx] = if t_bytes[flip_idx] == 'A' { 'B' } else { 'A' }
+        let tampered_str = std.text.from_utf8_slice(t_bytes.view_of())?
+        let r_tamp: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try { validator.validate(tampered_str, 1u64)? }
+        assert r_tamp is .Err(.InvalidSignature)
+    }
+}
+
+test "security_jwt_rs256_and_jwks_json_loading" {
+    let sim_clock = zdb_core.io.clock.SimClock.new(1_700_000_000i64 * 1_000_000_000i64)
+    defer sim_clock.close()
+
+    let jwks_json = r#"{
+  "keys": [
+    {
+      "kty": "RSA",
+      "kid": "rsa-k1",
+      "alg": "RS256",
+      "n": "xcJ78-Phhc3FyIm-O5pcqYsFuRUL9FXDRRKvTwAC-WAr8jFriW5X0EiTZ9v6M9VWs1PblXdTC-bANbvnEa4spD4i09gbkoao-ubul-fbGLL4FoO-BFQPesO2O_n8L7O0TY0uVW9Z9WxoY9J9NB613cmaRgWEzt7hvbtbQ5wZRXMKtdPV_6lLcyf-QdPIgRA72fY9FfhffrhlWxAa2hZLyIpZOU3ErO-dJNZ1HceFvGq6cOwW6Sg6lk7x03mEhuQH5Lv7uWe3LzgCRLqzcjomIsDq7F3PLWXF6wO85X3YgVyQZViPahekQmWFaUGTA1-vKB3cqROwTJ1ixq39X_DoqQ",
+      "e": "AQAB"
+    }
+  ]
+}"#
+
+    let jwks = new_jwks_cache()
+    let count = jwks.load_from_jwks_json(jwks_json, sim_clock.now_ns(), .Some(3600i64 * 1_000_000_000i64))?
+    assert count == 1
+
+    let validator = new_jwt_validator(jwks, zdb_core.security.jwt.JwtValidationConfig {
+        expected_issuer: .Some("https://auth.zdb.local"),
+        expected_audience: .Some("zdb-api"),
+        require_kid: true,
+    })
+
+    let rsa_jwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InJzYS1rMSJ9.eyJzdWIiOiJhbGljZSIsImlzcyI6Imh0dHBzOi8vYXV0aC56ZGIubG9jYWwiLCJhdWQiOiJ6ZGItYXBpIiwiZXhwIjoxNzAwMDAxMDAwfQ.mXmNhcEUNRYQ4QUYzWW-bXBJJWBeEEnADrewecRqEcR2vDVhZoXCXFHf6QUbMU_mKk-tqqQ03nOTM5XIYO1tdc8rkuCx3ZhzevuCnsSQgWK1ECYkuUxsJt9aQR5-eDLrIzqdcRKzBhDfKdpYy2Fi8m4m5CkfuGjqvXaEraO5nx7DdNhGIPmSlq5f-Z-6WzKpUJJdZKRGhTdy7Jh_QS-26LAxuTQbx04QZPpZQym1iT1kL9XRgurt-vBO47Hu3OyjmtpQfEj_4ftC74eq22DcJ1qEnDIZBRGSZW6ndESshdVzSRV-po2M9PemVOX4yEXBMs1qYi9kXLhLzD_TSXZUHw"
+
+    provide { zdb_core.io.clock.SimClockLayer(sim_clock.handle()) } {
+        let ctx = validator.validate(rsa_jwt, 10u64)?
+        assert ctx.uid == "alice"
+
+        // Tampered RS256 signature must fail
+        let bad_bytes = std.bytes.of_str(rsa_jwt)
+        let tidx = bad_bytes.len() - 3
+        bad_bytes[tidx] = if bad_bytes[tidx] == 'A' { 'B' } else { 'A' }
+        let bad_jwt = std.text.from_utf8_slice(bad_bytes.view_of())?
+        let r_bad: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try { validator.validate(bad_jwt, 10u64)? }
+        assert r_bad is .Err(.InvalidSignature)
+
+        // Expired cached JWK must fail after TTL
+        sim_clock.advance_ns(3601i64 * 1_000_000_000i64)
+        let r_exp: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try { validator.validate(rsa_jwt, 10u64)? }
+        assert r_exp is .Err(.KeyExpired)
+    }
+}
+
+test "security_jwks_rfc7517_7518_8725_hardening" {
+    let now_ns: i64 = 1_700_000_000i64 * 1_000_000_000i64
+    let valid_rsa_n = "xcJ78-Phhc3FyIm-O5pcqYsFuRUL9FXDRRKvTwAC-WAr8jFriW5X0EiTZ9v6M9VWs1PblXdTC-bANbvnEa4spD4i09gbkoao-ubul-fbGLL4FoO-BFQPesO2O_n8L7O0TY0uVW9Z9WxoY9J9NB613cmaRgWEzt7hvbtbQ5wZRXMKtdPV_6lLcyf-QdPIgRA72fY9FfhffrhlWxAa2hZLyIpZOU3ErO-dJNZ1HceFvGq6cOwW6Sg6lk7x03mEhuQH5Lv7uWe3LzgCRLqzcjomIsDq7F3PLWXF6wO85X3YgVyQZViPahekQmWFaUGTA1-vKB3cqROwTJ1ixq39X_DoqQ"
+
+    // 1. Mixed JWKS containing use="enc", RS384, PS256, ES384 alongside a valid RS256 key
+    let mixed_jwks = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"enc-k\",\"use\":\"enc\",\"alg\":\"RSA-OAEP\",\"n\":\"${valid_rsa_n}\",\"e\":\"AQAB\"},{\"kty\":\"RSA\",\"kid\":\"rs384-k\",\"use\":\"sig\",\"alg\":\"RS384\",\"n\":\"${valid_rsa_n}\",\"e\":\"AQAB\"},{\"kty\":\"RSA\",\"kid\":\"ps256-k\",\"use\":\"sig\",\"alg\":\"PS256\",\"n\":\"${valid_rsa_n}\",\"e\":\"AQAB\"},{\"kty\":\"EC\",\"kid\":\"es384-k\",\"use\":\"sig\",\"alg\":\"ES384\",\"crv\":\"P-384\",\"x\":\"AA\",\"y\":\"AA\"},{\"kty\":\"RSA\",\"kid\":\"good-rs256\",\"use\":\"sig\",\"alg\":\"RS256\",\"n\":\"${valid_rsa_n}\",\"e\":\"AQAB\"}]}"
+    let jwks1 = new_jwks_cache()
+    let loaded1 = jwks1.load_from_jwks_json(mixed_jwks, now_ns, .None)?
+    assert loaded1 == 1
+    let _ = jwks1.get_key("good-rs256", now_ns)?
+    let r_enc: Result<zdb_core.security.jwt.KeyMaterial, zdb_core.security.jwt.JwtError> = try { jwks1.get_key("enc-k", now_ns)? }
+    assert r_enc is .Err(.UnknownKeyId)
+    let r_rs384: Result<zdb_core.security.jwt.KeyMaterial, zdb_core.security.jwt.JwtError> = try { jwks1.get_key("rs384-k", now_ns)? }
+    assert r_rs384 is .Err(.UnknownKeyId)
+    let r_ps256: Result<zdb_core.security.jwt.KeyMaterial, zdb_core.security.jwt.JwtError> = try { jwks1.get_key("ps256-k", now_ns)? }
+    assert r_ps256 is .Err(.UnknownKeyId)
+    let r_es384: Result<zdb_core.security.jwt.KeyMaterial, zdb_core.security.jwt.JwtError> = try { jwks1.get_key("es384-k", now_ns)? }
+    assert r_es384 is .Err(.UnknownKeyId)
+
+    // 2. Reject remote symmetric "kty": "oct"
+    let oct_jwks = r#"{"keys":[{"kty":"oct","alg":"HS256","kid":"sym-1","k":"c3VwZXItc2VjcmV0LWtleQ"}]}"#
+    let jwks2 = new_jwks_cache()
+    let r_oct: Result<u64, zdb_core.security.jwt.JwtError> = try { jwks2.load_from_jwks_json(oct_jwks, now_ns, .None)? }
+    assert r_oct is .Err(.InvalidKeyMaterial)
+
+    // 3. Reject "alg": "none" in JWKS
+    let none_jwks = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"bad-none\",\"alg\":\"none\",\"n\":\"${valid_rsa_n}\",\"e\":\"AQAB\"}]}"
+    let jwks3 = new_jwks_cache()
+    let r_none: Result<u64, zdb_core.security.jwt.JwtError> = try { jwks3.load_from_jwks_json(none_jwks, now_ns, .None)? }
+    assert r_none is .Err(.AlgNoneRejected)
+
+    // 4. Reject 1024-bit RSA modulus in BOTH load_from_jwks_json AND verify_signature
+    let n_1024 = Vec.filled<u8>(128, 0xABu8)
+    let n_1024_b64 = encode_base64url(n_1024.view_of())
+    let weak_rsa_jwks = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"weak-1024\",\"alg\":\"RS256\",\"n\":\"${n_1024_b64}\",\"e\":\"AQAB\"}]}"
+    let jwks4 = new_jwks_cache()
+    let r_weak: Result<u64, zdb_core.security.jwt.JwtError> = try { jwks4.load_from_jwks_json(weak_rsa_jwks, now_ns, .None)? }
+    assert r_weak is .Err(.InvalidKeyMaterial)
+
+    let dummy_sig = Vec.filled<u8>(128, 0x11u8)
+    let r_vsig: Result<(), zdb_core.security.jwt.JwtError> = try {
+        verify_signature(
+            .RS256,
+            .RS256 { n: n_1024, e: [0x01u8, 0x00u8, 0x01u8].to_vec() },
+            "hdr.pay",
+            dummy_sig.view_of(),
+        )?
+    }
+    assert r_vsig is .Err(.InvalidKeyMaterial)
+
+    // 5. Enforce strict kty/alg pairing
+    let jwks5 = new_jwks_cache()
+    let rsa_es = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"bad-pair-1\",\"alg\":\"ES256\",\"n\":\"${valid_rsa_n}\",\"e\":\"AQAB\"}]}"
+    let r_p1: Result<u64, zdb_core.security.jwt.JwtError> = try { jwks5.load_from_jwks_json(rsa_es, now_ns, .None)? }
+    assert r_p1 is .Err(.AlgorithmMismatch)
+
+    let ec_rs = r#"{"keys":[{"kty":"EC","kid":"bad-pair-2","alg":"RS256","crv":"P-256","x":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","y":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}"#
+    let r_p2: Result<u64, zdb_core.security.jwt.JwtError> = try { jwks5.load_from_jwks_json(ec_rs, now_ns, .None)? }
+    assert r_p2 is .Err(.AlgorithmMismatch)
+
+    let okp_rs = r#"{"keys":[{"kty":"OKP","kid":"bad-pair-3","alg":"RS256","crv":"Ed25519","x":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}"#
+    let r_p3: Result<u64, zdb_core.security.jwt.JwtError> = try { jwks5.load_from_jwks_json(okp_rs, now_ns, .None)? }
+    assert r_p3 is .Err(.AlgorithmMismatch)
+
+    // 6. Atomic JWKS load skips individual bad keys while loading valid sibling keys,
+    //    and leaves existing cache untouched on alg:none abort.
+    let mixed2 = "{\"keys\":[{\"kty\":\"oct\",\"kid\":\"bad-oct\",\"alg\":\"HS256\",\"k\":\"c2VjcmV0\"},{\"kty\":\"RSA\",\"kid\":\"bad-1024\",\"alg\":\"RS256\",\"n\":\"${n_1024_b64}\",\"e\":\"AQAB\"},{\"kty\":\"RSA\",\"kid\":\"bad-mismatch\",\"alg\":\"ES256\",\"n\":\"${valid_rsa_n}\",\"e\":\"AQAB\"},{\"kty\":\"RSA\",\"kid\":\"good-rs256\",\"alg\":\"RS256\",\"n\":\"${valid_rsa_n}\",\"e\":\"AQAB\"}]}"
+    let jwks6 = new_jwks_cache()
+    let loaded6 = jwks6.load_from_jwks_json(mixed2, now_ns, .None)?
+    assert loaded6 == 1
+    let r_bo: Result<zdb_core.security.jwt.KeyMaterial, zdb_core.security.jwt.JwtError> = try { jwks6.get_key("bad-oct", now_ns)? }
+    assert r_bo is .Err(.UnknownKeyId)
+    let r_b1024: Result<zdb_core.security.jwt.KeyMaterial, zdb_core.security.jwt.JwtError> = try { jwks6.get_key("bad-1024", now_ns)? }
+    assert r_b1024 is .Err(.UnknownKeyId)
+    let r_bmm: Result<zdb_core.security.jwt.KeyMaterial, zdb_core.security.jwt.JwtError> = try { jwks6.get_key("bad-mismatch", now_ns)? }
+    assert r_bmm is .Err(.UnknownKeyId)
+    let good_k = jwks6.get_key("good-rs256", now_ns)?
+    assert good_k.algorithm() == .RS256
+
+    let poisoned = "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"should-not-commit\",\"alg\":\"RS256\",\"n\":\"${valid_rsa_n}\",\"e\":\"AQAB\"},{\"kty\":\"RSA\",\"kid\":\"none-poison\",\"alg\":\"none\",\"n\":\"${valid_rsa_n}\",\"e\":\"AQAB\"}]}"
+    let r_pois: Result<u64, zdb_core.security.jwt.JwtError> = try { jwks6.load_from_jwks_json(poisoned, now_ns, .None)? }
+    assert r_pois is .Err(.AlgNoneRejected)
+    let r_snc: Result<zdb_core.security.jwt.KeyMaterial, zdb_core.security.jwt.JwtError> = try { jwks6.get_key("should-not-commit", now_ns)? }
+    assert r_snc is .Err(.UnknownKeyId)
+    let _ = jwks6.get_key("good-rs256", now_ns)?
+}
+
+test "security_rls_compiler_indexable_predicate_extraction_and_evaluation" {
+    let tracker = new_security_version_tracker(1u64)
+    defer tracker.close()
+    let store = new_membership_store(tracker)
+    defer store.close()
+
+    let _ = store.grant_membership("acme", "alice", "editor")
+
+    let engine = new_rls_engine()
+    engine.register_policy(zdb_core.security.rls_parser.RawPolicy {
+        pattern: r#"/orgs/$orgId/posts/$postId"#,
+        can_get: .Some(r#"isMember($orgId) && (record.visibility == 'public' || record.ownerId == auth.uid)"#),
+        can_list: .Some(r#"isMember($orgId) && record.ownerId == auth.uid && record.status in ['open', 'active']"#),
+        can_create: .Some(r#"isMember($orgId, ['admin', 'editor']) && newRecord.ownerId == auth.uid"#),
+        can_update: .Some("record.ownerId == auth.uid && newRecord.ownerId == record.ownerId"),
+        can_delete: .Some(r#"isMember($orgId, 'admin') || record.ownerId == auth.uid"#),
+    })?
+
+    let alice_claims = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "sub", value: .String("alice") },
+    ])?
+    let alice = zdb_core.security.jwt.AuthContext {
+        uid: "alice",
+        claims: alice_claims.clone(),
+        security_version: tracker.current_version(),
+        authenticated: true,
+    }
+    let bob = zdb_core.security.jwt.AuthContext {
+        uid: "bob",
+        claims: move alice_claims,
+        security_version: tracker.current_version(),
+        authenticated: true,
+    }
+    let anon = zdb_core.security.jwt.AuthContext.anonymous(tracker.current_version())
+
+    // 1. Planner predicate extraction for Alice on /orgs/acme/posts
+    let col_path = zdb_core.model.path.Path.parse("/orgs/acme/posts")?
+    let c_alice = engine.extract_list_predicates(col_path, alice, .Some(store.lookup()))
+    assert c_alice.allowed
+    assert !c_alice.has_residual
+    assert c_alice.predicates.len() == 2
+    assert c_alice.predicates[0].field_name == "ownerId"
+    assert c_alice.predicates[0].op == .Eq
+    assert c_alice.predicates[0].value == .String("alice")
+    assert c_alice.predicates[1].field_name == "status"
+    assert c_alice.predicates[1].op == .InList
+
+    // 2. Non-member Bob short-circuits immediately in planner
+    let c_bob = engine.extract_list_predicates(col_path, bob, .Some(store.lookup()))
+    assert !c_bob.allowed
+
+    // 3. Unauthenticated user short-circuits immediately
+    let c_anon = engine.extract_list_predicates(col_path, anon, .Some(store.lookup()))
+    assert !c_anon.allowed
+
+    // 4. Residual evaluations for create/update/delete
+    let post_path = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?
+    let old_post = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "ownerId", value: .String("alice") },
+        zdb_core.model.value.Field { key: "visibility", value: .String("private") },
+    ])?
+    let valid_new_post = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "ownerId", value: .String("alice") },
+        zdb_core.model.value.Field { key: "visibility", value: .String("public") },
+    ])?
+    let hijack_new_post = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "ownerId", value: .String("bob") },
+        zdb_core.model.value.Field { key: "visibility", value: .String("public") },
+    ])?
+
+    assert engine.can_create(post_path, alice, .Some(valid_new_post.clone()), .Some(store.lookup()))
+    assert !engine.can_create(post_path, bob, .Some(valid_new_post.clone()), .Some(store.lookup()))
+    assert engine.can_update(post_path, alice, .Some(old_post.clone()), .Some(valid_new_post), .Some(store.lookup()))
+    assert !engine.can_update(post_path, alice, .Some(old_post.clone()), .Some(hijack_new_post), .Some(store.lookup()))
+    assert engine.can_delete(post_path, alice, .Some(old_post.clone()), .Some(store.lookup()))
+    assert !engine.can_delete(post_path, bob, .Some(old_post), .Some(store.lookup()))
+
+    // 5. read_policies_reference_claim & is_operation_feasible
+    engine.register_policy(zdb_core.security.rls_parser.RawPolicy {
+        pattern: r#"/orgs/$orgId/sessions/$sid"#,
+        can_get: .Some("auth.claims.jti == record.sessionJti"),
+        can_list: .Some(r#"auth.claims.tenant == $orgId"#),
+    })?
+    assert engine.read_policies_reference_claim(zdb_core.model.path.Path.parse("/orgs/acme/sessions")?, "jti")
+    assert engine.read_policies_reference_claim(zdb_core.model.path.Path.parse("/orgs/acme/sessions")?, "tenant")
+    assert !engine.read_policies_reference_claim(zdb_core.model.path.Path.parse("/orgs/acme/sessions")?, "other")
+    assert engine.is_operation_feasible(.Get, post_path, alice, .Some(store.lookup()))
+    assert !engine.is_operation_feasible(.Get, post_path, anon, .Some(store.lookup()))
+}
+
+test "security_live_acl_revocation_bumps_security_version_and_blocks_outbound_events" {
+    let tracker = new_security_version_tracker(1u64)
+    defer tracker.close()
+    let store = new_membership_store(tracker)
+    defer store.close()
+
+    let grant_ev = store.grant_membership("acme", "alice", "member")
+    assert grant_ev.new_security_version == 2u64
+
+    let engine = new_rls_engine()
+    engine.register_policy(zdb_core.security.rls_parser.RawPolicy {
+        pattern: r#"/orgs/$orgId/posts/$postId"#,
+        can_get: .Some(r#"isMember($orgId)"#),
+        can_list: .Some(r#"record.ownerId == auth.uid"#),
+    })?
+
+    let alice_claims = zdb_core.model.value.build_canonical_object([])?
+    let alice_sub_ver = tracker.current_version()
+    let alice_auth = zdb_core.security.jwt.AuthContext {
+        uid: "alice",
+        claims: move alice_claims,
+        security_version: alice_sub_ver,
+        authenticated: true,
+    }
+
+    let post_path = zdb_core.model.path.Path.parse("/orgs/acme/posts/p99")?
+    let post_doc = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "title", value: .String("Secret Roadmap") },
+    ])?
+
+    // Before revocation: outbound event is allowed
+    assert !should_invalidate(alice_sub_ver, tracker.current_version())
+    assert filter_outbound_event(
+        engine,
+        post_path,
+        .Some(post_doc.clone()),
+        alice_auth,
+        alice_sub_ver,
+        tracker.current_version(),
+        .Some(store.lookup()),
+    ) == .Allow
+
+    // Revoke Alice's membership: atomically bumps security_version & emits RevocationEvent
+    let rev_ev = store.revoke_membership("acme", "alice")
+    assert rev_ev.org_id == "acme"
+    assert rev_ev.uid == "alice"
+    assert rev_ev.new_security_version == 3u64
+
+    // Queued/in-flight outbound event created before revocation MUST now be dropped!
+    assert should_invalidate(alice_sub_ver, tracker.current_version())
+    assert filter_outbound_event(
+        engine,
+        post_path,
+        .Some(post_doc),
+        alice_auth,
+        alice_sub_ver,
+        tracker.current_version(),
+        .Some(store.lookup()),
+    ) == .DropRevoked
+
+    let drained = store.drain_events()
+    assert drained.len() == 2
+    assert drained[0].new_security_version == 2u64
+    assert drained[1].new_security_version == 3u64
+
+    // sanitize_outbound_change_event: .Update scrubs unauthorized before_indexed_fields & rejects expired JWT
+    let priv_before = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "ownerId", value: .String("bob") },
+    ])?
+    let pub_after = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "ownerId", value: .String("alice") },
+    ])?
+    let upd_ev = zdb_core.model.mutation.ChangeEvent {
+        partition_id: "acme",
+        revision: 10u64,
+        ordinal: 0u32,
+        tx_id: 5u64,
+        mutation_id: "m10",
+        record_path: post_path,
+        op: .Update,
+        changed_fields: ["ownerId"].to_vec(),
+        before_indexed_fields: move priv_before,
+        after_or_delta: move pub_after,
+    }
+    let sanitized = sanitize_outbound_change_event(
+        engine,
+        .List,
+        upd_ev,
+        alice_auth,
+        alice_sub_ver,
+        tracker.current_version(),
+        .Some(store.lookup()),
+        .Some(1000i64),
+        .Some(999i64),
+    ) ?? { assert false; return }
+    assert sanitized.before_indexed_fields is .Absent
+    assert sanitized.after_or_delta is .Object(_)
+
+    // Expired JWT drops outbound event
+    let expired_san = sanitize_outbound_change_event(
+        engine,
+        .List,
+        upd_ev,
+        alice_auth,
+        alice_sub_ver,
+        tracker.current_version(),
+        .Some(store.lookup()),
+        .Some(1000i64),
+        .Some(1000i64),
+    )
+    assert expired_san is .None
+}

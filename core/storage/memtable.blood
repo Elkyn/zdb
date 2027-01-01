@@ -1,0 +1,630 @@
+namespace zdb_core.storage.memtable
+
+pub const default_max_memtable_bytes: u64 = 4 * 1024 * 1024
+priv const max_height: u64 = 12
+priv const null_node: u32 = 0xFFFFFFFFu32
+
+@derive(Copy, Eq, Show)
+pub enum ValueKind {
+    Tombstone,
+    Put,
+}
+
+pub fn ValueKind.to_u8(k: ValueKind) -> u8 {
+    match k {
+        .Tombstone => 0u8,
+        .Put => 1u8,
+    }
+}
+
+pub fn ValueKind.from_u8(b: u8) -> Option<ValueKind> {
+    match b {
+        0u8 => .Some(.Tombstone),
+        1u8 => .Some(.Put),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct InternalEntry {
+    key: Vec<u8>,
+    seq: u64,
+    kind: ValueKind,
+    value: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub struct RangeTombstone {
+    start_key: Vec<u8>,
+    end_key: Vec<u8>, // half-open [start_key, end_key); empty end_key = unbounded
+    seq: u64,
+}
+
+pub fn RangeTombstone.covers(rt: RangeTombstone, user_key: [u8]) -> bool {
+    if std.bytes.cmp(user_key, rt.start_key.view_of()) == .Less {
+        return false
+    }
+    if rt.end_key.len() == 0 {
+        return true
+    }
+    std.bytes.cmp(user_key, rt.end_key.view_of()) == .Less
+}
+
+pub fn compare_internal_keys(
+    a_key: [u8],
+    a_seq: u64,
+    a_kind: ValueKind,
+    b_key: [u8],
+    b_seq: u64,
+    b_kind: ValueKind,
+) -> std.Ordering {
+    let k_ord = std.bytes.cmp(a_key, b_key)
+    if k_ord != .Equal {
+        return k_ord
+    }
+    // Descending seq
+    if a_seq > b_seq {
+        return .Less
+    }
+    if a_seq < b_seq {
+        return .Greater
+    }
+    // Descending kind (Put(1) before Tombstone(0))
+    let ak = a_kind.to_u8()
+    let bk = b_kind.to_u8()
+    if ak > bk {
+        .Less
+    } else if ak < bk {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+@derive(Copy)
+priv struct SkipNode {
+    key_off: u64,
+    key_len: u64,
+    val_off: u64,
+    val_len: u64,
+    seq: u64,
+    kind: ValueKind,
+    height: u8,
+    next_base: u32,
+}
+
+@derive(Eq, Show)
+pub enum MemLookupResult {
+    NotFound,
+    Deleted(u64),
+    Found {
+        value: Vec<u8>,
+        seq: u64,
+    },
+}
+
+@derive(Copy, Eq, Show)
+pub enum MemCallbackOutcome {
+    NotFound,
+    Deleted,
+    Found,
+}
+
+/// Arena-indexed ordered SkipList MemTable supporting point puts, tombstones,
+/// range tombstones, MVCC snapshot reads, and zero-stall immutable handoff.
+pub struct MemTable {
+    priv nodes: Vec<SkipNode>,
+    priv nexts: Vec<u32>,
+    priv arena: Vec<u8>,
+    priv current_height: u64 = 1,
+    max_bytes: u64,
+    approx_bytes: u64 = 0,
+    entry_count: u64 = 0,
+    frozen: bool = false,
+    priv prng_state: u64,
+    range_tombstones: Vec<RangeTombstone>,
+}
+
+pub fn MemTable.new(max_bytes: u64, rng_seed: u64) -> MemTable {
+    let nodes: Vec<SkipNode> = Vec.new()
+    let nexts: Vec<u32> = Vec.filled(max_height, null_node)
+    nodes.push(SkipNode {
+        key_off: 0,
+        key_len: 0,
+        val_off: 0,
+        val_len: 0,
+        seq: 0,
+        kind: .Tombstone,
+        height: max_height.to_u8(),
+        next_base: 0u32,
+    })
+    MemTable {
+        nodes: move nodes,
+        nexts: move nexts,
+        arena: Vec.new(),
+        current_height: 1,
+        max_bytes: max_bytes,
+        approx_bytes: 0,
+        entry_count: 0,
+        frozen: false,
+        prng_state: if rng_seed == 0 { 0x9e3779b97f4a7c15u64 } else { rng_seed },
+        range_tombstones: Vec.new(),
+    }
+}
+
+@overflow(wrap)
+priv fn random_height(mut m: MemTable) -> u64 {
+    let h: u64 = 1
+    while h < max_height {
+        m.prng_state = m.prng_state ^ (m.prng_state >> 12)
+        m.prng_state = m.prng_state ^ (m.prng_state << 25)
+        m.prng_state = m.prng_state ^ (m.prng_state >> 27)
+        let r = m.prng_state * 0x2545F4914F6CDD1Du64
+        if (r & 3u64) != 0u64 {
+            break
+        }
+        h = h + 1
+    }
+    h
+}
+
+priv fn node_next(m: MemTable, node_idx: u32, level: u64) -> u32 {
+    let base = m.nodes[node_idx.to_u64()].next_base.to_u64()
+    m.nexts[base + level]
+}
+
+priv fn set_node_next(mut m: MemTable, node_idx: u32, level: u64, target: u32) {
+    let base = m.nodes[node_idx.to_u64()].next_base.to_u64()
+    m.nexts[base + level] = target
+}
+
+priv fn node_key(m: MemTable, node_idx: u32) -> [u8] from { m } {
+    let n = m.nodes[node_idx.to_u64()]
+    m.arena.view_of()[n.key_off..(n.key_off + n.key_len)]
+}
+
+priv fn node_value(m: MemTable, node_idx: u32) -> [u8] from { m } {
+    let n = m.nodes[node_idx.to_u64()]
+    m.arena.view_of()[n.val_off..(n.val_off + n.val_len)]
+}
+
+pub fn MemTable.is_full(m: MemTable) -> bool {
+    m.approx_bytes >= m.max_bytes
+}
+
+pub fn MemTable.freeze(mut m: MemTable) {
+    m.frozen = true
+}
+
+pub fn MemTable.is_empty(m: MemTable) -> bool {
+    m.entry_count == 0 && m.range_tombstones.len() == 0
+}
+
+pub fn MemTable.approx_bytes(m: MemTable) -> u64 {
+    m.approx_bytes
+}
+
+pub fn MemTable.entry_count(m: MemTable) -> u64 {
+    m.entry_count
+}
+
+pub fn MemTable.range_tombstones_view(m: MemTable) -> [RangeTombstone] from { m } {
+    m.range_tombstones.view_of()
+}
+
+pub fn MemTable.reserve_range_tombstones(mut m: MemTable, extra: u64) {
+    m.range_tombstones.reserve(extra)
+}
+
+/// Inserts or updates a point entry `(key, seq, kind, value)`.
+/// If an entry with exact `(key, seq)` already exists (within the same atomic batch), updates it in place.
+pub fn MemTable.put(mut m: MemTable, key: [u8], seq: u64, kind: ValueKind, value: [u8]) {
+    assert !m.frozen
+
+    let prev: [u32; 12] = [0u32; 12]
+    let cur: u32 = 0u32
+    let lvl: u64 = m.current_height
+    while lvl > 0 {
+        lvl = lvl - 1
+        while true {
+            let nxt = node_next(m, cur, lvl)
+            if nxt == null_node {
+                break
+            }
+            let n = m.nodes[nxt.to_u64()]
+            let nk = m.arena.view_of()[n.key_off..(n.key_off + n.key_len)]
+            let ord = compare_internal_keys(nk, n.seq, n.kind, key, seq, kind)
+            if ord == .Less {
+                cur = nxt
+            } else {
+                break
+            }
+        }
+        prev[lvl] = cur
+    }
+
+    // Check if exact (key, seq) already exists at prev[0].next(0)
+    let cand = node_next(m, prev[0], 0)
+    if cand != null_node {
+        let cn = m.nodes[cand.to_u64()]
+        if cn.seq == seq && std.bytes.eq(m.arena.view_of()[cn.key_off..(cn.key_off + cn.key_len)], key) {
+            let v_off = m.arena.len()
+            let v_len: u64 = if kind == .Put { value.len() } else { 0 }
+            if v_len > 0 {
+                m.arena.push_bytes(value)
+            }
+            m.nodes[cand.to_u64()].kind = kind
+            m.nodes[cand.to_u64()].val_off = v_off
+            m.nodes[cand.to_u64()].val_len = v_len
+            m.approx_bytes = m.approx_bytes + v_len
+            return
+        }
+    }
+    // Also check prev[0] itself due to kind ordering
+    if prev[0] != 0u32 {
+        let pn = m.nodes[prev[0].to_u64()]
+        if pn.seq == seq && std.bytes.eq(m.arena.view_of()[pn.key_off..(pn.key_off + pn.key_len)], key) {
+            let v_off = m.arena.len()
+            let v_len: u64 = if kind == .Put { value.len() } else { 0 }
+            if v_len > 0 {
+                m.arena.push_bytes(value)
+            }
+            m.nodes[prev[0].to_u64()].kind = kind
+            m.nodes[prev[0].to_u64()].val_off = v_off
+            m.nodes[prev[0].to_u64()].val_len = v_len
+            m.approx_bytes = m.approx_bytes + v_len
+            return
+        }
+    }
+
+    let k_off = m.arena.len()
+    let k_len = key.len()
+    m.arena.push_bytes(key)
+    let v_off = m.arena.len()
+    let v_len: u64 = if kind == .Put { value.len() } else { 0 }
+    if v_len > 0 {
+        m.arena.push_bytes(value)
+    }
+
+    let h = random_height(mut m)
+    if h > m.current_height {
+        let i = m.current_height
+        while i < h {
+            prev[i] = 0u32
+            i = i + 1
+        }
+        m.current_height = h
+    }
+
+    let next_base = m.nexts.len().to_u32()
+    let j: u64 = 0
+    while j < h {
+        m.nexts.push(null_node)
+        j = j + 1
+    }
+
+    let new_idx = m.nodes.len().to_u32()
+    m.nodes.push(SkipNode {
+        key_off: k_off,
+        key_len: k_len,
+        val_off: v_off,
+        val_len: v_len,
+        seq: seq,
+        kind: kind,
+        height: h.to_u8(),
+        next_base: next_base,
+    })
+
+    let l: u64 = 0
+    while l < h {
+        let old_nxt = node_next(m, prev[l], l)
+        set_node_next(mut m, new_idx, l, old_nxt)
+        set_node_next(mut m, prev[l], l, new_idx)
+        l = l + 1
+    }
+
+    m.entry_count = m.entry_count + 1
+    m.approx_bytes = m.approx_bytes + 48 + h * 4 + k_len + v_len
+}
+
+pub fn MemTable.add_range_tombstone(mut m: MemTable, start_key: [u8], end_key: [u8], seq: u64) {
+    assert !m.frozen
+    if end_key.len() > 0 && std.bytes.cmp(start_key, end_key) != .Less {
+        return
+    }
+    let sk: Vec<u8> = Vec.with_capacity(start_key.len())
+    sk.push_bytes(start_key)
+    let ek: Vec<u8> = Vec.with_capacity(end_key.len())
+    ek.push_bytes(end_key)
+    m.range_tombstones.push(RangeTombstone {
+        start_key: move sk,
+        end_key: move ek,
+        seq: seq,
+    })
+    m.approx_bytes = m.approx_bytes + 32 + start_key.len() + end_key.len()
+}
+
+pub fn MemTable.max_covering_range_tombstone(m: MemTable, user_key: [u8], snapshot_seq: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for rt in m.range_tombstones {
+        if rt.seq > snapshot_seq {
+            continue
+        }
+        if !rt.covers(user_key) {
+            continue
+        }
+        match best {
+            .None => { best = .Some(rt.seq) }
+            .Some(b) => {
+                if rt.seq > b {
+                    best = .Some(rt.seq)
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn find_first_visible_node(m: MemTable, user_key: [u8], snapshot_seq: u64) -> u32 {
+    let cur: u32 = 0u32
+    let lvl: u64 = m.current_height
+    while lvl > 0 {
+        lvl = lvl - 1
+        while true {
+            let nxt = node_next(m, cur, lvl)
+            if nxt == null_node {
+                break
+            }
+            let n = m.nodes[nxt.to_u64()]
+            let nk = m.arena.view_of()[n.key_off..(n.key_off + n.key_len)]
+            let ord = compare_internal_keys(nk, n.seq, n.kind, user_key, snapshot_seq, .Put)
+            if ord == .Less {
+                cur = nxt
+            } else {
+                break
+            }
+        }
+    }
+    node_next(m, cur, 0)
+}
+
+/// Looks up `user_key` at `snapshot_seq` within this MemTable (including RangeTombstones).
+pub fn MemTable.get(m: MemTable, user_key: [u8], snapshot_seq: u64) -> MemLookupResult {
+    let rt_seq = m.max_covering_range_tombstone(user_key, snapshot_seq)
+    let cand = find_first_visible_node(m, user_key, snapshot_seq)
+    if cand != null_node {
+        let cn = m.nodes[cand.to_u64()]
+        if std.bytes.eq(m.arena.view_of()[cn.key_off..(cn.key_off + cn.key_len)], user_key) && cn.seq <= snapshot_seq {
+            if rt_seq is .Some(rseq) {
+                if rseq > cn.seq {
+                    return .Deleted(rseq)
+                }
+            }
+            if cn.kind == .Tombstone {
+                return .Deleted(cn.seq)
+            }
+            let val: Vec<u8> = Vec.with_capacity(cn.val_len)
+            if cn.val_len > 0 {
+                val.push_bytes(m.arena.view_of()[cn.val_off..(cn.val_off + cn.val_len)])
+            }
+            return .Found { value: move val, seq: cn.seq }
+        }
+    }
+    if rt_seq is .Some(rseq) {
+        return .Deleted(rseq)
+    }
+    .NotFound
+}
+
+/// Zero-copy point lookup invoking `on_found` directly on the slice inside `m.arena`.
+pub fn MemTable.get_with_callback(
+    m: MemTable,
+    user_key: [u8],
+    snapshot_seq: u64,
+    on_found: ([u8]) -> () from { on_found },
+) -> MemCallbackOutcome {
+    let rt_seq = m.max_covering_range_tombstone(user_key, snapshot_seq)
+    let cand = find_first_visible_node(m, user_key, snapshot_seq)
+    if cand != null_node {
+        let cn = m.nodes[cand.to_u64()]
+        if std.bytes.eq(m.arena.view_of()[cn.key_off..(cn.key_off + cn.key_len)], user_key) && cn.seq <= snapshot_seq {
+            if rt_seq is .Some(rseq) {
+                if rseq > cn.seq {
+                    return .Deleted
+                }
+            }
+            if cn.kind == .Tombstone {
+                return .Deleted
+            }
+            on_found(m.arena.view_of()[cn.val_off..(cn.val_off + cn.val_len)])
+            return .Found
+        }
+    }
+    if rt_seq is .Some(_) {
+        return .Deleted
+    }
+    .NotFound
+}
+
+@derive(Copy, Eq, Show)
+pub struct MemTableIterator {
+    priv current: u32,
+}
+
+pub fn MemTable.iterator(m: MemTable) -> MemTableIterator {
+    MemTableIterator {
+        current: node_next(m, 0u32, 0),
+    }
+}
+
+pub fn MemTable.seek_iterator(m: MemTable, start_key: [u8]) -> MemTableIterator {
+    if start_key.len() == 0 {
+        return m.iterator()
+    }
+    let cur: u32 = 0u32
+    let lvl: u64 = m.current_height
+    while lvl > 0 {
+        lvl = lvl - 1
+        while true {
+            let nxt = node_next(m, cur, lvl)
+            if nxt == null_node {
+                break
+            }
+            let n = m.nodes[nxt.to_u64()]
+            let nk = m.arena.view_of()[n.key_off..(n.key_off + n.key_len)]
+            if std.bytes.cmp(nk, start_key) == .Less {
+                cur = nxt
+            } else {
+                break
+            }
+        }
+    }
+    MemTableIterator {
+        current: node_next(m, cur, 0),
+    }
+}
+
+pub fn MemTableIterator.has_next(it: MemTableIterator) -> bool {
+    it.current != null_node
+}
+
+pub fn MemTableIterator.next(mut it: MemTableIterator, m: MemTable) -> Option<InternalEntry> {
+    if it.current == null_node {
+        return .None
+    }
+    let n = m.nodes[it.current.to_u64()]
+    it.current = node_next(m, it.current, 0)
+    let k: Vec<u8> = Vec.with_capacity(n.key_len)
+    k.push_bytes(m.arena.view_of()[n.key_off..(n.key_off + n.key_len)])
+    let v: Vec<u8> = Vec.with_capacity(n.val_len)
+    if n.val_len > 0 {
+        v.push_bytes(m.arena.view_of()[n.val_off..(n.val_off + n.val_len)])
+    }
+    .Some(InternalEntry {
+        key: move k,
+        seq: n.seq,
+        kind: n.kind,
+        value: move v,
+    })
+}
+
+pub fn MemTableIterator.peek(it: MemTableIterator, m: MemTable) -> Option<InternalEntry> {
+    if it.current == null_node {
+        return .None
+    }
+    let n = m.nodes[it.current.to_u64()]
+    let k: Vec<u8> = Vec.with_capacity(n.key_len)
+    k.push_bytes(m.arena.view_of()[n.key_off..(n.key_off + n.key_len)])
+    let v: Vec<u8> = Vec.with_capacity(n.val_len)
+    if n.val_len > 0 {
+        v.push_bytes(m.arena.view_of()[n.val_off..(n.val_off + n.val_len)])
+    }
+    .Some(InternalEntry {
+        key: move k,
+        seq: n.seq,
+        kind: n.kind,
+        value: move v,
+    })
+}
+
+/// Zero-copy iterator step passing borrowed slices directly from `m.arena` to `f`.
+pub fn MemTableIterator.next_with<R: ?Discard>(
+    mut it: MemTableIterator,
+    m: MemTable,
+    f: ([u8], u64, ValueKind, [u8]) -> R from { f },
+) -> Option<R> {
+    if it.current == null_node {
+        return .None
+    }
+    let n = m.nodes[it.current.to_u64()]
+    it.current = node_next(m, it.current, 0)
+    let k = m.arena.view_of()[n.key_off..(n.key_off + n.key_len)]
+    let v = m.arena.view_of()[n.val_off..(n.val_off + n.val_len)]
+    .Some(f(k, n.seq, n.kind, v))
+}
+
+test "MemTable SkipList ordering, MVCC versions, range tombstones, and arena cleanup" {
+    let mem = MemTable.new(1024 * 1024, 42u64)
+    mem.put("b", 1u64, .Put, "b1")
+    mem.put("a", 2u64, .Put, "a2")
+    mem.put("c", 3u64, .Put, "c3")
+    mem.put("b", 4u64, .Put, "b4")
+    mem.put("a", 5u64, .Tombstone, "")
+    mem.add_range_tombstone("b", "d", 6u64)
+    mem.put("c", 7u64, .Put, "c7")
+
+    // Snapshot 1: b=b1, a=absent, c=absent
+    match mem.get("b", 1u64) {
+        .Found { value, .. } => assert std.bytes.eq(value.view_of(), "b1"),
+        _ => assert false,
+    }
+    assert mem.get("a", 1u64) == .NotFound
+
+    // Snapshot 4: a=a2, b=b4, c=c3
+    match mem.get("a", 4u64) {
+        .Found { value, .. } => assert std.bytes.eq(value.view_of(), "a2"),
+        _ => assert false,
+    }
+    match mem.get("b", 4u64) {
+        .Found { value, .. } => assert std.bytes.eq(value.view_of(), "b4"),
+        _ => assert false,
+    }
+    match mem.get("c", 4u64) {
+        .Found { value, .. } => assert std.bytes.eq(value.view_of(), "c3"),
+        _ => assert false,
+    }
+
+    // Snapshot 5: a deleted at 5
+    assert mem.get("a", 5u64) == .Deleted(5u64)
+
+    // Snapshot 6: range [b, d) deleted at 6
+    assert mem.get("b", 6u64) == .Deleted(6u64)
+    assert mem.get("c", 6u64) == .Deleted(6u64)
+
+    // Snapshot 7: c recreated at 7 > range tombstone 6; b still deleted
+    match mem.get("c", 7u64) {
+        .Found { value, .. } => assert std.bytes.eq(value.view_of(), "c7"),
+        _ => assert false,
+    }
+    assert mem.get("b", 7u64) == .Deleted(6u64)
+
+    // Verify iterator order: key ASC, seq DESC
+    let it = mem.iterator()
+    let .Some(first) = it.next(mem) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(first.key.view_of(), "a")
+    assert first.seq == 5u64
+    let .Some(second) = it.next(mem) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(second.key.view_of(), "a")
+    assert second.seq == 2u64
+}
+
+test "MemTable per-memtable atomic refcounting retains and frees independently" {
+    let mem = MemTable.new(4096, 77u64)
+    mem.put("k", 1u64, .Put, "v")
+    mem.freeze()
+
+    let shared = std.sync.Shared.new(move mem)
+    assert std.sync.Shared.strong_count(shared) == 1u64
+
+    let reader_ref = shared.share()
+    assert std.sync.Shared.strong_count(shared) == 2u64
+
+    // Releasing the engine's reference keeps memtable alive for the remaining reader.
+    std.sync.Shared.release(move shared)
+    assert std.sync.Shared.strong_count(reader_ref) == 1u64
+
+    let got = std.sync.Shared.with(reader_ref) { m =>
+        m.get("k", 1u64)
+    }
+    match got {
+        .Found { value, .. } => assert std.bytes.eq(value.view_of(), "v"),
+        _ => assert false,
+    }
+    std.sync.Shared.release(move reader_ref)
+}

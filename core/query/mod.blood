@@ -1,0 +1,364 @@
+namespace zdb_core.query
+
+// --- Public Constants Re-exported for Downstream Crates (zdb_server, zdb_sim, zdb_tests, zdb_cabi, zdb_wasm) ---
+
+pub const default_max_scan_records: u64 = zdb_core.query.budgets.default_max_scan_records
+pub const default_max_count_scan_records: u64 = zdb_core.query.budgets.default_max_count_scan_records
+pub const default_max_rls_filtered_per_branch: u64 = zdb_core.query.budgets.default_max_rls_filtered_per_branch
+pub const default_max_results: u32 = zdb_core.query.budgets.default_max_results
+pub const default_max_partitions: u32 = zdb_core.query.budgets.default_max_partitions
+pub const default_max_or_branches: u32 = zdb_core.query.budgets.default_max_or_branches
+pub const default_max_agg_groups: u32 = zdb_core.query.budgets.default_max_agg_groups
+pub const hard_max_agg_groups: u32 = zdb_core.query.budgets.hard_max_agg_groups
+pub const default_max_agg_memory_bytes: u64 = zdb_core.query.budgets.default_max_agg_memory_bytes
+pub const default_max_agg_scan_records: u64 = zdb_core.query.budgets.default_max_agg_scan_records
+pub const default_max_total_rls_filtered: u64 = zdb_core.query.budgets.default_max_total_rls_filtered
+pub const default_max_geo_radius_meters: f64 = zdb_core.query.budgets.default_max_geo_radius_meters
+pub const hard_max_geo_radius_meters: f64 = zdb_core.query.budgets.hard_max_geo_radius_meters
+pub const default_collection_group_max_partitions: u32 = zdb_core.query.budgets.default_collection_group_max_partitions
+pub const default_max_total_scan_records: u64 = zdb_core.query.budgets.default_max_total_scan_records
+pub const default_max_bm25_rls_candidates: u64 = zdb_core.query.budgets.default_max_bm25_rls_candidates
+pub const max_included_targets: u64 = zdb_core.query.ref_resolver.max_included_targets
+pub const max_included_bytes: u64 = zdb_core.query.ref_resolver.max_included_bytes
+
+// --- Public Entrypoints ---
+
+pub fn default_budget() -> zdb_core.query.budgets.QueryBudget {
+    zdb_core.query.budgets.QueryBudget.default()
+}
+
+pub fn query_hash(ast: zdb_core.codec.wire_payloads.QueryAst) -> u64 {
+    zdb_core.query.ast.query_hash(ast)
+}
+
+pub fn validate_ast(
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    budget: zdb_core.query.budgets.QueryBudget,
+) fails { zdb_core.query.planner.PlanError } {
+    zdb_core.query.planner.Planner.validate_ast(ast, budget)?
+}
+
+pub fn plan(
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    index_mgr: zdb_core.partition.index_manager.IndexManager,
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+    budget: zdb_core.query.budgets.QueryBudget,
+) -> zdb_core.query.planner.PlanOutcome fails { zdb_core.query.planner.PlanError } {
+    zdb_core.query.planner.Planner.plan(ast, boundaries, index_mgr, rls, auth, membership, budget)?
+}
+
+pub fn execute(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    budget: zdb_core.query.budgets.QueryBudget,
+) -> zdb_core.query.executor.QueryOutcome needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
+    zdb_core.query.executor.Executor.execute(pe, ast, auth, budget)?
+}
+
+pub fn execute_plan(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    plan: zdb_core.query.planner.PhysicalPlan,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+) -> zdb_core.query.executor.QueryResult needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
+    zdb_core.query.executor.Executor.execute_plan(pe, plan, auth)?
+}
+
+pub fn execute_targets(
+    targets: [zdb_core.query.scatter_gather.PartitionTarget],
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    budget: zdb_core.query.budgets.QueryBudget,
+    mode: zdb_core.query.scatter_gather.ExecutionMode,
+) -> zdb_core.query.scatter_gather.ScatterGatherOutcome needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
+    zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_targets(targets, ast, auth, budget, mode)?
+}
+
+pub fn execute_cluster(
+    mut cluster: zdb_core.consensus.multi_raft.MultiRaftCluster,
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    budget: zdb_core.query.budgets.QueryBudget,
+    mode: zdb_core.query.scatter_gather.ExecutionMode,
+) -> zdb_core.query.scatter_gather.ScatterGatherOutcome needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
+    zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_cluster(mut cluster, ast, auth, budget, mode)?
+}
+
+pub fn project_payload(
+    val: zdb_core.model.value.Value,
+    projection: [str],
+) -> zdb_core.model.value.Value fails { zdb_core.model.value.ValueError } {
+    zdb_core.query.projection.project_payload(val, projection)?
+}
+
+pub fn resolve_included_refs(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    base_records: [zdb_core.model.record.RecordEnvelope],
+    include_refs: [str],
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+) -> Vec<zdb_core.query.ref_resolver.RefResult> needs { zdb_core.io.storage_io.StorageIo } {
+    zdb_core.query.ref_resolver.RefResolver.resolve_included_refs(
+        pe,
+        base_records,
+        include_refs,
+        auth,
+        .None,
+        max_included_targets,
+        max_included_bytes,
+    )
+}
+
+// ============================================================================
+// End-to-End Query Module Tests (matching mod.zig)
+// ============================================================================
+
+test "query_e2e_explain_rejection_suggested_index_and_execution" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1201u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("q_e2e_1", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let mem_none: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_none: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm,
+            zdb_core.model.path.BoundaryRegistry.init_auto(),
+            zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(),
+            mem_none,
+            trk_none,
+            zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_none { .Some(m) => m.close(), .None => {} }
+        match move trk_none { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/events/e1")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "kind", value: .String("click") },
+                zdb_core.model.value.Field { key: "ts", value: .Int64(100) },
+            ])?,
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m2", op: .Set,
+            path: zdb_core.model.path.Path.parse("/events/e2")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "kind", value: .String("click") },
+                zdb_core.model.value.Field { key: "ts", value: .Int64(200) },
+            ])?,
+        }, .None)?
+
+        let ast = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/events")?,
+            filters: [zdb_core.codec.wire_codec.QueryFilter { field: "kind", op: .Eq, value: .String("click") }],
+            order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "ts", direction: .Desc }],
+        }
+
+        // 1. Without index -> Rejected with IndexRequired + suggested index
+        let r_rej = execute(pe, ast, .None, default_budget())?
+        match move r_rej {
+            .Ok(_) => assert false,
+            .Rejected(fi) => {
+                assert fi.code == .IndexRequired
+                assert fi.suggested_indexes.len() == 1u64
+            }
+        }
+
+        // 2. With allow_fallback_scan + explain_only -> ExplainReport only, 0 records returned
+        let r_exp = execute(pe, ast, .None, zdb_core.query.budgets.QueryBudget {
+            allow_fallback_scan: true,
+            explain_only: true,
+        })?
+        match move r_exp {
+            .Rejected(_) => assert false,
+            .Ok(res) => {
+                assert res.explain.explain_only
+                assert res.explain.used_fallback
+                assert res.records.len() == 0u64
+            }
+        }
+
+        // 3. Stage & backfill composite index, then execute -> CompositeScan ordered DESC
+        let idx_def = zdb_core.model.schema.IndexDef {
+            id: 10u32,
+            name: "idx_kind_ts",
+            collection_pattern: "/events",
+            kind: .Composite,
+            fields: [
+                zdb_core.model.schema.IndexField { name: "kind", direction: .Asc },
+                zdb_core.model.schema.IndexField { name: "ts", direction: .Desc },
+            ],
+            state: .Building,
+        }
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, idx_def)?
+        let _ = pe.backfill_index("events", 10u32)?
+
+        let r_ok = execute(pe, ast, .None, default_budget())?
+        match move r_ok {
+            .Rejected(_) => assert false,
+            .Ok(res) => {
+                assert res.explain.kind == .CompositeScan
+                assert res.records.len() == 2u64
+                assert res.records[0].path.bytes == "/events/e2"
+                assert res.records[1].path.bytes == "/events/e1"
+            }
+        }
+    }
+}
+
+test "query_e2e_rls_membership_filter_and_ref_masking" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1202u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("q_e2e_2", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let trk = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+        defer trk.close()
+        let mem = zdb_core.security.revocation.MembershipStore.new(trk)
+        defer mem.close()
+        let _ = mem.put_membership_silent("org1", "alice", "member")
+
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/docs/$docId"#,
+            can_list: .Some(r#"auth != null && isMember($orgId)"#),
+            can_get: .Some(r#"auth != null && isMember($orgId)"#),
+        })?
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/secrets/$id"#,
+            can_get: .Some(r#"auth != null && record.public == true"#),
+        })?
+
+        let opt_mem: Option<zdb_core.security.revocation.MembershipStore> = .Some(mem.share())
+        let opt_trk: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(trk.share())
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm,
+            zdb_core.model.path.BoundaryRegistry.init_auto(),
+            zdb_core.model.schema.SchemaRegistry.new(),
+            move rls,
+            opt_mem,
+            opt_trk,
+            zdb_core.model.record.RecordConfig {},
+        )
+        match move opt_mem { .Some(m) => m.close(), .None => {} }
+        match move opt_trk { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let pub_p = zdb_core.model.path.Path.parse("/orgs/org1/docs/public_doc")?
+        let priv_p = zdb_core.model.path.Path.parse("/secrets/s1")?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set, path: pub_p.clone(),
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "public", value: .Boolean(true) },
+                zdb_core.model.value.Field { key: "link", value: .Reference(priv_p.clone()) },
+            ])?,
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m2", op: .Set, path: priv_p,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "public", value: .Boolean(false) },
+            ])?,
+        }, .None)?
+
+        let alice = zdb_core.security.jwt.AuthContext {
+            uid: "alice", claims: .Object(Vec.new()), authenticated: true,
+        }
+        let ast_a = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/org1/docs")?,
+            include_refs: ["link"],
+        }
+        let out_a = execute(pe, ast_a, .Some(alice), default_budget())?
+        let res_a = match move out_a { .Ok(r) => r, .Rejected(_) => { assert false; return } }
+        assert res_a.records.len() == 1u64
+        // Included private doc fails get_rule and is masked as NotFound
+        assert res_a.included_refs.len() == 1u64
+        assert res_a.included_refs[0].status == .NotFound
+
+        let bob = zdb_core.security.jwt.AuthContext {
+            uid: "bob", claims: .Object(Vec.new()), authenticated: true,
+        }
+        let out_b = execute(pe, ast_a, .Some(bob), default_budget())?
+        let res_b = match move out_b { .Ok(r) => r, .Rejected(_) => { assert false; return } }
+        assert res_b.explain.kind == .ShortCircuitDenied
+        assert res_b.records.len() == 0u64
+    }
+}
+
+test "query_e2e_sparse_exists_false_uses_primary_not_sparse_index" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1203u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("q_e2e_3", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        schemas.add_index(zdb_core.model.schema.IndexDef {
+            id: 1u32,
+            name: "idx_opt",
+            collection_pattern: "/users",
+            kind: .Scalar,
+            fields: [zdb_core.model.schema.IndexField { name: "deleted_at", direction: .Asc }],
+            state: .Ready,
+        })
+        let mem_none: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_none: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm,
+            zdb_core.model.path.BoundaryRegistry.init_auto(),
+            move schemas,
+            zdb_core.security.rls_compiler.RlsEngine.new(),
+            mem_none,
+            trk_none,
+            zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_none { .Some(m) => m.close(), .None => {} }
+        match move trk_none { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/users/u1")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "name", value: .String("Active") },
+            ])?,
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m2", op: .Set,
+            path: zdb_core.model.path.Path.parse("/users/u2")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "deleted_at", value: .Int64(999) },
+                zdb_core.model.value.Field { key: "name", value: .String("Gone") },
+            ])?,
+        }, .None)?
+
+        let ast = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/users")?,
+            filters: [zdb_core.codec.wire_codec.QueryFilter { field: "deleted_at", op: .Exists, value: .Boolean(false) }],
+        }
+        let out = execute(pe, ast, .None, zdb_core.query.budgets.QueryBudget { allow_fallback_scan: true })?
+        let res = match move out { .Ok(r) => r, .Rejected(_) => { assert false; return } }
+        // Sparse index on deleted_at MUST NOT be used for Exists(false); falls back to primary scan and finds u1
+        assert res.explain.kind == .FallbackScan
+        assert res.records.len() == 1u64
+        assert res.records[0].path.bytes == "/users/u1"
+    }
+}

@@ -1,0 +1,160 @@
+namespace zdb_core.storage.segment_store
+
+priv fn pad_u64_8(v: u64) -> str {
+    let tmp = std.bytes.Bytes.new()
+    tmp.push_u64(v)
+    let out = std.bytes.Bytes.new()
+    let len = tmp.len()
+    while len + out.len() < 8 {
+        out.push_byte('0')
+    }
+    out.push_bytes(tmp.view_of())
+    out.to_str() ?? ""
+}
+
+priv fn parent_dir_or_dot(full_path: str) -> str {
+    let i = full_path.len()
+    while i > 0 {
+        i = i - 1
+        if full_path.byte(i) == '/' {
+            if i == 0 {
+                return "/"
+            }
+            return full_path[0..i].clone()
+        }
+    }
+    "."
+}
+
+/// Abstracts immutable segment / SSTable storage over `StorageIo` for local disk
+/// and backup/archive export & import.
+@derive(Eq, Show)
+pub struct SegmentStore {
+    base_dir: str,
+}
+
+pub fn SegmentStore.init(base_dir: str) -> SegmentStore needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.io.storage_io.StorageError } {
+    let sst_dir = "$base_dir/sst"
+    zdb_core.io.storage_io.StorageIo.mkdir_all(base_dir)?
+    zdb_core.io.storage_io.StorageIo.mkdir_all(sst_dir)?
+    SegmentStore {
+        base_dir: base_dir.clone(),
+    }
+}
+
+pub fn SegmentStore.sst_path(store: SegmentStore, sst_id: u64) -> str {
+    let p = pad_u64_8(sst_id)
+    "${store.base_dir}/sst/sst_$p.sst"
+}
+
+pub fn SegmentStore.sst_temp_path(store: SegmentStore, sst_id: u64) -> str {
+    let p = pad_u64_8(sst_id)
+    "${store.base_dir}/sst/sst_$p.sst.tmp"
+}
+
+pub fn SegmentStore.read_segment_bytes(
+    store: SegmentStore,
+    rel_path: str,
+) -> Vec<u8> needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.io.storage_io.StorageError } {
+    let full = "${store.base_dir}/$rel_path"
+    let h = zdb_core.io.storage_io.StorageIo.open(full, zdb_core.io.storage_io.OpenFlags { read: true })?
+    defer zdb_core.io.storage_io.StorageIo.close(h)
+
+    let sz = zdb_core.io.storage_io.StorageIo.file_size(h)?
+    let buf: Vec<u8> = Vec.filled(sz, 0u8)
+    let n = zdb_core.io.storage_io.pread_all(h, mut buf.view_of_mut(), 0)?
+    if n != sz {
+        fail zdb_core.io.storage_io.StorageError.InputOutput
+    }
+    buf
+}
+
+pub fn SegmentStore.write_segment_bytes_atomic(
+    store: SegmentStore,
+    rel_path: str,
+    data: [u8],
+) needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.io.storage_io.StorageError } {
+    let full = "${store.base_dir}/$rel_path"
+    let tmp = "$full.tmp"
+
+    let h = zdb_core.io.storage_io.StorageIo.open(tmp, zdb_core.io.storage_io.OpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        truncate: true,
+    })?
+    let handle_open = true
+    errdefer {
+        if handle_open {
+            zdb_core.io.storage_io.StorageIo.close(h)
+        }
+        let _ = try { zdb_core.io.storage_io.StorageIo.remove(tmp)? }
+    }
+
+    if data.len() > 0 {
+        zdb_core.io.storage_io.pwrite_all(h, data, 0)?
+    }
+    zdb_core.io.storage_io.StorageIo.fsync(h)?
+    zdb_core.io.storage_io.StorageIo.close(h)
+    handle_open = false
+    zdb_core.io.storage_io.StorageIo.rename(tmp, full)?
+    let dir = parent_dir_or_dot(full)
+    zdb_core.io.storage_io.StorageIo.sync_dir(dir)?
+}
+
+pub fn SegmentStore.remove_sst(
+    store: SegmentStore,
+    sst_id: u64,
+) needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.io.storage_io.StorageError } {
+    let path = store.sst_path(sst_id)
+    let _removed: bool = try {
+        zdb_core.io.storage_io.StorageIo.remove(path)?
+        true
+    } catch {
+        zdb_core.io.storage_io.StorageError.FileNotFound => false
+        e => fail e
+    }
+}
+
+pub fn SegmentStore.list_sst_files(
+    store: SegmentStore,
+) -> Vec<u64> needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.io.storage_io.StorageError } {
+    let sst_dir = "${store.base_dir}/sst"
+    let names = zdb_core.io.storage_io.StorageIo.list_dir(sst_dir)?
+    let ids: Vec<u64> = Vec.new()
+    for n in names {
+        if SegmentStore.parse_sst_id(n) is .Some(id) {
+            ids.push(id)
+        }
+    }
+    ids.sort_u64()
+    ids
+}
+
+pub fn SegmentStore.parse_sst_id(name: str) -> Option<u64> {
+    if !name.starts_with("sst_") || !name.ends_with(".sst") {
+        return .None
+    }
+    if name.len() <= 8 {
+        return .None
+    }
+    let inner = name[4..(name.len() - 4)]
+    let v: Option<u64> = try { std.num.parse_u64(inner)? }
+    v
+}
+
+test "SegmentStore atomic segment write/read and SST listing" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(11u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        let store = SegmentStore.init("db")?
+        store.write_segment_bytes_atomic("sst/sst_00000007.sst", "payload-7")?
+        let got = store.read_segment_bytes("sst/sst_00000007.sst")?
+        assert std.bytes.eq(got.view_of(), "payload-7")
+
+        let ids = store.list_sst_files()?
+        assert ids.len() == 1
+        assert ids[0] == 7u64
+    }
+}

@@ -1,0 +1,1061 @@
+namespace zdb_tests.challenger_c1_tests
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    if src.len() > 0 {
+        out.push_bytes(src)
+    }
+    out
+}
+
+priv fn make_segment_of_len(len: u64, ch: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(len + 1)
+    b.push_byte('/')
+    let i: u64 = 0
+    while i < len {
+        b.push_byte(ch)
+        i = i + 1
+    }
+    b.into_str_lossy()
+}
+
+priv fn make_depth_path(depth: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < depth {
+        b.push_str("/s")
+        i = i + 1
+    }
+    if depth == 0 {
+        b.push_byte('/')
+    }
+    b.into_str_lossy()
+}
+
+// =============================================================================
+// SHARD C1 FOCUS 1: LSM / WAL / SSTable / MVCC / Compaction / Epoch Probes
+// =============================================================================
+
+test "c1.lsm: concurrent multi-threaded apply_batch_group_commit with RangeDelete, FrameTooLarge isolation, and reopen" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_c1_gc_mt_")?
+        defer { let _ = try { tmp.close()? } }
+
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+        defer posix.close()
+
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            let max_frame: u32 = 256u32
+            let db = zdb_core.storage.lsm.LsmEngine.open("db", zdb_core.storage.lsm.LsmConfig {
+                max_memtable_bytes: 1024u64,
+                l0_compaction_trigger: 4u64,
+                l0_stall_count: 16u64,
+                auto_compact_on_flush: true,
+                enable_group_commit: true,
+                wal_max_frame_bytes: max_frame,
+                wal_sync_durable_meta_per_commit: true,
+            })?
+
+            let failed = std.sync.Shared.new_atomic(false)
+            defer std.sync.Shared.release_atomic(move failed)
+
+            let ok_commits = std.sync.Shared.new_atomic(0u64)
+            defer std.sync.Shared.release_atomic(move ok_commits)
+
+            let workers: u64 = 8
+            let iters: u64 = 25
+            std.tasks.parallel_for(workers, { tid =>
+                let db_ref = db.share()
+                defer db_ref.close()
+                let f_ref = failed.share()
+                defer std.sync.Shared.release_atomic(move f_ref)
+                let ok_ref = ok_commits.share()
+                defer std.sync.Shared.release_atomic(move ok_ref)
+
+                let prev_seq: u64 = 0
+                let i: u64 = 0
+                while i < iters {
+                    let k = "t${tid}_k${i}"
+                    let v = "val-${tid}-${i}"
+                    let res: Result<u64, zdb_core.storage.lsm.LsmError> = try {
+                        if (i % 7) == 5 {
+                            // Oversized batch must fail ONLY this caller with FrameTooLarge
+                            let big = Vec.filled(512u64, 0x41u8)
+                            db_ref.apply_batch([
+                                zdb_core.storage.wal.BatchEntry.put(k, big.view_of()),
+                            ], [], true)?
+                        } else if (i % 7) == 6 {
+                            let s = db_ref.apply_batch([
+                                zdb_core.storage.wal.BatchEntry.put(k, v),
+                            ], [
+                                zdb_core.storage.wal.RangeDelete.new("rdel_none_${tid}_a", "rdel_none_${tid}_b"),
+                            ], true)?
+                            s
+                        } else {
+                            let s = db_ref.apply_batch([
+                                zdb_core.storage.wal.BatchEntry.put(k, v),
+                            ], [], true)?
+                            s
+                        }
+                    }
+                    if (i % 7) == 5 {
+                        if !(res is .Err(.Wal(.FrameTooLarge))) {
+                            std.sync.Shared.with(f_ref) { a => a.store(true, .Release) }
+                            break
+                        }
+                    } else {
+                        match res {
+                            .Ok(seq) => {
+                                if seq <= prev_seq {
+                                    std.sync.Shared.with(f_ref) { a => a.store(true, .Release) }
+                                    break
+                                }
+                                prev_seq = seq
+                                let _ = std.sync.Shared.with(ok_ref) { a => a.fetch_add(1u64, .Relaxed) }
+                            }
+                            .Err(_) => {
+                                std.sync.Shared.with(f_ref) { a => a.store(true, .Release) }
+                                break
+                            }
+                        }
+                    }
+
+                    // Concurrent read + callback + prefetch probes
+                    let p_res: Result<bool, zdb_core.storage.lsm.LsmError> = try {
+                        let cb_ok = false
+                        let hit = db_ref.get_pinned_with_callback(k, .None) { bytes =>
+                            if std.bytes.eq(bytes, v) {
+                                cb_ok = true
+                            }
+                        }?
+                        if (i % 7) != 5 {
+                            hit && cb_ok
+                        } else {
+                            !hit
+                        }
+                    }
+                    if !(p_res is .Ok(true)) {
+                        std.sync.Shared.with(f_ref) { a => a.store(true, .Release) }
+                        break
+                    }
+
+                    let pk: Vec<Vec<u8>> = Vec.new()
+                    pk.push(clone_bytes(k))
+                    db_ref.prefetch_keys(pk.view_of(), 0u64)
+
+                    i = i + 1
+                }
+            })
+
+            assert !std.sync.Shared.with(failed) { a => a.load(.Acquire) }
+            let total_ok = std.sync.Shared.with(ok_commits) { a => a.load(.Acquire) }
+            assert total_ok > 0u64
+            let st = db.stats()
+            assert st.current_seq == total_ok
+            assert st.group_commit_batches == total_ok
+            assert st.group_commit_fsyncs <= total_ok
+            assert !db.is_poisoned()
+            db.close()
+
+            // Reopen and verify every committed key survived crash-free persistence
+            let db2 = zdb_core.storage.lsm.LsmEngine.open("db", zdb_core.storage.lsm.LsmConfig {
+                max_memtable_bytes: 1024u64,
+                enable_group_commit: true,
+                wal_max_frame_bytes: max_frame,
+                wal_sync_durable_meta_per_commit: true,
+            })?
+            defer db2.close()
+
+            assert db2.stats().current_seq == total_ok
+            let tid: u64 = 0
+            while tid < workers {
+                let i: u64 = 0
+                while i < iters {
+                    let k = "t${tid}_k${i}"
+                    if (i % 7) == 5 {
+                        assert db2.get(k, .None)? is .None
+                    } else {
+                        let got = db2.get(k, .None)?.get()?
+                        assert std.bytes.eq(got.view_of(), "val-${tid}-${i}")
+                    }
+                    i = i + 1
+                }
+                tid = tid + 1
+            }
+        }
+    }
+}
+
+test "c1.lsm: bg_work_lock contention during background flush/compaction, foreground flush, compact_step, and epoch updates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_c1_bg_cont_")?
+        defer { let _ = try { tmp.close()? } }
+
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+        defer posix.close()
+
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            let db = zdb_core.storage.lsm.LsmEngine.open("db", zdb_core.storage.lsm.LsmConfig {
+                max_memtable_bytes: 192u64,
+                max_immutable_memtables: 2u64,
+                l0_compaction_trigger: 2u64,
+                l0_stall_count: 4u64,
+                auto_compact_on_flush: true,
+                background_compaction: true,
+                enable_group_commit: true,
+            })?
+
+            let ch_bg = std.sync.Channel.new<zdb_core.storage.lsm.LsmEngine>(1u64)
+            defer std.sync.Channel.close_drain(move ch_bg) { move d_rem => d_rem.close() }
+            match move ch_bg.send(db.share()) {
+                .Ok(()) => {}
+                .Err(.Full { item }) => { item.close(); assert false }
+                .Err(.Closed { item }) => { item.close(); assert false }
+            }
+
+            let failed = std.sync.Shared.new_atomic(false)
+            defer std.sync.Shared.release_atomic(move failed)
+
+            scope {
+                let bg_handle = fork {
+                    let r_db: Result<zdb_core.storage.lsm.LsmEngine, std.sync.ChannelClosed> = try { ch_bg.recv()? }
+                    if move r_db is .Ok(db_bg) {
+                        defer db_bg.close()
+                        db_bg.run_background_worker_loop()
+                    }
+                }
+
+                std.tasks.parallel_for(4, { tid =>
+                    let db_w = db.share()
+                    defer db_w.close()
+                    let f_ref = failed.share()
+                    defer std.sync.Shared.release_atomic(move f_ref)
+
+                    let i: u64 = 0
+                    while i < 30 {
+                        let ok: bool = if tid == 0 && (i % 5) == 0 {
+                            let r: Result<(), zdb_core.storage.lsm.LsmError> = try {
+                                db_w.flush()?
+                                let _ = db_w.compact_step()?
+                                let _ = db_w.step_background_work()?
+                                let _ = db_w.bump_database_epoch()?
+                            }
+                            r is .Ok(_)
+                        } else if tid == 1 && (i % 7) == 0 {
+                            let r: Result<(), zdb_core.storage.lsm.LsmError> = try {
+                                let cp = db_w.create_checkpoint()?
+                                cp.close()
+                            }
+                            r is .Ok(_)
+                        } else {
+                            let k = "bg_${tid}_${i}"
+                            let v = "payload-${tid}-${i}-0123456789abcdef"
+                            let r: Result<u64, zdb_core.storage.lsm.LsmError> = try {
+                                db_w.apply_batch([zdb_core.storage.wal.BatchEntry.put(k, v)], [], true)?
+                            }
+                            r is .Ok(_)
+                        }
+                        if !ok {
+                            std.sync.Shared.with(f_ref) { a => a.store(true, .Release) }
+                            break
+                        }
+                        i = i + 1
+                    }
+                })
+
+                db.stop_background_worker()
+                std.tasks.Task.join_ok(move bg_handle)
+            }
+            assert !std.sync.Shared.with(failed) { a => a.load(.Acquire) }
+
+            let final_epoch = db.database_epoch()
+            assert final_epoch >= 2u64
+            let st = db.stats()
+            assert st.database_epoch == final_epoch
+            db.close()
+
+            let db2 = zdb_core.storage.lsm.LsmEngine.open("db", zdb_core.storage.lsm.LsmConfig {
+                max_memtable_bytes: 192u64,
+            })?
+            defer db2.close()
+            assert db2.database_epoch() == final_epoch
+            let check_v = db2.get("bg_2_15", .None)?.get()?
+            assert std.bytes.eq(check_v.view_of(), "payload-2-15-0123456789abcdef")
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AdviseSpyState {
+    calls: u64 = 0u64,
+}
+
+priv fn close_advise_spy(move st: std.sync.Shared<std.sync.Mutex<AdviseSpyState>>) {
+    std.sync.Shared.release_mutex(move st)
+}
+
+priv layer AdviseSpyStorageLayer(
+    move st: std.sync.Shared<std.sync.Mutex<AdviseSpyState>>,
+): zdb_core.io.storage_io.StorageIo needs { zdb_core.io.storage_io.StorageIo } {
+    defer close_advise_spy(move st)
+    fn open(path: str, flags: zdb_core.io.storage_io.OpenFlags) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.open(path, flags)?
+    }
+    fn close(handle: u64) {
+        zdb_core.io.storage_io.StorageIo.close(handle)
+    }
+    fn pread(handle: u64, mut buf: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.pread(handle, mut buf, offset)?
+    }
+    fn pwrite(handle: u64, data: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.pwrite(handle, data, offset)?
+    }
+    fn fsync(handle: u64) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.fsync(handle)?
+    }
+    fn truncate(handle: u64, new_len: u64) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.truncate(handle, new_len)?
+    }
+    fn file_size(handle: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.file_size(handle)?
+    }
+    fn rename(old_path: str, new_path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.rename(old_path, new_path)?
+    }
+    fn remove(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.remove(path)?
+    }
+    fn list_dir(path: str) -> Vec<str> fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.list_dir(path)?
+    }
+    fn mkdir_all(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all(path)?
+    }
+    fn sync_dir(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.sync_dir(path)?
+    }
+    fn advise(handle: u64, offset: u64, len: u64, advice: zdb_core.io.storage_io.FileAdvice) {
+        if advice == .WillNeed {
+            std.sync.Shared.with_mutex(st) { mut s => s.calls = s.calls + 1u64 }
+        }
+        zdb_core.io.storage_io.StorageIo.advise(handle, offset, len, advice)
+    }
+}
+
+test "c1.lsm: prefetch_keys >64 cap & dedup, get_pinned_with_callback imm_mems hit & CorruptSstable detection" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(4101u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+    defer clk.close()
+    let spy = std.sync.Shared.new_mutex(AdviseSpyState {})
+    defer std.sync.Shared.release_mutex(move spy)
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        provide { AdviseSpyStorageLayer(spy.share()) } {
+            let db = zdb_core.storage.lsm.LsmEngine.open("c1_pref", zdb_core.storage.lsm.LsmConfig {
+                max_memtable_bytes: 160u64,
+                max_immutable_memtables: 128u64,
+                sstable_block_bytes: 64u64,
+                l0_compaction_trigger: 8u64,
+                l0_stall_count: 64u64,
+                auto_compact_on_flush: false,
+                background_compaction: true,
+            })?
+            defer db.close()
+
+            // Write 80 distinct keys and flush to SSTables so multiple blocks exist
+            let keys: Vec<Vec<u8>> = Vec.new()
+            let i: u64 = 0
+            while i < 80 {
+                let k = "pk_${i}"
+                keys.push(clone_bytes(k))
+                let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put(k, "val-payload-${i}-0123456789")], [], true)?
+                i = i + 1
+            }
+            db.flush()?
+
+            // Rotate active memtable into imm_mems WITHOUT flushing it by filling active memtable with background_compaction=true
+            let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("imm_target", "imm-val-secret")], [], true)?
+            let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("imm_pad_0", "0123456789abcdef0123456789abcdef0123456789abcdef")], [], true)?
+            let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("imm_pad_1", "0123456789abcdef0123456789abcdef0123456789abcdef")], [], true)?
+            let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("imm_pad_2", "0123456789abcdef0123456789abcdef0123456789abcdef")], [], true)?
+            let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("imm_pad_3", "0123456789abcdef0123456789abcdef0123456789abcdef")], [], true)?
+            assert db.stats().imm_memtable_count >= 1u64
+            let imm_got: Vec<u8> = Vec.new()
+            let imm_hit = db.get_pinned_with_callback("imm_target", .None) { v => imm_got.push_bytes(v) }?
+            assert imm_hit
+            assert std.bytes.eq(imm_got.view_of(), "imm-val-secret")
+
+            // prefetch_keys with 80 keys (> 64 cap) + duplicate key must cap advise calls at <= 64 and never crash
+            std.sync.Shared.with_mutex(spy) { mut s => s.calls = 0u64 }
+            let probe_list: Vec<Vec<u8>> = Vec.new()
+            let j: u64 = 0
+            while j < 80 {
+                probe_list.push(clone_bytes(keys[j].view_of()))
+                probe_list.push(clone_bytes(keys[j].view_of()))
+                j = j + 1
+            }
+            db.prefetch_keys(probe_list.view_of(), 0u64)
+            let calls = std.sync.Shared.with_mutex(spy) { mut s => s.calls }
+            assert calls >= 1u64 && calls <= 64u64
+
+            // Corrupt first SSTable's byte 0 (data block) and verify get and get_pinned_with_callback fail closed with CorruptSstable!
+            let store = zdb_core.storage.segment_store.SegmentStore.init("c1_pref")?
+            let sst_ids = store.list_sst_files()?
+            assert sst_ids.len() >= 1u64
+            let sst_p = store.sst_path(sst_ids[0])
+            let sh = zdb_core.io.storage_io.StorageIo.open(sst_p, zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+            })?
+            let b: [u8; 1] = [0u8; 1]
+            let _ = zdb_core.io.storage_io.pread_all(sh, mut b, 0u64)?
+            b[0] = b[0] ^ 0xFFu8
+            let _ = zdb_core.io.storage_io.StorageIo.pwrite(sh, b, 0u64)?
+            zdb_core.io.storage_io.StorageIo.fsync(sh)?
+            zdb_core.io.storage_io.StorageIo.close(sh)
+
+            // Invalidate block cache and probe key in sst_ids[0]
+            let bc = db.block_cache()
+            bc.invalidate_files([sst_ids[0]])
+            bc.close()
+            let corrupt_get: Result<Option<Vec<u8>>, zdb_core.storage.lsm.LsmError> = try {
+                db.get("pk_0", .None)?
+            }
+            assert corrupt_get is .Err(.Sstable(.CorruptSstable))
+
+            let corrupt_cb: Result<bool, zdb_core.storage.lsm.LsmError> = try {
+                db.get_pinned_with_callback("pk_0", .None) { _ => {} }?
+            }
+            assert corrupt_cb is .Err(.Sstable(.CorruptSstable))
+        }
+    }
+}
+
+@derive(Copy)
+priv struct FailSyncDirLayerState {
+    fail_sync_dir: bool = false,
+}
+
+priv fn close_fsd_state(move st: std.sync.Shared<std.sync.Mutex<FailSyncDirLayerState>>) {
+    std.sync.Shared.release_mutex(move st)
+}
+
+priv layer FailSyncDirLsmLayer(
+    move st: std.sync.Shared<std.sync.Mutex<FailSyncDirLayerState>>,
+): zdb_core.io.storage_io.StorageIo needs { zdb_core.io.storage_io.StorageIo } {
+    defer close_fsd_state(move st)
+    fn open(path: str, flags: zdb_core.io.storage_io.OpenFlags) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.open(path, flags)?
+    }
+    fn close(handle: u64) { zdb_core.io.storage_io.StorageIo.close(handle) }
+    fn pread(handle: u64, mut buf: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.pread(handle, mut buf, offset)?
+    }
+    fn pwrite(handle: u64, data: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.pwrite(handle, data, offset)?
+    }
+    fn fsync(handle: u64) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.fsync(handle)?
+    }
+    fn truncate(handle: u64, new_len: u64) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.truncate(handle, new_len)?
+    }
+    fn file_size(handle: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.file_size(handle)?
+    }
+    fn rename(old_path: str, new_path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.rename(old_path, new_path)?
+    }
+    fn remove(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.remove(path)?
+    }
+    fn list_dir(path: str) -> Vec<str> fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.list_dir(path)?
+    }
+    fn mkdir_all(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all(path)?
+    }
+    fn sync_dir(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        let should_fail = std.sync.Shared.with_mutex(st) { mut s => s.fail_sync_dir }
+        if should_fail {
+            fail zdb_core.io.storage_io.StorageError.InputOutput
+        }
+        zdb_core.io.storage_io.StorageIo.sync_dir(path)?
+    }
+    fn advise(handle: u64, offset: u64, len: u64, advice: zdb_core.io.storage_io.FileAdvice) {
+        zdb_core.io.storage_io.StorageIo.advise(handle, offset, len, advice)
+    }
+}
+
+test "c1.lsm: epoch commit ordering, post-rename sync_dir poison, poisoned bump_database_epoch mutex unlock, and orphan SST cleanup" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(4102u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+    defer clk.close()
+    let fsd = std.sync.Shared.new_mutex(FailSyncDirLayerState {})
+    defer std.sync.Shared.release_mutex(move fsd)
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        provide { FailSyncDirLsmLayer(fsd.share()) } {
+            {
+                let db = zdb_core.storage.lsm.LsmEngine.open("c1_ep", zdb_core.storage.lsm.LsmConfig {})?
+                defer db.close()
+
+                let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("k1", "v1")], [], true)?
+                db.set_database_epoch(10u64)?
+                // Idempotent set_database_epoch(10) is a no-op
+                db.set_database_epoch(10u64)?
+                assert db.database_epoch() == 10u64
+
+                // Fail sync_dir after MANIFEST rename -> poisons engine and persists epoch 11 on disk
+                std.sync.Shared.with_mutex(fsd) { mut s => s.fail_sync_dir = true }
+                let bump_fail: Result<u64, zdb_core.storage.lsm.LsmError> = try { db.bump_database_epoch()? }
+                assert bump_fail is .Err(.Io(.InputOutput))
+                assert db.is_poisoned()
+
+                // Subsequent epoch calls fail with EnginePoisoned and MUST NOT deadlock state_lock!
+                let bump_p: Result<u64, zdb_core.storage.lsm.LsmError> = try { db.bump_database_epoch()? }
+                assert bump_p is .Err(.EnginePoisoned)
+                let set_p: Result<(), zdb_core.storage.lsm.LsmError> = try { db.set_database_epoch(20u64)? }
+                assert set_p is .Err(.EnginePoisoned)
+                let _st = db.stats()
+            }
+
+            std.sync.Shared.with_mutex(fsd) { mut s => s.fail_sync_dir = false }
+            // Plant an orphaned SST file not referenced in MANIFEST -> open must clean it up
+            let oh = zdb_core.io.storage_io.StorageIo.open("c1_ep/sst/sst_00009999.sst", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+            })?
+            zdb_core.io.storage_io.pwrite_all(oh, "ORPHAN", 0u64)?
+            zdb_core.io.storage_io.StorageIo.close(oh)
+
+            let db2 = zdb_core.storage.lsm.LsmEngine.open("c1_ep", zdb_core.storage.lsm.LsmConfig {})?
+            defer db2.close()
+            assert db2.database_epoch() == 11u64
+            let store = zdb_core.storage.segment_store.SegmentStore.init("c1_ep")?
+            let remaining_ssts = store.list_sst_files()?
+            for id in remaining_ssts {
+                assert id != 9999u64
+            }
+            assert std.bytes.eq(db2.get("k1", .None)?.get()?.view_of(), "v1")
+        }
+    }
+}
+
+test "c1.lsm: SSTable footer/meta corruption and WAL non-monotonic seq / post-zero gap recovery parity" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(4103u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+    defer clk.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        // Part A: Corrupt SSTable footer causes LsmEngine.open to fail closed with CorruptSstable
+        {
+            let db = zdb_core.storage.lsm.LsmEngine.open("c1_sst_ftr", zdb_core.storage.lsm.LsmConfig {})?
+            defer db.close()
+            let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("k1", "v1")], [], true)?
+            db.flush()?
+        }
+        {
+            let store = zdb_core.storage.segment_store.SegmentStore.init("c1_sst_ftr")?
+            let ids = store.list_sst_files()?
+            assert ids.len() == 1u64
+            let sp = store.sst_path(ids[0])
+            let sh = zdb_core.io.storage_io.StorageIo.open(sp, zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+            })?
+            let fsz = zdb_core.io.storage_io.StorageIo.file_size(sh)?
+            let bad_magic = "BADMAGIC"
+            zdb_core.io.storage_io.pwrite_all(sh, bad_magic, fsz - 8u64)?
+            zdb_core.io.storage_io.StorageIo.fsync(sh)?
+            zdb_core.io.storage_io.StorageIo.close(sh)
+
+            let open_res: Result<u64, zdb_core.storage.lsm.LsmError> = try {
+                let d2 = zdb_core.storage.lsm.LsmEngine.open("c1_sst_ftr", zdb_core.storage.lsm.LsmConfig {})?
+                d2.close()
+                1u64
+            }
+            assert open_res is .Err(.Sstable(.CorruptSstable))
+        }
+
+        // Part B: Non-monotonic skipped WAL seq fails closed with CorruptWal
+        {
+            let wal = zdb_core.storage.wal.Wal.open("c1_wal_gap/wal", zdb_core.storage.wal.WalConfig {})?
+            defer wal.close()
+            let p1 = zdb_core.storage.wal.encode_batch_payload([zdb_core.storage.wal.BatchEntry.put("a", "1")], [])
+            let p3 = zdb_core.storage.wal.encode_batch_payload([zdb_core.storage.wal.BatchEntry.put("b", "3")], [])
+            wal.append_frame(1u64, p1.view_of(), true)?
+            wal.append_frame(3u64, p3.view_of(), true)?
+        }
+        {
+            let wal2 = zdb_core.storage.wal.Wal.open("c1_wal_gap/wal", zdb_core.storage.wal.WalConfig {})?
+            defer wal2.close()
+            let rep_res: Result<u64, zdb_core.storage.wal.WalError> = try {
+                wal2.recover_and_replay(1u64) { _s, _p => .Ok(()) }?
+            }
+            assert rep_res is .Err(.CorruptWal)
+        }
+
+        // Part C: Valid synced frame following zeroed gap fails closed with CorruptWal
+        {
+            let wal = zdb_core.storage.wal.Wal.open("c1_wal_zgap/wal", zdb_core.storage.wal.WalConfig {
+                sync_durable_meta_per_commit: false,
+            })?
+            defer wal.close()
+            let p1 = zdb_core.storage.wal.encode_batch_payload([zdb_core.storage.wal.BatchEntry.put("a", "1")], [])
+            wal.append_frame(1u64, p1.view_of(), true)?
+            let h = wal.active_handle().get()?
+            let off = wal.active_offset()
+            let zeros = Vec.filled(32u64, 0u8)
+            zdb_core.io.storage_io.pwrite_all(h, zeros.view_of(), off)?
+            // Write a valid-CRC synced frame at off + 32
+            let p2 = zdb_core.storage.wal.encode_batch_payload([zdb_core.storage.wal.BatchEntry.put("b", "2")], [])
+            let fbuf: Vec<u8> = Vec.filled(16 + p2.len(), 0u8)
+            let raw_len = p2.len().to_u32() | zdb_core.storage.wal.frame_flag_synced
+            fbuf[0] = (raw_len & 0xFFu32).to_u8()
+            fbuf[1] = ((raw_len >> 8) & 0xFFu32).to_u8()
+            fbuf[2] = ((raw_len >> 16) & 0xFFu32).to_u8()
+            fbuf[3] = ((raw_len >> 24) & 0xFFu32).to_u8()
+            fbuf[8] = 2u8
+            fbuf.copy_from_slice(16, p2.view_of(), 0, p2.len())
+            let crc = std.hash.crc32c_from(std.hash.crc32c(fbuf.view_of()[0..4]), fbuf.view_of()[8..fbuf.len()])
+            fbuf[4] = (crc & 0xFFu32).to_u8()
+            fbuf[5] = ((crc >> 8) & 0xFFu32).to_u8()
+            fbuf[6] = ((crc >> 16) & 0xFFu32).to_u8()
+            fbuf[7] = ((crc >> 24) & 0xFFu32).to_u8()
+            zdb_core.io.storage_io.pwrite_all(h, fbuf.view_of(), off + 32u64)?
+            zdb_core.io.storage_io.StorageIo.fsync(h)?
+        }
+        {
+            let wal2 = zdb_core.storage.wal.Wal.open("c1_wal_zgap/wal", zdb_core.storage.wal.WalConfig {
+                sync_durable_meta_per_commit: false,
+            })?
+            defer wal2.close()
+            let rep_res: Result<u64, zdb_core.storage.wal.WalError> = try {
+                wal2.recover_and_replay(1u64) { _s, _p => .Ok(()) }?
+            }
+            assert rep_res is .Err(.CorruptWal)
+        }
+    }
+}
+
+// =============================================================================
+// SHARD C1 FOCUS 2: Codec & Model Boundary + Malformed Fuzzing Probes
+// =============================================================================
+
+test "c1.model: Path.parse boundaries, UTF-8, NUL, max segment (512), max depth (32), and Value.validate" {
+    // Valid boundaries
+    assert zdb_core.model.path.Path.parse("/")?.is_root()
+    let seg512 = make_segment_of_len(512u64, 'a')
+    assert zdb_core.model.path.Path.parse(seg512)?.depth() == 1u64
+    let depth32 = make_depth_path(32u64)
+    assert zdb_core.model.path.Path.parse(depth32)?.depth() == 32u64
+    assert zdb_core.model.path.Path.parse("/orgs/café/日本語")?.depth() == 3u64
+
+    // Invalid cases
+    let bad_paths: [str; 10] = [
+        "",
+        "orgs/acme",
+        "/orgs/",
+        "/orgs//acme",
+        "/.",
+        "/..",
+        "/orgs/./acme",
+        "/orgs/../acme",
+        "/orgs/ac\x00me",
+        make_segment_of_len(513u64, 'b'),
+    ]
+    for bp in bad_paths {
+        let r: Result<zdb_core.model.path.Path, zdb_core.model.path.PathError> = try {
+            zdb_core.model.path.Path.parse(bp)?
+        }
+        assert r is .Err(.InvalidPath)
+    }
+    let depth33 = make_depth_path(33u64)
+    let r33: Result<zdb_core.model.path.Path, zdb_core.model.path.PathError> = try {
+        zdb_core.model.path.Path.parse(depth33)?
+    }
+    assert r33 is .Err(.InvalidPath)
+
+    let bad_utf8_path: [u8; 3] = ['/', 0xFFu8, 0xFEu8]
+    let ru: Result<zdb_core.model.path.Path, zdb_core.model.path.PathError> = try {
+        zdb_core.model.path.Path.parse_bytes(bad_utf8_path)?
+    }
+    assert ru is .Err(.InvalidPath)
+
+    // Value.validate: unsorted keys, duplicate keys, AbsentInObject, MaxDepthExceeded
+    let unsorted = zdb_core.model.value.Value.Object([
+        zdb_core.model.value.Field { key: "b", value: .Int64(1) },
+        zdb_core.model.value.Field { key: "a", value: .Int64(2) },
+    ].to_vec())
+    let ru1: Result<(), zdb_core.model.value.ValueError> = try { unsorted.validate()? }
+    assert ru1 is .Err(.NonCanonicalObject)
+
+    let dup_key = zdb_core.model.value.Value.Object([
+        zdb_core.model.value.Field { key: "a", value: .Int64(1) },
+        zdb_core.model.value.Field { key: "a", value: .Int64(2) },
+    ].to_vec())
+    let ru2: Result<(), zdb_core.model.value.ValueError> = try { dup_key.validate()? }
+    assert ru2 is .Err(.NonCanonicalObject)
+
+    let abs_obj = zdb_core.model.value.Value.Object([
+        zdb_core.model.value.Field { key: "a", value: .Absent },
+    ].to_vec())
+    let ru3: Result<(), zdb_core.model.value.ValueError> = try { abs_obj.validate()? }
+    assert ru3 is .Err(.AbsentInObject)
+
+    let deep: zdb_core.model.value.Value = .Null
+    let di: u64 = 0
+    while di < 65 {
+        let arr: Vec<zdb_core.model.value.Value> = Vec.with_capacity(1)
+        arr.push(move deep)
+        deep = .Array(move arr)
+        di = di + 1
+    }
+    let rd: Result<(), zdb_core.model.value.ValueError> = try { deep.validate()? }
+    assert rd is .Err(.MaxDepthExceeded)
+}
+
+priv fn mk_sub_arr(n: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    b.push(1u8) // has_spec
+    zdb_core.codec.wire_codec.write_u32_le(mut b, 1u32) // 1 filter
+    zdb_core.codec.wire_codec.write_bytes(mut b, "tags")
+    b.push(zdb_core.codec.wire_codec.FilterOp.ArrayContainsAny.to_u8())
+    let arr: Vec<zdb_core.model.value.Value> = Vec.with_capacity(n)
+    let ai: u64 = 0
+    while ai < n {
+        arr.push(.Int64(ai.to_i64()))
+        ai = ai + 1
+    }
+    zdb_core.codec.wire_codec.encode_value(mut b, .Array(move arr))
+    zdb_core.codec.wire_codec.write_u32_le(mut b, 0u32) // order_by
+    b.push(0u8) // has_limit
+    zdb_core.codec.wire_codec.write_u32_le(mut b, 0u32) // or_groups
+    b.push(0u8) // has_ft
+    b
+}
+
+test "c1.codec: wire_payloads & wire_codec boundary probes (max lengths, NaN/Inf, trailing bytes, subscribe array cap, tx limits)" {
+    // 1. decode_query_payload with non-finite Hybrid weights -> InvalidEncoding
+    let hbuf: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut hbuf, "/orgs/acme/docs")
+    hbuf.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut hbuf, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut hbuf, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut hbuf, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut hbuf, 0u32)
+    hbuf.push(0x02u8) // hybrid
+    hbuf.push(0x00u8) // cfg_flags
+    zdb_core.codec.wire_codec.write_u32_le(mut hbuf, 60u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut hbuf, std.f32.to_bits(std.f32.INFINITY))
+    zdb_core.codec.wire_codec.write_u32_le(mut hbuf, std.f32.to_bits(1.0f32))
+    zdb_core.codec.wire_codec.write_u32_le(mut hbuf, std.f32.to_bits(1.2f32))
+    zdb_core.codec.wire_codec.write_u32_le(mut hbuf, std.f32.to_bits(0.75f32))
+    zdb_core.codec.wire_codec.write_u32_le(mut hbuf, 10u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut hbuf, 10u32)
+    zdb_core.codec.wire_codec.write_u16_le(mut hbuf, 4u16)
+    hbuf.push(0u8)
+    let rh: Result<zdb_core.codec.wire_payloads.DecodedQueryPayload, zdb_core.codec.wire_payloads.PayloadError> = try {
+        zdb_core.codec.wire_payloads.decode_query_payload(hbuf.view_of())?
+    }
+    assert rh is .Err(.InvalidEncoding)
+
+    // 2. Geo ext_flags=0x08 with NaN lat -> InvalidEncoding
+    let gbuf: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut gbuf, "/orgs/acme/places")
+    gbuf.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut gbuf, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut gbuf, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut gbuf, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut gbuf, 0u32)
+    gbuf.push(0x08u8)
+    zdb_core.codec.wire_codec.write_bytes(mut gbuf, "loc")
+    gbuf.push(0u8) // Near
+    zdb_core.codec.wire_codec.write_u64_le(mut gbuf, std.f64.to_bits(std.f64.NAN))
+    zdb_core.codec.wire_codec.write_u64_le(mut gbuf, std.f64.to_bits(0.0))
+    zdb_core.codec.wire_codec.write_u64_le(mut gbuf, std.f64.to_bits(100.0))
+    let rg: Result<zdb_core.codec.wire_payloads.DecodedQueryPayload, zdb_core.codec.wire_payloads.PayloadError> = try {
+        zdb_core.codec.wire_payloads.decode_query_payload(gbuf.view_of())?
+    }
+    assert rg is .Err(.InvalidEncoding)
+
+    // 3. CollectionGroup ext_flags=0x10 with invalid collection_id ("../evil") -> InvalidEncoding
+    let cgbuf: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut cgbuf, "/")
+    cgbuf.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut cgbuf, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut cgbuf, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut cgbuf, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut cgbuf, 0u32)
+    cgbuf.push(0x10u8)
+    zdb_core.codec.wire_codec.write_bytes(mut cgbuf, "..")
+    let rcg: Result<zdb_core.codec.wire_payloads.DecodedQueryPayload, zdb_core.codec.wire_payloads.PayloadError> = try {
+        zdb_core.codec.wire_payloads.decode_query_payload(cgbuf.view_of())?
+    }
+    assert rcg is .Err(.InvalidEncoding)
+
+    // 4. Subscribe spec array_contains_any cap: 32 succeeds, 33 fails with InvalidEncoding
+    let s32 = mk_sub_arr(32u64)
+    let p32: u64 = 0
+    assert zdb_core.codec.wire_payloads.decode_optional_subscribe_query_spec(s32.view_of(), mut p32)? is .Some(_)
+
+    let s33 = mk_sub_arr(33u64)
+    let p33: u64 = 0
+    let rs33: Result<Option<zdb_core.codec.wire_payloads.DecodedSubscribeQuerySpec>, zdb_core.codec.wire_payloads.PayloadError> = try {
+        zdb_core.codec.wire_payloads.decode_optional_subscribe_query_spec(s33.view_of(), mut p33)?
+    }
+    assert rs33 is .Err(.InvalidEncoding)
+
+    // 5. DecodeBudget node DoS protection (> 65536 dense null bytes)
+    let dos_arr: Vec<u8> = Vec.with_capacity(65600)
+    dos_arr.push(zdb_core.model.value.ValueTag.Array.to_u8())
+    zdb_core.codec.wire_codec.write_u32_le(mut dos_arr, 65537u32)
+    let di: u64 = 0
+    while di < 65537 {
+        dos_arr.push(zdb_core.model.value.ValueTag.Null.to_u8())
+        di = di + 1
+    }
+    let dpos: u64 = 0
+    let rdos: Result<zdb_core.model.value.Value, zdb_core.codec.wire_codec.WireError> = try {
+        zdb_core.codec.wire_codec.decode_value(dos_arr.view_of(), mut dpos)?
+    }
+    assert rdos is .Err(.InvalidEncoding)
+
+    // 6. decode_ffi_value rejects trailing unparsed bytes
+    let fbuf = zdb_core.codec.ffi_codec.encode_ffi_value(.Int64(7))
+    fbuf.push(0xAAu8)
+    let rffi: Result<zdb_core.model.value.Value, zdb_core.codec.wire_codec.WireError> = try {
+        zdb_core.codec.ffi_codec.decode_ffi_value(fbuf.view_of())?
+    }
+    assert rffi is .Err(.InvalidEncoding)
+
+    // 7. decode_tx_req BatchLimitExceeded when read_set > 512
+    let txbuf: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut txbuf, "cli")
+    zdb_core.codec.wire_codec.write_bytes(mut txbuf, "mut")
+    zdb_core.codec.wire_codec.write_u64_le(mut txbuf, 1u64)
+    zdb_core.codec.wire_codec.write_bytes(mut txbuf, "acme")
+    zdb_core.codec.wire_codec.write_u32_le(mut txbuf, 513u32)
+    let pad = Vec.filled(513u64 * 20u64, 0u8)
+    txbuf.push_bytes(pad.view_of())
+    let rtx: Result<zdb_core.model.mutation.MutationEnvelope, zdb_core.codec.wire_payloads.PayloadError> = try {
+        zdb_core.codec.wire_payloads.decode_tx_req(txbuf.view_of())?
+    }
+    assert rtx is .Err(.BatchLimitExceeded)
+}
+
+test "c1.codec: deterministic fuzzing across wire & storage decoders never panics" {
+    let rng = zdb_core.io.rng.Rng.init(0xC1F022u64)
+    let p_dummy = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?
+
+    let trial: u64 = 0
+    while trial < 1000 {
+        let len = rng.u64_range(0u64, 96u64)
+        let buf: Vec<u8> = Vec.with_capacity(len)
+        let i: u64 = 0
+        while i < len {
+            buf.push((rng.next_u64() & 0xFFu64).to_u8())
+            i = i + 1
+        }
+        let sl = buf.view_of()
+
+        let p1: u64 = 0
+        let _r1: Result<zdb_core.model.value.Value, zdb_core.codec.wire_codec.WireError> = try {
+            zdb_core.codec.wire_codec.decode_value(sl, mut p1)?
+        }
+        let p2: u64 = 0
+        let _r2: Result<zdb_core.codec.wire_codec.Cursor, zdb_core.codec.wire_codec.WireError> = try {
+            zdb_core.codec.wire_codec.decode_cursor(sl, mut p2)?
+        }
+        let p3: u64 = 0
+        let _r3: Result<zdb_core.codec.wire_codec.PageCursor, zdb_core.codec.wire_codec.WireError> = try {
+            zdb_core.codec.wire_codec.decode_page_cursor(sl, mut p3)?
+        }
+        let _r4: Result<zdb_core.codec.wire_payloads.DecodedQueryPayload, zdb_core.codec.wire_payloads.PayloadError> = try {
+            zdb_core.codec.wire_payloads.decode_query_payload(sl)?
+        }
+        let p5: u64 = 0
+        let _r5: Result<Option<zdb_core.codec.wire_payloads.DecodedSubscribeQuerySpec>, zdb_core.codec.wire_payloads.PayloadError> = try {
+            zdb_core.codec.wire_payloads.decode_optional_subscribe_query_spec(sl, mut p5)?
+        }
+        let _r6: Result<zdb_core.model.mutation.MutationEnvelope, zdb_core.codec.wire_payloads.PayloadError> = try {
+            zdb_core.codec.wire_payloads.decode_mutation_envelope(sl)?
+        }
+        let _r7: Result<zdb_core.model.mutation.MutationEnvelope, zdb_core.codec.wire_payloads.PayloadError> = try {
+            zdb_core.codec.wire_payloads.decode_tx_req(sl)?
+        }
+        let p8: u64 = 0
+        let _r8: Result<zdb_core.model.value.Value, zdb_core.codec.storage_codec.StorageCodecError> = try {
+            zdb_core.codec.storage_codec.decode_key_value(sl, mut p8)?
+        }
+        let p9: u64 = 0
+        let _r9: Result<zdb_core.model.value.Value, zdb_core.codec.storage_codec.StorageCodecError> = try {
+            zdb_core.codec.storage_codec.decode_payload_value(sl, mut p9)?
+        }
+        let _r10: Result<zdb_core.model.record.RecordEnvelope, zdb_core.codec.storage_codec.StorageCodecError> = try {
+            zdb_core.codec.storage_codec.decode_record_value("acme", p_dummy, sl)?
+        }
+        let _r11: Result<zdb_core.model.mutation.MutationReceipt, zdb_core.codec.storage_codec.StorageCodecError> = try {
+            zdb_core.codec.storage_codec.decode_receipt_value(sl)?
+        }
+        let _r12: Result<zdb_core.model.mutation.ChangeEvent, zdb_core.codec.storage_codec.StorageCodecError> = try {
+            zdb_core.codec.storage_codec.decode_change_event_value("acme", 1u64, 0u32, sl)?
+        }
+        let _r13: Result<Vec<zdb_core.model.record.RecordEnvelope>, zdb_core.codec.wire_codec.WireError> = try {
+            zdb_core.codec.ffi_codec.decode_record_batch(sl)?
+        }
+        let _r14: Result<zdb_core.model.path.Path, zdb_core.model.path.PathError> = try {
+            zdb_core.model.path.Path.parse_bytes(sl)?
+        }
+        trial = trial + 1
+    }
+}
+
+// =============================================================================
+// SHARD C1 FOCUS 3: core_posix/posix_io.blood Boundary & Durability Probes
+// =============================================================================
+
+test "c1.posix: closed FD guards, unknown handle, double/triple close, zero-len pread, O_EXCL, and atomic overwrite durability" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_c1_posix_")?
+        defer tmp.close_quiet()
+
+        // Session 1: error contracts + closed FD guards + atomic rename/sync overwrite
+        {
+            let posix = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+            defer posix.close()
+
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()) } {
+                // Unknown handle fails cleanly with InvalidHandle
+                let buf: [u8; 8] = [0u8; 8]
+                let r_unk_rd: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+                    zdb_core.io.storage_io.StorageIo.pread(999999u64, mut buf, 0u64)?
+                }
+                assert r_unk_rd is .Err(.InvalidHandle)
+
+                let r_unk_wr: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+                    zdb_core.io.storage_io.StorageIo.pwrite(999999u64, "x", 0u64)?
+                }
+                assert r_unk_wr is .Err(.InvalidHandle)
+
+                let r_unk_fs: Result<(), zdb_core.io.storage_io.StorageError> = try {
+                    zdb_core.io.storage_io.StorageIo.fsync(999999u64)?
+                }
+                assert r_unk_fs is .Err(.InvalidHandle)
+
+                let r_unk_tr: Result<(), zdb_core.io.storage_io.StorageError> = try {
+                    zdb_core.io.storage_io.StorageIo.truncate(999999u64, 0u64)?
+                }
+                assert r_unk_tr is .Err(.InvalidHandle)
+
+                let r_unk_sz: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+                    zdb_core.io.storage_io.StorageIo.file_size(999999u64)?
+                }
+                assert r_unk_sz is .Err(.InvalidHandle)
+
+                // Empty path -> InvalidPath; missing file -> FileNotFound
+                let r_emp: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+                    zdb_core.io.storage_io.StorageIo.open("", zdb_core.io.storage_io.OpenFlags { read: true })?
+                }
+                assert r_emp is .Err(.InvalidPath)
+
+                let r_miss: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+                    zdb_core.io.storage_io.StorageIo.open("missing.dat", zdb_core.io.storage_io.OpenFlags { read: true })?
+                }
+                assert r_miss is .Err(.FileNotFound)
+
+                // Create file + 0-byte pread + exclusive open collision -> PathAlreadyExists
+                let h = zdb_core.io.storage_io.StorageIo.open("atomic.dat", zdb_core.io.storage_io.OpenFlags {
+                    read: true,
+                    write: true,
+                    create: true,
+                })?
+                zdb_core.io.storage_io.pwrite_all(h, "old-generation-payload", 0u64)?
+                zdb_core.io.storage_io.StorageIo.fsync(h)?
+                let empty_buf: [u8; 0] = []
+                let n0 = zdb_core.io.storage_io.StorageIo.pread(h, mut empty_buf, 0u64)?
+                assert n0 == 0u64
+
+                let r_excl: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+                    zdb_core.io.storage_io.StorageIo.open("atomic.dat", zdb_core.io.storage_io.OpenFlags {
+                        read: true,
+                        write: true,
+                        create: true,
+                        exclusive: true,
+                    })?
+                }
+                assert r_excl is .Err(.PathAlreadyExists)
+
+                // Double/triple close safety + post-close guards
+                zdb_core.io.storage_io.StorageIo.close(h)
+                zdb_core.io.storage_io.StorageIo.close(h)
+                zdb_core.io.storage_io.StorageIo.close(h)
+                zdb_core.io.storage_io.StorageIo.advise(h, 0u64, 4u64, .WillNeed)
+
+                let r_pc_tr: Result<(), zdb_core.io.storage_io.StorageError> = try {
+                    zdb_core.io.storage_io.StorageIo.truncate(h, 0u64)?
+                }
+                assert r_pc_tr is .Err(.InvalidHandle)
+
+                let r_pc_sz: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+                    zdb_core.io.storage_io.StorageIo.file_size(h)?
+                }
+                assert r_pc_sz is .Err(.InvalidHandle)
+
+                // Atomic overwrite via temp + fsync + rename + sync_dir
+                zdb_core.io.storage_io.StorageIo.mkdir_all("sub")?
+                let h_tmp = zdb_core.io.storage_io.StorageIo.open("sub/target.tmp", zdb_core.io.storage_io.OpenFlags {
+                    read: true,
+                    write: true,
+                    create: true,
+                    truncate: true,
+                })?
+                zdb_core.io.storage_io.pwrite_all(h_tmp, "v2-atomic-durable", 0u64)?
+                zdb_core.io.storage_io.StorageIo.fsync(h_tmp)?
+                zdb_core.io.storage_io.StorageIo.close(h_tmp)
+                zdb_core.io.storage_io.StorageIo.rename("sub/target.tmp", "atomic.dat")?
+                zdb_core.io.storage_io.StorageIo.sync_dir("sub")?
+                zdb_core.io.storage_io.StorageIo.sync_dir(".")?
+
+                // Leave one handle intentionally open to verify PosixStorageIo.close() cleans it up
+                let _leaked_h = zdb_core.io.storage_io.StorageIo.open("atomic.dat", zdb_core.io.storage_io.OpenFlags { read: true })?
+            }
+        }
+
+        // Session 2: fresh PosixStorageIo sees exact atomic overwritten contents
+        {
+            let posix2 = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+            defer posix2.close()
+
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(posix2.handle()) } {
+                let h2 = zdb_core.io.storage_io.StorageIo.open("atomic.dat", zdb_core.io.storage_io.OpenFlags { read: true })?
+                defer zdb_core.io.storage_io.StorageIo.close(h2)
+                assert zdb_core.io.storage_io.StorageIo.file_size(h2)? == 17u64
+                let rbuf: [u8; 32] = [0u8; 32]
+                let n = zdb_core.io.storage_io.pread_all(h2, mut rbuf[0..17], 0u64)?
+                assert n == 17u64
+                assert std.bytes.eq(rbuf[0..17], "v2-atomic-durable")
+            }
+        }
+    }
+}

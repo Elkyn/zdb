@@ -1,0 +1,19 @@
+Package {
+    name: "zdb_tests"
+    caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Process, .Env, .Stdio]
+    deps: [
+        Dep { name: "zdb_core", caps: [] }
+        Dep { name: "zdb_core_posix", caps: [.Fs, .Clock], allow_ffi: true }
+        Dep { name: "zdb_cabi", caps: [.Fs, .Clock, .Random, .Scheduler], allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "zdb_server", caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Process, .Env, .Stdio], allow_ffi: true }
+        Dep { name: "zdb_sim", caps: [.Clock, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["tests/*"] }
+    ]
+    ffi: Ffi {}
+}

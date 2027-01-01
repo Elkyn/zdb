@@ -1,0 +1,1203 @@
+namespace zdb_tests.model_codec_tests
+
+priv fn random_value(mut rng: zdb_core.io.rng.Rng, depth: u64) -> zdb_core.model.value.Value {
+    let max_kind: u32 = if depth >= 2u64 { 7u32 } else { 9u32 }
+    let kind = rng.u32_less_than(max_kind)
+    match kind {
+        0u32 => .Null,
+        1u32 => .Boolean(rng.next_bool()),
+        2u32 => {
+            let special = rng.u32_less_than(12u32)
+            let two53: i64 = 1i64 << 53
+            let i: i64 = match special {
+                0u32 => std.i64.MIN,
+                1u32 => std.i64.MIN + 1i64,
+                2u32 => std.i64.MAX,
+                3u32 => std.i64.MAX - 1i64,
+                4u32 => 0i64,
+                5u32 => -1i64,
+                6u32 => 1i64,
+                7u32 => two53 - 1i64,
+                8u32 => two53,
+                9u32 => two53 + 1i64,
+                10u32 => -(two53 + 1i64),
+                _ => std.u64.cast_signed(rng.next_u64()),
+            }
+            .Int64(i)
+        }
+        3u32 => {
+            let special = rng.u32_less_than(18u32)
+            let fmin = std.f64.from_bits(0x0010_0000_0000_0000u64)
+            let ftmin = std.f64.from_bits(0x0000_0000_0000_0001u64)
+            let f: f64 = match special {
+                0u32 => -0.0,
+                1u32 => 0.0,
+                2u32 => std.f64.NEG_INFINITY,
+                3u32 => std.f64.INFINITY,
+                4u32 => std.f64.NAN,
+                5u32 => -std.f64.NAN,
+                6u32 => std.f64.from_bits(0x7ff0_0000_0000_0001u64),
+                7u32 => std.f64.from_bits(0xfff0_0000_0000_0001u64),
+                8u32 => fmin,
+                9u32 => -fmin,
+                10u32 => ftmin,
+                11u32 => -ftmin,
+                12u32 => 9007199254740992.0,
+                13u32 => 9007199254740994.0,
+                14u32 => -9223372036854775808.0,
+                15u32 => 9223372036854775808.0,
+                16u32 => 9223372036854774784.0,
+                _ => std.f64.from_bits(rng.next_u64()),
+            }
+            .Float64(f)
+        }
+        4u32 => .Timestamp(std.u64.cast_signed(rng.next_u64())),
+        5u32 => {
+            let len = rng.u64_range(0u64, 12u64)
+            let b = std.bytes.Bytes.with_capacity(len)
+            let i: u64 = 0u64
+            while i < len {
+                let choice = rng.u32_less_than(6u32)
+                let ch: u8 = match choice {
+                    0u32 => 0x00u8,
+                    1u32 => 0x01u8,
+                    2u32 => 'a',
+                    3u32 => 'b',
+                    4u32 => 'z',
+                    _ => 0x7fu8,
+                }
+                b.push_byte(ch)
+                i = i + 1u64
+            }
+            .String(b.into_str_lossy())
+        }
+        6u32 => {
+            let len = rng.u64_range(0u64, 10u64)
+            let buf: Vec<u8> = Vec.with_capacity(len)
+            let i: u64 = 0u64
+            while i < len {
+                let byte_val: u8 = if rng.u32_less_than(4u32) == 0u32 {
+                    0x00u8
+                } else {
+                    rng.u32_less_than(256u32).to_u8()
+                }
+                buf.push(byte_val)
+                i = i + 1u64
+            }
+            .Bytes(move buf)
+        }
+        7u32 => {
+            let choices: [str; 5] = ["/", "/a", "/a/b", "/a/b0", "/z"]
+            let idx = rng.u32_less_than(5u32).to_u64()
+            let p = match try { zdb_core.model.path.Path.parse(choices[idx])? } {
+                .Ok(ok_p) => ok_p,
+                .Err(_) => zdb_core.model.path.Path.root(),
+            }
+            .Reference(p)
+        }
+        8u32 => {
+            let n = rng.u64_range(0u64, 4u64)
+            let arr: Vec<zdb_core.model.value.Value> = Vec.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                arr.push(random_value(mut rng, depth + 1u64))
+                i = i + 1u64
+            }
+            .Array(move arr)
+        }
+        _ => {
+            let n = rng.u64_range(0u64, 4u64)
+            let key_pool: [str; 9] = ["", "\x00", "\x00\x00", "a", "a\x00", "a\x00b", "a\x01", "b", "z"]
+            let fields: Vec<zdb_core.model.value.Field> = Vec.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                let k = key_pool[rng.u32_less_than(9u32).to_u64()].clone()
+                fields.push(zdb_core.model.value.Field {
+                    key: k,
+                    value: random_value(mut rng, depth + 1u64),
+                })
+                i = i + 1u64
+            }
+            match try { zdb_core.model.value.build_canonical_object(fields.view_of())? } {
+                .Ok(obj) => obj,
+                .Err(_) => .Object(Vec.new()),
+            }
+        }
+    }
+}
+
+priv fn invert_order(ord: Ordering) -> Ordering {
+    match ord {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+test "model: total type ordering and exact int64/float64 comparison" {
+    let nan_pos = std.f64.NAN
+    let nan_neg = -std.f64.NAN
+    let nan_payload = std.f64.from_bits(0x7ff8_0000_0000_1234u64)
+    let neg_subnormal = -std.f64.from_bits(0x0000_0000_0000_0001u64)
+    let pos_subnormal = std.f64.from_bits(0x0000_0000_0000_0001u64)
+
+    let b_00: Vec<u8> = [0x00u8].to_vec()
+    let b_00_00: Vec<u8> = [0x00u8, 0x00u8].to_vec()
+    let b_00_ff: Vec<u8> = [0x00u8, 0xffu8].to_vec()
+    let b_ff: Vec<u8> = [0xffu8].to_vec()
+
+    let ordered: Vec<zdb_core.model.value.Value> = Vec.new()
+    ordered.push(.Absent)
+    ordered.push(.Null)
+    ordered.push(.Boolean(false))
+    ordered.push(.Boolean(true))
+    ordered.push(.Float64(std.f64.NEG_INFINITY))
+    ordered.push(.Float64(-1e308))
+    ordered.push(.Float64(-9223372036854777856.0))
+    ordered.push(.Int64(std.i64.MIN))
+    ordered.push(.Int64(std.i64.MIN + 1i64))
+    ordered.push(.Int64(-9007199254740993i64))
+    ordered.push(.Int64(-9007199254740992i64))
+    ordered.push(.Float64(-1.5))
+    ordered.push(.Int64(-1i64))
+    ordered.push(.Float64(neg_subnormal))
+    ordered.push(.Int64(0i64))
+    ordered.push(.Float64(pos_subnormal))
+    ordered.push(.Float64(0.5))
+    ordered.push(.Int64(1i64))
+    ordered.push(.Int64(9007199254740992i64))
+    ordered.push(.Int64(9007199254740993i64))
+    ordered.push(.Float64(9007199254740994.0))
+    ordered.push(.Int64(std.i64.MAX))
+    ordered.push(.Float64(9223372036854775808.0))
+    ordered.push(.Float64(1e308))
+    ordered.push(.Float64(std.f64.INFINITY))
+    ordered.push(.Float64(nan_pos))
+    ordered.push(.Timestamp(std.i64.MIN))
+    ordered.push(.Timestamp(0i64))
+    ordered.push(.Timestamp(1_700_000_000_000_000i64))
+    ordered.push(.Timestamp(std.i64.MAX))
+    ordered.push(.String(""))
+    ordered.push(.String("a"))
+    ordered.push(.String("a\x00"))
+    ordered.push(.String("a\x00b"))
+    ordered.push(.String("b"))
+    ordered.push(.Bytes(Vec.new()))
+    ordered.push(.Bytes(move b_00))
+    ordered.push(.Bytes(move b_00_00))
+    ordered.push(.Bytes(move b_00_ff))
+    ordered.push(.Bytes(move b_ff))
+    ordered.push(.Reference(zdb_core.model.path.Path.root()))
+    ordered.push(.Reference(zdb_core.model.path.Path.parse("/orgs/acme")?))
+    ordered.push(.Reference(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?))
+    ordered.push(.Array(Vec.new()))
+    ordered.push(.Array([zdb_core.model.value.Value.Null].to_vec()))
+    ordered.push(.Array([zdb_core.model.value.Value.Int64(1i64), zdb_core.model.value.Value.String("a")].to_vec()))
+    ordered.push(.Array([zdb_core.model.value.Value.Int64(1i64), zdb_core.model.value.Value.String("a"), zdb_core.model.value.Value.Boolean(false)].to_vec()))
+    ordered.push(.Object(Vec.new()))
+    ordered.push(.Object([zdb_core.model.value.Field { key: "a", value: .Null }].to_vec()))
+    ordered.push(.Object([zdb_core.model.value.Field { key: "a", value: .Int64(1i64) }].to_vec()))
+    ordered.push(.Object([
+        zdb_core.model.value.Field { key: "a", value: .Int64(1i64) },
+        zdb_core.model.value.Field { key: "b", value: .Null },
+    ].to_vec()))
+
+    let i: u64 = 0u64
+    while i < ordered.len() {
+        let j: u64 = 0u64
+        while j < ordered.len() {
+            assert zdb_core.model.value.Value.compare(ordered[i], ordered[j]) == i.cmp(j)
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+
+    // Cross-type numeric exact equivalences
+    let two53: i64 = 9007199254740992i64
+    assert zdb_core.model.value.Value.compare(.Int64(two53), .Float64(9007199254740992.0)) == .Equal
+    assert zdb_core.model.value.Value.compare(.Int64(two53 + 1i64), .Float64(9007199254740992.0)) == .Greater
+    assert zdb_core.model.value.Value.compare(.Float64(9007199254740992.0), .Int64(two53 + 1i64)) == .Less
+    assert zdb_core.model.value.Value.compare(.Int64(std.i64.MIN), .Float64(-9223372036854775808.0)) == .Equal
+    assert zdb_core.model.value.Value.compare(.Int64(std.i64.MAX), .Float64(9223372036854774784.0)) == .Greater
+    assert zdb_core.model.value.Value.compare(.Int64(std.i64.MAX), .Float64(9223372036854775808.0)) == .Less
+
+    // Zero & NaN equivalence classes
+    assert zdb_core.model.value.Value.compare(.Float64(-0.0), .Float64(0.0)) == .Equal
+    assert zdb_core.model.value.Value.compare(.Float64(-0.0), .Int64(0i64)) == .Equal
+    assert zdb_core.model.value.Value.compare(.Int64(0i64), .Float64(0.0)) == .Equal
+    assert zdb_core.model.value.Value.compare(.Float64(nan_pos), .Float64(nan_neg)) == .Equal
+    assert zdb_core.model.value.Value.compare(.Float64(nan_pos), .Float64(nan_payload)) == .Equal
+
+    // build_canonical_object strips absent, sorts keys ascending, deduplicates
+    let built = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "z", value: .Boolean(true) },
+        zdb_core.model.value.Field { key: "dropped", value: .Absent },
+        zdb_core.model.value.Field { key: "a", value: .Null },
+        zdb_core.model.value.Field { key: "m", value: .Int64(7i64) },
+    ])?
+    built.validate()?
+    match built {
+        .Object(fields) => {
+            assert fields.len() == 3u64
+            assert fields[0].key == "a"
+            assert fields[1].key == "m"
+            assert fields[2].key == "z"
+        }
+        _ => assert false
+    }
+    assert zdb_core.model.value.Value.eql(built.get_field("dropped"), .Absent)
+}
+
+test "model: absent vs null semantics in filters and patch" {
+    let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+    let schemas = zdb_core.model.schema.SchemaRegistry.new()
+    let engine = zdb_sim.reference_engine.ReferenceEngine.new(
+        boundaries,
+        schemas,
+        zdb_core.model.record.RecordConfig {},
+    )
+
+    let seeds: [(str, zdb_core.model.value.Value)] = [
+        ("/orgs/acme/posts/p_low", zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "score", value: .Int64(10i64) }])?),
+        ("/orgs/acme/posts/p_high", zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "score", value: .Int64(30i64) }])?),
+        ("/orgs/acme/posts/p_float", zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "score", value: .Float64(20.0) }])?),
+        ("/orgs/acme/posts/p_null", zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "score", value: .Null }])?),
+        ("/orgs/acme/posts/p_absent", zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "title", value: .String("no score") }])?),
+    ]
+    let si: u64 = 0u64
+    while si < 5u64 {
+        let res = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1",
+            mutation_id: "seed-${si}",
+            op: .Set,
+            path: zdb_core.model.path.Path.parse(seeds[si].0)?,
+            payload: seeds[si].1.clone(),
+        }, .None)
+        assert res is .Ok(_)
+        si = si + 1u64
+    }
+
+    let posts_prefix = zdb_core.model.path.Path.parse("/orgs/acme/posts")?
+
+    // 1. where("score", "!=", 20): matches p_low(10), p_high(30), p_null(null); excludes p_float(20.0 == 20) and p_absent!
+    let ne_res = engine.query_collection(
+        posts_prefix,
+        [zdb_core.codec.wire_codec.QueryFilter { field: "score", op: .Ne, value: .Int64(20i64) }],
+        [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Asc }],
+        10u64,
+        .None,
+    )
+    assert ne_res.len() == 3u64
+    assert ne_res[0].path.bytes == "/orgs/acme/posts/p_null"
+    assert ne_res[1].path.bytes == "/orgs/acme/posts/p_low"
+    assert ne_res[2].path.bytes == "/orgs/acme/posts/p_high"
+
+    // 2. where("score", "==", null): matches p_null only, NOT p_absent
+    let eq_null = engine.query_collection(
+        posts_prefix,
+        [zdb_core.codec.wire_codec.QueryFilter { field: "score", op: .Eq, value: .Null }],
+        [],
+        10u64,
+        .None,
+    )
+    assert eq_null.len() == 1u64
+    assert eq_null[0].path.bytes == "/orgs/acme/posts/p_null"
+
+    // 3. where("score", ">", null): matches p_low, p_float, p_high, NOT p_absent
+    let gt_null = engine.query_collection(
+        posts_prefix,
+        [zdb_core.codec.wire_codec.QueryFilter { field: "score", op: .Gt, value: .Null }],
+        [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Asc }],
+        10u64,
+        .None,
+    )
+    assert gt_null.len() == 3u64
+    assert gt_null[0].path.bytes == "/orgs/acme/posts/p_low"
+    assert gt_null[1].path.bytes == "/orgs/acme/posts/p_float"
+    assert gt_null[2].path.bytes == "/orgs/acme/posts/p_high"
+
+    // 4. where("score", "==", 20): cross-type matches float64(20.0)
+    let eq_20 = engine.query_collection(
+        posts_prefix,
+        [zdb_core.codec.wire_codec.QueryFilter { field: "score", op: .Eq, value: .Int64(20i64) }],
+        [],
+        10u64,
+        .None,
+    )
+    assert eq_20.len() == 1u64
+    assert eq_20[0].path.bytes == "/orgs/acme/posts/p_float"
+
+    // 5. patch: absent deletes field, null sets explicit Value.Null
+    let p_res = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "patch-1",
+        op: .Patch,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p_low")?,
+        payload: .Object([
+            zdb_core.model.value.Field { key: "score", value: .Absent },
+            zdb_core.model.value.Field { key: "note", value: .Null },
+        ].to_vec()),
+    }, .None)
+    assert p_res is .Ok(_)
+
+    let score_after = engine.get(zdb_core.model.path.Path.parse("/orgs/acme/posts/p_low/score")?, .None)?
+    assert zdb_core.model.value.Value.eql(score_after, .Absent)
+
+    let note_after = engine.get(zdb_core.model.path.Path.parse("/orgs/acme/posts/p_low/note")?, .None)?
+    assert zdb_core.model.value.Value.eql(note_after, .Null)
+
+    // Now p_low must NOT match where("score", "==", null) or where("score", "!=", 10)
+    let eq_null_after = engine.query_collection(
+        posts_prefix,
+        [zdb_core.codec.wire_codec.QueryFilter { field: "score", op: .Eq, value: .Null }],
+        [],
+        10u64,
+        .None,
+    )
+    assert eq_null_after.len() == 1u64
+    assert eq_null_after[0].path.bytes == "/orgs/acme/posts/p_null"
+}
+
+test "codec: StorageCodec byte-order strict equivalence, DESC, and prefix-scan bounds" {
+    let tmp_buf: Vec<u8> = Vec.new()
+    let abs_res: Result<(), zdb_core.codec.storage_codec.StorageCodecError> = try {
+        zdb_core.codec.storage_codec.encode_key_value(mut tmp_buf, .Absent)?
+    }
+    assert abs_res is .Err(.AbsentNotEncodable)
+
+    let smallest_subnormal = std.f64.from_bits(0x0000_0000_0000_0001u64)
+    let largest_subnormal = std.f64.from_bits(0x000f_ffff_ffff_ffffu64)
+    let smallest_normal = std.f64.from_bits(0x0010_0000_0000_0000u64)
+
+    let samples: Vec<zdb_core.model.value.Value> = Vec.new()
+    samples.push(.Null)
+    samples.push(.Boolean(false))
+    samples.push(.Boolean(true))
+    samples.push(.Float64(std.f64.NEG_INFINITY))
+    samples.push(.Float64(-1e308))
+    samples.push(.Int64(std.i64.MIN))
+    samples.push(.Float64(-9223372036854775808.0))
+    samples.push(.Int64(-9007199254740993i64))
+    samples.push(.Int64(-9007199254740992i64))
+    samples.push(.Float64(-9007199254740992.0))
+    samples.push(.Float64(-1.5))
+    samples.push(.Int64(-1i64))
+    samples.push(.Float64(-smallest_normal))
+    samples.push(.Float64(-largest_subnormal))
+    samples.push(.Float64(-smallest_subnormal))
+    samples.push(.Float64(-0.0))
+    samples.push(.Int64(0i64))
+    samples.push(.Float64(0.0))
+    samples.push(.Float64(smallest_subnormal))
+    samples.push(.Float64(largest_subnormal))
+    samples.push(.Float64(smallest_normal))
+    samples.push(.Float64(0.5))
+    samples.push(.Int64(5i64))
+    samples.push(.Float64(5.0))
+    samples.push(.Int64(9007199254740992i64))
+    samples.push(.Float64(9007199254740992.0))
+    samples.push(.Int64(9007199254740993i64))
+    samples.push(.Int64(std.i64.MAX))
+    samples.push(.Float64(9223372036854775808.0))
+    samples.push(.Float64(1e308))
+    samples.push(.Float64(std.f64.INFINITY))
+    samples.push(.Float64(std.f64.NAN))
+    samples.push(.Float64(-std.f64.NAN))
+    samples.push(.Timestamp(std.i64.MIN))
+    samples.push(.Timestamp(-1i64))
+    samples.push(.Timestamp(0i64))
+    samples.push(.Timestamp(std.i64.MAX))
+    samples.push(.String(""))
+    samples.push(.String("a"))
+    samples.push(.String("a\x00"))
+    samples.push(.String("a\x00\x00"))
+    samples.push(.String("a\x00b"))
+    samples.push(.String("a\x01"))
+    samples.push(.String("b"))
+    samples.push(.Bytes(Vec.new()))
+    samples.push(.Bytes([0x00u8].to_vec()))
+    samples.push(.Bytes([0x00u8, 0x00u8].to_vec()))
+    samples.push(.Bytes([0x00u8, 0xffu8].to_vec()))
+    samples.push(.Bytes([0xffu8].to_vec()))
+    samples.push(.Reference(zdb_core.model.path.Path.root()))
+    samples.push(.Reference(zdb_core.model.path.Path.parse("/a")?))
+    samples.push(.Reference(zdb_core.model.path.Path.parse("/a/b")?))
+    samples.push(.Array(Vec.new()))
+    samples.push(.Array([zdb_core.model.value.Value.Int64(1i64)].to_vec()))
+    samples.push(.Array([zdb_core.model.value.Value.Int64(1i64), zdb_core.model.value.Value.String("a\x00b")].to_vec()))
+    samples.push(.Array([zdb_core.model.value.Value.Int64(1i64), zdb_core.model.value.Value.String("b")].to_vec()))
+    samples.push(.Object(Vec.new()))
+    samples.push(.Object([zdb_core.model.value.Field { key: "a", value: .Int64(1i64) }].to_vec()))
+    samples.push(.Object([
+        zdb_core.model.value.Field { key: "a", value: .Int64(1i64) },
+        zdb_core.model.value.Field { key: "b", value: .Null },
+    ].to_vec()))
+    samples.push(.Object([
+        zdb_core.model.value.Field { key: "a", value: .Int64(1i64) },
+        zdb_core.model.value.Field { key: "b", value: .Boolean(true) },
+    ].to_vec()))
+
+    let enc_i5 = zdb_core.codec.storage_codec.encode_key_value_alloc(.Int64(5i64), .Asc)?
+    let enc_f5 = zdb_core.codec.storage_codec.encode_key_value_alloc(.Float64(5.0), .Asc)?
+    assert std.bytes.eq(enc_i5.view_of(), enc_f5.view_of())
+
+    let enc_i0 = zdb_core.codec.storage_codec.encode_key_value_alloc(.Int64(0i64), .Asc)?
+    let enc_neg0 = zdb_core.codec.storage_codec.encode_key_value_alloc(.Float64(-0.0), .Asc)?
+    assert std.bytes.eq(enc_i0.view_of(), enc_neg0.view_of())
+
+    let i: u64 = 0u64
+    while i < samples.len() {
+        let asc_a = zdb_core.codec.storage_codec.encode_key_value_alloc(samples[i], .Asc)?
+        let desc_a = zdb_core.codec.storage_codec.encode_key_value_alloc(samples[i], .Desc)?
+        assert asc_a.len() == desc_a.len()
+        let k: u64 = 0u64
+        while k < asc_a.len() {
+            assert (asc_a[k] ^ 0xFFu8) == desc_a[k]
+            k = k + 1u64
+        }
+
+        let pos: u64 = 0u64
+        let dec_a = zdb_core.codec.storage_codec.decode_key_value(asc_a.view_of(), mut pos)?
+        assert asc_a.len() == pos
+        assert zdb_core.model.value.Value.compare(samples[i], dec_a) == .Equal
+
+        let j: u64 = 0u64
+        while j < samples.len() {
+            let asc_b = zdb_core.codec.storage_codec.encode_key_value_alloc(samples[j], .Asc)?
+            let desc_b = zdb_core.codec.storage_codec.encode_key_value_alloc(samples[j], .Desc)?
+            let expected = zdb_core.model.value.Value.compare(samples[i], samples[j])
+            assert std.bytes.cmp(asc_a.view_of(), asc_b.view_of()) == expected
+            assert std.bytes.cmp(desc_a.view_of(), desc_b.view_of()) == invert_order(expected)
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+
+    // 0x01 prefix-scan bounds
+    let range = zdb_core.codec.storage_codec.encode_record_prefix_range("acme", zdb_core.model.path.Path.parse("/orgs/acme/posts")?)
+    let in_child = zdb_core.codec.storage_codec.encode_record_key("acme", zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?)
+    let in_nested = zdb_core.codec.storage_codec.encode_record_key("acme", zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/comments/c1")?)
+    let out_self = zdb_core.codec.storage_codec.encode_record_key("acme", zdb_core.model.path.Path.parse("/orgs/acme/posts")?)
+    let out_sibling = zdb_core.codec.storage_codec.encode_record_key("acme", zdb_core.model.path.Path.parse("/orgs/acme/posts2/p1")?)
+    let out_other_part = zdb_core.codec.storage_codec.encode_record_key("acme2", zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?)
+
+    assert std.bytes.cmp(in_child.view_of(), range.start.view_of()) != .Less && std.bytes.cmp(in_child.view_of(), range.end.view_of()) == .Less
+    assert std.bytes.cmp(in_nested.view_of(), range.start.view_of()) != .Less && std.bytes.cmp(in_nested.view_of(), range.end.view_of()) == .Less
+    assert std.bytes.cmp(out_self.view_of(), range.start.view_of()) == .Less
+    assert std.bytes.cmp(out_sibling.view_of(), range.end.view_of()) != .Less
+    assert std.bytes.cmp(out_other_part.view_of(), range.start.view_of()) == .Less || std.bytes.cmp(out_other_part.view_of(), range.end.view_of()) != .Less
+
+    // RecordEnvelope, MutationReceipt, ChangeEvent storage value round-trips
+    let payload = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "msg", value: .String("hello\x00world") },
+        zdb_core.model.value.Field { key: "ref", value: .Reference(zdb_core.model.path.Path.parse("/orgs/acme/users/u1")?) },
+    ])?
+    let rec = zdb_core.model.record.RecordEnvelope {
+        partition_id: "acme",
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+        revision: 42u64,
+        generation: 3u64,
+        deleted: false,
+        payload: payload.clone(),
+    }
+    let rec_bytes = zdb_core.codec.storage_codec.encode_record_value(rec)?
+    let rec_dec = zdb_core.codec.storage_codec.decode_record_value("acme", rec.path, rec_bytes.view_of())?
+    assert rec.revision == rec_dec.revision
+    assert rec.generation == rec_dec.generation
+    assert rec.deleted == rec_dec.deleted
+    assert zdb_core.model.value.Value.compare(rec.payload, rec_dec.payload) == .Equal
+
+    let receipt = zdb_core.model.mutation.MutationReceipt {
+        revision: 42u64,
+        generation: 3u64,
+        status: .Ok,
+        result: .Int64(99i64),
+    }
+    let rc_bytes = zdb_core.codec.storage_codec.encode_receipt_value(receipt)
+    let rc_dec = zdb_core.codec.storage_codec.decode_receipt_value(rc_bytes.view_of())?
+    assert receipt.revision == rc_dec.revision
+    assert receipt.generation == rc_dec.generation
+    assert receipt.status == rc_dec.status
+    assert zdb_core.model.value.Value.compare(receipt.result, rc_dec.result) == .Equal
+
+    let ev = zdb_core.model.mutation.ChangeEvent {
+        partition_id: "acme",
+        revision: 42u64,
+        ordinal: 1u32,
+        tx_id: 7u64,
+        mutation_id: "mut-42",
+        record_path: rec.path,
+        op: .Update,
+        changed_fields: ["msg", "ref"].to_vec(),
+        before_indexed_fields: .Absent,
+        after_or_delta: payload.clone(),
+    }
+    let ev_bytes = zdb_core.codec.storage_codec.encode_change_event_value(ev)?
+    let ev_dec = zdb_core.codec.storage_codec.decode_change_event_value("acme", 42u64, 1u32, ev_bytes.view_of())?
+    assert ev.tx_id == ev_dec.tx_id
+    assert ev.mutation_id == ev_dec.mutation_id
+    assert ev.record_path.bytes == ev_dec.record_path.bytes
+    assert ev.op == ev_dec.op
+    assert ev_dec.changed_fields.len() == 2u64
+    assert zdb_core.model.value.Value.compare(ev.after_or_delta, ev_dec.after_or_delta) == .Equal
+}
+
+test "codec: WireCodec round-trips and FNV-1a-64 bucket determinism" {
+    let payload_data = "binary-payload-123"
+    let frame = zdb_core.codec.wire_codec.encode_frame(.SubscribeDelta, 0x0007u16, 0x12345678u32, payload_data)
+    assert frame.len() == zdb_core.codec.wire_codec.header_size + payload_data.len()
+    let hdr = zdb_core.codec.wire_codec.FrameHeader.decode(frame.view_of())?
+    assert hdr.magic == zdb_core.codec.wire_codec.magic_bytes
+    assert hdr.version == zdb_core.codec.wire_codec.protocol_version
+    assert hdr.msg_type == .SubscribeDelta
+    assert hdr.flags == 0x0007u16
+    assert hdr.request_id == 0x12345678u32
+    assert hdr.payload_len == payload_data.len().to_u32()
+    assert std.bytes.eq(frame.view_of()[zdb_core.codec.wire_codec.header_size..frame.len()], payload_data)
+
+    let bad_magic: Vec<u8> = Vec.with_capacity(16u64)
+    bad_magic.push_bytes(frame.view_of()[0u64..16u64])
+    bad_magic[0] = 0x00u8
+    let rm: Result<zdb_core.codec.wire_codec.FrameHeader, zdb_core.codec.wire_codec.WireError> = try {
+        zdb_core.codec.wire_codec.FrameHeader.decode(bad_magic.view_of())?
+    }
+    assert rm is .Err(.InvalidMagic)
+
+    let bad_ver: Vec<u8> = Vec.with_capacity(16u64)
+    bad_ver.push_bytes(frame.view_of()[0u64..16u64])
+    bad_ver[2] = 99u8
+    let rv: Result<zdb_core.codec.wire_codec.FrameHeader, zdb_core.codec.wire_codec.WireError> = try {
+        zdb_core.codec.wire_codec.FrameHeader.decode(bad_ver.view_of())?
+    }
+    assert rv is .Err(.UnsupportedVersion)
+
+    let bad_type: Vec<u8> = Vec.with_capacity(16u64)
+    bad_type.push_bytes(frame.view_of()[0u64..16u64])
+    bad_type[3] = 200u8
+    let rt: Result<zdb_core.codec.wire_codec.FrameHeader, zdb_core.codec.wire_codec.WireError> = try {
+        zdb_core.codec.wire_codec.FrameHeader.decode(bad_type.view_of())?
+    }
+    assert rt is .Err(.UnknownMessageType)
+
+    // 2. Cursor round-trip
+    let buf: Vec<u8> = Vec.new()
+    let cursor = zdb_core.codec.wire_codec.Cursor {
+        database_epoch: 12u64,
+        partition_id: "acme#b3",
+        revision: 987654321u64,
+        query_hash: 0xcafebabe_deadbeefu64,
+        security_version: 42u64,
+        partition_cursors: [
+            zdb_core.codec.wire_codec.PartitionRevision { partition_id: "acme#b0", revision: 100u64 },
+            zdb_core.codec.wire_codec.PartitionRevision { partition_id: "acme#b3", revision: 987654321u64 },
+        ].to_vec(),
+    }
+    zdb_core.codec.wire_codec.encode_cursor(mut buf, cursor)
+    let pos: u64 = 0u64
+    let cursor_dec = zdb_core.codec.wire_codec.decode_cursor(buf.view_of(), mut pos)?
+    assert buf.len() == pos
+    assert cursor.database_epoch == cursor_dec.database_epoch
+    assert cursor.partition_id == cursor_dec.partition_id
+    assert cursor.revision == cursor_dec.revision
+    assert cursor.query_hash == cursor_dec.query_hash
+    assert cursor.security_version == cursor_dec.security_version
+    assert cursor_dec.partition_cursors.len() == 2u64
+    assert cursor_dec.partition_cursors[0].partition_id == "acme#b0"
+    assert cursor_dec.partition_cursors[0].revision == 100u64
+
+    // 3. PageCursor round-trip
+    buf.clear()
+    let page_cur = zdb_core.codec.wire_codec.PageCursor {
+        database_epoch: 12u64,
+        query_hash: 0x1122334455667788u64,
+        security_version: 5u64,
+        snapshot_revision: 444u64,
+        last_sort_tuple: [
+            zdb_core.model.value.Value.Int64(-50i64),
+            zdb_core.model.value.Value.String("tie"),
+            zdb_core.model.value.Value.Null,
+        ].to_vec(),
+        last_path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p444")?,
+    }
+    zdb_core.codec.wire_codec.encode_page_cursor(mut buf, page_cur)
+    pos = 0u64
+    let pc_dec = zdb_core.codec.wire_codec.decode_page_cursor(buf.view_of(), mut pos)?
+    assert buf.len() == pos
+    assert page_cur.database_epoch == pc_dec.database_epoch
+    assert page_cur.query_hash == pc_dec.query_hash
+    assert page_cur.security_version == pc_dec.security_version
+    assert page_cur.snapshot_revision == pc_dec.snapshot_revision
+    assert pc_dec.last_sort_tuple.len() == 3u64
+    assert zdb_core.model.value.Value.compare(page_cur.last_sort_tuple[0], pc_dec.last_sort_tuple[0]) == .Equal
+    assert zdb_core.model.value.Value.compare(page_cur.last_sort_tuple[1], pc_dec.last_sort_tuple[1]) == .Equal
+    assert zdb_core.model.value.Value.eql(pc_dec.last_sort_tuple[2], .Null)
+    assert page_cur.last_path.bytes == pc_dec.last_path.bytes
+
+    // 4. ErrorResp & MutationReceipt round-trips
+    buf.clear()
+    let err_resp = zdb_core.codec.wire_codec.ErrorResp {
+        code: .IndexRequired,
+        message: "Missing composite index",
+        detail: "posts(author ASC, likes DESC)",
+    }
+    zdb_core.codec.wire_codec.encode_error_resp(mut buf, err_resp)
+    pos = 0u64
+    let err_dec = zdb_core.codec.wire_codec.decode_error_resp(buf.view_of(), mut pos)?
+    assert buf.len() == pos
+    assert err_dec.code == .IndexRequired
+    assert err_dec.message == err_resp.message
+    assert err_dec.detail == err_resp.detail
+
+    buf.clear()
+    let obj_res = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "bin", value: .Bytes([0x00u8, 0xfeu8, 0xffu8].to_vec()) },
+        zdb_core.model.value.Field { key: "ts", value: .Timestamp(-123456i64) },
+    ])?
+    let receipt = zdb_core.model.mutation.MutationReceipt {
+        revision: 88u64,
+        generation: 2u64,
+        status: .Ok,
+        result: obj_res,
+    }
+    zdb_core.codec.wire_codec.encode_mutation_receipt(mut buf, receipt)
+    pos = 0u64
+    let rc_dec = zdb_core.codec.wire_codec.decode_mutation_receipt(buf.view_of(), mut pos)?
+    assert buf.len() == pos
+    assert receipt.revision == rc_dec.revision
+    assert receipt.generation == rc_dec.generation
+    assert receipt.status == rc_dec.status
+    assert zdb_core.model.value.Value.compare(receipt.result, rc_dec.result) == .Equal
+
+    // 5. FNV-1a-64 and bucket(id, N) determinism
+    assert zdb_core.model.path.fnv1a64("") == 0xcbf29ce484222325u64
+    assert zdb_core.model.path.fnv1a64("a") == 0xaf63dc4c8601ec8cu64
+    assert zdb_core.model.path.fnv1a64("foobar") == 0x85944171f73967e8u64
+
+    let expected_m42_b16 = (zdb_core.model.path.fnv1a64("m42") % 16u64).to_u32()
+    assert zdb_core.model.path.bucket("m42", 16u32) == expected_m42_b16
+    assert zdb_core.model.path.bucket("m42", 16u32) == expected_m42_b16
+    assert zdb_core.model.path.bucket("m42", 1u32) == 0u32
+    assert zdb_core.model.path.bucket("m42", 0u32) == 0u32
+
+    let reg = zdb_core.model.path.BoundaryRegistry.init_default(16u32)?
+    let res = reg.resolve(zdb_core.model.path.Path.parse("/orgs/acme/messages/m42")?)?
+    assert res.partition_id == "acme#b${expected_m42_b16}"
+}
+
+test "model: ReferenceEngine subpath ops, increment, CAS, tombstone generation, idempotency, GC floor, and OCC tx" {
+    let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+    let schemas = zdb_core.model.schema.SchemaRegistry.new()
+
+    schemas.add_index(zdb_core.model.schema.IndexDef {
+        id: 1u32,
+        name: "posts_likes",
+        collection_pattern: r#"/orgs/$orgId/posts/$postId"#,
+        kind: .Scalar,
+        fields: [zdb_core.model.schema.IndexField { name: "likes", direction: .Asc }].to_vec(),
+        state: .Ready,
+    })
+
+    let engine = zdb_sim.reference_engine.ReferenceEngine.new(
+        boundaries,
+        schemas,
+        zdb_core.model.record.RecordConfig {},
+    )
+
+    // 1. Subpath set creates parent RECORD & intermediate objects; scalar intermediate causes TYPE_MISMATCH
+    let s1 = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "sub-set-1",
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/stats/likes")?,
+        payload: .Int64(43i64),
+    }, .None)
+    match s1 {
+        .Ok(r) => assert r.generation == 1u64,
+        _ => assert false,
+    }
+
+    let bad_nested = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "sub-set-bad",
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/stats/likes/extra")?,
+        payload: .Int64(1i64),
+    }, .None)
+    assert bad_nested is .Err(.TypeMismatch)
+
+    // 2. Subpath patch & subpath delete
+    let sub_patch = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "sub-patch-1",
+        op: .Patch,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/stats")?,
+        payload: .Object([zdb_core.model.value.Field { key: "views", value: .Int64(100i64) }].to_vec()),
+    }, .None)
+    let sub_patch_rev = match sub_patch {
+        .Ok(r) => {
+            assert r.generation == 1u64
+            r.revision
+        }
+        _ => {
+            assert false
+            0u64
+        }
+    }
+
+    let sub_del = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "sub-del-1",
+        op: .Delete,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/stats/views")?,
+    }, .None)
+    match sub_del {
+        .Ok(r) => {
+            assert r.generation == 1u64
+            assert r.revision > sub_patch_rev
+        }
+        _ => assert false,
+    }
+
+    let views_after = engine.get(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/stats/views")?, .None)?
+    assert zdb_core.model.value.Value.eql(views_after, .Absent)
+
+    // 3. Increment & idempotent replay & promotion & overflow
+    let inc_absent = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "inc-absent",
+        op: .Increment,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/counter")?,
+        payload: .Int64(5i64),
+    }, .None)
+    let inc_rev = match inc_absent {
+        .Ok(r) => r.revision,
+        _ => {
+            assert false
+            0u64
+        }
+    }
+
+    let inc_replay = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "inc-absent",
+        op: .Increment,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/counter")?,
+        payload: .Int64(5i64),
+    }, .None)
+    match inc_replay {
+        .Ok(r) => assert r.revision == inc_rev,
+        _ => assert false,
+    }
+
+    let inc_promote = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "inc-promote",
+        op: .Increment,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/counter")?,
+        payload: .Float64(2.5),
+    }, .None)
+    assert inc_promote is .Ok(_)
+
+    let counter_val = engine.get(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/counter")?, .None)?
+    assert zdb_core.model.value.Value.eql(counter_val, .Float64(7.5))
+
+    let set_max = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "set-max",
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/max_int")?,
+        payload: .Int64(std.i64.MAX),
+    }, .None)
+    assert set_max is .Ok(_)
+
+    let inc_ovf = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "inc-ovf",
+        op: .Increment,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/max_int")?,
+        payload: .Int64(1i64),
+    }, .None)
+    assert inc_ovf is .Err(.NumericOverflow)
+
+    // 4. compareAndSet
+    let env_p1 = engine.get_envelope(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?).get()?
+    let cas_bad = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "cas-bad",
+        op: .CompareAndSet,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/stats/likes")?,
+        payload: .Int64(44i64),
+        cas_expected_revision: env_p1.revision - 1u64,
+        cas_expected_generation: env_p1.generation,
+    }, .None)
+    assert cas_bad is .Err(.CasConflict)
+
+    let cas_good = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "cas-good",
+        op: .CompareAndSet,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/stats/likes")?,
+        payload: .Int64(44i64),
+        cas_expected_revision: env_p1.revision,
+        cas_expected_generation: env_p1.generation,
+    }, .None)
+    assert cas_good is .Ok(_)
+
+    // 5. Tombstone generation prevents offline patch resurrection
+    let del_p1 = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "del-p1",
+        record_generation: .Some(1u64),
+        op: .Delete,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+    }, .None)
+    assert del_p1 is .Ok(_)
+
+    let offline_patch = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "offline-client",
+        mutation_id: "offline-patch-p1",
+        record_generation: .Some(1u64),
+        op: .Patch,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+        payload: .Object([zdb_core.model.value.Field { key: "title", value: .String("Resurrected?") }].to_vec()),
+    }, .None)
+    assert offline_patch is .Err(.RecordDeleted)
+
+    let blind_patch_tombstone = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "offline-client",
+        mutation_id: "blind-patch-p1",
+        op: .Patch,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+        payload: .Object([zdb_core.model.value.Field { key: "title", value: .String("Still Dead") }].to_vec()),
+    }, .None)
+    assert blind_patch_tombstone is .Err(.RecordDeleted)
+
+    // Recreate p1 -> generation bumps to 2
+    let recreate_p1 = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "recreate-p1",
+        record_generation: .Some(0u64),
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+        payload: .Object([zdb_core.model.value.Field { key: "likes", value: .Int64(10i64) }].to_vec()),
+    }, .None)
+    match recreate_p1 {
+        .Ok(r) => assert r.generation == 2u64,
+        _ => assert false,
+    }
+
+    let stale_gen1 = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "offline-client",
+        mutation_id: "stale-gen1",
+        record_generation: .Some(1u64),
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/likes")?,
+        payload: .Int64(999i64),
+    }, .None)
+    assert stale_gen1 is .Err(.GenerationMismatch)
+
+    // 6. GC floor -> RECEIPT_EXPIRED
+    let cur_rev_before_gc = engine.get_partition_view("acme").get()?.current_revision()
+    engine.advance_gc_floor("acme", cur_rev_before_gc)
+    let expired = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c-old",
+        mutation_id: "old-unseen",
+        base_revision: cur_rev_before_gc - 1u64,
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/likes")?,
+        payload: .Int64(777i64),
+    }, .None)
+    assert expired is .Err(.ReceiptExpired)
+
+    // 7. OCC transaction: secondary index phantom range-read conflict detection
+    let snap_rev = engine.get_partition_view("acme").get()?.current_revision()
+    let insert_p2 = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c2",
+        mutation_id: "insert-p2",
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p2")?,
+        payload: .Object([zdb_core.model.value.Field { key: "likes", value: .Int64(50i64) }].to_vec()),
+    }, .None)
+    assert insert_p2 is .Ok(_)
+
+    let ikey_start = zdb_core.codec.storage_codec.encode_index_key(
+        "acme",
+        1u32,
+        [zdb_core.codec.storage_codec.IndexKeyComponent { value: .Int64(40i64), direction: .Asc }],
+        zdb_core.model.path.Path.root(),
+    )?
+    let ikey_end = zdb_core.codec.storage_codec.encode_index_key(
+        "acme",
+        1u32,
+        [zdb_core.codec.storage_codec.IndexKeyComponent { value: .Int64(60i64), direction: .Asc }],
+        zdb_core.model.path.Path.root(),
+    )?
+
+    let tx_phantom = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "tx-sec-phantom",
+        op: .Tx,
+        path: zdb_core.model.path.Path.root(),
+        tx: .Some(zdb_core.model.mutation.TxPayload {
+            partition_id: "acme",
+            range_reads: [zdb_core.model.mutation.RangeReadEntry {
+                index_id: 1u32,
+                start_key: ikey_start.clone(),
+                end_key: ikey_end.clone(),
+                snapshot_revision: snap_rev,
+            }].to_vec(),
+            ops: [zdb_core.model.mutation.TxSubOp {
+                op: .Set,
+                path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p3")?,
+                payload: .Object([zdb_core.model.value.Field { key: "likes", value: .Int64(55i64) }].to_vec()),
+            }].to_vec(),
+        }),
+    }, .None)
+    assert tx_phantom is .Err(.TxConflict)
+
+    let latest_rev = engine.get_partition_view("acme").get()?.current_revision()
+    let tx_ok = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "tx-sec-ok",
+        op: .Tx,
+        path: zdb_core.model.path.Path.root(),
+        tx: .Some(zdb_core.model.mutation.TxPayload {
+            partition_id: "acme",
+            range_reads: [zdb_core.model.mutation.RangeReadEntry {
+                index_id: 1u32,
+                start_key: move ikey_start,
+                end_key: move ikey_end,
+                snapshot_revision: latest_rev,
+            }].to_vec(),
+            ops: [zdb_core.model.mutation.TxSubOp {
+                op: .Set,
+                path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p3")?,
+                payload: .Object([zdb_core.model.value.Field { key: "likes", value: .Int64(55i64) }].to_vec()),
+            }].to_vec(),
+        }),
+    }, .None)
+    assert tx_ok is .Ok(_)
+
+    let p3_likes = engine.get(zdb_core.model.path.Path.parse("/orgs/acme/posts/p3/likes")?, .None)?
+    assert zdb_core.model.value.Value.eql(p3_likes, .Int64(55i64))
+}
+
+test "io: deterministic clock, rng, SimStorageIO crash/ENOSPC, and SimNetworkIO partition" {
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000i64)
+    defer clk.close()
+    let rng_a = zdb_core.io.rng.Rng.init(0xdeadbeefu64)
+    let rng_b = zdb_core.io.rng.Rng.init(0xdeadbeefu64)
+    let ri: u64 = 0u64
+    while ri < 32u64 {
+        assert rng_a.next_u64() == rng_b.next_u64()
+        ri = ri + 1u64
+    }
+
+    let sim_disk = zdb_core.io.sim_io.SimStorageIo.new(
+        rng_a.next_u64(),
+        zdb_core.io.sim_io.StorageFaultConfig { enospc_after_bytes: .Some(24u64) },
+    )
+    defer sim_disk.close()
+
+    let net = zdb_core.io.sim_io.SimNetworkIo.new(
+        clk.share(),
+        rng_a.next_u64(),
+        zdb_core.io.sim_io.NetworkFaultConfig { min_latency_ns: 1_000_000i64, max_latency_ns: 1_000_000i64 },
+    )
+    defer net.close()
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimStorageLayer(sim_disk.handle()),
+        zdb_core.io.sim_io.SimNetworkLayer(net.handle()),
+    } {
+        assert zdb_core.io.clock.Clock.now_ns() == 1_000_000i64
+        clk.advance_ms(25i64)
+        assert zdb_core.io.clock.Clock.now_ns() == 26_000_000i64
+
+        let h = zdb_core.io.storage_io.StorageIo.open("data.wal", zdb_core.io.storage_io.OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+        })?
+        let _ = zdb_core.io.storage_io.StorageIo.pwrite(h, "committed", 0u64)?
+        zdb_core.io.storage_io.StorageIo.fsync(h)?
+        let _ = zdb_core.io.storage_io.StorageIo.pwrite(h, "unflushed", 9u64)?
+        let enospc_res: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+            zdb_core.io.storage_io.StorageIo.pwrite(h, "exceeds-quota-24", 18u64)?
+        }
+        assert enospc_res is .Err(.NoSpaceLeft)
+        sim_disk.crash()
+
+        let h_after = zdb_core.io.storage_io.StorageIo.open("data.wal", zdb_core.io.storage_io.OpenFlags { read: true })?
+        defer zdb_core.io.storage_io.StorageIo.close(h_after)
+        assert zdb_core.io.storage_io.StorageIo.file_size(h_after)? == 9u64
+        let rbuf: [u8; 16] = [0u8; 16]
+        let n = zdb_core.io.storage_io.StorageIo.pread(h_after, mut rbuf, 0u64)?
+        assert std.bytes.eq(rbuf[0u64..n], "committed")
+
+        net.isolate_node(1u32, [1u32, 2u32, 3u32], true)
+        zdb_core.io.network_io.NetworkIo.send(1u32, 2u32, "blocked")?
+        clk.advance_ms(5i64)
+        assert zdb_core.io.network_io.NetworkIo.poll_recv(2u32)? is .None
+        net.heal_all()
+        zdb_core.io.network_io.NetworkIo.send(1u32, 2u32, "delivered")?
+        clk.advance_ms(5i64)
+        let pkt = zdb_core.io.network_io.NetworkIo.poll_recv(2u32)?.get()?
+        assert std.bytes.eq(pkt.payload.view_of(), "delivered")
+    }
+}
+
+test "codec: Value extreme numeric and NUL-key boundaries across 10,000 randomized pairs" {
+    let two53: i64 = 1i64 << 53
+    let snan_pos = std.f64.from_bits(0x7ff0_0000_0000_0001u64)
+    let snan_neg = std.f64.from_bits(0xfff0_0000_0000_0001u64)
+    let qnan_pos = std.f64.NAN
+    let qnan_neg = -std.f64.NAN
+    let max_subnormal = std.f64.from_bits(0x000f_ffff_ffff_ffffu64)
+    let min_subnormal = std.f64.from_bits(0x0000_0000_0000_0001u64)
+    let fmin = std.f64.from_bits(0x0010_0000_0000_0000u64)
+
+    let boundaries: Vec<zdb_core.model.value.Value> = Vec.new()
+    boundaries.push(.Null)
+    boundaries.push(.Boolean(false))
+    boundaries.push(.Boolean(true))
+    boundaries.push(.Float64(std.f64.NEG_INFINITY))
+    boundaries.push(.Float64(-1e308))
+    boundaries.push(.Float64(-9223372036854777856.0))
+    boundaries.push(.Int64(std.i64.MIN))
+    boundaries.push(.Float64(-9223372036854775808.0))
+    boundaries.push(.Int64(std.i64.MIN + 1i64))
+    boundaries.push(.Int64(-(two53 + 1i64)))
+    boundaries.push(.Int64(-two53))
+    boundaries.push(.Float64(-9007199254740992.0))
+    boundaries.push(.Int64(-(two53 - 1i64)))
+    boundaries.push(.Float64(-1.5))
+    boundaries.push(.Int64(-1i64))
+    boundaries.push(.Float64(-fmin))
+    boundaries.push(.Float64(-max_subnormal))
+    boundaries.push(.Float64(-min_subnormal))
+    boundaries.push(.Float64(-0.0))
+    boundaries.push(.Int64(0i64))
+    boundaries.push(.Float64(0.0))
+    boundaries.push(.Float64(min_subnormal))
+    boundaries.push(.Float64(max_subnormal))
+    boundaries.push(.Float64(fmin))
+    boundaries.push(.Int64(1i64))
+    boundaries.push(.Float64(1.5))
+    boundaries.push(.Int64(two53 - 1i64))
+    boundaries.push(.Int64(two53))
+    boundaries.push(.Float64(9007199254740992.0))
+    boundaries.push(.Int64(two53 + 1i64))
+    boundaries.push(.Float64(9007199254740994.0))
+    boundaries.push(.Float64(9223372036854774784.0))
+    boundaries.push(.Int64(std.i64.MAX - 1i64))
+    boundaries.push(.Int64(std.i64.MAX))
+    boundaries.push(.Float64(9223372036854775808.0))
+    boundaries.push(.Float64(1e308))
+    boundaries.push(.Float64(std.f64.INFINITY))
+    boundaries.push(.Float64(qnan_pos))
+    boundaries.push(.Float64(qnan_neg))
+    boundaries.push(.Float64(snan_pos))
+    boundaries.push(.Float64(snan_neg))
+    boundaries.push(.Timestamp(std.i64.MIN))
+    boundaries.push(.Timestamp(0i64))
+    boundaries.push(.Timestamp(std.i64.MAX))
+    boundaries.push(.String(""))
+    boundaries.push(.String("\x00"))
+    boundaries.push(.String("\x00\x00"))
+    boundaries.push(.String("a"))
+    boundaries.push(.String("a\x00"))
+    boundaries.push(.String("a\x00\x00"))
+    boundaries.push(.String("a\x01"))
+
+    let i: u64 = 0u64
+    while i < boundaries.len() {
+        let ea = zdb_core.codec.storage_codec.encode_key_value_alloc(boundaries[i], .Asc)?
+        let da = zdb_core.codec.storage_codec.encode_key_value_alloc(boundaries[i], .Desc)?
+        let pos: u64 = 0u64
+        let decoded = zdb_core.codec.storage_codec.decode_key_value(ea.view_of(), mut pos)?
+        assert ea.len() == pos
+        assert zdb_core.model.value.Value.compare(boundaries[i], decoded) == .Equal
+
+        let j: u64 = 0u64
+        while j < boundaries.len() {
+            let eb = zdb_core.codec.storage_codec.encode_key_value_alloc(boundaries[j], .Asc)?
+            let db = zdb_core.codec.storage_codec.encode_key_value_alloc(boundaries[j], .Desc)?
+            let v_ord = zdb_core.model.value.Value.compare(boundaries[i], boundaries[j])
+            assert std.bytes.cmp(ea.view_of(), eb.view_of()) == v_ord
+            assert std.bytes.cmp(da.view_of(), db.view_of()) == invert_order(v_ord)
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+
+    let rng = zdb_core.io.rng.Rng.init(0x5A4442_0001u64)
+    let iter: u64 = 0u64
+    while iter < 10_000u64 {
+        let a = random_value(mut rng, 0u64)
+        let b = random_value(mut rng, 0u64)
+        a.validate()?
+        b.validate()?
+
+        let ea = zdb_core.codec.storage_codec.encode_key_value_alloc(a, .Asc)?
+        let eb = zdb_core.codec.storage_codec.encode_key_value_alloc(b, .Asc)?
+        let v_ord = zdb_core.model.value.Value.compare(a, b)
+        assert std.bytes.cmp(ea.view_of(), eb.view_of()) == v_ord
+
+        let da = zdb_core.codec.storage_codec.encode_key_value_alloc(a, .Desc)?
+        let db = zdb_core.codec.storage_codec.encode_key_value_alloc(b, .Desc)?
+        assert std.bytes.cmp(da.view_of(), db.view_of()) == invert_order(v_ord)
+        iter = iter + 1u64
+    }
+}
+
+test "codec: wire_codec.decodeValue and Value.validate bound recursion depth" {
+    let depth: u64 = 100u64
+    let buf: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < depth {
+        buf.push(zdb_core.model.value.ValueTag.Array.to_u8())
+        zdb_core.codec.wire_codec.write_u32_le(mut buf, 1u32)
+        i = i + 1u64
+    }
+    buf.push(zdb_core.model.value.ValueTag.Null.to_u8())
+
+    let pos: u64 = 0u64
+    let res: Result<zdb_core.model.value.Value, zdb_core.codec.wire_codec.WireError> = try {
+        zdb_core.codec.wire_codec.decode_value(buf.view_of(), mut pos)?
+    }
+    assert res is .Err(.InvalidEncoding)
+
+    buf.clear()
+    let j: u64 = 0u64
+    while j < 60u64 {
+        buf.push(zdb_core.model.value.ValueTag.Array.to_u8())
+        zdb_core.codec.wire_codec.write_u32_le(mut buf, 1u32)
+        j = j + 1u64
+    }
+    buf.push(zdb_core.model.value.ValueTag.Int64.to_u8())
+    zdb_core.codec.wire_codec.write_u64_le(mut buf, 7u64)
+
+    pos = 0u64
+    let ok_val = zdb_core.codec.wire_codec.decode_value(buf.view_of(), mut pos)?
+    ok_val.validate()?
+}
+
+test "codec: dense wire arrays hit DecodeBudget before large heap allocations" {
+    let count: u32 = 100_000u32
+    let raw: Vec<u8> = Vec.with_capacity(1u64 + 4u64 + count.to_u64())
+    raw.push(zdb_core.model.value.ValueTag.Array.to_u8())
+    zdb_core.codec.wire_codec.write_u32_le(mut raw, count)
+    let k: u32 = 0u32
+    while k < count {
+        raw.push(zdb_core.model.value.ValueTag.Null.to_u8())
+        k = k + 1u32
+    }
+
+    let pos: u64 = 0u64
+    let res: Result<zdb_core.model.value.Value, zdb_core.codec.wire_codec.WireError> = try {
+        zdb_core.codec.wire_codec.decode_value(raw.view_of(), mut pos)?
+    }
+    assert res is .Err(.InvalidEncoding)
+}

@@ -1,0 +1,1136 @@
+namespace zdb_core.partition.global_index
+
+@derive(Copy, Eq, Show)
+pub enum GlobalIndexError {
+    DuplicateIndexId,
+    DuplicateIndexName,
+    DuplicateAggId,
+    DuplicateAggName,
+    InvalidDef,
+    IndexNotFound,
+    AggNotFound,
+    PartitionNotFound,
+    JournalRetentionExpired,
+    StorageFailure,
+    CorruptData,
+}
+
+@derive(Eq, Show)
+pub struct GlobalIndexDef {
+    pub id: u32,
+    pub name: str,
+    pub collection_pattern: str,
+    pub fields: Vec<zdb_core.model.schema.IndexField>,
+    pub state: zdb_core.model.schema.IndexState = .Ready,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GlobalAggKind {
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
+@derive(Eq, Show)
+pub struct GlobalAggDef {
+    pub id: u32,
+    pub name: str,
+    pub collection_pattern: str,
+    pub group_by_fields: Vec<str>,
+    pub target_field: str,
+    pub kind: GlobalAggKind,
+}
+
+@derive(Show)
+pub struct GlobalAggValue {
+    pub count: u64,
+    pub sum: f64,
+    pub sum_int: i64,
+    pub has_float: bool,
+    pub min: Option<zdb_core.model.value.Value>,
+    pub max: Option<zdb_core.model.value.Value>,
+}
+
+@derive(Show)
+pub struct GlobalInvalidationEvent {
+    pub partition_id: str,
+    pub index_id: u32,
+    pub path: zdb_core.model.path.Path,
+    pub op: zdb_core.model.mutation.ChangeOp,
+    pub revision: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GlobalInvalidationHook {
+    pub filter_index_id: Option<u32>,
+}
+
+@derive(Show)
+pub struct GlobalIndexHit {
+    pub partition_id: str,
+    pub path: zdb_core.model.path.Path,
+    pub components: Vec<zdb_core.model.value.Value>,
+}
+
+@derive(Eq, Show)
+pub struct PartitionFeedLag {
+    pub partition_id: str,
+    pub applied_revision: u64,
+    pub observed_revision: u64,
+    pub lag: u64,
+}
+
+@derive(Eq, Show)
+pub struct GlobalStepOutcome {
+    pub partition_id: str,
+    pub applied_events: u64,
+    pub from_revision: u64,
+    pub to_revision: u64,
+    pub rebuilt: bool,
+}
+
+pub linear struct PartitionSource {
+    pub partition_id: str,
+    pub lsm: zdb_core.storage.lsm.LsmEngine,
+}
+
+priv struct GlobalDocEntry {
+    partition_id: str,
+    path: zdb_core.model.path.Path,
+    components: Vec<zdb_core.model.value.Value>,
+}
+
+priv struct AggDocEntry {
+    bucket_key: str,
+    val: zdb_core.model.value.Value,
+}
+
+priv struct GlobalState {
+    indexes: Vec<GlobalIndexDef>,
+    aggs: Vec<GlobalAggDef>,
+    // index_id -> (composite_doc_key -> GlobalDocEntry)
+    index_docs: std.Map<u32, std.Map<str, GlobalDocEntry>>,
+    // agg_id -> (composite_doc_key -> AggDocEntry)
+    agg_docs: std.Map<u32, std.Map<str, AggDocEntry>>,
+    applied_rev: std.Map<str, u64>,
+    observed_rev: std.Map<str, u64>,
+    hooks: Vec<GlobalInvalidationHook>,
+    invalidation_log: Vec<GlobalInvalidationEvent>,
+}
+
+pub linear struct GlobalIndexManager {
+    sources_lock: std.sync.Shared<std.sync.Mutex<Vec<PartitionSource>>>,
+    inner: std.sync.Shared<std.sync.Mutex<GlobalState>>,
+}
+
+pub fn GlobalIndexManager.new() -> GlobalIndexManager {
+    GlobalIndexManager {
+        sources_lock: std.sync.Shared.new_mutex(Vec.new_linear()),
+        inner: std.sync.Shared.new_mutex(GlobalState {
+            indexes: Vec.new(),
+            aggs: Vec.new(),
+            index_docs: std.Map.new(),
+            agg_docs: std.Map.new(),
+            applied_rev: std.Map.new(),
+            observed_rev: std.Map.new(),
+            hooks: Vec.new(),
+            invalidation_log: Vec.new(),
+        }),
+    }
+}
+
+pub fn GlobalIndexManager.share(gm: GlobalIndexManager) -> GlobalIndexManager {
+    GlobalIndexManager {
+        sources_lock: std.sync.Shared.share(gm.sources_lock),
+        inner: std.sync.Shared.share(gm.inner),
+    }
+}
+
+pub fn GlobalIndexManager.close(move gm: GlobalIndexManager) needs { zdb_core.io.storage_io.StorageIo } {
+    let GlobalIndexManager { sources_lock, inner } = move gm
+    std.sync.Shared.release_mutex_with(move sources_lock) { move srcs =>
+        std.Vec.drain_with(move srcs) { move ps =>
+            let PartitionSource { partition_id: _, lsm } = move ps
+            lsm.close()
+        }
+    }
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn clone_global_index_def(d: GlobalIndexDef) -> GlobalIndexDef {
+    let fs: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(d.fields.len())
+    for f in d.fields.view_of() {
+        fs.push(zdb_core.model.schema.IndexField { name: f.name.clone(), direction: f.direction })
+    }
+    GlobalIndexDef {
+        id: d.id,
+        name: d.name.clone(),
+        collection_pattern: d.collection_pattern.clone(),
+        fields: move fs,
+        state: d.state,
+    }
+}
+
+priv fn clone_global_agg_def(d: GlobalAggDef) -> GlobalAggDef {
+    let gb: Vec<str> = Vec.with_capacity(d.group_by_fields.len())
+    for s in d.group_by_fields.view_of() {
+        gb.push(s.clone())
+    }
+    GlobalAggDef {
+        id: d.id,
+        name: d.name.clone(),
+        collection_pattern: d.collection_pattern.clone(),
+        group_by_fields: move gb,
+        target_field: d.target_field.clone(),
+        kind: d.kind,
+    }
+}
+
+pub fn GlobalIndexManager.register_partition(
+    gm: GlobalIndexManager,
+    partition_id: str,
+    lsm: zdb_core.storage.lsm.LsmEngine,
+) {
+    GlobalIndexManager.add_partition_source(gm, partition_id, lsm)
+}
+
+pub fn GlobalIndexManager.add_partition_source(
+    gm: GlobalIndexManager,
+    partition_id: str,
+    lsm: zdb_core.storage.lsm.LsmEngine,
+) {
+    std.sync.Shared.with_mutex(gm.sources_lock) { mut srcs =>
+        for ps in srcs.view_of() {
+            if ps.partition_id == partition_id {
+                return
+            }
+        }
+        std.Vec.push_linear(mut srcs, PartitionSource {
+            partition_id: partition_id.clone(),
+            lsm: lsm.share(),
+        })
+    }
+}
+
+pub fn GlobalIndexManager.add_global_index(
+    gm: GlobalIndexManager,
+    def: GlobalIndexDef,
+) fails { GlobalIndexError } {
+    if def.id == 0u32 || def.name.len() == 0u64 || def.collection_pattern.len() == 0u64 || def.fields.len() == 0u64 {
+        fail GlobalIndexError.InvalidDef
+    }
+    std.sync.Shared.with_mutex(gm.inner) { mut st =>
+        for ex in st.indexes.view_of() {
+            if ex.id == def.id { fail GlobalIndexError.DuplicateIndexId }
+            if ex.name == def.name { fail GlobalIndexError.DuplicateIndexName }
+        }
+        st.indexes.push(clone_global_index_def(def))
+        st.index_docs.insert(def.id, std.Map.new())
+    }
+}
+
+pub fn GlobalIndexManager.add_global_aggregation(
+    gm: GlobalIndexManager,
+    def: GlobalAggDef,
+) fails { GlobalIndexError } {
+    if def.id == 0u32 || def.name.len() == 0u64 || def.collection_pattern.len() == 0u64 {
+        fail GlobalIndexError.InvalidDef
+    }
+    if def.kind != .Count && def.target_field.len() == 0u64 {
+        fail GlobalIndexError.InvalidDef
+    }
+    std.sync.Shared.with_mutex(gm.inner) { mut st =>
+        for ex in st.aggs.view_of() {
+            if ex.id == def.id { fail GlobalIndexError.DuplicateAggId }
+            if ex.name == def.name { fail GlobalIndexError.DuplicateAggName }
+        }
+        st.aggs.push(clone_global_agg_def(def))
+        st.agg_docs.insert(def.id, std.Map.new())
+    }
+}
+
+pub fn GlobalIndexManager.add_invalidation_hook(
+    gm: GlobalIndexManager,
+    hook: GlobalInvalidationHook,
+) {
+    std.sync.Shared.with_mutex(gm.inner) { mut st =>
+        st.hooks.push(hook)
+    }
+}
+
+pub fn GlobalIndexManager.drain_invalidations(gm: GlobalIndexManager) -> Vec<GlobalInvalidationEvent> {
+    std.sync.Shared.with_mutex(gm.inner) { mut st =>
+        std.mem.replace(mut st.invalidation_log, Vec.new())
+    }
+}
+
+pub fn GlobalIndexManager.observe_revision(
+    gm: GlobalIndexManager,
+    partition_id: str,
+    rev: u64,
+) {
+    std.sync.Shared.with_mutex(gm.inner) { mut st =>
+        let cur = match st.observed_rev.get_view_str(partition_id) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        if rev > cur {
+            st.observed_rev.insert(partition_id.clone(), rev)
+        }
+    }
+}
+
+pub fn GlobalIndexManager.lag_revisions(gm: GlobalIndexManager, partition_id: str) -> u64 {
+    std.sync.Shared.with_mutex(gm.inner) { mut st =>
+        let app = match st.applied_rev.get_view_str(partition_id) { .Some(v) => v, .None => 0u64 }
+        let obs = match st.observed_rev.get_view_str(partition_id) { .Some(v) => v, .None => 0u64 }
+        if obs > app { obs - app } else { 0u64 }
+    }
+}
+
+pub fn GlobalIndexManager.total_lag_revisions(gm: GlobalIndexManager) -> u64 {
+    std.sync.Shared.with_mutex(gm.inner) { mut st =>
+        let total: u64 = 0u64
+        st.observed_rev.for_each { pid, obs =>
+            let app = match st.applied_rev.get_view_str(pid) { .Some(v) => v, .None => 0u64 }
+            if obs > app {
+                total = total + (obs - app)
+            }
+        }
+        total
+    }
+}
+
+pub fn GlobalIndexManager.max_lag_revisions(gm: GlobalIndexManager) -> u64 {
+    std.sync.Shared.with_mutex(gm.inner) { mut st =>
+        let best: u64 = 0u64
+        st.observed_rev.for_each { pid, obs =>
+            let app = match st.applied_rev.get_view_str(pid) { .Some(v) => v, .None => 0u64 }
+            if obs > app && (obs - app) > best {
+                best = obs - app
+            }
+        }
+        best
+    }
+}
+
+pub fn GlobalIndexManager.feed_lags(gm: GlobalIndexManager) -> Vec<PartitionFeedLag> {
+    std.sync.Shared.with_mutex(gm.inner) { mut st =>
+        let out: Vec<PartitionFeedLag> = Vec.new()
+        st.observed_rev.for_each { pid, obs =>
+            let app = match st.applied_rev.get_view_str(pid) { .Some(v) => v, .None => 0u64 }
+            out.push(PartitionFeedLag {
+                partition_id: pid.clone(),
+                applied_revision: app,
+                observed_revision: obs,
+                lag: if obs > app { obs - app } else { 0u64 },
+            })
+        }
+        out
+    }
+}
+
+priv fn composite_doc_key(partition_id: str, path: zdb_core.model.path.Path) -> str {
+    let pb = path.bytes
+    "$partition_id|$pb"
+}
+
+priv fn encode_group_bucket_key(vals: [zdb_core.model.value.Value]) -> str {
+    let buf: Vec<u8> = Vec.new()
+    for v in vals {
+        let enc_ok = try {
+            zdb_core.codec.storage_codec.encode_key_value(mut buf, v)?
+            true
+        } catch {
+            zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+            zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+            zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+            zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+            zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 |
+            zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded => false
+        }
+        if !enc_ok { buf.push(0x00u8) }
+        buf.push(0xFFu8)
+    }
+    std.enc.hex_str(buf.view_of())
+}
+
+priv fn record_invalidation(
+    mut st: GlobalState,
+    pid: str,
+    index_id: u32,
+    path: zdb_core.model.path.Path,
+    op: zdb_core.model.mutation.ChangeOp,
+    rev: u64,
+) {
+    if st.hooks.len() == 0u64 {
+        return
+    }
+    let matched = for h in st.hooks.view_of() {
+        match h.filter_index_id {
+            .None => break true,
+            .Some(fid) => {
+                if fid == index_id { break true }
+            }
+        }
+    } else {
+        false
+    }
+    if matched {
+        if st.invalidation_log.len() >= 4096u64 {
+            let k: u64 = 0u64
+            while k + 1u64 < st.invalidation_log.len() {
+                st.invalidation_log[k] = GlobalInvalidationEvent {
+                    partition_id: st.invalidation_log[k + 1u64].partition_id.clone(),
+                    index_id: st.invalidation_log[k + 1u64].index_id,
+                    path: st.invalidation_log[k + 1u64].path.clone(),
+                    op: st.invalidation_log[k + 1u64].op,
+                    revision: st.invalidation_log[k + 1u64].revision,
+                }
+                k = k + 1u64
+            }
+            st.invalidation_log.truncate(st.invalidation_log.len() - 1u64)
+        }
+        st.invalidation_log.push(GlobalInvalidationEvent {
+            partition_id: pid.clone(),
+            index_id: index_id,
+            path: path.clone(),
+            op: op,
+            revision: rev,
+        })
+    }
+}
+
+priv fn apply_record_to_global_state(
+    mut st: GlobalState,
+    pid: str,
+    path: zdb_core.model.path.Path,
+    val_opt: Option<zdb_core.model.value.Value>,
+    op: zdb_core.model.mutation.ChangeOp,
+    rev: u64,
+) {
+    let dkey = composite_doc_key(pid, path)
+
+    // 1. Update global secondary indexes
+    let idx_count = st.indexes.len()
+    let ii: u64 = 0u64
+    while ii < idx_count {
+        let def = clone_global_index_def(st.indexes[ii])
+        if def.state != .Dropping &&
+           zdb_core.model.path.BoundaryRegistry.match_collection_or_record_pattern(def.collection_pattern, path) {
+            let docs_map = match st.index_docs.remove(def.id) {
+                .Some(m) => m,
+                .None => std.Map.new(),
+            }
+            match val_opt {
+                .None => {
+                    if docs_map.remove(dkey) is .Some(_) {
+                        record_invalidation(mut st, pid, def.id, path, op, rev)
+                    }
+                }
+                .Some(val) => {
+                    let comps: Vec<zdb_core.model.value.Value> = Vec.with_capacity(def.fields.len())
+                    let all_present = for f in def.fields.view_of() {
+                        let fv = zdb_core.model.schema.get_field_by_path(val, f.name)
+                        if fv is .Absent {
+                            break false
+                        }
+                        comps.push(move fv)
+                    } else {
+                        true
+                    }
+                    if all_present {
+                        docs_map.insert(dkey.clone(), GlobalDocEntry {
+                            partition_id: pid.clone(),
+                            path: path.clone(),
+                            components: move comps,
+                        })
+                        record_invalidation(mut st, pid, def.id, path, op, rev)
+                    } else {
+                        let _ = docs_map.remove(dkey)
+                    }
+                }
+            }
+            st.index_docs.insert(def.id, move docs_map)
+        }
+        ii = ii + 1u64
+    }
+
+    // 2. Update global aggregations
+    let agg_count = st.aggs.len()
+    let ai: u64 = 0u64
+    while ai < agg_count {
+        let agg = clone_global_agg_def(st.aggs[ai])
+        if zdb_core.model.path.BoundaryRegistry.match_collection_or_record_pattern(agg.collection_pattern, path) {
+            let amap = match st.agg_docs.remove(agg.id) {
+                .Some(m) => m,
+                .None => std.Map.new(),
+            }
+            match val_opt {
+                .None => {
+                    let _ = amap.remove(dkey)
+                }
+                .Some(val) => {
+                    let gvals: Vec<zdb_core.model.value.Value> = Vec.with_capacity(agg.group_by_fields.len())
+                    let gb_ok = for gf in agg.group_by_fields.view_of() {
+                        let gv = zdb_core.model.schema.get_field_by_path(val, gf)
+                        if gv is .Absent {
+                            break false
+                        }
+                        gvals.push(move gv)
+                    } else {
+                        true
+                    }
+                    if !gb_ok {
+                        let _ = amap.remove(dkey)
+                    } else {
+                        let bkey = encode_group_bucket_key(gvals.view_of())
+                        let contrib = if agg.kind == .Count {
+                            zdb_core.model.value.Value.Int64(1)
+                        } else {
+                            zdb_core.model.schema.get_field_by_path(val, agg.target_field)
+                        }
+                        if contrib is .Absent {
+                            let _ = amap.remove(dkey)
+                        } else {
+                            amap.insert(dkey.clone(), AggDocEntry {
+                                bucket_key: move bkey,
+                                val: move contrib,
+                            })
+                        }
+                    }
+                }
+            }
+            st.agg_docs.insert(agg.id, move amap)
+        }
+        ai = ai + 1u64
+    }
+}
+
+priv fn decode_record_path(key: [u8], partition_id: str) -> Option<zdb_core.model.path.Path> {
+    if key.len == 0u64 || key[0u64] != zdb_core.codec.storage_codec.KeyFamily.Record.to_u8() {
+        return .None
+    }
+    let off: u64 = 1u64
+    let pid = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
+    }
+    if std.bytes.cmp(pid.view_of(), partition_id) != .Equal {
+        return .None
+    }
+    let raw = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
+    }
+    let p = try {
+        zdb_core.model.path.Path.parse_bytes(raw.view_of())?
+    } catch {
+        zdb_core.model.path.PathError.InvalidPath => return .None
+    }
+    .Some(move p)
+}
+
+priv fn get_source_lsm(
+    gm: GlobalIndexManager,
+    partition_id: str,
+) -> Option<zdb_core.storage.lsm.LsmEngine> {
+    std.sync.Shared.with_mutex(gm.sources_lock) { mut srcs =>
+        for ps in srcs.view_of() {
+            if ps.partition_id == partition_id {
+                return .Some(ps.lsm.share())
+            }
+        }
+        .None
+    }
+}
+
+priv fn rebuild_partition_from_storage(
+    gm: GlobalIndexManager,
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    target_rev: u64,
+) needs { zdb_core.io.storage_io.StorageIo } fails { GlobalIndexError } {
+    let range = zdb_core.codec.storage_codec.encode_record_prefix_range(
+        partition_id,
+        zdb_core.model.path.Path.root(),
+    )
+    let iter = try {
+        lsm.iterator(range.start.view_of(), range.end.view_of(), .None)?
+    } catch {
+        _ => fail GlobalIndexError.StorageFailure
+    }
+
+    let recs: Vec<(zdb_core.model.path.Path, zdb_core.model.value.Value, u64)> = Vec.new()
+    let max_seen_rev = target_rev
+    while true {
+        let opt = try {
+            iter.next()?
+        } catch {
+            _ => { iter.close(); fail GlobalIndexError.StorageFailure }
+        }
+        match move opt {
+            .None => break,
+            .Some(entry) => {
+                let p = match decode_record_path(entry.key.view_of(), partition_id) {
+                    .Some(path) => path,
+                    .None => continue,
+                }
+                let env = try {
+                    zdb_core.codec.storage_codec.decode_record_value_trusted(
+                        partition_id,
+                        p,
+                        entry.value.view_of(),
+                    )?
+                } catch {
+                    _ => { iter.close(); fail GlobalIndexError.CorruptData }
+                }
+                if env.revision > max_seen_rev {
+                    max_seen_rev = env.revision
+                }
+                if !env.deleted {
+                    recs.push((move p, move env.payload, env.revision))
+                }
+            }
+        }
+    }
+    iter.close()
+
+    std.sync.Shared.with_mutex(gm.inner) { mut st =>
+        // Remove all existing entries belonging to `partition_id`
+        let prefix = "$partition_id|"
+        let idx_ids: Vec<u32> = Vec.with_capacity(st.indexes.len())
+        for d in st.indexes.view_of() { idx_ids.push(d.id) }
+        for iid in idx_ids.view_of() {
+            if st.index_docs.remove(iid) is .Some(m) {
+                let to_del: Vec<str> = Vec.new()
+                m.for_each { dk, _e =>
+                    if dk.len() >= prefix.len() && std.bytes.cmp(dk[0..prefix.len()], prefix) == .Equal {
+                        to_del.push(dk.clone())
+                    }
+                }
+                for dk in to_del.view_of() {
+                    let _ = m.remove(dk)
+                }
+                st.index_docs.insert(iid, move m)
+            }
+        }
+        let agg_ids: Vec<u32> = Vec.with_capacity(st.aggs.len())
+        for a in st.aggs.view_of() { agg_ids.push(a.id) }
+        for aid in agg_ids.view_of() {
+            if st.agg_docs.remove(aid) is .Some(m) {
+                let to_del: Vec<str> = Vec.new()
+                m.for_each { dk, _e =>
+                    if dk.len() >= prefix.len() && std.bytes.cmp(dk[0..prefix.len()], prefix) == .Equal {
+                        to_del.push(dk.clone())
+                    }
+                }
+                for dk in to_del.view_of() {
+                    let _ = m.remove(dk)
+                }
+                st.agg_docs.insert(aid, move m)
+            }
+        }
+
+        for (p, v, r) in move recs {
+            apply_record_to_global_state(mut st, partition_id, p, .Some(v), .Insert, r)
+        }
+        st.applied_rev.insert(partition_id.clone(), max_seen_rev)
+    }
+}
+
+priv enum StepScanRes {
+    Ok(zdb_core.partition.change_journal.BoundedScanResult),
+    Expired,
+}
+
+pub fn GlobalIndexManager.step_partition(
+    gm: GlobalIndexManager,
+    partition_id: str,
+    max_events_in: u64,
+) -> GlobalStepOutcome needs { zdb_core.io.storage_io.StorageIo } fails { GlobalIndexError } {
+    let lsm = match get_source_lsm(gm, partition_id) {
+        .Some(l) => l,
+        .None => fail GlobalIndexError.PartitionNotFound,
+    }
+    defer lsm.close()
+
+    let app_rev = std.sync.Shared.with_mutex(gm.inner) { mut st =>
+        match st.applied_rev.get_view_str(partition_id) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+    }
+    let eff_max = if max_events_in == 0u64 { 500u64 } else { max_events_in }
+    let budget = zdb_core.partition.change_journal.ScanBudget {
+        max_events: eff_max,
+        max_bytes: 4u64 * 1024u64 * 1024u64,
+        max_scanned_keys: eff_max * 2u64,
+    }
+
+    let scan_res: StepScanRes = try {
+        StepScanRes.Ok(zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_after(
+            lsm,
+            partition_id,
+            app_rev,
+            .None,
+            .None,
+            budget,
+        )?)
+    } catch {
+        zdb_core.partition.change_journal.JournalError.JournalRetentionExpired => StepScanRes.Expired,
+        _ => fail GlobalIndexError.StorageFailure,
+    }
+
+    match move scan_res {
+        .Expired => {
+            let obs = std.sync.Shared.with_mutex(gm.inner) { mut st =>
+                match st.observed_rev.get_view_str(partition_id) { .Some(v) => v, .None => 0u64 }
+            }
+            rebuild_partition_from_storage(gm, lsm, partition_id, obs)?
+            let new_app = std.sync.Shared.with_mutex(gm.inner) { mut st =>
+                match st.applied_rev.get_view_str(partition_id) { .Some(v) => v, .None => 0u64 }
+            }
+            return GlobalStepOutcome {
+                partition_id: partition_id.clone(),
+                applied_events: 0u64,
+                from_revision: app_rev,
+                to_revision: new_app,
+                rebuilt: true,
+            }
+        }
+        .Ok(page) => {
+            let count = page.events.len()
+            let max_rev = app_rev
+            std.sync.Shared.with_mutex(gm.inner) { mut st =>
+                for ev in move page.events {
+                    if ev.revision > max_rev {
+                        max_rev = ev.revision
+                    }
+                    if ev.op == .Delete || ev.after_or_delta is .Absent {
+                        apply_record_to_global_state(
+                            mut st,
+                            partition_id,
+                            ev.record_path,
+                            .None,
+                            ev.op,
+                            ev.revision,
+                        )
+                    } else {
+                        apply_record_to_global_state(
+                            mut st,
+                            partition_id,
+                            ev.record_path,
+                            .Some(ev.after_or_delta),
+                            ev.op,
+                            ev.revision,
+                        )
+                    }
+                }
+                if max_rev > app_rev {
+                    st.applied_rev.insert(partition_id.clone(), max_rev)
+                    let cur_obs = match st.observed_rev.get_view_str(partition_id) { .Some(v) => v, .None => 0u64 }
+                    if max_rev > cur_obs {
+                        st.observed_rev.insert(partition_id.clone(), max_rev)
+                    }
+                }
+            }
+            return GlobalStepOutcome {
+                partition_id: partition_id.clone(),
+                applied_events: count,
+                from_revision: app_rev,
+                to_revision: max_rev,
+                rebuilt: false,
+            }
+        }
+    }
+}
+
+pub fn GlobalIndexManager.step_all(
+    gm: GlobalIndexManager,
+    max_events_per_partition: u64,
+) -> Vec<GlobalStepOutcome> needs { zdb_core.io.storage_io.StorageIo } fails { GlobalIndexError } {
+    let pids = std.sync.Shared.with_mutex(gm.sources_lock) { mut srcs =>
+        let out: Vec<str> = Vec.with_capacity(srcs.len())
+        for ps in srcs.view_of() {
+            out.push(ps.partition_id.clone())
+        }
+        out
+    }
+    let outcomes: Vec<GlobalStepOutcome> = Vec.with_capacity(pids.len())
+    for pid in move pids {
+        outcomes.push(GlobalIndexManager.step_partition(gm, pid, max_events_per_partition)?)
+    }
+    outcomes
+}
+
+priv fn compare_components(a: [zdb_core.model.value.Value], b: [zdb_core.model.value.Value], fields: [zdb_core.model.schema.IndexField]) -> Ordering {
+    let n = if a.len < b.len { a.len } else { b.len }
+    let i: u64 = 0u64
+    while i < n {
+        let ord = zdb_core.model.value.Value.compare(a[i], b[i])
+        if ord != .Equal {
+            if i < fields.len && fields[i].direction == .Desc {
+                return if ord == .Less { .Greater } else { .Less }
+            }
+            return ord
+        }
+        i = i + 1u64
+    }
+    a.len.cmp(b.len)
+}
+
+pub fn GlobalIndexManager.query_global_index(
+    gm: GlobalIndexManager,
+    index_id: u32,
+    exact_prefix: [zdb_core.model.value.Value],
+    limit: u64,
+) -> Vec<GlobalIndexHit> fails { GlobalIndexError } {
+    std.sync.Shared.with_mutex(gm.inner) { mut st =>
+        let def_opt: Option<GlobalIndexDef> = .None
+        for d in st.indexes.view_of() {
+            if d.id == index_id {
+                def_opt = .Some(clone_global_index_def(d))
+                break
+            }
+        }
+        let def = match move def_opt {
+            .Some(d) => d,
+            .None => fail GlobalIndexError.IndexNotFound,
+        }
+        let hits: Vec<GlobalIndexHit> = Vec.new()
+        if st.index_docs.get_view(index_id) is .Some(docs) {
+            docs.for_each { _dk, entry =>
+                let matched = true
+                if exact_prefix.len > entry.components.len() {
+                    matched = false
+                } else {
+                    let i: u64 = 0u64
+                    while i < exact_prefix.len {
+                        if !zdb_core.model.value.Value.eql(exact_prefix[i], entry.components[i]) {
+                            matched = false
+                            break
+                        }
+                        i = i + 1u64
+                    }
+                }
+                if matched {
+                    let comps_copy: Vec<zdb_core.model.value.Value> = Vec.with_capacity(entry.components.len())
+                    for c in entry.components.view_of() {
+                        comps_copy.push(c.clone())
+                    }
+                    hits.push(GlobalIndexHit {
+                        partition_id: entry.partition_id.clone(),
+                        path: entry.path.clone(),
+                        components: move comps_copy,
+                    })
+                }
+            }
+        }
+        if hits.len() > 1u64 {
+            hits.sort_by { (a: GlobalIndexHit, b: GlobalIndexHit) -> Ordering =>
+                let c_ord = compare_components(a.components.view_of(), b.components.view_of(), def.fields.view_of())
+                if c_ord != .Equal { return c_ord }
+                let p_ord = std.bytes.cmp(a.partition_id, b.partition_id)
+                if p_ord != .Equal { return p_ord }
+                std.bytes.cmp(a.path.bytes, b.path.bytes)
+            }
+        }
+        if limit > 0u64 && hits.len() > limit {
+            hits.truncate(limit)
+        }
+        hits
+    }
+}
+
+pub fn GlobalIndexManager.read_aggregate(
+    gm: GlobalIndexManager,
+    agg_id: u32,
+    group_key_values: [zdb_core.model.value.Value],
+) -> Option<GlobalAggValue> fails { GlobalIndexError } {
+    let target_bkey = encode_group_bucket_key(group_key_values)
+    std.sync.Shared.with_mutex(gm.inner) { mut st =>
+        let agg_opt: Option<GlobalAggDef> = .None
+        for a in st.aggs.view_of() {
+            if a.id == agg_id {
+                agg_opt = .Some(clone_global_agg_def(a))
+                break
+            }
+        }
+        let agg = match move agg_opt {
+            .Some(a) => a,
+            .None => fail GlobalIndexError.AggNotFound,
+        }
+        let docs = match st.agg_docs.get_view(agg_id) {
+            .Some(m) => m,
+            .None => return .Some(GlobalAggValue {
+                count: 0u64,
+                sum: 0.0,
+                sum_int: 0i64,
+                has_float: false,
+                min: .None,
+                max: .None,
+            }),
+        }
+
+        let count: u64 = 0u64
+        let sum_f: f64 = 0.0
+        let sum_i: i64 = 0i64
+        let has_float = false
+        let min_v: Option<zdb_core.model.value.Value> = .None
+        let max_v: Option<zdb_core.model.value.Value> = .None
+
+        docs.for_each { _dk, entry =>
+            if entry.bucket_key == target_bkey {
+                count = count + 1u64
+                match agg.kind {
+                    .Count => {
+                        sum_i = sum_i + 1i64
+                        sum_f = sum_f + 1.0
+                    }
+                    .Sum => {
+                        match entry.val {
+                            .Int64(n) => {
+                                sum_i = sum_i + n
+                                sum_f = sum_f + n.to_f64()
+                            }
+                            .Float64(f) => {
+                                has_float = true
+                                sum_f = sum_f + f
+                            }
+                            _ => {}
+                        }
+                    }
+                    .Min => {
+                        match min_v {
+                            .None => min_v = .Some(entry.val.clone()),
+                            .Some(cur_m) => {
+                                if zdb_core.model.value.Value.compare(entry.val, cur_m) == .Less {
+                                    min_v = .Some(entry.val.clone())
+                                }
+                            }
+                        }
+                    }
+                    .Max => {
+                        match max_v {
+                            .None => max_v = .Some(entry.val.clone()),
+                            .Some(cur_m) => {
+                                if zdb_core.model.value.Value.compare(entry.val, cur_m) == .Greater {
+                                    max_v = .Some(entry.val.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if count == 0u64 {
+            return .Some(GlobalAggValue {
+                count: 0u64,
+                sum: 0.0,
+                sum_int: 0i64,
+                has_float: false,
+                min: .None,
+                max: .None,
+            })
+        }
+        .Some(GlobalAggValue {
+            count: count,
+            sum: sum_f,
+            sum_int: sum_i,
+            has_float: has_float,
+            min: move min_v,
+            max: move max_v,
+        })
+    }
+}
+
+// --- Unit Tests ---
+
+test "partition_global_index_cross_partition_query_and_lag" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1101u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm1 = zdb_core.storage.lsm.LsmEngine.open("gi_p1", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm1.close()
+        let lsm2 = zdb_core.storage.lsm.LsmEngine.open("gi_p2", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm2.close()
+
+        let gm = GlobalIndexManager.new()
+        defer gm.close()
+        GlobalIndexManager.add_partition_source(gm, "p1", lsm1)
+        GlobalIndexManager.add_partition_source(gm, "p2", lsm2)
+
+        let fs: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+        fs.push(zdb_core.model.schema.IndexField { name: "email", direction: .Asc })
+        GlobalIndexManager.add_global_index(gm, GlobalIndexDef {
+            id: 1u32,
+            name: "users_email_global",
+            collection_pattern: "/users",
+            fields: move fs,
+        })?
+
+        // Append rev 1 to p1 and rev 1 to p2
+        let p1_u = zdb_core.model.path.Path.parse("/users/u1")?
+        let v1 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "email", value: .String("alice@zdb.io") },
+        ])?
+        let b1 = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.append_to_batch(
+            mut b1,
+            "p1",
+            zdb_core.model.mutation.ChangeEvent {
+                partition_id: "p1", revision: 1u64, ordinal: 0u32, tx_id: 1u64, mutation_id: "m1",
+                record_path: p1_u.clone(), op: .Insert, changed_fields: Vec.new(),
+                before_indexed_fields: .Absent, after_or_delta: v1,
+            },
+        )?
+        let _ = lsm1.apply_write_batch(b1, true)?
+
+        let p2_u = zdb_core.model.path.Path.parse("/users/u2")?
+        let v2 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "email", value: .String("alice@zdb.io") },
+        ])?
+        let b2 = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.append_to_batch(
+            mut b2,
+            "p2",
+            zdb_core.model.mutation.ChangeEvent {
+                partition_id: "p2", revision: 1u64, ordinal: 0u32, tx_id: 1u64, mutation_id: "m2",
+                record_path: p2_u.clone(), op: .Insert, changed_fields: Vec.new(),
+                before_indexed_fields: .Absent, after_or_delta: v2,
+            },
+        )?
+        let _ = lsm2.apply_write_batch(b2, true)?
+
+        GlobalIndexManager.observe_revision(gm, "p1", 1u64)
+        GlobalIndexManager.observe_revision(gm, "p2", 1u64)
+        assert GlobalIndexManager.total_lag_revisions(gm) == 2u64
+        assert GlobalIndexManager.max_lag_revisions(gm) == 1u64
+
+        let outcomes = GlobalIndexManager.step_all(gm, 100u64)?
+        assert outcomes.len() == 2u64
+        assert GlobalIndexManager.total_lag_revisions(gm) == 0u64
+
+        let hits = GlobalIndexManager.query_global_index(gm, 1u32, [.String("alice@zdb.io")], 10u64)?
+        assert hits.len() == 2u64
+        assert hits[0].partition_id == "p1"
+        assert hits[1].partition_id == "p2"
+    }
+}
+
+test "partition_global_index_aggregations_and_retention_rebuild" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1102u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm1 = zdb_core.storage.lsm.LsmEngine.open("gi_agg1", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm1.close()
+        let lsm2 = zdb_core.storage.lsm.LsmEngine.open("gi_agg2", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm2.close()
+
+        let gm = GlobalIndexManager.new()
+        defer gm.close()
+        GlobalIndexManager.add_partition_source(gm, "p1", lsm1)
+        GlobalIndexManager.add_partition_source(gm, "p2", lsm2)
+
+        let gb1: Vec<str> = Vec.new()
+        gb1.push("region")
+        GlobalIndexManager.add_global_aggregation(gm, GlobalAggDef {
+            id: 10u32,
+            name: "sales_sum_by_region",
+            collection_pattern: "/sales",
+            group_by_fields: move gb1,
+            target_field: "amount",
+            kind: .Sum,
+        })?
+
+        let gb2: Vec<str> = Vec.new()
+        gb2.push("region")
+        GlobalIndexManager.add_global_aggregation(gm, GlobalAggDef {
+            id: 11u32,
+            name: "sales_max_by_region",
+            collection_pattern: "/sales",
+            group_by_fields: move gb2,
+            target_field: "amount",
+            kind: .Max,
+        })?
+
+        // Seed primary records directly + expire journal floor on p1 to force rebuild path
+        let s1 = zdb_core.model.path.Path.parse("/sales/s1")?
+        let v1 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "region", value: .String("us-east") },
+            zdb_core.model.value.Field { key: "amount", value: .Int64(120) },
+        ])?
+        let b1 = zdb_core.storage.wal.WriteBatch.new()
+        let rk1 = zdb_core.codec.storage_codec.encode_record_key("p1", s1)
+        let rv1 = zdb_core.codec.storage_codec.encode_record_value(zdb_core.model.record.RecordEnvelope {
+            partition_id: "p1", path: s1.clone(), revision: 5u64, generation: 1u64, deleted: false, payload: v1,
+        })?
+        b1.put(rk1.view_of(), rv1.view_of())
+        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut b1, "p1", 10u64)
+        let _ = lsm1.apply_write_batch(b1, true)?
+
+        // Partition p2 via normal change journal event
+        let s2 = zdb_core.model.path.Path.parse("/sales/s2")?
+        let v2 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "region", value: .String("us-east") },
+            zdb_core.model.value.Field { key: "amount", value: .Int64(80) },
+        ])?
+        let b2 = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.append_to_batch(
+            mut b2,
+            "p2",
+            zdb_core.model.mutation.ChangeEvent {
+                partition_id: "p2", revision: 1u64, ordinal: 0u32, tx_id: 1u64, mutation_id: "s2",
+                record_path: s2, op: .Insert, changed_fields: Vec.new(),
+                before_indexed_fields: .Absent, after_or_delta: v2,
+            },
+        )?
+        let _ = lsm2.apply_write_batch(b2, true)?
+
+        let step1 = GlobalIndexManager.step_partition(gm, "p1", 100u64)?
+        assert step1.rebuilt
+        let step2 = GlobalIndexManager.step_partition(gm, "p2", 100u64)?
+        assert !step2.rebuilt
+
+        match GlobalIndexManager.read_aggregate(gm, 10u32, [.String("us-east")])? {
+            .Some(agg_sum) => {
+                assert agg_sum.count == 2u64
+                assert agg_sum.sum_int == 200i64
+            }
+            .None => assert false,
+        }
+        match GlobalIndexManager.read_aggregate(gm, 11u32, [.String("us-east")])? {
+            .Some(agg_max) => {
+                match agg_max.max {
+                    .Some(mv) => assert zdb_core.model.value.Value.eql(mv, .Int64(120)),
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
+    }
+}

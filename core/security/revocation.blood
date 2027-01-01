@@ -1,0 +1,459 @@
+namespace zdb_core.security.revocation
+
+pub const default_max_buffered_events: u64 = 4096
+
+@derive(Eq, Show)
+pub struct RevocationEvent {
+    org_id: str,
+    uid: str,
+    new_security_version: u64,
+}
+
+/// Monotonic atomic `security_version` tracker shared across storage metadata,
+/// membership mutations, rule updates, and active real-time subscriptions.
+pub linear struct SecurityVersionTracker {
+    priv version: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+pub fn SecurityVersionTracker.new(initial_version: u64) -> SecurityVersionTracker {
+    SecurityVersionTracker {
+        version: std.sync.Shared.new_atomic(initial_version),
+    }
+}
+
+pub fn SecurityVersionTracker.init(initial_version: u64) -> SecurityVersionTracker {
+    SecurityVersionTracker.new(initial_version)
+}
+
+pub fn SecurityVersionTracker.share(t: SecurityVersionTracker) -> SecurityVersionTracker {
+    SecurityVersionTracker {
+        version: t.version.share(),
+    }
+}
+
+pub fn SecurityVersionTracker.handle(t: SecurityVersionTracker) -> std.sync.Shared<std.sync.Atomic<u64>> {
+    t.version.share()
+}
+
+pub fn SecurityVersionTracker.close(move t: SecurityVersionTracker) {
+    let SecurityVersionTracker { version } = move t
+    std.sync.Shared.release_atomic(move version)
+}
+
+pub fn SecurityVersionTracker.current_version(t: SecurityVersionTracker) -> u64 {
+    std.sync.Shared.with(t.version) { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+pub fn SecurityVersionTracker.bump(t: SecurityVersionTracker) -> u64 {
+    std.sync.Shared.with(t.version) { a =>
+        a.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+    }
+}
+
+pub fn SecurityVersionTracker.set_version(t: SecurityVersionTracker, new_version: u64) {
+    std.sync.Shared.with(t.version) { a =>
+        a.store(new_version, std.sync.Ordering.Release)
+    }
+}
+
+/// Returns true when a subscription's observed `sub_security_version` is behind
+/// `current_security_version` and must be re-evaluated before delivering events.
+pub fn should_invalidate(sub_security_version: u64, current_security_version: u64) -> bool {
+    sub_security_version < current_security_version
+}
+
+priv struct MembershipStoreState {
+    entries: Map<str, Map<str, str>>,
+    events: Vec<RevocationEvent>,
+    max_buffered_events: u64,
+}
+
+/// Versioned `(org_id, uid) -> role` membership store.
+/// Every grant, revocation, or rule update atomically bumps `SecurityVersionTracker`
+/// and emits a bounded `RevocationEvent`.
+pub linear struct MembershipStore {
+    priv tracker: SecurityVersionTracker,
+    priv state: std.sync.Shared<std.sync.Mutex<MembershipStoreState>>,
+}
+
+pub fn MembershipStore.new(tracker: SecurityVersionTracker) -> MembershipStore {
+    MembershipStore.with_capacity(tracker, default_max_buffered_events)
+}
+
+pub fn MembershipStore.with_capacity(
+    tracker: SecurityVersionTracker,
+    max_buffered_events: u64,
+) -> MembershipStore {
+    MembershipStore {
+        tracker: tracker.share(),
+        state: std.sync.Shared.new_mutex(MembershipStoreState {
+            entries: Map.new(),
+            events: Vec.new(),
+            max_buffered_events: max_buffered_events,
+        }),
+    }
+}
+
+pub fn MembershipStore.share(s: MembershipStore) -> MembershipStore {
+    MembershipStore {
+        tracker: s.tracker.share(),
+        state: s.state.share(),
+    }
+}
+
+pub fn MembershipStore.close(move s: MembershipStore) {
+    let MembershipStore { tracker, state } = move s
+    std.sync.Shared.release_mutex(move state)
+    tracker.close()
+}
+
+pub fn MembershipStore.current_version(s: MembershipStore) -> u64 {
+    s.tracker.current_version()
+}
+
+/// Inserts or updates a membership without bumping `security_version` or recording a
+/// revocation event (used when reloading persisted catalog state on startup).
+pub fn MembershipStore.put_membership_silent(
+    s: MembershipStore,
+    org_id: str,
+    uid: str,
+    role: str,
+) {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        if st.entries.index_of_str_opt(org_id) is .Some(idx) {
+            st.entries.with_value_mut(idx) { mut org_map =>
+                org_map.insert(uid.clone(), role.clone())
+            }
+        } else {
+            let org_map: Map<str, str> = Map.new()
+            org_map.insert(uid.clone(), role.clone())
+            st.entries.insert(org_id.clone(), move org_map)
+        }
+    }
+}
+
+/// Clears all stored memberships without bumping `security_version` or recording a
+/// revocation event (used when restoring persisted snapshot catalog state).
+pub fn MembershipStore.clear_silent(s: MembershipStore) {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        st.entries.clear()
+    }
+}
+
+priv fn record_event_locked(
+    mut st: MembershipStoreState,
+    org_id: str,
+    uid: str,
+    new_ver: u64,
+) -> RevocationEvent {
+    let ev = RevocationEvent {
+        org_id: org_id.clone(),
+        uid: uid.clone(),
+        new_security_version: new_ver,
+    }
+    if st.max_buffered_events > 0 {
+        if st.events.len() >= st.max_buffered_events {
+            let _ = try { st.events.remove(0)? } catch { std.NotFound => RevocationEvent { org_id: "", uid: "", new_security_version: 0 } }
+        }
+        st.events.push(ev.clone())
+    }
+    ev
+}
+
+pub fn MembershipStore.grant_membership(
+    s: MembershipStore,
+    org_id: str,
+    uid: str,
+    role: str,
+) -> RevocationEvent {
+    s.put_membership_silent(org_id, uid, role)
+    let new_ver = s.tracker.bump()
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        record_event_locked(mut st, org_id, uid, new_ver)
+    }
+}
+
+pub fn MembershipStore.revoke_membership(
+    s: MembershipStore,
+    org_id: str,
+    uid: str,
+) -> RevocationEvent {
+    let removed = std.sync.Shared.with_mutex(s.state) { mut st =>
+        let was_present = false
+        if st.entries.index_of_str_opt(org_id) is .Some(idx) {
+            st.entries.with_value_mut(idx) { mut org_map =>
+                if org_map.remove(uid) is .Some(_) {
+                    was_present = true
+                }
+            }
+        }
+        was_present
+    }
+    if removed {
+        let new_ver = s.tracker.bump()
+        return std.sync.Shared.with_mutex(s.state) { mut st =>
+            record_event_locked(mut st, org_id, uid, new_ver)
+        }
+    }
+    RevocationEvent {
+        org_id: org_id.clone(),
+        uid: uid.clone(),
+        new_security_version: s.tracker.current_version(),
+    }
+}
+
+pub fn MembershipStore.record_rule_update(s: MembershipStore, pattern: str) -> RevocationEvent {
+    let new_ver = s.tracker.bump()
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        record_event_locked(mut st, pattern, "*", new_ver)
+    }
+}
+
+pub fn MembershipStore.has_membership(s: MembershipStore, org_id: str, uid: str) -> bool {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        match st.entries.get_view_str(org_id) {
+            .Some(org_map) => org_map.contains_str(uid),
+            .None => false,
+        }
+    }
+}
+
+pub fn MembershipStore.get_role(s: MembershipStore, org_id: str, uid: str) -> Option<str> {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        match st.entries.get_view_str(org_id) {
+            .Some(org_map) => {
+                match org_map.get_view_str(uid) {
+                    .Some(r) => .Some(r.to_owned()),
+                    .None => .None,
+                }
+            }
+            .None => .None,
+        }
+    }
+}
+
+pub fn MembershipStore.is_member(
+    s: MembershipStore,
+    org_id: str,
+    uid: str,
+    required_role: Option<str>,
+) -> bool {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        match st.entries.get_view_str(org_id) {
+            .Some(org_map) => {
+                match org_map.get_view_str(uid) {
+                    .Some(role) => {
+                        match required_role {
+                            .Some(req) => role == req,
+                            .None => true,
+                        }
+                    }
+                    .None => false,
+                }
+            }
+            .None => false,
+        }
+    }
+}
+
+pub fn MembershipStore.list_members(s: MembershipStore) -> Vec<(str, str, str)> {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        let out: Vec<(str, str, str)> = Vec.new()
+        st.entries.for_each { org_id, org_map =>
+            org_map.for_each { uid, role =>
+                out.push((org_id.clone(), uid.clone(), role.clone()))
+            }
+        }
+        out
+    }
+}
+
+pub fn MembershipStore.lookup(s: MembershipStore) -> zdb_core.security.rls_compiler.MembershipLookup {
+    zdb_core.security.rls_compiler.MembershipLookup.from_store(s)
+}
+
+pub fn MembershipStore.pending_events(s: MembershipStore) -> Vec<RevocationEvent> {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        st.events.clone()
+    }
+}
+
+pub fn MembershipStore.drain_events(s: MembershipStore) -> Vec<RevocationEvent> {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        std.mem.take(mut st.events)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutboundFilterResult {
+    Allow,
+    DropRevoked,
+}
+
+/// Filters an outbound subscription/change event BEFORE socket delivery.
+/// Blocks any queued or in-flight event that became forbidden after revocation or rule update.
+pub fn filter_outbound_event(
+    rls_engine: zdb_core.security.rls_compiler.RlsEngine,
+    record_path: zdb_core.model.path.Path,
+    record_payload: Option<zdb_core.model.value.Value>,
+    auth: zdb_core.security.jwt.AuthContext,
+    sub_security_version: u64,
+    current_security_version: u64,
+    membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+) -> OutboundFilterResult {
+    filter_outbound_event_for_op(
+        rls_engine,
+        .Get,
+        record_path,
+        record_payload,
+        auth,
+        sub_security_version,
+        current_security_version,
+        membership,
+    )
+}
+
+pub fn filter_outbound_event_for_op(
+    rls_engine: zdb_core.security.rls_compiler.RlsEngine,
+    op: zdb_core.security.rls_parser.Operation,
+    record_path: zdb_core.model.path.Path,
+    record_payload: Option<zdb_core.model.value.Value>,
+    auth: zdb_core.security.jwt.AuthContext,
+    sub_security_version: u64,
+    current_security_version: u64,
+    membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+) -> OutboundFilterResult {
+    let effective_auth = auth.clone()
+    if should_invalidate(sub_security_version, current_security_version) {
+        effective_auth.security_version = current_security_version
+    }
+    let permitted = rls_engine.evaluate(
+        op,
+        record_path,
+        effective_auth,
+        record_payload,
+        .None,
+        membership,
+    )
+    if permitted {
+        .Allow
+    } else {
+        .DropRevoked
+    }
+}
+
+/// Centralized outbound ChangeEvent authorization and redaction sanitizer.
+/// - Checks optional JWT expiry (`exp_sec` vs `now_sec`) before authorizing.
+/// - Evaluates `op` (`.Get` for exact-path subscriptions, `.List` for collection subscriptions and `sync_pull`)
+///   against the primary event document (`before_indexed_fields` for `.Delete`, `after_or_delta` for `.Insert`/`.Update`).
+/// - For `.Update` events, independently authorizes `before_indexed_fields` under the same `op` and replaces
+///   any unauthorized pre-update record version with `.Absent` so private history is never disclosed.
+pub fn sanitize_outbound_change_event(
+    rls_engine: zdb_core.security.rls_compiler.RlsEngine,
+    op: zdb_core.security.rls_parser.Operation,
+    ev: zdb_core.model.mutation.ChangeEvent,
+    auth: zdb_core.security.jwt.AuthContext,
+    sub_security_version: u64,
+    current_security_version: u64,
+    membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+    auth_exp_sec: Option<i64>,
+    now_sec: Option<i64>,
+) -> Option<zdb_core.model.mutation.ChangeEvent> {
+    if auth_exp_sec is .Some(exp) {
+        if now_sec is .Some(now) {
+            if now >= exp {
+                return .None
+            }
+        }
+    }
+
+    let doc_opt: Option<zdb_core.model.value.Value> = match ev.op {
+        .Delete => {
+            if ev.before_indexed_fields is .Object(_) {
+                .Some(ev.before_indexed_fields.clone())
+            } else {
+                .None
+            }
+        }
+        .Insert | .Update => {
+            if ev.after_or_delta is .Object(_) {
+                .Some(ev.after_or_delta.clone())
+            } else {
+                .None
+            }
+        }
+        .ViewExit | .ViewInvalidate => .None,
+    }
+
+    let primary = filter_outbound_event_for_op(
+        rls_engine,
+        op,
+        ev.record_path,
+        doc_opt,
+        auth,
+        sub_security_version,
+        current_security_version,
+        membership,
+    )
+    if primary != .Allow {
+        return .None
+    }
+
+    let scrub_before = false
+    if ev.op == .Update && (ev.before_indexed_fields is .Object(_)) {
+        let before_res = filter_outbound_event_for_op(
+            rls_engine,
+            op,
+            ev.record_path,
+            .Some(ev.before_indexed_fields.clone()),
+            auth,
+            sub_security_version,
+            current_security_version,
+            membership,
+        )
+        if before_res != .Allow {
+            scrub_before = true
+        }
+    }
+
+    let cloned = ev.clone()
+    if scrub_before || ev.op == .ViewExit || ev.op == .ViewInvalidate {
+        cloned.before_indexed_fields = .Absent
+    }
+    if ev.op == .ViewExit || ev.op == .ViewInvalidate {
+        cloned.after_or_delta = .Absent
+    }
+    .Some(move cloned)
+}
+
+test "security_revocation_membership_store_silent_grant_revoke_and_sanitize" {
+    let tracker = SecurityVersionTracker.init(1u64)
+    defer tracker.close()
+    let store = MembershipStore.new(tracker)
+    defer store.close()
+
+    // Silent load does not bump security_version or emit events
+    store.put_membership_silent("acme", "seed-user", "viewer")
+    assert tracker.current_version() == 1u64
+    assert store.has_membership("acme", "seed-user")
+    assert store.get_role("acme", "seed-user") == .Some("viewer")
+    assert store.pending_events().len() == 0
+
+    // Grant bumps security_version and emits event
+    let g_ev = store.grant_membership("acme", "alice", "editor")
+    assert g_ev.new_security_version == 2u64
+    assert tracker.current_version() == 2u64
+    assert store.is_member("acme", "alice", .None)
+    assert store.is_member("acme", "alice", .Some("editor"))
+    assert !store.is_member("acme", "alice", .Some("admin"))
+
+    // Revoking non-existent member does NOT bump version
+    let noop_ev = store.revoke_membership("acme", "nobody")
+    assert noop_ev.new_security_version == 2u64
+    assert tracker.current_version() == 2u64
+
+    // Rule update bumps version
+    let rule_ev = store.record_rule_update(r#"/orgs/$orgId/posts/$postId"#)
+    assert rule_ev.new_security_version == 3u64
+    assert rule_ev.uid == "*"
+}

@@ -1,0 +1,186 @@
+namespace zdb_core.io.rng
+
+/// Deterministic SplitMix64 PRNG for DST.
+/// Every failure logs `seed` so any bug can be replayed 100% identically.
+@derive(Copy, Eq, Show)
+pub struct Rng {
+    seed: u64,
+    state: u64,
+}
+
+pub fn Rng.init(seed: u64) -> Rng {
+    Rng {
+        seed: seed,
+        state: seed,
+    }
+}
+
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9e3779b97f4a7c15u64
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+pub fn Rng.next_u32(mut r: Rng) -> u32 {
+    (r.next_u64() >> 32).to_u32()
+}
+
+pub fn Rng.next_bool(mut r: Rng) -> bool {
+    (r.next_u64() & 1u64) == 1u64
+}
+
+pub fn Rng.u32_less_than(mut r: Rng, bound: u32) -> u32 requires bound > 0u32 {
+    let x = r.next_u32().to_u64() * bound.to_u64()
+    (x >> 32).to_u32()
+}
+
+pub fn Rng.u64_less_than(mut r: Rng, bound: u64) -> u64 requires bound > 0 {
+    r.next_u64() % bound
+}
+
+pub fn Rng.chance_ppm(mut r: Rng, ppm: u32) -> bool {
+    if ppm == 0u32 {
+        return false
+    }
+    if ppm >= 1_000_000u32 {
+        return true
+    }
+    r.u32_less_than(1_000_000u32) < ppm
+}
+
+@overflow(wrap)
+pub fn Rng.i64_range(mut r: Rng, min_inclusive: i64, max_inclusive: i64) -> i64 requires min_inclusive <= max_inclusive {
+    let umin = std.i64.cast_unsigned(min_inclusive)
+    let umax = std.i64.cast_unsigned(max_inclusive)
+    let diff = umax - umin
+    if diff == std.u64.MAX {
+        return std.u64.cast_signed(r.next_u64())
+    }
+    let span = diff + 1u64
+    let offset = r.next_u64() % span
+    std.u64.cast_signed(umin + offset)
+}
+
+@overflow(wrap)
+pub fn Rng.u64_range(mut r: Rng, min_inclusive: u64, max_inclusive: u64) -> u64 requires min_inclusive <= max_inclusive {
+    let diff = max_inclusive - min_inclusive
+    if diff == std.u64.MAX {
+        return r.next_u64()
+    }
+    let span = diff + 1u64
+    let offset = r.next_u64() % span
+    min_inclusive + offset
+}
+
+pub fn Rng.fill_bytes(mut r: Rng, mut out: [u8]) {
+    let i: u64 = 0
+    while i < out.len() {
+        let v = r.next_u64()
+        let rem = out.len() - i
+        let take = if rem < 8 { rem } else { 8 }
+        let j: u64 = 0
+        while j < take {
+            out[i + j] = (v & 0xFFu64).to_u8()
+            v = v >> 8
+            j = j + 1
+        }
+        i = i + take
+    }
+}
+
+priv fn wyhash_read4(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() |
+        (b[at + 1].to_u64() << 8) |
+        (b[at + 2].to_u64() << 16) |
+        (b[at + 3].to_u64() << 24)
+}
+
+priv fn wyhash_read8(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() |
+        (b[at + 1].to_u64() << 8) |
+        (b[at + 2].to_u64() << 16) |
+        (b[at + 3].to_u64() << 24) |
+        (b[at + 4].to_u64() << 32) |
+        (b[at + 5].to_u64() << 40) |
+        (b[at + 6].to_u64() << 48) |
+        (b[at + 7].to_u64() << 56)
+}
+
+priv fn wyhash_mum(mut a: u64, mut b: u64) {
+    let w = std.u64.mul_wide(a, b)
+    a = w.lo
+    b = w.hi
+}
+
+priv fn wyhash_mix(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    wyhash_mum(mut x, mut y)
+    x ^ y
+}
+
+/// Deterministic Wyhash (Final4) matching Zig's `std.hash.Wyhash.hash(seed, bytes)`.
+@overflow(wrap)
+pub fn Rng.wyhash(seed: u64, bytes: [u8]) -> u64 {
+    let s0 = 0xa0761d6478bd642fu64
+    let s1 = 0xe7037ed1a0b428dbu64
+    let s2 = 0x8ebc6af09c88c6e3u64
+    let s3 = 0x589965cc75374cc3u64
+
+    let s = seed ^ wyhash_mix(seed ^ s0, s1)
+    let len = bytes.len()
+    let a: u64 = 0u64
+    let b: u64 = 0u64
+
+    if len <= 16 {
+        if len >= 4 {
+            a = (wyhash_read4(bytes, 0) << 32) | wyhash_read4(bytes, (len >> 3) << 2)
+            b = (wyhash_read4(bytes, len - 4) << 32) | wyhash_read4(bytes, len - 4 - ((len >> 3) << 2))
+        } else if len > 0 {
+            a = (bytes[0].to_u64() << 16) | (bytes[len >> 1].to_u64() << 8) | bytes[len - 1].to_u64()
+            b = 0u64
+        }
+    } else {
+        let i = len
+        let p: u64 = 0
+        if i > 48 {
+            let see1 = s
+            let see2 = s
+            while i > 48 {
+                s = wyhash_mix(wyhash_read8(bytes, p) ^ s1, wyhash_read8(bytes, p + 8) ^ s)
+                see1 = wyhash_mix(wyhash_read8(bytes, p + 16) ^ s2, wyhash_read8(bytes, p + 24) ^ see1)
+                see2 = wyhash_mix(wyhash_read8(bytes, p + 32) ^ s3, wyhash_read8(bytes, p + 40) ^ see2)
+                p = p + 48
+                i = i - 48
+            }
+            s = s ^ see1 ^ see2
+        }
+        while i > 16 {
+            s = wyhash_mix(wyhash_read8(bytes, p) ^ s1, wyhash_read8(bytes, p + 8) ^ s)
+            i = i - 16
+            p = p + 16
+        }
+        a = wyhash_read8(bytes, len - 16)
+        b = wyhash_read8(bytes, len - 8)
+    }
+
+    a = a ^ s1
+    b = b ^ s
+    wyhash_mum(mut a, mut b)
+    wyhash_mix(a ^ s0 ^ len, b ^ s1)
+}
+
+test "Rng determinism across identical seeds" {
+    let r1 = Rng.init(0x123456789abcdef0u64)
+    let r2 = Rng.init(0x123456789abcdef0u64)
+    let i: u64 = 0
+    while i < 100 {
+        assert r1.next_u64() == r2.next_u64()
+        i = i + 1
+    }
+    assert Rng.wyhash(0u64, "hello") == Rng.wyhash(0u64, "hello")
+    assert Rng.wyhash(0u64, "hello") != Rng.wyhash(1u64, "hello")
+}

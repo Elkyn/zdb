@@ -1,0 +1,88 @@
+namespace zdb_core.io.clock
+
+/// Deterministic / Real clock abstraction.
+pub shareable service Clock {
+    fn now_ns() -> i64;
+}
+
+/// Deterministic simulated clock for DST.
+pub linear struct SimClock {
+    priv state: std.sync.Shared<std.sync.Atomic<i64>>,
+}
+
+pub fn SimClock.new(initial_ns: i64) -> SimClock {
+    SimClock {
+        state: std.sync.Shared.new_atomic(initial_ns),
+    }
+}
+
+pub fn SimClock.share(clk: SimClock) -> SimClock {
+    SimClock {
+        state: clk.state.share(),
+    }
+}
+
+pub fn SimClock.handle(clk: SimClock) -> std.sync.Shared<std.sync.Atomic<i64>> {
+    clk.state.share()
+}
+
+pub fn SimClock.close(move clk: SimClock) {
+    let SimClock { state } = move clk
+    std.sync.Shared.release_atomic(move state)
+}
+
+priv fn close_clock_state(move state: std.sync.Shared<std.sync.Atomic<i64>>) {
+    std.sync.Shared.release_atomic(move state)
+}
+
+pub fn SimClock.now_ns(clk: SimClock) -> i64 {
+    std.sync.Shared.with(clk.state) { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+pub fn SimClock.advance_ns(clk: SimClock, delta_ns: i64) {
+    if delta_ns <= 0 {
+        return
+    }
+    std.sync.Shared.with(clk.state) { a =>
+        while true {
+            let cur = a.load(std.sync.Ordering.Acquire)
+            let next = std.i64.saturating_add(cur, delta_ns)
+            let (_, ok) = a.compare_exchange(cur, next, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            if ok {
+                break
+            }
+        }
+    }
+}
+
+pub fn SimClock.advance_ms(clk: SimClock, delta_ms: i64) {
+    if delta_ms <= 0 {
+        return
+    }
+    clk.advance_ns(std.i64.saturating_mul(delta_ms, 1_000_000))
+}
+
+pub fn SimClock.set_ns(clk: SimClock, ts_ns: i64) {
+    std.sync.Shared.with(clk.state) { a =>
+        a.store(ts_ns, std.sync.Ordering.Release)
+    }
+}
+
+pub layer SimClockLayer(move state: std.sync.Shared<std.sync.Atomic<i64>>): Clock {
+    defer close_clock_state(move state)
+    fn now_ns() -> i64 {
+        std.sync.Shared.with(state) { a => a.load(std.sync.Ordering.Acquire) }
+    }
+}
+
+test "SimClock deterministic advance and layer" {
+    let sim = SimClock.new(1000)
+    defer sim.close()
+    provide { SimClockLayer(sim.handle()) } {
+        assert Clock.now_ns() == 1000
+        sim.advance_ms(5)
+        assert Clock.now_ns() == 5_001_000
+        sim.set_ns(42)
+        assert Clock.now_ns() == 42
+    }
+}

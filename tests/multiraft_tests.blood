@@ -1,0 +1,1146 @@
+namespace zdb_tests.multiraft_tests
+
+priv fn make_doc(title: str, score: i64, published: bool) -> zdb_core.model.value.Value fails { zdb_core.model.value.ValueError } {
+    zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "published", value: .Boolean(published) },
+        zdb_core.model.value.Field { key: "score", value: .Int64(score) },
+        zdb_core.model.value.Field { key: "title", value: .String(title.clone()) },
+    ])?
+}
+
+priv fn make_agg_doc(category: str, score: i64) -> zdb_core.model.value.Value fails { zdb_core.model.value.ValueError } {
+    zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "category", value: .String(category.clone()) },
+        zdb_core.model.value.Field { key: "score", value: .Int64(score) },
+    ])?
+}
+
+priv fn default_raft_cfg() -> zdb_core.consensus.raft.RaftConfig {
+    zdb_core.consensus.raft.RaftConfig {
+        election_timeout_min_ns: 50_000_000i64,
+        election_timeout_max_ns: 100_000_000i64,
+        heartbeat_interval_ns: 15_000_000i64,
+    }
+}
+
+priv fn make_auth(uid: str, sec_ver: u64 = 0u64) -> zdb_core.security.jwt.AuthContext {
+    zdb_core.security.jwt.AuthContext {
+        uid: uid.clone(),
+        claims: .Object(Vec.new()),
+        security_version: sec_ver,
+        authenticated: true,
+        exp_sec: .None,
+    }
+}
+
+priv fn register_allow_all(mut rls: zdb_core.security.rls_compiler.RlsEngine, pattern: str) fails { zdb_core.security.rls_parser.ParseError } {
+    rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+        pattern: pattern.clone(),
+        can_get: .Some(r#"isMember($orgId)"#),
+        can_list: .Some(r#"isMember($orgId)"#),
+        can_create: .Some(r#"isMember($orgId)"#),
+        can_update: .Some(r#"isMember($orgId)"#),
+        can_delete: .Some(r#"isMember($orgId)"#),
+    })?
+}
+
+priv fn expect_bytes_eq(a: [u8], b: [u8]) {
+    assert a.len() == b.len()
+    let i: u64 = 0u64
+    while i < a.len() {
+        assert a[i] == b[i]
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// Test 1
+// ============================================================================
+
+test "multiraft: PartitionRouter hotspot bucketing, NOT_LEADER redirect, and cross-partition tx rejection" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(101u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    let net = zdb_core.io.sim_io.SimNetworkIo.new(clk.share(), 100u64, zdb_core.io.sim_io.NetworkFaultConfig {})
+    defer net.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimNetworkLayer(net.handle()),
+    } {
+        let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(4u32)?
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        register_allow_all(mut rls, r#"/orgs/$orgId/messages/$messageId"#)?
+
+        let cluster = zdb_core.consensus.multi_raft.MultiRaftCluster.init_sim_with_catalog(
+            boundaries, schemas, rls, clk.share(),
+        )
+        defer cluster.close()
+
+        cluster.add_node(1u32, "mr1_n1", 101u64)?
+        cluster.add_node(2u32, "mr1_n2", 102u64)?
+        cluster.add_node(3u32, "mr1_n3", 103u64)?
+
+        let replicas: [u32; 3] = [1u32, 2u32, 3u32]
+        let cfg = default_raft_cfg()
+        cluster.create_partition_group("grp_b0", "acme#b0", replicas, cfg.duplicate())?
+        cluster.create_partition_group("grp_b1", "acme#b1", replicas, cfg.duplicate())?
+        cluster.create_partition_group("grp_b2", "acme#b2", replicas, cfg.duplicate())?
+        cluster.create_partition_group("grp_b3", "acme#b3", replicas, cfg.duplicate())?
+
+        cluster.wait_for_all_leaders(120u64, 10i64)?
+
+        cluster.grant_membership("grp_b0", zdb_core.consensus.raft.GrantMembershipCmd { partition_id: "acme#b0", org_id: "acme", uid: "alice", role: "admin" })?
+        cluster.grant_membership("grp_b1", zdb_core.consensus.raft.GrantMembershipCmd { partition_id: "acme#b1", org_id: "acme", uid: "alice", role: "admin" })?
+        cluster.grant_membership("grp_b2", zdb_core.consensus.raft.GrantMembershipCmd { partition_id: "acme#b2", org_id: "acme", uid: "alice", role: "admin" })?
+        cluster.grant_membership("grp_b3", zdb_core.consensus.raft.GrantMembershipCmd { partition_id: "acme#b3", org_id: "acme", uid: "alice", role: "admin" })?
+
+        let alice = make_auth("alice")
+
+        // Write 12 messages; verify bucket(id, 4) spreads across multiple distinct bucket partitions.
+        let seen: [bool; 4] = [false, false, false, false]
+        let idx: u64 = 0u64
+        while idx < 12u64 {
+            let id_str = "msg_${idx}"
+            let b = zdb_core.model.path.bucket(id_str, 4u32)
+            seen[b.to_u64()] = true
+            let path_str = "/orgs/acme/messages/${id_str}"
+            let doc = make_doc(id_str, (idx * 10u64).to_i64(), true)?
+
+            let out = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "test-client",
+                mutation_id: "m_seed_${idx}",
+                op: .Set,
+                path: zdb_core.model.path.Path.parse(path_str)?,
+                payload: move doc,
+            }, .Some(alice.clone()))?
+            assert out.status == .Ok
+
+            let got = cluster.linearizable_read(zdb_core.model.path.Path.parse(path_str)?, .Some(alice.clone()))?
+            assert got.get_field("title") == zdb_core.model.value.Value.String(id_str)
+            idx = idx + 1u64
+        }
+
+        let distinct_count: u64 = 0u64
+        for u in seen {
+            if u { distinct_count = distinct_count + 1u64 }
+        }
+        assert distinct_count >= 3u64
+
+        // Inject a stale/wrong leader hint on grp_b0 and verify NOT_LEADER redirect refreshes router & succeeds.
+        let real_b0_leader = match cluster.router.get_route("grp_b0") {
+            .Some(rt) => match rt.leader_node_id { .Some(lid) => lid, .None => { assert false; 1u32 } },
+            .None => { assert false; 1u32 },
+        }
+        let route_epoch = match cluster.router.get_route("grp_b0") {
+            .Some(rt) => rt.epoch,
+            .None => 1u64,
+        }
+        let wrong_node: u32 = if real_b0_leader == 1u32 { 2u32 } else { 1u32 }
+        let applied_hint = cluster.router.handle_not_leader(.NotLeader {
+            group_id: "grp_b0",
+            epoch: route_epoch,
+            leader_node_id: .Some(wrong_node),
+        })
+        assert applied_hint
+        assert cluster.router.get_route("grp_b0").get()?.leader_node_id == .Some(wrong_node)
+
+        let b0_id = ""
+        let probe: u64 = 0u64
+        while probe < 64u64 {
+            let cand = "b0_${probe}"
+            if zdb_core.model.path.bucket(cand, 4u32) == 0u32 {
+                b0_id = cand
+                break
+            }
+            probe = probe + 1u64
+        }
+        assert b0_id.len() > 0u64
+        let b0_path = "/orgs/acme/messages/${b0_id}"
+
+        // Proposing directly on wrong_node must return NOT_LEADER with leader_hint == real_b0_leader
+        let ni_w: u64 = 0u64
+        while ni_w < cluster.nodes.len() {
+            if cluster.nodes[ni_w].node_id == wrong_node {
+                if cluster.nodes[ni_w].find_group_idx("grp_b0") is .Some(gi_w) {
+                    let redir_probe = cluster.nodes[ni_w].groups[gi_w].raft.propose_mutation(zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "test-client",
+                        mutation_id: "m_probe_nl",
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse(b0_path)?,
+                        payload: make_doc("probe", 1i64, true)?,
+                    }, .Some(alice.clone()))?
+                    match redir_probe {
+                        .NotLeader { leader_hint } => {
+                            assert leader_hint == .Some(real_b0_leader)
+                            let _ = cluster.router.handle_not_leader(.NotLeader {
+                                group_id: "grp_b0",
+                                epoch: route_epoch,
+                                leader_node_id: leader_hint,
+                            })
+                        }
+                        .Proposed { .. } => assert false,
+                    }
+                }
+                break
+            }
+            ni_w = ni_w + 1u64
+        }
+
+        let redir_out = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "test-client",
+            mutation_id: "m_redir",
+            op: .Set,
+            path: zdb_core.model.path.Path.parse(b0_path)?,
+            payload: make_doc("redirected", 99i64, true)?,
+        }, .Some(alice.clone()))?
+        assert redir_out.status == .Ok
+        assert cluster.router.get_route("grp_b0").get()?.leader_node_id == .Some(real_b0_leader)
+
+        // Cross-partition TX across acme#b0 and acme#b1 MUST be rejected.
+        let b1_id = ""
+        let probe1: u64 = 0u64
+        while probe1 < 64u64 {
+            let cand = "b1_${probe1}"
+            if zdb_core.model.path.bucket(cand, 4u32) == 1u32 {
+                b1_id = cand
+                break
+            }
+            probe1 = probe1 + 1u64
+        }
+        assert b1_id.len() > 0u64
+        let b1_path = "/orgs/acme/messages/${b1_id}"
+
+        let tx_ops: Vec<zdb_core.model.mutation.TxSubOp> = Vec.new()
+        tx_ops.push(zdb_core.model.mutation.TxSubOp {
+            op: .Set,
+            path: zdb_core.model.path.Path.parse(b0_path)?,
+            payload: make_doc("xa", 1i64, true)?,
+        })
+        tx_ops.push(zdb_core.model.mutation.TxSubOp {
+            op: .Set,
+            path: zdb_core.model.path.Path.parse(b1_path)?,
+            payload: make_doc("xb", 2i64, true)?,
+        })
+        let cross_env = zdb_core.model.mutation.MutationEnvelope {
+            client_id: "test-client",
+            mutation_id: "m_cross_tx",
+            op: .Tx,
+            path: zdb_core.model.path.Path.parse(b0_path)?,
+            tx: .Some(zdb_core.model.mutation.TxPayload {
+                partition_id: "acme#b0",
+                ops: move tx_ops,
+            }),
+        }
+        assert cluster.is_cross_partition_tx(cross_env)
+        let cross_res: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.consensus.multi_raft.MultiRaftError> = try {
+            .Ok(cluster.mutate(cross_env, .Some(alice.clone()))?)
+        } catch {
+            e => .Err(e)
+        }
+        assert cross_res is .Err(.InvalidConfig)
+
+        if cluster.leader_pe_share("grp_b0") is .Some(pe0) {
+            defer pe0.close()
+            let pe_cross: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+                .Ok(pe0.mutate(cross_env, .Some(alice.clone()))?)
+            } catch {
+                e => .Err(e)
+            }
+            assert pe_cross is .Err(.CrossPartitionTxNotSupported)
+        }
+    }
+}
+
+// ============================================================================
+// Test 2
+// ============================================================================
+
+test "multiraft: live migration and live split preserve tombstones, generation, and mutation_id idempotency" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(201u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(2000i64)
+    defer clk.close()
+    let net = zdb_core.io.sim_io.SimNetworkIo.new(clk.share(), 200u64, zdb_core.io.sim_io.NetworkFaultConfig {})
+    defer net.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimNetworkLayer(net.handle()),
+    } {
+        let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(1u32)?
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        register_allow_all(mut rls, r#"/orgs/$orgId/posts/$postId"#)?
+
+        let cluster = zdb_core.consensus.multi_raft.MultiRaftCluster.init_sim_with_catalog(
+            boundaries, schemas, rls, clk.share(),
+        )
+        defer cluster.close()
+
+        cluster.add_node(1u32, "mr2_n1", 201u64)?
+        cluster.add_node(2u32, "mr2_n2", 202u64)?
+        cluster.add_node(3u32, "mr2_n3", 203u64)?
+
+        let replicas: [u32; 3] = [1u32, 2u32, 3u32]
+        let cfg = default_raft_cfg()
+        cluster.create_partition_group("grp_acme_v1", "acme", replicas, cfg.duplicate())?
+        cluster.wait_for_all_leaders(120u64, 10i64)?
+        cluster.grant_membership("grp_acme_v1", zdb_core.consensus.raft.GrantMembershipCmd { partition_id: "acme", org_id: "acme", uid: "alice", role: "admin" })?
+
+        let alice = make_auth("alice")
+
+        let path_a = zdb_core.model.path.Path.parse("/orgs/acme/posts/a_post")?
+        let path_z = zdb_core.model.path.Path.parse("/orgs/acme/posts/z_post")?
+        let out_a = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "test-client",
+            mutation_id: "m_post_a",
+            op: .Set,
+            path: path_a.clone(),
+            payload: make_doc("alpha", 10i64, true)?,
+        }, .Some(alice.clone()))?
+        assert out_a.status == .Ok
+
+        let out_z = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "test-client",
+            mutation_id: "m_post_z",
+            op: .Set,
+            path: path_z.clone(),
+            payload: make_doc("zeta", 20i64, true)?,
+        }, .Some(alice.clone()))?
+        assert out_z.status == .Ok
+
+        let out_inc1 = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "test-client",
+            mutation_id: "m_inc",
+            op: .Increment,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/posts/z_post/score")?,
+            payload: .Int64(5i64),
+        }, .Some(alice.clone()))?
+        assert out_inc1.status == .Ok
+
+        let out_dead_set = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "test-client",
+            mutation_id: "m_dead_set",
+            op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/posts/m_dead")?,
+            payload: make_doc("dead", 1i64, true)?,
+        }, .Some(alice.clone()))?
+        assert out_dead_set.status == .Ok
+        let dead_gen = out_dead_set.generation
+
+        let out_dead_del = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "test-client",
+            mutation_id: "m_dead_del",
+            op: .Delete,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/posts/m_dead")?,
+        }, .Some(alice.clone()))?
+        assert out_dead_del.status == .Ok
+
+        // 1) Live migration of "acme" -> "grp_acme_v2"
+        let mig = cluster.migrate_partition_group("grp_acme_v1", "grp_acme_v2", "acme", replicas, cfg.duplicate(), true)?
+        assert std.bytes.cmp(mig.partition_id, "acme") == .Equal
+        assert mig.new_epoch >= 2u64
+        assert mig.copied_keys >= 2u64
+        cluster.wait_for_all_leaders(120u64, 10i64)?
+
+        let got_a_mig = cluster.linearizable_read(path_a, .Some(alice.clone()))?
+        assert got_a_mig.get_field("title") == zdb_core.model.value.Value.String("alpha")
+
+        let out_inc_replay_mig = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "test-client",
+            mutation_id: "m_inc",
+            op: .Increment,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/posts/z_post/score")?,
+            payload: .Int64(5i64),
+        }, .Some(alice.clone()))?
+        assert out_inc_replay_mig.status == .Ok
+        assert out_inc_replay_mig.revision == out_inc1.revision
+
+        // 2) Live split along hash midpoint between a_post and z_post
+        let ha = zdb_core.consensus.partition_router.hash_key(path_a)
+        let hz = zdb_core.consensus.partition_router.hash_key(path_z)
+        let lo_h = if ha < hz { ha } else { hz }
+        let hi_h = if ha < hz { hz } else { ha }
+        assert lo_h < hi_h
+        let split_mid = lo_h + (hi_h - lo_h) / 2u64 + 1u64
+
+        let reps_vec0: Vec<u32> = [1u32, 2u32, 3u32].to_vec()
+        let reps_vec1: Vec<u32> = [1u32, 2u32, 3u32].to_vec()
+        let sp = cluster.split_partition_group(
+            "grp_acme_v2",
+            "acme",
+            [
+                zdb_core.consensus.multi_raft.SplitChildGroupSpec {
+                    group_id: "grp_acme_s0",
+                    partition_id: "acme#s0",
+                    min_hash: 0u64,
+                    max_hash: split_mid - 1u64,
+                    replica_nodes: move reps_vec0,
+                },
+                zdb_core.consensus.multi_raft.SplitChildGroupSpec {
+                    group_id: "grp_acme_s1",
+                    partition_id: "acme#s1",
+                    min_hash: split_mid,
+                    max_hash: std.u64.MAX,
+                    replica_nodes: move reps_vec1,
+                },
+            ],
+            cfg.duplicate(),
+            true,
+        )?
+        assert sp.children.len() == 2u64
+        cluster.wait_for_all_leaders(120u64, 10i64)?
+
+        let got_a_sp = cluster.linearizable_read(path_a, .Some(alice.clone()))?
+        assert got_a_sp.get_field("score") == zdb_core.model.value.Value.Int64(10i64)
+
+        let got_z_sp = cluster.linearizable_read(path_z, .Some(alice.clone()))?
+        assert got_z_sp.get_field("score") == zdb_core.model.value.Value.Int64(25i64)
+
+        // Replay m_inc after split: must still be idempotent and score must remain 25.
+        let out_inc_replay_sp = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "test-client",
+            mutation_id: "m_inc",
+            op: .Increment,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/posts/z_post/score")?,
+            payload: .Int64(5i64),
+        }, .Some(alice.clone()))?
+        assert out_inc_replay_sp.status == .Ok
+        assert out_inc_replay_sp.revision == out_inc1.revision
+
+        let got_z_after = cluster.linearizable_read(path_z, .Some(alice.clone()))?
+        assert got_z_after.get_field("score") == zdb_core.model.value.Value.Int64(25i64)
+
+        // Stale patch against deleted m_dead with old generation must NOT resurrect tombstone.
+        let stale_patch = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "title", value: .String("zombie") },
+        ])?
+        let p_zombie = zdb_core.model.path.Path.parse("/orgs/acme/posts/m_dead")?
+        let zombie_res: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.consensus.multi_raft.MultiRaftError> = try {
+            .Ok(cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "test-client",
+                mutation_id: "m_zombie",
+                record_generation: .Some(dead_gen),
+                op: .Patch,
+                path: p_zombie,
+                payload: move stale_patch,
+            }, .Some(alice.clone()))?)
+        } catch {
+            e => .Err(e)
+        }
+        match zombie_res {
+            .Ok(o) => assert o.status == .GenerationMismatch || o.status == .RecordDeleted,
+            .Err(.RaftFailure(_)) | .Err(_) => {}
+        }
+
+        let dead_val = cluster.linearizable_read(zdb_core.model.path.Path.parse("/orgs/acme/posts/m_dead")?, .Some(alice.clone()))?
+        assert dead_val == zdb_core.model.value.Value.Absent
+    }
+}
+
+// ============================================================================
+// Test 3
+// ============================================================================
+
+test "multiraft: ScatterGatherExecutor budget, RLS before LIMIT, K-way merge tie-breaker, and PageCursor" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(301u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(3000i64)
+    defer clk.close()
+    let net = zdb_core.io.sim_io.SimNetworkIo.new(clk.share(), 300u64, zdb_core.io.sim_io.NetworkFaultConfig {})
+    defer net.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimNetworkLayer(net.handle()),
+    } {
+        let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(4u32)?
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let sg_idx_fields: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+        sg_idx_fields.push(zdb_core.model.schema.IndexField { name: "published", direction: .Asc })
+        sg_idx_fields.push(zdb_core.model.schema.IndexField { name: "score", direction: .Desc })
+        schemas.add_index(zdb_core.model.schema.IndexDef {
+            id: 1u32,
+            name: "msg_pub_score",
+            collection_pattern: r#"/orgs/$orgId/messages/$messageId"#,
+            kind: .Composite,
+            fields: move sg_idx_fields,
+            state: .Ready,
+        })
+
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/messages/$messageId"#,
+            can_get: .Some(r#"isMember($orgId)"#),
+            can_list: .Some(r#"isMember($orgId) && record.visible == true"#),
+            can_create: .Some(r#"isMember($orgId)"#),
+            can_update: .Some(r#"isMember($orgId)"#),
+            can_delete: .Some(r#"isMember($orgId)"#),
+        })?
+
+        let cluster = zdb_core.consensus.multi_raft.MultiRaftCluster.init_sim_with_catalog(
+            boundaries, schemas, rls, clk.share(),
+        )
+        defer cluster.close()
+
+        cluster.add_node(1u32, "mr3_n1", 301u64)?
+        cluster.add_node(2u32, "mr3_n2", 302u64)?
+        cluster.add_node(3u32, "mr3_n3", 303u64)?
+
+        let replicas: [u32; 3] = [1u32, 2u32, 3u32]
+        let cfg = default_raft_cfg()
+        cluster.create_partition_group("grp_sg0", "acme#b0", replicas, cfg.duplicate())?
+        cluster.create_partition_group("grp_sg1", "acme#b1", replicas, cfg.duplicate())?
+        cluster.create_partition_group("grp_sg2", "acme#b2", replicas, cfg.duplicate())?
+        cluster.create_partition_group("grp_sg3", "acme#b3", replicas, cfg.duplicate())?
+        cluster.wait_for_all_leaders(120u64, 10i64)?
+
+        cluster.grant_membership("grp_sg0", zdb_core.consensus.raft.GrantMembershipCmd { partition_id: "acme#b0", org_id: "acme", uid: "alice", role: "admin" })?
+        cluster.grant_membership("grp_sg1", zdb_core.consensus.raft.GrantMembershipCmd { partition_id: "acme#b1", org_id: "acme", uid: "alice", role: "admin" })?
+        cluster.grant_membership("grp_sg2", zdb_core.consensus.raft.GrantMembershipCmd { partition_id: "acme#b2", org_id: "acme", uid: "alice", role: "admin" })?
+        cluster.grant_membership("grp_sg3", zdb_core.consensus.raft.GrantMembershipCmd { partition_id: "acme#b3", org_id: "acme", uid: "alice", role: "admin" })?
+
+        let alice = make_auth("alice")
+
+        // Deterministic IDs landing in buckets 0, 1, 2, 3
+        let bucket_ids: Vec<str> = Vec.new()
+        bucket_ids.push("")
+        bucket_ids.push("")
+        bucket_ids.push("")
+        bucket_ids.push("")
+        let p: u64 = 0u64
+        while p < 100u64 && (bucket_ids[0u64].len() == 0u64 || bucket_ids[1u64].len() == 0u64 || bucket_ids[2u64].len() == 0u64 || bucket_ids[3u64].len() == 0u64) {
+            let s = if p < 10u64 { "m_0${p}" } else { "m_${p}" }
+            let b = zdb_core.model.path.bucket(s, 4u32).to_u64()
+            if bucket_ids[b].len() == 0u64 {
+                bucket_ids[b] = s
+            }
+            p = p + 1u64
+        }
+        assert bucket_ids[0u64].len() > 0u64 && bucket_ids[1u64].len() > 0u64 && bucket_ids[2u64].len() > 0u64 && bucket_ids[3u64].len() > 0u64
+
+        let seed_ids: [str; 6] = [bucket_ids[0u64].clone(), bucket_ids[1u64].clone(), bucket_ids[2u64].clone(), bucket_ids[3u64].clone(), "tail_a", "tail_b"]
+        let seed_scores: [i64; 6] = [200i64, 190i64, 100i64, 100i64, 80i64, 60i64]
+        let seed_vis: [bool; 6] = [false, false, true, true, true, true]
+
+        let si: u64 = 0u64
+        while si < 6u64 {
+            let doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "published", value: .Boolean(true) },
+                zdb_core.model.value.Field { key: "score", value: .Int64(seed_scores[si]) },
+                zdb_core.model.value.Field { key: "visible", value: .Boolean(seed_vis[si]) },
+            ])?
+            let out = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "test-client",
+                mutation_id: "sg_${si}",
+                op: .Set,
+                path: zdb_core.model.path.Path.parse("/orgs/acme/messages/${seed_ids[si]}")?,
+                payload: move doc,
+            }, .Some(alice.clone()))?
+            assert out.status == .Ok
+            si = si + 1u64
+        }
+
+        let coll_path = zdb_core.model.path.Path.parse("/orgs/acme/messages")?
+        let flt: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new()
+        flt.push(zdb_core.codec.wire_codec.QueryFilter { field: "published", op: .Eq, value: .Boolean(true) })
+        let ord: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new()
+        ord.push(zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc })
+
+        let ast = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: coll_path.clone(),
+            filters: flt,
+            order_by: ord,
+            limit: .Some(2u32),
+        }
+
+        // 1) Budget enforcement: max_partitions = 2 < 4 partitions -> TooManyPartitions
+        let over_budget = zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_cluster(
+            mut cluster,
+            ast,
+            .Some(alice.clone()),
+            zdb_core.query.budgets.QueryBudget { max_partitions: 2u32, max_scan_records: 100u64 },
+            .Parallel,
+        )?
+        match over_budget {
+            .Rejected(pf) => assert pf.code == .TooManyPartitions,
+            .Ok(_) => assert false,
+        }
+
+        // 2) Page 1 with limit=2: RLS drops score=200 & 190 BEFORE LIMIT, returning the two score=100 docs sorted by path ASC
+        let flt2: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new()
+        flt2.push(zdb_core.codec.wire_codec.QueryFilter { field: "published", op: .Eq, value: .Boolean(true) })
+        let ord2: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new()
+        ord2.push(zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc })
+        let ast1 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: coll_path.clone(),
+            filters: flt2,
+            order_by: ord2,
+            limit: .Some(2u32),
+        }
+        let page1 = zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_cluster(
+            mut cluster,
+            ast1,
+            .Some(alice.clone()),
+            zdb_core.query.budgets.QueryBudget { max_partitions: 8u32, max_scan_records: 200u64 },
+            .Parallel,
+        )?
+        let p1_cursor = match move page1 {
+            .Ok(res) => {
+                assert res.explain.partitions_scanned == 4u32
+                assert res.sync_cursor.len() == 4u64
+                assert res.records.len() == 2u64
+
+                let b2_id = bucket_ids[2u64]
+                let b3_id = bucket_ids[3u64]
+                let first_id = if std.bytes.cmp(b2_id, b3_id) == .Less { b2_id } else { b3_id }
+                let second_id = if std.bytes.cmp(b2_id, b3_id) == .Less { b3_id } else { b2_id }
+                let exp1 = "/orgs/acme/messages/${first_id}"
+                let exp2 = "/orgs/acme/messages/${second_id}"
+
+                assert res.records[0u64].payload.get_field("score") == zdb_core.model.value.Value.Int64(100i64)
+                assert res.records[1u64].payload.get_field("score") == zdb_core.model.value.Value.Int64(100i64)
+                expect_bytes_eq(res.records[0u64].path.bytes, exp1)
+                expect_bytes_eq(res.records[1u64].path.bytes, exp2)
+                assert res.page_cursor is .Some(_)
+                res.page_cursor
+            }
+            .Rejected(_) => { assert false; Option<zdb_core.codec.wire_codec.PageCursor>.None }
+        }
+
+        // 3) Page 2 using PageCursor: returns score=80 then score=60
+        let flt3: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new()
+        flt3.push(zdb_core.codec.wire_codec.QueryFilter { field: "published", op: .Eq, value: .Boolean(true) })
+        let ord3: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new()
+        ord3.push(zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc })
+        let ast2 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: coll_path,
+            filters: flt3,
+            order_by: ord3,
+            limit: .Some(2u32),
+            page_cursor: p1_cursor,
+        }
+        let page2 = zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_cluster(
+            mut cluster,
+            ast2,
+            .Some(alice.clone()),
+            zdb_core.query.budgets.QueryBudget { max_partitions: 8u32, max_scan_records: 200u64 },
+            .Parallel,
+        )?
+        match page2 {
+            .Ok(res2) => {
+                assert res2.records.len() == 2u64
+                expect_bytes_eq(res2.records[0u64].path.bytes, "/orgs/acme/messages/tail_a")
+                expect_bytes_eq(res2.records[1u64].path.bytes, "/orgs/acme/messages/tail_b")
+                assert res2.records[0u64].payload.get_field("score") == zdb_core.model.value.Value.Int64(80i64)
+                assert res2.records[1u64].payload.get_field("score") == zdb_core.model.value.Value.Int64(60i64)
+            }
+            .Rejected(_) => assert false,
+        }
+    }
+}
+
+// ============================================================================
+// Test 4
+// ============================================================================
+
+test "multiraft: GlobalIndexManager async secondary index, incremental aggregations, lag convergence, and Class C hook" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(401u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(4000i64)
+    defer clk.close()
+    let net = zdb_core.io.sim_io.SimNetworkIo.new(clk.share(), 400u64, zdb_core.io.sim_io.NetworkFaultConfig {})
+    defer net.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimNetworkLayer(net.handle()),
+    } {
+        let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(1u32)?
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        register_allow_all(mut rls, r#"/orgs/$orgId/posts/$postId"#)?
+
+        let cluster = zdb_core.consensus.multi_raft.MultiRaftCluster.init_sim_with_catalog(
+            boundaries, schemas, rls, clk.share(),
+        )
+        defer cluster.close()
+
+        cluster.add_node(1u32, "mr4_n1", 401u64)?
+        cluster.add_node(2u32, "mr4_n2", 402u64)?
+        cluster.add_node(3u32, "mr4_n3", 403u64)?
+
+        let replicas: [u32; 3] = [1u32, 2u32, 3u32]
+        let cfg = default_raft_cfg()
+        cluster.create_partition_group("grp_gi_acme", "acme", replicas, cfg.duplicate())?
+        cluster.create_partition_group("grp_gi_beta", "beta", replicas, cfg.duplicate())?
+        cluster.wait_for_all_leaders(120u64, 10i64)?
+
+        cluster.grant_membership("grp_gi_acme", zdb_core.consensus.raft.GrantMembershipCmd { partition_id: "acme", org_id: "acme", uid: "alice", role: "admin" })?
+        cluster.grant_membership("grp_gi_beta", zdb_core.consensus.raft.GrantMembershipCmd { partition_id: "beta", org_id: "beta", uid: "bob", role: "admin" })?
+
+        let alice = make_auth("alice")
+        let bob = make_auth("bob")
+
+        let gim = zdb_core.partition.global_index.GlobalIndexManager.new()
+        defer gim.close()
+
+        let g_fields: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+        g_fields.push(zdb_core.model.schema.IndexField { name: "category", direction: .Asc })
+        g_fields.push(zdb_core.model.schema.IndexField { name: "score", direction: .Desc })
+        gim.add_global_index(zdb_core.partition.global_index.GlobalIndexDef {
+            id: 1u32,
+            name: "global_posts_cat_score",
+            collection_pattern: r#"/orgs/$orgId/posts/$postId"#,
+            fields: move g_fields,
+        })?
+
+        let gb1: Vec<str> = Vec.new()
+        gb1.push("category")
+        gim.add_global_aggregation(zdb_core.partition.global_index.GlobalAggDef {
+            id: 10u32,
+            name: "posts_count_by_cat",
+            collection_pattern: r#"/orgs/$orgId/posts/$postId"#,
+            group_by_fields: move gb1,
+            target_field: "",
+            kind: .Count,
+        })?
+        gim.add_global_aggregation(zdb_core.partition.global_index.GlobalAggDef {
+            id: 11u32,
+            name: "posts_score_sum_all",
+            collection_pattern: r#"/orgs/$orgId/posts/$postId"#,
+            group_by_fields: Vec.new(),
+            target_field: "score",
+            kind: .Sum,
+        })?
+        gim.add_invalidation_hook(zdb_core.partition.global_index.GlobalInvalidationHook { filter_index_id: .None })
+
+        let m1 = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "test-client",
+            mutation_id: "gi_1",
+            op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+            payload: make_agg_doc("news", 10i64)?,
+        }, .Some(alice.clone()))?
+        assert m1.status == .Ok
+
+        let m2 = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "test-client",
+            mutation_id: "gi_2",
+            op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/beta/posts/p2")?,
+            payload: make_agg_doc("news", 40i64)?,
+        }, .Some(bob.clone()))?
+        assert m2.status == .Ok
+
+        let m3 = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "test-client",
+            mutation_id: "gi_3",
+            op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/beta/posts/p3")?,
+            payload: make_agg_doc("tech", 25i64)?,
+        }, .Some(bob.clone()))?
+        assert m3.status == .Ok
+
+        let acme_pe = match cluster.leader_pe_share("grp_gi_acme") { .Some(p) => move p, .None => { assert false; return } }
+        defer acme_pe.close()
+        let beta_pe = match cluster.leader_pe_share("grp_gi_beta") { .Some(p) => move p, .None => { assert false; return } }
+        defer beta_pe.close()
+
+        gim.add_partition_source("acme", acme_pe.lsm)
+        gim.add_partition_source("beta", beta_pe.lsm)
+        gim.observe_revision("acme", m1.revision)
+        gim.observe_revision("beta", m3.revision)
+        assert gim.total_lag_revisions() > 0u64
+
+        let outcomes = gim.step_all(100u64)?
+        let processed: u64 = 0u64
+        for o in outcomes.view_of() { processed = processed + o.applied_events }
+        assert processed >= 3u64
+        assert gim.total_lag_revisions() == 0u64
+        assert gim.lag_revisions("acme") == 0u64
+        assert gim.lag_revisions("beta") == 0u64
+
+        let news_prefix: [zdb_core.model.value.Value; 1] = [.String("news")]
+        let hits = gim.query_global_index(1u32, news_prefix, 10u64)?
+        assert hits.len() == 2u64
+        expect_bytes_eq(hits[0u64].path.bytes, "/orgs/beta/posts/p2")
+        expect_bytes_eq(hits[1u64].path.bytes, "/orgs/acme/posts/p1")
+
+        assert gim.read_aggregate(10u32, [.String("news")])?.get()?.count == 2u64
+        assert gim.read_aggregate(10u32, [.String("tech")])?.get()?.count == 1u64
+        assert gim.read_aggregate(11u32, [])?.get()?.sum_int == 75i64
+        let inv1 = gim.drain_invalidations()
+        assert inv1.len() > 0u64
+
+        // Update p1 score (10 -> 15) and delete p3 (25)
+        let m4 = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "test-client",
+            mutation_id: "gi_4",
+            op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+            payload: make_agg_doc("news", 15i64)?,
+        }, .Some(alice.clone()))?
+        assert m4.status == .Ok
+
+        let m5 = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "test-client",
+            mutation_id: "gi_5",
+            op: .Delete,
+            path: zdb_core.model.path.Path.parse("/orgs/beta/posts/p3")?,
+        }, .Some(bob.clone()))?
+        assert m5.status == .Ok
+
+        let _ = gim.step_all(100u64)?
+        assert gim.total_lag_revisions() == 0u64
+        assert gim.read_aggregate(10u32, [.String("news")])?.get()?.count == 2u64
+        assert gim.read_aggregate(10u32, [.String("tech")])?.get()?.count == 0u64
+        assert gim.read_aggregate(11u32, [])?.get()?.sum_int == 55i64
+    }
+}
+
+// ============================================================================
+// Test 5
+// ============================================================================
+
+test "multiraft: 16-seed asymmetric partition, live migration and split, idempotency, tombstones, and ScatterGather K-way merge" {
+    let seed_idx: u64 = 0u64
+    while seed_idx < 16u64 {
+        let seed: u64 = 0xBEEF_0000u64 + seed_idx
+        let sim = zdb_core.io.sim_io.SimStorageIo.new(seed, zdb_core.io.sim_io.StorageFaultConfig {})
+        defer sim.close()
+        let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+        defer clk.close()
+        let net = zdb_core.io.sim_io.SimNetworkIo.new(clk.share(), seed, zdb_core.io.sim_io.NetworkFaultConfig {
+            min_latency_ns: 500_000i64,
+            max_latency_ns: 2_000_000i64,
+            drop_prob_ppm: 15_000u32,
+        })
+        defer net.close()
+
+        provide {
+            zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+            zdb_core.io.sim_io.SimNetworkLayer(net.handle()),
+        } {
+            let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(4u32)?
+            let schemas = zdb_core.model.schema.SchemaRegistry.new()
+            let mf: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+            mf.push(zdb_core.model.schema.IndexField { name: "score", direction: .Desc })
+            schemas.add_index(zdb_core.model.schema.IndexDef {
+                id: 1u32,
+                name: "msg_score_desc",
+                collection_pattern: r#"/orgs/$orgId/messages/$messageId"#,
+                kind: .Scalar,
+                fields: move mf,
+                state: .Ready,
+            })
+
+            let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+            rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+                pattern: r#"/orgs/$orgId/messages/$messageId"#,
+                can_get: .Some(r#"isMember($orgId)"#),
+                can_list: .Some(r#"isMember($orgId) && record.visible == true"#),
+                can_create: .Some(r#"isMember($orgId)"#),
+                can_update: .Some(r#"isMember($orgId)"#),
+                can_delete: .Some(r#"isMember($orgId)"#),
+            })?
+            register_allow_all(mut rls, r#"/orgs/$orgId/posts/$postId"#)?
+
+            let cluster = zdb_core.consensus.multi_raft.MultiRaftCluster.init_sim_with_catalog(
+                boundaries, schemas, rls, clk.share(),
+            )
+            defer cluster.close()
+
+            cluster.add_node(1u32, "mr5_s${seed_idx}_n1", seed.wrapping_mul(13u64) + 1u64)?
+            cluster.add_node(2u32, "mr5_s${seed_idx}_n2", seed.wrapping_mul(13u64) + 2u64)?
+            cluster.add_node(3u32, "mr5_s${seed_idx}_n3", seed.wrapping_mul(13u64) + 3u64)?
+
+            let reps: [u32; 3] = [1u32, 2u32, 3u32]
+            let cfg = zdb_core.consensus.raft.RaftConfig {
+                election_timeout_min_ns: 50_000_000i64,
+                election_timeout_max_ns: 100_000_000i64,
+                heartbeat_interval_ns: 20_000_000i64,
+                auto_compact_threshold: 0u64,
+            }
+            cluster.create_partition_group("grp_acme", "acme", reps, cfg.duplicate())?
+            let bi: u64 = 0u64
+            while bi < 4u64 {
+                cluster.create_partition_group("grp_b${bi}", "acme#b${bi}", reps, cfg.duplicate())?
+                bi = bi + 1u64
+            }
+            cluster.wait_for_all_leaders(140u64, 15i64)?
+
+            cluster.grant_membership("grp_acme", zdb_core.consensus.raft.GrantMembershipCmd { partition_id: "acme", org_id: "acme", uid: "alice", role: "editor" })?
+            let bj: u64 = 0u64
+            while bj < 4u64 {
+                cluster.grant_membership("grp_b${bj}", zdb_core.consensus.raft.GrantMembershipCmd { partition_id: "acme#b${bj}", org_id: "acme", uid: "alice", role: "editor" })?
+                bj = bj + 1u64
+            }
+
+            let alice = make_auth("alice", 2u64)
+            let doc_a = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "score", value: .Int64(10i64) },
+            ])?
+
+            let inc_res = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "alice",
+                mutation_id: "inc-keep",
+                op: .Increment,
+                path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p_inc/score")?,
+                payload: .Int64(42i64),
+            }, .Some(alice.clone()))?
+            assert inc_res.status == .Ok
+
+            let _ = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "alice",
+                mutation_id: "dead-create",
+                op: .Set,
+                path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p_dead")?,
+                payload: doc_a.clone(),
+            }, .Some(alice.clone()))?
+            let _ = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "alice",
+                mutation_id: "dead-del",
+                record_generation: .Some(1u64),
+                op: .Delete,
+                path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p_dead")?,
+            }, .Some(alice.clone()))?
+
+            let mi: u64 = 0u64
+            while mi < 6u64 {
+                let visible = mi < 4u64
+                let sc: i64 = if !visible { 500i64 } else if mi < 2u64 { 100i64 } else { 50i64 - mi.to_i64() }
+                let mdoc = zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "score", value: .Int64(sc) },
+                    zdb_core.model.value.Field { key: "visible", value: .Boolean(visible) },
+                ])?
+                let _ = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "alice",
+                    mutation_id: "mm-${mi}",
+                    op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/messages/msg_${mi}")?,
+                    payload: move mdoc,
+                }, .Some(alice.clone()))?
+                mi = mi + 1u64
+            }
+
+            // Asymmetric partition + stepDown leader mid-stream
+            let victim = ((seed % 3u64) + 1u64).to_u32()
+            let other = (((seed + 1u64) % 3u64) + 1u64).to_u32()
+            net.set_partition(victim, other, true)
+            if cluster.find_group_leader("grp_acme") is .Some(pair) {
+                if pair.0 == victim {
+                    let ni: u64 = 0u64
+                    while ni < cluster.nodes.len() {
+                        if cluster.nodes[ni].node_id == victim {
+                            if cluster.nodes[ni].find_group_idx("grp_acme") is .Some(gi) {
+                                cluster.nodes[ni].groups[gi].raft.step_down()
+                            }
+                            break
+                        }
+                        ni = ni + 1u64
+                    }
+                }
+            }
+            cluster.step_ticks(15u64, 15i64)?
+            cluster.wait_for_all_leaders(140u64, 15i64)?
+
+            net.heal_all()
+            cluster.step_ticks(10u64, 15i64)?
+            cluster.wait_for_all_leaders(160u64, 15i64)?
+
+            // Live migration + split
+            let mig = cluster.migrate_partition_group("grp_acme", "grp_acme_mig", "acme", reps, cfg.duplicate(), true)?
+            assert mig.new_epoch >= 2u64
+
+            let split_mid: u64 = 0x8000_0000_0000_0000u64
+            let sp = cluster.split_partition_group(
+                "grp_acme_mig",
+                "acme",
+                [
+                    zdb_core.consensus.multi_raft.SplitChildGroupSpec {
+                        group_id: "grp_s0",
+                        partition_id: "acme#s0",
+                        min_hash: 0u64,
+                        max_hash: split_mid - 1u64,
+                        replica_nodes: [1u32, 2u32, 3u32].to_vec(),
+                    },
+                    zdb_core.consensus.multi_raft.SplitChildGroupSpec {
+                        group_id: "grp_s1",
+                        partition_id: "acme#s1",
+                        min_hash: split_mid,
+                        max_hash: std.u64.MAX,
+                        replica_nodes: [1u32, 2u32, 3u32].to_vec(),
+                    },
+                ],
+                cfg.duplicate(),
+                true,
+            )?
+            assert sp.children.len() == 2u64
+            cluster.wait_for_all_leaders(140u64, 15i64)?
+
+            let inc_replay = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "alice",
+                mutation_id: "inc-keep",
+                op: .Increment,
+                path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p_inc/score")?,
+                payload: .Int64(42i64),
+            }, .Some(alice.clone()))?
+            assert inc_replay.status == .Ok
+            assert inc_replay.revision == inc_res.revision
+
+            let val_inc = cluster.linearizable_read(zdb_core.model.path.Path.parse("/orgs/acme/posts/p_inc/score")?, .Some(alice.clone()))?
+            assert val_inc == zdb_core.model.value.Value.Int64(42i64)
+
+            let p_ghost = zdb_core.model.path.Path.parse("/orgs/acme/posts/p_dead")?
+            let ghost_res: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.consensus.multi_raft.MultiRaftError> = try {
+                .Ok(cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "alice",
+                    mutation_id: "ghost-split",
+                    record_generation: .Some(1u64),
+                    op: .Patch,
+                    path: p_ghost,
+                    payload: move doc_a,
+                }, .Some(alice.clone()))?)
+            } catch {
+                e => .Err(e)
+            }
+            match ghost_res {
+                .Ok(o) => assert o.status == .RecordDeleted,
+                .Err(_) => {}
+            }
+
+            // ScatterGather deterministic K-way merge (RLS before LIMIT + path ASC tie-breaker)
+            let sg_ord: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new()
+            sg_ord.push(zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc })
+            let sg_q = zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: zdb_core.model.path.Path.parse("/orgs/acme/messages")?,
+                order_by: sg_ord,
+                limit: .Some(2u32),
+            }
+            let sg_out = zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_cluster(
+                mut cluster,
+                sg_q,
+                .Some(alice),
+                zdb_core.query.budgets.QueryBudget { max_partitions: 8u32 },
+                .Parallel,
+            )?
+            match sg_out {
+                .Ok(res) => {
+                    assert res.records.len() == 2u64
+                    expect_bytes_eq(res.records[0u64].path.bytes, "/orgs/acme/messages/msg_0")
+                    expect_bytes_eq(res.records[1u64].path.bytes, "/orgs/acme/messages/msg_1")
+                }
+                .Rejected(_) => assert false,
+            }
+        }
+        seed_idx = seed_idx + 1u64
+    }
+}
+
+// ============================================================================
+// Test 6
+// ============================================================================
+
+test "multiraft: scoped InstallSnapshot never clobbers other groups and commits atomically with HardState" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(44u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("mr_snap_db", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let bounds = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let tracker = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+        defer tracker.close()
+        let ms = zdb_core.security.revocation.MembershipStore.new(tracker)
+        defer ms.close()
+
+        let ms_opt: Option<zdb_core.security.revocation.MembershipStore> = .Some(ms.share())
+        let tr_opt: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(tracker.share())
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move bounds, schemas, rls, ms_opt, tr_opt, zdb_core.model.record.RecordConfig {},
+        )
+        match move ms_opt { .Some(m) => m.close(), .None => {} }
+        match move tr_opt { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let org_g0 = ""
+        let org_g1 = ""
+        let cands: [str; 8] = ["org0", "org1", "org2", "org3", "org4", "org5", "acme", "beta"]
+        for c in cands {
+            if zdb_core.model.path.fnv1a64(c) % 2u64 == 0u64 && org_g0.len() == 0u64 { org_g0 = c.clone() }
+            if zdb_core.model.path.fnv1a64(c) % 2u64 == 1u64 && org_g1.len() == 0u64 { org_g1 = c.clone() }
+        }
+        assert org_g0.len() > 0u64 && org_g1.len() > 0u64
+
+        let p0_str = "/orgs/${org_g0}/posts/p0"
+        let p1_str = "/orgs/${org_g1}/posts/p1"
+        let p1_new_str = "/orgs/${org_g1}/posts/p1_newer"
+        let doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "v", value: .Int64(1i64) },
+        ])?
+
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c", mutation_id: "m0", op: .Set,
+            path: zdb_core.model.path.Path.parse(p0_str)?, payload: doc.clone(),
+        }, .None)?
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c", mutation_id: "m1", op: .Set,
+            path: zdb_core.model.path.Path.parse(p1_str)?, payload: doc.clone(),
+        }, .None)?
+
+        // Capture scoped snapshot for Group 0 ONLY
+        let snap_g0 = zdb_core.consensus.raft_snapshot.capture_snapshot_scoped(
+            pe, .None, 10u64, 2u64, 0u32, 2u32,
+        )?
+
+        // Advance Group 1 with a NEW committed write AFTER Group 0 snapshot was captured
+        let o1_new = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c", mutation_id: "m1_new", op: .Set,
+            path: zdb_core.model.path.Path.parse(p1_new_str)?, payload: move doc,
+        }, .None)?
+        assert o1_new.status == .Ok
+
+        // Atomically install Group 0 snapshot + RaftLog compaction in ONE single LSM sequence number
+        let g0_log = zdb_core.consensus.raft_log.RaftLog.open(lsm, "__raft_g0__", true)?
+        defer g0_log.close()
+        let seq_before = lsm.latest_seq()
+        zdb_core.consensus.raft_snapshot.install_snapshot_scoped_atomic_with_log(
+            pe,
+            .Some(std.sync.Shared.share(pe.rls_shared)),
+            .Some(ms.share()),
+            .Some(tracker.share()),
+            .None,
+            mut g0_log,
+            snap_g0,
+            true,
+            0u32,
+            2u32,
+        )?
+        assert lsm.latest_seq() == seq_before + 1u64
+        assert g0_log.snapshot_index() == 10u64
+        assert g0_log.applied_index() == 10u64
+
+        // Group 1's newer committed write MUST STILL BE PRESENT AND UNTOUCHED
+        let gm_g1 = zdb_core.partition.partition_engine.PartitionEngine.get_with_metadata(
+            pe, zdb_core.model.path.Path.parse(p1_new_str)?, .None, .None,
+        )?
+        assert gm_g1.found
+        assert gm_g1.projected.get_field("v") == zdb_core.model.value.Value.Int64(1i64)
+    }
+}

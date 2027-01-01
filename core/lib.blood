@@ -1,0 +1,7 @@
+namespace zdb_core
+
+pub const protocol_version: u8 = 1
+pub const wire_magic: u16 = 0x5A44
+pub const max_value_depth: u64 = 64
+pub const max_path_depth: u64 = 32
+pub const max_path_segment_bytes: u64 = 512

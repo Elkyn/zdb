@@ -1,0 +1,558 @@
+namespace zdb_sim.realtime_dst_tests
+
+priv struct MirrorBItem {
+    path: str,
+    score: i64,
+}
+
+priv fn to_realtime_auth(a: zdb_core.security.jwt.AuthContext) -> zdb_core.realtime.types.RealtimeAuth {
+    zdb_core.realtime.types.RealtimeAuth {
+        uid: a.uid.clone(),
+        claims: a.claims.clone(),
+        security_version: a.security_version,
+        authenticated: a.authenticated,
+        exp_sec: a.exp_sec,
+    }
+}
+
+priv fn mirror_b_remove_path(mut mirror_b: Vec<MirrorBItem>, path_str: str) {
+    let i: u64 = 0u64
+    while i < mirror_b.len() {
+        if mirror_b[i].path == path_str {
+            let out: Vec<MirrorBItem> = Vec.with_capacity(mirror_b.len() - 1u64)
+            let j: u64 = 0u64
+            while j < mirror_b.len() {
+                if j != i {
+                    out.push(MirrorBItem {
+                        path: mirror_b[j].path.clone(),
+                        score: mirror_b[j].score,
+                    })
+                }
+                j = j + 1u64
+            }
+            mirror_b = move out
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn mirror_b_insert_at(mut mirror_b: Vec<MirrorBItem>, pos_in: u64, move item: MirrorBItem) {
+    let pos = if pos_in < mirror_b.len() { pos_in } else { mirror_b.len() }
+    let out: Vec<MirrorBItem> = Vec.with_capacity(mirror_b.len() + 1u64)
+    let j: u64 = 0u64
+    while j < pos {
+        out.push(MirrorBItem {
+            path: mirror_b[j].path.clone(),
+            score: mirror_b[j].score,
+        })
+        j = j + 1u64
+    }
+    out.push(move item)
+    while j < mirror_b.len() {
+        out.push(MirrorBItem {
+            path: mirror_b[j].path.clone(),
+            score: mirror_b[j].score,
+        })
+        j = j + 1u64
+    }
+    mirror_b = move out
+}
+
+priv fn extract_score(val: zdb_core.model.value.Value) -> i64 {
+    match val.get_field("score") {
+        .Int64(n) => n,
+        _ => {
+            assert false
+            0i64
+        }
+    }
+}
+
+priv fn apply_drain_to_mirrors(
+    dr: zdb_core.realtime.backpressure.DrainResult,
+    mut mirror_a: std.Map<str, i64>,
+    mut mirror_b: Vec<MirrorBItem>,
+) {
+    assert dr.force_resync is .None
+    for it in dr.items.view_of() {
+        match it.payload {
+            .ChangeEvent(ev) => {
+                if ev.op == .Delete {
+                    let _ = mirror_a.remove(ev.record_path.bytes)
+                } else {
+                    let sc = extract_score(ev.after_or_delta)
+                    mirror_a.insert(ev.record_path.bytes.clone(), sc)
+                }
+            }
+            .ViewDelta(vd) => {
+                mirror_b_remove_path(mut mirror_b, vd.record_path.bytes)
+                if vd.kind != .Exit {
+                    let rec = match vd.record {
+                        .Some(r) => r,
+                        .None => {
+                            assert false
+                            return
+                        }
+                    }
+                    let pos = vd.new_rank ?? mirror_b.len()
+                    mirror_b_insert_at(
+                        mut mirror_b,
+                        pos,
+                        move MirrorBItem {
+                            path: rec.path.bytes.clone(),
+                            score: extract_score(rec.payload),
+                        },
+                    )
+                }
+            }
+            .Invalidate(_) => {},
+        }
+    }
+}
+
+pub fn run_realtime_seed(seed: u64) fails {
+    zdb_core.storage.lsm.LsmError,
+    zdb_core.model.path.PathError,
+    zdb_core.model.path.BoundaryError,
+    zdb_core.model.value.ValueError,
+    zdb_core.partition.partition_engine.PartitionError,
+    zdb_core.partition.index_manager.IndexManagerError,
+    zdb_core.query.executor.QueryError,
+    zdb_core.security.rls_parser.ParseError,
+    zdb_core.realtime.engine.RealtimeError,
+} {
+    let rng = zdb_core.io.rng.Rng.init(seed)
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    let sim_io = zdb_core.io.sim_io.SimStorageIo.new(seed, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim_io.close()
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("rt_dst", zdb_core.storage.lsm.LsmConfig {
+            wal_segment_bytes: 32u64 * 1024u64,
+            wal_sync_durable_meta_per_commit: false,
+        })?
+        defer lsm.close()
+
+        let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let tracker = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+        defer tracker.close()
+        let store = zdb_core.security.revocation.MembershipStore.new(tracker)
+        defer store.close()
+        let _ = store.grant_membership("acme", "alice", "member")
+        let _ = store.grant_membership("acme", "bob", "member")
+
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/posts/$postId"#,
+            can_get: .Some(r#"isMember($orgId)"#),
+            can_list: .Some(r#"isMember($orgId)"#),
+            can_create: .Some(r#"isMember($orgId)"#),
+            can_update: .Some(r#"isMember($orgId)"#),
+            can_delete: .Some(r#"isMember($orgId)"#),
+        })?
+
+        let ms_o: Option<zdb_core.security.revocation.MembershipStore> = .Some(store.share())
+        let trk_o: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(tracker.share())
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm,
+            move boundaries,
+            move schemas,
+            move rls,
+            ms_o,
+            trk_o,
+            zdb_core.model.record.RecordConfig {},
+        )
+        match move ms_o { .Some(m) => m.close(), .None => {} }
+        match move trk_o { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 1u32,
+            name: "posts_score_desc",
+            collection_pattern: r#"/orgs/$orgId/posts"#,
+            kind: .Scalar,
+            fields: [zdb_core.model.schema.IndexField { name: "score", direction: .Desc }].to_vec(),
+            state: .Ready,
+        })?
+
+        let host = zdb_sim.PartitionRealtimeHost.new(pe, sim_io)
+        defer host.close()
+
+        let ch = std.sync.Channel.new<zdb_core.model.mutation.ChangeEvent>(256u64)
+        defer std.sync.Channel.release(move ch)
+        zdb_core.partition.partition_engine.PartitionEngine.add_listener(pe, move ch.sink())
+
+        provide {
+            zdb_sim.PartitionRealtimeHostLayer(host.handle()),
+        } {
+            let coalesce_ms: u64 = if (seed & 1u64) == 0u64 { 0u64 } else { 10u64 }
+            let max_bp_bytes: u64 = 2560u64
+            let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {
+                coalesce_window_ns: coalesce_ms * zdb_core.realtime.types.ns_per_ms,
+                class_c_throttle_ns: 30u64 * zdb_core.realtime.types.ns_per_ms,
+                backpressure: zdb_core.realtime.backpressure.BackpressureConfig {
+                    max_pending_bytes: max_bp_bytes,
+                    max_tenant_pending_bytes: 64u64 * 1024u64,
+                    max_subscriptions_per_conn: 16u64,
+                    max_subscriptions_per_tenant: 64u64,
+                },
+            })
+
+            rt.register_connection(1u64, "acme")
+            rt.register_connection(2u64, "acme")
+            rt.register_connection(3u64, "slow_tenant")
+
+            let claims = zdb_core.model.value.build_canonical_object([])?
+            let sec_ver = tracker.current_version()
+            let alice = zdb_core.security.jwt.AuthContext {
+                uid: "alice",
+                claims: claims.clone(),
+                security_version: sec_ver,
+                authenticated: true,
+            }
+            let bob = zdb_core.security.jwt.AuthContext {
+                uid: "bob",
+                claims: move claims,
+                security_version: sec_ver,
+                authenticated: true,
+            }
+            let alice_rt = to_realtime_auth(alice)
+            let bob_rt = to_realtime_auth(bob)
+
+            let posts_col = zdb_core.model.path.Path.parse("/orgs/acme/posts")?
+
+            // Seed 2 initial posts before subscribing
+            let i: u64 = 1u64
+            while i < 3u64 {
+                let ps = "/orgs/acme/posts/p${i}"
+                let mid = "pre-${seed}-${i}"
+                let doc = zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "pad", value: .String("initial-payload") },
+                    zdb_core.model.value.Field { key: "score", value: .Int64((i * 10u64).to_i64()) },
+                ])?
+                let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+                    pe,
+                    zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "alice",
+                        mutation_id: move mid,
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse(ps)?,
+                        payload: move doc,
+                    },
+                    .Some(alice.clone()),
+                )?
+                i = i + 1u64
+            }
+            zdb_sim.pump_realtime_channel(ch, mut rt)?
+
+            // Subscribe Class A direct_collection + Class B top-3 on Conn 1
+            let sub_a1 = rt.subscribe_class_a(
+                1u64,
+                posts_col,
+                .DirectCollection,
+                .Some(alice_rt.clone()),
+                .None,
+            )?
+            let snap_a1 = match move sub_a1 {
+                .Ok(ack) => move ack.snapshot,
+                .Resync(_) => {
+                    assert false
+                    return
+                }
+            }
+
+            let q_top3 = zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: posts_col.clone(),
+                order_by: [zdb_core.codec.wire_codec.QueryOrderBy {
+                    field: "score",
+                    direction: .Desc,
+                }].to_vec(),
+                limit: .Some(3u32),
+            }
+            let sub_b1 = rt.subscribe_class_b(1u64, q_top3, .Some(alice_rt.clone()), .None)?
+            let (snap_b1, b1_cursor) = match move sub_b1 {
+                .Ok(ack) => (move ack.snapshot, move ack.cursor),
+                .Resync(_) => {
+                    assert false
+                    return
+                }
+            }
+
+            // Subscribe mutualized Class B top-3 + Class C count on Conn 2
+            let sub_b2 = rt.subscribe_class_b(2u64, q_top3, .Some(alice_rt.clone()), .None)?
+            assert sub_b2 is .Ok(_)
+            assert rt.shared_views_count() == 1u64
+
+            let sub_c2 = rt.subscribe_class_c(
+                2u64,
+                zdb_core.codec.wire_payloads.QueryAst {
+                    collection_path: posts_col.clone(),
+                    count_only: true,
+                },
+                .Some(alice_rt.clone()),
+                .None,
+            )?
+            assert sub_c2 is .Ok(_)
+
+            // Subscribe slow client Conn 3 (Bob) to Class A direct_collection without draining
+            let sub_slow = rt.subscribe_class_a(
+                3u64,
+                posts_col,
+                .DirectCollection,
+                .Some(bob_rt.clone()),
+                .None,
+            )?
+            assert sub_slow is .Ok(_)
+
+            // Client mirrors for Conn 1 Class A and Class B
+            let mirror_a: std.Map<str, i64> = std.Map.new()
+            for r in snap_a1.view_of() {
+                mirror_a.insert(r.path.bytes.clone(), extract_score(r.payload))
+            }
+            let mirror_b: Vec<MirrorBItem> = Vec.new()
+            for r in snap_b1.view_of() {
+                mirror_b.push(MirrorBItem {
+                    path: r.path.bytes.clone(),
+                    score: extract_score(r.payload),
+                })
+            }
+
+            let class_c_signals: u64 = 0u64
+
+            // 1. Randomized mutations testing Class A, Class B top-K, Class C throttling, and backpressure
+            let post_names: [str; 6] = ["p1", "p2", "p3", "p4", "p5", "p6"]
+            let step: u64 = 0u64
+            while step < 24u64 {
+                let p_name = post_names[rng.u32_less_than(6u32).to_u64()]
+                let ps = "/orgs/acme/posts/${p_name}"
+                let mid = "step-${seed}-${step}"
+
+                let op_choice = rng.u32_less_than(4u32)
+                if op_choice == 0u32 {
+                    let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+                        pe,
+                        zdb_core.model.mutation.MutationEnvelope {
+                            client_id: "alice",
+                            mutation_id: move mid,
+                            op: .Delete,
+                            path: zdb_core.model.path.Path.parse(ps)?,
+                        },
+                        .Some(alice.clone()),
+                    )?
+                } else {
+                    let sc = rng.u64_range(1u64, 500u64).to_i64()
+                    let doc = zdb_core.model.value.build_canonical_object([
+                        zdb_core.model.value.Field {
+                            key: "pad",
+                            value: .String("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                        },
+                        zdb_core.model.value.Field { key: "score", value: .Int64(sc) },
+                    ])?
+                    let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+                        pe,
+                        zdb_core.model.mutation.MutationEnvelope {
+                            client_id: "alice",
+                            mutation_id: move mid,
+                            op: .Set,
+                            path: zdb_core.model.path.Path.parse(ps)?,
+                            payload: move doc,
+                        },
+                        .Some(alice.clone()),
+                    )?
+                }
+                zdb_sim.pump_realtime_channel(ch, mut rt)?
+
+                // Backpressure invariant: pending_socket_bytes strictly bounded
+                assert rt.pending_socket_bytes() <= 64u64 * 1024u64
+
+                if step % 2u64 == 1u64 {
+                    clk.advance_ms(15i64)
+                    let dr1 = rt.drain_connection(1u64)?
+                    apply_drain_to_mirrors(dr1, mut mirror_a, mut mirror_b)
+
+                    let dr2 = rt.drain_connection(2u64)?
+                    for it in dr2.items.view_of() {
+                        if it.payload is .Invalidate(_) {
+                            class_c_signals = class_c_signals + 1u64
+                        }
+                    }
+                }
+                step = step + 1u64
+            }
+
+            // Flush final coalesced & throttled state
+            clk.advance_ms(50i64)
+            let dr1_final = rt.drain_connection(1u64)?
+            apply_drain_to_mirrors(dr1_final, mut mirror_a, mut mirror_b)
+
+            let dr2_final = rt.drain_connection(2u64)?
+            for it in dr2_final.items.view_of() {
+                if it.payload is .Invalidate(_) {
+                    class_c_signals = class_c_signals + 1u64
+                }
+            }
+
+            // Verify Class C emitted >= 1 invalidation and stayed throttled <= 24
+            assert class_c_signals >= 1u64 && class_c_signals <= 24u64
+
+            // Verify Class B mirror_b matches fresh Executor.execute(q_top3) 100%!
+            let fresh_b = zdb_core.query.executor.Executor.execute(
+                pe,
+                q_top3,
+                .Some(alice.clone()),
+                zdb_core.query.budgets.QueryBudget {},
+            )?
+            let qr_b = match move fresh_b {
+                .Ok(r) => move r,
+                .Rejected(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert qr_b.records.len() == mirror_b.len()
+            let bi: u64 = 0u64
+            while bi < qr_b.records.len() {
+                assert qr_b.records[bi].path.bytes == mirror_b[bi].path
+                assert extract_score(qr_b.records[bi].payload) == mirror_b[bi].score
+                bi = bi + 1u64
+            }
+
+            // Verify Class A mirror_a matches fresh full collection query 100%!
+            let fresh_a = zdb_core.query.executor.Executor.execute(
+                pe,
+                zdb_core.codec.wire_payloads.QueryAst { collection_path: posts_col.clone() },
+                .Some(alice.clone()),
+                zdb_core.query.budgets.QueryBudget {},
+            )?
+            let qr_a = match move fresh_a {
+                .Ok(r) => move r,
+                .Rejected(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert qr_a.records.len() == mirror_a.len()
+            for expected_rec in qr_a.records.view_of() {
+                match mirror_a.get_view_str(expected_rec.path.bytes) {
+                    .Some(got_sc) => assert extract_score(expected_rec.payload) == got_sc,
+                    .None => assert false,
+                }
+            }
+
+            // Verify slow client Conn 3 triggered FORCE_RESYNC cleanly with bounded memory
+            let dr_slow = rt.drain_connection(3u64)?
+            match dr_slow.force_resync {
+                .Some(sig) => assert sig.code == .ForceResync,
+                .None => assert false,
+            }
+
+            // 2. Live ACL Revocation Invariant:
+            // Mutate classified record WHILE Alice is still a member (buffering into outbound queues),
+            // then revoke Alice BEFORE drain_connection -> ZERO forbidden events delivered!
+            let secret_doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "score", value: .Int64(999999i64) },
+                zdb_core.model.value.Field { key: "secret", value: .String("top-secret-data") },
+            ])?
+            let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+                pe,
+                zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "bob",
+                    mutation_id: "classified-mut",
+                    op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p_classified")?,
+                    payload: move secret_doc,
+                },
+                .Some(bob.clone()),
+            )?
+            zdb_sim.pump_realtime_channel(ch, mut rt)?
+            let rev_ev = store.revoke_membership("acme", "alice")
+            if (seed & 2u64) == 0u64 {
+                rt.on_revocation(.Some(zdb_core.realtime.types.RealtimeRevocationEvent {
+                    org_id: rev_ev.org_id.clone(),
+                    uid: rev_ev.uid.clone(),
+                    new_security_version: rev_ev.new_security_version,
+                }))?
+            }
+
+            // Also mutate after revocation
+            let post_rev_doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "score", value: .Int64(888888i64) },
+            ])?
+            let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+                pe,
+                zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "bob",
+                    mutation_id: "post-rev-mut",
+                    op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p_after_revoke")?,
+                    payload: move post_rev_doc,
+                },
+                .Some(bob.clone()),
+            )?
+            zdb_sim.pump_realtime_channel(ch, mut rt)?
+            clk.advance_ms(50i64)
+            let dr_rev1 = rt.drain_connection(1u64)?
+            for it in dr_rev1.items.view_of() {
+                match it.payload {
+                    .ChangeEvent(ev) => {
+                        if ev.record_path.bytes == "/orgs/acme/posts/p_classified" ||
+                            ev.record_path.bytes == "/orgs/acme/posts/p_after_revoke"
+                        {
+                            assert false
+                        }
+                    }
+                    .ViewDelta(vd) => {
+                        if vd.kind != .Exit &&
+                            (vd.record_path.bytes == "/orgs/acme/posts/p_classified" ||
+                                vd.record_path.bytes == "/orgs/acme/posts/p_after_revoke")
+                        {
+                            assert false
+                        }
+                    }
+                    .Invalidate(_) => assert false,
+                }
+            }
+
+            // 3. Cursor resume + database_epoch bump -> FORCE_RESYNC
+            let _ = lsm.bump_database_epoch()?
+            let resync_epoch = rt.subscribe_class_b(
+                1u64,
+                q_top3,
+                .Some(move bob_rt),
+                .Some(move b1_cursor),
+            )?
+            match move resync_epoch {
+                .Resync(sig) => assert sig.code == .ForceResync,
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
+
+pub fn run_realtime_dst_suite(num_seeds: u64) fails {
+    zdb_core.storage.lsm.LsmError,
+    zdb_core.model.path.PathError,
+    zdb_core.model.path.BoundaryError,
+    zdb_core.model.value.ValueError,
+    zdb_core.partition.partition_engine.PartitionError,
+    zdb_core.partition.index_manager.IndexManagerError,
+    zdb_core.query.executor.QueryError,
+    zdb_core.security.rls_parser.ParseError,
+    zdb_core.realtime.engine.RealtimeError,
+} {
+    let seed: u64 = 1u64
+    while seed <= num_seeds {
+        run_realtime_seed(seed)?
+        seed = seed + 1u64
+    }
+}
+
+test "Realtime DST suite runs 256 deterministic seeds with zero leaks or ACL violations" {
+    run_realtime_dst_suite(256u64)?
+}

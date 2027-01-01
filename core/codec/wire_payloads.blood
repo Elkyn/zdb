@@ -1,0 +1,1749 @@
+namespace zdb_core.codec.wire_payloads
+
+pub const max_tx_ops: u64 = 512
+pub const max_tx_read_set: u64 = 512
+pub const max_tx_range_reads: u64 = 64
+
+pub const max_query_filters: u64 = 64
+pub const max_query_order_by: u64 = 16
+pub const max_query_or_groups: u64 = 16
+pub const max_query_includes: u64 = 16
+pub const max_query_projections: u64 = 64
+pub const max_query_projection_bytes: u64 = 4096
+pub const max_fulltext_query_bytes: u64 = 4096
+pub const max_fulltext_field_bytes: u64 = 256
+pub const max_vector_field_bytes: u64 = 256
+pub const max_vector_dimensions: u64 = zdb_core.model.schema.max_vector_dimensions
+pub const max_geo_field_bytes: u64 = 256
+pub const max_agg_group_by_fields: u64 = 4
+pub const max_agg_expressions: u64 = 8
+pub const max_agg_alias_bytes: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum PayloadError {
+    UnexpectedEof,
+    InvalidEncoding,
+    InvalidUtf8,
+    InvalidPath,
+    BatchLimitExceeded,
+}
+
+priv fn from_wire_err(e: zdb_core.codec.wire_codec.WireError) -> PayloadError {
+    match e {
+        .UnexpectedEof => .UnexpectedEof,
+        .InvalidUtf8 => .InvalidUtf8,
+        .InvalidPath => .InvalidPath,
+        _ => .InvalidEncoding,
+    }
+}
+
+priv fn read_u16(input: [u8], mut pos: u64) -> u16 fails { PayloadError } {
+    try {
+        zdb_core.codec.wire_codec.read_u16_le(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+priv fn read_u32(input: [u8], mut pos: u64) -> u32 fails { PayloadError } {
+    try {
+        zdb_core.codec.wire_codec.read_u32_le(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+priv fn read_u64(input: [u8], mut pos: u64) -> u64 fails { PayloadError } {
+    try {
+        zdb_core.codec.wire_codec.read_u64_le(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+priv fn read_bytes_slice(input: [u8], mut pos: u64) -> [u8] from { input } fails { PayloadError } {
+    try {
+        zdb_core.codec.wire_codec.read_bytes_slice(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+priv fn read_str(input: [u8], mut pos: u64) -> str fails { PayloadError } {
+    try {
+        zdb_core.codec.wire_codec.read_str(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+priv fn read_vec(input: [u8], mut pos: u64) -> Vec<u8> fails { PayloadError } {
+    try {
+        zdb_core.codec.wire_codec.read_bytes_vec(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+priv fn decode_val(input: [u8], mut pos: u64) -> zdb_core.model.value.Value fails { PayloadError } {
+    try {
+        zdb_core.codec.wire_codec.decode_value(input, mut pos)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+priv fn decode_val_budget(
+    input: [u8],
+    mut pos: u64,
+    mut budget: zdb_core.codec.wire_codec.DecodeBudget,
+) -> zdb_core.model.value.Value fails { PayloadError } {
+    try {
+        zdb_core.codec.wire_codec.decode_value_with_budget(input, mut pos, mut budget)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+priv fn decode_pc_budget(
+    input: [u8],
+    mut pos: u64,
+    mut budget: zdb_core.codec.wire_codec.DecodeBudget,
+) -> zdb_core.codec.wire_codec.PageCursor fails { PayloadError } {
+    try {
+        zdb_core.codec.wire_codec.decode_page_cursor_with_budget(input, mut pos, mut budget)?
+    } catch {
+        e => fail from_wire_err(e)
+    }
+}
+
+pub fn check_decode_count(input: [u8], pos: u64, count: u32, min_bytes_per_elem: u64) fails { PayloadError } {
+    if count > zdb_core.codec.wire_codec.max_decode_elements {
+        fail PayloadError.InvalidEncoding
+    }
+    let remaining = if pos <= input.len() { input.len() - pos } else { 0 }
+    let needed = try {
+        std.u64.checked_mul(count.to_u64(), min_bytes_per_elem)?
+    } catch {
+        std.Overflow => fail PayloadError.UnexpectedEof
+    }
+    if needed > remaining {
+        fail PayloadError.UnexpectedEof
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FulltextMatchMode {
+    AllTerms,
+    AnyTerm,
+}
+
+pub fn FulltextMatchMode.to_u8(m: FulltextMatchMode) -> u8 {
+    match m {
+        .AllTerms => 0u8,
+        .AnyTerm => 1u8,
+    }
+}
+
+pub fn FulltextMatchMode.from_u8(b: u8) -> Option<FulltextMatchMode> {
+    match b {
+        0u8 => .Some(.AllTerms),
+        1u8 => .Some(.AnyTerm),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct FulltextQuery {
+    field: Option<str> = .None,
+    text: str,
+    match_mode: FulltextMatchMode = .AllTerms,
+}
+
+@derive(Show)
+pub struct VectorQuery {
+    field: str,
+    values: Vec<f32>,
+    metric: zdb_core.model.schema.VectorMetric = .Cosine,
+    ef_search: u16 = 0u16,
+    max_distance: Option<f32> = .None,
+}
+
+@derive(Copy, Show)
+pub struct GeoBox {
+    min_lat: f64,
+    min_lng: f64,
+    max_lat: f64,
+    max_lng: f64,
+}
+
+@derive(Copy, Show)
+pub struct GeoNear {
+    lat: f64,
+    lng: f64,
+    radius_meters: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GeoQueryKind {
+    Near,
+    WithinBox,
+}
+
+pub fn GeoQueryKind.to_u8(k: GeoQueryKind) -> u8 {
+    match k {
+        .Near => 0u8,
+        .WithinBox => 1u8,
+    }
+}
+
+pub fn GeoQueryKind.from_u8(b: u8) -> Option<GeoQueryKind> {
+    match b {
+        0u8 => .Some(.Near),
+        1u8 => .Some(.WithinBox),
+        _ => .None,
+    }
+}
+
+@derive(Show)
+pub struct GeoQuery {
+    field: str,
+    kind: GeoQueryKind,
+    near: Option<GeoNear> = .None,
+    geo_box: Option<GeoBox> = .None,
+}
+
+@derive(Eq, Show)
+pub struct CollectionGroupSpec {
+    collection_id: str,
+    scope_prefix: Option<zdb_core.model.path.Path> = .None,
+    min_depth: Option<u16> = .None,
+    max_depth: Option<u16> = .None,
+}
+
+@derive(Copy, Show)
+pub struct HybridRrfSpec {
+    rrf_k: u32 = 60u32,
+    bm25_weight: f32 = 1.0f32,
+    vector_weight: f32 = 1.0f32,
+    bm25_k1: f32 = 1.2f32,
+    bm25_b: f32 = 0.75f32,
+    bm25_k: u32 = 0u32,
+    vector_k: u32 = 0u32,
+    candidate_multiplier: u16 = 4u16,
+    bm25_only: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AggOp {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+pub fn AggOp.to_u8(op: AggOp) -> u8 {
+    match op {
+        .Count => 0u8,
+        .Sum => 1u8,
+        .Avg => 2u8,
+        .Min => 3u8,
+        .Max => 4u8,
+    }
+}
+
+pub fn AggOp.from_u8(b: u8) -> Option<AggOp> {
+    match b {
+        0u8 => .Some(.Count),
+        1u8 => .Some(.Sum),
+        2u8 => .Some(.Avg),
+        3u8 => .Some(.Min),
+        4u8 => .Some(.Max),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct AggExpr {
+    alias: str,
+    op: AggOp,
+    field: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct AggregateSpec {
+    group_by: Vec<str> = Vec.new(),
+    aggs: Vec<AggExpr>,
+    group_limit: Option<u32> = .None,
+    group_order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new(),
+}
+
+@derive(Show)
+pub enum FilterNode {
+    Predicate(zdb_core.codec.wire_codec.QueryFilter),
+    AndNodes(Vec<FilterNode>),
+    OrNodes(Vec<FilterNode>),
+}
+
+@derive(Show)
+pub struct QueryAst {
+    collection_path: zdb_core.model.path.Path,
+    filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new(),
+    filter_tree: Option<FilterNode> = .None,
+    or_groups: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = Vec.new(),
+    fulltext: Option<FulltextQuery> = .None,
+    vector: Option<VectorQuery> = .None,
+    hybrid: Option<HybridRrfSpec> = .None,
+    fulltext_score: bool = false,
+    aggregate: Option<AggregateSpec> = .None,
+    geo: Option<GeoQuery> = .None,
+    collection_group: Option<CollectionGroupSpec> = .None,
+    order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new(),
+    limit: Option<u32> = .None,
+    page_cursor: Option<zdb_core.codec.wire_codec.PageCursor> = .None,
+    shallow: bool = false,
+    depth: Option<u16> = .None,
+    projection: Vec<str> = Vec.new(),
+    count_only: bool = false,
+    include_refs: Vec<str> = Vec.new(),
+}
+
+pub struct DecodedQueryPayload {
+    ast: QueryAst,
+    exact_get: bool,
+}
+
+priv fn validate_wire_filter(
+    op: zdb_core.codec.wire_codec.FilterOp,
+    val: zdb_core.model.value.Value,
+    enforce_array_cap: bool,
+) fails { PayloadError } {
+    match op {
+        .StartsWith => {
+            match val {
+                .String(s) => {
+                    try {
+                        std.bytes.validate_utf8(s)?
+                    } catch {
+                        std.Malformed { .. } => fail PayloadError.InvalidEncoding
+                    }
+                }
+                _ => fail PayloadError.InvalidEncoding,
+            }
+        }
+        .Exists => {
+            if !(val is .Boolean(_)) {
+                fail PayloadError.InvalidEncoding
+            }
+        }
+        .ArrayContainsAny | .NotIn => {
+            match val {
+                .Array(arr) => {
+                    if enforce_array_cap && arr.len() > 32 {
+                        fail PayloadError.InvalidEncoding
+                    }
+                }
+                _ => fail PayloadError.InvalidEncoding,
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn validate_utf8_field(slice: [u8]) -> str fails { PayloadError } {
+    try {
+        std.bytes.to_str(slice)?
+    } catch {
+        std.Malformed { .. } => fail PayloadError.InvalidEncoding
+    }
+}
+
+pub fn decode_query_payload(input: [u8]) -> DecodedQueryPayload fails { PayloadError } {
+    let budget = zdb_core.codec.wire_codec.DecodeBudget.new()
+    let pos: u64 = 0
+    let raw_path = read_bytes_slice(input, mut pos)?
+    let path = try {
+        zdb_core.model.path.Path.parse_bytes(raw_path)?
+    } catch {
+        zdb_core.model.path.PathError.InvalidPath => fail PayloadError.InvalidPath
+    }
+
+    if pos >= input.len() {
+        fail PayloadError.UnexpectedEof
+    }
+    let flags = input[pos]
+    pos = pos + 1
+
+    let shallow = (flags & 0x01u8) != 0u8
+    let count_only = (flags & 0x02u8) != 0u8
+    let has_depth = (flags & 0x04u8) != 0u8
+    let has_limit = (flags & 0x08u8) != 0u8
+    let has_pc = (flags & 0x10u8) != 0u8
+    let exact_get = (flags & 0x20u8) != 0u8
+    let has_or_groups = (flags & 0x40u8) != 0u8
+    let has_fulltext = (flags & 0x80u8) != 0u8
+
+    let depth: Option<u16> = if has_depth { .Some(read_u16(input, mut pos)?) } else { .None }
+
+    let fcount = read_u32(input, mut pos)?
+    if fcount.to_u64() > max_query_filters {
+        fail PayloadError.InvalidEncoding
+    }
+    check_decode_count(input, pos, fcount, 6)?
+    let filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(fcount.to_u64())
+    let fi: u32 = 0u32
+    while fi < fcount {
+        let fname = read_str(input, mut pos)?
+        if pos >= input.len() {
+            fail PayloadError.UnexpectedEof
+        }
+        let op = match zdb_core.codec.wire_codec.FilterOp.from_u8(input[pos]) {
+            .Some(o) => o,
+            .None => fail PayloadError.InvalidEncoding,
+        }
+        pos = pos + 1
+        let val = decode_val_budget(input, mut pos, mut budget)?
+        validate_wire_filter(op, val, false)?
+        filters.push(zdb_core.codec.wire_codec.QueryFilter { field: move fname, op: op, value: move val })
+        fi = fi + 1u32
+    }
+
+    let ob_count = read_u32(input, mut pos)?
+    if ob_count.to_u64() > max_query_order_by {
+        fail PayloadError.InvalidEncoding
+    }
+    check_decode_count(input, pos, ob_count, 5)?
+    let order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.with_capacity(ob_count.to_u64())
+    let oi: u32 = 0u32
+    while oi < ob_count {
+        let fname = read_str(input, mut pos)?
+        if pos >= input.len() {
+            fail PayloadError.UnexpectedEof
+        }
+        let dir = match zdb_core.model.schema.SortDirection.from_u8(input[pos]) {
+            .Some(d) => d,
+            .None => fail PayloadError.InvalidEncoding,
+        }
+        pos = pos + 1
+        order_by.push(zdb_core.codec.wire_codec.QueryOrderBy { field: move fname, direction: dir })
+        oi = oi + 1u32
+    }
+
+    let limit: Option<u32> = if has_limit { .Some(read_u32(input, mut pos)?) } else { .None }
+    let page_cursor: Option<zdb_core.codec.wire_codec.PageCursor> = if has_pc {
+        .Some(decode_pc_budget(input, mut pos, mut budget)?)
+    } else {
+        .None
+    }
+
+    let proj_count = read_u32(input, mut pos)?
+    if proj_count.to_u64() > max_query_projections {
+        fail PayloadError.InvalidEncoding
+    }
+    check_decode_count(input, pos, proj_count, 4)?
+    let proj: Vec<str> = Vec.with_capacity(proj_count.to_u64())
+    let proj_bytes: u64 = 0
+    let pi: u32 = 0u32
+    while pi < proj_count {
+        let p_slice = read_bytes_slice(input, mut pos)?
+        proj_bytes = try {
+            std.u64.checked_add(proj_bytes, p_slice.len())?
+        } catch {
+            std.Overflow => fail PayloadError.InvalidEncoding
+        }
+        if proj_bytes > max_query_projection_bytes {
+            fail PayloadError.InvalidEncoding
+        }
+        let ps = try {
+            std.bytes.to_str(p_slice)?
+        } catch {
+            std.Malformed { .. } => fail PayloadError.InvalidUtf8
+        }
+        proj.push(move ps)
+        pi = pi + 1u32
+    }
+
+    let ref_count = read_u32(input, mut pos)?
+    if ref_count.to_u64() > max_query_includes {
+        fail PayloadError.InvalidEncoding
+    }
+    check_decode_count(input, pos, ref_count, 4)?
+    let refs: Vec<str> = Vec.with_capacity(ref_count.to_u64())
+    let ri: u32 = 0u32
+    while ri < ref_count {
+        refs.push(read_str(input, mut pos)?)
+        ri = ri + 1u32
+    }
+
+    // Backwards-compatible trailing extensions for OR groups (0x40) & fulltext search (0x80)
+    let or_groups: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = Vec.new()
+    if has_or_groups {
+        let og_count = read_u32(input, mut pos)?
+        if og_count.to_u64() > max_query_or_groups {
+            fail PayloadError.InvalidEncoding
+        }
+        check_decode_count(input, pos, og_count, 4)?
+        let gi: u32 = 0u32
+        while gi < og_count {
+            let g_len = read_u32(input, mut pos)?
+            if g_len.to_u64() > max_query_filters {
+                fail PayloadError.InvalidEncoding
+            }
+            check_decode_count(input, pos, g_len, 6)?
+            let grp: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(g_len.to_u64())
+            let gj: u32 = 0u32
+            while gj < g_len {
+                let fname = read_str(input, mut pos)?
+                if pos >= input.len() {
+                    fail PayloadError.UnexpectedEof
+                }
+                let op = match zdb_core.codec.wire_codec.FilterOp.from_u8(input[pos]) {
+                    .Some(o) => o,
+                    .None => fail PayloadError.InvalidEncoding,
+                }
+                pos = pos + 1
+                let val = decode_val_budget(input, mut pos, mut budget)?
+                validate_wire_filter(op, val, false)?
+                grp.push(zdb_core.codec.wire_codec.QueryFilter { field: move fname, op: op, value: move val })
+                gj = gj + 1u32
+            }
+            or_groups.push(move grp)
+            gi = gi + 1u32
+        }
+    }
+
+    let fulltext: Option<FulltextQuery> = .None
+    if has_fulltext {
+        let ft_field_slice = read_bytes_slice(input, mut pos)?
+        if ft_field_slice.len() > max_fulltext_field_bytes {
+            fail PayloadError.InvalidEncoding
+        }
+        let ft_text_slice = read_bytes_slice(input, mut pos)?
+        if ft_text_slice.len() > max_fulltext_query_bytes {
+            fail PayloadError.InvalidEncoding
+        }
+        let ft_field: Option<str> = if ft_field_slice.len() == 0 {
+            .None
+        } else {
+            let fs = try {
+                std.bytes.to_str(ft_field_slice)?
+            } catch {
+                std.Malformed { .. } => fail PayloadError.InvalidUtf8
+            }
+            .Some(move fs)
+        }
+        let ft_text = try {
+            std.bytes.to_str(ft_text_slice)?
+        } catch {
+            std.Malformed { .. } => fail PayloadError.InvalidUtf8
+        }
+        fulltext = .Some(FulltextQuery { field: move ft_field, text: move ft_text, match_mode: .AllTerms })
+    }
+
+    let vector: Option<VectorQuery> = .None
+    let hybrid: Option<HybridRrfSpec> = .None
+    let fulltext_score = false
+    let aggregate: Option<AggregateSpec> = .None
+    let geo_q: Option<GeoQuery> = .None
+    let col_group: Option<CollectionGroupSpec> = .None
+
+    if pos < input.len() {
+        let ext_flags = input[pos]
+        pos = pos + 1
+        if (ext_flags & (0x1Fu8 ^ 0xFFu8)) != 0u8 {
+            fail PayloadError.InvalidEncoding
+        }
+        if (ext_flags & 0x01u8) != 0u8 {
+            let vfield_slice = read_bytes_slice(input, mut pos)?
+            if vfield_slice.len() == 0 || vfield_slice.len() > max_vector_field_bytes {
+                fail PayloadError.InvalidEncoding
+            }
+            let vfield = try {
+                std.bytes.to_str(vfield_slice)?
+            } catch {
+                std.Malformed { .. } => fail PayloadError.InvalidUtf8
+            }
+            if pos >= input.len() {
+                fail PayloadError.UnexpectedEof
+            }
+            let vmetric = match zdb_core.model.schema.VectorMetric.from_u8(input[pos]) {
+                .Some(m) => m,
+                .None => fail PayloadError.InvalidEncoding,
+            }
+            pos = pos + 1
+            let vef = read_u16(input, mut pos)?
+            if pos >= input.len() {
+                fail PayloadError.UnexpectedEof
+            }
+            let has_max_d = input[pos] != 0u8
+            pos = pos + 1
+            let max_dist: Option<f32> = if has_max_d {
+                let mf = std.f32.from_bits(read_u32(input, mut pos)?)
+                if !std.f32.is_finite(mf) {
+                    fail PayloadError.InvalidEncoding
+                }
+                .Some(mf)
+            } else {
+                .None
+            }
+            let dims = read_u32(input, mut pos)?
+            if dims == 0u32 || dims.to_u64() > max_vector_dimensions {
+                fail PayloadError.InvalidEncoding
+            }
+            check_decode_count(input, pos, dims, 4)?
+            let vals: Vec<f32> = Vec.with_capacity(dims.to_u64())
+            let di: u32 = 0u32
+            while di < dims {
+                let fv = std.f32.from_bits(read_u32(input, mut pos)?)
+                if !std.f32.is_finite(fv) {
+                    fail PayloadError.InvalidEncoding
+                }
+                vals.push(fv)
+                di = di + 1u32
+            }
+            vector = .Some(VectorQuery {
+                field: move vfield,
+                values: move vals,
+                metric: vmetric,
+                ef_search: vef,
+                max_distance: max_dist,
+            })
+        }
+        if (ext_flags & 0x02u8) != 0u8 {
+            if pos >= input.len() {
+                fail PayloadError.UnexpectedEof
+            }
+            let cfg_flags = input[pos]
+            pos = pos + 1
+            if (cfg_flags & 0xFCu8) != 0u8 {
+                fail PayloadError.InvalidEncoding
+            }
+            let bm25_only = (cfg_flags & 0x01u8) != 0u8
+            let rrf_k = read_u32(input, mut pos)?
+            let bm25_w = std.f32.from_bits(read_u32(input, mut pos)?)
+            let vec_w = std.f32.from_bits(read_u32(input, mut pos)?)
+            let k1 = std.f32.from_bits(read_u32(input, mut pos)?)
+            let b_param = std.f32.from_bits(read_u32(input, mut pos)?)
+            let bm25_k = read_u32(input, mut pos)?
+            let vec_k = read_u32(input, mut pos)?
+            let mult = read_u16(input, mut pos)?
+            if pos >= input.len() {
+                fail PayloadError.UnexpectedEof
+            }
+            let ft_mm = match FulltextMatchMode.from_u8(input[pos]) {
+                .Some(m) => m,
+                .None => fail PayloadError.InvalidEncoding,
+            }
+            pos = pos + 1
+            if !std.f32.is_finite(bm25_w) || !std.f32.is_finite(vec_w) ||
+                !std.f32.is_finite(k1) || !std.f32.is_finite(b_param)
+            {
+                fail PayloadError.InvalidEncoding
+            }
+            if fulltext is .Some(ft) {
+                fulltext = .Some(FulltextQuery {
+                    field: ft.field.clone(),
+                    text: ft.text.clone(),
+                    match_mode: ft_mm,
+                })
+            }
+            fulltext_score = bm25_only
+            hybrid = .Some(HybridRrfSpec {
+                rrf_k: rrf_k,
+                bm25_weight: bm25_w,
+                vector_weight: vec_w,
+                bm25_k1: k1,
+                bm25_b: b_param,
+                bm25_k: bm25_k,
+                vector_k: vec_k,
+                candidate_multiplier: mult,
+                bm25_only: bm25_only,
+            })
+        }
+        if (ext_flags & 0x04u8) != 0u8 {
+            let gb_count = read_u32(input, mut pos)?
+            if gb_count.to_u64() > max_agg_group_by_fields {
+                fail PayloadError.InvalidEncoding
+            }
+            check_decode_count(input, pos, gb_count, 4)?
+            let gb: Vec<str> = Vec.with_capacity(gb_count.to_u64())
+            let gi: u32 = 0u32
+            while gi < gb_count {
+                let gs = read_bytes_slice(input, mut pos)?
+                if gs.len() == 0 || gs.len() > 256 {
+                    fail PayloadError.InvalidEncoding
+                }
+                gb.push(validate_utf8_field(gs)?)
+                gi = gi + 1u32
+            }
+
+            let agg_count = read_u32(input, mut pos)?
+            if agg_count == 0u32 || agg_count.to_u64() > max_agg_expressions {
+                fail PayloadError.InvalidEncoding
+            }
+            check_decode_count(input, pos, agg_count, 6)?
+            let aggs: Vec<AggExpr> = Vec.with_capacity(agg_count.to_u64())
+            let ai: u32 = 0u32
+            while ai < agg_count {
+                let alias_s = read_bytes_slice(input, mut pos)?
+                if alias_s.len() == 0 || alias_s.len() > max_agg_alias_bytes {
+                    fail PayloadError.InvalidEncoding
+                }
+                let alias_str = validate_utf8_field(alias_s)?
+                if pos >= input.len() {
+                    fail PayloadError.UnexpectedEof
+                }
+                let aop = match AggOp.from_u8(input[pos]) {
+                    .Some(op) => op,
+                    .None => fail PayloadError.InvalidEncoding,
+                }
+                pos = pos + 1
+                if pos >= input.len() {
+                    fail PayloadError.UnexpectedEof
+                }
+                let has_field = input[pos] != 0u8
+                pos = pos + 1
+                let afld: Option<str> = if has_field {
+                    let fs = read_bytes_slice(input, mut pos)?
+                    if fs.len() == 0 || fs.len() > 256 {
+                        fail PayloadError.InvalidEncoding
+                    }
+                    .Some(validate_utf8_field(fs)?)
+                } else {
+                    .None
+                }
+                aggs.push(AggExpr { alias: move alias_str, op: aop, field: move afld })
+                ai = ai + 1u32
+            }
+
+            if pos >= input.len() {
+                fail PayloadError.UnexpectedEof
+            }
+            let has_gl = input[pos] != 0u8
+            pos = pos + 1
+            let gl: Option<u32> = if has_gl { .Some(read_u32(input, mut pos)?) } else { .None }
+
+            let gob_count = read_u32(input, mut pos)?
+            if gob_count.to_u64() > max_query_order_by {
+                fail PayloadError.InvalidEncoding
+            }
+            check_decode_count(input, pos, gob_count, 5)?
+            let gob: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.with_capacity(gob_count.to_u64())
+            let gobi: u32 = 0u32
+            while gobi < gob_count {
+                let fs = read_bytes_slice(input, mut pos)?
+                if fs.len() == 0 || fs.len() > 256 {
+                    fail PayloadError.InvalidEncoding
+                }
+                let fname = validate_utf8_field(fs)?
+                if pos >= input.len() {
+                    fail PayloadError.UnexpectedEof
+                }
+                let dir = match zdb_core.model.schema.SortDirection.from_u8(input[pos]) {
+                    .Some(d) => d,
+                    .None => fail PayloadError.InvalidEncoding,
+                }
+                pos = pos + 1
+                gob.push(zdb_core.codec.wire_codec.QueryOrderBy { field: move fname, direction: dir })
+                gobi = gobi + 1u32
+            }
+
+            aggregate = .Some(AggregateSpec {
+                group_by: move gb,
+                aggs: move aggs,
+                group_limit: gl,
+                group_order_by: move gob,
+            })
+        }
+        if (ext_flags & 0x08u8) != 0u8 {
+            let gfield_slice = read_bytes_slice(input, mut pos)?
+            if gfield_slice.len() == 0 || gfield_slice.len() > max_geo_field_bytes {
+                fail PayloadError.InvalidEncoding
+            }
+            let gfield = validate_utf8_field(gfield_slice)?
+            if pos >= input.len() {
+                fail PayloadError.UnexpectedEof
+            }
+            let gkind = match GeoQueryKind.from_u8(input[pos]) {
+                .Some(k) => k,
+                .None => fail PayloadError.InvalidEncoding,
+            }
+            pos = pos + 1
+            match gkind {
+                .Near => {
+                    let lat = std.f64.from_bits(read_u64(input, mut pos)?)
+                    let lng = std.f64.from_bits(read_u64(input, mut pos)?)
+                    let rad = std.f64.from_bits(read_u64(input, mut pos)?)
+                    if !std.f64.is_finite(lat) || !std.f64.is_finite(lng) || !std.f64.is_finite(rad) {
+                        fail PayloadError.InvalidEncoding
+                    }
+                    geo_q = .Some(GeoQuery {
+                        field: move gfield,
+                        kind: .Near,
+                        near: .Some(GeoNear { lat: lat, lng: lng, radius_meters: rad }),
+                    })
+                }
+                .WithinBox => {
+                    let min_lat = std.f64.from_bits(read_u64(input, mut pos)?)
+                    let min_lng = std.f64.from_bits(read_u64(input, mut pos)?)
+                    let max_lat = std.f64.from_bits(read_u64(input, mut pos)?)
+                    let max_lng = std.f64.from_bits(read_u64(input, mut pos)?)
+                    if !std.f64.is_finite(min_lat) || !std.f64.is_finite(min_lng) ||
+                        !std.f64.is_finite(max_lat) || !std.f64.is_finite(max_lng)
+                    {
+                        fail PayloadError.InvalidEncoding
+                    }
+                    geo_q = .Some(GeoQuery {
+                        field: move gfield,
+                        kind: .WithinBox,
+                        geo_box: .Some(GeoBox { min_lat: min_lat, min_lng: min_lng, max_lat: max_lat, max_lng: max_lng }),
+                    })
+                }
+            }
+        }
+        if (ext_flags & 0x10u8) != 0u8 {
+            let cid_str = read_str(input, mut pos)?
+            if !zdb_core.model.path.BoundaryRegistry.is_valid_collection_group_id(cid_str) {
+                fail PayloadError.InvalidEncoding
+            }
+            if pos >= input.len() {
+                fail PayloadError.UnexpectedEof
+            }
+            let has_scope = input[pos] != 0u8
+            pos = pos + 1
+            let scope_opt: Option<zdb_core.model.path.Path> = if has_scope {
+                let sp_raw = read_bytes_slice(input, mut pos)?
+                let p = try {
+                    zdb_core.model.path.Path.parse_bytes(sp_raw)?
+                } catch {
+                    zdb_core.model.path.PathError.InvalidPath => fail PayloadError.InvalidPath
+                }
+                .Some(move p)
+            } else {
+                .None
+            }
+            if pos >= input.len() {
+                fail PayloadError.UnexpectedEof
+            }
+            let has_cg_depth = input[pos] != 0u8
+            pos = pos + 1
+            let min_d: Option<u16> = .None
+            let max_d: Option<u16> = .None
+            if has_cg_depth {
+                let raw_min = read_u16(input, mut pos)?
+                let raw_max = read_u16(input, mut pos)?
+                if raw_min > 0u16 { min_d = .Some(raw_min) }
+                if raw_max > 0u16 { max_d = .Some(raw_max) }
+            }
+            col_group = .Some(CollectionGroupSpec {
+                collection_id: move cid_str,
+                scope_prefix: move scope_opt,
+                min_depth: min_d,
+                max_depth: max_d,
+            })
+        }
+        if pos != input.len() {
+            fail PayloadError.InvalidEncoding
+        }
+    }
+
+    DecodedQueryPayload {
+        ast: QueryAst {
+            collection_path: move path,
+            filters: move filters,
+            or_groups: move or_groups,
+            fulltext: move fulltext,
+            vector: move vector,
+            hybrid: hybrid,
+            fulltext_score: fulltext_score,
+            aggregate: move aggregate,
+            geo: move geo_q,
+            collection_group: move col_group,
+            order_by: move order_by,
+            limit: limit,
+            page_cursor: move page_cursor,
+            shallow: shallow,
+            depth: depth,
+            projection: move proj,
+            count_only: count_only,
+            include_refs: move refs,
+        },
+        exact_get: exact_get,
+    }
+}
+
+pub struct DecodedSubscribeQuerySpec {
+    filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new(),
+    order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new(),
+    limit: Option<u32> = .None,
+    or_groups: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = Vec.new(),
+    fulltext: Option<FulltextQuery> = .None,
+    count_only: bool = false,
+}
+
+pub fn decode_optional_subscribe_query_spec(
+    input: [u8],
+    mut pos: u64,
+) -> Option<DecodedSubscribeQuerySpec> fails { PayloadError } {
+    if pos >= input.len() {
+        return .None
+    }
+    let has_spec = input[pos] != 0u8
+    pos = pos + 1
+    if !has_spec {
+        return .None
+    }
+
+    let budget = zdb_core.codec.wire_codec.DecodeBudget.new()
+
+    let fcount = read_u32(input, mut pos)?
+    if fcount.to_u64() > max_query_filters {
+        fail PayloadError.InvalidEncoding
+    }
+    check_decode_count(input, pos, fcount, 6)?
+    let filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(fcount.to_u64())
+    let fi: u32 = 0u32
+    while fi < fcount {
+        let fname = read_str(input, mut pos)?
+        if pos >= input.len() {
+            fail PayloadError.UnexpectedEof
+        }
+        let op = match zdb_core.codec.wire_codec.FilterOp.from_u8(input[pos]) {
+            .Some(o) => o,
+            .None => fail PayloadError.InvalidEncoding,
+        }
+        pos = pos + 1
+        let val = decode_val_budget(input, mut pos, mut budget)?
+        validate_wire_filter(op, val, true)?
+        filters.push(zdb_core.codec.wire_codec.QueryFilter { field: move fname, op: op, value: move val })
+        fi = fi + 1u32
+    }
+
+    let ob_count = read_u32(input, mut pos)?
+    if ob_count.to_u64() > max_query_order_by {
+        fail PayloadError.InvalidEncoding
+    }
+    check_decode_count(input, pos, ob_count, 5)?
+    let order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.with_capacity(ob_count.to_u64())
+    let oi: u32 = 0u32
+    while oi < ob_count {
+        let fname = read_str(input, mut pos)?
+        if pos >= input.len() {
+            fail PayloadError.UnexpectedEof
+        }
+        let dir = match zdb_core.model.schema.SortDirection.from_u8(input[pos]) {
+            .Some(d) => d,
+            .None => fail PayloadError.InvalidEncoding,
+        }
+        pos = pos + 1
+        order_by.push(zdb_core.codec.wire_codec.QueryOrderBy { field: move fname, direction: dir })
+        oi = oi + 1u32
+    }
+
+    if pos >= input.len() {
+        fail PayloadError.UnexpectedEof
+    }
+    let has_limit = input[pos] != 0u8
+    pos = pos + 1
+    let limit: Option<u32> = if has_limit { .Some(read_u32(input, mut pos)?) } else { .None }
+
+    let og_count = read_u32(input, mut pos)?
+    if og_count.to_u64() > max_query_or_groups {
+        fail PayloadError.InvalidEncoding
+    }
+    check_decode_count(input, pos, og_count, 4)?
+    let or_groups: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = Vec.with_capacity(og_count.to_u64())
+    let gi: u32 = 0u32
+    while gi < og_count {
+        let g_len = read_u32(input, mut pos)?
+        if g_len.to_u64() > max_query_filters {
+            fail PayloadError.InvalidEncoding
+        }
+        check_decode_count(input, pos, g_len, 6)?
+        let grp: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(g_len.to_u64())
+        let gj: u32 = 0u32
+        while gj < g_len {
+            let fname = read_str(input, mut pos)?
+            if pos >= input.len() {
+                fail PayloadError.UnexpectedEof
+            }
+            let op = match zdb_core.codec.wire_codec.FilterOp.from_u8(input[pos]) {
+                .Some(o) => o,
+                .None => fail PayloadError.InvalidEncoding,
+            }
+            pos = pos + 1
+            let val = decode_val_budget(input, mut pos, mut budget)?
+            validate_wire_filter(op, val, true)?
+            grp.push(zdb_core.codec.wire_codec.QueryFilter { field: move fname, op: op, value: move val })
+            gj = gj + 1u32
+        }
+        or_groups.push(move grp)
+        gi = gi + 1u32
+    }
+
+    if pos >= input.len() {
+        fail PayloadError.UnexpectedEof
+    }
+    let has_ft = input[pos] != 0u8
+    pos = pos + 1
+    let fulltext: Option<FulltextQuery> = if has_ft {
+        let ft_field_slice = read_bytes_slice(input, mut pos)?
+        if ft_field_slice.len() > max_fulltext_field_bytes {
+            fail PayloadError.InvalidEncoding
+        }
+        let ft_text_slice = read_bytes_slice(input, mut pos)?
+        if ft_text_slice.len() > max_fulltext_query_bytes {
+            fail PayloadError.InvalidEncoding
+        }
+        let ft_field: Option<str> = if ft_field_slice.len() == 0 {
+            .None
+        } else {
+            let fs = try {
+                std.bytes.to_str(ft_field_slice)?
+            } catch {
+                std.Malformed { .. } => fail PayloadError.InvalidUtf8
+            }
+            .Some(move fs)
+        }
+        let ft_text = try {
+            std.bytes.to_str(ft_text_slice)?
+        } catch {
+            std.Malformed { .. } => fail PayloadError.InvalidUtf8
+        }
+        .Some(FulltextQuery { field: move ft_field, text: move ft_text, match_mode: .AllTerms })
+    } else {
+        .None
+    }
+
+    let count_only = false
+    if pos < input.len() {
+        count_only = input[pos] != 0u8
+        pos = pos + 1
+    }
+    if pos < input.len() {
+        let sub_ext_flags = input[pos]
+        if sub_ext_flags != 0u8 {
+            fail PayloadError.InvalidEncoding
+        }
+        pos = pos + 1
+    }
+
+    .Some(DecodedSubscribeQuerySpec {
+        filters: move filters,
+        order_by: move order_by,
+        limit: limit,
+        or_groups: move or_groups,
+        fulltext: move fulltext,
+        count_only: count_only,
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub enum RefStatus {
+    Ok,
+    NotFound,
+    PermissionDenied,
+}
+
+pub fn RefStatus.to_u8(s: RefStatus) -> u8 {
+    match s {
+        .Ok => 0u8,
+        .NotFound => 1u8,
+        .PermissionDenied => 2u8,
+    }
+}
+
+pub fn RefStatus.from_u8(b: u8) -> Option<RefStatus> {
+    match b {
+        0u8 => .Some(.Ok),
+        1u8 => .Some(.NotFound),
+        2u8 => .Some(.PermissionDenied),
+        _ => .None,
+    }
+}
+
+@derive(Show)
+pub struct RefResult {
+    path: zdb_core.model.path.Path,
+    status: RefStatus,
+    record: Option<zdb_core.model.record.RecordEnvelope> = .None,
+}
+
+@derive(Show)
+pub struct AggGroupResult {
+    key_values: Vec<zdb_core.model.value.Value>,
+    agg_values: Vec<zdb_core.model.value.Value>,
+}
+
+@derive(Show)
+pub struct AggregateResult {
+    group_by: Vec<str>,
+    aliases: Vec<str>,
+    groups: Vec<AggGroupResult>,
+}
+
+pub struct QueryRespExt {
+    distances: Vec<f32> = Vec.new(),
+    scores: Vec<f32> = Vec.new(),
+    bm25_scores: Vec<f32> = Vec.new(),
+    has_bm25_scores: bool = false,
+    aggregate_result: Option<AggregateResult> = .None,
+    geo_distances: Vec<f32> = Vec.new(),
+}
+
+pub fn encode_wire_record_envelope(mut buf: Vec<u8>, rec: zdb_core.model.record.RecordEnvelope) {
+    zdb_core.codec.wire_codec.write_bytes(mut buf, rec.partition_id)
+    zdb_core.codec.wire_codec.write_bytes(mut buf, rec.path.bytes)
+    zdb_core.codec.wire_codec.write_u64_le(mut buf, rec.revision)
+    zdb_core.codec.wire_codec.write_u64_le(mut buf, rec.generation)
+    buf.push(if rec.deleted { 1u8 } else { 0u8 })
+    zdb_core.codec.wire_codec.encode_value(mut buf, rec.payload)
+}
+
+pub fn encode_wire_change_event(mut buf: Vec<u8>, ev: zdb_core.model.mutation.ChangeEvent) {
+    zdb_core.codec.wire_codec.write_bytes(mut buf, ev.partition_id)
+    zdb_core.codec.wire_codec.write_u64_le(mut buf, ev.revision)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf, ev.ordinal)
+    zdb_core.codec.wire_codec.write_u64_le(mut buf, ev.tx_id)
+    zdb_core.codec.wire_codec.write_bytes(mut buf, ev.mutation_id)
+    zdb_core.codec.wire_codec.write_bytes(mut buf, ev.record_path.bytes)
+    buf.push(ev.op.to_u8())
+    zdb_core.codec.wire_codec.write_u32_le(mut buf, ev.changed_fields.len().to_u32())
+    for cf in ev.changed_fields {
+        zdb_core.codec.wire_codec.write_bytes(mut buf, cf)
+    }
+    zdb_core.codec.wire_codec.encode_value(mut buf, ev.before_indexed_fields)
+    zdb_core.codec.wire_codec.encode_value(mut buf, ev.after_or_delta)
+}
+
+pub fn encode_query_resp_payload(
+    mut buf: Vec<u8>,
+    snapshot_revision: u64,
+    database_epoch: u64,
+    count: u64,
+    items: [zdb_core.model.record.RecordEnvelope],
+    next_page_cursor: Option<zdb_core.codec.wire_codec.PageCursor>,
+    included_refs: [RefResult],
+) {
+    zdb_core.codec.wire_codec.write_u64_le(mut buf, snapshot_revision)
+    zdb_core.codec.wire_codec.write_u64_le(mut buf, database_epoch)
+    zdb_core.codec.wire_codec.write_u64_le(mut buf, count)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf, items.len().to_u32())
+    for rec in items {
+        encode_wire_record_envelope(mut buf, rec)
+    }
+    if next_page_cursor is .Some(pc) {
+        buf.push(1u8)
+        zdb_core.codec.wire_codec.encode_page_cursor(mut buf, pc)
+    } else {
+        buf.push(0u8)
+    }
+    zdb_core.codec.wire_codec.write_u32_le(mut buf, included_refs.len().to_u32())
+    for rr in included_refs {
+        zdb_core.codec.wire_codec.write_bytes(mut buf, rr.path.bytes)
+        buf.push(rr.status.to_u8())
+        if rr.record is .Some(rec) {
+            buf.push(1u8)
+            encode_wire_record_envelope(mut buf, rec)
+        } else {
+            buf.push(0u8)
+        }
+    }
+}
+
+pub fn encode_query_resp_payload_with_ext(
+    mut buf: Vec<u8>,
+    snapshot_revision: u64,
+    database_epoch: u64,
+    count: u64,
+    items: [zdb_core.model.record.RecordEnvelope],
+    next_page_cursor: Option<zdb_core.codec.wire_codec.PageCursor>,
+    included_refs: [RefResult],
+    ext: QueryRespExt,
+) {
+    encode_query_resp_payload(
+        mut buf,
+        snapshot_revision,
+        database_epoch,
+        count,
+        items,
+        next_page_cursor,
+        included_refs,
+    )
+    let resp_ext_flags: u8 = 0u8
+    if ext.distances.len() > 0 { resp_ext_flags = resp_ext_flags | 0x01u8 }
+    if ext.scores.len() > 0 { resp_ext_flags = resp_ext_flags | 0x02u8 }
+    if ext.aggregate_result is .Some(_) { resp_ext_flags = resp_ext_flags | 0x04u8 }
+    if ext.geo_distances.len() > 0 { resp_ext_flags = resp_ext_flags | 0x08u8 }
+    if resp_ext_flags != 0u8 {
+        buf.push(resp_ext_flags)
+        if (resp_ext_flags & 0x01u8) != 0u8 {
+            zdb_core.codec.wire_codec.write_u32_le(mut buf, ext.distances.len().to_u32())
+            for d in ext.distances {
+                zdb_core.codec.wire_codec.write_u32_le(mut buf, std.f32.to_bits(d))
+            }
+        }
+        if (resp_ext_flags & 0x02u8) != 0u8 {
+            let emit_bm25 = ext.has_bm25_scores && ext.bm25_scores.len() == ext.scores.len()
+            buf.push(if emit_bm25 { 0x01u8 } else { 0x00u8 })
+            zdb_core.codec.wire_codec.write_u32_le(mut buf, ext.scores.len().to_u32())
+            let si: u64 = 0
+            for s in ext.scores {
+                zdb_core.codec.wire_codec.write_u32_le(mut buf, std.f32.to_bits(s))
+                if emit_bm25 {
+                    zdb_core.codec.wire_codec.write_u32_le(mut buf, std.f32.to_bits(ext.bm25_scores[si]))
+                }
+                si = si + 1
+            }
+        }
+        if ext.aggregate_result is .Some(ar) {
+            zdb_core.codec.wire_codec.write_u32_le(mut buf, ar.groups.len().to_u32())
+            zdb_core.codec.wire_codec.write_u32_le(mut buf, ar.aliases.len().to_u32())
+            for al in ar.aliases {
+                zdb_core.codec.wire_codec.write_bytes(mut buf, al)
+            }
+            zdb_core.codec.wire_codec.write_u32_le(mut buf, ar.group_by.len().to_u32())
+            for gb in ar.group_by {
+                zdb_core.codec.wire_codec.write_bytes(mut buf, gb)
+            }
+            for grp in ar.groups {
+                for kv in grp.key_values {
+                    zdb_core.codec.wire_codec.encode_value(mut buf, kv)
+                }
+                for av in grp.agg_values {
+                    zdb_core.codec.wire_codec.encode_value(mut buf, av)
+                }
+            }
+        }
+        if (resp_ext_flags & 0x08u8) != 0u8 {
+            zdb_core.codec.wire_codec.write_u32_le(mut buf, ext.geo_distances.len().to_u32())
+            for gd in ext.geo_distances {
+                zdb_core.codec.wire_codec.write_u32_le(mut buf, std.f32.to_bits(gd))
+            }
+        }
+    }
+}
+
+pub fn encode_query_resp_payload_with_distances(
+    mut buf: Vec<u8>,
+    snapshot_revision: u64,
+    database_epoch: u64,
+    count: u64,
+    items: [zdb_core.model.record.RecordEnvelope],
+    next_page_cursor: Option<zdb_core.codec.wire_codec.PageCursor>,
+    included_refs: [RefResult],
+    distances: Vec<f32>,
+) {
+    encode_query_resp_payload_with_ext(
+        mut buf,
+        snapshot_revision,
+        database_epoch,
+        count,
+        items,
+        next_page_cursor,
+        included_refs,
+        QueryRespExt { distances: distances.clone() },
+    )
+}
+
+pub fn decode_mutation_envelope(input: [u8]) -> zdb_core.model.mutation.MutationEnvelope fails { PayloadError } {
+    let pos: u64 = 0
+    let cid = read_str(input, mut pos)?
+    let mid = read_str(input, mut pos)?
+    let base_rev = read_u64(input, mut pos)?
+    if pos >= input.len() {
+        fail PayloadError.UnexpectedEof
+    }
+    let has_gen = input[pos] != 0u8
+    pos = pos + 1
+    let rec_gen: Option<u64> = if has_gen { .Some(read_u64(input, mut pos)?) } else { .None }
+    if pos >= input.len() {
+        fail PayloadError.UnexpectedEof
+    }
+    let op = match zdb_core.model.mutation.MutationOp.from_u8(input[pos]) {
+        .Some(o) => o,
+        .None => fail PayloadError.InvalidEncoding,
+    }
+    pos = pos + 1
+    let raw_path = read_bytes_slice(input, mut pos)?
+    let path = try {
+        zdb_core.model.path.Path.parse_bytes(raw_path)?
+    } catch {
+        zdb_core.model.path.PathError.InvalidPath => fail PayloadError.InvalidPath
+    }
+    let payload = decode_val(input, mut pos)?
+    let cas_rev = read_u64(input, mut pos)?
+    let cas_gen = read_u64(input, mut pos)?
+    zdb_core.model.mutation.MutationEnvelope {
+        client_id: move cid,
+        mutation_id: move mid,
+        base_revision: base_rev,
+        record_generation: rec_gen,
+        op: op,
+        path: move path,
+        payload: move payload,
+        cas_expected_revision: cas_rev,
+        cas_expected_generation: cas_gen,
+    }
+}
+
+pub fn decode_tx_req(input: [u8]) -> zdb_core.model.mutation.MutationEnvelope fails { PayloadError } {
+    let budget = zdb_core.codec.wire_codec.DecodeBudget.new()
+    let pos: u64 = 0
+    let cid = read_str(input, mut pos)?
+    let mid = read_str(input, mut pos)?
+    let base_rev = read_u64(input, mut pos)?
+    let pid = read_str(input, mut pos)?
+
+    let rs_count = read_u32(input, mut pos)?
+    check_decode_count(input, pos, rs_count, 20)?
+    if rs_count.to_u64() > max_tx_read_set {
+        fail PayloadError.BatchLimitExceeded
+    }
+    let read_set: Vec<zdb_core.model.mutation.ReadSetEntry> = Vec.with_capacity(rs_count.to_u64())
+    let rsi: u32 = 0u32
+    while rsi < rs_count {
+        let rp = read_bytes_slice(input, mut pos)?
+        let p = try {
+            zdb_core.model.path.Path.parse_bytes(rp)?
+        } catch {
+            zdb_core.model.path.PathError.InvalidPath => fail PayloadError.InvalidPath
+        }
+        let rev = read_u64(input, mut pos)?
+        let gen = read_u64(input, mut pos)?
+        read_set.push(zdb_core.model.mutation.ReadSetEntry {
+            path: move p,
+            expected_revision: rev,
+            expected_generation: gen,
+        })
+        rsi = rsi + 1u32
+    }
+
+    let rr_count = read_u32(input, mut pos)?
+    check_decode_count(input, pos, rr_count, 20)?
+    if rr_count.to_u64() > max_tx_range_reads {
+        fail PayloadError.BatchLimitExceeded
+    }
+    let range_reads: Vec<zdb_core.model.mutation.RangeReadEntry> = Vec.with_capacity(rr_count.to_u64())
+    let rri: u32 = 0u32
+    while rri < rr_count {
+        let iid = read_u32(input, mut pos)?
+        let sk = read_vec(input, mut pos)?
+        let ek = read_vec(input, mut pos)?
+        let srev = read_u64(input, mut pos)?
+        range_reads.push(zdb_core.model.mutation.RangeReadEntry {
+            index_id: iid,
+            start_key: move sk,
+            end_key: move ek,
+            snapshot_revision: srev,
+        })
+        rri = rri + 1u32
+    }
+
+    let ops_count = read_u32(input, mut pos)?
+    check_decode_count(input, pos, ops_count, 23)?
+    if ops_count.to_u64() > max_tx_ops {
+        fail PayloadError.BatchLimitExceeded
+    }
+    let ops: Vec<zdb_core.model.mutation.TxSubOp> = Vec.with_capacity(ops_count.to_u64())
+    let oi: u32 = 0u32
+    while oi < ops_count {
+        if pos >= input.len() {
+            fail PayloadError.UnexpectedEof
+        }
+        let op = match zdb_core.model.mutation.MutationOp.from_u8(input[pos]) {
+            .Some(o) => o,
+            .None => fail PayloadError.InvalidEncoding,
+        }
+        pos = pos + 1
+        let rp = read_bytes_slice(input, mut pos)?
+        let p = try {
+            zdb_core.model.path.Path.parse_bytes(rp)?
+        } catch {
+            zdb_core.model.path.PathError.InvalidPath => fail PayloadError.InvalidPath
+        }
+        if pos >= input.len() {
+            fail PayloadError.UnexpectedEof
+        }
+        let has_gen = input[pos] != 0u8
+        pos = pos + 1
+        let rgen: Option<u64> = if has_gen { .Some(read_u64(input, mut pos)?) } else { .None }
+        let payload = decode_val_budget(input, mut pos, mut budget)?
+        let cas_rev = read_u64(input, mut pos)?
+        let cas_gen = read_u64(input, mut pos)?
+        ops.push(zdb_core.model.mutation.TxSubOp {
+            op: op,
+            path: move p,
+            record_generation: rgen,
+            payload: move payload,
+            cas_expected_revision: cas_rev,
+            cas_expected_generation: cas_gen,
+        })
+        oi = oi + 1u32
+    }
+
+    zdb_core.model.mutation.MutationEnvelope {
+        client_id: move cid,
+        mutation_id: move mid,
+        base_revision: base_rev,
+        op: .Tx,
+        path: zdb_core.model.path.Path.root(),
+        tx: .Some(zdb_core.model.mutation.TxPayload {
+            partition_id: move pid,
+            read_set: move read_set,
+            range_reads: move range_reads,
+            ops: move ops,
+        }),
+    }
+}
+
+pub fn append_json_string(mut out: Vec<u8>, s: str) {
+    out.push(0x22u8) // '"'
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        match c {
+            0x22u8 => out.push_str("\\\""),
+            0x5Cu8 => out.push_str("\\\\"),
+            0x0Au8 => out.push_str("\\n"),
+            0x0Du8 => out.push_str("\\r"),
+            0x09u8 => out.push_str("\\t"),
+            _ => {
+                if c < 0x20u8 {
+                    out.push_str("\\u")
+                    out.push_hex(c.to_u64(), 4, .Lower)
+                } else {
+                    out.push(c)
+                }
+            }
+        }
+        i = i + 1
+    }
+    out.push(0x22u8) // '"'
+}
+
+pub struct SuggestedIndex {
+    name: str,
+    collection_pattern: str,
+    kind: zdb_core.model.schema.IndexKind,
+    fields: Vec<zdb_core.model.schema.IndexField>,
+    vector_dims: u32 = 0u32,
+    vector_metric: zdb_core.model.schema.VectorMetric = .Cosine,
+    collection_group: bool = false,
+}
+
+pub fn SuggestedIndex.kind_str(si: SuggestedIndex) -> str {
+    match si.kind {
+        .Scalar => "scalar",
+        .Composite => "composite",
+        .ArrayContains => "array_contains",
+        .Fulltext => "fulltext",
+        .Vector => "vector",
+        .Geo => "geo",
+    }
+}
+
+pub fn format_suggested_index_json(si: SuggestedIndex) -> str {
+    let buf: Vec<u8> = Vec.new()
+    buf.push_str("{\"name\":")
+    append_json_string(mut buf, si.name)
+    buf.push_str(",\"collection_pattern\":")
+    append_json_string(mut buf, si.collection_pattern)
+    buf.push_str(",\"kind\":\"")
+    buf.push_str(si.kind_str())
+    buf.push_str("\",\"fields\":[")
+    let i: u64 = 0
+    for f in si.fields {
+        if i > 0 {
+            buf.push(0x2Cu8) // ','
+        }
+        let dir_str = if f.direction == .Asc { "asc" } else { "desc" }
+        buf.push_str("{\"name\":")
+        append_json_string(mut buf, f.name)
+        buf.push_str(",\"direction\":\"")
+        buf.push_str(dir_str)
+        buf.push_str("\"}")
+        i = i + 1
+    }
+    if si.kind == .Vector {
+        let m_str = match si.vector_metric {
+            .Cosine => "cosine",
+            .L2 => "l2",
+            .Dot => "dot",
+        }
+        buf.push_str("],\"dimensions\":")
+        buf.push_u64(si.vector_dims.to_u64())
+        buf.push_str(",\"metric\":\"")
+        buf.push_str(m_str)
+        buf.push(0x22u8)
+    } else {
+        buf.push(0x5Du8) // ']'
+    }
+    if si.collection_group {
+        buf.push_str(",\"collection_group\":true")
+    }
+    buf.push(0x7Du8) // '}'
+    try {
+        Vec.into_str(move buf)?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+test "format_suggested_index_json escapes strings and includes kind" {
+    let fields: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+    fields.push(zdb_core.model.schema.IndexField { name: "a\"b\\c", direction: .Desc })
+    let si = SuggestedIndex {
+        name: "idx_\"test\"",
+        collection_pattern: r#"/orgs/$orgId/posts/$postId"#,
+        kind: .Scalar,
+        fields: move fields,
+    }
+    let json = format_suggested_index_json(si)
+    let parsed = std.json.Value.parse(json)?
+    assert (parsed.get("name")?.as_str() ?? "") == "idx_\"test\""
+    assert (parsed.get("collection_pattern")?.as_str() ?? "") == r#"/orgs/$orgId/posts/$postId"#
+    assert (parsed.get("kind")?.as_str() ?? "") == "scalar"
+    let f0 = parsed.get("fields")?.at(0)?
+    assert (f0.get("name")?.as_str() ?? "") == "a\"b\\c"
+    assert (f0.get("direction")?.as_str() ?? "") == "desc"
+}
+
+test "decode_query_payload and decode_optional_subscribe_query_spec reject excessive filters and order_by" {
+    // 1. decode_query_payload with 100 filters -> InvalidEncoding
+    let buf1: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut buf1, "/orgs/acme/posts")
+    buf1.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf1, 100u32)
+    let r1: Result<DecodedQueryPayload, PayloadError> = try { decode_query_payload(buf1.view_of())? }
+    assert r1 is .Err(.InvalidEncoding)
+
+    // 2. decode_query_payload with 100 order_by -> InvalidEncoding
+    let buf2: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut buf2, "/orgs/acme/posts")
+    buf2.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf2, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf2, 100u32)
+    let r2: Result<DecodedQueryPayload, PayloadError> = try { decode_query_payload(buf2.view_of())? }
+    assert r2 is .Err(.InvalidEncoding)
+
+    // 3. decode_optional_subscribe_query_spec with 100 filters -> InvalidEncoding
+    let buf3: Vec<u8> = Vec.new()
+    buf3.push(1u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf3, 100u32)
+    let pos3: u64 = 0
+    let r3: Result<Option<DecodedSubscribeQuerySpec>, PayloadError> = try { decode_optional_subscribe_query_spec(buf3.view_of(), mut pos3)? }
+    assert r3 is .Err(.InvalidEncoding)
+
+    // 4. decode_optional_subscribe_query_spec with 100 order_by -> InvalidEncoding
+    let buf4: Vec<u8> = Vec.new()
+    buf4.push(1u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf4, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf4, 100u32)
+    let pos4: u64 = 0
+    let r4: Result<Option<DecodedSubscribeQuerySpec>, PayloadError> = try { decode_optional_subscribe_query_spec(buf4.view_of(), mut pos4)? }
+    assert r4 is .Err(.InvalidEncoding)
+
+    // 5. proj_count = 65 -> InvalidEncoding
+    let buf5: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut buf5, "/orgs/acme/posts")
+    buf5.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf5, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf5, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf5, (max_query_projections + 1).to_u32())
+    let r5: Result<DecodedQueryPayload, PayloadError> = try { decode_query_payload(buf5.view_of())? }
+    assert r5 is .Err(.InvalidEncoding)
+
+    // 6. oversized cumulative projection bytes (> 4096) -> InvalidEncoding
+    let buf6: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut buf6, "/orgs/acme/posts")
+    buf6.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf6, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf6, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf6, 2u32)
+    let big_field = Vec.filled(max_query_projection_bytes / 2 + 1, 0x61u8)
+    zdb_core.codec.wire_codec.write_bytes(mut buf6, big_field.view_of())
+    zdb_core.codec.wire_codec.write_bytes(mut buf6, big_field.view_of())
+    let r6: Result<DecodedQueryPayload, PayloadError> = try { decode_query_payload(buf6.view_of())? }
+    assert r6 is .Err(.InvalidEncoding)
+}
+
+test "security.wire_payloads: decode_query_payload and decode_optional_subscribe_query_spec cap fulltext query and field bytes" {
+    // 1. fulltext text > 4096 -> InvalidEncoding
+    let buf1: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut buf1, "/orgs/acme/posts")
+    buf1.push(0x80u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf1, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf1, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf1, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf1, 0u32)
+    zdb_core.codec.wire_codec.write_bytes(mut buf1, "body")
+    let oversized_text = Vec.filled(max_fulltext_query_bytes + 1, 0x61u8)
+    zdb_core.codec.wire_codec.write_bytes(mut buf1, oversized_text.view_of())
+    let r1: Result<DecodedQueryPayload, PayloadError> = try { decode_query_payload(buf1.view_of())? }
+    assert r1 is .Err(.InvalidEncoding)
+
+    // 2. fulltext field > 256 -> InvalidEncoding
+    let buf2: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut buf2, "/orgs/acme/posts")
+    buf2.push(0x80u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf2, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf2, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf2, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf2, 0u32)
+    let oversized_field = Vec.filled(max_fulltext_field_bytes + 1, 0x66u8)
+    zdb_core.codec.wire_codec.write_bytes(mut buf2, oversized_field.view_of())
+    zdb_core.codec.wire_codec.write_bytes(mut buf2, "hello")
+    let r2: Result<DecodedQueryPayload, PayloadError> = try { decode_query_payload(buf2.view_of())? }
+    assert r2 is .Err(.InvalidEncoding)
+
+    // 3. exact max_fulltext_query_bytes (4096) succeeds
+    let buf3: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut buf3, "/orgs/acme/posts")
+    buf3.push(0x80u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf3, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf3, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf3, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf3, 0u32)
+    zdb_core.codec.wire_codec.write_bytes(mut buf3, "")
+    let max_text = Vec.filled(max_fulltext_query_bytes, 0x61u8)
+    zdb_core.codec.wire_codec.write_bytes(mut buf3, max_text.view_of())
+    let dec = decode_query_payload(buf3.view_of())?
+    match dec.ast.fulltext {
+        .Some(ft) => assert ft.text.len() == max_fulltext_query_bytes,
+        .None => assert false,
+    }
+
+    // 4. subscribe query spec rejects oversized fulltext text
+    let buf4: Vec<u8> = Vec.new()
+    buf4.push(1u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf4, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf4, 0u32)
+    buf4.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf4, 0u32)
+    buf4.push(1u8)
+    zdb_core.codec.wire_codec.write_bytes(mut buf4, "body")
+    let oversized_sub = Vec.filled(max_fulltext_query_bytes + 1, 0x78u8)
+    zdb_core.codec.wire_codec.write_bytes(mut buf4, oversized_sub.view_of())
+    let pos4: u64 = 0
+    let r4: Result<Option<DecodedSubscribeQuerySpec>, PayloadError> = try { decode_optional_subscribe_query_spec(buf4.view_of(), mut pos4)? }
+    assert r4 is .Err(.InvalidEncoding)
+}
+
+test "security.wire_payloads: decode_query_payload vector trailing extension round-trip and NaN/dim bounds" {
+    // 1. Valid vector trailing extension decodes cleanly
+    let buf1: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut buf1, "/orgs/acme/docs")
+    buf1.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf1, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf1, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf1, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf1, 0u32)
+    buf1.push(0x01u8)
+    zdb_core.codec.wire_codec.write_bytes(mut buf1, "embedding")
+    buf1.push(zdb_core.model.schema.VectorMetric.Cosine.to_u8())
+    zdb_core.codec.wire_codec.write_u16_le(mut buf1, 64u16)
+    buf1.push(1u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf1, std.f32.to_bits(0.35f32))
+    zdb_core.codec.wire_codec.write_u32_le(mut buf1, 3u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf1, std.f32.to_bits(1.0f32))
+    zdb_core.codec.wire_codec.write_u32_le(mut buf1, std.f32.to_bits(-0.5f32))
+    zdb_core.codec.wire_codec.write_u32_le(mut buf1, std.f32.to_bits(0.25f32))
+
+    let dec = decode_query_payload(buf1.view_of())?
+    match dec.ast.vector {
+        .Some(vq) => {
+            assert vq.field == "embedding"
+            assert vq.metric == .Cosine
+            assert vq.ef_search == 64u16
+            let md = vq.max_distance ?? 0.0f32
+            assert std.f32.abs(md - 0.35f32) < 1e-6f32
+            assert vq.values.len() == 3
+            assert std.f32.abs(vq.values[1] - (-0.5f32)) < 1e-6f32
+        }
+        .None => assert false,
+    }
+
+    // 2. NaN in vector values -> InvalidEncoding
+    let buf2: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut buf2, "/orgs/acme/docs")
+    buf2.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf2, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf2, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf2, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf2, 0u32)
+    buf2.push(0x01u8)
+    zdb_core.codec.wire_codec.write_bytes(mut buf2, "embedding")
+    buf2.push(0u8)
+    zdb_core.codec.wire_codec.write_u16_le(mut buf2, 0u16)
+    buf2.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf2, 1u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf2, std.f32.to_bits(std.f32.NAN))
+    let r2: Result<DecodedQueryPayload, PayloadError> = try { decode_query_payload(buf2.view_of())? }
+    assert r2 is .Err(.InvalidEncoding)
+
+    // 3. Dimensions > 4096 -> InvalidEncoding
+    let buf3: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut buf3, "/orgs/acme/docs")
+    buf3.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf3, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf3, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf3, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf3, 0u32)
+    buf3.push(0x01u8)
+    zdb_core.codec.wire_codec.write_bytes(mut buf3, "embedding")
+    buf3.push(0u8)
+    zdb_core.codec.wire_codec.write_u16_le(mut buf3, 0u16)
+    buf3.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf3, 4097u32)
+    let r3: Result<DecodedQueryPayload, PayloadError> = try { decode_query_payload(buf3.view_of())? }
+    assert r3 is .Err(.InvalidEncoding)
+
+    // 4. Unknown/reserved ext_flags bits -> InvalidEncoding
+    let buf4: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut buf4, "/orgs/acme/docs")
+    buf4.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf4, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf4, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf4, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf4, 0u32)
+    buf4.push(0x20u8)
+    let r4: Result<DecodedQueryPayload, PayloadError> = try { decode_query_payload(buf4.view_of())? }
+    assert r4 is .Err(.InvalidEncoding)
+
+    // 5. Trailing unparsed bytes -> InvalidEncoding
+    let buf5: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut buf5, "/orgs/acme/docs")
+    buf5.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf5, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf5, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf5, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf5, 0u32)
+    buf5.push(0x00u8)
+    buf5.push(0xFFu8)
+    let r5: Result<DecodedQueryPayload, PayloadError> = try { decode_query_payload(buf5.view_of())? }
+    assert r5 is .Err(.InvalidEncoding)
+
+    // 6. Empty group_order_by field name -> InvalidEncoding
+    let buf6: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut buf6, "/orgs/acme/docs")
+    buf6.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf6, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf6, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf6, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf6, 0u32)
+    buf6.push(0x04u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf6, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf6, 1u32)
+    zdb_core.codec.wire_codec.write_bytes(mut buf6, "total")
+    buf6.push(AggOp.Count.to_u8())
+    buf6.push(0u8)
+    buf6.push(0u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut buf6, 1u32)
+    zdb_core.codec.wire_codec.write_bytes(mut buf6, "")
+    buf6.push(zdb_core.model.schema.SortDirection.Asc.to_u8())
+    let r6: Result<DecodedQueryPayload, PayloadError> = try { decode_query_payload(buf6.view_of())? }
+    assert r6 is .Err(.InvalidEncoding)
+}

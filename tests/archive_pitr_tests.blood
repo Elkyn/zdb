@@ -1,0 +1,738 @@
+namespace zdb_tests.archive_pitr_tests
+
+priv fn read_u64_be_bytes(b: [u8]) -> u64 {
+    if b.len() < 8u64 { return 0u64 }
+    (b[0u64].to_u64() << 56u64) |
+        (b[1u64].to_u64() << 48u64) |
+        (b[2u64].to_u64() << 40u64) |
+        (b[3u64].to_u64() << 32u64) |
+        (b[4u64].to_u64() << 24u64) |
+        (b[5u64].to_u64() << 16u64) |
+        (b[6u64].to_u64() << 8u64) |
+        b[7u64].to_u64()
+}
+
+priv fn make_kv_doc(key: str, val: i64) -> zdb_core.model.value.Value {
+    .Object([zdb_core.model.value.Field { key: key.clone(), value: .Int64(val) }].to_vec())
+}
+
+priv fn parse_u64_from_decimal_str(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch < 48u8 || ch > 57u8 { return .None }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+// ============================================================================
+// Test 1: LocalObjectStoreServer HTTP backup/restore increments database_epoch
+//         and triggers client FORCE_RESYNC
+// ============================================================================
+
+test "archive: LocalObjectStoreServer HTTP backup and restore increments database_epoch and triggers client FORCE_RESYNC" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_arch_t1_")?
+        defer { let _ = try { tmp.close()? } }
+        let base = tmp.path()
+        let store_dir = "${base}/objstore"
+        let live_dir = "${base}/live_data"
+        let restored_dir = "${base}/restored_data"
+        std.sys.Fs.make_dir_all(live_dir)?
+        std.sys.Fs.make_dir_all(restored_dir)?
+
+        let obj_srv = zdb_server.archive.local_object_store.LocalObjectStoreServer.start(store_dir, "127.0.0.1:0")?
+        let archive_ep = obj_srv.endpoint()
+        let obj_stop = obj_srv.stop_handle()
+        defer obj_stop.close()
+
+        let obj_ch = std.sync.Channel.new<zdb_server.archive.local_object_store.LocalObjectStoreServer>(1u64)
+        defer std.sync.Channel.close_drain(move obj_ch) { move s => s.close() }
+        match move obj_ch.try_send(move obj_srv) {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+        }
+
+        scope {
+            let t_obj = fork {
+                if try { obj_ch.recv()? } is .Ok(osrv) {
+                    let s = move osrv
+                    s.serve()
+                    s.close()
+                }
+            }
+            defer {
+                obj_stop.request_stop()
+                std.tasks.Task.join_ok(move t_obj)
+            }
+
+            // Path traversal rejection on LocalObjectStoreServer
+            let obj_client = zdb_server.archive.local_object_store.ObjectStoreClient.init_http(archive_ep, "zdb-bak")?
+            let bad_put: Result<(), zdb_server.archive.local_object_store.ObjectStoreError> = try {
+                obj_client.put_object("../escape", "bad")?
+                .Ok(())
+            } catch { e => .Err(e) }
+            assert bad_put is .Err(.InvalidPath)
+
+            // Start live server and write pre-backup data
+            let live_cfg = zdb_server.config.ServerConfig.parse_slice([
+                "--mode=single-node",
+                "--listen=127.0.0.1:0",
+                "--data-dir",
+                live_dir.clone(),
+                "--allow-anonymous-dev",
+            ], .None)?
+
+            let sub_cursor: Option<zdb_core.codec.wire_codec.Cursor> = .None
+            {
+                let live_px = zdb_core_posix.posix_io.PosixStorageIo.new(live_dir)
+                defer live_px.close()
+
+                provide { zdb_core_posix.posix_io.PosixStorageLayer(live_px.handle()), zdb_core_posix.real_clock.RealClock } {
+                    let live_rt = zdb_server.http_ws.ServerRuntime.init(
+                        live_cfg,
+                        zdb_server.logger.Logger.default(),
+                        zdb_server.metrics.MetricsRegistry.new(),
+                    )?
+                    defer live_rt.close()
+
+                    let pre_doc = make_kv_doc("v", 1i64)
+                    let _m1 = live_rt.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "c1",
+                        mutation_id: "pre-1",
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+                        payload: pre_doc.clone(),
+                    }, .None)?
+
+                    // Client subscribes before backup and captures cursor (epoch=1, rev=1)
+                    let prh_live = live_rt.prh_state.share()
+                    provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh_live) } {
+                        let out = std.sync.Shared.with_mutex(live_rt.realtime) { mut eng =>
+                            eng.register_connection(1u64, "default")
+                            eng.subscribe_class_a(
+                                1u64,
+                                zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+                                .DirectCollection,
+                                .None,
+                                .None,
+                            )?
+                        }
+                        match move out {
+                            .Ok(ack) => {
+                                assert ack.cursor.database_epoch == 1u64
+                                sub_cursor = .Some(ack.cursor)
+                            }
+                            .Resync(_) => { assert false }
+                        }
+                    }
+                    std.sync.Shared.with_mutex(live_rt.realtime) { mut eng =>
+                        eng.unsubscribe_connection(1u64)
+                    }
+
+                    // Backup to LocalObjectStoreServer over HTTP
+                    let bsum = zdb_server.archive.backup_restore.BackupManager.backup_to_store(
+                        live_rt.lsm,
+                        obj_client,
+                        "snap-1",
+                    )?
+                    assert bsum.database_epoch == 1u64
+
+                    // Write post-backup record (rev=2) on live DB that will be rolled back by restore
+                    let _m2 = live_rt.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "c1",
+                        mutation_id: "post-1",
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p_after")?,
+                        payload: move pre_doc,
+                    }, .None)?
+
+                    // Restore into restored_dir -> database_epoch increments 1 -> 2
+                    let rsum = zdb_server.archive.backup_restore.BackupManager.restore_from_store(
+                        obj_client,
+                        "snap-1",
+                        restored_dir,
+                    )?
+                    assert rsum.previous_epoch == 1u64
+                    assert rsum.new_epoch == 2u64
+                }
+            }
+
+            let rest_cfg = zdb_server.config.ServerConfig.parse_slice([
+                "--mode=single-node",
+                "--listen=127.0.0.1:0",
+                "--data-dir",
+                restored_dir.clone(),
+                "--allow-anonymous-dev",
+            ], .None)?
+
+            let rest_px = zdb_core_posix.posix_io.PosixStorageIo.new(restored_dir)
+            defer rest_px.close()
+
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(rest_px.handle()), zdb_core_posix.real_clock.RealClock } {
+                let rest_rt = zdb_server.http_ws.ServerRuntime.init(
+                    rest_cfg,
+                    zdb_server.logger.Logger.default(),
+                    zdb_server.metrics.MetricsRegistry.new(),
+                )?
+                defer rest_rt.close()
+
+                assert rest_rt.partition_engine.database_epoch() == 2u64
+                let meta_key = zdb_core.codec.storage_codec.encode_meta_key("orgs", "database_epoch")
+                let meta_raw_opt = rest_rt.lsm.get(meta_key.view_of(), .None)?
+                assert meta_raw_opt is .Some(_)
+                if meta_raw_opt is .Some(raw) {
+                    assert raw.len() == 8u64
+                    assert read_u64_be_bytes(raw.view_of()) == 2u64
+                }
+
+                // Pre-backup data intact, post-backup write absent
+                let got_p1 = rest_rt.partition_engine.get(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/v")?, .None, .None)?
+                match got_p1 {
+                    .Some(env) => match env.payload {
+                        .Int64(v) => assert v == 1i64,
+                        _ => assert false,
+                    }
+                    .None => assert false,
+                }
+                let got_after = rest_rt.partition_engine.get(zdb_core.model.path.Path.parse("/orgs/acme/posts/p_after")?, .None, .None)?
+                assert got_after is .None
+
+                // Client resuming with pre-restore Cursor(epoch=1) receives FORCE_RESYNC (epoch_changed)
+                let prh_rest = rest_rt.prh_state.share()
+                provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh_rest) } {
+                    let resync_out = std.sync.Shared.with_mutex(rest_rt.realtime) { mut eng =>
+                        eng.register_connection(1u64, "default")
+                        eng.subscribe_class_a(
+                            1u64,
+                            zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+                            .DirectCollection,
+                            .None,
+                            sub_cursor,
+                        )?
+                    }
+                    match move resync_out {
+                        .Resync(sig) => {
+                            assert sig.code == .ForceResync
+                            assert sig.reason == .EpochChanged
+                        }
+                        .Ok(_) => { assert false }
+                    }
+                }
+                std.sync.Shared.with_mutex(rest_rt.realtime) { mut eng =>
+                    eng.unsubscribe_connection(1u64)
+                }
+
+                // Client SyncPullReq over HttpWsServer with old epoch=1 receives ErrorResp(force_resync)
+                let rest_srv = zdb_server.http_ws.HttpWsServer.start(rest_rt.share())?
+                let rest_port = rest_srv.listen_port
+                let rest_stop = rest_srv.stop_handle()
+                defer rest_stop.close()
+
+                let srv_ch = std.sync.Channel.new<zdb_server.http_ws.HttpWsServer>(1u64)
+                defer std.sync.Channel.close_drain(move srv_ch) { move s => s.close() }
+                match move srv_ch.try_send(move rest_srv) {
+                    .Ok(()) => {}
+                    .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+                }
+
+                scope {
+                    let t_rest = fork {
+                        if try { srv_ch.recv()? } is .Ok(rs) {
+                            zdb_server.http_ws.HttpWsServer.serve(move rs)
+                        }
+                    }
+                    defer {
+                        rest_stop.request_stop()
+                        std.tasks.Task.join_ok(move t_rest)
+                    }
+
+                    let addr = std.sys.SocketAddr.localhost(rest_port)
+                    let rx = std.bytes.Bytes.new()
+                    let ws = zdb_tests.support.http_helpers.connect_and_upgrade_ws(addr, "/ws", mut rx)?
+                    defer std.sys.Net.close_quiet(move ws)
+
+                    let sp_payload: Vec<u8> = Vec.new()
+                    zdb_core.codec.wire_codec.write_bytes(mut sp_payload, "acme")
+                    zdb_core.codec.wire_codec.write_u64_le(mut sp_payload, 1u64)
+                    sp_payload.push(1u8) // has_epoch = true
+                    zdb_core.codec.wire_codec.write_u64_le(mut sp_payload, 1u64) // stale epoch = 1
+                    let sp_frame = zdb_core.codec.wire_codec.encode_frame(.SyncPullReq, 0u16, 55u32, sp_payload.view_of())
+                    zdb_tests.support.http_helpers.send_masked_ws_binary(ws, sp_frame.view_of())?
+
+                    let sp_resp = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx, ws)?
+                    let sp_hdr = zdb_core.codec.wire_codec.FrameHeader.decode(sp_resp.view_of())?
+                    assert sp_hdr.msg_type == .ErrorResp
+                    let epos = zdb_core.codec.wire_codec.header_size
+                    let er = zdb_core.codec.wire_codec.decode_error_resp(sp_resp.view_of(), mut epos)?
+                    assert er.code == .ForceResync
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 2: POST /admin/backup streams from pinned checkpoint with source_node_id
+//         and lineage_id without blocking traffic
+// ============================================================================
+
+test "archive: POST /admin/backup streams from pinned checkpoint with source_node_id and lineage_id without blocking traffic" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_arch_t2_")?
+        defer { let _ = try { tmp.close()? } }
+        let data_path = "${tmp.path()}/w5_backup"
+        std.sys.Fs.make_dir_all(data_path)?
+
+        let cfg = zdb_server.config.ServerConfig.parse_slice([
+            "--mode=single-node",
+            "--listen=127.0.0.1:0",
+            "--data-dir",
+            data_path.clone(),
+            "--node-id=prod-node-7",
+            "--dev",
+        ], .None)?
+
+        let px = zdb_core_posix.posix_io.PosixStorageIo.new(data_path)
+        defer px.close()
+
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(px.handle()), zdb_core_posix.real_clock.RealClock } {
+            let rt = zdb_server.http_ws.ServerRuntime.init(
+                cfg,
+                zdb_server.logger.Logger.default(),
+                zdb_server.metrics.MetricsRegistry.new(),
+            )?
+            defer rt.close()
+
+            let srv = zdb_server.http_ws.HttpWsServer.start(rt.share())?
+            let port = srv.listen_port
+            let stop_h = srv.stop_handle()
+            defer stop_h.close()
+
+            let srv_ch = std.sync.Channel.new<zdb_server.http_ws.HttpWsServer>(1u64)
+            defer std.sync.Channel.close_drain(move srv_ch) { move s => s.close() }
+            match move srv_ch.try_send(move srv) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+            }
+
+            scope {
+                let t_srv = fork {
+                    if try { srv_ch.recv()? } is .Ok(s) {
+                        zdb_server.http_ws.HttpWsServer.serve(move s)
+                    }
+                }
+                defer {
+                    stop_h.request_stop()
+                    std.tasks.Task.join_ok(move t_srv)
+                }
+
+                let addr = std.sys.SocketAddr.localhost(port)
+                let host = "127.0.0.1:${port}"
+
+                // Seed initial documents so SSTables exist
+                let i: u64 = 0u64
+                while i < 25u64 {
+                    let body = "{\"path\":\"/docs/d${i}\",\"op\":\"set\",\"payload\":{\"idx\":${i},\"text\":\"streamed checkpoint payload ${i}\"}}"
+                    let r = zdb_tests.support.http_helpers.send_http_json_with_host(addr, "POST", "/admin/mutate", host, "", body)?
+                    assert r.status == 200u16
+                    i = i + 1u64
+                }
+
+                let stop_traffic = std.sync.Shared.new_atomic(false)
+                let traffic_ok = std.sync.Shared.new_atomic(0u64)
+                let traffic_err = std.sync.Shared.new_atomic(0u64)
+                defer std.sync.Shared.release_atomic(move stop_traffic)
+                defer std.sync.Shared.release_atomic(move traffic_ok)
+                defer std.sync.Shared.release_atomic(move traffic_err)
+
+                let backup_id_res: str = ""
+                {
+                    let tch = std.sync.Channel.new<(
+                        std.sync.Shared<std.sync.Atomic<bool>>,
+                        std.sync.Shared<std.sync.Atomic<u64>>,
+                        std.sync.Shared<std.sync.Atomic<u64>>,
+                    )>(1u64)
+                    defer std.sync.Channel.close_drain(move tch) { move tr =>
+                        let (sa, oa, ea) = move tr
+                        std.sync.Shared.release_atomic(move sa)
+                        std.sync.Shared.release_atomic(move oa)
+                        std.sync.Shared.release_atomic(move ea)
+                    }
+                    match move tch.try_send((stop_traffic.share(), traffic_ok.share(), traffic_err.share())) {
+                        .Ok(()) => {},
+                        .Err(.Full { item }) | .Err(.Closed { item }) => {
+                            let (sa, oa, ea) = move item
+                            std.sync.Shared.release_atomic(move sa)
+                            std.sync.Shared.release_atomic(move oa)
+                            std.sync.Shared.release_atomic(move ea)
+                        }
+                    }
+                    let host_w = host.clone()
+
+                    scope {
+                        let t_traffic = fork {
+                            if try { tch.recv()? } is .Ok(tr) {
+                                let (stop_w, ok_w, err_w) = move tr
+                                defer std.sync.Shared.release_atomic(move stop_w)
+                                defer std.sync.Shared.release_atomic(move ok_w)
+                                defer std.sync.Shared.release_atomic(move err_w)
+
+                                let iter: u64 = 0u64
+                                while iter < 40u64 {
+                                    let should_stop = std.sync.Shared.with(stop_w) { a => a.load(.Acquire) }
+                                    if should_stop { break }
+                                    let body = "{\"path\":\"/docs/conc_${iter}\",\"op\":\"set\",\"payload\":{\"iter\":${iter}}}"
+                                    let r_res: Result<zdb_tests.support.http_helpers.HttpResp, zdb_tests.support.http_helpers.HelperError> = try {
+                                        .Ok(zdb_tests.support.http_helpers.send_http_json_with_host(addr, "POST", "/admin/mutate", host_w, "", body)?)
+                                    } catch {
+                                        _ => .Err(.UnexpectedEof)
+                                    }
+                                    match r_res {
+                                        .Ok(r) => {
+                                            if r.status == 200u16 {
+                                                std.sync.Shared.with(ok_w) { a => a.fetch_add(1u64, .Relaxed) }
+                                            } else {
+                                                std.sync.Shared.with(err_w) { a => a.fetch_add(1u64, .Relaxed) }
+                                            }
+                                        }
+                                        .Err(_) => {
+                                            std.sync.Shared.with(err_w) { a => a.fetch_add(1u64, .Relaxed) }
+                                        }
+                                    }
+                                    iter = iter + 1u64
+                                }
+                            }
+                        }
+                        defer {
+                            std.sync.Shared.with(stop_traffic) { a => a.store(true, .Release) }
+                            std.tasks.Task.join_ok(move t_traffic)
+                        }
+
+                        let wait_i: u64 = 0u64
+                        while (std.sync.Shared.with(traffic_ok) { a => a.load(.Acquire) }) < 1u64 && wait_i < 200u64 {
+                            std.tasks.sleep(std.time.millis(5))?
+                            wait_i = wait_i + 1u64
+                        }
+                        let bres = zdb_tests.support.http_helpers.send_http_json_with_host(addr, "POST", "/admin/backup", host, "", "{}")?
+
+                        assert bres.status == 200u16
+                        let parsed = std.json.Value.parse(bres.body_str())?
+                        let bid_opt: Option<str> = match parsed.get_view("backup_id") {
+                            .Some(v) => v.as_str(),
+                            .None => .None,
+                        }
+                        backup_id_res = match bid_opt {
+                            .Some(s) => s.clone(),
+                            .None => { assert false; "" }
+                        }
+                    }
+                }
+
+                let errs = std.sync.Shared.with(traffic_err) { a => a.load(.Acquire) }
+                let oks = std.sync.Shared.with(traffic_ok) { a => a.load(.Acquire) }
+                assert errs == 0u64
+                assert oks > 0u64
+                assert backup_id_res.len() > 0u64
+
+                let meta_json_path = "${data_path}/archive/zdb-backups/backups/${backup_id_res}/backup_meta.json"
+                let meta_bytes = std.sys.Fs.read(meta_json_path)?
+                let meta_str = std.text.from_utf8_lossy(meta_bytes.view_of())
+                let meta_parsed = std.json.Value.parse(meta_str)?
+                let src_id = match meta_parsed.get_view("source_node_id") {
+                    .Some(v) => v.as_str() ?? { assert false; "" },
+                    .None => { assert false; "" }
+                }
+                let lin_id = match meta_parsed.get_view("lineage_id") {
+                    .Some(v) => v.as_str() ?? { assert false; "" },
+                    .None => { assert false; "" }
+                }
+                assert src_id == "prod-node-7"
+                assert lin_id.len() > 0u64
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 3: explicit invalid archive_endpoint fails closed at ServerRuntime.init
+// ============================================================================
+
+test "archive: explicit invalid archive_endpoint fails closed at ServerRuntime.create rather than silently disabling PITR" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_arch_t3_")?
+        defer { let _ = try { tmp.close()? } }
+        let base = tmp.path()
+        let data_path1 = "${base}/w5_bad_arch1"
+        let data_path2 = "${base}/w5_bad_arch2"
+        std.sys.Fs.make_dir_all(data_path1)?
+        std.sys.Fs.make_dir_all(data_path2)?
+
+        // 5a. Unsupported scheme (ftp://) fails closed
+        {
+            let cfg = zdb_server.config.ServerConfig.parse_slice([
+                "--mode=single-node",
+                "--listen=127.0.0.1:0",
+                "--data-dir",
+                data_path1.clone(),
+                "--archive-endpoint=ftp://invalid.archive.example/bucket",
+                "--dev",
+            ], .None)?
+            let px = zdb_core_posix.posix_io.PosixStorageIo.new(data_path1)
+            defer px.close()
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(px.handle()), zdb_core_posix.real_clock.RealClock } {
+                let res: Result<zdb_server.http_ws.ServerRuntime, zdb_server.http_ws.HttpWsError> = try {
+                    .Ok(zdb_server.http_ws.ServerRuntime.init(
+                        cfg,
+                        zdb_server.logger.Logger.default(),
+                        zdb_server.metrics.MetricsRegistry.new(),
+                    )?)
+                } catch { e => .Err(e) }
+                match move res {
+                    .Ok(rt) => {
+                        rt.close()
+                        assert false
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+
+        // 5b. Malformed HTTP endpoint (bad port) fails closed
+        {
+            let cfg = zdb_server.config.ServerConfig.parse_slice([
+                "--mode=single-node",
+                "--listen=127.0.0.1:0",
+                "--data-dir",
+                data_path2.clone(),
+                "--archive-endpoint=http://127.0.0.1:notaport",
+                "--dev",
+            ], .None)?
+            let px = zdb_core_posix.posix_io.PosixStorageIo.new(data_path2)
+            defer px.close()
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(px.handle()), zdb_core_posix.real_clock.RealClock } {
+                let res: Result<zdb_server.http_ws.ServerRuntime, zdb_server.http_ws.HttpWsError> = try {
+                    .Ok(zdb_server.http_ws.ServerRuntime.init(
+                        cfg,
+                        zdb_server.logger.Logger.default(),
+                        zdb_server.metrics.MetricsRegistry.new(),
+                    )?)
+                } catch { e => .Err(e) }
+                match move res {
+                    .Ok(rt) => {
+                        rt.close()
+                        assert false
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 4: backup includes .log WALs and post-restore synced writes survive
+//         reopen when wal_min_segment > 1
+// ============================================================================
+
+test "archive: backup includes .log WALs and post-restore synced writes survive reopen when wal_min_segment > 1" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_arch_t4_")?
+        defer { let _ = try { tmp.close()? } }
+        let base = tmp.path()
+        let src_path = "${base}/bak_src"
+        let arch_path = "${base}/bak_arch"
+        let dst_path = "${base}/bak_dst"
+        std.sys.Fs.make_dir_all(src_path)?
+
+        let small_cfg = zdb_core.storage.lsm.LsmConfig {
+            max_memtable_bytes: 256u64,
+            wal_segment_bytes: 256u64,
+        }
+
+        let wal_min_seg: u64 = 0u64
+        {
+            let src_px = zdb_core_posix.posix_io.PosixStorageIo.new(src_path)
+            defer src_px.close()
+
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(src_px.handle()), zdb_core_posix.real_clock.RealClock } {
+                let lsm = zdb_core.storage.lsm.LsmEngine.open(".", small_cfg)?
+                defer lsm.close()
+
+                let i: u64 = 0u64
+                while i < 12u64 {
+                    let k = "\x01p1\x00\x00/k/${i}\x00\x00"
+                    let v = "payload-value-to-trigger-wal-rotation-and-flush-segments"
+                    let k_b: [u8] = k
+                    let v_b: [u8] = v
+                    let _seq = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put(k_b, v_b)], [], true)?
+                    i = i + 1u64
+                }
+
+                let cp = lsm.create_checkpoint()?
+                wal_min_seg = cp.wal_min_segment
+                cp.close()
+                assert wal_min_seg > 1u64
+
+                let obj = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_path, "test-bak")
+                let bsum = zdb_server.archive.backup_restore.BackupManager.backup_to_store(lsm, obj, "snap-wal-min")?
+                assert bsum.wal_count >= 1u64
+            }
+        }
+
+        // Restore into fresh directory
+        {
+            let tmp_px = zdb_core_posix.posix_io.PosixStorageIo.new(dst_path)
+            defer tmp_px.close()
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(tmp_px.handle()), zdb_core_posix.real_clock.RealClock } {
+                let obj = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_path, "test-bak")
+                let rsum = zdb_server.archive.backup_restore.BackupManager.restore_from_store(obj, "snap-wal-min", dst_path)?
+                assert rsum.wal_count >= 1u64
+            }
+        }
+
+        // Verify restored WAL segment IDs >= wal_min_segment and write post-restore synced key without flushing
+        {
+            let dst_px = zdb_core_posix.posix_io.PosixStorageIo.new(dst_path)
+            defer dst_px.close()
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(dst_px.handle()), zdb_core_posix.real_clock.RealClock } {
+                let lsm = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {})?
+                defer lsm.close()
+
+                let cp_rest = lsm.create_checkpoint()?
+                let min_rest = cp_rest.wal_min_segment
+                cp_rest.close()
+                assert min_rest >= wal_min_seg
+
+                // Confirm WAL files on disk reach >= min_rest
+                let max_wal_id: u64 = 0u64
+                if try { std.sys.Fs.list("${dst_path}/wal")? } is .Ok(entries) {
+                    for ent in entries {
+                        let name = ent.name
+                        if name.starts_with("wal_") && name.ends_with(".log") && name.len() > 8u64 {
+                            let num_str = name[4u64..(name.len() - 4u64)]
+                            if parse_u64_from_decimal_str(num_str) is .Some(n) {
+                                if n > max_wal_id { max_wal_id = n }
+                            }
+                        }
+                    }
+                }
+                assert max_wal_id >= min_rest
+
+                let k_post: [u8] = "\x01p1\x00\x00/k/post_restore\x00\x00"
+                let v_post: [u8] = "MUST-SURVIVE"
+                let _seq2 = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put(k_post, v_post)], [], true)?
+            }
+        }
+
+        // Reopen and verify post-restore synced write survived!
+        {
+            let dst_px2 = zdb_core_posix.posix_io.PosixStorageIo.new(dst_path)
+            defer dst_px2.close()
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(dst_px2.handle()), zdb_core_posix.real_clock.RealClock } {
+                let lsm2 = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {})?
+                defer lsm2.close()
+                let k_post: [u8] = "\x01p1\x00\x00/k/post_restore\x00\x00"
+                let got_opt = lsm2.get(k_post, .None)?
+                assert got_opt is .Some(_)
+                if got_opt is .Some(got) {
+                    let s = std.text.from_utf8_lossy(got.view_of())
+                    assert s == "MUST-SURVIVE"
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 5: restore CLI --archive-signing-key-file verifies HMAC-signed backup
+//         and rejects wrong key file
+// ============================================================================
+
+test "restore CLI: --archive-signing-key-file verifies HMAC-signed backup and rejects wrong key file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_arch_t5_")?
+        defer { let _ = try { tmp.close()? } }
+        let base = "${tmp.path()}/cli_keyfile"
+        let src_path = "${base}/src"
+        let arch_path = "${base}/arch"
+        let dst_ok = "${base}/dst_ok"
+        let dst_bad = "${base}/dst_bad"
+        let good_key_path = "${base}/good.key"
+        let bad_key_path = "${base}/bad.key"
+
+        std.sys.Fs.make_dir_all(src_path)?
+
+        let hmac_secret = "restore-cli-hmac-signing-key-0123456789abcdef"
+        std.sys.Fs.write_atomic(good_key_path, "${hmac_secret}\r\n")?
+        std.sys.Fs.write_atomic(bad_key_path, "wrong-hmac-key-0123456789abcdef\n")?
+
+        // Create source DB and take an HMAC-signed backup
+        {
+            let src_px = zdb_core_posix.posix_io.PosixStorageIo.new(src_path)
+            defer src_px.close()
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(src_px.handle()), zdb_core_posix.real_clock.RealClock } {
+                let lsm = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {})?
+                defer lsm.close()
+                let k_s: [u8] = "\x01p1\x00\x00/k/signed\x00\x00"
+                let v_s: [u8] = "VERIFIED-BY-KEYFILE"
+                let _seq = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put(k_s, v_s)], [], true)?
+
+                let obj = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_path, "zdb-backups")
+                obj.set_signing_key(hmac_secret)
+                let _bsum = zdb_server.archive.backup_restore.BackupManager.backup_to_store(lsm, obj, "snap-signed-keyfile")?
+            }
+        }
+
+        // 1. Wrong signing key file MUST fail closed with InvalidBackupSignature
+        {
+            let px_bad = zdb_core_posix.posix_io.PosixStorageIo.new(dst_bad)
+            defer px_bad.close()
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(px_bad.handle()), zdb_core_posix.real_clock.RealClock } {
+                let r_bad: Result<i32, zdb_server.restore_cli.RestoreCliError> = try {
+                    .Ok(zdb_server.restore_cli.run_restore_subcommand([
+                        "snap-signed-keyfile",
+                        "--data-dir",
+                        dst_bad.clone(),
+                        "--archive-endpoint",
+                        arch_path.clone(),
+                        "--archive-signing-key-file",
+                        bad_key_path.clone(),
+                    ])?)
+                } catch { e => .Err(e) }
+                assert r_bad is .Err(.BackupFailed(.InvalidBackupSignature))
+            }
+        }
+
+        // 2. Valid --archive-signing-key-file succeeds and restores the verified database
+        {
+            let px_ok = zdb_core_posix.posix_io.PosixStorageIo.new(dst_ok)
+            defer px_ok.close()
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(px_ok.handle()), zdb_core_posix.real_clock.RealClock } {
+                let code = zdb_server.restore_cli.run_restore_subcommand([
+                    "snap-signed-keyfile",
+                    "--data-dir",
+                    dst_ok.clone(),
+                    "--archive-endpoint",
+                    arch_path.clone(),
+                    "--archive-signing-key-file",
+                    good_key_path.clone(),
+                ])?
+                assert code == 0i32
+
+                let lsm_restored = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {})?
+                defer lsm_restored.close()
+                let k_s: [u8] = "\x01p1\x00\x00/k/signed\x00\x00"
+                let got_opt = lsm_restored.get(k_s, .None)?
+                assert got_opt is .Some(_)
+                if got_opt is .Some(got) {
+                    assert std.text.from_utf8_lossy(got.view_of()) == "VERIFIED-BY-KEYFILE"
+                }
+            }
+        }
+    }
+}

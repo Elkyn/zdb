@@ -1,0 +1,1769 @@
+namespace zdb_core.storage.compaction
+
+@derive(Copy, Eq, Show)
+pub enum CompactionError {
+    Io(zdb_core.io.storage_io.StorageError),
+    Sstable(zdb_core.storage.sstable.SstableError),
+    Manifest(zdb_core.storage.manifest.ManifestError),
+    CorruptSstable,
+}
+
+priv fn wrap_io(e: zdb_core.io.storage_io.StorageError) -> CompactionError {
+    CompactionError.Io(e)
+}
+
+priv fn wrap_sst(e: zdb_core.storage.sstable.SstableError) -> CompactionError {
+    match e {
+        .Io(ioe) => CompactionError.Io(ioe),
+        _ => CompactionError.Sstable(e),
+    }
+}
+
+priv fn wrap_man(e: zdb_core.storage.manifest.ManifestError) -> CompactionError {
+    match e {
+        .Io(ioe) => CompactionError.Io(ioe),
+        _ => CompactionError.Manifest(e),
+    }
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    if src.len() > 0 {
+        out.push_bytes(src)
+    }
+    out
+}
+
+/// Linear-safe dense SSTable reader table indexed by `sst_id`.
+pub linear struct SstReaderTable {
+    priv ids: Vec<u64>,
+    priv readers: Vec<zdb_core.storage.sstable.SstableReader>,
+}
+
+pub fn SstReaderTable.new() -> SstReaderTable {
+    SstReaderTable {
+        ids: Vec.new(),
+        readers: Vec.new_linear(),
+    }
+}
+
+pub fn SstReaderTable.len(t: SstReaderTable) -> u64 {
+    t.ids.len()
+}
+
+pub fn SstReaderTable.get_retained(
+    t: SstReaderTable,
+    sst_id: u64,
+) -> Option<zdb_core.storage.sstable.SstableReader> {
+    let i: u64 = 0
+    while i < t.ids.len() {
+        if t.ids[i] == sst_id {
+            return .Some(t.readers[i].retain())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn SstReaderTable.with_reader<R: ?Discard>(
+    t: SstReaderTable,
+    sst_id: u64,
+    f: (zdb_core.storage.sstable.SstableReader) -> R from { f },
+) -> Option<R> {
+    let i: u64 = 0
+    while i < t.ids.len() {
+        if t.ids[i] == sst_id {
+            return .Some(f(t.readers[i]))
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn SstReaderTable.replace(
+    mut t: SstReaderTable,
+    sst_id: u64,
+    move reader: zdb_core.storage.sstable.SstableReader,
+) -> Option<zdb_core.storage.sstable.SstableReader> {
+    let removed = t.remove(sst_id)
+    t.ids.push(sst_id)
+    std.Vec.push_linear(mut t.readers, move reader)
+    removed
+}
+
+pub fn SstReaderTable.insert(
+    mut t: SstReaderTable,
+    sst_id: u64,
+    move reader: zdb_core.storage.sstable.SstableReader,
+) needs { zdb_core.io.storage_io.StorageIo } {
+    let removed = t.replace(sst_id, move reader)
+    if move removed is .Some(old) {
+        old.release()
+    }
+}
+
+pub fn SstReaderTable.remove(
+    mut t: SstReaderTable,
+    sst_id: u64,
+) -> Option<zdb_core.storage.sstable.SstableReader> {
+    let i: u64 = 0
+    while i < t.ids.len() {
+        if t.ids[i] == sst_id {
+            let last = t.ids.len() - 1
+            if i != last {
+                t.ids[i] = t.ids[last]
+                std.Vec.swap(mut t.readers, i, last)
+            }
+            let _popped = t.ids.pop() ?? 0u64
+            let popped: Option<zdb_core.storage.sstable.SstableReader> = try { t.readers.pop_linear()? }
+            return popped
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn SstReaderTable.close(move t: SstReaderTable) needs { zdb_core.io.storage_io.StorageIo } {
+    let SstReaderTable { ids: _, readers } = move t
+    std.Vec.drain_with(move readers) { move r =>
+        r.close()
+    }
+}
+
+priv const default_l1_max_bytes: u64 = 16 * 1024 * 1024
+priv const default_target_file_bytes: u64 = 4 * 1024 * 1024
+priv const default_pending_compaction_limit: u64 = 64 * 1024 * 1024
+
+@derive(Eq, Show)
+pub struct CompactionConfig {
+    l0_compaction_trigger: u64 = 4u64,
+    l0_stall_count: u64 = 12u64,
+    l1_max_bytes: u64 = default_l1_max_bytes,
+    level_size_multiplier: u64 = 10u64,
+    sstable_target_file_bytes: u64 = default_target_file_bytes,
+    sstable_block_bytes: u64 = zdb_core.storage.sstable.default_block_bytes,
+    bloom_bits_per_key: u8 = zdb_core.storage.bloom.default_bits_per_key,
+    pending_compaction_bytes_limit: u64 = default_pending_compaction_limit,
+    compaction_bytes_per_sec: u64 = 0u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CompactionStepStatus {
+    Idle,
+    Compacted,
+    Throttled,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CompactionStepOutcome {
+    status: CompactionStepStatus,
+    bytes_read: u64 = 0u64,
+    bytes_written: u64 = 0u64,
+    input_files: u64 = 0u64,
+    output_files: u64 = 0u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CompactionThrottler {
+    last_ns: Option<i64> = .None,
+    budget_bytes: i64 = 0i64,
+}
+
+pub fn CompactionThrottler.new() -> CompactionThrottler {
+    CompactionThrottler {}
+}
+
+pub fn CompactionThrottler.allow_step(
+    mut t: CompactionThrottler,
+    bytes_per_sec: u64,
+    target_file_bytes: u64,
+) -> bool needs { zdb_core.io.clock.Clock } {
+    if bytes_per_sec == 0u64 {
+        return true
+    }
+    let now = zdb_core.io.clock.Clock.now_ns()
+    if t.last_ns is .Some(prev) {
+        let el_u64: u64 = if now > prev { (now - prev).to_u64() } else { 0u64 }
+        let sec = el_u64 / 1_000_000_000u64
+        let rem = el_u64 % 1_000_000_000u64
+        let sec_bytes: u64 = if bytes_per_sec > 0 && sec > 0xFFFFFFFFFFFFFFFFu64 / bytes_per_sec {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            sec * bytes_per_sec
+        }
+        let rem_bytes: u64 = if bytes_per_sec <= 0xFFFFFFFFFFFFFFFFu64 / 1_000_000_000u64 {
+            (rem * bytes_per_sec) / 1_000_000_000u64
+        } else {
+            (rem / 1_000_000u64) * (bytes_per_sec / 1_000u64)
+        }
+        let added_u64: u64 = if rem_bytes > 0xFFFFFFFFFFFFFFFFu64 - sec_bytes {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            sec_bytes + rem_bytes
+        }
+        let added: i64 = if added_u64 > 0x7FFFFFFFFFFFFFFFu64 {
+            0x7FFFFFFFFFFFFFFFi64
+        } else {
+            added_u64.to_i64()
+        }
+        let burst_u64 = std.num.max(bytes_per_sec, target_file_bytes)
+        let max_burst: i64 = if burst_u64 > 0x7FFFFFFFFFFFFFFFu64 {
+            0x7FFFFFFFFFFFFFFFi64
+        } else {
+            burst_u64.to_i64()
+        }
+        let sum = saturating_add_i64(t.budget_bytes, added)
+        t.budget_bytes = if sum < max_burst { sum } else { max_burst }
+    } else {
+        let burst_u64 = std.num.max(bytes_per_sec, target_file_bytes)
+        t.budget_bytes = if burst_u64 > 0x7FFFFFFFFFFFFFFFu64 {
+            0x7FFFFFFFFFFFFFFFi64
+        } else {
+            burst_u64.to_i64()
+        }
+    }
+    t.last_ns = .Some(now)
+    t.budget_bytes > 0i64
+}
+
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0 && a > 0x7FFFFFFFFFFFFFFFi64 - b {
+        0x7FFFFFFFFFFFFFFFi64
+    } else {
+        a + b
+    }
+}
+
+pub fn CompactionThrottler.record_bytes(mut t: CompactionThrottler, bytes_written: u64) {
+    let sub: i64 = if bytes_written > 0x7FFFFFFFFFFFFFFFu64 {
+        0x7FFFFFFFFFFFFFFFi64
+    } else {
+        bytes_written.to_i64()
+    }
+    if t.budget_bytes - sub < -0x7FFFFFFFFFFFFFFFi64 {
+        t.budget_bytes = 0i64
+    } else if t.budget_bytes > sub {
+        t.budget_bytes = t.budget_bytes - sub
+    } else {
+        t.budget_bytes = 0i64
+    }
+}
+
+pub fn estimate_pending_compaction_bytes(
+    manifest: zdb_core.storage.manifest.Manifest,
+    config: CompactionConfig,
+) -> u64 {
+    let pending: u64 = 0u64
+    if manifest.levels[0].len() >= config.l0_compaction_trigger {
+        pending = pending + manifest.total_bytes_at_level(0u64)
+    }
+    let target = config.l1_max_bytes
+    let lvl: u64 = 1u64
+    while lvl + 1 < zdb_core.storage.manifest.max_levels {
+        let lvl_bytes = manifest.total_bytes_at_level(lvl)
+        if lvl_bytes > target {
+            pending = pending + (lvl_bytes - target)
+        }
+        if config.level_size_multiplier > 0 && target > 0xFFFFFFFFFFFFFFFFu64 / config.level_size_multiplier {
+            target = 0xFFFFFFFFFFFFFFFFu64
+        } else {
+            target = target * config.level_size_multiplier
+        }
+        lvl = lvl + 1
+    }
+    pending
+}
+
+pub fn is_write_stalled(
+    manifest: zdb_core.storage.manifest.Manifest,
+    config: CompactionConfig,
+) -> bool {
+    if manifest.levels[0].len() >= config.l0_stall_count {
+        return true
+    }
+    if estimate_pending_compaction_bytes(manifest, config) >= config.pending_compaction_bytes_limit {
+        return true
+    }
+    false
+}
+
+priv fn contains_id(ids: [u64], target: u64) -> bool {
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids[i] == target {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv struct RangeBounds {
+    min_k: Vec<u8>,
+    max_k: Vec<u8>,
+    unbounded: bool,
+}
+
+priv fn update_combined_range(m: zdb_core.storage.manifest.SstableMeta, mut r: RangeBounds) {
+    if m.min_key.len() > 0 && (r.min_k.len() == 0 || std.bytes.cmp(m.min_key.view_of(), r.min_k.view_of()) == .Less) {
+        r.min_k = clone_bytes(m.min_key.view_of())
+    }
+    if m.has_unbounded_range_del {
+        r.unbounded = true
+    } else if m.max_key.len() > 0 && (r.max_k.len() == 0 || std.bytes.cmp(m.max_key.view_of(), r.max_k.view_of()) == .Greater) {
+        r.max_k = clone_bytes(m.max_key.view_of())
+    }
+}
+
+priv struct InputMeta {
+    rank: u64,
+    file_size: u64,
+    current: Option<zdb_core.storage.memtable.InternalEntry>,
+}
+
+priv fn input_less_than(metas: [InputMeta], a_idx: u64, b_idx: u64) -> bool {
+    let .Some(a) = metas[a_idx].current else { return false }
+    let .Some(b) = metas[b_idx].current else { return true }
+    let ord = zdb_core.storage.memtable.compare_internal_keys(
+        a.key.view_of(),
+        a.seq,
+        a.kind,
+        b.key.view_of(),
+        b.seq,
+        b.kind,
+    )
+    ord == .Less || (ord == .Equal && metas[a_idx].rank < metas[b_idx].rank)
+}
+
+priv fn pick_smallest_input(metas: [InputMeta]) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < metas.len() {
+        if metas[i].current is .None {
+            i = i + 1
+            continue
+        }
+        match best_idx {
+            .None => { best_idx = .Some(i) }
+            .Some(bi) => {
+                if input_less_than(metas, i, bi) {
+                    best_idx = .Some(i)
+                }
+            }
+        }
+        i = i + 1
+    }
+    best_idx
+}
+
+/// Adaptive K-way merge selector: linear scan for <= 4 inputs, binary min-heap for > 4 inputs.
+priv struct CompactionMergeSelector {
+    use_heap: bool,
+    heap: Vec<u64>,
+}
+
+priv fn sift_down(mut heap: [u64], metas: [InputMeta], start: u64) {
+    let i = start
+    let n = heap.len()
+    while true {
+        let left = 2 * i + 1
+        if left >= n {
+            break
+        }
+        let right = left + 1
+        let smallest = left
+        if right < n && input_less_than(metas, heap[right], heap[left]) {
+            smallest = right
+        }
+        if input_less_than(metas, heap[smallest], heap[i]) {
+            let tmp = heap[i]
+            heap[i] = heap[smallest]
+            heap[smallest] = tmp
+            i = smallest
+        } else {
+            break
+        }
+    }
+}
+
+priv fn CompactionMergeSelector.init(metas: [InputMeta]) -> CompactionMergeSelector {
+    if metas.len() <= 4u64 {
+        return CompactionMergeSelector {
+            use_heap: false,
+            heap: Vec.new(),
+        }
+    }
+    let heap: Vec<u64> = Vec.with_capacity(metas.len())
+    let i: u64 = 0
+    while i < metas.len() {
+        if metas[i].current is .Some(_) {
+            heap.push(i)
+        }
+        i = i + 1
+    }
+    let k = heap.len() / 2
+    while k > 0 {
+        k = k - 1
+        let hmut = heap.view_of_mut()
+        sift_down(mut hmut, metas, k)
+    }
+    CompactionMergeSelector {
+        use_heap: true,
+        heap: move heap,
+    }
+}
+
+priv fn CompactionMergeSelector.peek_smallest(sel: CompactionMergeSelector, metas: [InputMeta]) -> Option<u64> {
+    if !sel.use_heap {
+        return pick_smallest_input(metas)
+    }
+    if sel.heap.len() == 0 {
+        return .None
+    }
+    .Some(sel.heap[0])
+}
+
+priv fn CompactionMergeSelector.on_advanced(mut sel: CompactionMergeSelector, metas: [InputMeta], idx: u64) {
+    if !sel.use_heap {
+        return
+    }
+    assert sel.heap.len() > 0 && sel.heap[0] == idx
+    if metas[idx].current is .Some(_) {
+        let hmut = sel.heap.view_of_mut()
+        sift_down(mut hmut, metas, 0u64)
+    } else {
+        let last_opt: Option<u64> = try { sel.heap.pop()? }
+        if sel.heap.len() > 0 {
+            if last_opt is .Some(last_v) {
+                sel.heap[0] = last_v
+            }
+            let hmut = sel.heap.view_of_mut()
+            sift_down(mut hmut, metas, 0u64)
+        }
+    }
+}
+
+pub linear struct CompactionPlan {
+    pub src_level: u64,
+    pub dst_level: u8,
+    pub src_ids: Vec<u64>,
+    pub dst_ids: Vec<u64>,
+    pub retained_inputs: Vec<zdb_core.storage.sstable.SstableReader>,
+    pub is_bottommost: bool,
+    pub oldest_snap: u64,
+    pub saved_next_sst_id: u64,
+}
+
+pub fn CompactionPlan.close(move p: CompactionPlan) needs { zdb_core.io.storage_io.StorageIo } {
+    let CompactionPlan {
+        src_level: _,
+        dst_level: _,
+        src_ids: _,
+        dst_ids: _,
+        retained_inputs,
+        is_bottommost: _,
+        oldest_snap: _,
+        saved_next_sst_id: _,
+    } = move p
+    std.Vec.drain_with(move retained_inputs) { move r =>
+        r.release()
+    }
+}
+
+pub linear struct CompactionBuiltOutputs {
+    pub src_level: u64,
+    pub dst_level: u8,
+    pub src_ids: Vec<u64>,
+    pub dst_ids: Vec<u64>,
+    pub new_metas: Vec<zdb_core.storage.manifest.SstableMeta>,
+    pub new_readers: Vec<zdb_core.storage.sstable.SstableReader>,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub saved_next_sst_id: u64,
+}
+
+pub fn CompactionBuiltOutputs.abort(
+    move o: CompactionBuiltOutputs,
+    store: zdb_core.storage.segment_store.SegmentStore,
+) needs { zdb_core.io.storage_io.StorageIo } {
+    let CompactionBuiltOutputs {
+        src_level: _,
+        dst_level: _,
+        src_ids: _,
+        dst_ids: _,
+        new_metas,
+        new_readers,
+        bytes_read: _,
+        bytes_written: _,
+        saved_next_sst_id: _,
+    } = move o
+    std.Vec.drain_with(move new_readers) { move r =>
+        r.close()
+    }
+    let i: u64 = 0
+    while i < new_metas.len() {
+        let rm_res: Result<(), zdb_core.io.storage_io.StorageError> = try { store.remove_sst(new_metas[i].id)? }
+        if rm_res is .Err(_) {}
+        i = i + 1
+    }
+}
+
+pub fn CompactionBuiltOutputs.close_readers_only(
+    move o: CompactionBuiltOutputs,
+) needs { zdb_core.io.storage_io.StorageIo } {
+    let CompactionBuiltOutputs {
+        src_level: _,
+        dst_level: _,
+        src_ids: _,
+        dst_ids: _,
+        new_metas: _,
+        new_readers,
+        bytes_read: _,
+        bytes_written: _,
+        saved_next_sst_id: _,
+    } = move o
+    std.Vec.drain_with(move new_readers) { move r =>
+        r.close()
+    }
+}
+
+/// Phase 1 (under short state lock): picks input SSTables, computes bottommost status, retains input readers.
+pub fn plan_compaction(
+    manifest: zdb_core.storage.manifest.Manifest,
+    readers: SstReaderTable,
+    oldest_snap: u64,
+    config: CompactionConfig,
+) -> Option<CompactionPlan> needs { zdb_core.io.storage_io.StorageIo } fails { CompactionError } {
+    let src_level: u64 = 0
+    let src_ids: Vec<u64> = Vec.new()
+    let dst_ids: Vec<u64> = Vec.new()
+    let range = RangeBounds { min_k: Vec.new(), max_k: Vec.new(), unbounded: false }
+
+    if manifest.levels[0].len() >= config.l0_compaction_trigger {
+        src_level = 0u64
+        let i: u64 = 0
+        while i < manifest.levels[0].len() {
+            src_ids.push(manifest.levels[0][i].id)
+            update_combined_range(manifest.levels[0][i], mut range)
+            i = i + 1
+        }
+    } else {
+        let found = false
+        let target = config.l1_max_bytes
+        let lvl: u64 = 1
+        while lvl + 1 < zdb_core.storage.manifest.max_levels {
+            if manifest.total_bytes_at_level(lvl) > target && manifest.levels[lvl].len() > 0 {
+                src_level = lvl
+                src_ids.push(manifest.levels[lvl][0].id)
+                update_combined_range(manifest.levels[lvl][0], mut range)
+                found = true
+                break
+            }
+            if config.level_size_multiplier > 0 && target > 0xFFFFFFFFFFFFFFFFu64 / config.level_size_multiplier {
+                target = 0xFFFFFFFFFFFFFFFFu64
+            } else {
+                target = target * config.level_size_multiplier
+            }
+            lvl = lvl + 1
+        }
+        if !found {
+            return .None
+        }
+    }
+
+    let dst_level = (src_level + 1).to_u8()
+    let dst_lvl_u64 = dst_level.to_u64()
+
+    let di: u64 = 0
+    while di < manifest.levels[dst_lvl_u64].len() {
+        if manifest.levels[dst_lvl_u64][di].overlaps_range(range.min_k.view_of(), range.max_k.view_of(), range.unbounded) {
+            dst_ids.push(manifest.levels[dst_lvl_u64][di].id)
+        }
+        di = di + 1
+    }
+
+    let full = RangeBounds {
+        min_k: clone_bytes(range.min_k.view_of()),
+        max_k: clone_bytes(range.max_k.view_of()),
+        unbounded: range.unbounded,
+    }
+    let j: u64 = 0
+    while j < dst_ids.len() {
+        let target_id = dst_ids[j]
+        let k: u64 = 0
+        while k < manifest.levels[dst_lvl_u64].len() {
+            if manifest.levels[dst_lvl_u64][k].id == target_id {
+                update_combined_range(manifest.levels[dst_lvl_u64][k], mut full)
+                break
+            }
+            k = k + 1
+        }
+        j = j + 1
+    }
+
+    let is_bottommost = true
+    let deeper = dst_lvl_u64 + 1
+    while deeper < zdb_core.storage.manifest.max_levels {
+        let k: u64 = 0
+        while k < manifest.levels[deeper].len() {
+            if manifest.levels[deeper][k].overlaps_range(full.min_k.view_of(), full.max_k.view_of(), full.unbounded) {
+                is_bottommost = false
+                break
+            }
+            k = k + 1
+        }
+        if !is_bottommost {
+            break
+        }
+        deeper = deeper + 1
+    }
+
+    let retained_inputs: Vec<zdb_core.storage.sstable.SstableReader> = Vec.new_linear()
+    let si = src_ids.len()
+    while si > 0 {
+        si = si - 1
+        let .Some(r) = readers.get_retained(src_ids[si]) else {
+            std.Vec.drain_with(move retained_inputs) { move ri => ri.release() }
+            fail CompactionError.CorruptSstable
+        }
+        std.Vec.push_linear(mut retained_inputs, move r)
+    }
+    let di2: u64 = 0
+    while di2 < dst_ids.len() {
+        let .Some(r) = readers.get_retained(dst_ids[di2]) else {
+            std.Vec.drain_with(move retained_inputs) { move ri => ri.release() }
+            fail CompactionError.CorruptSstable
+        }
+        std.Vec.push_linear(mut retained_inputs, move r)
+        di2 = di2 + 1
+    }
+
+    .Some(CompactionPlan {
+        src_level: src_level,
+        dst_level: dst_level,
+        src_ids: move src_ids,
+        dst_ids: move dst_ids,
+        retained_inputs: move retained_inputs,
+        is_bottommost: is_bottommost,
+        oldest_snap: oldest_snap,
+        saved_next_sst_id: manifest.next_sst_id,
+    })
+}
+
+priv fn clone_meta(m: zdb_core.storage.manifest.SstableMeta) -> zdb_core.storage.manifest.SstableMeta {
+    zdb_core.storage.manifest.SstableMeta {
+        id: m.id,
+        level: m.level,
+        file_size: m.file_size,
+        entry_count: m.entry_count,
+        min_seq: m.min_seq,
+        max_seq: m.max_seq,
+        min_key: clone_bytes(m.min_key.view_of()),
+        max_key: clone_bytes(m.max_key.view_of()),
+        has_unbounded_range_del: m.has_unbounded_range_del,
+    }
+}
+
+priv fn sort_level_by_min_key(mut level: Vec<zdb_core.storage.manifest.SstableMeta>) {
+    let n = level.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = clone_meta(level[i])
+        let j = i
+        while j > 0 && std.bytes.cmp(cur.min_key.view_of(), level[j - 1].min_key.view_of()) == .Less {
+            level[j] = clone_meta(level[j - 1])
+            j = j - 1
+        }
+        level[j] = move cur
+        i = i + 1
+    }
+}
+
+priv fn finalize_stream_builder(
+    move b: zdb_core.storage.sstable.SstableBuilder,
+    sst_id: u64,
+    sst_path: str,
+    first_key: [u8],
+    dst_lvl: u8,
+    move block_cache: Option<zdb_core.storage.block_cache.BlockCache>,
+    surviving_rts: [zdb_core.storage.memtable.RangeTombstone],
+    next_chunk_first_key: Option<[u8]>,
+    mut new_metas: Vec<zdb_core.storage.manifest.SstableMeta>,
+    mut new_readers: Vec<zdb_core.storage.sstable.SstableReader>,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { CompactionError } {
+    let is_first_chunk = new_metas.len() == 0
+    let rti: u64 = 0
+    while rti < surviving_rts.len() {
+        let eff_start: [u8] = surviving_rts[rti].start_key.view_of()
+        if !is_first_chunk && first_key.len() > 0 {
+            if std.bytes.cmp(eff_start, first_key) == .Less {
+                eff_start = first_key
+            }
+        }
+        let eff_end: [u8] = surviving_rts[rti].end_key.view_of()
+        if next_chunk_first_key is .Some(nk) {
+            if eff_end.len() == 0 || std.bytes.cmp(eff_end, nk) == .Greater {
+                eff_end = nk
+            }
+        }
+        if eff_end.len() > 0 && std.bytes.cmp(eff_start, eff_end) != .Less {
+            rti = rti + 1
+            continue
+        }
+        b.add_range_tombstone_slices(eff_start, eff_end, surviving_rts[rti].seq)
+        rti = rti + 1
+    }
+
+    let stats = try {
+        b.finish()?
+    } catch {
+        e => {
+            b.close()
+            if move block_cache is .Some(c) {
+                c.close()
+            }
+            fail wrap_sst(e)
+        }
+    }
+    b.close()
+
+    let reader = try {
+        zdb_core.storage.sstable.SstableReader.open_with_cache(
+            sst_path,
+            sst_id,
+            move block_cache,
+        )?
+    } catch {
+        e => fail wrap_sst(e)
+    }
+    std.Vec.push_linear(mut new_readers, move reader)
+    new_metas.push(zdb_core.storage.manifest.SstableMeta {
+        id: sst_id,
+        level: dst_lvl,
+        file_size: stats.file_size,
+        entry_count: stats.entry_count,
+        min_seq: stats.min_seq,
+        max_seq: stats.max_seq,
+        min_key: move stats.min_key,
+        max_key: move stats.max_key,
+        has_unbounded_range_del: stats.has_unbounded_range_del,
+    })
+    stats.file_size
+}
+
+priv fn share_opt_cache(c: Option<zdb_core.storage.block_cache.BlockCache>) -> Option<zdb_core.storage.block_cache.BlockCache> {
+    match c {
+        .Some(bc) => .Some(bc.share()),
+        .None => .None,
+    }
+}
+
+/// Phase 2 (completely outside state lock): streams merge of retained inputs into output SSTables.
+/// `next_sst_id_counter` begins at `plan.saved_next_sst_id`; caller receives total allocated IDs.
+pub fn build_compaction_outputs(
+    move plan: CompactionPlan,
+    store: zdb_core.storage.segment_store.SegmentStore,
+    config: CompactionConfig,
+    move block_cache: Option<zdb_core.storage.block_cache.BlockCache>,
+    alloc_id: () -> u64,
+) -> CompactionBuiltOutputs needs { zdb_core.io.storage_io.StorageIo } fails { CompactionError } {
+    let CompactionPlan {
+        src_level,
+        dst_level,
+        src_ids,
+        dst_ids,
+        retained_inputs,
+        is_bottommost,
+        oldest_snap,
+        saved_next_sst_id,
+    } = move plan
+
+    let iters: Vec<zdb_core.storage.sstable.SstableIterator> = Vec.new_linear()
+    let input_metas: Vec<InputMeta> = Vec.new()
+    let all_rts: Vec<zdb_core.storage.memtable.RangeTombstone> = Vec.new()
+    let bytes_read: u64 = 0
+
+    let setup_err: Option<CompactionError> = .None
+    let rank: u64 = 0
+    std.Vec.drain_with(move retained_inputs) { move reader =>
+        if setup_err is .None {
+            bytes_read = bytes_read + reader.file_size()
+            let rts = reader.range_tombstones_copy()
+            let j: u64 = 0
+            while j < rts.len() {
+                all_rts.push(zdb_core.storage.memtable.RangeTombstone {
+                    start_key: clone_bytes(rts[j].start_key.view_of()),
+                    end_key: clone_bytes(rts[j].end_key.view_of()),
+                    seq: rts[j].seq,
+                })
+                j = j + 1
+            }
+            let it = reader.iterator_with_options(zdb_core.storage.sstable.IteratorOptions { fill_cache: false })
+            let init_res: Result<Option<zdb_core.storage.memtable.InternalEntry>, zdb_core.storage.sstable.SstableError> = try {
+                it.seek_to_first()?
+                Result.Ok(it.next()?)
+            } catch {
+                e => Result.Err(e)
+            }
+            match move init_res {
+                .Ok(first) => {
+                    std.Vec.push_linear(mut iters, move it)
+                    input_metas.push(InputMeta {
+                        rank: rank,
+                        file_size: reader.file_size(),
+                        current: move first,
+                    })
+                    rank = rank + 1
+                },
+                .Err(e) => {
+                    it.close()
+                    setup_err = .Some(wrap_sst(e))
+                },
+            }
+        }
+        reader.release()
+    }
+
+    if setup_err is .Some(e) {
+        std.Vec.drain_with(move iters) { move it => it.close() }
+        if move block_cache is .Some(bc) {
+            bc.close()
+        }
+        fail e
+    }
+
+    let surviving_rts: Vec<zdb_core.storage.memtable.RangeTombstone> = Vec.new()
+    let rti: u64 = 0
+    while rti < all_rts.len() {
+        if !(is_bottommost && all_rts[rti].seq <= oldest_snap) {
+            surviving_rts.push(zdb_core.storage.memtable.RangeTombstone {
+                start_key: clone_bytes(all_rts[rti].start_key.view_of()),
+                end_key: clone_bytes(all_rts[rti].end_key.view_of()),
+                seq: all_rts[rti].seq,
+            })
+        }
+        rti = rti + 1
+    }
+
+    let new_metas: Vec<zdb_core.storage.manifest.SstableMeta> = Vec.new()
+    let new_readers: Vec<zdb_core.storage.sstable.SstableReader> = Vec.new_linear()
+    let bytes_written: u64 = 0
+
+    let cur_builder: Option<zdb_core.storage.sstable.SstableBuilder> = .None
+    let cur_sst_id: u64 = 0u64
+    let cur_sst_path: str = ""
+    let cur_first_key: Vec<u8> = Vec.new()
+    let cur_max_key: Vec<u8> = Vec.new()
+    let cur_entries: u64 = 0u64
+
+    let last_key: Vec<u8> = Vec.new()
+    let has_last = false
+    let emitted_le_snap_for_key = false
+
+    let merge_sel = CompactionMergeSelector.init(input_metas.view_of())
+
+    let merge_err: Option<CompactionError> = .None
+    while merge_sel.peek_smallest(input_metas.view_of()) is .Some(idx) {
+        let .Some(entry) = input_metas[idx].current else { break }
+        let is_new_key = !has_last || !std.bytes.eq(entry.key.view_of(), last_key.view_of())
+        if is_new_key {
+            last_key = clone_bytes(entry.key.view_of())
+            has_last = true
+            emitted_le_snap_for_key = false
+        }
+
+        let max_rt_le_snap: Option<u64> = .None
+        let ai: u64 = 0
+        while ai < all_rts.len() {
+            let rt_seq = all_rts[ai].seq
+            if rt_seq <= oldest_snap && all_rts[ai].covers(entry.key.view_of()) {
+                match max_rt_le_snap {
+                    .None => { max_rt_le_snap = .Some(rt_seq) }
+                    .Some(b) => {
+                        if rt_seq > b {
+                            max_rt_le_snap = .Some(rt_seq)
+                        }
+                    }
+                }
+            }
+            ai = ai + 1
+        }
+
+        let keep = true
+        if entry.seq <= oldest_snap {
+            if emitted_le_snap_for_key {
+                keep = false
+            } else {
+                emitted_le_snap_for_key = true
+                if max_rt_le_snap is .Some(rseq) {
+                    if rseq > entry.seq {
+                        keep = false
+                    }
+                }
+                if keep && entry.kind == .Tombstone && is_bottommost {
+                    keep = false
+                }
+            }
+        }
+
+        if keep {
+            let should_rollover = if cur_builder is .Some(_) &&
+                cur_entries > 0 &&
+                !std.bytes.eq(entry.key.view_of(), cur_max_key.view_of())
+            {
+                let taken_chk = std.mem.replace(mut cur_builder, .None)
+                match move taken_chk {
+                    .Some(cb) => {
+                        let eb = cb.estimated_file_bytes()
+                        let old_chk = std.mem.replace(mut cur_builder, .Some(move cb))
+                        if move old_chk is .Some(oc) {
+                            oc.close()
+                        }
+                        eb >= config.sstable_target_file_bytes
+                    },
+                    .None => false,
+                }
+            } else {
+                false
+            }
+
+            if should_rollover {
+                let taken_b = std.mem.replace(mut cur_builder, .None)
+                if move taken_b is .Some(b) {
+                    let bc_clone = share_opt_cache(block_cache)
+                    let fin_res: Result<u64, CompactionError> = try {
+                        Result.Ok(finalize_stream_builder(
+                            move b,
+                            cur_sst_id,
+                            cur_sst_path,
+                            cur_first_key.view_of(),
+                            dst_level,
+                            move bc_clone,
+                            surviving_rts.view_of(),
+                            .Some(entry.key.view_of()),
+                            mut new_metas,
+                            mut new_readers,
+                        )?)
+                    } catch {
+                        e => Result.Err(e)
+                    }
+                    match fin_res {
+                        .Ok(sz) => {
+                            bytes_written = bytes_written + sz
+                            cur_first_key.clear()
+                            cur_max_key.clear()
+                            cur_entries = 0u64
+                        },
+                        .Err(e) => {
+                            merge_err = .Some(e)
+                            break
+                        },
+                    }
+                }
+            }
+
+            if cur_builder is .None {
+                let next_id = alloc_id()
+                let next_path = store.sst_path(next_id)
+                let init_res: Result<zdb_core.storage.sstable.SstableBuilder, zdb_core.storage.sstable.SstableError> = try {
+                    Result.Ok(zdb_core.storage.sstable.SstableBuilder.init(
+                        next_path,
+                        zdb_core.storage.sstable.SstableConfig {
+                            block_bytes: config.sstable_block_bytes,
+                            bloom_bits_per_key: config.bloom_bits_per_key,
+                        },
+                    )?)
+                } catch {
+                    e => Result.Err(e)
+                }
+                match move init_res {
+                    .Ok(nb) => {
+                        let old_cb = std.mem.replace(mut cur_builder, .Some(move nb))
+                        if move old_cb is .Some(ob) {
+                            ob.close()
+                        }
+                        cur_sst_id = next_id
+                        cur_sst_path = next_path
+                        cur_first_key = clone_bytes(entry.key.view_of())
+                        cur_max_key.clear()
+                        cur_entries = 0u64
+                    },
+                    .Err(e) => {
+                        merge_err = .Some(wrap_sst(e))
+                        break
+                    },
+                }
+            }
+
+            let add_res: Result<(), CompactionError> = {
+                let taken_b2 = std.mem.replace(mut cur_builder, .None)
+                match move taken_b2 {
+                    .Some(b2) => {
+                        let r: Result<(), CompactionError> = try {
+                            b2.add_entry(entry)?
+                            Result.Ok(())
+                        } catch {
+                            e => Result.Err(wrap_sst(e))
+                        }
+                        let old_cb2 = std.mem.replace(mut cur_builder, .Some(move b2))
+                        if move old_cb2 is .Some(ob2) {
+                            ob2.close()
+                        }
+                        r
+                    },
+                    .None => Result.Ok(()),
+                }
+            }
+            if add_res is .Err(e) {
+                merge_err = .Some(e)
+                break
+            }
+            cur_max_key = clone_bytes(entry.key.view_of())
+            cur_entries = cur_entries + 1
+        }
+
+        let adv_res: Result<Option<zdb_core.storage.memtable.InternalEntry>, CompactionError> = try {
+            Result.Ok(iters[idx].next()?)
+        } catch {
+            e => Result.Err(wrap_sst(e))
+        }
+        match move adv_res {
+            .Ok(nxt) => {
+                input_metas[idx].current = move nxt
+                merge_sel.on_advanced(input_metas.view_of(), idx)
+            },
+            .Err(e) => {
+                merge_err = .Some(e)
+                break
+            },
+        }
+    }
+
+    std.Vec.drain_with(move iters) { move it => it.close() }
+
+    if merge_err is .Some(e) {
+        if move cur_builder is .Some(b) {
+            b.close()
+        }
+        if move block_cache is .Some(bc) {
+            bc.close()
+        }
+        std.Vec.drain_with(move new_readers) { move r => r.close() }
+        let mi: u64 = 0
+        while mi < new_metas.len() {
+            let rm_res: Result<(), zdb_core.io.storage_io.StorageError> = try { store.remove_sst(new_metas[mi].id)? }
+            if rm_res is .Err(_) {}
+            mi = mi + 1
+        }
+        fail e
+    }
+
+    let bc_keep: Option<zdb_core.storage.block_cache.BlockCache> = move block_cache
+    match move cur_builder {
+        .Some(b) => {
+            let bc_clone = share_opt_cache(bc_keep)
+            if move bc_keep is .Some(bc) {
+                bc.close()
+            }
+            let fin_res: Result<u64, CompactionError> = try {
+                Result.Ok(finalize_stream_builder(
+                    move b,
+                    cur_sst_id,
+                    cur_sst_path,
+                    cur_first_key.view_of(),
+                    dst_level,
+                    move bc_clone,
+                    surviving_rts.view_of(),
+                    .None,
+                    mut new_metas,
+                    mut new_readers,
+                )?)
+            } catch {
+                e => Result.Err(e)
+            }
+            match fin_res {
+                .Ok(sz) => bytes_written = bytes_written + sz,
+                .Err(e) => {
+                    std.Vec.drain_with(move new_readers) { move r => r.close() }
+                    let mi: u64 = 0
+                    while mi < new_metas.len() {
+                        let rm_res: Result<(), zdb_core.io.storage_io.StorageError> = try { store.remove_sst(new_metas[mi].id)? }
+                        if rm_res is .Err(_) {}
+                        mi = mi + 1
+                    }
+                    fail e
+                },
+            }
+        },
+        .None => {
+            if new_metas.len() == 0 && surviving_rts.len() > 0 {
+                let next_id = alloc_id()
+                let next_path = store.sst_path(next_id)
+                let init_res: Result<zdb_core.storage.sstable.SstableBuilder, CompactionError> = try {
+                    Result.Ok(zdb_core.storage.sstable.SstableBuilder.init(
+                        next_path,
+                        zdb_core.storage.sstable.SstableConfig {
+                            block_bytes: config.sstable_block_bytes,
+                            bloom_bits_per_key: config.bloom_bits_per_key,
+                        },
+                    )?)
+                } catch {
+                    e => Result.Err(wrap_sst(e))
+                }
+                let b = match move init_res {
+                    .Ok(nb) => nb,
+                    .Err(e) => {
+                        if move bc_keep is .Some(bc) {
+                            bc.close()
+                        }
+                        std.Vec.drain_with(move new_readers) { move r => r.close() }
+                        fail e
+                    },
+                }
+                let bc_clone = share_opt_cache(bc_keep)
+                if move bc_keep is .Some(bc) {
+                    bc.close()
+                }
+                let fin_res: Result<u64, CompactionError> = try {
+                    Result.Ok(finalize_stream_builder(
+                        move b,
+                        next_id,
+                        next_path,
+                        ""[0..0],
+                        dst_level,
+                        move bc_clone,
+                        surviving_rts.view_of(),
+                        .None,
+                        mut new_metas,
+                        mut new_readers,
+                    )?)
+                } catch {
+                    e => Result.Err(e)
+                }
+                match fin_res {
+                    .Ok(sz) => bytes_written = bytes_written + sz,
+                    .Err(e) => {
+                        std.Vec.drain_with(move new_readers) { move r => r.close() }
+                        let mi: u64 = 0
+                        while mi < new_metas.len() {
+                            let rm_res: Result<(), zdb_core.io.storage_io.StorageError> = try { store.remove_sst(new_metas[mi].id)? }
+                            if rm_res is .Err(_) {}
+                            mi = mi + 1
+                        }
+                        fail e
+                    },
+                }
+            } else {
+                if move bc_keep is .Some(bc) {
+                    bc.close()
+                }
+            }
+        },
+    }
+
+    CompactionBuiltOutputs {
+        src_level: src_level,
+        dst_level: dst_level,
+        src_ids: move src_ids,
+        dst_ids: move dst_ids,
+        new_metas: move new_metas,
+        new_readers: move new_readers,
+        bytes_read: bytes_read,
+        bytes_written: bytes_written,
+        saved_next_sst_id: saved_next_sst_id,
+    }
+}
+
+/// Phase 3a (under short state lock): constructs a staged Manifest reflecting the compaction.
+pub fn build_staged_manifest(
+    manifest: zdb_core.storage.manifest.Manifest,
+    src_level: u64,
+    dst_level: u8,
+    src_ids: [u64],
+    dst_ids: [u64],
+    new_metas: [zdb_core.storage.manifest.SstableMeta],
+) -> zdb_core.storage.manifest.Manifest {
+    let staged = zdb_core.storage.manifest.Manifest.new(manifest.base_dir)
+    staged.database_epoch = manifest.database_epoch
+    staged.next_seq = manifest.next_seq
+    staged.wal_min_segment = manifest.wal_min_segment
+    staged.next_sst_id = manifest.next_sst_id
+
+    let dst_u64 = dst_level.to_u64()
+    let li: u64 = 0
+    while li < zdb_core.storage.manifest.max_levels {
+        let j: u64 = 0
+        while j < manifest.levels[li].len() {
+            let m = manifest.levels[li][j]
+            if li == src_level && contains_id(src_ids, m.id) {
+                j = j + 1
+                continue
+            }
+            if li == dst_u64 && contains_id(dst_ids, m.id) {
+                j = j + 1
+                continue
+            }
+            staged.levels[li].push(clone_meta(m))
+            j = j + 1
+        }
+        li = li + 1
+    }
+    let k: u64 = 0
+    while k < new_metas.len() {
+        staged.levels[dst_u64].push(clone_meta(new_metas[k]))
+        k = k + 1
+    }
+    sort_level_by_min_key(mut staged.levels[dst_u64])
+    staged
+}
+
+/// Phase 3b (under short state lock after staged Manifest is saved on disk):
+/// Atomically swaps manifest entries + readers, returning obsolete SstableReaders for deletion outside lock.
+pub fn commit_compaction_swap(
+    mut manifest: zdb_core.storage.manifest.Manifest,
+    mut readers: SstReaderTable,
+    move built: CompactionBuiltOutputs,
+) -> (Vec<zdb_core.storage.sstable.SstableReader>, Vec<u64>, CompactionStepOutcome) {
+    let CompactionBuiltOutputs {
+        src_level,
+        dst_level,
+        src_ids,
+        dst_ids,
+        new_metas,
+        new_readers,
+        bytes_read,
+        bytes_written,
+        saved_next_sst_id: _,
+    } = move built
+
+    let dst_u64 = dst_level.to_u64()
+    let old_readers: Vec<zdb_core.storage.sstable.SstableReader> = Vec.new_linear()
+    let obsolete_ids: Vec<u64> = Vec.with_capacity(src_ids.len() + dst_ids.len())
+
+    let si: u64 = 0
+    while si < src_ids.len() {
+        let id = src_ids[si]
+        obsolete_ids.push(id)
+        let _ = manifest.remove_sstable(src_level.to_u8(), id)
+        if readers.remove(id) is .Some(old_r) {
+            std.Vec.push_linear(mut old_readers, move old_r)
+        }
+        si = si + 1
+    }
+    let di: u64 = 0
+    while di < dst_ids.len() {
+        let id = dst_ids[di]
+        obsolete_ids.push(id)
+        let _ = manifest.remove_sstable(dst_level, id)
+        if readers.remove(id) is .Some(old_r) {
+            std.Vec.push_linear(mut old_readers, move old_r)
+        }
+        di = di + 1
+    }
+
+    let output_count = new_metas.len()
+    let mi: u64 = 0
+    while mi < output_count {
+        manifest.levels[dst_u64].push(clone_meta(new_metas[mi]))
+        mi = mi + 1
+    }
+    let ri: u64 = 0
+    std.Vec.drain_with(move new_readers) { move nr =>
+        let id = new_metas[ri].id
+        if move readers.replace(id, move nr) is .Some(ev) {
+            std.Vec.push_linear(mut old_readers, move ev)
+        }
+        ri = ri + 1
+    }
+    sort_level_by_min_key(mut manifest.levels[dst_u64])
+
+    let outcome = CompactionStepOutcome {
+        status: .Compacted,
+        bytes_read: bytes_read,
+        bytes_written: bytes_written,
+        input_files: obsolete_ids.len(),
+        output_files: output_count,
+    }
+    (move old_readers, move obsolete_ids, outcome)
+}
+
+/// Phase 4 (outside state lock): invalidates BlockCache & deletes obsolete SSTable readers once unpinned.
+pub fn cleanup_obsolete_after_compaction(
+    move old_readers: Vec<zdb_core.storage.sstable.SstableReader>,
+    obsolete_ids: [u64],
+    move block_cache: Option<zdb_core.storage.block_cache.BlockCache>,
+) needs { zdb_core.io.storage_io.StorageIo } {
+    if move block_cache is .Some(bc) {
+        if obsolete_ids.len() > 0 {
+            bc.invalidate_files(obsolete_ids)
+        }
+        bc.close()
+    }
+    std.Vec.drain_with(move old_readers) { move r =>
+        r.mark_for_deletion()
+        r.release()
+    }
+}
+
+/// Convenience single-threaded compaction step (delegating directly to the 4-phase lock-free pipeline).
+pub fn run_compaction_step(
+    store: zdb_core.storage.segment_store.SegmentStore,
+    mut manifest: zdb_core.storage.manifest.Manifest,
+    mut readers: SstReaderTable,
+    mvcc: zdb_core.storage.mvcc.SnapshotRegistry,
+    current_seq: u64,
+    config: CompactionConfig,
+    mut throttler: CompactionThrottler,
+    move block_cache: Option<zdb_core.storage.block_cache.BlockCache>,
+) -> CompactionStepOutcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { CompactionError } {
+    if !throttler.allow_step(config.compaction_bytes_per_sec, config.sstable_target_file_bytes) {
+        if move block_cache is .Some(bc) {
+            bc.close()
+        }
+        return CompactionStepOutcome { status: .Throttled }
+    }
+    let oldest_snap = mvcc.oldest_pinned_seq(current_seq)
+    let plan_res: Result<Option<CompactionPlan>, CompactionError> = try {
+        Result.Ok(plan_compaction(manifest, readers, oldest_snap, config)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let plan_opt = match move plan_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            if move block_cache is .Some(bc) {
+                bc.close()
+            }
+            fail e
+        },
+    }
+    let .Some(plan) = plan_opt else {
+        if move block_cache is .Some(bc) {
+            bc.close()
+        }
+        return CompactionStepOutcome { status: .Idle }
+    }
+    let saved_next_id = plan.saved_next_sst_id
+    let bc_build = share_opt_cache(block_cache)
+    let built_res: Result<CompactionBuiltOutputs, CompactionError> = try {
+        Result.Ok(build_compaction_outputs(
+            move plan,
+            store,
+            config,
+            move bc_build,
+            { => manifest.alloc_sst_id() },
+        )?)
+    } catch {
+        e => {
+            manifest.next_sst_id = saved_next_id
+            Result.Err(e)
+        }
+    }
+    let built = match move built_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            if move block_cache is .Some(bc) {
+                bc.close()
+            }
+            fail e
+        },
+    }
+
+    let staged = build_staged_manifest(
+        manifest,
+        built.src_level,
+        built.dst_level,
+        built.src_ids.view_of(),
+        built.dst_ids.view_of(),
+        built.new_metas.view_of(),
+    )
+    let renamed = false
+    let save_res: Result<(), zdb_core.storage.manifest.ManifestError> = try {
+        staged.save_with_rename_flag(mut renamed)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    match save_res {
+        .Ok(_) => {},
+        .Err(se) => {
+            if renamed {
+                built.close_readers_only()
+            } else {
+                manifest.next_sst_id = saved_next_id
+                built.abort(store)
+            }
+            if move block_cache is .Some(bc) {
+                bc.close()
+            }
+            fail wrap_man(se)
+        },
+    }
+
+    let (old_readers, obsolete_ids, outcome) = commit_compaction_swap(mut manifest, mut readers, move built)
+    cleanup_obsolete_after_compaction(move old_readers, obsolete_ids.view_of(), move block_cache)
+    throttler.record_bytes(outcome.bytes_written)
+    outcome
+}
+
+test "Compaction L0 -> L1 merges, deduplicates, drops bottommost tombstones, and throttles via Clock" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(303u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+    defer clk.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let store = zdb_core.storage.segment_store.SegmentStore.init("db")?
+        let manifest = zdb_core.storage.manifest.Manifest.load_or_create("db")?
+        let readers = SstReaderTable.new()
+        defer readers.close()
+        let mvcc = zdb_core.storage.mvcc.SnapshotRegistry.init()
+
+        let i: u64 = 0
+        while i < 4 {
+            let id = manifest.alloc_sst_id()
+            let path = store.sst_path(id)
+            let b = zdb_core.storage.sstable.SstableBuilder.init(path, zdb_core.storage.sstable.SstableConfig {})?
+            defer b.close()
+            let seq = i + 1
+            if i < 3 {
+                b.add_entry_slices("k1", seq, .Put, "val")?
+            } else {
+                b.add_entry_slices("k1", seq, .Tombstone, "")?
+            }
+            b.add_entry_slices("k2", seq, .Put, "alive")?
+            let stats = b.finish()?
+            let r = zdb_core.storage.sstable.SstableReader.open(path)?
+            readers.insert(id, move r)
+            manifest.add_sstable(zdb_core.storage.manifest.SstableMeta {
+                id: id,
+                level: 0u8,
+                file_size: stats.file_size,
+                entry_count: stats.entry_count,
+                min_seq: stats.min_seq,
+                max_seq: stats.max_seq,
+                min_key: move stats.min_key,
+                max_key: move stats.max_key,
+            })
+            i = i + 1
+        }
+
+        let throttler = CompactionThrottler.new()
+        let cfg = CompactionConfig {
+            l0_compaction_trigger: 4u64,
+            compaction_bytes_per_sec: 100u64,
+            sstable_target_file_bytes: 64u64,
+        }
+
+        let out1 = run_compaction_step(store, mut manifest, mut readers, mvcc, 4u64, cfg, mut throttler, move .None)?
+        assert out1.status == .Compacted
+        assert manifest.levels[0].len() == 0u64
+        assert manifest.levels[1].len() >= 1u64
+
+        let k1_found = false
+        let k2_found = false
+        let li: u64 = 0
+        while li < manifest.levels[1].len() {
+            let sid = manifest.levels[1][li].id
+            let .Some(r) = readers.get_retained(sid) else { assert false }
+            defer r.release()
+            match r.get("k1", 4u64)? {
+                .NotFound => {},
+                _ => k1_found = true,
+            }
+            if r.get("k2", 4u64)? is .Found { value: _, seq: _ } {
+                k2_found = true
+            }
+            li = li + 1
+        }
+        assert !k1_found
+        assert k2_found
+
+        let out2 = run_compaction_step(store, mut manifest, mut readers, mvcc, 4u64, cfg, mut throttler, move .None)?
+        assert out2.status == .Throttled
+
+        clk.advance_ms(2000i64)
+        let out3 = run_compaction_step(store, mut manifest, mut readers, mvcc, 4u64, cfg, mut throttler, move .None)?
+        assert out3.status == .Idle
+    }
+}
+
+test "Compaction rolls back cleanly on ENOSPC during manifest.save()" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(404u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+    defer clk.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let store = zdb_core.storage.segment_store.SegmentStore.init("db")?
+        let manifest = zdb_core.storage.manifest.Manifest.load_or_create("db")?
+        let readers = SstReaderTable.new()
+        defer readers.close()
+        let mvcc = zdb_core.storage.mvcc.SnapshotRegistry.init()
+
+        let i: u64 = 0
+        while i < 3 {
+            let id = manifest.alloc_sst_id()
+            let path = store.sst_path(id)
+            let b = zdb_core.storage.sstable.SstableBuilder.init(path, zdb_core.storage.sstable.SstableConfig {})?
+            defer b.close()
+            b.add_entry_slices("k1", i + 1, .Put, "value-payload-123456")?
+            let stats = b.finish()?
+            let r = zdb_core.storage.sstable.SstableReader.open(path)?
+            readers.insert(id, move r)
+            manifest.add_sstable(zdb_core.storage.manifest.SstableMeta {
+                id: id,
+                level: 0u8,
+                file_size: stats.file_size,
+                entry_count: stats.entry_count,
+                min_seq: stats.min_seq,
+                max_seq: stats.max_seq,
+                min_key: move stats.min_key,
+                max_key: move stats.max_key,
+            })
+            i = i + 1
+        }
+        manifest.save()?
+
+        let base_bytes = sim.total_bytes_used()
+        let throttler = CompactionThrottler.new()
+        let cfg = CompactionConfig { l0_compaction_trigger: 3u64 }
+
+        sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { enospc_after_bytes: .Some(base_bytes + 250) })
+        let res: Result<CompactionStepOutcome, CompactionError> = try {
+            run_compaction_step(store, mut manifest, mut readers, mvcc, 3u64, cfg, mut throttler, move .None)?
+        }
+        assert res is .Err(.Io(.NoSpaceLeft))
+
+        sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
+        assert manifest.levels[0].len() == 3u64
+        assert manifest.levels[1].len() == 0u64
+        assert readers.len() == 3u64
+
+        let ok_res = run_compaction_step(store, mut manifest, mut readers, mvcc, 3u64, cfg, mut throttler, move .None)?
+        assert ok_res.status == .Compacted
+        assert manifest.levels[0].len() == 0u64
+        assert manifest.levels[1].len() == 1u64
+    }
+}
+
+@derive(Copy)
+priv struct PostRenameFailState {
+    arm_fail: bool = false,
+    saw_rename: bool = false,
+}
+
+priv fn close_post_rename_fail_state(move st: std.sync.Shared<std.sync.Mutex<PostRenameFailState>>) {
+    std.sync.Shared.release_mutex(move st)
+}
+
+priv layer PostRenameSyncFailLayer(
+    move st: std.sync.Shared<std.sync.Mutex<PostRenameFailState>>,
+): zdb_core.io.storage_io.StorageIo needs { zdb_core.io.storage_io.StorageIo } {
+    defer close_post_rename_fail_state(move st)
+    fn open(path: str, flags: zdb_core.io.storage_io.OpenFlags) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.open(path, flags)?
+    }
+    fn close(handle: u64) {
+        zdb_core.io.storage_io.StorageIo.close(handle)
+    }
+    fn pread(handle: u64, mut buf: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.pread(handle, mut buf, offset)?
+    }
+    fn pwrite(handle: u64, data: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.pwrite(handle, data, offset)?
+    }
+    fn fsync(handle: u64) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.fsync(handle)?
+    }
+    fn truncate(handle: u64, new_len: u64) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.truncate(handle, new_len)?
+    }
+    fn file_size(handle: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.file_size(handle)?
+    }
+    fn rename(old_path: str, new_path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.rename(old_path, new_path)?
+        if new_path.ends_with("/MANIFEST") {
+            std.sync.Shared.with_mutex(st) { mut s => s.saw_rename = true }
+        }
+    }
+    fn remove(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.remove(path)?
+    }
+    fn list_dir(path: str) -> Vec<str> fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.list_dir(path)?
+    }
+    fn mkdir_all(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all(path)?
+    }
+    fn sync_dir(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        let should_fail = std.sync.Shared.with_mutex(st) { mut s =>
+            if s.arm_fail && s.saw_rename {
+                s.arm_fail = false
+                s.saw_rename = false
+                true
+            } else {
+                false
+            }
+        }
+        if should_fail {
+            fail zdb_core.io.storage_io.StorageError.InputOutput
+        }
+        zdb_core.io.storage_io.StorageIo.sync_dir(path)?
+    }
+}
+
+test "Compaction retains newly published output SSTables when sync_dir fails after MANIFEST rename" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1707u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+    defer clk.close()
+    let fail_st = std.sync.Shared.new_mutex(PostRenameFailState {})
+    defer std.sync.Shared.release_mutex(move fail_st)
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        provide { PostRenameSyncFailLayer(fail_st.share()) } {
+            let store = zdb_core.storage.segment_store.SegmentStore.init("db_comp_k4")?
+            let manifest = zdb_core.storage.manifest.Manifest.load_or_create("db_comp_k4")?
+            let readers = SstReaderTable.new()
+            defer readers.close()
+            let mvcc = zdb_core.storage.mvcc.SnapshotRegistry.init()
+
+            let i: u64 = 0
+            while i < 3 {
+                let id = manifest.alloc_sst_id()
+                let path = store.sst_path(id)
+                let b = zdb_core.storage.sstable.SstableBuilder.init(path, zdb_core.storage.sstable.SstableConfig {})?
+                defer b.close()
+                b.add_entry_slices("k1", i + 1, .Put, "payload")?
+                let stats = b.finish()?
+                let r = zdb_core.storage.sstable.SstableReader.open(path)?
+                readers.insert(id, move r)
+                manifest.add_sstable(zdb_core.storage.manifest.SstableMeta {
+                    id: id,
+                    level: 0u8,
+                    file_size: stats.file_size,
+                    entry_count: stats.entry_count,
+                    min_seq: stats.min_seq,
+                    max_seq: stats.max_seq,
+                    min_key: move stats.min_key,
+                    max_key: move stats.max_key,
+                })
+                i = i + 1
+            }
+            manifest.save()?
+
+            let id_before = manifest.next_sst_id
+            let throttler = CompactionThrottler.new()
+            let cfg = CompactionConfig { l0_compaction_trigger: 3u64 }
+            std.sync.Shared.with_mutex(fail_st) { mut s =>
+                s.saw_rename = false
+                s.arm_fail = true
+            }
+
+            let res: Result<CompactionStepOutcome, CompactionError> = try {
+                run_compaction_step(store, mut manifest, mut readers, mvcc, 3u64, cfg, mut throttler, move .None)?
+            }
+            assert res is .Err(.Io(.InputOutput))
+            assert manifest.next_sst_id > id_before
+
+            let reloaded = zdb_core.storage.manifest.Manifest.load_or_create("db_comp_k4")?
+            assert reloaded.levels[0].len() == 0u64
+            assert reloaded.levels[1].len() == 1u64
+            let out_id = reloaded.levels[1][0].id
+            let out_path = store.sst_path(out_id)
+            let out_r = zdb_core.storage.sstable.SstableReader.open(out_path)?
+            defer out_r.close()
+            match out_r.get("k1", 3u64)? {
+                .Found { value, seq: _ } => assert std.bytes.eq(value.view_of(), "payload"),
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "Compaction high-fan-in (> 4 L0 inputs) binary min-heap merges identically with exact rank tie-breaking" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(4044u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+    defer clk.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let store = zdb_core.storage.segment_store.SegmentStore.init("db_heap")?
+        let manifest = zdb_core.storage.manifest.Manifest.load_or_create("db_heap")?
+        let readers = SstReaderTable.new()
+        defer readers.close()
+        let mvcc = zdb_core.storage.mvcc.SnapshotRegistry.init()
+
+        let i: u64 = 0
+        while i < 10 {
+            let id = manifest.alloc_sst_id()
+            let path = store.sst_path(id)
+            let b = zdb_core.storage.sstable.SstableBuilder.init(path, zdb_core.storage.sstable.SstableConfig {})?
+            defer b.close()
+            let seq = i + 1
+            let val = "v-$i"
+            b.add_entry_slices("k_shared", seq, .Put, val)?
+            let uk = if i < 10 { "k_u0$i" } else { "k_u$i" }
+            b.add_entry_slices(uk, seq, .Put, val)?
+            let stats = b.finish()?
+            let r = zdb_core.storage.sstable.SstableReader.open(path)?
+            readers.insert(id, move r)
+            manifest.add_sstable(zdb_core.storage.manifest.SstableMeta {
+                id: id,
+                level: 0u8,
+                file_size: stats.file_size,
+                entry_count: stats.entry_count,
+                min_seq: stats.min_seq,
+                max_seq: stats.max_seq,
+                min_key: move stats.min_key,
+                max_key: move stats.max_key,
+            })
+            i = i + 1
+        }
+
+        let throttler = CompactionThrottler.new()
+        let cfg = CompactionConfig {
+            l0_compaction_trigger: 8u64,
+            sstable_target_file_bytes: 64 * 1024,
+        }
+
+        let res = run_compaction_step(store, mut manifest, mut readers, mvcc, 10u64, cfg, mut throttler, move .None)?
+        assert res.status == .Compacted
+        assert res.input_files == 10u64
+        assert manifest.levels[0].len() == 0u64
+        assert manifest.levels[1].len() == 1u64
+
+        let out_id = manifest.levels[1][0].id
+        let .Some(out_r) = readers.get_retained(out_id) else { assert false }
+        defer out_r.release()
+        match out_r.get("k_shared", 10u64)? {
+            .Found { value, seq: _ } => assert std.bytes.eq(value.view_of(), "v-9"),
+            _ => assert false,
+        }
+
+        let j: u64 = 0
+        while j < 10 {
+            let uk = if j < 10 { "k_u0$j" } else { "k_u$j" }
+            let exp = "v-$j"
+            match out_r.get(uk, 10u64)? {
+                .Found { value, seq: _ } => assert std.bytes.eq(value.view_of(), exp),
+                _ => assert false,
+            }
+            j = j + 1
+        }
+    }
+}

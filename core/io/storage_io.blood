@@ -1,0 +1,74 @@
+namespace zdb_core.io.storage_io
+
+pub const invalid_file_handle: u64 = 0u64
+
+@derive(Copy, Eq, Show)
+pub struct OpenFlags {
+    read: bool = true,
+    write: bool = false,
+    create: bool = false,
+    truncate: bool = false,
+    exclusive: bool = false,
+    random_access: bool = false,
+    sequential: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileAdvice {
+    Random,
+    Sequential,
+    WillNeed,
+}
+
+@derive(Copy, Eq, Show)
+pub enum StorageError {
+    FileNotFound,
+    PathAlreadyExists,
+    AccessDenied,
+    NoSpaceLeft,
+    InputOutput,
+    InvalidHandle,
+    InvalidPath,
+    OutOfMemory,
+}
+
+/// Virtualized file/directory I/O interface enabling deterministic DST and real OS disk backends.
+pub shareable service StorageIo {
+    fn open(path: str, flags: OpenFlags) -> u64 fails { StorageError };
+    fn close(handle: u64);
+    fn pread(handle: u64, mut buf: [u8], offset: u64) -> u64 fails { StorageError };
+    fn pwrite(handle: u64, data: [u8], offset: u64) -> u64 fails { StorageError };
+    fn fsync(handle: u64) fails { StorageError };
+    fn truncate(handle: u64, new_len: u64) fails { StorageError };
+    fn file_size(handle: u64) -> u64 fails { StorageError };
+    fn rename(old_path: str, new_path: str) fails { StorageError };
+    fn remove(path: str) fails { StorageError };
+    fn list_dir(path: str) -> Vec<str> fails { StorageError };
+    fn mkdir_all(path: str) fails { StorageError };
+    fn sync_dir(path: str) fails { StorageError };
+    fn advise(_handle: u64, _offset: u64, _len: u64, _advice: FileAdvice) {}
+}
+
+pub fn pread_all(handle: u64, mut buf: [u8], offset: u64) -> u64 needs { StorageIo } fails { StorageError } {
+    let total: u64 = 0
+    let len = buf.len()
+    while total < len {
+        let n = StorageIo.pread(handle, mut buf[total..len], offset + total)?
+        if n == 0 {
+            break
+        }
+        total = total + n
+    }
+    total
+}
+
+pub fn pwrite_all(handle: u64, data: [u8], offset: u64) needs { StorageIo } fails { StorageError } {
+    let written: u64 = 0
+    while written < data.len() {
+        let n = StorageIo.pwrite(handle, data[written..data.len()], offset + written)?
+        if n == 0 {
+            fail StorageError.InputOutput
+        }
+        written = written + n
+    }
+}

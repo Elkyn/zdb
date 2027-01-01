@@ -1,0 +1,829 @@
+namespace zdb_core.model.schema
+
+pub const default_max_array_index_elements: u64 = 64
+pub const max_vector_dimensions: u64 = 4096
+pub const default_vector_m: u16 = 16u16
+pub const default_vector_ef_construction: u16 = 100u16
+pub const min_vector_m: u16 = 4u16
+pub const max_vector_m: u16 = 64u16
+pub const min_vector_ef_construction: u16 = 16u16
+pub const max_vector_ef_construction: u16 = 512u16
+
+@derive(Copy, Eq, Show)
+pub enum VectorMetric {
+    Cosine,
+    L2,
+    Dot,
+}
+
+pub fn VectorMetric.to_u8(m: VectorMetric) -> u8 {
+    match m {
+        .Cosine => 0u8,
+        .L2 => 1u8,
+        .Dot => 2u8,
+    }
+}
+
+pub fn VectorMetric.from_u8(b: u8) -> Option<VectorMetric> {
+    match b {
+        0u8 => .Some(.Cosine),
+        1u8 => .Some(.L2),
+        2u8 => .Some(.Dot),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GeoCurve {
+    Hilbert64,
+}
+
+pub fn GeoCurve.to_u8(c: GeoCurve) -> u8 {
+    match c {
+        .Hilbert64 => 0u8,
+    }
+}
+
+pub fn GeoCurve.from_u8(b: u8) -> Option<GeoCurve> {
+    match b {
+        0u8 => .Some(.Hilbert64),
+        _ => .None,
+    }
+}
+
+pub const default_geo_min_level: u8 = 4u8
+pub const default_geo_max_level: u8 = 20u8
+
+@derive(Copy, Eq, Show)
+pub enum SortDirection {
+    Asc,
+    Desc,
+}
+
+pub fn SortDirection.to_u8(d: SortDirection) -> u8 {
+    match d {
+        .Asc => 0u8,
+        .Desc => 1u8,
+    }
+}
+
+pub fn SortDirection.from_u8(b: u8) -> Option<SortDirection> {
+    match b {
+        0u8 => .Some(.Asc),
+        1u8 => .Some(.Desc),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum IndexState {
+    Building,
+    Ready,
+    Dropping,
+}
+
+pub fn IndexState.to_u8(s: IndexState) -> u8 {
+    match s {
+        .Building => 0u8,
+        .Ready => 1u8,
+        .Dropping => 2u8,
+    }
+}
+
+pub fn IndexState.from_u8(b: u8) -> Option<IndexState> {
+    match b {
+        0u8 => .Some(.Building),
+        1u8 => .Some(.Ready),
+        2u8 => .Some(.Dropping),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum IndexKind {
+    Scalar,
+    Composite,
+    ArrayContains,
+    Fulltext,
+    Vector,
+    Geo,
+}
+
+pub fn IndexKind.to_u8(k: IndexKind) -> u8 {
+    match k {
+        .Scalar => 0u8,
+        .Composite => 1u8,
+        .ArrayContains => 2u8,
+        .Fulltext => 3u8,
+        .Vector => 4u8,
+        .Geo => 5u8,
+    }
+}
+
+pub fn IndexKind.from_u8(b: u8) -> Option<IndexKind> {
+    match b {
+        0u8 => .Some(.Scalar),
+        1u8 => .Some(.Composite),
+        2u8 => .Some(.ArrayContains),
+        3u8 => .Some(.Fulltext),
+        4u8 => .Some(.Vector),
+        5u8 => .Some(.Geo),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct IndexField {
+    name: str,
+    direction: SortDirection = .Asc,
+}
+
+@derive(Eq, Show)
+pub struct IndexDef {
+    id: u32,
+    name: str,
+    collection_pattern: str,
+    kind: IndexKind,
+    fields: Vec<IndexField>,
+    state: IndexState = .Ready,
+    max_array_index_elements: u64 = default_max_array_index_elements,
+    vector_dims: u32 = 0u32,
+    vector_metric: VectorMetric = .Cosine,
+    vector_m: u16 = default_vector_m,
+    vector_ef_construction: u16 = default_vector_ef_construction,
+    geo_curve: GeoCurve = .Hilbert64,
+    geo_min_level: u8 = default_geo_min_level,
+    geo_max_level: u8 = default_geo_max_level,
+    collection_group: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FieldType {
+    Any,
+    Null,
+    Boolean,
+    Int64,
+    Float64,
+    Number, // int64 or float64
+    Timestamp,
+    String,
+    Bytes,
+    Reference,
+    Array,
+    Object,
+    Geo,
+}
+
+pub fn FieldType.to_u8(t: FieldType) -> u8 {
+    match t {
+        .Any => 0u8,
+        .Null => 1u8,
+        .Boolean => 2u8,
+        .Int64 => 3u8,
+        .Float64 => 4u8,
+        .Number => 5u8,
+        .Timestamp => 6u8,
+        .String => 7u8,
+        .Bytes => 8u8,
+        .Reference => 9u8,
+        .Array => 10u8,
+        .Object => 11u8,
+        .Geo => 12u8,
+    }
+}
+
+pub fn FieldType.from_u8(b: u8) -> Option<FieldType> {
+    match b {
+        0u8 => .Some(.Any),
+        1u8 => .Some(.Null),
+        2u8 => .Some(.Boolean),
+        3u8 => .Some(.Int64),
+        4u8 => .Some(.Float64),
+        5u8 => .Some(.Number),
+        6u8 => .Some(.Timestamp),
+        7u8 => .Some(.String),
+        8u8 => .Some(.Bytes),
+        9u8 => .Some(.Reference),
+        10u8 => .Some(.Array),
+        11u8 => .Some(.Object),
+        12u8 => .Some(.Geo),
+        _ => .None,
+    }
+}
+
+pub fn FieldType.matches(ft: FieldType, val: zdb_core.model.value.Value) -> bool {
+    match ft {
+        .Any => !(val is .Absent),
+        .Null => val is .Null,
+        .Boolean => val is .Boolean(_),
+        .Int64 => val is .Int64(_),
+        .Float64 => val is .Float64(_),
+        .Number => (val is .Int64(_)) || (val is .Float64(_)),
+        .Timestamp => val is .Timestamp(_),
+        .String => val is .String(_),
+        .Bytes => val is .Bytes(_),
+        .Reference => val is .Reference(_),
+        .Array => val is .Array(_),
+        .Object => val is .Object(_),
+        .Geo => is_valid_geo_value(val),
+    }
+}
+
+priv fn val_to_f64(v: zdb_core.model.value.Value) -> Option<f64> {
+    match v {
+        .Float64(fl) => .Some(fl),
+        .Int64(iv) => .Some(iv.to_f64()),
+        _ => .None,
+    }
+}
+
+priv fn is_valid_geo_value(val: zdb_core.model.value.Value) -> bool {
+    if !(val is .Object(_)) {
+        return false
+    }
+    let lat_v = val.get_field("lat")
+    if !(lat_v is .Absent) {
+        let a = val.get_field("lng")
+        let lng_v = if !(a is .Absent) { a } else { val.get_field("lon") }
+        let lat = match val_to_f64(lat_v) {
+            .Some(x) => x,
+            .None => return false,
+        }
+        let lng = match val_to_f64(lng_v) {
+            .Some(x) => x,
+            .None => return false,
+        }
+        return std.f64.is_finite(lat) && std.f64.is_finite(lng) &&
+            lat >= -90.0 && lat <= 90.0 && lng >= -180.0 && lng <= 180.0
+    }
+    let type_v = val.get_field("type")
+    if type_v is .String(ts) && ts == "Point" {
+        let coords_v = val.get_field("coordinates")
+        if coords_v is .Array(coords) && coords.len() >= 2 {
+            let lng = match val_to_f64(coords[0]) {
+                .Some(x) => x,
+                .None => return false,
+            }
+            let lat = match val_to_f64(coords[1]) {
+                .Some(x) => x,
+                .None => return false,
+            }
+            return std.f64.is_finite(lat) && std.f64.is_finite(lng) &&
+                lat >= -90.0 && lat <= 90.0 && lng >= -180.0 && lng <= 180.0
+        }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub struct FieldRule {
+    name: str,
+    field_type: FieldType,
+    required: bool = false,
+    nullable: bool = false,
+}
+
+pub fn get_field_by_path(doc: zdb_core.model.value.Value, name: str) -> zdb_core.model.value.Value {
+    if !(doc is .Object(_)) {
+        return .Absent
+    }
+    let direct = doc.get_field(name)
+    if !(direct is .Absent) {
+        return direct
+    }
+    if std.bytes.find_byte_opt(name, '.') is .None {
+        return .Absent
+    }
+    let cur = doc.clone()
+    let pos: u64 = 0
+    let n = name.len()
+    while pos <= n {
+        let start = pos
+        while pos < n && name.byte(pos) != '.' {
+            pos = pos + 1
+        }
+        let seg = name[start..pos]
+        pos = pos + 1
+        if !(cur is .Object(_)) {
+            return .Absent
+        }
+        cur = cur.get_field(seg)
+        if cur is .Absent {
+            return .Absent
+        }
+    }
+    cur
+}
+
+@derive(Copy, Eq, Show)
+pub enum SchemaValidationError {
+    SchemaValidationFailed,
+    ArrayIndexLimitExceeded,
+    TypeMismatch,
+}
+
+@derive(Eq, Show)
+pub struct CollectionSchema {
+    pattern: str,
+    fields: Vec<FieldRule>,
+    strict_fields: bool = false,
+}
+
+pub fn CollectionSchema.validate_record(cs: CollectionSchema, payload: zdb_core.model.value.Value) fails { SchemaValidationError } {
+    let obj_fields = match payload {
+        .Object(f) => f,
+        _ => fail SchemaValidationError.SchemaValidationFailed,
+    }
+    for rule in cs.fields {
+        let v = get_field_by_path(payload, rule.name)
+        if v is .Absent {
+            if rule.required {
+                fail SchemaValidationError.SchemaValidationFailed
+            }
+            continue
+        }
+        if v is .Null {
+            if !rule.nullable && rule.field_type != .Null && rule.field_type != .Any {
+                fail SchemaValidationError.SchemaValidationFailed
+            }
+            continue
+        }
+        if !rule.field_type.matches(v) {
+            fail SchemaValidationError.SchemaValidationFailed
+        }
+    }
+
+    if cs.strict_fields {
+        for f in obj_fields {
+            let declared = for rule in cs.fields {
+                if f.key == rule.name {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !declared {
+                fail SchemaValidationError.SchemaValidationFailed
+            }
+        }
+    }
+}
+
+/// Extracts deduplicated scalar elements from an `.Array` value for `array_contains` indexing.
+/// Fails with `ArrayIndexLimitExceeded` if deduplicated elements exceed `max_elements`.
+pub fn extract_bounded_array_elements(
+    val: zdb_core.model.value.Value,
+    max_elements: u64,
+) -> Vec<zdb_core.model.value.Value> fails { SchemaValidationError } {
+    if (val is .Absent) || (val is .Null) {
+        return Vec.new()
+    }
+    let items = match val {
+        .Array(xs) => xs,
+        _ => fail SchemaValidationError.TypeMismatch,
+    }
+    let out: Vec<zdb_core.model.value.Value> = Vec.new()
+    for elem in items {
+        match elem {
+            .Absent | .Array(_) | .Object(_) => fail SchemaValidationError.TypeMismatch,
+            _ => {}
+        }
+        let duplicate = for existing in out {
+            if zdb_core.model.value.Value.compare(existing, elem) == .Equal {
+                break true
+            }
+        } else {
+            false
+        }
+        if duplicate {
+            continue
+        }
+        if out.len() >= max_elements {
+            fail SchemaValidationError.ArrayIndexLimitExceeded
+        }
+        out.push(elem.clone())
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum SchemaMode {
+    Off,
+    Warn,
+    Strict,
+}
+
+pub fn SchemaMode.to_u8(m: SchemaMode) -> u8 {
+    match m {
+        .Off => 0u8,
+        .Warn => 1u8,
+        .Strict => 2u8,
+    }
+}
+
+pub fn SchemaMode.from_u8(b: u8) -> Option<SchemaMode> {
+    match b {
+        0u8 => .Some(.Off),
+        1u8 => .Some(.Warn),
+        2u8 => .Some(.Strict),
+        _ => .None,
+    }
+}
+
+pub fn SchemaMode.to_str(m: SchemaMode) -> str {
+    match m {
+        .Off => "off",
+        .Warn => "warn",
+        .Strict => "strict",
+    }
+}
+
+pub fn SchemaMode.parse(s: str) -> Option<SchemaMode> {
+    if s == "off" { return .Some(.Off) }
+    if s == "warn" { return .Some(.Warn) }
+    if s == "strict" { return .Some(.Strict) }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct SchemaRule {
+    collection_pattern: str,
+    match_pattern: str = "",
+    mode: SchemaMode = .Strict,
+    strict_fields: bool = false,
+    fields: Vec<FieldRule> = Vec.new(),
+}
+
+pub fn SchemaRule.effective_match_pattern(r: SchemaRule) -> str {
+    if r.match_pattern.len() > 0 { r.match_pattern.clone() } else { r.collection_pattern.clone() }
+}
+
+pub fn SchemaRule.as_collection_schema(r: SchemaRule) -> CollectionSchema {
+    CollectionSchema {
+        pattern: r.effective_match_pattern(),
+        fields: r.fields.clone(),
+        strict_fields: r.strict_fields,
+    }
+}
+
+pub const schema_rule_codec_version: u8 = 1u8
+
+@derive(Copy, Eq, Show)
+pub enum CatalogError {
+    CorruptCatalog,
+}
+
+pub fn encode_schema_rule(rule: SchemaRule) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    buf.push(schema_rule_codec_version)
+    buf.push(rule.mode.to_u8())
+    buf.push(if rule.strict_fields { 1u8 } else { 0u8 })
+
+    buf.push_u32_le(rule.collection_pattern.len().to_u32())
+    buf.push_str(rule.collection_pattern)
+
+    let mpat = rule.effective_match_pattern()
+    buf.push_u32_le(mpat.len().to_u32())
+    buf.push_str(mpat)
+
+    buf.push_u32_le(rule.fields.len().to_u32())
+    for f in rule.fields {
+        buf.push_u32_le(f.name.len().to_u32())
+        buf.push_str(f.name)
+        buf.push(f.field_type.to_u8())
+        buf.push(if f.required { 1u8 } else { 0u8 })
+        buf.push(if f.nullable { 1u8 } else { 0u8 })
+    }
+    buf
+}
+
+pub fn decode_schema_rule(raw: [u8]) -> SchemaRule fails { CatalogError } {
+    if raw.len() < 15 {
+        fail CatalogError.CorruptCatalog
+    }
+    if raw[0] != schema_rule_codec_version {
+        fail CatalogError.CorruptCatalog
+    }
+    let mode = match SchemaMode.from_u8(raw[1]) {
+        .Some(m) => m,
+        .None => fail CatalogError.CorruptCatalog,
+    }
+    if raw[2] > 1u8 {
+        fail CatalogError.CorruptCatalog
+    }
+    let strict_fields = raw[2] != 0u8
+
+    let rd = std.bytes.Reader.new(raw)
+    let _ = rd.skip(3) ?? fail CatalogError.CorruptCatalog
+
+    let cpat_len = (rd.u32_le() ?? fail CatalogError.CorruptCatalog).to_u64()
+    let cpat_bytes = rd.take(cpat_len) ?? fail CatalogError.CorruptCatalog
+    let cpat = try {
+        std.bytes.to_str(cpat_bytes)?
+    } catch {
+        std.Malformed { .. } => fail CatalogError.CorruptCatalog
+    }
+
+    let mpat_len = (rd.u32_le() ?? fail CatalogError.CorruptCatalog).to_u64()
+    let mpat_bytes = rd.take(mpat_len) ?? fail CatalogError.CorruptCatalog
+    let mpat = try {
+        std.bytes.to_str(mpat_bytes)?
+    } catch {
+        std.Malformed { .. } => fail CatalogError.CorruptCatalog
+    }
+
+    let fcount = (rd.u32_le() ?? fail CatalogError.CorruptCatalog).to_u64()
+    if fcount * 7 > rd.remaining() {
+        fail CatalogError.CorruptCatalog
+    }
+
+    let fields: Vec<FieldRule> = Vec.with_capacity(fcount)
+    let i: u64 = 0
+    while i < fcount {
+        let flen = (rd.u32_le() ?? fail CatalogError.CorruptCatalog).to_u64()
+        let fbytes = rd.take(flen) ?? fail CatalogError.CorruptCatalog
+        let fname = try {
+            std.bytes.to_str(fbytes)?
+        } catch {
+            std.Malformed { .. } => fail CatalogError.CorruptCatalog
+        }
+        let ft_b = rd.u8() ?? fail CatalogError.CorruptCatalog
+        let ftype = match FieldType.from_u8(ft_b) {
+            .Some(t) => t,
+            .None => fail CatalogError.CorruptCatalog,
+        }
+        let req_b = rd.u8() ?? fail CatalogError.CorruptCatalog
+        let null_b = rd.u8() ?? fail CatalogError.CorruptCatalog
+        if req_b > 1u8 || null_b > 1u8 {
+            fail CatalogError.CorruptCatalog
+        }
+        fields.push(FieldRule {
+            name: move fname,
+            field_type: ftype,
+            required: req_b != 0u8,
+            nullable: null_b != 0u8,
+        })
+        i = i + 1
+    }
+
+    if rd.remaining() != 0 {
+        fail CatalogError.CorruptCatalog
+    }
+
+    SchemaRule {
+        collection_pattern: move cpat,
+        match_pattern: move mpat,
+        mode: mode,
+        strict_fields: strict_fields,
+        fields: move fields,
+    }
+}
+
+pub fn encode_schema_rule_set(rules: [SchemaRule]) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    buf.push(schema_rule_codec_version)
+    buf.push_u32_le(rules.len().to_u32())
+    for rule in rules {
+        let enc = encode_schema_rule(rule)
+        buf.push_u32_le(enc.len().to_u32())
+        buf.push_bytes(enc.view_of())
+    }
+    buf
+}
+
+pub fn decode_schema_rule_set(raw: [u8]) -> Vec<SchemaRule> fails { CatalogError } {
+    if raw.len() < 5 {
+        fail CatalogError.CorruptCatalog
+    }
+    if raw[0] != schema_rule_codec_version {
+        fail CatalogError.CorruptCatalog
+    }
+    let rd = std.bytes.Reader.new(raw)
+    let _ = rd.skip(1) ?? fail CatalogError.CorruptCatalog
+    let count = (rd.u32_le() ?? fail CatalogError.CorruptCatalog).to_u64()
+    if count * 4 > rd.remaining() {
+        fail CatalogError.CorruptCatalog
+    }
+    let out: Vec<SchemaRule> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let rlen = (rd.u32_le() ?? fail CatalogError.CorruptCatalog).to_u64()
+        let rbytes = rd.take(rlen) ?? fail CatalogError.CorruptCatalog
+        out.push(decode_schema_rule(rbytes)?)
+        i = i + 1
+    }
+    if rd.remaining() != 0 {
+        fail CatalogError.CorruptCatalog
+    }
+    out
+}
+
+pub fn validate_schema_rules(
+    rules: [SchemaRule],
+    record_path: zdb_core.model.path.Path,
+    payload: zdb_core.model.value.Value,
+) fails { SchemaValidationError } {
+    for r in rules {
+        if r.mode != .Strict {
+            continue
+        }
+        let mpat = r.effective_match_pattern()
+        if zdb_core.model.path.BoundaryRegistry.match_pattern_exact(mpat, record_path) {
+            r.as_collection_schema().validate_record(payload)?
+        }
+    }
+}
+
+pub struct SchemaRegistry {
+    schemas: Vec<CollectionSchema>,
+    indexes: Vec<IndexDef>,
+    rules: Vec<SchemaRule>,
+}
+
+pub fn SchemaRegistry.new() -> SchemaRegistry {
+    SchemaRegistry {
+        schemas: Vec.new(),
+        indexes: Vec.new(),
+        rules: Vec.new(),
+    }
+}
+
+pub fn SchemaRegistry.clear_rules(mut reg: SchemaRegistry) {
+    reg.rules.clear()
+}
+
+pub fn SchemaRegistry.put_rule(mut reg: SchemaRegistry, move rule: SchemaRule) {
+    let norm = SchemaRule {
+        collection_pattern: rule.collection_pattern.clone(),
+        match_pattern: rule.effective_match_pattern(),
+        mode: rule.mode,
+        strict_fields: rule.strict_fields,
+        fields: move rule.fields,
+    }
+    let i: u64 = 0
+    while i < reg.rules.len() {
+        if reg.rules[i].collection_pattern == norm.collection_pattern {
+            reg.rules[i] = move norm
+            return
+        }
+        i = i + 1
+    }
+    reg.rules.push(move norm)
+}
+
+pub fn SchemaRegistry.delete_rule(mut reg: SchemaRegistry, collection_pattern: str) -> bool {
+    let i: u64 = 0
+    while i < reg.rules.len() {
+        if reg.rules[i].collection_pattern == collection_pattern {
+            let _ = try { reg.rules.remove(i)? } catch { std.NotFound => return false }
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn SchemaRegistry.find_rule(reg: SchemaRegistry, collection_pattern: str) -> Option<SchemaRule> {
+    for r in reg.rules {
+        if r.collection_pattern == collection_pattern {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+pub fn SchemaRegistry.find_matching_rule(reg: SchemaRegistry, record_path: zdb_core.model.path.Path) -> Option<SchemaRule> {
+    for r in reg.rules {
+        if zdb_core.model.path.BoundaryRegistry.match_pattern_exact(r.effective_match_pattern(), record_path) {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+pub fn SchemaRegistry.add_schema(mut reg: SchemaRegistry, move schema: CollectionSchema) {
+    reg.schemas.push(move schema)
+}
+
+pub fn SchemaRegistry.add_index(mut reg: SchemaRegistry, move index_def: IndexDef) {
+    reg.indexes.push(move index_def)
+}
+
+pub fn SchemaRegistry.find_schema(reg: SchemaRegistry, record_path: zdb_core.model.path.Path) -> Option<CollectionSchema> {
+    for s in reg.schemas {
+        if zdb_core.model.path.BoundaryRegistry.match_pattern_exact(s.pattern, record_path) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn SchemaRegistry.validate_static_schemas_and_indexes(
+    reg: SchemaRegistry,
+    record_path: zdb_core.model.path.Path,
+    payload: zdb_core.model.value.Value,
+) fails { SchemaValidationError } {
+    if reg.find_schema(record_path) is .Some(schema) {
+        schema.validate_record(payload)?
+    }
+
+    for idx in reg.indexes {
+        if idx.kind != .ArrayContains || idx.state == .Dropping {
+            continue
+        }
+        if !zdb_core.model.path.BoundaryRegistry.match_collection_or_record_pattern(idx.collection_pattern, record_path) {
+            continue
+        }
+        if idx.fields.len() == 0 {
+            continue
+        }
+        let field_val = get_field_by_path(payload, idx.fields[0].name)
+        if (field_val is .Absent) || (field_val is .Null) {
+            continue
+        }
+        let _ = extract_bounded_array_elements(field_val, idx.max_array_index_elements)?
+    }
+}
+
+pub fn SchemaRegistry.validate_write(
+    reg: SchemaRegistry,
+    record_path: zdb_core.model.path.Path,
+    payload: zdb_core.model.value.Value,
+) fails { SchemaValidationError } {
+    validate_schema_rules(reg.rules.view_of(), record_path, payload)?
+    reg.validate_static_schemas_and_indexes(record_path, payload)?
+}
+
+test "Schema validation and bounded array indexing" {
+    let reg = SchemaRegistry.new()
+    reg.add_schema(CollectionSchema {
+        pattern: r#"/orgs/$orgId/posts/$postId"#,
+        fields: [
+            FieldRule { name: "title", field_type: .String, required: true },
+            FieldRule { name: "likes", field_type: .Int64, required: false },
+        ].to_vec(),
+        strict_fields: true,
+    })
+    reg.add_index(IndexDef {
+        id: 1u32,
+        name: "posts_tags",
+        collection_pattern: r#"/orgs/$orgId/posts/$postId"#,
+        kind: .ArrayContains,
+        fields: [IndexField { name: "tags" }].to_vec(),
+        max_array_index_elements: 64,
+    })
+
+    let p = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?
+    let valid_obj = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "likes", value: .Int64(10) },
+        zdb_core.model.value.Field { key: "title", value: .String("Hello") },
+    ])?
+    reg.validate_write(p, valid_obj)?
+
+    let missing_req = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "likes", value: .Int64(10) },
+    ])?
+    let res_req: Result<(), SchemaValidationError> = try {
+        reg.validate_write(p, missing_req)?
+    }
+    assert res_req is .Err(.SchemaValidationFailed)
+
+    // Bounded array > 64 elements fails with ArrayIndexLimitExceeded
+    let big_arr: Vec<zdb_core.model.value.Value> = Vec.with_capacity(65)
+    let i: u64 = 0
+    while i < 65 {
+        big_arr.push(.Int64(i.to_i64()))
+        i = i + 1
+    }
+    let ok_slice = big_arr.slice(0, 64)
+    let elems_ok = extract_bounded_array_elements(.Array(move ok_slice), 64)?
+    assert elems_ok.len() == 64
+
+    let res_arr: Result<Vec<zdb_core.model.value.Value>, SchemaValidationError> = try {
+        extract_bounded_array_elements(.Array(move big_arr), 64)?
+    }
+    assert res_arr is .Err(.ArrayIndexLimitExceeded)
+}
+
+test "SchemaRule codec roundtrip" {
+    let rule = SchemaRule {
+        collection_pattern: r#"/orgs/$orgId/posts"#,
+        match_pattern: r#"/orgs/$orgId/posts/$postId"#,
+        mode: .Strict,
+        strict_fields: true,
+        fields: [
+            FieldRule { name: "title", field_type: .String, required: true, nullable: false },
+            FieldRule { name: "loc", field_type: .Geo, required: false, nullable: true },
+        ].to_vec(),
+    }
+    let enc = encode_schema_rule_set([rule.clone()])
+    let dec = decode_schema_rule_set(enc.view_of())?
+    assert dec.len() == 1
+    assert dec[0].collection_pattern == rule.collection_pattern
+    assert dec[0].match_pattern == rule.match_pattern
+    assert dec[0].mode == .Strict
+    assert dec[0].strict_fields
+    assert dec[0].fields.len() == 2
+    assert dec[0].fields[1].field_type == .Geo
+    assert dec[0].fields[1].nullable
+}

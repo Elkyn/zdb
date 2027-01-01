@@ -1,0 +1,1528 @@
+namespace zdb_core.partition.fulltext
+
+pub const default_bm25_k1: f64 = 1.2
+pub const default_bm25_b: f64 = 0.75
+pub const max_tokens_per_doc: u64 = 4096u64
+pub const max_query_terms: u64 = 64u64
+pub const max_token_bytes: u64 = 128u64
+
+@derive(Copy, Eq, Show)
+pub enum FulltextError {
+    IndexNotFound,
+    NotFulltextIndex,
+    TooManyQueryTerms,
+    StorageFailure,
+    CorruptRecord,
+    CorruptJournalEntry,
+}
+
+@derive(Eq, Show)
+pub struct TermTf {
+    pub term: str,
+    pub tf: u32,
+}
+
+@derive(Eq, Show)
+pub struct DocTermStats {
+    pub doc_len: u32,
+    pub terms: Vec<TermTf>,
+}
+
+@derive(Show)
+pub struct Bm25Hit {
+    pub path: zdb_core.model.path.Path,
+    pub score: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum InvalidationKind {
+    Upsert,
+    Delete,
+    Rebuild,
+}
+
+@derive(Show)
+pub struct InvalidationEvent {
+    pub index_id: u32,
+    pub path: zdb_core.model.path.Path,
+    pub kind: InvalidationKind,
+    pub revision: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidationHook {
+    pub filter_index_id: Option<u32>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct JournalStepOutcome {
+    pub applied_events: u64,
+    pub from_revision: u64,
+    pub to_revision: u64,
+    pub rebuilt: bool,
+}
+
+// --- Tokenizer & Term Frequency Extraction ---
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b >= 0x80u8
+}
+
+pub fn tokenize(text: str, max_tokens: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur: Vec<u8> = Vec.new()
+    let len = text.len()
+    let i: u64 = 0u64
+    while i < len {
+        let b = text.byte(i)
+        if is_token_byte(b) {
+            if cur.len() < max_token_bytes {
+                cur.push(to_ascii_lower(b))
+            }
+        } else {
+            if cur.len() > 0u64 {
+                if max_tokens > 0u64 && out.len() >= max_tokens {
+                    cur.clear()
+                    break
+                }
+                let s_opt: Option<str> = try {
+                    Option.Some(std.text.from_utf8(cur)?)
+                } catch {
+                    std.Malformed { .. } => Option.None
+                }
+                if s_opt is .Some(s_res) && s_res.len() > 0u64 {
+                    out.push(move s_res)
+                }
+                cur.clear()
+            }
+        }
+        i = i + 1u64
+    }
+    if cur.len() > 0u64 && (max_tokens == 0u64 || out.len() < max_tokens) {
+        let s_opt: Option<str> = try {
+            Option.Some(std.text.from_utf8(cur)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        if s_opt is .Some(s_res) && s_res.len() > 0u64 {
+            out.push(move s_res)
+        }
+    }
+    out
+}
+
+pub fn tokenize_query_unique(query_text: str) -> Vec<str> fails { FulltextError } {
+    let raw = tokenize(query_text, max_query_terms * 4u64)
+    let unique: Vec<str> = Vec.with_capacity(raw.len())
+    let seen: std.Set<str> = std.Set.new()
+    for t in move raw {
+        if !seen.contains(t) {
+            if unique.len() >= max_query_terms {
+                fail FulltextError.TooManyQueryTerms
+            }
+            seen.insert(t.clone())
+            unique.push(move t)
+        }
+    }
+    unique
+}
+
+priv fn collect_value_tokens_rec(
+    val: zdb_core.model.value.Value,
+    mut counts: std.Map<str, u32>,
+    mut total_tokens: u32,
+) {
+    if total_tokens.to_u64() >= max_tokens_per_doc {
+        return
+    }
+    match val {
+        .String(s) => {
+            let rem = max_tokens_per_doc - total_tokens.to_u64()
+            let toks = tokenize(s, rem)
+            for t in move toks {
+                if total_tokens.to_u64() >= max_tokens_per_doc {
+                    break
+                }
+                total_tokens = total_tokens + 1u32
+                let idx_res: Option<u64> = try {
+                    Option.Some(counts.index_of_str(t)?)
+                } catch {
+                    std.NotFound => Option.None
+                }
+                match idx_res {
+                    .Some(idx) => {
+                        counts.with_value_mut(idx) { mut tf =>
+                            tf = tf + 1u32
+                        }
+                    }
+                    .None => {
+                        counts.insert(move t, 1u32)
+                    }
+                }
+            }
+        }
+        .Array(items) => {
+            for item in items.view_of() {
+                if total_tokens.to_u64() >= max_tokens_per_doc {
+                    break
+                }
+                collect_value_tokens_rec(item, mut counts, mut total_tokens)
+            }
+        }
+        .Object(fields) => {
+            for f in fields.view_of() {
+                if total_tokens.to_u64() >= max_tokens_per_doc {
+                    break
+                }
+                collect_value_tokens_rec(f.value, mut counts, mut total_tokens)
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn collect_value_token_stats(
+    val: zdb_core.model.value.Value,
+    fields_filter: Option<[zdb_core.model.schema.IndexField]>,
+) -> DocTermStats {
+    let counts: std.Map<str, u32> = std.Map.new()
+    let total_tokens: u32 = 0u32
+
+    match fields_filter {
+        .None => {
+            collect_value_tokens_rec(val, mut counts, mut total_tokens)
+        }
+        .Some(fs) => {
+            if fs.len == 0u64 {
+                collect_value_tokens_rec(val, mut counts, mut total_tokens)
+            } else {
+                for f in fs {
+                    let fv = zdb_core.model.schema.get_field_by_path(val, f.name)
+                    if !(fv is .Absent) {
+                        collect_value_tokens_rec(fv, mut counts, mut total_tokens)
+                    }
+                }
+            }
+        }
+    }
+
+    let terms: Vec<TermTf> = Vec.with_capacity(counts.len())
+    counts.for_each { k, v =>
+        terms.push(TermTf { term: k.clone(), tf: v })
+    }
+    DocTermStats {
+        doc_len: total_tokens,
+        terms: move terms,
+    }
+}
+
+pub fn compute_okapi_bm25(
+    tf: u64,
+    df: u64,
+    num_docs: u64,
+    doc_len: u64,
+    avgdl: f64,
+    k1: f64,
+    b: f64,
+) -> f64 {
+    if tf == 0u64 || df == 0u64 || num_docs == 0u64 {
+        return 0.0
+    }
+    let n_f = num_docs.to_f64()
+    let df_f = df.to_f64()
+    let num = n_f - df_f + 0.5
+    let den = df_f + 0.5
+    let idf_arg = if num <= 0.0 { 1.0 } else { 1.0 + num / den }
+    let idf = std.f64.ln(idf_arg)
+
+    let eff_avgdl = if avgdl <= 0.0 { 1.0 } else { avgdl }
+    let tf_f = tf.to_f64()
+    let dl_f = doc_len.to_f64()
+    let norm = tf_f + k1 * (1.0 - b + b * (dl_f / eff_avgdl))
+    if norm <= 0.0 {
+        return 0.0
+    }
+    idf * ((tf_f * (k1 + 1.0)) / norm)
+}
+
+// --- Inverted Index Structures ---
+
+@derive(Copy, Eq)
+priv struct PostingEntry {
+    doc_id: u32,
+    tf: u32,
+}
+
+priv struct DocEntry {
+    path: zdb_core.model.path.Path,
+    deleted: bool,
+    doc_len: u32,
+    terms: Vec<TermTf>,
+}
+
+priv struct ScopedInverted {
+    doc_ids: std.Map<str, u32>,
+    docs: Vec<DocEntry>,
+    free_slots: Vec<u32>,
+    postings: std.Map<str, Vec<PostingEntry>>,
+    active_docs: u64,
+    total_tokens: u64,
+}
+
+priv fn ScopedInverted.new() -> ScopedInverted {
+    ScopedInverted {
+        doc_ids: std.Map.new(),
+        docs: Vec.new(),
+        free_slots: Vec.new(),
+        postings: std.Map.new(),
+        active_docs: 0u64,
+        total_tokens: 0u64,
+    }
+}
+
+priv fn ScopedInverted.clear(mut inv: ScopedInverted) {
+    inv.doc_ids.clear()
+    inv.docs.clear()
+    inv.free_slots.clear()
+    inv.postings.clear()
+    inv.active_docs = 0u64
+    inv.total_tokens = 0u64
+}
+
+priv fn remove_doc_from_postings(
+    mut inv: ScopedInverted,
+    doc_id: u32,
+    old_terms: [TermTf],
+    old_len: u32,
+) {
+    for tt in old_terms {
+        let opt_idx: Option<u64> = try {
+            Option.Some(inv.postings.index_of_str(tt.term)?)
+        } catch {
+            std.NotFound => Option.None
+        }
+        match opt_idx {
+            .Some(pidx) => {
+                let empty_after = false
+                inv.postings.with_value_mut(pidx) { mut plist =>
+                    let i: u64 = 0u64
+                    while i < plist.len() {
+                        if plist[i].doc_id == doc_id {
+                            let last = plist.len() - 1u64
+                            if i != last {
+                                plist[i] = plist[last]
+                            }
+                            plist.truncate(last)
+                            break
+                        }
+                        i = i + 1u64
+                    }
+                    empty_after = plist.len() == 0u64
+                }
+                if empty_after {
+                    let _ = inv.postings.remove(tt.term)
+                }
+            }
+            .None => {}
+        }
+    }
+    if inv.active_docs > 0u64 {
+        inv.active_docs = inv.active_docs - 1u64
+    }
+    let ol = old_len.to_u64()
+    if inv.total_tokens >= ol {
+        inv.total_tokens = inv.total_tokens - ol
+    } else {
+        inv.total_tokens = 0u64
+    }
+}
+
+// Two-phase insert: pre-stage entries in `inv.postings` before updating doc metadata.
+priv fn stage_terms_into_postings(
+    mut inv: ScopedInverted,
+    doc_id: u32,
+    terms: [TermTf],
+) {
+    for tt in terms {
+        let opt_idx: Option<u64> = try {
+            Option.Some(inv.postings.index_of_str(tt.term)?)
+        } catch {
+            std.NotFound => Option.None
+        }
+        match opt_idx {
+            .Some(pidx) => {
+                inv.postings.with_value_mut(pidx) { mut plist =>
+                    plist.push(PostingEntry { doc_id: doc_id, tf: tt.tf })
+                }
+            }
+            .None => {
+                let plist: Vec<PostingEntry> = Vec.with_capacity(4u64)
+                plist.push(PostingEntry { doc_id: doc_id, tf: tt.tf })
+                inv.postings.insert(tt.term.clone(), move plist)
+            }
+        }
+    }
+}
+
+priv fn ScopedInverted.upsert_doc(
+    mut inv: ScopedInverted,
+    path: zdb_core.model.path.Path,
+    move stats: DocTermStats,
+) {
+    // Remove old entry first if already present
+    ScopedInverted.remove_doc(mut inv, path)
+
+    if stats.terms.len() == 0u64 {
+        return
+    }
+
+    let slot_opt: Option<u32> = try {
+        Option.Some(inv.free_slots.pop()?)
+    } catch {
+        std.NotFound => Option.None
+    }
+    let doc_id: u32 = match slot_opt {
+        .Some(slot) => slot,
+        .None => {
+            let next_id = inv.docs.len().to_u32()
+            inv.docs.push(DocEntry {
+                path: path.clone(),
+                deleted: true,
+                doc_len: 0u32,
+                terms: Vec.new(),
+            })
+            next_id
+        }
+    }
+
+    // Commit postings & doc slot together
+    stage_terms_into_postings(mut inv, doc_id, stats.terms.view_of())
+    inv.active_docs = inv.active_docs + 1u64
+    inv.total_tokens = inv.total_tokens + stats.doc_len.to_u64()
+    inv.doc_ids.insert(path.bytes.clone(), doc_id)
+    inv.docs[doc_id.to_u64()] = DocEntry {
+        path: path.clone(),
+        deleted: false,
+        doc_len: stats.doc_len,
+        terms: move stats.terms,
+    }
+}
+
+priv fn ScopedInverted.remove_doc(
+    mut inv: ScopedInverted,
+    path: zdb_core.model.path.Path,
+) {
+    let opt_id = inv.doc_ids.remove(path.bytes)
+    match opt_id {
+        .None => {}
+        .Some(doc_id) => {
+            let idx = doc_id.to_u64()
+            if idx < inv.docs.len() && !inv.docs[idx].deleted {
+                let old_terms = std.mem.replace(mut inv.docs[idx].terms, Vec.new())
+                let old_len = inv.docs[idx].doc_len
+                inv.docs[idx].deleted = true
+                inv.docs[idx].doc_len = 0u32
+                remove_doc_from_postings(mut inv, doc_id, old_terms.view_of(), old_len)
+                inv.free_slots.push(doc_id)
+            }
+        }
+    }
+}
+
+priv fn ScopedInverted.search_bm25(
+    inv: ScopedInverted,
+    terms: [str],
+    match_mode: zdb_core.codec.wire_payloads.FulltextMatchMode,
+    k1: f64,
+    b: f64,
+    limit: u64,
+) -> Vec<Bm25Hit> {
+    if terms.len == 0u64 || inv.active_docs == 0u64 {
+        return Vec.new()
+    }
+    let avgdl = inv.total_tokens.to_f64() / inv.active_docs.to_f64()
+
+    // Accumulate scores and matched term counts per doc_id
+    let scores: std.Map<u32, f64> = std.Map.new()
+    let hit_counts: std.Map<u32, u64> = std.Map.new()
+
+    for term in terms {
+        match inv.postings.get_view_str(term) {
+            .None => {
+                if match_mode == .AllTerms {
+                    return Vec.new()
+                }
+            }
+            .Some(plist) => {
+                let df = plist.len()
+                if df == 0u64 {
+                    if match_mode == .AllTerms {
+                        return Vec.new()
+                    }
+                    continue
+                }
+                for pe in plist.view_of() {
+                    let did = pe.doc_id
+                    if did.to_u64() >= inv.docs.len() || inv.docs[did.to_u64()].deleted {
+                        continue
+                    }
+                    let dl = inv.docs[did.to_u64()].doc_len.to_u64()
+                    let s = compute_okapi_bm25(
+                        pe.tf.to_u64(),
+                        df,
+                        inv.active_docs,
+                        dl,
+                        avgdl,
+                        k1,
+                        b,
+                    )
+                    let prev_idx: Option<u64> = try {
+                        Option.Some(scores.index_of(did)?)
+                    } catch {
+                        std.NotFound => Option.None
+                    }
+                    match prev_idx {
+                        .Some(si) => {
+                            scores.with_value_mut(si) { mut acc => acc = acc + s }
+                        }
+                        .None => {
+                            scores.insert(did, s)
+                        }
+                    }
+                    let hc_idx: Option<u64> = try {
+                        Option.Some(hit_counts.index_of(did)?)
+                    } catch {
+                        std.NotFound => Option.None
+                    }
+                    match hc_idx {
+                        .Some(hi) => {
+                            hit_counts.with_value_mut(hi) { mut c => c = c + 1u64 }
+                        }
+                        .None => {
+                            hit_counts.insert(did, 1u64)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let req_terms = terms.len
+    let hits: Vec<Bm25Hit> = Vec.new()
+    scores.for_each { did, score =>
+        let matched = match hit_counts.get_view(did) {
+            .Some(c) => c,
+            .None => 0u64,
+        }
+        if match_mode == .AllTerms && matched < req_terms {
+            // skip
+        } else if did.to_u64() < inv.docs.len() && !inv.docs[did.to_u64()].deleted {
+            hits.push(Bm25Hit {
+                path: inv.docs[did.to_u64()].path.clone(),
+                score: score,
+            })
+        }
+    }
+
+    if hits.len() > 1u64 {
+        hits.sort_by { (a: Bm25Hit, b_hit: Bm25Hit) -> Ordering =>
+            if a.score > b_hit.score {
+                .Less
+            } else if a.score < b_hit.score {
+                .Greater
+            } else {
+                std.bytes.cmp(a.path.bytes, b_hit.path.bytes)
+            }
+        }
+    }
+    if limit > 0u64 && hits.len() > limit {
+        hits.truncate(limit)
+    }
+    hits
+}
+
+// --- FulltextIndex Handle ---
+
+priv struct FulltextState {
+    partition_id: str,
+    indexed_revision: u64,
+    initialized: bool,
+    synced_def_ids: Vec<u32>,
+    global: ScopedInverted,
+    per_index: std.Map<u32, ScopedInverted>,
+    hooks: Vec<InvalidationHook>,
+    invalidation_log: Vec<InvalidationEvent>,
+}
+
+pub linear struct FulltextIndex {
+    inner: std.sync.Shared<std.sync.Mutex<FulltextState>>,
+    catchup_lock: std.sync.Shared<std.sync.Mutex<()>>,
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    index_mgr: zdb_core.partition.index_manager.IndexManager,
+}
+
+pub linear struct FulltextSearchHandle {
+    inner: std.sync.Shared<std.sync.Mutex<FulltextState>>,
+    index_mgr: zdb_core.partition.index_manager.IndexManager,
+}
+
+pub fn FulltextIndex.search_handle(ft: FulltextIndex) -> FulltextSearchHandle {
+    FulltextSearchHandle {
+        inner: std.sync.Shared.share(ft.inner),
+        index_mgr: ft.index_mgr.share(),
+    }
+}
+
+pub fn FulltextSearchHandle.close(move h: FulltextSearchHandle) {
+    let FulltextSearchHandle { inner, index_mgr } = move h
+    std.sync.Shared.release_mutex(move inner)
+    index_mgr.close()
+}
+
+pub fn FulltextSearchHandle.search(
+    h: FulltextSearchHandle,
+    index_id_opt: Option<u32>,
+    query_text: str,
+    match_mode: zdb_core.codec.wire_payloads.FulltextMatchMode,
+    limit: u64,
+) -> Vec<zdb_core.model.path.Path> fails { FulltextError } {
+    let terms = tokenize_query_unique(query_text)?
+    if terms.len() == 0u64 {
+        return Vec.new()
+    }
+    if index_id_opt is .Some(iid) {
+        match zdb_core.partition.index_manager.IndexManager.get_index(h.index_mgr, iid) {
+            .None => fail FulltextError.IndexNotFound,
+            .Some(d) => {
+                if d.kind != .Fulltext {
+                    fail FulltextError.NotFulltextIndex
+                }
+            }
+        }
+    }
+    let hits = std.sync.Shared.with_mutex(h.inner) { mut st =>
+        match index_id_opt {
+            .None => ScopedInverted.search_bm25(st.global, terms.view_of(), match_mode, default_bm25_k1, default_bm25_b, limit),
+            .Some(iid) => {
+                match st.per_index.get_view(iid) {
+                    .None => Vec.new(),
+                    .Some(inv) => ScopedInverted.search_bm25(inv, terms.view_of(), match_mode, default_bm25_k1, default_bm25_b, limit),
+                }
+            }
+        }
+    }
+    let out: Vec<zdb_core.model.path.Path> = Vec.with_capacity(hits.len())
+    for hit in move hits {
+        out.push(move hit.path)
+    }
+    out
+}
+
+pub fn FulltextIndex.new(
+    partition_id: str,
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    index_mgr: zdb_core.partition.index_manager.IndexManager,
+) -> FulltextIndex {
+    FulltextIndex {
+        inner: std.sync.Shared.new_mutex(FulltextState {
+            partition_id: partition_id.clone(),
+            indexed_revision: 0u64,
+            initialized: false,
+            synced_def_ids: Vec.new(),
+            global: ScopedInverted.new(),
+            per_index: std.Map.new(),
+            hooks: Vec.new(),
+            invalidation_log: Vec.new(),
+        }),
+        catchup_lock: std.sync.Shared.new_mutex(()),
+        lsm: lsm.share(),
+        index_mgr: index_mgr.share(),
+    }
+}
+
+pub fn FulltextIndex.share(ft: FulltextIndex) -> FulltextIndex {
+    FulltextIndex {
+        inner: std.sync.Shared.share(ft.inner),
+        catchup_lock: std.sync.Shared.share(ft.catchup_lock),
+        lsm: ft.lsm.share(),
+        index_mgr: ft.index_mgr.share(),
+    }
+}
+
+pub fn FulltextIndex.close(move ft: FulltextIndex) needs { zdb_core.io.storage_io.StorageIo } {
+    let FulltextIndex { inner, catchup_lock, lsm, index_mgr } = move ft
+    std.sync.Shared.release_mutex(move inner)
+    std.sync.Shared.release_mutex(move catchup_lock)
+    lsm.close()
+    index_mgr.close()
+}
+
+pub fn FulltextIndex.indexed_revision(ft: FulltextIndex) -> u64 {
+    std.sync.Shared.with_mutex(ft.inner) { mut st =>
+        st.indexed_revision
+    }
+}
+
+pub fn FulltextIndex.add_invalidation_hook(ft: FulltextIndex, move hook: InvalidationHook) {
+    std.sync.Shared.with_mutex(ft.inner) { mut st =>
+        st.hooks.push(move hook)
+    }
+}
+
+pub fn FulltextIndex.drain_invalidations(ft: FulltextIndex) -> Vec<InvalidationEvent> {
+    std.sync.Shared.with_mutex(ft.inner) { mut st =>
+        std.mem.replace(mut st.invalidation_log, Vec.new())
+    }
+}
+
+priv fn notify_hooks(mut st: FulltextState, move ev: InvalidationEvent) {
+    if st.hooks.len() == 0u64 {
+        return
+    }
+    let matched = for h in st.hooks.view_of() {
+        match h.filter_index_id {
+            .None => break true,
+            .Some(fid) => {
+                if fid == ev.index_id { break true }
+            }
+        }
+    } else {
+        false
+    }
+    if matched {
+        if st.invalidation_log.len() >= 4096u64 {
+            let k: u64 = 0u64
+            while k + 1u64 < st.invalidation_log.len() {
+                st.invalidation_log[k] = InvalidationEvent {
+                    index_id: st.invalidation_log[k + 1u64].index_id,
+                    path: st.invalidation_log[k + 1u64].path.clone(),
+                    kind: st.invalidation_log[k + 1u64].kind,
+                    revision: st.invalidation_log[k + 1u64].revision,
+                }
+                k = k + 1u64
+            }
+            st.invalidation_log.truncate(st.invalidation_log.len() - 1u64)
+        }
+        st.invalidation_log.push(move ev)
+    }
+}
+
+priv fn apply_doc_to_state(
+    mut st: FulltextState,
+    ft_defs: [zdb_core.model.schema.IndexDef],
+    path: zdb_core.model.path.Path,
+    val_opt: Option<zdb_core.model.value.Value>,
+    revision: u64,
+) {
+    match val_opt {
+        .None => {
+            ScopedInverted.remove_doc(mut st.global, path)
+            for def in ft_defs {
+                let opt_idx: Option<u64> = try {
+                    Option.Some(st.per_index.index_of(def.id)?)
+                } catch {
+                    std.NotFound => Option.None
+                }
+                match opt_idx {
+                    .Some(idx) => {
+                        st.per_index.with_value_mut(idx) { mut inv =>
+                            ScopedInverted.remove_doc(mut inv, path)
+                        }
+                    }
+                    .None => {}
+                }
+                if zdb_core.partition.index_manager.IndexManager.matches_path(def, path) {
+                    notify_hooks(mut st, move InvalidationEvent {
+                        index_id: def.id,
+                        path: path.clone(),
+                        kind: .Delete,
+                        revision: revision,
+                    })
+                }
+            }
+        }
+        .Some(val) => {
+            let has_active = if ft_defs.len == 0u64 {
+                true
+            } else {
+                for d in ft_defs {
+                    if d.state != .Dropping {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+            if has_active {
+                let g_stats = collect_value_token_stats(val, .None)
+                ScopedInverted.upsert_doc(mut st.global, path, move g_stats)
+            }
+
+            for def in ft_defs {
+                if def.state == .Dropping {
+                    continue
+                }
+                if !zdb_core.partition.index_manager.IndexManager.matches_path(def, path) {
+                    continue
+                }
+                let f_stats = collect_value_token_stats(val, .Some(def.fields.view_of()))
+                let inv = match st.per_index.remove(def.id) {
+                    .Some(existing) => existing,
+                    .None => ScopedInverted.new(),
+                }
+                ScopedInverted.upsert_doc(mut inv, path, move f_stats)
+                st.per_index.insert(def.id, move inv)
+                notify_hooks(mut st, move InvalidationEvent {
+                    index_id: def.id,
+                    path: path.clone(),
+                    kind: .Upsert,
+                    revision: revision,
+                })
+            }
+        }
+    }
+}
+
+priv fn list_active_fulltext_defs(im: zdb_core.partition.index_manager.IndexManager) -> Vec<zdb_core.model.schema.IndexDef> {
+    let all = zdb_core.partition.index_manager.IndexManager.list_indexes(im)
+    let out: Vec<zdb_core.model.schema.IndexDef> = Vec.new()
+    for d in move all {
+        if d.kind == .Fulltext && d.state != .Dropping {
+            out.push(move d)
+        }
+    }
+    out
+}
+
+priv fn defs_need_rebuild_ft(synced: [u32], active: [zdb_core.model.schema.IndexDef]) -> bool {
+    for d in active {
+        let found = for sid in synced {
+            if sid == d.id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return true
+        }
+    }
+    false
+}
+
+priv fn set_synced_ft_ids(mut st: FulltextState, active: [zdb_core.model.schema.IndexDef]) {
+    st.synced_def_ids.clear()
+    for d in active {
+        st.synced_def_ids.push(d.id)
+    }
+}
+
+pub fn FulltextIndex.has_removed_def(ft: FulltextIndex) -> bool {
+    let active = list_active_fulltext_defs(ft.index_mgr)
+    std.sync.Shared.with_mutex(ft.inner) { mut st =>
+        for sid in st.synced_def_ids.view_of() {
+            let still_exists = for d in active.view_of() {
+                if d.id == sid {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !still_exists {
+                return true
+            }
+        }
+        false
+    }
+}
+
+priv fn partition_record_range(partition_id: str) -> zdb_core.codec.storage_codec.KeyRange {
+    let root = zdb_core.model.path.Path.root()
+    zdb_core.codec.storage_codec.encode_record_prefix_range(partition_id, root)
+}
+
+priv fn decode_record_key_path(partition_id: str, key: [u8]) -> Option<zdb_core.model.path.Path> {
+    if key.len == 0u64 || key[0u64] != zdb_core.codec.storage_codec.KeyFamily.Record.to_u8() {
+        return .None
+    }
+    let off: u64 = 1u64
+    let pid = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
+    }
+    if std.bytes.cmp(pid.view_of(), partition_id) != .Equal {
+        return .None
+    }
+    let raw_path = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
+    }
+    let p = try {
+        zdb_core.model.path.Path.parse_bytes(raw_path.view_of())?
+    } catch {
+        zdb_core.model.path.PathError.InvalidPath => return .None
+    }
+    .Some(move p)
+}
+
+pub fn FulltextIndex.rebuild_from_storage(
+    ft: FulltextIndex,
+    current_revision: u64,
+    snapshot_seq: Option<u64>,
+) needs { zdb_core.io.storage_io.StorageIo } fails { FulltextError } {
+    let pid = std.sync.Shared.with_mutex(ft.inner) { mut st =>
+        st.partition_id.clone()
+    }
+    let ft_defs = list_active_fulltext_defs(ft.index_mgr)
+
+    let range = partition_record_range(pid)
+    let iter = try {
+        ft.lsm.iterator(range.start.view_of(), range.end.view_of(), snapshot_seq)?
+    } catch {
+        _ => fail FulltextError.StorageFailure
+    }
+
+    let records: Vec<(zdb_core.model.path.Path, zdb_core.model.value.Value)> = Vec.new()
+    while true {
+        let opt_entry = try {
+            iter.next()?
+        } catch {
+            _ => {
+                iter.close()
+                fail FulltextError.StorageFailure
+            }
+        }
+        match move opt_entry {
+            .None => break,
+            .Some(entry) => {
+                let path = match decode_record_key_path(pid, entry.key.view_of()) {
+                    .Some(p) => p,
+                    .None => continue,
+                }
+                let env = try {
+                    zdb_core.codec.storage_codec.decode_record_value_trusted(
+                        pid,
+                        path,
+                        entry.value.view_of(),
+                    )?
+                } catch {
+                    _ => {
+                        iter.close()
+                        fail FulltextError.CorruptRecord
+                    }
+                }
+                if !env.deleted {
+                    records.push((move path, move env.payload))
+                }
+            }
+        }
+    }
+    iter.close()
+
+    std.sync.Shared.with_mutex(ft.inner) { mut st =>
+        ScopedInverted.clear(mut st.global)
+        st.per_index.clear()
+        for (p, v) in move records {
+            apply_doc_to_state(mut st, ft_defs.view_of(), p, .Some(v), current_revision)
+        }
+        set_synced_ft_ids(mut st, ft_defs.view_of())
+        if current_revision > st.indexed_revision {
+            st.indexed_revision = current_revision
+        }
+        st.initialized = true
+    }
+}
+
+pub fn FulltextIndex.ensure_indexed_initial(
+    ft: FulltextIndex,
+    current_revision: u64,
+    snapshot_seq: Option<u64>,
+) needs { zdb_core.io.storage_io.StorageIo } fails { FulltextError } {
+    let active = list_active_fulltext_defs(ft.index_mgr)
+    let already = std.sync.Shared.with_mutex(ft.inner) { mut st =>
+        st.initialized && !defs_need_rebuild_ft(st.synced_def_ids.view_of(), active.view_of())
+    }
+    if already {
+        return
+    }
+    std.sync.Shared.with_mutex(ft.catchup_lock) { mut _guard =>
+        let active2 = list_active_fulltext_defs(ft.index_mgr)
+        let already2 = std.sync.Shared.with_mutex(ft.inner) { mut st =>
+            st.initialized && !defs_need_rebuild_ft(st.synced_def_ids.view_of(), active2.view_of())
+        }
+        if !already2 {
+            FulltextIndex.rebuild_from_storage(ft, current_revision, snapshot_seq)?
+        }
+    }
+}
+
+pub fn FulltextIndex.catch_up_to_revision(
+    ft: FulltextIndex,
+    target_revision: u64,
+    snapshot_seq: Option<u64>,
+) -> JournalStepOutcome needs { zdb_core.io.storage_io.StorageIo } fails { FulltextError } {
+    std.sync.Shared.with_mutex(ft.catchup_lock) { mut _guard =>
+        let ft_defs = list_active_fulltext_defs(ft.index_mgr)
+        let (pid, need_rebuild, cur_rev) = std.sync.Shared.with_mutex(ft.inner) { mut st =>
+            let need_rb = !st.initialized || defs_need_rebuild_ft(st.synced_def_ids.view_of(), ft_defs.view_of())
+            (st.partition_id.clone(), need_rb, st.indexed_revision)
+        }
+        if need_rebuild {
+            FulltextIndex.rebuild_from_storage(ft, target_revision, snapshot_seq)?
+            return JournalStepOutcome {
+                applied_events: 0u64,
+                from_revision: 0u64,
+                to_revision: target_revision,
+                rebuilt: true,
+            }
+        }
+        if target_revision <= cur_rev {
+            return JournalStepOutcome {
+                applied_events: 0u64,
+                from_revision: cur_rev,
+                to_revision: cur_rev,
+                rebuilt: false,
+            }
+        }
+
+        let from_rev = cur_rev + 1u64
+        let scan_res: CatchupScanResult = try {
+            let _ = zdb_core.partition.change_journal.ChangeJournal.check_retention(
+                ft.lsm,
+                pid,
+                cur_rev,
+                snapshot_seq,
+            )?
+            CatchupScanResult.Ok(zdb_core.partition.change_journal.ChangeJournal.scan_range(
+                ft.lsm,
+                pid,
+                from_rev,
+                target_revision,
+                snapshot_seq,
+            )?)
+        } catch {
+            zdb_core.partition.change_journal.JournalError.JournalRetentionExpired => CatchupScanResult.Expired,
+            zdb_core.partition.change_journal.JournalError.CorruptJournalEntry => fail FulltextError.CorruptJournalEntry,
+            _ => fail FulltextError.StorageFailure,
+        }
+
+        match move scan_res {
+            .Expired => {
+                FulltextIndex.rebuild_from_storage(ft, target_revision, snapshot_seq)?
+                return JournalStepOutcome {
+                    applied_events: 0u64,
+                    from_revision: cur_rev,
+                    to_revision: target_revision,
+                    rebuilt: true,
+                }
+            }
+            .Ok(events) => {
+                let count = events.len()
+                std.sync.Shared.with_mutex(ft.inner) { mut st =>
+                    for ev in move events {
+                        if ev.op == .Delete {
+                            apply_doc_to_state(mut st, ft_defs.view_of(), ev.record_path, .None, ev.revision)
+                        } else if !(ev.after_or_delta is .Absent) {
+                            apply_doc_to_state(mut st, ft_defs.view_of(), ev.record_path, .Some(ev.after_or_delta), ev.revision)
+                        }
+                    }
+                    if target_revision > st.indexed_revision {
+                        st.indexed_revision = target_revision
+                    }
+                }
+                return JournalStepOutcome {
+                    applied_events: count,
+                    from_revision: cur_rev,
+                    to_revision: target_revision,
+                    rebuilt: false,
+                }
+            }
+        }
+    }
+}
+
+priv enum CatchupScanResult {
+    Ok(Vec<zdb_core.model.mutation.ChangeEvent>),
+    Expired,
+}
+
+pub fn FulltextIndex.on_mutation(
+    ft: FulltextIndex,
+    path: zdb_core.model.path.Path,
+    new_val: Option<zdb_core.model.value.Value>,
+    revision: u64,
+) {
+    let ft_defs = list_active_fulltext_defs(ft.index_mgr)
+    std.sync.Shared.with_mutex(ft.inner) { mut st =>
+        if ft_defs.len() == 0u64 {
+            if !st.initialized {
+                if revision <= 1u64 && st.indexed_revision == 0u64 {
+                    apply_doc_to_state(mut st, ft_defs.view_of(), path, new_val, revision)
+                    st.indexed_revision = revision
+                    st.initialized = true
+                }
+                return
+            }
+            apply_doc_to_state(mut st, ft_defs.view_of(), path, new_val, revision)
+            if revision > st.indexed_revision {
+                st.indexed_revision = revision
+            }
+            return
+        }
+        if !st.initialized {
+            // Only initialize directly from an empty revision=1 stream; reopened partitions at rev>1
+            // must rebuild revisions 1..R-1 from LSM via catch_up_to_revision/ensure_indexed_initial.
+            if revision <= 1u64 && st.indexed_revision == 0u64 {
+                apply_doc_to_state(mut st, ft_defs.view_of(), path, new_val, revision)
+                set_synced_ft_ids(mut st, ft_defs.view_of())
+                st.indexed_revision = revision
+                st.initialized = true
+            }
+            return
+        }
+        if defs_need_rebuild_ft(st.synced_def_ids.view_of(), ft_defs.view_of()) {
+            st.initialized = false
+            return
+        }
+        apply_doc_to_state(mut st, ft_defs.view_of(), path, new_val, revision)
+        if revision > st.indexed_revision {
+            st.indexed_revision = revision
+        }
+    }
+}
+
+pub fn FulltextIndex.on_delete(
+    ft: FulltextIndex,
+    path: zdb_core.model.path.Path,
+    revision: u64,
+) {
+    FulltextIndex.on_mutation(ft, path, .None, revision)
+}
+
+pub fn FulltextIndex.on_drop_index(ft: FulltextIndex, index_id: u32) {
+    std.sync.Shared.with_mutex(ft.inner) { mut st =>
+        let _ = st.per_index.remove(index_id)
+    }
+}
+
+pub fn FulltextIndex.search_bm25(
+    ft: FulltextIndex,
+    index_id_opt: Option<u32>,
+    query_text: str,
+    match_mode: zdb_core.codec.wire_payloads.FulltextMatchMode,
+    k1: f64,
+    b: f64,
+    limit: u64,
+) -> Vec<Bm25Hit> fails { FulltextError } {
+    let terms = tokenize_query_unique(query_text)?
+    if terms.len() == 0u64 {
+        return Vec.new()
+    }
+
+    if index_id_opt is .Some(iid) {
+        match zdb_core.partition.index_manager.IndexManager.get_index(ft.index_mgr, iid) {
+            .None => fail FulltextError.IndexNotFound,
+            .Some(d) => {
+                if d.kind != .Fulltext {
+                    fail FulltextError.NotFulltextIndex
+                }
+            }
+        }
+    }
+
+    std.sync.Shared.with_mutex(ft.inner) { mut st =>
+        match index_id_opt {
+            .None => ScopedInverted.search_bm25(st.global, terms.view_of(), match_mode, k1, b, limit),
+            .Some(iid) => {
+                match st.per_index.get_view(iid) {
+                    .None => Vec.new(),
+                    .Some(inv) => ScopedInverted.search_bm25(inv, terms.view_of(), match_mode, k1, b, limit),
+                }
+            }
+        }
+    }
+}
+
+pub fn FulltextIndex.search(
+    ft: FulltextIndex,
+    index_id_opt: Option<u32>,
+    query_text: str,
+    match_mode: zdb_core.codec.wire_payloads.FulltextMatchMode,
+    limit: u64,
+) -> Vec<zdb_core.model.path.Path> fails { FulltextError } {
+    let hits = FulltextIndex.search_bm25(
+        ft,
+        index_id_opt,
+        query_text,
+        match_mode,
+        default_bm25_k1,
+        default_bm25_b,
+        limit,
+    )?
+    let out: Vec<zdb_core.model.path.Path> = Vec.with_capacity(hits.len())
+    for h in move hits {
+        out.push(move h.path)
+    }
+    out
+}
+
+priv fn make_ft_def(id: u32, name: str, pat: str, fields: [str]) -> zdb_core.model.schema.IndexDef {
+    let fs: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+    for fn_str in fields {
+        fs.push(zdb_core.model.schema.IndexField { name: fn_str.clone(), direction: .Asc })
+    }
+    zdb_core.model.schema.IndexDef {
+        id: id,
+        name: name.clone(),
+        collection_pattern: pat.clone(),
+        kind: .Fulltext,
+        fields: move fs,
+    }
+}
+
+test "partition_fulltext_tokenizer_and_stats" {
+    let toks = tokenize("Hello, World! Rust-2026 & Blood_Port", 0u64)
+    assert toks.len() == 6u64
+    assert toks[0] == "hello"
+    assert toks[1] == "world"
+    assert toks[2] == "rust"
+    assert toks[3] == "2026"
+    assert toks[4] == "blood"
+    assert toks[5] == "port"
+
+    let qtoks = tokenize_query_unique("Rust rust BLOOD")?
+    assert qtoks.len() == 2u64
+    assert qtoks[0] == "rust"
+    assert qtoks[1] == "blood"
+
+    let obj = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "body", value: .String("alpha beta alpha") },
+        zdb_core.model.value.Field { key: "title", value: .String("Alpha Guide") },
+    ])?
+    let st_all = collect_value_token_stats(obj, .None)
+    assert st_all.doc_len == 5u32
+    let f_filter = [zdb_core.model.schema.IndexField { name: "title", direction: .Asc }]
+    let st_title = collect_value_token_stats(obj, .Some(f_filter))
+    assert st_title.doc_len == 2u32
+}
+
+test "partition_fulltext_bm25_ranking_and_modes" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(601u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("ft_bm25", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let im = zdb_core.partition.index_manager.IndexManager.new()
+        defer im.close()
+        zdb_core.partition.index_manager.IndexManager.add_index(
+            im,
+            make_ft_def(1u32, "docs_ft", "/docs", ["body"]),
+        )?
+
+        let ft = FulltextIndex.new("p0", lsm, im)
+        defer ft.close()
+
+        let d1 = zdb_core.model.path.Path.parse("/docs/d1")?
+        let d2 = zdb_core.model.path.Path.parse("/docs/d2")?
+        let d3 = zdb_core.model.path.Path.parse("/docs/d3")?
+
+        let v1 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "body", value: .String("database storage engine") },
+        ])?
+        let v2 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "body", value: .String("database storage database index") },
+        ])?
+        let v3 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "body", value: .String("unrelated cooking recipe") },
+        ])?
+
+        FulltextIndex.on_mutation(ft, d1, .Some(v1), 1u64)
+        FulltextIndex.on_mutation(ft, d2, .Some(v2), 2u64)
+        FulltextIndex.on_mutation(ft, d3, .Some(v3), 3u64)
+
+        // "database index" AllTerms -> only d2 matches both
+        let all_hits = FulltextIndex.search(ft, .Some(1u32), "database index", .AllTerms, 10u64)?
+        assert all_hits.len() == 1u64
+        assert all_hits[0].eql(d2)
+
+        // "database index" AnyTerm -> d2 scores higher than d1 (matches both terms)
+        let any_hits = FulltextIndex.search_bm25(
+            ft,
+            .Some(1u32),
+            "database index",
+            .AnyTerm,
+            default_bm25_k1,
+            default_bm25_b,
+            10u64,
+        )?
+        assert any_hits.len() == 2u64
+        assert any_hits[0].path.eql(d2)
+        assert any_hits[1].path.eql(d1)
+        assert any_hits[0].score > any_hits[1].score
+    }
+}
+
+test "partition_fulltext_update_delete_and_drop_index" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(602u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("ft_upd", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let im = zdb_core.partition.index_manager.IndexManager.new()
+        defer im.close()
+        zdb_core.partition.index_manager.IndexManager.add_index(
+            im,
+            make_ft_def(2u32, "notes_ft", "/notes", []),
+        )?
+
+        let ft = FulltextIndex.new("p0", lsm, im)
+        defer ft.close()
+
+        let p = zdb_core.model.path.Path.parse("/notes/n1")?
+        let v1 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "text", value: .String("apples oranges") },
+        ])?
+        let v2 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "text", value: .String("bananas mangos") },
+        ])?
+
+        FulltextIndex.on_mutation(ft, p, .Some(v1), 1u64)
+        assert FulltextIndex.search(ft, .Some(2u32), "apples", .AllTerms, 10u64)?.len() == 1u64
+
+        FulltextIndex.on_mutation(ft, p, .Some(v2), 2u64)
+        assert FulltextIndex.search(ft, .Some(2u32), "apples", .AllTerms, 10u64)?.len() == 0u64
+        assert FulltextIndex.search(ft, .Some(2u32), "bananas", .AllTerms, 10u64)?.len() == 1u64
+
+        FulltextIndex.on_delete(ft, p, 3u64)
+        assert FulltextIndex.search(ft, .Some(2u32), "bananas", .AllTerms, 10u64)?.len() == 0u64
+
+        FulltextIndex.on_drop_index(ft, 2u32)
+        assert FulltextIndex.search(ft, .Some(2u32), "bananas", .AllTerms, 10u64)?.len() == 0u64
+    }
+}
+
+test "partition_fulltext_initial_rebuild_and_journal_catchup_with_retention_fallback" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(603u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("ft_cu", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let im = zdb_core.partition.index_manager.IndexManager.new()
+        defer im.close()
+        zdb_core.partition.index_manager.IndexManager.add_index(
+            im,
+            make_ft_def(3u32, "articles_ft", "/articles", ["title"]),
+        )?
+
+        let p1 = zdb_core.model.path.Path.parse("/articles/a1")?
+        let p2 = zdb_core.model.path.Path.parse("/articles/a2")?
+        let v1 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "title", value: .String("quantum physics") },
+        ])?
+        let v2 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "title", value: .String("distributed consensus") },
+        ])?
+
+        let b1 = zdb_core.storage.wal.WriteBatch.new()
+        let rk1 = zdb_core.codec.storage_codec.encode_record_key("p0", p1)
+        let rv1 = zdb_core.codec.storage_codec.encode_record_value(zdb_core.model.record.RecordEnvelope {
+            partition_id: "p0",
+            path: p1,
+            revision: 1u64,
+            generation: 1u64,
+            deleted: false,
+            payload: v1,
+        })?
+        b1.put(rk1.view_of(), rv1.view_of())
+        let _ = lsm.apply_write_batch(b1, true)?
+
+        let ft = FulltextIndex.new("p0", lsm, im)
+        defer ft.close()
+        FulltextIndex.ensure_indexed_initial(ft, 1u64, .None)?
+        assert FulltextIndex.indexed_revision(ft) == 1u64
+        assert FulltextIndex.search(ft, .Some(3u32), "quantum", .AllTerms, 10u64)?.len() == 1u64
+
+        // Write rev 2 to primary + journal, then catch_up_to_revision
+        let b2 = zdb_core.storage.wal.WriteBatch.new()
+        let rk2 = zdb_core.codec.storage_codec.encode_record_key("p0", p2)
+        let rv2 = zdb_core.codec.storage_codec.encode_record_value(zdb_core.model.record.RecordEnvelope {
+            partition_id: "p0",
+            path: p2.clone(),
+            revision: 2u64,
+            generation: 1u64,
+            deleted: false,
+            payload: v2.clone(),
+        })?
+        b2.put(rk2.view_of(), rv2.view_of())
+        zdb_core.partition.change_journal.ChangeJournal.append_to_batch(
+            mut b2,
+            "p0",
+            zdb_core.model.mutation.ChangeEvent {
+                partition_id: "p0",
+                revision: 2u64,
+                ordinal: 0u32,
+                tx_id: 2u64,
+                mutation_id: "m2",
+                record_path: p2,
+                op: .Insert,
+                changed_fields: Vec.new(),
+                before_indexed_fields: .Absent,
+                after_or_delta: v2,
+            },
+        )?
+        let _ = lsm.apply_write_batch(b2, true)?
+
+        let step = FulltextIndex.catch_up_to_revision(ft, 2u64, .None)?
+        assert step.applied_events == 1u64
+        assert !step.rebuilt
+        assert FulltextIndex.search(ft, .Some(3u32), "consensus", .AllTerms, 10u64)?.len() == 1u64
+
+        // Simulate expired journal retention (gc_floor = 5) -> catch_up rebuilds safely
+        let b3 = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut b3, "p0", 5u64)
+        let _ = lsm.apply_write_batch(b3, true)?
+        let step2 = FulltextIndex.catch_up_to_revision(ft, 5u64, .None)?
+        assert step2.rebuilt
+        assert FulltextIndex.indexed_revision(ft) == 5u64
+    }
+}
+
+test "partition_fulltext_too_many_query_terms_and_errors" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(604u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("ft_err", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let im = zdb_core.partition.index_manager.IndexManager.new()
+        defer im.close()
+        let ft = FulltextIndex.new("p0", lsm, im)
+        defer ft.close()
+
+        let nf: Result<Vec<zdb_core.model.path.Path>, FulltextError> = try {
+            .Ok(FulltextIndex.search(ft, .Some(999u32), "hello", .AllTerms, 5u64)?)
+        } catch {
+            e => .Err(e)
+        }
+        assert nf is .Err(.IndexNotFound)
+
+        // Build > 64 unique terms
+        let q: str = ""
+        let i: u64 = 0u64
+        while i < 70u64 {
+            q = "$q tok$i"
+            i = i + 1u64
+        }
+        let too_many: Result<Vec<str>, FulltextError> = try {
+            .Ok(tokenize_query_unique(q)?)
+        } catch {
+            e => .Err(e)
+        }
+        assert too_many is .Err(.TooManyQueryTerms)
+    }
+}
+
+test "partition_fulltext_global_fallback_and_bm25_math" {
+    let s1 = compute_okapi_bm25(2u64, 1u64, 10u64, 5u64, 5.0, default_bm25_k1, default_bm25_b)
+    let s2 = compute_okapi_bm25(1u64, 1u64, 10u64, 5u64, 5.0, default_bm25_k1, default_bm25_b)
+    assert s1 > s2
+    assert compute_okapi_bm25(0u64, 1u64, 10u64, 5u64, 5.0, default_bm25_k1, default_bm25_b) == 0.0
+
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(605u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("ft_glob", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let im = zdb_core.partition.index_manager.IndexManager.new()
+        defer im.close()
+        let ft = FulltextIndex.new("p0", lsm, im)
+        defer ft.close()
+
+        let p = zdb_core.model.path.Path.parse("/misc/item1")?
+        let v = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "k", value: .String("nebula pulsar") },
+        ])?
+        FulltextIndex.on_mutation(ft, p, .Some(v), 1u64)
+        let hits = FulltextIndex.search(ft, .None, "nebula", .AllTerms, 10u64)?
+        assert hits.len() == 1u64
+        assert hits[0].eql(p)
+    }
+}
+
+test "partition_fulltext_invalidation_hook_and_limit" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(606u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("ft_lim", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let im = zdb_core.partition.index_manager.IndexManager.new()
+        defer im.close()
+        zdb_core.partition.index_manager.IndexManager.add_index(
+            im,
+            make_ft_def(4u32, "logs_ft", "/logs", ["msg"]),
+        )?
+        let ft = FulltextIndex.new("p0", lsm, im)
+        defer ft.close()
+
+        let i: u64 = 0u64
+        while i < 5u64 {
+            let p = zdb_core.model.path.Path.parse("/logs/l$i")?
+            let v = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "msg", value: .String("timeout error retry") },
+            ])?
+            FulltextIndex.on_mutation(ft, p, .Some(v), i + 1u64)
+            i = i + 1u64
+        }
+        let limited = FulltextIndex.search(ft, .Some(4u32), "timeout", .AllTerms, 2u64)?
+        assert limited.len() == 2u64
+    }
+}

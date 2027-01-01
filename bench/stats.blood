@@ -1,0 +1,902 @@
+namespace zdb_bench.stats
+
+pub const mantissa_bits: u64 = 7u64
+pub const sub_buckets: u64 = 128u64 // 1 << 7
+pub const num_octaves: u64 = 32u64
+pub const overflow_bucket: u64 = 4224u64 // (num_octaves + 1) * sub_buckets
+pub const num_buckets: u64 = 4225u64 // overflow_bucket + 1
+pub const hdr_struct_overhead_bytes: u64 = 40u64
+pub const hdr_memory_bytes: u64 = 33840u64 // 4225 * 8 + 40
+
+@derive(Copy, Eq, Show)
+pub struct AllocSnapshot {
+    pub allocs: u64,
+    pub heap_bytes: u64,
+    pub now_ns: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct AllocDelta {
+    pub allocs: u64,
+    pub heap_bytes: u64,
+    pub elapsed_ns: u64,
+}
+
+/// Heap & timing tracker backed by `std.perf.{heap_allocs, heap_bytes, now_ns}` with
+/// explicit byte-accounting parity fields (`live_bytes`, `peak_bytes`, `alloc_count`, `free_count`)
+/// for exact memory footprint measurement (e.g. Workload 6 & W12 `recorder_mem_bytes`).
+@derive(Copy, Eq, Show)
+pub struct TrackingAllocator {
+    pub start_allocs: u64 = 0u64,
+    pub start_heap_bytes: u64 = 0u64,
+    pub start_ns: u64 = 0u64,
+    pub alloc_count: u64 = 0u64,
+    pub free_count: u64 = 0u64,
+    pub live_bytes: u64 = 0u64,
+    pub peak_bytes: u64 = 0u64,
+    pub total_allocated_bytes: u64 = 0u64,
+}
+
+pub fn TrackingAllocator.snapshot() -> AllocSnapshot {
+    AllocSnapshot {
+        allocs: std.perf.heap_allocs(),
+        heap_bytes: std.perf.heap_bytes(),
+        now_ns: std.perf.now_ns(),
+    }
+}
+
+pub fn TrackingAllocator.init() -> TrackingAllocator {
+    let snap = TrackingAllocator.snapshot()
+    TrackingAllocator {
+        start_allocs: snap.allocs,
+        start_heap_bytes: snap.heap_bytes,
+        start_ns: snap.now_ns,
+        alloc_count: 0u64,
+        free_count: 0u64,
+        live_bytes: 0u64,
+        peak_bytes: 0u64,
+        total_allocated_bytes: 0u64,
+    }
+}
+
+pub fn TrackingAllocator.new() -> TrackingAllocator {
+    TrackingAllocator.init()
+}
+
+pub fn TrackingAllocator.reset(mut t: TrackingAllocator) {
+    let snap = TrackingAllocator.snapshot()
+    t.start_allocs = snap.allocs
+    t.start_heap_bytes = snap.heap_bytes
+    t.start_ns = snap.now_ns
+    t.alloc_count = 0u64
+    t.free_count = 0u64
+    t.live_bytes = 0u64
+    t.peak_bytes = 0u64
+    t.total_allocated_bytes = 0u64
+}
+
+pub fn TrackingAllocator.allocs_delta(t: TrackingAllocator) -> u64 {
+    std.perf.heap_allocs().saturating_sub(t.start_allocs)
+}
+
+pub fn TrackingAllocator.bytes_delta(t: TrackingAllocator) -> u64 {
+    std.perf.heap_bytes().saturating_sub(t.start_heap_bytes)
+}
+
+pub fn TrackingAllocator.elapsed_ns(t: TrackingAllocator) -> u64 {
+    std.perf.now_ns().saturating_sub(t.start_ns)
+}
+
+pub fn TrackingAllocator.sample(mut t: TrackingAllocator) -> AllocDelta {
+    let snap = TrackingAllocator.snapshot()
+    let allocs = snap.allocs.saturating_sub(t.start_allocs)
+    let bytes = snap.heap_bytes.saturating_sub(t.start_heap_bytes)
+    let elapsed = snap.now_ns.saturating_sub(t.start_ns)
+    t.alloc_count = allocs
+    t.total_allocated_bytes = bytes
+    t.live_bytes = bytes
+    if bytes > t.peak_bytes {
+        t.peak_bytes = bytes
+    }
+    AllocDelta {
+        allocs: allocs,
+        heap_bytes: bytes,
+        elapsed_ns: elapsed,
+    }
+}
+
+pub fn TrackingAllocator.record_increase(mut t: TrackingAllocator, delta: u64) {
+    t.live_bytes = t.live_bytes.saturating_add(delta)
+    t.total_allocated_bytes = t.total_allocated_bytes.saturating_add(delta)
+    if t.live_bytes > t.peak_bytes {
+        t.peak_bytes = t.live_bytes
+    }
+}
+
+pub fn TrackingAllocator.record_alloc(mut t: TrackingAllocator, len: u64) {
+    t.alloc_count = t.alloc_count + 1u64
+    t.record_increase(len)
+}
+
+pub fn TrackingAllocator.record_resize(mut t: TrackingAllocator, old_len: u64, new_len: u64) {
+    if new_len >= old_len {
+        t.record_increase(new_len - old_len)
+    } else {
+        t.live_bytes = t.live_bytes.saturating_sub(old_len - new_len)
+    }
+}
+
+pub fn TrackingAllocator.record_free(mut t: TrackingAllocator, len: u64) {
+    t.free_count = t.free_count + 1u64
+    t.live_bytes = t.live_bytes.saturating_sub(len)
+}
+
+// ============================================================================
+// Monotonic Timing & Process RSS Helpers
+// ============================================================================
+
+pub fn now_ns() -> u64 {
+    std.perf.now_ns()
+}
+
+pub fn elapsed_ns_since(start_ns: u64) -> u64 {
+    let end_ns = std.perf.now_ns()
+    if end_ns > start_ns { end_ns - start_ns } else { 1u64 }
+}
+
+pub fn try_current_rss_bytes() -> Option<u64> {
+    std.perf.rss_bytes()
+}
+
+pub fn current_rss_bytes() -> u64 {
+    std.perf.rss_bytes() ?? 0u64
+}
+
+pub fn current_rss_kb() -> u64 {
+    current_rss_bytes() / 1024u64
+}
+
+pub fn try_peak_rss_bytes() -> Option<u64> {
+    std.perf.peak_rss_bytes()
+}
+
+pub fn peak_rss_bytes() -> u64 {
+    std.perf.peak_rss_bytes() ?? 0u64
+}
+
+pub fn peak_rss_kb() -> u64 {
+    peak_rss_bytes() / 1024u64
+}
+
+// ============================================================================
+// HDR Log-Linear Latency Histogram & LatencyRecorder
+// ============================================================================
+
+@derive(Show)
+pub struct PercentileSummary {
+    pub count: u64 = 0u64,
+    pub min_us: f64 = 0.0,
+    pub max_us: f64 = 0.0,
+    pub mean_us: f64 = 0.0,
+    pub p50_us: f64 = 0.0,
+    pub p95_us: f64 = 0.0,
+    pub p99_us: f64 = 0.0,
+    pub p999_us: f64 = 0.0,
+    pub p50_ns: u64 = 0u64,
+    pub p95_ns: u64 = 0u64,
+    pub p99_ns: u64 = 0u64,
+    pub p999_ns: u64 = 0u64,
+}
+
+pub fn PercentileSummary.empty() -> PercentileSummary {
+    PercentileSummary {}
+}
+
+/// Fixed-memory, zero-heap-growth HDR-style log-linear histogram for nanosecond latencies.
+///
+/// Resolution & range:
+/// - Exact 1 ns bins for `0 .. 127 ns` (128 linear sub-buckets).
+/// - 32 power-of-2 octaves (`2^7 .. 2^39 - 1 ns` = `128 ns .. ~549.75 s`), each divided into
+///   `128` linear sub-buckets (`mantissa_bits = 7`), giving <= 0.39% worst-case relative error
+///   across > 9 orders of magnitude.
+/// - 1 overflow bucket for samples >= 2^39 ns (~549.75 s).
+/// - Constant memory footprint: `4,225 * 8 + 40 = 33,840` bytes (~33 KiB), independent of sample count.
+pub struct HdrHistogram {
+    pub buckets: Vec<u64>,
+    pub sample_count: u64,
+    pub total_ns_lo: u64,
+    pub total_ns_hi: u64,
+    pub min_ns: u64,
+    pub max_ns: u64,
+}
+
+pub fn HdrHistogram.new() -> HdrHistogram {
+    HdrHistogram {
+        buckets: Vec.filled(num_buckets, 0u64),
+        sample_count: 0u64,
+        total_ns_lo: 0u64,
+        total_ns_hi: 0u64,
+        min_ns: std.u64.MAX,
+        max_ns: 0u64,
+    }
+}
+
+pub fn HdrHistogram.init() -> HdrHistogram {
+    HdrHistogram.new()
+}
+
+pub fn HdrHistogram.memory_bytes() -> u64 {
+    hdr_memory_bytes
+}
+
+pub fn HdrHistogram.value_to_bucket(ns: u64) -> u64 {
+    if ns < sub_buckets {
+        return ns
+    }
+    let msb = 63u64 - ns.leading_zeros()
+    let octave = msb - mantissa_bits
+    if octave >= num_octaves {
+        return overflow_bucket
+    }
+    let sub = (ns >> octave) - sub_buckets
+    (octave + 1u64) * sub_buckets + sub
+}
+
+pub fn HdrHistogram.bucket_representative_ns(bucket: u64, min_ns: u64, max_ns: u64) -> u64 {
+    let raw: u64 = if bucket < sub_buckets {
+        bucket
+    } else if bucket >= overflow_bucket {
+        max_ns
+    } else {
+        let octave = (bucket / sub_buckets) - 1u64
+        let sub = bucket % sub_buckets
+        let lo = (sub_buckets + sub) << octave
+        if octave == 0u64 {
+            lo
+        } else {
+            lo + (1u64 << (octave - 1u64))
+        }
+    }
+    if min_ns > max_ns {
+        return raw
+    }
+    std.num.clamp(raw, min_ns, max_ns)
+}
+
+pub fn HdrHistogram.record(mut h: HdrHistogram, ns: u64) {
+    let b = HdrHistogram.value_to_bucket(ns)
+    h.buckets[b] = h.buckets[b] + 1u64
+    h.sample_count = h.sample_count + 1u64
+    let (new_lo, carry) = std.u64.carrying_add(h.total_ns_lo, ns, false)
+    h.total_ns_lo = new_lo
+    if carry {
+        h.total_ns_hi = h.total_ns_hi + 1u64
+    }
+    if ns < h.min_ns {
+        h.min_ns = ns
+    }
+    if ns > h.max_ns {
+        h.max_ns = ns
+    }
+}
+
+pub fn HdrHistogram.merge(mut h: HdrHistogram, other: HdrHistogram) {
+    if other.sample_count == 0u64 {
+        return
+    }
+    let b: u64 = 0u64
+    while b < num_buckets {
+        h.buckets[b] = h.buckets[b] + other.buckets[b]
+        b = b + 1u64
+    }
+    h.sample_count = h.sample_count + other.sample_count
+    let (new_lo, carry) = std.u64.carrying_add(h.total_ns_lo, other.total_ns_lo, false)
+    h.total_ns_lo = new_lo
+    h.total_ns_hi = h.total_ns_hi + other.total_ns_hi + (if carry { 1u64 } else { 0u64 })
+    if other.min_ns < h.min_ns {
+        h.min_ns = other.min_ns
+    }
+    if other.max_ns > h.max_ns {
+        h.max_ns = other.max_ns
+    }
+}
+
+pub fn HdrHistogram.reset(mut h: HdrHistogram) {
+    let b: u64 = 0u64
+    while b < num_buckets {
+        h.buckets[b] = 0u64
+        b = b + 1u64
+    }
+    h.sample_count = 0u64
+    h.total_ns_lo = 0u64
+    h.total_ns_hi = 0u64
+    h.min_ns = std.u64.MAX
+    h.max_ns = 0u64
+}
+
+priv fn target_rank(n: u64, permille: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    let prod = std.u64.mul_wide(n - 1u64, permille)
+    let (lo2, carry) = std.u64.carrying_add(prod.lo, 999u64, false)
+    let hi2 = prod.hi + (if carry { 1u64 } else { 0u64 })
+    let w = std.u64.Wide { lo: lo2, hi: hi2 }
+    let idx: u64 = try {
+        let (q, _) = std.u64.div_rem_wide(w, 1000u64)?
+        q
+    } catch {
+        std.DivByZero => n - 1u64,
+        std.Overflow => n - 1u64,
+    }
+    std.num.min(idx + 1u64, n)
+}
+
+pub fn HdrHistogram.summarize(h: HdrHistogram) -> PercentileSummary {
+    let n = h.sample_count
+    if n == 0u64 {
+        return PercentileSummary.empty()
+    }
+
+    let r50 = target_rank(n, 500u64)
+    let r95 = target_rank(n, 950u64)
+    let r99 = target_rank(n, 990u64)
+    let r999 = target_rank(n, 999u64)
+
+    let p50: u64 = h.max_ns
+    let p95: u64 = h.max_ns
+    let p99: u64 = h.max_ns
+    let p999: u64 = h.max_ns
+    let found50 = false
+    let found95 = false
+    let found99 = false
+    let found999 = false
+
+    let cum: u64 = 0u64
+    let b: u64 = 0u64
+    while b < num_buckets {
+        let cnt = h.buckets[b]
+        if cnt > 0u64 {
+            cum = cum + cnt
+            if !found50 && cum >= r50 {
+                p50 = HdrHistogram.bucket_representative_ns(b, h.min_ns, h.max_ns)
+                found50 = true
+            }
+            if !found95 && cum >= r95 {
+                p95 = HdrHistogram.bucket_representative_ns(b, h.min_ns, h.max_ns)
+                found95 = true
+            }
+            if !found99 && cum >= r99 {
+                p99 = HdrHistogram.bucket_representative_ns(b, h.min_ns, h.max_ns)
+                found99 = true
+            }
+            if !found999 && cum >= r999 {
+                p999 = HdrHistogram.bucket_representative_ns(b, h.min_ns, h.max_ns)
+                found999 = true
+                break
+            }
+        }
+        b = b + 1u64
+    }
+
+    let total_ns_f64 = h.total_ns_hi.to_f64() * 18446744073709551616.0 + h.total_ns_lo.to_f64()
+    let mean_ns = total_ns_f64 / n.to_f64()
+
+    PercentileSummary {
+        count: n,
+        min_us: h.min_ns.to_f64() / 1000.0,
+        max_us: h.max_ns.to_f64() / 1000.0,
+        mean_us: mean_ns / 1000.0,
+        p50_us: p50.to_f64() / 1000.0,
+        p95_us: p95.to_f64() / 1000.0,
+        p99_us: p99.to_f64() / 1000.0,
+        p999_us: p999.to_f64() / 1000.0,
+        p50_ns: p50,
+        p95_ns: p95,
+        p99_ns: p99,
+        p999_ns: p999,
+    }
+}
+
+/// Bounded-memory O(1) HDR log-linear nanosecond latency recorder for benchmark percentiles
+/// (p50, p95, p99, p99.9). Heap-allocates a single fixed-size `HdrHistogram` (~33 KiB) once in
+/// `init`/`init_capacity` and performs zero heap allocations during `record_ns()` / `record()`.
+pub struct LatencyRecorder {
+    priv hist: HdrHistogram,
+    priv allocated: bool,
+}
+
+pub fn LatencyRecorder.memory_bytes() -> u64 {
+    hdr_memory_bytes
+}
+
+pub fn LatencyRecorder.allocated_bytes(r: LatencyRecorder) -> u64 {
+    if r.allocated { hdr_memory_bytes } else { 0u64 }
+}
+
+pub fn LatencyRecorder.init() -> LatencyRecorder {
+    LatencyRecorder {
+        hist: HdrHistogram.new(),
+        allocated: true,
+    }
+}
+
+pub fn LatencyRecorder.new() -> LatencyRecorder {
+    LatencyRecorder.init()
+}
+
+pub fn LatencyRecorder.init_capacity(_capacity: u64) -> LatencyRecorder {
+    LatencyRecorder.init()
+}
+
+pub fn LatencyRecorder.deinit(mut r: LatencyRecorder) {
+    r.hist = HdrHistogram {
+        buckets: Vec.new(),
+        sample_count: 0u64,
+        total_ns_lo: 0u64,
+        total_ns_hi: 0u64,
+        min_ns: std.u64.MAX,
+        max_ns: 0u64,
+    }
+    r.allocated = false
+}
+
+priv fn LatencyRecorder.ensure_histogram(mut r: LatencyRecorder) {
+    if !r.allocated {
+        r.hist = HdrHistogram.new()
+        r.allocated = true
+    }
+}
+
+pub fn LatencyRecorder.record_ns(mut r: LatencyRecorder, delta_ns: u64) {
+    r.ensure_histogram()
+    r.hist.record(delta_ns)
+}
+
+pub fn LatencyRecorder.record(mut r: LatencyRecorder, delta_ns: u64) {
+    r.record_ns(delta_ns)
+}
+
+pub fn LatencyRecorder.count(r: LatencyRecorder) -> u64 {
+    if r.allocated { r.hist.sample_count } else { 0u64 }
+}
+
+pub fn LatencyRecorder.merge(mut r: LatencyRecorder, other: LatencyRecorder) {
+    if !other.allocated || other.hist.sample_count == 0u64 {
+        return
+    }
+    r.ensure_histogram()
+    r.hist.merge(other.hist)
+}
+
+pub fn LatencyRecorder.reset(mut r: LatencyRecorder) {
+    if r.allocated {
+        r.hist.reset()
+    }
+}
+
+pub fn LatencyRecorder.summarize(r: LatencyRecorder) -> PercentileSummary {
+    if !r.allocated {
+        return PercentileSummary.empty()
+    }
+    r.hist.summarize()
+}
+
+// ============================================================================
+// Benchmark Report & Metric Structures (1:1 with bench/stats.zig & e2e_server_bench.zig)
+// ============================================================================
+
+@derive(Show)
+pub struct IndexSweepPoint {
+    pub index_count: u32,
+    pub ops: u64,
+    pub ops_per_sec: f64,
+    pub p50_us: f64,
+    pub p95_us: f64,
+    pub p99_us: f64,
+    pub p999_us: f64,
+    pub write_amplification: f64,
+    pub index_entries_per_write: f64,
+}
+
+@derive(Show)
+pub struct WorkloadReport {
+    pub id: u8,
+    pub name: str,
+    pub durability_tier: str,
+    pub security_tier: str,
+    pub ops: u64,
+    pub elapsed_ms: f64,
+    pub ops_per_sec: f64,
+    pub p50_us: f64,
+    pub p95_us: f64,
+    pub p99_us: f64,
+    pub p999_us: f64,
+    pub detail: str,
+    // Optional structured compaction / GC / stability fields (Workloads 11 & 12)
+    pub compact_steps: Option<u64> = .None,
+    pub storage_before_bytes: Option<u64> = .None,
+    pub storage_after_bytes: Option<u64> = .None,
+    pub reclaimed_bytes: Option<i64> = .None,
+    pub compactions: Option<u64> = .None,
+    pub stalls: Option<u64> = .None,
+    pub gc_sweeps: Option<u64> = .None,
+    pub ssts: Option<u64> = .None,
+    pub storage_bytes: Option<u64> = .None,
+    pub recorder_mem_bytes: Option<u64> = .None,
+    pub p99_ratio: Option<f64> = .None,
+}
+
+/// All 15 mandatory observability metrics from SPEC.md §4.2.
+@derive(Show)
+pub struct MandatoryMetrics {
+    pub commit_latency_p50: u64 = 0u64,
+    pub commit_latency_p95: u64 = 0u64,
+    pub commit_latency_p99: u64 = 0u64,
+    pub commit_latency_p999: u64 = 0u64,
+    pub write_amplification: f64 = 1.0,
+    pub index_entries_per_write: f64 = 0.0,
+    pub records_scanned_per_result: f64 = 1.0,
+    pub subscription_candidates_per_write: f64 = 0.0,
+    pub subscription_fanout: f64 = 0.0,
+    pub changefeed_lag: u64 = 0u64,
+    pub pending_socket_bytes: u64 = 0u64,
+    pub offline_replay_latency: u64 = 0u64,
+    pub transaction_conflict_rate: f64 = 0.0,
+    pub cache_hit_ratio: f64 = 0.0,
+    pub storage_bytes_per_record: f64 = 0.0,
+}
+
+pub fn MandatoryMetrics.default() -> MandatoryMetrics {
+    MandatoryMetrics {}
+}
+
+@derive(Copy, Show)
+pub struct BenchConfigMeta {
+    pub duration_sec: u64 = 5u64,
+    pub connections: u64 = 100_000u64,
+    pub subscribers: u64 = 10_000u64,
+    pub fanout_subscribers: u64 = 50_000u64,
+    pub records: u64 = 2_000u64,
+    pub offline_mutations: u64 = 1_000u64,
+}
+
+@derive(Show)
+pub struct BenchSummary {
+    pub smoke: bool,
+    pub io_mode: str,
+    pub total_elapsed_ms: f64,
+    pub reports: Vec<WorkloadReport>,
+    pub index_sweep: Vec<IndexSweepPoint>,
+    pub metrics: MandatoryMetrics,
+}
+
+@derive(Show)
+pub struct E2eBenchReport {
+    pub id: u8,
+    pub name: str,
+    pub clients: u64,
+    pub ops: u64,
+    pub elapsed_ms: f64,
+    pub ops_per_sec: f64,
+    pub p50_us: f64,
+    pub p95_us: f64,
+    pub p99_us: f64,
+    pub max_us: f64,
+    pub detail: str,
+}
+
+@derive(Show)
+pub struct E2eBenchSummary {
+    pub smoke: bool,
+    pub target_url: str,
+    pub auto_spawned: bool,
+    pub total_elapsed_ms: f64,
+    pub reports: Vec<E2eBenchReport>,
+}
+
+pub fn calc_throughput(ops: u64, elapsed_ns: u64) -> f64 {
+    if elapsed_ns == 0u64 {
+        return ops.to_f64()
+    }
+    ops.to_f64() / (elapsed_ns.to_f64() / 1_000_000_000.0)
+}
+
+// ============================================================================
+// JSON & Table Formatting Helpers (for main.blood, workloads.blood, e2e_server_bench.blood)
+// ============================================================================
+
+pub fn append_json_str_inner(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_hex(c.to_u64(), 2u64, .Lower)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn append_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    append_json_str_inner(mut out, s)
+    out.push_byte('"')
+}
+
+pub fn append_json_f64(mut out: std.bytes.Bytes, val: f64, decimals: u64) {
+    if !val.is_finite() {
+        out.push_str("0.0")
+        return
+    }
+    out.push_str(std.text.fmt_f64_fixed(val, decimals))
+}
+
+pub fn append_json_bool(mut out: std.bytes.Bytes, val: bool) {
+    out.push_str(if val { "true" } else { "false" })
+}
+
+pub fn push_pad_left(mut out: std.bytes.Bytes, s: str, width: u64) {
+    out.push_str(s)
+    if s.len() < width {
+        let rem = width - s.len()
+        let i: u64 = 0u64
+        while i < rem {
+            out.push_byte(' ')
+            i = i + 1u64
+        }
+    }
+}
+
+pub fn push_pad_right(mut out: std.bytes.Bytes, s: str, width: u64) {
+    if s.len() < width {
+        let rem = width - s.len()
+        let i: u64 = 0u64
+        while i < rem {
+            out.push_byte(' ')
+            i = i + 1u64
+        }
+    }
+    out.push_str(s)
+}
+
+pub fn render_embedded_json_report(
+    mut out: std.bytes.Bytes,
+    cfg: BenchConfigMeta,
+    s: BenchSummary,
+) {
+    let m = s.metrics
+    out.push_str("{\n  \"mode\": ")
+    append_json_escaped(mut out, if s.smoke { "smoke" } else { "full" })
+    out.push_str(",\n  \"io_backend\": ")
+    append_json_escaped(mut out, s.io_mode)
+    out.push_str(",\n  \"total_elapsed_ms\": ")
+    append_json_f64(mut out, s.total_elapsed_ms, 3u64)
+    out.push_str(",\n  \"config\": {\"duration_sec\": ")
+    out.push_u64(cfg.duration_sec)
+    out.push_str(", \"connections\": ")
+    out.push_u64(cfg.connections)
+    out.push_str(", \"subscribers\": ")
+    out.push_u64(cfg.subscribers)
+    out.push_str(", \"fanout_subscribers\": ")
+    out.push_u64(cfg.fanout_subscribers)
+    out.push_str(", \"records\": ")
+    out.push_u64(cfg.records)
+    out.push_str(", \"offline_mutations\": ")
+    out.push_u64(cfg.offline_mutations)
+    out.push_str("},\n  \"workloads\": [\n")
+
+    let ri: u64 = 0u64
+    while ri < s.reports.len() {
+        let r = s.reports[ri]
+        if ri > 0u64 {
+            out.push_str(",\n")
+        }
+        out.push_str("    {\"id\": ")
+        out.push_u64(r.id.to_u64())
+        out.push_str(", \"name\": ")
+        append_json_escaped(mut out, r.name)
+        out.push_str(", \"durability_tier\": ")
+        append_json_escaped(mut out, r.durability_tier)
+        out.push_str(", \"security_tier\": ")
+        append_json_escaped(mut out, r.security_tier)
+        out.push_str(", \"ops\": ")
+        out.push_u64(r.ops)
+        out.push_str(", \"elapsed_ms\": ")
+        append_json_f64(mut out, r.elapsed_ms, 3u64)
+        out.push_str(", \"ops_per_sec\": ")
+        append_json_f64(mut out, r.ops_per_sec, 2u64)
+        out.push_str(", \"p50_us\": ")
+        append_json_f64(mut out, r.p50_us, 3u64)
+        out.push_str(", \"p95_us\": ")
+        append_json_f64(mut out, r.p95_us, 3u64)
+        out.push_str(", \"p99_us\": ")
+        append_json_f64(mut out, r.p99_us, 3u64)
+        out.push_str(", \"p999_us\": ")
+        append_json_f64(mut out, r.p999_us, 3u64)
+        out.push_str(", \"detail\": ")
+        append_json_escaped(mut out, r.detail)
+        if r.compact_steps is .Some(v) {
+            out.push_str(", \"compact_steps\": ")
+            out.push_u64(v)
+        }
+        if r.storage_before_bytes is .Some(v) {
+            out.push_str(", \"storage_before_bytes\": ")
+            out.push_u64(v)
+        }
+        if r.storage_after_bytes is .Some(v) {
+            out.push_str(", \"storage_after_bytes\": ")
+            out.push_u64(v)
+        }
+        if r.reclaimed_bytes is .Some(v) {
+            out.push_str(", \"reclaimed_bytes\": ")
+            out.push_i64(v)
+        }
+        if r.compactions is .Some(v) {
+            out.push_str(", \"compactions\": ")
+            out.push_u64(v)
+        }
+        if r.stalls is .Some(v) {
+            out.push_str(", \"stalls\": ")
+            out.push_u64(v)
+        }
+        if r.gc_sweeps is .Some(v) {
+            out.push_str(", \"gc_sweeps\": ")
+            out.push_u64(v)
+        }
+        if r.ssts is .Some(v) {
+            out.push_str(", \"ssts\": ")
+            out.push_u64(v)
+        }
+        if r.storage_bytes is .Some(v) {
+            out.push_str(", \"storage_bytes\": ")
+            out.push_u64(v)
+        }
+        if r.recorder_mem_bytes is .Some(v) {
+            out.push_str(", \"recorder_mem_bytes\": ")
+            out.push_u64(v)
+        }
+        if r.p99_ratio is .Some(v) {
+            out.push_str(", \"p99_ratio\": ")
+            append_json_f64(mut out, v, 4u64)
+        }
+        out.push_byte('}')
+        ri = ri + 1u64
+    }
+
+    out.push_str("\n  ],\n  \"index_sweep\": [\n")
+    let si: u64 = 0u64
+    while si < s.index_sweep.len() {
+        let sp = s.index_sweep[si]
+        if si > 0u64 {
+            out.push_str(",\n")
+        }
+        out.push_str("    {\"index_count\": ")
+        out.push_u64(sp.index_count.to_u64())
+        out.push_str(", \"ops\": ")
+        out.push_u64(sp.ops)
+        out.push_str(", \"ops_per_sec\": ")
+        append_json_f64(mut out, sp.ops_per_sec, 2u64)
+        out.push_str(", \"p50_us\": ")
+        append_json_f64(mut out, sp.p50_us, 3u64)
+        out.push_str(", \"p95_us\": ")
+        append_json_f64(mut out, sp.p95_us, 3u64)
+        out.push_str(", \"p99_us\": ")
+        append_json_f64(mut out, sp.p99_us, 3u64)
+        out.push_str(", \"p999_us\": ")
+        append_json_f64(mut out, sp.p999_us, 3u64)
+        out.push_str(", \"write_amplification\": ")
+        append_json_f64(mut out, sp.write_amplification, 4u64)
+        out.push_str(", \"index_entries_per_write\": ")
+        append_json_f64(mut out, sp.index_entries_per_write, 4u64)
+        out.push_byte('}')
+        si = si + 1u64
+    }
+
+    out.push_str("\n  ],\n  \"observability_metrics\": {\n")
+    out.push_str("    \"commit_latency_p50\": ")
+    out.push_u64(m.commit_latency_p50)
+    out.push_str(",\n    \"commit_latency_p95\": ")
+    out.push_u64(m.commit_latency_p95)
+    out.push_str(",\n    \"commit_latency_p99\": ")
+    out.push_u64(m.commit_latency_p99)
+    out.push_str(",\n    \"commit_latency_p999\": ")
+    out.push_u64(m.commit_latency_p999)
+    out.push_str(",\n    \"write_amplification\": ")
+    append_json_f64(mut out, m.write_amplification, 4u64)
+    out.push_str(",\n    \"index_entries_per_write\": ")
+    append_json_f64(mut out, m.index_entries_per_write, 4u64)
+    out.push_str(",\n    \"records_scanned_per_result\": ")
+    append_json_f64(mut out, m.records_scanned_per_result, 4u64)
+    out.push_str(",\n    \"subscription_candidates_per_write\": ")
+    append_json_f64(mut out, m.subscription_candidates_per_write, 4u64)
+    out.push_str(",\n    \"subscription_fanout\": ")
+    append_json_f64(mut out, m.subscription_fanout, 4u64)
+    out.push_str(",\n    \"changefeed_lag\": ")
+    out.push_u64(m.changefeed_lag)
+    out.push_str(",\n    \"pending_socket_bytes\": ")
+    out.push_u64(m.pending_socket_bytes)
+    out.push_str(",\n    \"offline_replay_latency\": ")
+    out.push_u64(m.offline_replay_latency)
+    out.push_str(",\n    \"transaction_conflict_rate\": ")
+    append_json_f64(mut out, m.transaction_conflict_rate, 6u64)
+    out.push_str(",\n    \"cache_hit_ratio\": ")
+    append_json_f64(mut out, m.cache_hit_ratio, 4u64)
+    out.push_str(",\n    \"storage_bytes_per_record\": ")
+    append_json_f64(mut out, m.storage_bytes_per_record, 4u64)
+    out.push_str("\n  }\n}")
+}
+
+pub fn render_embedded_json_block(
+    mut out: std.bytes.Bytes,
+    cfg: BenchConfigMeta,
+    s: BenchSummary,
+) {
+    out.push_str("\n=== JSON SUMMARY ===\n")
+    render_embedded_json_report(mut out, cfg, s)
+    out.push_str("\n=== END JSON SUMMARY ===\n")
+}
+
+pub fn render_e2e_json_report(mut out: std.bytes.Bytes, s: E2eBenchSummary) {
+    out.push_str("{\n  \"mode\": ")
+    append_json_escaped(mut out, if s.smoke { "smoke" } else { "full" })
+    out.push_str(",\n  \"target_url\": ")
+    append_json_escaped(mut out, s.target_url)
+    out.push_str(",\n  \"auto_spawned\": ")
+    append_json_bool(mut out, s.auto_spawned)
+    out.push_str(",\n  \"total_elapsed_ms\": ")
+    append_json_f64(mut out, s.total_elapsed_ms, 3u64)
+    out.push_str(",\n  \"e2e_benchmarks\": [\n")
+
+    let ri: u64 = 0u64
+    while ri < s.reports.len() {
+        let r = s.reports[ri]
+        if ri > 0u64 {
+            out.push_str(",\n")
+        }
+        out.push_str("    {\"id\": ")
+        out.push_u64(r.id.to_u64())
+        out.push_str(", \"name\": ")
+        append_json_escaped(mut out, r.name)
+        out.push_str(", \"clients\": ")
+        out.push_u64(r.clients)
+        out.push_str(", \"ops\": ")
+        out.push_u64(r.ops)
+        out.push_str(", \"elapsed_ms\": ")
+        append_json_f64(mut out, r.elapsed_ms, 3u64)
+        out.push_str(", \"ops_per_sec\": ")
+        append_json_f64(mut out, r.ops_per_sec, 2u64)
+        out.push_str(", \"p50_us\": ")
+        append_json_f64(mut out, r.p50_us, 3u64)
+        out.push_str(", \"p95_us\": ")
+        append_json_f64(mut out, r.p95_us, 3u64)
+        out.push_str(", \"p99_us\": ")
+        append_json_f64(mut out, r.p99_us, 3u64)
+        out.push_str(", \"max_us\": ")
+        append_json_f64(mut out, r.max_us, 3u64)
+        out.push_str(", \"detail\": ")
+        append_json_escaped(mut out, r.detail)
+        out.push_byte('}')
+        ri = ri + 1u64
+    }
+    out.push_str("\n  ]\n}")
+}
+
+pub fn render_e2e_json_block(mut out: std.bytes.Bytes, s: E2eBenchSummary) {
+    out.push_str("\n=== E2E JSON SUMMARY ===\n")
+    render_e2e_json_report(mut out, s)
+    out.push_str("\n=== END E2E JSON SUMMARY ===\n")
+}

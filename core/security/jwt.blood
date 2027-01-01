@@ -1,0 +1,1088 @@
+namespace zdb_core.security.jwt
+
+@derive(Copy, Eq, Show)
+pub enum JwtError {
+    MalformedToken,
+    InvalidBase64,
+    InvalidJson,
+    InvalidHeader,
+    InvalidClaims,
+    AlgNoneRejected,
+    UnsupportedAlgorithm,
+    UnsupportedCriticalHeader,
+    AlgorithmMismatch,
+    UnknownKeyId,
+    KeyExpired,
+    InvalidKeyMaterial,
+    InvalidSignature,
+    TokenExpired,
+    TokenNotYetValid,
+    InvalidIssuer,
+    InvalidAudience,
+    MissingSubject,
+}
+
+/// RFC 8725 strict algorithm allowlist. `none` is explicitly forbidden.
+@derive(Copy, Eq, Show)
+pub enum Algorithm {
+    HS256,
+    RS256,
+    ES256,
+    EdDSA,
+}
+
+pub fn Algorithm.from_str(s: str) -> Algorithm fails { JwtError } {
+    if std.text.eq_ignore_ascii_case(s, "none") {
+        fail JwtError.AlgNoneRejected
+    }
+    if s == "HS256" {
+        return .HS256
+    }
+    if s == "RS256" {
+        return .RS256
+    }
+    if s == "ES256" {
+        return .ES256
+    }
+    if s == "EdDSA" {
+        return .EdDSA
+    }
+    fail JwtError.UnsupportedAlgorithm
+}
+
+pub fn Algorithm.to_str(a: Algorithm) -> str {
+    match a {
+        .HS256 => "HS256",
+        .RS256 => "RS256",
+        .ES256 => "ES256",
+        .EdDSA => "EdDSA",
+    }
+}
+
+/// Optional custom verifier hook for externally managed keys / HSMs.
+@derive(Copy)
+pub struct CustomVerifier {
+    ctx: u64 = 0u64,
+    verify_fn: fn(u64, Algorithm, [u8], [u8]) -> bool,
+}
+
+pub enum KeyMaterial {
+    HS256(Vec<u8>),
+    RS256 {
+        n: Vec<u8>, // big-endian unsigned modulus
+        e: Vec<u8>, // big-endian unsigned exponent
+    },
+    ES256(Vec<u8>), // SEC-1 encoded P-256 public key (33 compressed or 65 uncompressed)
+    EdDSA([u8; 32]), // Ed25519 raw 32-byte public key
+    Custom {
+        alg: Algorithm,
+        verifier: CustomVerifier,
+    },
+}
+
+pub fn KeyMaterial.algorithm(km: KeyMaterial) -> Algorithm {
+    match km {
+        .HS256(_) => .HS256,
+        .RS256 { .. } => .RS256,
+        .ES256(_) => .ES256,
+        .EdDSA(_) => .EdDSA,
+        .Custom { alg, .. } => alg,
+    }
+}
+
+pub fn KeyMaterial.wipe_in_place(mut km: KeyMaterial) {
+    match move km {
+        .HS256(secret) => {
+            std.crypto.Wipe.wipe_in_place(mut secret)
+            km = .HS256(move secret)
+        }
+        other => {
+            km = move other
+        }
+    }
+}
+
+pub fn KeyMaterial.wipe(move km: KeyMaterial) {
+    match move km {
+        .HS256(secret) => {
+            std.crypto.Wipe.wipe_in_place(mut secret)
+        }
+        _ => {}
+    }
+}
+
+pub struct JwkKey {
+    kid: str,
+    material: KeyMaterial,
+    expires_at_ns: Option<i64> = .None,
+}
+
+/// Authenticated identity context produced by JWT validation and passed into RLS/Realtime.
+@derive(Eq, Show)
+pub struct AuthContext {
+    uid: str,
+    claims: zdb_core.model.value.Value, // canonical .Object
+    security_version: u64 = 0,
+    authenticated: bool = true,
+    exp_sec: Option<i64> = .None,
+}
+
+pub fn AuthContext.anonymous(security_version: u64) -> AuthContext {
+    AuthContext {
+        uid: "",
+        claims: .Object(Vec.new()),
+        security_version: security_version,
+        authenticated: false,
+        exp_sec: .None,
+    }
+}
+
+/// Returns the normalized integer expiration timestamp (seconds since Unix epoch),
+/// handling both pre-normalized `exp_sec` and integer/fractional NumericDate `exp` claims.
+pub fn AuthContext.effective_exp_sec(auth: AuthContext) -> Option<i64> {
+    if auth.exp_sec is .Some(e) {
+        return .Some(e)
+    }
+    if !(auth.claims is .Object(_)) {
+        return .None
+    }
+    match auth.claims.get_field("exp") {
+        .Int64(i) => .Some(i),
+        .Float64(f) => {
+            if !std.f64.is_finite(f) {
+                return .Some(0) // fail-closed on non-finite exp
+            }
+            let fl = std.f64.floor(f)
+            if fl <= -9223372036854775808.0 {
+                return .Some(std.i64.MIN)
+            }
+            if fl >= 9223372036854775808.0 {
+                return .Some(std.i64.MAX)
+            }
+            .Some(fl.to_i64())
+        }
+        _ => .None,
+    }
+}
+
+/// Canonical admin claim check shared across Single-Node, Core, CoreRPC, Gateway, and C-ABI:
+/// requires an authenticated context whose claims contain `role: "admin"` or `admin: true`.
+pub fn is_admin_claims(auth: AuthContext) -> bool {
+    if !auth.authenticated {
+        return false
+    }
+    if !(auth.claims is .Object(_)) {
+        return false
+    }
+    let role = auth.claims.get_field("role")
+    if role is .String(rs) && rs == "admin" {
+        return true
+    }
+    let admin = auth.claims.get_field("admin")
+    if admin is .Boolean(ab) && ab {
+        return true
+    }
+    false
+}
+
+/// Canonical monitoring/metrics claim check shared across Single-Node, Core, and Gateway:
+/// requires an authenticated context with admin privileges or `role: "metrics"`.
+pub fn is_metrics_authorized(auth: AuthContext) -> bool {
+    if is_admin_claims(auth) {
+        return true
+    }
+    if !auth.authenticated {
+        return false
+    }
+    if !(auth.claims is .Object(_)) {
+        return false
+    }
+    let role = auth.claims.get_field("role")
+    role is .String(rs) && rs == "metrics"
+}
+
+@derive(Eq, Show)
+pub struct JwtValidationConfig {
+    expected_issuer: Option<str> = .None,
+    expected_audience: Option<str> = .None,
+    clock_skew_seconds: i64 = 0,
+    require_exp: bool = true,
+    uid_claim: str = "sub",
+    require_kid: bool = false,
+}
+
+/// JWKS `kid` lookup cache with optional per-key expiration timestamps.
+pub struct JwksCache {
+    keys: Map<str, JwkKey>,
+    default_kid: Option<str> = .None,
+}
+
+pub fn JwksCache.new() -> JwksCache {
+    JwksCache {
+        keys: Map.new(),
+        default_kid: .None,
+    }
+}
+
+pub fn JwksCache.clear(mut cache: JwksCache) {
+    cache.keys.for_each_mut { _k, mut entry =>
+        entry.material.wipe_in_place()
+    }
+    cache.keys.clear()
+    cache.default_kid = .None
+}
+
+pub fn JwksCache.put_key(
+    mut cache: JwksCache,
+    kid: str,
+    move material: KeyMaterial,
+    expires_at_ns: Option<i64>,
+) {
+    if cache.keys.remove(kid) is .Some(old) {
+        old.material.wipe()
+    }
+    cache.keys.insert(kid.clone(), JwkKey {
+        kid: kid.clone(),
+        material: move material,
+        expires_at_ns: expires_at_ns,
+    })
+}
+
+pub fn JwksCache.set_default_kid(mut cache: JwksCache, kid: str) {
+    cache.default_kid = .Some(kid.clone())
+}
+
+pub fn JwksCache.remove_key(mut cache: JwksCache, kid: str) -> bool {
+    if cache.keys.remove(kid) is .Some(old) {
+        old.material.wipe()
+        return true
+    }
+    false
+}
+
+pub fn JwksCache.get_key(cache: JwksCache, kid: str, now_ns: i64) -> KeyMaterial fails { JwtError } {
+    let entry = match cache.keys.get_view_str(kid) {
+        .Some(e) => e,
+        .None => fail JwtError.UnknownKeyId,
+    }
+    if entry.expires_at_ns is .Some(exp_ns) {
+        if now_ns >= exp_ns {
+            fail JwtError.KeyExpired
+        }
+    }
+    entry.material.clone()
+}
+
+pub fn JwksCache.resolve_key(
+    cache: JwksCache,
+    kid_opt: Option<str>,
+    alg: Algorithm,
+    now_ns: i64,
+    require_kid: bool,
+) -> KeyMaterial fails { JwtError } {
+    if kid_opt is .Some(kid) {
+        if kid.len() == 0 {
+            fail JwtError.UnknownKeyId
+        }
+        return cache.get_key(kid, now_ns)?
+    }
+    if require_kid {
+        fail JwtError.UnknownKeyId
+    }
+    if cache.default_kid is .Some(dk) {
+        return cache.get_key(dk, now_ns)?
+    }
+    if cache.keys.len() == 1 {
+        let vals = cache.keys.values_view()
+        let entry = vals[0]
+        if entry.expires_at_ns is .Some(exp_ns) {
+            if now_ns >= exp_ns {
+                fail JwtError.KeyExpired
+            }
+        }
+        if entry.material.algorithm() != alg {
+            fail JwtError.AlgorithmMismatch
+        }
+        return entry.material.clone()
+    }
+    fail JwtError.UnknownKeyId
+}
+
+priv fn record_reject(mut slot: Option<JwtError>, err: JwtError) {
+    if slot is .None {
+        slot = .Some(err)
+    }
+}
+
+/// Loads standard OIDC JWKS JSON `{"keys": [...]}` into the cache.
+/// Hardened per RFC 7517 / RFC 7518 / RFC 8725:
+/// - Rejects symmetric `"oct"` keys from remote JWKS (only asymmetric `OKP`/`EC`/`RSA` allowed).
+/// - Skips keys with `"use"` present and `!= "sig"` (e.g. `"enc"` encryption keys).
+/// - Rejects `"alg":"none"`, skips unsupported algorithms (e.g. `RS384`, `PS256`, `ES384`),
+///   and enforces strict `kty`/`alg` pairing (`RSA`<->`RS256`, `EC`+`P-256`<->`ES256`, `OKP`+`Ed25519`<->`EdDSA`).
+/// - Requires `>= 2048`-bit and `<= 4096`-bit RSA moduli.
+pub fn JwksCache.load_from_jwks_json(
+    mut cache: JwksCache,
+    jwks_json: str,
+    now_ns: i64,
+    ttl_ns: Option<i64>,
+) -> u64 fails { JwtError } {
+    let parsed = try {
+        std.json.Value.parse(jwks_json)?
+    } catch {
+        std.json.Bad { .. } => fail JwtError.InvalidJson
+    }
+
+    if !parsed.is_object() {
+        fail JwtError.InvalidJson
+    }
+    let keys_val = match parsed.get_view("keys") {
+        .Some(v) => v,
+        .None => fail JwtError.InvalidJson,
+    }
+    if !keys_val.is_array() {
+        fail JwtError.InvalidJson
+    }
+
+    let expires_at: Option<i64> = match ttl_ns {
+        .Some(ttl) => .Some(std.i64.saturating_add(now_ns, ttl)),
+        .None => .None,
+    }
+
+    let staged: Map<str, JwkKey> = Map.new()
+    let first_reject_err: Option<JwtError> = .None
+
+    let n_keys = keys_val.len()
+    let idx: u64 = 0
+    while idx < n_keys {
+        let item = match keys_val.at_view(idx) {
+            .Some(v) => v,
+            .None => {
+                idx = idx + 1
+                continue
+            }
+        }
+        idx = idx + 1
+
+        if !item.is_object() {
+            continue
+        }
+
+        let kid_val = match item.get_view("kid") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let kid = match kid_val.as_str() {
+            .Some(s) => s,
+            .None => continue,
+        }
+        if kid.len() == 0 {
+            continue
+        }
+
+        // RFC 7517 §4.2: skip non-signature keys (e.g. "use": "enc").
+        if item.get_view("use") is .Some(use_val) {
+            let use_ok = match use_val.as_str_view() {
+                .Some(us) => us == "sig",
+                .None => false,
+            }
+            if !use_ok {
+                continue
+            }
+        }
+
+        let kty_val = match item.get_view("kty") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let kty = match kty_val.as_str() {
+            .Some(s) => s,
+            .None => continue,
+        }
+
+        // Never import symmetric shared secrets ("oct") from remote JWKS; skip key.
+        if kty == "oct" {
+            record_reject(mut first_reject_err, .InvalidKeyMaterial)
+            continue
+        }
+
+        let alg_opt: Option<Algorithm> = .None
+        if item.get_view("alg") is .Some(alg_val) {
+            let alg_s = match alg_val.as_str() {
+                .Some(s) => s,
+                .None => {
+                    record_reject(mut first_reject_err, .InvalidKeyMaterial)
+                    continue
+                }
+            }
+            let parsed_alg_res: Result<Algorithm, JwtError> = try { Algorithm.from_str(alg_s)? }
+            match parsed_alg_res {
+                .Ok(a) => alg_opt = .Some(a),
+                .Err(.AlgNoneRejected) => fail JwtError.AlgNoneRejected,
+                .Err(.UnsupportedAlgorithm) => continue,
+                .Err(e) => {
+                    record_reject(mut first_reject_err, e)
+                    continue
+                }
+            }
+        }
+
+        let mat_opt: Option<KeyMaterial> = .None
+
+        if kty == "OKP" {
+            if alg_opt is .Some(a) && a != .EdDSA {
+                record_reject(mut first_reject_err, .AlgorithmMismatch)
+                continue
+            }
+            let crv = match get_json_str(item, "crv") {
+                .Some(s) => s,
+                .None => {
+                    record_reject(mut first_reject_err, .InvalidKeyMaterial)
+                    continue
+                }
+            }
+            if crv != "Ed25519" {
+                continue
+            }
+            let x_str = match get_json_str(item, "x") {
+                .Some(s) => s,
+                .None => {
+                    record_reject(mut first_reject_err, .InvalidKeyMaterial)
+                    continue
+                }
+            }
+            let x_res: Result<Vec<u8>, JwtError> = try { decode_base64url(x_str)? }
+            let x_bytes = match x_res {
+                .Ok(b) => b,
+                .Err(_) => {
+                    record_reject(mut first_reject_err, .InvalidBase64)
+                    continue
+                }
+            }
+            if x_bytes.len() != 32 {
+                record_reject(mut first_reject_err, .InvalidKeyMaterial)
+                continue
+            }
+            let pk: [u8; 32] = [0u8; 32]
+            let bi: u64 = 0
+            while bi < 32 {
+                pk[bi] = x_bytes[bi]
+                bi = bi + 1
+            }
+            mat_opt = .Some(.EdDSA(pk))
+        } else if kty == "EC" {
+            if alg_opt is .Some(a) && a != .ES256 {
+                record_reject(mut first_reject_err, .AlgorithmMismatch)
+                continue
+            }
+            let crv = match get_json_str(item, "crv") {
+                .Some(s) => s,
+                .None => {
+                    record_reject(mut first_reject_err, .InvalidKeyMaterial)
+                    continue
+                }
+            }
+            if crv != "P-256" {
+                continue
+            }
+            let x_str = match get_json_str(item, "x") {
+                .Some(s) => s,
+                .None => {
+                    record_reject(mut first_reject_err, .InvalidKeyMaterial)
+                    continue
+                }
+            }
+            let y_str = match get_json_str(item, "y") {
+                .Some(s) => s,
+                .None => {
+                    record_reject(mut first_reject_err, .InvalidKeyMaterial)
+                    continue
+                }
+            }
+            let x_res: Result<Vec<u8>, JwtError> = try { decode_base64url(x_str)? }
+            let x_bytes = match x_res {
+                .Ok(b) => b,
+                .Err(_) => {
+                    record_reject(mut first_reject_err, .InvalidBase64)
+                    continue
+                }
+            }
+            let y_res: Result<Vec<u8>, JwtError> = try { decode_base64url(y_str)? }
+            let y_bytes = match y_res {
+                .Ok(b) => b,
+                .Err(_) => {
+                    record_reject(mut first_reject_err, .InvalidBase64)
+                    continue
+                }
+            }
+            if x_bytes.len() != 32 || y_bytes.len() != 32 {
+                record_reject(mut first_reject_err, .InvalidKeyMaterial)
+                continue
+            }
+            let sec1: Vec<u8> = Vec.with_capacity(65)
+            sec1.push(0x04u8)
+            sec1.push_bytes(x_bytes.view_of())
+            sec1.push_bytes(y_bytes.view_of())
+            mat_opt = .Some(.ES256(move sec1))
+        } else if kty == "RSA" {
+            if alg_opt is .Some(a) && a != .RS256 {
+                record_reject(mut first_reject_err, .AlgorithmMismatch)
+                continue
+            }
+            let n_str = match get_json_str(item, "n") {
+                .Some(s) => s,
+                .None => {
+                    record_reject(mut first_reject_err, .InvalidKeyMaterial)
+                    continue
+                }
+            }
+            let e_str = match get_json_str(item, "e") {
+                .Some(s) => s,
+                .None => {
+                    record_reject(mut first_reject_err, .InvalidKeyMaterial)
+                    continue
+                }
+            }
+            let n_res: Result<Vec<u8>, JwtError> = try { decode_base64url(n_str)? }
+            let n_bytes = match n_res {
+                .Ok(b) => b,
+                .Err(_) => {
+                    record_reject(mut first_reject_err, .InvalidBase64)
+                    continue
+                }
+            }
+            let e_res: Result<Vec<u8>, JwtError> = try { decode_base64url(e_str)? }
+            let e_bytes = match e_res {
+                .Ok(b) => b,
+                .Err(_) => {
+                    record_reject(mut first_reject_err, .InvalidBase64)
+                    continue
+                }
+            }
+            let n_trimmed = zdb_core.security.asym_verify.trim_leading_zeros(n_bytes.view_of())
+            let e_trimmed = zdb_core.security.asym_verify.trim_leading_zeros(e_bytes.view_of())
+            // RFC 7518 §3.3: enforce >= 2048-bit RSA modulus (256..512 bytes).
+            if n_trimmed.len() < 256 || n_trimmed.len() > 512 || e_trimmed.len() == 0 {
+                record_reject(mut first_reject_err, .InvalidKeyMaterial)
+                continue
+            }
+            mat_opt = .Some(.RS256 {
+                n: n_trimmed.to_vec(),
+                e: e_trimmed.to_vec(),
+            })
+        }
+
+        if mat_opt is .Some(mat) {
+            staged.insert(kid.clone(), JwkKey {
+                kid: kid,
+                material: mat.clone(),
+                expires_at_ns: expires_at,
+            })
+        }
+    }
+
+    let loaded = staged.len()
+    if loaded == 0 {
+        if first_reject_err is .Some(err) {
+            fail err
+        }
+        return 0
+    }
+
+    // Atomically commit staged keys into `cache.keys`.
+    let staged_entries = staged.into_entries()
+    for (k, v) in move staged_entries {
+        if cache.keys.remove(k) is .Some(old) {
+            old.material.wipe()
+        }
+        cache.keys.insert(move k, move v)
+    }
+    loaded
+}
+
+pub struct JwtValidator {
+    jwks: JwksCache,
+    config: JwtValidationConfig,
+}
+
+pub fn JwtValidator.new(jwks: JwksCache, config: JwtValidationConfig) -> JwtValidator {
+    JwtValidator {
+        jwks: jwks.clone(),
+        config: config.clone(),
+    }
+}
+
+pub fn JwtValidator.from_owned(move jwks: JwksCache, config: JwtValidationConfig) -> JwtValidator {
+    JwtValidator {
+        jwks: move jwks,
+        config: config.clone(),
+    }
+}
+
+/// Validates a compact JWS JWT (`header.payload.signature`) per RFC 8725 using `Clock`.
+pub fn JwtValidator.validate(
+    v: JwtValidator,
+    token: str,
+    security_version: u64,
+) -> AuthContext needs { zdb_core.io.clock.Clock } fails { JwtError } {
+    let now_ns = zdb_core.io.clock.Clock.now_ns()
+    validate_jwt_at_ns(v.jwks, v.config, token, now_ns, security_version)?
+}
+
+/// Validates a compact JWS JWT at an explicit `now_ns` timestamp.
+pub fn JwtValidator.validate_at_ns(
+    v: JwtValidator,
+    token: str,
+    now_ns: i64,
+    security_version: u64,
+) -> AuthContext fails { JwtError } {
+    validate_jwt_at_ns(v.jwks, v.config, token, now_ns, security_version)?
+}
+
+/// Validates a compact JWS JWT against an external `JwksCache` using `Clock`.
+pub fn validate_jwt(
+    jwks: JwksCache,
+    config: JwtValidationConfig,
+    token: str,
+    security_version: u64,
+) -> AuthContext needs { zdb_core.io.clock.Clock } fails { JwtError } {
+    let now_ns = zdb_core.io.clock.Clock.now_ns()
+    validate_jwt_at_ns(jwks, config, token, now_ns, security_version)?
+}
+
+priv fn floor_div_i64(num: i64, denom: i64) -> i64 {
+    let q = num / denom
+    let r = num % denom
+    if r != 0 && ((r < 0) != (denom < 0)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+/// Validates a compact JWS JWT (`header.payload.signature`) per RFC 8725 at `now_ns`.
+pub fn validate_jwt_at_ns(
+    jwks: JwksCache,
+    config: JwtValidationConfig,
+    token: str,
+    now_ns: i64,
+    security_version: u64,
+) -> AuthContext fails { JwtError } {
+    let tlen = token.len()
+    let dot1 = match std.bytes.find_byte_opt(token, '.') {
+        .Some(idx) => idx,
+        .None => fail JwtError.MalformedToken,
+    }
+    let rest = token[(dot1 + 1)..tlen]
+    let dot2_rel = match std.bytes.find_byte_opt(rest, '.') {
+        .Some(idx) => idx,
+        .None => fail JwtError.MalformedToken,
+    }
+    let dot2 = dot1 + 1 + dot2_rel
+
+    let header_b64 = token[0..dot1]
+    let payload_b64 = token[(dot1 + 1)..dot2]
+    let sig_b64 = token[(dot2 + 1)..tlen]
+    if header_b64.len() == 0 || payload_b64.len() == 0 {
+        fail JwtError.MalformedToken
+    }
+    if std.bytes.find_byte_opt(sig_b64, '.') is .Some(_) {
+        fail JwtError.MalformedToken
+    }
+
+    let header_json_bytes = decode_base64url_bytes(header_b64)?
+    let header_parsed = try {
+        std.json.Value.parse_bytes(header_json_bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail JwtError.InvalidJson
+    }
+
+    if !header_parsed.is_object() {
+        fail JwtError.InvalidHeader
+    }
+
+    // RFC 7515 §4.1.11: reject any unsupported critical header extensions.
+    if header_parsed.get_view("crit") is .Some(crit_val) {
+        if !crit_val.is_array() || crit_val.len() > 0 {
+            fail JwtError.UnsupportedCriticalHeader
+        }
+    }
+
+    let alg_val = match header_parsed.get_view("alg") {
+        .Some(v) => v,
+        .None => fail JwtError.InvalidHeader,
+    }
+    let alg_str = match alg_val.as_str() {
+        .Some(s) => s,
+        .None => fail JwtError.InvalidHeader,
+    }
+    let alg = Algorithm.from_str(alg_str)?
+
+    let kid_opt: Option<str> = match header_parsed.get_view("kid") {
+        .Some(kv) => {
+            match kv.as_str() {
+                .Some(ks) => .Some(ks),
+                .None => fail JwtError.InvalidHeader,
+            }
+        }
+        .None => .None,
+    }
+
+    if sig_b64.len() == 0 {
+        fail JwtError.InvalidSignature
+    }
+    let sig_bytes = decode_base64url_bytes(sig_b64)?
+
+    let key_mat = jwks.resolve_key(kid_opt, alg, now_ns, config.require_kid)?
+    if key_mat.algorithm() != alg {
+        fail JwtError.AlgorithmMismatch
+    }
+
+    let signing_input = token[0..dot2]
+    verify_signature(alg, key_mat, signing_input, sig_bytes.view_of())?
+
+    // Parse & validate payload claims only AFTER signature verification succeeds.
+    let payload_json_bytes = decode_base64url_bytes(payload_b64)?
+    let claims_parsed = try {
+        std.json.Value.parse_bytes(payload_json_bytes.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail JwtError.InvalidJson
+    }
+
+    if !claims_parsed.is_object() {
+        fail JwtError.InvalidClaims
+    }
+
+    let now_sec = floor_div_i64(now_ns, 1_000_000_000i64)
+    let skew = config.clock_skew_seconds
+
+    // exp validation
+    let validated_exp_sec: Option<i64> = .None
+    if claims_parsed.get_view("exp") is .Some(exp_val) {
+        let exp_sec = json_numeric_to_i64(exp_val)?
+        if now_sec >= std.i64.saturating_add(exp_sec, skew) {
+            fail JwtError.TokenExpired
+        }
+        validated_exp_sec = .Some(exp_sec)
+    } else if config.require_exp {
+        fail JwtError.TokenExpired
+    }
+
+    // nbf validation
+    if claims_parsed.get_view("nbf") is .Some(nbf_val) {
+        let nbf_sec = json_numeric_to_i64(nbf_val)?
+        if std.i64.saturating_add(now_sec, skew) < nbf_sec {
+            fail JwtError.TokenNotYetValid
+        }
+    }
+
+    // iat sanity check
+    if claims_parsed.get_view("iat") is .Some(iat_val) {
+        let _ = json_numeric_to_i64(iat_val)?
+    }
+
+    // iss validation
+    if config.expected_issuer is .Some(expected_iss) {
+        let iss_val = match claims_parsed.get_view("iss") {
+            .Some(v) => v,
+            .None => fail JwtError.InvalidIssuer,
+        }
+        let iss_ok = match iss_val.as_str_view() {
+            .Some(s) => s == expected_iss,
+            .None => false,
+        }
+        if !iss_ok {
+            fail JwtError.InvalidIssuer
+        }
+    }
+
+    // aud validation (string or array of strings per RFC 7519 §4.1.3)
+    if config.expected_audience is .Some(expected_aud) {
+        let aud_val = match claims_parsed.get_view("aud") {
+            .Some(v) => v,
+            .None => fail JwtError.InvalidAudience,
+        }
+        if aud_val.is_str() {
+            let s = aud_val.as_str_view() ?? ""
+            if s != expected_aud {
+                fail JwtError.InvalidAudience
+            }
+        } else if aud_val.is_array() {
+            let matched = false
+            let alen = aud_val.len()
+            let ai: u64 = 0
+            while ai < alen {
+                if aud_val.at_view(ai) is .Some(elem) {
+                    if elem.as_str_view() is .Some(es) && es == expected_aud {
+                        matched = true
+                        break
+                    }
+                }
+                ai = ai + 1
+            }
+            if !matched {
+                fail JwtError.InvalidAudience
+            }
+        } else {
+            fail JwtError.InvalidAudience
+        }
+    }
+
+    // Subject / UID extraction
+    let uid_val = match claims_parsed.get_view(config.uid_claim) {
+        .Some(v) => v,
+        .None => fail JwtError.MissingSubject,
+    }
+    let uid = match uid_val.as_str() {
+        .Some(s) => s,
+        .None => fail JwtError.MissingSubject,
+    }
+    if uid.len() == 0 {
+        fail JwtError.MissingSubject
+    }
+
+    let canonical_claims = json_value_to_model_value(claims_parsed)?
+
+    AuthContext {
+        uid: move uid,
+        claims: move canonical_claims,
+        security_version: security_version,
+        authenticated: true,
+        exp_sec: validated_exp_sec,
+    }
+}
+
+pub fn verify_signature(
+    alg: Algorithm,
+    key: KeyMaterial,
+    signing_input: [u8],
+    signature: [u8],
+) fails { JwtError } {
+    if key is .Custom { alg: c_alg, verifier: c_ver } {
+        if c_alg != alg {
+            fail JwtError.AlgorithmMismatch
+        }
+        if !(c_ver.verify_fn)(c_ver.ctx, alg, signing_input, signature) {
+            fail JwtError.InvalidSignature
+        }
+        return
+    }
+
+    match alg {
+        .HS256 => {
+            let secret = match key {
+                .HS256(s) => s,
+                _ => fail JwtError.AlgorithmMismatch,
+            }
+            if signature.len() != 32 {
+                fail JwtError.InvalidSignature
+            }
+            let expected = std.crypto.hmac_sha256(secret.view_of(), signing_input)
+            let eq = std.crypto.ct_eq(expected, signature)
+            std.crypto.Wipe.wipe_in_place(mut expected)
+            if !eq {
+                fail JwtError.InvalidSignature
+            }
+        }
+        .EdDSA => {
+            let pk = match key {
+                .EdDSA(p) => p,
+                _ => fail JwtError.AlgorithmMismatch,
+            }
+            if signature.len() != 64 {
+                fail JwtError.InvalidSignature
+            }
+            match std.crypto.ed25519_verify_bytes(pk, signing_input, signature) {
+                .Valid => {}
+                .Invalid => fail JwtError.InvalidSignature,
+            }
+        }
+        .ES256 => {
+            let sec1 = match key {
+                .ES256(s) => s,
+                _ => fail JwtError.AlgorithmMismatch,
+            }
+            try {
+                zdb_core.security.asym_verify.verify_es256(sec1.view_of(), signing_input, signature)?
+            } catch {
+                zdb_core.security.asym_verify.AsymError.InvalidKeyMaterial => fail JwtError.InvalidKeyMaterial
+                zdb_core.security.asym_verify.AsymError.InvalidSignature => fail JwtError.InvalidSignature
+            }
+        }
+        .RS256 => {
+            match key {
+                .RS256 { n, e } => {
+                    try {
+                        zdb_core.security.asym_verify.verify_rs256(n.view_of(), e.view_of(), signing_input, signature)?
+                    } catch {
+                        zdb_core.security.asym_verify.AsymError.InvalidKeyMaterial => fail JwtError.InvalidKeyMaterial
+                        zdb_core.security.asym_verify.AsymError.InvalidSignature => fail JwtError.InvalidSignature
+                    }
+                }
+                _ => fail JwtError.AlgorithmMismatch,
+            }
+        }
+    }
+}
+
+/// Encodes `bytes` using unpadded base64url (RFC 4648 §5 / RFC 7515).
+pub fn encode_base64url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+/// Decodes unpadded base64url into an owned `Vec<u8>`.
+pub fn decode_base64url(encoded: str) -> Vec<u8> fails { JwtError } {
+    decode_base64url_bytes(encoded)?
+}
+
+pub fn decode_base64url_bytes(encoded: [u8]) -> Vec<u8> fails { JwtError } {
+    try {
+        std.enc.base64_decode_vec_with(encoded, std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Strict)?
+    } catch {
+        std.Malformed { .. } => fail JwtError.InvalidBase64
+    }
+}
+
+pub enum JwtSigner {
+    HS256(Vec<u8>),
+    EdDSA([u8; 32]),
+    ES256(zdb_core.security.asym_verify.P256KeyPair),
+}
+
+/// Helper for tests and token issuers to create signed compact JWTs (`HS256`, `EdDSA`, `ES256`).
+pub fn sign_compact_jwt(
+    header_json: str,
+    payload_json: str,
+    signer: JwtSigner,
+) -> str {
+    let h_b64 = encode_base64url(header_json)
+    let p_b64 = encode_base64url(payload_json)
+    let signing_input = "${h_b64}.${p_b64}"
+
+    let sig_b64 = match signer {
+        .HS256(secret) => {
+            let mac = std.crypto.hmac_sha256(secret.view_of(), signing_input)
+            let enc = encode_base64url(mac)
+            std.crypto.Wipe.wipe_in_place(mut mac)
+            enc
+        }
+        .EdDSA(seed) => {
+            let sig = std.crypto.ed25519_sign_bytes(seed, signing_input)
+            encode_base64url(sig)
+        }
+        .ES256(kp) => {
+            let sig = kp.sign_es256(signing_input)
+            encode_base64url(sig)
+        }
+    }
+
+    "${signing_input}.${sig_b64}"
+}
+
+priv fn get_json_str(obj: view std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn json_numeric_to_i64(val: view std.json.Value) -> i64 fails { JwtError } {
+    if !val.is_number() {
+        fail JwtError.InvalidClaims
+    }
+    if val.as_i64() is .Some(i) {
+        return i
+    }
+    if val.as_f64() is .Some(f) {
+        if !std.f64.is_finite(f) {
+            fail JwtError.InvalidClaims
+        }
+        if f < -9223372036854775808.0 || f >= 9223372036854775808.0 {
+            fail JwtError.InvalidClaims
+        }
+        return std.f64.trunc(f).to_i64()
+    }
+    fail JwtError.InvalidClaims
+}
+
+priv fn json_value_to_model_value(jv: std.json.Value) -> zdb_core.model.value.Value fails { JwtError } {
+    match jv {
+        .Null => .Null,
+        .Bool { value } => .Boolean(value),
+        .Number { value: _ } => {
+            if jv.as_i64() is .Some(i) {
+                .Int64(i)
+            } else if jv.as_f64() is .Some(f) {
+                .Float64(f)
+            } else {
+                fail JwtError.InvalidClaims
+            }
+        }
+        .Str { value } => .String(value.clone()),
+        .List { items } => {
+            let n = items.len()
+            let out: Vec<zdb_core.model.value.Value> = Vec.with_capacity(n)
+            let i: u64 = 0
+            while i < n {
+                out.push(json_value_to_model_value(items[i])?)
+                i = i + 1
+            }
+            .Array(move out)
+        }
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let fields: Vec<zdb_core.model.value.Field> = Vec.with_capacity(n)
+            let i: u64 = 0
+            while i < n {
+                let k = keys[i].clone()
+                let v = json_value_to_model_value(values[i])?
+                fields.push(zdb_core.model.value.Field {
+                    key: move k,
+                    value: move v,
+                })
+                i = i + 1
+            }
+            try {
+                zdb_core.model.value.build_canonical_object(fields.view_of())?
+            } catch {
+                _ => fail JwtError.InvalidClaims
+            }
+        }
+    }
+}
+
+test "security_jwt_base64url_strict_and_auth_context" {
+    let raw = "hello world!"
+    let enc = encode_base64url(raw)
+    assert enc == "aGVsbG8gd29ybGQh"
+    let dec = decode_base64url(enc)?
+    assert std.bytes.cmp(dec.view_of(), raw) == .Equal
+
+    // Reject padded base64url
+    let pad_res: Result<Vec<u8>, JwtError> = try { decode_base64url("aGVsbG8=")? }
+    assert pad_res is .Err(.InvalidBase64)
+
+    // Reject standard '+' / '/'
+    let std_res: Result<Vec<u8>, JwtError> = try { decode_base64url("ab+d")? }
+    assert std_res is .Err(.InvalidBase64)
+
+    let anon = AuthContext.anonymous(3u64)
+    assert !anon.authenticated
+    assert anon.security_version == 3u64
+    assert !is_admin_claims(anon)
+    assert !is_metrics_authorized(anon)
+
+    let claims = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "exp", value: .Float64(1700000600.9) },
+        zdb_core.model.value.Field { key: "role", value: .String("metrics") },
+    ])?
+    let metrics_auth = AuthContext {
+        uid: "m1",
+        claims: move claims,
+        security_version: 1u64,
+        authenticated: true,
+    }
+    assert !is_admin_claims(metrics_auth)
+    assert is_metrics_authorized(metrics_auth)
+    assert metrics_auth.effective_exp_sec() == .Some(1700000600i64)
+}

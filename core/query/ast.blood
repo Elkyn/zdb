@@ -1,0 +1,556 @@
+namespace zdb_core.query.ast
+
+pub const max_filters: u32 = 64u32
+pub const max_or_groups: u32 = 16u32
+pub const max_or_group_filters: u32 = 64u32
+pub const max_filter_tree_nodes: u32 = 128u32
+pub const max_filter_tree_depth: u32 = 8u32
+pub const max_in_list_len: u32 = 32u32
+pub const max_order_by: u32 = 16u32
+pub const max_projection_fields: u32 = 64u32
+pub const max_include_refs: u32 = 16u32
+pub const max_query_limit: u32 = 1000u32
+pub const max_fulltext_query_len: u32 = 4096u32
+pub const max_fulltext_query_tokens: u32 = 64u32
+pub const max_fulltext_fields: u32 = 8u32
+pub const max_vector_dims: u32 = 4096u32
+pub const max_hybrid_k: u32 = 1000u32
+pub const max_agg_group_by: u32 = 4u32
+pub const max_agg_exprs: u32 = 8u32
+pub const max_collection_group_id_len: u32 = 128u32
+pub const max_suggested_index_fields: u32 = 32u32
+
+/// Arena-allocated filter tree node using `Vec<FilterArenaNode>` indices (no raw pointers).
+@derive(Eq, Show)
+pub enum FilterArenaNode {
+    Predicate(zdb_core.codec.wire_codec.QueryFilter),
+    AndGroup(Vec<u32>),
+    OrGroup(Vec<u32>),
+}
+
+/// Index-arena filter tree for flattening/normalizing recursive `FilterNode` ASTs.
+@derive(Eq, Show)
+pub struct FilterTreeArena {
+    pub nodes: Vec<FilterArenaNode>,
+    pub root: u32,
+}
+
+priv fn push_filter_node_to_arena(
+    mut nodes: Vec<FilterArenaNode>,
+    node: zdb_core.codec.wire_payloads.FilterNode,
+) -> u32 {
+    match node {
+        .Predicate(f) => {
+            let idx = nodes.len().to_u32()
+            nodes.push(.Predicate(f.clone()))
+            idx
+        }
+        .AndNodes(children) => {
+            let child_ids: Vec<u32> = Vec.with_capacity(children.len())
+            for ch in children {
+                child_ids.push(push_filter_node_to_arena(mut nodes, ch))
+            }
+            let idx = nodes.len().to_u32()
+            nodes.push(.AndGroup(move child_ids))
+            idx
+        }
+        .OrNodes(children) => {
+            let child_ids: Vec<u32> = Vec.with_capacity(children.len())
+            for ch in children {
+                child_ids.push(push_filter_node_to_arena(mut nodes, ch))
+            }
+            let idx = nodes.len().to_u32()
+            nodes.push(.OrGroup(move child_ids))
+            idx
+        }
+    }
+}
+
+pub fn FilterTreeArena.from_filter_node(root_node: zdb_core.codec.wire_payloads.FilterNode) -> FilterTreeArena {
+    let nodes: Vec<FilterArenaNode> = Vec.new()
+    let root = push_filter_node_to_arena(mut nodes, root_node)
+    FilterTreeArena {
+        nodes: move nodes,
+        root: root,
+    }
+}
+
+priv fn rebuild_filter_node(nodes: [FilterArenaNode], idx: u32) -> zdb_core.codec.wire_payloads.FilterNode {
+    match nodes[idx.to_u64()] {
+        .Predicate(f) => zdb_core.codec.wire_payloads.FilterNode.Predicate(f.clone()),
+        .AndGroup(ids) => {
+            let children: Vec<zdb_core.codec.wire_payloads.FilterNode> = Vec.with_capacity(ids.len())
+            for cid in ids {
+                children.push(rebuild_filter_node(nodes, cid))
+            }
+            zdb_core.codec.wire_payloads.FilterNode.AndNodes(move children)
+        }
+        .OrGroup(ids) => {
+            let children: Vec<zdb_core.codec.wire_payloads.FilterNode> = Vec.with_capacity(ids.len())
+            for cid in ids {
+                children.push(rebuild_filter_node(nodes, cid))
+            }
+            zdb_core.codec.wire_payloads.FilterNode.OrNodes(move children)
+        }
+    }
+}
+
+pub fn FilterTreeArena.to_filter_node(arena: FilterTreeArena) -> zdb_core.codec.wire_payloads.FilterNode {
+    rebuild_filter_node(arena.nodes.view_of(), arena.root)
+}
+
+pub fn clone_filter_node(node: zdb_core.codec.wire_payloads.FilterNode) -> zdb_core.codec.wire_payloads.FilterNode {
+    match node {
+        .Predicate(f) => zdb_core.codec.wire_payloads.FilterNode.Predicate(f.clone()),
+        .AndNodes(children) => {
+            let out: Vec<zdb_core.codec.wire_payloads.FilterNode> = Vec.with_capacity(children.len())
+            for ch in children {
+                out.push(clone_filter_node(ch))
+            }
+            zdb_core.codec.wire_payloads.FilterNode.AndNodes(move out)
+        }
+        .OrNodes(children) => {
+            let out: Vec<zdb_core.codec.wire_payloads.FilterNode> = Vec.with_capacity(children.len())
+            for ch in children {
+                out.push(clone_filter_node(ch))
+            }
+            zdb_core.codec.wire_payloads.FilterNode.OrNodes(move out)
+        }
+    }
+}
+
+/// Normalizes a `FilterNode` tree by flattening nested same-operator `AndNodes`/`OrNodes`
+/// and unwrapping single-child combinators.
+pub fn normalize_filter_node(node: zdb_core.codec.wire_payloads.FilterNode) -> zdb_core.codec.wire_payloads.FilterNode {
+    match node {
+        .Predicate(f) => zdb_core.codec.wire_payloads.FilterNode.Predicate(f.clone()),
+        .AndNodes(children) => {
+            let flat: Vec<zdb_core.codec.wire_payloads.FilterNode> = Vec.new()
+            for ch in children {
+                let norm = normalize_filter_node(ch)
+                match norm {
+                    .AndNodes(sub) => {
+                        for s in sub {
+                            flat.push(clone_filter_node(s))
+                        }
+                    }
+                    other => flat.push(clone_filter_node(other)),
+                }
+            }
+            if flat.len() == 1u64 {
+                flat.pop() ?? zdb_core.codec.wire_payloads.FilterNode.AndNodes(Vec.new())
+            } else {
+                zdb_core.codec.wire_payloads.FilterNode.AndNodes(move flat)
+            }
+        }
+        .OrNodes(children) => {
+            let flat: Vec<zdb_core.codec.wire_payloads.FilterNode> = Vec.new()
+            for ch in children {
+                let norm = normalize_filter_node(ch)
+                match norm {
+                    .OrNodes(sub) => {
+                        for s in sub {
+                            flat.push(clone_filter_node(s))
+                        }
+                    }
+                    other => flat.push(clone_filter_node(other)),
+                }
+            }
+            if flat.len() == 1u64 {
+                flat.pop() ?? zdb_core.codec.wire_payloads.FilterNode.OrNodes(Vec.new())
+            } else {
+                zdb_core.codec.wire_payloads.FilterNode.OrNodes(move flat)
+            }
+        }
+    }
+}
+
+pub fn encode_page_cursor_bytes(pc: zdb_core.codec.wire_codec.PageCursor) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.encode_page_cursor(mut buf, pc)
+    buf
+}
+
+pub fn decode_page_cursor_bytes(bytes: [u8]) -> zdb_core.codec.wire_codec.PageCursor fails { zdb_core.codec.wire_codec.WireError } {
+    let pos: u64 = 0u64
+    let pc = zdb_core.codec.wire_codec.decode_page_cursor(bytes, mut pos)?
+    if pos != bytes.len() {
+        fail zdb_core.codec.wire_codec.WireError.InvalidEncoding
+    }
+    pc
+}
+
+/// Canonical 64-bit deterministic hash state (FNV-1a + splitmix64 avalanche) for AST binding.
+@derive(Copy)
+priv struct Hash64 {
+    state: u64 = 0xcbf29ce484222325u64,
+}
+
+priv fn Hash64.update_u8(mut h: Hash64, b: u8) {
+    h.state = h.state ^ b.to_u64()
+    h.state = std.u64.wrapping_mul(h.state, 0x100000001b3u64)
+}
+
+priv fn Hash64.update_bytes(mut h: Hash64, bytes: [u8]) {
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h.update_u8(bytes[i])
+        i = i + 1u64
+    }
+}
+
+priv fn Hash64.update_u32(mut h: Hash64, v: u32) {
+    let b0 = (v & 0xffu32).to_u8()
+    let b1 = ((v >> 8u32) & 0xffu32).to_u8()
+    let b2 = ((v >> 16u32) & 0xffu32).to_u8()
+    let b3 = ((v >> 24u32) & 0xffu32).to_u8()
+    h.update_u8(b0)
+    h.update_u8(b1)
+    h.update_u8(b2)
+    h.update_u8(b3)
+}
+
+priv fn Hash64.update_u64(mut h: Hash64, v: u64) {
+    let i: u32 = 0u32
+    while i < 8u32 {
+        h.update_u8(((v >> (i * 8u32)) & 0xffu64).to_u8())
+        i = i + 1u32
+    }
+}
+
+priv fn Hash64.update_len_bytes(mut h: Hash64, bytes: [u8]) {
+    h.update_u32(bytes.len().to_u32())
+    h.update_bytes(bytes)
+}
+
+priv fn Hash64.finish(h: Hash64) -> u64 {
+    let z = h.state
+    z = std.u64.wrapping_mul(z ^ (z >> 30u32), 0xbf58476d1ce4e5b9u64)
+    z = std.u64.wrapping_mul(z ^ (z >> 27u32), 0x94d049bb133111ebu64)
+    z ^ (z >> 31u32)
+}
+
+priv fn hash_value(mut h: Hash64, val: zdb_core.model.value.Value) {
+    h.update_u8(val.tag().to_u8())
+    match val {
+        .Absent | .Null => {}
+        .Boolean(b) => h.update_u8(if b { 1u8 } else { 0u8 }),
+        .Int64(v) => h.update_u64(std.i64.cast_unsigned(v)),
+        .Float64(f) => h.update_u64(std.f64.to_bits(f)),
+        .Timestamp(ts) => h.update_u64(std.i64.cast_unsigned(ts)),
+        .String(s) => h.update_len_bytes(s),
+        .Bytes(b) => h.update_len_bytes(b.view_of()),
+        .Reference(p) => h.update_len_bytes(p.bytes),
+        .Array(arr) => {
+            h.update_u32(arr.len().to_u32())
+            for item in arr {
+                hash_value(mut h, item)
+            }
+        }
+        .Object(fields) => {
+            h.update_u32(fields.len().to_u32())
+            for f in fields {
+                h.update_len_bytes(f.key)
+                hash_value(mut h, f.value)
+            }
+        }
+    }
+}
+
+priv fn hash_filter(mut h: Hash64, f: zdb_core.codec.wire_codec.QueryFilter) {
+    h.update_len_bytes(f.field)
+    h.update_u8(f.op.to_u8())
+    hash_value(mut h, f.value)
+}
+
+priv fn hash_filter_node(mut h: Hash64, node: zdb_core.codec.wire_payloads.FilterNode) {
+    match node {
+        .Predicate(f) => {
+            h.update_u8(0u8)
+            hash_filter(mut h, f)
+        }
+        .AndNodes(children) => {
+            h.update_u8(1u8)
+            h.update_u32(children.len().to_u32())
+            for ch in children {
+                hash_filter_node(mut h, ch)
+            }
+        }
+        .OrNodes(children) => {
+            h.update_u8(2u8)
+            h.update_u32(children.len().to_u32())
+            for ch in children {
+                hash_filter_node(mut h, ch)
+            }
+        }
+    }
+}
+
+/// Computes a deterministic 64-bit hash over all structural fields of `QueryAst`
+/// (excluding `page_cursor` itself) for binding `PageCursor.query_hash`.
+pub fn query_hash(ast: zdb_core.codec.wire_payloads.QueryAst) -> u64 {
+    let h = Hash64 {}
+    h.update_len_bytes(ast.collection_path.bytes)
+
+    h.update_u32(ast.filters.len().to_u32())
+    for f in ast.filters.view_of() {
+        hash_filter(mut h, f)
+    }
+
+    match ast.filter_tree {
+        .None => h.update_u8(0u8),
+        .Some(tree) => {
+            h.update_u8(1u8)
+            hash_filter_node(mut h, tree)
+        }
+    }
+
+    h.update_u32(ast.or_groups.len().to_u32())
+    for grp in ast.or_groups.view_of() {
+        h.update_u32(grp.len().to_u32())
+        for f in grp.view_of() {
+            hash_filter(mut h, f)
+        }
+    }
+
+    match ast.fulltext {
+        .None => h.update_u8(0u8),
+        .Some(ft) => {
+            h.update_u8(1u8)
+            h.update_len_bytes(ft.text)
+            match ft.field {
+                .Some(fld) => {
+                    h.update_u8(1u8)
+                    h.update_len_bytes(fld)
+                }
+                .None => h.update_u8(0u8),
+            }
+            h.update_u8(ft.match_mode.to_u8())
+        }
+    }
+
+    match ast.vector {
+        .None => h.update_u8(0u8),
+        .Some(vec) => {
+            h.update_u8(1u8)
+            h.update_len_bytes(vec.field)
+            h.update_u32(vec.values.len().to_u32())
+            for qv in vec.values.view_of() {
+                h.update_u32(std.f32.to_bits(qv))
+            }
+            h.update_u8(vec.metric.to_u8())
+            h.update_u32(vec.ef_search.to_u32())
+            match vec.max_distance {
+                .Some(md) => {
+                    h.update_u8(1u8)
+                    h.update_u32(std.f32.to_bits(md))
+                }
+                .None => h.update_u8(0u8),
+            }
+        }
+    }
+
+    if ast.hybrid is .Some(_) || ast.fulltext_score {
+        h.update_u8(0x0bu8)
+        h.update_u8(if ast.fulltext_score { 1u8 } else { 0u8 })
+        let eff_hyb = match ast.hybrid {
+            .Some(hyb) => hyb,
+            .None => zdb_core.codec.wire_payloads.HybridRrfSpec {
+                bm25_only: true,
+                vector_weight: 0.0f32,
+            },
+        }
+        let eff_lim = match ast.limit {
+            .Some(l) => std.num.min(l, max_hybrid_k).to_u64(),
+            .None => max_hybrid_k.to_u64(),
+        }
+        let mult_window = eff_lim * eff_hyb.candidate_multiplier.to_u64()
+        let auto_k = std.num.min(std.num.max(mult_window, 64u64), max_hybrid_k.to_u64()).to_u32()
+        let eff_bm25_k = if eff_hyb.bm25_k > 0u32 { std.num.min(eff_hyb.bm25_k, max_hybrid_k) } else { auto_k }
+        let eff_vec_k = if eff_hyb.bm25_only {
+            0u32
+        } else if eff_hyb.vector_k > 0u32 {
+            std.num.min(eff_hyb.vector_k, max_hybrid_k)
+        } else {
+            auto_k
+        }
+        h.update_u32(eff_bm25_k)
+        h.update_u32(eff_vec_k)
+    }
+
+    match ast.hybrid {
+        .None => h.update_u8(0u8),
+        .Some(hyb) => {
+            h.update_u8(1u8)
+            h.update_u32(hyb.rrf_k)
+            h.update_u32(hyb.candidate_multiplier.to_u32())
+            h.update_u32(std.f32.to_bits(hyb.bm25_weight))
+            h.update_u32(std.f32.to_bits(hyb.vector_weight))
+            h.update_u32(std.f32.to_bits(hyb.bm25_k1))
+            h.update_u32(std.f32.to_bits(hyb.bm25_b))
+            h.update_u32(hyb.bm25_k)
+            h.update_u32(hyb.vector_k)
+            h.update_u8(if hyb.bm25_only { 1u8 } else { 0u8 })
+        }
+    }
+
+    match ast.aggregate {
+        .None => h.update_u8(0u8),
+        .Some(agg) => {
+            h.update_u8(1u8)
+            h.update_u32(agg.group_by.len().to_u32())
+            for gb in agg.group_by.view_of() {
+                h.update_len_bytes(gb)
+            }
+            h.update_u32(agg.aggs.len().to_u32())
+            for ex in agg.aggs.view_of() {
+                h.update_u8(ex.op.to_u8())
+                match ex.field {
+                    .Some(f) => {
+                        h.update_u8(1u8)
+                        h.update_len_bytes(f)
+                    }
+                    .None => h.update_u8(0u8),
+                }
+                h.update_len_bytes(ex.alias)
+            }
+            match agg.group_limit {
+                .Some(gl) => {
+                    h.update_u8(1u8)
+                    h.update_u32(gl)
+                }
+                .None => h.update_u8(0u8),
+            }
+            h.update_u32(agg.group_order_by.len().to_u32())
+            for gob in agg.group_order_by.view_of() {
+                h.update_len_bytes(gob.field)
+                h.update_u8(gob.direction.to_u8())
+            }
+        }
+    }
+
+    match ast.geo {
+        .None => h.update_u8(0u8),
+        .Some(g) => {
+            h.update_u8(1u8)
+            h.update_len_bytes(g.field)
+            h.update_u8(g.kind.to_u8())
+            match g.near {
+                .Some(n) => {
+                    h.update_u8(1u8)
+                    h.update_u64(std.f64.to_bits(n.lat))
+                    h.update_u64(std.f64.to_bits(n.lng))
+                    h.update_u64(std.f64.to_bits(n.radius_meters))
+                }
+                .None => h.update_u8(0u8),
+            }
+            match g.geo_box {
+                .Some(b) => {
+                    h.update_u8(1u8)
+                    h.update_u64(std.f64.to_bits(b.min_lat))
+                    h.update_u64(std.f64.to_bits(b.max_lat))
+                    h.update_u64(std.f64.to_bits(b.min_lng))
+                    h.update_u64(std.f64.to_bits(b.max_lng))
+                }
+                .None => h.update_u8(0u8),
+            }
+        }
+    }
+
+    match ast.collection_group {
+        .None => h.update_u8(0u8),
+        .Some(cg) => {
+            h.update_u8(1u8)
+            h.update_len_bytes(cg.collection_id)
+            match cg.scope_prefix {
+                .Some(sp) => {
+                    h.update_u8(1u8)
+                    h.update_len_bytes(sp.bytes)
+                }
+                .None => h.update_u8(0u8),
+            }
+            match cg.min_depth {
+                .Some(md) => {
+                    h.update_u8(1u8)
+                    h.update_u32(md.to_u32())
+                }
+                .None => h.update_u8(0u8),
+            }
+            match cg.max_depth {
+                .Some(md) => {
+                    h.update_u8(1u8)
+                    h.update_u32(md.to_u32())
+                }
+                .None => h.update_u8(0u8),
+            }
+        }
+    }
+
+    h.update_u32(ast.order_by.len().to_u32())
+    for ob in ast.order_by.view_of() {
+        h.update_len_bytes(ob.field)
+        h.update_u8(ob.direction.to_u8())
+    }
+
+    h.update_u8(if ast.shallow { 1u8 } else { 0u8 })
+    match ast.depth {
+        .Some(d) => {
+            h.update_u8(1u8)
+            h.update_u32(d.to_u32())
+        }
+        .None => h.update_u8(0u8),
+    }
+
+    h.update_u32(ast.projection.len().to_u32())
+    for p in ast.projection.view_of() {
+        h.update_len_bytes(p)
+    }
+
+    h.update_u8(if ast.count_only { 1u8 } else { 0u8 })
+
+    h.update_u32(ast.include_refs.len().to_u32())
+    for r in ast.include_refs.view_of() {
+        h.update_len_bytes(r)
+    }
+
+    h.finish()
+}
+
+test "ast_query_hash_and_filter_arena" {
+    let col = zdb_core.model.path.Path.parse("/items")?
+    let ast1 = zdb_core.codec.wire_payloads.QueryAst {
+        collection_path: col.clone(),
+        filters: [zdb_core.codec.wire_codec.QueryFilter { field: "status", op: .Eq, value: .String("open") }],
+        limit: .Some(10u32),
+    }
+    let ast2 = zdb_core.codec.wire_payloads.QueryAst {
+        collection_path: col.clone(),
+        filters: [zdb_core.codec.wire_codec.QueryFilter { field: "status", op: .Eq, value: .String("closed") }],
+        limit: .Some(10u32),
+    }
+    assert query_hash(ast1) == query_hash(ast1)
+    assert query_hash(ast1) != query_hash(ast2)
+
+    let tree = zdb_core.codec.wire_payloads.FilterNode.AndNodes([
+        .AndNodes([
+            .Predicate(zdb_core.codec.wire_codec.QueryFilter { field: "a", op: .Eq, value: .Int64(1) }),
+        ]),
+        .Predicate(zdb_core.codec.wire_codec.QueryFilter { field: "b", op: .Eq, value: .Int64(2) }),
+    ])
+    let norm = normalize_filter_node(tree)
+    let arena = FilterTreeArena.from_filter_node(norm)
+    let rebuilt = arena.to_filter_node()
+    assert "${rebuilt}" == "${norm}"
+
+    let pc = zdb_core.codec.wire_codec.PageCursor {
+        database_epoch: 1u64,
+        query_hash: query_hash(ast1),
+        security_version: 2u64,
+        snapshot_revision: 3u64,
+        last_sort_tuple: [.Int64(42)],
+        last_path: zdb_core.model.path.Path.parse("/items/i1")?,
+    }
+    let encoded = encode_page_cursor_bytes(pc)
+    let decoded = decode_page_cursor_bytes(encoded.view_of())?
+    assert decoded == pc
+}

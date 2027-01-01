@@ -1,0 +1,742 @@
+/// Offline point-in-time recovery (PITR) CLI subcommand (`zdb-server restore ...`).
+///
+/// Mirrors `server/restore_cli.zig` 1:1.
+namespace zdb_server.restore_cli
+
+@derive(Eq, Show)
+pub enum RestoreCliError {
+    InvalidArgs,
+    InvalidTimestamp,
+    MissingBackupId,
+    MissingTargetDir,
+    HelpRequested,
+    KeyFileReadFailed,
+    BackupFailed(zdb_server.archive.backup_restore.BackupError),
+    ObjectStoreFailed(zdb_server.archive.local_object_store.ObjectStoreError),
+    Io(std.sys.IoError),
+}
+
+@derive(Eq, Show)
+pub struct RestoreCliArgs {
+    pub backup_id_or_path: str = "",
+    pub target_data_dir: str = "",
+    pub archive_endpoint: str = "",
+    pub archive_bucket: str = "zdb-backups",
+    pub signing_key: Option<str> = .None,
+    pub signing_key_file: Option<str> = .None,
+    pub bearer_token: Option<str> = .None,
+    pub aws_access_key_id: Option<str> = .None,
+    pub aws_secret_access_key: Option<str> = .None,
+    pub aws_session_token: Option<str> = .None,
+    pub aws_region: str = "us-east-1",
+    pub node_id: str = "",
+    pub allow_legacy_lineage: bool = false,
+    pub max_total_bytes: u64 = zdb_server.archive.backup_restore.default_max_total_backup_bytes,
+    pub target_time_ns: Option<i64> = .None,
+    pub target_seq: Option<u64> = .None,
+    pub replay_wal: bool = false,
+    pub help: bool = false,
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn parse_u32_str_range(s: str, from: u64, to: u64) -> Option<u32> {
+    if to <= from || to > s.len() { return .None }
+    let acc: u64 = 0u64
+    let i = from
+    while i < to {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 0xFFFFFFFFu64 { return .None }
+        i = i + 1u64
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) { return .None }
+        let d = (b - 48u8).to_u64()
+        if acc > (0xFFFFFFFFFFFFFFFFu64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+priv fn parse_i64_strict(s: str) -> Option<i64> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let neg = s.byte(0u64) == 45u8 // '-'
+    let idx: u64 = if neg { 1u64 } else { 0u64 }
+    if idx >= n { return .None }
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let acc: u64 = 0u64
+    while idx < n {
+        let b = s.byte(idx)
+        if !is_ascii_digit(b) { return .None }
+        let d = (b - 48u8).to_u64()
+        if acc > (limit - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        idx = idx + 1u64
+    }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            .Some(-9223372036854775807i64 - 1i64)
+        } else {
+            .Some(-(acc.to_i64()))
+        }
+    } else {
+        .Some(acc.to_i64())
+    }
+}
+
+priv fn is_leap_year(year: i64) -> bool {
+    (year % 4i64 == 0i64 && year % 100i64 != 0i64) || (year % 400i64 == 0i64)
+}
+
+priv fn days_in_month(year: i64, month: u32) -> u32 {
+    if month == 1u32 || month == 3u32 || month == 5u32 || month == 7u32 || month == 8u32 || month == 10u32 || month == 12u32 {
+        31u32
+    } else if month == 4u32 || month == 6u32 || month == 9u32 || month == 11u32 {
+        30u32
+    } else if month == 2u32 {
+        if is_leap_year(year) { 29u32 } else { 28u32 }
+    } else {
+        0u32
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+priv fn days_from_civil(year_in: i64, month_in: u32, day_in: u32) -> i64 {
+    let m = month_in.to_i64()
+    let d = day_in.to_i64()
+    let y = if m <= 2i64 { year_in - 1i64 } else { year_in }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let doy_m = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * doy_m + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn checked_secs_plus_ns_to_ns(secs: i64, frac_ns: i64) -> Option<i64> {
+    if secs > 9223372036i64 || secs < -9223372036i64 {
+        return .None
+    }
+    let base = secs * 1000000000i64
+    if secs >= 0i64 {
+        if base > 9223372036854775807i64 - frac_ns { return .None }
+        .Some(base + frac_ns)
+    } else {
+        .Some(base + frac_ns)
+    }
+}
+
+/// Parses `--target-time` accepting integer Unix seconds (<= 1e15), integer Unix nanoseconds (> 1e15),
+/// or RFC-3339 / ISO-8601 timestamps (`YYYY-MM-DDTHH:MM:SS[.nnnnnnnnn](Z|+HH:MM|-HH:MM)`).
+pub fn parse_target_time_ns(raw: str) -> i64 fails { RestoreCliError } {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n == 0u64 { fail .InvalidTimestamp }
+
+    // Try plain integer first: > 1e15 is Unix nanoseconds; <= 1e15 is Unix seconds.
+    if parse_i64_strict(trimmed) is .Some(v) {
+        if v > 1_000_000_000_000_000i64 {
+            return v
+        }
+        match checked_secs_plus_ns_to_ns(v, 0i64) {
+            .Some(ns) => return ns,
+            .None => fail .InvalidTimestamp,
+        }
+    }
+
+    // ISO-8601 minimum length: "YYYY-MM-DDTHH:MM:SSZ" (20 bytes).
+    if n < 20u64 { fail .InvalidTimestamp }
+    if trimmed.byte(4u64) != 45u8 || trimmed.byte(7u64) != 45u8 { fail .InvalidTimestamp }
+    if trimmed.byte(10u64) != 84u8 && trimmed.byte(10u64) != 116u8 { fail .InvalidTimestamp }
+    if trimmed.byte(13u64) != 58u8 || trimmed.byte(16u64) != 58u8 { fail .InvalidTimestamp }
+
+    let year_u = parse_u32_str_range(trimmed, 0u64, 4u64) ?? { fail .InvalidTimestamp }
+    let month = parse_u32_str_range(trimmed, 5u64, 7u64) ?? { fail .InvalidTimestamp }
+    let day = parse_u32_str_range(trimmed, 8u64, 10u64) ?? { fail .InvalidTimestamp }
+    let hour = parse_u32_str_range(trimmed, 11u64, 13u64) ?? { fail .InvalidTimestamp }
+    let minute = parse_u32_str_range(trimmed, 14u64, 16u64) ?? { fail .InvalidTimestamp }
+    let second = parse_u32_str_range(trimmed, 17u64, 19u64) ?? { fail .InvalidTimestamp }
+
+    if month < 1u32 || month > 12u32 { fail .InvalidTimestamp }
+    let max_day = days_in_month(year_u.to_i64(), month)
+    if day < 1u32 || day > max_day { fail .InvalidTimestamp }
+    if hour > 23u32 || minute > 59u32 || second > 59u32 { fail .InvalidTimestamp }
+
+    let idx: u64 = 19u64
+    let frac_ns: i64 = 0i64
+    if idx < n && trimmed.byte(idx) == 46u8 { // '.'
+        idx = idx + 1u64
+        let frac_start = idx
+        let digits_read: u64 = 0u64
+        let scale: i64 = 100000000i64
+        while idx < n && is_ascii_digit(trimmed.byte(idx)) {
+            if digits_read < 9u64 {
+                frac_ns = frac_ns + (trimmed.byte(idx) - 48u8).to_i64() * scale
+                scale = scale / 10i64
+            }
+            digits_read = digits_read + 1u64
+            idx = idx + 1u64
+        }
+        if idx == frac_start || digits_read > 9u64 { fail .InvalidTimestamp }
+    }
+
+    if idx >= n { fail .InvalidTimestamp }
+    let tz_offset_secs: i64 = 0i64
+    if trimmed.byte(idx) == 90u8 || trimmed.byte(idx) == 122u8 { // 'Z' or 'z'
+        if idx + 1u64 != n { fail .InvalidTimestamp }
+    } else if trimmed.byte(idx) == 43u8 || trimmed.byte(idx) == 45u8 { // '+' or '-'
+        let sign: i64 = if trimmed.byte(idx) == 43u8 { 1i64 } else { -1i64 }
+        if idx + 6u64 != n { fail .InvalidTimestamp }
+        if trimmed.byte(idx + 3u64) != 58u8 { fail .InvalidTimestamp }
+        let tz_h = parse_u32_str_range(trimmed, idx + 1u64, idx + 3u64) ?? { fail .InvalidTimestamp }
+        let tz_m = parse_u32_str_range(trimmed, idx + 4u64, idx + 6u64) ?? { fail .InvalidTimestamp }
+        if tz_h > 23u32 || tz_m > 59u32 { fail .InvalidTimestamp }
+        tz_offset_secs = sign * (tz_h.to_i64() * 3600i64 + tz_m.to_i64() * 60i64)
+    } else {
+        fail .InvalidTimestamp
+    }
+
+    let days = days_from_civil(year_u.to_i64(), month, day)
+    let total_secs = days * 86400i64 + hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + second.to_i64() - tz_offset_secs
+    match checked_secs_plus_ns_to_ns(total_secs, frac_ns) {
+        .Some(ns) => ns,
+        .None => fail .InvalidTimestamp,
+    }
+}
+
+priv fn split_flag_eq(arg: str) -> Option<(str, str)> {
+    if !arg.starts_with("--") { return .None }
+    try {
+        let pos = arg.find("=")?
+        .Some((arg[0u64..pos].clone(), arg[(pos + 1u64)..arg.len()].clone()))
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn parse_restore_cli_args(args: [str]) -> RestoreCliArgs needs { std.sys.Env } fails { RestoreCliError } {
+    let out = RestoreCliArgs {}
+    let bucket_set = false
+    let region_set = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            out.help = true
+            return out
+        }
+
+        if !arg.starts_with("--") {
+            if out.backup_id_or_path.len() == 0u64 {
+                out.backup_id_or_path = arg.clone()
+                i = i + 1u64
+                continue
+            }
+            fail .InvalidArgs
+        }
+
+        if arg == "--allow-legacy-lineage" {
+            out.allow_legacy_lineage = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--replay-wal" {
+            out.replay_wal = true
+            i = i + 1u64
+            continue
+        }
+
+        let flag: str = arg.clone()
+        let inline_val: Option<str> = .None
+        if split_flag_eq(arg) is .Some((f, v)) {
+            flag = f
+            inline_val = .Some(v)
+        }
+
+        if flag == "--replay-wal" {
+            if inline_val is .Some(bv) {
+                if bv == "true" || bv == "1" { out.replay_wal = true }
+                else if bv == "false" || bv == "0" { out.replay_wal = false }
+                else { fail .InvalidArgs }
+            } else {
+                out.replay_wal = true
+            }
+            i = i + 1u64
+            continue
+        }
+
+        let v: str = match inline_val {
+            .Some(iv) => iv,
+            .None => {
+                if i + 1u64 >= args.len() { fail .InvalidArgs }
+                i = i + 1u64
+                args[i]
+            }
+        }
+
+        if flag == "--backup" {
+            out.backup_id_or_path = v.clone()
+        } else if flag == "--target-dir" || flag == "--data-dir" {
+            out.target_data_dir = v.clone()
+        } else if flag == "--endpoint" || flag == "--archive-endpoint" {
+            out.archive_endpoint = v.clone()
+        } else if flag == "--bucket" || flag == "--archive-bucket" {
+            out.archive_bucket = v.clone()
+            bucket_set = true
+        } else if flag == "--signing-key" || flag == "--archive-signing-key" {
+            if v.len() == 0u64 { fail .InvalidArgs }
+            out.signing_key = .Some(v.clone())
+            out.signing_key_file = .None
+        } else if flag == "--signing-key-file" || flag == "--archive-signing-key-file" {
+            if v.len() == 0u64 { fail .InvalidArgs }
+            out.signing_key_file = .Some(v.clone())
+            out.signing_key = .None
+        } else if flag == "--bearer-token" || flag == "--archive-bearer-token" {
+            if v.len() == 0u64 { fail .InvalidArgs }
+            out.bearer_token = .Some(v.clone())
+        } else if flag == "--aws-access-key-id" || flag == "--archive-access-key-id" {
+            if v.len() == 0u64 { fail .InvalidArgs }
+            out.aws_access_key_id = .Some(v.clone())
+        } else if flag == "--aws-secret-access-key" || flag == "--archive-secret-access-key" {
+            if v.len() == 0u64 { fail .InvalidArgs }
+            out.aws_secret_access_key = .Some(v.clone())
+        } else if flag == "--aws-session-token" || flag == "--archive-session-token" {
+            if v.len() == 0u64 { fail .InvalidArgs }
+            out.aws_session_token = .Some(v.clone())
+        } else if flag == "--aws-region" || flag == "--archive-region" {
+            if v.len() == 0u64 { fail .InvalidArgs }
+            out.aws_region = v.clone()
+            region_set = true
+        } else if flag == "--node-id" {
+            out.node_id = v.clone()
+        } else if flag == "--max-bytes" {
+            let parsed = parse_u64_strict(v) ?? { fail .InvalidArgs }
+            if parsed == 0u64 { fail .InvalidArgs }
+            out.max_total_bytes = parsed
+        } else if flag == "--target-time" {
+            out.target_time_ns = .Some(parse_target_time_ns(v)?)
+            out.replay_wal = true
+        } else if flag == "--target-seq" {
+            out.target_seq = .Some(parse_u64_strict(v) ?? { fail .InvalidArgs })
+            out.replay_wal = true
+        } else {
+            fail .InvalidArgs
+        }
+
+        i = i + 1u64
+    }
+
+    // Environment fallbacks when not explicitly specified on CLI.
+    if out.target_data_dir.len() == 0u64 {
+        if std.sys.Env.var_non_empty("ZDB_DATA_DIR") is .Some(v) {
+            out.target_data_dir = v.clone()
+        } else {
+            out.target_data_dir = "./zdb_data"
+        }
+    }
+    if out.archive_endpoint.len() == 0u64 {
+        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_ENDPOINT") is .Some(v) {
+            out.archive_endpoint = v.clone()
+        } else if std.sys.Env.var_non_empty("ZDB_BACKUP_ENDPOINT") is .Some(v) {
+            out.archive_endpoint = v.clone()
+        }
+    }
+    if !bucket_set {
+        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_BUCKET") is .Some(v) {
+            out.archive_bucket = v.clone()
+        } else if std.sys.Env.var_non_empty("ZDB_BACKUP_BUCKET") is .Some(v) {
+            out.archive_bucket = v.clone()
+        }
+    }
+    if out.signing_key_file is .None && out.signing_key is .None {
+        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_SIGNING_KEY_FILE") is .Some(v) {
+            out.signing_key_file = .Some(v.clone())
+        } else if std.sys.Env.var_non_empty("ZDB_BACKUP_SIGNING_KEY_FILE") is .Some(v) {
+            out.signing_key_file = .Some(v.clone())
+        }
+    }
+    if out.signing_key is .None && out.signing_key_file is .None {
+        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_SIGNING_KEY") is .Some(v) {
+            out.signing_key = .Some(v.clone())
+        } else if std.sys.Env.var_non_empty("ZDB_BACKUP_SIGNING_KEY") is .Some(v) {
+            out.signing_key = .Some(v.clone())
+        }
+    }
+    if out.bearer_token is .None {
+        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_BEARER_TOKEN") is .Some(v) {
+            out.bearer_token = .Some(v.clone())
+        } else if std.sys.Env.var_non_empty("ZDB_BACKUP_BEARER_TOKEN") is .Some(v) {
+            out.bearer_token = .Some(v.clone())
+        }
+    }
+    if out.aws_access_key_id is .None {
+        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_ACCESS_KEY_ID") is .Some(v) {
+            out.aws_access_key_id = .Some(v.clone())
+        } else if std.sys.Env.var_non_empty("AWS_ACCESS_KEY_ID") is .Some(v) {
+            out.aws_access_key_id = .Some(v.clone())
+        }
+    }
+    if out.aws_secret_access_key is .None {
+        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_SECRET_ACCESS_KEY") is .Some(v) {
+            out.aws_secret_access_key = .Some(v.clone())
+        } else if std.sys.Env.var_non_empty("AWS_SECRET_ACCESS_KEY") is .Some(v) {
+            out.aws_secret_access_key = .Some(v.clone())
+        }
+    }
+    if out.aws_session_token is .None {
+        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_SESSION_TOKEN") is .Some(v) {
+            out.aws_session_token = .Some(v.clone())
+        } else if std.sys.Env.var_non_empty("AWS_SESSION_TOKEN") is .Some(v) {
+            out.aws_session_token = .Some(v.clone())
+        }
+    }
+    if !region_set {
+        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_REGION") is .Some(v) {
+            out.aws_region = v.clone()
+        } else if std.sys.Env.var_non_empty("AWS_REGION") is .Some(v) {
+            out.aws_region = v.clone()
+        } else if std.sys.Env.var_non_empty("AWS_DEFAULT_REGION") is .Some(v) {
+            out.aws_region = v.clone()
+        }
+    }
+
+    if (out.target_time_ns is .Some(_)) || (out.target_seq is .Some(_)) {
+        out.replay_wal = true
+    }
+
+    if out.backup_id_or_path.len() == 0u64 { fail .MissingBackupId }
+    if out.target_data_dir.len() == 0u64 { fail .MissingTargetDir }
+
+    out
+}
+
+pub fn print_restore_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ZDB Offline Backup & PITR Restore CLI")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("USAGE:")
+    std.sys.Stdio.eprintln("  zdb-server restore --backup <backup-id-or-path> --target-dir <dir> [OPTIONS]")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("OPTIONS:")
+    std.sys.Stdio.eprintln("  --backup <id|path>           Backup ID in archive or local backup directory path (required)")
+    std.sys.Stdio.eprintln("  --target-dir <dir>           Target data directory to restore into (required)")
+    std.sys.Stdio.eprintln("  --endpoint <url|dir>         Archive endpoint (http(s)://... or directory) (env: ZDB_BACKUP_ENDPOINT)")
+    std.sys.Stdio.eprintln("  --bucket <name>              Archive bucket name (default: zdb-backups, env: ZDB_BACKUP_BUCKET)")
+    std.sys.Stdio.eprintln("  --signing-key <key>          Backup metadata HMAC signing key (env: ZDB_BACKUP_SIGNING_KEY)")
+    std.sys.Stdio.eprintln("  --signing-key-file <path>    Read HMAC signing key from file (env: ZDB_BACKUP_SIGNING_KEY_FILE)")
+    std.sys.Stdio.eprintln("  --bearer-token <token>       Archive HTTP Bearer token (env: ZDB_BACKUP_BEARER_TOKEN)")
+    std.sys.Stdio.eprintln("  --aws-access-key-id <id>     AWS SigV4 access key ID (env: AWS_ACCESS_KEY_ID)")
+    std.sys.Stdio.eprintln("  --aws-secret-access-key <k>  AWS SigV4 secret access key (env: AWS_SECRET_ACCESS_KEY)")
+    std.sys.Stdio.eprintln("  --aws-session-token <tok>    AWS SigV4 session token (env: AWS_SESSION_TOKEN)")
+    std.sys.Stdio.eprintln("  --aws-region <region>        AWS region (default: us-east-1, env: AWS_REGION)")
+    std.sys.Stdio.eprintln("  --node-id <id>               Node ID for node-scoped WAL archive lookup")
+    std.sys.Stdio.eprintln("  --allow-legacy-lineage       Allow restoring legacy backups missing lineage metadata")
+    std.sys.Stdio.eprintln("  --max-bytes <n>              Maximum total downloaded/restored bytes budget")
+    std.sys.Stdio.eprintln("  --target-time <ts>           PITR cutoff time (Unix seconds or RFC-3339 e.g. 2026-01-01T00:00:00Z)")
+    std.sys.Stdio.eprintln("  --target-seq <seq>           PITR cutoff sequence number (inclusive)")
+    std.sys.Stdio.eprintln("  --replay-wal                 Replay archived WAL segments up to PITR target")
+    std.sys.Stdio.eprintln("  -h, --help                   Show this help message")
+}
+
+priv fn trim_trailing_ws_bytes(bytes: [u8]) -> [u8] {
+    let end = bytes.len()
+    while end > 0u64 {
+        let b = bytes[end - 1u64]
+        if b == 10u8 || b == 13u8 || b == 32u8 || b == 9u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    bytes[0u64..end]
+}
+
+priv fn read_signing_key_file(path: str) -> str needs { std.sys.Fs } fails { RestoreCliError } {
+    let buf = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, 65536u64)?
+    } catch {
+        _ => fail .KeyFileReadFailed
+    }
+    defer buf.zeroize()
+    let trimmed = trim_trailing_ws_bytes(buf.view_of())
+    if trimmed.len() == 0u64 {
+        fail .KeyFileReadFailed
+    }
+    let s = try {
+        std.text.from_utf8_slice(trimmed)?
+    } catch {
+        _ => fail .KeyFileReadFailed
+    }
+    s.clone()
+}
+
+priv fn write_json_str_field(mut out: std.bytes.Bytes, key: str, val: str, comma: bool) {
+    if comma { out.push_str(",") }
+    zdb_server.json_codec.write_json_string(mut out, key)
+    out.push_str(":")
+    zdb_server.json_codec.write_json_string(mut out, val)
+}
+
+priv fn write_json_u64_field(mut out: std.bytes.Bytes, key: str, val: u64, comma: bool) {
+    if comma { out.push_str(",") }
+    zdb_server.json_codec.write_json_string(mut out, key)
+    out.push_str(":")
+    out.push_u64(val)
+}
+
+pub fn run_restore_subcommand(
+    args: [str],
+) -> i32 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} fails { RestoreCliError } {
+    let parsed = parse_restore_cli_args(args)?
+    if parsed.help {
+        print_restore_usage()
+        return 0i32
+    }
+
+    let effective_signing_key: Option<str> = match parsed.signing_key_file {
+        .Some(path) => .Some(read_signing_key_file(path)?),
+        .None => parsed.signing_key,
+    }
+
+    let summary: zdb_server.archive.backup_restore.RestoreSummary =
+        if (parsed.aws_access_key_id is .Some(ak)) && (parsed.aws_secret_access_key is .Some(sk)) &&
+           (parsed.archive_endpoint.starts_with("http://") || parsed.archive_endpoint.starts_with("https://")) {
+            if parsed.allow_legacy_lineage {
+                // Fail closed instead of silently ignoring --allow-legacy-lineage on the SigV4 client path.
+                fail .InvalidArgs
+            }
+            let sigv4 = zdb_server.archive.sigv4.Credentials {
+                access_key_id: ak,
+                secret_access_key: sk,
+                aws_region: parsed.aws_region,
+                service: "s3",
+                session_token: parsed.aws_session_token ?? "",
+            }
+            let http_cfg = zdb_server.archive.local_object_store.HttpConfig {
+                bearer_token: parsed.bearer_token,
+                sigv4: .Some(sigv4),
+                signing_key: effective_signing_key,
+            }
+            let client = try {
+                zdb_server.archive.local_object_store.ObjectStoreClient.init_http_with_config(
+                    parsed.archive_endpoint,
+                    parsed.archive_bucket,
+                    http_cfg,
+                )?
+            } catch {
+                e => fail .ObjectStoreFailed(e)
+            }
+            try {
+                zdb_server.archive.backup_restore.BackupManager.restore_from_store_pitr_for_node(
+                    client,
+                    parsed.backup_id_or_path,
+                    parsed.target_data_dir,
+                    parsed.max_total_bytes,
+                    parsed.target_time_ns,
+                    parsed.target_seq,
+                    parsed.replay_wal,
+                    parsed.node_id,
+                )?
+            } catch {
+                e => fail .BackupFailed(e)
+            }
+        } else {
+            let opts = zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
+                backup_id_or_path: parsed.backup_id_or_path,
+                target_data_dir: parsed.target_data_dir,
+                archive_endpoint: parsed.archive_endpoint,
+                archive_bucket: parsed.archive_bucket,
+                signing_key: effective_signing_key,
+                bearer_token: parsed.bearer_token,
+                max_total_bytes: parsed.max_total_bytes,
+                target_time_ns: parsed.target_time_ns,
+                target_seq: parsed.target_seq,
+                replay_wal: parsed.replay_wal,
+                node_id: parsed.node_id,
+                allow_legacy_lineage: parsed.allow_legacy_lineage,
+            }
+            try {
+                zdb_server.archive.backup_restore.BackupManager.restore_from_archive(opts)?
+            } catch {
+                e => fail .BackupFailed(e)
+            }
+        }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    write_json_str_field(mut out, "status", "ok", false)
+    write_json_str_field(mut out, "backup_name", summary.backup_name, true)
+    write_json_u64_field(mut out, "previous_epoch", summary.previous_epoch, true)
+    write_json_u64_field(mut out, "new_epoch", summary.new_epoch, true)
+    write_json_u64_field(mut out, "sst_count", summary.sst_count, true)
+    write_json_u64_field(mut out, "wal_count", summary.wal_count, true)
+    write_json_u64_field(mut out, "partitions_updated", summary.partitions_updated, true)
+    write_json_u64_field(mut out, "wal_segments_replayed", summary.wal_segments_replayed, true)
+    write_json_u64_field(mut out, "wal_frames_replayed", summary.wal_frames_replayed, true)
+    write_json_u64_field(mut out, "recovered_max_seq", summary.recovered_max_seq, true)
+    out.push_str("}\n")
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(out.view_of())?
+    } catch {
+        e => fail .Io(e)
+    }
+    0i32
+}
+
+// ============================================================================
+// Unit Tests (1:1 parity with server/restore_cli.zig: 3 tests)
+// ============================================================================
+
+test "restore_cli parse_target_time_ns unix iso and invalid" {
+    let r1: Result<i64, RestoreCliError> = try { parse_target_time_ns("1700000000")? }
+    assert r1 == .Ok(1700000000000000000i64)
+
+    let r2: Result<i64, RestoreCliError> = try { parse_target_time_ns("1970-01-01T00:00:00Z")? }
+    assert r2 == .Ok(0i64)
+
+    let ns3 = parse_target_time_ns("2026-03-04T12:30:45.123456789Z")?
+    assert ns3 % 1000000000i64 == 123456789i64
+
+    // Offset timezone "+02:00" means UTC time is 2 hours earlier.
+    let r4: Result<i64, RestoreCliError> = try { parse_target_time_ns("1970-01-01T02:00:00+02:00")? }
+    assert r4 == .Ok(0i64)
+
+    // Unix nanoseconds (> 1e15) accepted directly.
+    let ns_1 = parse_target_time_ns("1000000000000001")?
+    assert ns_1 == 1000000000000001i64
+    let ns_2 = parse_target_time_ns("9999999999999999")?
+    assert ns_2 == 9999999999999999i64
+
+    // Invalid timestamps rejected.
+    let e1: Result<i64, RestoreCliError> = try { parse_target_time_ns("")? }
+    assert e1 is .Err(_)
+    let e2: Result<i64, RestoreCliError> = try { parse_target_time_ns("not-a-timestamp")? }
+    assert e2 is .Err(_)
+    let e3: Result<i64, RestoreCliError> = try { parse_target_time_ns("2026-13-01T00:00:00Z")? }
+    assert e3 is .Err(_)
+    let e4: Result<i64, RestoreCliError> = try { parse_target_time_ns("2025-02-29T00:00:00Z")? }
+    assert e4 is .Err(_)
+    let e5: Result<i64, RestoreCliError> = try { parse_target_time_ns("2026-01-01T25:00:00Z")? }
+    assert e5 is .Err(_)
+    let e6: Result<i64, RestoreCliError> = try { parse_target_time_ns("2026-01-01T00:00:00")? }
+    assert e6 is .Err(_)
+    let e7: Result<i64, RestoreCliError> = try { parse_target_time_ns("9223372037")? }
+    assert e7 is .Err(_)
+}
+
+test "restore_cli parse_restore_cli_args pitr flags" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("ZDB_DATA_DIR")
+        std.sys.Env.Test.unset("ZDB_ARCHIVE_ENDPOINT")
+        std.sys.Env.Test.unset("ZDB_ARCHIVE_BUCKET")
+        std.sys.Env.Test.unset("ZDB_ARCHIVE_SIGNING_KEY")
+        std.sys.Env.Test.unset("ZDB_ARCHIVE_SIGNING_KEY_FILE")
+        std.sys.Env.Test.unset("ZDB_ARCHIVE_BEARER_TOKEN")
+        std.sys.Env.Test.unset("ZDB_ARCHIVE_ACCESS_KEY_ID")
+        std.sys.Env.Test.unset("ZDB_ARCHIVE_SECRET_ACCESS_KEY")
+        std.sys.Env.Test.unset("ZDB_ARCHIVE_SESSION_TOKEN")
+        std.sys.Env.Test.unset("ZDB_ARCHIVE_REGION")
+        std.sys.Env.Test.unset("ZDB_BACKUP_ENDPOINT")
+        std.sys.Env.Test.unset("ZDB_BACKUP_BUCKET")
+        std.sys.Env.Test.unset("ZDB_BACKUP_SIGNING_KEY")
+        std.sys.Env.Test.unset("ZDB_BACKUP_SIGNING_KEY_FILE")
+        std.sys.Env.Test.unset("ZDB_BACKUP_BEARER_TOKEN")
+        std.sys.Env.Test.unset("AWS_ACCESS_KEY_ID")
+        std.sys.Env.Test.unset("AWS_SECRET_ACCESS_KEY")
+        std.sys.Env.Test.unset("AWS_SESSION_TOKEN")
+        std.sys.Env.Test.unset("AWS_REGION")
+        std.sys.Env.Test.unset("AWS_DEFAULT_REGION")
+
+        // --target-seq implies replay_wal and defaults target_data_dir to ./zdb_data
+        let seq_only = parse_restore_cli_args(["snap-01", "--target-seq=42"])?
+        assert seq_only.target_data_dir == "./zdb_data"
+        assert seq_only.target_seq == .Some(42u64)
+        assert seq_only.replay_wal
+
+        let args: Vec<str> = [
+            "--backup", "bkp-123",
+            "--target-dir", "/var/lib/zdb-restored",
+            "--endpoint", "http://127.0.0.1:9000",
+            "--bucket", "prod-backups",
+            "--signing-key", "secret-hmac-key",
+            "--node-id", "node-2",
+            "--allow-legacy-lineage",
+            "--max-bytes", "1048576",
+            "--target-time", "1700000000",
+            "--target-seq", "4242",
+            "--replay-wal",
+        ]
+        let parsed = parse_restore_cli_args(args.view_of())?
+        assert !parsed.help
+        assert parsed.backup_id_or_path == "bkp-123"
+        assert parsed.target_data_dir == "/var/lib/zdb-restored"
+        assert parsed.archive_endpoint == "http://127.0.0.1:9000"
+        assert parsed.archive_bucket == "prod-backups"
+        assert parsed.signing_key == .Some("secret-hmac-key")
+        assert parsed.node_id == "node-2"
+        assert parsed.allow_legacy_lineage
+        assert parsed.max_total_bytes == 1048576u64
+        assert parsed.target_time_ns == .Some(1700000000000000000i64)
+        assert parsed.target_seq == .Some(4242u64)
+        assert parsed.replay_wal
+
+        let help_args: Vec<str> = ["--help"]
+        let help_parsed = parse_restore_cli_args(help_args.view_of())?
+        assert help_parsed.help
+    }
+}
+
+test "restore_cli parse_restore_cli_args sigv4 signing_key_file env" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ZDB_BACKUP_ENDPOINT", "https://s3.us-west-2.amazonaws.com")
+        std.sys.Env.Test.set("ZDB_BACKUP_BUCKET", "env-bucket")
+        std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
+        std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "secret-key-example")
+        std.sys.Env.Test.set("AWS_SESSION_TOKEN", "session-tok")
+        std.sys.Env.Test.set("AWS_REGION", "us-west-2")
+
+        let args: Vec<str> = [
+            "--backup=bkp-999",
+            "--target-dir=/tmp/out",
+            "--signing-key-file", "/tmp/backup.key",
+        ]
+        let parsed = parse_restore_cli_args(args.view_of())?
+        assert parsed.backup_id_or_path == "bkp-999"
+        assert parsed.target_data_dir == "/tmp/out"
+        assert parsed.archive_endpoint == "https://s3.us-west-2.amazonaws.com"
+        assert parsed.archive_bucket == "env-bucket"
+        assert parsed.signing_key_file == .Some("/tmp/backup.key")
+        assert parsed.aws_access_key_id == .Some("AKIAEXAMPLE")
+        assert parsed.aws_secret_access_key == .Some("secret-key-example")
+        assert parsed.aws_session_token == .Some("session-tok")
+        assert parsed.aws_region == "us-west-2"
+    }
+}

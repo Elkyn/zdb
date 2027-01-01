@@ -1,0 +1,601 @@
+namespace zdb_core.partition.change_journal
+
+pub const meta_gc_floor_revision: str = "gc_floor_revision"
+pub const meta_next_revision: str = "next_revision"
+pub const meta_next_tx_id: str = "next_tx_id"
+pub const meta_security_version: str = "security_version"
+
+@derive(Copy, Eq, Show)
+pub enum JournalError {
+    JournalRetentionExpired,
+    CorruptJournalEntry,
+    StorageFailure,
+    InvalidCursor,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScanBudget {
+    pub max_events: u64,
+    pub max_bytes: u64,
+    pub max_scanned_keys: u64,
+}
+
+pub fn ScanBudget.default_() -> ScanBudget {
+    ScanBudget {
+        max_events: 1000u64,
+        max_bytes: 4u64 * 1024u64 * 1024u64,
+        max_scanned_keys: 16384u64,
+    }
+}
+
+pub struct BoundedScanResult {
+    pub events: Vec<zdb_core.model.mutation.ChangeEvent>,
+    pub reached_limit: bool,
+    pub next_revision: u64,
+    pub next_ordinal: u32,
+    pub scanned_keys: u64,
+    pub emitted_bytes: u64,
+    pub has_more: bool,
+}
+
+pub linear struct RangeStream {
+    iter: zdb_core.storage.mvcc.SnapshotIterator,
+    partition_id: str,
+    revision_end: u64,
+    exhausted: bool,
+}
+
+pub fn RangeStream.next(mut s: RangeStream) -> Option<zdb_core.model.mutation.ChangeEvent>
+    needs { zdb_core.io.storage_io.StorageIo }
+    fails { JournalError }
+{
+    if s.exhausted {
+        return .None
+    }
+    while true {
+        let opt_entry = try {
+            s.iter.next()?
+        } catch {
+            _ => fail JournalError.StorageFailure
+        }
+        match move opt_entry {
+            .None => {
+                s.exhausted = true
+                return .None
+            }
+            .Some(entry) => {
+                let (rev, ordinal) = decode_journal_key_suffix(entry.key.view_of(), s.partition_id)?
+                if rev > s.revision_end {
+                    s.exhausted = true
+                    return .None
+                }
+                let ev = try {
+                    zdb_core.codec.storage_codec.decode_change_event_value(
+                        s.partition_id,
+                        rev,
+                        ordinal,
+                        entry.value.view_of(),
+                    )?
+                } catch {
+                    _ => fail JournalError.CorruptJournalEntry
+                }
+                return .Some(move ev)
+            }
+        }
+    }
+    .None
+}
+
+pub fn RangeStream.close(move s: RangeStream) needs { zdb_core.io.storage_io.StorageIo } {
+    let RangeStream { iter, partition_id: _, revision_end: _, exhausted: _ } = move s
+    iter.close()
+}
+
+@derive(Copy, Eq)
+pub struct ChangeJournal {}
+
+priv fn decode_journal_key_suffix(key: [u8], partition_id: str) -> (u64, u32) fails { JournalError } {
+    if key.len == 0u64 || key[0] != zdb_core.codec.storage_codec.KeyFamily.ChangeJournal.to_u8() {
+        fail JournalError.CorruptJournalEntry
+    }
+    let offset: u64 = 1u64
+    let decoded_pid = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut offset)?
+    } catch {
+        _ => fail JournalError.CorruptJournalEntry
+    }
+    if std.bytes.cmp(decoded_pid.view_of(), partition_id) != .Equal {
+        fail JournalError.CorruptJournalEntry
+    }
+    if offset + 12u64 != key.len {
+        fail JournalError.CorruptJournalEntry
+    }
+    let rev = try {
+        zdb_core.codec.storage_codec.read_u64_be(key, mut offset)?
+    } catch {
+        _ => fail JournalError.CorruptJournalEntry
+    }
+    let ordinal = try {
+        zdb_core.codec.storage_codec.read_u32_be(key, mut offset)?
+    } catch {
+        _ => fail JournalError.CorruptJournalEntry
+    }
+    (rev, ordinal)
+}
+
+pub fn ChangeJournal.append_to_batch(
+    mut batch: zdb_core.storage.wal.WriteBatch,
+    partition_id: str,
+    ev: zdb_core.model.mutation.ChangeEvent,
+) fails { JournalError } {
+    let key = zdb_core.codec.storage_codec.encode_change_journal_key(
+        partition_id,
+        ev.revision,
+        ev.ordinal,
+    )
+    let val = try {
+        zdb_core.codec.storage_codec.encode_change_event_value(ev)?
+    } catch {
+        _ => fail JournalError.CorruptJournalEntry
+    }
+    batch.put(key.view_of(), val.view_of())
+}
+
+pub fn ChangeJournal.read_gc_floor(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    snapshot_seq: Option<u64>,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
+    let meta_key = zdb_core.codec.storage_codec.encode_meta_key(partition_id, meta_gc_floor_revision)
+    let opt = try {
+        lsm.get(meta_key.view_of(), snapshot_seq)?
+    } catch {
+        _ => fail JournalError.StorageFailure
+    }
+    match opt {
+        .None => 0u64,
+        .Some(raw) => {
+            if raw.len() != 8u64 {
+                fail JournalError.CorruptJournalEntry
+            }
+            let off: u64 = 0u64
+            try {
+                zdb_core.codec.storage_codec.read_u64_be(raw.view_of(), mut off)?
+            } catch {
+                _ => fail JournalError.CorruptJournalEntry
+            }
+        }
+    }
+}
+
+pub fn ChangeJournal.write_gc_floor_to_batch(
+    mut batch: zdb_core.storage.wal.WriteBatch,
+    partition_id: str,
+    floor_revision: u64,
+) {
+    let meta_key = zdb_core.codec.storage_codec.encode_meta_key(partition_id, meta_gc_floor_revision)
+    let buf: Vec<u8> = Vec.with_capacity(8u64)
+    zdb_core.codec.storage_codec.encode_u64_be(mut buf, floor_revision)
+    batch.put(meta_key.view_of(), buf.view_of())
+}
+
+pub fn ChangeJournal.check_retention(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    since_revision: u64,
+    snapshot_seq: Option<u64>,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
+    let floor = ChangeJournal.read_gc_floor(lsm, partition_id, snapshot_seq)?
+    if since_revision < floor {
+        fail JournalError.JournalRetentionExpired
+    }
+    floor
+}
+
+pub fn ChangeJournal.scan_from_bounded_cursor(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    since_revision: u64,
+    start_ordinal: u32,
+    snapshot_seq: Option<u64>,
+    budget: ScanBudget,
+) -> BoundedScanResult needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
+    let _ = ChangeJournal.check_retention(lsm, partition_id, since_revision, snapshot_seq)?
+
+    let start_key = zdb_core.codec.storage_codec.encode_change_journal_key(
+        partition_id,
+        since_revision,
+        start_ordinal,
+    )
+    let end_key = zdb_core.codec.storage_codec.encode_change_journal_key(
+        partition_id,
+        std.u64.MAX,
+        std.u32.MAX,
+    )
+
+    let iter = try {
+        lsm.iterator(start_key.view_of(), end_key.view_of(), snapshot_seq)?
+    } catch {
+        _ => fail JournalError.StorageFailure
+    }
+
+    let events: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+    let scanned_keys: u64 = 0u64
+    let emitted_bytes: u64 = 0u64
+    let reached_limit = false
+    let next_revision: u64 = since_revision
+    let next_ordinal: u32 = start_ordinal
+    let has_more = false
+
+    while true {
+        let opt_entry = try {
+            iter.next()?
+        } catch {
+            _ => {
+                iter.close()
+                fail JournalError.StorageFailure
+            }
+        }
+        match move opt_entry {
+            .None => {
+                has_more = false
+                break
+            }
+            .Some(entry) => {
+                let entry_bytes = entry.key.len() + entry.value.len()
+                let hit_budget =
+                    (budget.max_events > 0u64 && events.len() >= budget.max_events) ||
+                    (budget.max_scanned_keys > 0u64 && scanned_keys >= budget.max_scanned_keys) ||
+                    (budget.max_bytes > 0u64 && events.len() > 0u64 && emitted_bytes + entry_bytes > budget.max_bytes)
+
+                let (rev, ordinal) = try {
+                    decode_journal_key_suffix(entry.key.view_of(), partition_id)?
+                } catch {
+                    e => {
+                        iter.close()
+                        fail e
+                    }
+                }
+
+                if hit_budget {
+                    reached_limit = true
+                    has_more = true
+                    if events.len() > 0u64 {
+                        let tail_rev = events[events.len() - 1u64].revision
+                        if rev != tail_rev {
+                            // Clean revision boundary: resume at the unconsumed entry.
+                            next_revision = rev
+                            next_ordinal = ordinal
+                        } else if events[0u64].revision < tail_rev {
+                            // Hit budget mid-revision while earlier complete revisions exist:
+                            // trim back to the last complete revision so boundaries stay atomic.
+                            let keep_len = events.len()
+                            while keep_len > 0u64 && events[keep_len - 1u64].revision == tail_rev {
+                                keep_len = keep_len - 1u64
+                            }
+                            events.truncate(keep_len)
+                            next_revision = tail_rev
+                            next_ordinal = 0u32
+                        } else {
+                            // Single revision alone exceeds budget: return partial slice with exact cursor.
+                            next_revision = rev
+                            next_ordinal = ordinal
+                        }
+                    } else {
+                        next_revision = rev
+                        next_ordinal = ordinal
+                    }
+                    break
+                }
+
+                scanned_keys = scanned_keys + 1u64
+                let ev = try {
+                    zdb_core.codec.storage_codec.decode_change_event_value(
+                        partition_id,
+                        rev,
+                        ordinal,
+                        entry.value.view_of(),
+                    )?
+                } catch {
+                    _ => {
+                        iter.close()
+                        fail JournalError.CorruptJournalEntry
+                    }
+                }
+
+                emitted_bytes = emitted_bytes + entry_bytes
+                events.push(move ev)
+                if ordinal < std.u32.MAX {
+                    next_revision = rev
+                    next_ordinal = ordinal + 1u32
+                } else if rev < std.u64.MAX {
+                    next_revision = rev + 1u64
+                    next_ordinal = 0u32
+                } else {
+                    next_revision = std.u64.MAX
+                    next_ordinal = std.u32.MAX
+                }
+            }
+        }
+    }
+
+    iter.close()
+
+    BoundedScanResult {
+        events: move events,
+        reached_limit: reached_limit,
+        next_revision: next_revision,
+        next_ordinal: next_ordinal,
+        scanned_keys: scanned_keys,
+        emitted_bytes: emitted_bytes,
+        has_more: has_more,
+    }
+}
+
+pub fn ChangeJournal.scan_from_bounded(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    since_revision: u64,
+    snapshot_seq: Option<u64>,
+    budget: ScanBudget,
+) -> BoundedScanResult needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
+    ChangeJournal.scan_from_bounded_cursor(
+        lsm,
+        partition_id,
+        since_revision,
+        0u32,
+        snapshot_seq,
+        budget,
+    )?
+}
+
+/// Cursor-resumable scan strictly after `(after_revision, after_ordinal_opt)`.
+/// Checks exclusive retention (`after_revision < floor` when starting after `after_revision`,
+/// or `after_revision <= floor` when resuming inside `after_revision`).
+pub fn ChangeJournal.scan_from_bounded_after(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    after_revision: u64,
+    after_ordinal_opt: Option<u32>,
+    snapshot_seq: Option<u64>,
+    budget: ScanBudget,
+) -> BoundedScanResult needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
+    let floor = ChangeJournal.read_gc_floor(lsm, partition_id, snapshot_seq)?
+    let resume_in_rev = match after_ordinal_opt {
+        .Some(ord) => ord < std.u32.MAX,
+        .None => false,
+    }
+    if resume_in_rev {
+        if floor > 0u64 && after_revision <= floor {
+            fail JournalError.JournalRetentionExpired
+        }
+        let ord = match after_ordinal_opt {
+            .Some(o) => o + 1u32,
+            .None => 0u32,
+        }
+        return ChangeJournal.scan_from_bounded_cursor(
+            lsm,
+            partition_id,
+            after_revision,
+            ord,
+            snapshot_seq,
+            budget,
+        )?
+    }
+    if after_revision < floor {
+        fail JournalError.JournalRetentionExpired
+    }
+    if after_revision == std.u64.MAX {
+        return BoundedScanResult {
+            events: Vec.new(),
+            reached_limit: false,
+            next_revision: std.u64.MAX,
+            next_ordinal: std.u32.MAX,
+            scanned_keys: 0u64,
+            emitted_bytes: 0u64,
+            has_more: false,
+        }
+    }
+    ChangeJournal.scan_from_bounded_cursor(
+        lsm,
+        partition_id,
+        after_revision + 1u64,
+        0u32,
+        snapshot_seq,
+        budget,
+    )?
+}
+
+pub fn ChangeJournal.scan_from(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    since_revision: u64,
+    snapshot_seq: Option<u64>,
+) -> Vec<zdb_core.model.mutation.ChangeEvent> needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
+    let all: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+    let cur_rev = since_revision
+    let cur_ord = 0u32
+    let budget = ScanBudget.default_()
+    while true {
+        let page = ChangeJournal.scan_from_bounded_cursor(
+            lsm,
+            partition_id,
+            cur_rev,
+            cur_ord,
+            snapshot_seq,
+            budget,
+        )?
+        for ev in move page.events {
+            all.push(move ev)
+        }
+        if !page.has_more {
+            break
+        }
+        if page.next_revision == cur_rev && page.next_ordinal == cur_ord {
+            break
+        }
+        cur_rev = page.next_revision
+        cur_ord = page.next_ordinal
+    }
+    all
+}
+
+pub fn ChangeJournal.stream_range(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    rev_start: u64,
+    rev_end: u64,
+    snapshot_seq: Option<u64>,
+) -> RangeStream needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
+    let _ = ChangeJournal.check_retention(lsm, partition_id, rev_start, snapshot_seq)?
+    let start_key = zdb_core.codec.storage_codec.encode_change_journal_key(
+        partition_id,
+        rev_start,
+        0u32,
+    )
+    let end_key = zdb_core.codec.storage_codec.encode_change_journal_key(
+        partition_id,
+        rev_end,
+        std.u32.MAX,
+    )
+    let iter = try {
+        lsm.iterator(start_key.view_of(), end_key.view_of(), snapshot_seq)?
+    } catch {
+        _ => fail JournalError.StorageFailure
+    }
+    RangeStream {
+        iter: move iter,
+        partition_id: partition_id.clone(),
+        revision_end: rev_end,
+        exhausted: rev_end < rev_start,
+    }
+}
+
+pub fn ChangeJournal.scan_range(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    rev_start: u64,
+    rev_end: u64,
+    snapshot_seq: Option<u64>,
+) -> Vec<zdb_core.model.mutation.ChangeEvent> needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
+    let stream = ChangeJournal.stream_range(lsm, partition_id, rev_start, rev_end, snapshot_seq)?
+    let out: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+    while true {
+        let opt = try {
+            stream.next()?
+        } catch {
+            e => {
+                stream.close()
+                fail e
+            }
+        }
+        match move opt {
+            .None => break,
+            .Some(ev) => out.push(move ev),
+        }
+    }
+    stream.close()
+    out
+}
+
+test "partition_change_journal_append_scan_retention_and_stream" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(101u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("cj_test", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let pid = "p0"
+
+        // Append 3 change events across revisions 1..=2
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        let p1 = zdb_core.model.path.Path.parse("/users/u1")?
+        let p2 = zdb_core.model.path.Path.parse("/users/u2")?
+
+        let ev1 = zdb_core.model.mutation.ChangeEvent {
+            partition_id: pid.clone(),
+            revision: 1u64,
+            ordinal: 0u32,
+            tx_id: 10u64,
+            mutation_id: "m1",
+            record_path: p1.clone(),
+            op: .Insert,
+            changed_fields: Vec.new(),
+            before_indexed_fields: .Absent,
+            after_or_delta: .Int64(1),
+        }
+        let ev2 = zdb_core.model.mutation.ChangeEvent {
+            partition_id: pid.clone(),
+            revision: 1u64,
+            ordinal: 1u32,
+            tx_id: 10u64,
+            mutation_id: "m1",
+            record_path: p2.clone(),
+            op: .Insert,
+            changed_fields: Vec.new(),
+            before_indexed_fields: .Absent,
+            after_or_delta: .Int64(2),
+        }
+        let ev3 = zdb_core.model.mutation.ChangeEvent {
+            partition_id: pid.clone(),
+            revision: 2u64,
+            ordinal: 0u32,
+            tx_id: 11u64,
+            mutation_id: "m2",
+            record_path: p1.clone(),
+            op: .Update,
+            changed_fields: Vec.new(),
+            before_indexed_fields: .Int64(1),
+            after_or_delta: .Int64(3),
+        }
+
+        ChangeJournal.append_to_batch(mut batch, pid, ev1)?
+        ChangeJournal.append_to_batch(mut batch, pid, ev2)?
+        ChangeJournal.append_to_batch(mut batch, pid, ev3)?
+        let _ = lsm.apply_write_batch(batch, true)?
+
+        // Bounded scan pagination (1 event at a time)
+        let b1 = ScanBudget { max_events: 1u64, max_bytes: 0u64, max_scanned_keys: 0u64 }
+        let page1 = ChangeJournal.scan_from_bounded(lsm, pid, 1u64, .None, b1)?
+        assert page1.events.len() == 1u64
+        assert page1.has_more
+        assert page1.events[0].revision == 1u64
+        assert page1.events[0].ordinal == 0u32
+
+        let page2 = ChangeJournal.scan_from_bounded_cursor(
+            lsm,
+            pid,
+            page1.next_revision,
+            page1.next_ordinal,
+            .None,
+            b1,
+        )?
+        assert page2.events.len() == 1u64
+        assert page2.events[0].revision == 1u64
+        assert page2.events[0].ordinal == 1u32
+
+        // Full scan_from and scan_range
+        let all = ChangeJournal.scan_from(lsm, pid, 1u64, .None)?
+        assert all.len() == 3u64
+        let r1 = ChangeJournal.scan_range(lsm, pid, 1u64, 1u64, .None)?
+        assert r1.len() == 2u64
+
+        // Write GC floor = 2 and verify retention check rejects since_revision = 1
+        let gc_batch = zdb_core.storage.wal.WriteBatch.new()
+        ChangeJournal.write_gc_floor_to_batch(mut gc_batch, pid, 2u64)
+        let _ = lsm.apply_write_batch(gc_batch, true)?
+        assert ChangeJournal.read_gc_floor(lsm, pid, .None)? == 2u64
+
+        let expired: Result<u64, JournalError> = try {
+            .Ok(ChangeJournal.check_retention(lsm, pid, 1u64, .None)?)
+        } catch {
+            e => .Err(e)
+        }
+        assert expired is .Err(.JournalRetentionExpired)
+        assert ChangeJournal.check_retention(lsm, pid, 2u64, .None)? == 2u64
+    }
+}

@@ -1,0 +1,998 @@
+/// ZDB Server binary entrypoint (`zdb-server`): CLI dispatch (`single-node`, `core`, `gateway`, `restore`, `--help`),
+/// signal handling (`SIGTERM`, `SIGINT`, `SIGPIPE`), startup banners, and graceful WAL shutdown.
+///
+/// Mirrors `server/main.zig` 1:1.
+namespace zdb_server
+
+pub fn parse_target_time_ns(raw: str) -> i64 fails { zdb_server.restore_cli.RestoreCliError } {
+    zdb_server.restore_cli.parse_target_time_ns(raw)?
+}
+
+priv fn write_stdout_bytes(bytes: [u8]) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out_no_sigpipe(bytes)? }
+}
+
+priv fn format_display_host(listen: str) -> str {
+    if listen.starts_with("0.0.0.0:") || listen.starts_with(":") {
+        return "127.0.0.1"
+    }
+    if listen.starts_with("[") {
+        let i: u64 = 0u64
+        while i < listen.len() {
+            if listen.byte(i) == 93u8 { // ']'
+                return listen[0u64..(i + 1u64)].clone()
+            }
+            i = i + 1u64
+        }
+    }
+    let last_colon: Option<u64> = .None
+    let k: u64 = 0u64
+    while k < listen.len() {
+        if listen.byte(k) == 58u8 { // ':'
+            last_colon = .Some(k)
+        }
+        k = k + 1u64
+    }
+    if last_colon is .Some(c) {
+        if c > 0u64 {
+            return listen[0u64..c].clone()
+        }
+        return "127.0.0.1"
+    }
+    "127.0.0.1"
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(6144u64)
+    b.push_str("ZDB Server — Local-First, Real-Time, Raft-Replicated Database\n\n")
+    b.push_str("USAGE:\n")
+    b.push_str("  zdb-server [OPTIONS]\n")
+    b.push_str("  zdb-server restore <backup_id_or_path> --data-dir <dir> [RESTORE OPTIONS]\n")
+    b.push_str("  zdb-server --help | -h\n\n")
+    b.push_str("MODES & QUICKSTART:\n")
+    b.push_str("  zdb-server --dev                              Start single-node dev server + Studio UI\n")
+    b.push_str("  zdb-server --mode=core --peers=...            Start Raft Core node\n")
+    b.push_str("  zdb-server --mode=gateway --core-endpoints=.. Start stateless HTTP/WS edge Gateway\n")
+    b.push_str("  zdb-server restore auto-1-... --data-dir ./db Restore verified backup & bump epoch\n")
+    b.push_str("  zdb-server restore auto-1-... --data-dir ./db --target-time 2026-12-27T18:00:00Z\n")
+    b.push_str("                                                Point-in-time recovery (PITR) via archived WAL\n\n")
+    b.push_str("OPTIONS (CLI flag / Environment variable):\n")
+    b.push_str("  --mode <single-node|core|gateway>   ZDB_MODE                     Server role (default: single-node)\n")
+    b.push_str("  --dev                               ZDB_DEV                      Dev mode (anon access, pretty logs, scan threshold=1000)\n")
+    b.push_str("  --data-dir <path>                   ZDB_DATA_DIR                 Data directory (default: ./zdb_data)\n")
+    b.push_str("  --listen <host:port>                ZDB_HTTP_ADDR / PORT         HTTP/WS listen addr (default: 127.0.0.1:7654)\n")
+    b.push_str("  --core-rpc-listen <host:port>       ZDB_CORE_RPC_ADDR            Internal Core RPC addr (default: 127.0.0.1:7655)\n")
+    b.push_str("  --raft-listen <host:port>           ZDB_RAFT_ADDR                Raft peer transport addr (default: 127.0.0.1:7656)\n")
+    b.push_str("  --raft-enabled                      ZDB_RAFT_ENABLED             Enable Raft consensus mode\n")
+    b.push_str("  --node-id <id>                      ZDB_NODE_ID / POD_NAME       Cluster node ID (default: node-1; also ZDB_RAFT_NODE_ID)\n")
+    b.push_str("  --peers <csv> / --raft-peers <csv>  ZDB_PEERS / ZDB_RAFT_PEERS   Comma-separated Raft peers (id=host:port,...)\n")
+    b.push_str("  --raft-groups <N>                   ZDB_RAFT_GROUPS              Number of Multi-Raft groups (default: 1)\n")
+    b.push_str("  --core-endpoints <csv>              ZDB_CORE_ENDPOINTS           Gateway upstream Core RPC endpoints\n")
+    b.push_str("  --block-cache-mb <MB>               ZDB_BLOCK_CACHE_MB           LSM SSTable block cache size in MiB (default: 32)\n")
+    b.push_str("  --jwks-url <url|path>               ZDB_JWKS_URL                 OIDC JWKS URL (https://, http://, file://, or path)\n")
+    b.push_str("  --jwt-issuer <iss>                  ZDB_JWT_ISSUER               Expected JWT issuer claim\n")
+    b.push_str("  --jwt-audience <aud>                ZDB_JWT_AUDIENCE             Expected JWT audience claim\n")
+    b.push_str("  --jwt-hs256-secret <secret>         ZDB_JWT_HS256_SECRET         Static HS256 JWT secret (>=32B)\n")
+    b.push_str("  --jwt-hs256-secret-file <path>      ZDB_JWT_HS256_SECRET_FILE    File containing HS256 JWT secret\n")
+    b.push_str("  --gateway-secret <secret>           ZDB_GATEWAY_SECRET           Role-separated Gateway<->Core AEAD PSK (>=32B)\n")
+    b.push_str("  --gateway-secret-file <path>        ZDB_GATEWAY_SECRET_FILE      File containing Gateway<->Core AEAD PSK\n")
+    b.push_str("  --gateway-secret-prev <secret>      ZDB_GATEWAY_SECRET_PREV      Previous Gateway<->Core PSK for zero-downtime rotation\n")
+    b.push_str("  --gateway-secret-prev-file <path>   ZDB_GATEWAY_SECRET_PREV_FILE File containing previous Gateway<->Core PSK\n")
+    b.push_str("  --raft-secret <secret>              ZDB_RAFT_SECRET              Role-separated Core<->Core Raft AEAD PSK (>=32B)\n")
+    b.push_str("  --raft-secret-file <path>           ZDB_RAFT_SECRET_FILE         File containing Raft AEAD PSK\n")
+    b.push_str("  --raft-secret-prev <secret>         ZDB_RAFT_SECRET_PREV         Previous Raft PSK for zero-downtime rotation\n")
+    b.push_str("  --raft-secret-prev-file <path>      ZDB_RAFT_SECRET_PREV_FILE    File containing previous Raft PSK\n")
+    b.push_str("  --cluster-secret <secret>           ZDB_CLUSTER_SECRET           Fallback shared cluster PSK (>=32B)\n")
+    b.push_str("  --cluster-secret-file <path>        ZDB_CLUSTER_SECRET_FILE      File containing fallback cluster PSK\n")
+    b.push_str("  --cluster-secret-prev <secret>      ZDB_CLUSTER_SECRET_PREV      Previous fallback cluster PSK for rotation\n")
+    b.push_str("  --cluster-secret-prev-file <path>   ZDB_CLUSTER_SECRET_PREV_FILE File containing previous fallback cluster PSK\n")
+    b.push_str("  --allowed-origins <csv>             ZDB_ALLOWED_ORIGINS          Comma-separated exact allowed cross-origin SPAs (no '*')\n")
+    b.push_str("  --archive-endpoint <url|dir>        ZDB_ARCHIVE_ENDPOINT         S3/GCS/local backup archive endpoint\n")
+    b.push_str("  --archive-bucket <name>             ZDB_ARCHIVE_BUCKET           Backup bucket name (default: zdb-backups)\n")
+    b.push_str("  --archive-signing-key <key>         ZDB_ARCHIVE_SIGNING_KEY      HMAC-SHA256 signing key for backup & WAL manifests\n")
+    b.push_str("  --archive-signing-key-file <path>   ZDB_ARCHIVE_SIGNING_KEY_FILE File containing archive HMAC signing key\n")
+    b.push_str("  --archive-bearer-token <token>      ZDB_ARCHIVE_BEARER_TOKEN     Static OAuth2/GCS bearer token for archive HTTP requests\n")
+    b.push_str("  --archive-access-key-id <id>        ZDB_ARCHIVE_ACCESS_KEY_ID    AWS SigV4 access key ID (fallback: AWS_ACCESS_KEY_ID)\n")
+    b.push_str("  --archive-secret-access-key <key>   ZDB_ARCHIVE_SECRET_ACCESS_KEY AWS SigV4 secret key (fallback: AWS_SECRET_ACCESS_KEY)\n")
+    b.push_str("  --archive-region <region>           ZDB_ARCHIVE_REGION           AWS SigV4 region (default: us-east-1; fallback: AWS_REGION)\n")
+    b.push_str("  --archive-session-token <token>     ZDB_ARCHIVE_SESSION_TOKEN    Optional AWS STS session token (fallback: AWS_SESSION_TOKEN)\n")
+    b.push_str("  --restore-root <dir>                ZDB_RESTORE_ROOT             Allowed root directory for HTTP POST /admin/restore\n")
+    b.push_str("  --backup-interval-sec <sec>         ZDB_BACKUP_INTERVAL_SEC      Automated periodic backup interval (0=disabled)\n")
+    b.push_str("  --gc-interval-sec <sec>             ZDB_GC_INTERVAL_SEC          Automated GC sweep interval (0=disabled)\n")
+    b.push_str("  --gc-retention-sec <sec>            ZDB_GC_RETENTION_SEC         MVCC/journal retention window (default: 86400)\n")
+    b.push_str("  --unindexed-scan-threshold <N>      ZDB_UNINDEXED_SCAN_THRESHOLD Max rows for unindexed fallback (0=strict, 1000 in --dev)\n")
+    b.push_str("  --allow-anonymous-dev               ZDB_ALLOW_ANONYMOUS_DEV      Allow unauthenticated access (dev only)\n")
+    b.push_str("  --unsafe-dev-bind                   ZDB_UNSAFE_DEV_BIND          Override loopback-only guard when anonymous dev is enabled\n")
+    b.push_str("  --unsafe-gateway-hs256              ZDB_UNSAFE_GATEWAY_HS256     Allow symmetric HS256 JWT secret in --mode=gateway (dev/testing only)\n")
+    b.push_str("  --metrics-require-auth              ZDB_METRICS_REQUIRE_AUTH     Require role=metrics or admin JWT on GET /metrics\n")
+    b.push_str("  --log-format <json|pretty>          ZDB_LOG_FORMAT               Log output format (default: json; pretty in --dev)\n")
+    b.push_str("  --ws-max-pending-bytes <bytes>      ZDB_WS_MAX_PENDING_BYTES     Per-WS outbound backpressure cap (default: 1048576)\n")
+    b.push_str("  --ws-max-subs-per-conn <N>          ZDB_WS_MAX_SUBS_PER_CONN     Max subscriptions per WS (default: 256)\n")
+    b.push_str("  --ws-idle-timeout-sec <sec>         ZDB_WS_IDLE_TIMEOUT_SEC      Idle WebSocket timeout (default: 3600)\n")
+    b.push_str("  --ws-auth-deadline-ms <ms>          ZDB_WS_AUTH_DEADLINE_MS      Pre-auth WebSocket deadline (default: 5000)\n")
+    b.push_str("  -h, --help                                                       Show this help message and exit\n\n")
+    b.push_str("RESTORE / PITR OPTIONS (run `zdb-server restore --help` for full details):\n")
+    b.push_str("  --target-time <ts>                  PITR UTC cutoff (ISO-8601 YYYY-MM-DDTHH:MM:SS[.fff]Z, Unix sec, or Unix ns >1e15)\n")
+    b.push_str("  --target-seq <u64>                  PITR target WAL sequence number (implies --replay-wal)\n")
+    b.push_str("  --replay-wal                        Replay archived WAL segments after restoring the base backup\n")
+    b.push_str("  --node-id <id>                      Override WAL archive source node ID (default: auto-derived from backup)\n\n")
+    write_stdout_bytes(b.view_of())
+}
+
+priv fn print_startup_banner(
+    cfg: zdb_server.config.ServerConfig,
+    log: zdb_server.logger.Logger,
+    bound_http_port: u16,
+    bound_rpc_port: Option<u16>,
+) needs { std.sys.Stdio } {
+    let host = format_display_host(cfg.listen)
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("\n")
+    b.push_str("  ███████╗██████╗ ██████╗ \n")
+    b.push_str("  ╚══███╔╝██╔══██╗██╔══██╗   mode     : ${cfg.mode.to_str()}\n")
+    b.push_str("    ███╔╝ ██║  ██║██████╔╝   listen   : http://${host}:${bound_http_port}\n")
+    b.push_str("   ███╔╝  ██║  ██║██╔══██╗   studio   : http://${host}:${bound_http_port}/studio\n")
+    b.push_str("  ███████╗██████╔╝██████╔╝   health   : http://${host}:${bound_http_port}/healthz\n")
+    b.push_str("  ╚══════╝╚═════╝ ╚═════╝\n\n")
+
+    if cfg.mode == .Core {
+        let rp = bound_rpc_port ?? 0u16
+        b.push_str("  node_id : ${cfg.node_id}  rpc_port : ${rp}  raft : ${cfg.raft_listen} (peers=${cfg.peers.len()}, groups=${cfg.raft_groups})\n")
+    } else if cfg.mode == .Gateway {
+        let jw = if cfg.jwks_url.len() > 0u64 { cfg.jwks_url } else { "(static HS256 / none)" }
+        b.push_str("  node_id : ${cfg.node_id}  core_endpoints : ${cfg.core_endpoints.len()}  jwks : ${jw}\n")
+    } else {
+        b.push_str("  data_dir: ${cfg.data_dir}\n")
+    }
+
+    if cfg.dev_mode || cfg.allow_anonymous_dev {
+        b.push_str("  WARNING : --dev / anonymous access active (unindexed_scan_threshold=${cfg.unindexed_scan_threshold}); DO NOT use in production!\n")
+    }
+    b.push_str("\n")
+    let text = try { std.text.from_utf8_slice(b.view_of())? } catch { _ => "" }
+    log.write_banner(text)
+}
+
+priv fn collect_cli_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while true {
+        if std.sys.Env.arg(i) is .Some(a) {
+            out.push(move a)
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn open_shutdown_watcher() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    let sigs: Vec<std.sys.Signal> = Vec.new()
+    sigs.push(.Term)
+    sigs.push(.Int)
+    try {
+        .Some(std.sys.Signals.open(sigs)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn wait_for_shutdown_signal(
+    move watcher_opt: Option<std.sys.SignalWatcher>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.sys.Signals } {
+    let watcher = match move watcher_opt {
+        .Some(w) => move w,
+        .None => return false,
+    }
+    defer {
+        let _ = try { watcher.close()? }
+    }
+    while !(std.sync.Shared.with(stop_flag) { a => a.load(.Acquire) }) {
+        let sig_res: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+            .Ok(std.sys.Signals.wait(watcher, .Some(50_000_000u64))?)
+        } catch {
+            e => .Err(e)
+        }
+        match sig_res {
+            .Ok(.Some(_)) => return true,
+            .Ok(.None) => continue,
+            .Err(_) => return false,
+        }
+    }
+    false
+}
+
+priv fn run_single_node(
+    cfg: zdb_server.config.ServerConfig,
+    move sig_watcher: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+    std.sys.Signals,
+    std.tasks.Tasks,
+    tls.Tls,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} {
+    let min_lvl: zdb_server.logger.Level = if cfg.dev_mode { .Debug } else { .Info }
+    let log = zdb_server.logger.Logger.new(cfg.log_format, min_lvl)
+    defer log.close()
+
+    {
+        let rt_res: Result<zdb_server.http_ws.ServerRuntime, zdb_server.http_ws.HttpWsError> = try {
+            .Ok(zdb_server.http_ws.ServerRuntime.init(
+                cfg,
+                log.share(),
+                zdb_server.metrics.MetricsRegistry.new(),
+                .None,
+                zdb_server.http_ws.RuntimeOptions {},
+            )?)
+        } catch {
+            e => .Err(e)
+        }
+        let rt = match move rt_res {
+            .Ok(r) => move r,
+            .Err(e) => {
+                if move sig_watcher is .Some(w) { let _ = try { w.close()? } }
+                log.err("server", "failed to initialize server runtime: ${e}", [
+                    zdb_server.logger.Field.str("data_dir", cfg.data_dir),
+                ])
+                return 1u8
+            }
+        }
+        defer rt.close()
+
+        let srv_res: Result<zdb_server.http_ws.HttpWsServer, zdb_server.http_ws.HttpWsError> = try {
+            .Ok(zdb_server.http_ws.HttpWsServer.start(rt.share())?)
+        } catch {
+            e => .Err(e)
+        }
+        let srv = match move srv_res {
+            .Ok(s) => move s,
+            .Err(e) => {
+                if move sig_watcher is .Some(w) { let _ = try { w.close()? } }
+                log.err("server", "failed to bind HTTP/WS server: ${e}", [
+                    zdb_server.logger.Field.str("listen", cfg.listen),
+                ])
+                return 1u8
+            }
+        }
+
+        let bound_port = srv.listen_port
+        let stop_h = srv.stop_handle()
+        let stop_h_sig = srv.stop_handle()
+        defer stop_h.close()
+
+        if cfg.log_format == .Pretty {
+            print_startup_banner(cfg, log, bound_port, .None)
+        }
+        log.info("server", "listening", [
+            zdb_server.logger.Field.str("mode", cfg.mode.to_str()),
+            zdb_server.logger.Field.str("listen", cfg.listen),
+            zdb_server.logger.Field.uint("port", bound_port.to_u64()),
+            zdb_server.logger.Field.str("data_dir", cfg.data_dir),
+            zdb_server.logger.Field.boolean("dev", cfg.dev_mode),
+        ])
+
+        let wr = rt.worker_runtime()
+        defer wr.close()
+
+        let wr_ch = std.sync.Channel.new<zdb_server.background_workers.WorkerRuntime>(1u64)
+        defer std.sync.Channel.close_drain(move wr_ch) { move w => w.close() }
+        match move wr_ch.try_send(wr.share()) {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+        }
+
+        let sig_done = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move sig_done)
+
+        let sig_ch = std.sync.Channel.new<(Option<std.sys.SignalWatcher>, zdb_server.http_ws.HttpWsStopHandle, std.sync.Shared<std.sync.Atomic<bool>>)>(1u64)
+        defer std.sync.Channel.close_drain(move sig_ch) { move item =>
+            let (wo, sh, sd) = move item
+            if move wo is .Some(w) { let _ = try { w.close()? } }
+            sh.close()
+            std.sync.Shared.release_atomic(move sd)
+        }
+        let srv_ch = std.sync.Channel.new<zdb_server.http_ws.HttpWsServer>(1u64)
+        defer std.sync.Channel.close_drain(move srv_ch) { move s => s.close() }
+        match move srv_ch.try_send(move srv) {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+        }
+
+        match move sig_ch.try_send((move sig_watcher, move stop_h_sig, std.sync.Shared.share(sig_done))) {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let (wo, sh, sd) = move item
+                if move wo is .Some(w) { let _ = try { w.close()? } }
+                sh.close()
+                std.sync.Shared.release_atomic(move sd)
+            }
+        }
+
+        provide {
+            zdb_server.http_ws.ServerWorkerHost(zdb_server.http_ws.make_worker_host_state(rt)),
+        } {
+            scope {
+                let t_sig = fork {
+                    if try { sig_ch.recv()? } is .Ok(item) {
+                        let (wo, sh, sd) = move item
+                        defer sh.close()
+                        defer std.sync.Shared.release_atomic(move sd)
+                        if wait_for_shutdown_signal(move wo, sd) {
+                            sh.request_stop()
+                        }
+                    }
+                }
+                let t_wrk = fork {
+                    if try { wr_ch.recv()? } is .Ok(w) {
+                        defer w.close()
+                        zdb_server.http_ws.run_background_workers_until_stop(w)
+                    }
+                }
+                if try { srv_ch.recv()? } is .Ok(s) {
+                    s.serve()
+                }
+                std.sync.Shared.with(sig_done) { a => a.store(true, .Release) }
+                rt.request_stop()
+                std.tasks.Task.join_ok(move t_wrk)
+                std.tasks.Task.join_ok(move t_sig)
+            }
+        }
+
+        // Graceful WAL fsync before exit
+        let sync_ok = {
+            rt.engine_lock.lock_exclusive_drained(rt.lsm)
+            defer rt.engine_lock.unlock_exclusive()
+            rt.lsm.wait_for_wal_pipeline_quiesce()
+            let sres: Result<(), zdb_core.storage.lsm.LsmError> = try {
+                rt.lsm.sync_wal(0u64)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            match sres {
+                .Ok(()) => true,
+                .Err(e) => {
+                    log.err("server", "graceful WAL sync on shutdown failed: ${e}", [
+                        zdb_server.logger.Field.str("mode", cfg.mode.to_str()),
+                    ])
+                    false
+                }
+            }
+        }
+        if !sync_ok { return 1u8 }
+        log.info("server", "shutdown complete", [
+            zdb_server.logger.Field.str("mode", cfg.mode.to_str()),
+        ])
+    }
+    0u8
+}
+
+priv struct RaftHostLockBox {
+    lock: zdb_server.http_ws.EngineRwLock,
+    lsm: zdb_core.storage.lsm.LsmEngine,
+}
+
+priv fn close_raft_host_lock_box(
+    move st: std.sync.Shared<std.sync.Mutex<RaftHostLockBox>>,
+) needs { zdb_core.io.storage_io.StorageIo } {
+    std.sync.Shared.release_mutex_with(move st) { move b =>
+        let RaftHostLockBox { lock, lsm } = move b
+        lock.close()
+        lsm.close()
+    }
+}
+
+priv layer CoreRaftHostLockLayer(
+    move st: std.sync.Shared<std.sync.Mutex<RaftHostLockBox>>,
+) : zdb_server.raft_net.RaftEngineLockHost needs { zdb_core.io.storage_io.StorageIo } {
+    defer close_raft_host_lock_box(move st)
+
+    fn lock_exclusive() {
+        let (lk, lsm) = std.sync.Shared.with_mutex(st) { b => (b.lock.share(), b.lsm.share()) }
+        defer lk.close()
+        defer lsm.close()
+        lk.lock_exclusive_drained(lsm)
+    }
+
+    fn unlock_exclusive() {
+        let lk = std.sync.Shared.with_mutex(st) { b => b.lock.share() }
+        defer lk.close()
+        lk.unlock_exclusive()
+    }
+}
+
+priv fn run_core_mode(
+    cfg: zdb_server.config.ServerConfig,
+    move sig_watcher: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+    std.sys.Signals,
+    std.tasks.Tasks,
+    tls.Tls,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} {
+    let min_lvl: zdb_server.logger.Level = if cfg.dev_mode { .Debug } else { .Info }
+    let log = zdb_server.logger.Logger.new(cfg.log_format, min_lvl)
+    defer log.close()
+
+    if cfg.raft_listen.len() > 0u64 {
+        let raft_port = match try { zdb_server.net_util.parse_listen_address(cfg.raft_listen)? } {
+            .Ok(sa) => sa.port(),
+            .Err(_) => {
+                if move sig_watcher is .Some(w) { let _ = try { w.close()? } }
+                log.err("core", "invalid raft_listen address", [
+                    zdb_server.logger.Field.str("raft_listen", cfg.raft_listen),
+                ])
+                return 1u8
+            }
+        }
+        log.info("core", "starting core node", [
+            zdb_server.logger.Field.str("node_id", cfg.node_id),
+            zdb_server.logger.Field.str("listen", cfg.listen),
+            zdb_server.logger.Field.str("core_rpc_listen", cfg.core_rpc_listen),
+            zdb_server.logger.Field.str("raft_listen", cfg.raft_listen),
+            zdb_server.logger.Field.uint("raft_port", raft_port.to_u64()),
+            zdb_server.logger.Field.uint("peers", cfg.peers.len()),
+            zdb_server.logger.Field.str("data_dir", cfg.data_dir),
+        ])
+    } else {
+        log.info("core", "starting core node", [
+            zdb_server.logger.Field.str("node_id", cfg.node_id),
+            zdb_server.logger.Field.str("listen", cfg.listen),
+            zdb_server.logger.Field.str("core_rpc_listen", cfg.core_rpc_listen),
+            zdb_server.logger.Field.uint("peers", cfg.peers.len()),
+            zdb_server.logger.Field.str("data_dir", cfg.data_dir),
+        ])
+    }
+
+    {
+        let rt_res: Result<zdb_server.http_ws.ServerRuntime, zdb_server.http_ws.HttpWsError> = try {
+            .Ok(zdb_server.http_ws.ServerRuntime.init(
+                cfg,
+                log.share(),
+                zdb_server.metrics.MetricsRegistry.new(),
+                .None,
+                zdb_server.http_ws.RuntimeOptions {},
+            )?)
+        } catch {
+            e => .Err(e)
+        }
+        let rt = match move rt_res {
+            .Ok(r) => move r,
+            .Err(e) => {
+                if move sig_watcher is .Some(w) { let _ = try { w.close()? } }
+                log.err("core", "failed to initialize core runtime: ${e}", [])
+                return 1u8
+            }
+        }
+        defer rt.close()
+
+        let raft_ch = std.sync.Channel.new<Option<zdb_server.raft_net.CoreRaftEngine>>(1u64)
+        defer std.sync.Channel.close_drain(move raft_ch) { move ro =>
+            if move ro is .Some(re) { re.close() }
+        }
+        let should_start_raft = cfg.peers.len() > 0u64 && (cfg.raft_enabled || !cfg.raft_enabled_explicit)
+        if should_start_raft {
+            let raft_listen = if cfg.raft_listen.len() > 0u64 { cfg.raft_listen.clone() } else { "127.0.0.1:0" }
+            let sec_res: Result<(), zdb_server.cluster_crypto.ClusterCryptoError> = try {
+                zdb_server.cluster_crypto.validate_role_separated_secrets(
+                    raft_listen,
+                    cfg.effective_raft_secret(),
+                    cfg.gateway_secret,
+                )?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            if sec_res is .Err(e) {
+                if move sig_watcher is .Some(w) { let _ = try { w.close()? } }
+                log.err("core", "raft cluster secret validation failed: ${e}", [])
+                return 1u8
+            }
+            let self_nid = match try { zdb_server.raft_net.parse_node_id(cfg.node_id)? } {
+                .Ok(id) => id,
+                .Err(e) => {
+                    if move sig_watcher is .Some(w) { let _ = try { w.close()? } }
+                    log.err("core", "invalid node_id for raft: ${e}", [
+                        zdb_server.logger.Field.str("node_id", cfg.node_id),
+                    ])
+                    return 1u8
+                }
+            }
+            let joined_peers: std.bytes.Bytes = std.bytes.Bytes.new()
+            let pi: u64 = 0u64
+            while pi < cfg.peers.len() {
+                if pi > 0u64 { joined_peers.push_str(",") }
+                joined_peers.push_str(cfg.peers[pi])
+                pi = pi + 1u64
+            }
+            let peers_csv = try { std.text.from_utf8_slice(joined_peers.view_of())? } catch { _ => "" }
+            let peer_specs = match try { zdb_server.raft_net.parse_peer_specs(peers_csv)? } {
+                .Ok(ps) => move ps,
+                .Err(e) => {
+                    if move sig_watcher is .Some(w) { let _ = try { w.close()? } }
+                    log.err("core", "invalid raft peer specification: ${e}", [])
+                    return 1u8
+                }
+            }
+            let all_nodes: Vec<u32> = Vec.new()
+            all_nodes.push(self_nid)
+            for ps in peer_specs.view_of() {
+                let seen = for ex in all_nodes.view_of() {
+                    if ex == ps.node_id { break true }
+                } else {
+                    false
+                }
+                if !seen { all_nodes.push(ps.node_id) }
+            }
+            let si: u64 = 1u64
+            while si < all_nodes.len() {
+                let key = all_nodes[si]
+                let sj = si
+                while sj > 0u64 && all_nodes[sj - 1u64] > key {
+                    all_nodes[sj] = all_nodes[sj - 1u64]
+                    sj = sj - 1u64
+                }
+                all_nodes[sj] = key
+                si = si + 1u64
+            }
+            let net = match try {
+                zdb_server.raft_net.PeerTcpRaftNetwork.start(
+                    self_nid,
+                    raft_listen,
+                    peer_specs.view_of(),
+                    cfg.effective_raft_secret(),
+                    cfg.effective_raft_secret_prev(),
+                    cfg.effective_gateway_secret(),
+                )?
+            } {
+                .Ok(n) => move n,
+                .Err(e) => {
+                    if move sig_watcher is .Some(w) { let _ = try { w.close()? } }
+                    log.err("core", "failed to start raft peer transport: ${e}", [])
+                    return 1u8
+                }
+            }
+            let rcfg = zdb_server.raft_net.RaftEngineConfig {
+                node_id: self_nid,
+                all_nodes: move all_nodes,
+                num_groups: cfg.raft_groups,
+                storage_dir: .Some(cfg.data_dir.clone()),
+            }
+            let eng = match try {
+                zdb_server.raft_net.CoreRaftEngine.init(
+                    rcfg,
+                    rt.partition_engine,
+                    .Some(move net),
+                    .None,
+                )?
+            } {
+                .Ok(e) => move e,
+                .Err(e) => {
+                    if move sig_watcher is .Some(w) { let _ = try { w.close()? } }
+                    log.err("core", "failed to initialize raft engine: ${e}", [])
+                    return 1u8
+                }
+            }
+            let rh = eng.handle()
+            rt = rt.with_raft(move rh)
+            match move raft_ch.try_send(.Some(move eng)) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    if move item is .Some(re) { re.close() }
+                }
+            }
+        } else {
+            match move raft_ch.try_send(.None) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    if move item is .Some(re) { re.close() }
+                }
+            }
+        }
+
+        let node_res: Result<zdb_server.core_rpc.CoreNode, zdb_server.core_rpc.CoreRpcError> = try {
+            .Ok(zdb_server.core_rpc.CoreNode.start(rt.share())?)
+        } catch {
+            e => .Err(e)
+        }
+        let core_node = match move node_res {
+            .Ok(n) => move n,
+            .Err(e) => {
+                if move sig_watcher is .Some(w) { let _ = try { w.close()? } }
+                log.err("core", "failed to bind core node: ${e}", [])
+                return 1u8
+            }
+        }
+
+        let http_port = core_node.bound_http_port
+        let rpc_port = core_node.bound_rpc_port
+        let node_stop = core_node.stop_handle()
+        let node_stop_sig = core_node.stop_handle()
+        defer node_stop.close()
+
+        if cfg.log_format == .Pretty {
+            print_startup_banner(cfg, log, http_port, .Some(rpc_port))
+        }
+        log.info("core", "listening", [
+            zdb_server.logger.Field.str("node_id", cfg.node_id),
+            zdb_server.logger.Field.str("http", cfg.listen),
+            zdb_server.logger.Field.uint("http_port", http_port.to_u64()),
+            zdb_server.logger.Field.str("rpc", cfg.core_rpc_listen),
+            zdb_server.logger.Field.uint("rpc_port", rpc_port.to_u64()),
+            zdb_server.logger.Field.str("raft", cfg.raft_listen),
+            zdb_server.logger.Field.uint("peers", cfg.peers.len()),
+            zdb_server.logger.Field.str("data_dir", cfg.data_dir),
+        ])
+
+        let sig_done = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move sig_done)
+
+        let raft_h_sig: Option<zdb_server.raft_net.CoreRaftHandle> = if rt.raft is .Some(r) {
+            .Some(r.share())
+        } else {
+            .None
+        }
+        let sig_ch = std.sync.Channel.new<(
+            Option<std.sys.SignalWatcher>,
+            zdb_server.core_rpc.CoreNodeStopHandle,
+            Option<zdb_server.raft_net.CoreRaftHandle>,
+            std.sync.Shared<std.sync.Atomic<bool>>,
+        )>(1u64)
+        defer std.sync.Channel.close_drain(move sig_ch) { move item =>
+            let (wo, ns, rs, sd) = move item
+            if move wo is .Some(w) { let _ = try { w.close()? } }
+            ns.close()
+            if move rs is .Some(r) { r.close() }
+            std.sync.Shared.release_atomic(move sd)
+        }
+        match move sig_ch.try_send((move sig_watcher, move node_stop_sig, move raft_h_sig, std.sync.Shared.share(sig_done))) {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let (wo, ns, rs, sd) = move item
+                if move wo is .Some(w) { let _ = try { w.close()? } }
+                ns.close()
+                if move rs is .Some(r) { r.close() }
+                std.sync.Shared.release_atomic(move sd)
+            }
+        }
+
+        let node_ch = std.sync.Channel.new<zdb_server.core_rpc.CoreNode>(1u64)
+        defer std.sync.Channel.close_drain(move node_ch) { move n => n.close() }
+        match move node_ch.try_send(move core_node) {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+        }
+
+        let raft_lock_box = std.sync.Shared.new_mutex(RaftHostLockBox {
+            lock: rt.engine_lock.share(),
+            lsm: rt.lsm.share(),
+        })
+        provide {
+            zdb_server.http_ws.ServerWorkerHost(zdb_server.http_ws.make_worker_host_state(rt)),
+            CoreRaftHostLockLayer(move raft_lock_box),
+        } {
+            scope {
+                let t_sig = fork {
+                    if try { sig_ch.recv()? } is .Ok(item) {
+                        let (wo, ns, rs, sd) = move item
+                        defer ns.close()
+                        defer { if move rs is .Some(r) { r.close() } }
+                        defer std.sync.Shared.release_atomic(move sd)
+                        if wait_for_shutdown_signal(move wo, sd) {
+                            ns.request_stop()
+                            if rs is .Some(r) { r.request_stop() }
+                        }
+                    }
+                }
+                let t_raft = fork {
+                    if try { raft_ch.recv()? } is .Ok(ro) {
+                        if move ro is .Some(re) {
+                            re.run_with_host_lock()
+                        }
+                    }
+                }
+                if try { node_ch.recv()? } is .Ok(cn) {
+                    cn.serve()
+                }
+                std.sync.Shared.with(sig_done) { a => a.store(true, .Release) }
+                if rt.raft is .Some(rh) { rh.request_stop() }
+                std.tasks.Task.join_ok(move t_raft)
+                std.tasks.Task.join_ok(move t_sig)
+            }
+        }
+
+        let sync_ok = {
+            rt.engine_lock.lock_exclusive_drained(rt.lsm)
+            defer rt.engine_lock.unlock_exclusive()
+            rt.lsm.wait_for_wal_pipeline_quiesce()
+            let sres: Result<(), zdb_core.storage.lsm.LsmError> = try {
+                rt.lsm.sync_wal(0u64)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            match sres {
+                .Ok(()) => true,
+                .Err(e) => {
+                    log.err("core", "graceful WAL sync on shutdown failed: ${e}", [
+                        zdb_server.logger.Field.str("node_id", cfg.node_id),
+                    ])
+                    false
+                }
+            }
+        }
+        if !sync_ok { return 1u8 }
+        log.info("core", "shutdown complete", [
+            zdb_server.logger.Field.str("node_id", cfg.node_id),
+        ])
+    }
+    0u8
+}
+
+priv fn run_gateway_mode(
+    cfg: zdb_server.config.ServerConfig,
+    move sig_watcher: Option<std.sys.SignalWatcher>,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+    std.sys.Signals,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let min_lvl: zdb_server.logger.Level = if cfg.dev_mode { .Debug } else { .Info }
+    let log = zdb_server.logger.Logger.new(cfg.log_format, min_lvl)
+    defer log.close()
+
+    log.info("gateway", "starting gateway", [
+        zdb_server.logger.Field.str("node_id", cfg.node_id),
+        zdb_server.logger.Field.str("listen", cfg.listen),
+        zdb_server.logger.Field.uint("core_endpoints", cfg.core_endpoints.len()),
+        zdb_server.logger.Field.str("jwks_url", cfg.jwks_url),
+    ])
+
+    provide {
+        zdb_core_posix.real_clock.RealClock,
+    } {
+        let quotas = zdb_server.gateway_main.GatewayQuotaConfig {
+            ws_auth_deadline_ms: cfg.ws_auth_deadline_ms.to_u64(),
+            max_subs_per_conn: cfg.ws_max_subs_per_conn,
+            max_pending_bytes_per_conn: cfg.ws_max_pending_bytes,
+        }
+        let gw_res: Result<zdb_server.gateway_main.GatewayServer, zdb_server.gateway_main.GatewayError> = try {
+            .Ok(zdb_server.gateway_main.GatewayServer.start(cfg, quotas)?)
+        } catch {
+            e => .Err(e)
+        }
+        let gw = match move gw_res {
+            .Ok(g) => move g,
+            .Err(e) => {
+                if move sig_watcher is .Some(w) { let _ = try { w.close()? } }
+                log.err("gateway", "failed to start gateway server: ${e}", [
+                    zdb_server.logger.Field.str("listen", cfg.listen),
+                ])
+                return 1u8
+            }
+        }
+
+        let bound_port = gw.listen_port
+        let connected_cores = gw.handle.connected_core_count()
+        let gw_stop = gw.stop_handle()
+        defer gw_stop.close()
+
+        if cfg.log_format == .Pretty {
+            print_startup_banner(cfg, log, bound_port, .None)
+        }
+        log.info("gateway", "listening", [
+            zdb_server.logger.Field.str("node_id", cfg.node_id),
+            zdb_server.logger.Field.str("listen", cfg.listen),
+            zdb_server.logger.Field.uint("port", bound_port.to_u64()),
+            zdb_server.logger.Field.uint("connected_cores", connected_cores),
+        ])
+
+        let sig_done = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move sig_done)
+
+        let gw_stop_sig = gw.stop_handle()
+        let sig_ch = std.sync.Channel.new<(
+            Option<std.sys.SignalWatcher>,
+            zdb_server.gateway_main.GatewayStopHandle,
+            std.sync.Shared<std.sync.Atomic<bool>>,
+        )>(1u64)
+        defer std.sync.Channel.close_drain(move sig_ch) { move item =>
+            let (wo, gs, sd) = move item
+            if move wo is .Some(w) { let _ = try { w.close()? } }
+            gs.close()
+            std.sync.Shared.release_atomic(move sd)
+        }
+        match move sig_ch.try_send((move sig_watcher, move gw_stop_sig, std.sync.Shared.share(sig_done))) {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let (wo, gs, sd) = move item
+                if move wo is .Some(w) { let _ = try { w.close()? } }
+                gs.close()
+                std.sync.Shared.release_atomic(move sd)
+            }
+        }
+
+        let gw_ch = std.sync.Channel.new<zdb_server.gateway_main.GatewayServer>(1u64)
+        defer std.sync.Channel.close_drain(move gw_ch) { move g => g.close() }
+        match move gw_ch.try_send(move gw) {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+        }
+
+        scope {
+            let t_sig = fork {
+                if try { sig_ch.recv()? } is .Ok(item) {
+                    let (wo, gs, sd) = move item
+                    defer gs.close()
+                    defer std.sync.Shared.release_atomic(move sd)
+                    if wait_for_shutdown_signal(move wo, sd) {
+                        gs.request_stop()
+                    }
+                }
+            }
+            if try { gw_ch.recv()? } is .Ok(g) {
+                g.serve()
+            }
+            std.sync.Shared.with(sig_done) { a => a.store(true, .Release) }
+            std.tasks.Task.join_ok(move t_sig)
+        }
+
+        log.info("gateway", "shutdown complete", [
+            zdb_server.logger.Field.str("node_id", cfg.node_id),
+        ])
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let sigpipe_guard: Option<std.sys.SigpipeGuard> = try {
+            .Some(std.sys.ignore_sigpipe_scoped()?)
+        } catch {
+            _ => .None
+        }
+        defer {
+            if move sigpipe_guard is .Some(g) { g.restore() }
+        }
+
+        let args = collect_cli_args()
+        if args.len() > 0u64 {
+            let first = args[0u64]
+            if first == "help" || first == "--help" || first == "-h" {
+                print_usage()
+                return 0u8
+            }
+            if first == "restore" {
+                let rest = args.view_of()[1u64..args.len()]
+                let parsed_dir = match try { zdb_server.restore_cli.parse_restore_cli_args(rest)? } {
+                    .Ok(p) => if p.target_data_dir.len() > 0u64 { p.target_data_dir.clone() } else { "." },
+                    .Err(_) => ".",
+                }
+                let posix = zdb_core_posix.posix_io.PosixStorageIo.new(parsed_dir)
+                defer posix.close()
+                provide {
+                    zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+                    zdb_core_posix.real_clock.RealClock,
+                } {
+                    match try { zdb_server.restore_cli.run_restore_subcommand(rest)? } {
+                        .Ok(code) => return code.to_u8(),
+                        .Err(e) => {
+                            zdb_server.logger.err("restore", "restore failed: ${e}", [])
+                            return 1u8
+                        }
+                    }
+                }
+            }
+        }
+
+        let sig_watcher = open_shutdown_watcher()
+
+        let diag = zdb_server.config.ParseDiagnostic.new()
+        let cfg_res: Result<zdb_server.config.ServerConfig, zdb_server.config.ConfigError> = try {
+            let c = zdb_server.config.ServerConfig.parse_from_process_with_diagnostics(mut diag)?
+            if !c.show_help {
+                c.validate()?
+            }
+            .Ok(move c)
+        } catch {
+            e => .Err(e)
+        }
+        let cfg = match move cfg_res {
+            .Ok(c) => move c,
+            .Err(e) => {
+                if move sig_watcher is .Some(w) { let _ = try { w.close()? } }
+                let detail = diag.format_message()
+                zdb_server.logger.err("config", "failed to parse server configuration", [
+                    zdb_server.logger.Field.str("error", "${e}"),
+                    zdb_server.logger.Field.str("detail", detail),
+                ])
+                zdb_server.logger.write_banner_stderr("Hint: run `zdb-server --help` to see all supported flags and environment variables.\n")
+                return 1u8
+            }
+        }
+
+        if cfg.show_help {
+            if move sig_watcher is .Some(w) { let _ = try { w.close()? } }
+            print_usage()
+            return 0u8
+        }
+
+        match cfg.mode {
+            .SingleNode => {
+                let mk_res: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.make_dir_all(cfg.data_dir)?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e)
+                }
+                if mk_res is .Err(_) {
+                    if move sig_watcher is .Some(w) { let _ = try { w.close()? } }
+                    zdb_server.logger.err("server", "failed to create data directory", [
+                        zdb_server.logger.Field.str("data_dir", cfg.data_dir),
+                    ])
+                    return 1u8
+                }
+                let posix = zdb_core_posix.posix_io.PosixStorageIo.new(cfg.data_dir)
+                defer posix.close()
+                provide {
+                    zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+                    zdb_core_posix.real_clock.RealClock,
+                } {
+                    return run_single_node(cfg, move sig_watcher)
+                }
+            }
+            .Core => {
+                let mk_res: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.make_dir_all(cfg.data_dir)?
+                    Result.Ok(())
+                } catch {
+                    e => Result.Err(e)
+                }
+                if mk_res is .Err(_) {
+                    if move sig_watcher is .Some(w) { let _ = try { w.close()? } }
+                    zdb_server.logger.err("core", "failed to create data directory", [
+                        zdb_server.logger.Field.str("data_dir", cfg.data_dir),
+                    ])
+                    return 1u8
+                }
+                let posix = zdb_core_posix.posix_io.PosixStorageIo.new(cfg.data_dir)
+                defer posix.close()
+                provide {
+                    zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+                    zdb_core_posix.real_clock.RealClock,
+                } {
+                    return run_core_mode(cfg, move sig_watcher)
+                }
+            }
+            .Gateway => return run_gateway_mode(cfg, move sig_watcher),
+        }
+    }
+}

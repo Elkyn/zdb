@@ -1,0 +1,2178 @@
+namespace zdb_core.realtime.types
+
+pub const max_replay_events: u64 = 2048
+pub const max_replay_bytes: u64 = 4 * 1024 * 1024
+pub const max_replay_scanned_keys: u64 = 8192
+pub const max_snapshot_scanned_keys: u64 = 4096
+pub const max_snapshot_records: u64 = 1024
+pub const max_snapshot_bytes: u64 = 4 * 1024 * 1024
+pub const default_max_view_retained_bytes: u64 = 4 * 1024 * 1024
+pub const default_max_tenant_view_bytes: u64 = 16 * 1024 * 1024
+pub const default_max_total_view_bytes: u64 = 128 * 1024 * 1024
+
+pub const ns_per_ms: u64 = 1_000_000
+pub const ns_per_s: i64 = 1_000_000_000
+pub const max_hybrid_k: u64 = 1_000
+pub const default_max_agg_memory_bytes: u64 = 4 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+pub enum SubscriptionKind {
+    ExactPath,
+    DirectCollection,
+}
+
+pub fn SubscriptionKind.to_u8(k: SubscriptionKind) -> u8 {
+    match k {
+        .ExactPath => 0u8,
+        .DirectCollection => 1u8,
+    }
+}
+
+pub fn SubscriptionKind.from_u8(b: u8) -> Option<SubscriptionKind> {
+    match b {
+        0u8 => .Some(.ExactPath),
+        1u8 => .Some(.DirectCollection),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct ResyncSignal {
+    code: zdb_core.model.record.ErrorCode,
+    reason: zdb_core.codec.wire_codec.SubscribeResyncReason,
+    message: str,
+}
+
+@derive(Eq, Show)
+pub struct RealtimeAuth {
+    uid: str,
+    claims: zdb_core.model.value.Value,
+    security_version: u64 = 0,
+    authenticated: bool = true,
+    exp_sec: Option<i64> = .None,
+}
+
+pub fn RealtimeAuth.anonymous(security_version: u64) -> RealtimeAuth {
+    RealtimeAuth {
+        uid: "",
+        claims: .Object(Vec.new()),
+        security_version: security_version,
+        authenticated: false,
+        exp_sec: .None,
+    }
+}
+
+/// Returns the normalized integer expiration timestamp (seconds since Unix epoch),
+/// handling both pre-normalized `exp_sec` and integer/fractional NumericDate `exp` claims.
+pub fn RealtimeAuth.effective_exp_sec(auth: RealtimeAuth) -> Option<i64> {
+    if auth.exp_sec is .Some(e) {
+        return .Some(e)
+    }
+    if !(auth.claims is .Object(_)) {
+        return .None
+    }
+    match auth.claims.get_field("exp") {
+        .Int64(i) => .Some(i),
+        .Float64(f) => {
+            if !std.f64.is_finite(f) {
+                return .Some(0)
+            }
+            let fl = std.f64.floor(f)
+            if fl <= -9223372036854775808.0 {
+                return .Some(std.i64.MIN)
+            }
+            if fl >= 9223372036854775808.0 {
+                return .Some(std.i64.MAX)
+            }
+            .Some(fl.to_i64())
+        }
+        _ => .None,
+    }
+}
+
+pub fn RealtimeAuth.is_admin_claims(auth: RealtimeAuth) -> bool {
+    if !auth.authenticated {
+        return false
+    }
+    if !(auth.claims is .Object(_)) {
+        return false
+    }
+    let role = auth.claims.get_field("role")
+    if role is .String(rs) && rs == "admin" {
+        return true
+    }
+    let admin = auth.claims.get_field("admin")
+    if admin is .Boolean(ab) && ab {
+        return true
+    }
+    false
+}
+
+@derive(Show)
+pub struct RealtimeBudget {
+    max_scan_records: u64 = 1_000,
+    max_count_scan_records: u32 = 100_000u32,
+    max_rls_filtered_per_branch: u64 = 4_096,
+    max_count_rls_filtered_per_branch: u64 = 32_768,
+    max_total_rls_filtered: u64 = 16_384,
+    max_count_total_rls_filtered: u64 = 65_536,
+    max_total_scan_records: u64 = 16_000,
+    max_bm25_rls_candidates: u64 = 16_384,
+    max_results: u64 = 1_000,
+    max_partitions: u64 = 1,
+    max_or_branches: u64 = 32,
+    max_agg_groups: u64 = 1_000,
+    max_agg_memory_bytes: u64 = default_max_agg_memory_bytes,
+    max_agg_scan_records: u32 = 100_000u32,
+    max_agg_rls_filtered_per_branch: u64 = 32_768,
+    max_geo_radius_meters: f64 = 200_000.0,
+    unindexed_scan_threshold: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RealtimePlanKind {
+    ExactGet,
+    DirectPrefixScan,
+    IndexScan,
+    ArrayContainsScan,
+    FulltextIndexScan,
+    GeoIndexScan,
+    CollectionGroupScan,
+    ShortCircuitDenied,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RlsOp {
+    Get,
+    List,
+}
+
+@derive(Show)
+pub struct SnapshotRecord {
+    record: zdb_core.model.record.RecordEnvelope,
+    encoded_bytes: u64,
+}
+
+@derive(Show)
+pub enum ScanEventsOutcome {
+    Ok {
+        events: Vec<zdb_core.model.mutation.ChangeEvent>,
+        truncated: bool,
+    },
+    CursorExpired,
+}
+
+@derive(Show)
+pub struct RealtimeQueryResult {
+    items: Vec<zdb_core.model.record.RecordEnvelope>,
+    count: u64,
+    snapshot_revision: u64,
+    plan_kind: RealtimePlanKind,
+    eff_order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new(),
+    cursor_sort_fields: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new(),
+    needs_in_memory_sort: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct RealtimeQueryFailure {
+    code: zdb_core.model.record.ErrorCode,
+    message: str,
+}
+
+@derive(Show)
+pub enum RealtimeQueryOutcome {
+    Ok(RealtimeQueryResult),
+    Err(RealtimeQueryFailure),
+}
+
+@derive(Eq, Show)
+pub struct RealtimeRevocationEvent {
+    org_id: str,
+    uid: str,
+    new_security_version: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RealtimeHostError {
+    InvalidPath,
+    PartitionNotFound,
+    CursorExpired,
+    IndexRequired,
+    QueryTooExpensive,
+    TooManyPartitions,
+    PermissionDenied,
+    QueryExecutionFailed,
+    StorageError,
+}
+
+/// Abstract backend service decoupling `zdb_core.realtime` from `partition`, `query`, and `security`.
+/// Implemented by `PartitionEngine` / `Executor` / `RlsEngine` layers in production and by deterministic
+/// in-memory layers in standalone realtime unit tests.
+pub shareable service RealtimeHost {
+    fn resolve_collection_partition(target_path: zdb_core.model.path.Path) -> str fails { RealtimeHostError };
+    fn database_epoch() -> u64;
+    fn current_security_version() -> u64;
+    fn current_revision(partition_id: str) -> u64 fails { RealtimeHostError };
+    fn gc_floor_revision(partition_id: str) -> u64 fails { RealtimeHostError };
+    fn open_snapshot() -> u64 fails { RealtimeHostError };
+    fn release_snapshot(snap_id: u64);
+    fn current_revision_at(partition_id: str, snap_id: u64) -> u64 fails { RealtimeHostError };
+    fn gc_floor_revision_at(partition_id: str, snap_id: u64) -> u64 fails { RealtimeHostError };
+    fn get_record_direct(
+        partition_id: str,
+        path: zdb_core.model.path.Path,
+        snap_id: Option<u64>,
+    ) -> Option<zdb_core.model.record.RecordEnvelope> fails { RealtimeHostError };
+    fn scan_records_prefix(
+        partition_id: str,
+        prefix: zdb_core.model.path.Path,
+        snap_id: Option<u64>,
+        max_keys: u64,
+    ) -> Vec<SnapshotRecord> fails { RealtimeHostError };
+    fn scan_change_journal_bounded(
+        partition_id: str,
+        after_revision: u64,
+        after_ordinal: Option<u32>,
+        max_events: u64,
+        max_bytes: u64,
+        max_scanned_keys: u64,
+    ) -> ScanEventsOutcome fails { RealtimeHostError };
+    fn execute_query(
+        partition_id: str,
+        ast: zdb_core.codec.wire_payloads.QueryAst,
+        page_cursor: Option<zdb_core.codec.wire_codec.PageCursor>,
+        auth: Option<RealtimeAuth>,
+        budget: RealtimeBudget,
+        limit_override: Option<u32>,
+    ) -> RealtimeQueryOutcome fails { RealtimeHostError };
+    fn rls_can_get(
+        record_path: zdb_core.model.path.Path,
+        auth: RealtimeAuth,
+        doc: zdb_core.model.value.Value,
+        sec_ver: u64,
+    ) -> bool;
+    fn rls_can_list(
+        record_path: zdb_core.model.path.Path,
+        auth: RealtimeAuth,
+        doc: zdb_core.model.value.Value,
+        sec_ver: u64,
+    ) -> bool;
+    fn rls_sanitize_outbound_event(
+        op: RlsOp,
+        ev: zdb_core.model.mutation.ChangeEvent,
+        auth: RealtimeAuth,
+        sub_sec_ver: u64,
+        cur_sec_ver: u64,
+        exp_sec: Option<i64>,
+        now_sec: Option<i64>,
+    ) -> Option<zdb_core.model.mutation.ChangeEvent>;
+    fn rls_filter_outbound_event(
+        op: RlsOp,
+        record_path: zdb_core.model.path.Path,
+        doc: Option<zdb_core.model.value.Value>,
+        auth: RealtimeAuth,
+        sub_sec_ver: u64,
+        cur_sec_ver: u64,
+    ) -> bool;
+    fn rls_has_list_policy(target_path: zdb_core.model.path.Path) -> bool;
+    fn rls_list_constraint_allowed(target_path: zdb_core.model.path.Path, auth: RealtimeAuth) -> bool;
+    fn rls_read_policies_reference_claim(target_path: zdb_core.model.path.Path, claim_name: str) -> bool;
+}
+
+// --- Shared Pure Query / Footprint Helpers ---
+
+/// Estimates the decoded in-memory byte footprint of a `Value` (strings, bytes,
+/// references, array/object headers, and object field names).
+pub fn estimate_value_bytes(v: zdb_core.model.value.Value) -> u64 {
+    match v {
+        .Absent | .Null | .Boolean(_) => 1,
+        .Int64(_) | .Float64(_) | .Timestamp(_) => 8,
+        .String(s) => std.u64.saturating_add(16, s.len()),
+        .Bytes(b) => std.u64.saturating_add(16, b.len()),
+        .Reference(p) => std.u64.saturating_add(24, p.bytes.len()),
+        .Array(items) => {
+            let total = std.u64.saturating_add(16, std.u64.saturating_mul(items.len(), 32))
+            for item in items {
+                total = std.u64.saturating_add(total, estimate_value_bytes(item))
+            }
+            total
+        }
+        .Object(fields) => {
+            let total = std.u64.saturating_add(16, std.u64.saturating_mul(fields.len(), 56))
+            for f in fields {
+                total = std.u64.saturating_add(total, f.key.len())
+                total = std.u64.saturating_add(total, estimate_value_bytes(f.value))
+            }
+            total
+        }
+    }
+}
+
+/// Estimates the decoded in-memory byte footprint of a retained `RecordEnvelope`.
+pub fn estimate_record_bytes(rec: zdb_core.model.record.RecordEnvelope) -> u64 {
+    let t = 88u64
+    let t2 = std.u64.saturating_add(t, rec.partition_id.len())
+    let t3 = std.u64.saturating_add(t2, rec.path.bytes.len())
+    std.u64.saturating_add(t3, estimate_value_bytes(rec.payload))
+}
+
+/// Evaluates canonical ZDB filter semantics:
+/// Any filter (including `!=`) on a field whose value is `.Absent` evaluates to `false`.
+pub fn matches_all_filters(
+    doc: zdb_core.model.value.Value,
+    rec_path: zdb_core.model.path.Path,
+    filters: [zdb_core.codec.wire_codec.QueryFilter],
+) -> bool {
+    for f in filters {
+        let v: zdb_core.model.value.Value = if f.field == "__path__" {
+            .String(rec_path.bytes.clone())
+        } else {
+            zdb_core.model.schema.get_field_by_path(doc, f.field)
+        }
+
+        if f.op == .Exists {
+            match f.value {
+                .Boolean(want) => {
+                    let exists = !(v is .Absent)
+                    if exists != want {
+                        return false
+                    }
+                    continue
+                }
+                _ => return false,
+            }
+        }
+
+        if v is .Absent {
+            return false
+        }
+
+        let ok = match f.op {
+            .Eq => zdb_core.model.value.Value.compare(v, f.value) == .Equal,
+            .Ne => zdb_core.model.value.Value.compare(v, f.value) != .Equal,
+            .Lt => zdb_core.model.value.Value.compare(v, f.value) == .Less,
+            .Le => zdb_core.model.value.Value.compare(v, f.value) != .Greater,
+            .Gt => zdb_core.model.value.Value.compare(v, f.value) == .Greater,
+            .Ge => zdb_core.model.value.Value.compare(v, f.value) != .Less,
+            .In => {
+                match f.value {
+                    .Array(items) => {
+                        for cand in items {
+                            if zdb_core.model.value.Value.compare(v, cand) == .Equal {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            .ArrayContains => {
+                match v {
+                    .Array(elems) => {
+                        for elem in elems {
+                            if zdb_core.model.value.Value.compare(elem, f.value) == .Equal {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            .StartsWith => {
+                match (v, f.value) {
+                    (.String(vs), .String(fs)) => vs.starts_with(fs),
+                    _ => false,
+                }
+            }
+            .ArrayContainsAny => {
+                match (v, f.value) {
+                    (.Array(elems), .Array(cands)) => {
+                        if cands.len() == 0 {
+                            false
+                        } else {
+                            for elem in elems {
+                                let hit = for cand in cands {
+                                    if zdb_core.model.value.Value.compare(elem, cand) == .Equal {
+                                        break true
+                                    }
+                                } else {
+                                    false
+                                }
+                                if hit {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            .NotIn => {
+                match f.value {
+                    .Array(cands) => {
+                        for cand in cands {
+                            if zdb_core.model.value.Value.compare(v, cand) == .Equal {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            .Exists => false,
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Tokenizes text for fulltext matching identically to `core/partition/fulltext.zig`:
+/// `[a-zA-Z0-9_]` or UTF-8 bytes >= 0x80, ASCII lowercased, max 128 bytes per token, deduplicated.
+pub fn tokenize_fulltext(text: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = Vec.new()
+    let tok = std.bytes.Bytes.new()
+
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let c = text.byte(i)
+        let is_alnum = (c >= 'a' && c <= 'z') ||
+                       (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') ||
+                       c == '_' ||
+                       c >= 0x80u8
+        if is_alnum {
+            let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+            if tok.len() < 128 {
+                tok.push_byte(lc)
+            }
+        } else if tok.len() > 0 {
+            let s_res: Result<str, std.Malformed> = try { tok.to_str()? }
+            if s_res is .Ok(s) {
+                if !seen.contains_str(s) {
+                    seen.insert(s.clone())
+                    out.push(move s)
+                }
+            }
+            tok.clear()
+        }
+        i = i + 1
+    }
+    if tok.len() > 0 {
+        let s_res: Result<str, std.Malformed> = try { tok.to_str()? }
+        if s_res is .Ok(s) {
+            if !seen.contains_str(s) {
+                seen.insert(s.clone())
+                out.push(move s)
+            }
+        }
+    }
+    out
+}
+
+priv fn wyhash_u64_le(mut h: std.hash.WyHash, v: u64) {
+    let b: [u8; 8] = [
+        (v & 0xFFu64).to_u8(),
+        ((v >> 8) & 0xFFu64).to_u8(),
+        ((v >> 16) & 0xFFu64).to_u8(),
+        ((v >> 24) & 0xFFu64).to_u8(),
+        ((v >> 32) & 0xFFu64).to_u8(),
+        ((v >> 40) & 0xFFu64).to_u8(),
+        ((v >> 48) & 0xFFu64).to_u8(),
+        ((v >> 56) & 0xFFu64).to_u8(),
+    ]
+    h.update(b)
+}
+
+priv fn wyhash_byte(mut h: std.hash.WyHash, b: u8) {
+    let arr: [u8; 1] = [b]
+    h.update(arr)
+}
+
+pub fn hash_value_into(mut h: std.hash.WyHash, val: zdb_core.model.value.Value) {
+    wyhash_byte(mut h, val.tag().to_u8())
+    match val {
+        .Absent | .Null => {}
+        .Boolean(b) => wyhash_byte(mut h, if b { 1u8 } else { 0u8 }),
+        .Int64(i) => wyhash_u64_le(mut h, std.i64.cast_unsigned(i)),
+        .Float64(f) => wyhash_u64_le(mut h, std.f64.to_bits(f)),
+        .Timestamp(t) => wyhash_u64_le(mut h, std.i64.cast_unsigned(t)),
+        .String(s) => h.update(s),
+        .Bytes(b) => h.update(b.view_of()),
+        .Reference(p) => h.update(p.bytes),
+        .Array(arr) => {
+            for item in arr {
+                hash_value_into(mut h, item)
+            }
+        }
+        .Object(fields) => {
+            for f in fields {
+                h.update(f.key)
+                hash_value_into(mut h, f.value)
+            }
+        }
+    }
+}
+
+/// Canonical deterministic query hash matching `core/query/ast.blood` (`queryHash`).
+pub fn query_hash(ast: zdb_core.codec.wire_payloads.QueryAst) -> u64 {
+    zdb_core.query.ast.query_hash(ast)
+}
+
+// --- Deterministic In-Memory RealtimeHost (Test & Standalone Runtime Layer) ---
+
+@derive(Eq, Show)
+pub enum MemRlsRule {
+    AllowAll,
+    DenyAll,
+    RequireAuthenticated,
+    MemberOfOrg,
+    MemberAndPublicOrOwner {
+        public_field: str,
+        public_val: zdb_core.model.value.Value,
+        owner_field: str,
+    },
+    PublicOrOwner {
+        public_field: str,
+        public_val: zdb_core.model.value.Value,
+        owner_field: str,
+    },
+    OwnerField {
+        owner_field: str,
+    },
+    MemberAndFieldEquals {
+        field: str,
+        value: zdb_core.model.value.Value,
+    },
+    ClaimEqualsField {
+        claim_name: str,
+        field: str,
+    },
+    PublicOrClaimEquals {
+        public_field: str,
+        public_val: zdb_core.model.value.Value,
+        claim_name: str,
+        claim_val: zdb_core.model.value.Value,
+    },
+    PublicOrClaimEqualsField {
+        public_field: str,
+        public_val: zdb_core.model.value.Value,
+        claim_name: str,
+        field: str,
+    },
+    ClaimNotEqualsBlockedAndOwner {
+        claim_name: str,
+        blocked_val: str,
+        owner_field: str,
+    },
+    FieldEquals {
+        field: str,
+        value: zdb_core.model.value.Value,
+    },
+}
+
+@derive(Eq, Show)
+pub struct MemRlsPolicy {
+    pattern: str,
+    rule: MemRlsRule,
+    allowed_fields: Vec<str> = Vec.new(),
+    redacted_fields: Vec<str> = Vec.new(),
+    list_constraint_field: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct MemIndexSpec {
+    collection_pattern: str,
+    fields: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new(),
+    is_collection_group: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct MemFulltextIndexSpec {
+    collection_pattern: str,
+    field: str,
+}
+
+@derive(Eq, Show)
+priv struct MemPartitionRoute {
+    prefix: str,
+    partition_id: str,
+}
+
+@derive(Show)
+priv struct MemSnapshot {
+    records: Map<str, zdb_core.model.record.RecordEnvelope>,
+    revisions: Map<str, u64>,
+    gc_floors: Map<str, u64>,
+}
+
+pub struct MemBatchOp {
+    path: zdb_core.model.path.Path,
+    payload: zdb_core.model.value.Value = .Absent,
+    is_delete: bool = false,
+    mutation_id: str = "m",
+}
+
+pub struct MemRealtimeHostState {
+    default_partition: str,
+    db_epoch: u64 = 1,
+    sec_ver: u64 = 1,
+    enforce_indexes: bool = false,
+    tx_counter: u64 = 1,
+    next_snap_id: u64 = 1,
+    routes: Vec<MemPartitionRoute> = Vec.new(),
+    unmapped_prefixes: Vec<str> = Vec.new(),
+    partition_revisions: Map<str, u64> = Map.new(),
+    partition_gc_floors: Map<str, u64> = Map.new(),
+    records: Map<str, zdb_core.model.record.RecordEnvelope> = Map.new(),
+    journal: Map<str, Vec<zdb_core.model.mutation.ChangeEvent>> = Map.new(),
+    snapshots: Map<u64, MemSnapshot> = Map.new(),
+    memberships: Map<str, Map<str, str>> = Map.new(),
+    indexes: Vec<MemIndexSpec> = Vec.new(),
+    fulltext_indexes: Vec<MemFulltextIndexSpec> = Vec.new(),
+    rls_policies: Vec<MemRlsPolicy> = Vec.new(),
+    force_fail_query_error: Option<zdb_core.model.record.ErrorCode> = .None,
+    journal_scan_limit_override: Option<u64> = .None,
+}
+
+pub linear struct MemRealtimeHost {
+    priv state: std.sync.Shared<std.sync.Mutex<MemRealtimeHostState>>,
+}
+
+pub fn MemRealtimeHost.new(default_partition: str) -> MemRealtimeHost {
+    let revs: Map<str, u64> = Map.new()
+    let floors: Map<str, u64> = Map.new()
+    revs.insert(default_partition.clone(), 0)
+    floors.insert(default_partition.clone(), 0)
+    MemRealtimeHost {
+        state: std.sync.Shared.new_mutex(MemRealtimeHostState {
+            default_partition: default_partition.clone(),
+            partition_revisions: revs,
+            partition_gc_floors: floors,
+        }),
+    }
+}
+
+pub fn MemRealtimeHost.share(h: MemRealtimeHost) -> MemRealtimeHost {
+    MemRealtimeHost {
+        state: h.state.share(),
+    }
+}
+
+pub fn MemRealtimeHost.handle(h: MemRealtimeHost) -> std.sync.Shared<std.sync.Mutex<MemRealtimeHostState>> {
+    h.state.share()
+}
+
+pub fn MemRealtimeHost.close(move h: MemRealtimeHost) {
+    let MemRealtimeHost { state } = move h
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn close_mem_host_state(move state: std.sync.Shared<std.sync.Mutex<MemRealtimeHostState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn MemRealtimeHost.set_enforce_indexes(h: MemRealtimeHost, enforce: bool) {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.enforce_indexes = enforce
+    }
+}
+
+pub fn MemRealtimeHost.add_index(h: MemRealtimeHost, spec: MemIndexSpec) {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.indexes.push(spec.clone())
+    }
+}
+
+pub fn MemRealtimeHost.add_fulltext_index(h: MemRealtimeHost, collection_pattern: str, field: str) {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.fulltext_indexes.push(MemFulltextIndexSpec {
+            collection_pattern: collection_pattern.clone(),
+            field: field.clone(),
+        })
+    }
+}
+
+pub fn MemRealtimeHost.set_partition_route(h: MemRealtimeHost, prefix: str, partition_id: str) {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.routes.push(MemPartitionRoute {
+            prefix: prefix.clone(),
+            partition_id: partition_id.clone(),
+        })
+        if !st.partition_revisions.contains_str(partition_id) {
+            st.partition_revisions.insert(partition_id.clone(), 0)
+            st.partition_gc_floors.insert(partition_id.clone(), 0)
+        }
+    }
+}
+
+pub fn MemRealtimeHost.add_unmapped_prefix(h: MemRealtimeHost, prefix: str) {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.unmapped_prefixes.push(prefix.clone())
+    }
+}
+
+pub fn MemRealtimeHost.bump_epoch(h: MemRealtimeHost) -> u64 {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.db_epoch = st.db_epoch + 1
+        st.db_epoch
+    }
+}
+
+pub fn MemRealtimeHost.set_gc_floor(h: MemRealtimeHost, partition_id: str, floor: u64) {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.partition_gc_floors.insert(partition_id.clone(), floor)
+    }
+}
+
+pub fn MemRealtimeHost.set_journal_scan_limit_override(h: MemRealtimeHost, lim: Option<u64>) {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.journal_scan_limit_override = lim
+    }
+}
+
+pub fn MemRealtimeHost.set_force_fail_query_error(h: MemRealtimeHost, code: Option<zdb_core.model.record.ErrorCode>) {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.force_fail_query_error = code
+    }
+}
+
+pub fn MemRealtimeHost.grant_membership(h: MemRealtimeHost, org_id: str, uid: str, role: str) -> u64 {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        if st.memberships.index_of_str_opt(org_id) is .Some(i) {
+            st.memberships.with_value_mut(i) { mut m =>
+                m.insert(uid.clone(), role.clone())
+            }
+        } else {
+            let org_map: Map<str, str> = Map.new()
+            org_map.insert(uid.clone(), role.clone())
+            st.memberships.insert(org_id.clone(), move org_map)
+        }
+        st.sec_ver = st.sec_ver + 1
+        st.sec_ver
+    }
+}
+
+pub fn MemRealtimeHost.revoke_membership(h: MemRealtimeHost, org_id: str, uid: str) -> u64 {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        if st.memberships.index_of_str_opt(org_id) is .Some(i) {
+            st.memberships.with_value_mut(i) { mut m =>
+                let _ = m.remove(uid)
+            }
+        }
+        st.sec_ver = st.sec_ver + 1
+        st.sec_ver
+    }
+}
+
+pub fn MemRealtimeHost.bump_security_version(h: MemRealtimeHost) -> u64 {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.sec_ver = st.sec_ver + 1
+        st.sec_ver
+    }
+}
+
+pub fn MemRealtimeHost.current_security_version(h: MemRealtimeHost) -> u64 {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.sec_ver
+    }
+}
+
+pub fn MemRealtimeHost.add_rls_policy(h: MemRealtimeHost, pol: MemRlsPolicy) {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.rls_policies.push(pol.clone())
+    }
+}
+
+pub fn MemRealtimeHost.clear_rls_policies(h: MemRealtimeHost) {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.rls_policies.clear()
+    }
+}
+
+pub fn MemRealtimeHost.current_revision(h: MemRealtimeHost, partition_id: str) -> u64 {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.partition_revisions.get_view_str(partition_id) ?? 0
+    }
+}
+
+pub fn MemRealtimeHost.scan_journal_from(
+    h: MemRealtimeHost,
+    partition_id: str,
+    after_rev: u64,
+) -> Vec<zdb_core.model.mutation.ChangeEvent> {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        let out: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+        if st.journal.get_view_str(partition_id) is .Some(evs) {
+            for ev in evs {
+                if ev.revision > after_rev {
+                    out.push(ev.clone())
+                }
+            }
+        }
+        out
+    }
+}
+
+pub fn MemRealtimeHost.put(
+    h: MemRealtimeHost,
+    path: zdb_core.model.path.Path,
+    payload: zdb_core.model.value.Value,
+    mutation_id: str,
+) -> zdb_core.model.mutation.ChangeEvent {
+    let ops: Vec<MemBatchOp> = Vec.new()
+    ops.push(MemBatchOp {
+        path: path.clone(),
+        payload: payload.clone(),
+        is_delete: false,
+        mutation_id: mutation_id.clone(),
+    })
+    let evs = h.commit_batch(ops)
+    evs[0].clone()
+}
+
+pub fn MemRealtimeHost.delete(
+    h: MemRealtimeHost,
+    path: zdb_core.model.path.Path,
+    mutation_id: str,
+) -> zdb_core.model.mutation.ChangeEvent {
+    let ops: Vec<MemBatchOp> = Vec.new()
+    ops.push(MemBatchOp {
+        path: path.clone(),
+        payload: .Absent,
+        is_delete: true,
+        mutation_id: mutation_id.clone(),
+    })
+    let evs = h.commit_batch(ops)
+    evs[0].clone()
+}
+
+pub fn MemRealtimeHost.commit_batch(
+    h: MemRealtimeHost,
+    ops: Vec<MemBatchOp>,
+) -> Vec<zdb_core.model.mutation.ChangeEvent> {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        let out: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+        if ops.is_empty() {
+            return out
+        }
+        let first_part = resolve_partition_locked(st, ops[0].path) ?? st.default_partition.clone()
+        let cur_rev = st.partition_revisions.get_view_str(first_part) ?? 0
+        let new_rev = cur_rev + 1
+        st.partition_revisions.insert(first_part.clone(), new_rev)
+        let tx_id = st.tx_counter
+        st.tx_counter = st.tx_counter + 1
+
+        let ord: u32 = 0u32
+        for op in ops {
+            let eff_path = op.path.clone()
+            let eff_payload = op.payload.clone()
+            let segs = split_path_segs(op.path.bytes)
+            let is_field_subpath = segs.len() >= 3 && (segs.len() % 2 == 1) && (!op.is_delete || !(op.payload is .Object(_)))
+            let subpath_field: Option<str> = if is_field_subpath {
+                if op.path.parent() is .Some(doc_p) {
+                    eff_path = doc_p
+                    .Some(segs[segs.len() - 1].clone())
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+
+            let before_val = zdb_core.model.value.Value.Absent
+            let old_gen: u64 = 0
+            let had_old = false
+            if st.records.get_view_str(eff_path.bytes) is .Some(old_r) {
+                before_val = old_r.payload.clone()
+                old_gen = old_r.generation
+                had_old = true
+            }
+            if subpath_field is .Some(sf) {
+                let updated_fields: Vec<zdb_core.model.value.Field> = Vec.new()
+                if before_val is .Object(old_fs) {
+                    for f in old_fs {
+                        if f.key != sf {
+                            updated_fields.push(f.clone())
+                        }
+                    }
+                }
+                if !op.is_delete {
+                    updated_fields.push(zdb_core.model.value.Field {
+                        key: sf.clone(),
+                        value: op.payload.clone(),
+                    })
+                }
+                eff_payload = .Object(updated_fields)
+            }
+            let doc_deleted = op.is_delete && (subpath_field is .None)
+            let ev_op: zdb_core.model.mutation.ChangeOp = if doc_deleted {
+                .Delete
+            } else if had_old {
+                .Update
+            } else {
+                .Insert
+            }
+            let changed = compute_changed_fields(before_val, eff_payload)
+            if doc_deleted {
+                let _ = st.records.remove(eff_path.bytes)
+            } else {
+                let rec = zdb_core.model.record.RecordEnvelope {
+                    partition_id: first_part.clone(),
+                    path: eff_path.clone(),
+                    revision: new_rev,
+                    generation: old_gen + 1,
+                    deleted: false,
+                    payload: eff_payload.clone(),
+                }
+                st.records.insert(eff_path.bytes.clone(), rec)
+            }
+            let ev = zdb_core.model.mutation.ChangeEvent {
+                partition_id: first_part.clone(),
+                revision: new_rev,
+                ordinal: ord,
+                tx_id: tx_id,
+                mutation_id: op.mutation_id.clone(),
+                record_path: eff_path.clone(),
+                op: ev_op,
+                changed_fields: changed,
+                before_indexed_fields: before_val,
+                after_or_delta: if doc_deleted { zdb_core.model.value.Value.Absent } else { eff_payload.clone() },
+            }
+            out.push(ev)
+            ord = ord + 1u32
+        }
+        if st.journal.index_of_str_opt(first_part) is .Some(ji) {
+            st.journal.with_value_mut(ji) { mut jv =>
+                for ev in out {
+                    jv.push(ev.clone())
+                }
+            }
+        } else {
+            let jv: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+            for ev in out {
+                jv.push(ev.clone())
+            }
+            st.journal.insert(first_part, move jv)
+        }
+        out
+    }
+}
+
+priv fn compute_changed_fields(
+    before: zdb_core.model.value.Value,
+    after: zdb_core.model.value.Value,
+) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = Vec.new()
+    if before is .Object(bfields) {
+        for f in bfields {
+            let av = match after {
+                .Object(_) => after.get_field(f.key),
+                _ => zdb_core.model.value.Value.Absent,
+            }
+            if zdb_core.model.value.Value.compare(f.value, av) != .Equal {
+                if !seen.contains_str(f.key) {
+                    seen.insert(f.key.clone())
+                    out.push(f.key.clone())
+                }
+            }
+        }
+    }
+    if after is .Object(afields) {
+        for f in afields {
+            let bv = match before {
+                .Object(_) => before.get_field(f.key),
+                _ => zdb_core.model.value.Value.Absent,
+            }
+            if zdb_core.model.value.Value.compare(bv, f.value) != .Equal {
+                if !seen.contains_str(f.key) {
+                    seen.insert(f.key.clone())
+                    out.push(f.key.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn path_has_str_prefix(p: str, prefix: str) -> bool {
+    if prefix == "/" {
+        return true
+    }
+    if p.len() < prefix.len() || !p.starts_with(prefix) {
+        return false
+    }
+    p.len() == prefix.len() || p.byte(prefix.len()) == '/'
+}
+
+priv fn resolve_partition_locked(
+    st: MemRealtimeHostState,
+    target_path: zdb_core.model.path.Path,
+) -> Option<str> {
+    for up in st.unmapped_prefixes {
+        if path_has_str_prefix(target_path.bytes, up) {
+            return .None
+        }
+    }
+    let best_len: u64 = 0
+    let best_part: Option<str> = .None
+    for rt in st.routes {
+        if path_has_str_prefix(target_path.bytes, rt.prefix) && rt.prefix.len() >= best_len {
+            best_len = rt.prefix.len()
+            best_part = .Some(rt.partition_id.clone())
+        }
+    }
+    match best_part {
+        .Some(p) => .Some(p),
+        .None => .Some(st.default_partition.clone()),
+    }
+}
+
+priv fn split_path_segs(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if s.len() == 0 || s == "/" {
+        return out
+    }
+    let start: u64 = if s.byte(0) == '/' { 1 } else { 0 }
+    let i = start
+    while i <= s.len() {
+        if i == s.len() || s.byte(i) == '/' {
+            if i > start {
+                out.push(s[start..i].clone())
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn pattern_matches_path(pattern: str, target: str, allow_collection_prefix: bool) -> (bool, Map<str, str>) {
+    let vars: Map<str, str> = Map.new()
+    if pattern.len() == 0 || pattern == "*" {
+        return (true, vars)
+    }
+    let psegs = split_path_segs(pattern)
+    let tsegs = split_path_segs(target)
+    if psegs.len() == tsegs.len() {
+        let i: u64 = 0
+        while i < psegs.len() {
+            let ps = psegs[i]
+            let ts = tsegs[i]
+            if ps.len() > 0 && ps.byte(0) == '$' {
+                vars.insert(ps[1..ps.len()].clone(), ts.clone())
+            } else if ps != ts {
+                return (false, Map.new())
+            }
+            i = i + 1
+        }
+        return (true, vars)
+    }
+    if allow_collection_prefix && psegs.len() == tsegs.len() + 1 {
+        let last_p = psegs[psegs.len() - 1]
+        if last_p.len() > 0 && last_p.byte(0) == '$' {
+            let i: u64 = 0
+            while i < tsegs.len() {
+                let ps = psegs[i]
+                let ts = tsegs[i]
+                if ps.len() > 0 && ps.byte(0) == '$' {
+                    vars.insert(ps[1..ps.len()].clone(), ts.clone())
+                } else if ps != ts {
+                    return (false, Map.new())
+                }
+                i = i + 1
+            }
+            return (true, vars)
+        }
+    }
+    (false, Map.new())
+}
+
+priv fn find_rls_policy(
+    st: MemRealtimeHostState,
+    path: zdb_core.model.path.Path,
+    allow_collection_prefix: bool,
+) -> Option<(MemRlsPolicy, Map<str, str>)> {
+    for pol in st.rls_policies {
+        let (ok, vars) = pattern_matches_path(pol.pattern, path.bytes, allow_collection_prefix)
+        if ok {
+            return .Some((pol.clone(), vars))
+        }
+    }
+    .None
+}
+
+priv fn eval_rls_rule_with_vars(
+    st: MemRealtimeHostState,
+    rule: MemRlsRule,
+    vars: Map<str, str>,
+    path: zdb_core.model.path.Path,
+    auth: RealtimeAuth,
+    doc: Option<zdb_core.model.value.Value>,
+) -> bool {
+    if auth.is_admin_claims() {
+        return true
+    }
+    match rule {
+        .AllowAll => true,
+        .DenyAll => false,
+        .RequireAuthenticated => auth.authenticated,
+        .MemberOfOrg => {
+            if !auth.authenticated {
+                return false
+            }
+            let org_id = vars.get_view_str("orgId") ?? st.default_partition
+            match st.memberships.get_view_str(org_id) {
+                .Some(m) => m.contains_str(auth.uid),
+                .None => false,
+            }
+        }
+        .MemberAndPublicOrOwner { public_field, public_val, owner_field } => {
+            if !auth.authenticated {
+                return false
+            }
+            let org_id = vars.get_view_str("orgId") ?? st.default_partition
+            let is_mem = match st.memberships.get_view_str(org_id) {
+                .Some(m) => m.contains_str(auth.uid),
+                .None => false,
+            }
+            if !is_mem {
+                return false
+            }
+            match doc {
+                .Some(d) => {
+                    if d is .Absent {
+                        return true
+                    }
+                    let pv = zdb_core.model.schema.get_field_by_path(d, public_field)
+                    let ov = zdb_core.model.schema.get_field_by_path(d, owner_field)
+                    let is_pub = zdb_core.model.value.Value.compare(pv, public_val) == .Equal
+                    let is_own = (ov is .String(s)) && s == auth.uid
+                    is_pub || is_own
+                }
+                .None => true,
+            }
+        }
+        .PublicOrOwner { public_field, public_val, owner_field } => {
+            match doc {
+                .Some(d) => {
+                    if d is .Absent {
+                        return auth.authenticated
+                    }
+                    let pv = zdb_core.model.schema.get_field_by_path(d, public_field)
+                    let ov = zdb_core.model.schema.get_field_by_path(d, owner_field)
+                    let is_pub = zdb_core.model.value.Value.compare(pv, public_val) == .Equal
+                    let is_own = auth.authenticated && (ov is .String(s)) && s == auth.uid
+                    is_pub || is_own
+                }
+                .None => auth.authenticated,
+            }
+        }
+        .OwnerField { owner_field } => {
+            if !auth.authenticated {
+                return false
+            }
+            match doc {
+                .Some(d) => {
+                    if d is .Absent {
+                        return true
+                    }
+                    let ov = zdb_core.model.schema.get_field_by_path(d, owner_field)
+                    (ov is .String(s)) && s == auth.uid
+                }
+                .None => true,
+            }
+        }
+        .MemberAndFieldEquals { field, value } => {
+            if !auth.authenticated {
+                return false
+            }
+            let org_id = vars.get_view_str("orgId") ?? st.default_partition
+            let is_mem = match st.memberships.get_view_str(org_id) {
+                .Some(m) => m.contains_str(auth.uid),
+                .None => false,
+            }
+            if !is_mem {
+                return false
+            }
+            match doc {
+                .Some(d) => {
+                    if d is .Absent {
+                        return true
+                    }
+                    let fv = zdb_core.model.schema.get_field_by_path(d, field)
+                    zdb_core.model.value.Value.compare(fv, value) == .Equal
+                }
+                .None => true,
+            }
+        }
+        .ClaimEqualsField { claim_name, field } => {
+            if !auth.authenticated {
+                return false
+            }
+            let cv = if auth.claims is .Object(_) { auth.claims.get_field(claim_name) } else { zdb_core.model.value.Value.Absent }
+            if cv is .Absent {
+                return false
+            }
+            match doc {
+                .Some(d) => {
+                    if d is .Absent {
+                        return true
+                    }
+                    let fv = zdb_core.model.schema.get_field_by_path(d, field)
+                    zdb_core.model.value.Value.compare(fv, cv) == .Equal
+                }
+                .None => true,
+            }
+        }
+        .ClaimNotEqualsBlockedAndOwner { claim_name, blocked_val, owner_field } => {
+            if !auth.authenticated {
+                return false
+            }
+            let cv = if auth.claims is .Object(_) { auth.claims.get_field(claim_name) } else { zdb_core.model.value.Value.Absent }
+            if cv is .String(cs) && cs == blocked_val {
+                return false
+            }
+            match doc {
+                .Some(d) => {
+                    if d is .Absent {
+                        return true
+                    }
+                    let ov = zdb_core.model.schema.get_field_by_path(d, owner_field)
+                    (ov is .String(s)) && s == auth.uid
+                }
+                .None => true,
+            }
+        }
+        .FieldEquals { field, value } => {
+            let _ = path
+            match doc {
+                .Some(d) => {
+                    if d is .Absent {
+                        return true
+                    }
+                    let fv = zdb_core.model.schema.get_field_by_path(d, field)
+                    zdb_core.model.value.Value.compare(fv, value) == .Equal
+                }
+                .None => true,
+            }
+        }
+        .PublicOrClaimEquals { public_field, public_val, claim_name, claim_val } => {
+            let cv = if auth.authenticated && (auth.claims is .Object(_)) {
+                auth.claims.get_field(claim_name)
+            } else {
+                zdb_core.model.value.Value.Absent
+            }
+            let claim_ok = !(cv is .Absent) && zdb_core.model.value.Value.compare(cv, claim_val) == .Equal
+            if claim_ok {
+                return true
+            }
+            match doc {
+                .Some(d) => {
+                    if d is .Absent {
+                        return true
+                    }
+                    let pv = zdb_core.model.schema.get_field_by_path(d, public_field)
+                    zdb_core.model.value.Value.compare(pv, public_val) == .Equal
+                }
+                .None => false,
+            }
+        }
+        .PublicOrClaimEqualsField { public_field, public_val, claim_name, field } => {
+            match doc {
+                .Some(d) => {
+                    if d is .Absent {
+                        return auth.authenticated
+                    }
+                    let pv = zdb_core.model.schema.get_field_by_path(d, public_field)
+                    if zdb_core.model.value.Value.compare(pv, public_val) == .Equal {
+                        return true
+                    }
+                    if !auth.authenticated {
+                        return false
+                    }
+                    let cv = if auth.claims is .Object(_) {
+                        auth.claims.get_field(claim_name)
+                    } else {
+                        zdb_core.model.value.Value.Absent
+                    }
+                    if cv is .Absent {
+                        return false
+                    }
+                    let fv = zdb_core.model.schema.get_field_by_path(d, field)
+                    zdb_core.model.value.Value.compare(fv, cv) == .Equal
+                }
+                .None => auth.authenticated,
+            }
+        }
+    }
+}
+
+priv fn sanitize_value_fields(
+    v: zdb_core.model.value.Value,
+    pol: MemRlsPolicy,
+    is_admin: bool,
+) -> zdb_core.model.value.Value {
+    if is_admin {
+        return v.clone()
+    }
+    let fields = match v {
+        .Object(fs) => fs,
+        _ => return v.clone(),
+    }
+    if pol.allowed_fields.is_empty() && pol.redacted_fields.is_empty() {
+        return v.clone()
+    }
+    let out: Vec<zdb_core.model.value.Field> = Vec.new()
+    for f in fields {
+        let keep = true
+        if !pol.allowed_fields.is_empty() {
+            keep = for af in pol.allowed_fields {
+                if af == f.key {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+        if keep && !pol.redacted_fields.is_empty() {
+            let redacted = for rf in pol.redacted_fields {
+                if rf == f.key {
+                    break true
+                }
+            } else {
+                false
+            }
+            if redacted {
+                keep = false
+            }
+        }
+        if keep {
+            out.push(f.clone())
+        }
+    }
+    .Object(out)
+}
+
+priv fn rls_can_eval_locked(
+    st: MemRealtimeHostState,
+    record_path: zdb_core.model.path.Path,
+    auth: RealtimeAuth,
+    doc: Option<zdb_core.model.value.Value>,
+) -> bool {
+    match find_rls_policy(st, record_path, false) {
+        .Some((pol, vars)) => eval_rls_rule_with_vars(st, pol.rule, vars, record_path, auth, doc),
+        .None => true,
+    }
+}
+
+priv fn matches_mem_index(
+    st: MemRealtimeHostState,
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+) -> (bool, Vec<zdb_core.codec.wire_codec.QueryOrderBy>) {
+    if ast.fulltext is .Some(ft) {
+        for fi in st.fulltext_indexes {
+            let (ok, _) = pattern_matches_path(fi.collection_pattern, ast.collection_path.bytes, true)
+            if ok {
+                if ft.field is .Some(fld) {
+                    if fld == fi.field {
+                        return (true, Vec.new())
+                    }
+                } else {
+                    return (true, Vec.new())
+                }
+            }
+        }
+        return (!st.enforce_indexes, Vec.new())
+    }
+
+    let is_cg = ast.collection_group is .Some(_)
+    let need_index = is_cg || !ast.filters.is_empty() || !ast.order_by.is_empty() || !ast.or_groups.is_empty() || (ast.filter_tree is .Some(_))
+    if !need_index {
+        return (true, ast.order_by.clone())
+    }
+
+    for idx in st.indexes {
+        let coll_ok = if is_cg {
+            if !idx.is_collection_group {
+                false
+            } else {
+                idx.collection_pattern == ast.collection_path.basename() || idx.collection_pattern == ast.collection_path.bytes
+            }
+        } else {
+            let (m, _) = pattern_matches_path(idx.collection_pattern, ast.collection_path.bytes, true)
+            m
+        }
+        if !coll_ok {
+            continue
+        }
+        // Check order_by suffix compatibility or field coverage
+        let ob_covered = for ob in ast.order_by {
+            let has_ob = for inf in idx.fields {
+                if inf.field == ob.field && inf.direction == ob.direction {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_ob {
+                break false
+            }
+        } else {
+            true
+        }
+        let flt_covered = if ob_covered && !ast.filters.is_empty() {
+            for flt in ast.filters {
+                let has_f = for inf in idx.fields {
+                    if inf.field == flt.field {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !has_f {
+                    break false
+                }
+            } else {
+                true
+            }
+        } else {
+            ob_covered
+        }
+        if flt_covered {
+            return (true, ast.order_by.clone())
+        }
+    }
+
+    if !st.enforce_indexes {
+        return (true, ast.order_by.clone())
+    }
+    (false, ast.order_by.clone())
+}
+
+priv fn eval_mem_filter_tree(
+    node: zdb_core.codec.wire_payloads.FilterNode,
+    doc: zdb_core.model.value.Value,
+    rec_path: zdb_core.model.path.Path,
+) -> bool {
+    match node {
+        .Predicate(f) => {
+            let arr = [f.clone()]
+            matches_all_filters(doc, rec_path, arr)
+        }
+        .AndNodes(children) => {
+            for ch in children {
+                if !eval_mem_filter_tree(ch, doc, rec_path) {
+                    break false
+                }
+            } else {
+                true
+            }
+        }
+        .OrNodes(children) => {
+            if children.is_empty() {
+                return true
+            }
+            for ch in children {
+                if eval_mem_filter_tree(ch, doc, rec_path) {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn collect_tokens_mem(v: zdb_core.model.value.Value, mut set: Set<str>) {
+    match v {
+        .String(s) => {
+            let toks = tokenize_fulltext(s)
+            for t in move toks {
+                if !set.contains_str(t) {
+                    set.insert(move t)
+                }
+            }
+        }
+        .Array(items) => {
+            for item in items {
+                collect_tokens_mem(item, mut set)
+            }
+        }
+        .Object(fields) => {
+            for f in fields {
+                collect_tokens_mem(f.value, mut set)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn matches_mem_fulltext(
+    doc: zdb_core.model.value.Value,
+    ft: zdb_core.codec.wire_payloads.FulltextQuery,
+) -> bool {
+    let q_toks = tokenize_fulltext(ft.text)
+    if q_toks.is_empty() {
+        return false
+    }
+    let tv: zdb_core.model.value.Value = match ft.field {
+        .Some(fld) => if fld.len() == 0 { doc } else { zdb_core.model.schema.get_field_by_path(doc, fld) },
+        .None => doc,
+    }
+    if tv is .Absent {
+        return false
+    }
+    let dset: Set<str> = Set.new()
+    collect_tokens_mem(tv, mut dset)
+    match ft.match_mode {
+        .AllTerms => {
+            for qt in q_toks {
+                if !dset.contains_str(qt) {
+                    break false
+                }
+            } else {
+                true
+            }
+        }
+        .AnyTerm => {
+            for qt in q_toks {
+                if dset.contains_str(qt) {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn matches_mem_ast(
+    rec: zdb_core.model.record.RecordEnvelope,
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+) -> bool {
+    if rec.deleted {
+        return false
+    }
+    if ast.collection_group is .Some(cg) {
+        let want_col = cg.collection_id
+        match rec.path.parent() {
+            .Some(par) => {
+                if par.basename() != want_col {
+                    return false
+                }
+            }
+            .None => return false,
+        }
+    } else if !rec.path.is_direct_child_of(ast.collection_path) {
+        return false
+    }
+
+    if !matches_all_filters(rec.payload, rec.path, ast.filters.view_of()) {
+        return false
+    }
+    if !ast.or_groups.is_empty() {
+        let any_ok = for grp in ast.or_groups {
+            if matches_all_filters(rec.payload, rec.path, grp.view_of()) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !any_ok {
+            return false
+        }
+    }
+    if ast.filter_tree is .Some(ftree) {
+        if !eval_mem_filter_tree(ftree, rec.payload, rec.path) {
+            return false
+        }
+    }
+    if ast.fulltext is .Some(ft) {
+        if !matches_mem_fulltext(rec.payload, ft) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmp_mem_recs(
+    a: zdb_core.model.record.RecordEnvelope,
+    b: zdb_core.model.record.RecordEnvelope,
+    order_by: [zdb_core.codec.wire_codec.QueryOrderBy],
+) -> Ordering {
+    for ob in order_by {
+        let av = zdb_core.model.schema.get_field_by_path(a.payload, ob.field)
+        let bv = zdb_core.model.schema.get_field_by_path(b.payload, ob.field)
+        let c = zdb_core.model.value.Value.compare(av, bv)
+        if c != .Equal {
+            return match ob.direction {
+                .Asc => c,
+                .Desc => match c {
+                    Ordering.Less => Ordering.Greater,
+                    Ordering.Greater => Ordering.Less,
+                    Ordering.Equal => Ordering.Equal,
+                },
+            }
+        }
+    }
+    zdb_core.model.path.Path.order(a.path, b.path)
+}
+
+priv fn after_page_cursor(
+    rec: zdb_core.model.record.RecordEnvelope,
+    eff_ob: [zdb_core.codec.wire_codec.QueryOrderBy],
+    pc: zdb_core.codec.wire_codec.PageCursor,
+) -> bool {
+    let i: u64 = 0
+    while i < eff_ob.len() && i < pc.last_sort_tuple.len() {
+        let ob = eff_ob[i]
+        let rv = zdb_core.model.schema.get_field_by_path(rec.payload, ob.field)
+        let cv = pc.last_sort_tuple[i]
+        let c = zdb_core.model.value.Value.compare(rv, cv)
+        if c != .Equal {
+            let ord = match ob.direction {
+                .Asc => c,
+                .Desc => match c {
+                    Ordering.Less => Ordering.Greater,
+                    Ordering.Greater => Ordering.Less,
+                    Ordering.Equal => Ordering.Equal,
+                },
+            }
+            return ord == .Greater
+        }
+        i = i + 1
+    }
+    zdb_core.model.path.Path.order(rec.path, pc.last_path) == .Greater
+}
+
+priv fn sort_mem_recs(
+    mut recs: Vec<zdb_core.model.record.RecordEnvelope>,
+    order_by: [zdb_core.codec.wire_codec.QueryOrderBy],
+) {
+    let n = recs.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = recs[i].clone()
+        let j = i
+        while j > 0 && cmp_mem_recs(recs[j - 1], cur, order_by) == .Greater {
+            recs[j] = recs[j - 1].clone()
+            j = j - 1
+        }
+        recs[j] = move cur
+        i = i + 1
+    }
+}
+
+priv fn project_record_fields(
+    rec: zdb_core.model.record.RecordEnvelope,
+    projection: [str],
+    pol_opt: Option<MemRlsPolicy>,
+    is_admin: bool,
+) -> zdb_core.model.record.RecordEnvelope {
+    let out_payload = rec.payload.clone()
+    if !projection.is_empty() {
+        if out_payload is .Object(fields) {
+            let pfields: Vec<zdb_core.model.value.Field> = Vec.new()
+            for f in fields {
+                let keep = for pk in projection {
+                    if pk == f.key {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if keep {
+                    pfields.push(f.clone())
+                }
+            }
+            out_payload = .Object(pfields)
+        }
+    }
+    if pol_opt is .Some(pol) {
+        out_payload = sanitize_value_fields(out_payload, pol, is_admin)
+    }
+    zdb_core.model.record.RecordEnvelope {
+        payload: out_payload,
+        ..rec.clone()
+    }
+}
+
+pub layer MemRealtimeHostLayer(
+    move state: std.sync.Shared<std.sync.Mutex<MemRealtimeHostState>>,
+): RealtimeHost {
+    defer close_mem_host_state(move state)
+
+    fn resolve_collection_partition(target_path: zdb_core.model.path.Path) -> str fails { RealtimeHostError } {
+        let part_opt = std.sync.Shared.with_mutex(state) { mut st =>
+            resolve_partition_locked(st, target_path)
+        }
+        match part_opt {
+            .Some(p) => p,
+            .None => fail RealtimeHostError.PartitionNotFound,
+        }
+    }
+
+    fn database_epoch() -> u64 {
+        std.sync.Shared.with_mutex(state) { mut st => st.db_epoch }
+    }
+
+    fn current_security_version() -> u64 {
+        std.sync.Shared.with_mutex(state) { mut st => st.sec_ver }
+    }
+
+    fn current_revision(partition_id: str) -> u64 fails { RealtimeHostError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.partition_revisions.get_view_str(partition_id) ?? 0
+        }
+    }
+
+    fn gc_floor_revision(partition_id: str) -> u64 fails { RealtimeHostError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.partition_gc_floors.get_view_str(partition_id) ?? 0
+        }
+    }
+
+    fn open_snapshot() -> u64 fails { RealtimeHostError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let sid = st.next_snap_id
+            st.next_snap_id = st.next_snap_id + 1
+            let snap_recs: Map<str, zdb_core.model.record.RecordEnvelope> = Map.new()
+            st.records.for_each { k, v =>
+                snap_recs.insert(k.clone(), v.clone())
+            }
+            let snap_revs: Map<str, u64> = Map.new()
+            st.partition_revisions.for_each { k, v =>
+                snap_revs.insert(k.clone(), v)
+            }
+            let snap_floors: Map<str, u64> = Map.new()
+            st.partition_gc_floors.for_each { k, v =>
+                snap_floors.insert(k.clone(), v)
+            }
+            st.snapshots.insert(sid, MemSnapshot {
+                records: snap_recs,
+                revisions: snap_revs,
+                gc_floors: snap_floors,
+            })
+            sid
+        }
+    }
+
+    fn release_snapshot(snap_id: u64) {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let _ = st.snapshots.remove(snap_id)
+        }
+    }
+
+    fn current_revision_at(partition_id: str, snap_id: u64) -> u64 fails { RealtimeHostError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            match st.snapshots.get_view(snap_id) {
+                .Some(sn) => sn.revisions.get_view_str(partition_id) ?? 0,
+                .None => st.partition_revisions.get_view_str(partition_id) ?? 0,
+            }
+        }
+    }
+
+    fn gc_floor_revision_at(partition_id: str, snap_id: u64) -> u64 fails { RealtimeHostError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            match st.snapshots.get_view(snap_id) {
+                .Some(sn) => sn.gc_floors.get_view_str(partition_id) ?? 0,
+                .None => st.partition_gc_floors.get_view_str(partition_id) ?? 0,
+            }
+        }
+    }
+
+    fn get_record_direct(
+        partition_id: str,
+        path: zdb_core.model.path.Path,
+        snap_id: Option<u64>,
+    ) -> Option<zdb_core.model.record.RecordEnvelope> fails { RealtimeHostError } {
+        let _ = partition_id
+        std.sync.Shared.with_mutex(state) { mut st =>
+            match snap_id {
+                .Some(sid) => match st.snapshots.get_view(sid) {
+                    .Some(sn) => match sn.records.get_view_str(path.bytes) {
+                        .Some(r) => .Some(r.to_owned()),
+                        .None => .None,
+                    },
+                    .None => match st.records.get_view_str(path.bytes) {
+                        .Some(r) => .Some(r.to_owned()),
+                        .None => .None,
+                    },
+                },
+                .None => match st.records.get_view_str(path.bytes) {
+                    .Some(r) => .Some(r.to_owned()),
+                    .None => .None,
+                },
+            }
+        }
+    }
+
+    fn scan_records_prefix(
+        partition_id: str,
+        prefix: zdb_core.model.path.Path,
+        snap_id: Option<u64>,
+        max_keys: u64,
+    ) -> Vec<SnapshotRecord> fails { RealtimeHostError } {
+        let _ = partition_id
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let recs: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new()
+            match snap_id {
+                .Some(sid) => match st.snapshots.get_view(sid) {
+                    .Some(sn) => {
+                        sn.records.for_each { _, r =>
+                            if r.path.has_prefix(prefix) {
+                                recs.push(r.clone())
+                            }
+                        }
+                    }
+                    .None => {}
+                },
+                .None => {
+                    st.records.for_each { _, r =>
+                        if r.path.has_prefix(prefix) {
+                            recs.push(r.clone())
+                        }
+                    }
+                }
+            }
+            sort_mem_recs(mut recs, [])
+            let out: Vec<SnapshotRecord> = Vec.new()
+            for r in move recs {
+                if out.len() >= max_keys {
+                    break
+                }
+                let eb = estimate_record_bytes(r)
+                out.push(SnapshotRecord {
+                    record: r,
+                    encoded_bytes: eb,
+                })
+            }
+            out
+        }
+    }
+
+    fn scan_change_journal_bounded(
+        partition_id: str,
+        after_revision: u64,
+        after_ordinal: Option<u32>,
+        max_events: u64,
+        max_bytes: u64,
+        max_scanned_keys: u64,
+    ) -> ScanEventsOutcome fails { RealtimeHostError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let floor = st.partition_gc_floors.get_view_str(partition_id) ?? 0
+            if after_revision < floor {
+                return .CursorExpired
+            }
+            let ev_lim = match st.journal_scan_limit_override {
+                .Some(ov) => std.num.min(max_events, ov),
+                .None => max_events,
+            }
+            let out: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+            let bytes_used: u64 = 0
+            let scanned: u64 = 0
+            let truncated = false
+            if st.journal.get_view_str(partition_id) is .Some(jevs) {
+                for ev in jevs {
+                    let after = if ev.revision > after_revision {
+                        true
+                    } else if ev.revision < after_revision {
+                        false
+                    } else {
+                        match after_ordinal {
+                            .Some(ao) => ev.ordinal > ao,
+                            .None => false,
+                        }
+                    }
+                    if !after {
+                        continue
+                    }
+                    scanned = scanned + 1
+                    if scanned > max_scanned_keys {
+                        truncated = true
+                        break
+                    }
+                    let ev_b = std.u64.saturating_add(64, std.u64.saturating_add(estimate_value_bytes(ev.after_or_delta), ev.record_path.bytes.len()))
+                    if out.len() >= ev_lim || (!out.is_empty() && std.u64.saturating_add(bytes_used, ev_b) > max_bytes) {
+                        truncated = true
+                        break
+                    }
+                    bytes_used = std.u64.saturating_add(bytes_used, ev_b)
+                    out.push(ev.clone())
+                }
+            }
+            .Ok {
+                events: out,
+                truncated: truncated,
+            }
+        }
+    }
+
+    fn execute_query(
+        partition_id: str,
+        ast: zdb_core.codec.wire_payloads.QueryAst,
+        page_cursor: Option<zdb_core.codec.wire_codec.PageCursor>,
+        auth: Option<RealtimeAuth>,
+        budget: RealtimeBudget,
+        limit_override: Option<u32>,
+    ) -> RealtimeQueryOutcome fails { RealtimeHostError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            if st.force_fail_query_error is .Some(fc) {
+                return .Err(RealtimeQueryFailure {
+                    code: fc,
+                    message: "forced query failure",
+                })
+            }
+            if page_cursor is .Some(pc) {
+                if pc.database_epoch != st.db_epoch ||
+                    pc.security_version != st.sec_ver ||
+                    pc.query_hash != query_hash(ast)
+                {
+                    return .Err(RealtimeQueryFailure {
+                        code: .CursorExpired,
+                        message: "page cursor mismatch",
+                    })
+                }
+            }
+            let (idx_ok, eff_ob) = matches_mem_index(st, ast)
+            if !idx_ok {
+                return .Err(RealtimeQueryFailure {
+                    code: .IndexRequired,
+                    message: "missing index for query",
+                })
+            }
+            let snap_rev = st.partition_revisions.get_view_str(partition_id) ?? 0
+            if auth is .Some(a) {
+                if find_rls_policy(st, ast.collection_path, true) is .Some((pol, vars)) {
+                    if !eval_rls_rule_with_vars(st, pol.rule, vars, ast.collection_path, a, .None) {
+                        let cursor_fields = eff_ob.clone()
+                        return .Ok(RealtimeQueryResult {
+                            items: Vec.new(),
+                            count: 0,
+                            snapshot_revision: snap_rev,
+                            plan_kind: .ShortCircuitDenied,
+                            eff_order_by: eff_ob,
+                            cursor_sort_fields: cursor_fields,
+                            needs_in_memory_sort: false,
+                        })
+                    }
+                }
+            }
+            let matched: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new()
+            let rls_filtered: u64 = 0
+            let scanned: u64 = 0
+            let err_out: Option<RealtimeQueryFailure> = .None
+            st.records.for_each { _, rec =>
+                if err_out is .None {
+                    if scanned >= budget.max_total_scan_records {
+                        err_out = .Some(RealtimeQueryFailure {
+                            code: .QueryTooExpensive,
+                            message: "scan budget exceeded",
+                        })
+                    } else {
+                        scanned = scanned + 1
+                        if matches_mem_ast(rec, ast) {
+                            let allow_rec = match auth {
+                                .Some(a) => rls_can_eval_locked(st, rec.path, a, .Some(rec.payload.clone())),
+                                .None => true,
+                            }
+                            if allow_rec {
+                                matched.push(rec.clone())
+                            } else {
+                                rls_filtered = rls_filtered + 1
+                                if rls_filtered > budget.max_rls_filtered_per_branch {
+                                    err_out = .Some(RealtimeQueryFailure {
+                                        code: .QueryTooExpensive,
+                                        message: "RLS filter budget exceeded",
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if err_out is .Some(ef) {
+                return .Err(ef)
+            }
+            sort_mem_recs(mut matched, eff_ob.view_of())
+
+            let lim_u64 = match limit_override {
+                .Some(lo) => lo.to_u64(),
+                .None => (ast.limit ?? budget.max_results.to_u32()).to_u64(),
+            }
+            let max_out = std.num.min(lim_u64, budget.max_results)
+            let is_admin = match auth {
+                .Some(a) => a.is_admin_claims(),
+                .None => false,
+            }
+            let out_items: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new()
+            for r in matched {
+                if page_cursor is .Some(pc) {
+                    if !after_page_cursor(r, eff_ob.view_of(), pc) {
+                        continue
+                    }
+                }
+                if out_items.len() >= max_out {
+                    break
+                }
+                let pol_opt: Option<MemRlsPolicy> = match find_rls_policy(st, r.path, false) {
+                    .Some((pol, _)) => .Some(pol),
+                    .None => .None,
+                }
+                out_items.push(project_record_fields(r, ast.projection.view_of(), pol_opt, is_admin))
+            }
+            let cnt = out_items.len()
+            let cursor_fields = eff_ob.clone()
+            .Ok(RealtimeQueryResult {
+                items: out_items,
+                count: cnt,
+                snapshot_revision: snap_rev,
+                plan_kind: if ast.collection_group is .Some(_) { .CollectionGroupScan } else if ast.fulltext is .Some(_) { .FulltextIndexScan } else if !ast.filters.is_empty() || !ast.order_by.is_empty() { .IndexScan } else { .DirectPrefixScan },
+                eff_order_by: eff_ob,
+                cursor_sort_fields: cursor_fields,
+                needs_in_memory_sort: false,
+            })
+        }
+    }
+
+    fn rls_can_get(
+        record_path: zdb_core.model.path.Path,
+        auth: RealtimeAuth,
+        doc: zdb_core.model.value.Value,
+        sec_ver: u64,
+    ) -> bool {
+        let _ = sec_ver
+        std.sync.Shared.with_mutex(state) { mut st =>
+            rls_can_eval_locked(st, record_path, auth, .Some(doc.clone()))
+        }
+    }
+
+    fn rls_can_list(
+        record_path: zdb_core.model.path.Path,
+        auth: RealtimeAuth,
+        doc: zdb_core.model.value.Value,
+        sec_ver: u64,
+    ) -> bool {
+        let _ = sec_ver
+        std.sync.Shared.with_mutex(state) { mut st =>
+            rls_can_eval_locked(st, record_path, auth, .Some(doc.clone()))
+        }
+    }
+
+    fn rls_sanitize_outbound_event(
+        op: RlsOp,
+        ev: zdb_core.model.mutation.ChangeEvent,
+        auth: RealtimeAuth,
+        sub_sec_ver: u64,
+        cur_sec_ver: u64,
+        exp_sec: Option<i64>,
+        now_sec: Option<i64>,
+    ) -> Option<zdb_core.model.mutation.ChangeEvent> {
+        let _ = op
+        let _ = sub_sec_ver
+        let _ = cur_sec_ver
+        if exp_sec is .Some(e) {
+            if now_sec is .Some(n) {
+                if n >= e {
+                    return .None
+                }
+            }
+        }
+        std.sync.Shared.with_mutex(state) { mut st =>
+            if ev.op == .ViewExit || ev.op == .ViewInvalidate {
+                return .Some(zdb_core.model.mutation.ChangeEvent {
+                    before_indexed_fields: zdb_core.model.value.Value.Absent,
+                    after_or_delta: zdb_core.model.value.Value.Absent,
+                    ..ev.clone()
+                })
+            }
+            let doc_to_check: zdb_core.model.value.Value = if ev.op == .Delete {
+                ev.before_indexed_fields.clone()
+            } else {
+                ev.after_or_delta.clone()
+            }
+            if !rls_can_eval_locked(st, ev.record_path, auth, .Some(doc_to_check)) {
+                return .None
+            }
+            let is_admin = auth.is_admin_claims()
+            match find_rls_policy(st, ev.record_path, false) {
+                .Some((pol, _)) => .Some(zdb_core.model.mutation.ChangeEvent {
+                    before_indexed_fields: sanitize_value_fields(ev.before_indexed_fields, pol, is_admin),
+                    after_or_delta: sanitize_value_fields(ev.after_or_delta, pol, is_admin),
+                    ..ev.clone()
+                }),
+                .None => .Some(ev.clone()),
+            }
+        }
+    }
+
+    fn rls_filter_outbound_event(
+        op: RlsOp,
+        record_path: zdb_core.model.path.Path,
+        doc: Option<zdb_core.model.value.Value>,
+        auth: RealtimeAuth,
+        sub_sec_ver: u64,
+        cur_sec_ver: u64,
+    ) -> bool {
+        let _ = op
+        let _ = sub_sec_ver
+        let _ = cur_sec_ver
+        std.sync.Shared.with_mutex(state) { mut st =>
+            rls_can_eval_locked(st, record_path, auth, doc.clone())
+        }
+    }
+
+    fn rls_has_list_policy(target_path: zdb_core.model.path.Path) -> bool {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            match find_rls_policy(st, target_path, true) {
+                .Some((pol, _)) => match pol.rule {
+                    .AllowAll => pol.list_constraint_field is .Some(_),
+                    _ => true,
+                },
+                .None => false,
+            }
+        }
+    }
+
+    fn rls_list_constraint_allowed(target_path: zdb_core.model.path.Path, auth: RealtimeAuth) -> bool {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            match find_rls_policy(st, target_path, true) {
+                .Some((pol, vars)) => {
+                    if !eval_rls_rule_with_vars(st, pol.rule, vars, target_path, auth, .None) {
+                        return false
+                    }
+                    true
+                }
+                .None => true,
+            }
+        }
+    }
+
+    fn rls_read_policies_reference_claim(target_path: zdb_core.model.path.Path, claim_name: str) -> bool {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            match find_rls_policy(st, target_path, true) {
+                .Some((pol, _)) => match pol.rule {
+                    .ClaimEqualsField { claim_name: cn, .. } => cn == claim_name,
+                    .ClaimNotEqualsBlockedAndOwner { claim_name: cn, .. } => cn == claim_name,
+                    .PublicOrClaimEquals { claim_name: cn, .. } => cn == claim_name,
+                    .PublicOrClaimEqualsField { claim_name: cn, .. } => cn == claim_name,
+                    _ => false,
+                },
+                .None => false,
+            }
+        }
+    }
+}

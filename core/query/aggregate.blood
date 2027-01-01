@@ -1,0 +1,927 @@
+namespace zdb_core.query.aggregate
+
+@derive(Copy, Eq, Show)
+pub enum AggError {
+    NumericOverflow,
+    NonNumericField,
+    TooManyGroups,
+    MemoryLimitExceeded,
+    InvalidGroupKey,
+    InvalidSpec,
+}
+
+pub struct OwnedAggExpr {
+    pub op: zdb_core.codec.wire_payloads.AggOp,
+    pub field: Option<str>,
+    pub alias: str,
+}
+
+pub struct OwnedAggregateSpec {
+    pub group_by: Vec<str>,
+    pub exprs: Vec<OwnedAggExpr>,
+    pub group_order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new(),
+}
+
+pub fn OwnedAggregateSpec.from_spec(spec: zdb_core.codec.wire_payloads.AggregateSpec) -> OwnedAggregateSpec {
+    let gb: Vec<str> = Vec.with_capacity(spec.group_by.len())
+    for g in spec.group_by.view_of() {
+        gb.push(g.clone())
+    }
+    let exs: Vec<OwnedAggExpr> = Vec.with_capacity(spec.aggs.len())
+    for e in spec.aggs.view_of() {
+        let fld: Option<str> = match e.field {
+            .Some(f) => Option.Some(f.clone()),
+            .None => Option.None,
+        }
+        exs.push(OwnedAggExpr {
+            op: e.op,
+            field: move fld,
+            alias: e.alias.clone(),
+        })
+    }
+    let gob: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.with_capacity(spec.group_order_by.len())
+    for o in spec.group_order_by.view_of() {
+        gob.push(o.clone())
+    }
+    OwnedAggregateSpec {
+        group_by: move gb,
+        exprs: move exs,
+        group_order_by: move gob,
+    }
+}
+
+pub fn OwnedAggregateSpec.duplicate(spec: OwnedAggregateSpec) -> OwnedAggregateSpec {
+    let gb: Vec<str> = Vec.with_capacity(spec.group_by.len())
+    for g in spec.group_by.view_of() {
+        gb.push(g.clone())
+    }
+    let exs: Vec<OwnedAggExpr> = Vec.with_capacity(spec.exprs.len())
+    for e in spec.exprs.view_of() {
+        let fld: Option<str> = match e.field {
+            .Some(f) => Option.Some(f.clone()),
+            .None => Option.None,
+        }
+        exs.push(OwnedAggExpr {
+            op: e.op,
+            field: move fld,
+            alias: e.alias.clone(),
+        })
+    }
+    let gob: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.with_capacity(spec.group_order_by.len())
+    for o in spec.group_order_by.view_of() {
+        gob.push(o.clone())
+    }
+    OwnedAggregateSpec {
+        group_by: move gb,
+        exprs: move exs,
+        group_order_by: move gob,
+    }
+}
+
+pub fn estimate_value_mem_bytes(val: zdb_core.model.value.Value) -> u64 {
+    match val {
+        .Absent | .Null => 0u64,
+        .Boolean(_) => 1u64,
+        .Int64(_) | .Float64(_) | .Timestamp(_) => 8u64,
+        .String(s) => 16u64 + s.len(),
+        .Bytes(b) => 16u64 + b.len(),
+        .Reference(p) => 16u64 + p.bytes.len(),
+        .Array(items) => {
+            let total: u64 = 24u64
+            for item in items {
+                total = total + estimate_value_mem_bytes(item)
+            }
+            total
+        }
+        .Object(fields) => {
+            let total: u64 = 24u64
+            for f in fields {
+                total = total + 16u64 + f.key.len() + estimate_value_mem_bytes(f.value)
+            }
+            total
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct I128Acc {
+    pub hi: i64 = 0i64,
+    pub lo: u64 = 0u64,
+}
+
+pub fn I128Acc.from_i64(v: i64) -> I128Acc {
+    I128Acc {
+        hi: if v < 0i64 { -1i64 } else { 0i64 },
+        lo: std.i64.cast_unsigned(v),
+    }
+}
+
+pub fn I128Acc.add(a: I128Acc, b: I128Acc) -> I128Acc fails { AggError } {
+    let lo_sum = std.u64.wrapping_add(a.lo, b.lo)
+    let carry: i64 = if lo_sum < a.lo { 1i64 } else { 0i64 }
+    let hi1 = try {
+        std.i64.checked_add(a.hi, b.hi)?
+    } catch {
+        std.Overflow => fail AggError.NumericOverflow
+    }
+    let hi2 = try {
+        std.i64.checked_add(hi1, carry)?
+    } catch {
+        std.Overflow => fail AggError.NumericOverflow
+    }
+    I128Acc { hi: hi2, lo: lo_sum }
+}
+
+pub fn I128Acc.to_i64(a: I128Acc) -> i64 fails { AggError } {
+    let sign_bit = (a.lo >> 63u32) != 0u64
+    if a.hi == 0i64 && !sign_bit {
+        return std.u64.cast_signed(a.lo)
+    }
+    if a.hi == -1i64 && sign_bit {
+        return std.u64.cast_signed(a.lo)
+    }
+    fail AggError.NumericOverflow
+}
+
+pub fn I128Acc.to_f64(a: I128Acc) -> f64 {
+    if a.hi == 0i64 && (a.lo >> 63u32) == 0u64 {
+        return std.u64.cast_signed(a.lo).to_f64()
+    }
+    if a.hi == -1i64 && (a.lo >> 63u32) != 0u64 {
+        return std.u64.cast_signed(a.lo).to_f64()
+    }
+    a.hi.to_f64() * 18446744073709551616.0 + a.lo.to_f64()
+}
+
+pub struct AggAccumulator {
+    pub op: zdb_core.codec.wire_payloads.AggOp,
+    pub count_total: u64 = 0u64,
+    pub count_field: u64 = 0u64,
+    pub sum_is_float: bool = false,
+    pub sum_i128: I128Acc = I128Acc {},
+    pub sum_f64: f64 = 0.0,
+    pub sum_comp: f64 = 0.0,
+    pub min_val: zdb_core.model.value.Value = .Absent,
+    pub max_val: zdb_core.model.value.Value = .Absent,
+    pub has_min: bool = false,
+    pub has_max: bool = false,
+    pub stored_bytes: u64 = 0u64,
+}
+
+pub fn AggAccumulator.new(op: zdb_core.codec.wire_payloads.AggOp) -> AggAccumulator {
+    AggAccumulator { op: op }
+}
+
+pub fn AggAccumulator.duplicate(a: AggAccumulator) -> AggAccumulator {
+    AggAccumulator {
+        op: a.op,
+        count_total: a.count_total,
+        count_field: a.count_field,
+        sum_is_float: a.sum_is_float,
+        sum_i128: a.sum_i128,
+        sum_f64: a.sum_f64,
+        sum_comp: a.sum_comp,
+        min_val: a.min_val.clone(),
+        max_val: a.max_val.clone(),
+        has_min: a.has_min,
+        has_max: a.has_max,
+        stored_bytes: a.stored_bytes,
+    }
+}
+
+priv fn neumaier_add(sum: f64, comp: f64, x: f64) -> (f64, f64) fails { AggError } {
+    let t = sum + x
+    if !std.f64.is_finite(t) {
+        fail AggError.NumericOverflow
+    }
+    let new_comp = if std.f64.abs(sum) >= std.f64.abs(x) {
+        comp + ((sum - t) + x)
+    } else {
+        comp + ((x - t) + sum)
+    }
+    (t, new_comp)
+}
+
+pub fn AggAccumulator.add_value(
+    mut acc: AggAccumulator,
+    val_opt: Option<zdb_core.model.value.Value>,
+    max_add_bytes: u64,
+) -> u64 fails { AggError } {
+    acc.count_total = acc.count_total + 1u64
+    let v = match val_opt {
+        .None => return 0u64,
+        .Some(inner) => match inner {
+            .Absent | .Null => return 0u64,
+            other => other,
+        },
+    }
+    acc.count_field = acc.count_field + 1u64
+
+    match acc.op {
+        .Count => 0u64,
+        .Sum | .Avg => {
+            match v {
+                .Int64(iv) => {
+                    if acc.sum_is_float {
+                        let (ns, nc) = neumaier_add(acc.sum_f64, acc.sum_comp, iv.to_f64())?
+                        acc.sum_f64 = ns
+                        acc.sum_comp = nc
+                    } else {
+                        acc.sum_i128 = acc.sum_i128.add(I128Acc.from_i64(iv))?
+                    }
+                    0u64
+                }
+                .Float64(fv) => {
+                    if !std.f64.is_finite(fv) {
+                        fail AggError.NumericOverflow
+                    }
+                    if !acc.sum_is_float {
+                        acc.sum_f64 = acc.sum_i128.to_f64()
+                        acc.sum_comp = 0.0
+                        acc.sum_is_float = true
+                    }
+                    let (ns, nc) = neumaier_add(acc.sum_f64, acc.sum_comp, fv)?
+                    acc.sum_f64 = ns
+                    acc.sum_comp = nc
+                    0u64
+                }
+                _ => fail AggError.NonNumericField,
+            }
+        }
+        .Min => {
+            if !acc.has_min || zdb_core.model.value.Value.compare(v, acc.min_val) is .Less {
+                let nb = estimate_value_mem_bytes(v)
+                if nb > acc.stored_bytes && (nb - acc.stored_bytes) > max_add_bytes {
+                    fail AggError.MemoryLimitExceeded
+                }
+                let old_bytes = acc.stored_bytes
+                acc.min_val = v.clone()
+                acc.has_min = true
+                acc.stored_bytes = nb
+                if nb > old_bytes { nb - old_bytes } else { 0u64 }
+            } else {
+                0u64
+            }
+        }
+        .Max => {
+            if !acc.has_max || zdb_core.model.value.Value.compare(v, acc.max_val) is .Greater {
+                let nb = estimate_value_mem_bytes(v)
+                if nb > acc.stored_bytes && (nb - acc.stored_bytes) > max_add_bytes {
+                    fail AggError.MemoryLimitExceeded
+                }
+                let old_bytes = acc.stored_bytes
+                acc.max_val = v.clone()
+                acc.has_max = true
+                acc.stored_bytes = nb
+                if nb > old_bytes { nb - old_bytes } else { 0u64 }
+            } else {
+                0u64
+            }
+        }
+    }
+}
+
+pub fn AggAccumulator.merge_from(
+    mut acc: AggAccumulator,
+    other: AggAccumulator,
+    max_add_bytes: u64,
+) -> u64 fails { AggError } {
+    acc.count_total = acc.count_total + other.count_total
+    acc.count_field = acc.count_field + other.count_field
+    match acc.op {
+        .Count => 0u64,
+        .Sum | .Avg => {
+            if acc.sum_is_float || other.sum_is_float {
+                if !acc.sum_is_float {
+                    acc.sum_f64 = acc.sum_i128.to_f64()
+                    acc.sum_comp = 0.0
+                    acc.sum_is_float = true
+                }
+                let other_sum = if other.sum_is_float { other.sum_f64 } else { other.sum_i128.to_f64() }
+                let other_comp = if other.sum_is_float { other.sum_comp } else { 0.0 }
+                let (s1, c1) = neumaier_add(acc.sum_f64, acc.sum_comp, other_sum)?
+                let (s2, c2) = neumaier_add(s1, c1, other_comp)?
+                acc.sum_f64 = s2
+                acc.sum_comp = c2
+            } else {
+                acc.sum_i128 = acc.sum_i128.add(other.sum_i128)?
+            }
+            0u64
+        }
+        .Min => {
+            if other.has_min && (!acc.has_min || zdb_core.model.value.Value.compare(other.min_val, acc.min_val) is .Less) {
+                let nb = estimate_value_mem_bytes(other.min_val)
+                if nb > acc.stored_bytes && (nb - acc.stored_bytes) > max_add_bytes {
+                    fail AggError.MemoryLimitExceeded
+                }
+                let old_bytes = acc.stored_bytes
+                acc.min_val = other.min_val.clone()
+                acc.has_min = true
+                acc.stored_bytes = nb
+                if nb > old_bytes { nb - old_bytes } else { 0u64 }
+            } else {
+                0u64
+            }
+        }
+        .Max => {
+            if other.has_max && (!acc.has_max || zdb_core.model.value.Value.compare(other.max_val, acc.max_val) is .Greater) {
+                let nb = estimate_value_mem_bytes(other.max_val)
+                if nb > acc.stored_bytes && (nb - acc.stored_bytes) > max_add_bytes {
+                    fail AggError.MemoryLimitExceeded
+                }
+                let old_bytes = acc.stored_bytes
+                acc.max_val = other.max_val.clone()
+                acc.has_max = true
+                acc.stored_bytes = nb
+                if nb > old_bytes { nb - old_bytes } else { 0u64 }
+            } else {
+                0u64
+            }
+        }
+    }
+}
+
+pub fn AggAccumulator.finalize(acc: AggAccumulator, has_field: bool) -> zdb_core.model.value.Value fails { AggError } {
+    match acc.op {
+        .Count => {
+            let cnt = if has_field { acc.count_field } else { acc.count_total }
+            if cnt > std.i64.MAX.to_u64() {
+                fail AggError.NumericOverflow
+            }
+            .Int64(std.u64.cast_signed(cnt))
+        }
+        .Sum => {
+            if acc.count_field == 0u64 {
+                return .Null
+            }
+            if acc.sum_is_float {
+                let total = acc.sum_f64 + acc.sum_comp
+                if !std.f64.is_finite(total) {
+                    fail AggError.NumericOverflow
+                }
+                .Float64(total)
+            } else {
+                .Int64(acc.sum_i128.to_i64()?)
+            }
+        }
+        .Avg => {
+            if acc.count_field == 0u64 {
+                return .Null
+            }
+            let total = if acc.sum_is_float {
+                acc.sum_f64 + acc.sum_comp
+            } else {
+                acc.sum_i128.to_f64()
+            }
+            let avg = total / acc.count_field.to_f64()
+            if !std.f64.is_finite(avg) {
+                fail AggError.NumericOverflow
+            }
+            .Float64(avg)
+        }
+        .Min => {
+            if !acc.has_min { .Null } else { acc.min_val.clone() }
+        }
+        .Max => {
+            if !acc.has_max { .Null } else { acc.max_val.clone() }
+        }
+    }
+}
+
+pub struct AggPartialGroup {
+    pub encoded_key: Vec<u8>,
+    pub key_values: Vec<zdb_core.model.value.Value>,
+    pub accs: Vec<AggAccumulator>,
+}
+
+pub fn AggPartialGroup.duplicate(g: AggPartialGroup) -> AggPartialGroup {
+    let kv: Vec<zdb_core.model.value.Value> = Vec.with_capacity(g.key_values.len())
+    for v in g.key_values.view_of() {
+        kv.push(v.clone())
+    }
+    let accs: Vec<AggAccumulator> = Vec.with_capacity(g.accs.len())
+    for a in g.accs.view_of() {
+        accs.push(a.duplicate())
+    }
+    let ek: Vec<u8> = Vec.with_capacity(g.encoded_key.len())
+    ek.push_bytes(g.encoded_key.view_of())
+    AggPartialGroup {
+        encoded_key: move ek,
+        key_values: move kv,
+        accs: move accs,
+    }
+}
+
+pub fn encode_group_key(key_values: [zdb_core.model.value.Value]) -> Vec<u8> fails { AggError } {
+    let out: Vec<u8> = Vec.new()
+    for val in key_values {
+        match val {
+            .Absent => out.push(0x00u8),
+            other => {
+                out.push(0x01u8)
+                try {
+                    zdb_core.codec.storage_codec.encode_key_value(mut out, other)?
+                } catch {
+                    _ => fail AggError.InvalidGroupKey
+                }
+            }
+        }
+    }
+    out
+}
+
+pub struct AggTable {
+    pub spec: OwnedAggregateSpec,
+    pub max_groups: u32,
+    pub max_memory_bytes: u64,
+    pub used_bytes: u64 = 0u64,
+    pub groups: Vec<AggPartialGroup>,
+    pub key_index: Map<str, u64>,
+}
+
+pub fn AggTable.init(
+    spec: zdb_core.codec.wire_payloads.AggregateSpec,
+    max_groups: u32,
+    max_memory_bytes: u64,
+) -> AggTable {
+    AggTable {
+        spec: OwnedAggregateSpec.from_spec(spec),
+        max_groups: max_groups,
+        max_memory_bytes: max_memory_bytes,
+        used_bytes: 0u64,
+        groups: Vec.new(),
+        key_index: Map.new(),
+    }
+}
+
+priv fn bytes_to_lookup_str(b: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let hex_bytes: [u8] = hex
+    let buf: Vec<u8> = Vec.with_capacity(b.len() * 2u64)
+    let i: u64 = 0u64
+    while i < b.len() {
+        let v = b[i]
+        buf.push(hex_bytes[(v >> 4u8).to_u64()])
+        buf.push(hex_bytes[(v & 0x0fu8).to_u64()])
+        i = i + 1u64
+    }
+    std.text.from_utf8(buf) ?? ""
+}
+
+pub fn AggTable.add_record(mut tbl: AggTable, payload: zdb_core.model.value.Value) fails { AggError } {
+    let key_vals: Vec<zdb_core.model.value.Value> = Vec.with_capacity(tbl.spec.group_by.len())
+    for gb in tbl.spec.group_by.view_of() {
+        key_vals.push(zdb_core.model.schema.get_field_by_path(payload, gb))
+    }
+    let encoded_key = encode_group_key(key_vals.view_of())?
+    let map_key = bytes_to_lookup_str(encoded_key.view_of())
+
+    let g_idx: u64 = match tbl.key_index.get_view_str(map_key) {
+        .Some(idx) => idx,
+        .None => {
+            if tbl.groups.len() >= tbl.max_groups.to_u64() {
+                fail AggError.TooManyGroups
+            }
+            let key_mem: u64 = encoded_key.len() + 64u64 + (tbl.spec.exprs.len() * 64u64)
+            for kv in key_vals.view_of() {
+                key_mem = key_mem + estimate_value_mem_bytes(kv)
+            }
+            if tbl.used_bytes + key_mem > tbl.max_memory_bytes {
+                fail AggError.MemoryLimitExceeded
+            }
+            tbl.used_bytes = tbl.used_bytes + key_mem
+
+            let accs: Vec<AggAccumulator> = Vec.with_capacity(tbl.spec.exprs.len())
+            for ex in tbl.spec.exprs.view_of() {
+                accs.push(AggAccumulator.new(ex.op))
+            }
+            let new_idx = tbl.groups.len()
+            tbl.groups.push(AggPartialGroup {
+                encoded_key: move encoded_key,
+                key_values: move key_vals,
+                accs: move accs,
+            })
+            tbl.key_index.insert(move map_key, new_idx)
+            new_idx
+        }
+    }
+
+    let ei: u64 = 0u64
+    while ei < tbl.spec.exprs.len() {
+        let val_opt: Option<zdb_core.model.value.Value> = match tbl.spec.exprs[ei].field {
+            .Some(fld) => .Some(zdb_core.model.schema.get_field_by_path(payload, fld)),
+            .None => .None,
+        }
+        let rem = if tbl.max_memory_bytes > tbl.used_bytes {
+            tbl.max_memory_bytes - tbl.used_bytes
+        } else {
+            0u64
+        }
+        let delta = tbl.groups[g_idx].accs[ei].add_value(val_opt, rem)?
+        tbl.used_bytes = tbl.used_bytes + delta
+        ei = ei + 1u64
+    }
+}
+
+pub fn AggTable.merge_partial(mut tbl: AggTable, partial: AggPartialGroup) fails { AggError } {
+    if partial.accs.len() != tbl.spec.exprs.len() {
+        fail AggError.InvalidSpec
+    }
+    let map_key = bytes_to_lookup_str(partial.encoded_key.view_of())
+    let g_idx: u64 = match tbl.key_index.get_view_str(map_key) {
+        .Some(idx) => idx,
+        .None => {
+            if tbl.groups.len() >= tbl.max_groups.to_u64() {
+                fail AggError.TooManyGroups
+            }
+            let key_mem: u64 = partial.encoded_key.len() + 64u64 + (tbl.spec.exprs.len() * 64u64)
+            for kv in partial.key_values.view_of() {
+                key_mem = key_mem + estimate_value_mem_bytes(kv)
+            }
+            if tbl.used_bytes + key_mem > tbl.max_memory_bytes {
+                fail AggError.MemoryLimitExceeded
+            }
+            tbl.used_bytes = tbl.used_bytes + key_mem
+
+            let accs: Vec<AggAccumulator> = Vec.with_capacity(tbl.spec.exprs.len())
+            for ex in tbl.spec.exprs.view_of() {
+                accs.push(AggAccumulator.new(ex.op))
+            }
+            let kv_copy: Vec<zdb_core.model.value.Value> = Vec.with_capacity(partial.key_values.len())
+            for kv in partial.key_values.view_of() {
+                kv_copy.push(kv.clone())
+            }
+            let ek_copy: Vec<u8> = Vec.with_capacity(partial.encoded_key.len())
+            ek_copy.push_bytes(partial.encoded_key.view_of())
+            let new_idx = tbl.groups.len()
+            tbl.groups.push(AggPartialGroup {
+                encoded_key: move ek_copy,
+                key_values: move kv_copy,
+                accs: move accs,
+            })
+            tbl.key_index.insert(move map_key, new_idx)
+            new_idx
+        }
+    }
+
+    let ei: u64 = 0u64
+    while ei < tbl.spec.exprs.len() {
+        let rem = if tbl.max_memory_bytes > tbl.used_bytes {
+            tbl.max_memory_bytes - tbl.used_bytes
+        } else {
+            0u64
+        }
+        let delta = tbl.groups[g_idx].accs[ei].merge_from(partial.accs[ei], rem)?
+        tbl.used_bytes = tbl.used_bytes + delta
+        ei = ei + 1u64
+    }
+}
+
+pub fn AggTable.take_partials(tbl: AggTable) -> Vec<AggPartialGroup> {
+    let out: Vec<AggPartialGroup> = Vec.with_capacity(tbl.groups.len())
+    for g in tbl.groups.view_of() {
+        out.push(g.duplicate())
+    }
+    out
+}
+
+priv fn compare_encoded_keys(a: [u8], b: [u8]) -> Ordering {
+    std.bytes.cmp(a, b)
+}
+
+pub fn AggTable.finalize(
+    tbl: AggTable,
+    limit_opt: Option<u32>,
+) -> zdb_core.codec.wire_payloads.AggregateResult fails { AggError } {
+    let indices: Vec<u64> = Vec.with_capacity(tbl.groups.len())
+    let i: u64 = 0u64
+    while i < tbl.groups.len() {
+        indices.push(i)
+        i = i + 1u64
+    }
+
+    if indices.len() == 0u64 && tbl.spec.group_by.len() == 0u64 {
+        let gb_out: Vec<str> = Vec.new()
+        let aliases: Vec<str> = Vec.with_capacity(tbl.spec.exprs.len())
+        let agg_vals: Vec<zdb_core.model.value.Value> = Vec.with_capacity(tbl.spec.exprs.len())
+        for ex in tbl.spec.exprs.view_of() {
+            aliases.push(ex.alias.clone())
+            let empty_acc = AggAccumulator.new(ex.op)
+            agg_vals.push(empty_acc.finalize(ex.field is .Some(_))?)
+        }
+        let grps: Vec<zdb_core.codec.wire_payloads.AggGroupResult> = Vec.new()
+        grps.push(zdb_core.codec.wire_payloads.AggGroupResult {
+            key_values: Vec.new(),
+            agg_values: move agg_vals,
+        })
+        return zdb_core.codec.wire_payloads.AggregateResult {
+            group_by: move gb_out,
+            aliases: move aliases,
+            groups: move grps,
+        }
+    }
+
+    let gb_out: Vec<str> = Vec.with_capacity(tbl.spec.group_by.len())
+    for gb in tbl.spec.group_by.view_of() {
+        gb_out.push(gb.clone())
+    }
+    let aliases: Vec<str> = Vec.with_capacity(tbl.spec.exprs.len())
+    for ex in tbl.spec.exprs.view_of() {
+        aliases.push(ex.alias.clone())
+    }
+    let out_groups: Vec<zdb_core.codec.wire_payloads.AggGroupResult> = Vec.with_capacity(tbl.groups.len())
+    let k: u64 = 0u64
+    while k < tbl.groups.len() {
+        let kv_out: Vec<zdb_core.model.value.Value> = Vec.with_capacity(tbl.groups[k].key_values.len())
+        for kv in tbl.groups[k].key_values.view_of() {
+            kv_out.push(kv.clone())
+        }
+        let av_out: Vec<zdb_core.model.value.Value> = Vec.with_capacity(tbl.spec.exprs.len())
+        let ei: u64 = 0u64
+        while ei < tbl.spec.exprs.len() {
+            let has_field = tbl.spec.exprs[ei].field is .Some(_)
+            av_out.push(tbl.groups[k].accs[ei].finalize(has_field)?)
+            ei = ei + 1u64
+        }
+        out_groups.push(zdb_core.codec.wire_payloads.AggGroupResult {
+            key_values: move kv_out,
+            agg_values: move av_out,
+        })
+        k = k + 1u64
+    }
+
+    let raw_res = zdb_core.codec.wire_payloads.AggregateResult {
+        group_by: move gb_out,
+        aliases: move aliases,
+        groups: move out_groups,
+    }
+    sort_and_truncate_groups_with_order(raw_res, tbl.spec.group_order_by.view_of(), limit_opt)?
+}
+
+priv fn resolve_group_sort_value(
+    res: zdb_core.codec.wire_payloads.AggregateResult,
+    g: zdb_core.codec.wire_payloads.AggGroupResult,
+    field: str,
+) -> zdb_core.model.value.Value {
+    let i: u64 = 0u64
+    while i < res.group_by.len() {
+        if res.group_by[i] == field && i < g.key_values.len() {
+            return g.key_values[i].clone()
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < res.aliases.len() {
+        if res.aliases[j] == field && j < g.agg_values.len() {
+            return g.agg_values[j].clone()
+        }
+        j = j + 1u64
+    }
+    .Absent
+}
+
+priv fn compare_agg_groups(
+    res: zdb_core.codec.wire_payloads.AggregateResult,
+    group_order_by: [zdb_core.codec.wire_codec.QueryOrderBy],
+    a: zdb_core.codec.wire_payloads.AggGroupResult,
+    enc_a: [u8],
+    b: zdb_core.codec.wire_payloads.AggGroupResult,
+    enc_b: [u8],
+) -> Ordering {
+    for ob in group_order_by {
+        let va = resolve_group_sort_value(res, a, ob.field)
+        let vb = resolve_group_sort_value(res, b, ob.field)
+        let c = zdb_core.model.value.Value.compare(va, vb)
+        if !(c is .Equal) {
+            if ob.direction == .Desc {
+                return match c {
+                    .Less => .Greater,
+                    .Greater => .Less,
+                    .Equal => .Equal,
+                }
+            }
+            return c
+        }
+    }
+    compare_encoded_keys(enc_a, enc_b)
+}
+
+pub fn sort_and_truncate_groups_with_order(
+    res: zdb_core.codec.wire_payloads.AggregateResult,
+    group_order_by: [zdb_core.codec.wire_codec.QueryOrderBy],
+    limit_opt: Option<u32>,
+) -> zdb_core.codec.wire_payloads.AggregateResult fails { AggError } {
+    let encoded_keys: Vec<Vec<u8>> = Vec.with_capacity(res.groups.len())
+    for g in res.groups.view_of() {
+        encoded_keys.push(encode_group_key(g.key_values.view_of())?)
+    }
+    let order: Vec<u64> = Vec.with_capacity(res.groups.len())
+    let i: u64 = 0u64
+    while i < res.groups.len() {
+        order.push(i)
+        i = i + 1u64
+    }
+    let si: u64 = 1u64
+    while si < order.len() {
+        let cur = order[si]
+        let j = si
+        while j > 0u64 && compare_agg_groups(
+            res,
+            group_order_by,
+            res.groups[order[j - 1u64]],
+            encoded_keys[order[j - 1u64]].view_of(),
+            res.groups[cur],
+            encoded_keys[cur].view_of(),
+        ) is .Greater {
+            order[j] = order[j - 1u64]
+            j = j - 1u64
+        }
+        order[j] = cur
+        si = si + 1u64
+    }
+    let keep = match limit_opt {
+        .Some(lim) => std.num.min(order.len(), lim.to_u64()),
+        .None => order.len(),
+    }
+    let new_groups: Vec<zdb_core.codec.wire_payloads.AggGroupResult> = Vec.with_capacity(keep)
+    let k: u64 = 0u64
+    while k < keep {
+        let src = res.groups[order[k]]
+        let kv: Vec<zdb_core.model.value.Value> = Vec.with_capacity(src.key_values.len())
+        for v in src.key_values.view_of() { kv.push(v.clone()) }
+        let av: Vec<zdb_core.model.value.Value> = Vec.with_capacity(src.agg_values.len())
+        for v in src.agg_values.view_of() { av.push(v.clone()) }
+        new_groups.push(zdb_core.codec.wire_payloads.AggGroupResult { key_values: move kv, agg_values: move av })
+        k = k + 1u64
+    }
+    let gb_copy: Vec<str> = Vec.with_capacity(res.group_by.len())
+    for gb in res.group_by.view_of() { gb_copy.push(gb.clone()) }
+    let al_copy: Vec<str> = Vec.with_capacity(res.aliases.len())
+    for al in res.aliases.view_of() { al_copy.push(al.clone()) }
+    zdb_core.codec.wire_payloads.AggregateResult {
+        group_by: move gb_copy,
+        aliases: move al_copy,
+        groups: move new_groups,
+    }
+}
+
+pub fn sort_and_truncate_groups(
+    res: zdb_core.codec.wire_payloads.AggregateResult,
+    limit_opt: Option<u32>,
+) -> zdb_core.codec.wire_payloads.AggregateResult fails { AggError } {
+    sort_and_truncate_groups_with_order(res, [], limit_opt)?
+}
+
+pub fn build_empty_aggregate_result(
+    spec: zdb_core.codec.wire_payloads.AggregateSpec,
+) -> zdb_core.codec.wire_payloads.AggregateResult fails { AggError } {
+    if spec.aggs.len() > 65535u64 {
+        fail AggError.InvalidSpec
+    }
+    let gb_out: Vec<str> = Vec.with_capacity(spec.group_by.len())
+    for gb in spec.group_by.view_of() {
+        gb_out.push(gb.clone())
+    }
+    let aliases: Vec<str> = Vec.with_capacity(spec.aggs.len())
+    for ex in spec.aggs.view_of() {
+        aliases.push(ex.alias.clone())
+    }
+    let groups: Vec<zdb_core.codec.wire_payloads.AggGroupResult> = Vec.new()
+    zdb_core.codec.wire_payloads.AggregateResult {
+        group_by: move gb_out,
+        aliases: move aliases,
+        groups: move groups,
+    }
+}
+
+test "aggregate_grouped_sum_avg_min_max_count_and_merge" {
+    let spec = zdb_core.codec.wire_payloads.AggregateSpec {
+        group_by: ["dept"],
+        aggs: [
+            zdb_core.codec.wire_payloads.AggExpr { op: .Count, field: .None, alias: "cnt" },
+            zdb_core.codec.wire_payloads.AggExpr { op: .Sum, field: .Some("salary"), alias: "total" },
+            zdb_core.codec.wire_payloads.AggExpr { op: .Avg, field: .Some("salary"), alias: "avg" },
+            zdb_core.codec.wire_payloads.AggExpr { op: .Min, field: .Some("salary"), alias: "min_sal" },
+            zdb_core.codec.wire_payloads.AggExpr { op: .Max, field: .Some("salary"), alias: "max_sal" },
+        ],
+    }
+    let t1 = AggTable.init(spec, 16u32, 1024u64 * 1024u64)
+    let r1 = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "dept", value: .String("eng") },
+        zdb_core.model.value.Field { key: "salary", value: .Int64(100) },
+    ])?
+    let r2 = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "dept", value: .String("eng") },
+        zdb_core.model.value.Field { key: "salary", value: .Int64(200) },
+    ])?
+    let r3 = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "dept", value: .String("sales") },
+        zdb_core.model.value.Field { key: "salary", value: .Float64(150.0) },
+    ])?
+
+    t1.add_record(r1)?
+    t1.add_record(r2)?
+
+    let t2 = AggTable.init(spec, 16u32, 1024u64 * 1024u64)
+    t2.add_record(r3)?
+    for p in t2.take_partials().view_of() {
+        t1.merge_partial(p.duplicate())?
+    }
+
+    let res = t1.finalize(.None)?
+    assert res.groups.len() == 2u64
+    assert res.groups[0].key_values[0] == .String("eng")
+    assert res.groups[0].agg_values[0] == .Int64(2)
+    assert res.groups[0].agg_values[1] == .Int64(300)
+    assert res.groups[0].agg_values[2] == .Float64(150.0)
+    assert res.groups[0].agg_values[3] == .Int64(100)
+    assert res.groups[0].agg_values[4] == .Int64(200)
+
+    assert res.groups[1].key_values[0] == .String("sales")
+    assert res.groups[1].agg_values[0] == .Int64(1)
+    assert res.groups[1].agg_values[1] == .Float64(150.0)
+}
+
+test "aggregate_i128_neumaier_overflow_empty_sum_and_type_mismatch" {
+    // 1. i128 sum order-independence: [i64::MAX, 1, -1] succeeds = i64::MAX
+    {
+        let a1 = AggAccumulator.new(.Sum)
+        let _ = a1.add_value(.Some(.Int64(std.i64.MAX)), 1024u64)?
+        let _ = a1.add_value(.Some(.Int64(1i64)), 1024u64)?
+        let _ = a1.add_value(.Some(.Int64(-1i64)), 1024u64)?
+        assert a1.finalize(true)? == .Int64(std.i64.MAX)
+    }
+
+    // 2. [i64::MAX, 1] -> NumericOverflow
+    {
+        let a2 = AggAccumulator.new(.Sum)
+        let _ = a2.add_value(.Some(.Int64(std.i64.MAX)), 1024u64)?
+        let _ = a2.add_value(.Some(.Int64(1i64)), 1024u64)?
+        let ov: Result<zdb_core.model.value.Value, AggError> = try {
+            .Ok(a2.finalize(true)?)
+        } catch {
+            e => .Err(e)
+        }
+        assert ov is .Err(.NumericOverflow)
+    }
+
+    // 3. Neumaier compensation: 1e16 + 1.0 - 1e16 == 1.0
+    {
+        let a3 = AggAccumulator.new(.Sum)
+        let _ = a3.add_value(.Some(.Float64(1.0e16)), 1024u64)?
+        let _ = a3.add_value(.Some(.Float64(1.0)), 1024u64)?
+        let _ = a3.add_value(.Some(.Float64(-1.0e16)), 1024u64)?
+        match a3.finalize(true)? {
+            .Float64(fv) => assert std.f64.abs(fv - 1.0) < 1e-9,
+            _ => assert false,
+        }
+    }
+
+    // 4. 1e308 + 1e308 -> NumericOverflow (never NaN/Inf)
+    {
+        let a4 = AggAccumulator.new(.Sum)
+        let _ = a4.add_value(.Some(.Float64(1.0e308)), 1024u64)?
+        let ov4: Result<u64, AggError> = try {
+            .Ok(a4.add_value(.Some(.Float64(1.0e308)), 1024u64)?)
+        } catch {
+            e => .Err(e)
+        }
+        assert ov4 is .Err(.NumericOverflow)
+    }
+
+    // 5. Empty / all-null SUM -> Null
+    {
+        let a5 = AggAccumulator.new(.Sum)
+        let _ = a5.add_value(.Some(.Null), 1024u64)?
+        let _ = a5.add_value(.Some(.Absent), 1024u64)?
+        assert a5.finalize(true)? == .Null
+    }
+
+    // 6. NonNumericField on string in sum
+    {
+        let a6 = AggAccumulator.new(.Sum)
+        let tm: Result<u64, AggError> = try {
+            .Ok(a6.add_value(.Some(.String("oops")), 1024u64)?)
+        } catch {
+            e => .Err(e)
+        }
+        assert tm is .Err(.NonNumericField)
+    }
+
+    // 7. Weighted average merge: (100 * 10 + 1 * 100) / 101
+    {
+        let aa = AggAccumulator.new(.Avg)
+        let ab = AggAccumulator.new(.Avg)
+        let k: u64 = 0u64
+        while k < 100u64 {
+            let _ = aa.add_value(.Some(.Int64(10i64)), 1024u64)?
+            k = k + 1u64
+        }
+        let _ = ab.add_value(.Some(.Int64(100i64)), 1024u64)?
+        let _ = aa.merge_from(ab, 1024u64)?
+        match aa.finalize(true)? {
+            .Float64(avg_v) => assert std.f64.abs(avg_v - (1100.0 / 101.0)) < 1e-9,
+            _ => assert false,
+        }
+    }
+}

@@ -1,0 +1,1132 @@
+namespace zdb_tests.gateway_cluster_tests
+
+priv fn make_jwt_claims(secret: [u8], claims_json: str) -> str {
+    let sec_vec: Vec<u8> = Vec.with_capacity(secret.len())
+    sec_vec.push_bytes(secret)
+    zdb_core.security.jwt.sign_compact_jwt(
+        r#"{"alg":"HS256","typ":"JWT","kid":"default"}"#,
+        claims_json,
+        .HS256(move sec_vec),
+    )
+}
+
+priv fn read_u64_le_at(b: [u8], off: u64) -> u64 {
+    if off + 8u64 > b.len() { return 0u64 }
+    b[off].to_u64() |
+        (b[off + 1u64].to_u64() << 8u64) |
+        (b[off + 2u64].to_u64() << 16u64) |
+        (b[off + 3u64].to_u64() << 24u64) |
+        (b[off + 4u64].to_u64() << 32u64) |
+        (b[off + 5u64].to_u64() << 40u64) |
+        (b[off + 6u64].to_u64() << 48u64) |
+        (b[off + 7u64].to_u64() << 56u64)
+}
+
+priv fn close_cnode_rt_ch(
+    move ch: std.sync.Channel<(zdb_server.core_rpc.CoreNode, zdb_server.http_ws.ServerRuntime)>,
+) needs { zdb_core.io.storage_io.StorageIo, std.sys.Poll, std.sys.Net } {
+    std.sync.Channel.close_drain(move ch) { move pair =>
+        let (c, r) = move pair
+        c.close()
+        r.close()
+    }
+}
+
+priv fn close_cnode_rt_io_ch(
+    move ch: std.sync.Channel<(zdb_server.core_rpc.CoreNode, zdb_server.http_ws.ServerRuntime, std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>)>,
+) needs { zdb_core.io.storage_io.StorageIo, std.sys.Poll, std.sys.Net } {
+    std.sync.Channel.close_drain(move ch) { move triple =>
+        let (c, r, ioh) = move triple
+        c.close()
+        r.close()
+        std.sync.Shared.release_mutex(move ioh)
+    }
+}
+
+priv fn read_u16_le_at(b: [u8], off: u64) -> u16 {
+    if off + 2u64 > b.len() { return 0u16 }
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+// ============================================================================
+// Test 1
+// ============================================================================
+
+test "cluster: non-loopback cluster listeners reject empty or short cluster_secret" {
+    let r1: Result<(), zdb_server.cluster_crypto.ClusterCryptoError> = try {
+        zdb_server.cluster_crypto.validate_cluster_secret_for_address("0.0.0.0:9090", "")?; .Ok(())
+    } catch { e => .Err(e) }
+    assert r1 is .Err(.InsecureClusterSecret)
+
+    let r2: Result<(), zdb_server.cluster_crypto.ClusterCryptoError> = try {
+        zdb_server.cluster_crypto.validate_cluster_secret_for_address(":9100", "too-short-secret")?; .Ok(())
+    } catch { e => .Err(e) }
+    assert r2 is .Err(.InsecureClusterSecret)
+
+    let r3: Result<(), zdb_server.cluster_crypto.ClusterCryptoError> = try {
+        zdb_server.cluster_crypto.validate_cluster_secret_for_address("10.0.0.12:9090", "31-bytes-is-still-under-minimum")?; .Ok(())
+    } catch { e => .Err(e) }
+    assert r3 is .Err(.InsecureClusterSecret)
+
+    zdb_server.cluster_crypto.validate_cluster_secret_for_address("0.0.0.0:9090", "0123456789abcdef0123456789abcdef")?
+    zdb_server.cluster_crypto.validate_cluster_secret_for_address("127.0.0.1:9090", "")?
+    zdb_server.cluster_crypto.validate_cluster_secret_for_address("localhost:9090", "")?
+    zdb_server.cluster_crypto.validate_cluster_secret_for_address("[::1]:9090", "")?
+
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_gw_rpc_sec_")?
+        defer { let _ = try { tmp.close()? } }
+        let data_path = tmp.path()
+
+        let cfg = zdb_server.config.ServerConfig.parse_slice([
+            "--mode=core", "--listen=127.0.0.1:0", "--core-rpc-listen=0.0.0.0:0", "--data-dir", data_path.clone(),
+        ], .None)?
+
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(data_path)
+        defer posix.close()
+
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()), zdb_core_posix.real_clock.RealClock } {
+            let rt = zdb_server.http_ws.ServerRuntime.init(cfg, zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new())?
+            defer rt.close()
+
+            let srv_res: Result<zdb_server.core_rpc.CoreRpcServer, zdb_server.core_rpc.CoreRpcError> = try {
+                .Ok(zdb_server.core_rpc.CoreRpcServer.start(rt)?)
+            } catch { e => .Err(e) }
+            match move srv_res {
+                .Ok(s) => { s.close(); assert false },
+                .Err(e) => assert e == .PermissionDenied,
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 2
+// ============================================================================
+
+test "gateway: live 2-Core + 1-Gateway isolates overlapping sub_id=1 and enforces WS auth" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_gw_2core_")?
+        defer { let _ = try { tmp.close()? } }
+        let base = tmp.path()
+        let dir1 = "${base}/gw_core1"
+        let dir2 = "${base}/gw_core2"
+        std.sys.Fs.make_dir_all(dir1)?
+        std.sys.Fs.make_dir_all(dir2)?
+
+        let cluster_secret = "review-e2e-cluster-secret-minimum-32-bytes!"
+        let jwt_secret = "review-e2e-jwt-hs256-secret-key-256b"
+
+        let cfg1 = zdb_server.config.ServerConfig.parse_slice([
+            "--mode=core", "--listen=127.0.0.1:0", "--core-rpc-listen=127.0.0.1:0",
+            "--cluster-secret", cluster_secret.clone(), "--jwt-hs256-secret", jwt_secret.clone(), "--data-dir", dir1.clone(),
+        ], .None)?
+        let cfg2 = zdb_server.config.ServerConfig.parse_slice([
+            "--mode=core", "--listen=127.0.0.1:0", "--core-rpc-listen=127.0.0.1:0",
+            "--cluster-secret", cluster_secret.clone(), "--jwt-hs256-secret", jwt_secret.clone(), "--data-dir", dir2.clone(),
+        ], .None)?
+
+        let posix1 = zdb_core_posix.posix_io.PosixStorageIo.new(dir1)
+        defer posix1.close()
+        let posix2 = zdb_core_posix.posix_io.PosixStorageIo.new(dir2)
+        defer posix2.close()
+
+        let rt1 = provide { zdb_core_posix.posix_io.PosixStorageLayer(posix1.handle()), zdb_core_posix.real_clock.RealClock } {
+            zdb_server.http_ws.ServerRuntime.init(cfg1, zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new())?
+        }
+        defer provide { zdb_core_posix.posix_io.PosixStorageLayer(posix1.handle()) } { rt1.close() }
+        let rt2 = provide { zdb_core_posix.posix_io.PosixStorageLayer(posix2.handle()), zdb_core_posix.real_clock.RealClock } {
+            zdb_server.http_ws.ServerRuntime.init(cfg2, zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new())?
+        }
+        defer provide { zdb_core_posix.posix_io.PosixStorageLayer(posix2.handle()) } { rt2.close() }
+        let pol = zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/posts/$postId"#,
+            can_get: .Some("auth.authenticated == true"),
+            can_list: .Some("auth.authenticated == true"),
+            can_create: .Some("auth.authenticated == true"),
+            can_update: .Some("auth.authenticated == true"),
+        }
+        rt1.partition_engine.register_policy(pol)?
+        rt2.partition_engine.register_policy(pol)?
+
+        let c1_ch = std.sync.Channel.new<(zdb_server.core_rpc.CoreNode, zdb_server.http_ws.ServerRuntime, std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>)>(1u64)
+        let c2_ch = std.sync.Channel.new<(zdb_server.core_rpc.CoreNode, zdb_server.http_ws.ServerRuntime, std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>)>(1u64)
+        defer provide { zdb_core_posix.posix_io.PosixStorageLayer(posix1.handle()) } { close_cnode_rt_io_ch(move c1_ch) }
+        defer provide { zdb_core_posix.posix_io.PosixStorageLayer(posix2.handle()) } { close_cnode_rt_io_ch(move c2_ch) }
+
+        let core1 = provide { zdb_core_posix.posix_io.PosixStorageLayer(posix1.handle()), zdb_core_posix.real_clock.RealClock } {
+            zdb_server.core_rpc.CoreNode.start(rt1.share())?
+        }
+        let core1_port = core1.bound_rpc_port
+        let c1_stop = core1.stop_handle()
+        defer c1_stop.close()
+        match move c1_ch.try_send((move core1, rt1.share(), posix1.handle())) {
+            .Ok(()) => {},
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let (c, r, ioh) = move item
+                provide { zdb_core_posix.posix_io.PosixStorageLayer(posix1.handle()) } { c.close(); r.close() }
+                std.sync.Shared.release_mutex(move ioh)
+            }
+        }
+
+        let core2 = provide { zdb_core_posix.posix_io.PosixStorageLayer(posix2.handle()), zdb_core_posix.real_clock.RealClock } {
+            zdb_server.core_rpc.CoreNode.start(rt2.share())?
+        }
+        let core2_port = core2.bound_rpc_port
+        let core_eps = "127.0.0.1:${core1_port},127.0.0.1:${core2_port}"
+        let c2_stop = core2.stop_handle()
+        defer c2_stop.close()
+        match move c2_ch.try_send((move core2, rt2.share(), posix2.handle())) {
+            .Ok(()) => {},
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let (c, r, ioh) = move item
+                provide { zdb_core_posix.posix_io.PosixStorageLayer(posix2.handle()) } { c.close(); r.close() }
+                std.sync.Shared.release_mutex(move ioh)
+            }
+        }
+
+        let gw_cfg = zdb_server.config.ServerConfig.parse_slice([
+            "--mode=gateway", "--listen=127.0.0.1:0", "--core-endpoints", core_eps,
+            "--cluster-secret", cluster_secret.clone(), "--jwt-hs256-secret", jwt_secret.clone(), "--unsafe-gateway-hs256",
+        ], .None)?
+        let gw = provide { zdb_core_posix.real_clock.RealClock } {
+            zdb_server.gateway_main.GatewayServer.start(gw_cfg)?
+        }
+        let gw_port = gw.listen_port
+        let gw_stop = gw.stop_handle()
+        let gw_ch = std.sync.Channel.new<zdb_server.gateway_main.GatewayServer>(1u64)
+        defer std.sync.Channel.close_drain(move gw_ch) { move g => g.close() }
+        match move gw_ch.try_send(move gw) { .Ok(()) => {}, .Err(.Full { item }) | .Err(.Closed { item }) => item.close() }
+
+        scope {
+            let t_c1_vec: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            std.Vec.push_linear(mut t_c1_vec, fork {
+                if try { c1_ch.recv()? } is .Ok(tr) {
+                    let (c, r_sh, ioh) = move tr
+                    provide {
+                        zdb_core_posix.posix_io.PosixStorageLayer(ioh),
+                        zdb_core_posix.real_clock.RealClock,
+                        zdb_server.http_ws.ServerWorkerHost(zdb_server.http_ws.make_worker_host_state(r_sh)),
+                    } {
+                        defer r_sh.close()
+                        c.serve()
+                    }
+                }
+            })
+            let t_c2 = fork {
+                if try { c2_ch.recv()? } is .Ok(tr) {
+                    let (c, r_sh, ioh) = move tr
+                    provide {
+                        zdb_core_posix.posix_io.PosixStorageLayer(ioh),
+                        zdb_core_posix.real_clock.RealClock,
+                        zdb_server.http_ws.ServerWorkerHost(zdb_server.http_ws.make_worker_host_state(r_sh)),
+                    } {
+                        defer r_sh.close()
+                        c.serve()
+                    }
+                }
+            }
+            let t_gw = fork {
+                provide { zdb_core_posix.real_clock.RealClock } {
+                    if try { gw_ch.recv()? } is .Ok(g) { g.serve() }
+                }
+            }
+            defer {
+                gw_stop.request_stop(); gw_stop.close()
+                if !t_c1_vec.is_empty() { c1_stop.request_stop() }
+                std.Vec.drain_with(move t_c1_vec) { move t => std.tasks.Task.join_ok(move t) }
+                c2_stop.request_stop()
+                std.tasks.Task.join_ok(move t_gw)
+                std.tasks.Task.join_ok(move t_c2)
+            }
+
+            let gw_addr = std.sys.SocketAddr.localhost(gw_port)
+            let now_sec = (std.sys.Clock.wall().ns / 1_000_000_000i64)
+            let jwt = make_jwt_claims(jwt_secret, "{\"sub\":\"alice\",\"exp\":${now_sec + 3600i64}}")
+
+            let (ws, rx) = zdb_tests.support.http_helpers.connect_and_upgrade_ws_host(gw_addr, "/ws", "localhost", .None)?
+            defer std.sys.Net.close_quiet(move ws)
+
+            // 1. Unauthenticated SubscribeReq rejected at Gateway edge
+            let p_unauth: Vec<u8> = Vec.new()
+            zdb_core.codec.wire_codec.write_bytes(mut p_unauth, "/orgs/alpha/posts")
+            p_unauth.push(1u8); p_unauth.push(0u8)
+            let f_unauth = zdb_core.codec.wire_codec.encode_frame(.SubscribeReq, 0u16, 1u32, p_unauth.view_of())
+            zdb_tests.support.http_helpers.send_masked_ws_binary(ws, f_unauth.view_of())?
+            let r_unauth = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx, ws)?
+            assert zdb_core.codec.wire_codec.FrameHeader.decode(r_unauth.view_of())?.msg_type == .ErrorResp
+            assert read_u16_le_at(r_unauth.view_of(), zdb_core.codec.wire_codec.header_size) == zdb_core.model.record.ErrorCode.PermissionDenied.to_u16()
+
+            // 2. Authenticate with valid JWT
+            let ap: Vec<u8> = Vec.new()
+            zdb_core.codec.wire_codec.write_bytes(mut ap, jwt)
+            let af = zdb_core.codec.wire_codec.encode_frame(.AuthReq, 0u16, 2u32, ap.view_of())
+            zdb_tests.support.http_helpers.send_masked_ws_binary(ws, af.view_of())?
+            let ar = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx, ws)?
+            assert zdb_core.codec.wire_codec.FrameHeader.decode(ar.view_of())?.msg_type == .AuthResp
+
+            // 3. Subscribe twice (round-robin Core 1 -> sub_id 1, Core 2 -> sub_id 1)
+            let p1: Vec<u8> = Vec.new()
+            zdb_core.codec.wire_codec.write_bytes(mut p1, "/orgs/alpha/posts")
+            p1.push(1u8); p1.push(0u8)
+            zdb_tests.support.http_helpers.send_masked_ws_binary(ws, zdb_core.codec.wire_codec.encode_frame(.SubscribeReq, 0u16, 3u32, p1.view_of()).view_of())?
+            let r1 = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx, ws)?
+            assert zdb_core.codec.wire_codec.FrameHeader.decode(r1.view_of())?.msg_type == .SubscribeAck
+            let gw_sub_1 = read_u64_le_at(r1.view_of(), zdb_core.codec.wire_codec.header_size)
+
+            let p2: Vec<u8> = Vec.new()
+            zdb_core.codec.wire_codec.write_bytes(mut p2, "/orgs/beta/posts")
+            p2.push(1u8); p2.push(0u8)
+            zdb_tests.support.http_helpers.send_masked_ws_binary(ws, zdb_core.codec.wire_codec.encode_frame(.SubscribeReq, 0u16, 4u32, p2.view_of()).view_of())?
+            let r2 = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx, ws)?
+            assert zdb_core.codec.wire_codec.FrameHeader.decode(r2.view_of())?.msg_type == .SubscribeAck
+            let gw_sub_2 = read_u64_le_at(r2.view_of(), zdb_core.codec.wire_codec.header_size)
+
+            assert gw_sub_1 > 0u64 && gw_sub_2 > 0u64 && gw_sub_1 != gw_sub_2
+
+            // 4. Write directly to Core 1 and Core 2; CoreRpcServer flush loop pushes deltas to Gateway!
+            let doc_a = zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "v", value: .String("from-core-1") }])?
+            let doc_b = zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "v", value: .String("from-core-2") }])?
+
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(posix1.handle()), zdb_core_posix.real_clock.RealClock } {
+                rt1.engine_lock.lock_exclusive_drained(rt1.lsm)
+                let _ = rt1.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c", mutation_id: "m1", op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/alpha/posts/a1")?, payload: move doc_a,
+                }, .None)?
+                rt1.engine_lock.unlock_exclusive()
+            }
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(posix2.handle()), zdb_core_posix.real_clock.RealClock } {
+                rt2.engine_lock.lock_exclusive_drained(rt2.lsm)
+                let _ = rt2.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c", mutation_id: "m2", op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/beta/posts/b1")?, payload: move doc_b,
+                }, .None)?
+                rt2.engine_lock.unlock_exclusive()
+            }
+
+            let saw_c1 = false
+            let saw_c2 = false
+            let di: u64 = 0u64
+            while di < 2u64 {
+                let msg = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx, ws)?
+                assert zdb_core.codec.wire_codec.FrameHeader.decode(msg.view_of())?.msg_type == .SubscribeDelta
+                let got_sub = read_u64_le_at(msg.view_of(), zdb_core.codec.wire_codec.header_size)
+                if zdb_tests.support.http_helpers.find_subbytes(msg.view_of(), "from-core-1").is_some() {
+                    assert got_sub == gw_sub_1
+                    saw_c1 = true
+                } else if zdb_tests.support.http_helpers.find_subbytes(msg.view_of(), "from-core-2").is_some() {
+                    assert got_sub == gw_sub_2
+                    saw_c2 = true
+                }
+                di = di + 1u64
+            }
+            assert saw_c1 && saw_c2
+
+            // 5. Stop Core 1 -> client receives SUBSCRIBE_RESYNC for gw_sub_1 ONLY; Core 2 keeps streaming!
+            c1_stop.request_stop()
+            let t_c1_joined = t_c1_vec.pop()?
+            std.tasks.Task.join_ok(move t_c1_joined)
+
+            let resync_msg = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx, ws)?
+            assert zdb_core.codec.wire_codec.FrameHeader.decode(resync_msg.view_of())?.msg_type == .SubscribeResync
+            assert read_u64_le_at(resync_msg.view_of(), zdb_core.codec.wire_codec.header_size) == gw_sub_1
+
+            let doc_b2 = zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "v", value: .String("core-2-still-alive") }])?
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(posix2.handle()), zdb_core_posix.real_clock.RealClock } {
+                rt2.engine_lock.lock_exclusive_drained(rt2.lsm)
+                let _ = rt2.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c", mutation_id: "m3", op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/beta/posts/b2")?, payload: move doc_b2,
+                }, .None)?
+                rt2.engine_lock.unlock_exclusive()
+            }
+            let alive_msg = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx, ws)?
+            assert zdb_core.codec.wire_codec.FrameHeader.decode(alive_msg.view_of())?.msg_type == .SubscribeDelta
+            assert read_u64_le_at(alive_msg.view_of(), zdb_core.codec.wire_codec.header_size) == gw_sub_2
+            assert zdb_tests.support.http_helpers.find_subbytes(alive_msg.view_of(), "core-2-still-alive").is_some()
+
+            // 6. Unsubscribe gw_sub_2
+            let up: Vec<u8> = Vec.new()
+            zdb_core.codec.wire_codec.write_u64_le(mut up, gw_sub_2)
+            let uf = zdb_core.codec.wire_codec.encode_frame(.UnsubscribeReq, 0u16, 5u32, up.view_of())
+            zdb_tests.support.http_helpers.send_masked_ws_binary(ws, uf.view_of())?
+            let uresp = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx, ws)?
+            assert zdb_core.codec.wire_codec.FrameHeader.decode(uresp.view_of())?.msg_type == .Pong
+            assert read_u64_le_at(uresp.view_of(), zdb_core.codec.wire_codec.header_size) == gw_sub_2
+        }
+    }
+}
+
+// ============================================================================
+// Test 3
+// ============================================================================
+
+test "gateway: role-bound SecureChannel, Core JWT verification, Raft snapshot cap, Gateway WS deadline, and metrics auth" {
+    let shared_32b = "0123456789abcdef0123456789abcdef"
+    let distinct_32b = "fedcba9876543210fedcba9876543210"
+    let rsep_err: Result<(), zdb_server.cluster_crypto.ClusterCryptoError> = try {
+        zdb_server.cluster_crypto.validate_role_separated_secrets("0.0.0.0:9100", shared_32b, shared_32b)?; .Ok(())
+    } catch { e => .Err(e) }
+    assert rsep_err is .Err(.InsecureClusterSecret)
+    zdb_server.cluster_crypto.validate_role_separated_secrets("0.0.0.0:9100", distinct_32b, shared_32b)?
+
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        // 2. Role-bound SecureChannel
+        let sa0 = zdb_server.net_util.parse_listen_address("127.0.0.1:0")?
+        let lfd = std.sys.Net.listen(sa0, std.sys.ListenOptions { reuse_addr: true, backlog: 8i32 })?
+        let sport = try { std.sys.Net.local_port(lfd)? } catch { e => { std.sys.Net.close_quiet(move lfd); fail e } }
+        let lch = std.sync.Channel.new<std.os.Fd>(1u64)
+        defer std.sync.Channel.close_drain(move lch) { move fd => std.sys.Net.close_quiet(move fd) }
+        match move lch.try_send(move lfd) { .Ok(()) => {}, .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item) }
+
+        let rejected = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move rejected)
+        let rej_ch = std.sync.Channel.new<std.sync.Shared<std.sync.Atomic<bool>>>(1u64)
+        defer std.sync.Channel.close_drain(move rej_ch) { move a => std.sync.Shared.release_atomic(move a) }
+        match move rej_ch.try_send(std.sync.Shared.share(rejected)) {
+            .Ok(()) => {},
+            .Err(.Full { item }) | .Err(.Closed { item }) => std.sync.Shared.release_atomic(move item),
+        }
+
+        scope {
+            let t_srv_vec: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            defer std.Vec.drain_with(move t_srv_vec) { move t => std.tasks.Task.join_ok(move t) }
+            std.Vec.push_linear(mut t_srv_vec, fork {
+                if try { rej_ch.recv()? } is .Ok(rej_c) {
+                    defer std.sync.Shared.release_atomic(move rej_c)
+                    if try { lch.recv()? } is .Ok(fd) {
+                        defer std.sys.Net.close_quiet(move fd)
+                        if try { std.sys.Net.accept(fd)? } is .Ok(s) {
+                            defer std.sys.Net.close_quiet(move s)
+                            let allowed: [u32; 2] = [1u32, 2u32]
+                            let stop_f = std.sync.Shared.new_atomic(false)
+                            let res: Result<zdb_server.cluster_crypto.SecureChannel, zdb_server.cluster_crypto.ClusterCryptoError> = try {
+                                .Ok(zdb_server.cluster_crypto.SecureChannel.handshake_responder_for_role(
+                                    s, .Some(std.sync.Shared.share(stop_f)), shared_32b, "", .RaftPeer, 3u32, .Some(allowed),
+                                )?)
+                            } catch { e => .Err(e) }
+                            std.sync.Shared.release_atomic(move stop_f)
+                            if res is .Err(_) {
+                                std.sync.Shared.with(rej_c) { a => a.store(true, .Release) }
+                            }
+                        }
+                    }
+                }
+            })
+            let cli = zdb_server.net_util.connect_tcp_with_timeout(std.sys.SocketAddr.localhost(sport), 2000u32)?
+            let ires: Result<zdb_server.cluster_crypto.SecureChannel, zdb_server.cluster_crypto.ClusterCryptoError> = try {
+                .Ok(zdb_server.cluster_crypto.SecureChannel.handshake_initiator_for_role(cli, shared_32b, .GatewayRpc, 1u32)?)
+            } catch { e => .Err(e) }
+            std.sys.Net.close_quiet(move cli)
+            assert ires is .Err(_)
+            let t_srv_done = t_srv_vec.pop()?
+            std.tasks.Task.join_ok(move t_srv_done)
+            assert std.sync.Shared.with(rejected) { a => a.load(.Acquire) }
+        }
+
+        // 3. Core rejects forged bare AuthContext over CoreRpc; Gateway protects /metrics + /healthz + WS deadline
+        let tmp = std.r#test.TempDir.with_prefix("zdb_gw_sec_core_")?
+        defer { let _ = try { tmp.close()? } }
+        let core_dir = tmp.path()
+        let jwt_sec = "super-secret-jwt-key-for-security-test"
+
+        let core_cfg = zdb_server.config.ServerConfig.parse_slice([
+            "--mode=core", "--listen=127.0.0.1:0", "--core-rpc-listen=127.0.0.1:0",
+            "--data-dir", core_dir.clone(), "--jwt-hs256-secret", jwt_sec.clone(), "--metrics-require-auth",
+        ], .None)?
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(core_dir)
+        defer posix.close()
+
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()), zdb_core_posix.real_clock.RealClock } {
+            let core_rt = zdb_server.http_ws.ServerRuntime.init(core_cfg, zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new())?
+            defer core_rt.close()
+            let core_node = zdb_server.core_rpc.CoreNode.start(core_rt.share())?
+            let rpc_ep = "127.0.0.1:${core_node.bound_rpc_port}"
+            let cstop = core_node.stop_handle()
+            defer cstop.close()
+            let c_ch = std.sync.Channel.new<(zdb_server.core_rpc.CoreNode, zdb_server.http_ws.ServerRuntime)>(1u64)
+            defer close_cnode_rt_ch(move c_ch)
+            match move c_ch.try_send((move core_node, core_rt.share())) {
+                .Ok(()) => {},
+                .Err(.Full { item }) | .Err(.Closed { item }) => { let (cn, r) = move item; cn.close(); r.close() }
+            }
+
+            let gw_cfg = zdb_server.config.ServerConfig.parse_slice([
+                "--mode=gateway", "--listen=127.0.0.1:0", "--core-endpoints", rpc_ep.clone(),
+                "--jwt-hs256-secret", jwt_sec.clone(), "--unsafe-gateway-hs256", "--metrics-require-auth",
+            ], .None)?
+            let gw = zdb_server.gateway_main.GatewayServer.start(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {
+                ws_auth_deadline_ms: 120u64,
+                max_unauth_ws_connections: 4u64,
+            })?
+            let gw_port = gw.listen_port
+            let gw_stop = gw.stop_handle()
+            defer gw_stop.close()
+            let gw_ch = std.sync.Channel.new<zdb_server.gateway_main.GatewayServer>(1u64)
+            defer std.sync.Channel.close_drain(move gw_ch) { move g => g.close() }
+            match move gw_ch.try_send(move gw) { .Ok(()) => {}, .Err(.Full { item }) | .Err(.Closed { item }) => item.close() }
+
+            scope {
+                let t_c = fork {
+                    if try { c_ch.recv()? } is .Ok(pair) {
+                        let (cn, crt_sh) = move pair
+                        defer crt_sh.close()
+                        provide { zdb_server.http_ws.ServerWorkerHost(zdb_server.http_ws.make_worker_host_state(crt_sh)) } {
+                            cn.serve()
+                        }
+                    }
+                }
+                let t_gw = fork { if try { gw_ch.recv()? } is .Ok(g) { g.serve() } }
+                defer {
+                    gw_stop.request_stop()
+                    cstop.request_stop()
+                    std.tasks.Task.join_ok(move t_gw)
+                    std.tasks.Task.join_ok(move t_c)
+                }
+
+                // Forged bare admin AuthContext without signed JWT rejected by Core with 403
+                let rcli = zdb_server.core_rpc.CoreRpcClient.connect(rpc_ep)?
+                let rstop = rcli.share()
+                defer rstop.close()
+                let rch = std.sync.Channel.new<zdb_server.core_rpc.CoreRpcClient>(1u64)
+                defer std.sync.Channel.close_drain(move rch) { move c => c.close() }
+                match move rch.try_send(move rcli) { .Ok(()) => {}, .Err(.Full { item }) | .Err(.Closed { item }) => item.close() }
+                let t_rc = fork { if try { rch.recv()? } is .Ok(c) { c.run_reader() } }
+                defer { rstop.request_stop(); std.tasks.Task.join_ok(move t_rc) }
+
+                let forged_admin = zdb_core.security.jwt.AuthContext {
+                    uid: "evil-gateway",
+                    claims: .Object([zdb_core.model.value.Field { key: "role", value: .String("admin") }].to_vec()),
+                    security_version: 1u64,
+                    authenticated: true,
+                }
+                let (st_adm, _) = rstop.call_admin_security(.Some(move forged_admin), 1u8, r#"{"pattern":"/p/$id","can_get":"true"}"#)?
+                assert st_adm == 403u16
+
+                let gw_addr = std.sys.SocketAddr.localhost(gw_port)
+                let rhz = zdb_tests.support.http_helpers.send_raw_http(gw_addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                assert rhz.status == 200u16 && rhz.body_str().contains(r#""status":"ok""#) && !rhz.body_str().contains("node_id")
+
+                let rmet = zdb_tests.support.http_helpers.send_raw_http(gw_addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                assert rmet.status == 401u16
+
+                // Unauthenticated WS upgrade closes after 150ms deadline
+                let (ws_u, _rx_u) = zdb_tests.support.http_helpers.connect_and_upgrade_ws_host(gw_addr, "/ws", "localhost", .None)?
+                defer std.sys.Net.close_quiet(move ws_u)
+                let closed_by_srv = false
+                let ping_frame: [u8; 6] = [0x89u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
+                let k: u64 = 0u64
+                while k < 12u64 {
+                    std.tasks.sleep(std.time.millis(40))?
+                    let wr_ok = try { zdb_tests.support.http_helpers.send_all(ws_u, ping_frame)?; true } catch { zdb_tests.support.http_helpers.HelperError.Net(_) => false, e => fail e }
+                    if !wr_ok { closed_by_srv = true; break }
+                    let pbuf = std.bytes.Bytes.with_capacity(64u64)
+                    let rdy = try {
+                        zdb_server.net_util.wait_socket_readable(ws_u.borrow(), std.sys.Clock.now().saturating_add(20_000_000u64))?
+                        true
+                    } catch {
+                        zdb_server.net_util.NetError.RequestTimedOut => false,
+                        zdb_server.net_util.NetError.ConnectionClosed | zdb_server.net_util.NetError.UnexpectedEof | zdb_server.net_util.NetError.InputOutput => { closed_by_srv = true; break }
+                        e => fail zdb_tests.support.http_helpers.HelperError.Net(e),
+                    }
+                    if rdy {
+                        pbuf.clear()
+                        let rn = try { std.sys.Net.recv_upto(ws_u, mut pbuf, 64u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                        if rn == 0u64 || (rn >= 2u64 && (pbuf.view_of()[0u64] & 0x0Fu8) == 0x8u8) {
+                            closed_by_srv = true
+                            break
+                        }
+                    }
+                    k = k + 1u64
+                }
+                assert closed_by_srv
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 4
+// ============================================================================
+
+test "gateway: blocks HTTP unsubscribe_req cross-user DoS and bounds pre-auth WS writes and control frames" {
+    let oversized_ping: Vec<u8> = Vec.filled(130u64, 0u8)
+    oversized_ping[0u64] = 0x89u8
+    oversized_ping[1u64] = 126u8
+    oversized_ping[2u64] = 0u8
+    oversized_ping[3u64] = 126u8
+    let p_ov: Result<zdb_server.http_codec.ParsedWsFrame, zdb_server.http_codec.HttpError> = try {
+        .Ok(zdb_server.http_codec.parse_ws_frame(oversized_ping.view_of())?)
+    } catch { e => .Err(e) }
+    assert p_ov is .Err(.InvalidFrame)
+
+    let frag_ping: [u8; 2] = [0x09u8, 0x00u8]
+    let p_fg: Result<zdb_server.http_codec.ParsedWsFrame, zdb_server.http_codec.HttpError> = try {
+        .Ok(zdb_server.http_codec.parse_ws_frame(frag_ping)?)
+    } catch { e => .Err(e) }
+    assert p_fg is .Err(.InvalidFrame)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_gw_p2_sec_")?
+        defer { let _ = try { tmp.close()? } }
+        let core_dir = tmp.path()
+        let jwt_sec = "pass2-gw-security-hs256-secret-key!"
+
+        let core_cfg = zdb_server.config.ServerConfig.parse_slice([
+            "--mode=core", "--listen=127.0.0.1:0", "--core-rpc-listen=127.0.0.1:0",
+            "--data-dir", core_dir.clone(), "--jwt-hs256-secret", jwt_sec.clone(),
+        ], .None)?
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(core_dir)
+        defer posix.close()
+
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()), zdb_core_posix.real_clock.RealClock } {
+            let core_rt = zdb_server.http_ws.ServerRuntime.init(core_cfg, zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new())?
+            defer core_rt.close()
+            core_rt.partition_engine.register_policy(zdb_core.security.rls_parser.RawPolicy {
+                pattern: r#"/orgs/$orgId/posts/$id"#,
+                can_get: .Some("auth.authenticated"),
+                can_list: .Some("auth.authenticated"),
+                can_create: .Some("auth.authenticated"),
+                can_update: .Some("auth.authenticated"),
+            })?
+            let core_node = zdb_server.core_rpc.CoreNode.start(core_rt.share())?
+            let rpc_ep = "127.0.0.1:${core_node.bound_rpc_port}"
+            let cstop = core_node.stop_handle()
+            defer cstop.close()
+            let c_ch = std.sync.Channel.new<(zdb_server.core_rpc.CoreNode, zdb_server.http_ws.ServerRuntime)>(1u64)
+            defer close_cnode_rt_ch(move c_ch)
+            match move c_ch.try_send((move core_node, core_rt.share())) {
+                .Ok(()) => {},
+                .Err(.Full { item }) | .Err(.Closed { item }) => { let (cn, r) = move item; cn.close(); r.close() }
+            }
+
+            let gw_cfg = zdb_server.config.ServerConfig.parse_slice([
+                "--mode=gateway", "--listen=127.0.0.1:0", "--core-endpoints", rpc_ep,
+                "--jwt-hs256-secret", jwt_sec.clone(), "--unsafe-gateway-hs256",
+            ], .None)?
+            let gw = zdb_server.gateway_main.GatewayServer.start(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {
+                ws_auth_deadline_ms: 120u64,
+                max_unauth_ws_connections: 2u64,
+            })?
+            let gw_port = gw.listen_port
+            let gw_stop = gw.stop_handle()
+            defer gw_stop.close()
+            let gw_ch = std.sync.Channel.new<zdb_server.gateway_main.GatewayServer>(1u64)
+            defer std.sync.Channel.close_drain(move gw_ch) { move g => g.close() }
+            match move gw_ch.try_send(move gw) { .Ok(()) => {}, .Err(.Full { item }) | .Err(.Closed { item }) => item.close() }
+
+            scope {
+                let t_c = fork {
+                    if try { c_ch.recv()? } is .Ok(pair) {
+                        let (cn, crt_sh) = move pair
+                        defer crt_sh.close()
+                        provide { zdb_server.http_ws.ServerWorkerHost(zdb_server.http_ws.make_worker_host_state(crt_sh)) } {
+                            cn.serve()
+                        }
+                    }
+                }
+                let t_gw = fork { if try { gw_ch.recv()? } is .Ok(g) { g.serve() } }
+                defer {
+                    gw_stop.request_stop()
+                    cstop.request_stop()
+                    std.tasks.Task.join_ok(move t_gw)
+                    std.tasks.Task.join_ok(move t_c)
+                }
+
+                let gw_addr = std.sys.SocketAddr.localhost(gw_port)
+                let now_sec = (std.sys.Clock.wall().ns / 1_000_000_000i64)
+                let alice_jwt = make_jwt_claims(jwt_sec, "{\"sub\":\"alice\",\"exp\":${now_sec + 3600i64}}")
+                let bob_jwt = make_jwt_claims(jwt_sec, "{\"sub\":\"bob\",\"exp\":${now_sec + 3600i64}}")
+
+                // 2. Alice subscribes on WS; Bob sends HTTP /v1/rpc unsubscribe_req -> permission_denied!
+                let (ws, rx) = zdb_tests.support.http_helpers.connect_and_upgrade_ws_host(gw_addr, "/ws", "localhost", .None)?
+                defer std.sys.Net.close_quiet(move ws)
+
+                let ap: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_bytes(mut ap, alice_jwt)
+                zdb_tests.support.http_helpers.send_masked_ws_binary(ws, zdb_core.codec.wire_codec.encode_frame(.AuthReq, 0u16, 1u32, ap.view_of()).view_of())?
+                assert zdb_core.codec.wire_codec.FrameHeader.decode(zdb_tests.support.http_helpers.read_next_ws_payload(mut rx, ws)?.view_of())?.msg_type == .AuthResp
+
+                let sp: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_bytes(mut sp, "/orgs/acme/posts")
+                sp.push(1u8); sp.push(0u8)
+                zdb_tests.support.http_helpers.send_masked_ws_binary(ws, zdb_core.codec.wire_codec.encode_frame(.SubscribeReq, 0u16, 2u32, sp.view_of()).view_of())?
+                let sr = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx, ws)?
+                assert zdb_core.codec.wire_codec.FrameHeader.decode(sr.view_of())?.msg_type == .SubscribeAck
+                let alice_gw_sub = read_u64_le_at(sr.view_of(), zdb_core.codec.wire_codec.header_size)
+
+                let up: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_u64_le(mut up, 1u64)
+                let uf = zdb_core.codec.wire_codec.encode_frame(.UnsubscribeReq, 0u16, 99u32, up.view_of())
+                let req_bytes = std.bytes.Bytes.with_capacity(256u64 + bob_jwt.len() + uf.len())
+                req_bytes.push_str("POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ")
+                req_bytes.push_str(bob_jwt)
+                req_bytes.push_str("\r\nContent-Type: application/octet-stream\r\nContent-Length: ")
+                req_bytes.push_u64(uf.len())
+                req_bytes.push_str("\r\nConnection: close\r\n\r\n")
+                req_bytes.push_bytes(uf.view_of())
+                let hresp = zdb_tests.support.http_helpers.send_raw_http(gw_addr, req_bytes.view_of())?
+                let ehdr = zdb_core.codec.wire_codec.FrameHeader.decode(hresp.body_slice())?
+                assert ehdr.msg_type == .ErrorResp
+                assert read_u16_le_at(hresp.body_slice(), zdb_core.codec.wire_codec.header_size) == zdb_core.model.record.ErrorCode.PermissionDenied.to_u16()
+
+                let pdoc = zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "title", value: .String("still-subscribed") }])?
+                core_rt.engine_lock.lock_exclusive_drained(core_rt.lsm)
+                let _ = core_rt.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c", mutation_id: "m-alive", op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?, payload: move pdoc,
+                }, .None)?
+                core_rt.engine_lock.unlock_exclusive()
+
+                let delta = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx, ws)?
+                assert zdb_core.codec.wire_codec.FrameHeader.decode(delta.view_of())?.msg_type == .SubscribeDelta
+                assert read_u64_le_at(delta.view_of(), zdb_core.codec.wire_codec.header_size) == alice_gw_sub
+                assert zdb_tests.support.http_helpers.find_subbytes(delta.view_of(), "still-subscribed").is_some()
+
+                // 3. Unauthenticated WS flood releases pre-auth slots at deadline (proven by opening 2 fresh unauth WS connections)
+                let (s1, _r1) = zdb_tests.support.http_helpers.connect_and_upgrade_ws_host(gw_addr, "/ws", "localhost", .None)?
+                defer std.sys.Net.close_quiet(move s1)
+                let (s2, _r2) = zdb_tests.support.http_helpers.connect_and_upgrade_ws_host(gw_addr, "/ws", "localhost", .None)?
+                defer std.sys.Net.close_quiet(move s2)
+
+                let ping_f = Vec.filled(131u64, 0x42u8)
+                ping_f[0u64] = 0x89u8
+                ping_f[1u64] = 0x80u8 | 125u8
+                let fk: u64 = 0u64
+                while fk < 16u64 {
+                    let _ = try { zdb_tests.support.http_helpers.send_all(s1, ping_f.view_of())? }
+                    let _ = try { zdb_tests.support.http_helpers.send_all(s2, ping_f.view_of())? }
+                    fk = fk + 1u64
+                }
+                std.tasks.sleep(std.time.millis(300))?
+                assert zdb_tests.support.http_helpers.send_ws_handshake_status(gw_addr, "/ws", "localhost", .None)? == 101u16
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 5
+// ============================================================================
+
+test "gateway parity: HTTP keep-alive, strict Studio CSP/assets, metrics/admin auth, and WS RFC 6455 framing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_gw_parity_")?
+        defer { let _ = try { tmp.close()? } }
+        let core_dir = tmp.path()
+        let jwt_sec = "gw-parity-jwt-secret-32bytes-min-ok!"
+
+        let core_cfg = zdb_server.config.ServerConfig.parse_slice([
+            "--mode=core", "--listen=127.0.0.1:0", "--core-rpc-listen=127.0.0.1:0",
+            "--data-dir", core_dir.clone(), "--jwt-hs256-secret", jwt_sec.clone(),
+        ], .None)?
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(core_dir)
+        defer posix.close()
+
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()), zdb_core_posix.real_clock.RealClock } {
+            let core_rt = zdb_server.http_ws.ServerRuntime.init(core_cfg, zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new())?
+            defer core_rt.close()
+            let core_node = zdb_server.core_rpc.CoreNode.start(core_rt.share())?
+            let rpc_ep = "127.0.0.1:${core_node.bound_rpc_port}"
+            let cstop = core_node.stop_handle()
+            defer cstop.close()
+            let c_ch = std.sync.Channel.new<(zdb_server.core_rpc.CoreNode, zdb_server.http_ws.ServerRuntime)>(1u64)
+            defer close_cnode_rt_ch(move c_ch)
+            match move c_ch.try_send((move core_node, core_rt.share())) {
+                .Ok(()) => {},
+                .Err(.Full { item }) | .Err(.Closed { item }) => { let (cn, r) = move item; cn.close(); r.close() }
+            }
+
+            let gw_cfg = zdb_server.config.ServerConfig.parse_slice([
+                "--mode=gateway", "--listen=127.0.0.1:0", "--core-endpoints", rpc_ep,
+                "--jwt-hs256-secret", jwt_sec.clone(), "--unsafe-gateway-hs256",
+            ], .None)?
+            let gw = zdb_server.gateway_main.GatewayServer.start(gw_cfg)?
+            let gw_port = gw.listen_port
+            let gw_stop = gw.stop_handle()
+            defer gw_stop.close()
+            let gw_ch = std.sync.Channel.new<zdb_server.gateway_main.GatewayServer>(1u64)
+            defer std.sync.Channel.close_drain(move gw_ch) { move g => g.close() }
+            match move gw_ch.try_send(move gw) { .Ok(()) => {}, .Err(.Full { item }) | .Err(.Closed { item }) => item.close() }
+
+            scope {
+                let t_c = fork {
+                    if try { c_ch.recv()? } is .Ok(pair) {
+                        let (cn, crt_sh) = move pair
+                        defer crt_sh.close()
+                        provide { zdb_server.http_ws.ServerWorkerHost(zdb_server.http_ws.make_worker_host_state(crt_sh)) } {
+                            cn.serve()
+                        }
+                    }
+                }
+                let t_gw = fork { if try { gw_ch.recv()? } is .Ok(g) { g.serve() } }
+                defer {
+                    gw_stop.request_stop()
+                    cstop.request_stop()
+                    std.tasks.Task.join_ok(move t_gw)
+                    std.tasks.Task.join_ok(move t_c)
+                }
+
+                let gw_addr = std.sys.SocketAddr.localhost(gw_port)
+                let now_sec = (std.sys.Clock.wall().ns / 1_000_000_000i64)
+                let member_jwt = make_jwt_claims(jwt_sec, "{\"sub\":\"m1\",\"role\":\"member\",\"exp\":${now_sec + 3600i64}}")
+                let admin_jwt = make_jwt_claims(jwt_sec, "{\"sub\":\"a1\",\"role\":\"admin\",\"exp\":${now_sec + 3600i64}}")
+
+                // 1. HTTP/1.1 Keep-Alive across /healthz, /studio, /studio.js, /studio.css on ONE socket
+                let s = zdb_server.net_util.connect_tcp_with_timeout(gw_addr, 2000u32)?
+                defer std.sys.Net.close_quiet(move s)
+                let rx = std.bytes.Bytes.new()
+                zdb_tests.support.http_helpers.send_all(s, "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")?
+                let r1 = zdb_tests.support.http_helpers.read_one_http_response(mut rx, s)?
+                assert r1.status == 200u16 && r1.headers_str().contains("Connection: keep-alive")
+
+                zdb_tests.support.http_helpers.send_all(s, "GET /studio HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")?
+                let r2 = zdb_tests.support.http_helpers.read_one_http_response(mut rx, s)?
+                assert r2.status == 200u16
+                assert r2.headers_str().contains("script-src 'self';")
+                assert !r2.headers_str().contains("script-src 'self' 'unsafe-inline'")
+
+                zdb_tests.support.http_helpers.send_all(s, "GET /studio.js HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")?
+                let r3 = zdb_tests.support.http_helpers.read_one_http_response(mut rx, s)?
+                assert r3.status == 200u16 && r3.headers_str().contains("application/javascript")
+
+                zdb_tests.support.http_helpers.send_all(s, "GET /studio.css HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                let r4 = zdb_tests.support.http_helpers.read_one_http_response(mut rx, s)?
+                assert r4.status == 200u16 && r4.headers_str().contains("text/css")
+
+                // 2. /metrics, /admin/schema, /admin/rls/simulate auth
+                let s2 = zdb_server.net_util.connect_tcp_with_timeout(gw_addr, 2000u32)?
+                defer std.sys.Net.close_quiet(move s2)
+                let rx2 = std.bytes.Bytes.new()
+                zdb_tests.support.http_helpers.send_all(s2, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")?
+                assert zdb_tests.support.http_helpers.read_one_http_response(mut rx2, s2)?.status == 401u16
+
+                zdb_tests.support.http_helpers.send_all(s2, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${member_jwt}\r\nConnection: keep-alive\r\n\r\n")?
+                assert zdb_tests.support.http_helpers.read_one_http_response(mut rx2, s2)?.status == 403u16
+
+                zdb_tests.support.http_helpers.send_all(s2, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${admin_jwt}\r\nConnection: keep-alive\r\n\r\n")?
+                assert zdb_tests.support.http_helpers.read_one_http_response(mut rx2, s2)?.status == 200u16
+
+                zdb_tests.support.http_helpers.send_all(s2, "GET /admin/schema HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${member_jwt}\r\nConnection: keep-alive\r\n\r\n")?
+                assert zdb_tests.support.http_helpers.read_one_http_response(mut rx2, s2)?.status == 403u16
+
+                zdb_tests.support.http_helpers.send_all(s2, "GET /admin/schema HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${admin_jwt}\r\nConnection: keep-alive\r\n\r\n")?
+                assert zdb_tests.support.http_helpers.read_one_http_response(mut rx2, s2)?.status == 200u16
+
+                let sim_body = r#"{"path":"/orgs/acme/posts/p1","op":"get"}"#
+                zdb_tests.support.http_helpers.send_all(s2, "POST /admin/rls/simulate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${member_jwt}\r\nContent-Type: application/json\r\nContent-Length: ${sim_body.len()}\r\nConnection: keep-alive\r\n\r\n${sim_body}")?
+                assert zdb_tests.support.http_helpers.read_one_http_response(mut rx2, s2)?.status == 403u16
+
+                zdb_tests.support.http_helpers.send_all(s2, "POST /admin/rls/simulate HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${admin_jwt}\r\nContent-Type: application/json\r\nContent-Length: ${sim_body.len()}\r\nConnection: close\r\n\r\n${sim_body}")?
+                assert zdb_tests.support.http_helpers.read_one_http_response(mut rx2, s2)?.status == 200u16
+
+                // 3. Gateway WS rejects unmasked client frames and stray continuation frames
+                let b0: [u8; 3] = [0x82u8, 0x01u8, 0x00u8]
+                let b1: [u8; 7] = [0x80u8, 0x81u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x00u8]
+                let bads: [[u8]; 2] = [b0, b1]
+                for bf in bads {
+                    let (ws, _rx) = zdb_tests.support.http_helpers.connect_and_upgrade_ws_host(gw_addr, "/ws", "localhost", .None)?
+                    defer std.sys.Net.close_quiet(move ws)
+                    zdb_tests.support.http_helpers.send_all(ws, bf)?
+                    let closed = false
+                    let rbuf = std.bytes.Bytes.with_capacity(64u64)
+                    let k: u64 = 0u64
+                    while k < 40u64 {
+                        let rdy = try {
+                            zdb_server.net_util.wait_socket_readable(ws.borrow(), std.sys.Clock.now().saturating_add(50_000_000u64))?
+                            true
+                        } catch {
+                            zdb_server.net_util.NetError.RequestTimedOut => false,
+                            zdb_server.net_util.NetError.ConnectionClosed | zdb_server.net_util.NetError.UnexpectedEof | zdb_server.net_util.NetError.InputOutput => { closed = true; break }
+                            e => fail zdb_tests.support.http_helpers.HelperError.Net(e),
+                        }
+                        if !rdy { k = k + 1u64; continue }
+                        rbuf.clear()
+                        let n = try { std.sys.Net.recv_upto(ws, mut rbuf, 64u64)? } catch { std.sys.IoError { .. } => { closed = true; break } }
+                        if n == 0u64 || (rbuf.view_of()[0u64] & 0x0Fu8) == 0x8u8 {
+                            closed = true
+                            break
+                        }
+                        k = k + 1u64
+                    }
+                    assert closed
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 6
+// ============================================================================
+
+test "gateway: percent-decoded DELETE /admin/schema/rules?collection=... and https/allowed_origins parity" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_gw_schema_orig_")?
+        defer { let _ = try { tmp.close()? } }
+        let data_path = tmp.path()
+        let jwt_sec = "gw-schema-orig-jwt-secret-0123456789abcdef"
+
+        let core_cfg = zdb_server.config.ServerConfig.parse_slice([
+            "--mode=core", "--listen=127.0.0.1:0", "--core-rpc-listen=127.0.0.1:0",
+            "--data-dir", data_path.clone(), "--jwt-hs256-secret", jwt_sec.clone(),
+        ], .None)?
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(data_path)
+        defer posix.close()
+
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()), zdb_core_posix.real_clock.RealClock } {
+            let core_rt = zdb_server.http_ws.ServerRuntime.init(core_cfg, zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new())?
+            defer core_rt.close()
+            let core_node = zdb_server.core_rpc.CoreNode.start(core_rt.share())?
+            let rpc_ep = "127.0.0.1:${core_node.bound_rpc_port}"
+            let cstop = core_node.stop_handle()
+            defer cstop.close()
+            let c_ch = std.sync.Channel.new<(zdb_server.core_rpc.CoreNode, zdb_server.http_ws.ServerRuntime)>(1u64)
+            defer close_cnode_rt_ch(move c_ch)
+            match move c_ch.try_send((move core_node, core_rt.share())) {
+                .Ok(()) => {},
+                .Err(.Full { item }) | .Err(.Closed { item }) => { let (cn, r) = move item; cn.close(); r.close() }
+            }
+
+            let gw_cfg = zdb_server.config.ServerConfig.parse_slice([
+                "--mode=gateway", "--listen=127.0.0.1:0", "--core-endpoints", rpc_ep,
+                "--jwt-hs256-secret", jwt_sec.clone(), "--unsafe-gateway-hs256", "--allowed-origins=https://spa.example.com",
+            ], .None)?
+            let gw = zdb_server.gateway_main.GatewayServer.start(gw_cfg)?
+            let gw_port = gw.listen_port
+            let gw_stop = gw.stop_handle()
+            defer gw_stop.close()
+            let gw_ch = std.sync.Channel.new<zdb_server.gateway_main.GatewayServer>(1u64)
+            defer std.sync.Channel.close_drain(move gw_ch) { move g => g.close() }
+            match move gw_ch.try_send(move gw) { .Ok(()) => {}, .Err(.Full { item }) | .Err(.Closed { item }) => item.close() }
+
+            scope {
+                let t_c = fork {
+                    if try { c_ch.recv()? } is .Ok(pair) {
+                        let (cn, crt_sh) = move pair
+                        defer crt_sh.close()
+                        provide { zdb_server.http_ws.ServerWorkerHost(zdb_server.http_ws.make_worker_host_state(crt_sh)) } {
+                            cn.serve()
+                        }
+                    }
+                }
+                let t_gw = fork { if try { gw_ch.recv()? } is .Ok(g) { g.serve() } }
+                defer {
+                    gw_stop.request_stop()
+                    cstop.request_stop()
+                    std.tasks.Task.join_ok(move t_gw)
+                    std.tasks.Task.join_ok(move t_c)
+                }
+
+                let now_sec = (std.sys.Clock.wall().ns / 1_000_000_000i64)
+                let admin_jwt = make_jwt_claims(jwt_sec, "{\"sub\":\"admin1\",\"role\":\"admin\",\"exp\":${now_sec + 3600i64}}")
+                let gw_addr = std.sys.SocketAddr.localhost(gw_port)
+                let gw_host = "127.0.0.1:${gw_port}"
+                let gw_https_origin = "https://127.0.0.1:${gw_port}"
+
+                assert zdb_tests.support.http_helpers.send_ws_handshake_status(gw_addr, "/ws", gw_host, .Some(gw_https_origin.clone()))? == 101u16
+                assert zdb_tests.support.http_helpers.send_ws_handshake_status(gw_addr, "/ws", gw_host, .Some("https://spa.example.com"))? == 101u16
+                assert zdb_tests.support.http_helpers.send_ws_handshake_status(gw_addr, "/ws", gw_host, .Some("https://evil.example.com"))? == 403u16
+
+                let rule_body = r#"{"collection_pattern":"/orgs/$orgId/posts","mode":"strict","fields":[{"name":"title","type":"string","required":true}]}"#
+                let rp = zdb_tests.support.http_helpers.send_http_json_with_host(
+                    gw_addr, "POST", "/admin/schema/rules", gw_host,
+                    "Authorization: Bearer ${admin_jwt}\r\nOrigin: https://spa.example.com\r\n", rule_body,
+                )?
+                assert rp.status == 200u16
+
+                let rd = zdb_tests.support.http_helpers.send_raw_http(
+                    gw_addr,
+                    "DELETE /admin/schema/rules?collection=%2Forgs%2F%24orgId%2Fposts HTTP/1.1\r\nHost: ${gw_host}\r\nOrigin: ${gw_https_origin}\r\nAuthorization: Bearer ${admin_jwt}\r\nConnection: close\r\n\r\n",
+                )?
+                assert rd.status == 200u16 && rd.body_str().contains(r#""removed":true"#)
+
+                let rg = zdb_tests.support.http_helpers.send_raw_http(
+                    gw_addr,
+                    "GET /admin/schema HTTP/1.1\r\nHost: ${gw_host}\r\nAuthorization: Bearer ${admin_jwt}\r\nConnection: close\r\n\r\n",
+                )?
+                assert rg.status == 200u16 && !rg.body_str().contains(r#"/orgs/$orgId/posts"#)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 7
+// ============================================================================
+
+test "gateway: fails closed on symmetric HS256 secret without --unsafe-gateway-hs256 (CWE-269)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let jwt_secret = "shared-symmetric-hs256-secret-key-at-least-32-bytes"
+        let cfg = zdb_server.config.ServerConfig.parse_slice([
+            "--mode=gateway", "--listen=127.0.0.1:0", "--jwt-hs256-secret", jwt_secret,
+        ], .None)?
+
+        let vres: Result<(), zdb_server.config.ConfigError> = try { cfg.validate()?; .Ok(()) } catch { e => .Err(e) }
+        assert vres is .Err(.UnsafeGatewayHs256)
+
+        provide { zdb_core_posix.real_clock.RealClock } {
+            let gres: Result<zdb_server.gateway_main.GatewayServer, zdb_server.gateway_main.GatewayError> = try {
+                .Ok(zdb_server.gateway_main.GatewayServer.start(cfg)?)
+            } catch { e => .Err(e) }
+            match move gres {
+                .Ok(g) => { g.close(); assert false },
+                .Err(e) => assert e == .UnsafeGatewayHs256,
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Test 8
+// ============================================================================
+
+test "gateway: per-principal virtual connection isolation prevents one user's queue overflow from discarding another user's realtime updates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_gw_iso_core_")?
+        defer { let _ = try { tmp.close()? } }
+        let dir = tmp.path()
+
+        let cluster_secret = "isolation-e2e-cluster-secret-min-32-bytes!"
+        let jwt_sec = "isolation-e2e-jwt-hs256-secret-key-256b"
+
+        let core_cfg = zdb_server.config.ServerConfig.parse_slice([
+            "--mode=core", "--listen=127.0.0.1:0", "--core-rpc-listen=127.0.0.1:0",
+            "--cluster-secret", cluster_secret.clone(), "--jwt-hs256-secret", jwt_sec.clone(),
+            "--ws-max-pending-bytes=16384", "--ws-max-subs-per-conn=64", "--data-dir", dir.clone(),
+        ], .None)?
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(dir)
+        defer posix.close()
+
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()), zdb_core_posix.real_clock.RealClock } {
+            let core_rt = zdb_server.http_ws.ServerRuntime.init(core_cfg, zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new())?
+            defer core_rt.close()
+            core_rt.partition_engine.register_policy(zdb_core.security.rls_parser.RawPolicy {
+                pattern: r#"/orgs/$orgId/posts/$postId"#,
+                can_get: .Some("auth.authenticated == true"),
+                can_list: .Some("auth.authenticated == true"),
+                can_create: .Some("auth.authenticated == true"),
+                can_update: .Some("auth.authenticated == true"),
+            })?
+            let core_node = zdb_server.core_rpc.CoreNode.start(core_rt.share())?
+            let rpc_ep = "127.0.0.1:${core_node.bound_rpc_port}"
+            let cstop = core_node.stop_handle()
+            defer cstop.close()
+            let c_ch = std.sync.Channel.new<(zdb_server.core_rpc.CoreNode, zdb_server.http_ws.ServerRuntime)>(1u64)
+            defer close_cnode_rt_ch(move c_ch)
+            match move c_ch.try_send((move core_node, core_rt.share())) {
+                .Ok(()) => {},
+                .Err(.Full { item }) | .Err(.Closed { item }) => { let (cn, r) = move item; cn.close(); r.close() }
+            }
+
+            let gw_cfg = zdb_server.config.ServerConfig.parse_slice([
+                "--mode=gateway", "--listen=127.0.0.1:0", "--core-endpoints", rpc_ep,
+                "--cluster-secret", cluster_secret.clone(), "--jwt-hs256-secret", jwt_sec.clone(), "--unsafe-gateway-hs256",
+            ], .None)?
+            let gw = zdb_server.gateway_main.GatewayServer.start(gw_cfg)?
+            let gw_port = gw.listen_port
+            let gw_stop = gw.stop_handle()
+            defer gw_stop.close()
+            let gw_ch = std.sync.Channel.new<zdb_server.gateway_main.GatewayServer>(1u64)
+            defer std.sync.Channel.close_drain(move gw_ch) { move g => g.close() }
+            match move gw_ch.try_send(move gw) { .Ok(()) => {}, .Err(.Full { item }) | .Err(.Closed { item }) => item.close() }
+
+            scope {
+                let t_c = fork {
+                    if try { c_ch.recv()? } is .Ok(pair) {
+                        let (cn, crt_sh) = move pair
+                        defer crt_sh.close()
+                        provide { zdb_server.http_ws.ServerWorkerHost(zdb_server.http_ws.make_worker_host_state(crt_sh)) } {
+                            cn.serve()
+                        }
+                    }
+                }
+                let t_gw = fork { if try { gw_ch.recv()? } is .Ok(g) { g.serve() } }
+                defer {
+                    gw_stop.request_stop()
+                    cstop.request_stop()
+                    std.tasks.Task.join_ok(move t_gw)
+                    std.tasks.Task.join_ok(move t_c)
+                }
+
+                let gw_addr = std.sys.SocketAddr.localhost(gw_port)
+                let now_sec = (std.sys.Clock.wall().ns / 1_000_000_000i64)
+                let alice_jwt = make_jwt_claims(jwt_sec, "{\"sub\":\"alice\",\"exp\":${now_sec + 3600i64}}")
+                let bob_jwt = make_jwt_claims(jwt_sec, "{\"sub\":\"bob\",\"exp\":${now_sec + 3600i64}}")
+
+                let (ws_alice, rx_alice) = zdb_tests.support.http_helpers.connect_and_upgrade_ws_host(gw_addr, "/ws", "localhost", .None)?
+                defer std.sys.Net.close_quiet(move ws_alice)
+                let (ws_bob, rx_bob) = zdb_tests.support.http_helpers.connect_and_upgrade_ws_host(gw_addr, "/ws", "localhost", .None)?
+                defer std.sys.Net.close_quiet(move ws_bob)
+
+                let ap_a: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_bytes(mut ap_a, alice_jwt)
+                zdb_tests.support.http_helpers.send_masked_ws_binary(ws_alice, zdb_core.codec.wire_codec.encode_frame(.AuthReq, 0u16, 1u32, ap_a.view_of()).view_of())?
+                assert zdb_core.codec.wire_codec.FrameHeader.decode(zdb_tests.support.http_helpers.read_next_ws_payload(mut rx_alice, ws_alice)?.view_of())?.msg_type == .AuthResp
+
+                let ap_b: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_bytes(mut ap_b, bob_jwt)
+                zdb_tests.support.http_helpers.send_masked_ws_binary(ws_bob, zdb_core.codec.wire_codec.encode_frame(.AuthReq, 0u16, 1u32, ap_b.view_of()).view_of())?
+                assert zdb_core.codec.wire_codec.FrameHeader.decode(zdb_tests.support.http_helpers.read_next_ws_payload(mut rx_bob, ws_bob)?.view_of())?.msg_type == .AuthResp
+
+                let alice_subs: Vec<u64> = Vec.new()
+                let si: u64 = 0u64
+                while si < 8u64 {
+                    let sp_a: Vec<u8> = Vec.new()
+                    zdb_core.codec.wire_codec.write_bytes(mut sp_a, "/orgs/alice/posts")
+                    sp_a.push(1u8); sp_a.push(0u8)
+                    zdb_tests.support.http_helpers.send_masked_ws_binary(ws_alice, zdb_core.codec.wire_codec.encode_frame(.SubscribeReq, 0u16, (10u64 + si).to_u32(), sp_a.view_of()).view_of())?
+                    let ack_a = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx_alice, ws_alice)?
+                    assert zdb_core.codec.wire_codec.FrameHeader.decode(ack_a.view_of())?.msg_type == .SubscribeAck
+                    alice_subs.push(read_u64_le_at(ack_a.view_of(), zdb_core.codec.wire_codec.header_size))
+                    si = si + 1u64
+                }
+
+                let sp_b: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_bytes(mut sp_b, "/orgs/bob/posts")
+                sp_b.push(1u8); sp_b.push(0u8)
+                zdb_tests.support.http_helpers.send_masked_ws_binary(ws_bob, zdb_core.codec.wire_codec.encode_frame(.SubscribeReq, 0u16, 20u32, sp_b.view_of()).view_of())?
+                let ack_b = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx_bob, ws_bob)?
+                assert zdb_core.codec.wire_codec.FrameHeader.decode(ack_b.view_of())?.msg_type == .SubscribeAck
+                let bob_sub = read_u64_le_at(ack_b.view_of(), zdb_core.codec.wire_codec.header_size)
+
+                let bob_doc = zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "msg", value: .String("bob-important-update") }])?
+                let big_bytes = Vec.filled(4096u64, 65u8)
+                let big_str = std.text.from_utf8_lossy(big_bytes.view_of())
+                let alice_big = zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "blob", value: .String(move big_str) }])?
+
+                core_rt.engine_lock.lock_exclusive_drained(core_rt.lsm)
+                let _ = core_rt.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "writer", mutation_id: "m-bob-1", op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/bob/posts/n1")?, payload: move bob_doc,
+                }, .None)?
+                let _ = core_rt.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "writer", mutation_id: "m-alice-big", op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/alice/posts/d1")?, payload: move alice_big,
+                }, .None)?
+                core_rt.engine_lock.unlock_exclusive()
+
+                // 1. Bob receives his delta intact
+                let bob_msg = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx_bob, ws_bob)?
+                assert zdb_core.codec.wire_codec.FrameHeader.decode(bob_msg.view_of())?.msg_type == .SubscribeDelta
+                assert read_u64_le_at(bob_msg.view_of(), zdb_core.codec.wire_codec.header_size) == bob_sub
+                assert zdb_tests.support.http_helpers.find_subbytes(bob_msg.view_of(), "bob-important-update").is_some()
+
+                // 2. Alice receives FORCE_RESYNC on ALL 8 of her subscriptions
+                let seen_resync: Set<u64> = Set.new()
+                let ri: u64 = 0u64
+                while ri < 8u64 {
+                    let amsg = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx_alice, ws_alice)?
+                    assert zdb_core.codec.wire_codec.FrameHeader.decode(amsg.view_of())?.msg_type == .SubscribeResync
+                    let _ = seen_resync.insert(read_u64_le_at(amsg.view_of(), zdb_core.codec.wire_codec.header_size))
+                    ri = ri + 1u64
+                }
+                assert seen_resync.len() == 8u64
+                for sid in alice_subs.view_of() {
+                    assert seen_resync.contains(sid)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,25 @@
+namespace zdb_core.io.network_io
+
+@derive(Eq, Show)
+pub struct NetMessage {
+    from: u32,
+    to: u32,
+    payload: Vec<u8>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NetworkError {
+    ConnectionRefused,
+    BrokenPipe,
+    TimedOut,
+    WouldBlock,
+    InvalidNode,
+    OutOfMemory,
+}
+
+/// Virtualized message-passing NetworkIo interface for Consensus, Gateway<->Core RPC, and DST.
+pub shareable service NetworkIo {
+    fn send(from: u32, to: u32, payload: [u8]) fails { NetworkError };
+    fn poll_recv(node: u32) -> Option<NetMessage> fails { NetworkError };
+    fn tick();
+}

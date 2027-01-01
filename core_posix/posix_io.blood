@@ -1,0 +1,834 @@
+namespace zdb_core_posix.posix_io
+
+@derive(Copy)
+priv struct OpenFileEntry {
+    raw_fd: i32,
+    active_ops: u64,
+    closed: bool = false,
+}
+
+pub struct PosixStorageState {
+    base_dir: str,
+    next_handle: u64 = 1,
+    files: Map<u64, OpenFileEntry>,
+}
+
+/// Real OS POSIX StorageIo implementation backed by `std.sys.Fs` + `std.os.Fd`.
+/// Internally synchronized with `std.sync.Mutex` and refcounted `OpenFileEntry` handles so a single
+/// `PosixStorageIo` can be safely shared concurrently across readers, compaction, archiver, and Raft
+/// with ZERO locks held across blocking syscalls and ZERO FD-reuse ABA races.
+pub linear struct PosixStorageIo {
+    priv state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>,
+}
+
+pub fn PosixStorageIo.new(base_dir: str) -> PosixStorageIo {
+    PosixStorageIo {
+        state: std.sync.Shared.new_mutex(PosixStorageState {
+            base_dir: base_dir.clone(),
+            files: Map.new(),
+        }),
+    }
+}
+
+pub fn PosixStorageIo.handle(posix: PosixStorageIo) -> std.sync.Shared<std.sync.Mutex<PosixStorageState>> {
+    posix.state.share()
+}
+
+pub fn PosixStorageIo.close(move posix: PosixStorageIo) needs { std.sys.Fs } {
+    let PosixStorageIo { state } = move posix
+    let remaining: Vec<i32> = Vec.new()
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        for entry in st.files.values_view() {
+            remaining.push(entry.raw_fd)
+        }
+    }
+    for raw in remaining {
+        let fd = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn close_posix_storage_state(move state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>) needs { std.sys.Fs } {
+    let remaining: Vec<i32> = Vec.new()
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        for entry in st.files.values_view() {
+            remaining.push(entry.raw_fd)
+        }
+    }
+    for raw in remaining {
+        let fd = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn map_io_err(e: std.sys.IoError) -> zdb_core.io.storage_io.StorageError {
+    match e.kind {
+        .NotFound => .FileNotFound,
+        .Exists => .PathAlreadyExists,
+        .Denied | .NotPermitted => .AccessDenied,
+        .Other { code } => {
+            if code == std.os.ENOSPC {
+                .NoSpaceLeft
+            } else {
+                .InputOutput
+            }
+        }
+        _ => .InputOutput,
+    }
+}
+
+priv fn join_base(base_dir: str, rel: str) -> str fails { zdb_core.io.storage_io.StorageError } {
+    if rel.len() == 0 {
+        fail zdb_core.io.storage_io.StorageError.InvalidPath
+    }
+    if rel.byte(0) == '/' || base_dir.len() == 0 || base_dir == "." {
+        return rel.clone()
+    }
+    if base_dir.byte(base_dir.len() - 1) == '/' {
+        "$base_dir$rel"
+    } else {
+        "$base_dir/$rel"
+    }
+}
+
+priv fn join_base_allow_empty(base_dir: str, rel: str) -> str {
+    if rel.len() == 0 || rel == "." {
+        if base_dir.len() == 0 { return "." }
+        return base_dir.clone()
+    }
+    if rel.byte(0) == '/' || base_dir.len() == 0 || base_dir == "." {
+        return rel.clone()
+    }
+    if base_dir.byte(base_dir.len() - 1) == '/' {
+        "$base_dir$rel"
+    } else {
+        "$base_dir/$rel"
+    }
+}
+
+priv fn get_base_dir(state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>) -> str {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.base_dir.clone()
+    }
+}
+
+priv fn retain_fd(state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>, handle: u64) -> i32 fails { zdb_core.io.storage_io.StorageError } {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        if st.files.index_of_opt(handle) is .Some(idx) {
+            let vals = st.files.values_view_mut()
+            if vals[idx].closed {
+                fail zdb_core.io.storage_io.StorageError.InvalidHandle
+            }
+            vals[idx].active_ops = vals[idx].active_ops + 1u64
+            vals[idx].raw_fd
+        } else {
+            fail zdb_core.io.storage_io.StorageError.InvalidHandle
+        }
+    }
+}
+
+priv fn release_fd(state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>, handle: u64) needs { std.sys.Fs } {
+    let to_close: Option<i32> = std.sync.Shared.with_mutex(state) { mut st =>
+        if st.files.index_of_opt(handle) is .Some(idx) {
+            let vals = st.files.values_view_mut()
+            if vals[idx].active_ops > 0u64 {
+                vals[idx].active_ops = vals[idx].active_ops - 1u64
+            }
+            if vals[idx].closed && vals[idx].active_ops == 0u64 {
+                let raw = vals[idx].raw_fd
+                let _ = st.files.remove(handle)
+                .Some(raw)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    }
+    if to_close is .Some(raw) {
+        let fd = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn open_how_for(flags: zdb_core.io.storage_io.OpenFlags) -> std.sys.OpenHow {
+    if flags.create {
+        if flags.exclusive {
+            if flags.read { .ReadWriteCreateNew } else { .CreateNew }
+        } else if flags.truncate {
+            if flags.read { .ReadWriteCreateTrunc } else { .Truncate }
+        } else {
+            if flags.write { .ReadWriteCreate } else { .ReadCreate }
+        }
+    } else {
+        if flags.read && flags.write {
+            .ReadWrite
+        } else if flags.write {
+            .WriteOnly
+        } else {
+            .Read
+        }
+    }
+}
+
+priv fn apply_advice_raw(raw: i32, offset: u64, len: u64, advice: zdb_core.io.storage_io.FileAdvice) needs { std.sys.Fs } {
+    let adv = match advice {
+        .Random => std.sys.AccessAdvice.Random,
+        .Sequential => std.sys.AccessAdvice.Sequential,
+        .WillNeed => std.sys.AccessAdvice.WillNeed,
+    }
+    let fd = std.os.from_raw(raw)
+    let adv_res: Result<(), std.sys.IoError> = try { std.sys.advise_file(fd.borrow(), offset, len, adv)? }
+    match adv_res {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn posix_open(
+    state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>,
+    path: str,
+    flags: zdb_core.io.storage_io.OpenFlags,
+) -> u64 needs { std.sys.Fs } fails { zdb_core.io.storage_io.StorageError } {
+    let base = get_base_dir(state)
+    let full = join_base(base, path)?
+    let how = open_how_for(flags)
+
+    // Perform blocking open/truncate/fadvise OUTSIDE Mutex.
+    let fd = try {
+        std.sys.Fs.open(full, how)?
+    } catch {
+        e => fail map_io_err(e)
+    }
+
+    if !flags.create && flags.truncate && flags.write {
+        let trunc_res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.truncate(fd, 0)?
+        }
+        if trunc_res is .Err(e) {
+            std.sys.Fs.close_quiet(move fd)
+            fail map_io_err(e)
+        }
+    }
+
+    let raw = std.os.into_raw(move fd)
+    if flags.random_access {
+        apply_advice_raw(raw, 0, 0, .Random)
+    } else if flags.sequential {
+        apply_advice_raw(raw, 0, 0, .Sequential)
+    }
+
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let h = st.next_handle
+        st.next_handle = st.next_handle + 1
+        st.files.insert(h, OpenFileEntry { raw_fd: raw, active_ops: 0u64, closed: false })
+        h
+    }
+}
+
+priv fn posix_close(state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>, handle: u64) needs { std.sys.Fs } {
+    let to_close: Option<i32> = std.sync.Shared.with_mutex(state) { mut st =>
+        if st.files.index_of_opt(handle) is .Some(idx) {
+            let vals = st.files.values_view_mut()
+            if vals[idx].closed {
+                .None
+            } else {
+                vals[idx].closed = true
+                if vals[idx].active_ops == 0u64 {
+                    let raw = vals[idx].raw_fd
+                    let _ = st.files.remove(handle)
+                    .Some(raw)
+                } else {
+                    .None
+                }
+            }
+        } else {
+            .None
+        }
+    }
+    if to_close is .Some(raw) {
+        let fd = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn posix_pread(
+    state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>,
+    handle: u64,
+    mut buf: [u8],
+    offset: u64,
+) -> u64 needs { std.sys.Fs } fails { zdb_core.io.storage_io.StorageError } {
+    let raw = retain_fd(state, handle)?
+    let tmp_bytes = std.bytes.Bytes.with_capacity(buf.len())
+    let fd = std.os.from_raw(raw)
+    let res: Result<u64, std.sys.IoError> = try {
+        std.sys.Fs.read_at(fd, offset, buf.len(), mut tmp_bytes)?
+    }
+    let _ = std.os.into_raw(move fd)
+    release_fd(state, handle)
+
+    match res {
+        .Ok(n) => {
+            let v = tmp_bytes.view_of()
+            let i: u64 = 0
+            while i < n && i < buf.len() {
+                buf[i] = v[i]
+                i = i + 1
+            }
+            n
+        }
+        .Err(e) => fail map_io_err(e),
+    }
+}
+
+priv fn posix_pwrite(
+    state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>,
+    handle: u64,
+    data: [u8],
+    offset: u64,
+) -> u64 needs { std.sys.Fs } fails { zdb_core.io.storage_io.StorageError } {
+    let raw = retain_fd(state, handle)?
+    let fd = std.os.from_raw(raw)
+    let res: Result<u64, std.sys.IoError> = try {
+        std.sys.Fs.write_at(fd, offset, data)?
+    }
+    let _ = std.os.into_raw(move fd)
+    release_fd(state, handle)
+
+    match res {
+        .Ok(n) => n,
+        .Err(e) => fail map_io_err(e),
+    }
+}
+
+priv fn posix_fsync(
+    state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>,
+    handle: u64,
+) needs { std.sys.Fs } fails { zdb_core.io.storage_io.StorageError } {
+    let raw = retain_fd(state, handle)?
+    let fd = std.os.from_raw(raw)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+    let _ = std.os.into_raw(move fd)
+    release_fd(state, handle)
+
+    if res is .Err(e) {
+        fail map_io_err(e)
+    }
+}
+
+priv fn posix_truncate(
+    state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>,
+    handle: u64,
+    new_len: u64,
+) needs { std.sys.Fs } fails { zdb_core.io.storage_io.StorageError } {
+    let raw = retain_fd(state, handle)?
+    let fd = std.os.from_raw(raw)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.truncate(fd, new_len)?
+    }
+    let _ = std.os.into_raw(move fd)
+    release_fd(state, handle)
+
+    if res is .Err(e) {
+        fail map_io_err(e)
+    }
+}
+
+priv fn posix_file_size(
+    state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>,
+    handle: u64,
+) -> u64 needs { std.sys.Fs } fails { zdb_core.io.storage_io.StorageError } {
+    let raw = retain_fd(state, handle)?
+    let fd = std.os.from_raw(raw)
+    let res: Result<u64, std.sys.IoError> = try {
+        std.sys.Fs.size(fd)?
+    }
+    let _ = std.os.into_raw(move fd)
+    release_fd(state, handle)
+
+    match res {
+        .Ok(sz) => sz,
+        .Err(e) => fail map_io_err(e),
+    }
+}
+
+priv fn posix_advise(
+    state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>,
+    handle: u64,
+    offset: u64,
+    len: u64,
+    advice: zdb_core.io.storage_io.FileAdvice,
+) needs { std.sys.Fs } {
+    let raw_res: Result<i32, zdb_core.io.storage_io.StorageError> = try {
+        retain_fd(state, handle)?
+    }
+    match raw_res {
+        .Ok(raw) => {
+            apply_advice_raw(raw, offset, len, advice)
+            release_fd(state, handle)
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn posix_rename(
+    state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>,
+    old_path: str,
+    new_path: str,
+) needs { std.sys.Fs } fails { zdb_core.io.storage_io.StorageError } {
+    let base = get_base_dir(state)
+    let full_old = join_base(base, old_path)?
+    let full_new = join_base(base, new_path)?
+    try {
+        std.sys.Fs.rename(full_old, full_new)?
+    } catch {
+        e => fail map_io_err(e)
+    }
+}
+
+priv fn posix_remove(
+    state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>,
+    path: str,
+) needs { std.sys.Fs } fails { zdb_core.io.storage_io.StorageError } {
+    let base = get_base_dir(state)
+    let full = join_base(base, path)?
+    try {
+        std.sys.Fs.remove(full)?
+    } catch {
+        e => fail map_io_err(e)
+    }
+}
+
+priv fn posix_list_dir(
+    state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>,
+    path: str,
+) -> Vec<str> needs { std.sys.Fs } fails { zdb_core.io.storage_io.StorageError } {
+    let base = get_base_dir(state)
+    let full = join_base_allow_empty(base, path)
+    let entries = try {
+        std.sys.Fs.list(full)?
+    } catch {
+        e => fail map_io_err(e)
+    }
+    let out: Vec<str> = Vec.with_capacity(entries.len())
+    for ent in entries {
+        out.push(ent.name.clone())
+    }
+    out
+}
+
+priv fn posix_mkdir_all(
+    state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>,
+    path: str,
+) needs { std.sys.Fs } fails { zdb_core.io.storage_io.StorageError } {
+    if path.len() == 0 || path == "." {
+        return
+    }
+    let base = get_base_dir(state)
+    let full = join_base(base, path)?
+    try {
+        std.sys.Fs.make_dir_all(full)?
+    } catch {
+        e => fail map_io_err(e)
+    }
+}
+
+priv fn posix_sync_dir(
+    state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>,
+    path: str,
+) needs { std.sys.Fs } fails { zdb_core.io.storage_io.StorageError } {
+    let base = get_base_dir(state)
+    let full = join_base_allow_empty(base, path)
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(full))?
+    } catch {
+        e => fail map_io_err(e)
+    }
+}
+
+pub layer PosixStorageLayer(
+    move state: std.sync.Shared<std.sync.Mutex<PosixStorageState>>,
+): zdb_core.io.storage_io.StorageIo needs { std.sys.Fs } {
+    defer close_posix_storage_state(move state)
+    fn open(path: str, flags: zdb_core.io.storage_io.OpenFlags) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        posix_open(state, path, flags)?
+    }
+    fn close(handle: u64) {
+        posix_close(state, handle)
+    }
+    fn pread(handle: u64, mut buf: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        posix_pread(state, handle, mut buf, offset)?
+    }
+    fn pwrite(handle: u64, data: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        posix_pwrite(state, handle, data, offset)?
+    }
+    fn fsync(handle: u64) fails { zdb_core.io.storage_io.StorageError } {
+        posix_fsync(state, handle)?
+    }
+    fn truncate(handle: u64, new_len: u64) fails { zdb_core.io.storage_io.StorageError } {
+        posix_truncate(state, handle, new_len)?
+    }
+    fn file_size(handle: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        posix_file_size(state, handle)?
+    }
+    fn rename(old_path: str, new_path: str) fails { zdb_core.io.storage_io.StorageError } {
+        posix_rename(state, old_path, new_path)?
+    }
+    fn remove(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        posix_remove(state, path)?
+    }
+    fn list_dir(path: str) -> Vec<str> fails { zdb_core.io.storage_io.StorageError } {
+        posix_list_dir(state, path)?
+    }
+    fn mkdir_all(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        posix_mkdir_all(state, path)?
+    }
+    fn sync_dir(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        posix_sync_dir(state, path)?
+    }
+    fn advise(handle: u64, offset: u64, len: u64, advice: zdb_core.io.storage_io.FileAdvice) {
+        posix_advise(state, handle, offset, len, advice)
+    }
+}
+
+/// In-process local loopback NetworkIo placeholder matching `core/io/posix_io.zig`.
+pub layer PosixNetworkLayer: zdb_core.io.network_io.NetworkIo {
+    fn send(_from: u32, _to: u32, _payload: [u8]) fails { zdb_core.io.network_io.NetworkError } {
+        fail zdb_core.io.network_io.NetworkError.ConnectionRefused
+    }
+    fn poll_recv(_node: u32) -> Option<zdb_core.io.network_io.NetMessage> fails { zdb_core.io.network_io.NetworkError } {
+        .None
+    }
+    fn tick() {}
+}
+
+test "PosixStorageIo basic file lifecycle" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_posix_basic_")?
+        defer tmp.close_quiet()
+
+        let posix = PosixStorageIo.new(tmp.path())
+        defer posix.close()
+
+        provide { PosixStorageLayer(posix.handle()) } {
+            zdb_core.io.storage_io.StorageIo.mkdir_all("sub/dir")?
+            let h = zdb_core.io.storage_io.StorageIo.open("sub/dir/test.wal", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+            })?
+            zdb_core.io.storage_io.pwrite_all(h, "hello zdb", 0)?
+            zdb_core.io.storage_io.StorageIo.fsync(h)?
+            assert zdb_core.io.storage_io.StorageIo.file_size(h)? == 9
+
+            let buf: [u8; 16] = [0u8; 16]
+            let n = zdb_core.io.storage_io.StorageIo.pread(h, mut buf, 0)?
+            assert std.bytes.eq(buf[0..n], "hello zdb")
+            zdb_core.io.storage_io.StorageIo.close(h)
+
+            zdb_core.io.storage_io.StorageIo.rename("sub/dir/test.wal", "sub/dir/test2.wal")?
+            let entries = zdb_core.io.storage_io.StorageIo.list_dir("sub/dir")?
+            assert entries.len() == 1
+            assert entries[0] == "test2.wal"
+        }
+    }
+}
+
+test "PosixStorageIo concurrent multi-threaded open/pwrite/pread/close/list_dir stress" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_posix_stress_")?
+        defer tmp.close_quiet()
+
+        let posix = PosixStorageIo.new(tmp.path())
+        defer posix.close()
+
+        provide { PosixStorageLayer(posix.handle()) } {
+            zdb_core.io.storage_io.StorageIo.mkdir_all("stress")?
+            let shared_h = zdb_core.io.storage_io.StorageIo.open("stress/shared.bin", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+            })?
+            let shared_payload = "ZDB-POSIX-IO-CONCURRENT-STRESS-PAYLOAD-0123456789"
+            zdb_core.io.storage_io.pwrite_all(shared_h, shared_payload, 0)?
+            zdb_core.io.storage_io.StorageIo.fsync(shared_h)?
+
+            let failed = std.sync.Shared.new_atomic(false)
+            defer std.sync.Shared.release_atomic(move failed)
+
+            std.tasks.parallel_for(8, { tid =>
+                let f_ref = failed.share()
+                defer std.sync.Shared.release_atomic(move f_ref)
+
+                let rbuf: [u8; 64] = [0u8; 64]
+                let i: u64 = 0
+                while i < 40 {
+                    let iter_res: Result<bool, zdb_core.io.storage_io.StorageError> = try {
+                        let sz = zdb_core.io.storage_io.StorageIo.file_size(shared_h)?
+                        if sz != shared_payload.len() {
+                            false
+                        } else {
+                            let n_shared = zdb_core.io.storage_io.pread_all(shared_h, mut rbuf[0..shared_payload.len()], 0)?
+                            if n_shared != shared_payload.len() || !std.bytes.eq(rbuf[0..n_shared], shared_payload) {
+                                false
+                            } else {
+                                let path1 = "stress/t${tid}_i${i}.tmp"
+                                let path2 = "stress/t${tid}_i${i}.dat"
+                                let data = "thread-${tid}-iter-${i}"
+                                let h = zdb_core.io.storage_io.StorageIo.open(path1, zdb_core.io.storage_io.OpenFlags {
+                                    read: true,
+                                    write: true,
+                                    create: true,
+                                    truncate: true,
+                                })?
+                                let wr_res: Result<bool, zdb_core.io.storage_io.StorageError> = try {
+                                    zdb_core.io.storage_io.pwrite_all(h, data, 0)?
+                                    let n = zdb_core.io.storage_io.pread_all(h, mut rbuf[0..data.len()], 0)?
+                                    n == data.len() && std.bytes.eq(rbuf[0..n], data)
+                                }
+                                zdb_core.io.storage_io.StorageIo.close(h)
+                                let wr_ok = match wr_res {
+                                    .Ok(v) => v,
+                                    .Err(_) => false,
+                                }
+                                if !wr_ok {
+                                    false
+                                } else {
+                                    zdb_core.io.storage_io.StorageIo.rename(path1, path2)?
+                                    if (i % 4) == 0 {
+                                        let _names = zdb_core.io.storage_io.StorageIo.list_dir("stress")?
+                                    }
+                                    zdb_core.io.storage_io.StorageIo.remove(path2)?
+                                    true
+                                }
+                            }
+                        }
+                    }
+                    let ok_iter = match iter_res {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                    if !ok_iter {
+                        std.sync.Shared.with(f_ref) { a => a.store(true, std.sync.Ordering.Release) }
+                        break
+                    }
+                    i = i + 1
+                }
+            })
+
+            zdb_core.io.storage_io.StorageIo.close(shared_h)
+            assert !std.sync.Shared.with(failed) { a => a.load(std.sync.Ordering.Acquire) }
+
+            let remaining = zdb_core.io.storage_io.StorageIo.list_dir("stress")?
+            assert remaining.len() == 1
+            assert remaining[0] == "shared.bin"
+        }
+    }
+}
+
+test "PosixStorageIo refcounted OpenFileEntry prevents concurrent pread/close/open FD-reuse ABA" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_posix_aba_")?
+        defer tmp.close_quiet()
+
+        let posix = PosixStorageIo.new(tmp.path())
+        defer posix.close()
+
+        provide { PosixStorageLayer(posix.handle()) } {
+            zdb_core.io.storage_io.StorageIo.mkdir_all("aba")?
+            let payload_a = Vec.filled(4096, 0x41u8) // 'A'
+            let payload_b = Vec.filled(4096, 0x42u8) // 'B'
+
+            let ha = zdb_core.io.storage_io.StorageIo.open("aba/file_a.bin", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+            })?
+            zdb_core.io.storage_io.pwrite_all(ha, payload_a.view_of(), 0)?
+            zdb_core.io.storage_io.StorageIo.fsync(ha)?
+            zdb_core.io.storage_io.StorageIo.close(ha)
+
+            let hb0 = zdb_core.io.storage_io.StorageIo.open("aba/file_b.bin", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+            })?
+            zdb_core.io.storage_io.pwrite_all(hb0, payload_b.view_of(), 0)?
+            zdb_core.io.storage_io.StorageIo.fsync(hb0)?
+            zdb_core.io.storage_io.StorageIo.close(hb0)
+
+            let init_a = zdb_core.io.storage_io.StorageIo.open("aba/file_a.bin", zdb_core.io.storage_io.OpenFlags { read: true })?
+            let current_a = std.sync.Shared.new_atomic(init_a)
+            defer std.sync.Shared.release_atomic(move current_a)
+
+            let stop = std.sync.Shared.new_atomic(false)
+            defer std.sync.Shared.release_atomic(move stop)
+
+            let aba_detected = std.sync.Shared.new_atomic(false)
+            defer std.sync.Shared.release_atomic(move aba_detected)
+
+            let unexpected_err = std.sync.Shared.new_atomic(false)
+            defer std.sync.Shared.release_atomic(move unexpected_err)
+
+            let successful_reads = std.sync.Shared.new_atomic(0u64)
+            defer std.sync.Shared.release_atomic(move successful_reads)
+
+            std.tasks.parallel_for(5, { tid =>
+                let cur_ref = current_a.share()
+                defer std.sync.Shared.release_atomic(move cur_ref)
+                let stop_ref = stop.share()
+                defer std.sync.Shared.release_atomic(move stop_ref)
+                let aba_ref = aba_detected.share()
+                defer std.sync.Shared.release_atomic(move aba_ref)
+                let err_ref = unexpected_err.share()
+                defer std.sync.Shared.release_atomic(move err_ref)
+                let ok_ref = successful_reads.share()
+                defer std.sync.Shared.release_atomic(move ok_ref)
+
+                if tid == 0 {
+                    let iter: u64 = 0
+                    while iter < 250 {
+                        let step_res: Result<bool, zdb_core.io.storage_io.StorageError> = try {
+                            let old_h = std.sync.Shared.with(cur_ref) { a => a.load(std.sync.Ordering.Acquire) }
+                            let new_a = zdb_core.io.storage_io.StorageIo.open("aba/file_a.bin", zdb_core.io.storage_io.OpenFlags { read: true })?
+                            std.sync.Shared.with(cur_ref) { a => a.store(new_a, std.sync.Ordering.Release) }
+                            zdb_core.io.storage_io.StorageIo.close(old_h)
+
+                            let hb = zdb_core.io.storage_io.StorageIo.open("aba/file_b.bin", zdb_core.io.storage_io.OpenFlags { read: true })?
+                            let b_probe: [u8; 64] = [0u8; 64]
+                            let nb = zdb_core.io.storage_io.StorageIo.pread(hb, mut b_probe, 0)?
+                            zdb_core.io.storage_io.StorageIo.close(hb)
+                            nb == 64 && b_probe[0] == 0x42u8
+                        }
+                        let ok_step = match step_res {
+                            .Ok(v) => v,
+                            .Err(_) => false,
+                        }
+                        if !ok_step {
+                            std.sync.Shared.with(err_ref) { a => a.store(true, std.sync.Ordering.Release) }
+                            break
+                        }
+                        iter = iter + 1
+                    }
+                    std.sync.Shared.with(stop_ref) { a => a.store(true, std.sync.Ordering.Release) }
+                } else {
+                    let rbuf: [u8; 4096] = [0u8; 4096]
+                    while !(std.sync.Shared.with(stop_ref) { a => a.load(std.sync.Ordering.Acquire) }) {
+                        let h = std.sync.Shared.with(cur_ref) { a => a.load(std.sync.Ordering.Acquire) }
+                        if h == 0 {
+                            continue
+                        }
+                        let rd_res: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+                            zdb_core.io.storage_io.StorageIo.pread(h, mut rbuf, 0)?
+                        }
+                        match rd_res {
+                            .Err(e) => {
+                                if e != .InvalidHandle {
+                                    std.sync.Shared.with(err_ref) { a => a.store(true, std.sync.Ordering.Release) }
+                                    break
+                                }
+                            }
+                            .Ok(n) => {
+                                if n != 4096 {
+                                    std.sync.Shared.with(aba_ref) { a => a.store(true, std.sync.Ordering.Release) }
+                                    break
+                                }
+                                let bi: u64 = 0
+                                while bi < 4096 {
+                                    if rbuf[bi] != 0x41u8 {
+                                        std.sync.Shared.with(aba_ref) { a => a.store(true, std.sync.Ordering.Release) }
+                                        break
+                                    }
+                                    bi = bi + 1
+                                }
+                                let _ = std.sync.Shared.with(ok_ref) { a => a.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+                            }
+                        }
+                    }
+                }
+            })
+
+            let final_h = std.sync.Shared.with(current_a) { a => a.load(std.sync.Ordering.Acquire) }
+            zdb_core.io.storage_io.StorageIo.close(final_h)
+
+            assert !std.sync.Shared.with(aba_detected) { a => a.load(std.sync.Ordering.Acquire) }
+            assert !std.sync.Shared.with(unexpected_err) { a => a.load(std.sync.Ordering.Acquire) }
+            assert std.sync.Shared.with(successful_reads) { a => a.load(std.sync.Ordering.Relaxed) } > 0u64
+        }
+    }
+}
+
+test "PosixStorageIo rejects post-close retain_fd and handles idempotent double-close during active op" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_posix_close_")?
+        defer tmp.close_quiet()
+
+        let posix = PosixStorageIo.new(tmp.path())
+        defer posix.close()
+
+        provide { PosixStorageLayer(posix.handle()) } {
+            let h = zdb_core.io.storage_io.StorageIo.open("close_state.wal", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+            })?
+            zdb_core.io.storage_io.pwrite_all(h, "payload-1234", 0)?
+            zdb_core.io.storage_io.StorageIo.fsync(h)?
+
+            // Simulate an active in-flight syscall retaining the FD before close() arrives.
+            let st_h = posix.handle()
+            defer std.sync.Shared.release_mutex(move st_h)
+            let retained_raw = retain_fd(st_h, h)?
+
+            // First close marks entry closed=true without closing OS raw_fd while active_ops == 1.
+            posix_close(st_h, h)
+            // Second close is idempotent: must not double-decrement active_ops or close raw_fd early.
+            posix_close(st_h, h)
+
+            // New operations on the closed handle must immediately fail with InvalidHandle.
+            let post_close_retain: Result<i32, zdb_core.io.storage_io.StorageError> = try {
+                retain_fd(st_h, h)?
+            }
+            assert post_close_retain is .Err(.InvalidHandle)
+
+            let rbuf: [u8; 16] = [0u8; 16]
+            let post_close_pread: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+                zdb_core.io.storage_io.StorageIo.pread(h, mut rbuf, 0)?
+            }
+            assert post_close_pread is .Err(.InvalidHandle)
+
+            let post_close_pwrite: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+                zdb_core.io.storage_io.StorageIo.pwrite(h, "nope", 0)?
+            }
+            assert post_close_pwrite is .Err(.InvalidHandle)
+
+            let post_close_fsync: Result<(), zdb_core.io.storage_io.StorageError> = try {
+                zdb_core.io.storage_io.StorageIo.fsync(h)?
+            }
+            assert post_close_fsync is .Err(.InvalidHandle)
+
+            // Retained OS fd must still be open until the in-flight op finishes and calls release_fd.
+            let fd = std.os.from_raw(retained_raw)
+            let sz_res: Result<u64, std.sys.IoError> = try {
+                std.sys.Fs.size(fd)?
+            }
+            let _ = std.os.into_raw(move fd)
+            assert sz_res is .Ok(12u64)
+
+            // Last release_fd drops active_ops to 0 and closes the OS raw_fd.
+            release_fd(st_h, h)
+            // Extra close after full reclamation remains safe and idempotent.
+            zdb_core.io.storage_io.StorageIo.close(h)
+            let post_reclaim_size: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+                zdb_core.io.storage_io.StorageIo.file_size(h)?
+            }
+            assert post_reclaim_size is .Err(.InvalidHandle)
+        }
+    }
+}

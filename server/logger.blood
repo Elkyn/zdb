@@ -1,0 +1,458 @@
+namespace zdb_server.logger
+
+@derive(Copy, Eq, Show)
+pub enum LogParseError {
+    InvalidLogLevel,
+    InvalidLogFormat,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Level {
+    Debug,
+    Info,
+    Warn,
+    Err,
+}
+
+pub fn Level.to_u8(l: Level) -> u8 {
+    match l {
+        .Debug => 0u8,
+        .Info => 1u8,
+        .Warn => 2u8,
+        .Err => 3u8,
+    }
+}
+
+pub fn Level.from_u8(v: u8) -> Option<Level> {
+    match v {
+        0u8 => .Some(.Debug),
+        1u8 => .Some(.Info),
+        2u8 => .Some(.Warn),
+        3u8 => .Some(.Err),
+        _ => .None,
+    }
+}
+
+pub fn Level.to_str(l: Level) -> str {
+    match l {
+        .Debug => "debug",
+        .Info => "info",
+        .Warn => "warn",
+        .Err => "error",
+    }
+}
+
+pub fn Level.to_upper_padded(l: Level) -> str {
+    match l {
+        .Debug => "DEBUG",
+        .Info => "INFO ",
+        .Warn => "WARN ",
+        .Err => "ERROR",
+    }
+}
+
+pub fn Level.from_str(s: str) -> Level fails { LogParseError } {
+    if std.text.eq_ignore_ascii_case(s, "debug") { return .Debug }
+    if std.text.eq_ignore_ascii_case(s, "info") { return .Info }
+    if std.text.eq_ignore_ascii_case(s, "warn") || std.text.eq_ignore_ascii_case(s, "warning") { return .Warn }
+    if std.text.eq_ignore_ascii_case(s, "error") || std.text.eq_ignore_ascii_case(s, "err") { return .Err }
+    fail .InvalidLogLevel
+}
+
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Json,
+    Pretty,
+}
+
+pub fn Format.to_u8(f: Format) -> u8 {
+    match f {
+        .Json => 0u8,
+        .Pretty => 1u8,
+    }
+}
+
+pub fn Format.from_u8(v: u8) -> Option<Format> {
+    match v {
+        0u8 => .Some(.Json),
+        1u8 => .Some(.Pretty),
+        _ => .None,
+    }
+}
+
+pub fn Format.to_str(f: Format) -> str {
+    match f {
+        .Json => "json",
+        .Pretty => "pretty",
+    }
+}
+
+pub fn Format.from_str(s: str) -> Format fails { LogParseError } {
+    if std.text.eq_ignore_ascii_case(s, "json") { return .Json }
+    if std.text.eq_ignore_ascii_case(s, "pretty") || std.text.eq_ignore_ascii_case(s, "text") { return .Pretty }
+    fail .InvalidLogFormat
+}
+
+@derive(Eq, Show)
+pub enum FieldValue {
+    Str(str),
+    Int(i64),
+    Uint(u64),
+    Bool(bool),
+}
+
+@derive(Eq, Show)
+pub struct Field {
+    pub key: str,
+    pub value: FieldValue,
+}
+
+pub fn Field.str(key: str, val: str) -> Field {
+    Field { key: key.clone(), value: .Str(val.clone()) }
+}
+
+pub fn Field.int(key: str, val: i64) -> Field {
+    Field { key: key.clone(), value: .Int(val) }
+}
+
+pub fn Field.uint(key: str, val: u64) -> Field {
+    Field { key: key.clone(), value: .Uint(val) }
+}
+
+pub fn Field.boolean(key: str, val: bool) -> Field {
+    Field { key: key.clone(), value: .Bool(val) }
+}
+
+priv struct LoggerInner {
+    format: Format,
+    min_level: Level,
+}
+
+/// Thread-safe structured logger supporting machine-readable JSON lines (default)
+/// and human-readable pretty output (`--dev`).
+pub linear struct Logger {
+    priv state: std.sync.Shared<std.sync.Mutex<LoggerInner>>,
+}
+
+pub fn Logger.new(format: Format, min_level: Level) -> Logger {
+    Logger {
+        state: std.sync.Shared.new_mutex(LoggerInner { format, min_level }),
+    }
+}
+
+pub fn Logger.default() -> Logger {
+    Logger.new(.Json, .Info)
+}
+
+pub fn Logger.share(l: Logger) -> Logger {
+    Logger { state: l.state.share() }
+}
+
+pub fn Logger.close(move l: Logger) {
+    let Logger { state } = move l
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn Logger.format(l: Logger) -> Format {
+    std.sync.Shared.with_mutex(l.state) { st => st.format }
+}
+
+pub fn Logger.min_level(l: Logger) -> Level {
+    std.sync.Shared.with_mutex(l.state) { st => st.min_level }
+}
+
+pub fn Logger.configure(l: Logger, format: Format, min_level: Level) {
+    std.sync.Shared.with_mutex(l.state) { mut st =>
+        st.format = format
+        st.min_level = min_level
+    }
+}
+
+pub fn Logger.debug(l: Logger, component: str, msg: str, fields: [Field]) needs { std.sys.Stdio, std.sys.Clock } {
+    l.log(.Debug, component, msg, fields)
+}
+
+pub fn Logger.info(l: Logger, component: str, msg: str, fields: [Field]) needs { std.sys.Stdio, std.sys.Clock } {
+    l.log(.Info, component, msg, fields)
+}
+
+pub fn Logger.warn(l: Logger, component: str, msg: str, fields: [Field]) needs { std.sys.Stdio, std.sys.Clock } {
+    l.log(.Warn, component, msg, fields)
+}
+
+pub fn Logger.err(l: Logger, component: str, msg: str, fields: [Field]) needs { std.sys.Stdio, std.sys.Clock } {
+    l.log(.Err, component, msg, fields)
+}
+
+pub fn Logger.log(l: Logger, level: Level, component: str, msg: str, fields: [Field]) needs { std.sys.Stdio, std.sys.Clock } {
+    let (fmt, min_lvl) = std.sync.Shared.with_mutex(l.state) { st => (st.format, st.min_level) }
+    if level.to_u8() < min_lvl.to_u8() {
+        return
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let ts_ms = floor_div_i64(now_ns, 1_000_000i64)
+    let line = format_record(ts_ms, level, fmt, component, msg, fields)
+    std.sync.Shared.with_mutex(l.state) { _st =>
+        let _ = try { std.sys.Stdio.write_err_bytes_no_sigpipe(line)? }
+    }
+}
+
+pub fn Logger.write_banner(l: Logger, text: str) needs { std.sys.Stdio } {
+    std.sync.Shared.with_mutex(l.state) { _st =>
+        let _ = try { std.sys.Stdio.write_err_bytes_no_sigpipe(text)? }
+    }
+}
+
+/// Service interface allowing components throughout `zdb_server` to log with configured
+/// global format & level, defaulting to JSON + Info when no explicit layer is provided.
+pub shareable service LogSink default LogSink.Default {
+    fn log(level: Level, component: str, msg: str, fields: [Field]);
+    fn write_banner(text: str);
+}
+
+pub layer LogSink.Default: LogSink needs { std.sys.Stdio, std.sys.Clock } {
+    fn log(level: Level, component: str, msg: str, fields: [Field]) {
+        if level.to_u8() < Level.Info.to_u8() {
+            return
+        }
+        let now_ns = std.sys.Clock.wall().ns
+        let ts_ms = floor_div_i64(now_ns, 1_000_000i64)
+        let line = format_record(ts_ms, level, .Json, component, msg, fields)
+        let _ = try { std.sys.Stdio.write_err_bytes_no_sigpipe(line)? }
+    }
+    fn write_banner(text: str) {
+        let _ = try { std.sys.Stdio.write_err_bytes_no_sigpipe(text)? }
+    }
+}
+
+priv fn release_logger_state(move state: std.sync.Shared<std.sync.Mutex<LoggerInner>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub layer LogSink.WithLogger(move state: std.sync.Shared<std.sync.Mutex<LoggerInner>>): LogSink needs { std.sys.Stdio, std.sys.Clock } {
+    defer release_logger_state(move state)
+    fn log(level: Level, component: str, msg: str, fields: [Field]) {
+        let (fmt, min_lvl) = std.sync.Shared.with_mutex(state) { st => (st.format, st.min_level) }
+        if level.to_u8() < min_lvl.to_u8() {
+            return
+        }
+        let now_ns = std.sys.Clock.wall().ns
+        let ts_ms = floor_div_i64(now_ns, 1_000_000i64)
+        let line = format_record(ts_ms, level, fmt, component, msg, fields)
+        std.sync.Shared.with_mutex(state) { _st =>
+            let _ = try { std.sys.Stdio.write_err_bytes_no_sigpipe(line)? }
+        }
+    }
+    fn write_banner(text: str) {
+        std.sync.Shared.with_mutex(state) { _st =>
+            let _ = try { std.sys.Stdio.write_err_bytes_no_sigpipe(text)? }
+        }
+    }
+}
+
+pub fn Logger.into_handle(l: Logger) -> std.sync.Shared<std.sync.Mutex<LoggerInner>> {
+    l.state.share()
+}
+
+pub fn info(component: str, msg: str, fields: [Field]) needs { std.sys.Stdio, std.sys.Clock } {
+    log_direct(.Info, .Json, .Info, component, msg, fields)
+}
+
+pub fn warn(component: str, msg: str, fields: [Field]) needs { std.sys.Stdio, std.sys.Clock } {
+    log_direct(.Warn, .Json, .Info, component, msg, fields)
+}
+
+pub fn err(component: str, msg: str, fields: [Field]) needs { std.sys.Stdio, std.sys.Clock } {
+    log_direct(.Err, .Json, .Info, component, msg, fields)
+}
+
+pub fn debug_log(component: str, msg: str, fields: [Field], min_level: Level) needs { std.sys.Stdio, std.sys.Clock } {
+    log_direct(.Debug, .Json, min_level, component, msg, fields)
+}
+
+pub fn log_direct(level: Level, format: Format, min_level: Level, component: str, msg: str, fields: [Field]) needs { std.sys.Stdio, std.sys.Clock } {
+    if level.to_u8() < min_level.to_u8() {
+        return
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let ts_ms = floor_div_i64(now_ns, 1_000_000i64)
+    let line = format_record(ts_ms, level, format, component, msg, fields)
+    let _ = try { std.sys.Stdio.write_err_bytes_no_sigpipe(line)? }
+}
+
+pub fn write_banner_stderr(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_err_bytes_no_sigpipe(text)? }
+}
+
+priv fn floor_div_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+priv fn floor_mod_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+priv fn push_two_digits(mut out: std.bytes.Bytes, v: u64) {
+    let d1 = ((v / 10u64) % 10u64).to_u8() + '0'
+    let d2 = (v % 10u64).to_u8() + '0'
+    out.push_byte(d1)
+    out.push_byte(d2)
+}
+
+pub fn append_json_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let raw: [u8] = s
+    let hex_digits = "0123456789abcdef"
+    for b in raw {
+        match b {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < 0x20u8 => {
+                out.push_str("\\u00")
+                out.push_byte(hex_digits.byte((c >> 4).to_u64()))
+                out.push_byte(hex_digits.byte((c & 0x0fu8).to_u64()))
+            }
+            c => out.push_byte(c),
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn append_pretty_string(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let needs_quotes = raw.len == 0u64
+    if !needs_quotes {
+        for c in raw {
+            if c <= 0x20u8 || c == '"' || c == '\\' || c == 0x7fu8 {
+                needs_quotes = true
+                break
+            }
+        }
+    }
+    if needs_quotes {
+        append_json_string(mut out, s)
+    } else {
+        out.push_str(s)
+    }
+}
+
+/// Pure formatting helper (always ends with `\n`) suitable for deterministic unit tests.
+pub fn format_record(
+    ts_ms: i64,
+    level: Level,
+    format: Format,
+    component: str,
+    msg: str,
+    fields: [Field],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    match format {
+        .Json => {
+            out.push_str("{\"ts\":")
+            out.push_i64(ts_ms)
+            out.push_str(",\"level\":\"")
+            out.push_str(level.to_str())
+            out.push_str("\",\"component\":")
+            append_json_string(mut out, component)
+            out.push_str(",\"msg\":")
+            append_json_string(mut out, msg)
+            for f in fields {
+                out.push_byte(',')
+                append_json_string(mut out, f.key)
+                out.push_byte(':')
+                match f.value {
+                    .Str(s) => append_json_string(mut out, s),
+                    .Int(v) => out.push_i64(v),
+                    .Uint(v) => out.push_u64(v),
+                    .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                }
+            }
+            out.push_str("}\n")
+        }
+        .Pretty => {
+            let secs = floor_div_i64(ts_ms, 1000i64)
+            let sec_day = floor_mod_i64(secs, 86400i64).to_u64()
+            let hh = sec_day / 3600u64
+            let mm = (sec_day % 3600u64) / 60u64
+            let ss = sec_day % 60u64
+            out.push_byte('[')
+            push_two_digits(mut out, hh)
+            out.push_byte(':')
+            push_two_digits(mut out, mm)
+            out.push_byte(':')
+            push_two_digits(mut out, ss)
+            out.push_str("] ")
+            out.push_str(level.to_upper_padded())
+            out.push_str(" [")
+            out.push_str(component)
+            out.push_str("] ")
+            out.push_str(msg)
+            for f in fields {
+                out.push_byte(' ')
+                out.push_str(f.key)
+                out.push_byte('=')
+                match f.value {
+                    .Str(s) => append_pretty_string(mut out, s),
+                    .Int(v) => out.push_i64(v),
+                    .Uint(v) => out.push_u64(v),
+                    .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                }
+            }
+            out.push_byte('\n')
+        }
+    }
+    out.into_str_lossy()
+}
+
+test "Logger JSON formatting escapes special characters and produces valid JSON" {
+    let line = format_record(
+        1_735_300_000_123i64,
+        .Info,
+        .Json,
+        "server",
+        "listening on \"0.0.0.0:7654\"\nnewline",
+        [
+            Field.str("mode", "single-node"),
+            Field.uint("port", 7654u64),
+            Field.int("delta", -5i64),
+            Field.boolean("dev", true),
+        ],
+    )
+
+    assert line.ends_with("\n")
+    let trimmed: view str = line[0..(line.len() - 1u64)]
+    let c = std.json.Cursor.new(trimmed)
+    assert c.field("ts")?.as_i64()? == 1_735_300_000_123i64
+    assert c.field("level")?.as_str()? == "info"
+    assert c.field("component")?.as_str()? == "server"
+    assert c.field("msg")?.as_str()? == "listening on \"0.0.0.0:7654\"\nnewline"
+    assert c.field("mode")?.as_str()? == "single-node"
+    assert c.field("port")?.as_u64()? == 7654u64
+    assert c.field("delta")?.as_i64()? == -5i64
+    assert c.field("dev")?.as_bool()? == true
+}
+
+test "Logger pretty formatting renders compact human-readable line" {
+    let line = format_record(
+        3_661_000i64,
+        .Warn,
+        .Pretty,
+        "gateway",
+        "dev mode active",
+        [
+            Field.str("listen", "127.0.0.1:7654"),
+            Field.boolean("anonymous", true),
+        ],
+    )
+    assert line == "[01:01:01] WARN  [gateway] dev mode active listen=127.0.0.1:7654 anonymous=true\n"
+}

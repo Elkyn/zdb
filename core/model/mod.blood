@@ -1,0 +1,17 @@
+namespace zdb_core.model
+
+pub const max_path_depth: u64 = zdb_core.model.path.max_depth
+pub const max_path_segment_bytes: u64 = zdb_core.model.path.max_segment_bytes
+pub const max_value_depth: u64 = zdb_core.model.value.max_value_depth
+pub const default_max_payload_bytes: u64 = zdb_core.model.record.default_max_payload_bytes
+pub const hard_max_payload_bytes: u64 = zdb_core.model.record.hard_max_payload_bytes
+pub const default_max_array_index_elements: u64 = zdb_core.model.schema.default_max_array_index_elements
+pub const max_vector_dimensions: u64 = zdb_core.model.schema.max_vector_dimensions
+pub const default_vector_m: u16 = zdb_core.model.schema.default_vector_m
+pub const default_vector_ef_construction: u16 = zdb_core.model.schema.default_vector_ef_construction
+pub const min_vector_m: u16 = zdb_core.model.schema.min_vector_m
+pub const max_vector_m: u16 = zdb_core.model.schema.max_vector_m
+pub const min_vector_ef_construction: u16 = zdb_core.model.schema.min_vector_ef_construction
+pub const max_vector_ef_construction: u16 = zdb_core.model.schema.max_vector_ef_construction
+pub const default_geo_min_level: u8 = zdb_core.model.schema.default_geo_min_level
+pub const default_geo_max_level: u8 = zdb_core.model.schema.default_geo_max_level

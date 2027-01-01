@@ -1,0 +1,813 @@
+namespace zdb_server.http_codec
+
+pub const ws_guid: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+pub const max_ws_frame_bytes: u64 = 8u64 * 1024u64 * 1024u64
+pub const default_http_write_timeout_ms: u64 = 10_000u64
+
+@derive(Copy, Eq, Show)
+pub enum HttpError {
+    InvalidHttp,
+    NeedMoreData,
+    FrameTooLarge,
+    InvalidFrame,
+    WriteTimeout,
+    ConnectionClosed,
+}
+
+@derive(Eq, Show)
+pub struct ParsedHttpHead {
+    pub method: str,
+    pub path_no_query: str,
+    pub query: str,
+    pub content_length: u64,
+    pub is_websocket: bool,
+    pub keep_alive: bool,
+    pub sec_websocket_key: Option<str> = .None,
+    pub sec_websocket_version: Option<str> = .None,
+    pub has_conn_upgrade: bool = false,
+    pub accept: Option<str> = .None,
+    pub bearer_token: Option<str> = .None,
+    pub host: Option<str> = .None,
+    pub origin: Option<str> = .None,
+    pub content_type: Option<str> = .None,
+    pub x_zdb_studio: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct ParsedAuthority {
+    pub host: str,
+    pub port: Option<u16>,
+}
+
+pub fn is_valid_http_header_name(name: str) -> bool {
+    let raw: [u8] = name
+    if raw.len == 0u64 { return false }
+    for c in raw {
+        let ok = (c >= 'a' && c <= 'z') ||
+            (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') ||
+            c == '!' || c == '#' || c == '$' || c == '%' || c == '&' ||
+            c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' ||
+            c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_valid_http_header_value(val: str) -> bool {
+    let raw: [u8] = val
+    for c in raw {
+        if c == 0u8 || c == '\r' || c == '\n' || c == 0x7fu8 { return false }
+        if c < 0x20u8 && c != '\t' { return false }
+    }
+    true
+}
+
+pub fn has_invalid_line_ending_in_header(buf: [u8]) -> bool {
+    for i in 0..buf.len {
+        let c = buf[i]
+        if c == '\n' {
+            if i == 0u64 || buf[i - 1u64] != '\r' { return true }
+        } else if c == '\r' {
+            if i + 1u64 < buf.len && buf[i + 1u64] != '\n' { return true }
+        }
+    }
+    false
+}
+
+priv fn trim_ows(s: str) -> str {
+    let raw: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = raw.len
+    while start < end && (raw[start] == ' ' || raw[start] == '\t') {
+        start = start + 1u64
+    }
+    while end > start && (raw[end - 1u64] == ' ' || raw[end - 1u64] == '\t') {
+        end = end - 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn find_first_byte(s: str, needle: u8) -> Option<u64> {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == needle { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_last_byte(s: str, needle: u8) -> Option<u64> {
+    let raw: [u8] = s
+    let i = raw.len
+    while i > 0u64 {
+        i = i - 1u64
+        if raw[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+pub fn parse_authority(raw: str) -> Option<ParsedAuthority> {
+    let trimmed = trim_ows(raw)
+    if trimmed.len() == 0u64 { return .None }
+    if trimmed.byte(0u64) == '[' {
+        let end = find_first_byte(trimmed, ']') ?? { return .None }
+        let host = trimmed[1u64..end].clone()
+        if host.len() == 0u64 { return .None }
+        let tail = trimmed[(end + 1u64)..trimmed.len()]
+        if tail.len() == 0u64 {
+            return .Some(ParsedAuthority { host, port: .None })
+        }
+        if tail.byte(0u64) != ':' || tail.len() == 1u64 { return .None }
+        let port = try { std.num.parse_u16(tail[1u64..tail.len()])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if port == 0u16 { return .None }
+        return .Some(ParsedAuthority { host, port: .Some(port) })
+    }
+    if find_last_byte(trimmed, ':') is .Some(colon) {
+        let host = trimmed[0u64..colon].clone()
+        if find_first_byte(host, ':') is .Some(_) { return .None }
+        if host.len() == 0u64 { return .None }
+        let port_str = trimmed[(colon + 1u64)..trimmed.len()]
+        if port_str.len() == 0u64 || port_str.byte(0u64) == '+' { return .None }
+        let port = try { std.num.parse_u16(port_str)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if port == 0u16 { return .None }
+        return .Some(ParsedAuthority { host, port: .Some(port) })
+    }
+    .Some(ParsedAuthority { host: trimmed, port: .None })
+}
+
+pub fn is_strict_loopback_host_name(host: str) -> bool {
+    host == "127.0.0.1" ||
+        std.text.eq_ignore_ascii_case(host, "localhost") ||
+        host == "::1"
+}
+
+pub fn is_allowed_loopback_host(host_hdr: Option<str>) -> bool {
+    let h = host_hdr ?? { return false }
+    let parsed = parse_authority(h) ?? { return false }
+    is_strict_loopback_host_name(parsed.host)
+}
+
+pub fn is_allowed_rpc_content_type(ct: str) -> bool {
+    let media_part = match find_first_byte(ct, ';') {
+        .Some(semi) => ct[0u64..semi].clone(),
+        .None => ct.clone(),
+    }
+    let media = trim_ows(media_part)
+    std.text.eq_ignore_ascii_case(media, "application/octet-stream") ||
+        std.text.eq_ignore_ascii_case(media, "application/x-zdb-frame")
+}
+
+priv struct ParsedOrigin {
+    is_https: bool,
+    host: str,
+    port: Option<u16>,
+    effective_port: u16,
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_prefix_icase(haystack: [u8], prefix: str) -> bool {
+    let pb: [u8] = prefix
+    if haystack.len < pb.len { return false }
+    for i in 0u64..pb.len {
+        if ascii_lower_byte(haystack[i]) != ascii_lower_byte(pb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_origin(raw: str) -> Option<ParsedOrigin> {
+    let trimmed = trim_ows(raw)
+    if trimmed.len() == 0u64 || std.text.eq_ignore_ascii_case(trimmed, "null") {
+        return .None
+    }
+
+    let tb: [u8] = trimmed
+    let is_https = false
+    let default_port: u16 = 80u16
+    let offset: u64 = 0u64
+    if ascii_prefix_icase(tb, "http://") {
+        is_https = false
+        default_port = 80u16
+        offset = 7u64
+    } else if ascii_prefix_icase(tb, "https://") {
+        is_https = true
+        default_port = 443u16
+        offset = 8u64
+    } else {
+        return .None
+    }
+
+    let rest_bytes = tb[offset..tb.len]
+    for c in rest_bytes {
+        if c == '/' || c == '?' || c == '#' || c == '@' || c == '*' || c <= 0x20u8 || c >= 0x7fu8 {
+            return .None
+        }
+    }
+    let rest = try { std.bytes.to_str(rest_bytes)? } catch { std.Malformed { .. } => return .None }
+    let auth = parse_authority(rest) ?? { return .None }
+    let eff_port = auth.port ?? default_port
+    .Some(ParsedOrigin {
+        is_https,
+        host: auth.host,
+        port: auth.port,
+        effective_port: eff_port,
+    })
+}
+
+priv fn is_same_origin_parsed(
+    origin_parsed: ParsedOrigin,
+    host_hdr: Option<str>,
+    listen_addr: str,
+    bound_port: u16,
+) -> bool {
+    let default_port: u16 = if origin_parsed.is_https { 443u16 } else { 80u16 }
+
+    if host_hdr is .Some(h) {
+        let host_auth = parse_authority(h) ?? { return false }
+        if !std.text.eq_ignore_ascii_case(origin_parsed.host, host_auth.host) {
+            return false
+        }
+        if host_auth.port is .Some(hp) {
+            return origin_parsed.effective_port == hp
+        }
+        if origin_parsed.port is .None { return true }
+        if origin_parsed.effective_port == default_port { return true }
+        if bound_port != 0u16 && origin_parsed.effective_port == bound_port { return true }
+        return false
+    }
+
+    let is_loopback_listener = zdb_server.config.is_loopback_listen_addr(listen_addr)
+    let origin_is_loopback = is_strict_loopback_host_name(origin_parsed.host)
+    if is_loopback_listener && origin_is_loopback {
+        let expected_port: Option<u16> = if bound_port != 0u16 {
+            .Some(bound_port)
+        } else if parse_authority(listen_addr) is .Some(la) {
+            la.port
+        } else {
+            .None
+        }
+        if expected_port is .Some(ep) {
+            return origin_parsed.effective_port == ep
+        }
+    }
+    false
+}
+
+/// Returns true if `origin` is a valid same-host `http://` or `https://` origin matching `Host`.
+pub fn is_same_origin(origin: str, host_hdr: Option<str>, listen_addr: str, bound_port: u16) -> bool {
+    let parsed = parse_origin(origin) ?? { return false }
+    is_same_origin_parsed(parsed, host_hdr, listen_addr, bound_port)
+}
+
+/// Returns true if `origin` is either same-host OR matches an explicit origin in `allowed_origins_csv` (`*` rejected).
+pub fn is_origin_allowed(
+    origin: str,
+    host_hdr: Option<str>,
+    listen_addr: str,
+    bound_port: u16,
+    allowed_origins_csv: str,
+) -> bool {
+    let parsed = parse_origin(origin) ?? { return false }
+    if is_same_origin_parsed(parsed, host_hdr, listen_addr, bound_port) {
+        return true
+    }
+
+    if allowed_origins_csv.len() > 0u64 {
+        for raw_entry in allowed_origins_csv.split(",") {
+            let entry = trim_ws_crlf(raw_entry.clone())
+            if entry.len() == 0u64 || find_first_byte(entry, '*') is .Some(_) {
+                continue
+            }
+            let allowed = parse_origin(entry) ?? { continue }
+            if allowed.is_https == parsed.is_https &&
+                std.text.eq_ignore_ascii_case(allowed.host, parsed.host) &&
+                allowed.effective_port == parsed.effective_port
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn is_allowed_admin_origin(origin: str, host_hdr: Option<str>, listen_addr: str, bound_port: u16) -> bool {
+    is_origin_allowed(origin, host_hdr, listen_addr, bound_port, "")
+}
+
+priv fn trim_ws_crlf(s: str) -> str {
+    let raw: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = raw.len
+    while start < end && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n') {
+        start = start + 1u64
+    }
+    while end > start && (raw[end - 1u64] == ' ' || raw[end - 1u64] == '\t' || raw[end - 1u64] == '\r' || raw[end - 1u64] == '\n') {
+        end = end - 1u64
+    }
+    s[start..end].clone()
+}
+
+/// Strict RFC 9112 HTTP/1.1 & HTTP/1.0 head parser with request-smuggling defenses.
+pub fn parse_http_head(head_bytes: [u8]) -> ParsedHttpHead fails { HttpError } {
+    if head_bytes.len < 4u64 || !std.bytes.eq(head_bytes[(head_bytes.len - 4u64)..head_bytes.len], "\r\n\r\n") {
+        fail .InvalidHttp
+    }
+    if has_invalid_line_ending_in_header(head_bytes) { fail .InvalidHttp }
+    let head = try { std.text.from_utf8_slice(head_bytes[0u64..(head_bytes.len - 4u64)])? } catch { _ => fail .InvalidHttp }
+
+    let lines = head.split("\r\n")
+    if lines.len() == 0u64 { fail .InvalidHttp }
+    let req_line = lines[0]
+    if req_line.len() == 0u64 { fail .InvalidHttp }
+
+    let parts = req_line.split(" ")
+    if parts.len() != 3u64 { fail .InvalidHttp }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let version = parts[2].clone()
+
+    if !is_valid_http_header_name(method) || target.len() == 0u64 { fail .InvalidHttp }
+    let target_bytes: [u8] = target
+    for c in target_bytes {
+        if c <= 0x20u8 || c >= 0x7fu8 { fail .InvalidHttp }
+    }
+    let is_http11 = version == "HTTP/1.1"
+    let is_http10 = version == "HTTP/1.0"
+    if !is_http11 && !is_http10 { fail .InvalidHttp }
+
+    let path_no_query = target.clone()
+    let query_str = ""
+    if find_first_byte(target, '?') is .Some(qidx) {
+        path_no_query = target[0u64..qidx].clone()
+        query_str = target[(qidx + 1u64)..target.len()].clone()
+    }
+
+    let content_length: u64 = 0u64
+    let seen_content_length = false
+    let seen_host = false
+    let seen_authorization = false
+    let seen_content_type = false
+    let seen_sec_ws_key = false
+    let seen_sec_ws_ver = false
+    let has_upgrade_ws = false
+    let has_conn_close = false
+    let has_conn_keep_alive = false
+    let has_conn_upgrade = false
+    let sec_key: Option<str> = .None
+    let sec_ws_ver: Option<str> = .None
+    let accept: Option<str> = .None
+    let bearer_token: Option<str> = .None
+    let host: Option<str> = .None
+    let origin: Option<str> = .None
+    let content_type: Option<str> = .None
+    let x_zdb_studio: Option<str> = .None
+
+    let li: u64 = 1u64
+    while li < lines.len() {
+        let line = lines[li]
+        li = li + 1u64
+        if line.len() == 0u64 { fail .InvalidHttp }
+        // RFC 9112 §5.2: Reject obsolete line folding (obs-fold)
+        if line.byte(0u64) == ' ' || line.byte(0u64) == '\t' { fail .InvalidHttp }
+        let colon = find_first_byte(line.clone(), ':') ?? { fail .InvalidHttp }
+        let name = line[0u64..colon].clone()
+        if !is_valid_http_header_name(name) { fail .InvalidHttp }
+        let raw_val = line[(colon + 1u64)..line.len()].clone()
+        if !is_valid_http_header_value(raw_val) { fail .InvalidHttp }
+        let val = trim_ows(raw_val)
+
+        if std.text.eq_ignore_ascii_case(name, "transfer-encoding") {
+            fail .InvalidHttp
+        } else if std.text.eq_ignore_ascii_case(name, "content-length") {
+            if seen_content_length { fail .InvalidHttp }
+            seen_content_length = true
+            if val.len() == 0u64 { fail .InvalidHttp }
+            let vb: [u8] = val
+            for c in vb {
+                if c < '0' || c > '9' { fail .InvalidHttp }
+            }
+            content_length = try { std.num.parse_u64(val)? } catch { _ => fail .InvalidHttp }
+        } else if std.text.eq_ignore_ascii_case(name, "upgrade") {
+            if std.text.eq_ignore_ascii_case(val, "websocket") { has_upgrade_ws = true }
+        } else if std.text.eq_ignore_ascii_case(name, "connection") {
+            for raw_tok in val.split(",") {
+                let tok = trim_ows(raw_tok.clone())
+                if std.text.eq_ignore_ascii_case(tok, "close") { has_conn_close = true }
+                if std.text.eq_ignore_ascii_case(tok, "keep-alive") { has_conn_keep_alive = true }
+                if std.text.eq_ignore_ascii_case(tok, "upgrade") { has_conn_upgrade = true }
+            }
+        } else if std.text.eq_ignore_ascii_case(name, "sec-websocket-key") {
+            if seen_sec_ws_key { fail .InvalidHttp }
+            seen_sec_ws_key = true
+            sec_key = .Some(val)
+        } else if std.text.eq_ignore_ascii_case(name, "sec-websocket-version") {
+            if seen_sec_ws_ver { fail .InvalidHttp }
+            seen_sec_ws_ver = true
+            sec_ws_ver = .Some(val)
+        } else if std.text.eq_ignore_ascii_case(name, "accept") {
+            accept = .Some(val)
+        } else if std.text.eq_ignore_ascii_case(name, "authorization") {
+            if seen_authorization { fail .InvalidHttp }
+            seen_authorization = true
+            let vb: [u8] = val
+            if vb.len > 7u64 && ascii_prefix_icase(vb, "Bearer ") {
+                let raw_tok = try { std.bytes.to_str(vb[7u64..vb.len])? } catch { std.Malformed { .. } => fail .InvalidHttp }
+                bearer_token = .Some(trim_ows(raw_tok))
+            }
+        } else if std.text.eq_ignore_ascii_case(name, "host") {
+            if seen_host || val.len() == 0u64 { fail .InvalidHttp }
+            seen_host = true
+            host = .Some(val)
+        } else if std.text.eq_ignore_ascii_case(name, "origin") {
+            if origin is .Some(_) { fail .InvalidHttp }
+            origin = .Some(val)
+        } else if std.text.eq_ignore_ascii_case(name, "content-type") {
+            if seen_content_type { fail .InvalidHttp }
+            seen_content_type = true
+            content_type = .Some(val)
+        } else if std.text.eq_ignore_ascii_case(name, "x-zdb-studio") {
+            x_zdb_studio = .Some(val)
+        }
+    }
+
+    if is_http11 && !seen_host { fail .InvalidHttp }
+
+    let keep_alive = if is_http10 {
+        has_conn_keep_alive && !has_conn_close
+    } else {
+        !has_conn_close
+    }
+
+    let is_ws_ver_13 = match sec_ws_ver {
+        .Some(v) => v == "13",
+        .None => false,
+    }
+    let is_websocket = has_upgrade_ws && has_conn_upgrade && is_ws_ver_13 && method == "GET"
+
+    ParsedHttpHead {
+        method,
+        path_no_query,
+        query: query_str,
+        content_length,
+        is_websocket,
+        keep_alive,
+        sec_websocket_key: sec_key,
+        sec_websocket_version: sec_ws_ver,
+        has_conn_upgrade,
+        accept,
+        bearer_token,
+        host,
+        origin,
+        content_type,
+        x_zdb_studio,
+    }
+}
+
+priv fn status_reason(status_code: u16) -> str {
+    match status_code {
+        200u16 => "OK",
+        204u16 => "No Content",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        408u16 => "Request Timeout",
+        409u16 => "Conflict",
+        413u16 => "Payload Too Large",
+        431u16 => "Request Header Fields Too Large",
+        503u16 => "Service Unavailable",
+        504u16 => "Gateway Timeout",
+        _ => "Error",
+    }
+}
+
+pub fn write_http_response(
+    fd: std.os.Fd,
+    status_code: u16,
+    content_type: str,
+    body: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpError } {
+    write_http_response_bounded(fd, status_code, content_type, body, false, .None, default_http_write_timeout_ms)?
+}
+
+pub fn write_http_response_with_keep_alive(
+    fd: std.os.Fd,
+    status_code: u16,
+    content_type: str,
+    body: [u8],
+    keep_alive: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpError } {
+    write_http_response_bounded(fd, status_code, content_type, body, keep_alive, .None, default_http_write_timeout_ms)?
+}
+
+pub fn write_http_response_bounded(
+    fd: std.os.Fd,
+    status_code: u16,
+    content_type: str,
+    body: [u8],
+    keep_alive: bool,
+    move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpError } {
+    let reason = status_reason(status_code)
+    let is_html = content_type.starts_with("text/html")
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" }
+
+    let hdr = std.bytes.Bytes.with_capacity(512u64)
+    hdr.push_str("HTTP/1.1 ")
+    hdr.push_u64(status_code.to_u64())
+    hdr.push_byte(' ')
+    hdr.push_str(reason)
+    hdr.push_str("\r\nContent-Type: ")
+    hdr.push_str(content_type)
+    hdr.push_str("\r\nContent-Length: ")
+    hdr.push_u64(body.len)
+    hdr.push_str("\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n")
+    if is_html {
+        hdr.push_str("Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\n")
+    }
+    hdr.push_str("Connection: ")
+    hdr.push_str(conn_hdr)
+    hdr.push_str("\r\n\r\n")
+
+    let eff_ms = if timeout_ms > 0u64 { timeout_ms } else { default_http_write_timeout_ms }
+    let deadline_ns = std.sys.Clock.now().saturating_add(eff_ms.saturating_mul(1_000_000u64))
+
+    try {
+        zdb_server.net_util.write_two_bounded_with_stop(fd, hdr.view_of(), body, deadline_ns, move stop)?
+    } catch {
+        e => match e {
+            .WriteTimeout => fail .WriteTimeout,
+            _ => fail .ConnectionClosed,
+        }
+    }
+}
+
+pub fn consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
+    if n == 0u64 { return }
+    let cur_len = buf.len()
+    if n >= cur_len {
+        buf.clear()
+        return
+    }
+    let rem = cur_len - n
+    let sl = buf.slice_mut(0u64, cur_len)
+    for i in 0..rem {
+        sl[i] = sl[n + i]
+    }
+    buf.truncate(rem)
+}
+
+pub fn extract_query_param(query_str: str, key: str) -> Option<str> {
+    if query_str.len() == 0u64 { return .None }
+    for pair in query_str.split("&") {
+        if pair.len() == 0u64 { continue }
+        let eq = find_first_byte(pair.clone(), '=') ?? { continue }
+        if pair[0u64..eq] == key {
+            return .Some(pair[(eq + 1u64)..pair.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+pub fn extract_query_param_decoded(query_str: str, key: str) -> Option<str> {
+    let raw_val = extract_query_param(query_str, key) ?? { return .None }
+    let raw: [u8] = raw_val
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == '%' && i + 2u64 < raw.len {
+            match (hex_val(raw[i + 1u64]), hex_val(raw[i + 2u64])) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi << 4u8) | lo)
+                    i = i + 3u64
+                    continue
+                }
+                _ => {}
+            }
+        }
+        out.push_byte(raw[i])
+        i = i + 1u64
+    }
+    .Some(out.into_str_lossy())
+}
+
+// --- RFC 6455 WebSocket Framing ---
+
+pub fn compute_ws_accept(client_key: str) -> str {
+    let input = std.bytes.Bytes.with_capacity(client_key.len() + ws_guid.len())
+    input.push_str(client_key)
+    input.push_str(ws_guid)
+    let digest = std.crypto.sha1(input.view_of())
+    std.enc.base64_str(digest, .Standard)
+}
+
+@derive(Eq, Show)
+pub struct ParsedWsFrame {
+    pub fin: bool,
+    pub opcode: u8,
+    pub masked: bool,
+    pub mask_key: [u8; 4],
+    pub payload_offset: u64,
+    pub payload_len: u64,
+    pub total_len: u64,
+}
+
+pub fn unmask_ws_payload_in_place(mut buf: [u8], mask_key: [u8; 4]) {
+    for i in 0..buf.len {
+        buf[i] = buf[i] ^ mask_key[i & 3u64]
+    }
+}
+
+pub fn parse_ws_frame(buf: [u8]) -> ParsedWsFrame fails { HttpError } {
+    if buf.len < 2u64 { fail .NeedMoreData }
+    let b0 = buf[0]
+    let b1 = buf[1]
+    // RFC 6455 §5.2: Reject non-zero RSV1/RSV2/RSV3 bits
+    if (b0 & 0x70u8) != 0u8 { fail .InvalidFrame }
+    let fin = (b0 & 0x80u8) != 0u8
+    let opcode = b0 & 0x0fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let len: u64 = (b1 & 0x7fu8).to_u64()
+    let pos: u64 = 2u64
+
+    if len == 126u64 {
+        if buf.len < pos + 2u64 { fail .NeedMoreData }
+        len = std.bytes.load_u16_be(buf, pos).to_u64()
+        pos = pos + 2u64
+    } else if len == 127u64 {
+        if buf.len < pos + 8u64 { fail .NeedMoreData }
+        len = std.bytes.load_u64_be(buf, pos)
+        pos = pos + 8u64
+    }
+    if len > max_ws_frame_bytes { fail .FrameTooLarge }
+    // RFC 6455 §5.5: Control frames (opcodes 0x8..0xF) MUST NOT be fragmented and MUST have payload <= 125 bytes.
+    if opcode >= 0x8u8 && (!fin || len > 125u64) { fail .InvalidFrame }
+
+    let mask_key: [u8; 4] = [0u8; 4]
+    if masked {
+        if buf.len < pos + 4u64 { fail .NeedMoreData }
+        for k in 0..4u64 {
+            mask_key[k] = buf[pos + k]
+        }
+        pos = pos + 4u64
+    }
+    if buf.len < pos + len { fail .NeedMoreData }
+
+    ParsedWsFrame {
+        fin,
+        opcode,
+        masked,
+        mask_key,
+        payload_offset: pos,
+        payload_len: len,
+        total_len: pos + len,
+    }
+}
+
+pub fn write_ws_frame_bounded(
+    fd: std.os.Fd,
+    opcode: u8,
+    payload: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpError } {
+    let hdr = std.bytes.Bytes.with_capacity(10u64)
+    hdr.push_byte(0x80u8 | (opcode & 0x0fu8))
+    if payload.len < 126u64 {
+        hdr.push_byte(payload.len.to_u8())
+    } else if payload.len <= std.u16.MAX.to_u64() {
+        hdr.push_byte(126u8)
+        hdr.push_u16_be(payload.len.to_u16())
+    } else {
+        hdr.push_byte(127u8)
+        hdr.push_u64_be(payload.len)
+    }
+    try {
+        zdb_server.net_util.write_two_bounded_with_stop(fd, hdr.view_of(), payload, deadline_ns, .None)?
+    } catch {
+        e => match e {
+            .WriteTimeout => fail .WriteTimeout,
+            _ => fail .ConnectionClosed,
+        }
+    }
+}
+
+test "http_codec rejects duplicate security headers, requires RFC 6455 WS version 13 + Connection Upgrade + RSV=0, and bounds slow writes" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        // 1. Duplicate Authorization, Content-Type, Sec-WebSocket-Key rejected
+        let r1: Result<ParsedHttpHead, HttpError> = try {
+            parse_http_head("GET /v1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n")?
+        }
+        assert r1 is .Err(.InvalidHttp)
+
+        let r2: Result<ParsedHttpHead, HttpError> = try {
+            parse_http_head("POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\n\r\n")?
+        }
+        assert r2 is .Err(.InvalidHttp)
+
+        let r3: Result<ParsedHttpHead, HttpError> = try {
+            parse_http_head("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: aaa\r\nSec-WebSocket-Key: bbb\r\n\r\n")?
+        }
+        assert r3 is .Err(.InvalidHttp)
+
+        // 2. WS upgrade requires Connection: Upgrade AND Sec-WebSocket-Version: 13
+        let no_conn_upg = parse_http_head("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")?
+        assert !no_conn_upg.is_websocket
+
+        let wrong_ver = parse_http_head("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")?
+        assert !wrong_ver.is_websocket
+
+        let valid_ws = parse_http_head("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")?
+        assert valid_ws.is_websocket
+        assert compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+        // 3. Reject non-zero RSV bits in WebSocket frames
+        let rsv1: [u8; 6] = [0xC2u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
+        let f1: Result<ParsedWsFrame, HttpError> = try { parse_ws_frame(rsv1)? }
+        assert f1 is .Err(.InvalidFrame)
+        let rsv2: [u8; 6] = [0xA2u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
+        let f2: Result<ParsedWsFrame, HttpError> = try { parse_ws_frame(rsv2)? }
+        assert f2 is .Err(.InvalidFrame)
+        let rsv3: [u8; 6] = [0x92u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
+        let f3: Result<ParsedWsFrame, HttpError> = try { parse_ws_frame(rsv3)? }
+        assert f3 is .Err(.InvalidFrame)
+
+        // 4. HTML response CSP forbids unsafe-inline in script-src and write_http_response_bounded honors stop flag
+        let srv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move srv)
+        let port = std.sys.Net.local_port(srv)?
+        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move cli)
+        let acc = std.sys.Net.accept(srv)?
+        defer std.sys.Net.close_quiet(move acc)
+
+        let stopped = std.sync.Shared.new_atomic(true)
+        defer std.sync.Shared.release_atomic(move stopped)
+        let w_stop: Result<(), HttpError> = try {
+            write_http_response_bounded(acc, 200u16, "text/html; charset=utf-8", "<html></html>", false, .Some(stopped.share()), 5000u64)?
+        }
+        assert w_stop is .Err(.ConnectionClosed)
+
+        let running = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move running)
+        write_http_response_bounded(acc, 200u16, "text/html; charset=utf-8", "<html></html>", false, .Some(running.share()), 5000u64)?
+        let rx = std.bytes.Bytes.with_capacity(1024u64)
+        let n = std.sys.Net.recv(cli, mut rx)?
+        assert n > 0u64
+        let resp = rx.to_str()?
+        assert resp.contains("script-src 'self';")
+        assert !resp.contains("script-src 'self' 'unsafe-inline'")
+    }
+}
+
+test "http_codec is_origin_allowed supports https same-host behind TLS proxies, default port normalization, and exact allowed_origins (rejecting *)" {
+    assert is_origin_allowed("https://zdb.example.com", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, "")
+    assert is_origin_allowed("https://zdb.example.com", .Some("zdb.example.com:443"), "0.0.0.0:7654", 7654u16, "")
+    assert is_origin_allowed("https://zdb.example.com:443", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, "")
+    assert is_origin_allowed("http://zdb.example.com", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, "")
+    assert is_origin_allowed("http://zdb.example.com", .Some("zdb.example.com:80"), "0.0.0.0:7654", 7654u16, "")
+    assert is_origin_allowed("http://zdb.example.com:80", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, "")
+    assert is_origin_allowed("https://zdb.example.com:8443", .Some("zdb.example.com:8443"), "0.0.0.0:7654", 7654u16, "")
+    assert is_origin_allowed("https://127.0.0.1:7654", .Some("127.0.0.1:7654"), "127.0.0.1:7654", 7654u16, "")
+
+    assert !is_origin_allowed("https://evil.example.com", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, "")
+    assert !is_origin_allowed("http://zdb.example.com", .Some("zdb.example.com:443"), "0.0.0.0:7654", 7654u16, "")
+    assert !is_origin_allowed("https://zdb.example.com", .Some("zdb.example.com:80"), "0.0.0.0:7654", 7654u16, "")
+    assert !is_origin_allowed("https://zdb.example.com:8443", .Some("zdb.example.com:9443"), "0.0.0.0:7654", 7654u16, "")
+    assert !is_origin_allowed("null", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, "https://spa.example.com")
+    assert !is_origin_allowed("https://user@zdb.example.com", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, "")
+    assert !is_origin_allowed("https://zdb.example.com/path", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, "")
+    assert !is_origin_allowed("https://zdb.example.com?q=1", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, "")
+    assert !is_origin_allowed("wss://zdb.example.com", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, "")
+    assert !is_origin_allowed("file:///etc/passwd", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, "")
+
+    let allowed_csv = " https://spa.example.com , https://admin.example.com:8443 , * "
+    assert is_origin_allowed("https://spa.example.com", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, allowed_csv)
+    assert is_origin_allowed("https://spa.example.com:443", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, allowed_csv)
+    assert is_origin_allowed("https://admin.example.com:8443", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, allowed_csv)
+    assert !is_origin_allowed("http://spa.example.com", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, allowed_csv)
+    assert !is_origin_allowed("https://evil.example.com", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, allowed_csv)
+    assert !is_origin_allowed("https://evil.example.com", .Some("zdb.example.com"), "0.0.0.0:7654", 7654u16, "*")
+
+    // Multi-byte UTF-8 boundary fuzz safety (e.g. U+FFFD at byte offsets 5..8 or 6..9)
+    let mb_origin = "\u{FFFD}\u{FFFD}\u{FFFD}http://localhost"
+    assert !is_same_origin(mb_origin, .Some("localhost"), "127.0.0.1:7654", 7654u16)
+    assert !is_origin_allowed("\u{FFFD}a\u{FFFD}\u{FFFD}", .Some("localhost"), "127.0.0.1:7654", 7654u16, allowed_csv)
+    let mb_auth_head = "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: \u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\r\n\r\n"
+    let parsed_mb = try { parse_http_head(mb_auth_head)? }
+    assert parsed_mb is .Ok(_)
+}

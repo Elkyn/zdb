@@ -1,0 +1,654 @@
+namespace zdb_sim.lsm_dst_tests
+
+priv fn clone_u8_vec(s: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(s.len())
+    if s.len() > 0u64 {
+        v.push_bytes(s)
+    }
+    v
+}
+
+priv struct OwnedKv {
+    key: Vec<u8>,
+    value: Vec<u8>,
+    is_tombstone: bool,
+}
+
+priv struct OwnedRange {
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+}
+
+priv struct OwnedOp {
+    entries: Vec<OwnedKv>,
+    range_deletes: Vec<OwnedRange>,
+}
+
+priv fn OwnedOp.clone_op(op: OwnedOp) -> OwnedOp {
+    let entries: Vec<OwnedKv> = Vec.with_capacity(op.entries.len())
+    for e in op.entries.view_of() {
+        entries.push(OwnedKv {
+            key: clone_u8_vec(e.key.view_of()),
+            value: clone_u8_vec(e.value.view_of()),
+            is_tombstone: e.is_tombstone,
+        })
+    }
+    let rds: Vec<OwnedRange> = Vec.with_capacity(op.range_deletes.len())
+    for r in op.range_deletes.view_of() {
+        rds.push(OwnedRange {
+            start_key: clone_u8_vec(r.start_key.view_of()),
+            end_key: clone_u8_vec(r.end_key.view_of()),
+        })
+    }
+    OwnedOp {
+        entries: move entries,
+        range_deletes: move rds,
+    }
+}
+
+priv struct OracleEntry {
+    key: Vec<u8>,
+    value: Vec<u8>,
+}
+
+priv struct OracleState {
+    entries: Vec<OracleEntry>, // maintained sorted ascending by key
+}
+
+priv fn OracleState.new() -> OracleState {
+    OracleState {
+        entries: Vec.new(),
+    }
+}
+
+priv fn OracleState.clone_oracle(o: OracleState) -> OracleState {
+    let out: Vec<OracleEntry> = Vec.with_capacity(o.entries.len())
+    for e in o.entries.view_of() {
+        out.push(OracleEntry {
+            key: clone_u8_vec(e.key.view_of()),
+            value: clone_u8_vec(e.value.view_of()),
+        })
+    }
+    OracleState {
+        entries: move out,
+    }
+}
+
+priv fn OracleState.get_opt(o: OracleState, key: [u8]) -> Option<[u8]> {
+    for e in o.entries.view_of() {
+        if std.bytes.cmp(e.key.view_of(), key) == .Equal {
+            return .Some(e.value.view_of())
+        }
+    }
+    .None
+}
+
+priv fn OracleState.put(mut o: OracleState, key: [u8], val: [u8]) {
+    let i: u64 = 0u64
+    while i < o.entries.len() {
+        let ord = std.bytes.cmp(o.entries[i].key.view_of(), key)
+        if ord == .Equal {
+            o.entries[i] = OracleEntry {
+                key: clone_u8_vec(key),
+                value: clone_u8_vec(val),
+            }
+            return
+        }
+        if ord == .Greater {
+            break
+        }
+        i = i + 1u64
+    }
+    o.entries.push(OracleEntry {
+        key: clone_u8_vec(key),
+        value: clone_u8_vec(val),
+    })
+    if o.entries.len() > 1u64 {
+        o.entries.sort_by { (a, b) -> Ordering =>
+            std.bytes.cmp(a.key.view_of(), b.key.view_of())
+        }
+    }
+}
+
+priv fn OracleState.remove(mut o: OracleState, key: [u8]) {
+    let new_entries: Vec<OracleEntry> = Vec.with_capacity(o.entries.len())
+    for e in o.entries.view_of() {
+        if std.bytes.cmp(e.key.view_of(), key) != .Equal {
+            new_entries.push(OracleEntry {
+                key: clone_u8_vec(e.key.view_of()),
+                value: clone_u8_vec(e.value.view_of()),
+            })
+        }
+    }
+    o.entries = move new_entries
+}
+
+priv fn OracleState.apply_op(mut o: OracleState, op: OwnedOp) {
+    for rd in op.range_deletes.view_of() {
+        let sk = rd.start_key.view_of()
+        let ek = rd.end_key.view_of()
+        let kept: Vec<OracleEntry> = Vec.with_capacity(o.entries.len())
+        for e in o.entries.view_of() {
+            let k = e.key.view_of()
+            let ge_start = std.bytes.cmp(k, sk) != .Less
+            let lt_end = ek.len() == 0u64 || std.bytes.cmp(k, ek) == .Less
+            if !(ge_start && lt_end) {
+                kept.push(OracleEntry {
+                    key: clone_u8_vec(e.key.view_of()),
+                    value: clone_u8_vec(e.value.view_of()),
+                })
+            }
+        }
+        o.entries = move kept
+    }
+    for e in op.entries.view_of() {
+        if e.is_tombstone {
+            o.remove(e.key.view_of())
+        } else {
+            o.put(e.key.view_of(), e.value.view_of())
+        }
+    }
+}
+
+priv struct PinnedOracleSnap {
+    snap: zdb_core.storage.mvcc.Snapshot,
+    oracle: OracleState,
+}
+
+priv fn verify_engine_matches_oracle(
+    db: zdb_core.storage.lsm.LsmEngine,
+    oracle: OracleState,
+    snapshot_seq: Option<u64>,
+    universe: [Vec<u8>],
+) needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.storage.lsm.LsmError } {
+    // 1. Point lookups on full key universe
+    for k in universe {
+        let got = db.get(k.view_of(), snapshot_seq)?
+        let exp = oracle.get_opt(k.view_of())
+        match (exp, got) {
+            (.Some(ev), .Some(gv)) => assert std.bytes.cmp(ev, gv.view_of()) == .Equal,
+            (.None, .None) => {},
+            _ => assert false,
+        }
+    }
+
+    // 2. Full range scan parity
+    let scan_res = db.scan([], [], snapshot_seq)?
+    assert oracle.entries.len() == scan_res.len()
+    let i: u64 = 0u64
+    while i < oracle.entries.len() {
+        assert std.bytes.cmp(oracle.entries[i].key.view_of(), scan_res[i].key.view_of()) == .Equal
+        assert std.bytes.cmp(oracle.entries[i].value.view_of(), scan_res[i].value.view_of()) == .Equal
+        i = i + 1u64
+    }
+}
+
+priv fn two_digit(i: u64) -> str {
+    if i < 10u64 {
+        "0${i}"
+    } else {
+        "${i}"
+    }
+}
+
+pub fn run_lsm_seed(seed: u64) fails { zdb_core.storage.lsm.LsmError } {
+    let rng = zdb_core.io.rng.Rng.init(seed)
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    let base_faults = zdb_core.io.sim_io.StorageFaultConfig {
+        torn_write_prob_ppm: 50_000u32,
+        reorder_before_fsync: true,
+    }
+    let sim_storage = zdb_core.io.sim_io.SimStorageIo.new(seed, base_faults)
+    defer sim_storage.close()
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimStorageLayer(sim_storage.handle()),
+    } {
+            // Key universe (ordered keys simulating 0x01..0x05 ZDB families)
+            let universe: Vec<Vec<u8>> = Vec.with_capacity(24u64)
+            let ui: u64 = 0u64
+            while ui < 24u64 {
+                let part = if ui < 12u64 { "acme" } else { "beta" }
+                let idx_s = two_digit(ui)
+                let ks = "\x01${part}\x00\x00/orgs/${part}/posts/p${idx_s}\x00\x00"
+                universe.push(std.bytes.of_str(ks))
+                ui = ui + 1u64
+            }
+
+            let cfg = zdb_core.storage.lsm.LsmConfig {
+                max_memtable_bytes: 384u64,
+                wal_segment_bytes: 768u64,
+                sstable_block_bytes: 256u64,
+                sstable_target_file_bytes: 512u64,
+                l0_compaction_trigger: 3u64,
+                l0_stall_count: 6u64,
+                l1_max_bytes: 1024u64,
+                level_size_multiplier: 4u64,
+                compaction_bytes_per_sec: if seed % 3u64 == 0u64 { 2048u64 } else { 0u64 },
+                auto_compact_on_flush: (seed % 2u64 == 0u64),
+                rng_seed: seed,
+            }
+
+            let dbs: Vec<zdb_core.storage.lsm.LsmEngine> = Vec.new_linear()
+            defer std.Vec.drain_with(move dbs) { move d => d.close() }
+            std.Vec.push_linear(mut dbs, zdb_core.storage.lsm.LsmEngine.open("lsm_dst", cfg)?)
+
+            let live_oracle = OracleState.new()
+            let durable_oracle = OracleState.new()
+            let pending_unflushed: Vec<OwnedOp> = Vec.new()
+            let pinned_snaps: Vec<PinnedOracleSnap> = Vec.new()
+
+            try {
+                let total_steps: u64 = 24u64
+            let step: u64 = 0u64
+            while step < total_steps {
+                clk.advance_ms(rng.i64_range(10i64, 500i64))
+
+                // Periodically inject ENOSPC and verify clean error + recovery
+                if step == 13u64 && seed % 5u64 == 0u64 {
+                    let cur_used = sim_storage.total_bytes_used()
+                    let enospc_faults = zdb_core.io.sim_io.StorageFaultConfig {
+                        torn_write_prob_ppm: base_faults.torn_write_prob_ppm,
+                        reorder_before_fsync: base_faults.reorder_before_fsync,
+                        enospc_after_bytes: .Some(cur_used + 4u64),
+                    }
+                    sim_storage.set_fault_config(enospc_faults)
+                    let payload = std.bytes.of_str("enospc-should-fail-cleanly-payload")
+                    let batch = [
+                        zdb_core.storage.wal.BatchEntry.put(universe[0].view_of(), payload.view_of()),
+                    ]
+                    let is_expected_err = try {
+                        let _ = dbs[0].apply_batch(batch, [], true)?
+                        false
+                    } catch {
+                        zdb_core.storage.lsm.LsmError.Io(.NoSpaceLeft) => true,
+                        zdb_core.storage.lsm.LsmError.WriteStall => true,
+                        e => {
+                            sim_storage.set_fault_config(base_faults)
+                            fail e
+                        }
+                    }
+                    sim_storage.set_fault_config(base_faults)
+                    assert is_expected_err
+                    verify_engine_matches_oracle(dbs[0], live_oracle, .None, universe.view_of())?
+                    step = step + 1u64
+                    continue
+                }
+
+                // Periodically simulate abrupt power-loss crash!
+                if step == 8u64 || step == 18u64 {
+                    for ps in pinned_snaps.view_of() {
+                        dbs[0].release_snapshot(ps.snap)
+                    }
+                    pinned_snaps.clear()
+
+                    let old_dbs = std.mem.replace(mut dbs, Vec.new_linear())
+                    std.Vec.drain_with(move old_dbs) { move d => d.close() }
+                    sim_storage.crash()
+
+                    let recovery_faults = zdb_core.io.sim_io.StorageFaultConfig {
+                        torn_write_prob_ppm: 0u32,
+                        reorder_before_fsync: base_faults.reorder_before_fsync,
+                    }
+                    sim_storage.set_fault_config(recovery_faults)
+                    let reopened = try {
+                        zdb_core.storage.lsm.LsmEngine.open("lsm_dst", cfg)?
+                    } catch {
+                        e => {
+                            sim_storage.set_fault_config(base_faults)
+                            fail e
+                        }
+                    }
+                    sim_storage.set_fault_config(base_faults)
+                    std.Vec.push_linear(mut dbs, move reopened)
+
+                    // Recovered state MUST equal durable_oracle + some prefix 0..k of pending_unflushed
+                    let cur_scan = dbs[0].scan([], [], .None)?
+
+                    let matched_prefix: Option<u64> = .None
+                    let cand = durable_oracle.clone_oracle()
+                    let prefix_len: u64 = 0u64
+                    while prefix_len <= pending_unflushed.len() {
+                        if prefix_len > 0u64 {
+                            cand.apply_op(pending_unflushed[prefix_len - 1u64])
+                        }
+                        if cand.entries.len() == cur_scan.len() {
+                            let all_eq = true
+                            let idx: u64 = 0u64
+                            while idx < cand.entries.len() {
+                                if std.bytes.cmp(cand.entries[idx].key.view_of(), cur_scan[idx].key.view_of()) != .Equal ||
+                                    std.bytes.cmp(cand.entries[idx].value.view_of(), cur_scan[idx].value.view_of()) != .Equal
+                                {
+                                    all_eq = false
+                                    break
+                                }
+                                idx = idx + 1u64
+                            }
+                            if all_eq {
+                                matched_prefix = .Some(prefix_len)
+                            }
+                        }
+                        prefix_len = prefix_len + 1u64
+                    }
+
+                    let mp = match matched_prefix {
+                        .Some(p) => p,
+                        .None => {
+                            assert false
+                            0u64
+                        }
+                    }
+
+                    let pidx: u64 = 0u64
+                    while pidx < mp {
+                        durable_oracle.apply_op(pending_unflushed[pidx])
+                        pidx = pidx + 1u64
+                    }
+                    live_oracle = durable_oracle.clone_oracle()
+                    pending_unflushed.clear()
+
+                    verify_engine_matches_oracle(dbs[0], live_oracle, .None, universe.view_of())?
+                    step = step + 1u64
+                    continue
+                }
+
+                let action = rng.u32_less_than(10u32)
+                if action < 6u32 {
+                    let num_entries = rng.u64_range(1u64, 3u64)
+                    let num_rds: u64 = if rng.u32_less_than(4u32) == 0u32 { 1u64 } else { 0u64 }
+
+                    let owned_entries: Vec<OwnedKv> = Vec.with_capacity(num_entries)
+                    let batch_entries: Vec<zdb_core.storage.wal.BatchEntry> = Vec.with_capacity(num_entries)
+
+                    let ei: u64 = 0u64
+                    while ei < num_entries {
+                        let k = universe[rng.u32_less_than(universe.len().to_u32()).to_u64()].view_of()
+                        let is_tomb = rng.u32_less_than(4u32) == 0u32
+                        let val: Vec<u8> = if is_tomb {
+                            Vec.new()
+                        } else {
+                            let rnum = rng.u32_less_than(1000u32)
+                            std.bytes.of_str("val-s${seed}-i${step}-r${rnum}")
+                        }
+                        batch_entries.push(zdb_core.storage.wal.BatchEntry {
+                            key: clone_u8_vec(k),
+                            value: clone_u8_vec(val.view_of()),
+                            is_tombstone: is_tomb,
+                        })
+                        owned_entries.push(OwnedKv {
+                            key: clone_u8_vec(k),
+                            value: move val,
+                            is_tombstone: is_tomb,
+                        })
+                        ei = ei + 1u64
+                    }
+
+                    let owned_rds: Vec<OwnedRange> = Vec.with_capacity(num_rds)
+                    let batch_rds: Vec<zdb_core.storage.wal.RangeDelete> = Vec.with_capacity(num_rds)
+
+                    let ri: u64 = 0u64
+                    while ri < num_rds {
+                        let idx1 = rng.u32_less_than((universe.len() - 1u64).to_u32()).to_u64()
+                        let idx2 = rng.u64_range(idx1 + 1u64, universe.len() - 1u64)
+                        let sk = universe[idx1].view_of()
+                        let ek = universe[idx2].view_of()
+                        batch_rds.push(zdb_core.storage.wal.RangeDelete.new(sk, ek))
+                        owned_rds.push(OwnedRange {
+                            start_key: clone_u8_vec(sk),
+                            end_key: clone_u8_vec(ek),
+                        })
+                        ri = ri + 1u64
+                    }
+
+                    let op = OwnedOp {
+                        entries: move owned_entries,
+                        range_deletes: move owned_rds,
+                    }
+                    let sync = rng.next_bool()
+
+                    let wrote_ok: u8 = try {
+                        let _ = dbs[0].apply_batch(batch_entries.view_of(), batch_rds.view_of(), sync)?
+                        1u8
+                    } catch {
+                        zdb_core.storage.lsm.LsmError.WriteStall => 2u8,
+                        e => fail e,
+                    }
+
+                    if wrote_ok == 1u8 {
+                        live_oracle.apply_op(op)
+                        if sync {
+                            for pop in pending_unflushed.view_of() {
+                                durable_oracle.apply_op(pop)
+                            }
+                            pending_unflushed.clear()
+                            durable_oracle.apply_op(op)
+                        } else {
+                            pending_unflushed.push(move op)
+                        }
+                    } else if wrote_ok == 2u8 {
+                        clk.advance_ms(2000i64)
+                        let _ = dbs[0].compact_step()?
+                    } else {
+                        assert false
+                    }
+                } else if action == 6u32 {
+                    if pinned_snaps.len() < 3u64 && rng.next_bool() {
+                        let snap = dbs[0].open_snapshot()
+                        let cloned = live_oracle.clone_oracle()
+                        pinned_snaps.push(PinnedOracleSnap {
+                            snap: snap,
+                            oracle: move cloned,
+                        })
+                    } else if pinned_snaps.len() > 0u64 {
+                        let idx = rng.u32_less_than(pinned_snaps.len().to_u32()).to_u64()
+                        let last = pinned_snaps.len() - 1u64
+                        let target_snap = pinned_snaps[idx].snap
+                        let target_oracle = pinned_snaps[idx].oracle.clone_oracle()
+                        if idx != last {
+                            let last_snap = pinned_snaps[last].snap
+                            let last_oracle = pinned_snaps[last].oracle.clone_oracle()
+                            pinned_snaps[idx] = PinnedOracleSnap { snap: last_snap, oracle: move last_oracle }
+                        }
+                        try {
+                            let _ = pinned_snaps.pop()?
+                        } catch {
+                            std.NotFound { .. } => assert false,
+                        }
+                        verify_engine_matches_oracle(dbs[0], target_oracle, .Some(target_snap.seq), universe.view_of())?
+                        dbs[0].release_snapshot(target_snap)
+                    }
+                } else if action == 7u32 {
+                    dbs[0].flush()?
+                    for pop in pending_unflushed.view_of() {
+                        durable_oracle.apply_op(pop)
+                    }
+                    pending_unflushed.clear()
+                } else if action == 8u32 {
+                    let _ = dbs[0].compact_step()?
+                } else {
+                    verify_engine_matches_oracle(dbs[0], live_oracle, .None, universe.view_of())?
+                    for ps in pinned_snaps.view_of() {
+                        verify_engine_matches_oracle(dbs[0], ps.oracle, .Some(ps.snap.seq), universe.view_of())?
+                    }
+                }
+
+                step = step + 1u64
+            }
+
+            // Final verification of live + all pinned snapshots
+            verify_engine_matches_oracle(dbs[0], live_oracle, .None, universe.view_of())?
+            for ps in pinned_snaps.view_of() {
+                verify_engine_matches_oracle(dbs[0], ps.oracle, .Some(ps.snap.seq), universe.view_of())?
+                dbs[0].release_snapshot(ps.snap)
+            }
+                pinned_snaps.clear()
+            } catch {
+                e => {
+                    if dbs.len() > 0u64 {
+                        for ps in pinned_snaps.view_of() {
+                            dbs[0].release_snapshot(ps.snap)
+                        }
+                    }
+                    fail e
+                }
+            }
+    }
+}
+
+test "LSM DST runs 256 deterministic seeds with crashes, torn writes, ENOSPC, write-stalls, MVCC, and compaction" {
+    let num_seeds: u64 = 256u64
+    let s: u64 = 1u64
+    while s <= num_seeds {
+        run_lsm_seed(s)?
+        s = s + 1u64
+    }
+}
+
+test "LSM differential check against ReferenceEngine with storage_codec 0x01..0x05 WriteBatches" {
+    let rng = zdb_core.io.rng.Rng.init(0xBEEFu64)
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    let sim_storage = zdb_core.io.sim_io.SimStorageIo.new(0xBEEFu64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim_storage.close()
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimStorageLayer(sim_storage.handle()),
+    } {
+        let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let ref_eng = zdb_sim.reference_engine.ReferenceEngine.new(
+            boundaries,
+            schemas,
+            zdb_core.model.record.RecordConfig {},
+        )
+
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("ref_parity", zdb_core.storage.lsm.LsmConfig {
+            max_memtable_bytes: 512u64,
+            l0_compaction_trigger: 2u64,
+        })?
+        defer lsm.close()
+
+        let paths: [str; 3] = [
+            "/orgs/acme/posts/p1",
+            "/orgs/acme/posts/p2",
+            "/orgs/acme/users/u1",
+        ]
+
+        let step: u64 = 0u64
+        while step < 30u64 {
+            let p_str = paths[rng.u32_less_than(3u32).to_u64()]
+            let mid = "m-${step}"
+            let parsed_path = zdb_core.model.path.Path.parse(p_str)?
+
+            let is_del = rng.u32_less_than(4u32) == 0u32
+            if is_del {
+                let _out = ref_eng.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c1",
+                    mutation_id: mid.clone(),
+                    op: .Delete,
+                    path: parsed_path.clone(),
+                }, .None)
+            } else {
+                let obj = zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "likes", value: .Int64(step.to_i64()) },
+                ])?
+                let _out = ref_eng.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c1",
+                    mutation_id: mid.clone(),
+                    op: .Set,
+                    path: parsed_path.clone(),
+                    payload: move obj,
+                }, .None)
+            }
+
+            // Mirror latest RecordEnvelope + Receipt into LsmEngine via atomic WriteBatch
+            if ref_eng.get_envelope(parsed_path) is .Some(env) {
+                let rkey = zdb_core.codec.storage_codec.encode_record_key(env.partition_id, env.path)
+                let rval = zdb_core.codec.storage_codec.encode_record_value(env)?
+                let rcpt_key = zdb_core.codec.storage_codec.encode_receipt_key(env.partition_id, "c1", mid)
+
+                let wb = zdb_core.storage.wal.WriteBatch.new()
+                wb.put(rkey.view_of(), rval.view_of())
+                wb.put(rcpt_key.view_of(), std.bytes.of_str("ok").view_of())
+                let _seq = lsm.apply_write_batch(wb, true)?
+            }
+
+            step = step + 1u64
+        }
+
+        lsm.flush()?
+        let _ = lsm.compact_step()?
+
+        // Verify 100% parity between ReferenceEngine and LsmEngine decoded records
+        let pi: u64 = 0u64
+        while pi < 3u64 {
+            let p = zdb_core.model.path.Path.parse(paths[pi])?
+            let ref_val = ref_eng.get(p, .None)?
+
+            let rkey = zdb_core.codec.storage_codec.encode_record_key("acme", p)
+            let lsm_bytes: Vec<u8> = match lsm.get(rkey.view_of(), .None)? {
+                .Some(b) => move b,
+                .None => {
+                    assert false
+                    Vec.new()
+                }
+            }
+            let lsm_env = zdb_core.codec.storage_codec.decode_record_value("acme", p, lsm_bytes.view_of())?
+
+            if ref_val is .Absent {
+                assert lsm_env.deleted
+            } else {
+                assert !lsm_env.deleted
+                assert zdb_core.model.value.Value.compare(ref_val, lsm_env.payload) == .Equal
+            }
+            pi = pi + 1u64
+        }
+    }
+}
+
+test "LSM detects SSTable bit-flip corruption via CRC32C without panicking" {
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000i64)
+    defer clk.close()
+    let sim_storage = zdb_core.io.sim_io.SimStorageIo.new(0xC0FFu64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim_storage.close()
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimStorageLayer(sim_storage.handle()),
+    } {
+        let k1 = std.bytes.of_str("k1")
+        let v1 = std.bytes.of_str("important-durable-value")
+        {
+            let lsm = zdb_core.storage.lsm.LsmEngine.open("bitflip_db", zdb_core.storage.lsm.LsmConfig {})?
+            defer lsm.close()
+            let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put(k1.view_of(), v1.view_of())], [], true)?
+            lsm.flush()?
+        }
+
+        // Flip a bit in the SSTable's first data block
+        let h = zdb_core.io.storage_io.StorageIo.open("bitflip_db/sst/sst_00000001.sst", zdb_core.io.storage_io.OpenFlags {
+            read: true,
+            write: true,
+        })?
+        let b: Vec<u8> = [0u8].to_vec()
+        let _ = zdb_core.io.storage_io.StorageIo.pread(h, mut b[0..1], 2u64)?
+        b[0] = b[0] ^ 0x01u8
+        zdb_core.io.storage_io.pwrite_all(h, b.view_of(), 2u64)?
+        zdb_core.io.storage_io.StorageIo.fsync(h)?
+        zdb_core.io.storage_io.StorageIo.close(h)
+
+        let lsm2 = zdb_core.storage.lsm.LsmEngine.open("bitflip_db", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm2.close()
+        let got_corrupt = try {
+            let _ = lsm2.get(k1.view_of(), .None)?
+            false
+        } catch {
+            zdb_core.storage.lsm.LsmError.Sstable(.CorruptSstable) => true,
+            e => fail e,
+        }
+        assert got_corrupt
+    }
+}

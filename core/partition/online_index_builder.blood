@@ -1,0 +1,1504 @@
+namespace zdb_core.partition.online_index_builder
+
+pub const build_checkpoint_prefix: str = "idx_build:"
+pub const checkpoint_format_v1: u8 = 1u8
+
+@derive(Copy, Eq, Show)
+pub enum OnlineBuildError {
+    DuplicateJob,
+    InvalidIndexDef,
+    IndexNotFound,
+    CorruptCheckpoint,
+    JournalRetentionExpired,
+    StorageFailure,
+    ValidationMismatch,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BuildConfig {
+    pub batch_records: u64 = 100u64,
+    pub max_keys_per_batch: u64 = 1000u64,
+    pub catchup_max_events: u64 = 500u64,
+    pub repair_on_validate: bool = true,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BuildPhase {
+    Backfilling,
+    CatchingUp,
+    Validating,
+    Ready,
+    Failed,
+}
+
+pub fn BuildPhase.to_u8(p: BuildPhase) -> u8 {
+    match p {
+        .Backfilling => 0u8,
+        .CatchingUp => 1u8,
+        .Validating => 2u8,
+        .Ready => 3u8,
+        .Failed => 4u8,
+    }
+}
+
+pub fn BuildPhase.from_u8(b: u8) -> Option<BuildPhase> {
+    match b {
+        0u8 => .Some(.Backfilling),
+        1u8 => .Some(.CatchingUp),
+        2u8 => .Some(.Validating),
+        3u8 => .Some(.Ready),
+        4u8 => .Some(.Failed),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StepOutcome {
+    Idle,
+    Progressed,
+    Completed(u32),
+    Failed(u32),
+}
+
+@derive(Show)
+pub struct JobProgress {
+    pub index_id: u32,
+    pub partition_id: str,
+    pub phase: BuildPhase,
+    pub scanned_records: u64,
+    pub indexed_keys: u64,
+    pub catchup_events: u64,
+    pub snapshot_revision: u64,
+    pub cursor_key: Option<Vec<u8>>,
+    pub last_error: Option<str>,
+}
+
+priv struct BuildJob {
+    def: zdb_core.model.schema.IndexDef,
+    partition_id: str,
+    phase: BuildPhase,
+    scanned_records: u64,
+    indexed_keys: u64,
+    catchup_events: u64,
+    snapshot_revision: u64,
+    snapshot: Option<zdb_core.storage.mvcc.Snapshot>,
+    cursor_key: Option<Vec<u8>>,
+    catchup_rev: u64,
+    catchup_ord: u32,
+    last_error: Option<str>,
+}
+
+priv struct BuilderState {
+    config: BuildConfig,
+    jobs: Vec<BuildJob>,
+    rr_cursor: u64,
+}
+
+pub linear struct OnlineIndexBuilder {
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    inner: std.sync.Shared<std.sync.Mutex<BuilderState>>,
+}
+
+pub fn OnlineIndexBuilder.new(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    config: BuildConfig,
+) -> OnlineIndexBuilder {
+    OnlineIndexBuilder {
+        pe: pe.share(),
+        inner: std.sync.Shared.new_mutex(BuilderState {
+            config: config,
+            jobs: Vec.new(),
+            rr_cursor: 0u64,
+        }),
+    }
+}
+
+pub fn OnlineIndexBuilder.share(b: OnlineIndexBuilder) -> OnlineIndexBuilder {
+    OnlineIndexBuilder {
+        pe: b.pe.share(),
+        inner: std.sync.Shared.share(b.inner),
+    }
+}
+
+pub fn OnlineIndexBuilder.close(move b: OnlineIndexBuilder) needs { zdb_core.io.storage_io.StorageIo } {
+    let OnlineIndexBuilder { pe, inner } = move b
+    std.sync.Shared.release_mutex_with(move inner) { move st =>
+        for j in st.jobs.view_of() {
+            if j.snapshot is .Some(snap) {
+                pe.lsm.release_snapshot(snap)
+            }
+        }
+    }
+    pe.close()
+}
+
+priv fn clone_job_progress(j: BuildJob) -> JobProgress {
+    let ck_copy: Option<Vec<u8>> = match j.cursor_key {
+        .None => .None,
+        .Some(ck) => .Some(ck.clone()),
+    }
+    JobProgress {
+        index_id: j.def.id,
+        partition_id: j.partition_id.clone(),
+        phase: j.phase,
+        scanned_records: j.scanned_records,
+        indexed_keys: j.indexed_keys,
+        catchup_events: j.catchup_events,
+        snapshot_revision: j.snapshot_revision,
+        cursor_key: move ck_copy,
+        last_error: j.last_error.clone(),
+    }
+}
+
+priv fn checkpoint_key(partition_id: str, index_id: u32) -> Vec<u8> {
+    let mk = "$build_checkpoint_prefix$index_id"
+    zdb_core.codec.storage_codec.encode_meta_key(partition_id, mk)
+}
+
+priv fn push_str(mut buf: Vec<u8>, s: str) {
+    zdb_core.codec.storage_codec.encode_u32_be(mut buf, s.len().to_u32())
+    let i: u64 = 0u64
+    while i < s.len() {
+        buf.push(s.byte(i))
+        i = i + 1u64
+    }
+}
+
+priv fn read_str(data: [u8], mut off: u64) -> str fails { OnlineBuildError } {
+    let n = try {
+        zdb_core.codec.storage_codec.read_u32_be(data, mut off)?.to_u64()
+    } catch {
+        _ => fail OnlineBuildError.CorruptCheckpoint
+    }
+    if off + n > data.len {
+        fail OnlineBuildError.CorruptCheckpoint
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(data[off + i])
+        i = i + 1u64
+    }
+    off = off + n
+    try {
+        std.text.from_utf8(out)?
+    } catch {
+        _ => fail OnlineBuildError.CorruptCheckpoint
+    }
+}
+
+priv fn encode_checkpoint(j: BuildJob) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(64u64)
+    buf.push(checkpoint_format_v1)
+    zdb_core.codec.storage_codec.encode_u32_be(mut buf, j.def.id)
+    push_str(mut buf, j.partition_id)
+    buf.push(j.phase.to_u8())
+    zdb_core.codec.storage_codec.encode_u64_be(mut buf, j.scanned_records)
+    zdb_core.codec.storage_codec.encode_u64_be(mut buf, j.indexed_keys)
+    zdb_core.codec.storage_codec.encode_u64_be(mut buf, j.catchup_events)
+    zdb_core.codec.storage_codec.encode_u64_be(mut buf, j.snapshot_revision)
+    zdb_core.codec.storage_codec.encode_u64_be(mut buf, j.catchup_rev)
+    zdb_core.codec.storage_codec.encode_u32_be(mut buf, j.catchup_ord)
+    match j.cursor_key {
+        .None => buf.push(0u8),
+        .Some(ck) => {
+            buf.push(1u8)
+            zdb_core.codec.storage_codec.encode_u32_be(mut buf, ck.len().to_u32())
+            for b in ck.view_of() {
+                buf.push(b)
+            }
+        }
+    }
+    buf
+}
+
+priv fn stage_save_checkpoint(mut batch: zdb_core.storage.wal.WriteBatch, j: BuildJob) {
+    let key = checkpoint_key(j.partition_id, j.def.id)
+    let val = encode_checkpoint(j)
+    batch.put(key.view_of(), val.view_of())
+}
+
+priv fn stage_delete_checkpoint(mut batch: zdb_core.storage.wal.WriteBatch, partition_id: str, index_id: u32) {
+    let key = checkpoint_key(partition_id, index_id)
+    batch.delete(key.view_of())
+}
+
+priv fn save_checkpoint(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    j: BuildJob,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
+    let batch = zdb_core.storage.wal.WriteBatch.new()
+    stage_save_checkpoint(mut batch, j)
+    try {
+        let _ = lsm.apply_write_batch(batch, true)?
+    } catch {
+        _ => fail OnlineBuildError.StorageFailure
+    }
+}
+
+pub fn OnlineIndexBuilder.start_build(
+    b: OnlineIndexBuilder,
+    partition_id: str,
+    def_in: zdb_core.model.schema.IndexDef,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
+    let def = zdb_core.partition.index_manager.clone_index_def(def_in)
+    def.state = .Building
+    try {
+        zdb_core.partition.index_manager.IndexManager.validate_def(def)?
+    } catch {
+        _ => fail OnlineBuildError.InvalidIndexDef
+    }
+
+    let dup = std.sync.Shared.with_mutex(b.inner) { mut st =>
+        for j in st.jobs.view_of() {
+            if j.partition_id == partition_id && j.def.id == def.id &&
+               (j.phase == .Backfilling || j.phase == .CatchingUp || j.phase == .Validating) {
+                break true
+            }
+        } else {
+            false
+        }
+    }
+    if dup {
+        fail OnlineBuildError.DuplicateJob
+    }
+
+    try {
+        zdb_core.partition.index_manager.IndexManager.upsert_index(b.pe.index_mgr, def)?
+        zdb_core.partition.index_manager.IndexManager.persist_index_def(
+            b.pe.lsm,
+            zdb_core.partition.security_catalog.catalog_partition_id,
+            def,
+        )?
+    } catch {
+        _ => fail OnlineBuildError.StorageFailure
+    }
+
+    let snap = b.pe.lsm.open_snapshot()
+    let snap_rev = try {
+        zdb_core.partition.partition_engine.PartitionEngine.current_revision(b.pe, partition_id, .Some(snap.seq))?
+    } catch {
+        _ => {
+            b.pe.lsm.release_snapshot(snap)
+            fail OnlineBuildError.StorageFailure
+        }
+    }
+
+    let job = BuildJob {
+        def: zdb_core.partition.index_manager.clone_index_def(def),
+        partition_id: partition_id.clone(),
+        phase: .Backfilling,
+        scanned_records: 0u64,
+        indexed_keys: 0u64,
+        catchup_events: 0u64,
+        snapshot_revision: snap_rev,
+        snapshot: .Some(snap),
+        cursor_key: .None,
+        catchup_rev: snap_rev + 1u64,
+        catchup_ord: 0u32,
+        last_error: .None,
+    }
+    save_checkpoint(b.pe.lsm, job)?
+
+    std.sync.Shared.with_mutex(b.inner) { mut st =>
+        let replace_idx: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < st.jobs.len() {
+            if st.jobs[i].partition_id == partition_id && st.jobs[i].def.id == def.id {
+                replace_idx = .Some(i)
+                break
+            }
+            i = i + 1u64
+        }
+        match replace_idx {
+            .Some(ri) => {
+                if st.jobs[ri].snapshot is .Some(old_snap) {
+                    b.pe.lsm.release_snapshot(old_snap)
+                }
+                st.jobs[ri] = move job
+            }
+            .None => st.jobs.push(move job),
+        }
+    }
+}
+
+pub fn OnlineIndexBuilder.resume_from_disk(
+    b: OnlineIndexBuilder,
+    partition_id: str,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { OnlineBuildError } {
+    let start: Vec<u8> = Vec.new()
+    start.push(zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8())
+    zdb_core.codec.storage_codec.encode_bytes(mut start, partition_id)
+    zdb_core.codec.storage_codec.encode_bytes_no_term(mut start, build_checkpoint_prefix)
+    let end: Vec<u8> = Vec.with_capacity(start.len() + 1u64)
+    for byte in start.view_of() {
+        end.push(byte)
+    }
+    end.push(0xFFu8)
+
+    let iter = try {
+        b.pe.lsm.iterator(start.view_of(), end.view_of(), .None)?
+    } catch {
+        _ => fail OnlineBuildError.StorageFailure
+    }
+
+    let resumed: Vec<BuildJob> = Vec.new()
+    while true {
+        let opt = try {
+            iter.next()?
+        } catch {
+            _ => {
+                iter.close()
+                fail OnlineBuildError.StorageFailure
+            }
+        }
+        match move opt {
+            .None => break,
+            .Some(entry) => {
+                let d = entry.value.view_of()
+                if d.len == 0u64 || d[0u64] != checkpoint_format_v1 {
+                    iter.close()
+                    fail OnlineBuildError.CorruptCheckpoint
+                }
+                let off: u64 = 1u64
+                let index_id = try {
+                    zdb_core.codec.storage_codec.read_u32_be(d, mut off)?
+                } catch {
+                    _ => { iter.close(); fail OnlineBuildError.CorruptCheckpoint }
+                }
+                let pid = try { read_str(d, mut off)? } catch { e => { iter.close(); fail e } }
+                if off >= d.len {
+                    iter.close()
+                    fail OnlineBuildError.CorruptCheckpoint
+                }
+                let phase = match BuildPhase.from_u8(d[off]) {
+                    .Some(p) => p,
+                    .None => { iter.close(); fail OnlineBuildError.CorruptCheckpoint }
+                }
+                off = off + 1u64
+                let scanned = try { zdb_core.codec.storage_codec.read_u64_be(d, mut off)? } catch { _ => { iter.close(); fail OnlineBuildError.CorruptCheckpoint } }
+                let idx_keys = try { zdb_core.codec.storage_codec.read_u64_be(d, mut off)? } catch { _ => { iter.close(); fail OnlineBuildError.CorruptCheckpoint } }
+                let cu_ev = try { zdb_core.codec.storage_codec.read_u64_be(d, mut off)? } catch { _ => { iter.close(); fail OnlineBuildError.CorruptCheckpoint } }
+                let snap_rev = try { zdb_core.codec.storage_codec.read_u64_be(d, mut off)? } catch { _ => { iter.close(); fail OnlineBuildError.CorruptCheckpoint } }
+                let cu_rev = try { zdb_core.codec.storage_codec.read_u64_be(d, mut off)? } catch { _ => { iter.close(); fail OnlineBuildError.CorruptCheckpoint } }
+                let cu_ord = try { zdb_core.codec.storage_codec.read_u32_be(d, mut off)? } catch { _ => { iter.close(); fail OnlineBuildError.CorruptCheckpoint } }
+                if off >= d.len {
+                    iter.close()
+                    fail OnlineBuildError.CorruptCheckpoint
+                }
+                let has_ck = d[off]
+                off = off + 1u64
+                let ck_opt: Option<Vec<u8>> = if has_ck == 0u8 {
+                    .None
+                } else if has_ck == 1u8 {
+                    let ck_len = try { zdb_core.codec.storage_codec.read_u32_be(d, mut off)?.to_u64() } catch { _ => { iter.close(); fail OnlineBuildError.CorruptCheckpoint } }
+                    if off + ck_len > d.len {
+                        iter.close()
+                        fail OnlineBuildError.CorruptCheckpoint
+                    }
+                    let ck: Vec<u8> = Vec.with_capacity(ck_len)
+                    let ci: u64 = 0u64
+                    while ci < ck_len {
+                        ck.push(d[off + ci])
+                        ci = ci + 1u64
+                    }
+                    off = off + ck_len
+                    .Some(move ck)
+                } else {
+                    iter.close()
+                    fail OnlineBuildError.CorruptCheckpoint
+                }
+                if off != d.len {
+                    iter.close()
+                    fail OnlineBuildError.CorruptCheckpoint
+                }
+                let def = match zdb_core.partition.index_manager.IndexManager.get_index(b.pe.index_mgr, index_id) {
+                    .Some(df) => df,
+                    .None => {
+                        iter.close()
+                        fail OnlineBuildError.IndexNotFound
+                    }
+                }
+
+                // If crashed during Backfilling, reopen a snapshot & restart backfill from cursor
+                // or from scratch safely if snapshot_revision wasn't pinned across restart.
+                let eff_phase = phase
+                let eff_ck = move ck_opt
+                let eff_snap: Option<zdb_core.storage.mvcc.Snapshot> = .None
+                let eff_snap_rev = snap_rev
+                let eff_cu_rev = cu_rev
+                let eff_cu_ord = cu_ord
+                if eff_phase == .Backfilling {
+                    let s = b.pe.lsm.open_snapshot()
+                    eff_snap = .Some(s)
+                    // Restart backfill scan at new snapshot revision so nothing between old and new snapshot is missed
+                    eff_snap_rev = try {
+                        zdb_core.partition.partition_engine.PartitionEngine.current_revision(b.pe, pid, .Some(s.seq))?
+                    } catch {
+                        _ => {
+                            b.pe.lsm.release_snapshot(s)
+                            iter.close()
+                            fail OnlineBuildError.StorageFailure
+                        }
+                    }
+                    eff_cu_rev = eff_snap_rev + 1u64
+                    eff_cu_ord = 0u32
+                    eff_ck = .None
+                }
+
+                resumed.push(BuildJob {
+                    def: move def,
+                    partition_id: move pid,
+                    phase: eff_phase,
+                    scanned_records: scanned,
+                    indexed_keys: idx_keys,
+                    catchup_events: cu_ev,
+                    snapshot_revision: eff_snap_rev,
+                    snapshot: eff_snap,
+                    cursor_key: move eff_ck,
+                    catchup_rev: eff_cu_rev,
+                    catchup_ord: eff_cu_ord,
+                    last_error: .None,
+                })
+            }
+        }
+    }
+    iter.close()
+
+    let n = resumed.len()
+    std.sync.Shared.with_mutex(b.inner) { mut st =>
+        for rj in move resumed {
+            let replace_idx: Option<u64> = .None
+            let i: u64 = 0u64
+            while i < st.jobs.len() {
+                if st.jobs[i].partition_id == rj.partition_id && st.jobs[i].def.id == rj.def.id {
+                    replace_idx = .Some(i)
+                    break
+                }
+                i = i + 1u64
+            }
+            match replace_idx {
+                .Some(ri) => {
+                    if st.jobs[ri].snapshot is .Some(old_s) {
+                        b.pe.lsm.release_snapshot(old_s)
+                    }
+                    st.jobs[ri] = move rj
+                }
+                .None => st.jobs.push(move rj),
+            }
+        }
+    }
+    n
+}
+
+pub fn OnlineIndexBuilder.active_job_phase_for_partition(
+    b: OnlineIndexBuilder,
+    partition_id: str,
+    index_id: u32,
+) -> Option<BuildPhase> {
+    std.sync.Shared.with_mutex(b.inner) { mut st =>
+        for j in st.jobs.view_of() {
+            if j.partition_id == partition_id && j.def.id == index_id {
+                return .Some(j.phase)
+            }
+        }
+        .None
+    }
+}
+
+pub fn OnlineIndexBuilder.active_job_phase(b: OnlineIndexBuilder, index_id: u32) -> Option<BuildPhase> {
+    std.sync.Shared.with_mutex(b.inner) { mut st =>
+        for j in st.jobs.view_of() {
+            if j.def.id == index_id {
+                return .Some(j.phase)
+            }
+        }
+        .None
+    }
+}
+
+pub fn OnlineIndexBuilder.job_progress_for_partition(
+    b: OnlineIndexBuilder,
+    partition_id: str,
+    index_id: u32,
+) -> Option<JobProgress> {
+    std.sync.Shared.with_mutex(b.inner) { mut st =>
+        for j in st.jobs.view_of() {
+            if j.partition_id == partition_id && j.def.id == index_id {
+                return .Some(clone_job_progress(j))
+            }
+        }
+        .None
+    }
+}
+
+pub fn OnlineIndexBuilder.job_progress(b: OnlineIndexBuilder, index_id: u32) -> Option<JobProgress> {
+    std.sync.Shared.with_mutex(b.inner) { mut st =>
+        for j in st.jobs.view_of() {
+            if j.def.id == index_id {
+                return .Some(clone_job_progress(j))
+            }
+        }
+        .None
+    }
+}
+
+pub fn OnlineIndexBuilder.all_job_progress(b: OnlineIndexBuilder) -> Vec<JobProgress> {
+    std.sync.Shared.with_mutex(b.inner) { mut st =>
+        let out: Vec<JobProgress> = Vec.with_capacity(st.jobs.len())
+        for j in st.jobs.view_of() {
+            out.push(clone_job_progress(j))
+        }
+        out
+    }
+}
+
+pub fn OnlineIndexBuilder.has_active_jobs(b: OnlineIndexBuilder) -> bool {
+    std.sync.Shared.with_mutex(b.inner) { mut st =>
+        for j in st.jobs.view_of() {
+            if j.phase == .Backfilling || j.phase == .CatchingUp || j.phase == .Validating {
+                return true
+            }
+        }
+        false
+    }
+}
+
+priv fn decode_record_key_path(partition_id: str, key: [u8]) -> Option<zdb_core.model.path.Path> {
+    if key.len == 0u64 || key[0u64] != zdb_core.codec.storage_codec.KeyFamily.Record.to_u8() {
+        return .None
+    }
+    let off: u64 = 1u64
+    let pid = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
+    }
+    if std.bytes.cmp(pid.view_of(), partition_id) != .Equal {
+        return .None
+    }
+    let raw = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
+    }
+    let p = try {
+        zdb_core.model.path.Path.parse_bytes(raw.view_of())?
+    } catch {
+        zdb_core.model.path.PathError.InvalidPath => return .None
+    }
+    .Some(move p)
+}
+
+pub fn OnlineIndexBuilder.validate_and_repair_index(
+    b: OnlineIndexBuilder,
+    partition_id: str,
+    index_id: u32,
+    repair: bool,
+) -> (u64, u64) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
+    let def = match zdb_core.partition.index_manager.IndexManager.get_index(b.pe.index_mgr, index_id) {
+        .Some(d) => d,
+        .None => fail OnlineBuildError.IndexNotFound,
+    }
+    if def.kind == .Fulltext {
+        let ft = zdb_core.partition.partition_engine.PartitionEngine.fulltext_for(b.pe, partition_id)
+        defer ft.close()
+        let cur_rev = try {
+            zdb_core.partition.partition_engine.PartitionEngine.current_revision(b.pe, partition_id, .None)?
+        } catch {
+            _ => fail OnlineBuildError.StorageFailure
+        }
+        try {
+            zdb_core.partition.fulltext.FulltextIndex.rebuild_from_storage(ft, cur_rev, .None)?
+        } catch {
+            _ => fail OnlineBuildError.StorageFailure
+        }
+        return (1u64, 0u64)
+    }
+    if def.kind == .Vector {
+        let vi = zdb_core.partition.partition_engine.PartitionEngine.vector_for(b.pe, partition_id)
+        defer vi.close()
+        let cur_rev = try {
+            zdb_core.partition.partition_engine.PartitionEngine.current_revision(b.pe, partition_id, .None)?
+        } catch {
+            _ => fail OnlineBuildError.StorageFailure
+        }
+        try {
+            zdb_core.partition.vector_index.VectorIndex.rebuild_from_storage(vi, cur_rev, .None)?
+        } catch {
+            _ => fail OnlineBuildError.StorageFailure
+        }
+        return (1u64, 0u64)
+    }
+
+    let range = zdb_core.codec.storage_codec.encode_record_prefix_range(
+        partition_id,
+        zdb_core.model.path.Path.root(),
+    )
+    let iter = try {
+        b.pe.lsm.iterator(range.start.view_of(), range.end.view_of(), .None)?
+    } catch {
+        _ => fail OnlineBuildError.StorageFailure
+    }
+
+    let checked: u64 = 0u64
+    let repaired: u64 = 0u64
+    let repair_batch = zdb_core.storage.wal.WriteBatch.new()
+    let empty_v: [u8] = []
+
+    while true {
+        let opt = try {
+            iter.next()?
+        } catch {
+            _ => {
+                iter.close()
+                fail OnlineBuildError.StorageFailure
+            }
+        }
+        match move opt {
+            .None => break,
+            .Some(entry) => {
+                let p = match decode_record_key_path(partition_id, entry.key.view_of()) {
+                    .Some(path) => path,
+                    .None => continue,
+                }
+                if !zdb_core.partition.index_manager.IndexManager.matches_path(def, p) {
+                    continue
+                }
+                let env = try {
+                    zdb_core.codec.storage_codec.decode_record_value_trusted(
+                        partition_id,
+                        p,
+                        entry.value.view_of(),
+                    )?
+                } catch {
+                    _ => {
+                        iter.close()
+                        fail OnlineBuildError.StorageFailure
+                    }
+                }
+                if !env.deleted {
+                    checked = checked + 1u64
+                    let keys = try {
+                        zdb_core.partition.index_manager.IndexManager.build_record_index_keys(
+                            partition_id,
+                            def,
+                            p,
+                            env.payload,
+                        )?
+                    } catch {
+                        _ => {
+                            iter.close()
+                            fail OnlineBuildError.InvalidIndexDef
+                        }
+                    }
+                    for ek in keys.view_of() {
+                        let exists = try {
+                            b.pe.lsm.get(ek.view_of(), .None)? is .Some(_)
+                        } catch {
+                            _ => {
+                                iter.close()
+                                fail OnlineBuildError.StorageFailure
+                            }
+                        }
+                        if !exists {
+                            if !repair {
+                                iter.close()
+                                fail OnlineBuildError.ValidationMismatch
+                            }
+                            repair_batch.put(ek.view_of(), empty_v)
+                            repaired = repaired + 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+    iter.close()
+
+    if repaired > 0u64 {
+        try {
+            let _ = b.pe.lsm.apply_write_batch(repair_batch, true)?
+        } catch {
+            _ => fail OnlineBuildError.StorageFailure
+        }
+    }
+    (checked, repaired)
+}
+
+priv fn job_matches_key(j: BuildJob, pid_opt: Option<str>, index_id: u32) -> bool {
+    if j.def.id != index_id {
+        return false
+    }
+    match pid_opt {
+        .None => true,
+        .Some(pid) => j.partition_id == pid,
+    }
+}
+
+priv fn step_chunk_internal(
+    b: OnlineIndexBuilder,
+    pid_opt: Option<str>,
+    index_id: u32,
+) -> StepOutcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
+    // Snapshot job state briefly under lock
+    let (cfg, job_snap_opt) = std.sync.Shared.with_mutex(b.inner) { mut st =>
+        let found: Option<JobProgress> = .None
+        let snap_seq: Option<u64> = .None
+        let def_opt: Option<zdb_core.model.schema.IndexDef> = .None
+        let cu_rev: u64 = 0u64
+        let cu_ord: u32 = 0u32
+        for j in st.jobs.view_of() {
+            if job_matches_key(j, pid_opt, index_id) {
+                found = .Some(clone_job_progress(j))
+                snap_seq = match j.snapshot {
+                    .Some(s) => .Some(s.seq),
+                    .None => .None,
+                }
+                def_opt = .Some(zdb_core.partition.index_manager.clone_index_def(j.def))
+                cu_rev = j.catchup_rev
+                cu_ord = j.catchup_ord
+                break
+            }
+        }
+        (st.config, (found, snap_seq, def_opt, cu_rev, cu_ord))
+    }
+
+    let (prog_opt, snap_seq, def_opt, cu_rev, cu_ord) = move job_snap_opt
+    let prog = match move prog_opt {
+        .Some(p) => p,
+        .None => return .Idle,
+    }
+    let def = match move def_opt {
+        .Some(d) => d,
+        .None => return .Idle,
+    }
+
+    if prog.phase == .Ready || prog.phase == .Failed {
+        return .Idle
+    }
+
+    if prog.phase == .Backfilling {
+        let range = zdb_core.codec.storage_codec.encode_record_prefix_range(
+            prog.partition_id,
+            zdb_core.model.path.Path.root(),
+        )
+        let start_key = match prog.cursor_key {
+            .None => range.start,
+            .Some(ck) => {
+                // Seek strictly after cursor_key by appending 0x00 byte
+                let s: Vec<u8> = Vec.with_capacity(ck.len() + 1u64)
+                for byte in ck.view_of() {
+                    s.push(byte)
+                }
+                s.push(0x00u8)
+                s
+            }
+        }
+
+        let iter = try {
+            b.pe.lsm.iterator(start_key.view_of(), range.end.view_of(), snap_seq)?
+        } catch {
+            _ => fail OnlineBuildError.StorageFailure
+        }
+
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        let empty_v: [u8] = []
+        let chunk_recs: u64 = 0u64
+        let chunk_keys: u64 = 0u64
+        let last_key: Option<Vec<u8>> = .None
+        let hit_eof = false
+
+        while true {
+            if cfg.batch_records > 0u64 && chunk_recs >= cfg.batch_records {
+                break
+            }
+            if cfg.max_keys_per_batch > 0u64 && chunk_keys >= cfg.max_keys_per_batch {
+                break
+            }
+            let opt = try {
+                iter.next()?
+            } catch {
+                _ => {
+                    iter.close()
+                    fail OnlineBuildError.StorageFailure
+                }
+            }
+            match move opt {
+                .None => {
+                    hit_eof = true
+                    break
+                }
+                .Some(entry) => {
+                    chunk_recs = chunk_recs + 1u64
+                    last_key = .Some(entry.key.clone())
+
+                    if def.kind != .Fulltext && def.kind != .Vector {
+                        let p = match decode_record_key_path(prog.partition_id, entry.key.view_of()) {
+                            .Some(path) => path,
+                            .None => continue,
+                        }
+                        if !zdb_core.partition.index_manager.IndexManager.matches_path(def, p) {
+                            continue
+                        }
+                        let env = try {
+                            zdb_core.codec.storage_codec.decode_record_value_trusted(
+                                prog.partition_id,
+                                p,
+                                entry.value.view_of(),
+                            )?
+                        } catch {
+                            _ => {
+                                iter.close()
+                                fail OnlineBuildError.StorageFailure
+                            }
+                        }
+                        if !env.deleted {
+                            let keys = try {
+                                zdb_core.partition.index_manager.IndexManager.build_record_index_keys(
+                                    prog.partition_id,
+                                    def,
+                                    p,
+                                    env.payload,
+                                )?
+                            } catch {
+                                _ => {
+                                    iter.close()
+                                    fail OnlineBuildError.InvalidIndexDef
+                                }
+                            }
+                            for k in keys.view_of() {
+                                batch.put(k.view_of(), empty_v)
+                                chunk_keys = chunk_keys + 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        iter.close()
+
+        // Update job state and persist checkpoint + index keys atomically
+        let snap_to_release: Option<zdb_core.storage.mvcc.Snapshot> = .None
+        let updated_job_copy = std.sync.Shared.with_mutex(b.inner) { mut st =>
+            let i: u64 = 0u64
+            let res_j: Option<BuildJob> = .None
+            while i < st.jobs.len() {
+                if st.jobs[i].partition_id == prog.partition_id && st.jobs[i].def.id == index_id {
+                    st.jobs[i].scanned_records = st.jobs[i].scanned_records + chunk_recs
+                    st.jobs[i].indexed_keys = st.jobs[i].indexed_keys + chunk_keys
+                    if hit_eof {
+                        st.jobs[i].phase = .CatchingUp
+                        st.jobs[i].cursor_key = .None
+                        st.jobs[i].catchup_rev = st.jobs[i].snapshot_revision + 1u64
+                        st.jobs[i].catchup_ord = 0u32
+                        snap_to_release = st.jobs[i].snapshot
+                        st.jobs[i].snapshot = .None
+                    } else if last_key is .Some(lk) {
+                        st.jobs[i].cursor_key = .Some(lk.clone())
+                    }
+                    res_j = .Some(BuildJob {
+                        def: zdb_core.partition.index_manager.clone_index_def(st.jobs[i].def),
+                        partition_id: st.jobs[i].partition_id.clone(),
+                        phase: st.jobs[i].phase,
+                        scanned_records: st.jobs[i].scanned_records,
+                        indexed_keys: st.jobs[i].indexed_keys,
+                        catchup_events: st.jobs[i].catchup_events,
+                        snapshot_revision: st.jobs[i].snapshot_revision,
+                        snapshot: .None,
+                        cursor_key: match st.jobs[i].cursor_key {
+                            .None => .None,
+                            .Some(c) => .Some(c.clone()),
+                        },
+                        catchup_rev: st.jobs[i].catchup_rev,
+                        catchup_ord: st.jobs[i].catchup_ord,
+                        last_error: st.jobs[i].last_error.clone(),
+                    })
+                    break
+                }
+                i = i + 1u64
+            }
+            res_j
+        }
+        if snap_to_release is .Some(s) {
+            b.pe.lsm.release_snapshot(s)
+        }
+        if updated_job_copy is .Some(jc) {
+            stage_save_checkpoint(mut batch, jc)
+        }
+        try {
+            let _ = b.pe.lsm.apply_write_batch(batch, true)?
+        } catch {
+            _ => fail OnlineBuildError.StorageFailure
+        }
+        return .Progressed
+    }
+
+    if prog.phase == .CatchingUp {
+        let budget = zdb_core.partition.change_journal.ScanBudget {
+            max_events: cfg.catchup_max_events,
+            max_bytes: 4u64 * 1024u64 * 1024u64,
+            max_scanned_keys: cfg.catchup_max_events * 2u64,
+        }
+        let scan_res: CatchupResult = try {
+            let floor = zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(
+                b.pe.lsm,
+                prog.partition_id,
+                .None,
+            )?
+            if floor > 0u64 && cu_rev <= floor {
+                fail zdb_core.partition.change_journal.JournalError.JournalRetentionExpired
+            }
+            CatchupResult.Ok(zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_cursor(
+                b.pe.lsm,
+                prog.partition_id,
+                cu_rev,
+                cu_ord,
+                .None,
+                budget,
+            )?)
+        } catch {
+            zdb_core.partition.change_journal.JournalError.JournalRetentionExpired => CatchupResult.Expired,
+            _ => fail OnlineBuildError.StorageFailure,
+        }
+
+        match move scan_res {
+            .Expired => {
+                std.sync.Shared.with_mutex(b.inner) { mut st =>
+                    let i: u64 = 0u64
+                    while i < st.jobs.len() {
+                        if st.jobs[i].partition_id == prog.partition_id && st.jobs[i].def.id == index_id {
+                            st.jobs[i].phase = .Failed
+                            st.jobs[i].last_error = .Some("journal retention expired")
+                            break
+                        }
+                        i = i + 1u64
+                    }
+                }
+                return .Failed(index_id)
+            }
+            .Ok(page) => {
+                let batch = zdb_core.storage.wal.WriteBatch.new()
+                let ev_count = page.events.len()
+                if def.kind != .Fulltext && def.kind != .Vector {
+                    for ev in page.events.view_of() {
+                        if !zdb_core.partition.index_manager.IndexManager.matches_path(def, ev.record_path) {
+                            continue
+                        }
+                        let old_opt: Option<zdb_core.model.value.Value> = if ev.before_indexed_fields is .Absent {
+                            .None
+                        } else {
+                            .Some(ev.before_indexed_fields.clone())
+                        }
+                        let new_opt: Option<zdb_core.model.value.Value> = if ev.op == .Delete || ev.after_or_delta is .Absent {
+                            .None
+                        } else {
+                            .Some(ev.after_or_delta.clone())
+                        }
+                        try {
+                            zdb_core.partition.index_manager.IndexManager.stage_record_index_updates_for_def(
+                                mut batch,
+                                prog.partition_id,
+                                def,
+                                ev.record_path,
+                                old_opt,
+                                new_opt,
+                            )?
+                        } catch {
+                            _ => fail OnlineBuildError.InvalidIndexDef
+                        }
+                    }
+                }
+
+                let updated_job = std.sync.Shared.with_mutex(b.inner) { mut st =>
+                    let i: u64 = 0u64
+                    let res_j: Option<BuildJob> = .None
+                    while i < st.jobs.len() {
+                        if st.jobs[i].partition_id == prog.partition_id && st.jobs[i].def.id == index_id {
+                            st.jobs[i].catchup_events = st.jobs[i].catchup_events + ev_count
+                            st.jobs[i].catchup_rev = page.next_revision
+                            st.jobs[i].catchup_ord = page.next_ordinal
+                            if !page.has_more {
+                                st.jobs[i].phase = .Validating
+                            }
+                            res_j = .Some(BuildJob {
+                                def: zdb_core.partition.index_manager.clone_index_def(st.jobs[i].def),
+                                partition_id: st.jobs[i].partition_id.clone(),
+                                phase: st.jobs[i].phase,
+                                scanned_records: st.jobs[i].scanned_records,
+                                indexed_keys: st.jobs[i].indexed_keys,
+                                catchup_events: st.jobs[i].catchup_events,
+                                snapshot_revision: st.jobs[i].snapshot_revision,
+                                snapshot: .None,
+                                cursor_key: .None,
+                                catchup_rev: st.jobs[i].catchup_rev,
+                                catchup_ord: st.jobs[i].catchup_ord,
+                                last_error: st.jobs[i].last_error.clone(),
+                            })
+                            break
+                        }
+                        i = i + 1u64
+                    }
+                    res_j
+                }
+                if updated_job is .Some(jc) {
+                    stage_save_checkpoint(mut batch, jc)
+                }
+                try {
+                    let _ = b.pe.lsm.apply_write_batch(batch, true)?
+                } catch {
+                    _ => fail OnlineBuildError.StorageFailure
+                }
+                return .Progressed
+            }
+        }
+    }
+
+    // Validating -> Ready (or Failed)
+    let val_res: ValidateRes = try {
+        let (chk, rep) = OnlineIndexBuilder.validate_and_repair_index(
+            b,
+            prog.partition_id,
+            index_id,
+            cfg.repair_on_validate,
+        )?
+        ValidateRes.Ok((chk, rep))
+    } catch {
+        e => ValidateRes.Err(e)
+    }
+
+    match val_res {
+        .Err(_) => {
+            std.sync.Shared.with_mutex(b.inner) { mut st =>
+                let i: u64 = 0u64
+                while i < st.jobs.len() {
+                    if st.jobs[i].partition_id == prog.partition_id && st.jobs[i].def.id == index_id {
+                        st.jobs[i].phase = .Failed
+                        st.jobs[i].last_error = .Some("validation mismatch")
+                        break
+                    }
+                    i = i + 1u64
+                }
+            }
+            return .Failed(index_id)
+        }
+        .Ok(_) => {
+            // Atomically flip IndexManager state -> Ready and persist under __catalog__ + delete checkpoint
+            let _ = zdb_core.partition.index_manager.IndexManager.set_index_state(
+                b.pe.index_mgr,
+                index_id,
+                .Ready,
+            )
+            let batch = zdb_core.storage.wal.WriteBatch.new()
+            let state_key = zdb_core.codec.storage_codec.encode_meta_key(
+                zdb_core.partition.security_catalog.catalog_partition_id,
+                "${zdb_core.partition.index_manager.index_state_prefix}$index_id",
+            )
+            let ready_byte = [zdb_core.model.schema.IndexState.Ready.to_u8()]
+            batch.put(state_key.view_of(), ready_byte)
+            stage_delete_checkpoint(mut batch, prog.partition_id, index_id)
+            try {
+                let _ = b.pe.lsm.apply_write_batch(batch, true)?
+            } catch {
+                _ => fail OnlineBuildError.StorageFailure
+            }
+
+            std.sync.Shared.with_mutex(b.inner) { mut st =>
+                let i: u64 = 0u64
+                while i < st.jobs.len() {
+                    if st.jobs[i].partition_id == prog.partition_id && st.jobs[i].def.id == index_id {
+                        st.jobs[i].phase = .Ready
+                        break
+                    }
+                    i = i + 1u64
+                }
+            }
+            return .Completed(index_id)
+        }
+    }
+}
+
+pub fn OnlineIndexBuilder.step_chunk_for_partition(
+    b: OnlineIndexBuilder,
+    partition_id: str,
+    index_id: u32,
+) -> StepOutcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
+    step_chunk_internal(b, .Some(partition_id.clone()), index_id)?
+}
+
+pub fn OnlineIndexBuilder.step_chunk(
+    b: OnlineIndexBuilder,
+    index_id: u32,
+) -> StepOutcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
+    step_chunk_internal(b, .None, index_id)?
+}
+
+priv enum CatchupResult {
+    Ok(zdb_core.partition.change_journal.BoundedScanResult),
+    Expired,
+}
+
+@derive(Copy, Eq)
+priv enum ValidateRes {
+    Ok((u64, u64)),
+    Err(OnlineBuildError),
+}
+
+pub fn OnlineIndexBuilder.step(
+    b: OnlineIndexBuilder,
+) -> StepOutcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
+    let target: Option<(str, u32)> = std.sync.Shared.with_mutex(b.inner) { mut st =>
+        let n = st.jobs.len()
+        if n == 0u64 {
+            return .None
+        }
+        let k: u64 = 0u64
+        while k < n {
+            let idx = (st.rr_cursor + k) % n
+            let p = st.jobs[idx].phase
+            if p == .Backfilling || p == .CatchingUp || p == .Validating {
+                st.rr_cursor = (idx + 1u64) % n
+                return .Some((st.jobs[idx].partition_id.clone(), st.jobs[idx].def.id))
+            }
+            k = k + 1u64
+        }
+        .None
+    }
+    match move target {
+        .None => .Idle,
+        .Some((pid, id)) => OnlineIndexBuilder.step_chunk_for_partition(b, pid, id)?,
+    }
+}
+
+pub fn OnlineIndexBuilder.run_step(
+    b: OnlineIndexBuilder,
+) -> StepOutcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
+    OnlineIndexBuilder.step(b)?
+}
+
+pub fn OnlineIndexBuilder.run_to_completion(
+    b: OnlineIndexBuilder,
+    max_steps: u64,
+) -> Vec<u32> needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
+    let completed: Vec<u32> = Vec.new()
+    let steps: u64 = 0u64
+    let limit = if max_steps == 0u64 { 100000u64 } else { max_steps }
+    while steps < limit {
+        let out = OnlineIndexBuilder.step(b)?
+        match out {
+            .Idle => break,
+            .Completed(id) => completed.push(id),
+            .Failed(_) => {}
+            .Progressed => {}
+        }
+        steps = steps + 1u64
+    }
+    completed
+}
+
+// --- Unit Tests ---
+
+priv fn make_scalar_def(id: u32, name: str, pat: str, field: str) -> zdb_core.model.schema.IndexDef {
+    let fs: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+    fs.push(zdb_core.model.schema.IndexField { name: field.clone(), direction: .Asc })
+    zdb_core.model.schema.IndexDef {
+        id: id,
+        name: name.clone(),
+        collection_pattern: pat.clone(),
+        kind: .Scalar,
+        fields: move fs,
+    }
+}
+
+test "partition_online_builder_backfill_catchup_and_ready_visibility" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(901u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("oib_1", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        // Seed 5 records before starting build
+        let i: u64 = 0u64
+        while i < 5u64 {
+            let p = zdb_core.model.path.Path.parse("/users/u$i")?
+            let v = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "age", value: .Int64(20 + std.u64.cast_signed(i)) },
+            ])?
+            let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+                pe,
+                zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c1", mutation_id: "seed-$i", op: .Set, path: p, payload: v,
+                },
+                .None,
+            )?
+            i = i + 1u64
+        }
+
+        let builder = OnlineIndexBuilder.new(pe, BuildConfig { batch_records: 2u64, max_keys_per_batch: 10u64 })
+        defer builder.close()
+
+        let def = make_scalar_def(1u32, "users_age", "/users", "age")
+        OnlineIndexBuilder.start_build(builder, "users", def)?
+        assert OnlineIndexBuilder.active_job_phase(builder, 1u32) == .Some(.Backfilling)
+        match zdb_core.partition.index_manager.IndexManager.get_index(pe.index_mgr, 1u32) {
+            .Some(d) => assert d.state == .Building,
+            .None => assert false,
+        }
+
+        // Step once (2 records), then mutate a concurrent write while building!
+        let st1 = OnlineIndexBuilder.step(builder)?
+        assert st1 == .Progressed
+        let p_new = zdb_core.model.path.Path.parse("/users/u99")?
+        let v_new = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "age", value: .Int64(99) },
+        ])?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+            pe,
+            zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "conc-99", op: .Set, path: p_new.clone(), payload: v_new,
+            },
+            .None,
+        )?
+
+        let done = OnlineIndexBuilder.run_to_completion(builder, 100u64)?
+        assert done.len() == 1u64
+        assert done[0] == 1u32
+        assert OnlineIndexBuilder.active_job_phase(builder, 1u32) == .Some(.Ready)
+        assert !OnlineIndexBuilder.has_active_jobs(builder)
+        match zdb_core.partition.index_manager.IndexManager.get_index(pe.index_mgr, 1u32) {
+            .Some(d) => assert d.state == .Ready,
+            .None => assert false,
+        }
+
+        // Validate that u99 (written concurrently during backfill) is indexed!
+        let (checked, repaired) = OnlineIndexBuilder.validate_and_repair_index(builder, "users", 1u32, false)?
+        assert checked == 6u64
+        assert repaired == 0u64
+    }
+}
+
+test "partition_online_builder_checkpoint_resume_from_disk" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(902u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("oib_2", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let i: u64 = 0u64
+        while i < 4u64 {
+            let p = zdb_core.model.path.Path.parse("/docs/d$i")?
+            let v = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "k", value: .Int64(std.u64.cast_signed(i)) },
+            ])?
+            let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+                pe,
+                zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c1", mutation_id: "d$i", op: .Set, path: p, payload: v,
+                },
+                .None,
+            )?
+            i = i + 1u64
+        }
+
+        {
+            let b1 = OnlineIndexBuilder.new(pe, BuildConfig { batch_records: 2u64 })
+            defer b1.close()
+            OnlineIndexBuilder.start_build(b1, "docs", make_scalar_def(2u32, "docs_k", "/docs", "k"))?
+            let _ = OnlineIndexBuilder.step(b1)?
+        }
+
+        // Resume into a brand-new builder instance
+        let b2 = OnlineIndexBuilder.new(pe, BuildConfig { batch_records: 2u64 })
+        defer b2.close()
+        let resumed = OnlineIndexBuilder.resume_from_disk(b2, "docs")?
+        assert resumed == 1u64
+        let done = OnlineIndexBuilder.run_to_completion(b2, 50u64)?
+        assert done.len() == 1u64
+        match zdb_core.partition.index_manager.IndexManager.get_index(pe.index_mgr, 2u32) {
+            .Some(d) => assert d.state == .Ready,
+            .None => assert false,
+        }
+    }
+}
+
+test "partition_online_builder_validate_and_repair" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(903u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("oib_3", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let p = zdb_core.model.path.Path.parse("/items/x1")?
+        let v = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "tag", value: .String("alpha") },
+        ])?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+            pe,
+            zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "x1", op: .Set, path: p.clone(), payload: v.clone(),
+            },
+            .None,
+        )?
+
+        let def = make_scalar_def(3u32, "items_tag", "/items", "tag")
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, def)?
+
+        let builder = OnlineIndexBuilder.new(pe, BuildConfig {})
+        defer builder.close()
+
+        // Without repair => fails ValidationMismatch
+        let mismatch: Result<(u64, u64), OnlineBuildError> = try {
+            .Ok(OnlineIndexBuilder.validate_and_repair_index(builder, "items", 3u32, false)?)
+        } catch {
+            e => .Err(e)
+        }
+        assert mismatch is .Err(.ValidationMismatch)
+
+        // With repair => fixes missing key
+        let (checked, repaired) = OnlineIndexBuilder.validate_and_repair_index(builder, "items", 3u32, true)?
+        assert checked == 1u64
+        assert repaired == 1u64
+        let (checked2, repaired2) = OnlineIndexBuilder.validate_and_repair_index(builder, "items", 3u32, false)?
+        assert checked2 == 1u64
+        assert repaired2 == 0u64
+    }
+}
+
+test "partition_online_builder_expired_journal_transitions_to_failed" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(904u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("oib_4", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let builder = OnlineIndexBuilder.new(pe, BuildConfig { batch_records: 10u64 })
+        defer builder.close()
+        OnlineIndexBuilder.start_build(builder, "orders", make_scalar_def(4u32, "orders_s", "/orders", "s"))?
+
+        // Backfill step (empty -> moves to CatchingUp at catchup_rev = 1)
+        assert OnlineIndexBuilder.step(builder)? == .Progressed
+        assert OnlineIndexBuilder.active_job_phase(builder, 4u32) == .Some(.CatchingUp)
+
+        // Advance GC floor to 5 so catchup_rev=1 is expired!
+        let gc_b = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut gc_b, "orders", 5u64)
+        let _ = lsm.apply_write_batch(gc_b, true)?
+
+        let fail_step = OnlineIndexBuilder.step(builder)?
+        assert fail_step == .Failed(4u32)
+        assert OnlineIndexBuilder.active_job_phase(builder, 4u32) == .Some(.Failed)
+    }
+}
+
+test "partition_online_builder_duplicate_job_and_progress_listing" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(905u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("oib_5", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let builder = OnlineIndexBuilder.new(pe, BuildConfig {})
+        defer builder.close()
+        let d = make_scalar_def(6u32, "k6", "/k", "x")
+        OnlineIndexBuilder.start_build(builder, "k", d)?
+        let dup: Result<(), OnlineBuildError> = try {
+            OnlineIndexBuilder.start_build(builder, "k", d)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        assert dup is .Err(.DuplicateJob)
+        assert OnlineIndexBuilder.all_job_progress(builder).len() == 1u64
+        assert OnlineIndexBuilder.job_progress(builder, 6u32) is .Some(_)
+    }
+}

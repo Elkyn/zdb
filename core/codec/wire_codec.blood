@@ -1,0 +1,871 @@
+namespace zdb_core.codec.wire_codec
+
+pub const magic_bytes: u16 = 0x5A44u16
+pub const protocol_version: u8 = 1u8
+pub const header_size: u64 = 16
+pub const max_decode_elements: u32 = 16_777_216u32
+pub const max_value_depth: u64 = 64
+
+pub const flag_compressed: u16 = 0x0001u16
+pub const flag_has_cursor: u16 = 0x0002u16
+pub const flag_end_of_stream: u16 = 0x0004u16
+
+@derive(Copy, Eq, Show)
+pub enum MsgType {
+    AuthReq,
+    AuthResp,
+    QueryReq,
+    QueryResp,
+    MutateReq,
+    MutateResp,
+    TxReq,
+    TxResp,
+    SubscribeReq,
+    SubscribeAck,
+    SubscribeDelta,
+    SubscribeResync,
+    UnsubscribeReq,
+    SyncPullReq,
+    SyncPullResp,
+    ExplainReq,
+    ExplainResp,
+    AdminIndexReq,
+    AdminIndexResp,
+    AdminBackupReq,
+    AdminBackupResp,
+    Ping,
+    Pong,
+    ErrorResp,
+}
+
+pub fn MsgType.to_u8(m: MsgType) -> u8 {
+    match m {
+        .AuthReq => 1u8,
+        .AuthResp => 2u8,
+        .QueryReq => 3u8,
+        .QueryResp => 4u8,
+        .MutateReq => 5u8,
+        .MutateResp => 6u8,
+        .TxReq => 7u8,
+        .TxResp => 8u8,
+        .SubscribeReq => 9u8,
+        .SubscribeAck => 10u8,
+        .SubscribeDelta => 11u8,
+        .SubscribeResync => 12u8,
+        .UnsubscribeReq => 13u8,
+        .SyncPullReq => 14u8,
+        .SyncPullResp => 15u8,
+        .ExplainReq => 16u8,
+        .ExplainResp => 17u8,
+        .AdminIndexReq => 18u8,
+        .AdminIndexResp => 19u8,
+        .AdminBackupReq => 20u8,
+        .AdminBackupResp => 21u8,
+        .Ping => 22u8,
+        .Pong => 23u8,
+        .ErrorResp => 255u8,
+    }
+}
+
+pub fn MsgType.from_u8(b: u8) -> Option<MsgType> {
+    match b {
+        1u8 => .Some(.AuthReq),
+        2u8 => .Some(.AuthResp),
+        3u8 => .Some(.QueryReq),
+        4u8 => .Some(.QueryResp),
+        5u8 => .Some(.MutateReq),
+        6u8 => .Some(.MutateResp),
+        7u8 => .Some(.TxReq),
+        8u8 => .Some(.TxResp),
+        9u8 => .Some(.SubscribeReq),
+        10u8 => .Some(.SubscribeAck),
+        11u8 => .Some(.SubscribeDelta),
+        12u8 => .Some(.SubscribeResync),
+        13u8 => .Some(.UnsubscribeReq),
+        14u8 => .Some(.SyncPullReq),
+        15u8 => .Some(.SyncPullResp),
+        16u8 => .Some(.ExplainReq),
+        17u8 => .Some(.ExplainResp),
+        18u8 => .Some(.AdminIndexReq),
+        19u8 => .Some(.AdminIndexResp),
+        20u8 => .Some(.AdminBackupReq),
+        21u8 => .Some(.AdminBackupResp),
+        22u8 => .Some(.Ping),
+        23u8 => .Some(.Pong),
+        255u8 => .Some(.ErrorResp),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    UnexpectedEof,
+    InvalidMagic,
+    UnsupportedVersion,
+    UnknownMessageType,
+    InvalidEncoding,
+    InvalidUtf8,
+    InvalidPath,
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrameHeader {
+    magic: u16 = magic_bytes,
+    version: u8 = protocol_version,
+    msg_type: MsgType,
+    flags: u16 = 0u16,
+    reserved: u16 = 0u16,
+    request_id: u32,
+    payload_len: u32,
+}
+
+pub fn FrameHeader.encode(hdr: FrameHeader) -> [u8; 16] {
+    let buf: [u8; 16] = [0u8; 16]
+    buf[0] = (hdr.magic & 0xFFu16).to_u8()
+    buf[1] = (hdr.magic >> 8).to_u8()
+    buf[2] = hdr.version
+    buf[3] = hdr.msg_type.to_u8()
+    buf[4] = (hdr.flags & 0xFFu16).to_u8()
+    buf[5] = (hdr.flags >> 8).to_u8()
+    buf[6] = (hdr.reserved & 0xFFu16).to_u8()
+    buf[7] = (hdr.reserved >> 8).to_u8()
+    buf[8] = (hdr.request_id & 0xFFu32).to_u8()
+    buf[9] = ((hdr.request_id >> 8) & 0xFFu32).to_u8()
+    buf[10] = ((hdr.request_id >> 16) & 0xFFu32).to_u8()
+    buf[11] = ((hdr.request_id >> 24) & 0xFFu32).to_u8()
+    buf[12] = (hdr.payload_len & 0xFFu32).to_u8()
+    buf[13] = ((hdr.payload_len >> 8) & 0xFFu32).to_u8()
+    buf[14] = ((hdr.payload_len >> 16) & 0xFFu32).to_u8()
+    buf[15] = ((hdr.payload_len >> 24) & 0xFFu32).to_u8()
+    buf
+}
+
+pub fn FrameHeader.decode(bytes: [u8]) -> FrameHeader fails { WireError } {
+    if bytes.len() < header_size {
+        fail WireError.UnexpectedEof
+    }
+    let magic = bytes[0].to_u16() | (bytes[1].to_u16() << 8)
+    if magic != magic_bytes {
+        fail WireError.InvalidMagic
+    }
+    let version = bytes[2]
+    if version != protocol_version {
+        fail WireError.UnsupportedVersion
+    }
+    let msg_type = match MsgType.from_u8(bytes[3]) {
+        .Some(mt) => mt,
+        .None => fail WireError.UnknownMessageType,
+    }
+    let flags = bytes[4].to_u16() | (bytes[5].to_u16() << 8)
+    let reserved = bytes[6].to_u16() | (bytes[7].to_u16() << 8)
+    let request_id = bytes[8].to_u32() |
+                     (bytes[9].to_u32() << 8) |
+                     (bytes[10].to_u32() << 16) |
+                     (bytes[11].to_u32() << 24)
+    let payload_len = bytes[12].to_u32() |
+                      (bytes[13].to_u32() << 8) |
+                      (bytes[14].to_u32() << 16) |
+                      (bytes[15].to_u32() << 24)
+    FrameHeader {
+        magic: magic,
+        version: version,
+        msg_type: msg_type,
+        flags: flags,
+        reserved: reserved,
+        request_id: request_id,
+        payload_len: payload_len,
+    }
+}
+
+@derive(Eq, Show)
+pub struct PartitionRevision {
+    partition_id: str,
+    revision: u64,
+}
+
+pub const no_ordinal: u32 = std.u32.MAX
+
+@derive(Eq, Show)
+pub struct Cursor {
+    database_epoch: u64,
+    partition_id: str,
+    revision: u64,
+    query_hash: u64,
+    security_version: u64,
+    partition_cursors: Vec<PartitionRevision> = Vec.new(),
+}
+
+@derive(Eq, Show)
+pub struct PageCursor {
+    database_epoch: u64,
+    query_hash: u64,
+    security_version: u64,
+    snapshot_revision: u64,
+    last_sort_tuple: Vec<zdb_core.model.value.Value>,
+    last_path: zdb_core.model.path.Path,
+}
+
+@derive(Eq, Show)
+pub struct ErrorResp {
+    code: zdb_core.model.record.ErrorCode,
+    message: str,
+    detail: str = "",
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    In,
+    ArrayContains,
+    StartsWith,
+    ArrayContainsAny,
+    NotIn,
+    Exists,
+}
+
+pub fn FilterOp.to_u8(op: FilterOp) -> u8 {
+    match op {
+        .Eq => 0u8,
+        .Ne => 1u8,
+        .Lt => 2u8,
+        .Le => 3u8,
+        .Gt => 4u8,
+        .Ge => 5u8,
+        .In => 6u8,
+        .ArrayContains => 7u8,
+        .StartsWith => 8u8,
+        .ArrayContainsAny => 9u8,
+        .NotIn => 10u8,
+        .Exists => 11u8,
+    }
+}
+
+pub fn FilterOp.from_u8(b: u8) -> Option<FilterOp> {
+    match b {
+        0u8 => .Some(.Eq),
+        1u8 => .Some(.Ne),
+        2u8 => .Some(.Lt),
+        3u8 => .Some(.Le),
+        4u8 => .Some(.Gt),
+        5u8 => .Some(.Ge),
+        6u8 => .Some(.In),
+        7u8 => .Some(.ArrayContains),
+        8u8 => .Some(.StartsWith),
+        9u8 => .Some(.ArrayContainsAny),
+        10u8 => .Some(.NotIn),
+        11u8 => .Some(.Exists),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct QueryFilter {
+    field: str,
+    op: FilterOp,
+    value: zdb_core.model.value.Value,
+}
+
+@derive(Eq, Show)
+pub struct QueryOrderBy {
+    field: str,
+    direction: zdb_core.model.schema.SortDirection = .Asc,
+}
+
+@derive(Eq, Show)
+pub struct QueryReq {
+    path: zdb_core.model.path.Path,
+    shallow: bool = false,
+    depth: u16 = 1u16,
+    filters: Vec<QueryFilter> = Vec.new(),
+    order_by: Vec<QueryOrderBy> = Vec.new(),
+    limit: u32 = 100u32,
+    page_cursor: Option<PageCursor> = .None,
+    include_refs: Vec<str> = Vec.new(),
+}
+
+@derive(Eq, Show)
+pub struct AuthReq {
+    token: str,
+}
+
+@derive(Eq, Show)
+pub struct AuthResp {
+    authenticated: bool,
+    subject: str,
+    security_version: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SubscribeResyncReason {
+    CursorExpired,
+    EpochChanged,
+    Backpressure,
+    SecurityRevoked,
+    PartitionMoved,
+    PartitionSplit,
+}
+
+pub fn SubscribeResyncReason.to_u8(r: SubscribeResyncReason) -> u8 {
+    match r {
+        .CursorExpired => 1u8,
+        .EpochChanged => 2u8,
+        .Backpressure => 3u8,
+        .SecurityRevoked => 4u8,
+        .PartitionMoved => 5u8,
+        .PartitionSplit => 6u8,
+    }
+}
+
+pub fn SubscribeResyncReason.from_u8(b: u8) -> Option<SubscribeResyncReason> {
+    match b {
+        1u8 => .Some(.CursorExpired),
+        2u8 => .Some(.EpochChanged),
+        3u8 => .Some(.Backpressure),
+        4u8 => .Some(.SecurityRevoked),
+        5u8 => .Some(.PartitionMoved),
+        6u8 => .Some(.PartitionSplit),
+        _ => .None,
+    }
+}
+
+// --- Little-Endian Primitive Helpers ---
+
+pub fn write_u16_le(mut buf: Vec<u8>, v: u16) {
+    buf.push_u16_le(v)
+}
+
+pub fn write_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push_u32_le(v)
+}
+
+pub fn write_u64_le(mut buf: Vec<u8>, v: u64) {
+    buf.push_u64_le(v)
+}
+
+pub fn write_bytes(mut buf: Vec<u8>, s: [u8]) {
+    buf.push_u32_le(s.len().to_u32())
+    buf.push_bytes(s)
+}
+
+pub fn read_u16_le(input: [u8], mut pos: u64) -> u16 fails { WireError } {
+    if pos + 2 > input.len() {
+        fail WireError.UnexpectedEof
+    }
+    let v = input[pos].to_u16() | (input[pos + 1].to_u16() << 8)
+    pos = pos + 2
+    v
+}
+
+pub fn read_u32_le(input: [u8], mut pos: u64) -> u32 fails { WireError } {
+    if pos + 4 > input.len() {
+        fail WireError.UnexpectedEof
+    }
+    let v = input[pos].to_u32() |
+            (input[pos + 1].to_u32() << 8) |
+            (input[pos + 2].to_u32() << 16) |
+            (input[pos + 3].to_u32() << 24)
+    pos = pos + 4
+    v
+}
+
+pub fn read_u64_le(input: [u8], mut pos: u64) -> u64 fails { WireError } {
+    if pos + 8 > input.len() {
+        fail WireError.UnexpectedEof
+    }
+    let v = input[pos].to_u64() |
+            (input[pos + 1].to_u64() << 8) |
+            (input[pos + 2].to_u64() << 16) |
+            (input[pos + 3].to_u64() << 24) |
+            (input[pos + 4].to_u64() << 32) |
+            (input[pos + 5].to_u64() << 40) |
+            (input[pos + 6].to_u64() << 48) |
+            (input[pos + 7].to_u64() << 56)
+    pos = pos + 8
+    v
+}
+
+pub fn read_bytes_slice(input: [u8], mut pos: u64) -> [u8] from { input } fails { WireError } {
+    let len = read_u32_le(input, mut pos)?.to_u64()
+    if len > input.len() - pos {
+        fail WireError.UnexpectedEof
+    }
+    let s = input[pos..(pos + len)]
+    pos = pos + len
+    s
+}
+
+pub fn check_decode_count(input: [u8], pos: u64, count: u32, min_bytes_per_elem: u64) fails { WireError } {
+    if count > max_decode_elements {
+        fail WireError.InvalidEncoding
+    }
+    let remaining = input.len() - pos
+    let needed = count.to_u64() * min_bytes_per_elem
+    if needed > remaining {
+        fail WireError.UnexpectedEof
+    }
+}
+
+pub fn read_bytes_vec(input: [u8], mut pos: u64) -> Vec<u8> fails { WireError } {
+    let s = read_bytes_slice(input, mut pos)?
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    out.push_bytes(s)
+    out
+}
+
+pub fn read_str(input: [u8], mut pos: u64) -> str fails { WireError } {
+    let s = read_bytes_slice(input, mut pos)?
+    try {
+        std.bytes.to_str(s)?
+    } catch {
+        std.Malformed { .. } => fail WireError.InvalidUtf8
+    }
+}
+
+// --- Canonical Wire Value Encoding (LE) ---
+
+pub fn encode_value(mut buf: Vec<u8>, val: zdb_core.model.value.Value) {
+    buf.push(val.tag().to_u8())
+    match val {
+        .Absent | .Null => {}
+        .Boolean(b) => buf.push(if b { 1u8 } else { 0u8 }),
+        .Int64(i) => write_u64_le(mut buf, std.i64.cast_unsigned(i)),
+        .Float64(f) => write_u64_le(mut buf, std.f64.to_bits(f)),
+        .Timestamp(ts) => write_u64_le(mut buf, std.i64.cast_unsigned(ts)),
+        .String(s) => write_bytes(mut buf, s),
+        .Bytes(b) => write_bytes(mut buf, b.view_of()),
+        .Reference(p) => write_bytes(mut buf, p.bytes),
+        .Array(items) => {
+            write_u32_le(mut buf, items.len().to_u32())
+            for item in items {
+                encode_value(mut buf, item)
+            }
+        }
+        .Object(fields) => {
+            write_u32_le(mut buf, fields.len().to_u32())
+            for f in fields {
+                write_bytes(mut buf, f.key)
+                encode_value(mut buf, f.value)
+            }
+        }
+    }
+}
+
+pub const max_decode_nodes: u64 = 65_536
+pub const max_decoded_bytes: u64 = 16 * 1024 * 1024
+pub const max_page_cursor_values: u64 = 32
+pub const max_cursor_partitions: u64 = 1024
+
+@derive(Copy)
+pub struct DecodeBudget {
+    nodes_used: u64 = 0,
+    bytes_used: u64 = 0,
+    max_nodes: u64 = max_decode_nodes,
+    max_bytes: u64 = max_decoded_bytes,
+}
+
+pub fn DecodeBudget.new() -> DecodeBudget {
+    DecodeBudget {}
+}
+
+pub fn DecodeBudget.reserve(mut b: DecodeBudget, add_nodes: u64, add_bytes: u64) fails { WireError } {
+    if add_nodes > b.max_nodes || b.nodes_used > b.max_nodes - add_nodes {
+        fail WireError.InvalidEncoding
+    }
+    if add_bytes > b.max_bytes || b.bytes_used > b.max_bytes - add_bytes {
+        fail WireError.InvalidEncoding
+    }
+    b.nodes_used = b.nodes_used + add_nodes
+    b.bytes_used = b.bytes_used + add_bytes
+}
+
+pub fn DecodeBudget.check_container_alloc(mut b: DecodeBudget, count: u32, elem_mem_size: u64) fails { WireError } {
+    let c = count.to_u64()
+    if c > b.max_nodes || b.nodes_used > b.max_nodes - c {
+        fail WireError.InvalidEncoding
+    }
+    let alloc_bytes = try {
+        std.u64.checked_mul(c, elem_mem_size)?
+    } catch {
+        std.Overflow => fail WireError.InvalidEncoding
+    }
+    if alloc_bytes > b.max_bytes || b.bytes_used > b.max_bytes - alloc_bytes {
+        fail WireError.InvalidEncoding
+    }
+    b.bytes_used = b.bytes_used + alloc_bytes
+}
+
+pub fn decode_value(input: [u8], mut pos: u64) -> zdb_core.model.value.Value fails { WireError } {
+    let budget = DecodeBudget.new()
+    decode_value_with_budget(input, mut pos, mut budget)?
+}
+
+pub fn decode_value_with_budget(
+    input: [u8],
+    mut pos: u64,
+    mut budget: DecodeBudget,
+) -> zdb_core.model.value.Value fails { WireError } {
+    decode_value_depth(input, mut pos, 0, mut budget)?
+}
+
+priv fn decode_value_depth(
+    input: [u8],
+    mut pos: u64,
+    depth: u64,
+    mut budget: DecodeBudget,
+) -> zdb_core.model.value.Value fails { WireError } {
+    if depth > max_value_depth {
+        fail WireError.InvalidEncoding
+    }
+    budget.reserve(1, 0)?
+    if pos >= input.len() {
+        fail WireError.UnexpectedEof
+    }
+    let raw_tag = input[pos]
+    pos = pos + 1
+    let tag = match zdb_core.model.value.ValueTag.from_u8(raw_tag) {
+        .Some(t) => t,
+        .None => fail WireError.InvalidEncoding,
+    }
+
+    match tag {
+        .Absent => .Absent,
+        .Null => .Null,
+        .Boolean => {
+            if pos >= input.len() {
+                fail WireError.UnexpectedEof
+            }
+            let b = input[pos]
+            pos = pos + 1
+            match b {
+                0u8 => .Boolean(false),
+                1u8 => .Boolean(true),
+                _ => fail WireError.InvalidEncoding,
+            }
+        }
+        .Int64 => .Int64(std.u64.cast_signed(read_u64_le(input, mut pos)?)),
+        .Float64 => .Float64(std.f64.from_bits(read_u64_le(input, mut pos)?)),
+        .Timestamp => .Timestamp(std.u64.cast_signed(read_u64_le(input, mut pos)?)),
+        .String => {
+            let slice = read_bytes_slice(input, mut pos)?
+            budget.reserve(0, slice.len())?
+            let s = try {
+                std.bytes.to_str(slice)?
+            } catch {
+                std.Malformed { .. } => fail WireError.InvalidUtf8
+            }
+            .String(move s)
+        }
+        .Bytes => {
+            let slice = read_bytes_slice(input, mut pos)?
+            budget.reserve(0, slice.len())?
+            let out: Vec<u8> = Vec.with_capacity(slice.len())
+            out.push_bytes(slice)
+            .Bytes(move out)
+        }
+        .Reference => {
+            let slice = read_bytes_slice(input, mut pos)?
+            budget.reserve(0, slice.len())?
+            let p = try {
+                zdb_core.model.path.Path.parse_bytes(slice)?
+            } catch {
+                zdb_core.model.path.PathError.InvalidPath => fail WireError.InvalidPath
+            }
+            .Reference(move p)
+        }
+        .Array => {
+            let count = read_u32_le(input, mut pos)?
+            check_decode_count(input, pos, count, 1)?
+            budget.check_container_alloc(count, 32)?
+            let out: Vec<zdb_core.model.value.Value> = Vec.with_capacity(count.to_u64())
+            let i: u32 = 0u32
+            while i < count {
+                out.push(decode_value_depth(input, mut pos, depth + 1, mut budget)?)
+                i = i + 1u32
+            }
+            .Array(move out)
+        }
+        .Object => {
+            let count = read_u32_le(input, mut pos)?
+            check_decode_count(input, pos, count, 5)?
+            budget.check_container_alloc(count, 56)?
+            let out: Vec<zdb_core.model.value.Field> = Vec.with_capacity(count.to_u64())
+            let i: u32 = 0u32
+            while i < count {
+                let kslice = read_bytes_slice(input, mut pos)?
+                budget.reserve(0, kslice.len())?
+                let k = try {
+                    std.bytes.to_str(kslice)?
+                } catch {
+                    std.Malformed { .. } => fail WireError.InvalidUtf8
+                }
+                let val = decode_value_depth(input, mut pos, depth + 1, mut budget)?
+                out.push(zdb_core.model.value.Field { key: move k, value: move val })
+                i = i + 1u32
+            }
+            .Object(move out)
+        }
+    }
+}
+
+// --- Cursor & PageCursor Codecs ---
+
+pub fn encode_cursor(mut buf: Vec<u8>, c: Cursor) {
+    write_u64_le(mut buf, c.database_epoch)
+    write_bytes(mut buf, c.partition_id)
+    write_u64_le(mut buf, c.revision)
+    write_u64_le(mut buf, c.query_hash)
+    write_u64_le(mut buf, c.security_version)
+    write_u32_le(mut buf, c.partition_cursors.len().to_u32())
+    for pc in c.partition_cursors {
+        write_bytes(mut buf, pc.partition_id)
+        write_u64_le(mut buf, pc.revision)
+    }
+}
+
+pub fn decode_cursor(input: [u8], mut pos: u64) -> Cursor fails { WireError } {
+    let epoch = read_u64_le(input, mut pos)?
+    let pid = read_str(input, mut pos)?
+    let rev = read_u64_le(input, mut pos)?
+    let qhash = read_u64_le(input, mut pos)?
+    let sec_ver = read_u64_le(input, mut pos)?
+    let vec_len = read_u32_le(input, mut pos)?
+    if vec_len.to_u64() > max_cursor_partitions {
+        fail WireError.InvalidEncoding
+    }
+    check_decode_count(input, pos, vec_len, 12)?
+    let vec: Vec<PartitionRevision> = Vec.with_capacity(vec_len.to_u64())
+    let i: u32 = 0u32
+    while i < vec_len {
+        let p = read_str(input, mut pos)?
+        let r = read_u64_le(input, mut pos)?
+        vec.push(PartitionRevision { partition_id: move p, revision: r })
+        i = i + 1u32
+    }
+    Cursor {
+        database_epoch: epoch,
+        partition_id: move pid,
+        revision: rev,
+        query_hash: qhash,
+        security_version: sec_ver,
+        partition_cursors: move vec,
+    }
+}
+
+pub fn encode_page_cursor(mut buf: Vec<u8>, pc: PageCursor) {
+    write_u64_le(mut buf, pc.database_epoch)
+    write_u64_le(mut buf, pc.query_hash)
+    write_u64_le(mut buf, pc.security_version)
+    write_u64_le(mut buf, pc.snapshot_revision)
+    write_u32_le(mut buf, pc.last_sort_tuple.len().to_u32())
+    for v in pc.last_sort_tuple {
+        encode_value(mut buf, v)
+    }
+    write_bytes(mut buf, pc.last_path.bytes)
+}
+
+pub fn decode_page_cursor(input: [u8], mut pos: u64) -> PageCursor fails { WireError } {
+    let budget = DecodeBudget.new()
+    decode_page_cursor_with_budget(input, mut pos, mut budget)?
+}
+
+pub fn decode_page_cursor_with_budget(
+    input: [u8],
+    mut pos: u64,
+    mut budget: DecodeBudget,
+) -> PageCursor fails { WireError } {
+    let epoch = read_u64_le(input, mut pos)?
+    let qhash = read_u64_le(input, mut pos)?
+    let sec_ver = read_u64_le(input, mut pos)?
+    let snap_rev = read_u64_le(input, mut pos)?
+    let tup_len = read_u32_le(input, mut pos)?
+    check_decode_count(input, pos, tup_len, 1)?
+    if tup_len.to_u64() > max_page_cursor_values {
+        fail WireError.InvalidEncoding
+    }
+    budget.check_container_alloc(tup_len, 32)?
+    let tup: Vec<zdb_core.model.value.Value> = Vec.with_capacity(tup_len.to_u64())
+    let i: u32 = 0u32
+    while i < tup_len {
+        tup.push(decode_value_with_budget(input, mut pos, mut budget)?)
+        i = i + 1u32
+    }
+    let raw_path_slice = read_bytes_slice(input, mut pos)?
+    budget.reserve(0, raw_path_slice.len())?
+    let p = try {
+        zdb_core.model.path.Path.parse_bytes(raw_path_slice)?
+    } catch {
+        zdb_core.model.path.PathError.InvalidPath => fail WireError.InvalidPath
+    }
+    PageCursor {
+        database_epoch: epoch,
+        query_hash: qhash,
+        security_version: sec_ver,
+        snapshot_revision: snap_rev,
+        last_sort_tuple: move tup,
+        last_path: move p,
+    }
+}
+
+// --- Frame & Common Message Codecs ---
+
+pub fn encode_frame(msg_type: MsgType, flags: u16, request_id: u32, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(header_size + payload.len())
+    let hdr = FrameHeader {
+        msg_type: msg_type,
+        flags: flags,
+        request_id: request_id,
+        payload_len: payload.len().to_u32(),
+    }.encode()
+    out.push_bytes(hdr)
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+    out
+}
+
+pub fn encode_error_resp(mut buf: Vec<u8>, err: ErrorResp) {
+    write_u16_le(mut buf, err.code.to_u16())
+    write_bytes(mut buf, err.message)
+    write_bytes(mut buf, err.detail)
+}
+
+pub fn decode_error_resp(input: [u8], mut pos: u64) -> ErrorResp fails { WireError } {
+    let raw_code = read_u16_le(input, mut pos)?
+    let code = match zdb_core.model.record.ErrorCode.from_u16(raw_code) {
+        .Some(c) => c,
+        .None => fail WireError.InvalidEncoding,
+    }
+    let msg = read_str(input, mut pos)?
+    let det = read_str(input, mut pos)?
+    ErrorResp {
+        code: code,
+        message: move msg,
+        detail: move det,
+    }
+}
+
+pub fn encode_mutation_envelope(mut buf: Vec<u8>, env: zdb_core.model.mutation.MutationEnvelope) {
+    write_bytes(mut buf, env.client_id)
+    write_bytes(mut buf, env.mutation_id)
+    write_u64_le(mut buf, env.base_revision)
+    if env.record_generation is .Some(gen) {
+        buf.push(1u8)
+        write_u64_le(mut buf, gen)
+    } else {
+        buf.push(0u8)
+    }
+    buf.push(env.op.to_u8())
+    write_bytes(mut buf, env.path.bytes)
+    encode_value(mut buf, env.payload)
+    write_u64_le(mut buf, env.cas_expected_revision)
+    write_u64_le(mut buf, env.cas_expected_generation)
+}
+
+pub fn encode_mutation_receipt(mut buf: Vec<u8>, r: zdb_core.model.mutation.MutationReceipt) {
+    write_u64_le(mut buf, r.revision)
+    write_u64_le(mut buf, r.generation)
+    write_u16_le(mut buf, r.status.to_u16())
+    encode_value(mut buf, r.result)
+}
+
+pub fn decode_mutation_receipt(input: [u8], mut pos: u64) -> zdb_core.model.mutation.MutationReceipt fails { WireError } {
+    let rev = read_u64_le(input, mut pos)?
+    let gen = read_u64_le(input, mut pos)?
+    let raw_status = read_u16_le(input, mut pos)?
+    let status = match zdb_core.model.record.ErrorCode.from_u16(raw_status) {
+        .Some(s) => s,
+        .None => fail WireError.InvalidEncoding,
+    }
+    let res = decode_value(input, mut pos)?
+    zdb_core.model.mutation.MutationReceipt {
+        revision: rev,
+        generation: gen,
+        status: status,
+        result: move res,
+    }
+}
+
+test "WireCodec frame header, value, cursor, and page cursor roundtrips" {
+    let frame = encode_frame(.QueryReq, 0x0003u16, 42u32, "abc")
+    let hdr = FrameHeader.decode(frame.view_of())?
+    assert hdr.magic == magic_bytes
+    assert hdr.version == protocol_version
+    assert hdr.msg_type == .QueryReq
+    assert hdr.flags == 0x0003u16
+    assert hdr.request_id == 42u32
+    assert hdr.payload_len == 3u32
+
+    let buf: Vec<u8> = Vec.new()
+    let cur = Cursor {
+        database_epoch: 7,
+        partition_id: "acme",
+        revision: 99,
+        query_hash: 0xdeadbeefu64,
+        security_version: 3,
+        partition_cursors: [
+            PartitionRevision { partition_id: "acme#b0", revision: 11 },
+            PartitionRevision { partition_id: "acme#b1", revision: 12 },
+        ].to_vec(),
+    }
+    encode_cursor(mut buf, cur)
+    let pos: u64 = 0
+    let cur_dec = decode_cursor(buf.view_of(), mut pos)?
+    assert pos == buf.len()
+    assert cur_dec.database_epoch == 7
+    assert cur_dec.partition_id == "acme"
+    assert cur_dec.partition_cursors.len() == 2
+    assert cur_dec.partition_cursors[1].partition_id == "acme#b1"
+
+    buf.clear()
+    let pc = PageCursor {
+        database_epoch: 7,
+        query_hash: 123,
+        security_version: 4,
+        snapshot_revision: 50,
+        last_sort_tuple: [zdb_core.model.value.Value.Int64(10), zdb_core.model.value.Value.String("hi")].to_vec(),
+        last_path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p9")?,
+    }
+    encode_page_cursor(mut buf, pc)
+    pos = 0
+    let pc_dec = decode_page_cursor(buf.view_of(), mut pos)?
+    assert pos == buf.len()
+    assert pc_dec.last_path.bytes == "/orgs/acme/posts/p9"
+    assert zdb_core.model.value.Value.eql(pc_dec.last_sort_tuple[0], .Int64(10))
+}
+
+test "WireCodec rejects truncated untrusted u32 counts before allocating" {
+    let bad_arr: [u8; 5] = [zdb_core.model.value.ValueTag.Array.to_u8(), 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let pos: u64 = 0
+    let r1: Result<zdb_core.model.value.Value, WireError> = try { decode_value(bad_arr, mut pos)? }
+    assert r1 is .Err(.InvalidEncoding)
+
+    let trunc_arr: [u8; 5] = [zdb_core.model.value.ValueTag.Array.to_u8(), 0xE8u8, 0x03u8, 0x00u8, 0x00u8]
+    pos = 0
+    let r2: Result<zdb_core.model.value.Value, WireError> = try { decode_value(trunc_arr, mut pos)? }
+    assert r2 is .Err(.UnexpectedEof)
+
+    let trunc_obj: [u8; 5] = [zdb_core.model.value.ValueTag.Object.to_u8(), 0xE8u8, 0x03u8, 0x00u8, 0x00u8]
+    pos = 0
+    let r3: Result<zdb_core.model.value.Value, WireError> = try { decode_value(trunc_obj, mut pos)? }
+    assert r3 is .Err(.UnexpectedEof)
+
+    let bad_cur: [u8; 40] = [0u8; 40]
+    bad_cur[36] = 0xFFu8
+    bad_cur[37] = 0xFFu8
+    bad_cur[38] = 0xFFu8
+    bad_cur[39] = 0xFFu8
+    pos = 0
+    let r4: Result<Cursor, WireError> = try { decode_cursor(bad_cur, mut pos)? }
+    assert r4 is .Err(.InvalidEncoding)
+
+    let bad_pc: [u8; 36] = [0u8; 36]
+    bad_pc[32] = 100u8
+    pos = 0
+    let r5: Result<PageCursor, WireError> = try { decode_page_cursor(bad_pc, mut pos)? }
+    assert r5 is .Err(.UnexpectedEof)
+}

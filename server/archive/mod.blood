@@ -1,0 +1,963 @@
+namespace zdb_server.archive
+
+// ============================================================================
+// zdb_server.archive: Facade & Cross-Module Archive/WAL/PITR Integration Tests
+// ============================================================================
+
+// --- Public Constants ---
+
+pub const max_wal_manifest_bytes: u64 = zdb_server.archive.wal_archiver.max_wal_manifest_bytes
+pub const max_wal_archive_segment_bytes: u64 = zdb_server.archive.wal_archiver.max_wal_archive_segment_bytes
+pub const default_node_id: str = zdb_server.archive.wal_archiver.default_node_id
+pub const wal_lineage_filename: str = zdb_server.archive.wal_archiver.wal_lineage_filename
+pub const wal_lineage_hex_len: u64 = zdb_server.archive.wal_archiver.wal_lineage_hex_len
+pub const default_superseded_grace_ns: i64 = zdb_server.archive.wal_archiver.default_superseded_grace_ns
+
+pub const max_backup_meta_bytes: u64 = zdb_server.archive.backup_restore.max_backup_meta_bytes
+pub const max_backup_files: u64 = zdb_server.archive.backup_restore.max_backup_files
+pub const max_filename_bytes: u64 = zdb_server.archive.backup_restore.max_filename_bytes
+pub const default_max_total_backup_bytes: u64 = zdb_server.archive.backup_restore.default_max_total_backup_bytes
+
+// --- Public Convenience Constructors & Facade Functions ---
+
+pub fn new_sigv4_credentials(access_key: str, secret_key: str) -> zdb_server.archive.sigv4.Credentials {
+    zdb_server.archive.sigv4.Credentials {
+        access_key_id: access_key.clone(),
+        secret_access_key: secret_key.clone(),
+    }
+}
+
+pub fn new_sigv4_credentials_with_token(
+    access_key: str,
+    secret_key: str,
+    session_token: str,
+) -> zdb_server.archive.sigv4.Credentials {
+    zdb_server.archive.sigv4.Credentials {
+        access_key_id: access_key.clone(),
+        secret_access_key: secret_key.clone(),
+        session_token: session_token.clone(),
+    }
+}
+
+pub fn start_local_object_store_server(
+    root_path: str,
+    bind_addr: str,
+) -> zdb_server.archive.local_object_store.LocalObjectStoreServer
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll }
+    fails { zdb_server.archive.local_object_store.ObjectStoreError }
+{
+    zdb_server.archive.local_object_store.LocalObjectStoreServer.start(root_path, bind_addr)?
+}
+
+pub fn init_local_object_store_client(
+    root_path: str,
+    bucket: str,
+) -> zdb_server.archive.local_object_store.ObjectStoreClient {
+    zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(root_path, bucket)
+}
+
+pub fn init_http_object_store_client(
+    endpoint: str,
+    bucket: str,
+) -> zdb_server.archive.local_object_store.ObjectStoreClient
+    fails { zdb_server.archive.local_object_store.ObjectStoreError }
+{
+    zdb_server.archive.local_object_store.ObjectStoreClient.init_http(endpoint, bucket)?
+}
+
+pub fn init_wal_archiver(
+    data_dir: str,
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    database_epoch: u64,
+) -> zdb_server.archive.wal_archiver.WalArchiver
+    needs { std.sys.Fs, std.sys.Random, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+{
+    zdb_server.archive.wal_archiver.WalArchiver.init(data_dir, client, database_epoch)
+}
+
+pub fn init_wal_archiver_with_options(
+    data_dir: str,
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    database_epoch: u64,
+    move options: zdb_server.archive.wal_archiver.WalArchiverOptions,
+) -> zdb_server.archive.wal_archiver.WalArchiver
+    needs { std.sys.Fs, std.sys.Random, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+{
+    zdb_server.archive.wal_archiver.WalArchiver.init_with_options(
+        data_dir,
+        client,
+        database_epoch,
+        move options,
+    )
+}
+
+pub fn backup_to_store(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    backup_id: str,
+) -> zdb_server.archive.backup_restore.BackupSummary
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { zdb_server.archive.backup_restore.BackupError }
+{
+    zdb_server.archive.backup_restore.BackupManager.backup_to_store(lsm, client, backup_id)?
+}
+
+pub fn backup_to_store_with_options(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    backup_id: str,
+    options: zdb_server.archive.backup_restore.BackupOptions,
+) -> zdb_server.archive.backup_restore.BackupSummary
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { zdb_server.archive.backup_restore.BackupError }
+{
+    zdb_server.archive.backup_restore.BackupManager.backup_to_store_with_options(
+        lsm,
+        client,
+        backup_id,
+        options,
+    )?
+}
+
+pub fn restore_from_store(
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    backup_id: str,
+    target_data_dir: str,
+) -> zdb_server.archive.backup_restore.RestoreSummary
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { zdb_server.archive.backup_restore.BackupError }
+{
+    zdb_server.archive.backup_restore.BackupManager.restore_from_store(client, backup_id, target_data_dir)?
+}
+
+pub fn restore_from_archive(
+    opts: zdb_server.archive.backup_restore.RestoreFromArchiveOptions,
+) -> zdb_server.archive.backup_restore.RestoreSummary
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { zdb_server.archive.backup_restore.BackupError }
+{
+    zdb_server.archive.backup_restore.BackupManager.restore_from_archive(opts)?
+}
+
+// --- Test Helpers ---
+
+priv fn make_kv_doc(key_name: str, val_str: str) -> zdb_core.model.value.Value
+    fails { zdb_core.model.value.ValueError }
+{
+    zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field {
+            key: key_name.clone(),
+            value: .String(val_str.clone()),
+        },
+    ])?
+}
+
+priv fn make_kv_pad_doc(val_str: str, pad_str: str) -> zdb_core.model.value.Value
+    fails { zdb_core.model.value.ValueError }
+{
+    zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field {
+            key: "val",
+            value: .String(val_str.clone()),
+        },
+        zdb_core.model.value.Field {
+            key: "pad",
+            value: .String(pad_str.clone()),
+        },
+    ])?
+}
+
+priv fn open_test_pe(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    move boundaries: zdb_core.model.path.BoundaryRegistry,
+) -> zdb_core.partition.partition_engine.PartitionEngine {
+    let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+    let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+    let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+        lsm,
+        move boundaries,
+        zdb_core.model.schema.SchemaRegistry.new(),
+        zdb_core.security.rls_compiler.RlsEngine.new(),
+        mem_n,
+        trk_n,
+        zdb_core.model.record.RecordConfig {},
+    )
+    match move mem_n { .Some(m) => m.close(), .None => {} }
+    match move trk_n { .Some(t) => t.close(), .None => {} }
+    pe
+}
+
+priv fn read_u64_be_slice(raw: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..8u64 {
+        acc = (acc << 8) | raw[i].to_u64()
+    }
+    acc
+}
+
+// ============================================================================
+// Tests (mod.zig + Cross-Module WAL+PITR Integration Tests from wal_archiver.zig)
+// ============================================================================
+
+test "LocalObjectStoreServer HTTP PUT/GET/HEAD/LIST/DELETE and BackupManager restore database_epoch increment" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        tls.Unaudited,
+        std.tasks.PoolTasks,
+    } {
+        let base = "/tmp/zdb_arch_mod_http_${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base)?
+        defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
+
+        let store_dir = "${base}/objstore"
+        let src_dir = "${base}/src_db"
+        let dst_dir = "${base}/dst_db"
+
+        // 1. Start real localhost HTTP S3/GCS emulator
+        let obj_srv = start_local_object_store_server(store_dir, "127.0.0.1:0")?
+        let endpoint = obj_srv.endpoint()
+        let stop_ctl = obj_srv.stop_handle()
+        defer stop_ctl.close()
+
+        let ch = std.sync.Channel.new<zdb_server.archive.local_object_store.LocalObjectStoreServer>(1u64)
+        defer std.sync.Channel.close_drain(move ch) { move rem => rem.close() }
+        match move ch.send(move obj_srv) {
+            .Ok(()) => {}
+            .Err(.Full { item }) => { item.close(); fail zdb_server.archive.local_object_store.ObjectStoreError.InputOutput }
+            .Err(.Closed { item }) => { item.close(); fail zdb_server.archive.local_object_store.ObjectStoreError.InputOutput }
+        }
+
+        scope {
+            let t_srv = fork {
+                let r_srv: Result<zdb_server.archive.local_object_store.LocalObjectStoreServer, std.sync.ChannelClosed> = try { ch.recv()? }
+                match move r_srv {
+                    .Ok(s) => {
+                        s.serve()
+                        s.close()
+                    }
+                    .Err(_) => {}
+                }
+            }
+            defer {
+                stop_ctl.request_stop()
+                std.tasks.Task.join_ok(move t_srv)
+            }
+
+            let client = init_http_object_store_client(endpoint, "zdb-backups")?
+
+            // Test PUT/HEAD/GET/LIST/DELETE over real localhost HTTP
+            client.ensure_bucket()?
+            client.put_object("smoke/hello.txt", "world-data")?
+            let h1 = client.head_object("smoke/hello.txt")?
+            assert h1 == .Some(10u64)
+            let got = client.get_object("smoke/hello.txt")?
+            assert std.bytes.eq(got.view_of(), "world-data")
+
+            let listed = client.list_objects("smoke/")?
+            assert listed.len() == 1u64
+            assert listed[0u64] == "smoke/hello.txt"
+
+            client.delete_object("smoke/hello.txt")?
+            let h2 = client.head_object("smoke/hello.txt")?
+            assert h2 is .None
+
+            // 2. Populate source DB, backup via HTTP to LocalObjectStoreServer
+            std.sys.Fs.make_dir_all(src_dir)?
+            let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+            let initial_epoch: u64 = 0u64
+
+            {
+                let src_posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
+                defer src_posix.close()
+                provide {
+                    zdb_core_posix.posix_io.PosixStorageLayer(src_posix.handle()),
+                    zdb_core_posix.real_clock.RealClock,
+                } {
+                    let lsm = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {})?
+                    defer lsm.close()
+                    let pe = open_test_pe(lsm, boundaries.clone())
+                    defer pe.close()
+
+                    let doc = make_kv_doc("title", "Persisted across archive restore")?
+                    let _ = pe.mutate(
+                        zdb_core.model.mutation.MutationEnvelope {
+                            client_id: "c1",
+                            mutation_id: "m1",
+                            op: .Set,
+                            path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+                            payload: doc,
+                        },
+                        .None,
+                    )?
+
+                    initial_epoch = lsm.stats().database_epoch
+                    let bsum = backup_to_store(lsm, client, "snap-001")?
+                    assert bsum.sst_count >= 1u64
+                    assert bsum.total_bytes_uploaded > 0u64
+                }
+            }
+
+            // 3. Restore via HTTP into `dst_dir` and verify epoch bumped in both Manifest & 0x05!
+            let root_posix = zdb_core_posix.posix_io.PosixStorageIo.new(".")
+            defer root_posix.close()
+            let rsum = provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(root_posix.handle()),
+                zdb_core_posix.real_clock.RealClock,
+            } {
+                restore_from_store(client, "snap-001", dst_dir)?
+            }
+            assert rsum.previous_epoch == initial_epoch
+            assert rsum.new_epoch == initial_epoch + 1u64
+            assert rsum.partitions_updated >= 1u64
+
+            let dst_posix = zdb_core_posix.posix_io.PosixStorageIo.new(dst_dir)
+            defer dst_posix.close()
+            provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(dst_posix.handle()),
+                zdb_core_posix.real_clock.RealClock,
+            } {
+                let lsm_dst = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {})?
+                defer lsm_dst.close()
+                let pe_dst = open_test_pe(lsm_dst, boundaries.clone())
+                defer pe_dst.close()
+
+                assert pe_dst.database_epoch() == initial_epoch + 1u64
+                let meta_key = zdb_core.codec.storage_codec.encode_meta_key("acme", "database_epoch")
+                let meta_raw = lsm_dst.get(meta_key.view_of(), .None)?.unwrap_or(Vec.new())
+                assert meta_raw.len() == 8u64
+                assert read_u64_be_slice(meta_raw.view_of()) == initial_epoch + 1u64
+
+                let val = pe_dst.get_with_metadata(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/title")?, .None, .None)?.projected
+                assert val == zdb_core.model.value.Value.String("Persisted across archive restore")
+            }
+        }
+    }
+}
+
+test "WalArchiver continuous incremental WAL archiving and true PITR restore to target_seq and target_time_ns" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        tls.Unaudited,
+    } {
+        let base = "/tmp/zdb_arch_mod_pitr_${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base)?
+        defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
+
+        let arch_dir = "${base}/pitr_arch"
+        let src_dir = "${base}/pitr_src"
+        let dst_seq_dir = "${base}/pitr_dst_seq"
+        let dst_time_dir = "${base}/pitr_dst_time"
+        let dst_bad_dir = "${base}/pitr_dst_bad"
+
+        let client = init_local_object_store_client(arch_dir, "zdb-pitr")
+        std.sys.Fs.make_dir_all(src_dir)?
+
+        let sim_clock = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+        defer sim_clock.close()
+        let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+
+        let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
+            wal_segment_bytes: 384u64,
+            max_memtable_bytes: 64u64 * 1024u64,
+            auto_compact_on_flush: false,
+        }
+
+        let base_epoch: u64 = 0u64
+        let seq_t1: u64 = 0u64
+        let ts_t1: i64 = 0i64
+        let ts_t2: i64 = 0i64
+
+        {
+            let sh = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
+            defer sh.close()
+            provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(sh.handle()),
+                zdb_core.io.clock.SimClockLayer(sim_clock.handle()),
+            } {
+                let lsm = zdb_core.storage.lsm.LsmEngine.open(".", lsm_cfg)?
+                defer lsm.close()
+                let pe = open_test_pe(lsm, boundaries.clone())
+                defer pe.close()
+
+                base_epoch = lsm.stats().database_epoch
+
+                // T0: seed base record p1 = "v1" and take base snapshot backup
+                let doc_v1 = make_kv_doc("val", "v1")?
+                let _ = pe.mutate(
+                    zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "c1",
+                        mutation_id: "m-base",
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/items/p1")?,
+                        payload: doc_v1,
+                    },
+                    .None,
+                )?
+
+                let archiver = init_wal_archiver(src_dir, client, base_epoch)
+                defer archiver.close()
+                archiver.attach_lsm(lsm.share())
+
+                let bsum = backup_to_store(lsm, client, "base-snap")?
+                assert bsum.checkpoint_seq > 0u64
+
+                // T1: update p1 -> "v2" and create p2 (incremental active WAL archive!)
+                sim_clock.advance_ns(10_000_000_000i64)
+                ts_t1 = sim_clock.now_ns()
+                let doc_v2 = make_kv_doc("val", "v2")?
+                let _ = pe.mutate(
+                    zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "c1",
+                        mutation_id: "m-t1-a",
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/items/p1")?,
+                        payload: doc_v2.clone(),
+                    },
+                    .None,
+                )?
+                let _ = pe.mutate(
+                    zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "c1",
+                        mutation_id: "m-t1-b",
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/items/p2")?,
+                        payload: doc_v2.clone(),
+                    },
+                    .None,
+                )?
+                seq_t1 = lsm.stats().current_seq
+
+                let a1 = archiver.archive_once()?
+                assert a1.segments_uploaded >= 1u64
+                assert a1.max_archived_seq == seq_t1
+
+                // T2: write p3 and p4 with larger payload to force WAL rotation across multiple segments!
+                sim_clock.advance_ns(10_000_000_000i64)
+                ts_t2 = sim_clock.now_ns()
+                let pad_str = "PITR-PAYLOAD-DATA-PADDING-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789"
+                let doc_p3 = make_kv_pad_doc("v3", pad_str)?
+                let _ = pe.mutate(
+                    zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "c1",
+                        mutation_id: "m-t2-a",
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/items/p3")?,
+                        payload: doc_p3,
+                    },
+                    .None,
+                )?
+                let doc_p4 = make_kv_pad_doc("v4", pad_str)?
+                let _ = pe.mutate(
+                    zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "c1",
+                        mutation_id: "m-t2-b",
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/items/p4")?,
+                        payload: doc_p4.clone(),
+                    },
+                    .None,
+                )?
+
+                let a2 = archiver.archive_once()?
+                assert a2.segments_uploaded >= 1u64
+
+                // T3: accidental destructive delete of p1 + unwanted p5 (excluded by PITR to T1/T2!)
+                sim_clock.advance_ns(10_000_000_000i64)
+                let _ = pe.mutate(
+                    zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "c1",
+                        mutation_id: "m-t3-del-p1",
+                        op: .Delete,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/items/p1")?,
+                    },
+                    .None,
+                )?
+                let _ = pe.mutate(
+                    zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "c1",
+                        mutation_id: "m-t3-p5",
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/items/p5")?,
+                        payload: doc_p4.clone(),
+                    },
+                    .None,
+                )?
+
+                let a3 = archiver.archive_once()?
+                assert a3.segments_uploaded >= 1u64
+
+                // Idempotent repeat call uploads 0 segments when nothing changed
+                let a4 = archiver.archive_once()?
+                assert a4.segments_uploaded == 0u64
+            }
+        }
+
+        // Verify wal_manifest.json roundtrips and validates CRC32C
+        {
+            let man = zdb_server.archive.wal_archiver.WalArchiver.load_manifest(client, base_epoch)?
+            assert man.database_epoch == base_epoch
+            assert man.segments.len() >= 2u64
+            for i in 0u64..man.segments.len() {
+                let seg = man.segments[i]
+                assert seg.byte_len > zdb_core.storage.wal.wal_header_bytes
+                assert seg.min_seq > 0u64 && seg.max_seq >= seg.min_seq
+                assert seg.min_ts_ns >= ts_t1
+            }
+        }
+
+        let root_posix = zdb_core_posix.posix_io.PosixStorageIo.new(".")
+        defer root_posix.close()
+
+        // 1. PITR restore to `target_seq = seq_t1` -> p1="v2", p2="v2"; p3/p5 MUST NOT exist!
+        {
+            let rsum = provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(root_posix.handle()),
+                zdb_core.io.clock.SimClockLayer(sim_clock.handle()),
+            } {
+                restore_from_archive(zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
+                    backup_id_or_path: "base-snap",
+                    target_data_dir: dst_seq_dir.clone(),
+                    archive_endpoint: arch_dir.clone(),
+                    archive_bucket: "zdb-pitr",
+                    target_seq: .Some(seq_t1),
+                })?
+            }
+            assert rsum.new_epoch == base_epoch + 1u64
+            assert rsum.wal_frames_replayed >= 2u64
+            assert rsum.recovered_max_seq == seq_t1
+
+            let dh = zdb_core_posix.posix_io.PosixStorageIo.new(dst_seq_dir)
+            defer dh.close()
+            provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(dh.handle()),
+                zdb_core.io.clock.SimClockLayer(sim_clock.handle()),
+            } {
+                let lsm = zdb_core.storage.lsm.LsmEngine.open(".", lsm_cfg)?
+                defer lsm.close()
+                let pe = open_test_pe(lsm, boundaries.clone())
+                defer pe.close()
+
+                assert pe.get_with_metadata(zdb_core.model.path.Path.parse("/orgs/acme/items/p1/val")?, .None, .None)?.projected == zdb_core.model.value.Value.String("v2")
+                assert pe.get_with_metadata(zdb_core.model.path.Path.parse("/orgs/acme/items/p2/val")?, .None, .None)?.projected == zdb_core.model.value.Value.String("v2")
+                assert pe.get_with_metadata(zdb_core.model.path.Path.parse("/orgs/acme/items/p3/val")?, .None, .None)?.projected == zdb_core.model.value.Value.Absent
+                assert pe.get_with_metadata(zdb_core.model.path.Path.parse("/orgs/acme/items/p5/val")?, .None, .None)?.projected == zdb_core.model.value.Value.Absent
+            }
+        }
+
+        // 2. PITR restore to `target_time_ns = ts_t2` -> p1="v2", p2="v2", p3="v3", p4="v4"; T3 excluded!
+        {
+            let rsum = provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(root_posix.handle()),
+                zdb_core.io.clock.SimClockLayer(sim_clock.handle()),
+            } {
+                restore_from_archive(zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
+                    backup_id_or_path: "base-snap",
+                    target_data_dir: dst_time_dir.clone(),
+                    archive_endpoint: arch_dir.clone(),
+                    archive_bucket: "zdb-pitr",
+                    target_time_ns: .Some(ts_t2),
+                })?
+            }
+            assert rsum.new_epoch == base_epoch + 1u64
+            assert rsum.wal_segments_replayed >= 2u64
+            assert rsum.wal_frames_replayed >= 4u64
+
+            let dh = zdb_core_posix.posix_io.PosixStorageIo.new(dst_time_dir)
+            defer dh.close()
+            provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(dh.handle()),
+                zdb_core.io.clock.SimClockLayer(sim_clock.handle()),
+            } {
+                let lsm = zdb_core.storage.lsm.LsmEngine.open(".", lsm_cfg)?
+                defer lsm.close()
+                let pe = open_test_pe(lsm, boundaries.clone())
+                defer pe.close()
+
+                assert pe.get_with_metadata(zdb_core.model.path.Path.parse("/orgs/acme/items/p1/val")?, .None, .None)?.projected == zdb_core.model.value.Value.String("v2")
+                assert pe.get_with_metadata(zdb_core.model.path.Path.parse("/orgs/acme/items/p3/val")?, .None, .None)?.projected == zdb_core.model.value.Value.String("v3")
+                assert pe.get_with_metadata(zdb_core.model.path.Path.parse("/orgs/acme/items/p4/val")?, .None, .None)?.projected == zdb_core.model.value.Value.String("v4")
+                assert pe.get_with_metadata(zdb_core.model.path.Path.parse("/orgs/acme/items/p5/val")?, .None, .None)?.projected == zdb_core.model.value.Value.Absent
+            }
+        }
+
+        // 3. Corrupt archived WAL segment -> PITR rejects with BackupIntegrityMismatch!
+        {
+            let man = zdb_server.archive.wal_archiver.WalArchiver.load_manifest(client, base_epoch)?
+            let last_seg = man.segments[man.segments.len() - 1u64]
+            let seg_key = if last_seg.object_key.len() > 0u64 {
+                last_seg.object_key.clone()
+            } else {
+                zdb_server.archive.wal_archiver.segment_object_key_for_node(base_epoch, default_node_id, last_seg.segment_id)
+            }
+            let bad_bytes = client.get_object(seg_key)?
+            let last_idx = bad_bytes.len() - 1u64
+            bad_bytes[last_idx] = bad_bytes[last_idx] ^ 0xFFu8
+            client.put_object(seg_key, bad_bytes.view_of())?
+
+            let res: Result<zdb_server.archive.backup_restore.RestoreSummary, zdb_server.archive.backup_restore.BackupError> = provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(root_posix.handle()),
+                zdb_core.io.clock.SimClockLayer(sim_clock.handle()),
+            } {
+                try {
+                    restore_from_archive(zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
+                        backup_id_or_path: "base-snap",
+                        target_data_dir: dst_bad_dir.clone(),
+                        archive_endpoint: arch_dir.clone(),
+                        archive_bucket: "zdb-pitr",
+                        replay_wal: true,
+                    })?
+                }
+            }
+            assert res is .Err(.BackupIntegrityMismatch)
+        }
+    }
+}
+
+test "Immutable versioned segment objects stay intact when manifest PUT fails, and mismatched remote lineage fails closed" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        tls.Unaudited,
+    } {
+        let base = "/tmp/zdb_arch_mod_g4_${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base)?
+        defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
+
+        let arch_dir = "${base}/g4_wal_arch"
+        let src_dir = "${base}/g4_wal_src"
+        let other_dir = "${base}/g4_wal_other"
+        let dst_dir = "${base}/g4_wal_dst"
+
+        let client = init_local_object_store_client(arch_dir, "zdb-g4")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(other_dir)?
+
+        let sh = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
+        defer sh.close()
+        let sim_clock = zdb_core.io.clock.SimClock.new(1_760_000_000_000_000_000i64)
+        defer sim_clock.close()
+
+        let epoch: u64 = 0u64
+        let node_id = "node-g4"
+        let seq_t1: u64 = 0u64
+        let old_obj_key = ""
+        let expected_lineage = ""
+
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(sh.handle()),
+            zdb_core.io.clock.SimClockLayer(sim_clock.handle()),
+        } {
+            let lsm = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {
+                wal_segment_bytes: 64u64 * 1024u64,
+                max_memtable_bytes: 64u64 * 1024u64,
+                auto_compact_on_flush: false,
+            })?
+            defer lsm.close()
+
+            epoch = lsm.stats().database_epoch
+            let arch = init_wal_archiver_with_options(
+                src_dir,
+                client,
+                epoch,
+                zdb_server.archive.wal_archiver.WalArchiverOptions.for_node(node_id),
+            )
+            defer arch.close()
+            arch.attach_lsm(lsm.share())
+            expected_lineage = arch.lineage_id()
+
+            // Base write + backup at T0
+            let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k0", "base")], [], true)?
+            let _ = backup_to_store_with_options(
+                lsm,
+                client,
+                "g4-base",
+                zdb_server.archive.backup_restore.BackupOptions { node_id: node_id.clone() },
+            )?
+
+            // T1: write k1 into active segment 1 and archive cleanly
+            sim_clock.advance_ns(5_000_000_000i64)
+            seq_t1 = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k1", "v1")], [], true)?
+            let st1 = arch.archive_once()?
+            assert st1.segments_uploaded == 1u64
+
+            let man_before = zdb_server.archive.wal_archiver.WalArchiver.load_manifest_for_node(client, epoch, node_id)?
+            assert man_before.segments.len() == 1u64
+            old_obj_key = man_before.segments[0u64].object_key.clone()
+            assert old_obj_key.contains("_v")
+
+            // T2: grow active segment 1 with k2, then inject manifest PUT failure!
+            sim_clock.advance_ns(5_000_000_000i64)
+            let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k2", "v2-unmanifested")], [], true)?
+
+            let blocker_dir = "${arch_dir}/zdb-g4/wal/${epoch}/${node_id}/wal_manifest.json.tmp"
+            std.sys.Fs.make_dir_all(blocker_dir)?
+
+            let fail_res: Result<zdb_server.archive.wal_archiver.WalArchiveStats, zdb_server.archive.wal_archiver.WalArchiveError> = try {
+                arch.archive_once()?
+            }
+            assert fail_res is .Err(_)
+
+            // PREVIOUS manifest STILL points to untouched PREVIOUS immutable versioned object key and is 100% restorable!
+            let man_after_fail = zdb_server.archive.wal_archiver.WalArchiver.load_manifest_for_node(client, epoch, node_id)?
+            assert man_after_fail.segments[0u64].object_key == old_obj_key
+
+            let root_posix = zdb_core_posix.posix_io.PosixStorageIo.new(".")
+            defer root_posix.close()
+            let rsum = provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(root_posix.handle()),
+                zdb_core.io.clock.SimClockLayer(sim_clock.handle()),
+            } {
+                restore_from_archive(zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
+                    backup_id_or_path: "g4-base",
+                    target_data_dir: dst_dir.clone(),
+                    archive_endpoint: arch_dir.clone(),
+                    archive_bucket: "zdb-g4",
+                    target_seq: .Some(seq_t1),
+                })?
+            }
+            assert rsum.recovered_max_seq == seq_t1
+
+            std.sys.Fs.remove_tree(blocker_dir)?
+        }
+
+        // Strict seed lineage: second DB in `other_dir` attempting to seed from `node-g4` fails with LineageMismatch!
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(sh.handle()),
+            zdb_core.io.clock.SimClockLayer(sim_clock.handle()),
+        } {
+            let rogue_arch = init_wal_archiver_with_options(
+                other_dir,
+                client,
+                epoch,
+                zdb_server.archive.wal_archiver.WalArchiverOptions.for_node(node_id),
+            )
+            defer rogue_arch.close()
+            assert rogue_arch.lineage_id() != expected_lineage
+            let rogue_res: Result<zdb_server.archive.wal_archiver.WalArchiveStats, zdb_server.archive.wal_archiver.WalArchiveError> = try {
+                rogue_arch.archive_once()?
+            }
+            assert rogue_res is .Err(.LineageMismatch)
+        }
+    }
+}
+
+test "WalArchiver HMAC-SHA256 manifest + segment SHA-256 verification refuses tampered and unsigned WAL during PITR" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        tls.Unaudited,
+    } {
+        let base = "/tmp/zdb_arch_mod_hmac_${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base)?
+        defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
+
+        let arch_dir = "${base}/signed_arch"
+        let src_dir = "${base}/signed_src"
+        let dst_ok_dir = "${base}/signed_ok"
+        let dst_tamper_man = "${base}/signed_tamper_man"
+        let dst_unsigned = "${base}/signed_unsigned"
+        let dst_tamper_seg = "${base}/signed_tamper_seg"
+
+        let signing_key = "zdb-pitr-hmac-signing-key-256bits!!"
+        let client = init_local_object_store_client(arch_dir, "zdb-signed-pitr")
+        client.set_signing_key(signing_key)
+
+        std.sys.Fs.make_dir_all(src_dir)?
+        let sim_clock = zdb_core.io.clock.SimClock.new(1_710_000_000_000_000_000i64)
+        defer sim_clock.close()
+        let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+
+        let base_epoch: u64 = 0u64
+        {
+            let sh = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
+            defer sh.close()
+            provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(sh.handle()),
+                zdb_core.io.clock.SimClockLayer(sim_clock.handle()),
+            } {
+                let lsm = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {
+                    wal_segment_bytes: 512u64,
+                    max_memtable_bytes: 64u64 * 1024u64,
+                    auto_compact_on_flush: false,
+                })?
+                defer lsm.close()
+                let pe = open_test_pe(lsm, boundaries.clone())
+                defer pe.close()
+
+                base_epoch = lsm.stats().database_epoch
+
+                let doc_v1 = make_kv_doc("v", "base")?
+                let _ = pe.mutate(
+                    zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "c1",
+                        mutation_id: "m0",
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/items/k1")?,
+                        payload: doc_v1,
+                    },
+                    .None,
+                )?
+
+                let archiver = init_wal_archiver(src_dir, client, base_epoch)
+                defer archiver.close()
+                archiver.attach_lsm(lsm.share())
+
+                let _ = backup_to_store(lsm, client, "signed-base")?
+
+                sim_clock.advance_ns(5_000_000_000i64)
+                let doc_v2 = make_kv_doc("v", "post-backup")?
+                let _ = pe.mutate(
+                    zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "c1",
+                        mutation_id: "m1",
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/items/k2")?,
+                        payload: doc_v2,
+                    },
+                    .None,
+                )?
+
+                let st = archiver.archive_once()?
+                assert st.segments_uploaded >= 1u64
+            }
+        }
+
+        let root_posix = zdb_core_posix.posix_io.PosixStorageIo.new(".")
+        defer root_posix.close()
+
+        // 1. Valid signed backup + signed WAL manifest + SHA-256 verified segments -> PITR succeeds!
+        {
+            let rsum = provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(root_posix.handle()),
+                zdb_core.io.clock.SimClockLayer(sim_clock.handle()),
+            } {
+                restore_from_archive(zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
+                    backup_id_or_path: "signed-base",
+                    target_data_dir: dst_ok_dir.clone(),
+                    archive_endpoint: arch_dir.clone(),
+                    archive_bucket: "zdb-signed-pitr",
+                    signing_key: .Some(signing_key.clone()),
+                    replay_wal: true,
+                })?
+            }
+            assert rsum.wal_frames_replayed >= 1u64
+        }
+
+        let man_key = zdb_server.archive.wal_archiver.manifest_object_key_for_node(base_epoch, default_node_id)
+        let orig_man_json = client.get_object(man_key)?
+
+        // 2. Wrong signing key or tampered manifest (even with valid CRC32C) -> rejected with InvalidWalSignature!
+        {
+            let man = zdb_server.archive.wal_archiver.WalArchiveManifest.decode_json_verified(
+                orig_man_json.view_of(),
+                .Some(signing_key.clone()),
+            )?
+
+            let wrong_res: Result<zdb_server.archive.wal_archiver.WalArchiveManifest, zdb_server.archive.wal_archiver.WalArchiveError> = try {
+                zdb_server.archive.wal_archiver.WalArchiveManifest.decode_json_verified(
+                    orig_man_json.view_of(),
+                    .Some("wrong-signing-key-for-wal-archive!!"),
+                )?
+            }
+            assert wrong_res is .Err(.InvalidWalSignature)
+
+            let tampered = man.duplicate()
+            tampered.max_ts_ns = tampered.max_ts_ns + 1i64
+            let tampered_json = tampered.encode_json_signed(.Some("attacker-key-12345678901234567890"))
+            client.put_object(man_key, tampered_json)?
+
+            let res: Result<zdb_server.archive.backup_restore.RestoreSummary, zdb_server.archive.backup_restore.BackupError> = provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(root_posix.handle()),
+                zdb_core.io.clock.SimClockLayer(sim_clock.handle()),
+            } {
+                try {
+                    restore_from_archive(zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
+                        backup_id_or_path: "signed-base",
+                        target_data_dir: dst_tamper_man.clone(),
+                        archive_endpoint: arch_dir.clone(),
+                        archive_bucket: "zdb-signed-pitr",
+                        signing_key: .Some(signing_key.clone()),
+                        replay_wal: true,
+                    })?
+                }
+            }
+            assert res is .Err(.InvalidWalSignature)
+        }
+
+        // 3. Unsigned WAL manifest (no manifest_hmac_sha256) -> refused when signing_key is configured!
+        {
+            let man = zdb_server.archive.wal_archiver.WalArchiveManifest.decode_json_verified(
+                orig_man_json.view_of(),
+                .Some(signing_key.clone()),
+            )?
+            let unsigned_json = man.encode_json()
+            client.put_object(man_key, unsigned_json)?
+
+            let res: Result<zdb_server.archive.backup_restore.RestoreSummary, zdb_server.archive.backup_restore.BackupError> = provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(root_posix.handle()),
+                zdb_core.io.clock.SimClockLayer(sim_clock.handle()),
+            } {
+                try {
+                    restore_from_archive(zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
+                        backup_id_or_path: "signed-base",
+                        target_data_dir: dst_unsigned.clone(),
+                        archive_endpoint: arch_dir.clone(),
+                        archive_bucket: "zdb-signed-pitr",
+                        signing_key: .Some(signing_key.clone()),
+                        replay_wal: true,
+                    })?
+                }
+            }
+            assert res is .Err(.InvalidWalSignature)
+        }
+
+        // 4. Restore original signed manifest, tamper segment bytes -> rejected before replay!
+        {
+            client.put_object(man_key, orig_man_json.view_of())?
+            let man = zdb_server.archive.wal_archiver.WalArchiver.load_manifest_for_node(client, base_epoch, default_node_id)?
+            let seg = man.segments[man.segments.len() - 1u64]
+            let bad_seg = client.get_object(seg.object_key)?
+            bad_seg[0u64] = bad_seg[0u64] ^ 0xAAu8
+            client.put_object(seg.object_key, bad_seg.view_of())?
+
+            let res: Result<zdb_server.archive.backup_restore.RestoreSummary, zdb_server.archive.backup_restore.BackupError> = provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(root_posix.handle()),
+                zdb_core.io.clock.SimClockLayer(sim_clock.handle()),
+            } {
+                try {
+                    restore_from_archive(zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
+                        backup_id_or_path: "signed-base",
+                        target_data_dir: dst_tamper_seg.clone(),
+                        archive_endpoint: arch_dir.clone(),
+                        archive_bucket: "zdb-signed-pitr",
+                        signing_key: .Some(signing_key.clone()),
+                        replay_wal: true,
+                    })?
+                }
+            }
+            assert res is .Err(.BackupIntegrityMismatch)
+        }
+    }
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "zdb_bench"
+    entry: "zdb_bench.main"
+    caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Process, .Env, .Stdio]
+    deps: [
+        Dep { name: "zdb_core", caps: [] }
+        Dep { name: "zdb_core_posix", caps: [.Fs, .Clock], allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

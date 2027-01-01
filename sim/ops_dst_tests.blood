@@ -1,0 +1,741 @@
+namespace zdb_sim.ops_dst_tests
+
+pub const ops_default_seeds: u64 = 128u64
+
+priv fn write_file_bytes(path: str, data: [u8]) needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.io.storage_io.StorageError } {
+    let h = zdb_core.io.storage_io.StorageIo.open(path, zdb_core.io.storage_io.OpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        truncate: true,
+    })?
+    defer zdb_core.io.storage_io.StorageIo.close(h)
+    zdb_core.io.storage_io.pwrite_all(h, data, 0u64)?
+    zdb_core.io.storage_io.StorageIo.fsync(h)?
+}
+
+priv fn read_file_bytes(path: str) -> Vec<u8> needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.io.storage_io.StorageError } {
+    let h = zdb_core.io.storage_io.StorageIo.open(path, zdb_core.io.storage_io.OpenFlags {
+        read: true,
+    })?
+    defer zdb_core.io.storage_io.StorageIo.close(h)
+    let sz = zdb_core.io.storage_io.StorageIo.file_size(h)?
+    let buf: Vec<u8> = Vec.filled(sz, 0u8)
+    let slice = buf.view_of_mut()
+    let n = zdb_core.io.storage_io.pread_all(h, mut slice, 0u64)?
+    if n < sz {
+        buf.truncate(n)
+    }
+    buf
+}
+
+priv fn make_composite_idx_def() -> zdb_core.model.schema.IndexDef {
+    zdb_core.model.schema.IndexDef {
+        id: 42u32,
+        name: "posts_status_score",
+        collection_pattern: r#"/orgs/$orgId/posts"#,
+        kind: .Composite,
+        fields: [
+            zdb_core.model.schema.IndexField { name: "status", direction: .Asc },
+            zdb_core.model.schema.IndexField { name: "score", direction: .Desc },
+        ].to_vec(),
+        state: .Building,
+    }
+}
+
+priv fn make_fulltext_idx_def() -> zdb_core.model.schema.IndexDef {
+    zdb_core.model.schema.IndexDef {
+        id: 43u32,
+        name: "posts_ft",
+        collection_pattern: r#"/orgs/$orgId/posts"#,
+        kind: .Fulltext,
+        fields: [
+            zdb_core.model.schema.IndexField { name: "title", direction: .Asc },
+        ].to_vec(),
+        state: .Ready,
+    }
+}
+
+priv fn check_planner_rejects_index_required(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+) {
+    let boundaries = pe.boundaries_snapshot()
+    let p_res: Result<zdb_core.query.planner.PlanOutcome, zdb_core.query.planner.PlanError> = std.sync.Shared.with_mutex(pe.rls_shared) { mut rls =>
+        try {
+            Result.Ok(zdb_core.query.planner.Planner.plan(
+                ast,
+                boundaries,
+                pe.index_mgr,
+                rls,
+                .None,
+                .None,
+                zdb_core.query.budgets.QueryBudget {},
+            )?)
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    match move p_res {
+        .Ok(.Rejected(pf)) => assert pf.code == .IndexRequired,
+        _ => assert false,
+    }
+}
+
+priv struct SeedModelState {
+    expected_alive: [bool; 10],
+    expected_score: [i64; 10],
+    expected_status: Vec<str>,
+    expected_word: Vec<str>,
+    expected_gen: [u64; 10],
+    deleted_at_rev: [u64; 10],
+    deleted_gen: [u64; 10],
+    mut_seq: u64,
+}
+
+priv fn run_phases_resume_to_e(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    sim_io: zdb_core.io.sim_io.SimStorageIo,
+    mut rng: zdb_core.io.rng.Rng,
+    mut ms: SeedModelState,
+    words: [str; 8],
+) needs {
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} fails {
+    zdb_core.model.path.PathError,
+    zdb_core.model.value.ValueError,
+    zdb_core.model.path.BoundaryError,
+    zdb_core.partition.partition_engine.PartitionError,
+    zdb_core.partition.online_index_builder.OnlineBuildError,
+    zdb_core.partition.index_manager.IndexManagerError,
+    zdb_core.query.executor.QueryError,
+    zdb_core.partition.fulltext.FulltextError,
+    zdb_core.partition.gc.GcError,
+    zdb_core.partition.change_journal.JournalError,
+    zdb_core.realtime.engine.RealtimeError,
+    zdb_core.storage.lsm.LsmError,
+    zdb_core.io.storage_io.StorageError,
+    zdb_core.codec.storage_codec.StorageCodecError,
+} {
+    // Resume/finish OnlineIndexBuilder -> READY
+    {
+        let builder2 = zdb_core.partition.online_index_builder.OnlineIndexBuilder.new(
+            pe,
+            zdb_core.partition.online_index_builder.BuildConfig { batch_records: 2u64 },
+        )
+        defer builder2.close()
+        let resumed = zdb_core.partition.online_index_builder.OnlineIndexBuilder.resume_from_disk(builder2, "acme")?
+        assert resumed >= 1u64
+
+        while true {
+            let st = zdb_core.partition.online_index_builder.OnlineIndexBuilder.step(builder2)?
+            match st {
+                .Progressed => {
+                    match zdb_core.partition.index_manager.IndexManager.get_index(pe.index_mgr, 42u32) {
+                        .Some(d) => assert d.state == .Building,
+                        .None => assert false,
+                    }
+                }
+                .Completed(id) => {
+                    assert id == 42u32
+                    assert zdb_core.partition.online_index_builder.OnlineIndexBuilder.active_job_phase(builder2, 42u32) == .Some(.Ready)
+                    match zdb_core.partition.index_manager.IndexManager.get_index(pe.index_mgr, 42u32) {
+                        .Some(d) => assert d.state == .Ready,
+                        .None => assert false,
+                    }
+                    break
+                }
+                _ => assert false,
+            }
+        }
+
+        // Now Planner MUST select READY index 42 and Executor results must match expected_alive/status/score
+        let q_ast2 = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+            filters: [zdb_core.codec.wire_codec.QueryFilter {
+                field: "status",
+                op: .Eq,
+                value: .String("open"),
+            }].to_vec(),
+            order_by: [zdb_core.codec.wire_codec.QueryOrderBy {
+                field: "score",
+                direction: .Desc,
+            }].to_vec(),
+            limit: .Some(20u32),
+        }
+        let exec_out = zdb_core.query.executor.Executor.execute(
+            pe,
+            q_ast2,
+            .None,
+            zdb_core.query.budgets.QueryBudget {},
+        )?
+        let qr = match move exec_out {
+            .Ok(r) => move r,
+            .Rejected(_) => {
+                assert false
+                return
+            }
+        }
+        assert qr.explain.index_id == .Some("42")
+
+        let exp_open_count: u64 = 0u64
+        let si: u64 = 0u64
+        while si < 10u64 {
+            if ms.expected_alive[si] && ms.expected_status[si] == "open" {
+                exp_open_count = exp_open_count + 1u64
+            }
+            si = si + 1u64
+        }
+        assert qr.records.len() == exp_open_count
+
+        if qr.records.len() > 1u64 {
+            let ri: u64 = 1u64
+            while ri < qr.records.len() {
+                let prev_sc = match qr.records[ri - 1u64].payload.get_field("score") {
+                    .Int64(v) => v,
+                    _ => {
+                        assert false
+                        0i64
+                    }
+                }
+                let cur_sc = match qr.records[ri].payload.get_field("score") {
+                    .Int64(v) => v,
+                    _ => {
+                        assert false
+                        0i64
+                    }
+                }
+                assert prev_sc >= cur_sc
+                ri = ri + 1u64
+            }
+        }
+    }
+
+    // Phase C: Async FulltextIndex catch-up + Class C invalidation hook + committed content parity
+    {
+        let ft_def = make_fulltext_idx_def()
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, ft_def)?
+        let ft = zdb_core.partition.fulltext.FulltextIndex.new("acme", pe.lsm, pe.index_mgr)
+        defer ft.close()
+        zdb_core.partition.fulltext.FulltextIndex.add_invalidation_hook(
+            ft,
+            zdb_core.partition.fulltext.InvalidationHook { filter_index_id: .Some(43u32) },
+        )
+
+        let target_word = words[rng.u32_less_than(8u32).to_u64()]
+        let rev_c0 = zdb_core.partition.partition_engine.PartitionEngine.current_revision(pe, "acme", .None)?
+        let _ = zdb_core.partition.fulltext.FulltextIndex.catch_up_to_revision(ft, rev_c0, .None)?
+        assert zdb_core.partition.fulltext.FulltextIndex.indexed_revision(ft) == rev_c0
+        let _ = zdb_core.partition.fulltext.FulltextIndex.drain_invalidations(ft)
+
+        let ft_hits = zdb_core.partition.fulltext.FulltextIndex.search(
+            ft,
+            .Some(43u32),
+            target_word,
+            .AllTerms,
+            100u64,
+        )?
+        let exp_word_count: u64 = 0u64
+        let wi: u64 = 0u64
+        while wi < 10u64 {
+            if ms.expected_alive[wi] && ms.expected_word[wi] == target_word {
+                exp_word_count = exp_word_count + 1u64
+            }
+            wi = wi + 1u64
+        }
+        assert ft_hits.len() == exp_word_count
+
+        // Write a new doc matching target_word -> lag == 1 -> catch_up -> lag == 0 & hook fired
+        ms.mut_seq = ms.mut_seq + 1u64
+        let mstr_ft = "ft-${ms.mut_seq}"
+        let tstr_ft = "Breaking ${target_word} news"
+        let ft_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "score", value: .Int64(999i64) },
+            zdb_core.model.value.Field { key: "status", value: .String("open") },
+            zdb_core.model.value.Field { key: "title", value: .String(move tstr_ft) },
+        ])?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+            pe,
+            zdb_core.model.mutation.MutationEnvelope {
+                client_id: "dst",
+                mutation_id: move mstr_ft,
+                op: .Set,
+                path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p_ft_new")?,
+                payload: move ft_doc,
+            },
+            .None,
+        )?
+
+        let rev_c1 = zdb_core.partition.partition_engine.PartitionEngine.current_revision(pe, "acme", .None)?
+        assert rev_c1 - zdb_core.partition.fulltext.FulltextIndex.indexed_revision(ft) == 1u64
+
+        let _ = zdb_core.partition.fulltext.FulltextIndex.catch_up_to_revision(ft, rev_c1, .None)?
+        assert rev_c1 - zdb_core.partition.fulltext.FulltextIndex.indexed_revision(ft) == 0u64
+        let invs = zdb_core.partition.fulltext.FulltextIndex.drain_invalidations(ft)
+        assert invs.len() >= 1u64
+    }
+
+    // Phase D: GC bounded sweep + tombstone anti-resurrection
+    {
+        let del_slot: u64 = 0u64
+        if ms.expected_alive[del_slot] {
+            ms.mut_seq = ms.mut_seq + 1u64
+            let mstr_d = "del-${ms.mut_seq}"
+            let dout = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+                pe,
+                zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "dst",
+                    mutation_id: move mstr_d,
+                    op: .Delete,
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p0")?,
+                },
+                .None,
+            )?
+            ms.expected_alive[del_slot] = false
+            ms.deleted_at_rev[del_slot] = dout.revision
+            ms.deleted_gen[del_slot] = ms.expected_gen[del_slot]
+        }
+
+        ms.mut_seq = ms.mut_seq + 1u64
+        let mstr_after = "post-del-${ms.mut_seq}"
+        let live_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "score", value: .Int64(10i64) },
+            zdb_core.model.value.Field { key: "status", value: .String("open") },
+            zdb_core.model.value.Field { key: "title", value: .String("After delete") },
+        ])?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+            pe,
+            zdb_core.model.mutation.MutationEnvelope {
+                client_id: "dst",
+                mutation_id: move mstr_after,
+                op: .Set,
+                path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p_after")?,
+                payload: move live_doc,
+            },
+            .None,
+        )?
+
+        let cur_rev = zdb_core.partition.partition_engine.PartitionEngine.current_revision(pe, "acme", .None)?
+        {
+            let gc = zdb_core.partition.gc.GcManager.new(pe, zdb_core.partition.gc.GcConfig {
+                min_retained_revisions: 1u64,
+                max_deletes_per_step: 3u64,
+                sweep_tombstones: false,
+            })
+            defer gc.close()
+            let _sweep_res = zdb_core.partition.gc.GcManager.sweep_all(gc, "acme", cur_rev)?
+        }
+
+        let new_floor = zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, "acme", .None)?
+        assert new_floor >= cur_rev
+
+        // Stale offline write on deleted p0 with old base_revision -> ReceiptExpired
+        let patch_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "title", value: .String("Resurrected") },
+        ])?
+        let stale_rev = if ms.deleted_at_rev[del_slot] > 1u64 { ms.deleted_at_rev[del_slot] } else { 1u64 }
+        let got_expired = try {
+            let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+                pe,
+                zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "offline",
+                    mutation_id: "ghost-1",
+                    base_revision: stale_rev,
+                    record_generation: .Some(ms.deleted_gen[del_slot]),
+                    op: .Patch,
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p0")?,
+                    payload: patch_doc.clone(),
+                },
+                .None,
+            )?
+            false
+        } catch {
+            zdb_core.partition.partition_engine.PartitionError.ReceiptExpired => true,
+            e => fail e,
+        }
+        assert got_expired
+
+        if ms.deleted_gen[del_slot] >= 1u64 {
+            let got_deleted = try {
+                let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+                    pe,
+                    zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "offline",
+                        mutation_id: "ghost-2",
+                        base_revision: 0u64,
+                        record_generation: .Some(ms.deleted_gen[del_slot]),
+                        op: .Patch,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p0")?,
+                        payload: move patch_doc,
+                    },
+                    .None,
+                )?
+                false
+            } catch {
+                zdb_core.partition.partition_engine.PartitionError.RecordDeleted => true,
+                e => fail e,
+            }
+            assert got_deleted
+        }
+
+        // Verify p0 remains absent (zero silent resurrection)
+        let p0_val = zdb_core.partition.partition_engine.PartitionEngine.get(
+            pe,
+            zdb_core.model.path.Path.parse("/orgs/acme/posts/p0")?,
+            .None,
+            .None,
+        )?
+        assert p0_val is .None
+    }
+
+    // Phase E: Backup/Restore simulation bumping database_epoch and forcing clean resync
+    {
+        let old_epoch = zdb_core.partition.partition_engine.PartitionEngine.database_epoch(pe)
+        let host = zdb_sim.PartitionRealtimeHost.new(pe, sim_io)
+        defer host.close()
+
+        let old_cursor = provide {
+            zdb_sim.PartitionRealtimeHostLayer(host.handle()),
+        } {
+            let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+            rt.register_connection(1u64, "acme")
+            let sub_out = rt.subscribe_class_a(
+                1u64,
+                zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+                .DirectCollection,
+                .None,
+                .None,
+            )?
+            match move sub_out {
+                .Ok(ack) => move ack.cursor,
+                .Resync(_) => {
+                    assert false
+                    return
+                }
+            }
+        }
+
+        // Simulate restore into `j3_restored` using checkpoint copy + epoch increment
+        {
+            let cp = lsm.create_checkpoint()?
+            defer cp.close()
+            zdb_core.io.storage_io.StorageIo.mkdir_all("j3_restored")?
+            zdb_core.io.storage_io.StorageIo.mkdir_all("j3_restored/sst")?
+            zdb_core.io.storage_io.StorageIo.mkdir_all("j3_restored/wal")?
+
+            write_file_bytes("j3_restored/MANIFEST", cp.manifest_bytes.view_of())?
+            for rel in cp.segment_paths.view_of() {
+                let bytes = read_file_bytes("j3_src/${rel}")?
+                write_file_bytes("j3_restored/${rel}", bytes.view_of())?
+            }
+        }
+
+        let lsm_rest = zdb_core.storage.lsm.LsmEngine.open("j3_restored", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm_rest.close()
+        let new_epoch = lsm_rest.bump_database_epoch()?
+        assert new_epoch == old_epoch + 1u64
+
+        let ek = zdb_core.codec.storage_codec.encode_meta_key("acme", "database_epoch")
+        let ebuf: Vec<u8> = Vec.with_capacity(8u64)
+        zdb_core.codec.storage_codec.encode_u64_be(mut ebuf, new_epoch)
+        let wb = zdb_core.storage.wal.WriteBatch.new()
+        wb.put(ek.view_of(), ebuf.view_of())
+        let _ = lsm_rest.apply_write_batch(wb, true)?
+
+        let breg_r = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        let sch_r = zdb_core.model.schema.SchemaRegistry.new()
+        let rls_r = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe_rest = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm_rest,
+            move breg_r,
+            move sch_r,
+            move rls_r,
+            mem_n,
+            trk_n,
+            zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe_rest.close()
+        assert zdb_core.partition.partition_engine.PartitionEngine.database_epoch(pe_rest) == new_epoch
+        let meta_bytes_opt = lsm_rest.get(ek.view_of(), .None)?
+        match meta_bytes_opt {
+            .Some(mb) => assert zdb_core.codec.storage_codec.read_u64_be(mb.view_of(), mut 0u64)? == new_epoch,
+            .None => assert false,
+        }
+
+        // Resuming subscription with old_cursor on restored DB MUST return FORCE_RESYNC (.EpochChanged)
+        let host_rest = zdb_sim.PartitionRealtimeHost.new(pe_rest, sim_io)
+        defer host_rest.close()
+        provide {
+            zdb_sim.PartitionRealtimeHostLayer(host_rest.handle()),
+        } {
+            let rt_rest = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+            rt_rest.register_connection(1u64, "acme")
+            let resync_out = rt_rest.subscribe_class_a(
+                1u64,
+                zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+                .DirectCollection,
+                .None,
+                .Some(move old_cursor),
+            )?
+            match move resync_out {
+                .Resync(sig) => {
+                    assert sig.code == .ForceResync
+                    assert sig.reason == .EpochChanged
+                }
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
+
+pub fn run_ops_seed(seed: u64) fails {
+    zdb_core.model.path.PathError,
+    zdb_core.model.value.ValueError,
+    zdb_core.model.path.BoundaryError,
+    zdb_core.partition.partition_engine.PartitionError,
+    zdb_core.partition.online_index_builder.OnlineBuildError,
+    zdb_core.partition.index_manager.IndexManagerError,
+    zdb_core.query.executor.QueryError,
+    zdb_core.partition.fulltext.FulltextError,
+    zdb_core.partition.gc.GcError,
+    zdb_core.partition.change_journal.JournalError,
+    zdb_core.realtime.engine.RealtimeError,
+    zdb_core.storage.lsm.LsmError,
+    zdb_core.io.storage_io.StorageError,
+    zdb_core.codec.storage_codec.StorageCodecError,
+} {
+    let rng = zdb_core.io.rng.Rng.init(seed)
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64 + seed.to_i64() * 1_000_000i64)
+    defer clk.close()
+    let sim_io = zdb_core.io.sim_io.SimStorageIo.new(seed, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim_io.close()
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+    } {
+        let words: [str; 8] = ["zig", "raft", "lsm", "mvcc", "wal", "sync", "cloud", "edge"]
+        let statuses: [str; 2] = ["open", "closed"]
+        let mem_limit: u64 = if seed % 8u64 == 0u64 { 1024u64 } else { 64u64 * 1024u64 }
+
+        let ms = SeedModelState {
+            expected_alive: [false; 10],
+            expected_score: [0i64; 10],
+            expected_status: ["open", "open", "open", "open", "open", "open", "open", "open", "open", "open"].to_vec(),
+            expected_word: ["zig", "zig", "zig", "zig", "zig", "zig", "zig", "zig", "zig", "zig"].to_vec(),
+            expected_gen: [0u64; 10],
+            deleted_at_rev: [0u64; 10],
+            deleted_gen: [0u64; 10],
+            mut_seq: 0u64,
+        }
+        let do_restart = false
+
+        {
+            let lsm = zdb_core.storage.lsm.LsmEngine.open("j3_src", zdb_core.storage.lsm.LsmConfig {
+                max_memtable_bytes: mem_limit,
+                auto_compact_on_flush: true,
+            })?
+            defer lsm.close()
+
+            let breg0 = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+            let sch0 = zdb_core.model.schema.SchemaRegistry.new()
+            let rls0 = zdb_core.security.rls_compiler.RlsEngine.new()
+            let mem_n0: Option<zdb_core.security.revocation.MembershipStore> = .None
+            let trk_n0: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+            let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+                lsm,
+                move breg0,
+                move sch0,
+                move rls0,
+                mem_n0,
+                trk_n0,
+                zdb_core.model.record.RecordConfig {},
+            )
+            match move mem_n0 { .Some(m) => m.close(), .None => {} }
+            match move trk_n0 { .Some(t) => t.close(), .None => {} }
+            defer pe.close()
+
+            // Phase A: Seed initial records before secondary index exists
+            let initial_count = rng.u64_range(4u64, 8u64)
+            let ii: u64 = 0u64
+            while ii < initial_count {
+                let slot = ii % 10u64
+                let st = statuses[rng.u32_less_than(2u32).to_u64()]
+                let sc = rng.u64_range(1u64, 500u64).to_i64()
+                let wd = words[rng.u32_less_than(8u32).to_u64()]
+                ms.mut_seq = ms.mut_seq + 1u64
+
+                let pstr = "/orgs/acme/posts/p${slot}"
+                let mstr = "init-${ms.mut_seq}"
+                let tstr = "Post ${wd} item"
+                let doc = zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "score", value: .Int64(sc) },
+                    zdb_core.model.value.Field { key: "status", value: .String(st.clone()) },
+                    zdb_core.model.value.Field { key: "title", value: .String(move tstr) },
+                ])?
+                let out = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+                    pe,
+                    zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "dst",
+                        mutation_id: move mstr,
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse(pstr)?,
+                        payload: move doc,
+                    },
+                    .None,
+                )?
+
+                ms.expected_alive[slot] = true
+                ms.expected_score[slot] = sc
+                ms.expected_status[slot] = st.clone()
+                ms.expected_word[slot] = wd.clone()
+                ms.expected_gen[slot] = out.generation
+                ii = ii + 1u64
+            }
+
+            // Phase B: Start OnlineIndexBuilder (BUILDING) + interleave concurrent writes
+            {
+                let builder = zdb_core.partition.online_index_builder.OnlineIndexBuilder.new(
+                    pe,
+                    zdb_core.partition.online_index_builder.BuildConfig { batch_records: 2u64 },
+                )
+                defer builder.close()
+                zdb_core.partition.online_index_builder.OnlineIndexBuilder.start_build(
+                    builder,
+                    "acme",
+                    make_composite_idx_def(),
+                )?
+
+                let q_ast = zdb_core.codec.wire_payloads.QueryAst {
+                    collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+                    filters: [zdb_core.codec.wire_codec.QueryFilter {
+                        field: "status",
+                        op: .Eq,
+                        value: .String("open"),
+                    }].to_vec(),
+                    order_by: [zdb_core.codec.wire_codec.QueryOrderBy {
+                        field: "score",
+                        direction: .Desc,
+                    }].to_vec(),
+                    limit: .Some(10u32),
+                }
+
+                // Invariant 1a: While BUILDING, Planner MUST NEVER select index 42
+                check_planner_rejects_index_required(pe, q_ast)
+
+                // Step backfill partially
+                let step1 = zdb_core.partition.online_index_builder.OnlineIndexBuilder.step(builder)?
+                assert step1 == .Progressed
+                match zdb_core.partition.index_manager.IndexManager.get_index(pe.index_mgr, 42u32) {
+                    .Some(d) => assert d.state == .Building,
+                    .None => assert false,
+                }
+
+                // Concurrent mutations while index is BUILDING
+                let conc_ops = rng.u64_range(2u64, 5u64)
+                let ci: u64 = 0u64
+                while ci < conc_ops {
+                    let slot = rng.u32_less_than(10u32).to_u64()
+                    ms.mut_seq = ms.mut_seq + 1u64
+                    let pstr = "/orgs/acme/posts/p${slot}"
+                    let mstr = "conc-${ms.mut_seq}"
+
+                    if ms.expected_alive[slot] && rng.next_bool() {
+                        let dout = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+                            pe,
+                            zdb_core.model.mutation.MutationEnvelope {
+                                client_id: "dst",
+                                mutation_id: move mstr,
+                                op: .Delete,
+                                path: zdb_core.model.path.Path.parse(pstr)?,
+                            },
+                            .None,
+                        )?
+                        ms.expected_alive[slot] = false
+                        ms.deleted_at_rev[slot] = dout.revision
+                        ms.deleted_gen[slot] = ms.expected_gen[slot]
+                    } else {
+                        let st = statuses[rng.u32_less_than(2u32).to_u64()]
+                        let sc = rng.u64_range(1u64, 500u64).to_i64()
+                        let wd = words[rng.u32_less_than(8u32).to_u64()]
+                        let tstr = "Post ${wd} live"
+                        let doc = zdb_core.model.value.build_canonical_object([
+                            zdb_core.model.value.Field { key: "score", value: .Int64(sc) },
+                            zdb_core.model.value.Field { key: "status", value: .String(st.clone()) },
+                            zdb_core.model.value.Field { key: "title", value: .String(move tstr) },
+                        ])?
+                        let sout = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+                            pe,
+                            zdb_core.model.mutation.MutationEnvelope {
+                                client_id: "dst",
+                                mutation_id: move mstr,
+                                op: .Set,
+                                path: zdb_core.model.path.Path.parse(pstr)?,
+                                payload: move doc,
+                            },
+                            .None,
+                        )?
+                        ms.expected_alive[slot] = true
+                        ms.expected_score[slot] = sc
+                        ms.expected_status[slot] = st.clone()
+                        ms.expected_word[slot] = wd.clone()
+                        ms.expected_gen[slot] = sout.generation
+                    }
+
+                    // Still BUILDING -> Planner must still reject
+                    check_planner_rejects_index_required(pe, q_ast)
+                    ci = ci + 1u64
+                }
+            }
+
+            do_restart = rng.next_bool()
+            if !do_restart {
+                run_phases_resume_to_e(lsm, pe, sim_io, mut rng, mut ms, words)?
+            }
+        }
+
+        if do_restart {
+            let lsm2 = zdb_core.storage.lsm.LsmEngine.open("j3_src", zdb_core.storage.lsm.LsmConfig {
+                max_memtable_bytes: mem_limit,
+                auto_compact_on_flush: true,
+            })?
+            defer lsm2.close()
+            let breg1 = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+            let sch1 = zdb_core.model.schema.SchemaRegistry.new()
+            let rls1 = zdb_core.security.rls_compiler.RlsEngine.new()
+            let mem_n1: Option<zdb_core.security.revocation.MembershipStore> = .None
+            let trk_n1: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+            let pe2 = zdb_core.partition.partition_engine.PartitionEngine.new(
+                lsm2,
+                move breg1,
+                move sch1,
+                move rls1,
+                mem_n1,
+                trk_n1,
+                zdb_core.model.record.RecordConfig {},
+            )
+            match move mem_n1 { .Some(m) => m.close(), .None => {} }
+            match move trk_n1 { .Some(t) => t.close(), .None => {} }
+            defer pe2.close()
+            zdb_core.partition.index_manager.IndexManager.add_index(pe2.index_mgr, make_composite_idx_def())?
+
+            run_phases_resume_to_e(lsm2, pe2, sim_io, mut rng, mut ms, words)?
+        }
+    }
+}
+
+test "Ops DST: 128 seeds verifying online indexing, GC anti-resurrection, async fulltext, and backup/restore epoch resync" {
+    assert ops_default_seeds == 128u64
+    let i: u64 = 0u64
+    while i < ops_default_seeds {
+        let seed: u64 = 0x33_0000u64 + i
+        run_ops_seed(seed)?
+        i = i + 1u64
+    }
+}

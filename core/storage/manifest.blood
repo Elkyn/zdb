@@ -1,0 +1,493 @@
+namespace zdb_core.storage.manifest
+
+pub const max_levels: u64 = 7
+pub const manifest_magic: [u8; 8] = ['Z', 'D', 'B', 'M', 'A', 'N', '0', '1']
+
+@derive(Copy, Eq, Show)
+pub enum ManifestError {
+    Io(zdb_core.io.storage_io.StorageError),
+    CorruptManifest,
+}
+
+priv fn wrap_io(e: zdb_core.io.storage_io.StorageError) -> ManifestError {
+    .Io(e)
+}
+
+priv fn read_u32_le(src: [u8], pos: u64) -> u32 {
+    src[pos].to_u32() |
+        (src[pos + 1].to_u32() << 8) |
+        (src[pos + 2].to_u32() << 16) |
+        (src[pos + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(src: [u8], pos: u64) -> u64 {
+    src[pos].to_u64() |
+        (src[pos + 1].to_u64() << 8) |
+        (src[pos + 2].to_u64() << 16) |
+        (src[pos + 3].to_u64() << 24) |
+        (src[pos + 4].to_u64() << 32) |
+        (src[pos + 5].to_u64() << 40) |
+        (src[pos + 6].to_u64() << 48) |
+        (src[pos + 7].to_u64() << 56)
+}
+
+@derive(Eq, Show)
+pub struct SstableMeta {
+    id: u64,
+    level: u8,
+    file_size: u64,
+    entry_count: u64,
+    min_seq: u64,
+    max_seq: u64,
+    min_key: Vec<u8>,
+    max_key: Vec<u8>,
+    has_unbounded_range_del: bool = false,
+}
+
+pub fn SstableMeta.overlaps_range(
+    m: SstableMeta,
+    start_key: [u8],
+    end_key: [u8],
+    unbounded_end: bool,
+) -> bool {
+    if m.min_key.len() == 0 && m.max_key.len() == 0 && !m.has_unbounded_range_del {
+        return false
+    }
+    if !unbounded_end && end_key.len() > 0 && m.min_key.len() > 0 {
+        if std.bytes.cmp(m.min_key.view_of(), end_key) == .Greater {
+            return false
+        }
+    }
+    if !m.has_unbounded_range_del && m.max_key.len() > 0 && start_key.len() > 0 {
+        if std.bytes.cmp(m.max_key.view_of(), start_key) == .Less {
+            return false
+        }
+    }
+    true
+}
+
+/// Atomic Manifest recording SSTable levels, WAL watermark, next_seq, and database_epoch
+/// via temp-file + fsync + rename.
+pub struct Manifest {
+    base_dir: str,
+    database_epoch: u64 = 1,
+    next_seq: u64 = 1,
+    wal_min_segment: u64 = 1,
+    next_sst_id: u64 = 1,
+    levels: Vec<Vec<SstableMeta>>,
+}
+
+pub fn Manifest.new(base_dir: str) -> Manifest {
+    let levels: Vec<Vec<SstableMeta>> = Vec.with_capacity(max_levels)
+    let i: u64 = 0
+    while i < max_levels {
+        levels.push(Vec.new())
+        i = i + 1
+    }
+    Manifest {
+        base_dir: base_dir.clone(),
+        levels: move levels,
+    }
+}
+
+pub fn Manifest.manifest_path(m: Manifest) -> str {
+    "${m.base_dir}/MANIFEST"
+}
+
+pub fn Manifest.manifest_temp_path(m: Manifest) -> str {
+    "${m.base_dir}/MANIFEST.tmp"
+}
+
+pub fn Manifest.load_or_create(
+    base_dir: str,
+) -> Manifest needs { zdb_core.io.storage_io.StorageIo } fails { ManifestError } {
+    try {
+        zdb_core.io.storage_io.StorageIo.mkdir_all(base_dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+
+    let m = Manifest.new(base_dir)
+    let path = m.manifest_path()
+
+    let open_res: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+        zdb_core.io.storage_io.StorageIo.open(path, zdb_core.io.storage_io.OpenFlags { read: true })?
+    }
+    let h: u64 = match open_res {
+        .Ok(fd) => fd,
+        .Err(zdb_core.io.storage_io.StorageError.FileNotFound) => {
+            // Fail-closed if MANIFEST is missing while existing SSTable files are present on disk.
+            let sst_dir = "$base_dir/sst"
+            let list_res: Result<Vec<str>, zdb_core.io.storage_io.StorageError> = try {
+                zdb_core.io.storage_io.StorageIo.list_dir(sst_dir)?
+            }
+            if list_res is .Ok(entries) {
+                for name in entries {
+                    if name.ends_with(".sst") {
+                        fail ManifestError.CorruptManifest
+                    }
+                }
+            }
+            m.save()?
+            return m
+        }
+        .Err(e) => fail wrap_io(e),
+    }
+    defer zdb_core.io.storage_io.StorageIo.close(h)
+
+    let sz = try {
+        zdb_core.io.storage_io.StorageIo.file_size(h)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    if sz < 12 {
+        fail ManifestError.CorruptManifest
+    }
+    let buf: Vec<u8> = Vec.filled(sz, 0u8)
+    let nr = try {
+        zdb_core.io.storage_io.pread_all(h, mut buf.view_of_mut(), 0)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    if nr != sz {
+        fail ManifestError.CorruptManifest
+    }
+    m.decode_bytes(buf.view_of())?
+    m
+}
+
+pub fn Manifest.encode_bytes(m: Manifest) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(128)
+    buf.push_bytes(manifest_magic)
+    buf.push_u64_le(m.database_epoch)
+    buf.push_u64_le(m.next_seq)
+    buf.push_u64_le(m.wal_min_segment)
+    buf.push_u64_le(m.next_sst_id)
+
+    let total_ssts: u32 = 0u32
+    for lvl in m.levels {
+        total_ssts = total_ssts + lvl.len().to_u32()
+    }
+    buf.push_u32_le(total_ssts)
+
+    for lvl in m.levels {
+        for meta in lvl {
+            buf.push_u64_le(meta.id)
+            buf.push(meta.level)
+            buf.push(if meta.has_unbounded_range_del { 1u8 } else { 0u8 })
+            buf.push_u64_le(meta.file_size)
+            buf.push_u64_le(meta.entry_count)
+            buf.push_u64_le(meta.min_seq)
+            buf.push_u64_le(meta.max_seq)
+            buf.push_u32_le(meta.min_key.len().to_u32())
+            buf.push_u32_le(meta.max_key.len().to_u32())
+            buf.push_bytes(meta.min_key.view_of())
+            buf.push_bytes(meta.max_key.view_of())
+        }
+    }
+
+    let crc = std.hash.crc32c(buf.view_of())
+    buf.push_u32_le(crc)
+    buf
+}
+
+pub fn Manifest.decode_bytes(mut m: Manifest, buf: [u8]) fails { ManifestError } {
+    if buf.len() < 48 {
+        fail ManifestError.CorruptManifest
+    }
+    let body_len = buf.len() - 4
+    let body = buf[0..body_len]
+    let expected_crc = read_u32_le(buf, body_len)
+    if std.hash.crc32c(body) != expected_crc {
+        fail ManifestError.CorruptManifest
+    }
+    if !std.bytes.eq(body[0..8], manifest_magic) {
+        fail ManifestError.CorruptManifest
+    }
+
+    m.database_epoch = read_u64_le(body, 8)
+    m.next_seq = read_u64_le(body, 16)
+    m.wal_min_segment = read_u64_le(body, 24)
+    m.next_sst_id = read_u64_le(body, 32)
+    let total_ssts = read_u32_le(body, 40).to_u64()
+
+    for lvl in mut m.levels {
+        lvl.clear()
+    }
+
+    let pos: u64 = 44
+    let i: u64 = 0
+    while i < total_ssts {
+        if pos + 50 > body.len() {
+            fail ManifestError.CorruptManifest
+        }
+        let id = read_u64_le(body, pos)
+        let level = body[pos + 8]
+        let unbounded = body[pos + 9] == 1u8
+        let file_size = read_u64_le(body, pos + 10)
+        let entry_count = read_u64_le(body, pos + 18)
+        let min_seq = read_u64_le(body, pos + 26)
+        let max_seq = read_u64_le(body, pos + 34)
+        let mk_len = read_u32_le(body, pos + 42).to_u64()
+        let xk_len = read_u32_le(body, pos + 46).to_u64()
+        pos = pos + 50
+
+        if level.to_u64() >= max_levels || mk_len + xk_len > body.len() - pos {
+            fail ManifestError.CorruptManifest
+        }
+        let mk: Vec<u8> = Vec.with_capacity(mk_len)
+        mk.push_bytes(body[pos..(pos + mk_len)])
+        pos = pos + mk_len
+        let xk: Vec<u8> = Vec.with_capacity(xk_len)
+        xk.push_bytes(body[pos..(pos + xk_len)])
+        pos = pos + xk_len
+
+        m.levels[level.to_u64()].push(SstableMeta {
+            id: id,
+            level: level,
+            file_size: file_size,
+            entry_count: entry_count,
+            min_seq: min_seq,
+            max_seq: max_seq,
+            min_key: move mk,
+            max_key: move xk,
+            has_unbounded_range_del: unbounded,
+        })
+        i = i + 1
+    }
+    if pos != body.len() {
+        fail ManifestError.CorruptManifest
+    }
+}
+
+/// Atomically persists Manifest via `MANIFEST.tmp` + `fsync` + `rename` + `sync_dir`.
+/// Sets `renamed_out = true` immediately after `rename(MANIFEST.tmp, MANIFEST)` succeeds
+/// and BEFORE `sync_dir(base_dir)` runs so callers know whether the new Manifest is already
+/// live on disk if `sync_dir` subsequently fails.
+pub fn Manifest.save_with_rename_flag(
+    m: Manifest,
+    mut renamed_out: bool,
+) needs { zdb_core.io.storage_io.StorageIo } fails { ManifestError } {
+    renamed_out = false
+    let encoded = m.encode_bytes()
+    let tmp = m.manifest_temp_path()
+    let final_p = m.manifest_path()
+
+    let h = try {
+        zdb_core.io.storage_io.StorageIo.open(tmp, zdb_core.io.storage_io.OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+        })?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    let handle_open = true
+    errdefer {
+        if handle_open {
+            zdb_core.io.storage_io.StorageIo.close(h)
+        }
+        if !renamed_out {
+            let _ = try { zdb_core.io.storage_io.StorageIo.remove(tmp)? }
+        }
+    }
+
+    try {
+        zdb_core.io.storage_io.pwrite_all(h, encoded.view_of(), 0)?
+        zdb_core.io.storage_io.StorageIo.fsync(h)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    zdb_core.io.storage_io.StorageIo.close(h)
+    handle_open = false
+
+    try {
+        zdb_core.io.storage_io.StorageIo.rename(tmp, final_p)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    renamed_out = true
+    try {
+        zdb_core.io.storage_io.StorageIo.sync_dir(m.base_dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+}
+
+pub fn Manifest.save(m: Manifest) needs { zdb_core.io.storage_io.StorageIo } fails { ManifestError } {
+    let renamed = false
+    m.save_with_rename_flag(mut renamed)?
+}
+
+pub fn Manifest.alloc_sst_id(mut m: Manifest) -> u64 {
+    let id = m.next_sst_id
+    m.next_sst_id = m.next_sst_id + 1
+    id
+}
+
+pub fn Manifest.add_sstable(mut m: Manifest, move meta: SstableMeta) {
+    let lvl = meta.level.to_u64()
+    m.levels[lvl].push(move meta)
+}
+
+pub fn Manifest.remove_sstable(mut m: Manifest, level: u8, id: u64) -> Option<SstableMeta> {
+    let lvl = level.to_u64()
+    let i: u64 = 0
+    while i < m.levels[lvl].len() {
+        if m.levels[lvl][i].id == id {
+            let removed = m.levels[lvl].try_remove(i)
+            return removed
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn Manifest.total_bytes_at_level(m: Manifest, level: u64) -> u64 {
+    let total: u64 = 0
+    for item in m.levels[level] {
+        total = total + item.file_size
+    }
+    total
+}
+
+pub fn Manifest.total_storage_bytes(m: Manifest) -> u64 {
+    let total: u64 = 0
+    for lvl in m.levels {
+        for item in lvl {
+            total = total + item.file_size
+        }
+    }
+    total
+}
+
+@derive(Copy)
+priv struct FailSyncDirState {
+    fail_sync_dir: bool = false,
+}
+
+priv fn close_fail_sync_dir_state(move st: std.sync.Shared<std.sync.Mutex<FailSyncDirState>>) {
+    std.sync.Shared.release_mutex(move st)
+}
+
+priv layer FailSyncDirLayer(
+    move st: std.sync.Shared<std.sync.Mutex<FailSyncDirState>>,
+): zdb_core.io.storage_io.StorageIo needs { zdb_core.io.storage_io.StorageIo } {
+    defer close_fail_sync_dir_state(move st)
+    fn open(path: str, flags: zdb_core.io.storage_io.OpenFlags) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.open(path, flags)?
+    }
+    fn close(handle: u64) {
+        zdb_core.io.storage_io.StorageIo.close(handle)
+    }
+    fn pread(handle: u64, mut buf: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.pread(handle, mut buf, offset)?
+    }
+    fn pwrite(handle: u64, data: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.pwrite(handle, data, offset)?
+    }
+    fn fsync(handle: u64) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.fsync(handle)?
+    }
+    fn truncate(handle: u64, new_len: u64) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.truncate(handle, new_len)?
+    }
+    fn file_size(handle: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.file_size(handle)?
+    }
+    fn rename(old_path: str, new_path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.rename(old_path, new_path)?
+    }
+    fn remove(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.remove(path)?
+    }
+    fn list_dir(path: str) -> Vec<str> fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.list_dir(path)?
+    }
+    fn mkdir_all(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all(path)?
+    }
+    fn sync_dir(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        let should_fail = std.sync.Shared.with_mutex(st) { mut s => s.fail_sync_dir }
+        if should_fail {
+            fail zdb_core.io.storage_io.StorageError.InputOutput
+        }
+        zdb_core.io.storage_io.StorageIo.sync_dir(path)?
+    }
+    fn advise(handle: u64, offset: u64, len: u64, advice: zdb_core.io.storage_io.FileAdvice) {
+        zdb_core.io.storage_io.StorageIo.advise(handle, offset, len, advice)
+    }
+}
+
+test "Manifest atomic save/load roundtrip and corruption detection" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(202u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        {
+            let m = Manifest.load_or_create("db")?
+            m.database_epoch = 3u64
+            m.next_seq = 42u64
+            m.wal_min_segment = 2u64
+            let id = m.alloc_sst_id()
+            let mk: Vec<u8> = Vec.new()
+            mk.push_bytes("a")
+            let xk: Vec<u8> = Vec.new()
+            xk.push_bytes("z")
+            m.add_sstable(SstableMeta {
+                id: id,
+                level: 0u8,
+                file_size: 1024u64,
+                entry_count: 10u64,
+                min_seq: 1u64,
+                max_seq: 41u64,
+                min_key: move mk,
+                max_key: move xk,
+            })
+            m.save()?
+        }
+
+        let m2 = Manifest.load_or_create("db")?
+        assert m2.database_epoch == 3u64
+        assert m2.next_seq == 42u64
+        assert m2.wal_min_segment == 2u64
+        assert m2.levels[0].len() == 1
+        assert std.bytes.eq(m2.levels[0][0].min_key.view_of(), "a")
+        assert std.bytes.eq(m2.levels[0][0].max_key.view_of(), "z")
+
+        // Corrupt manifest and verify error
+        let h = zdb_core.io.storage_io.StorageIo.open("db/MANIFEST", zdb_core.io.storage_io.OpenFlags {
+            read: true,
+            write: true,
+        })?
+        zdb_core.io.storage_io.pwrite_all(h, "BAD", 0)?
+        zdb_core.io.storage_io.StorageIo.close(h)
+
+        let res: Result<Manifest, ManifestError> = try { Manifest.load_or_create("db")? }
+        assert res is .Err(.CorruptManifest)
+    }
+}
+
+test "Manifest.save_with_rename_flag reports renamed=true when sync_dir fails post-rename" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1706u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    let fail_state = std.sync.Shared.new_mutex(FailSyncDirState {})
+    defer std.sync.Shared.release_mutex(move fail_state)
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()), FailSyncDirLayer(fail_state.share()) } {
+        let m = Manifest.load_or_create("db_k4")?
+        m.next_seq = 99u64
+        std.sync.Shared.with_mutex(fail_state) { mut s => s.fail_sync_dir = true }
+
+        let renamed = false
+        let save_res: Result<(), ManifestError> = try { m.save_with_rename_flag(mut renamed)? }
+        assert save_res is .Err(.Io(.InputOutput))
+        assert renamed
+
+        std.sync.Shared.with_mutex(fail_state) { mut s => s.fail_sync_dir = false }
+        let reloaded = Manifest.load_or_create("db_k4")?
+        assert reloaded.next_seq == 99u64
+    }
+}

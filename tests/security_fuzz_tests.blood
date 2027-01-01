@@ -1,0 +1,638 @@
+namespace zdb_tests.security_fuzz_tests
+
+@derive(Copy)
+priv struct FuzzRng {
+    pub state: u64,
+}
+
+priv fn FuzzRng.new(seed: u64) -> FuzzRng {
+    FuzzRng { state: if seed == 0u64 { 0x9E3779B97F4A7C15u64 } else { seed } }
+}
+
+priv fn FuzzRng.next_u64(mut rng: FuzzRng) -> u64 {
+    let x = rng.state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    rng.state = x
+    x
+}
+
+priv fn FuzzRng.less_than(mut rng: FuzzRng, n: u64) -> u64 {
+    if n <= 1u64 { return 0u64 }
+    rng.next_u64() % n
+}
+
+priv fn FuzzRng.next_byte(mut rng: FuzzRng) -> u8 {
+    (rng.next_u64() & 0xFFu64).to_u8()
+}
+
+priv fn mutate_into(mut rng: FuzzRng, seed: [u8], mut out: Vec<u8>) {
+    out.clear()
+    let strategy = rng.less_than(10u64)
+    if strategy == 0u64 {
+        let n = rng.less_than(257u64)
+        let i: u64 = 0u64
+        while i < n {
+            out.push(rng.next_byte())
+            i = i + 1u64
+        }
+    } else if strategy == 1u64 {
+        if seed.len == 0u64 { return }
+        let cut = rng.less_than(seed.len)
+        out.push_bytes(seed[0u64..cut])
+    } else if strategy == 2u64 {
+        out.push_bytes(seed)
+        if out.len() > 0u64 {
+            let flips = 1u64 + rng.less_than(6u64)
+            let fi: u64 = 0u64
+            while fi < flips {
+                let idx = rng.less_than(out.len())
+                let bit = (rng.less_than(8u64)).to_u8()
+                out[idx] = out[idx] ^ (1u8 << bit)
+                fi = fi + 1u64
+            }
+        }
+    } else if strategy == 3u64 {
+        out.push_bytes(seed)
+        let adv: [u8; 13] = [0x00u8, 0x01u8, 0x7Fu8, 0x80u8, 0xFEu8, 0xFFu8, '\r', '\n', '.', '"', '\\', '[', '{']
+        if out.len() > 0u64 {
+            let count = 1u64 + rng.less_than(4u64)
+            let ci: u64 = 0u64
+            while ci < count {
+                let idx = rng.less_than(out.len())
+                out[idx] = adv[rng.less_than(13u64)]
+                ci = ci + 1u64
+            }
+        }
+    } else if strategy == 4u64 {
+        out.push_bytes(seed)
+        if out.len() >= 4u64 {
+            let idx = rng.less_than(out.len() - 3u64)
+            let huge_vals: [u32; 5] = [0xFFFFFFFFu32, 0x7FFFFFFFu32, 0x01000001u32, 0x00010000u32, 0x0000FFFFu32]
+            let v = huge_vals[rng.less_than(5u64)]
+            out[idx] = (v & 0xFFu32).to_u8()
+            out[idx + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+            out[idx + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+            out[idx + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+        }
+    } else if strategy == 5u64 {
+        let pos = if seed.len == 0u64 { 0u64 } else { rng.less_than(seed.len + 1u64) }
+        out.push_bytes(seed[0u64..pos])
+        let clen = 1u64 + rng.less_than(32u64)
+        let ci: u64 = 0u64
+        while ci < clen {
+            out.push(rng.next_byte())
+            ci = ci + 1u64
+        }
+        out.push_bytes(seed[pos..seed.len])
+    } else if strategy == 6u64 {
+        if seed.len <= 1u64 { return }
+        let a = rng.less_than(seed.len)
+        let b = a + rng.less_than(seed.len - a)
+        out.push_bytes(seed[0u64..a])
+        out.push_bytes(seed[b..seed.len])
+    } else if strategy == 7u64 {
+        let reps = 2u64 + rng.less_than(5u64)
+        let slice = if seed.len > 64u64 { seed[0u64..64u64] } else { seed }
+        let ri: u64 = 0u64
+        while ri < reps {
+            out.push_bytes(slice)
+            ri = ri + 1u64
+        }
+    } else if strategy == 8u64 {
+        out.push_bytes(seed)
+        let bad_utf8: [u8; 8] = [0xC0u8, 0xAFu8, 0xE0u8, 0x80u8, 0x80u8, 0xF5u8, 0xFFu8, 0x80u8]
+        if out.len() > 0u64 {
+            let pos = rng.less_than(out.len())
+            let avail = out.len() - pos
+            let n = if avail < 8u64 { avail } else { 8u64 }
+            let bi: u64 = 0u64
+            while bi < n {
+                out[pos + bi] = bad_utf8[bi]
+                bi = bi + 1u64
+            }
+        } else {
+            for b in bad_utf8 { out.push(b) }
+        }
+    } else {
+        let plen = rng.less_than(20u64)
+        let pi: u64 = 0u64
+        while pi < plen {
+            out.push(rng.next_byte())
+            pi = pi + 1u64
+        }
+        out.push_bytes(seed)
+    }
+}
+
+// ============================================================================
+// Test 1: fuzz.wire (2400+ deterministic iterations)
+// ============================================================================
+
+test "fuzz.wire: binary wire frame header and payload decoders handle 2400+ adversarial inputs with zero leaks" {
+    let rng = FuzzRng.new(0x5A44_0001_F00D_CAFEu64)
+
+    let valid_frame = zdb_core.codec.wire_codec.encode_frame(.QueryReq, 0u16, 7u32, std.bytes.of_str("payload-body"))
+
+    let valid_query: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut valid_query, "/orgs/acme/posts")
+    valid_query.push(0xC8u8) // has_limit | has_or_groups | has_fulltext
+    zdb_core.codec.wire_codec.write_u32_le(mut valid_query, 1u32)
+    zdb_core.codec.wire_codec.write_bytes(mut valid_query, "status")
+    valid_query.push(zdb_core.codec.wire_codec.FilterOp.Eq.to_u8())
+    zdb_core.codec.wire_codec.encode_value(mut valid_query, .String("open"))
+    zdb_core.codec.wire_codec.write_u32_le(mut valid_query, 1u32)
+    zdb_core.codec.wire_codec.write_bytes(mut valid_query, "score")
+    valid_query.push(zdb_core.model.schema.SortDirection.Desc.to_u8())
+    zdb_core.codec.wire_codec.write_u32_le(mut valid_query, 25u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut valid_query, 2u32)
+    zdb_core.codec.wire_codec.write_bytes(mut valid_query, "title")
+    zdb_core.codec.wire_codec.write_bytes(mut valid_query, "score")
+    zdb_core.codec.wire_codec.write_u32_le(mut valid_query, 1u32)
+    zdb_core.codec.wire_codec.write_bytes(mut valid_query, "author_ref")
+    zdb_core.codec.wire_codec.write_u32_le(mut valid_query, 1u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut valid_query, 1u32)
+    zdb_core.codec.wire_codec.write_bytes(mut valid_query, "owner")
+    valid_query.push(zdb_core.codec.wire_codec.FilterOp.Eq.to_u8())
+    zdb_core.codec.wire_codec.encode_value(mut valid_query, .String("alice"))
+    zdb_core.codec.wire_codec.write_bytes(mut valid_query, "body")
+    zdb_core.codec.wire_codec.write_bytes(mut valid_query, "search terms")
+    valid_query.push(0u8)
+
+    let valid_mut: Vec<u8> = Vec.new()
+    {
+        let obj = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "k", value: .String("val") },
+            zdb_core.model.value.Field { key: "n", value: .Int64(99i64) },
+        ])?
+        zdb_core.codec.wire_codec.encode_mutation_envelope(mut valid_mut, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1",
+            mutation_id: "m1",
+            base_revision: 3u64,
+            record_generation: .Some(1u64),
+            op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+            payload: move obj,
+            cas_expected_revision: 3u64,
+            cas_expected_generation: 1u64,
+        })
+    }
+
+    let valid_tx: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut valid_tx, "c1")
+    zdb_core.codec.wire_codec.write_bytes(mut valid_tx, "tx1")
+    zdb_core.codec.wire_codec.write_u64_le(mut valid_tx, 1u64)
+    zdb_core.codec.wire_codec.write_bytes(mut valid_tx, "default")
+    zdb_core.codec.wire_codec.write_u32_le(mut valid_tx, 1u32)
+    zdb_core.codec.wire_codec.write_bytes(mut valid_tx, "/orgs/acme/posts/p1")
+    zdb_core.codec.wire_codec.write_u64_le(mut valid_tx, 1u64)
+    zdb_core.codec.wire_codec.write_u64_le(mut valid_tx, 1u64)
+    zdb_core.codec.wire_codec.write_u32_le(mut valid_tx, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut valid_tx, 1u32)
+    valid_tx.push(zdb_core.model.mutation.MutationOp.Set.to_u8())
+    zdb_core.codec.wire_codec.write_bytes(mut valid_tx, "/orgs/acme/posts/p1")
+    valid_tx.push(0u8)
+    zdb_core.codec.wire_codec.encode_value(mut valid_tx, .Int64(7i64))
+    zdb_core.codec.wire_codec.write_u64_le(mut valid_tx, 0u64)
+    zdb_core.codec.wire_codec.write_u64_le(mut valid_tx, 0u64)
+
+    let valid_sub_spec: Vec<u8> = Vec.new()
+    valid_sub_spec.push(1u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut valid_sub_spec, 1u32)
+    zdb_core.codec.wire_codec.write_bytes(mut valid_sub_spec, "status")
+    valid_sub_spec.push(zdb_core.codec.wire_codec.FilterOp.Eq.to_u8())
+    zdb_core.codec.wire_codec.encode_value(mut valid_sub_spec, .String("live"))
+    zdb_core.codec.wire_codec.write_u32_le(mut valid_sub_spec, 1u32)
+    zdb_core.codec.wire_codec.write_bytes(mut valid_sub_spec, "ts")
+    valid_sub_spec.push(zdb_core.model.schema.SortDirection.Asc.to_u8())
+    valid_sub_spec.push(1u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut valid_sub_spec, 50u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut valid_sub_spec, 0u32)
+    valid_sub_spec.push(1u8)
+    zdb_core.codec.wire_codec.write_bytes(mut valid_sub_spec, "title")
+    zdb_core.codec.wire_codec.write_bytes(mut valid_sub_spec, "zdb")
+    valid_sub_spec.push(0u8)
+
+    let valid_auth: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut valid_auth, "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.sig")
+
+    let valid_cursor: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.encode_cursor(mut valid_cursor, zdb_core.codec.wire_codec.Cursor {
+        database_epoch: 1u64,
+        partition_id: "p0",
+        revision: 10u64,
+        query_hash: 42u64,
+        security_version: 2u64,
+    })
+
+    let valid_pc: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.encode_page_cursor(mut valid_pc, zdb_core.codec.wire_codec.PageCursor {
+        database_epoch: 1u64,
+        query_hash: 42u64,
+        security_version: 2u64,
+        snapshot_revision: 10u64,
+        last_sort_tuple: [zdb_core.model.value.Value.Int64(5i64)].to_vec(),
+        last_path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+    })
+
+    let deep_val: Vec<u8> = Vec.new()
+    let di: u64 = 0u64
+    while di < 80u64 {
+        deep_val.push(zdb_core.model.value.ValueTag.Array.to_u8())
+        zdb_core.codec.wire_codec.write_u32_le(mut deep_val, 1u32)
+        di = di + 1u64
+    }
+    deep_val.push(zdb_core.model.value.ValueTag.Null.to_u8())
+
+    let empty_seed: Vec<u8> = Vec.new()
+    let seeds: Vec<Vec<u8>> = [
+        move valid_frame,
+        move valid_query,
+        move valid_mut,
+        move valid_tx,
+        move valid_sub_spec,
+        move valid_auth,
+        move valid_cursor,
+        move valid_pc,
+        move deep_val,
+        move empty_seed,
+    ].to_vec()
+
+    let fuzz_buf: Vec<u8> = Vec.new()
+    let iter: u64 = 0u64
+    while iter < 2400u64 {
+        let seed_idx = iter % seeds.len()
+        let seed_view = seeds[seed_idx].view_of()
+        if iter < seeds.len() {
+            fuzz_buf.clear()
+            fuzz_buf.push_bytes(seed_view)
+        } else {
+            mutate_into(mut rng, seed_view, mut fuzz_buf)
+        }
+        let data = fuzz_buf.view_of()
+
+        let _ = try { zdb_core.codec.wire_codec.FrameHeader.decode(data)? }
+        {
+            let pos = 0u64
+            if try { zdb_core.codec.wire_codec.read_bytes_slice(data, mut pos)? } is .Ok(tok) {
+                assert tok.len <= data.len
+            }
+        }
+
+        let mode = (iter + seed_idx) % 4u64
+        if mode == 0u64 {
+            let _ = try { zdb_core.codec.wire_payloads.decode_query_payload(data)? }
+            let pos = 0u64
+            let _ = try { zdb_core.codec.wire_codec.decode_value(data, mut pos)? }
+        } else if mode == 1u64 {
+            let _ = try { zdb_core.codec.wire_payloads.decode_mutation_envelope(data)? }
+            let pos = 0u64
+            let _ = try { zdb_core.codec.wire_codec.decode_cursor(data, mut pos)? }
+            let pos2 = 0u64
+            let _ = try { zdb_core.codec.wire_codec.decode_error_resp(data, mut pos2)? }
+        } else if mode == 2u64 {
+            let _ = try { zdb_core.codec.wire_payloads.decode_tx_req(data)? }
+            let pos = 0u64
+            let _ = try { zdb_core.codec.wire_codec.decode_page_cursor(data, mut pos)? }
+        } else {
+            let pos = 0u64
+            let _ = try { zdb_core.codec.wire_payloads.decode_optional_subscribe_query_spec(data, mut pos)? }
+            let pos2 = 0u64
+            let _ = try { zdb_core.codec.wire_codec.decode_mutation_receipt(data, mut pos2)? }
+        }
+
+        iter = iter + 1u64
+    }
+}
+
+// ============================================================================
+// Test 2: fuzz.http (1000 HTTP/WS + 800 JSON codec mutations)
+// ============================================================================
+
+test "fuzz.http: HTTP head, WS frame, origin/authority, query params, and JSON codec handle 1800+ adversarial inputs" {
+    let rng = FuzzRng.new(0x4854_5450_BEEF_1337u64)
+
+    let deep_json = std.bytes.Bytes.new()
+    let di: u64 = 0u64
+    while di < 180u64 { deep_json.push_byte('['); di = di + 1u64 }
+    deep_json.push_byte('1')
+    let dj: u64 = 0u64
+    while dj < 180u64 { deep_json.push_byte(']'); dj = dj + 1u64 }
+
+    let http_seeds: [str; 12] = [
+        "POST /admin/query HTTP/1.1\r\nHost: 127.0.0.1:7654\r\nContent-Type: application/json\r\nContent-Length: 42\r\nAuthorization: Bearer tok\r\n\r\n",
+        "GET /ws?token=abc%20def&x=1 HTTP/1.1\r\nHost: localhost:7654\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: http://localhost:7654\r\n\r\n",
+        "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:7654\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+        "POST /rpc HTTP/1.1\r\nHost: a\r\nHost: b\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+        "GET /health HTTP/1.0\r\nX-Fold:\r\n continued\r\n\r\n",
+        "GET /health HTTP/1.1\nHost: localhost\n\n",
+        "",
+        "",
+        "",
+        "http://[::1]:7654",
+        "https://example.com:8443",
+        "collection=%2Forgs%2Facme%2Fposts&id=42&bad=%ZZ%2",
+    ]
+    let ws_bin1: [u8; 11] = [0x82u8, 0x85u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 'h', 'e', 'l', 'l', 'o']
+    let ws_bin2: [u8; 12] = [0x82u8, 0xFEu8, 0x00u8, 0x04u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 'a', 'b', 'c', 'd']
+    let ws_bin3: [u8; 14] = [0x82u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+
+    let http_seed_vecs: Vec<Vec<u8>> = Vec.with_capacity(12u64)
+    let hi: u64 = 0u64
+    while hi < 12u64 {
+        let v: Vec<u8> = Vec.new()
+        if hi == 6u64 {
+            for b in ws_bin1 { v.push(b) }
+        } else if hi == 7u64 {
+            for b in ws_bin2 { v.push(b) }
+        } else if hi == 8u64 {
+            for b in ws_bin3 { v.push(b) }
+        } else {
+            v.push_bytes(std.bytes.of_str(http_seeds[hi]))
+        }
+        http_seed_vecs.push(move v)
+        hi = hi + 1u64
+    }
+
+    let json_seeds: [str; 6] = [
+        r#"{"collection":"/orgs/acme/posts","filters":[{"field":"a","op":"==","value":"x"},{"field":"b","op":"in","value":[1,2,3]}]}"#,
+        r#"[{"field":"ref","op":"==","value":{"$ref":"/orgs/acme/u/1"}},{"field":"b","op":"!=","value":{"$bytes":"AQID"}},{"field":"f","op":">","value":{"$float":"NaN"}},{"field":"t","op":"<","value":{"$timestamp":123456}}]"#,
+        r#"{"nested":{"arr":[null,true,false,-9223372036854775808,9223372036854775807,1.5e+20,"esc\n\u0041"]}}"#,
+        std.text.from_utf8_lossy(deep_json.view_of()),
+        r#"{"bad_ref":{"$ref":"not-valid"}}"#,
+        "",
+    ]
+
+    let fuzz_buf: Vec<u8> = Vec.new()
+
+    // 1. 1,000 HTTP / WebSocket / Origin / Authority / QueryParam mutations
+    let iter1: u64 = 0u64
+    while iter1 < 1000u64 {
+        let sv = http_seed_vecs[iter1 % http_seed_vecs.len()].view_of()
+        if iter1 < http_seed_vecs.len() {
+            fuzz_buf.clear()
+            fuzz_buf.push_bytes(sv)
+        } else {
+            mutate_into(mut rng, sv, mut fuzz_buf)
+        }
+        let data = fuzz_buf.view_of()
+        let data_s = std.text.from_utf8_lossy(data)
+
+        let _ = try { zdb_server.http_codec.parse_http_head(data)? }
+        let _ = try { zdb_server.http_codec.parse_ws_frame(data)? }
+        let _ = zdb_server.http_codec.parse_authority(data_s)
+        let _ = zdb_server.http_codec.is_same_origin(data_s, .Some("127.0.0.1:7654"), "127.0.0.1:7654", 7654u16)
+        let _ = zdb_server.http_codec.is_origin_allowed(
+            data_s,
+            .Some("localhost:7654"),
+            "127.0.0.1:7654",
+            7654u16,
+            "https://app.example.com,http://localhost:3000",
+        )
+        let _ = zdb_server.http_codec.is_valid_http_header_name(data_s)
+        let _ = zdb_server.http_codec.is_valid_http_header_value(data_s)
+        let _ = zdb_server.http_codec.extract_query_param_decoded(data_s, "collection")
+        let _ = zdb_server.http_codec.extract_query_param_decoded(data_s, "id")
+        iter1 = iter1 + 1u64
+    }
+
+    // 2. 800 JSON + json_codec model value & filter list mutations
+    let iter2: u64 = 0u64
+    while iter2 < 800u64 {
+        let sv = std.bytes.of_str(json_seeds[iter2 % 6u64])
+        if iter2 < 6u64 {
+            fuzz_buf.clear()
+            fuzz_buf.push_bytes(sv)
+        } else {
+            mutate_into(mut rng, sv, mut fuzz_buf)
+        }
+        let jstr = std.text.from_utf8_lossy(fuzz_buf.view_of())
+
+        if try { std.json.Value.parse(jstr)? } is .Ok(parsed) {
+            if parsed.is_array() {
+                let flist: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new()
+                let _ = try { zdb_server.json_codec.parse_json_filter_list(parsed, mut flist)? }
+            }
+            if try { zdb_server.json_codec.json_value_to_model_value(parsed)? } is .Ok(mv) {
+                let ser = std.bytes.Bytes.new()
+                zdb_server.json_codec.write_model_value_json(mut ser, mv)
+            }
+        }
+        iter2 = iter2 + 1u64
+    }
+    assert iter1 == 1000u64 && iter2 == 800u64
+}
+
+// ============================================================================
+// Test 3: fuzz.jwt_jwks (1600+ adversarial inputs)
+// ============================================================================
+
+test "fuzz.jwt_jwks: JWT validator and JWKS JSON loader handle 1600+ adversarial inputs safely" {
+    let rng = FuzzRng.new(0x4A57_5453_A1B2_C3D4u64)
+
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000i64 * 1_000_000_000i64)
+    defer clk.close()
+    let now_sec: i64 = 1_700_000_000i64
+
+    let jwks = zdb_core.security.jwt.JwksCache.new()
+    let hs_secret = "zdb-fuzz-hs256-secret-key-32bytes!!"
+    let hs_vec: Vec<u8> = Vec.new()
+    hs_vec.push_bytes(std.bytes.of_str(hs_secret))
+    jwks.put_key("k-hs", .HS256(move hs_vec), .None)
+
+    let ed_seed: [u8; 32] = [0x42u8; 32]
+    let ed_pk = std.crypto.ed25519_public(ed_seed)
+    jwks.put_key("k-ed", .EdDSA(ed_pk), .None)
+    jwks.set_default_kid("k-hs")
+
+    let validator = zdb_core.security.jwt.JwtValidator.new(jwks, zdb_core.security.jwt.JwtValidationConfig {
+        expected_issuer: .Some("https://auth.zdb.dev"),
+        expected_audience: .Some("zdb"),
+        require_exp: true,
+    })
+
+    let valid_claims = "{\"sub\":\"alice\",\"iss\":\"https://auth.zdb.dev\",\"aud\":\"zdb\",\"exp\":${now_sec + 3600i64},\"nbf\":${now_sec - 10i64},\"role\":\"member\"}"
+    let hs_sig_vec: Vec<u8> = Vec.new()
+    hs_sig_vec.push_bytes(std.bytes.of_str(hs_secret))
+    let valid_hs_jwt = zdb_core.security.jwt.sign_compact_jwt(
+        r#"{"alg":"HS256","kid":"k-hs","typ":"JWT"}"#,
+        valid_claims,
+        .HS256(move hs_sig_vec),
+    )
+
+    let alg_none_tok = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJhZG1pbiIsImV4cCI6OTk5OTk5OTk5OX0."
+    provide { zdb_core.io.clock.SimClockLayer(clk.handle()) } {
+        let alg_none_res: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+            .Ok(validator.validate(alg_none_tok, 1u64)?)
+        } catch { e => .Err(e) }
+        assert alg_none_res is .Err(.AlgNoneRejected)
+
+        let jwt_seeds: [str; 10] = [
+            valid_hs_jwt,
+            alg_none_tok.clone(),
+            "eyJhbGciOiJIUzI1NiIsImtpZCI6ImstZWQifQ.eyJzdWIiOiJib2IiLCJleHAiOjE5MDAwMDAwMDB9.AAAA",
+            "eyJhbGciOiJFZERTQSIsImtpZCI6ImstaHMiLCJjcml0IjpbImV4cCJdfQ.e30.AAAA",
+            "not-a-jwt",
+            "a.b",
+            "a.b.c.d",
+            "..",
+            "###.###.###",
+            "",
+        ]
+
+        let fuzz_buf: Vec<u8> = Vec.new()
+
+        // 1. 900 JWT token mutations
+        let iter1: u64 = 0u64
+        while iter1 < 900u64 {
+            let sv = std.bytes.of_str(jwt_seeds[iter1 % 10u64])
+            if iter1 < 10u64 {
+                fuzz_buf.clear()
+                fuzz_buf.push_bytes(sv)
+            } else {
+                mutate_into(mut rng, sv, mut fuzz_buf)
+            }
+            let tok = std.text.from_utf8_lossy(fuzz_buf.view_of())
+            if try { validator.validate(tok, 1u64)? } is .Ok(_) {
+                assert tok != alg_none_tok
+            }
+            iter1 = iter1 + 1u64
+        }
+    }
+
+    // 2. 700 JWKS JSON mutations (symmetric `oct` rejection invariant)
+    let x_b64 = zdb_core.security.jwt.encode_base64url(ed_pk)
+    let valid_jwks = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"use\":\"sig\",\"kid\":\"ed1\",\"x\":\"${x_b64}\"}]}"
+    let oct_attack_jwks = r#"{"keys":[{"kty":"oct","alg":"HS256","use":"sig","kid":"sym-attack","k":"c2VjcmV0"}]}"#
+
+    {
+        let check_cache = zdb_core.security.jwt.JwksCache.new()
+        let oct_res: Result<u64, zdb_core.security.jwt.JwtError> = try {
+            .Ok(check_cache.load_from_jwks_json(oct_attack_jwks, now_sec * 1_000_000_000i64, .Some(60_000_000_000i64))?)
+        } catch { e => .Err(e) }
+        assert oct_res is .Err(.InvalidKeyMaterial)
+        assert check_cache.keys.len() == 0u64
+    }
+
+    let jwks_seeds: [str; 8] = [
+        valid_jwks,
+        oct_attack_jwks,
+        r#"{"keys":[{"kty":"OKP","crv":"Ed25519","alg":"none","kid":"bad","x":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}"#,
+        r#"{"keys":[{"kty":"EC","crv":"P-256","alg":"ES256","use":"sig","kid":"ec1","x":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","y":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"}]}"#,
+        r#"{"keys":[{"kty":"RSA","alg":"RS256","kid":"weak-rsa","n":"AQAB","e":"AQAB"}]}"#,
+        r#"{"keys":[1,null,{},{"kid":""},{"kid":"x","kty":"EC","crv":"P-256","x":"!!!","y":"???"}]}"#,
+        r#"{"keys":[]}"#,
+        "",
+    ]
+
+    let fuzz_buf2: Vec<u8> = Vec.new()
+    let iter2: u64 = 0u64
+    while iter2 < 700u64 {
+        let sv = std.bytes.of_str(jwks_seeds[iter2 % 8u64])
+        if iter2 < 8u64 {
+            fuzz_buf2.clear()
+            fuzz_buf2.push_bytes(sv)
+        } else {
+            mutate_into(mut rng, sv, mut fuzz_buf2)
+        }
+        let jstr = std.text.from_utf8_lossy(fuzz_buf2.view_of())
+        let cache = zdb_core.security.jwt.JwksCache.new()
+        if try { cache.load_from_jwks_json(jstr, now_sec * 1_000_000_000i64, .Some(60_000_000_000i64))? } is .Ok(_) {
+            for entry in cache.keys.values_view() {
+                assert !(entry.material is .HS256(_))
+            }
+        }
+        iter2 = iter2 + 1u64
+    }
+}
+
+// ============================================================================
+// Test 4: fuzz.rls (1600+ adversarial inputs)
+// ============================================================================
+
+test "fuzz.rls: RLS lexer, parser, compiler, constraint extractor, and evaluator handle 1600+ adversarial inputs" {
+    let rng = FuzzRng.new(0x524C_535F_9988_7766u64)
+
+    let deep_b = std.bytes.Bytes.new()
+    let dp: u64 = 0u64
+    while dp < 80u64 { deep_b.push_byte('('); dp = dp + 1u64 }
+    deep_b.push_str("auth.authenticated")
+    let dp2: u64 = 0u64
+    while dp2 < 80u64 { deep_b.push_byte(')'); dp2 = dp2 + 1u64 }
+
+    let wide_b = std.bytes.Bytes.new()
+    let wi: u64 = 0u64
+    while wi < 300u64 {
+        if wi > 0u64 { wide_b.push_str(" && ") }
+        wide_b.push_str("true")
+        wi = wi + 1u64
+    }
+
+    let huge_b = std.bytes.Bytes.new()
+    huge_b.push_str("record.")
+    let hi: u64 = 0u64
+    while hi < 512u64 { huge_b.push_byte('a'); hi = hi + 1u64 }
+    huge_b.push_str(" == 'ok'")
+
+    let rls_seeds: [str; 11] = [
+        r#"isMember($orgId) && (record.owner == auth.uid || record.visibility == 'public')"#,
+        r#"isMember($orgId, ['admin', 'editor']) && !(new_record.role in ['superadmin', 'root'])"#,
+        r#"auth.authenticated && auth.claims.tenant == $orgId && record.score >= 10 && record.ratio < 3.14"#,
+        r#"record.meta.nested.flag != null && !false && ($postId == record.id || true)"#,
+        "record.tags in ['a', 'b', 'c'] && // inline comment\n new_record.owner == auth.uid",
+        std.text.from_utf8_lossy(deep_b.view_of()),
+        std.text.from_utf8_lossy(wide_b.view_of()),
+        std.text.from_utf8_lossy(huge_b.view_of()),
+        "'unterminated string with \\' escape\\",
+        "record.a === 'bad' & | ! $ 123.45.67 [] () ,",
+        "",
+    ]
+
+    let sample_claims = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "role", value: .String("editor") },
+        zdb_core.model.value.Field { key: "tenant", value: .String("acme") },
+    ])?
+    let sample_auth = zdb_core.security.jwt.AuthContext {
+        uid: "alice",
+        claims: move sample_claims,
+        security_version: 1u64,
+        authenticated: true,
+    }
+    let sample_rec = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "id", value: .String("p1") },
+        zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+        zdb_core.model.value.Field { key: "ratio", value: .Float64(1.5) },
+        zdb_core.model.value.Field { key: "score", value: .Int64(42i64) },
+        zdb_core.model.value.Field { key: "visibility", value: .String("public") },
+    ])?
+    let path_vars: [zdb_core.security.rls_compiler.PathVar; 2] = [
+        zdb_core.security.rls_compiler.PathVar { name: "orgId", value: "acme" },
+        zdb_core.security.rls_compiler.PathVar { name: "postId", value: "p1" },
+    ]
+
+    let fuzz_buf: Vec<u8> = Vec.new()
+    let iter: u64 = 0u64
+    while iter < 1600u64 {
+        let sv = std.bytes.of_str(rls_seeds[iter % 11u64])
+        if iter < 11u64 {
+            fuzz_buf.clear()
+            fuzz_buf.push_bytes(sv)
+        } else {
+            mutate_into(mut rng, sv, mut fuzz_buf)
+        }
+        let src = std.text.from_utf8_lossy(fuzz_buf.view_of())
+
+        if iter < 11u64 {
+            let _ = try { zdb_core.security.rls_parser.parse_rule(src)? }
+        }
+
+        if try { zdb_core.security.rls_compiler.CompiledRule.compile(src)? } is .Ok(rule) {
+            let _ = rule.evaluate(sample_auth, path_vars, .Some(sample_rec.clone()), .Some(sample_rec.clone()), .None)
+            let _ = rule.extract_list_constraints(sample_auth, path_vars, .None)
+            let _ = zdb_server.json_codec.format_rls_expr(rule.parsed)
+        }
+
+        iter = iter + 1u64
+    }
+}

@@ -1,0 +1,191 @@
+namespace zdb_core.query.projection
+
+pub struct UniqueProjectionFields {
+    pub items: Vec<str>,
+}
+
+pub fn dedup_sort_projection_fields(fields: [str]) -> UniqueProjectionFields {
+    let out: Vec<str> = Vec.with_capacity(fields.len())
+    for f in fields {
+        let found = for existing in out.view_of() {
+            if existing == f {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            out.push(f.clone())
+        }
+    }
+    let i: u64 = 1u64
+    while i < out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && std.bytes.cmp(out[j - 1u64], key) is .Greater {
+            out[j] = out[j - 1u64].clone()
+            j = j - 1u64
+        }
+        out[j] = move key
+        i = i + 1u64
+    }
+    UniqueProjectionFields { items: move out }
+}
+
+priv struct SubtreeSpec {
+    prefix: str,
+    full: bool,
+    children: Vec<str>,
+}
+
+priv fn slice_to_str(bytes: [u8], start: u64, end: u64) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(end - start)
+    if end > start {
+        buf.push_bytes(bytes[start..end])
+    }
+    std.text.from_utf8(buf) ?? ""
+}
+
+priv fn split_dot_once(s: str) -> (str, Option<str>) {
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 46u8 {
+            let head = slice_to_str(bytes, 0u64, i)
+            let tail = slice_to_str(bytes, i + 1u64, bytes.len())
+            return (move head, .Some(move tail))
+        }
+        i = i + 1u64
+    }
+    (s.clone(), .None)
+}
+
+priv fn project_sorted_fields(
+    val: zdb_core.model.value.Value,
+    sorted_fields: [str],
+) -> zdb_core.model.value.Value fails { zdb_core.model.value.ValueError } {
+    if !(val is .Object(_)) {
+        return val.clone()
+    }
+    let groups: Vec<SubtreeSpec> = Vec.new()
+    for path in sorted_fields {
+        if path.len() == 0u64 {
+            continue
+        }
+        let (head, tail_opt) = split_dot_once(path)
+        let gi_opt: Option<u64> = .None
+        let idx: u64 = 0u64
+        while idx < groups.len() {
+            if groups[idx].prefix == head {
+                gi_opt = .Some(idx)
+                break
+            }
+            idx = idx + 1u64
+        }
+        match gi_opt {
+            .Some(gi) => {
+                match tail_opt {
+                    .None => groups[gi].full = true,
+                    .Some(t) => {
+                        if !groups[gi].full {
+                            groups[gi].children.push(move t)
+                        }
+                    }
+                }
+            }
+            .None => {
+                let ch: Vec<str> = Vec.new()
+                let is_full = match tail_opt {
+                    .None => true,
+                    .Some(t) => {
+                        ch.push(move t)
+                        false
+                    }
+                }
+                groups.push(SubtreeSpec {
+                    prefix: move head,
+                    full: is_full,
+                    children: move ch,
+                })
+            }
+        }
+    }
+
+    let out_fields: Vec<zdb_core.model.value.Field> = Vec.with_capacity(groups.len())
+    for grp in groups {
+        let raw_val = zdb_core.model.value.Value.get_field(val, grp.prefix)
+        if raw_val is .Absent {
+            continue
+        }
+        let projected_child = if grp.full || grp.children.len() == 0u64 {
+            raw_val
+        } else {
+            match raw_val {
+                .Object(_) => project_sorted_fields(raw_val, grp.children.view_of())?,
+                _ => continue,
+            }
+        }
+        if projected_child is .Object(sub_f) {
+            if sub_f.len() == 0u64 && !grp.full {
+                continue
+            }
+        }
+        out_fields.push(zdb_core.model.value.Field {
+            key: grp.prefix.clone(),
+            value: move projected_child,
+        })
+    }
+    zdb_core.model.value.build_canonical_object(out_fields.view_of())?
+}
+
+pub fn project_payload(
+    val: zdb_core.model.value.Value,
+    projection: [str],
+) -> zdb_core.model.value.Value fails { zdb_core.model.value.ValueError } {
+    if projection.len() == 0u64 {
+        return val.clone()
+    }
+    let unique = dedup_sort_projection_fields(projection)
+    project_sorted_fields(val, unique.items.view_of())?
+}
+
+test "projection_top_level_and_nested" {
+    let profile = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "age", value: .Int64(30) },
+        zdb_core.model.value.Field { key: "email", value: .String("a@b.c") },
+        zdb_core.model.value.Field { key: "name", value: .String("Alice") },
+    ])?
+    let doc = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "profile", value: move profile },
+        zdb_core.model.value.Field { key: "role", value: .String("admin") },
+        zdb_core.model.value.Field { key: "secret", value: .String("hidden") },
+    ])?
+
+    let proj = project_payload(doc, ["profile.name", "role", "profile.age", "role"])?
+    assert proj.get_field("role") == .String("admin")
+    assert proj.get_field("secret") is .Absent
+    let p_sub = proj.get_field("profile")
+    assert p_sub.get_field("name") == .String("Alice")
+    assert p_sub.get_field("age") == .Int64(30)
+    assert p_sub.get_field("email") is .Absent
+
+    let full = project_payload(doc, [])?
+    assert full.get_field("secret") == .String("hidden")
+}
+
+test "projection_parent_overrides_nested_child" {
+    let meta = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "a", value: .Int64(1) },
+        zdb_core.model.value.Field { key: "b", value: .Int64(2) },
+    ])?
+    let doc = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "meta", value: move meta },
+        zdb_core.model.value.Field { key: "other", value: .Boolean(true) },
+    ])?
+
+    let proj = project_payload(doc, ["meta.a", "meta"])?
+    let m = proj.get_field("meta")
+    assert m.get_field("a") == .Int64(1)
+    assert m.get_field("b") == .Int64(2)
+    assert proj.get_field("other") is .Absent
+}

@@ -1,0 +1,1612 @@
+namespace zdb_core.partition.index_manager
+
+pub const index_def_prefix: str = "idx_def:"
+pub const index_state_prefix: str = "idx_state:"
+pub const index_def_format_v1: u8 = 1u8
+pub const index_def_format_v2: u8 = 2u8
+pub const index_def_format_v3: u8 = 3u8
+pub const max_composite_fields: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub enum IndexManagerError {
+    InvalidIndexDef,
+    DuplicateIndexId,
+    DuplicateIndexName,
+    CorruptIndexDef,
+    CorruptIndexKey,
+    StorageFailure,
+    TooManyArrayElements,
+    CodecError,
+}
+
+priv struct IndexManagerState {
+    defs: Vec<zdb_core.model.schema.IndexDef>,
+    total_writes: u64,
+    total_entries_put: u64,
+    total_entries_deleted: u64,
+}
+
+pub linear struct IndexManager {
+    inner: std.sync.Shared<std.sync.Mutex<IndexManagerState>>,
+}
+
+pub fn clone_index_def(d: zdb_core.model.schema.IndexDef) -> zdb_core.model.schema.IndexDef {
+    let fields: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(d.fields.len())
+    for f in d.fields.view_of() {
+        fields.push(zdb_core.model.schema.IndexField {
+            name: f.name.clone(),
+            direction: f.direction,
+        })
+    }
+    zdb_core.model.schema.IndexDef {
+        id: d.id,
+        name: d.name.clone(),
+        collection_pattern: d.collection_pattern.clone(),
+        kind: d.kind,
+        fields: move fields,
+        state: d.state,
+        max_array_index_elements: d.max_array_index_elements,
+        vector_dims: d.vector_dims,
+        vector_metric: d.vector_metric,
+        vector_m: d.vector_m,
+        vector_ef_construction: d.vector_ef_construction,
+        geo_curve: d.geo_curve,
+        geo_min_level: d.geo_min_level,
+        geo_max_level: d.geo_max_level,
+        collection_group: d.collection_group,
+    }
+}
+
+pub fn IndexManager.new() -> IndexManager {
+    IndexManager {
+        inner: std.sync.Shared.new_mutex(IndexManagerState {
+            defs: Vec.new(),
+            total_writes: 0u64,
+            total_entries_put: 0u64,
+            total_entries_deleted: 0u64,
+        }),
+    }
+}
+
+pub fn IndexManager.avg_entries_per_write(im: IndexManager) -> f64 {
+    std.sync.Shared.with_mutex(im.inner) { st =>
+        if st.total_writes == 0u64 {
+            return 0.0
+        }
+        let total_ops = st.total_entries_put + st.total_entries_deleted
+        total_ops.to_f64() / st.total_writes.to_f64()
+    }
+}
+
+pub fn IndexManager.share(im: IndexManager) -> IndexManager {
+    IndexManager {
+        inner: std.sync.Shared.share(im.inner),
+    }
+}
+
+pub fn IndexManager.close(move im: IndexManager) {
+    let IndexManager { inner } = move im
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn get_field_by_name(
+    val: zdb_core.model.value.Value,
+    field_path: str,
+) -> zdb_core.model.value.Value {
+    zdb_core.model.schema.get_field_by_path(val, field_path)
+}
+
+pub fn IndexManager.validate_def(
+    def: zdb_core.model.schema.IndexDef,
+) fails { IndexManagerError } {
+    if def.id == 0u32 || def.name.len() == 0u64 || def.collection_pattern.len() == 0u64 {
+        fail IndexManagerError.InvalidIndexDef
+    }
+    if def.collection_group {
+        if def.kind == .Vector || def.kind == .Fulltext {
+            fail IndexManagerError.InvalidIndexDef
+        }
+        match zdb_core.model.path.BoundaryRegistry.extract_collection_group_id(def.collection_pattern) {
+            .None => fail IndexManagerError.InvalidIndexDef,
+            .Some(_) => {},
+        }
+    } else {
+        if def.collection_pattern.byte(0u64) != '/' || def.collection_pattern.starts_with("**/") {
+            fail IndexManagerError.InvalidIndexDef
+        }
+    }
+    let flen = def.fields.len()
+    if def.kind != .Fulltext && !(def.kind == .Scalar && def.collection_group) && flen == 0u64 {
+        fail IndexManagerError.InvalidIndexDef
+    }
+    for f in def.fields.view_of() {
+        if f.name.len() == 0u64 {
+            fail IndexManagerError.InvalidIndexDef
+        }
+    }
+    match def.kind {
+        .Scalar => {
+            if flen > max_composite_fields {
+                fail IndexManagerError.InvalidIndexDef
+            }
+        }
+        .Composite => {
+            if flen == 0u64 || flen > max_composite_fields {
+                fail IndexManagerError.InvalidIndexDef
+            }
+        }
+        .ArrayContains => {
+            if flen != 1u64 {
+                fail IndexManagerError.InvalidIndexDef
+            }
+        }
+        .Fulltext => {
+            if flen > max_composite_fields {
+                fail IndexManagerError.InvalidIndexDef
+            }
+        }
+        .Vector => {
+            if flen != 1u64 {
+                fail IndexManagerError.InvalidIndexDef
+            }
+            if def.vector_dims == 0u32 || def.vector_dims.to_u64() > zdb_core.model.schema.max_vector_dimensions {
+                fail IndexManagerError.InvalidIndexDef
+            }
+            if def.vector_m < zdb_core.model.schema.min_vector_m || def.vector_m > zdb_core.model.schema.max_vector_m {
+                fail IndexManagerError.InvalidIndexDef
+            }
+            if def.vector_ef_construction < zdb_core.model.schema.min_vector_ef_construction ||
+               def.vector_ef_construction > zdb_core.model.schema.max_vector_ef_construction {
+                fail IndexManagerError.InvalidIndexDef
+            }
+        }
+        .Geo => {
+            if flen == 0u64 || flen > max_composite_fields {
+                fail IndexManagerError.InvalidIndexDef
+            }
+            if def.geo_min_level > def.geo_max_level {
+                fail IndexManagerError.InvalidIndexDef
+            }
+        }
+    }
+}
+
+pub fn IndexManager.add_index(
+    im: IndexManager,
+    def: zdb_core.model.schema.IndexDef,
+) fails { IndexManagerError } {
+    IndexManager.validate_def(def)?
+    std.sync.Shared.with_mutex(im.inner) { mut st =>
+        for existing in st.defs.view_of() {
+            if existing.id == def.id {
+                fail IndexManagerError.DuplicateIndexId
+            }
+            if existing.name == def.name {
+                fail IndexManagerError.DuplicateIndexName
+            }
+        }
+        st.defs.push(clone_index_def(def))
+    }
+}
+
+pub fn IndexManager.upsert_index(
+    im: IndexManager,
+    def: zdb_core.model.schema.IndexDef,
+) fails { IndexManagerError } {
+    IndexManager.validate_def(def)?
+    std.sync.Shared.with_mutex(im.inner) { mut st =>
+        let i: u64 = 0u64
+        while i < st.defs.len() {
+            if st.defs[i].id == def.id {
+                st.defs[i] = clone_index_def(def)
+                return
+            }
+            i = i + 1u64
+        }
+        for existing in st.defs.view_of() {
+            if existing.name == def.name {
+                fail IndexManagerError.DuplicateIndexName
+            }
+        }
+        st.defs.push(clone_index_def(def))
+    }
+}
+
+pub fn IndexManager.sync_from_schema_registry(
+    im: IndexManager,
+    reg: zdb_core.model.schema.SchemaRegistry,
+) fails { IndexManagerError } {
+    for d in reg.indexes.view_of() {
+        IndexManager.validate_def(d)?
+    }
+    std.sync.Shared.with_mutex(im.inner) { mut st =>
+        for d in reg.indexes.view_of() {
+            let found = false
+            let i: u64 = 0u64
+            while i < st.defs.len() {
+                if st.defs[i].id == d.id {
+                    found = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !found {
+                st.defs.push(clone_index_def(d))
+            }
+        }
+    }
+}
+
+pub fn IndexManager.set_index_state(
+    im: IndexManager,
+    index_id: u32,
+    state: zdb_core.model.schema.IndexState,
+) -> bool {
+    std.sync.Shared.with_mutex(im.inner) { mut st =>
+        let i: u64 = 0u64
+        while i < st.defs.len() {
+            if st.defs[i].id == index_id {
+                st.defs[i].state = state
+                return true
+            }
+            i = i + 1u64
+        }
+        false
+    }
+}
+
+pub fn IndexManager.remove_index(im: IndexManager, index_id: u32) -> bool {
+    std.sync.Shared.with_mutex(im.inner) { mut st =>
+        let i: u64 = 0u64
+        while i < st.defs.len() {
+            if st.defs[i].id == index_id {
+                let k = i
+                while k + 1u64 < st.defs.len() {
+                    st.defs[k] = clone_index_def(st.defs[k + 1u64])
+                    k = k + 1u64
+                }
+                st.defs.truncate(st.defs.len() - 1u64)
+                return true
+            }
+            i = i + 1u64
+        }
+        false
+    }
+}
+
+pub fn IndexManager.get_index(
+    im: IndexManager,
+    index_id: u32,
+) -> Option<zdb_core.model.schema.IndexDef> {
+    std.sync.Shared.with_mutex(im.inner) { mut st =>
+        for d in st.defs.view_of() {
+            if d.id == index_id {
+                return .Some(clone_index_def(d))
+            }
+        }
+        .None
+    }
+}
+
+pub fn IndexManager.next_auto_index_id(im: IndexManager) -> u32 {
+    std.sync.Shared.with_mutex(im.inner) { mut st =>
+        let max_id: u32 = 0u32
+        for d in st.defs.view_of() {
+            if d.id > max_id {
+                max_id = d.id
+            }
+        }
+        if max_id == std.u32.MAX { std.u32.MAX } else { max_id + 1u32 }
+    }
+}
+
+pub fn IndexManager.matches_path(
+    def: zdb_core.model.schema.IndexDef,
+    path: zdb_core.model.path.Path,
+) -> bool {
+    if def.collection_group {
+        zdb_core.model.path.BoundaryRegistry.match_collection_group_pattern(
+            def.collection_pattern,
+            path,
+        )
+    } else {
+        zdb_core.model.path.BoundaryRegistry.match_collection_or_record_pattern(
+            def.collection_pattern,
+            path,
+        )
+    }
+}
+
+pub fn IndexManager.find_matching_indexes(
+    im: IndexManager,
+    path: zdb_core.model.path.Path,
+) -> Vec<zdb_core.model.schema.IndexDef> {
+    std.sync.Shared.with_mutex(im.inner) { mut st =>
+        let out: Vec<zdb_core.model.schema.IndexDef> = Vec.new()
+        for d in st.defs.view_of() {
+            if IndexManager.matches_path(d, path) {
+                out.push(clone_index_def(d))
+            }
+        }
+        out
+    }
+}
+
+pub fn IndexManager.find_index_by_name(
+    im: IndexManager,
+    name: str,
+) -> Option<zdb_core.model.schema.IndexDef> {
+    std.sync.Shared.with_mutex(im.inner) { mut st =>
+        for d in st.defs.view_of() {
+            if d.name == name {
+                return .Some(clone_index_def(d))
+            }
+        }
+        .None
+    }
+}
+
+pub fn IndexManager.list_indexes(im: IndexManager) -> Vec<zdb_core.model.schema.IndexDef> {
+    std.sync.Shared.with_mutex(im.inner) { mut st =>
+        let out: Vec<zdb_core.model.schema.IndexDef> = Vec.with_capacity(st.defs.len())
+        for d in st.defs.view_of() {
+            out.push(clone_index_def(d))
+        }
+        out
+    }
+}
+
+// --- Persistence Encoding / Decoding (v1, v2, v3) ---
+
+priv fn index_def_meta_key(partition_id: str, index_id: u32) -> Vec<u8> {
+    let mk = "$index_def_prefix$index_id"
+    zdb_core.codec.storage_codec.encode_meta_key(partition_id, mk)
+}
+
+priv fn index_state_meta_key(partition_id: str, index_id: u32) -> Vec<u8> {
+    let mk = "$index_state_prefix$index_id"
+    zdb_core.codec.storage_codec.encode_meta_key(partition_id, mk)
+}
+
+priv fn meta_prefix_range(partition_id: str, prefix: str) -> zdb_core.codec.storage_codec.KeyRange {
+    let start: Vec<u8> = Vec.new()
+    start.push(zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8())
+    zdb_core.codec.storage_codec.encode_bytes(mut start, partition_id)
+    // Prefix inside encoded meta_key bytes: `encode_bytes` emits literal bytes before 0x0000 terminator,
+    // except 0x00 bytes are escaped as 0x00 0xFF. Ascii prefixes have no NUL bytes.
+    zdb_core.codec.storage_codec.encode_bytes_no_term(mut start, prefix)
+
+    let end: Vec<u8> = Vec.with_capacity(start.len() + 1u64)
+    for b in start.view_of() {
+        end.push(b)
+    }
+    end.push(0xFFu8)
+    zdb_core.codec.storage_codec.KeyRange { start: move start, end: move end }
+}
+
+priv fn read_u8_checked(data: [u8], mut off: u64) -> u8 fails { IndexManagerError } {
+    if off >= data.len {
+        fail IndexManagerError.CorruptIndexDef
+    }
+    let b = data[off]
+    off = off + 1u64
+    b
+}
+
+priv fn read_u16_checked(data: [u8], mut off: u64) -> u16 fails { IndexManagerError } {
+    try {
+        zdb_core.codec.storage_codec.read_u16_be(data, mut off)?
+    } catch {
+        _ => fail IndexManagerError.CorruptIndexDef
+    }
+}
+
+priv fn read_u32_checked(data: [u8], mut off: u64) -> u32 fails { IndexManagerError } {
+    try {
+        zdb_core.codec.storage_codec.read_u32_be(data, mut off)?
+    } catch {
+        _ => fail IndexManagerError.CorruptIndexDef
+    }
+}
+
+priv fn read_u64_checked(data: [u8], mut off: u64) -> u64 fails { IndexManagerError } {
+    try {
+        zdb_core.codec.storage_codec.read_u64_be(data, mut off)?
+    } catch {
+        _ => fail IndexManagerError.CorruptIndexDef
+    }
+}
+
+priv fn read_len_str_checked(data: [u8], mut off: u64) -> str fails { IndexManagerError } {
+    let n = read_u32_checked(data, mut off)?.to_u64()
+    if off + n > data.len {
+        fail IndexManagerError.CorruptIndexDef
+    }
+    let slice = data[off..(off + n)]
+    off = off + n
+    let owned: Vec<u8> = Vec.with_capacity(n)
+    for b in slice {
+        owned.push(b)
+    }
+    try {
+        std.text.from_utf8(owned)?
+    } catch {
+        _ => fail IndexManagerError.CorruptIndexDef
+    }
+}
+
+priv fn push_len_str(mut buf: Vec<u8>, s: str) {
+    zdb_core.codec.storage_codec.encode_u32_be(mut buf, s.len().to_u32())
+    let i: u64 = 0u64
+    while i < s.len() {
+        buf.push(s.byte(i))
+        i = i + 1u64
+    }
+}
+
+pub fn IndexManager.encode_index_def(def: zdb_core.model.schema.IndexDef) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(64u64)
+    buf.push(index_def_format_v3)
+    zdb_core.codec.storage_codec.encode_u32_be(mut buf, def.id)
+    push_len_str(mut buf, def.name)
+    push_len_str(mut buf, def.collection_pattern)
+    buf.push(def.kind.to_u8())
+    buf.push(def.state.to_u8())
+    zdb_core.codec.storage_codec.encode_u16_be(mut buf, def.fields.len().to_u16())
+    for f in def.fields.view_of() {
+        push_len_str(mut buf, f.name)
+        buf.push(f.direction.to_u8())
+    }
+    // v2 fields
+    zdb_core.codec.storage_codec.encode_u64_be(mut buf, def.max_array_index_elements)
+    zdb_core.codec.storage_codec.encode_u32_be(mut buf, def.vector_dims)
+    buf.push(def.vector_metric.to_u8())
+    zdb_core.codec.storage_codec.encode_u16_be(mut buf, def.vector_m)
+    zdb_core.codec.storage_codec.encode_u16_be(mut buf, def.vector_ef_construction)
+    buf.push(def.geo_curve.to_u8())
+    buf.push(def.geo_min_level)
+    buf.push(def.geo_max_level)
+    // v3 field
+    buf.push(if def.collection_group { 1u8 } else { 0u8 })
+    buf
+}
+
+pub fn IndexManager.decode_index_def(data: [u8]) -> zdb_core.model.schema.IndexDef fails { IndexManagerError } {
+    let off: u64 = 0u64
+    let ver = read_u8_checked(data, mut off)?
+    if ver != index_def_format_v1 && ver != index_def_format_v2 && ver != index_def_format_v3 {
+        fail IndexManagerError.CorruptIndexDef
+    }
+    let id = read_u32_checked(data, mut off)?
+    let name = read_len_str_checked(data, mut off)?
+    let collection_pattern = read_len_str_checked(data, mut off)?
+    let kind_b = read_u8_checked(data, mut off)?
+    let kind = match zdb_core.model.schema.IndexKind.from_u8(kind_b) {
+        .Some(k) => k,
+        .None => fail IndexManagerError.CorruptIndexDef,
+    }
+    let state_b = read_u8_checked(data, mut off)?
+    let state = match zdb_core.model.schema.IndexState.from_u8(state_b) {
+        .Some(s) => s,
+        .None => fail IndexManagerError.CorruptIndexDef,
+    }
+    let fcount = read_u16_checked(data, mut off)?.to_u64()
+    if fcount > max_composite_fields {
+        fail IndexManagerError.CorruptIndexDef
+    }
+    let fields: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(fcount)
+    let fi: u64 = 0u64
+    while fi < fcount {
+        let fname = read_len_str_checked(data, mut off)?
+        let dir_b = read_u8_checked(data, mut off)?
+        let dir = match zdb_core.model.schema.SortDirection.from_u8(dir_b) {
+            .Some(d) => d,
+            .None => fail IndexManagerError.CorruptIndexDef,
+        }
+        fields.push(zdb_core.model.schema.IndexField {
+            name: move fname,
+            direction: dir,
+        })
+        fi = fi + 1u64
+    }
+
+    let max_arr = zdb_core.model.schema.default_max_array_index_elements
+    let v_dims: u32 = 0u32
+    let v_metric = zdb_core.model.schema.VectorMetric.Cosine
+    let v_m = zdb_core.model.schema.default_vector_m
+    let v_ef = zdb_core.model.schema.default_vector_ef_construction
+    let g_curve = zdb_core.model.schema.GeoCurve.Hilbert64
+    let g_min = zdb_core.model.schema.default_geo_min_level
+    let g_max = zdb_core.model.schema.default_geo_max_level
+    let coll_group = false
+
+    if ver >= index_def_format_v2 {
+        max_arr = read_u64_checked(data, mut off)?
+        v_dims = read_u32_checked(data, mut off)?
+        let vm_b = read_u8_checked(data, mut off)?
+        v_metric = match zdb_core.model.schema.VectorMetric.from_u8(vm_b) {
+            .Some(m) => m,
+            .None => fail IndexManagerError.CorruptIndexDef,
+        }
+        v_m = read_u16_checked(data, mut off)?
+        v_ef = read_u16_checked(data, mut off)?
+        let gc_b = read_u8_checked(data, mut off)?
+        g_curve = match zdb_core.model.schema.GeoCurve.from_u8(gc_b) {
+            .Some(c) => c,
+            .None => fail IndexManagerError.CorruptIndexDef,
+        }
+        g_min = read_u8_checked(data, mut off)?
+        g_max = read_u8_checked(data, mut off)?
+    }
+    if ver >= index_def_format_v3 {
+        let cg_b = read_u8_checked(data, mut off)?
+        if cg_b > 1u8 {
+            fail IndexManagerError.CorruptIndexDef
+        }
+        coll_group = cg_b == 1u8
+    }
+
+    if off != data.len {
+        fail IndexManagerError.CorruptIndexDef
+    }
+
+    let def = zdb_core.model.schema.IndexDef {
+        id: id,
+        name: move name,
+        collection_pattern: move collection_pattern,
+        kind: kind,
+        fields: move fields,
+        state: state,
+        max_array_index_elements: max_arr,
+        vector_dims: v_dims,
+        vector_metric: v_metric,
+        vector_m: v_m,
+        vector_ef_construction: v_ef,
+        geo_curve: g_curve,
+        geo_min_level: g_min,
+        geo_max_level: g_max,
+        collection_group: coll_group,
+    }
+    IndexManager.validate_def(def)?
+    def
+}
+
+pub fn IndexManager.stage_index_def(
+    mut batch: zdb_core.storage.wal.WriteBatch,
+    partition_id: str,
+    def: zdb_core.model.schema.IndexDef,
+) fails { IndexManagerError } {
+    IndexManager.validate_def(def)?
+    let key = index_def_meta_key(partition_id, def.id)
+    let val = IndexManager.encode_index_def(def)
+    batch.put(key.view_of(), val.view_of())
+}
+
+pub fn IndexManager.stage_delete_index_def(
+    mut batch: zdb_core.storage.wal.WriteBatch,
+    partition_id: str,
+    index_id: u32,
+) {
+    let dk = index_def_meta_key(partition_id, index_id)
+    let sk = index_state_meta_key(partition_id, index_id)
+    batch.delete(dk.view_of())
+    batch.delete(sk.view_of())
+}
+
+pub fn IndexManager.persist_index_def(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    def: zdb_core.model.schema.IndexDef,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { IndexManagerError } {
+    let batch = zdb_core.storage.wal.WriteBatch.new()
+    IndexManager.stage_index_def(mut batch, partition_id, def)?
+    try {
+        let _ = lsm.apply_write_batch(batch, true)?
+    } catch {
+        _ => fail IndexManagerError.StorageFailure
+    }
+}
+
+pub fn IndexManager.delete_persisted_index_def(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    index_id: u32,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { IndexManagerError } {
+    let batch = zdb_core.storage.wal.WriteBatch.new()
+    IndexManager.stage_delete_index_def(mut batch, partition_id, index_id)
+    try {
+        let _ = lsm.apply_write_batch(batch, true)?
+    } catch {
+        _ => fail IndexManagerError.StorageFailure
+    }
+}
+
+pub fn IndexManager.load_persisted_indexes(
+    im: IndexManager,
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    snapshot_seq: Option<u64>,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { IndexManagerError } {
+    let range = meta_prefix_range(partition_id, index_def_prefix)
+    let iter = try {
+        lsm.iterator(range.start.view_of(), range.end.view_of(), snapshot_seq)?
+    } catch {
+        _ => fail IndexManagerError.StorageFailure
+    }
+    let loaded: Vec<zdb_core.model.schema.IndexDef> = Vec.new()
+    while true {
+        let opt_entry = try {
+            iter.next()?
+        } catch {
+            _ => {
+                iter.close()
+                fail IndexManagerError.StorageFailure
+            }
+        }
+        match move opt_entry {
+            .None => break,
+            .Some(entry) => {
+                let def = try {
+                    IndexManager.decode_index_def(entry.value.view_of())?
+                } catch {
+                    e => {
+                        iter.close()
+                        fail e
+                    }
+                }
+                loaded.push(move def)
+            }
+        }
+    }
+    iter.close()
+
+    let count = loaded.len()
+    for d in move loaded {
+        IndexManager.upsert_index(im, d)?
+    }
+    IndexManager.load_index_states(im, lsm, partition_id, snapshot_seq)?
+    count
+}
+
+pub fn IndexManager.persist_index_state(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    index_id: u32,
+    state: zdb_core.model.schema.IndexState,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { IndexManagerError } {
+    let key = index_state_meta_key(partition_id, index_id)
+    let val = [state.to_u8()]
+    let batch = zdb_core.storage.wal.WriteBatch.new()
+    batch.put(key.view_of(), val)
+    try {
+        let _ = lsm.apply_write_batch(batch, true)?
+    } catch {
+        _ => fail IndexManagerError.StorageFailure
+    }
+}
+
+pub fn IndexManager.load_index_states(
+    im: IndexManager,
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    snapshot_seq: Option<u64>,
+) needs { zdb_core.io.storage_io.StorageIo } fails { IndexManagerError } {
+    let range = meta_prefix_range(partition_id, index_state_prefix)
+    let iter = try {
+        lsm.iterator(range.start.view_of(), range.end.view_of(), snapshot_seq)?
+    } catch {
+        _ => fail IndexManagerError.StorageFailure
+    }
+    while true {
+        let opt_entry = try {
+            iter.next()?
+        } catch {
+            _ => {
+                iter.close()
+                fail IndexManagerError.StorageFailure
+            }
+        }
+        match move opt_entry {
+            .None => break,
+            .Some(entry) => {
+                if entry.value.len() != 1u64 {
+                    iter.close()
+                    fail IndexManagerError.CorruptIndexDef
+                }
+                let st = match zdb_core.model.schema.IndexState.from_u8(entry.value[0u64]) {
+                    .Some(s) => s,
+                    .None => {
+                        iter.close()
+                        fail IndexManagerError.CorruptIndexDef
+                    }
+                }
+                // Parse index_id suffix after `idx_state:` inside encoded meta key
+                let off: u64 = 1u64
+                let _pid = try {
+                    zdb_core.codec.storage_codec.decode_bytes(entry.key.view_of(), mut off)?
+                } catch {
+                    _ => {
+                        iter.close()
+                        fail IndexManagerError.CorruptIndexDef
+                    }
+                }
+                let mk_bytes = try {
+                    zdb_core.codec.storage_codec.decode_bytes(entry.key.view_of(), mut off)?
+                } catch {
+                    _ => {
+                        iter.close()
+                        fail IndexManagerError.CorruptIndexDef
+                    }
+                }
+                let mk_str = try {
+                    std.text.from_utf8(mk_bytes)?
+                } catch {
+                    _ => {
+                        iter.close()
+                        fail IndexManagerError.CorruptIndexDef
+                    }
+                }
+                if mk_str.len() <= index_state_prefix.len() {
+                    iter.close()
+                    fail IndexManagerError.CorruptIndexDef
+                }
+                let id_part = mk_str[index_state_prefix.len()..mk_str.len()]
+                let parsed_id = try {
+                    std.num.parse_u32(id_part)?
+                } catch {
+                    _ => {
+                        iter.close()
+                        fail IndexManagerError.CorruptIndexDef
+                    }
+                }
+                let _ = IndexManager.set_index_state(im, parsed_id, st)
+            }
+        }
+    }
+    iter.close()
+}
+
+// --- Index Key Generation & Maintenance ---
+
+pub fn IndexManager.index_entries_per_write(
+    def: zdb_core.model.schema.IndexDef,
+    val: zdb_core.model.value.Value,
+) -> u64 fails { IndexManagerError } {
+    if val is .Absent {
+        return 0u64
+    }
+    match def.kind {
+        .Fulltext | .Vector => 0u64,
+        .Scalar | .Composite => {
+            for f in def.fields.view_of() {
+                if get_field_by_name(val, f.name) is .Absent {
+                    return 0u64
+                }
+            }
+            1u64
+        }
+        .Geo => {
+            let n = def.fields.len()
+            if n == 0u64 { return 0u64 }
+            let i: u64 = 0u64
+            while i + 1u64 < n {
+                if get_field_by_name(val, def.fields[i].name) is .Absent {
+                    return 0u64
+                }
+                i = i + 1u64
+            }
+            let gv = get_field_by_name(val, def.fields[n - 1u64].name)
+            match zdb_core.partition.geo.extract_geo_point(gv) {
+                .Some(_) => 1u64,
+                .None => 0u64,
+            }
+        }
+        .ArrayContains => {
+            let n = def.fields.len()
+            if n == 0u64 { return 0u64 }
+            let i: u64 = 0u64
+            while i + 1u64 < n {
+                if get_field_by_name(val, def.fields[i].name) is .Absent {
+                    return 0u64
+                }
+                i = i + 1u64
+            }
+            let av = get_field_by_name(val, def.fields[n - 1u64].name)
+            let elems = try {
+                zdb_core.model.schema.extract_bounded_array_elements(
+                    av,
+                    def.max_array_index_elements,
+                )?
+            } catch {
+                _ => fail IndexManagerError.TooManyArrayElements
+            }
+            elems.len()
+        }
+    }
+}
+
+pub fn IndexManager.build_record_index_keys(
+    partition_id: str,
+    def: zdb_core.model.schema.IndexDef,
+    path: zdb_core.model.path.Path,
+    val: zdb_core.model.value.Value,
+) -> Vec<Vec<u8>> fails { IndexManagerError } {
+    let keys: Vec<Vec<u8>> = Vec.new()
+    if val is .Absent {
+        return keys
+    }
+    match def.kind {
+        .Fulltext | .Vector => return keys,
+        .Scalar | .Composite => {
+            let comps: Vec<zdb_core.codec.storage_codec.IndexKeyComponent> = Vec.with_capacity(def.fields.len())
+            for f in def.fields.view_of() {
+                let fv = get_field_by_name(val, f.name)
+                if fv is .Absent {
+                    return keys
+                }
+                comps.push(zdb_core.codec.storage_codec.IndexKeyComponent {
+                    value: fv,
+                    direction: f.direction,
+                })
+            }
+            let k = try {
+                zdb_core.codec.storage_codec.encode_index_key(
+                    partition_id,
+                    def.id,
+                    comps.view_of(),
+                    path,
+                )?
+            } catch {
+                _ => fail IndexManagerError.CodecError
+            }
+            keys.push(move k)
+        }
+        .Geo => {
+            let n = def.fields.len()
+            if n == 0u64 { return keys }
+            let prefix_comps: Vec<zdb_core.codec.storage_codec.IndexKeyComponent> = Vec.with_capacity(n - 1u64)
+            let i: u64 = 0u64
+            while i + 1u64 < n {
+                let fv = get_field_by_name(val, def.fields[i].name)
+                if fv is .Absent {
+                    return keys
+                }
+                prefix_comps.push(zdb_core.codec.storage_codec.IndexKeyComponent {
+                    value: fv,
+                    direction: def.fields[i].direction,
+                })
+                i = i + 1u64
+            }
+            let gv = get_field_by_name(val, def.fields[n - 1u64].name)
+            let pt = match zdb_core.partition.geo.extract_geo_point(gv) {
+                .Some(p) => p,
+                .None => return keys,
+            }
+            let hilbert = try {
+                zdb_core.partition.geo.hilbert64_encode(pt.lat, pt.lng)?
+            } catch {
+                zdb_core.partition.geo.GeoError.InvalidLatitude |
+                zdb_core.partition.geo.GeoError.InvalidLongitude |
+                zdb_core.partition.geo.GeoError.InvalidRadius => return keys
+            }
+            let k = try {
+                zdb_core.codec.storage_codec.encode_geo_index_key(
+                    partition_id,
+                    def.id,
+                    prefix_comps.view_of(),
+                    hilbert,
+                    path,
+                )?
+            } catch {
+                _ => fail IndexManagerError.CodecError
+            }
+            keys.push(move k)
+        }
+        .ArrayContains => {
+            let n = def.fields.len()
+            if n == 0u64 { return keys }
+            let prefix_comps: Vec<zdb_core.codec.storage_codec.IndexKeyComponent> = Vec.with_capacity(n - 1u64)
+            let i: u64 = 0u64
+            while i + 1u64 < n {
+                let fv = get_field_by_name(val, def.fields[i].name)
+                if fv is .Absent {
+                    return keys
+                }
+                prefix_comps.push(zdb_core.codec.storage_codec.IndexKeyComponent {
+                    value: fv,
+                    direction: def.fields[i].direction,
+                })
+                i = i + 1u64
+            }
+            let arr_field = def.fields[n - 1u64]
+            let av = get_field_by_name(val, arr_field.name)
+            let elems = try {
+                zdb_core.model.schema.extract_bounded_array_elements(
+                    av,
+                    def.max_array_index_elements,
+                )?
+            } catch {
+                _ => fail IndexManagerError.TooManyArrayElements
+            }
+            // Deduplicate identical index keys (e.g. repeated elements in array)
+            for elem in move elems {
+                let comps: Vec<zdb_core.codec.storage_codec.IndexKeyComponent> = Vec.with_capacity(n)
+                for pc in prefix_comps.view_of() {
+                    comps.push(zdb_core.codec.storage_codec.IndexKeyComponent {
+                        value: pc.value.clone(),
+                        direction: pc.direction,
+                    })
+                }
+                comps.push(zdb_core.codec.storage_codec.IndexKeyComponent {
+                    value: elem,
+                    direction: arr_field.direction,
+                })
+                let k = try {
+                    zdb_core.codec.storage_codec.encode_index_key(
+                        partition_id,
+                        def.id,
+                        comps.view_of(),
+                        path,
+                    )?
+                } catch {
+                    _ => fail IndexManagerError.CodecError
+                }
+                let dup = for existing in keys.view_of() {
+                    if std.bytes.cmp(existing.view_of(), k.view_of()) == .Equal {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !dup {
+                    keys.push(move k)
+                }
+            }
+        }
+    }
+    keys
+}
+
+priv fn contains_key(list: [Vec<u8>], needle: [u8]) -> bool {
+    for item in list {
+        if std.bytes.cmp(item.view_of(), needle) == .Equal {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stage_record_index_updates_for_def_counted(
+    mut batch: zdb_core.storage.wal.WriteBatch,
+    partition_id: str,
+    def: zdb_core.model.schema.IndexDef,
+    path: zdb_core.model.path.Path,
+    old_val: Option<zdb_core.model.value.Value>,
+    new_val: Option<zdb_core.model.value.Value>,
+) -> (u64, u64) fails { IndexManagerError } {
+    if def.state == .Dropping || def.kind == .Fulltext || def.kind == .Vector {
+        return (0u64, 0u64)
+    }
+    let old_keys = match old_val {
+        .Some(ov) => IndexManager.build_record_index_keys(partition_id, def, path, ov)?,
+        .None => Vec.new(),
+    }
+    let new_keys = match new_val {
+        .Some(nv) => IndexManager.build_record_index_keys(partition_id, def, path, nv)?,
+        .None => Vec.new(),
+    }
+    let empty_val: [u8] = []
+    let puts: u64 = 0u64
+    let dels: u64 = 0u64
+    for ok in old_keys.view_of() {
+        if !contains_key(new_keys.view_of(), ok.view_of()) {
+            batch.delete(ok.view_of())
+            dels = dels + 1u64
+        }
+    }
+    for nk in new_keys.view_of() {
+        if !contains_key(old_keys.view_of(), nk.view_of()) {
+            batch.put(nk.view_of(), empty_val)
+            puts = puts + 1u64
+        }
+    }
+    (puts, dels)
+}
+
+pub fn IndexManager.stage_record_index_updates_for_def(
+    mut batch: zdb_core.storage.wal.WriteBatch,
+    partition_id: str,
+    def: zdb_core.model.schema.IndexDef,
+    path: zdb_core.model.path.Path,
+    old_val: Option<zdb_core.model.value.Value>,
+    new_val: Option<zdb_core.model.value.Value>,
+) fails { IndexManagerError } {
+    let _ = stage_record_index_updates_for_def_counted(
+        mut batch,
+        partition_id,
+        def,
+        path,
+        old_val,
+        new_val,
+    )?
+}
+
+pub fn IndexManager.stage_record_index_updates(
+    im: IndexManager,
+    mut batch: zdb_core.storage.wal.WriteBatch,
+    partition_id: str,
+    path: zdb_core.model.path.Path,
+    old_val: Option<zdb_core.model.value.Value>,
+    new_val: Option<zdb_core.model.value.Value>,
+) fails { IndexManagerError } {
+    let matching = IndexManager.find_matching_indexes(im, path)
+    let total_puts: u64 = 0u64
+    let total_dels: u64 = 0u64
+    for def in matching.view_of() {
+        let (p, d) = stage_record_index_updates_for_def_counted(
+            mut batch,
+            partition_id,
+            def,
+            path,
+            old_val,
+            new_val,
+        )?
+        total_puts = total_puts + p
+        total_dels = total_dels + d
+    }
+    std.sync.Shared.with_mutex(im.inner) { mut st =>
+        st.total_writes = st.total_writes + 1u64
+        st.total_entries_put = st.total_entries_put + total_puts
+        st.total_entries_deleted = st.total_entries_deleted + total_dels
+    }
+}
+
+// --- Key Value Skipping & Path Extraction ---
+
+pub fn IndexManager.skip_encoded_bytes_directed(
+    data: [u8],
+    mut off: u64,
+    xor_mask: u8,
+) fails { IndexManagerError } {
+    while true {
+        if off >= data.len {
+            fail IndexManagerError.CorruptIndexKey
+        }
+        let b = data[off] ^ xor_mask
+        off = off + 1u64
+        if b == 0x00u8 {
+            if off >= data.len {
+                fail IndexManagerError.CorruptIndexKey
+            }
+            let next = data[off] ^ xor_mask
+            off = off + 1u64
+            if next == 0x00u8 {
+                return
+            } else if next != 0xFFu8 {
+                fail IndexManagerError.CorruptIndexKey
+            }
+        }
+    }
+}
+
+pub fn IndexManager.skip_key_value_directed(
+    data: [u8],
+    mut off: u64,
+    xor_mask: u8,
+) fails { IndexManagerError } {
+    skip_kv_depth(data, mut off, xor_mask, 0u64)?
+}
+
+priv fn skip_kv_depth(
+    data: [u8],
+    mut off: u64,
+    xor_mask: u8,
+    depth: u64,
+) fails { IndexManagerError } {
+    if depth > zdb_core.max_value_depth + 1u64 || off >= data.len {
+        fail IndexManagerError.CorruptIndexKey
+    }
+    let tag = data[off] ^ xor_mask
+    off = off + 1u64
+    if tag == zdb_core.codec.storage_codec.kv_tag_null {
+        return
+    }
+    if tag == zdb_core.codec.storage_codec.kv_tag_boolean {
+        if off >= data.len { fail IndexManagerError.CorruptIndexKey }
+        off = off + 1u64
+        return
+    }
+    if tag == zdb_core.codec.storage_codec.kv_tag_number {
+        if off >= data.len { fail IndexManagerError.CorruptIndexKey }
+        let sub = data[off] ^ xor_mask
+        off = off + 1u64
+        if sub == 0x01u8 || sub == 0x03u8 {
+            if off + 10u64 > data.len { fail IndexManagerError.CorruptIndexKey }
+            off = off + 10u64
+        }
+        return
+    }
+    if tag == zdb_core.codec.storage_codec.kv_tag_timestamp || tag == zdb_core.codec.storage_codec.kv_tag_geo_cell {
+        if off + 8u64 > data.len { fail IndexManagerError.CorruptIndexKey }
+        off = off + 8u64
+        return
+    }
+    if tag == zdb_core.codec.storage_codec.kv_tag_string ||
+       tag == zdb_core.codec.storage_codec.kv_tag_bytes ||
+       tag == zdb_core.codec.storage_codec.kv_tag_reference {
+        IndexManager.skip_encoded_bytes_directed(data, mut off, xor_mask)?
+        return
+    }
+    if tag == zdb_core.codec.storage_codec.kv_tag_array {
+        while true {
+            if off >= data.len { fail IndexManagerError.CorruptIndexKey }
+            let m = data[off] ^ xor_mask
+            off = off + 1u64
+            if m == 0x00u8 {
+                return
+            } else if m == 0x01u8 {
+                skip_kv_depth(data, mut off, xor_mask, depth + 1u64)?
+            } else {
+                fail IndexManagerError.CorruptIndexKey
+            }
+        }
+    }
+    if tag == zdb_core.codec.storage_codec.kv_tag_object {
+        while true {
+            if off >= data.len { fail IndexManagerError.CorruptIndexKey }
+            let m = data[off] ^ xor_mask
+            off = off + 1u64
+            if m == 0x00u8 {
+                return
+            } else if m == 0x01u8 {
+                IndexManager.skip_encoded_bytes_directed(data, mut off, xor_mask)?
+                skip_kv_depth(data, mut off, xor_mask, depth + 1u64)?
+            } else {
+                fail IndexManagerError.CorruptIndexKey
+            }
+        }
+    }
+    fail IndexManagerError.CorruptIndexKey
+}
+
+priv fn locate_index_key_components_end(
+    key: [u8],
+    def: zdb_core.model.schema.IndexDef,
+) -> u64 fails { IndexManagerError } {
+    if key.len == 0u64 || key[0u64] != zdb_core.codec.storage_codec.KeyFamily.Index.to_u8() {
+        fail IndexManagerError.CorruptIndexKey
+    }
+    let off: u64 = 1u64
+    let _pid = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        _ => fail IndexManagerError.CorruptIndexKey
+    }
+    let kid = try {
+        zdb_core.codec.storage_codec.read_u32_be(key, mut off)?
+    } catch {
+        _ => fail IndexManagerError.CorruptIndexKey
+    }
+    if kid != def.id {
+        fail IndexManagerError.CorruptIndexKey
+    }
+    if def.kind == .Geo {
+        let n = def.fields.len()
+        if n == 0u64 {
+            fail IndexManagerError.CorruptIndexKey
+        }
+        let i: u64 = 0u64
+        while i + 1u64 < n {
+            let mask: u8 = if def.fields[i].direction == .Desc { 0xFFu8 } else { 0u8 }
+            IndexManager.skip_key_value_directed(key, mut off, mask)?
+            i = i + 1u64
+        }
+        if off + 9u64 > key.len || key[off] != zdb_core.codec.storage_codec.kv_tag_geo_cell {
+            fail IndexManagerError.CorruptIndexKey
+        }
+        off = off + 9u64
+    } else {
+        for f in def.fields.view_of() {
+            let mask: u8 = if f.direction == .Desc { 0xFFu8 } else { 0u8 }
+            IndexManager.skip_key_value_directed(key, mut off, mask)?
+        }
+    }
+    off
+}
+
+pub fn IndexManager.extract_index_key_path_view(
+    key: [u8],
+    def: zdb_core.model.schema.IndexDef,
+) -> zdb_core.model.path.Path fails { IndexManagerError } {
+    let off = locate_index_key_components_end(key, def)?
+    let raw_path = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        _ => fail IndexManagerError.CorruptIndexKey
+    }
+    if off != key.len {
+        fail IndexManagerError.CorruptIndexKey
+    }
+    let parsed = try {
+        zdb_core.model.path.Path.parse_bytes(raw_path.view_of())?
+    } catch {
+        _ => fail IndexManagerError.CorruptIndexKey
+    }
+    parsed
+}
+
+pub fn IndexManager.decode_index_key_path(
+    key: [u8],
+    def: zdb_core.model.schema.IndexDef,
+) -> zdb_core.model.path.Path fails { IndexManagerError } {
+    IndexManager.extract_index_key_path_view(key, def)?
+}
+
+pub fn IndexManager.decode_index_key_components(
+    key: [u8],
+    def: zdb_core.model.schema.IndexDef,
+) -> Vec<zdb_core.model.value.Value> fails { IndexManagerError } {
+    if key.len == 0u64 || key[0u64] != zdb_core.codec.storage_codec.KeyFamily.Index.to_u8() {
+        fail IndexManagerError.CorruptIndexKey
+    }
+    let off: u64 = 1u64
+    let _pid = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        _ => fail IndexManagerError.CorruptIndexKey
+    }
+    let kid = try {
+        zdb_core.codec.storage_codec.read_u32_be(key, mut off)?
+    } catch {
+        _ => fail IndexManagerError.CorruptIndexKey
+    }
+    if kid != def.id {
+        fail IndexManagerError.CorruptIndexKey
+    }
+
+    let out: Vec<zdb_core.model.value.Value> = Vec.with_capacity(def.fields.len())
+    let count = if def.kind == .Geo && def.fields.len() > 0u64 {
+        def.fields.len() - 1u64
+    } else {
+        def.fields.len()
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let dir = def.fields[i].direction
+        let start = off
+        let mask: u8 = if dir == .Desc { 0xFFu8 } else { 0u8 }
+        IndexManager.skip_key_value_directed(key, mut off, mask)?
+        let len = off - start
+        if dir == .Asc {
+            let dec_off: u64 = 0u64
+            let val = try {
+                zdb_core.codec.storage_codec.decode_key_value(key[start..off], mut dec_off)?
+            } catch {
+                _ => fail IndexManagerError.CorruptIndexKey
+            }
+            out.push(move val)
+        } else {
+            let unmasked: Vec<u8> = Vec.with_capacity(len)
+            let j: u64 = 0u64
+            while j < len {
+                unmasked.push(key[start + j] ^ 0xFFu8)
+                j = j + 1u64
+            }
+            let dec_off: u64 = 0u64
+            let val = try {
+                zdb_core.codec.storage_codec.decode_key_value(unmasked.view_of(), mut dec_off)?
+            } catch {
+                _ => fail IndexManagerError.CorruptIndexKey
+            }
+            out.push(move val)
+        }
+        i = i + 1u64
+    }
+    if def.kind == .Geo {
+        if off + 9u64 > key.len || key[off] != zdb_core.codec.storage_codec.kv_tag_geo_cell {
+            fail IndexManagerError.CorruptIndexKey
+        }
+        off = off + 1u64
+        let hilbert = try {
+            zdb_core.codec.storage_codec.read_u64_be(key, mut off)?
+        } catch {
+            _ => fail IndexManagerError.CorruptIndexKey
+        }
+        out.push(.Int64(std.u64.cast_signed(hilbert)))
+    }
+    out
+}
+
+priv fn make_scalar_def(id: u32, name: str, pat: str, field: str, dir: zdb_core.model.schema.SortDirection) -> zdb_core.model.schema.IndexDef {
+    let fs: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+    fs.push(zdb_core.model.schema.IndexField { name: field.clone(), direction: dir })
+    zdb_core.model.schema.IndexDef {
+        id: id,
+        name: name.clone(),
+        collection_pattern: pat.clone(),
+        kind: .Scalar,
+        fields: move fs,
+    }
+}
+
+test "partition_index_manager_validation_and_crud" {
+    let im = IndexManager.new()
+    defer im.close()
+
+    let bad = make_scalar_def(0u32, "bad", "/users", "age", .Asc)
+    let rej: Result<(), IndexManagerError> = try {
+        IndexManager.add_index(im, bad)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    assert rej is .Err(.InvalidIndexDef)
+
+    let d1 = make_scalar_def(1u32, "users_age", "/users", "age", .Asc)
+    IndexManager.add_index(im, d1)?
+    assert IndexManager.next_auto_index_id(im) == 2u32
+    assert IndexManager.find_index_by_name(im, "users_age") is .Some(_)
+
+    let dup = make_scalar_def(1u32, "other", "/users", "name", .Asc)
+    let dup_rej: Result<(), IndexManagerError> = try {
+        IndexManager.add_index(im, dup)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    assert dup_rej is .Err(.DuplicateIndexId)
+
+    let p = zdb_core.model.path.Path.parse("/users/u1")?
+    let matched = IndexManager.find_matching_indexes(im, p)
+    assert matched.len() == 1u64
+    assert IndexManager.set_index_state(im, 1u32, .Building)
+    match IndexManager.get_index(im, 1u32) {
+        .Some(got) => assert got.state == .Building,
+        .None => assert false,
+    }
+    assert IndexManager.remove_index(im, 1u32)
+    assert IndexManager.get_index(im, 1u32) is .None
+}
+
+test "partition_index_manager_key_build_diff_and_decode" {
+    let im = IndexManager.new()
+    defer im.close()
+
+    let fs_comp: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+    fs_comp.push(zdb_core.model.schema.IndexField { name: "dept", direction: .Asc })
+    fs_comp.push(zdb_core.model.schema.IndexField { name: "score", direction: .Desc })
+    let def_comp = zdb_core.model.schema.IndexDef {
+        id: 10u32,
+        name: "emp_dept_score",
+        collection_pattern: "/emps",
+        kind: .Composite,
+        fields: move fs_comp,
+    }
+    IndexManager.add_index(im, def_comp)?
+
+    let fs_arr: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+    fs_arr.push(zdb_core.model.schema.IndexField { name: "tags", direction: .Asc })
+    let def_arr = zdb_core.model.schema.IndexDef {
+        id: 11u32,
+        name: "emp_tags",
+        collection_pattern: "/emps",
+        kind: .ArrayContains,
+        fields: move fs_arr,
+    }
+    IndexManager.add_index(im, def_arr)?
+
+    let path = zdb_core.model.path.Path.parse("/emps/e1")?
+    let tags1: Vec<zdb_core.model.value.Value> = Vec.new()
+    tags1.push(.String("eng"))
+    tags1.push(.String("rust"))
+    tags1.push(.String("eng")) // duplicate tag must dedup
+    let rec1 = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "dept", value: .String("core") },
+        zdb_core.model.value.Field { key: "score", value: .Int64(99) },
+        zdb_core.model.value.Field { key: "tags", value: .Array(move tags1) },
+    ])?
+
+    let batch = zdb_core.storage.wal.WriteBatch.new()
+    IndexManager.stage_record_index_updates(im, mut batch, "p0", path, .None, .Some(rec1.clone()))?
+    // 1 composite + 2 unique tags = 3 index puts
+    assert batch.entries.len() == 3u64
+
+    let ckeys = IndexManager.build_record_index_keys("p0", def_comp, path, rec1)?
+    assert ckeys.len() == 1u64
+    let dec_path = IndexManager.extract_index_key_path_view(ckeys[0].view_of(), def_comp)?
+    assert dec_path.eql(path)
+    let dec_comps = IndexManager.decode_index_key_components(ckeys[0].view_of(), def_comp)?
+    assert dec_comps.len() == 2u64
+    assert zdb_core.model.value.Value.eql(dec_comps[0], .String("core"))
+    assert zdb_core.model.value.Value.eql(dec_comps[1], .Int64(99))
+}
+
+test "partition_index_manager_geo_and_fulltext_vector_keys" {
+    let fs_geo: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+    fs_geo.push(zdb_core.model.schema.IndexField { name: "city", direction: .Asc })
+    fs_geo.push(zdb_core.model.schema.IndexField { name: "loc", direction: .Asc })
+    let def_geo = zdb_core.model.schema.IndexDef {
+        id: 20u32,
+        name: "places_geo",
+        collection_pattern: "/places",
+        kind: .Geo,
+        fields: move fs_geo,
+    }
+
+    let loc_fields: Vec<zdb_core.model.value.Field> = Vec.new()
+    loc_fields.push(zdb_core.model.value.Field { key: "lat", value: .Float64(37.7749) })
+    loc_fields.push(zdb_core.model.value.Field { key: "lng", value: .Float64(-122.4194) })
+    let rec = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "city", value: .String("sf") },
+        zdb_core.model.value.Field { key: "loc", value: .Object(move loc_fields) },
+    ])?
+
+    let p = zdb_core.model.path.Path.parse("/places/hq")?
+    let gkeys = IndexManager.build_record_index_keys("p0", def_geo, p, rec)?
+    assert gkeys.len() == 1u64
+    assert IndexManager.extract_index_key_path_view(gkeys[0].view_of(), def_geo)?.eql(p)
+    let gcomps = IndexManager.decode_index_key_components(gkeys[0].view_of(), def_geo)?
+    assert gcomps.len() == 2u64
+    assert zdb_core.model.value.Value.eql(gcomps[0], .String("sf"))
+
+    // Fulltext and Vector produce 0 LSM index keys
+    let def_ft = zdb_core.model.schema.IndexDef {
+        id: 21u32,
+        name: "places_ft",
+        collection_pattern: "/places",
+        kind: .Fulltext,
+        fields: Vec.new(),
+    }
+    assert IndexManager.index_entries_per_write(def_ft, rec)? == 0u64
+    assert IndexManager.build_record_index_keys("p0", def_ft, p, rec)?.len() == 0u64
+}
+
+test "partition_index_manager_persistence_and_state" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(301u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("im_persist", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+
+        let def = make_scalar_def(5u32, "items_k", "**/items", "k", .Desc)
+        def.collection_group = true
+        def.state = .Building
+        IndexManager.persist_index_def(lsm, "p0", def)?
+        IndexManager.persist_index_state(lsm, "p0", 5u32, .Ready)?
+
+        let im2 = IndexManager.new()
+        defer im2.close()
+        let count = IndexManager.load_persisted_indexes(im2, lsm, "p0", .None)?
+        assert count == 1u64
+        match IndexManager.get_index(im2, 5u32) {
+            .Some(loaded) => {
+                assert loaded.name == "items_k"
+                assert loaded.collection_group
+                assert loaded.state == .Ready
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "partition_index_manager_invalid_persisted_catalog_safety" {
+    // Truncated / unknown version / invalid enum / trailing bytes must cleanly fail CorruptIndexDef
+    let empty: [u8] = []
+    let r1: Result<zdb_core.model.schema.IndexDef, IndexManagerError> = try { .Ok(IndexManager.decode_index_def(empty)?) } catch { e => .Err(e) }
+    assert r1 is .Err(.CorruptIndexDef)
+
+    let bad_ver: [u8] = [99u8, 0u8, 0u8, 0u8, 1u8]
+    let r2: Result<zdb_core.model.schema.IndexDef, IndexManagerError> = try { .Ok(IndexManager.decode_index_def(bad_ver)?) } catch { e => .Err(e) }
+    assert r2 is .Err(.CorruptIndexDef)
+
+    let valid = make_scalar_def(7u32, "ok", "/ok", "f", .Asc)
+    let encoded = IndexManager.encode_index_def(valid)
+    // Add trailing garbage byte
+    encoded.push(0xAAu8)
+    let r3: Result<zdb_core.model.schema.IndexDef, IndexManagerError> = try { .Ok(IndexManager.decode_index_def(encoded.view_of())?) } catch { e => .Err(e) }
+    assert r3 is .Err(.CorruptIndexDef)
+
+    // Corrupt kind byte in persisted LSM catalog fails load_persisted_indexes safely
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(302u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("im_bad", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        let key = zdb_core.codec.storage_codec.encode_meta_key("p0", "idx_def:99")
+        let garbage: [u8] = [3u8, 0u8, 0u8, 0u8, 99u8]
+        batch.put(key.view_of(), garbage)
+        let _ = lsm.apply_write_batch(batch, true)?
+
+        let im = IndexManager.new()
+        defer im.close()
+        let failed: Result<u64, IndexManagerError> = try {
+            .Ok(IndexManager.load_persisted_indexes(im, lsm, "p0", .None)?)
+        } catch {
+            e => .Err(e)
+        }
+        assert failed is .Err(.CorruptIndexDef)
+        assert IndexManager.list_indexes(im).len() == 0u64
+    }
+}
+
+test "partition_index_manager_collection_group_validation" {
+    let cg_scalar = make_scalar_def(50u32, "cg_comments_ts", r#"**/comments/$id"#, "ts", .Asc)
+    cg_scalar.collection_group = true
+    IndexManager.validate_def(cg_scalar)?
+
+    let cg_empty_fields = zdb_core.model.schema.IndexDef {
+        id: 51u32,
+        name: "cg_comments_members",
+        collection_pattern: r#"**/comments/$id"#,
+        kind: .Scalar,
+        collection_group: true,
+        fields: Vec.new(),
+    }
+    IndexManager.validate_def(cg_empty_fields)?
+
+    // Same **/comments/$id pattern without collection_group must be rejected
+    let non_cg = make_scalar_def(52u32, "bad_non_cg", r#"**/comments/$id"#, "ts", .Asc)
+    let r_non_cg: Result<(), IndexManagerError> = try {
+        IndexManager.validate_def(non_cg)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert r_non_cg is .Err(.InvalidIndexDef)
+
+    // Rooted pattern with collection_group=true must be rejected
+    let bad_cg_root = make_scalar_def(53u32, "bad_cg_root", "/comments", "ts", .Asc)
+    bad_cg_root.collection_group = true
+    let r_root: Result<(), IndexManagerError> = try {
+        IndexManager.validate_def(bad_cg_root)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert r_root is .Err(.InvalidIndexDef)
+
+    // Fulltext and Vector with collection_group=true must be rejected
+    let bad_cg_ft = zdb_core.model.schema.IndexDef {
+        id: 54u32,
+        name: "bad_cg_ft",
+        collection_pattern: r#"**/comments/$id"#,
+        kind: .Fulltext,
+        collection_group: true,
+        fields: Vec.new(),
+    }
+    let r_ft: Result<(), IndexManagerError> = try {
+        IndexManager.validate_def(bad_cg_ft)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert r_ft is .Err(.InvalidIndexDef)
+}
+
+test "partition_index_manager_scalar_multi_field_allowed" {
+    let fs: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+    fs.push(zdb_core.model.schema.IndexField { name: "f1", direction: .Asc })
+    fs.push(zdb_core.model.schema.IndexField { name: "f2", direction: .Asc })
+    fs.push(zdb_core.model.schema.IndexField { name: "f3", direction: .Desc })
+    fs.push(zdb_core.model.schema.IndexField { name: "f4", direction: .Asc })
+    let multi_scalar = zdb_core.model.schema.IndexDef {
+        id: 55u32,
+        name: "multi_scalar",
+        collection_pattern: "/items",
+        kind: .Scalar,
+        fields: move fs,
+    }
+    IndexManager.validate_def(multi_scalar)?
+}

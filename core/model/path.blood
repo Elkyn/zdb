@@ -1,0 +1,886 @@
+namespace zdb_core.model.path
+
+pub const max_depth: u64 = 32
+pub const max_segment_bytes: u64 = 512
+
+@derive(Copy, Eq, Show)
+pub enum PathError {
+    InvalidPath,
+}
+
+/// Validated canonical ZDB path.
+/// Grammar:
+/// - Must start with '/'
+/// - No trailing '/' (except root "/")
+/// - No empty segments ("//")
+/// - No "." or ".." segments
+/// - Valid UTF-8 without '\0'
+/// - Max depth 32 segments (root "/" has depth 0)
+/// - Max segment length 512 bytes
+@derive(Eq, Ord, Hash, Show)
+pub struct Path {
+    bytes: str,
+}
+
+pub struct SegmentIterator {
+    priv bytes: str,
+    priv pos: u64,
+}
+
+pub fn SegmentIterator.next(mut it: SegmentIterator) -> Option<str> {
+    let n = it.bytes.len()
+    if it.pos >= n {
+        return .None
+    }
+    let start = it.pos
+    while it.pos < n && it.bytes.byte(it.pos) != '/' {
+        it.pos = it.pos + 1
+    }
+    let seg = it.bytes[start..it.pos].clone()
+    if it.pos < n && it.bytes.byte(it.pos) == '/' {
+        it.pos = it.pos + 1
+    }
+    .Some(seg)
+}
+
+pub fn Path.root() -> Path {
+    Path { bytes: "/" }
+}
+
+pub fn Path.parse(raw: str) -> Path fails { PathError } {
+    let n = raw.len()
+    if n == 0 || raw.byte(0) != '/' {
+        fail PathError.InvalidPath
+    }
+    if n == 1 {
+        return Path { bytes: raw.clone() }
+    }
+    if raw.byte(n - 1) == '/' {
+        fail PathError.InvalidPath
+    }
+    try {
+        std.bytes.validate_utf8(raw)?
+    } catch {
+        std.Malformed { .. } => fail PathError.InvalidPath
+    }
+
+    let seg_count: u64 = 0
+    let start: u64 = 1
+    let i: u64 = 1
+    while i <= n {
+        if i == n || raw.byte(i) == '/' {
+            let seg_len = i - start
+            if seg_len == 0 || seg_len > max_segment_bytes {
+                fail PathError.InvalidPath
+            }
+            let seg = raw[start..i]
+            if seg == "." || seg == ".." {
+                fail PathError.InvalidPath
+            }
+            seg_count = seg_count + 1
+            if seg_count > max_depth {
+                fail PathError.InvalidPath
+            }
+            start = i + 1
+        } else if raw.byte(i) == 0u8 {
+            fail PathError.InvalidPath
+        }
+        i = i + 1
+    }
+    Path { bytes: raw.clone() }
+}
+
+pub fn Path.parse_bytes(raw: [u8]) -> Path fails { PathError } {
+    let s = try {
+        std.bytes.to_str(raw)?
+    } catch {
+        std.Malformed { .. } => fail PathError.InvalidPath
+    }
+    Path.parse(s)?
+}
+
+pub fn Path.is_root(p: Path) -> bool {
+    p.bytes.len() == 1 && p.bytes.byte(0) == '/'
+}
+
+pub fn Path.eql(p: Path, other: Path) -> bool {
+    p.bytes == other.bytes
+}
+
+pub fn Path.order(p: Path, other: Path) -> Ordering {
+    std.bytes.cmp(p.bytes, other.bytes)
+}
+
+pub fn Path.depth(p: Path) -> u64 {
+    if p.is_root() {
+        return 0
+    }
+    let count: u64 = 0
+    let it = p.segments()
+    while it.next() is .Some(_) {
+        count = count + 1
+    }
+    count
+}
+
+pub fn Path.segments(p: Path) -> SegmentIterator {
+    let start_pos: u64 = if p.is_root() { p.bytes.len() } else { 1 }
+    SegmentIterator {
+        bytes: p.bytes.clone(),
+        pos: start_pos,
+    }
+}
+
+priv fn find_last_slash(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i = i - 1
+        if s.byte(i) == '/' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Path.parent(p: Path) -> Option<Path> {
+    if p.is_root() {
+        return .None
+    }
+    if find_last_slash(p.bytes) is .Some(idx) {
+        if idx == 0 {
+            return .Some(Path.root())
+        }
+        return .Some(Path { bytes: p.bytes[0..idx].clone() })
+    }
+    .None
+}
+
+pub fn Path.basename(p: Path) -> str {
+    if p.is_root() {
+        return ""
+    }
+    if find_last_slash(p.bytes) is .Some(idx) {
+        return p.bytes[(idx + 1)..p.bytes.len()].clone()
+    }
+    p.bytes.clone()
+}
+
+pub fn Path.join_segment(p: Path, segment: str) -> Path fails { PathError } {
+    let slen = segment.len()
+    if slen == 0 || slen > max_segment_bytes {
+        fail PathError.InvalidPath
+    }
+    if segment == "." || segment == ".." {
+        fail PathError.InvalidPath
+    }
+    try {
+        std.bytes.validate_utf8(segment)?
+    } catch {
+        std.Malformed { .. } => fail PathError.InvalidPath
+    }
+    let j: u64 = 0
+    while j < slen {
+        let b = segment.byte(j)
+        if b == '/' || b == 0u8 {
+            fail PathError.InvalidPath
+        }
+        j = j + 1
+    }
+    if p.depth() + 1 > max_depth {
+        fail PathError.InvalidPath
+    }
+    let out = if p.is_root() {
+        "/$segment"
+    } else {
+        "${p.bytes}/$segment"
+    }
+    Path { bytes: out }
+}
+
+/// Segment-boundary-safe prefix check.
+/// "/orgs/acme" matches "/orgs/acme" and "/orgs/acme/posts/p1", but NOT "/orgs/acme2".
+pub fn Path.has_prefix(p: Path, prefix: Path) -> bool {
+    if prefix.is_root() {
+        return true
+    }
+    if p.bytes.len() < prefix.bytes.len() {
+        return false
+    }
+    if !p.bytes.starts_with(prefix.bytes) {
+        return false
+    }
+    p.bytes.len() == prefix.bytes.len() || p.bytes.byte(prefix.bytes.len()) == '/'
+}
+
+pub fn Path.is_direct_child_of(p: Path, parent_path: Path) -> bool {
+    if p.parent() is .Some(par) {
+        par.eql(parent_path)
+    } else {
+        false
+    }
+}
+
+/// Returns the relative subpath segments (without leading '/') if `p` is under `boundary`.
+/// Returns "" if `p.eql(boundary)`. Returns .None if `p` is not under `boundary`.
+pub fn Path.relative_subpath(p: Path, boundary: Path) -> Option<str> {
+    if !p.has_prefix(boundary) {
+        return .None
+    }
+    if p.bytes.len() == boundary.bytes.len() {
+        return .Some("")
+    }
+    if boundary.is_root() {
+        return .Some(p.bytes[1..p.bytes.len()].clone())
+    }
+    .Some(p.bytes[(boundary.bytes.len() + 1)..p.bytes.len()].clone())
+}
+
+/// Returns prefix of `p` containing the first `n` segments.
+pub fn Path.prefix_segments(p: Path, n: u64) -> Path {
+    if n == 0 || p.is_root() {
+        return Path.root()
+    }
+    let count: u64 = 0
+    let i: u64 = 1
+    let len = p.bytes.len()
+    while i < len {
+        if p.bytes.byte(i) == '/' {
+            count = count + 1
+            if count == n {
+                return Path { bytes: p.bytes[0..i].clone() }
+            }
+        }
+        i = i + 1
+    }
+    p.clone()
+}
+
+/// Deterministic FNV-1a 64-bit hash of UTF-8 `id` bytes.
+/// Identical across Blood, Zig, TypeScript, Swift, and Kotlin.
+@overflow(wrap)
+pub fn fnv1a64(bytes: [u8]) -> u64 {
+    let offset_basis: u64 = 0xcbf29ce484222325u64
+    let prime: u64 = 0x100000001b3u64
+    let h: u64 = offset_basis
+    for b in bytes {
+        h = h ^ b.to_u64()
+        h = h * prime
+    }
+    h
+}
+
+pub fn bucket(id: [u8], num_buckets: u32) -> u32 {
+    if num_buckets <= 1u32 {
+        return 0u32
+    }
+    (fnv1a64(id) % num_buckets.to_u64()).to_u32()
+}
+
+@derive(Eq, Show)
+pub enum PatternSegment {
+    Literal(str),
+    Param(str),
+}
+
+pub struct BoundaryRule {
+    pattern: str,
+    segments: Vec<PatternSegment>,
+    /// Name of the `$var` segment that supplies the base partition_id,
+    /// or literal partition_id if `partition_is_literal` is true.
+    partition_source: str,
+    partition_is_literal: bool = false,
+    /// Optional `$var` segment used for deterministic FNV-1a bucketing.
+    bucket_var: Option<str> = .None,
+    bucket_count: u32 = 0u32,
+    literal_count: u64 = 0,
+}
+
+pub struct ResolvedBoundary {
+    partition_id: str,
+    boundary_path: Path,
+    subpath: str,
+    rule_pattern: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BoundaryError {
+    InvalidPattern,
+    NoMatchingBoundary,
+}
+
+/// Ordered registry of RECORD boundary patterns.
+/// Resolves any path via longest / most-specific pattern match.
+pub struct BoundaryRegistry {
+    rules: Vec<BoundaryRule>,
+    /// When enabled, paths that don't match an explicit boundary rule automatically resolve
+    /// using Firestore-style alternating collection/doc depth (`/col/doc`, `/a/b/col/doc`,
+    /// odd depths >= 3 treated as document subpaths), partitioned by the root segment.
+    auto_boundary: bool = false,
+}
+
+pub fn BoundaryRegistry.new() -> BoundaryRegistry {
+    BoundaryRegistry {
+        rules: Vec.new(),
+        auto_boundary: false,
+    }
+}
+
+pub fn BoundaryRegistry.init_auto() -> BoundaryRegistry {
+    BoundaryRegistry {
+        rules: Vec.new(),
+        auto_boundary: true,
+    }
+}
+
+pub fn BoundaryRegistry.init_default(message_buckets: u32) -> BoundaryRegistry fails { BoundaryError } {
+    let reg = BoundaryRegistry.init_auto()
+    reg.add_rule(r#"/orgs/$orgId"#, "orgId", false, .None, 0u32)?
+    reg.add_rule(r#"/orgs/$orgId/users/$userId"#, "orgId", false, .None, 0u32)?
+    reg.add_rule(r#"/orgs/$orgId/posts/$postId"#, "orgId", false, .None, 0u32)?
+    reg.add_rule(r#"/orgs/$orgId/messages/$messageId"#, "orgId", false, .Some("messageId"), message_buckets)?
+    reg
+}
+
+pub fn BoundaryRegistry.add_rule(
+    mut reg: BoundaryRegistry,
+    pattern: str,
+    partition_source: str,
+    partition_is_literal: bool,
+    bucket_var: Option<str>,
+    bucket_count: u32,
+) fails { BoundaryError } {
+    let plen = pattern.len()
+    if plen < 2 || pattern.byte(0) != '/' || pattern.byte(plen - 1) == '/' {
+        fail BoundaryError.InvalidPattern
+    }
+    try {
+        std.bytes.validate_utf8(pattern)?
+    } catch {
+        std.Malformed { .. } => fail BoundaryError.InvalidPattern
+    }
+
+    let segs: Vec<PatternSegment> = Vec.new()
+    let literal_count: u64 = 0
+    let start: u64 = 1
+    let i: u64 = 1
+    while i <= plen {
+        if i == plen || pattern.byte(i) == '/' {
+            let slen = i - start
+            if slen == 0 || slen > max_segment_bytes {
+                fail BoundaryError.InvalidPattern
+            }
+            let seg = pattern[start..i]
+            if seg.byte(0) == '$' {
+                if slen < 2 {
+                    fail BoundaryError.InvalidPattern
+                }
+                segs.push(.Param(seg[1..slen].clone()))
+            } else {
+                literal_count = literal_count + 1
+                segs.push(.Literal(seg.clone()))
+            }
+            start = i + 1
+        } else if pattern.byte(i) == 0u8 {
+            fail BoundaryError.InvalidPattern
+        }
+        i = i + 1
+    }
+    if segs.len() == 0 || segs.len() > max_depth {
+        fail BoundaryError.InvalidPattern
+    }
+
+    reg.rules.push(BoundaryRule {
+        pattern: pattern.clone(),
+        segments: move segs,
+        partition_source: partition_source.clone(),
+        partition_is_literal: partition_is_literal,
+        bucket_var: bucket_var.clone(),
+        bucket_count: bucket_count,
+        literal_count: literal_count,
+    })
+}
+
+pub fn BoundaryRegistry.add_or_replace_rule(
+    mut reg: BoundaryRegistry,
+    pattern: str,
+    partition_source: str,
+    partition_is_literal: bool,
+    bucket_var: Option<str>,
+    bucket_count: u32,
+) fails { BoundaryError } {
+    let idx: u64 = 0
+    while idx < reg.rules.len() {
+        if reg.rules[idx].pattern == pattern {
+            let _ = try { reg.rules.remove(idx)? } catch { std.NotFound => break }
+            break
+        }
+        idx = idx + 1
+    }
+    reg.add_rule(pattern, partition_source, partition_is_literal, bucket_var, bucket_count)?
+}
+
+priv fn collect_segments(path: Path) -> Vec<str> fails { BoundaryError } {
+    let segs: Vec<str> = Vec.new()
+    let it = path.segments()
+    while it.next() is .Some(s) {
+        if segs.len() >= max_depth {
+            fail BoundaryError.NoMatchingBoundary
+        }
+        segs.push(move s)
+    }
+    segs
+}
+
+pub fn BoundaryRegistry.resolve(reg: BoundaryRegistry, path: Path) -> ResolvedBoundary fails { BoundaryError } {
+    let path_segs = collect_segments(path)?
+    let path_seg_len = path_segs.len()
+
+    let best_idx: Option<u64> = .None
+    let idx: u64 = 0
+    for rule in reg.rules {
+        if path_seg_len >= rule.segments.len() {
+            let matched = true
+            let i: u64 = 0
+            for rseg in rule.segments {
+                match rseg {
+                    .Literal(lit) => {
+                        if path_segs[i] != lit {
+                            matched = false
+                            break
+                        }
+                    }
+                    .Param(_) => {}
+                }
+                i = i + 1
+            }
+            if matched {
+                if best_idx is .Some(bi) {
+                    let best_len = reg.rules[bi].segments.len()
+                    let best_lits = reg.rules[bi].literal_count
+                    if rule.segments.len() > best_len ||
+                        (rule.segments.len() == best_len && rule.literal_count > best_lits)
+                    {
+                        best_idx = .Some(idx)
+                    }
+                } else {
+                    best_idx = .Some(idx)
+                }
+            }
+        }
+        idx = idx + 1
+    }
+
+    let bi = match best_idx {
+        .Some(v) => v,
+        .None => {
+            if reg.auto_boundary && path_seg_len >= 2 {
+                let doc_depth: u64 = if (path_seg_len & 1) == 0 { path_seg_len } else { path_seg_len - 1 }
+                let boundary_path = path.prefix_segments(doc_depth)
+                let subpath = path.relative_subpath(boundary_path) ?? ""
+                return ResolvedBoundary {
+                    partition_id: path_segs[0].clone(),
+                    boundary_path: move boundary_path,
+                    subpath: move subpath,
+                    rule_pattern: "/auto",
+                }
+            }
+            fail BoundaryError.NoMatchingBoundary
+        }
+    }
+
+    let rule_segs_len = reg.rules[bi].segments.len()
+    let rule_pattern = reg.rules[bi].pattern.clone()
+    let rule_is_lit = reg.rules[bi].partition_is_literal
+    let rule_psrc = reg.rules[bi].partition_source.clone()
+    let rule_bvar = reg.rules[bi].bucket_var.clone()
+    let rule_bcount = reg.rules[bi].bucket_count
+
+    let base_partition: Option<str> = if rule_is_lit { .Some(rule_psrc.clone()) } else { .None }
+    let bucket_val: Option<str> = .None
+
+    let si: u64 = 0
+    for rseg in reg.rules[bi].segments {
+        match rseg {
+            .Param(pname) => {
+                if !rule_is_lit && pname == rule_psrc {
+                    base_partition = .Some(path_segs[si].clone())
+                }
+                if rule_bvar is .Some(bv) {
+                    if pname == bv {
+                        bucket_val = .Some(path_segs[si].clone())
+                    }
+                }
+            }
+            .Literal(_) => {}
+        }
+        si = si + 1
+    }
+
+    let part_base = match base_partition {
+        .Some(p) => p,
+        .None => fail BoundaryError.NoMatchingBoundary,
+    }
+    let partition_id = if rule_bvar is .Some(_) && rule_bcount > 1u32 {
+        let bval = match bucket_val {
+            .Some(v) => v,
+            .None => fail BoundaryError.NoMatchingBoundary,
+        }
+        let b = bucket(bval, rule_bcount)
+        "$part_base#b$b"
+    } else {
+        move part_base
+    }
+
+    let boundary_path = path.prefix_segments(rule_segs_len)
+    let subpath = path.relative_subpath(boundary_path) ?? ""
+
+    ResolvedBoundary {
+        partition_id: move partition_id,
+        boundary_path: move boundary_path,
+        subpath: move subpath,
+        rule_pattern: move rule_pattern,
+    }
+}
+
+pub fn BoundaryRegistry.resolve_collection_partition(reg: BoundaryRegistry, target_path: Path) -> str fails { BoundaryError } {
+    let segs = collect_segments(target_path)?
+    let seg_len = segs.len()
+    if seg_len == 0 {
+        fail BoundaryError.NoMatchingBoundary
+    }
+
+    // 1. Explicit rule whose parent collection prefix matches `target_path`
+    let best_rule_idx: Option<u64> = .None
+    let idx: u64 = 0
+    for rule in reg.rules {
+        if rule.segments.len() == seg_len + 1 {
+            let matched = true
+            let i: u64 = 0
+            while i < seg_len {
+                match rule.segments[i] {
+                    .Literal(lit) => {
+                        if lit != segs[i] {
+                            matched = false
+                            break
+                        }
+                    }
+                    .Param(_) => {}
+                }
+                i = i + 1
+            }
+            if matched {
+                if best_rule_idx is .Some(bi) {
+                    if rule.literal_count > reg.rules[bi].literal_count {
+                        best_rule_idx = .Some(idx)
+                    }
+                } else {
+                    best_rule_idx = .Some(idx)
+                }
+            }
+        }
+        idx = idx + 1
+    }
+
+    if best_rule_idx is .Some(bi) {
+        if reg.rules[bi].partition_is_literal {
+            return reg.rules[bi].partition_source.clone()
+        }
+        let i: u64 = 0
+        while i < seg_len {
+            match reg.rules[bi].segments[i] {
+                .Param(pname) => {
+                    if pname == reg.rules[bi].partition_source {
+                        return segs[i].clone()
+                    }
+                }
+                .Literal(_) => {}
+            }
+            i = i + 1
+        }
+    }
+
+    // 2. Explicit rule matching `target_path` directly (without auto_boundary fallback)
+    let saved = BoundaryRegistry {
+        rules: reg.rules.clone(),
+        auto_boundary: false,
+    }
+    let direct: Option<ResolvedBoundary> = try {
+        .Some(saved.resolve(target_path)?)
+    } catch {
+        BoundaryError.NoMatchingBoundary => .None
+        BoundaryError.InvalidPattern => fail BoundaryError.InvalidPattern
+    }
+    if direct is .Some(res) {
+        return res.partition_id
+    }
+
+    // 3. Zero-config auto-boundary fallback
+    if reg.auto_boundary {
+        return segs[0].clone()
+    }
+    fail BoundaryError.NoMatchingBoundary
+}
+
+/// Matches a path pattern against a path for exact depth (useful for schemas / RLS).
+pub fn BoundaryRegistry.match_pattern_exact(pattern: str, path: Path) -> bool {
+    let plen = pattern.len()
+    if plen == 0 || pattern.byte(0) != '/' {
+        return false
+    }
+    if plen == 1 {
+        return path.is_root()
+    }
+    let pat_pos: u64 = 1
+    let path_it = path.segments()
+    while true {
+        let p_seg: Option<str> = if pat_pos > plen {
+            .None
+        } else {
+            let start = pat_pos
+            while pat_pos < plen && pattern.byte(pat_pos) != '/' {
+                pat_pos = pat_pos + 1
+            }
+            let s = pattern[start..pat_pos].clone()
+            pat_pos = pat_pos + 1
+            .Some(move s)
+        }
+        let v_seg = path_it.next()
+        match (p_seg, v_seg) {
+            (.None, .None) => return true,
+            (.Some(ps), .Some(vs)) => {
+                if ps.len() > 0 && ps.byte(0) == '$' {
+                    continue
+                }
+                if ps == "*" {
+                    continue
+                }
+                if ps != vs {
+                    return false
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Matches an index `collection_pattern` against a concrete `record_path`.
+pub fn BoundaryRegistry.match_collection_or_record_pattern(pattern: str, record_path: Path) -> bool {
+    let plen = pattern.len()
+    if plen == 0 || pattern.byte(0) != '/' {
+        return false
+    }
+    if plen == 1 {
+        return record_path.is_root()
+    }
+    let pat_pos: u64 = 1
+    let path_it = record_path.segments()
+    let pat_segs: u64 = 0
+    while true {
+        let p_seg: Option<str> = if pat_pos > plen {
+            .None
+        } else {
+            let start = pat_pos
+            while pat_pos < plen && pattern.byte(pat_pos) != '/' {
+                pat_pos = pat_pos + 1
+            }
+            let s = pattern[start..pat_pos].clone()
+            pat_pos = pat_pos + 1
+            .Some(move s)
+        }
+        let v_seg = path_it.next()
+        match (p_seg, v_seg) {
+            (.None, .None) => return true,
+            (.None, .Some(_)) => {
+                return (pat_segs % 2 == 1) && (path_it.next() is .None)
+            }
+            (.Some(_), .None) => return false,
+            (.Some(ps), .Some(vs)) => {
+                pat_segs = pat_segs + 1
+                if ps.len() > 0 && ps.byte(0) == '$' {
+                    continue
+                }
+                if ps == "*" {
+                    continue
+                }
+                if ps != vs {
+                    return false
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn BoundaryRegistry.is_valid_collection_group_id(cid: str) -> bool {
+    let n = cid.len()
+    if n == 0 || n > max_segment_bytes {
+        return false
+    }
+    let valid_utf8 = try {
+        std.bytes.validate_utf8(cid)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if !valid_utf8 {
+        return false
+    }
+    if cid == "." || cid == ".." || cid == "*" || cid == "**" {
+        return false
+    }
+    if cid.byte(0) == '$' {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let c = cid.byte(i)
+        if c == '/' || c == 0u8 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn BoundaryRegistry.extract_collection_group_id(pattern: str) -> Option<str> {
+    if !pattern.starts_with("**/") {
+        return .None
+    }
+    let rest = pattern[3..pattern.len()]
+    if rest.len() == 0 {
+        return .None
+    }
+    if std.bytes.find_byte_opt(rest, '/') is .Some(slash_idx) {
+        let cid = rest[0..slash_idx].clone()
+        let tail = rest[(slash_idx + 1)..rest.len()]
+        if tail.len() == 0 || std.bytes.find_byte_opt(tail, '/') is .Some(_) {
+            return .None
+        }
+        if !BoundaryRegistry.is_valid_collection_group_id(cid) {
+            return .None
+        }
+        if !(tail.byte(0) == '$' && tail.len() > 1) && tail != "*" {
+            return .None
+        }
+        .Some(move cid)
+    } else {
+        let cid = rest.clone()
+        if !BoundaryRegistry.is_valid_collection_group_id(cid) {
+            return .None
+        }
+        .Some(move cid)
+    }
+}
+
+pub fn BoundaryRegistry.match_collection_group_pattern(pattern: str, record_path: Path) -> bool {
+    let cid = match BoundaryRegistry.extract_collection_group_id(pattern) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let parent = match record_path.parent() {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if parent.is_root() {
+        return false
+    }
+    parent.basename() == cid
+}
+
+pub fn BoundaryRegistry.is_record_boundary(reg: BoundaryRegistry, record_path: Path) -> bool {
+    if record_path.is_root() {
+        return false
+    }
+    let d = record_path.depth()
+    if d < 2 {
+        return false
+    }
+    for rule in reg.rules {
+        if BoundaryRegistry.match_pattern_exact(rule.pattern, record_path) {
+            return true
+        }
+    }
+    (d % 2) == 0
+}
+
+test "Path grammar and utilities" {
+    let p = Path.parse("/orgs/acme/posts/p1/likes")?
+    assert p.depth() == 5
+    assert p.basename() == "likes"
+    assert (p.parent() ?? Path.root()).bytes == "/orgs/acme/posts/p1"
+    assert p.has_prefix(Path.parse("/orgs/acme")?)
+    assert !p.has_prefix(Path.parse("/orgs/acm")?)
+    assert (p.relative_subpath(Path.parse("/orgs/acme/posts/p1")?) ?? "") == "likes"
+    assert (p.relative_subpath(p) ?? "BAD") == ""
+    assert p.relative_subpath(Path.parse("/orgs/other")?) is .None
+
+    assert Path.parse("/")?.is_root()
+    assert Path.root().depth() == 0
+    assert Path.root().parent() is .None
+
+    assert (try { let _ = Path.parse("")?; false } catch { PathError.InvalidPath => true })
+    assert (try { let _ = Path.parse("orgs/acme")?; false } catch { PathError.InvalidPath => true })
+    assert (try { let _ = Path.parse("/orgs/acme/")?; false } catch { PathError.InvalidPath => true })
+    assert (try { let _ = Path.parse("/orgs//acme")?; false } catch { PathError.InvalidPath => true })
+    assert (try { let _ = Path.parse("/orgs/./acme")?; false } catch { PathError.InvalidPath => true })
+    assert (try { let _ = Path.parse("/orgs/../acme")?; false } catch { PathError.InvalidPath => true })
+    assert (try { let _ = Path.parse("/orgs/\x00acme")?; false } catch { PathError.InvalidPath => true })
+}
+
+test "BoundaryRegistry longest match and FNV-1a bucketing" {
+    let reg = BoundaryRegistry.init_default(16u32)?
+    let r1 = reg.resolve(Path.parse("/orgs/acme/posts/p1/likes")?)?
+    assert r1.partition_id == "acme"
+    assert r1.boundary_path.bytes == "/orgs/acme/posts/p1"
+    assert r1.subpath == "likes"
+
+    assert BoundaryRegistry.match_collection_or_record_pattern("/soak", Path.parse("/soak/d_0")?)
+    assert BoundaryRegistry.match_collection_or_record_pattern(r#"/soak/$id"#, Path.parse("/soak/d_0")?)
+    assert !BoundaryRegistry.match_collection_or_record_pattern("/soak", Path.parse("/soak/d_0/sub/x")?)
+    assert BoundaryRegistry.match_collection_or_record_pattern(r#"/orgs/$orgId/posts"#, Path.parse("/orgs/acme/posts/p1")?)
+    assert BoundaryRegistry.match_collection_or_record_pattern(r#"/orgs/$orgId/posts/$postId"#, Path.parse("/orgs/acme/posts/p1")?)
+    assert !BoundaryRegistry.match_collection_or_record_pattern(r#"/orgs/$orgId/posts"#, Path.parse("/orgs/acme/posts/p1/comments/c1")?)
+    assert !BoundaryRegistry.match_collection_or_record_pattern(r#"/soak/$id"#, Path.parse("/soak/d_0/extra")?)
+
+    let r2 = reg.resolve(Path.parse("/orgs/acme/messages/m42")?)?
+    let expected_b = bucket("m42", 16u32)
+    assert r2.partition_id == "acme#b$expected_b"
+    assert r2.boundary_path.bytes == "/orgs/acme/messages/m42"
+    assert r2.subpath == ""
+
+    assert fnv1a64("foobar") == 0x85944171f73967e8u64
+}
+
+test "BoundaryRegistry.init_auto resolves arbitrary nested collections uniformly and supports opt-in overrides" {
+    let reg = BoundaryRegistry.init_auto()
+
+    let r_task = reg.resolve(Path.parse("/tasks/t1")?)?
+    assert r_task.partition_id == "tasks"
+    assert r_task.boundary_path.bytes == "/tasks/t1"
+    assert r_task.subpath == ""
+
+    let r_org_task = reg.resolve(Path.parse("/orgs/acme/tasks/t1")?)?
+    assert r_org_task.partition_id == "orgs"
+    assert r_org_task.boundary_path.bytes == "/orgs/acme/tasks/t1"
+    assert r_org_task.subpath == ""
+
+    let r_sub = reg.resolve(Path.parse("/orgs/acme/tasks/t1/title")?)?
+    assert r_sub.partition_id == "orgs"
+    assert r_sub.boundary_path.bytes == "/orgs/acme/tasks/t1"
+    assert r_sub.subpath == "title"
+
+    reg.add_rule(r#"/orgs/$orgId/messages/$messageId"#, "orgId", false, .Some("messageId"), 8u32)?
+    let r_msg = reg.resolve(Path.parse("/orgs/acme/messages/m1")?)?
+    let eb = bucket("m1", 8u32)
+    assert r_msg.partition_id == "acme#b$eb"
+    assert r_msg.boundary_path.bytes == "/orgs/acme/messages/m1"
+
+    assert BoundaryRegistry.is_valid_collection_group_id("comments")
+    assert !BoundaryRegistry.is_valid_collection_group_id("")
+    assert !BoundaryRegistry.is_valid_collection_group_id(".")
+    assert !BoundaryRegistry.is_valid_collection_group_id("..")
+    assert !BoundaryRegistry.is_valid_collection_group_id("*")
+    assert !BoundaryRegistry.is_valid_collection_group_id("**")
+    assert !BoundaryRegistry.is_valid_collection_group_id(r#"$id"#)
+}

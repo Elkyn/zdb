@@ -1,0 +1,198 @@
+namespace zdb_core.model.mutation
+
+pub const max_client_id_bytes: u64 = 64
+pub const max_mutation_id_bytes: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum MutationOp {
+    Set,
+    Patch,
+    Increment,
+    CompareAndSet,
+    Delete,
+    Tx,
+}
+
+pub fn MutationOp.to_u8(op: MutationOp) -> u8 {
+    match op {
+        .Set => 0u8,
+        .Patch => 1u8,
+        .Increment => 2u8,
+        .CompareAndSet => 3u8,
+        .Delete => 4u8,
+        .Tx => 5u8,
+    }
+}
+
+pub fn MutationOp.from_u8(b: u8) -> Option<MutationOp> {
+    match b {
+        0u8 => .Some(.Set),
+        1u8 => .Some(.Patch),
+        2u8 => .Some(.Increment),
+        3u8 => .Some(.CompareAndSet),
+        4u8 => .Some(.Delete),
+        5u8 => .Some(.Tx),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct ReadSetEntry {
+    path: zdb_core.model.path.Path,
+    expected_revision: u64,
+    expected_generation: u64,
+}
+
+@derive(Eq, Show)
+pub struct RangeReadEntry {
+    index_id: u32,
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+    snapshot_revision: u64,
+}
+
+@derive(Show)
+pub struct TxSubOp {
+    op: MutationOp, // must not be .Tx
+    path: zdb_core.model.path.Path,
+    record_generation: Option<u64> = .None,
+    payload: zdb_core.model.value.Value = .Absent,
+    cas_expected_revision: u64 = 0,
+    cas_expected_generation: u64 = 0,
+}
+
+@derive(Show)
+pub struct TxPayload {
+    partition_id: str,
+    read_set: Vec<ReadSetEntry> = Vec.new(),
+    range_reads: Vec<RangeReadEntry> = Vec.new(),
+    ops: Vec<TxSubOp>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MutationError {
+    InvalidArgument,
+}
+
+@derive(Show)
+pub struct MutationEnvelope {
+    client_id: str,
+    mutation_id: str,
+    base_revision: u64 = 0,
+    record_generation: Option<u64> = .None,
+    op: MutationOp,
+    path: zdb_core.model.path.Path,
+    payload: zdb_core.model.value.Value = .Absent,
+    cas_expected_revision: u64 = 0,
+    cas_expected_generation: u64 = 0,
+    tx: Option<TxPayload> = .None,
+}
+
+pub fn MutationEnvelope.validate_envelope(env: MutationEnvelope) fails { MutationError } {
+    if env.client_id.len() == 0 || env.client_id.len() > max_client_id_bytes {
+        fail MutationError.InvalidArgument
+    }
+    if env.mutation_id.len() == 0 || env.mutation_id.len() > max_mutation_id_bytes {
+        fail MutationError.InvalidArgument
+    }
+    if env.op == .Tx {
+        let t = match env.tx {
+            .Some(tp) => tp,
+            .None => fail MutationError.InvalidArgument,
+        }
+        if t.partition_id.len() == 0 {
+            fail MutationError.InvalidArgument
+        }
+        if t.ops.len() == 0 {
+            fail MutationError.InvalidArgument
+        }
+        for sub in t.ops {
+            if sub.op == .Tx {
+                fail MutationError.InvalidArgument
+            }
+        }
+    }
+}
+
+pub struct MutationReceipt {
+    revision: u64,
+    generation: u64,
+    status: zdb_core.model.record.ErrorCode,
+    result: zdb_core.model.value.Value = .Absent,
+    request_hash: Option<[u8; 32]> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChangeOp {
+    Insert,
+    Update,
+    Delete,
+    ViewExit,
+    ViewInvalidate,
+}
+
+pub fn ChangeOp.to_u8(op: ChangeOp) -> u8 {
+    match op {
+        .Insert => 0u8,
+        .Update => 1u8,
+        .Delete => 2u8,
+        .ViewExit => 3u8,
+        .ViewInvalidate => 4u8,
+    }
+}
+
+pub fn ChangeOp.from_u8(b: u8) -> Option<ChangeOp> {
+    match b {
+        0u8 => .Some(.Insert),
+        1u8 => .Some(.Update),
+        2u8 => .Some(.Delete),
+        3u8 => .Some(.ViewExit),
+        4u8 => .Some(.ViewInvalidate),
+        _ => .None,
+    }
+}
+
+@derive(Show)
+pub struct ChangeEvent {
+    partition_id: str,
+    revision: u64,
+    ordinal: u32,
+    tx_id: u64,
+    mutation_id: str,
+    record_path: zdb_core.model.path.Path,
+    op: ChangeOp,
+    changed_fields: Vec<str>,
+    before_indexed_fields: zdb_core.model.value.Value,
+    after_or_delta: zdb_core.model.value.Value,
+}
+
+test "MutationEnvelope validation" {
+    let env = MutationEnvelope {
+        client_id: "client-1",
+        mutation_id: "mut-1",
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+        payload: .Int64(1),
+    }
+    env.validate_envelope()?
+
+    let bad_env = MutationEnvelope {
+        client_id: "",
+        mutation_id: "mut-1",
+        op: .Set,
+        path: zdb_core.model.path.Path.root(),
+    }
+    assert (try { bad_env.validate_envelope()?; false } catch { MutationError.InvalidArgument => true })
+
+    let empty_tx = MutationEnvelope {
+        client_id: "client-1",
+        mutation_id: "tx-empty",
+        op: .Tx,
+        path: zdb_core.model.path.Path.root(),
+        tx: .Some(TxPayload {
+            partition_id: "acme",
+            ops: Vec.new(),
+        }),
+    }
+    assert (try { empty_tx.validate_envelope()?; false } catch { MutationError.InvalidArgument => true })
+}

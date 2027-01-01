@@ -1,0 +1,1359 @@
+namespace zdb_core.security.asym_verify
+
+@derive(Copy, Eq, Show)
+pub enum AsymError {
+    InvalidKeyMaterial,
+    InvalidSignature,
+}
+
+/// ASN.1 DER DigestInfo prefix for SHA-256 (PKCS#1 v1.5 §9.2, 19 bytes):
+/// `30 31 30 0d 06 09 60 86 48 01 65 03 04 02 01 05 00 04 20`
+priv const sha256_digest_info: [u8; 19] = [
+    0x30u8, 0x31u8, 0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8,
+    0x48u8, 0x01u8, 0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x01u8, 0x05u8,
+    0x00u8, 0x04u8, 0x20u8,
+]
+
+priv const max_rsa_bytes: u64 = 512
+priv const min_rsa_bytes: u64 = 256
+priv const max_rsa_limbs: u64 = 64
+
+/// Trims leading zero bytes from a big-endian unsigned integer slice.
+pub fn trim_leading_zeros(bytes: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < bytes.len() && bytes[i] == 0u8 {
+        i = i + 1
+    }
+    bytes[i..bytes.len()]
+}
+
+priv fn be_cmp(a: [u8], b: [u8]) -> Ordering {
+    if a.len() < b.len() {
+        return .Less
+    }
+    if a.len() > b.len() {
+        return .Greater
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] < b[i] {
+            return .Less
+        }
+        if a[i] > b[i] {
+            return .Greater
+        }
+        i = i + 1
+    }
+    .Equal
+}
+
+/// Validates an RSA public key `(n, e)` per RFC 7518 §3.3 / RFC 8725:
+/// - Modulus `n` must be `2048..4096` bits (`256..512` trimmed bytes) and odd.
+/// - Public exponent `e` must be non-empty, odd, `>= 3`, and `<= 512` bytes.
+pub fn validate_rsa_public_key(n: [u8], e: [u8]) fails { AsymError } {
+    let nt = trim_leading_zeros(n)
+    let et = trim_leading_zeros(e)
+    if nt.len() < min_rsa_bytes || nt.len() > max_rsa_bytes {
+        fail AsymError.InvalidKeyMaterial
+    }
+    if (nt[nt.len() - 1] & 1u8) == 0u8 {
+        fail AsymError.InvalidKeyMaterial
+    }
+    if et.len() == 0 || et.len() > max_rsa_bytes {
+        fail AsymError.InvalidKeyMaterial
+    }
+    if (et[et.len() - 1] & 1u8) == 0u8 {
+        fail AsymError.InvalidKeyMaterial
+    }
+    if et.len() == 1 && et[0] < 3u8 {
+        fail AsymError.InvalidKeyMaterial
+    }
+}
+
+// =============================================================================
+// Big-Integer Montgomery Modular Exponentiation (up to 4096-bit / 64 limbs)
+// =============================================================================
+
+@overflow(wrap)
+priv fn mont_neg_inv64(n0: u64) -> u64 {
+    let inv = 1u64
+    let i: u64 = 0
+    while i < 6 {
+        inv = inv * (2u64 - n0 * inv)
+        i = i + 1
+    }
+    0u64 - inv
+}
+
+priv fn be_bytes_to_limbs(bytes: [u8], limbs: u64) -> [u64; 64] {
+    let out: [u64; 64] = [0u64; 64]
+    let len = bytes.len()
+    let i: u64 = 0
+    while i < len {
+        let rev = len - 1 - i
+        let limb_idx = rev / 8
+        let shift = (rev % 8) * 8
+        if limb_idx < limbs {
+            out[limb_idx] = out[limb_idx] | (bytes[i].to_u64() << shift)
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn limbs_to_be_bytes(src: [u64; 64], byte_len: u64) -> [u8; 512] {
+    let out: [u8; 512] = [0u8; 512]
+    let i: u64 = 0
+    while i < byte_len {
+        let rev = byte_len - 1 - i
+        let limb_idx = rev / 8
+        let shift = (rev % 8) * 8
+        out[i] = ((src[limb_idx] >> shift) & 0xFFu64).to_u8()
+        i = i + 1
+    }
+    out
+}
+
+priv fn limbs_cmp(a: [u64; 64], b: [u64; 64], limbs: u64) -> Ordering {
+    let i = limbs
+    while i > 0 {
+        i = i - 1
+        if a[i] < b[i] {
+            return .Less
+        }
+        if a[i] > b[i] {
+            return .Greater
+        }
+    }
+    .Equal
+}
+
+priv fn limbs_sub_in_place(mut a: [u64; 64], b: [u64; 64], limbs: u64) {
+    let borrow: u64 = 0u64
+    let i: u64 = 0
+    while i < limbs {
+        let (d, b_out) = std.u64.sub_borrow(a[i], b[i], borrow)
+        a[i] = d
+        borrow = b_out
+        i = i + 1
+    }
+}
+
+priv fn limbs_double_mod(mut x: [u64; 64], n: [u64; 64], limbs: u64) {
+    let carry: u64 = 0u64
+    let i: u64 = 0
+    while i < limbs {
+        let next_carry = x[i] >> 63
+        x[i] = (x[i] << 1) | carry
+        carry = next_carry
+        i = i + 1
+    }
+    if carry != 0u64 || limbs_cmp(x, n, limbs) != .Less {
+        limbs_sub_in_place(mut x, n, limbs)
+    }
+}
+
+@inline(always)
+priv fn mul_add2(a: u64, b: u64, add1: u64, add2: u64) -> (u64, u64) {
+    let w = std.u64.mul_wide(a, b)
+    let (s1, c1) = std.u64.add_carry(w.lo, add1, 0u64)
+    let (s2, c2) = std.u64.add_carry(s1, add2, 0u64)
+    (s2, w.hi + c1 + c2)
+}
+
+@overflow(wrap)
+priv fn mont_mul_n(
+    a: [u64; 64],
+    b: [u64; 64],
+    n: [u64; 64],
+    n0_inv: u64,
+    limbs: u64,
+) -> [u64; 64] {
+    let t: [u64; 66] = [0u64; 66]
+    let i: u64 = 0
+    while i < limbs {
+        let ai = a[i]
+        let carry = 0u64
+        let j: u64 = 0
+        while j < limbs {
+            let (lo, hi) = mul_add2(ai, b[j], t[j], carry)
+            t[j] = lo
+            carry = hi
+            j = j + 1
+        }
+        let (s_end, c_end) = std.u64.add_carry(t[limbs], carry, 0u64)
+        t[limbs] = s_end
+        t[limbs + 1] = t[limbs + 1] + c_end
+
+        let m = t[0] * n0_inv
+        let (_, r_carry) = mul_add2(m, n[0], t[0], 0u64)
+        let k: u64 = 1
+        while k < limbs {
+            let (lo, hi) = mul_add2(m, n[k], t[k], r_carry)
+            t[k - 1] = lo
+            r_carry = hi
+            k = k + 1
+        }
+        let (s_top, c_top) = std.u64.add_carry(t[limbs], r_carry, 0u64)
+        t[limbs - 1] = s_top
+        t[limbs] = t[limbs + 1] + c_top
+        t[limbs + 1] = 0u64
+
+        i = i + 1
+    }
+
+    let out: [u64; 64] = [0u64; 64]
+    let idx: u64 = 0
+    while idx < limbs {
+        out[idx] = t[idx]
+        idx = idx + 1
+    }
+    if t[limbs] != 0u64 || limbs_cmp(out, n, limbs) != .Less {
+        limbs_sub_in_place(mut out, n, limbs)
+    }
+    out
+}
+
+priv fn compute_r_and_r2_mod_n(
+    nt: [u8],
+    n_limbs: [u64; 64],
+    n0_inv: u64,
+    limbs: u64,
+) -> ([u64; 64], [u64; 64]) {
+    // bit_len of nt (nt[0] != 0)
+    let top_lz = std.u64.leading_zeros(nt[0].to_u64()) - 56
+    let bit_len = nt.len() * 8 - top_lz
+    let highest_bit = bit_len - 1
+
+    // Start at 2^(highest_bit) < n
+    let r_mod: [u64; 64] = [0u64; 64]
+    r_mod[highest_bit / 64] = 1u64 << (highest_bit % 64)
+
+    let shifts = limbs * 64 - highest_bit
+    let s: u64 = 0
+    while s < shifts {
+        limbs_double_mod(mut r_mod, n_limbs, limbs)
+        s = s + 1
+    }
+
+    // base = mont(2^64) = (2^64 * R) mod n
+    let y = r_mod
+    limbs_double_mod(mut y, n_limbs, limbs) // mont(2)
+    let sq: u64 = 0
+    while sq < 6 {
+        y = mont_mul_n(y, y, n_limbs, n0_inv, limbs)
+        sq = sq + 1
+    }
+
+    // Raise mont(2^64) to `limbs` -> mont(2^(64*limbs)) = R^2 mod n
+    let r2_mod = r_mod
+    let base = y
+    let exp = limbs
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            r2_mod = mont_mul_n(r2_mod, base, n_limbs, n0_inv, limbs)
+        }
+        exp = exp >> 1
+        if exp > 0 {
+            base = mont_mul_n(base, base, n_limbs, n0_inv, limbs)
+        }
+    }
+
+    (r_mod, r2_mod)
+}
+
+/// Verifies an RS256 (RSA PKCS#1 v1.5 SHA-256) signature per RFC 7518 §3.3 & RFC 8725.
+/// - Rejects modulus `< 2048` bits (`< 256` bytes) or `> 4096` bits (`> 512` bytes), even modulus, or even/zero/1 exponent.
+/// - Enforces exact `signature.len == modulus_bytes` and `signature < n`.
+/// - Strictly verifies `0x00 || 0x01 || PS (>= 8B of 0xFF) || 0x00 || SHA256_DIGEST_INFO (19B) || SHA256(msg)`
+///   with constant-time digest and DigestInfo comparison.
+pub fn verify_rs256(n: [u8], e: [u8], message: [u8], signature: [u8]) fails { AsymError } {
+    validate_rsa_public_key(n, e)?
+    let nt = trim_leading_zeros(n)
+    let et = trim_leading_zeros(e)
+    let k = nt.len()
+
+    if signature.len() != k {
+        fail AsymError.InvalidSignature
+    }
+    if be_cmp(signature, nt) != .Less {
+        fail AsymError.InvalidSignature
+    }
+
+    let limbs = (k + 7) / 8
+    let n_limbs = be_bytes_to_limbs(nt, limbs)
+    let s_limbs = be_bytes_to_limbs(signature, limbs)
+    let n0_inv = mont_neg_inv64(n_limbs[0])
+
+    let (r_mod, r2_mod) = compute_r_and_r2_mod_n(nt, n_limbs, n0_inv, limbs)
+    let s_mont = mont_mul_n(s_limbs, r2_mod, n_limbs, n0_inv, limbs)
+
+    // Binary modular exponentiation left-to-right over `et`
+    let acc = r_mod
+    let started = false
+    let bi: u64 = 0
+    while bi < et.len() {
+        let byte_val = et[bi]
+        let bit_idx: u64 = 8
+        while bit_idx > 0 {
+            bit_idx = bit_idx - 1
+            let bit = ((byte_val >> bit_idx.to_u8()) & 1u8) == 1u8
+            if !started {
+                if bit {
+                    acc = s_mont
+                    started = true
+                }
+            } else {
+                acc = mont_mul_n(acc, acc, n_limbs, n0_inv, limbs)
+                if bit {
+                    acc = mont_mul_n(acc, s_mont, n_limbs, n0_inv, limbs)
+                }
+            }
+        }
+        bi = bi + 1
+    }
+
+    let one: [u64; 64] = [0u64; 64]
+    one[0] = 1u64
+    let m_limbs = mont_mul_n(acc, one, n_limbs, n0_inv, limbs)
+    let em = limbs_to_be_bytes(m_limbs, k)
+
+    // Strict PKCS#1 v1.5 verification:
+    // k >= 256, T_len = 19 + 32 = 51, ps_len = k - 54 >= 202 (>= 8)
+    let ps_len = k - 54
+    let hdr_ok: u8 = 0u8
+    hdr_ok = hdr_ok | (em[0] ^ 0x00u8)
+    hdr_ok = hdr_ok | (em[1] ^ 0x01u8)
+    let pi: u64 = 0
+    while pi < ps_len {
+        hdr_ok = hdr_ok | (em[2 + pi] ^ 0xFFu8)
+        pi = pi + 1
+    }
+    hdr_ok = hdr_ok | (em[2 + ps_len] ^ 0x00u8)
+
+    let digest = std.crypto.sha256(message)
+    let di_off = 3 + ps_len
+    let dig_off = di_off + 19
+    let di_ok = std.crypto.ct_eq(em[di_off..dig_off], sha256_digest_info)
+    let dig_ok = std.crypto.ct_eq(em[dig_off..k], digest)
+
+    if hdr_ok != 0u8 || !di_ok || !dig_ok {
+        fail AsymError.InvalidSignature
+    }
+}
+
+// =============================================================================
+// NIST P-256 (secp256r1) Field, Curve, ECDSA Verification & RFC 6979 Signing
+// =============================================================================
+
+priv const p256_p: [u64; 4] = [
+    0xFFFFFFFFFFFFFFFFu64,
+    0x00000000FFFFFFFFu64,
+    0x0000000000000000u64,
+    0xFFFFFFFF00000001u64,
+]
+priv const p256_p0_inv: u64 = 0x0000000000000001u64
+priv const p256_r_mod_p: [u64; 4] = [
+    0x0000000000000001u64,
+    0xFFFFFFFF00000000u64,
+    0xFFFFFFFFFFFFFFFFu64,
+    0x00000000FFFFFFFEu64,
+]
+priv const p256_r2_mod_p: [u64; 4] = [
+    0x0000000000000003u64,
+    0xFFFFFFFBFFFFFFFFu64,
+    0xFFFFFFFFFFFFFFFEu64,
+    0x00000004FFFFFFFDu64,
+]
+priv const p256_b: [u64; 4] = [
+    0x3BCE3C3E27D2604Bu64,
+    0x651D06B0CC53B0F6u64,
+    0xB3EBBD55769886BCu64,
+    0x5AC635D8AA3A93E7u64,
+]
+priv const p256_p_minus_2: [u64; 4] = [
+    0xFFFFFFFFFFFFFFFDu64,
+    0x00000000FFFFFFFFu64,
+    0x0000000000000000u64,
+    0xFFFFFFFF00000001u64,
+]
+priv const p256_p_plus_1_div_4: [u64; 4] = [
+    0x0000000000000000u64,
+    0x0000000040000000u64,
+    0x4000000000000000u64,
+    0x3FFFFFFFC0000000u64,
+]
+
+priv const p256_n: [u64; 4] = [
+    0xF3B9CAC2FC632551u64,
+    0xBCE6FAADA7179E84u64,
+    0xFFFFFFFFFFFFFFFFu64,
+    0xFFFFFFFF00000000u64,
+]
+priv const p256_n0_inv: u64 = 0xCCD1C8AAEE00BC4Fu64
+priv const p256_r_mod_n: [u64; 4] = [
+    0x0C46353D039CDAAFu64,
+    0x4319055258E8617Bu64,
+    0x0000000000000000u64,
+    0x00000000FFFFFFFFu64,
+]
+priv const p256_r2_mod_n: [u64; 4] = [
+    0x83244C95BE79EEA2u64,
+    0x4699799C49BD6FA6u64,
+    0x2845B2392B6BEC59u64,
+    0x66E12D94F3D95620u64,
+]
+priv const p256_n_minus_2: [u64; 4] = [
+    0xF3B9CAC2FC63254Fu64,
+    0xBCE6FAADA7179E84u64,
+    0xFFFFFFFFFFFFFFFFu64,
+    0xFFFFFFFF00000000u64,
+]
+
+priv const p256_gx: [u64; 4] = [
+    0xF4A13945D898C296u64,
+    0x77037D812DEB33A0u64,
+    0xF8BCE6E563A440F2u64,
+    0x6B17D1F2E12C4247u64,
+]
+priv const p256_gy: [u64; 4] = [
+    0xCBB6406837BF51F5u64,
+    0x2BCE33576B315ECEu64,
+    0x8EE7EB4A7C0F9E16u64,
+    0x4FE342E2FE1A7F9Bu64,
+]
+
+priv fn u256_is_zero(a: [u64; 4]) -> bool {
+    (a[0] | a[1] | a[2] | a[3]) == 0u64
+}
+
+priv fn u256_cmp(a: [u64; 4], b: [u64; 4]) -> Ordering {
+    let i: u64 = 4
+    while i > 0 {
+        i = i - 1
+        if a[i] < b[i] {
+            return .Less
+        }
+        if a[i] > b[i] {
+            return .Greater
+        }
+    }
+    .Equal
+}
+
+priv fn u256_eq(a: [u64; 4], b: [u64; 4]) -> bool {
+    ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3])) == 0u64
+}
+
+priv fn u256_from_be32(src: [u8]) -> [u64; 4] {
+    let out: [u64; 4] = [0u64; 4]
+    let i: u64 = 0
+    while i < 4 {
+        let off = (3 - i) * 8
+        out[i] = (src[off].to_u64() << 56) |
+                 (src[off + 1].to_u64() << 48) |
+                 (src[off + 2].to_u64() << 40) |
+                 (src[off + 3].to_u64() << 32) |
+                 (src[off + 4].to_u64() << 24) |
+                 (src[off + 5].to_u64() << 16) |
+                 (src[off + 6].to_u64() << 8) |
+                 src[off + 7].to_u64()
+        i = i + 1
+    }
+    out
+}
+
+priv fn u256_to_be32(a: [u64; 4]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 4 {
+        let w = a[3 - i]
+        let off = i * 8
+        out[off] = ((w >> 56) & 0xFFu64).to_u8()
+        out[off + 1] = ((w >> 48) & 0xFFu64).to_u8()
+        out[off + 2] = ((w >> 40) & 0xFFu64).to_u8()
+        out[off + 3] = ((w >> 32) & 0xFFu64).to_u8()
+        out[off + 4] = ((w >> 24) & 0xFFu64).to_u8()
+        out[off + 5] = ((w >> 16) & 0xFFu64).to_u8()
+        out[off + 6] = ((w >> 8) & 0xFFu64).to_u8()
+        out[off + 7] = (w & 0xFFu64).to_u8()
+        i = i + 1
+    }
+    out
+}
+
+priv fn u256_bit(a: [u64; 4], idx: u64) -> bool {
+    ((a[idx / 64] >> (idx % 64)) & 1u64) == 1u64
+}
+
+priv fn u256_sub_raw(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let (d0, b0) = std.u64.sub_borrow(a[0], b[0], 0u64)
+    let (d1, b1) = std.u64.sub_borrow(a[1], b[1], b0)
+    let (d2, b2) = std.u64.sub_borrow(a[2], b[2], b1)
+    let (d3, b3) = std.u64.sub_borrow(a[3], b[3], b2)
+    ([d0, d1, d2, d3], b3)
+}
+
+priv fn u256_add_raw(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let (s0, c0) = std.u64.add_carry(a[0], b[0], 0u64)
+    let (s1, c1) = std.u64.add_carry(a[1], b[1], c0)
+    let (s2, c2) = std.u64.add_carry(a[2], b[2], c1)
+    let (s3, c3) = std.u64.add_carry(a[3], b[3], c2)
+    ([s0, s1, s2, s3], c3)
+}
+
+priv fn u256_ct_select(use_b: u64, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mask = std.crypto.ct_mask_u64(use_b)
+    [
+        std.crypto.ct_pick_u64(mask, b[0], a[0]),
+        std.crypto.ct_pick_u64(mask, b[1], a[1]),
+        std.crypto.ct_pick_u64(mask, b[2], a[2]),
+        std.crypto.ct_pick_u64(mask, b[3], a[3]),
+    ]
+}
+
+priv fn mod_add(a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (sum, carry) = u256_add_raw(a, b)
+    let (reduced, borrow) = u256_sub_raw(sum, m)
+    // Use `reduced` if `carry == 1 || borrow == 0`, else `sum`
+    let use_sum = (1u64 - carry) & borrow
+    u256_ct_select(use_sum, reduced, sum)
+}
+
+priv fn mod_sub(a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (diff, borrow) = u256_sub_raw(a, b)
+    let (fixed, _) = u256_add_raw(diff, m)
+    u256_ct_select(borrow, diff, fixed)
+}
+
+@overflow(wrap)
+priv fn mod_mont_mul(a: [u64; 4], b: [u64; 4], m: [u64; 4], m0_inv: u64) -> [u64; 4] {
+    let t: [u64; 6] = [0u64; 6]
+    let i: u64 = 0
+    while i < 4 {
+        let ai = a[i]
+        let carry = 0u64
+        let j: u64 = 0
+        while j < 4 {
+            let (lo, hi) = mul_add2(ai, b[j], t[j], carry)
+            t[j] = lo
+            carry = hi
+            j = j + 1
+        }
+        let (s4, c4) = std.u64.add_carry(t[4], carry, 0u64)
+        t[4] = s4
+        t[5] = t[5] + c4
+
+        let u = t[0] * m0_inv
+        let (_, r_carry) = mul_add2(u, m[0], t[0], 0u64)
+        let k: u64 = 1
+        while k < 4 {
+            let (lo, hi) = mul_add2(u, m[k], t[k], r_carry)
+            t[k - 1] = lo
+            r_carry = hi
+            k = k + 1
+        }
+        let (s_top, c_top) = std.u64.add_carry(t[4], r_carry, 0u64)
+        t[3] = s_top
+        t[4] = t[5] + c_top
+        t[5] = 0u64
+
+        i = i + 1
+    }
+
+    let raw: [u64; 4] = [t[0], t[1], t[2], t[3]]
+    let (reduced, borrow) = u256_sub_raw(raw, m)
+    // Use `reduced` if `t[4] == 1 || borrow == 0`
+    let use_raw = (1u64 - t[4]) & borrow
+    u256_ct_select(use_raw, reduced, raw)
+}
+
+priv fn mod_mont_pow(
+    base_mont: [u64; 4],
+    exp: [u64; 4],
+    r_mod: [u64; 4],
+    m: [u64; 4],
+    m0_inv: u64,
+) -> [u64; 4] {
+    let acc = r_mod
+    let i: u64 = 256
+    while i > 0 {
+        i = i - 1
+        acc = mod_mont_mul(acc, acc, m, m0_inv)
+        if u256_bit(exp, i) {
+            acc = mod_mont_mul(acc, base_mont, m, m0_inv)
+        }
+    }
+    acc
+}
+
+// Field F_p helpers (Montgomery form)
+priv fn fp_to_mont(x: [u64; 4]) -> [u64; 4] {
+    mod_mont_mul(x, p256_r2_mod_p, p256_p, p256_p0_inv)
+}
+priv fn fp_from_mont(x: [u64; 4]) -> [u64; 4] {
+    mod_mont_mul(x, [1u64, 0u64, 0u64, 0u64], p256_p, p256_p0_inv)
+}
+priv fn fp_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    mod_add(a, b, p256_p)
+}
+priv fn fp_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    mod_sub(a, b, p256_p)
+}
+priv fn fp_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    mod_mont_mul(a, b, p256_p, p256_p0_inv)
+}
+priv fn fp_sqr(a: [u64; 4]) -> [u64; 4] {
+    mod_mont_mul(a, a, p256_p, p256_p0_inv)
+}
+priv fn fp_inv(a: [u64; 4]) -> [u64; 4] {
+    mod_mont_pow(a, p256_p_minus_2, p256_r_mod_p, p256_p, p256_p0_inv)
+}
+priv fn fp_sqrt(a: [u64; 4]) -> [u64; 4] {
+    mod_mont_pow(a, p256_p_plus_1_div_4, p256_r_mod_p, p256_p, p256_p0_inv)
+}
+
+// Scalar field F_n helpers (Montgomery form)
+priv fn fn_to_mont(x: [u64; 4]) -> [u64; 4] {
+    mod_mont_mul(x, p256_r2_mod_n, p256_n, p256_n0_inv)
+}
+priv fn fn_from_mont(x: [u64; 4]) -> [u64; 4] {
+    mod_mont_mul(x, [1u64, 0u64, 0u64, 0u64], p256_n, p256_n0_inv)
+}
+priv fn fn_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    mod_add(a, b, p256_n)
+}
+priv fn fn_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    mod_mont_mul(a, b, p256_n, p256_n0_inv)
+}
+priv fn fn_inv(a: [u64; 4]) -> [u64; 4] {
+    mod_mont_pow(a, p256_n_minus_2, p256_r_mod_n, p256_n, p256_n0_inv)
+}
+
+priv fn reduce_mod_n_once(x: [u64; 4]) -> [u64; 4] {
+    if u256_cmp(x, p256_n) != .Less {
+        let (d, _) = u256_sub_raw(x, p256_n)
+        d
+    } else {
+        x
+    }
+}
+
+/// Jacobian point on P-256 (coordinates in Montgomery representation mod `p`).
+priv struct P256Jac {
+    x: [u64; 4],
+    y: [u64; 4],
+    z: [u64; 4],
+}
+
+priv fn jac_infinity() -> P256Jac {
+    P256Jac {
+        x: [0u64; 4],
+        y: p256_r_mod_p,
+        z: [0u64; 4],
+    }
+}
+
+priv fn jac_from_affine_std(ax: [u64; 4], ay: [u64; 4]) -> P256Jac {
+    P256Jac {
+        x: fp_to_mont(ax),
+        y: fp_to_mont(ay),
+        z: p256_r_mod_p,
+    }
+}
+
+priv fn jac_double(p: P256Jac) -> P256Jac {
+    if u256_is_zero(p.z) || u256_is_zero(p.y) {
+        return jac_infinity()
+    }
+    let delta = fp_sqr(p.z)
+    let gamma = fp_sqr(p.y)
+    let beta = fp_mul(p.x, gamma)
+    let t1 = fp_sub(p.x, delta)
+    let t2 = fp_add(p.x, delta)
+    let t3 = fp_mul(t1, t2)
+    let alpha = fp_add(t3, fp_add(t3, t3))
+
+    let beta2 = fp_add(beta, beta)
+    let beta4 = fp_add(beta2, beta2)
+    let beta8 = fp_add(beta4, beta4)
+    let x3 = fp_sub(fp_sqr(alpha), beta8)
+
+    let y_plus_z = fp_add(p.y, p.z)
+    let z3 = fp_sub(fp_sub(fp_sqr(y_plus_z), gamma), delta)
+
+    let g_sq = fp_sqr(gamma)
+    let g2 = fp_add(g_sq, g_sq)
+    let g4 = fp_add(g2, g2)
+    let g8 = fp_add(g4, g4)
+    let y3 = fp_sub(fp_mul(alpha, fp_sub(beta4, x3)), g8)
+
+    P256Jac { x: x3, y: y3, z: z3 }
+}
+
+priv fn jac_add(p: P256Jac, q: P256Jac) -> P256Jac {
+    if u256_is_zero(p.z) {
+        return q
+    }
+    if u256_is_zero(q.z) {
+        return p
+    }
+    let z1z1 = fp_sqr(p.z)
+    let z2z2 = fp_sqr(q.z)
+    let u1 = fp_mul(p.x, z2z2)
+    let u2 = fp_mul(q.x, z1z1)
+    let s1 = fp_mul(p.y, fp_mul(q.z, z2z2))
+    let s2 = fp_mul(q.y, fp_mul(p.z, z1z1))
+    let h = fp_sub(u2, u1)
+    let r = fp_sub(s2, s1)
+    if u256_is_zero(h) {
+        if u256_is_zero(r) {
+            return jac_double(p)
+        }
+        return jac_infinity()
+    }
+    let hh = fp_sqr(h)
+    let hhh = fp_mul(h, hh)
+    let v = fp_mul(u1, hh)
+    let v2 = fp_add(v, v)
+    let x3 = fp_sub(fp_sub(fp_sqr(r), hhh), v2)
+    let y3 = fp_sub(fp_mul(r, fp_sub(v, x3)), fp_mul(s1, hhh))
+    let z3 = fp_mul(fp_mul(p.z, q.z), h)
+    P256Jac { x: x3, y: y3, z: z3 }
+}
+
+priv fn jac_mul(k: [u64; 4], base: P256Jac) -> P256Jac {
+    let acc = jac_infinity()
+    let i: u64 = 256
+    while i > 0 {
+        i = i - 1
+        acc = jac_double(acc)
+        if u256_bit(k, i) {
+            acc = jac_add(acc, base)
+        }
+    }
+    acc
+}
+
+priv fn jac_double_mul(u1: [u64; 4], g: P256Jac, u2: [u64; 4], q: P256Jac) -> P256Jac {
+    let g_plus_q = jac_add(g, q)
+    let acc = jac_infinity()
+    let i: u64 = 256
+    while i > 0 {
+        i = i - 1
+        acc = jac_double(acc)
+        let b1 = u256_bit(u1, i)
+        let b2 = u256_bit(u2, i)
+        if b1 && b2 {
+            acc = jac_add(acc, g_plus_q)
+        } else if b1 {
+            acc = jac_add(acc, g)
+        } else if b2 {
+            acc = jac_add(acc, q)
+        }
+    }
+    acc
+}
+
+priv fn curve_rhs_mont(x_mont: [u64; 4]) -> [u64; 4] {
+    let b_mont = fp_to_mont(p256_b)
+    let x2 = fp_sqr(x_mont)
+    let x3 = fp_mul(x2, x_mont)
+    let x_2 = fp_add(x_mont, x_mont)
+    let three_x = fp_add(x_2, x_mont)
+    fp_add(fp_sub(x3, three_x), b_mont)
+}
+
+priv fn parse_p256_point(sec1: [u8]) -> ([u64; 4], [u64; 4]) fails { AsymError } {
+    if sec1.len() == 65 && sec1[0] == 0x04u8 {
+        let x = u256_from_be32(sec1[1..33])
+        let y = u256_from_be32(sec1[33..65])
+        if u256_cmp(x, p256_p) != .Less || u256_cmp(y, p256_p) != .Less {
+            fail AsymError.InvalidKeyMaterial
+        }
+        let xm = fp_to_mont(x)
+        let ym = fp_to_mont(y)
+        let lhs = fp_sqr(ym)
+        let rhs = curve_rhs_mont(xm)
+        if !u256_eq(lhs, rhs) {
+            fail AsymError.InvalidKeyMaterial
+        }
+        return (x, y)
+    }
+
+    if sec1.len() == 33 && (sec1[0] == 0x02u8 || sec1[0] == 0x03u8) {
+        let x = u256_from_be32(sec1[1..33])
+        if u256_cmp(x, p256_p) != .Less {
+            fail AsymError.InvalidKeyMaterial
+        }
+        let xm = fp_to_mont(x)
+        let rhs = curve_rhs_mont(xm)
+        let ym = fp_sqrt(rhs)
+        if !u256_eq(fp_sqr(ym), rhs) {
+            fail AsymError.InvalidKeyMaterial
+        }
+        let y = fp_from_mont(ym)
+        if u256_is_zero(y) {
+            fail AsymError.InvalidKeyMaterial
+        }
+        let expected_odd = (sec1[0] & 1u8).to_u64()
+        if (y[0] & 1u64) != expected_odd {
+            let (neg_y, _) = u256_sub_raw(p256_p, y)
+            return (x, neg_y)
+        }
+        return (x, y)
+    }
+
+    fail AsymError.InvalidKeyMaterial
+}
+
+/// Validates a SEC-1 encoded NIST P-256 public key (33-byte compressed `0x02`/`0x03` or 65-byte uncompressed `0x04`).
+/// Rejects point at infinity, out-of-field coordinates (`>= p`), and points not on `y^2 = x^3 - 3x + b (mod p)`.
+pub fn validate_p256_public_key(sec1: [u8]) fails { AsymError } {
+    let _ = parse_p256_point(sec1)?
+}
+
+/// Verifies an ES256 (ECDSA P-256 + SHA-256) signature per RFC 7518 §3.4 & RFC 8725.
+/// - Enforces 64-byte `(r, s)` IEEE P1363 signature, rejecting `r == 0 || r >= n || s == 0 || s >= n`.
+/// - Validates SEC-1 compressed (33B) or uncompressed (65B) public key is on P-256 and not infinity.
+/// - Verifies `R.x mod n == r` using Jacobian point arithmetic and constant-time equality (`std.crypto.ct_eq`).
+pub fn verify_es256(sec1: [u8], message: [u8], signature: [u8]) fails { AsymError } {
+    if signature.len() != 64 {
+        fail AsymError.InvalidSignature
+    }
+    let (qx, qy) = parse_p256_point(sec1)?
+
+    let r = u256_from_be32(signature[0..32])
+    let s = u256_from_be32(signature[32..64])
+    if u256_is_zero(r) || u256_cmp(r, p256_n) != .Less {
+        fail AsymError.InvalidSignature
+    }
+    if u256_is_zero(s) || u256_cmp(s, p256_n) != .Less {
+        fail AsymError.InvalidSignature
+    }
+
+    let hash = std.crypto.sha256(message)
+    let z = reduce_mod_n_once(u256_from_be32(hash))
+
+    let s_mont = fn_to_mont(s)
+    let w_mont = fn_inv(s_mont)
+    let z_mont = fn_to_mont(z)
+    let r_mont = fn_to_mont(r)
+    let u1 = fn_from_mont(fn_mul(z_mont, w_mont))
+    let u2 = fn_from_mont(fn_mul(r_mont, w_mont))
+
+    let g_jac = jac_from_affine_std(p256_gx, p256_gy)
+    let q_jac = jac_from_affine_std(qx, qy)
+    let r_pt = jac_double_mul(u1, g_jac, u2, q_jac)
+    if u256_is_zero(r_pt.z) {
+        fail AsymError.InvalidSignature
+    }
+
+    let z2_mont = fp_sqr(r_pt.z)
+    let z2_inv_mont = fp_inv(z2_mont)
+    let rx_std = fp_from_mont(fp_mul(r_pt.x, z2_inv_mont))
+    let v = reduce_mod_n_once(rx_std)
+    let v_be = u256_to_be32(v)
+
+    if !std.crypto.ct_eq(v_be, signature[0..32]) {
+        fail AsymError.InvalidSignature
+    }
+}
+
+// =============================================================================
+// Deterministic P-256 KeyPair & RFC 6979 ES256 Signing Helper (for JWT/tests)
+// =============================================================================
+
+@derive(Eq, Show)
+pub struct P256KeyPair {
+    priv secret_scalar: [u8; 32],
+    priv public_uncompressed: [u8; 65],
+    priv public_compressed: [u8; 33],
+}
+
+priv fn keypair_from_valid_secret(d_limbs: [u64; 4], secret_be: [u8; 32]) -> P256KeyPair {
+    let g_jac = jac_from_affine_std(p256_gx, p256_gy)
+    let q_jac = jac_mul(d_limbs, g_jac)
+    let z_inv = fp_inv(q_jac.z)
+    let z2_inv = fp_sqr(z_inv)
+    let z3_inv = fp_mul(z2_inv, z_inv)
+    let qx = fp_from_mont(fp_mul(q_jac.x, z2_inv))
+    let qy = fp_from_mont(fp_mul(q_jac.y, z3_inv))
+
+    let qx_be = u256_to_be32(qx)
+    let qy_be = u256_to_be32(qy)
+
+    let pub_u: [u8; 65] = [0u8; 65]
+    pub_u[0] = 0x04u8
+    let i: u64 = 0
+    while i < 32 {
+        pub_u[1 + i] = qx_be[i]
+        pub_u[33 + i] = qy_be[i]
+        i = i + 1
+    }
+
+    let pub_c: [u8; 33] = [0u8; 33]
+    pub_c[0] = if (qy[0] & 1u64) == 1u64 { 0x03u8 } else { 0x02u8 }
+    i = 0
+    while i < 32 {
+        pub_c[1 + i] = qx_be[i]
+        i = i + 1
+    }
+
+    P256KeyPair {
+        secret_scalar: secret_be,
+        public_uncompressed: pub_u,
+        public_compressed: pub_c,
+    }
+}
+
+/// Constructs a P-256 keypair from an exact 32-byte big-endian private scalar `1 <= d < n`.
+pub fn P256KeyPair.from_secret(secret: [u8; 32]) -> P256KeyPair fails { AsymError } {
+    let d = u256_from_be32(secret)
+    if u256_is_zero(d) || u256_cmp(d, p256_n) != .Less {
+        fail AsymError.InvalidKeyMaterial
+    }
+    keypair_from_valid_secret(d, secret)
+}
+
+/// Deterministically derives a valid P-256 keypair from an arbitrary 32-byte seed.
+pub fn P256KeyPair.from_seed(seed: [u8; 32]) -> P256KeyPair {
+    let ctr: u8 = 0u8
+    while true {
+        let h = std.crypto.Sha256.new()
+        h.update(seed)
+        h.update([ctr])
+        let digest = h.finish()
+        let d = u256_from_be32(digest)
+        if !u256_is_zero(d) && u256_cmp(d, p256_n) == .Less {
+            return keypair_from_valid_secret(d, digest)
+        }
+        ctr = ctr.wrapping_add(1u8)
+    }
+    keypair_from_valid_secret([1u64, 0u64, 0u64, 0u64], [0u8; 32])
+}
+
+pub fn P256KeyPair.public_sec1(kp: P256KeyPair) -> [u8; 65] {
+    kp.public_uncompressed
+}
+
+pub fn P256KeyPair.public_sec1_compressed(kp: P256KeyPair) -> [u8; 33] {
+    kp.public_compressed
+}
+
+/// Signs `message` using deterministic RFC 6979 ECDSA P-256 + SHA-256, returning 64-byte `(r, s)`.
+pub fn P256KeyPair.sign_es256(kp: P256KeyPair, message: [u8]) -> [u8; 64] {
+    let h1 = std.crypto.sha256(message)
+    let z = reduce_mod_n_once(u256_from_be32(h1))
+    let z_be = u256_to_be32(z)
+
+    let d = u256_from_be32(kp.secret_scalar)
+    let d_mont = fn_to_mont(d)
+    let z_mont = fn_to_mont(z)
+
+    // RFC 6979 §3.2
+    let v: [u8; 32] = [0x01u8; 32]
+    let k: [u8; 32] = [0x00u8; 32]
+
+    let hm = std.crypto.HmacSha256.new(k)
+    hm.update(v)
+    hm.update([0x00u8])
+    hm.update(kp.secret_scalar)
+    hm.update(z_be)
+    k = hm.finish()
+    v = std.crypto.hmac_sha256(k, v)
+
+    let hm2 = std.crypto.HmacSha256.new(k)
+    hm2.update(v)
+    hm2.update([0x01u8])
+    hm2.update(kp.secret_scalar)
+    hm2.update(z_be)
+    k = hm2.finish()
+    v = std.crypto.hmac_sha256(k, v)
+
+    let g_jac = jac_from_affine_std(p256_gx, p256_gy)
+
+    while true {
+        v = std.crypto.hmac_sha256(k, v)
+        let cand = u256_from_be32(v)
+        if !u256_is_zero(cand) && u256_cmp(cand, p256_n) == .Less {
+            let r_pt = jac_mul(cand, g_jac)
+            if !u256_is_zero(r_pt.z) {
+                let z2_inv = fp_inv(fp_sqr(r_pt.z))
+                let rx = fp_from_mont(fp_mul(r_pt.x, z2_inv))
+                let r = reduce_mod_n_once(rx)
+                if !u256_is_zero(r) {
+                    let k_inv = fn_inv(fn_to_mont(cand))
+                    let rd = fn_mul(fn_to_mont(r), d_mont)
+                    let s = fn_from_mont(fn_mul(k_inv, fn_add(z_mont, rd)))
+                    if !u256_is_zero(s) {
+                        let r_be = u256_to_be32(r)
+                        let s_be = u256_to_be32(s)
+                        let out: [u8; 64] = [0u8; 64]
+                        let i: u64 = 0
+                        while i < 32 {
+                            out[i] = r_be[i]
+                            out[32 + i] = s_be[i]
+                            i = i + 1
+                        }
+                        return out
+                    }
+                }
+            }
+        }
+        let hm3 = std.crypto.HmacSha256.new(k)
+        hm3.update(v)
+        hm3.update([0x00u8])
+        k = hm3.finish()
+        v = std.crypto.hmac_sha256(k, v)
+    }
+    [0u8; 64]
+}
+
+// =============================================================================
+// Unit Tests (RFC / ZDB Positive + Negative Security Vectors)
+// =============================================================================
+
+priv fn hex_to_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let _ = try { out.push_hex_decoded(s)? } catch { std.Malformed { .. } => 0 }
+    out
+}
+
+test "P-256 Montgomery constants and sub_borrow sanity" {
+    let (d, b) = std.u64.sub_borrow(0u64, 1u64, 0u64)
+    assert d == 0xFFFFFFFFFFFFFFFFu64
+    assert b == 1u64
+
+    // Verify fp_to_mont(1) == p256_r_mod_p and fn_to_mont(1) == p256_r_mod_n
+    assert u256_eq(fp_to_mont([1u64, 0u64, 0u64, 0u64]), p256_r_mod_p)
+    assert u256_eq(fn_to_mont([1u64, 0u64, 0u64, 0u64]), p256_r_mod_n)
+
+    // Verify G is on P-256
+    let gxm = fp_to_mont(p256_gx)
+    let gym = fp_to_mont(p256_gy)
+    assert u256_eq(fp_sqr(gym), curve_rhs_mont(gxm))
+
+    // Verify n * G == infinity
+    let inf = jac_mul(p256_n, jac_from_affine_std(p256_gx, p256_gy))
+    assert u256_is_zero(inf.z)
+}
+
+test "RS256 valid 2048-bit RFC/ZDB vector, 4096-bit vector, and negative security invariants" {
+    // 1. Valid 2048-bit RS256 JWT vector from ZDB security test suite
+    let n_2048 = hex_to_vec("c5c27bf3e3e185cdc5c889be3b9a5ca98b05b9150bf455c34512af4f0002f9602bf2316b896e57d0489367dbfa33d556b353db9577530be6c035bbe711ae2ca43e22d3d81b9286a8fae6ee97e7db18b2f81683be04540f7ac3b63bf9fc2fb3b44d8d2e556f59f56c6863d27d341eb5ddc99a460584cedee1bdbb5b439c1945730ab5d3d5ffa94b7327fe41d3c881103bd9f63d15f85f7eb8655b101ada164bc88a59394dc4acef9d24d6751dc785bc6aba70ec16e9283a964ef1d3798486e407e4bbfbb967b72f380244bab3723a2622c0eaec5dcf2d65c5eb03bce57dd8815c9065588f6a17a4426585694193035faf281ddca913b04c9d62c6adfd5ff0e8a9")
+    let sig_2048 = hex_to_vec("99798d85c114351610e10518cd65be6d704925605e1049c00eb7b079c46a11c476bc35616685c25c51dfe9051b314fe62a4fadaaa434de73933395c860ed6d75cf2b92e0b1dd98737afb829ec4908162b5102624b94c6c26df5a411e7e7832eb233a9d7112b30610df29da58cb6162f26e26e4291fb868eabd7684ada3b99f1ec374d84620f99296ae5ff99fba5b32a950925d64a446853772ec987f412fb6e8b031b9341bc74e1064fa594329b5893d642fd5d182eaedfaf04ee3b1eedceca39ada507c48ffe1fb42ef87aadb60dc275a849c3219051192656ea77444ac85d57349157ea68d8cf4f7a654e5f8c845c132cd6a622f645cb84bcc3fd34976541f")
+    let e_65537: [u8; 3] = [0x01u8, 0x00u8, 0x01u8]
+    let msg_2048 = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InJzYS1rMSJ9.eyJzdWIiOiJhbGljZSIsImlzcyI6Imh0dHBzOi8vYXV0aC56ZGIubG9jYWwiLCJhdWQiOiJ6ZGItYXBpIiwiZXhwIjoxNzAwMDAxMDAwfQ"
+    verify_rs256(n_2048.view_of(), e_65537, msg_2048, sig_2048.view_of())?
+
+    // Wrong message rejected
+    let bad_msg_ok = try {
+        verify_rs256(n_2048.view_of(), e_65537, "tampered", sig_2048.view_of())?
+        false
+    } catch {
+        AsymError.InvalidSignature => true
+        AsymError.InvalidKeyMaterial => false
+    }
+    assert bad_msg_ok
+
+    // Wrong signature length (short / long) rejected
+    let short_sig_ok = try {
+        verify_rs256(n_2048.view_of(), e_65537, msg_2048, sig_2048.view_of()[0..255])?
+        false
+    } catch {
+        AsymError.InvalidSignature => true
+        AsymError.InvalidKeyMaterial => false
+    }
+    assert short_sig_ok
+
+    // Signature >= n rejected
+    let sig_eq_n = try {
+        verify_rs256(n_2048.view_of(), e_65537, msg_2048, n_2048.view_of())?
+        false
+    } catch {
+        AsymError.InvalidSignature => true
+        AsymError.InvalidKeyMaterial => false
+    }
+    assert sig_eq_n
+
+    // 2. Valid 4096-bit RS256 vector
+    let n_4096 = hex_to_vec("c08ed3c872b4ad321726de240d14b118092ab1c90252c437dc619dce4c9ab14cb7aaae3ff77d0247aaff2a5050e56898ccc7915e32a5f36e43f0ea68b263fb4ec69cfd4dc644c0286caacd1bc4df73c7a1dd700f5a8d783e9622ca167b19e3692ecfcaf554498aa3b49b8eb46e2a1fc95ca74c4b296a813e4ebcfb7a96eccb21c30d3e151c5388ac57504658b0a385d423a35f4049c2c338ba9ce19d45001a8c8d5af3eb87361410e135eec4f11e07740c5474ea4470e0dfb413d3fbca6aae81dbf86bca420bed84df7a94ba95f8a8361d8c1d6b2c29db5a5afc19b72b3b564f7ca5bb9bc81b206c73681a6d68117b3700413afb3fe4e2b1a23dcdd6c6af4fd5ab4ef4659fcbf5153db8b67a81f070b7c8cac4e6831b034a0a61b7db9098ed8d754237798039f4c8c5b4436e2edd664123d6c1f6dbc91e158427d7d5ca11ad9af4bb1af8300499dc9f63b7243f0aad9f68f212a24ef96602d92992a20c4b510b5ad09e45a133e713c1392a9f97a08abc307c3cdbd01745c9ca2b971f3f8960a1829e9c673ecfb79aafde20f3200dd9c167857244feefe0fbe715b067722945a20d82be13d51c36b8b1a77a18135116de3c939239fa6b374e0b322c98d05a3a98412595c868e05de05a8113509a3810c9361aa7bba3893ff483d452c0c07cdd34c9b2b51b8af1b1d92e8a16e52825be94f88e8fc9a310772f3cb878753f575cbd")
+    let sig_4096 = hex_to_vec("a538ecc157c1d59264282b33a762adb2c1e59099a3c9b6989b6e169f53620925001dc6558f457783cd8bd8f5171a3c49401ea79d7ea120c7bcec699786bd38b32d732835c100ded27ce62b000a9f367fb45a905f10cfc4d6a507bc89aaa69c999a81300950097d0ab7c658325c6e36cdb4e23d5b46abed259bb69de9454e41d19aed170494223cc46c9ed2afe9becffc18a30a59a8d6c4964da6e62fe74cd8dd49d380b0e56bf43c1177310af879b5e85a174a7691b8e929b04a004b6e196b01be8a96cad49d6384b655397d15f885ac4df1cba183ac68959b73b79c77fe7acbff063d6595523d0e899b4f471ce4eda0d60966cf1d0500352685975f4eddab13cd5290a6f481a79f5660d60358252d4266c61207daaf52f61bfe220951d30334acaab046a456ab5f5adb8a82b576e6c019e074c437c13579b40cb222fc413671f9551574fe260d7cdbefaacef5f3b0738c2c22d8b8eda4d8ee04d974ecbd855f8baa3f95f981950629d8c626426a6140e89e627d1ed72aba4cc1332901b6989cb0a45525f1714f392d76eddf5be6e9930ad2b1cd66d693407f956314a73b151ddd6a6fd32f8fe5f46bc805f7922f90eb44ec75ab6a3064f0604ec3f0fd414cf22e31cd34cb33d91f88d62757169404f6ab99f43d239a4b66a4d91af92821f0be8baff2289faa9eb62234276d1dd18e8dbba7684ab8f034b75dc976a3c63efb7a")
+    verify_rs256(n_4096.view_of(), e_65537, "zdb-4096-test-msg", sig_4096.view_of())?
+
+    // 3. Reject small modulus (< 2048 bits), oversized modulus (> 4096 bits), even modulus, even/zero/1 exponent
+    let n_1024 = Vec.filled<u8>(128, 0xABu8)
+    let sig_1024 = Vec.filled<u8>(128, 0x11u8)
+    let small_mod_err = try {
+        verify_rs256(n_1024.view_of(), e_65537, "msg", sig_1024.view_of())?
+        false
+    } catch {
+        AsymError.InvalidKeyMaterial => true
+        AsymError.InvalidSignature => false
+    }
+    assert small_mod_err
+
+    let n_513 = Vec.filled<u8>(513, 0xABu8)
+    let sig_513 = Vec.filled<u8>(513, 0x11u8)
+    let big_mod_err = try {
+        verify_rs256(n_513.view_of(), e_65537, "msg", sig_513.view_of())?
+        false
+    } catch {
+        AsymError.InvalidKeyMaterial => true
+        AsymError.InvalidSignature => false
+    }
+    assert big_mod_err
+
+    let n_even = n_2048.clone()
+    n_even[255] = n_even[255] & 0xFEu8
+    let even_mod_err = try {
+        verify_rs256(n_even.view_of(), e_65537, msg_2048, sig_2048.view_of())?
+        false
+    } catch {
+        AsymError.InvalidKeyMaterial => true
+        AsymError.InvalidSignature => false
+    }
+    assert even_mod_err
+
+    let zero_e_err = try {
+        verify_rs256(n_2048.view_of(), [0u8, 0u8], msg_2048, sig_2048.view_of())?
+        false
+    } catch {
+        AsymError.InvalidKeyMaterial => true
+        AsymError.InvalidSignature => false
+    }
+    assert zero_e_err
+
+    let even_e_err = try {
+        verify_rs256(n_2048.view_of(), [0x02u8], msg_2048, sig_2048.view_of())?
+        false
+    } catch {
+        AsymError.InvalidKeyMaterial => true
+        AsymError.InvalidSignature => false
+    }
+    assert even_e_err
+
+    let one_e_err = try {
+        verify_rs256(n_2048.view_of(), [0x01u8], msg_2048, sig_2048.view_of())?
+        false
+    } catch {
+        AsymError.InvalidKeyMaterial => true
+        AsymError.InvalidSignature => false
+    }
+    assert one_e_err
+}
+
+test "RS256 Bleichenbacher, short PS, bad block type, and invalid ASN.1 DigestInfo rejections" {
+    let n_e3 = hex_to_vec("c82addf90b2daa70cee0ebc5d02deec17be237ddfa27ce7bfe887db01d53029108551700bf046134975d5bfff699803158819015e22480dde99e0aae7811d3744e85c83cb0950484cdc37282b1eaa571f479ee755dfbfb8d3558c5e601e2826d8039b20816ba0dfc3a8c566b052602887cee09af5e06f20743a8f67034256b5f80e7a35a2380c521bc82e4ad7ed4e2bea2811fc34b8357d35e13a663d166d68a19d2b81aa58436f06cfce10b0c7772a5e488eba8768e3094c84b3dae2c41f6d0060be43c382acae861263d5bf2607b5a1dc966f124c391b19cdcb7892b901fa05897c01576937f170344bbd3a6665560e3b79cb6f2a30a6ef95bf88a6af62dab")
+    let e_3: [u8; 1] = [0x03u8]
+    let msg = "bleichenbacher"
+
+    let sig_valid = hex_to_vec("5508f8578040779eaf25dbead70fc70f4bd48551ded1954a3fad6df1cc705d1ab5285b12da926ea822047e36b66eb9af8422eeeed13d34e78f3b81ce4eee09a61a814f75a96984918d60c9859cbee33643b75bbefe8bacf1b058deedcc4d4101e6bfeecc9d29ef685e1dec8d5a1c6a872c1bf2f6543301bae8dfe1c9275f3af24034be0d5e99acfd06c6c85bb5e16cd0603d8f5d4a516b5ef342c85c71a760b62fb42af9c87a6ce3b4fc0263d3925a15a4e8c20f2ac9d7a2d8d4976217a3391e2895003261e4f6aa40c61dc6dd57b514d08e65babfcf60751a6f67977c5f203db946c025abf96275a8347b023bc9a9a255fda1922cc79e59eb6d73f248b23506")
+    verify_rs256(n_e3.view_of(), e_3, msg, sig_valid.view_of())?
+
+    // 1. Short PS + trailing garbage (Bleichenbacher e=3 attack)
+    let sig_trailing = hex_to_vec("242200182fd7bed5293dcb41e1b82c526e5ffd6683299c6199be551932a84b00fe2ee137b6393c48b4f752c2cb0b56468c83202344d5b98360f8ed9d7bf72df394641936f386a9122fb3041e0a6162e43ef21375a73c69470493c3b6a95a4d120fec10fae9ad3e52b45ea3f5216b4081a3088a1f4eb8906ad5c8d5962ca9f8a586b5dcdf1d4bb3190c2f8b43ba2d655274d354dbe18ffe28707cf1b55c9eb55f458fdbd4403488241a3ef2f7ab2cc9d6a01305a4b6d51961bfe689b670e15bfde133dd810810ae0973071eca7e85e3f148810ea0e5bed79b6ccc2a9e97ae802d733634f784941e496a122c87a2f9a9565a452f19391ca0c438bbfd088d560113")
+    let e1 = try {
+        verify_rs256(n_e3.view_of(), e_3, msg, sig_trailing.view_of())?
+        false
+    } catch {
+        AsymError.InvalidSignature => true
+        AsymError.InvalidKeyMaterial => false
+    }
+    assert e1
+
+    // 2. Non-0xFF byte inside PS
+    let sig_bad_ps = hex_to_vec("53a4c712e1dd4729a04e19428b258c9c9e225a0f1fc4209c403a9b28105ea584d807f341816f60e4b8e641c0b197df046ac50d23b765b29808748b005ded9a2f30237d6bdf9345317da66c3bb96e5a97b50218a1a0b00a2f0644cf3416d3e9ca53bcec1345f85a75057799c3bdb54065ff5cfc944f438e4934c4b2bac26b515bc440fc7f5bd2e071465d34b0373196492d7da16e581b8ba4042f9ffb29ebe5614f6819252012fc4e674248f8bc0d992ead48c9bd6f5073df8b19327299f2862a0d63462f1620490b50f5cd69b042306d257eea6d49f1e8208643a937071e1529557ded191ad355cc4e738cf1aa292aa7a1b87b39afb246a5f28608413a80ebfb")
+    let e2 = try {
+        verify_rs256(n_e3.view_of(), e_3, msg, sig_bad_ps.view_of())?
+        false
+    } catch {
+        AsymError.InvalidSignature => true
+        AsymError.InvalidKeyMaterial => false
+    }
+    assert e2
+
+    // 3. Block type 0x02 instead of 0x01
+    let sig_bad_bt = hex_to_vec("6f9dab445155fba1561fb5480816b37e005eae6e8d2fec6473781728173e7da2fcf2c8da40516ee4b328f7f7a16cb0eaa996dee03bf541d29c1fd3a24a66d9f58dc882c9080c2a35a5a8a438abe162ba675ff67920998e4ca8e48e4c57cc9a18b9f98332d193c1f093cec4907c7e67adaf0e845de578a638f9a9330da8becea8865d4913c5591b2e30e2d0e0ebf82b474095dad3e6b4155e750513b503b4634f43c160ffd16b80b47248303d540bc7f9af7e2a0f96d80f6815b32db009c1637407fd412f7831db422c92c380411a77a20c1520ef8c28fad56243a731c747a9a211668c1bbf90f7e774ddaa5adf79105c419ad9e721cc549e9ea3140d5851f248")
+    let e3 = try {
+        verify_rs256(n_e3.view_of(), e_3, msg, sig_bad_bt.view_of())?
+        false
+    } catch {
+        AsymError.InvalidSignature => true
+        AsymError.InvalidKeyMaterial => false
+    }
+    assert e3
+
+    // 4. Invalid ASN.1 DigestInfo
+    let sig_bad_di = hex_to_vec("369ef6f599e6e4e2bd33a771f3b17fd458e165b0d5f304f690d9259fe858df60b0bd6c4717e9946431c301cc54ea559c0f5b4fc51297e25c6ff5cd2396c55f5fc063a7ab4aa27327ee27b66cc09269771ec2a3f1d1484d726fd5a720f1cc4ea68864b0e3d616f4a2876cedc2f0b46aaf264f79b34fc4e170cbf0398472251b16124e42766622e905644c1b1c94ef28708f111d42870f4d6b01b051052a263066ef599b6030d93e4265fa7250d4b1d442147f1b049477a74ec52c85c089e813a9b5964e519f806c88a4209f79f0e5bbc05983a8c22d75a2ac6cc7315d2ea7f98edc4896730af92f986e597baccf3bf313e2509c64ed335d5a6e7222ea79107a31")
+    let e4 = try {
+        verify_rs256(n_e3.view_of(), e_3, msg, sig_bad_di.view_of())?
+        false
+    } catch {
+        AsymError.InvalidSignature => true
+        AsymError.InvalidKeyMaterial => false
+    }
+    assert e4
+}
+
+test "ES256 P-256 uncompressed/compressed verification, RFC 6979 signing, and negative vectors" {
+    // 1. Cross-verify against Zig std.crypto.sign.ecdsa.EcdsaP256Sha256 vector
+    let msg = "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJqb2UifQ"
+    let sec1_u = hex_to_vec("043ad3861a95621392516bb593ef05583ed2e5866f5cb6260a3017237fd89b90afd0961c7e37075a6791a39c61f56295b02b6d26567b615e60aa41ee1c8e83388d")
+    let sec1_c = hex_to_vec("033ad3861a95621392516bb593ef05583ed2e5866f5cb6260a3017237fd89b90af")
+    let sig = hex_to_vec("f17fc8898d3dc49cfe9774aa996312cdfd1baeed1172b2d3b9e3691c123133d126f40b14ef6a612149289cb2f59d8c8e5de456e5b11485605e4bf850f2de02f5")
+
+    verify_es256(sec1_u.view_of(), msg, sig.view_of())?
+    verify_es256(sec1_c.view_of(), msg, sig.view_of())?
+
+    // 2. P256KeyPair deterministic sign + verify (both uncompressed and compressed)
+    let kp = P256KeyPair.from_secret([0x42u8; 32])?
+    assert std.bytes.cmp(kp.public_sec1(), sec1_u.view_of()) == .Equal
+    assert std.bytes.cmp(kp.public_sec1_compressed(), sec1_c.view_of()) == .Equal
+    let our_sig = kp.sign_es256(msg)
+    verify_es256(kp.public_sec1(), msg, our_sig)?
+    verify_es256(kp.public_sec1_compressed(), msg, our_sig)?
+
+    let kp2 = P256KeyPair.from_seed([0x99u8; 32])
+    let sig2 = kp2.sign_es256("hello zdb")
+    verify_es256(kp2.public_sec1(), "hello zdb", sig2)?
+
+    // 3. Reject off-curve point
+    let off_curve = sec1_u.clone()
+    off_curve[64] = off_curve[64] ^ 0x01u8
+    let err_off = try {
+        verify_es256(off_curve.view_of(), msg, sig.view_of())?
+        false
+    } catch {
+        AsymError.InvalidKeyMaterial => true
+        AsymError.InvalidSignature => false
+    }
+    assert err_off
+
+    // 4. Reject point at infinity / invalid prefix / wrong key len
+    let err_inf = try {
+        verify_es256([0x00u8], msg, sig.view_of())?
+        false
+    } catch {
+        AsymError.InvalidKeyMaterial => true
+        AsymError.InvalidSignature => false
+    }
+    assert err_inf
+
+    // 5. Reject compressed point whose x is non-residue (x = 1) or >= p
+    let non_res: [u8; 33] = [0u8; 33]
+    non_res[0] = 0x02u8
+    non_res[32] = 0x01u8
+    let err_non_res = try {
+        verify_es256(non_res, msg, sig.view_of())?
+        false
+    } catch {
+        AsymError.InvalidKeyMaterial => true
+        AsymError.InvalidSignature => false
+    }
+    assert err_non_res
+
+    let oob_comp = Vec.filled<u8>(33, 0xFFu8)
+    oob_comp[0] = 0x02u8
+    let err_oob = try {
+        verify_es256(oob_comp.view_of(), msg, sig.view_of())?
+        false
+    } catch {
+        AsymError.InvalidKeyMaterial => true
+        AsymError.InvalidSignature => false
+    }
+    assert err_oob
+
+    // 6. Reject r == 0, r >= n, s == 0, s >= n, wrong sig length
+    let sig_zero_r = sig.clone()
+    let i: u64 = 0
+    while i < 32 {
+        sig_zero_r[i] = 0u8
+        i = i + 1
+    }
+    let err_zr = try {
+        verify_es256(sec1_u.view_of(), msg, sig_zero_r.view_of())?
+        false
+    } catch {
+        AsymError.InvalidSignature => true
+        AsymError.InvalidKeyMaterial => false
+    }
+    assert err_zr
+
+    let sig_zero_s = sig.clone()
+    i = 32
+    while i < 64 {
+        sig_zero_s[i] = 0u8
+        i = i + 1
+    }
+    let err_zs = try {
+        verify_es256(sec1_u.view_of(), msg, sig_zero_s.view_of())?
+        false
+    } catch {
+        AsymError.InvalidSignature => true
+        AsymError.InvalidKeyMaterial => false
+    }
+    assert err_zs
+
+    let sig_n_r = sig.clone()
+    let n_be = u256_to_be32(p256_n)
+    i = 0
+    while i < 32 {
+        sig_n_r[i] = n_be[i]
+        i = i + 1
+    }
+    let err_nr = try {
+        verify_es256(sec1_u.view_of(), msg, sig_n_r.view_of())?
+        false
+    } catch {
+        AsymError.InvalidSignature => true
+        AsymError.InvalidKeyMaterial => false
+    }
+    assert err_nr
+
+    let sig_n_s = sig.clone()
+    i = 0
+    while i < 32 {
+        sig_n_s[32 + i] = n_be[i]
+        i = i + 1
+    }
+    let err_ns = try {
+        verify_es256(sec1_u.view_of(), msg, sig_n_s.view_of())?
+        false
+    } catch {
+        AsymError.InvalidSignature => true
+        AsymError.InvalidKeyMaterial => false
+    }
+    assert err_ns
+
+    let err_len = try {
+        verify_es256(sec1_u.view_of(), msg, sig.view_of()[0..63])?
+        false
+    } catch {
+        AsymError.InvalidSignature => true
+        AsymError.InvalidKeyMaterial => false
+    }
+    assert err_len
+
+    // 7. Wrong message / flipped sig bit rejected
+    let err_msg = try {
+        verify_es256(sec1_u.view_of(), "wrong", sig.view_of())?
+        false
+    } catch {
+        AsymError.InvalidSignature => true
+        AsymError.InvalidKeyMaterial => false
+    }
+    assert err_msg
+
+    let sig_flip = sig.clone()
+    sig_flip[10] = sig_flip[10] ^ 0x01u8
+    let err_flip = try {
+        verify_es256(sec1_u.view_of(), msg, sig_flip.view_of())?
+        false
+    } catch {
+        AsymError.InvalidSignature => true
+        AsymError.InvalidKeyMaterial => false
+    }
+    assert err_flip
+}

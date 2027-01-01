@@ -1,0 +1,165 @@
+namespace zdb_core.codec.ffi_codec
+
+/// Packs `(out_ptr << 32) | out_len` for wasm32 linear memory command returns.
+pub fn pack_wasm_result(ptr: u32, len: u32) -> u64 {
+    (ptr.to_u64() << 32) | len.to_u64()
+}
+
+pub fn unpack_wasm_ptr(packed_val: u64) -> u32 {
+    (packed_val >> 32).to_u32()
+}
+
+pub fn unpack_wasm_len(packed_val: u64) -> u32 {
+    (packed_val & 0xFFFF_FFFFu64).to_u32()
+}
+
+@derive(Eq, Show)
+pub struct FfiResultView {
+    status: zdb_core.model.record.ErrorCode,
+    payload: Vec<u8>,
+}
+
+/// Encodes `[u32_le status | payload]` for wasm32 / C-ABI flat result buffers.
+pub fn encode_ffi_result(status: zdb_core.model.record.ErrorCode, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4 + payload.len())
+    out.push_u32_le(status.to_u16().to_u32())
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+    out
+}
+
+pub fn decode_ffi_result(bytes: [u8]) -> FfiResultView fails { zdb_core.codec.wire_codec.WireError } {
+    if bytes.len() < 4 {
+        fail zdb_core.codec.wire_codec.WireError.UnexpectedEof
+    }
+    let pos: u64 = 0
+    let raw_status = zdb_core.codec.wire_codec.read_u32_le(bytes, mut pos)?
+    if raw_status > std.u16.MAX.to_u32() {
+        fail zdb_core.codec.wire_codec.WireError.InvalidEncoding
+    }
+    let code = match zdb_core.model.record.ErrorCode.from_u16(raw_status.to_u16()) {
+        .Some(c) => c,
+        .None => fail zdb_core.codec.wire_codec.WireError.InvalidEncoding,
+    }
+    let payload: Vec<u8> = Vec.with_capacity(bytes.len() - 4)
+    payload.push_bytes(bytes[4..bytes.len()])
+    FfiResultView {
+        status: code,
+        payload: move payload,
+    }
+}
+
+/// Encodes a Value into a canonical flat FFI byte buffer (reusing canonical Wire Value format).
+pub fn encode_ffi_value(val: zdb_core.model.value.Value) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.encode_value(mut buf, val)
+    buf
+}
+
+pub fn decode_ffi_value(bytes: [u8]) -> zdb_core.model.value.Value fails { zdb_core.codec.wire_codec.WireError } {
+    let pos: u64 = 0
+    let val = zdb_core.codec.wire_codec.decode_value(bytes, mut pos)?
+    if pos != bytes.len() {
+        fail zdb_core.codec.wire_codec.WireError.InvalidEncoding
+    }
+    val
+}
+
+/// Encodes a batch of RecordEnvelopes into a flat FFI binary buffer.
+pub fn encode_record_batch(records: [zdb_core.model.record.RecordEnvelope]) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_u32_le(mut buf, records.len().to_u32())
+    for rec in records {
+        zdb_core.codec.wire_codec.write_bytes(mut buf, rec.partition_id)
+        zdb_core.codec.wire_codec.write_bytes(mut buf, rec.path.bytes)
+        zdb_core.codec.wire_codec.write_u64_le(mut buf, rec.revision)
+        zdb_core.codec.wire_codec.write_u64_le(mut buf, rec.generation)
+        buf.push(if rec.deleted { 1u8 } else { 0u8 })
+        zdb_core.codec.wire_codec.encode_value(mut buf, rec.payload)
+    }
+    buf
+}
+
+pub fn decode_record_batch(bytes: [u8]) -> Vec<zdb_core.model.record.RecordEnvelope> fails { zdb_core.codec.wire_codec.WireError } {
+    let pos: u64 = 0
+    let count = zdb_core.codec.wire_codec.read_u32_le(bytes, mut pos)?
+    zdb_core.codec.wire_codec.check_decode_count(bytes, pos, count, 26)?
+    let out: Vec<zdb_core.model.record.RecordEnvelope> = Vec.with_capacity(count.to_u64())
+    let i: u32 = 0u32
+    while i < count {
+        let pid = zdb_core.codec.wire_codec.read_str(bytes, mut pos)?
+        let raw_path = zdb_core.codec.wire_codec.read_bytes_slice(bytes, mut pos)?
+        let path = try {
+            zdb_core.model.path.Path.parse_bytes(raw_path)?
+        } catch {
+            zdb_core.model.path.PathError.InvalidPath => fail zdb_core.codec.wire_codec.WireError.InvalidPath
+        }
+        let rev = zdb_core.codec.wire_codec.read_u64_le(bytes, mut pos)?
+        let gen = zdb_core.codec.wire_codec.read_u64_le(bytes, mut pos)?
+        if pos >= bytes.len() {
+            fail zdb_core.codec.wire_codec.WireError.UnexpectedEof
+        }
+        let deleted = match bytes[pos] {
+            0u8 => false,
+            1u8 => true,
+            _ => fail zdb_core.codec.wire_codec.WireError.InvalidEncoding,
+        }
+        pos = pos + 1
+        let payload = zdb_core.codec.wire_codec.decode_value(bytes, mut pos)?
+        out.push(zdb_core.model.record.RecordEnvelope {
+            partition_id: move pid,
+            path: move path,
+            revision: rev,
+            generation: gen,
+            deleted: deleted,
+            payload: move payload,
+        })
+        i = i + 1u32
+    }
+    out
+}
+
+test "FfiCodec wasm packing, result codec, and record batch roundtrip" {
+    let res = encode_ffi_result(.Ok, "hello")
+    assert res.len() == 9
+    let decoded = decode_ffi_result(res.view_of())?
+    assert decoded.status == .Ok
+    assert std.bytes.eq(decoded.payload.view_of(), "hello")
+
+    let packed_u64 = pack_wasm_result(0x1234_5678u32, 0x0000_0042u32)
+    assert unpack_wasm_ptr(packed_u64) == 0x1234_5678u32
+    assert unpack_wasm_len(packed_u64) == 0x42u32
+
+    let payload = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "score", value: .Int64(99) },
+    ])?
+
+    let recs = [zdb_core.model.record.RecordEnvelope {
+        partition_id: "acme",
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+        revision: 5,
+        generation: 2,
+        deleted: false,
+        payload: move payload,
+    }]
+    let batch_bytes = encode_record_batch(recs)
+    let dec_recs = decode_record_batch(batch_bytes.view_of())?
+    assert dec_recs.len() == 1
+    assert dec_recs[0].partition_id == "acme"
+    assert zdb_core.model.value.Value.eql(dec_recs[0].payload.get_field("score"), .Int64(99))
+}
+
+test "FfiCodec rejects truncated untrusted u32 count before allocating" {
+    let bad_max: [u8; 4] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let r1: Result<Vec<zdb_core.model.record.RecordEnvelope>, zdb_core.codec.wire_codec.WireError> = try {
+        decode_record_batch(bad_max)?
+    }
+    assert r1 is .Err(.InvalidEncoding)
+
+    let bad_trunc: [u8; 4] = [0x10u8, 0x00u8, 0x00u8, 0x00u8]
+    let r2: Result<Vec<zdb_core.model.record.RecordEnvelope>, zdb_core.codec.wire_codec.WireError> = try {
+        decode_record_batch(bad_trunc)?
+    }
+    assert r2 is .Err(.UnexpectedEof)
+}

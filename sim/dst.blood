@@ -1,0 +1,388 @@
+namespace zdb_sim.dst
+
+priv fn gen_random_value(mut rng: zdb_core.io.rng.Rng, depth: u8) -> zdb_core.model.value.Value {
+    let max_tag: u32 = if depth >= 2u8 { 7u32 } else { 9u32 }
+    let choice = rng.u32_less_than(max_tag)
+    if choice == 0u32 {
+        return .Null
+    }
+    if choice == 1u32 {
+        return .Boolean(rng.next_bool())
+    }
+    if choice == 2u32 {
+        let edge = rng.u32_less_than(6u32)
+        let i: i64 = if edge == 0u32 {
+            0i64
+        } else if edge == 1u32 {
+            std.i64.MIN
+        } else if edge == 2u32 {
+            std.i64.MAX
+        } else if edge == 3u32 {
+            9007199254740992i64 + rng.u32_less_than(5u32).to_i64()
+        } else if edge == 4u32 {
+            -9007199254740992i64 - rng.u32_less_than(5u32).to_i64()
+        } else {
+            std.u64.cast_signed(rng.next_u64())
+        }
+        return .Int64(i)
+    }
+    if choice == 3u32 {
+        let edge = rng.u32_less_than(9u32)
+        let f: f64 = if edge == 0u32 {
+            -0.0
+        } else if edge == 1u32 {
+            0.0
+        } else if edge == 2u32 {
+            std.f64.NEG_INFINITY
+        } else if edge == 3u32 {
+            std.f64.INFINITY
+        } else if edge == 4u32 {
+            std.f64.NAN
+        } else if edge == 5u32 {
+            5e-324
+        } else if edge == 6u32 {
+            -5e-324
+        } else if edge == 7u32 {
+            9007199254740992.0
+        } else {
+            let mant = rng.i64_range(-10000i64, 10000i64).to_f64()
+            let div = rng.i64_range(1i64, 100i64).to_f64()
+            mant / div
+        }
+        return .Float64(f)
+    }
+    if choice == 4u32 {
+        return .Timestamp(std.u64.cast_signed(rng.next_u64()))
+    }
+    if choice == 5u32 {
+        let len = rng.u32_less_than(12u32).to_u64()
+        let buf: Vec<u8> = Vec.with_capacity(len)
+        let i: u64 = 0u64
+        while i < len {
+            let b: u8 = if rng.u32_less_than(10u32) == 0u32 {
+                0u8
+            } else {
+                rng.i64_range(97i64, 122i64).to_u8()
+            }
+            buf.push(b)
+            i = i + 1u64
+        }
+        let s = std.text.from_utf8(buf) ?? "a"
+        return .String(move s)
+    }
+    if choice == 6u32 {
+        let len = rng.u32_less_than(8u32).to_u64()
+        let buf: Vec<u8> = Vec.filled(len, 0u8)
+        rng.fill_bytes(mut buf.view_of_mut())
+        return .Bytes(move buf)
+    }
+    if choice == 7u32 {
+        let paths: [str; 4] = ["/", "/orgs/acme", "/orgs/acme/posts/p1", "/orgs/beta/users/u2"]
+        let idx = rng.u32_less_than(4u32).to_u64()
+        let p = try {
+            zdb_core.model.path.Path.parse(paths[idx])?
+        } catch {
+            zdb_core.model.path.PathError.InvalidPath => zdb_core.model.path.Path.root(),
+        }
+        return .Reference(move p)
+    }
+    if choice == 8u32 {
+        let len = rng.u32_less_than(4u32).to_u64()
+        let items: Vec<zdb_core.model.value.Value> = Vec.with_capacity(len)
+        let i: u64 = 0u64
+        while i < len {
+            items.push(gen_random_value(mut rng, depth + 1u8))
+            i = i + 1u64
+        }
+        return .Array(move items)
+    }
+    let len = rng.u32_less_than(4u32).to_u64()
+    let raw_fields: Vec<zdb_core.model.value.Field> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        let kb: Vec<u8> = Vec.with_capacity(3u64)
+        kb.push('k')
+        kb.push((48u32 + rng.u32_less_than(9u32)).to_u8())
+        kb.push((97u32 + rng.u32_less_than(6u32)).to_u8())
+        let k = std.text.from_utf8(kb) ?? "k0a"
+        let v = gen_random_value(mut rng, depth + 1u8)
+        raw_fields.push(zdb_core.model.value.Field { key: move k, value: move v })
+        i = i + 1u64
+    }
+    try {
+        zdb_core.model.value.build_canonical_object(raw_fields.view_of())?
+    } catch {
+        zdb_core.model.value.ValueError.InvalidUtf8 |
+        zdb_core.model.value.ValueError.InvalidPath |
+        zdb_core.model.value.ValueError.NonCanonicalObject |
+        zdb_core.model.value.ValueError.AbsentInObject |
+        zdb_core.model.value.ValueError.MaxDepthExceeded => .Object(Vec.new()),
+    }
+}
+
+pub fn run_seed(seed: u64) fails {
+    zdb_core.io.storage_io.StorageError,
+    zdb_core.model.value.ValueError,
+} {
+    let rng = zdb_core.io.rng.Rng.init(seed)
+    let clock = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clock.close()
+
+    // 1. Storage codec vs Value.compare invariant across random Value pairs
+    let p: u64 = 0u64
+    while p < 6u64 {
+        let a = gen_random_value(mut rng, 0u8)
+        let b = gen_random_value(mut rng, 0u8)
+
+        let enc_a = try {
+            zdb_core.codec.storage_codec.encode_key_value_alloc(a, .Asc)?
+        } catch {
+            _ => { assert false; return }
+        }
+        let enc_b = try {
+            zdb_core.codec.storage_codec.encode_key_value_alloc(b, .Asc)?
+        } catch {
+            _ => { assert false; return }
+        }
+
+        let expected = zdb_core.model.value.Value.compare(a, b)
+        let got_ord = std.bytes.cmp(enc_a.view_of(), enc_b.view_of())
+        assert expected == got_ord
+
+        let pos: u64 = 0u64
+        let dec_a = try {
+            zdb_core.codec.storage_codec.decode_key_value(enc_a.view_of(), mut pos)?
+        } catch {
+            _ => { assert false; return }
+        }
+        assert pos == enc_a.len()
+        assert zdb_core.model.value.Value.compare(a, dec_a) == .Equal
+
+        p = p + 1u64
+    }
+
+    // 2. ReferenceEngine + SimStorageIo + SimNetworkIo deterministic mutation/recovery invariants
+    let sim_storage = zdb_core.io.sim_io.SimStorageIo.new(seed, zdb_core.io.sim_io.StorageFaultConfig {
+        reorder_before_fsync: true,
+    })
+    defer sim_storage.close()
+    let sim_net = zdb_core.io.sim_io.SimNetworkIo.new(clock.share(), seed, zdb_core.io.sim_io.NetworkFaultConfig {})
+    defer sim_net.close()
+
+    let boundaries = try {
+        zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+    } catch {
+        _ => { assert false; return }
+    }
+    let schemas = zdb_core.model.schema.SchemaRegistry.new()
+    let engine = zdb_sim.reference_engine.ReferenceEngine.new(
+        boundaries,
+        schemas,
+        zdb_core.model.record.RecordConfig {},
+    )
+
+    let doc_paths: [str; 3] = [
+        "/orgs/acme/posts/p1",
+        "/orgs/acme/posts/p2",
+        "/orgs/acme/users/u1",
+    ]
+    let committed_ids: Vec<str> = Vec.new()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim_storage.handle()),
+        zdb_core.io.clock.SimClockLayer(clock.handle()),
+        zdb_core.io.sim_io.SimNetworkLayer(sim_net.handle()),
+    } {
+        let wal_h = try {
+            zdb_core.io.storage_io.StorageIo.open("sim.wal", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+            })?
+        } catch {
+            _ => { assert false; return }
+        }
+        zdb_core.io.storage_io.pwrite_all(wal_h, "hdr", 0u64)?
+        zdb_core.io.storage_io.StorageIo.fsync(wal_h)?
+        zdb_core.io.storage_io.StorageIo.close(wal_h)
+
+        let step: u64 = 0u64
+        while step < 12u64 {
+            clock.advance_ms(1i64)
+            let path_str = doc_paths[rng.u32_less_than(3u32).to_u64()]
+            let mid = "m-${seed}-${step}"
+            let op_kind = rng.u32_less_than(5u32)
+
+            if op_kind == 0u32 {
+                let sub_p = "${path_str}/count"
+                let parsed = try {
+                    zdb_core.model.path.Path.parse(sub_p)?
+                } catch {
+                    _ => { assert false; return }
+                }
+                let out = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c1",
+                    mutation_id: mid.clone(),
+                    op: .Set,
+                    path: parsed,
+                    payload: .Int64(std.u64.cast_signed(step)),
+                }, .None)
+                if out is .Ok(_) {
+                    committed_ids.push(mid)
+                }
+            } else if op_kind == 1u32 {
+                let sub_p = "${path_str}/count"
+                let parsed = try {
+                    zdb_core.model.path.Path.parse(sub_p)?
+                } catch {
+                    _ => { assert false; return }
+                }
+                let out = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c1",
+                    mutation_id: mid.clone(),
+                    op: .Increment,
+                    path: parsed,
+                    payload: .Int64(1i64),
+                }, .None)
+                if out is .Ok(_) {
+                    committed_ids.push(mid)
+                }
+            } else if op_kind == 2u32 {
+                let patch_obj = try {
+                    zdb_core.model.value.build_canonical_object([
+                        zdb_core.model.value.Field { key: "tag", value: .String("v") },
+                        zdb_core.model.value.Field { key: "removed", value: .Absent },
+                    ])?
+                } catch {
+                    _ => { assert false; return }
+                }
+                let parsed = try {
+                    zdb_core.model.path.Path.parse(path_str)?
+                } catch {
+                    _ => { assert false; return }
+                }
+                let out = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c1",
+                    mutation_id: mid.clone(),
+                    op: .Patch,
+                    path: parsed,
+                    payload: patch_obj,
+                }, .None)
+                if out is .Ok(_) {
+                    committed_ids.push(mid)
+                }
+            } else if op_kind == 3u32 {
+                let parsed = try {
+                    zdb_core.model.path.Path.parse(path_str)?
+                } catch {
+                    _ => { assert false; return }
+                }
+                let out = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c1",
+                    mutation_id: mid.clone(),
+                    op: .Delete,
+                    path: parsed,
+                }, .None)
+                if out is .Ok(_) {
+                    committed_ids.push(mid)
+                }
+            } else {
+                if committed_ids.len() > 0u64 {
+                    let prev_mid = committed_ids[rng.u32_less_than(committed_ids.len().to_u32()).to_u64()].clone()
+                    let rev_before = match engine.get_partition_view("acme") {
+                        .Some(part) => part.current_revision(),
+                        .None => { assert false; return },
+                    }
+                    let sub_p = "${path_str}/count"
+                    let parsed = try {
+                        zdb_core.model.path.Path.parse(sub_p)?
+                    } catch {
+                        _ => { assert false; return }
+                    }
+                    let _replay = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "c1",
+                        mutation_id: prev_mid,
+                        op: .Increment,
+                        path: parsed,
+                        payload: .Int64(999i64),
+                    }, .None)
+                    let rev_after = match engine.get_partition_view("acme") {
+                        .Some(part) => part.current_revision(),
+                        .None => { assert false; return },
+                    }
+                    assert rev_before == rev_after
+                    step = step + 1u64
+                    continue
+                }
+                let sub_p = "${path_str}/count"
+                let parsed = try {
+                    zdb_core.model.path.Path.parse(sub_p)?
+                } catch {
+                    _ => { assert false; return }
+                }
+                let out = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c1",
+                    mutation_id: mid.clone(),
+                    op: .Set,
+                    path: parsed,
+                    payload: .Int64(1i64),
+                }, .None)
+                if out is .Ok(_) {
+                    committed_ids.push(mid)
+                }
+            }
+
+            step = step + 1u64
+        }
+
+        // Verify partition invariants: monotonic journal revisions, canonical objects, zero absent in stored records
+        if engine.get_partition_view("acme") is .Some(part) {
+            assert part.current_revision() == part.journal.len()
+            let i: u64 = 0u64
+            while i < part.journal.len() {
+                assert part.journal[i].revision == i + 1u64
+                i = i + 1u64
+            }
+            for rec in part.records.values_view() {
+                rec.payload.validate()?
+            }
+        }
+
+        // Simulate storage crash and verify durable header survived
+        sim_storage.crash()
+        let h2 = try {
+            zdb_core.io.storage_io.StorageIo.open("sim.wal", zdb_core.io.storage_io.OpenFlags { read: true })?
+        } catch {
+            _ => { assert false; return }
+        }
+        defer zdb_core.io.storage_io.StorageIo.close(h2)
+        let hdr_buf: [u8; 8] = [0u8; 8]
+        let n = try {
+            zdb_core.io.storage_io.StorageIo.pread(h2, mut hdr_buf, 0u64)?
+        } catch {
+            _ => { assert false; return }
+        }
+        assert std.bytes.eq(hdr_buf[0..n], "hdr")
+    }
+}
+
+pub fn run_suite(num_seeds: u64) {
+    let s: u64 = 1u64
+    while s <= num_seeds {
+        let _ = try {
+            run_seed(s)?
+            true
+        } catch {
+            e => {
+                let _ = e
+                assert false
+                false
+            }
+        }
+        s = s + 1u64
+    }
+}
+
+test "DST suite runs 1,024 deterministic seeds cleanly" {
+    run_suite(1024u64)
+}

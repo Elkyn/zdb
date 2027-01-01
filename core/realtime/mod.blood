@@ -1,0 +1,230 @@
+namespace zdb_core.realtime
+
+// --- Public Constants ---
+
+pub const max_replay_events: u64 = zdb_core.realtime.types.max_replay_events
+pub const max_replay_bytes: u64 = zdb_core.realtime.types.max_replay_bytes
+pub const max_replay_scanned_keys: u64 = zdb_core.realtime.types.max_replay_scanned_keys
+pub const max_snapshot_scanned_keys: u64 = zdb_core.realtime.types.max_snapshot_scanned_keys
+pub const max_snapshot_records: u64 = zdb_core.realtime.types.max_snapshot_records
+pub const max_snapshot_bytes: u64 = zdb_core.realtime.types.max_snapshot_bytes
+pub const default_max_view_retained_bytes: u64 = zdb_core.realtime.types.default_max_view_retained_bytes
+pub const default_max_tenant_view_bytes: u64 = zdb_core.realtime.types.default_max_tenant_view_bytes
+pub const default_max_total_view_bytes: u64 = zdb_core.realtime.types.default_max_total_view_bytes
+pub const ns_per_ms: u64 = zdb_core.realtime.types.ns_per_ms
+pub const ns_per_s: i64 = zdb_core.realtime.types.ns_per_s
+pub const max_hybrid_k: u64 = zdb_core.realtime.types.max_hybrid_k
+
+// --- Public Entrypoint Helpers ---
+
+pub fn new_engine(
+    config: zdb_core.realtime.engine.RealtimeConfig,
+) -> zdb_core.realtime.engine.RealtimeEngine needs { zdb_core.realtime.types.RealtimeHost } {
+    zdb_core.realtime.engine.RealtimeEngine.new(config)
+}
+
+pub fn new_engine_with_security_version(
+    config: zdb_core.realtime.engine.RealtimeConfig,
+    security_version: u64,
+) -> zdb_core.realtime.engine.RealtimeEngine {
+    zdb_core.realtime.engine.RealtimeEngine.new_with_security_version(config, security_version)
+}
+
+pub fn new_mem_host(default_partition: str) -> zdb_core.realtime.types.MemRealtimeHost {
+    zdb_core.realtime.types.MemRealtimeHost.new(default_partition)
+}
+
+pub fn estimate_value_bytes(v: zdb_core.model.value.Value) -> u64 {
+    zdb_core.realtime.types.estimate_value_bytes(v)
+}
+
+pub fn estimate_record_bytes(rec: zdb_core.model.record.RecordEnvelope) -> u64 {
+    zdb_core.realtime.types.estimate_record_bytes(rec)
+}
+
+pub fn query_hash(ast: zdb_core.codec.wire_payloads.QueryAst) -> u64 {
+    zdb_core.realtime.types.query_hash(ast)
+}
+
+pub fn view_delta_to_change_event(
+    vd: zdb_core.realtime.view_maintainer.ViewDelta,
+    fallback_partition_id: str,
+) -> zdb_core.model.mutation.ChangeEvent {
+    zdb_core.realtime.engine.view_delta_to_change_event(vd, fallback_partition_id)
+}
+
+pub fn invalidate_to_change_event(
+    sig: zdb_core.realtime.view_maintainer.InvalidateSignal,
+    record_path: zdb_core.model.path.Path,
+    fallback_partition_id: str,
+) -> zdb_core.model.mutation.ChangeEvent {
+    zdb_core.realtime.engine.invalidate_to_change_event(sig, record_path, fallback_partition_id)
+}
+
+// --- Class A Integration Tests (ported from `core/realtime/mod.zig`) ---
+
+test "Realtime Class A gap-free snapshot + replay, deduplication, cursor expiry, and live revocation" {
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000)
+    defer clk.close()
+    let host = zdb_core.realtime.types.MemRealtimeHost.new("acme")
+    defer host.close()
+
+    let _ = host.grant_membership("acme", "alice", "member")
+    host.add_rls_policy(zdb_core.realtime.types.MemRlsPolicy {
+        pattern: "/orgs/$$orgId/posts/$$postId",
+        rule: .MemberOfOrg,
+    })
+
+    let claims = zdb_core.model.value.build_canonical_object([])?
+    let alice = zdb_core.realtime.types.RealtimeAuth {
+        uid: "alice",
+        claims: claims,
+        security_version: host.current_security_version(),
+        authenticated: true,
+    }
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
+    } {
+        let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+        rt.register_connection(1u64, "acme")
+
+        // Seed p1 at revision 1
+        let doc1 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "title", value: .String("v1") },
+        ])?
+        let ev1 = host.put(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?, doc1, "m1")
+        rt.on_committed_events([ev1])?
+
+        // Subscribe to direct collection /orgs/acme/posts -> gets snapshot at R=1
+        let sub_res = rt.subscribe_class_a(
+            1u64,
+            zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+            .DirectCollection,
+            .Some(alice.clone()),
+            .None,
+        )?
+        assert sub_res is .Ok(_)
+        let sub_ack = match sub_res {
+            .Ok(ack) => ack,
+            .Resync(_) => return,
+        }
+        let sub_id = sub_ack.subscription_id
+        assert sub_ack.cursor.revision == 1u64
+        assert sub_ack.snapshot.len() == 1
+        assert sub_ack.snapshot[0].path.bytes == "/orgs/acme/posts/p1"
+
+        // Write p2 at revision 2 -> live listener pushes delta
+        let doc2 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "title", value: .String("v2") },
+        ])?
+        let ev2 = host.put(zdb_core.model.path.Path.parse("/orgs/acme/posts/p2")?, doc2, "m2")
+        rt.on_committed_events([ev2])?
+
+        // Duplicate ingest of revision 2 MUST be deduplicated by (revision, ordinal)
+        let j_evs = host.scan_journal_from("acme", 1u64)
+        rt.ingest_events(j_evs.view_of())?
+
+        let batch1 = rt.drain_subscription_events(sub_id)?
+        assert batch1.events.len() == 1
+        assert batch1.events[0].revision == 2u64
+        assert batch1.events[0].record_path.bytes == "/orgs/acme/posts/p2"
+
+        // Resume from Cursor(R=1) -> replays R+1 (rev=2) cleanly
+        let resume_res = rt.subscribe_class_a(
+            1u64,
+            zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+            .DirectCollection,
+            .Some(alice.clone()),
+            .Some(sub_ack.cursor.clone()),
+        )?
+        assert resume_res is .Ok(_)
+        if resume_res is .Ok(rack) {
+            assert rack.deltas.len() == 1
+            assert rack.deltas[0].revision == 2u64
+        }
+
+        // Live ACL revocation: enqueue event at rev=3 while member, then revoke Alice BEFORE drain!
+        let ev3 = host.put(
+            zdb_core.model.path.Path.parse("/orgs/acme/posts/p3/secret")?,
+            .String("classified"),
+            "m3",
+        )
+        rt.on_committed_events([ev3])?
+
+        let _ = host.revoke_membership("acme", "alice")
+
+        // Buffered outbound event MUST be blocked at drain via filterOutboundEvent!
+        let batch_after_revoke = rt.drain_subscription_events(sub_id)?
+        assert batch_after_revoke.events.len() == 0
+
+        // Cursor validation: GC floor expiration -> CURSOR_EXPIRED
+        host.set_gc_floor("acme", 5u64)
+        let expired_res = rt.subscribe_class_a(
+            1u64,
+            zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+            .DirectCollection,
+            .None,
+            .Some(sub_ack.cursor.clone()),
+        )?
+        assert expired_res is .Resync(_)
+        if expired_res is .Resync(sig) {
+            assert sig.code == zdb_core.model.record.ErrorCode.CursorExpired
+        }
+
+        // Cursor validation: database_epoch bump (backup restore) -> FORCE_RESYNC
+        let _ = host.bump_epoch()
+        let epoch_res = rt.subscribe_class_a(
+            1u64,
+            zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+            .DirectCollection,
+            .None,
+            .Some(sub_ack.cursor.clone()),
+        )?
+        assert epoch_res is .Resync(_)
+        if epoch_res is .Resync(sig) {
+            assert sig.code == zdb_core.model.record.ErrorCode.ForceResync
+        }
+    }
+}
+
+test "Realtime Class A exact_path subscription, replay, and unsubscribe" {
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000)
+    defer clk.close()
+    let host = zdb_core.realtime.types.MemRealtimeHost.new("acme")
+    defer host.close()
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
+    } {
+        let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+        rt.register_connection(1u64, "acme")
+
+        let target = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?
+        let sub_res = rt.subscribe_class_a(1u64, target, .ExactPath, .None, .None)?
+        assert sub_res is .Ok(_)
+        let sub_ack = match sub_res {
+            .Ok(ack) => ack,
+            .Resync(_) => return,
+        }
+        assert sub_ack.snapshot.len() == 0
+        assert rt.active_count() == 1
+
+        // Mutate p1 and an unrelated p2
+        let ev1 = host.put(zdb_core.model.path.Path.parse("/orgs/acme/posts/p2/likes")?, .Int64(1), "m1")
+        let ev2 = host.put(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/likes")?, .Int64(99), "m2")
+        let ev3 = host.delete(target, "m3")
+        rt.on_committed_events([ev1, ev2, ev3])?
+
+        let batch = rt.drain_subscription_events(sub_ack.subscription_id)?
+        // Only p1's insert + delete arrived (p2 ignored by O(1) exact_path index)
+        assert batch.events.len() == 2
+        assert batch.events[0].op == zdb_core.model.mutation.ChangeOp.Insert
+        assert batch.events[1].op == zdb_core.model.mutation.ChangeOp.Delete
+
+        assert rt.unsubscribe(sub_ack.subscription_id)
+        assert rt.active_count() == 0
+    }
+}

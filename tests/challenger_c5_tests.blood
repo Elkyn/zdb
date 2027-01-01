@@ -1,0 +1,216 @@
+namespace zdb_tests.challenger_c5_tests
+
+priv fn status_int(code: zdb_core.model.record.ErrorCode) -> i32 {
+    code.to_u16().to_i32()
+}
+
+priv fn build_tx_two_sets(
+    request_id: u32,
+    client_id: str,
+    mut_id: str,
+    partition_id: str,
+    path1: str,
+    doc1: zdb_core.model.value.Value,
+    path2: str,
+    doc2: zdb_core.model.value.Value,
+) -> Vec<u8> {
+    let p: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut p, client_id)
+    zdb_core.codec.wire_codec.write_bytes(mut p, mut_id)
+    zdb_core.codec.wire_codec.write_u64_le(mut p, 0u64)
+    zdb_core.codec.wire_codec.write_bytes(mut p, partition_id)
+    zdb_core.codec.wire_codec.write_u32_le(mut p, 0u32) // read_set
+    zdb_core.codec.wire_codec.write_u32_le(mut p, 0u32) // range_reads
+    zdb_core.codec.wire_codec.write_u32_le(mut p, 2u32) // ops count
+
+    // op 0
+    p.push(zdb_core.model.mutation.MutationOp.Set.to_u8())
+    zdb_core.codec.wire_codec.write_bytes(mut p, path1)
+    p.push(0u8)
+    zdb_core.codec.wire_codec.encode_value(mut p, doc1)
+    zdb_core.codec.wire_codec.write_u64_le(mut p, 0u64)
+    zdb_core.codec.wire_codec.write_u64_le(mut p, 0u64)
+
+    // op 1
+    p.push(zdb_core.model.mutation.MutationOp.Set.to_u8())
+    zdb_core.codec.wire_codec.write_bytes(mut p, path2)
+    p.push(0u8)
+    zdb_core.codec.wire_codec.encode_value(mut p, doc2)
+    zdb_core.codec.wire_codec.write_u64_le(mut p, 0u64)
+    zdb_core.codec.wire_codec.write_u64_le(mut p, 0u64)
+
+    zdb_core.codec.wire_codec.encode_frame(.TxReq, 0u16, request_id, p.view_of())
+}
+
+priv fn build_set_mutate_frame(
+    request_id: u32,
+    client_id: str,
+    mut_id: str,
+    path: str,
+    doc: zdb_core.model.value.Value,
+) -> Vec<u8> {
+    let mp_vec: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut mp_vec, client_id)
+    zdb_core.codec.wire_codec.write_bytes(mut mp_vec, mut_id)
+    zdb_core.codec.wire_codec.write_u64_le(mut mp_vec, 0u64)
+    mp_vec.push(0u8)
+    mp_vec.push(zdb_core.model.mutation.MutationOp.Set.to_u8())
+    zdb_core.codec.wire_codec.write_bytes(mut mp_vec, path)
+    zdb_core.codec.wire_codec.encode_value(mut mp_vec, doc)
+    zdb_core.codec.wire_codec.write_u64_le(mut mp_vec, 0u64)
+    zdb_core.codec.wire_codec.write_u64_le(mut mp_vec, 0u64)
+    zdb_core.codec.wire_codec.encode_frame(.MutateReq, 0u16, request_id, mp_vec.view_of())
+}
+
+priv fn make_hs256_jwt(secret: [u8], claims_json: str) -> str {
+    let sec_vec: Vec<u8> = Vec.with_capacity(secret.len())
+    sec_vec.push_bytes(secret)
+    zdb_core.security.jwt.sign_compact_jwt(
+        r#"{"alg":"HS256","typ":"JWT"}"#,
+        claims_json,
+        .HS256(move sec_vec),
+    )
+}
+
+test "c5.cabi.oversized_tx_uuid_and_sync_wal_reopen: TxReq >32B clientId & 512B mutationId replay, policy preservation, and reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_c5_tx_")?
+        defer tmp.close_quiet()
+
+        let posix1 = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+        let psh1 = posix1.handle()
+        let h = provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh1),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            zdb_cabi.open_handle_with_posix(tmp.path(), .Some("{\"allow_anonymous\":true,\"sync_wal\":false}"), move posix1)?
+        }
+
+        let psh_op = zdb_cabi.acquire_posix_handle(h).get()?
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh_op),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            let idx_bytes = std.bytes.of_str("{\"id\":1,\"name\":\"idx_score\",\"collection_pattern\":\"/notes\",\"fields\":[{\"name\":\"score\",\"direction\":\"asc\"}]}")
+            assert zdb_cabi.register_index(h, idx_bytes) == .Ok
+
+            // >32-byte UUID clientId (41 bytes) and 512-byte boundary mutationId
+            let uuid_client = "napi-12345678-1234-1234-1234-123456789abc"
+            let mut512_vec: Vec<u8> = Vec.with_capacity(512u64)
+            let mi: u64 = 0u64
+            while mi < 512u64 {
+                mut512_vec.push(109u8)
+                mi = mi + 1u64
+            }
+            let mut512 = std.bytes.to_str(mut512_vec.view_of())?
+
+            let d1 = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "score", value: .Int64(10i64) },
+            ])?
+            let d2 = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "score", value: .Int64(20i64) },
+            ])?
+            let tx_frame = build_tx_two_sets(1u32, uuid_client, mut512, "notes", "/notes/t1", d1.clone(), "/notes/t2", d2.clone())
+
+            let o1 = zdb_cabi.execute_mutate_with_auth(h, tx_frame.view_of(), .None)
+            assert o1.status == .Ok
+            let f1 = o1.frame.get()?
+            let pos1 = zdb_core.codec.wire_codec.header_size
+            let rev1 = zdb_core.codec.wire_codec.read_u64_le(f1.view_of(), mut pos1)?
+            assert rev1 == 1u64
+
+            // Replay same 512-byte mutationId -> identical revision, commit_count stays 1
+            let o2 = zdb_cabi.execute_mutate_with_auth(h, tx_frame.view_of(), .None)
+            assert o2.status == .Ok
+            let f2 = o2.frame.get()?
+            let pos2 = zdb_core.codec.wire_codec.header_size
+            let rev2 = zdb_core.codec.wire_codec.read_u64_le(f2.view_of(), mut pos2)?
+            assert rev2 == 1u64
+
+            // 513-byte mutationId must be rejected cleanly with InvalidArgument
+            mut512_vec.push(120u8)
+            let mut513 = std.bytes.to_str(mut512_vec.view_of())?
+            let tx_bad = build_tx_two_sets(2u32, uuid_client, mut513, "notes", "/notes/t3", d1, "/notes/t4", d2)
+            let o_bad = zdb_cabi.execute_mutate_with_auth(h, tx_bad.view_of(), .None)
+            assert o_bad.status == .InvalidArgument
+
+            // register_policy in-place preserves commit_count=1 and latency/index telemetry
+            assert zdb_cabi.register_policy(h, "/notes/$$id", "{\"can_get\":\"true\",\"can_list\":\"true\"}") == .Ok
+            let s_str = zdb_cabi.stats_json(h)?
+            let parsed = std.json.Value.parse(s_str)?
+            assert parsed.get_view("commit_count").get()?.as_i64().get()? == 1i64
+            assert parsed.get_view("index_entries_per_write").get()?.as_f64().get()? >= 1.0
+            assert parsed.get_view("commit_latency_p999_us").get()?.as_i64().get()? >= 0i64
+
+            zdb_cabi.close_handle(h)
+        }
+
+        // Reopen persists data committed under sync_wal=false
+        let posix2 = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+        let psh2 = posix2.handle()
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh2),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            let h2 = zdb_cabi.open_handle_with_posix(tmp.path(), .Some("{\"allow_anonymous\":true,\"sync_wal\":false}"), move posix2)?
+            defer zdb_cabi.close_handle(h2)
+            let g_res = zdb_cabi.execute_get(h2, "/notes/t1/score", .None)
+            assert g_res.status == .Ok
+            let gb = g_res.bytes.get()?
+            assert zdb_core.codec.ffi_codec.decode_ffi_value(gb.view_of())? == .Int64(10i64)
+        }
+    }
+}
+
+test "c5.cabi.hs256_jwt_auth_and_invalid_handle_guards: HS256 JWT enforcement across mutate/get and invalid handle guards" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_c5_jwt_")?
+        defer tmp.close_quiet()
+
+        let secret = "c5-hs256-secret-key-32-bytes-long!"
+        let cfg = "{\"allow_anonymous\":false,\"jwt_hs256_secret\":\"c5-hs256-secret-key-32-bytes-long!\",\"jwt_issuer\":\"zdb-c5\",\"jwt_audience\":\"c5-aud\"}"
+
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+        let psh = posix.handle()
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            let h = zdb_cabi.open_handle_with_posix(tmp.path(), .Some(cfg), move posix)?
+            defer zdb_cabi.close_handle(h)
+
+            assert zdb_cabi.register_policy(
+                h,
+                "/orgs/$$orgId/docs/$$docId",
+                "{\"can_get\":\"record.owner == auth.uid\",\"can_list\":\"record.owner == auth.uid\",\"can_create\":\"auth.authenticated\"}",
+            ) == .Ok
+
+            let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+            let exp_s = now_s + 3600i64
+            let alice_jwt = make_hs256_jwt(std.bytes.of_str(secret), "{\"sub\":\"alice\",\"iss\":\"zdb-c5\",\"aud\":\"c5-aud\",\"exp\":${exp_s}}")
+            let wrong_jwt = make_hs256_jwt(std.bytes.of_str("wrong-secret-key-32-bytes-long!!!!"), "{\"sub\":\"alice\",\"iss\":\"zdb-c5\",\"aud\":\"c5-aud\",\"exp\":${exp_s}}")
+
+            let doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+            ])?
+            let m_frame = build_set_mutate_frame(1u32, "cli-1", "mut-1", "/orgs/acme/docs/d1", doc)
+
+            let bad_m = zdb_cabi.execute_mutate_with_auth(h, m_frame.view_of(), .Some(std.bytes.of_str(wrong_jwt)))
+            assert bad_m.status == .PermissionDenied
+
+            let ok_m = zdb_cabi.execute_mutate_with_auth(h, m_frame.view_of(), .Some(std.bytes.of_str(alice_jwt)))
+            assert ok_m.status == .Ok
+
+            let g_ok = zdb_cabi.execute_get(h, "/orgs/acme/docs/d1/owner", .Some(std.bytes.of_str(alice_jwt)))
+            assert g_ok.status == .Ok
+            assert zdb_core.codec.ffi_codec.decode_ffi_value(g_ok.bytes.get()?.view_of())? == .String("alice")
+
+            // Invalid/zero handle guards
+            let zero_m = zdb_cabi.execute_mutate_with_auth(0u64, m_frame.view_of(), .None)
+            assert zero_m.status == .InvalidArgument
+            let zero_g = zdb_cabi.execute_get(0u64, "/orgs/acme/docs/d1", .None)
+            assert zero_g.status == .InvalidArgument
+            assert status_int(.InvalidArgument) == 20i32
+        }
+    }
+}

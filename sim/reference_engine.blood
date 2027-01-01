@@ -1,0 +1,1567 @@
+namespace zdb_sim.reference_engine
+
+@derive(Copy, Eq, Show)
+pub enum RefError {
+    PermissionDenied,
+    NoMatchingBoundary,
+}
+
+@derive(Eq, Show)
+pub struct RlsSubject {
+    pub authenticated: bool = true,
+    pub subject: str = "anonymous",
+    pub org_id: Option<str> = .None,
+    pub is_admin: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct RlsPolicy {
+    pub pattern: str,
+    pub require_auth: bool = true,
+    pub require_org_match: bool = false,
+    pub owner_field: Option<str> = .None,
+    pub allow_read: bool = true,
+    pub allow_write: bool = true,
+}
+
+pub enum MutateOutcome {
+    Ok(zdb_core.model.mutation.MutationReceipt),
+    Err(zdb_core.model.record.ErrorCode),
+}
+
+pub struct PartitionState {
+    pub partition_id: str,
+    pub next_revision: u64 = 1u64,
+    pub gc_floor_revision: u64 = 0u64,
+    pub database_epoch: u64 = 1u64,
+    pub security_version: u64 = 1u64,
+    pub next_tx_id: u64 = 1u64,
+    pub records: std.Map<str, zdb_core.model.record.RecordEnvelope>,
+    pub receipts: std.Map<str, zdb_core.model.mutation.MutationReceipt>,
+    pub journal: Vec<zdb_core.model.mutation.ChangeEvent>,
+}
+
+pub fn PartitionState.new(partition_id: str) -> PartitionState {
+    PartitionState {
+        partition_id: partition_id.clone(),
+        records: std.Map.new(),
+        receipts: std.Map.new(),
+        journal: Vec.new(),
+    }
+}
+
+pub fn PartitionState.current_revision(ps: PartitionState) -> u64 {
+    ps.next_revision - 1u64
+}
+
+/// In-memory Reference Engine implementing canonical ZDB semantics.
+/// Acts as the semantic oracle for conformance tests and differential DSTs.
+pub struct ReferenceEngine {
+    pub boundaries: zdb_core.model.path.BoundaryRegistry,
+    pub schemas: zdb_core.model.schema.SchemaRegistry,
+    pub record_config: zdb_core.model.record.RecordConfig,
+    pub partitions: std.Map<str, PartitionState>,
+    pub policies: Vec<RlsPolicy>,
+}
+
+priv fn clone_boundary_registry(b: zdb_core.model.path.BoundaryRegistry) -> zdb_core.model.path.BoundaryRegistry {
+    let rules_copy: Vec<zdb_core.model.path.BoundaryRule> = Vec.with_capacity(b.rules.len())
+    for r in b.rules.view_of() {
+        let segs: Vec<zdb_core.model.path.PatternSegment> = Vec.with_capacity(r.segments.len())
+        for seg in r.segments.view_of() {
+            match seg {
+                .Literal(s) => segs.push(.Literal(s.clone())),
+                .Param(p) => segs.push(.Param(p.clone())),
+            }
+        }
+        rules_copy.push(zdb_core.model.path.BoundaryRule {
+            pattern: r.pattern.clone(),
+            segments: move segs,
+            partition_source: r.partition_source.clone(),
+            partition_is_literal: r.partition_is_literal,
+            bucket_var: r.bucket_var.clone(),
+            bucket_count: r.bucket_count,
+            literal_count: r.literal_count,
+        })
+    }
+    zdb_core.model.path.BoundaryRegistry {
+        rules: move rules_copy,
+        auto_boundary: b.auto_boundary,
+    }
+}
+
+priv fn clone_schema_registry(s: zdb_core.model.schema.SchemaRegistry) -> zdb_core.model.schema.SchemaRegistry {
+    let out = zdb_core.model.schema.SchemaRegistry.new()
+    for cs in s.schemas.view_of() {
+        out.add_schema(cs.clone())
+    }
+    for idx in s.indexes.view_of() {
+        out.add_index(zdb_core.partition.index_manager.clone_index_def(idx))
+    }
+    for r in s.rules.view_of() {
+        out.put_rule(r.clone())
+    }
+    out
+}
+
+pub fn ReferenceEngine.new(
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    schemas: zdb_core.model.schema.SchemaRegistry,
+    record_config: zdb_core.model.record.RecordConfig,
+) -> ReferenceEngine {
+    ReferenceEngine {
+        boundaries: clone_boundary_registry(boundaries),
+        schemas: clone_schema_registry(schemas),
+        record_config: record_config,
+        partitions: std.Map.new(),
+        policies: Vec.new(),
+    }
+}
+
+pub fn ReferenceEngine.add_rls_policy(mut eng: ReferenceEngine, move policy: RlsPolicy) {
+    eng.policies.push(move policy)
+}
+
+priv fn ensure_partition(mut eng: ReferenceEngine, partition_id: str) {
+    if !eng.partitions.contains_str(partition_id) {
+        eng.partitions.insert(partition_id.clone(), PartitionState.new(partition_id))
+    }
+}
+
+pub fn ReferenceEngine.get_partition_view(eng: ReferenceEngine, partition_id: str) -> Option<view PartitionState> {
+    eng.partitions.get_view_str(partition_id)
+}
+
+pub fn ReferenceEngine.advance_gc_floor(mut eng: ReferenceEngine, partition_id: str, new_floor: u64) {
+    ensure_partition(mut eng, partition_id)
+    if eng.partitions.index_of_str_opt(partition_id) is .Some(idx) {
+        eng.partitions.with_value_mut(idx) { mut part =>
+            if new_floor > part.gc_floor_revision {
+                part.gc_floor_revision = new_floor
+            }
+        }
+    }
+}
+
+pub fn ReferenceEngine.bump_security_version(mut eng: ReferenceEngine, partition_id: str) -> u64 {
+    ensure_partition(mut eng, partition_id)
+    let out: u64 = 1u64
+    if eng.partitions.index_of_str_opt(partition_id) is .Some(idx) {
+        eng.partitions.with_value_mut(idx) { mut part =>
+            part.security_version = part.security_version + 1u64
+            out = part.security_version
+        }
+    }
+    out
+}
+
+pub fn ReferenceEngine.restore_epoch(mut eng: ReferenceEngine, partition_id: str) -> u64 {
+    ensure_partition(mut eng, partition_id)
+    let out: u64 = 1u64
+    if eng.partitions.index_of_str_opt(partition_id) is .Some(idx) {
+        eng.partitions.with_value_mut(idx) { mut part =>
+            part.database_epoch = part.database_epoch + 1u64
+            out = part.database_epoch
+        }
+    }
+    out
+}
+
+pub fn ReferenceEngine.get(
+    eng: ReferenceEngine,
+    path: zdb_core.model.path.Path,
+    subject: Option<RlsSubject>,
+) -> zdb_core.model.value.Value fails { RefError } {
+    let resolved = try {
+        eng.boundaries.resolve(path)?
+    } catch {
+        _ => fail RefError.NoMatchingBoundary
+    }
+    let part = match eng.partitions.get_view_str(resolved.partition_id) {
+        .Some(p) => p,
+        .None => return .Absent,
+    }
+    let rec = match part.records.get_view_str(resolved.boundary_path.bytes) {
+        .Some(r) => r,
+        .None => return .Absent,
+    }
+    if rec.deleted {
+        return .Absent
+    }
+    if subject is .Some(subj) {
+        if !eng.check_rls(resolved.boundary_path, resolved.partition_id, rec.payload, subj, false) {
+            return .Absent
+        }
+    }
+    rec.project_subpath(resolved.subpath)
+}
+
+pub fn ReferenceEngine.get_envelope(
+    eng: ReferenceEngine,
+    boundary_path: zdb_core.model.path.Path,
+) -> Option<zdb_core.model.record.RecordEnvelope> {
+    let res: Option<zdb_core.model.path.ResolvedBoundary> = try {
+        Option.Some(eng.boundaries.resolve(boundary_path)?)
+    } catch {
+        zdb_core.model.path.BoundaryError.InvalidPattern |
+        zdb_core.model.path.BoundaryError.NoMatchingBoundary => Option.None,
+    }
+    let resolved = match res {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let part = match eng.partitions.get_view_str(resolved.partition_id) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    match part.records.get_view_str(resolved.boundary_path.bytes) {
+        .Some(rec) => .Some(rec.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn make_receipt_key(client_id: str, mutation_id: str) -> str {
+    "${client_id}\x00${mutation_id}"
+}
+
+priv fn clone_receipt(r: zdb_core.model.mutation.MutationReceipt) -> zdb_core.model.mutation.MutationReceipt {
+    zdb_core.model.mutation.MutationReceipt {
+        revision: r.revision,
+        generation: r.generation,
+        status: r.status,
+        result: r.result.clone(),
+        request_hash: r.request_hash,
+    }
+}
+
+pub fn ReferenceEngine.mutate(
+    mut eng: ReferenceEngine,
+    env: zdb_core.model.mutation.MutationEnvelope,
+    subject: Option<RlsSubject>,
+) -> MutateOutcome {
+    let valid = try {
+        env.validate_envelope()?
+        true
+    } catch {
+        zdb_core.model.mutation.MutationError.InvalidArgument => false,
+    }
+    if !valid {
+        return .Err(.InvalidArgument)
+    }
+    if env.op == .Tx {
+        return eng.execute_tx(env, subject)
+    }
+
+    let resolved_opt: Option<zdb_core.model.path.ResolvedBoundary> = try {
+        .Some(eng.boundaries.resolve(env.path)?)
+    } catch {
+        zdb_core.model.path.BoundaryError.InvalidPattern |
+        zdb_core.model.path.BoundaryError.NoMatchingBoundary => .None,
+    }
+    let resolved = match resolved_opt {
+        .Some(r) => r,
+        .None => return .Err(.InvalidPath),
+    }
+
+    ensure_partition(mut eng, resolved.partition_id)
+    let pidx = match eng.partitions.index_of_str_opt(resolved.partition_id) {
+        .Some(i) => i,
+        .None => return .Err(.InternalError),
+    }
+
+    let rkey = make_receipt_key(env.client_id, env.mutation_id)
+    let existing_rcpt: Option<zdb_core.model.mutation.MutationReceipt> = .None
+    let gc_floor: u64 = 0u64
+    let new_rev: u64 = 1u64
+    let tx_id: u64 = 1u64
+    let part_snapshot_records: Option<std.Map<str, zdb_core.model.record.RecordEnvelope>> = .None
+
+    eng.partitions.with_value_mut(pidx) { mut part =>
+        if part.receipts.get_view_str(rkey) is .Some(ex) {
+            existing_rcpt = .Some(clone_receipt(ex))
+        }
+        gc_floor = part.gc_floor_revision
+        new_rev = part.next_revision
+        tx_id = part.next_tx_id
+    }
+    let _ = part_snapshot_records
+
+    if existing_rcpt is .Some(ex) {
+        return .Ok(move ex)
+    }
+    if env.base_revision != 0u64 && env.base_revision < gc_floor {
+        return .Err(.ReceiptExpired)
+    }
+
+    let sub = zdb_core.model.mutation.TxSubOp {
+        op: env.op,
+        path: env.path.clone(),
+        record_generation: env.record_generation,
+        payload: env.payload.clone(),
+        cas_expected_revision: env.cas_expected_revision,
+        cas_expected_generation: env.cas_expected_generation,
+    }
+
+    let staged_records: std.Map<str, zdb_core.model.record.RecordEnvelope> = std.Map.new()
+    let staged_events: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+
+    let step_res = eng.apply_single_op_idx(
+        pidx,
+        mut staged_records,
+        mut staged_events,
+        sub,
+        new_rev,
+        tx_id,
+        env.mutation_id,
+        0u32,
+        subject,
+    )
+
+    match step_res {
+        .Err(code) => .Err(code),
+        .Ok(gen) => {
+            let receipt = zdb_core.model.mutation.MutationReceipt {
+                revision: new_rev,
+                generation: gen,
+                status: .Ok,
+                result: .Absent,
+            }
+            let skeys: Vec<str> = Vec.with_capacity(staged_records.len())
+            let svals: Vec<zdb_core.model.record.RecordEnvelope> = Vec.with_capacity(staged_records.len())
+            for k in staged_records.keys_view() {
+                if staged_records.get_view_str(k) is .Some(v) {
+                    skeys.push(k.clone())
+                    svals.push(v.to_owned())
+                }
+            }
+            let sevs: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.with_capacity(staged_events.len())
+            for ev in move staged_events {
+                sevs.push(move ev)
+            }
+            eng.partitions.with_value_mut(pidx) { mut part =>
+                let si: u64 = 0u64
+                while si < skeys.len() {
+                    part.records.insert(skeys[si].clone(), svals[si].clone())
+                    si = si + 1u64
+                }
+                let ei: u64 = 0u64
+                while ei < sevs.len() {
+                    part.journal.push(clone_change_event(sevs[ei]))
+                    ei = ei + 1u64
+                }
+                part.next_revision = new_rev + 1u64
+                part.next_tx_id = tx_id + 1u64
+                part.receipts.insert(rkey.clone(), clone_receipt(receipt))
+            }
+            .Ok(move receipt)
+        }
+    }
+}
+
+priv fn ReferenceEngine.execute_tx(
+    mut eng: ReferenceEngine,
+    env: zdb_core.model.mutation.MutationEnvelope,
+    subject: Option<RlsSubject>,
+) -> MutateOutcome {
+    let tx = match env.tx {
+        .Some(t) => t,
+        .None => return .Err(.InvalidArgument),
+    }
+
+    ensure_partition(mut eng, tx.partition_id)
+    let pidx = match eng.partitions.index_of_str_opt(tx.partition_id) {
+        .Some(i) => i,
+        .None => return .Err(.InternalError),
+    }
+
+    let rkey = make_receipt_key(env.client_id, env.mutation_id)
+    let existing_rcpt: Option<zdb_core.model.mutation.MutationReceipt> = .None
+    let gc_floor: u64 = 0u64
+    let cur_rev: u64 = 0u64
+    let new_rev: u64 = 1u64
+    let tx_id: u64 = 1u64
+
+    eng.partitions.with_value_mut(pidx) { mut part =>
+        if part.receipts.get_view_str(rkey) is .Some(ex) {
+            existing_rcpt = .Some(clone_receipt(ex))
+        }
+        gc_floor = part.gc_floor_revision
+        cur_rev = part.current_revision()
+        new_rev = part.next_revision
+        tx_id = part.next_tx_id
+    }
+
+    if existing_rcpt is .Some(ex) {
+        return .Ok(move ex)
+    }
+    if env.base_revision != 0u64 && env.base_revision < gc_floor {
+        return .Err(.ReceiptExpired)
+    }
+
+    // 3. Enforce single-partition boundary across read_set and ops
+    for rs in tx.read_set.view_of() {
+        let r_opt: Option<zdb_core.model.path.ResolvedBoundary> = try {
+            .Some(eng.boundaries.resolve(rs.path)?)
+        } catch {
+            zdb_core.model.path.BoundaryError.InvalidPattern |
+            zdb_core.model.path.BoundaryError.NoMatchingBoundary => .None,
+        }
+        let res = match r_opt {
+            .Some(r) => r,
+            .None => return .Err(.InvalidPath),
+        }
+        if res.partition_id != tx.partition_id {
+            return .Err(.CrossPartitionTxNotSupported)
+        }
+    }
+    for op in tx.ops.view_of() {
+        let r_opt: Option<zdb_core.model.path.ResolvedBoundary> = try {
+            .Some(eng.boundaries.resolve(op.path)?)
+        } catch {
+            zdb_core.model.path.BoundaryError.InvalidPattern |
+            zdb_core.model.path.BoundaryError.NoMatchingBoundary => .None,
+        }
+        let res = match r_opt {
+            .Some(r) => r,
+            .None => return .Err(.InvalidPath),
+        }
+        if res.partition_id != tx.partition_id {
+            return .Err(.CrossPartitionTxNotSupported)
+        }
+    }
+
+    // 4. Validate point read_set
+    let rs_conflict = false
+    let rs_invalid = false
+    for rs in tx.read_set.view_of() {
+        let r_opt: Option<zdb_core.model.path.ResolvedBoundary> = try {
+            .Some(eng.boundaries.resolve(rs.path)?)
+        } catch {
+            zdb_core.model.path.BoundaryError.InvalidPattern |
+            zdb_core.model.path.BoundaryError.NoMatchingBoundary => .None,
+        }
+        let res = match r_opt {
+            .Some(r) => r,
+            .None => {
+                rs_invalid = true
+                break
+            }
+        }
+        eng.partitions.with_value_mut(pidx) { mut part =>
+            match part.records.get_view_str(res.boundary_path.bytes) {
+                .Some(rec) => {
+                    if rec.revision != rs.expected_revision || rec.generation != rs.expected_generation {
+                        rs_conflict = true
+                    }
+                }
+                .None => {
+                    if rs.expected_revision != 0u64 || rs.expected_generation != 0u64 {
+                        rs_conflict = true
+                    }
+                }
+            }
+        }
+        if rs_conflict {
+            break
+        }
+    }
+    if rs_invalid {
+        return .Err(.InvalidPath)
+    }
+    if rs_conflict {
+        return .Err(.TxConflict)
+    }
+
+    // 5. Validate range_reads phantom protection via ChangeJournal
+    for rr in tx.range_reads.view_of() {
+        if rr.snapshot_revision < gc_floor {
+            return .Err(.TxConflict)
+        }
+        if rr.snapshot_revision >= cur_rev {
+            continue
+        }
+        let rr_events: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+        eng.partitions.with_value_mut(pidx) { mut part =>
+            for ev in part.journal.view_of() {
+                if ev.revision > rr.snapshot_revision && ev.revision <= cur_rev {
+                    rr_events.push(ev.clone())
+                }
+            }
+        }
+        for ev in rr_events.view_of() {
+            if eng.event_intersects_range(ev, rr.index_id, rr.start_key.view_of(), rr.end_key.view_of()) {
+                return .Err(.TxConflict)
+            }
+        }
+    }
+
+    // 6. Stage and validate all ops atomically
+    let staged_records: std.Map<str, zdb_core.model.record.RecordEnvelope> = std.Map.new()
+    let staged_events: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+
+    let last_gen: u64 = 0u64
+    let idx: u64 = 0u64
+    for sub in tx.ops.view_of() {
+        let step_res = eng.apply_single_op_idx(
+            pidx,
+            mut staged_records,
+            mut staged_events,
+            sub,
+            new_rev,
+            tx_id,
+            env.mutation_id,
+            idx.to_u32(),
+            subject,
+        )
+        match step_res {
+            .Err(code) => return .Err(code),
+            .Ok(gen) => {
+                last_gen = gen
+            }
+        }
+        idx = idx + 1u64
+    }
+
+    let receipt = zdb_core.model.mutation.MutationReceipt {
+        revision: new_rev,
+        generation: last_gen,
+        status: .Ok,
+        result: .Absent,
+    }
+    let skeys: Vec<str> = Vec.with_capacity(staged_records.len())
+    let svals: Vec<zdb_core.model.record.RecordEnvelope> = Vec.with_capacity(staged_records.len())
+    for k in staged_records.keys_view() {
+        if staged_records.get_view_str(k) is .Some(v) {
+            skeys.push(k.clone())
+            svals.push(v.to_owned())
+        }
+    }
+    eng.partitions.with_value_mut(pidx) { mut part =>
+        let si: u64 = 0u64
+        while si < skeys.len() {
+            part.records.insert(skeys[si].clone(), svals[si].clone())
+            si = si + 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < staged_events.len() {
+            part.journal.push(clone_change_event(staged_events[ei]))
+            ei = ei + 1u64
+        }
+        part.next_revision = new_rev + 1u64
+        part.next_tx_id = tx_id + 1u64
+        part.receipts.insert(rkey.clone(), clone_receipt(receipt))
+    }
+    .Ok(move receipt)
+}
+
+priv fn ReferenceEngine.event_intersects_range(
+    eng: ReferenceEngine,
+    ev: zdb_core.model.mutation.ChangeEvent,
+    index_id: u32,
+    start_key: [u8],
+    end_key: [u8],
+) -> bool {
+    if index_id == 0u32 {
+        let in_raw = std.bytes.cmp(ev.record_path.bytes, start_key) != .Less &&
+            (end_key.len == 0u64 || std.bytes.cmp(ev.record_path.bytes, end_key) != .Greater)
+        if in_raw {
+            return true
+        }
+        let rec_key = zdb_core.codec.storage_codec.encode_record_key(ev.partition_id, ev.record_path)
+        return std.bytes.cmp(rec_key.view_of(), start_key) != .Less &&
+            (end_key.len == 0u64 || std.bytes.cmp(rec_key.view_of(), end_key) == .Less)
+    }
+
+    for idx_def in eng.schemas.indexes.view_of() {
+        if idx_def.id != index_id {
+            continue
+        }
+        let matches_pat = if idx_def.collection_group || idx_def.collection_pattern.starts_with("**/") {
+            zdb_core.model.path.BoundaryRegistry.match_collection_group_pattern(idx_def.collection_pattern, ev.record_path)
+        } else {
+            zdb_core.model.path.BoundaryRegistry.match_collection_or_record_pattern(idx_def.collection_pattern, ev.record_path)
+        }
+        if !matches_pat {
+            return false
+        }
+
+        let docs: [zdb_core.model.value.Value; 2] = [ev.before_indexed_fields.clone(), ev.after_or_delta.clone()]
+        for doc in docs {
+            if !(doc is .Object(_)) {
+                continue
+            }
+            if idx_def.fields.len() > 16u64 {
+                return true
+            }
+            let comps: Vec<zdb_core.codec.storage_codec.IndexKeyComponent> = Vec.with_capacity(idx_def.fields.len())
+            let all_present = for f in idx_def.fields.view_of() {
+                let fv = zdb_core.model.schema.get_field_by_path(doc, f.name)
+                if fv is .Absent {
+                    break false
+                }
+                comps.push(zdb_core.codec.storage_codec.IndexKeyComponent {
+                    value: fv,
+                    direction: f.direction,
+                })
+            } else {
+                true
+            }
+            if !all_present {
+                continue
+            }
+            let ikey_opt: Option<Vec<u8>> = try {
+                .Some(zdb_core.codec.storage_codec.encode_index_key(
+                    ev.partition_id,
+                    index_id,
+                    comps.view_of(),
+                    ev.record_path,
+                )?)
+            } catch {
+                zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+                zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+                zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+                zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+                zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 |
+                zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded => .None,
+            }
+            let ikey = match move ikey_opt {
+                .Some(k) => move k,
+                .None => return true,
+            }
+            if std.bytes.cmp(ikey.view_of(), start_key) != .Less &&
+                (end_key.len == 0u64 || std.bytes.cmp(ikey.view_of(), end_key) == .Less)
+            {
+                return true
+            }
+        }
+        return false
+    }
+    true
+}
+
+@derive(Copy)
+priv enum StepResult {
+    Ok(u64),
+    Err(zdb_core.model.record.ErrorCode),
+}
+
+priv fn apply_set_value(
+    is_boundary: bool,
+    prev_payload: zdb_core.model.value.Value,
+    subpath: str,
+    payload: zdb_core.model.value.Value,
+) -> Result<zdb_core.model.value.Value, zdb_core.model.record.ErrorCode> {
+    if is_boundary {
+        let fields = match payload {
+            .Object(fs) => fs,
+            _ => return .Err(.TypeMismatch),
+        }
+        try {
+            let v = zdb_core.model.value.build_canonical_object(fields.view_of())?
+            return .Ok(move v)
+        } catch {
+            _ => return .Err(.InvalidArgument),
+        }
+    }
+    if !(payload is .Absent) {
+        let v_ok = try {
+            payload.validate()?
+            true
+        } catch {
+            zdb_core.model.value.ValueError.InvalidUtf8 |
+            zdb_core.model.value.ValueError.InvalidPath |
+            zdb_core.model.value.ValueError.NonCanonicalObject |
+            zdb_core.model.value.ValueError.AbsentInObject |
+            zdb_core.model.value.ValueError.MaxDepthExceeded => false,
+        }
+        if !v_ok {
+            return .Err(.InvalidArgument)
+        }
+    }
+    try {
+        let v = set_subpath(prev_payload, subpath, payload)?
+        .Ok(move v)
+    } catch {
+        SubpathErr.TypeMismatch => .Err(.TypeMismatch),
+        SubpathErr.NotFound => .Err(.NotFound),
+        SubpathErr.NumericOverflow => .Err(.NumericOverflow),
+    }
+}
+
+priv fn apply_patch_value(
+    prev_payload: zdb_core.model.value.Value,
+    subpath: str,
+    pfields: [zdb_core.model.value.Field],
+) -> Result<zdb_core.model.value.Value, zdb_core.model.record.ErrorCode> {
+    try {
+        let v = patch_subpath(prev_payload, subpath, pfields)?
+        .Ok(move v)
+    } catch {
+        SubpathErr.TypeMismatch => .Err(.TypeMismatch),
+        SubpathErr.NotFound => .Err(.NotFound),
+        SubpathErr.NumericOverflow => .Err(.NumericOverflow),
+    }
+}
+
+priv fn apply_increment_value(
+    prev_payload: zdb_core.model.value.Value,
+    subpath: str,
+    delta: zdb_core.model.value.Value,
+) -> Result<zdb_core.model.value.Value, zdb_core.model.record.ErrorCode> {
+    try {
+        let v = increment_subpath(prev_payload, subpath, delta)?
+        .Ok(move v)
+    } catch {
+        SubpathErr.TypeMismatch => .Err(.TypeMismatch),
+        SubpathErr.NotFound => .Err(.NotFound),
+        SubpathErr.NumericOverflow => .Err(.NumericOverflow),
+    }
+}
+
+priv fn ReferenceEngine.apply_single_op_idx(
+    mut eng: ReferenceEngine,
+    pidx: u64,
+    mut staged_records: std.Map<str, zdb_core.model.record.RecordEnvelope>,
+    mut staged_events: Vec<zdb_core.model.mutation.ChangeEvent>,
+    sub: zdb_core.model.mutation.TxSubOp,
+    new_rev: u64,
+    tx_id: u64,
+    mutation_id: str,
+    ordinal: u32,
+    subject: Option<RlsSubject>,
+) -> StepResult {
+    let resolved_opt: Option<zdb_core.model.path.ResolvedBoundary> = try {
+        .Some(eng.boundaries.resolve(sub.path)?)
+    } catch {
+        zdb_core.model.path.BoundaryError.InvalidPattern |
+        zdb_core.model.path.BoundaryError.NoMatchingBoundary => .None,
+    }
+    let resolved = match resolved_opt {
+        .Some(r) => r,
+        .None => return .Err(.InvalidPath),
+    }
+
+    let existing_opt: Option<zdb_core.model.record.RecordEnvelope> = match staged_records.get_view_str(resolved.boundary_path.bytes) {
+        .Some(r) => .Some(r.to_owned()),
+        .None => {
+            let found: Option<zdb_core.model.record.RecordEnvelope> = .None
+            eng.partitions.with_value_mut(pidx) { mut part =>
+                if part.records.get_view_str(resolved.boundary_path.bytes) is .Some(pr) {
+                    found = .Some(pr.to_owned())
+                }
+            }
+            move found
+        }
+    }
+
+    let is_boundary = resolved.subpath.len() == 0u64
+
+    if sub.op != .CompareAndSet {
+        if sub.record_generation is .Some(expected_gen) {
+            if expected_gen == 0u64 {
+                if existing_opt is .Some(ex) {
+                    if !ex.deleted {
+                        return .Err(.GenerationMismatch)
+                    }
+                }
+            } else {
+                let ex = match existing_opt {
+                    .Some(e) => e,
+                    .None => return .Err(.GenerationMismatch),
+                }
+                if ex.deleted {
+                    return .Err(if ex.generation == expected_gen { .RecordDeleted } else { .GenerationMismatch })
+                }
+                if ex.generation != expected_gen {
+                    return .Err(.GenerationMismatch)
+                }
+            }
+        }
+    }
+
+    let prev_payload: zdb_core.model.value.Value = match existing_opt {
+        .Some(ex) => if ex.deleted { .Object(Vec.new()) } else { ex.payload.clone() },
+        .None => .Object(Vec.new()),
+    }
+    let prev_live = match existing_opt {
+        .Some(ex) => !ex.deleted,
+        .None => false,
+    }
+
+    let op_res: (zdb_core.model.value.Value, u64, bool, zdb_core.model.mutation.ChangeOp) = match sub.op {
+        .Tx => return .Err(.InvalidArgument),
+        .Set => {
+            let sr = apply_set_value(is_boundary, prev_payload, resolved.subpath, sub.payload)
+            let np = match move sr {
+                .Ok(v) => move v,
+                .Err(code) => return .Err(code),
+            }
+            let ng: u64 = match existing_opt {
+                .Some(ex) => if ex.deleted { ex.generation + 1u64 } else { ex.generation },
+                .None => 1u64,
+            }
+            let cop: zdb_core.model.mutation.ChangeOp = if prev_live { .Update } else { .Insert }
+            (move np, ng, false, cop)
+        }
+        .Patch => {
+            let pfields = match sub.payload {
+                .Object(fs) => fs,
+                _ => return .Err(.TypeMismatch),
+            }
+            if !prev_live {
+                if existing_opt is .Some(ex) {
+                    if ex.deleted {
+                        return .Err(.RecordDeleted)
+                    }
+                }
+                return .Err(.NotFound)
+            }
+            for f in pfields.view_of() {
+                let k_ok = try {
+                    std.bytes.validate_utf8(f.key)?
+                    true
+                } catch {
+                    std.Malformed { .. } => false,
+                }
+                if !k_ok {
+                    return .Err(.InvalidArgument)
+                }
+                if !(f.value is .Absent) {
+                    let v_ok = try {
+                        f.value.validate()?
+                        true
+                    } catch {
+                        zdb_core.model.value.ValueError.InvalidUtf8 |
+                        zdb_core.model.value.ValueError.InvalidPath |
+                        zdb_core.model.value.ValueError.NonCanonicalObject |
+                        zdb_core.model.value.ValueError.AbsentInObject |
+                        zdb_core.model.value.ValueError.MaxDepthExceeded => false,
+                    }
+                    if !v_ok {
+                        return .Err(.InvalidArgument)
+                    }
+                }
+            }
+            let pr = apply_patch_value(prev_payload, resolved.subpath, pfields.view_of())
+            let np = match move pr {
+                .Ok(v) => move v,
+                .Err(code) => return .Err(code),
+            }
+            let ng: u64 = match existing_opt {
+                .Some(ex) => ex.generation,
+                .None => 1u64,
+            }
+            (move np, ng, false, .Update)
+        }
+        .Increment => {
+            if is_boundary {
+                return .Err(.TypeMismatch)
+            }
+            if !(sub.payload is .Int64(_)) && !(sub.payload is .Float64(_)) {
+                return .Err(.TypeMismatch)
+            }
+            let ir = apply_increment_value(prev_payload, resolved.subpath, sub.payload)
+            let np = match move ir {
+                .Ok(v) => move v,
+                .Err(code) => return .Err(code),
+            }
+            let ng: u64 = match existing_opt {
+                .Some(ex) => if ex.deleted { ex.generation + 1u64 } else { ex.generation },
+                .None => 1u64,
+            }
+            let cop: zdb_core.model.mutation.ChangeOp = if prev_live { .Update } else { .Insert }
+            (move np, ng, false, cop)
+        }
+        .CompareAndSet => {
+            let cur_rev: u64 = match existing_opt {
+                .Some(ex) => ex.revision,
+                .None => 0u64,
+            }
+            let cur_gen: u64 = match existing_opt {
+                .Some(ex) => ex.generation,
+                .None => 0u64,
+            }
+            if cur_rev != sub.cas_expected_revision || cur_gen != sub.cas_expected_generation {
+                return .Err(.CasConflict)
+            }
+            if existing_opt is .Some(ex) {
+                if ex.deleted {
+                    return .Err(.CasConflict)
+                }
+            }
+            let sr = apply_set_value(is_boundary, prev_payload, resolved.subpath, sub.payload)
+            let np = match move sr {
+                .Ok(v) => move v,
+                .Err(code) => return .Err(code),
+            }
+            let ng: u64 = match existing_opt {
+                .Some(ex) => ex.generation,
+                .None => 1u64,
+            }
+            let cop: zdb_core.model.mutation.ChangeOp = if prev_live { .Update } else { .Insert }
+            (move np, ng, false, cop)
+        }
+        .Delete => {
+            if is_boundary {
+                let empty_obj: zdb_core.model.value.Value = .Object(Vec.new())
+                let ng: u64 = match existing_opt {
+                    .Some(ex) => ex.generation,
+                    .None => 0u64,
+                }
+                (move empty_obj, ng, true, .Delete)
+            } else {
+                if !prev_live {
+                    if existing_opt is .Some(ex) {
+                        if ex.deleted {
+                            return .Err(.RecordDeleted)
+                        }
+                    }
+                    return .Err(.NotFound)
+                }
+                let sr = apply_set_value(false, prev_payload, resolved.subpath, .Absent)
+                let np = match move sr {
+                    .Ok(v) => move v,
+                    .Err(code) => return .Err(code),
+                }
+                let ng: u64 = match existing_opt {
+                    .Some(ex) => ex.generation,
+                    .None => 1u64,
+                }
+                (move np, ng, false, .Update)
+            }
+        }
+    }
+    let (new_payload, new_gen, new_deleted, change_op) = move op_res
+
+    if subject is .Some(subj) {
+        let check_doc = if new_deleted { prev_payload.clone() } else { new_payload.clone() }
+        if !eng.check_rls(resolved.boundary_path, resolved.partition_id, check_doc, subj, true) {
+            return .Err(.PermissionDenied)
+        }
+    }
+
+    if !new_deleted {
+        let limit_ok = try {
+            zdb_core.model.record.enforce_payload_limit(new_payload, eng.record_config)?
+            true
+        } catch {
+            zdb_core.model.record.RecordError.RecordTooLarge => false,
+        }
+        if !limit_ok {
+            return .Err(.RecordTooLarge)
+        }
+        let val_res: Result<(), zdb_core.model.schema.SchemaValidationError> = try {
+            eng.schemas.validate_write(resolved.boundary_path, new_payload)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        match val_res {
+            .Ok(()) => {},
+            .Err(.SchemaValidationFailed) => return .Err(.SchemaValidationFailed),
+            .Err(.ArrayIndexLimitExceeded) => return .Err(.ArrayIndexLimitExceeded),
+            .Err(.TypeMismatch) => return .Err(.TypeMismatch),
+        }
+    }
+
+    let cf = compute_changed_fields(prev_payload, new_payload)
+    let ev_before: zdb_core.model.value.Value = if prev_live { prev_payload.clone() } else { .Absent }
+    let ev_after: zdb_core.model.value.Value = if new_deleted { .Absent } else { new_payload.clone() }
+
+    let new_rec = zdb_core.model.record.RecordEnvelope {
+        partition_id: resolved.partition_id.clone(),
+        path: resolved.boundary_path.clone(),
+        revision: new_rev,
+        generation: new_gen,
+        deleted: new_deleted,
+        payload: new_payload.clone(),
+    }
+    staged_records.insert(resolved.boundary_path.bytes.clone(), move new_rec)
+
+    let ev = zdb_core.model.mutation.ChangeEvent {
+        partition_id: resolved.partition_id.clone(),
+        revision: new_rev,
+        ordinal: ordinal,
+        tx_id: tx_id,
+        mutation_id: mutation_id.clone(),
+        record_path: resolved.boundary_path.clone(),
+        op: change_op,
+        changed_fields: move cf,
+        before_indexed_fields: move ev_before,
+        after_or_delta: move ev_after,
+    }
+    staged_events.push(move ev)
+
+    .Ok(new_gen)
+}
+
+pub fn ReferenceEngine.check_rls(
+    eng: ReferenceEngine,
+    record_path: zdb_core.model.path.Path,
+    partition_id: str,
+    doc: zdb_core.model.value.Value,
+    subject: RlsSubject,
+    is_write: bool,
+) -> bool {
+    if subject.is_admin {
+        return true
+    }
+    if eng.policies.is_empty() {
+        return true
+    }
+    let matched_any = false
+    for pol in eng.policies.view_of() {
+        if !zdb_core.model.path.BoundaryRegistry.match_pattern_exact(pol.pattern, record_path) {
+            continue
+        }
+        matched_any = true
+        if pol.require_auth && !subject.authenticated {
+            continue
+        }
+        if is_write && !pol.allow_write {
+            continue
+        }
+        if !is_write && !pol.allow_read {
+            continue
+        }
+        if pol.require_org_match {
+            let org = match subject.org_id {
+                .Some(o) => o,
+                .None => continue,
+            }
+            let base_pid = match std.bytes.find_byte_opt(partition_id, '#') {
+                .Some(hi) => partition_id[0..hi],
+                .None => partition_id,
+            }
+            if org != base_pid {
+                continue
+            }
+        }
+        if pol.owner_field is .Some(of) {
+            let fv = zdb_core.model.schema.get_field_by_path(doc, of)
+            match fv {
+                .String(s) => {
+                    if s != subject.subject {
+                        continue
+                    }
+                }
+                _ => continue,
+            }
+        }
+        return true
+    }
+    !matched_any
+}
+
+pub fn ReferenceEngine.query_collection(
+    eng: ReferenceEngine,
+    collection_prefix: zdb_core.model.path.Path,
+    filters: [zdb_core.codec.wire_codec.QueryFilter],
+    order_by: [zdb_core.codec.wire_codec.QueryOrderBy],
+    limit: u64,
+    subject: Option<RlsSubject>,
+) -> Vec<zdb_core.model.record.RecordEnvelope> {
+    let res_opt: Option<zdb_core.model.path.ResolvedBoundary> = try {
+        .Some(eng.boundaries.resolve(collection_prefix)?)
+    } catch {
+        zdb_core.model.path.BoundaryError.InvalidPattern |
+        zdb_core.model.path.BoundaryError.NoMatchingBoundary => .None,
+    }
+    let matches: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new()
+    match res_opt {
+        .Some(res) => {
+            if eng.partitions.get_view_str(res.partition_id) is .Some(part) {
+                collect_matching_from_partition(eng, part, collection_prefix, filters, subject, mut matches)
+            }
+        }
+        .None => {
+            for part in eng.partitions.values_view() {
+                collect_matching_from_partition(eng, part, collection_prefix, filters, subject, mut matches)
+            }
+        }
+    }
+    finalize_query_matches(move matches, order_by, limit)
+}
+
+priv fn collect_matching_from_partition(
+    engine: ReferenceEngine,
+    part: PartitionState,
+    prefix: zdb_core.model.path.Path,
+    filters: [zdb_core.codec.wire_codec.QueryFilter],
+    subject: Option<RlsSubject>,
+    mut matches: Vec<zdb_core.model.record.RecordEnvelope>,
+) {
+    for rec in part.records.values_view() {
+        if rec.deleted {
+            continue
+        }
+        if !rec.path.has_prefix(prefix) || rec.path.eql(prefix) {
+            continue
+        }
+        if !matches_all_filters(rec.payload, filters) {
+            continue
+        }
+        if subject is .Some(subj) {
+            if !engine.check_rls(rec.path, rec.partition_id, rec.payload, subj, false) {
+                continue
+            }
+        }
+        matches.push(rec.clone())
+    }
+}
+
+priv fn compare_record_with_order(
+    a: zdb_core.model.record.RecordEnvelope,
+    b: zdb_core.model.record.RecordEnvelope,
+    order_by: [zdb_core.codec.wire_codec.QueryOrderBy],
+) -> Ordering {
+    for item in order_by {
+        let va = zdb_core.model.schema.get_field_by_path(a.payload, item.field)
+        let vb = zdb_core.model.schema.get_field_by_path(b.payload, item.field)
+        let ord = zdb_core.model.value.Value.compare(va, vb)
+        if ord != .Equal {
+            if item.direction == .Asc {
+                return ord
+            } else {
+                return match ord {
+                    .Less => .Greater,
+                    .Greater => .Less,
+                    .Equal => .Equal,
+                }
+            }
+        }
+    }
+    std.bytes.cmp(a.path.bytes, b.path.bytes)
+}
+
+priv fn finalize_query_matches(
+    move matches: Vec<zdb_core.model.record.RecordEnvelope>,
+    order_by: [zdb_core.codec.wire_codec.QueryOrderBy],
+    limit: u64,
+) -> Vec<zdb_core.model.record.RecordEnvelope> {
+    if matches.len() > 1u64 {
+        matches.sort_by { (a, b) -> Ordering =>
+            compare_record_with_order(a, b, order_by)
+        }
+    }
+    if matches.len() > limit {
+        matches.truncate(limit)
+    }
+    matches
+}
+
+pub fn matches_all_filters(
+    doc: zdb_core.model.value.Value,
+    filters: [zdb_core.codec.wire_codec.QueryFilter],
+) -> bool {
+    for f in filters {
+        let v = zdb_core.model.schema.get_field_by_path(doc, f.field)
+        if f.op == .Exists {
+            match f.value {
+                .Boolean(want) => {
+                    let is_present = !(v is .Absent)
+                    if is_present != want {
+                        return false
+                    }
+                }
+                _ => return false,
+            }
+            continue
+        }
+        if v is .Absent {
+            return false
+        }
+        let ok = match f.op {
+            .Eq => zdb_core.model.value.Value.compare(v, f.value) == .Equal,
+            .Ne => zdb_core.model.value.Value.compare(v, f.value) != .Equal,
+            .Lt => zdb_core.model.value.Value.compare(v, f.value) == .Less,
+            .Le => zdb_core.model.value.Value.compare(v, f.value) != .Greater,
+            .Gt => zdb_core.model.value.Value.compare(v, f.value) == .Greater,
+            .Ge => zdb_core.model.value.Value.compare(v, f.value) != .Less,
+            .In => match f.value {
+                .Array(cands) => for cand in cands.view_of() {
+                    if zdb_core.model.value.Value.compare(v, cand) == .Equal {
+                        break true
+                    }
+                } else {
+                    false
+                },
+                _ => false,
+            },
+            .ArrayContains => match v {
+                .Array(elems) => for elem in elems.view_of() {
+                    if zdb_core.model.value.Value.compare(elem, f.value) == .Equal {
+                        break true
+                    }
+                } else {
+                    false
+                },
+                _ => false,
+            },
+            .StartsWith => match (v, f.value) {
+                (.String(vs), .String(fs)) => vs.starts_with(fs),
+                _ => false,
+            },
+            .ArrayContainsAny => match (v, f.value) {
+                (.Array(elems), .Array(cands)) => {
+                    if cands.is_empty() {
+                        false
+                    } else {
+                        let found = false
+                        for elem in elems.view_of() {
+                            for cand in cands.view_of() {
+                                if zdb_core.model.value.Value.compare(elem, cand) == .Equal {
+                                    found = true
+                                    break
+                                }
+                            }
+                            if found {
+                                break
+                            }
+                        }
+                        found
+                    }
+                }
+                _ => false,
+            },
+            .NotIn => match f.value {
+                .Array(cands) => {
+                    let matched = for cand in cands.view_of() {
+                        if zdb_core.model.value.Value.compare(v, cand) == .Equal {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    !matched
+                }
+                _ => false,
+            },
+            .Exists => false,
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+// --- Subpath & Object Mutation Helpers ---
+
+@derive(Copy)
+priv enum SubpathErr {
+    TypeMismatch,
+    NotFound,
+    NumericOverflow,
+}
+
+priv fn split_first_slash(s: str) -> (str, str) {
+    match std.bytes.find_byte_opt(s, '/') {
+        .Some(idx) => (s[0..idx].clone(), s[(idx + 1u64)..s.len()].clone()),
+        .None => (s.clone(), ""),
+    }
+}
+
+priv fn set_subpath(
+    root: zdb_core.model.value.Value,
+    subpath: str,
+    new_val: zdb_core.model.value.Value,
+) -> zdb_core.model.value.Value fails { SubpathErr } {
+    if subpath.len() == 0u64 {
+        return new_val.clone()
+    }
+    let fields = match root {
+        .Object(fs) => fs,
+        _ => fail SubpathErr.TypeMismatch,
+    }
+    let (head, tail) = split_first_slash(subpath)
+    if tail.len() == 0u64 {
+        return replace_field_in_object(fields.view_of(), head, new_val)
+    }
+    let existing_child = root.get_field(head)
+    let child_base: zdb_core.model.value.Value = match existing_child {
+        .Absent => .Object(Vec.new()),
+        .Object(_) => existing_child,
+        _ => fail SubpathErr.TypeMismatch,
+    }
+    let updated_child = set_subpath(child_base, tail, new_val)?
+    replace_field_in_object(fields.view_of(), head, updated_child)
+}
+
+priv fn patch_subpath(
+    root: zdb_core.model.value.Value,
+    subpath: str,
+    patch_fields: [zdb_core.model.value.Field],
+) -> zdb_core.model.value.Value fails { SubpathErr } {
+    if subpath.len() == 0u64 {
+        if !(root is .Object(_)) {
+            fail SubpathErr.TypeMismatch
+        }
+        let cur = root.clone()
+        for pf in patch_fields {
+            let cfs = match cur {
+                .Object(fs) => fs,
+                _ => fail SubpathErr.TypeMismatch,
+            }
+            cur = replace_field_in_object(cfs.view_of(), pf.key, pf.value)
+        }
+        return cur
+    }
+    let fields = match root {
+        .Object(fs) => fs,
+        _ => fail SubpathErr.TypeMismatch,
+    }
+    let (head, tail) = split_first_slash(subpath)
+    let child = root.get_field(head)
+    if child is .Absent {
+        fail SubpathErr.NotFound
+    }
+    if !(child is .Object(_)) {
+        fail SubpathErr.TypeMismatch
+    }
+    let updated_child = patch_subpath(child, tail, patch_fields)?
+    replace_field_in_object(fields.view_of(), head, updated_child)
+}
+
+priv fn increment_subpath(
+    root: zdb_core.model.value.Value,
+    subpath: str,
+    delta: zdb_core.model.value.Value,
+) -> zdb_core.model.value.Value fails { SubpathErr } {
+    let fields = match root {
+        .Object(fs) => fs,
+        _ => fail SubpathErr.TypeMismatch,
+    }
+    let (head, tail) = split_first_slash(subpath)
+    if tail.len() == 0u64 {
+        let cur = root.get_field(head)
+        let next_val: zdb_core.model.value.Value = match cur {
+            .Absent => match delta {
+                .Int64(d) => .Int64(d),
+                .Float64(d) => .Float64(d),
+                _ => fail SubpathErr.TypeMismatch,
+            },
+            .Int64(ci) => match delta {
+                .Int64(di) => {
+                    let sum = try {
+                        std.i64.checked_add(ci, di)?
+                    } catch {
+                        std.Overflow => fail SubpathErr.NumericOverflow
+                    }
+                    .Int64(sum)
+                }
+                .Float64(df) => .Float64(ci.to_f64() + df),
+                _ => fail SubpathErr.TypeMismatch,
+            },
+            .Float64(cf) => match delta {
+                .Int64(di) => .Float64(cf + di.to_f64()),
+                .Float64(df) => .Float64(cf + df),
+                _ => fail SubpathErr.TypeMismatch,
+            },
+            _ => fail SubpathErr.TypeMismatch,
+        }
+        return replace_field_in_object(fields.view_of(), head, next_val)
+    }
+    let existing_child = root.get_field(head)
+    let child_base: zdb_core.model.value.Value = match existing_child {
+        .Absent => .Object(Vec.new()),
+        .Object(_) => existing_child,
+        _ => fail SubpathErr.TypeMismatch,
+    }
+    let updated_child = increment_subpath(child_base, tail, delta)?
+    replace_field_in_object(fields.view_of(), head, updated_child)
+}
+
+priv fn replace_field_in_object(
+    fields: [zdb_core.model.value.Field],
+    key: str,
+    new_val: zdb_core.model.value.Value,
+) -> zdb_core.model.value.Value {
+    let out: Vec<zdb_core.model.value.Field> = Vec.with_capacity(fields.len() + 1u64)
+    let inserted = false
+    for f in fields {
+        let ord = std.bytes.cmp(f.key, key)
+        if ord == .Greater && !inserted {
+            if !(new_val is .Absent) {
+                out.push(zdb_core.model.value.Field { key: key.clone(), value: new_val.clone() })
+            }
+            inserted = true
+        }
+        if ord == .Equal {
+            inserted = true
+            if !(new_val is .Absent) {
+                out.push(zdb_core.model.value.Field { key: key.clone(), value: new_val.clone() })
+            }
+        } else {
+            out.push(zdb_core.model.value.Field { key: f.key.clone(), value: f.value.clone() })
+        }
+    }
+    if !inserted && !(new_val is .Absent) {
+        out.push(zdb_core.model.value.Field { key: key.clone(), value: new_val.clone() })
+    }
+    .Object(move out)
+}
+
+priv fn compute_changed_fields(
+    before: zdb_core.model.value.Value,
+    after: zdb_core.model.value.Value,
+) -> Vec<str> {
+    let list: Vec<str> = Vec.new()
+    let bf: Vec<zdb_core.model.value.Field> = match before {
+        .Object(fs) => fs,
+        _ => Vec.new(),
+    }
+    let af: Vec<zdb_core.model.value.Field> = match after {
+        .Object(fs) => fs,
+        _ => Vec.new(),
+    }
+    for f in bf.view_of() {
+        let av = after.get_field(f.key)
+        if (av is .Absent) || zdb_core.model.value.Value.compare(f.value, av) != .Equal {
+            list.push(f.key.clone())
+        }
+    }
+    for f in af.view_of() {
+        if before.get_field(f.key) is .Absent {
+            list.push(f.key.clone())
+        }
+    }
+    list
+}
+
+priv fn clone_change_event(ev: zdb_core.model.mutation.ChangeEvent) -> zdb_core.model.mutation.ChangeEvent {
+    let cf: Vec<str> = Vec.with_capacity(ev.changed_fields.len())
+    for f in ev.changed_fields.view_of() {
+        cf.push(f.clone())
+    }
+    zdb_core.model.mutation.ChangeEvent {
+        partition_id: ev.partition_id.clone(),
+        revision: ev.revision,
+        ordinal: ev.ordinal,
+        tx_id: ev.tx_id,
+        mutation_id: ev.mutation_id.clone(),
+        record_path: ev.record_path.clone(),
+        op: ev.op,
+        changed_fields: move cf,
+        before_indexed_fields: ev.before_indexed_fields.clone(),
+        after_or_delta: ev.after_or_delta.clone(),
+    }
+}
+
+test "ReferenceEngine nested dot-field resolution, validation parity, and invalid UTF-8 patch" {
+    let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+    let schemas = zdb_core.model.schema.SchemaRegistry.new()
+    schemas.add_index(zdb_core.model.schema.IndexDef {
+        id: 1u32,
+        name: "author_tags",
+        collection_pattern: r#"/orgs/$orgId/posts/$postId"#,
+        kind: .ArrayContains,
+        fields: [zdb_core.model.schema.IndexField { name: "author.tags" }].to_vec(),
+        max_array_index_elements: 2u64,
+    })
+
+    let engine = ReferenceEngine.new(boundaries, schemas, zdb_core.model.record.RecordConfig {})
+
+    let ok_tags: Vec<zdb_core.model.value.Value> = [
+        zdb_core.model.value.Value.String("a"),
+        zdb_core.model.value.Value.String("b"),
+    ].to_vec()
+    let bad_tags: Vec<zdb_core.model.value.Value> = [
+        zdb_core.model.value.Value.String("a"),
+        zdb_core.model.value.Value.String("b"),
+        zdb_core.model.value.Value.String("c"),
+    ].to_vec()
+    let author_ok = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "tags", value: .Array(move ok_tags) },
+    ])?
+    let post_ok = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "author", value: move author_ok },
+    ])?
+
+    let r1 = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "m1",
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+        payload: post_ok,
+    }, .None)
+    assert r1 is .Ok(_)
+
+    let author_bad = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "tags", value: .Array(move bad_tags) },
+    ])?
+    let post_bad = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "author", value: move author_bad },
+    ])?
+
+    let r2 = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "m2",
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p2")?,
+        payload: post_bad,
+    }, .None)
+    assert r2 is .Err(.ArrayIndexLimitExceeded)
+
+    let qres = engine.query_collection(
+        zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+        [zdb_core.codec.wire_codec.QueryFilter {
+            field: "author.tags",
+            op: .ArrayContains,
+            value: .String("b"),
+        }],
+        [],
+        10u64,
+        .None,
+    )
+    assert qres.len() == 1u64
+
+    // Invalid UTF-8 key (`0xFF, 0xFE`) in patch rejected cleanly:
+    // Blood `str` enforces valid UTF-8 at construction without `Unsafe`, so verify
+    // raw wire patch decode rejects `[0xFF, 0xFE]` with `InvalidUtf8` and `ReferenceEngine.mutate`
+    // rejects non-canonical/invalid patch objects with `InvalidArgument` (and non-objects with `TypeMismatch`).
+    let wire_bad_patch: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut wire_bad_patch, "c1")
+    zdb_core.codec.wire_codec.write_bytes(mut wire_bad_patch, "m3")
+    zdb_core.codec.wire_codec.write_u64_le(mut wire_bad_patch, 0u64)
+    wire_bad_patch.push(0u8)
+    wire_bad_patch.push(zdb_core.model.mutation.MutationOp.Patch.to_u8())
+    zdb_core.codec.wire_codec.write_bytes(mut wire_bad_patch, "/orgs/acme/posts/p1")
+    wire_bad_patch.push(zdb_core.model.value.ValueTag.Object.to_u8())
+    zdb_core.codec.wire_codec.write_u32_le(mut wire_bad_patch, 1u32)
+    zdb_core.codec.wire_codec.write_bytes(mut wire_bad_patch, [0xFFu8, 0xFEu8])
+    zdb_core.codec.wire_codec.encode_value(mut wire_bad_patch, .Int64(1i64))
+    zdb_core.codec.wire_codec.write_u64_le(mut wire_bad_patch, 0u64)
+    zdb_core.codec.wire_codec.write_u64_le(mut wire_bad_patch, 0u64)
+    let r_bad_utf8_wire: Result<zdb_core.model.mutation.MutationEnvelope, zdb_core.codec.wire_payloads.PayloadError> = try {
+        .Ok(zdb_core.codec.wire_payloads.decode_mutation_envelope(wire_bad_patch.view_of())?)
+    } catch {
+        e => .Err(e)
+    }
+    assert r_bad_utf8_wire is .Err(.InvalidUtf8)
+
+    let non_canon_fields: Vec<zdb_core.model.value.Field> = [
+        zdb_core.model.value.Field { key: "z", value: .Int64(1i64) },
+        zdb_core.model.value.Field { key: "a", value: .Int64(2i64) },
+    ].to_vec()
+    let r_bad_obj_patch = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "m3",
+        op: .Patch,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+        payload: .Object([
+            zdb_core.model.value.Field { key: "nested", value: .Object(move non_canon_fields) },
+        ].to_vec()),
+    }, .None)
+    assert r_bad_obj_patch is .Err(.InvalidArgument)
+
+    // Reject non-object patch payload cleanly
+    let r_bad_patch = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "m4",
+        op: .Patch,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+        payload: .Int64(1),
+    }, .None)
+    assert r_bad_patch is .Err(.TypeMismatch)
+}

@@ -1,0 +1,1340 @@
+namespace zdb_core.partition.gc
+
+@derive(Copy, Eq, Show)
+pub enum GcError {
+    LeaseNotFound,
+    InvalidConfig,
+    StorageFailure,
+    CorruptData,
+}
+
+pub const tomb_gen_prefix: str = "tomb_gen:"
+
+@derive(Copy, Eq, Show)
+pub struct GcConfig {
+    pub retention_ns: i64 = 0i64,
+    pub min_retained_revisions: u64 = 100u64,
+    pub max_deletes_per_step: u64 = 500u64,
+    pub snapshot_lease_ttl_ns: i64 = 300_000_000_000i64,
+    pub auto_sweep_dropped_indexes: bool = true,
+    pub sweep_tombstones: bool = true,
+    pub preserve_tombstone_watermarks: bool = true,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GcSweepStats {
+    pub journal_deleted: u64,
+    pub receipts_deleted: u64,
+    pub tombstones_deleted: u64,
+    pub has_more: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DroppedIndexSweepStats {
+    pub index_id: u32,
+    pub keys_deleted: u64,
+    pub def_removed: bool,
+    pub has_more: bool,
+}
+
+@derive(Eq, Show)
+pub struct GcCycleStats {
+    pub partition_id: str,
+    pub floor_applied: u64,
+    pub journal_deleted: u64,
+    pub receipts_deleted: u64,
+    pub tombstones_deleted: u64,
+    pub dropped_indexes_cleaned: u64,
+    pub dropped_index_keys_deleted: u64,
+}
+
+priv struct SnapshotLease {
+    lease_id: u64,
+    partition_id: str,
+    snapshot: zdb_core.storage.mvcc.Snapshot,
+    revision: u64,
+    expires_at_ns: i64,
+}
+
+@derive(Copy, Eq)
+priv struct RevTimeSample {
+    revision: u64,
+    ts_ns: i64,
+}
+
+priv struct GcState {
+    config: GcConfig,
+    next_lease_id: u64,
+    leases: Vec<SnapshotLease>,
+    rev_times: std.Map<str, Vec<RevTimeSample>>,
+}
+
+pub linear struct GcManager {
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    inner: std.sync.Shared<std.sync.Mutex<GcState>>,
+}
+
+pub fn GcManager.new(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    config: GcConfig,
+) -> GcManager {
+    GcManager {
+        pe: pe.share(),
+        inner: std.sync.Shared.new_mutex(GcState {
+            config: config,
+            next_lease_id: 1u64,
+            leases: Vec.new(),
+            rev_times: std.Map.new(),
+        }),
+    }
+}
+
+pub fn GcManager.share(g: GcManager) -> GcManager {
+    GcManager {
+        pe: g.pe.share(),
+        inner: std.sync.Shared.share(g.inner),
+    }
+}
+
+pub fn GcManager.close(move g: GcManager) needs { zdb_core.io.storage_io.StorageIo } {
+    let GcManager { pe, inner } = move g
+    std.sync.Shared.release_mutex_with(move inner) { move st =>
+        for lease in st.leases.view_of() {
+            pe.lsm.release_snapshot(lease.snapshot)
+        }
+    }
+    pe.close()
+}
+
+pub fn GcManager.get_config(g: GcManager) -> GcConfig {
+    std.sync.Shared.with_mutex(g.inner) { st =>
+        st.config
+    }
+}
+
+pub fn GcManager.set_config(g: GcManager, config: GcConfig) {
+    std.sync.Shared.with_mutex(g.inner) { mut st =>
+        st.config = config
+    }
+}
+
+pub fn GcManager.open_leased_snapshot(
+    g: GcManager,
+    partition_id: str,
+    ttl_ns_opt: Option<i64>,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    let now_ns = zdb_core.io.clock.Clock.now_ns()
+    let snap = g.pe.lsm.open_snapshot()
+    let rev = try {
+        zdb_core.partition.partition_engine.PartitionEngine.current_revision(
+            g.pe,
+            partition_id,
+            .Some(snap.seq),
+        )?
+    } catch {
+        _ => {
+            g.pe.lsm.release_snapshot(snap)
+            fail GcError.StorageFailure
+        }
+    }
+    std.sync.Shared.with_mutex(g.inner) { mut st =>
+        let ttl = match ttl_ns_opt {
+            .Some(t) => t,
+            .None => st.config.snapshot_lease_ttl_ns,
+        }
+        let exp = now_ns + (if ttl > 0i64 { ttl } else { 0i64 })
+        let lid = st.next_lease_id
+        st.next_lease_id = st.next_lease_id + 1u64
+        st.leases.push(SnapshotLease {
+            lease_id: lid,
+            partition_id: partition_id.clone(),
+            snapshot: snap,
+            revision: rev,
+            expires_at_ns: exp,
+        })
+        lid
+    }
+}
+
+pub fn GcManager.release_leased_snapshot(g: GcManager, lease_id: u64) -> bool {
+    let opt_snap: Option<zdb_core.storage.mvcc.Snapshot> = std.sync.Shared.with_mutex(g.inner) { mut st =>
+        let i: u64 = 0u64
+        while i < st.leases.len() {
+            if st.leases[i].lease_id == lease_id {
+                let snap = st.leases[i].snapshot
+                let k = i
+                while k + 1u64 < st.leases.len() {
+                    let next_l = SnapshotLease {
+                        lease_id: st.leases[k + 1u64].lease_id,
+                        partition_id: st.leases[k + 1u64].partition_id.clone(),
+                        snapshot: st.leases[k + 1u64].snapshot,
+                        revision: st.leases[k + 1u64].revision,
+                        expires_at_ns: st.leases[k + 1u64].expires_at_ns,
+                    }
+                    st.leases[k] = move next_l
+                    k = k + 1u64
+                }
+                st.leases.truncate(st.leases.len() - 1u64)
+                return .Some(snap)
+            }
+            i = i + 1u64
+        }
+        .None
+    }
+    match opt_snap {
+        .Some(snap) => {
+            g.pe.lsm.release_snapshot(snap)
+            true
+        }
+        .None => false,
+    }
+}
+
+pub fn GcManager.sweep_expired_snapshots(
+    g: GcManager,
+) -> u64 needs { zdb_core.io.clock.Clock } {
+    let now_ns = zdb_core.io.clock.Clock.now_ns()
+    let expired_snaps: Vec<zdb_core.storage.mvcc.Snapshot> = Vec.new()
+    std.sync.Shared.with_mutex(g.inner) { mut st =>
+        let i: u64 = 0u64
+        while i < st.leases.len() {
+            if st.leases[i].expires_at_ns <= now_ns {
+                expired_snaps.push(st.leases[i].snapshot)
+                let k = i
+                while k + 1u64 < st.leases.len() {
+                    let next_l = SnapshotLease {
+                        lease_id: st.leases[k + 1u64].lease_id,
+                        partition_id: st.leases[k + 1u64].partition_id.clone(),
+                        snapshot: st.leases[k + 1u64].snapshot,
+                        revision: st.leases[k + 1u64].revision,
+                        expires_at_ns: st.leases[k + 1u64].expires_at_ns,
+                    }
+                    st.leases[k] = move next_l
+                    k = k + 1u64
+                }
+                st.leases.truncate(st.leases.len() - 1u64)
+            } else {
+                i = i + 1u64
+            }
+        }
+    }
+    let n = expired_snaps.len()
+    for s in move expired_snaps {
+        g.pe.lsm.release_snapshot(s)
+    }
+    n
+}
+
+pub fn GcManager.active_lease_count(g: GcManager) -> u64 {
+    std.sync.Shared.with_mutex(g.inner) { mut st =>
+        st.leases.len()
+    }
+}
+
+pub fn GcManager.record_revision_timestamp(
+    g: GcManager,
+    partition_id: str,
+    revision: u64,
+    ts_ns: i64,
+) {
+    std.sync.Shared.with_mutex(g.inner) { mut st =>
+        let list = match st.rev_times.remove(partition_id) {
+            .Some(v) => v,
+            .None => Vec.new(),
+        }
+        if list.len() >= 1024u64 {
+            let k: u64 = 0u64
+            while k + 1u64 < list.len() {
+                list[k] = list[k + 1u64]
+                k = k + 1u64
+            }
+            list.truncate(list.len() - 1u64)
+        }
+        list.push(RevTimeSample { revision: revision, ts_ns: ts_ns })
+        st.rev_times.insert(partition_id.clone(), move list)
+    }
+}
+
+priv fn tomb_gen_meta_key(partition_id: str, path: zdb_core.model.path.Path) -> Vec<u8> {
+    let meta_name = "$tomb_gen_prefix${path.bytes}"
+    zdb_core.codec.storage_codec.encode_meta_key(partition_id, meta_name)
+}
+
+pub fn GcManager.read_tombstone_max_generation(
+    g: GcManager,
+    partition_id: str,
+    path: zdb_core.model.path.Path,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { GcError } {
+    let key = tomb_gen_meta_key(partition_id, path)
+    let opt = try {
+        g.pe.lsm.get(key.view_of(), .None)?
+    } catch {
+        _ => fail GcError.StorageFailure
+    }
+    match opt {
+        .None => 0u64,
+        .Some(raw) => {
+            if raw.len() < 8u64 {
+                return 0u64
+            }
+            let off: u64 = 0u64
+            try {
+                zdb_core.codec.storage_codec.read_u64_be(raw.view_of(), mut off)?
+            } catch {
+                _ => fail GcError.CorruptData
+            }
+        }
+    }
+}
+
+priv fn encode_meta_prefix_bound(partition_id: str, meta_prefix: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8())
+    zdb_core.codec.storage_codec.encode_bytes(mut out, partition_id)
+    zdb_core.codec.storage_codec.encode_bytes_no_term(mut out, meta_prefix)
+    out
+}
+
+priv fn decode_rev_ts_key_revision(key: [u8]) -> Option<u64> {
+    if key.len == 0u64 || key[0u64] != zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8() {
+        return .None
+    }
+    let off: u64 = 1u64
+    let _pid = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
+    }
+    let meta = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
+    }
+    let pfx = zdb_core.partition.partition_engine.rev_ts_meta_prefix
+    let pfx_len = pfx.len()
+    if meta.len() != pfx_len + 8u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < pfx_len {
+        if meta[i] != pfx.byte(i) {
+            return .None
+        }
+        i = i + 1u64
+    }
+    let r_off = pfx_len
+    try {
+        .Some(zdb_core.codec.storage_codec.read_u64_be(meta.view_of(), mut r_off)?)
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => .None
+    }
+}
+
+pub fn GcManager.compute_time_based_floor(
+    g: GcManager,
+    partition_id: str,
+    now_ns: i64,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { GcError } {
+    let cur_rev = try {
+        zdb_core.partition.partition_engine.PartitionEngine.current_revision(
+            g.pe,
+            partition_id,
+            .None,
+        )?
+    } catch {
+        _ => fail GcError.StorageFailure
+    }
+    let retention_ns = std.sync.Shared.with_mutex(g.inner) { st =>
+        st.config.retention_ns
+    }
+    if retention_ns <= 0i64 {
+        return cur_rev
+    }
+    if cur_rev == 0u64 {
+        return 0u64
+    }
+    let cutoff = now_ns - retention_ns
+
+    // Authoritative persisted rev_ts: lookup in KeyFamily.Meta (0x05)
+    let start_key = zdb_core.partition.partition_engine.encode_rev_ts_meta_key(partition_id, 0u64)
+    let end_key = encode_meta_prefix_bound(partition_id, zdb_core.partition.partition_engine.rev_ts_meta_end)
+    let iter = try {
+        g.pe.lsm.iterator(start_key.view_of(), end_key.view_of(), .None)?
+    } catch {
+        _ => fail GcError.StorageFailure
+    }
+    let max_eligible: u64 = 0u64
+    let found_persisted = false
+    while true {
+        let opt = try {
+            iter.next()?
+        } catch {
+            _ => {
+                iter.close()
+                fail GcError.StorageFailure
+            }
+        }
+        match move opt {
+            .None => break,
+            .Some(entry) => {
+                found_persisted = true
+                if entry.value.len() < 8u64 {
+                    continue
+                }
+                let rev = match decode_rev_ts_key_revision(entry.key.view_of()) {
+                    .Some(r) => r,
+                    .None => continue,
+                }
+                let v_off: u64 = 0u64
+                let ts_u = try {
+                    zdb_core.codec.storage_codec.read_u64_be(entry.value.view_of(), mut v_off)?
+                } catch {
+                    zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+                    zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+                    zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+                    zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+                    zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+                    zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => continue
+                }
+                let ts_ns = std.u64.cast_signed(ts_u)
+                if ts_ns <= cutoff {
+                    if rev > max_eligible {
+                        max_eligible = rev
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    iter.close()
+    if found_persisted {
+        return if max_eligible < cur_rev { max_eligible } else { cur_rev }
+    }
+
+    // Fallback to in-memory rev_times samples if no persisted rev_ts: entries exist
+    std.sync.Shared.with_mutex(g.inner) { mut st =>
+        match st.rev_times.get_view_str(partition_id) {
+            .None => cur_rev,
+            .Some(samples) => {
+                if samples.len() == 0u64 {
+                    return cur_rev
+                }
+                let best: u64 = 0u64
+                for s in samples.view_of() {
+                    if s.ts_ns <= cutoff && s.revision > best {
+                        best = s.revision
+                    }
+                }
+                if best < cur_rev { best } else { cur_rev }
+            }
+        }
+    }
+}
+
+pub fn GcManager.compute_safe_target_floor(
+    g: GcManager,
+    partition_id: str,
+    replicated_floor_opt: Option<u64>,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    let now_ns = zdb_core.io.clock.Clock.now_ns()
+    let cur_rev = try {
+        zdb_core.partition.partition_engine.PartitionEngine.current_revision(
+            g.pe,
+            partition_id,
+            .None,
+        )?
+    } catch {
+        _ => fail GcError.StorageFailure
+    }
+    let cur_floor = try {
+        zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(
+            g.pe.lsm,
+            partition_id,
+            .None,
+        )?
+    } catch {
+        _ => fail GcError.StorageFailure
+    }
+
+    let time_floor = GcManager.compute_time_based_floor(g, partition_id, now_ns)?
+
+    let target = std.sync.Shared.with_mutex(g.inner) { mut st =>
+        let rev_bound = if cur_rev > st.config.min_retained_revisions {
+            cur_rev - st.config.min_retained_revisions
+        } else {
+            0u64
+        }
+        let t = if time_floor < rev_bound { time_floor } else { rev_bound }
+        for lease in st.leases.view_of() {
+            if lease.partition_id == partition_id && lease.revision < t {
+                t = lease.revision
+            }
+        }
+        if replicated_floor_opt is .Some(rf) {
+            if rf < t {
+                t = rf
+            }
+        }
+        if t < cur_floor { cur_floor } else { t }
+    }
+    target
+}
+
+priv fn decode_journal_rev_and_ord(key: [u8], partition_id: str) -> Option<(u64, u32)> {
+    if key.len == 0u64 || key[0u64] != zdb_core.codec.storage_codec.KeyFamily.ChangeJournal.to_u8() {
+        return .None
+    }
+    let off: u64 = 1u64
+    let pid = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
+    }
+    if std.bytes.cmp(pid.view_of(), partition_id) != .Equal {
+        return .None
+    }
+    if off + 12u64 != key.len {
+        return .None
+    }
+    let rev = try {
+        zdb_core.codec.storage_codec.read_u64_be(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
+    }
+    let ord = try {
+        zdb_core.codec.storage_codec.read_u32_be(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
+    }
+    .Some((rev, ord))
+}
+
+priv fn decode_record_path(key: [u8], partition_id: str) -> Option<zdb_core.model.path.Path> {
+    if key.len == 0u64 || key[0u64] != zdb_core.codec.storage_codec.KeyFamily.Record.to_u8() {
+        return .None
+    }
+    let off: u64 = 1u64
+    let pid = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
+    }
+    if std.bytes.cmp(pid.view_of(), partition_id) != .Equal {
+        return .None
+    }
+    let raw = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
+    }
+    let p = try {
+        zdb_core.model.path.Path.parse_bytes(raw.view_of())?
+    } catch {
+        zdb_core.model.path.PathError.InvalidPath => return .None
+    }
+    .Some(move p)
+}
+
+priv fn sweep_step_internal(
+    g: GcManager,
+    partition_id: str,
+    target_floor: u64,
+    max_deletes_in: u64,
+    skip_receipts: bool,
+    persist_floor: bool,
+) -> GcSweepStats needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    let (cfg_max, sweep_tombs, preserve_wm) = std.sync.Shared.with_mutex(g.inner) { mut st =>
+        (st.config.max_deletes_per_step, st.config.sweep_tombstones, st.config.preserve_tombstone_watermarks)
+    }
+    let budget = if max_deletes_in == 0u64 { cfg_max } else { max_deletes_in }
+    let remaining = budget
+
+    let batch = zdb_core.storage.wal.WriteBatch.new()
+    let j_del: u64 = 0u64
+    let r_del: u64 = 0u64
+    let t_del: u64 = 0u64
+    let has_more = false
+
+    // 1. Sweep ChangeJournal entries <= target_floor (rev <= target_floor)
+    if target_floor > 0u64 && remaining > 0u64 {
+        let j_start = zdb_core.codec.storage_codec.encode_change_journal_key(partition_id, 0u64, 0u32)
+        let j_end = if target_floor == std.u64.MAX {
+            let ebuf: Vec<u8> = Vec.new()
+            ebuf.push(zdb_core.codec.storage_codec.KeyFamily.ChangeJournal.to_u8())
+            zdb_core.codec.storage_codec.encode_bytes(mut ebuf, partition_id)
+            ebuf.push(0xFFu8)
+            ebuf
+        } else {
+            zdb_core.codec.storage_codec.encode_change_journal_key(partition_id, target_floor + 1u64, 0u32)
+        }
+        let iter = try {
+            g.pe.lsm.iterator(j_start.view_of(), j_end.view_of(), .None)?
+        } catch {
+            _ => fail GcError.StorageFailure
+        }
+        while true {
+            let opt = try {
+                iter.next()?
+            } catch {
+                _ => {
+                    iter.close()
+                    fail GcError.StorageFailure
+                }
+            }
+            match move opt {
+                .None => break,
+                .Some(entry) => {
+                    if decode_journal_rev_and_ord(entry.key.view_of(), partition_id) is .Some((rev, ord)) {
+                        if rev > target_floor {
+                            break
+                        }
+                        if ord == 0u32 {
+                            let ts_key = zdb_core.partition.partition_engine.encode_rev_ts_meta_key(partition_id, rev)
+                            batch.delete(ts_key.view_of())
+                        }
+                    }
+                    if j_del >= remaining {
+                        has_more = true
+                        break
+                    }
+                    batch.delete(entry.key.view_of())
+                    j_del = j_del + 1u64
+                }
+            }
+        }
+        iter.close()
+        remaining = if remaining > j_del { remaining - j_del } else { 0u64 }
+    }
+
+    // 2. Sweep Receipts <= target_floor (rev <= target_floor) unless Raft replica skip_receipts is set
+    if !skip_receipts {
+        if target_floor > 0u64 && remaining > 0u64 {
+            let rcpt_stats = try {
+                zdb_core.partition.receipts.Receipts.stage_sweep_up_to_floor_bounded(
+                    g.pe.lsm,
+                    mut batch,
+                    partition_id,
+                    target_floor,
+                    remaining,
+                    .None,
+                )?
+            } catch {
+                _ => fail GcError.StorageFailure
+            }
+            r_del = rcpt_stats.deleted
+            if rcpt_stats.has_more {
+                has_more = true
+            }
+            remaining = if remaining > r_del { remaining - r_del } else { 0u64 }
+        } else if target_floor > 0u64 && remaining == 0u64 {
+            has_more = true
+        }
+    }
+
+    // 3. Sweep tombstoned primary records below target_floor (deleted && revision < target_floor)
+    if sweep_tombs && target_floor > 0u64 && remaining > 0u64 {
+        let rec_range = zdb_core.codec.storage_codec.encode_record_prefix_range(
+            partition_id,
+            zdb_core.model.path.Path.root(),
+        )
+        let r_iter = try {
+            g.pe.lsm.iterator(rec_range.start.view_of(), rec_range.end.view_of(), .None)?
+        } catch {
+            _ => fail GcError.StorageFailure
+        }
+        while true {
+            let opt = try {
+                r_iter.next()?
+            } catch {
+                _ => {
+                    r_iter.close()
+                    fail GcError.StorageFailure
+                }
+            }
+            match move opt {
+                .None => break,
+                .Some(entry) => {
+                    let p = match decode_record_path(entry.key.view_of(), partition_id) {
+                        .Some(path) => path,
+                        .None => continue,
+                    }
+                    let env = try {
+                        zdb_core.codec.storage_codec.decode_record_value_trusted(
+                            partition_id,
+                            p,
+                            entry.value.view_of(),
+                        )?
+                    } catch {
+                        _ => {
+                            r_iter.close()
+                            fail GcError.CorruptData
+                        }
+                    }
+                    if env.deleted && env.revision < target_floor {
+                        if t_del >= remaining {
+                            has_more = true
+                            break
+                        }
+                        if preserve_wm {
+                            let prev_wm = try {
+                                GcManager.read_tombstone_max_generation(g, partition_id, p)?
+                            } catch {
+                                e => {
+                                    r_iter.close()
+                                    fail e
+                                }
+                            }
+                            let max_gen = if prev_wm > env.generation { prev_wm } else { env.generation }
+                            let wm_key = tomb_gen_meta_key(partition_id, p)
+                            let wm_val: Vec<u8> = Vec.with_capacity(8u64)
+                            zdb_core.codec.storage_codec.encode_u64_be(mut wm_val, max_gen)
+                            batch.put(wm_key.view_of(), wm_val.view_of())
+                        }
+                        batch.delete(entry.key.view_of())
+                        t_del = t_del + 1u64
+                    }
+                }
+            }
+        }
+        r_iter.close()
+    }
+
+    // Advance GC floor atomically only when requested (`persist_floor = true`) and all entries are swept
+    if persist_floor {
+        let cur_floor = try {
+            zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(
+                g.pe.lsm,
+                partition_id,
+                .None,
+            )?
+        } catch {
+            _ => fail GcError.StorageFailure
+        }
+        if !has_more && target_floor > cur_floor {
+            zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(
+                mut batch,
+                partition_id,
+                target_floor,
+            )
+        }
+    }
+
+    if batch.entries.len() > 0u64 {
+        try {
+            let _ = g.pe.lsm.apply_write_batch(batch, true)?
+        } catch {
+            _ => fail GcError.StorageFailure
+        }
+    }
+
+    GcSweepStats {
+        journal_deleted: j_del,
+        receipts_deleted: r_del,
+        tombstones_deleted: t_del,
+        has_more: has_more,
+    }
+}
+
+pub fn GcManager.sweep_step(
+    g: GcManager,
+    partition_id: str,
+    target_floor: u64,
+    max_deletes_in: u64,
+) -> GcSweepStats needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    sweep_step_internal(g, partition_id, target_floor, max_deletes_in, false, true)?
+}
+
+priv fn sweep_all_internal(
+    g: GcManager,
+    partition_id: str,
+    target_floor: u64,
+    skip_receipts: bool,
+    persist_floor: bool,
+) -> GcSweepStats needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    let total_j: u64 = 0u64
+    let total_r: u64 = 0u64
+    let total_t: u64 = 0u64
+    let rounds: u64 = 0u64
+    while rounds < 10000u64 {
+        let step = sweep_step_internal(g, partition_id, target_floor, 0u64, skip_receipts, persist_floor)?
+        total_j = total_j + step.journal_deleted
+        total_r = total_r + step.receipts_deleted
+        total_t = total_t + step.tombstones_deleted
+        if !step.has_more {
+            break
+        }
+        rounds = rounds + 1u64
+    }
+    GcSweepStats {
+        journal_deleted: total_j,
+        receipts_deleted: total_r,
+        tombstones_deleted: total_t,
+        has_more: false,
+    }
+}
+
+pub fn GcManager.sweep_all(
+    g: GcManager,
+    partition_id: str,
+    target_floor: u64,
+) -> GcSweepStats needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    sweep_all_internal(g, partition_id, target_floor, false, true)?
+}
+
+priv fn extract_index_id_from_key(key: [u8]) -> Option<u32> {
+    if key.len == 0u64 || key[0u64] != zdb_core.codec.storage_codec.KeyFamily.Index.to_u8() {
+        return .None
+    }
+    let off: u64 = 1u64
+    let _pid = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
+    }
+    try {
+        .Some(zdb_core.codec.storage_codec.read_u32_be(key, mut off)?)
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => .None
+    }
+}
+
+pub fn GcManager.collect_dropped_indexes(
+    g: GcManager,
+    partition_id: str,
+    max_deletes_in: u64,
+) -> Vec<DroppedIndexSweepStats> needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    let cfg_max = std.sync.Shared.with_mutex(g.inner) { mut st =>
+        st.config.max_deletes_per_step
+    }
+    let budget = if max_deletes_in == 0u64 { cfg_max } else { max_deletes_in }
+    let defs = zdb_core.partition.index_manager.IndexManager.list_indexes(g.pe.index_mgr)
+    let out: Vec<DroppedIndexSweepStats> = Vec.new()
+
+    let idx_start: [u8] = [zdb_core.codec.storage_codec.KeyFamily.Index.to_u8()]
+    let idx_end: [u8] = [zdb_core.codec.storage_codec.KeyFamily.Index.to_u8() + 1u8]
+
+    for def in defs.view_of() {
+        if def.state != .Dropping {
+            continue
+        }
+        let iter = try {
+            g.pe.lsm.iterator(idx_start, idx_end, .None)?
+        } catch {
+            _ => fail GcError.StorageFailure
+        }
+
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        let del: u64 = 0u64
+        let more = false
+
+        while true {
+            let opt = try {
+                iter.next()?
+            } catch {
+                _ => {
+                    iter.close()
+                    fail GcError.StorageFailure
+                }
+            }
+            match move opt {
+                .None => break,
+                .Some(entry) => {
+                    match extract_index_id_from_key(entry.key.view_of()) {
+                        .Some(kid) => {
+                            if kid != def.id {
+                                continue
+                            }
+                        }
+                        .None => continue,
+                    }
+                    if budget > 0u64 && del >= budget {
+                        more = true
+                        break
+                    }
+                    batch.delete(entry.key.view_of())
+                    del = del + 1u64
+                }
+            }
+        }
+        iter.close()
+
+        // Only remove shared metadata once ALL partitions' 0x02 entries for `def.id` are swept
+        let def_removed = !more
+        if def_removed {
+            zdb_core.partition.index_manager.IndexManager.stage_delete_index_def(
+                mut batch,
+                zdb_core.partition.security_catalog.catalog_partition_id,
+                def.id,
+            )
+            if partition_id != zdb_core.partition.security_catalog.catalog_partition_id {
+                zdb_core.partition.index_manager.IndexManager.stage_delete_index_def(
+                    mut batch,
+                    partition_id,
+                    def.id,
+                )
+            }
+        }
+        if batch.entries.len() > 0u64 {
+            try {
+                let _ = g.pe.lsm.apply_write_batch(batch, true)?
+            } catch {
+                _ => fail GcError.StorageFailure
+            }
+        }
+        if def_removed {
+            let _ = zdb_core.partition.index_manager.IndexManager.remove_index(g.pe.index_mgr, def.id)
+            if def.kind == .Fulltext {
+                zdb_core.partition.partition_engine.PartitionEngine.on_drop_fulltext_index(g.pe, def.id)
+            } else if def.kind == .Vector {
+                zdb_core.partition.partition_engine.PartitionEngine.on_drop_vector_index(g.pe, def.id)
+            }
+        }
+
+        out.push(DroppedIndexSweepStats {
+            index_id: def.id,
+            keys_deleted: del,
+            def_removed: def_removed,
+            has_more: more,
+        })
+    }
+    out
+}
+
+priv fn run_cycle_internal(
+    g: GcManager,
+    partition_id: str,
+    replicated_floor_opt: Option<u64>,
+    skip_receipts: bool,
+    persist_floor: bool,
+) -> GcCycleStats needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    let _ = GcManager.sweep_expired_snapshots(g)
+    let floor = GcManager.compute_safe_target_floor(g, partition_id, replicated_floor_opt)?
+    let sweep = sweep_all_internal(g, partition_id, floor, skip_receipts, persist_floor)?
+
+    let auto_drop = std.sync.Shared.with_mutex(g.inner) { mut st =>
+        st.config.auto_sweep_dropped_indexes
+    }
+    let dropped_cleaned: u64 = 0u64
+    let dropped_keys: u64 = 0u64
+    if auto_drop {
+        let drop_stats = GcManager.collect_dropped_indexes(g, partition_id, 0u64)?
+        for ds in drop_stats.view_of() {
+            dropped_keys = dropped_keys + ds.keys_deleted
+            if ds.def_removed {
+                dropped_cleaned = dropped_cleaned + 1u64
+            }
+        }
+    }
+
+    GcCycleStats {
+        partition_id: partition_id.clone(),
+        floor_applied: floor,
+        journal_deleted: sweep.journal_deleted,
+        receipts_deleted: sweep.receipts_deleted,
+        tombstones_deleted: sweep.tombstones_deleted,
+        dropped_indexes_cleaned: dropped_cleaned,
+        dropped_index_keys_deleted: dropped_keys,
+    }
+}
+
+pub fn GcManager.sweep_up_to_replicated_floor(
+    g: GcManager,
+    partition_id: str,
+    replicated_floor: u64,
+) -> GcCycleStats needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    run_cycle_internal(g, partition_id, .Some(replicated_floor), true, false)?
+}
+
+pub fn GcManager.run_cycle(
+    g: GcManager,
+    partition_id: str,
+    replicated_floor_opt: Option<u64>,
+) -> GcCycleStats needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    run_cycle_internal(g, partition_id, replicated_floor_opt, false, true)?
+}
+
+pub fn GcManager.run_cycle_all_partitions(
+    g: GcManager,
+    replicated_floor_opt: Option<u64>,
+) -> Vec<GcCycleStats> needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    let pids = try {
+        zdb_core.partition.partition_engine.PartitionEngine.discover_partitions(g.pe, .None)?
+    } catch {
+        _ => fail GcError.StorageFailure
+    }
+    let out: Vec<GcCycleStats> = Vec.with_capacity(pids.len())
+    for pid in move pids {
+        if pid == zdb_core.partition.security_catalog.catalog_partition_id {
+            continue
+        }
+        out.push(GcManager.run_cycle(g, pid, replicated_floor_opt)?)
+    }
+    out
+}
+
+// --- Unit Tests ---
+
+test "partition_gc_journal_receipt_and_tombstone_sweep" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1001u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("gc_1", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let gc = GcManager.new(pe, GcConfig {
+            retention_ns: 0i64,
+            min_retained_revisions: 1u64,
+            max_deletes_per_step: 10u64,
+        })
+        defer gc.close()
+
+        let p1 = zdb_core.model.path.Path.parse("/items/i1")?
+        let p2 = zdb_core.model.path.Path.parse("/items/i2")?
+        let v = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "x", value: .Int64(1) },
+        ])?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set, path: p1.clone(), payload: v.clone(),
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m2", op: .Delete, path: p1.clone(),
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m3", op: .Set, path: p2, payload: v.clone(),
+        }, .None)?
+
+        assert GcManager.read_tombstone_max_generation(gc, "items", p1)? == 0u64
+
+        // Safe floor = current_rev (3) - min_retained (1) = 2
+        let stats = GcManager.run_cycle(gc, "items", .None)?
+        assert stats.floor_applied == 2u64
+        assert stats.journal_deleted >= 1u64
+        assert stats.receipts_deleted >= 1u64
+
+        // Tombstone at p1 had revision 2 (NOT < 2), so sweep_all(3) deletes it and preserves tomb_gen watermark = 1
+        let s3 = GcManager.sweep_all(gc, "items", 3u64)?
+        assert s3.tombstones_deleted == 1u64
+        assert GcManager.read_tombstone_max_generation(gc, "items", p1)? == 1u64
+
+        // Stale offline patches against swept tombstone fail ReceiptExpired / RecordDeleted cleanly
+        let patch_v = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "x", value: .Int64(99) },
+        ])?
+        let r_exp: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+                client_id: "off", mutation_id: "off-1", base_revision: 1u64, record_generation: .Some(1u64),
+                op: .Patch, path: p1.clone(), payload: patch_v.clone(),
+            }, .None)?)
+        } catch { e => .Err(e) }
+        assert r_exp is .Err(.ReceiptExpired)
+
+        let r_gen: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+                client_id: "off", mutation_id: "off-2", base_revision: 0u64, record_generation: .Some(1u64),
+                op: .Patch, path: p1.clone(), payload: patch_v.clone(),
+            }, .None)?)
+        } catch { e => .Err(e) }
+        assert r_gen is .Err(.RecordDeleted)
+
+        let r_blind: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+                client_id: "off", mutation_id: "off-3", base_revision: 0u64,
+                op: .Patch, path: p1.clone(), payload: patch_v,
+            }, .None)?)
+        } catch { e => .Err(e) }
+        assert r_blind is .Err(.RecordDeleted)
+
+        // Recreating p1 advances generation past watermark (1 -> 2) and clears tomb_gen watermark
+        let r_re = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m4", op: .Set, path: p1.clone(), payload: v.clone(),
+        }, .None)?
+        assert r_re.generation == 2u64
+        assert GcManager.read_tombstone_max_generation(gc, "items", p1)? == 0u64
+    }
+}
+
+test "partition_gc_snapshot_lease_pins_floor_and_expires" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1002u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("gc_2", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let gc = GcManager.new(pe, GcConfig {
+            retention_ns: 0i64,
+            min_retained_revisions: 1u64,
+            snapshot_lease_ttl_ns: 500i64,
+        })
+        defer gc.close()
+
+        let p = zdb_core.model.path.Path.parse("/docs/d1")?
+        let v = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "k", value: .Int64(1) },
+        ])?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set, path: p.clone(), payload: v.clone(),
+        }, .None)?
+
+        // Open lease at rev=1
+        let lid = GcManager.open_leased_snapshot(gc, "docs", .Some(500i64))?
+        assert lid > 0u64
+        assert GcManager.active_lease_count(gc) == 1u64
+
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m2", op: .Set, path: p.clone(), payload: v.clone(),
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m3", op: .Set, path: p, payload: v,
+        }, .None)?
+
+        // Floor pinned at lease revision = 1 despite cur_rev=3
+        assert GcManager.compute_safe_target_floor(gc, "docs", .None)? == 1u64
+
+        // Advance clock past TTL -> sweep_expired_snapshots unpins floor!
+        clk.advance_ns(1000i64)
+        assert GcManager.sweep_expired_snapshots(gc) == 1u64
+        assert GcManager.active_lease_count(gc) == 0u64
+        assert GcManager.compute_safe_target_floor(gc, "docs", .None)? == 2u64
+    }
+}
+
+test "partition_gc_dropped_index_collection" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1003u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("gc_3", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let fs: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+        fs.push(zdb_core.model.schema.IndexField { name: "age", direction: .Asc })
+        let def = zdb_core.model.schema.IndexDef {
+            id: 7u32,
+            name: "users_age",
+            collection_pattern: "/users",
+            kind: .Scalar,
+            fields: move fs,
+        }
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, def)?
+        zdb_core.partition.index_manager.IndexManager.persist_index_def(lsm, "users", def)?
+
+        let i: u64 = 0u64
+        while i < 3u64 {
+            let p = zdb_core.model.path.Path.parse("/users/u$i")?
+            let v = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "age", value: .Int64(25) },
+            ])?
+            let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "u$i", op: .Set, path: p, payload: v,
+            }, .None)?
+            i = i + 1u64
+        }
+
+        // Mark index Dropping, then run GC
+        assert zdb_core.partition.index_manager.IndexManager.set_index_state(pe.index_mgr, 7u32, .Dropping)
+        let gc = GcManager.new(pe, GcConfig { retention_ns: 0i64, min_retained_revisions: 1u64 })
+        defer gc.close()
+
+        let cycle = GcManager.run_cycle(gc, "users", .None)?
+        assert cycle.dropped_indexes_cleaned == 1u64
+        assert cycle.dropped_index_keys_deleted == 3u64
+        assert zdb_core.partition.index_manager.IndexManager.get_index(pe.index_mgr, 7u32) is .None
+    }
+}
+
+test "partition_gc_replicated_floor_and_all_partitions" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1004u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("gc_4", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let gc = GcManager.new(pe, GcConfig { retention_ns: 0i64, min_retained_revisions: 0u64 })
+        defer gc.close()
+
+        let p = zdb_core.model.path.Path.parse("/alpha/a1")?
+        let v = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "k", value: .Int64(1) },
+        ])?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set, path: p.clone(), payload: v.clone(),
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m2", op: .Set, path: p, payload: v,
+        }, .None)?
+
+        // Replicated floor caps GC floor at 1 even with min_retained_revisions = 0
+        let res = GcManager.sweep_up_to_replicated_floor(gc, "alpha", 1u64)?
+        assert res.floor_applied == 1u64
+
+        let all_res = GcManager.run_cycle_all_partitions(gc, .Some(2u64))?
+        assert all_res.len() == 1u64
+        assert all_res[0].floor_applied == 2u64
+    }
+}
+
+test "partition_gc_replicated_floor_preserves_receipts_and_time_retention" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1005u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("gc_5", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let gc = GcManager.new(pe, GcConfig { retention_ns: 500i64, min_retained_revisions: 0u64 })
+        defer gc.close()
+
+        let p = zdb_core.model.path.Path.parse("/alpha/a1")?
+        let v = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "k", value: .Int64(1) },
+        ])?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set, path: p.clone(), payload: v.clone(),
+        }, .None)?
+        clk.advance_ns(1000i64)
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m2", op: .Set, path: p, payload: v,
+        }, .None)?
+
+        // Persisted rev_ts: makes rev 1 eligible for time-based GC at now=2000 (retention=500 -> cutoff=1500), rev 2 kept
+        let time_floor = GcManager.compute_time_based_floor(gc, "alpha", 2000i64)?
+        assert time_floor == 1u64
+
+        // Replicated floor sweep must NEVER sweep 0x04 receipts locally and must NOT advance local gc_floor_revision
+        let rep = GcManager.sweep_up_to_replicated_floor(gc, "alpha", 1u64)?
+        assert rep.floor_applied == 1u64
+        assert rep.receipts_deleted == 0u64
+        assert zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(lsm, "alpha", .None)? == 0u64
+        let sc = zdb_core.partition.receipts.Receipts.scoped_client_id_for_auth("c1", .None)
+        assert zdb_core.partition.receipts.Receipts.lookup(lsm, "alpha", sc, "m1", .None)? is .Some(_)
+    }
+}

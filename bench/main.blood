@@ -1,0 +1,410 @@
+namespace zdb_bench
+
+struct CliOptions {
+    bench_cfg: zdb_bench.workloads.BenchConfig,
+    e2e_cfg: zdb_bench.e2e_server_bench.E2eConfig,
+    run_embedded: bool,
+    run_e2e: bool,
+    json_output: bool,
+    show_help: bool,
+    error_msg: Option<str>,
+}
+
+fn parse_u64_arg(s: str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch < 48u8 || ch > 57u8 {
+            return .None
+        }
+        val = val * 10u64 + (ch - 48u8).to_u64()
+        i = i + 1u64
+    }
+    .Some(val)
+}
+
+fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) {
+        return .None
+    }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+fn parse_duration_arg(raw: str) -> Option<u64> {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let last = raw.byte(raw.len() - 1u64)
+    if last == 115u8 || last == 83u8 { // s / S
+        return parse_u64_arg(raw[0u64..(raw.len() - 1u64)])
+    } else if last == 109u8 || last == 77u8 { // m / M
+        if parse_u64_arg(raw[0u64..(raw.len() - 1u64)]) is .Some(m) {
+            return .Some(m * 60u64)
+        }
+        return .None
+    } else if last == 104u8 || last == 72u8 { // h / H
+        if parse_u64_arg(raw[0u64..(raw.len() - 1u64)]) is .Some(h) {
+            return .Some(h * 3600u64)
+        }
+        return .None
+    }
+    parse_u64_arg(raw)
+}
+
+fn parse_args(args: Vec<str>) -> CliOptions {
+    let bcfg = zdb_bench.workloads.BenchConfig.default()
+    let ecfg = zdb_bench.e2e_server_bench.E2eConfig.default()
+    let run_embedded = true
+    let run_e2e = false
+    let json_output = false
+    let show_help = false
+    let explicit_e2e = false
+    let explicit_all = false
+
+    let smoke_set = false
+    let duration_set = false
+    let conns_set = false
+    let subs_set = false
+    let recs_set = false
+    let error_msg: Option<str> = .None
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            show_help = true
+            break
+        } else if a == "--smoke" {
+            smoke_set = true
+            ecfg.smoke = true
+        } else if a == "--json" {
+            json_output = true
+        } else if a == "--all" {
+            explicit_all = true
+            run_embedded = true
+            run_e2e = true
+        } else if a == "--e2e" {
+            explicit_e2e = true
+            run_e2e = true
+        } else if strip_prefix_str(a, "--io=") is .Some(io_val) {
+            if io_val == "sim" {
+                bcfg.io_backend = .Sim
+            } else if io_val == "posix" {
+                bcfg.io_backend = .Posix
+            } else {
+                error_msg = .Some("InvalidIoBackend: ${io_val}")
+                break
+            }
+        } else if strip_prefix_str(a, "--workload=") is .Some(w_val) {
+            if w_val == "all" {
+                bcfg.workload_filter = .None
+            } else if parse_u64_arg(w_val) is .Some(id) {
+                if id < 1u64 || id > 18u64 {
+                    error_msg = .Some("InvalidWorkloadId: ${w_val} (expected 1..18 or all)")
+                    break
+                }
+                bcfg.workload_filter = .Some(id.to_u8())
+            } else {
+                error_msg = .Some("InvalidWorkloadId: ${w_val}")
+                break
+            }
+        } else if strip_prefix_str(a, "--duration=") is .Some(v) {
+            if parse_duration_arg(v) is .Some(n) {
+                bcfg.duration_sec = n
+                duration_set = true
+            } else {
+                error_msg = .Some("InvalidDuration: ${v}")
+                break
+            }
+        } else if strip_prefix_str(a, "--connections=") is .Some(v) {
+            if parse_u64_arg(v) is .Some(n) {
+                bcfg.connections = n
+                conns_set = true
+            } else {
+                error_msg = .Some("InvalidConnections: ${v}")
+                break
+            }
+        } else if strip_prefix_str(a, "--conns=") is .Some(v) {
+            if parse_u64_arg(v) is .Some(n) {
+                bcfg.connections = n
+                conns_set = true
+            } else {
+                error_msg = .Some("InvalidConnections: ${v}")
+                break
+            }
+        } else if strip_prefix_str(a, "--subscribers=") is .Some(v) {
+            if parse_u64_arg(v) is .Some(n) {
+                bcfg.subscribers = n
+                bcfg.fanout_subscribers = n
+                bcfg.fanout_overridden = true
+                subs_set = true
+            } else {
+                error_msg = .Some("InvalidSubscribers: ${v}")
+                break
+            }
+        } else if strip_prefix_str(a, "--subs=") is .Some(v) {
+            if parse_u64_arg(v) is .Some(n) {
+                bcfg.subscribers = n
+                subs_set = true
+            } else {
+                error_msg = .Some("InvalidSubscribers: ${v}")
+                break
+            }
+        } else if strip_prefix_str(a, "--fanout-subs=") is .Some(v) {
+            if parse_u64_arg(v) is .Some(n) {
+                bcfg.fanout_subscribers = n
+                bcfg.fanout_overridden = true
+                subs_set = true
+            } else {
+                error_msg = .Some("InvalidFanoutSubscribers: ${v}")
+                break
+            }
+        } else if strip_prefix_str(a, "--records=") is .Some(v) {
+            if parse_u64_arg(v) is .Some(n) {
+                bcfg.records = n
+                ecfg.seed_docs = n
+                recs_set = true
+            } else {
+                error_msg = .Some("InvalidRecords: ${v}")
+                break
+            }
+        } else if strip_prefix_str(a, "--recs=") is .Some(v) {
+            if parse_u64_arg(v) is .Some(n) {
+                bcfg.records = n
+                ecfg.seed_docs = n
+                recs_set = true
+            } else {
+                error_msg = .Some("InvalidRecords: ${v}")
+                break
+            }
+        } else if strip_prefix_str(a, "--offline-mutations=") is .Some(v) {
+            if parse_u64_arg(v) is .Some(n) {
+                bcfg.offline_mutations = n
+            } else {
+                error_msg = .Some("InvalidOfflineMutations: ${v}")
+                break
+            }
+        } else if strip_prefix_str(a, "--seed=") is .Some(v) {
+            if parse_u64_arg(v) is .Some(n) {
+                bcfg.seed = n
+                ecfg.seed = n
+            } else {
+                error_msg = .Some("InvalidSeed: ${v}")
+                break
+            }
+        } else if strip_prefix_str(a, "--server-url=") is .Some(u) {
+            if u.len() == 0u64 {
+                error_msg = .Some("MissingServerUrl")
+                break
+            }
+            ecfg.target_url = .Some(move u)
+        } else if a == "--server-url" {
+            if i + 1u64 >= args.len() {
+                error_msg = .Some("MissingServerUrl")
+                break
+            }
+            i = i + 1u64
+            ecfg.target_url = .Some(args[i].clone())
+        } else if strip_prefix_str(a, "--url=") is .Some(u) {
+            if u.len() == 0u64 {
+                error_msg = .Some("MissingServerUrl")
+                break
+            }
+            ecfg.target_url = .Some(move u)
+        } else if a == "--url" {
+            if i + 1u64 >= args.len() {
+                error_msg = .Some("MissingServerUrl")
+                break
+            }
+            i = i + 1u64
+            ecfg.target_url = .Some(args[i].clone())
+        } else if strip_prefix_str(a, "--server-bin=") is .Some(sb) {
+            ecfg.server_bin = move sb
+        } else if strip_prefix_str(a, "--e2e-clients=") is .Some(v) {
+            if parse_u64_arg(v) is .Some(n) {
+                ecfg.read_clients = n
+                ecfg.write_clients = n
+            } else {
+                error_msg = .Some("InvalidE2eClients: ${v}")
+                break
+            }
+        } else if strip_prefix_str(a, "--e2e-subscribers=") is .Some(v) {
+            if parse_u64_arg(v) is .Some(n) {
+                ecfg.subscribers = n
+            } else {
+                error_msg = .Some("InvalidE2eSubscribers: ${v}")
+                break
+            }
+        } else {
+            error_msg = .Some("UnknownFlag: ${a}")
+            break
+        }
+        i = i + 1u64
+    }
+
+    if smoke_set {
+        bcfg.smoke = true
+        if !duration_set { bcfg.duration_sec = 1u64 }
+        if !conns_set { bcfg.connections = 1000u64 }
+        if !subs_set {
+            bcfg.subscribers = 500u64
+            bcfg.fanout_subscribers = 1000u64
+        }
+        if !recs_set { bcfg.records = 200u64 }
+    }
+
+    if explicit_e2e && !explicit_all {
+        run_embedded = false
+    }
+    CliOptions {
+        bench_cfg: move bcfg,
+        e2e_cfg: move ecfg,
+        run_embedded: run_embedded,
+        run_e2e: run_e2e,
+        json_output: json_output,
+        show_help: show_help,
+        error_msg: move error_msg,
+    }
+}
+
+fn print_help() needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ZDB Benchmark Suite (Embedded W1-W18 + E2E WebSocket E1-E8)\n\n")
+    b.push_str("USAGE:\n")
+    b.push_str("  zdb-bench [OPTIONS]\n\n")
+    b.push_str("OPTIONS:\n")
+    b.push_str("  --all                     Run both embedded (W1-W18) and E2E (E1-E8) suites\n")
+    b.push_str("  --e2e                     Run only E2E WebSocket suite (E1-E8)\n")
+    b.push_str("  --smoke                   Fast smoke configuration\n")
+    b.push_str("  --json                    Emit === JSON SUMMARY === / === E2E JSON SUMMARY === blocks\n")
+    b.push_str("  --workload=N              Run only embedded workload W<N> (1..18)\n")
+    b.push_str("  --io=posix|sim            Storage/clock IO backend (default: posix)\n")
+    b.push_str("  --duration=N              Mixed-load duration in seconds\n")
+    b.push_str("  --conns=N                 Subscription churn connections\n")
+    b.push_str("  --subs=N                  Hot broadcast subscriber count\n")
+    b.push_str("  --fanout-subs=N           Selective fanout subscriber count\n")
+    b.push_str("  --recs=N                  Base record count\n")
+    b.push_str("  --offline-mutations=N     Offline replay queue size\n")
+    b.push_str("  --server-url=URL          Connect to existing server instead of auto-spawning (also --server-url URL, --url=URL)\n")
+    b.push_str("  --server-bin=PATH         Path to zdb-server binary (default: ./zig-out/bin/zdb-server)\n")
+    b.push_str("  --e2e-clients=N           Concurrent E2E read/write client count\n")
+    b.push_str("  --e2e-subscribers=N       E2E fan-out subscriber count\n")
+    b.push_str("  --seed=N                  Deterministic PRNG seed\n")
+    b.push_str("  -h, --help                Show help\n")
+    std.sys.Stdio.write_out_no_sigpipe(b.view_of()) catch {
+        e => std.sys.Stdio.eprintln("print_help write_out_no_sigpipe failed: ${e}")
+    }
+}
+
+fn render_human_report(mut buf: std.bytes.Bytes, summary: zdb_bench.stats.BenchSummary) {
+    buf.push_str("================================================================================\n")
+    buf.push_str("ZDB Embedded Benchmark Suite (")
+    buf.push_str(if summary.smoke { "SMOKE" } else { "FULL" })
+    buf.push_str(", io=")
+    buf.push_str(summary.io_mode)
+    buf.push_str(")\n")
+    buf.push_str("================================================================================\n")
+    for r in summary.reports.view_of() {
+        buf.push_str("W")
+        zdb_bench.stats.push_pad_right(mut buf, make_id_str(r.id), 3u64)
+        buf.push_str(" ")
+        zdb_bench.stats.push_pad_right(mut buf, r.name, 30u64)
+        buf.push_str(" ")
+        zdb_bench.stats.push_pad_right(mut buf, r.durability_tier, 8u64)
+        buf.push_str(" ops=")
+        zdb_bench.stats.push_pad_left(mut buf, make_u64_str_main(r.ops), 7u64)
+        buf.push_str("  ops/s=")
+        zdb_bench.stats.push_pad_left(mut buf, std.text.fmt_f64_fixed(r.ops_per_sec, 1u64), 10u64)
+        buf.push_str("  p50=")
+        buf.push_str(std.text.fmt_f64_fixed(r.p50_us, 2u64))
+        buf.push_str("us  p99=")
+        buf.push_str(std.text.fmt_f64_fixed(r.p99_us, 2u64))
+        buf.push_str("us  [")
+        buf.push_str(r.detail)
+        buf.push_str("]\n")
+    }
+    if summary.index_sweep.len() > 0u64 {
+        buf.push_str("\n--- Index Overhead Sweep (W2) ---\n")
+        for pt in summary.index_sweep.view_of() {
+            buf.push_str("  indexes=")
+            buf.push_str("${pt.index_count.to_u64()}")
+            buf.push_str("  ops/s=")
+            buf.push_str(std.text.fmt_f64_fixed(pt.ops_per_sec, 1u64))
+            buf.push_str("  p99=")
+            buf.push_str(std.text.fmt_f64_fixed(pt.p99_us, 2u64))
+            buf.push_str("us  write_amp=")
+            buf.push_str(std.text.fmt_f64_fixed(pt.write_amplification, 2u64))
+            buf.push_str("  idx_entries/write=")
+            buf.push_str(std.text.fmt_f64_fixed(pt.index_entries_per_write, 2u64))
+            buf.push_str("\n")
+        }
+    }
+    buf.push_str("\nTotal embedded elapsed: ")
+    buf.push_str(std.text.fmt_f64_fixed(summary.total_elapsed_ms, 1u64))
+    buf.push_str(" ms\n")
+}
+
+fn make_id_str(id: u8) -> str {
+    "${id.to_u64()}"
+}
+
+fn make_u64_str_main(v: u64) -> str {
+    "${v}"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
+    let args = std.os.args()
+    let opts = parse_args(args)
+
+    if opts.error_msg is .Some(err) {
+        std.sys.Stdio.eprintln("zdb-bench argument error: ${err}")
+        print_help()
+        return 1u8
+    }
+
+    if opts.show_help {
+        print_help()
+        return 0u8
+    }
+
+    let out = std.bytes.Bytes.with_capacity(16384u64)
+    let exit_code: u8 = 0u8
+
+    if opts.run_embedded {
+        let sum = zdb_bench.workloads.run_all(opts.bench_cfg)
+        render_human_report(mut out, sum)
+        if opts.json_output {
+            let meta = zdb_bench.stats.BenchConfigMeta {
+                duration_sec: opts.bench_cfg.duration_sec,
+                connections: opts.bench_cfg.connections,
+                subscribers: opts.bench_cfg.subscribers,
+                fanout_subscribers: opts.bench_cfg.fanout_subscribers,
+                records: opts.bench_cfg.records,
+                offline_mutations: opts.bench_cfg.offline_mutations,
+            }
+            zdb_bench.stats.render_embedded_json_block(mut out, meta, sum)
+        }
+    }
+
+    if opts.run_e2e {
+        let e2e_sum = zdb_bench.e2e_server_bench.run_e2e_suite(opts.e2e_cfg)
+        zdb_bench.e2e_server_bench.render_e2e_human_report(mut out, e2e_sum)
+        for r in e2e_sum.reports.view_of() {
+            if r.ops == 0u64 {
+                exit_code = 1u8
+            }
+        }
+        if opts.json_output {
+            zdb_bench.stats.render_e2e_json_block(mut out, e2e_sum)
+        }
+    }
+
+    std.sys.Stdio.write_out_no_sigpipe(out.view_of()) catch {
+        e => std.sys.Stdio.eprintln("main write_out_no_sigpipe failed: ${e}")
+    }
+    exit_code
+}

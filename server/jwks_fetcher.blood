@@ -1,0 +1,2151 @@
+namespace zdb_server.jwks_fetcher
+
+pub const default_ttl_ns: i64 = 5i64 * 60i64 * 1_000_000_000i64 // 5 minutes
+pub const default_refresh_cooldown_ns: i64 = 10i64 * 1_000_000_000i64 // 10 seconds anti-DoS cooldown
+pub const default_max_jwks_bytes: u64 = 256u64 * 1024u64 // 256 KiB hard response cap
+pub const default_max_header_bytes: u64 = 16u64 * 1024u64 // 16 KiB HTTP header cap
+pub const default_timeout_ms: u32 = 10_000u32 // 10 seconds
+pub const max_verified_token_cache_entries: u64 = 4096u64
+
+@derive(Copy, Eq, Show)
+pub enum FetchError {
+    InvalidUrl,
+    UnsupportedScheme,
+    InsecureJwksScheme,
+    HttpError,
+    TlsFailed,
+    ResponseTooLarge,
+    HeadersTooLarge,
+    RequestTimedOut,
+    UnexpectedEof,
+    FileReadFailed,
+    JwksParseFailed,
+}
+
+pub struct JwksFetcherConfig {
+    pub url: str = "",
+    pub ttl_ns: i64 = default_ttl_ns,
+    pub refresh_cooldown_ns: i64 = default_refresh_cooldown_ns,
+    pub max_bytes: u64 = default_max_jwks_bytes,
+    pub timeout_ms: u32 = default_timeout_ms,
+}
+
+pub fn JwksFetcherConfig.duplicate(c: JwksFetcherConfig) -> JwksFetcherConfig {
+    JwksFetcherConfig {
+        url: c.url.clone(),
+        ttl_ns: c.ttl_ns,
+        refresh_cooldown_ns: c.refresh_cooldown_ns,
+        max_bytes: c.max_bytes,
+        timeout_ms: c.timeout_ms,
+    }
+}
+
+pub enum PortableKeyMaterial {
+    HS256(Vec<u8>),
+    RS256 { n: Vec<u8>, e: Vec<u8> },
+    ES256(Vec<u8>),
+    EdDSA([u8; 32]),
+}
+
+pub fn PortableKeyMaterial.duplicate(k: PortableKeyMaterial) -> PortableKeyMaterial {
+    match k {
+        .HS256(s) => .HS256(s.clone()),
+        .RS256 { n, e } => .RS256 { n: n.clone(), e: e.clone() },
+        .ES256(s) => .ES256(s.clone()),
+        .EdDSA(p) => .EdDSA(p),
+    }
+}
+
+pub fn PortableKeyMaterial.to_core(k: PortableKeyMaterial) -> zdb_core.security.jwt.KeyMaterial {
+    match k {
+        .HS256(s) => .HS256(s.clone()),
+        .RS256 { n, e } => .RS256 { n: n.clone(), e: e.clone() },
+        .ES256(s) => .ES256(s.clone()),
+        .EdDSA(p) => .EdDSA(p),
+    }
+}
+
+pub fn PortableKeyMaterial.from_core(move km: zdb_core.security.jwt.KeyMaterial) -> Option<PortableKeyMaterial> {
+    match move km {
+        .HS256(s) => .Some(.HS256(move s)),
+        .RS256 { n, e } => .Some(.RS256 { n: move n, e: move e }),
+        .ES256(s) => .Some(.ES256(move s)),
+        .EdDSA(p) => .Some(.EdDSA(p)),
+        .Custom { .. } => .None,
+    }
+}
+
+pub struct PortableJwkKey {
+    pub kid: str,
+    pub material: PortableKeyMaterial,
+    pub expires_at_ns: Option<i64> = .None,
+}
+
+pub struct PortableJwks {
+    pub keys: Map<str, PortableJwkKey>,
+    pub default_kid: Option<str> = .None,
+}
+
+pub fn PortableJwks.new() -> PortableJwks {
+    PortableJwks { keys: Map.new(), default_kid: .None }
+}
+
+pub fn PortableJwks.put_key(
+    mut p: PortableJwks,
+    kid: str,
+    move material: PortableKeyMaterial,
+    expires_at_ns: Option<i64>,
+) {
+    p.keys.insert(kid.clone(), PortableJwkKey {
+        kid: kid.clone(),
+        material: move material,
+        expires_at_ns,
+    })
+}
+
+priv fn PortableJwks.from_core_cache(src: zdb_core.security.jwt.JwksCache) -> PortableJwks {
+    let dst = PortableJwks.new()
+    let vals = src.keys.values_view()
+    for i in 0..vals.len() {
+        let k = vals[i]
+        if PortableKeyMaterial.from_core(k.material.clone()) is .Some(pm) {
+            dst.put_key(k.kid, move pm, k.expires_at_ns)
+        }
+    }
+    if src.default_kid is .Some(dk) {
+        dst.default_kid = .Some(dk.clone())
+    }
+    dst
+}
+
+priv fn clone_portable_jwks(src: PortableJwks) -> PortableJwks {
+    let dst = PortableJwks.new()
+    let vals = src.keys.values_view()
+    for i in 0..vals.len() {
+        let k = vals[i]
+        dst.put_key(k.kid, k.material.duplicate(), k.expires_at_ns)
+    }
+    if src.default_kid is .Some(dk) {
+        dst.default_kid = .Some(dk.clone())
+    }
+    dst
+}
+
+priv fn merge_portable_jwks(base: PortableJwks, overlay: PortableJwks) -> PortableJwks {
+    let dst = clone_portable_jwks(base)
+    let vals = overlay.keys.values_view()
+    for i in 0..vals.len() {
+        let k = vals[i]
+        dst.put_key(k.kid, k.material.duplicate(), k.expires_at_ns)
+    }
+    if overlay.default_kid is .Some(dk) {
+        dst.default_kid = .Some(dk.clone())
+    }
+    dst
+}
+
+priv fn extract_jwt_header_kid(token: str) -> Option<str> {
+    let dot1 = std.bytes.find_byte_opt(token, '.') ?? { return .None }
+    let hdr_b64 = token[0u64..dot1]
+    let hdr_bytes = match (try { zdb_core.security.jwt.decode_base64url(hdr_b64)? }) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let parsed = try { std.json.Value.parse_bytes(hdr_bytes.view_of())? } catch { std.json.Bad { .. } => return .None }
+    let kv = parsed.get_view("kid") ?? { return .None }
+    kv.as_str()
+}
+
+priv fn PortableJwks.to_single_core_cache(src: PortableJwks, token: str) -> zdb_core.security.jwt.JwksCache {
+    let dst = zdb_core.security.jwt.JwksCache.new()
+    if extract_jwt_header_kid(token) is .Some(kid) {
+        if src.keys.get_view_str(kid) is .Some(k) {
+            dst.put_key(k.kid, k.material.to_core(), k.expires_at_ns)
+        }
+        return dst
+    }
+    if src.default_kid is .Some(dk) {
+        if src.keys.get_view_str(dk) is .Some(k) {
+            dst.put_key(k.kid, k.material.to_core(), k.expires_at_ns)
+        }
+        dst.set_default_kid(dk)
+        return dst
+    }
+    if src.keys.len() == 1u64 {
+        let vals = src.keys.values_view()
+        let k = vals[0u64]
+        dst.put_key(k.kid, k.material.to_core(), k.expires_at_ns)
+    }
+    dst
+}
+
+/// Immutable atomic-refcounted JWKS snapshot swapped on refresh.
+/// Readers acquire `Shared<JwksSnapshot>` in O(1) under `JwksFetcher.mutex` with zero key cloning
+/// and verify JWT signatures completely lock-free.
+pub struct JwksSnapshot {
+    pub jwks: PortableJwks,
+    pub generation: u64,
+    pub min_key_exp_ns: Option<i64>,
+}
+
+priv struct CachedAuthEntry {
+    auth: zdb_core.security.jwt.AuthContext,
+    exp_sec: i64,
+    nbf_sec: Option<i64>,
+    jwks_gen: u64,
+    key_expires_at_ns: Option<i64>,
+}
+
+priv fn CachedAuthEntry.clone_entry(e: CachedAuthEntry) -> CachedAuthEntry {
+    CachedAuthEntry {
+        auth: zdb_core.security.jwt.AuthContext {
+            uid: e.auth.uid.clone(),
+            claims: e.auth.claims.clone(),
+            security_version: e.auth.security_version,
+            authenticated: e.auth.authenticated,
+            exp_sec: e.auth.exp_sec,
+        },
+        exp_sec: e.exp_sec,
+        nbf_sec: e.nbf_sec,
+        jwks_gen: e.jwks_gen,
+        key_expires_at_ns: e.key_expires_at_ns,
+    }
+}
+
+priv struct JwksStateInner {
+    static_jwks: PortableJwks,
+    current_snapshot: Option<std.sync.Shared<JwksSnapshot>>,
+    jwks_generation: u64,
+    refresh_in_flight: bool,
+    last_fetch_ns: i64,
+    last_attempt_ns: i64,
+    fetch_count: u64,
+}
+
+priv struct TokenCacheInner {
+    verified_cache: Map<str, CachedAuthEntry>,
+    evict_ring: Vec<str>,
+    evict_head: u64,
+    evict_len: u64,
+}
+
+pub linear struct JwksFetcher {
+    pub url: str,
+    pub ttl_ns: i64,
+    pub refresh_cooldown_ns: i64,
+    pub max_bytes: u64,
+    pub timeout_ms: u32,
+    priv state: std.sync.Shared<std.sync.Mutex<JwksStateInner>>,
+    priv token_cache: std.sync.Shared<std.sync.Mutex<TokenCacheInner>>,
+}
+
+priv fn compute_min_key_exp(jwks: PortableJwks) -> Option<i64> {
+    let min_exp: Option<i64> = .None
+    let vals = jwks.keys.values_view()
+    for i in 0..vals.len() {
+        if vals[i].expires_at_ns is .Some(exp) {
+            min_exp = match min_exp {
+                .Some(cur) => .Some(if exp < cur { exp } else { cur }),
+                .None => .Some(exp),
+            }
+        }
+    }
+    min_exp
+}
+
+priv fn publish_snapshot_locked(
+    mut inner: JwksStateInner,
+    move jwks: PortableJwks,
+) -> Option<std.sync.Shared<JwksSnapshot>> {
+    let min_exp = compute_min_key_exp(jwks)
+    let new_gen = inner.jwks_generation.wrapping_add(1u64)
+    let snap = std.sync.Shared.new(JwksSnapshot {
+        jwks: move jwks,
+        generation: new_gen,
+        min_key_exp_ns: min_exp,
+    })
+    let old = std.mem.replace(mut inner.current_snapshot, .Some(move snap))
+    inner.jwks_generation = new_gen
+    old
+}
+
+priv fn rebuild_snapshot_from_static_locked(
+    mut inner: JwksStateInner,
+) -> Option<std.sync.Shared<JwksSnapshot>> {
+    let merged = match inner.current_snapshot {
+        .Some(cur) => std.sync.Shared.with(cur) { s => merge_portable_jwks(s.jwks, inner.static_jwks) },
+        .None => clone_portable_jwks(inner.static_jwks),
+    }
+    publish_snapshot_locked(mut inner, move merged)
+}
+
+priv fn release_opt_snapshot(move snap: Option<std.sync.Shared<JwksSnapshot>>) {
+    match snap {
+        .Some(s) => std.sync.Shared.release(move s),
+        .None => {},
+    }
+}
+
+priv fn push_u64_le(mut buf: std.bytes.Bytes, v: u64) {
+    for k in 0..8u64 {
+        buf.push_byte(((v >> (k * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn push_i64_le(mut buf: std.bytes.Bytes, v: i64) {
+    push_u64_le(mut buf, v.to_u64())
+}
+
+priv fn compute_token_cache_key(
+    token: str,
+    cfg: zdb_core.security.jwt.JwtValidationConfig,
+) -> str {
+    let buf = std.bytes.Bytes.with_capacity(token.len() + 128u64)
+    push_u64_le(mut buf, token.len())
+    buf.push_str(token)
+    if cfg.expected_issuer is .Some(iss) {
+        buf.push_byte(1u8)
+        push_u64_le(mut buf, iss.len())
+        buf.push_str(iss)
+    } else {
+        buf.push_byte(0u8)
+    }
+    if cfg.expected_audience is .Some(aud) {
+        buf.push_byte(1u8)
+        push_u64_le(mut buf, aud.len())
+        buf.push_str(aud)
+    } else {
+        buf.push_byte(0u8)
+    }
+    push_u64_le(mut buf, cfg.uid_claim.len())
+    buf.push_str(cfg.uid_claim)
+    push_i64_le(mut buf, cfg.clock_skew_seconds)
+    buf.push_byte(if cfg.require_exp { 1u8 } else { 0u8 })
+    buf.push_byte(if cfg.require_kid { 1u8 } else { 0u8 })
+    let digest = std.crypto.sha256(buf.view_of())
+    std.enc.hex_str(digest)
+}
+
+priv fn extract_nbf_sec(auth: zdb_core.security.jwt.AuthContext) -> Option<i64> {
+    if !(auth.claims is .Object(_)) { return .None }
+    match auth.claims.get_field("nbf") {
+        .Int64(i) => .Some(i),
+        .Float64(f) => {
+            if !std.f64.is_finite(f) { return .Some(std.i64.MAX) }
+            let fl = std.f64.floor(f)
+            if fl <= -9223372036854775808.0 { return .Some(std.i64.MIN) }
+            if fl >= 9223372036854775808.0 { return .Some(std.i64.MAX) }
+            .Some(fl.to_i64())
+        }
+        _ => .None,
+    }
+}
+
+priv fn floor_div_i64(num: i64, denom: i64) -> i64 {
+    let q = num / denom
+    let r = num % denom
+    if r != 0 && ((r < 0) != (denom < 0)) { q - 1 } else { q }
+}
+
+pub fn JwksFetcher.new(cfg: JwksFetcherConfig) -> JwksFetcher {
+    let ring: Vec<str> = Vec.filled(max_verified_token_cache_entries, "")
+    JwksFetcher {
+        url: cfg.url.clone(),
+        ttl_ns: if cfg.ttl_ns > 0 { cfg.ttl_ns } else { default_ttl_ns },
+        refresh_cooldown_ns: if cfg.refresh_cooldown_ns > 0 { cfg.refresh_cooldown_ns } else { default_refresh_cooldown_ns },
+        max_bytes: if cfg.max_bytes > 0u64 { cfg.max_bytes } else { default_max_jwks_bytes },
+        timeout_ms: if cfg.timeout_ms > 0u32 { cfg.timeout_ms } else { default_timeout_ms },
+        state: std.sync.Shared.new_mutex(JwksStateInner {
+            static_jwks: PortableJwks.new(),
+            current_snapshot: .None,
+            jwks_generation: 1u64,
+            refresh_in_flight: false,
+            last_fetch_ns: 0,
+            last_attempt_ns: 0,
+            fetch_count: 0u64,
+        }),
+        token_cache: std.sync.Shared.new_mutex(TokenCacheInner {
+            verified_cache: Map.new(),
+            evict_ring: move ring,
+            evict_head: 0u64,
+            evict_len: 0u64,
+        }),
+    }
+}
+
+pub fn JwksFetcher.share(f: JwksFetcher) -> JwksFetcher {
+    JwksFetcher {
+        url: f.url.clone(),
+        ttl_ns: f.ttl_ns,
+        refresh_cooldown_ns: f.refresh_cooldown_ns,
+        max_bytes: f.max_bytes,
+        timeout_ms: f.timeout_ms,
+        state: f.state.share(),
+        token_cache: f.token_cache.share(),
+    }
+}
+
+pub fn JwksFetcher.state_handle(f: JwksFetcher) -> std.sync.Shared<std.sync.Mutex<JwksStateInner>> {
+    f.state.share()
+}
+
+pub fn JwksFetcher.token_cache_handle(f: JwksFetcher) -> std.sync.Shared<std.sync.Mutex<TokenCacheInner>> {
+    f.token_cache.share()
+}
+
+pub fn JwksFetcher.from_handles(
+    cfg: JwksFetcherConfig,
+    move state: std.sync.Shared<std.sync.Mutex<JwksStateInner>>,
+    move token_cache: std.sync.Shared<std.sync.Mutex<TokenCacheInner>>,
+) -> JwksFetcher {
+    JwksFetcher {
+        url: cfg.url.clone(),
+        ttl_ns: cfg.ttl_ns,
+        refresh_cooldown_ns: cfg.refresh_cooldown_ns,
+        max_bytes: cfg.max_bytes,
+        timeout_ms: cfg.timeout_ms,
+        state: move state,
+        token_cache: move token_cache,
+    }
+}
+
+pub fn JwksFetcher.close(move f: JwksFetcher) {
+    let JwksFetcher { url: _, ttl_ns: _, refresh_cooldown_ns: _, max_bytes: _, timeout_ms: _, state, token_cache } = move f
+    std.sync.Shared.release_mutex_with(move state) { move inner =>
+        let JwksStateInner {
+            static_jwks: _,
+            current_snapshot,
+            jwks_generation: _,
+            refresh_in_flight: _,
+            last_fetch_ns: _,
+            last_attempt_ns: _,
+            fetch_count: _,
+        } = move inner
+        release_opt_snapshot(move current_snapshot)
+    }
+    std.sync.Shared.release_mutex(move token_cache)
+}
+
+/// Inserts a static key (e.g. configured HS256 secret) that does not expire with JWKS TTL.
+pub fn JwksFetcher.put_static_key(
+    f: JwksFetcher,
+    kid: str,
+    move material: zdb_core.security.jwt.KeyMaterial,
+) {
+    let pm = PortableKeyMaterial.from_core(move material) ?? { return }
+    let old = std.sync.Shared.with_mutex(f.state) { inner =>
+        inner.static_jwks.put_key(kid, move pm, .None)
+        rebuild_snapshot_from_static_locked(mut inner)
+    }
+    release_opt_snapshot(move old)
+}
+
+pub fn JwksFetcher.set_default_kid(f: JwksFetcher, kid: str) {
+    let old = std.sync.Shared.with_mutex(f.state) { inner =>
+        inner.static_jwks.default_kid = .Some(kid.clone())
+        rebuild_snapshot_from_static_locked(mut inner)
+    }
+    release_opt_snapshot(move old)
+}
+
+pub fn JwksFetcher.key_count(f: JwksFetcher) -> u64 {
+    std.sync.Shared.with_mutex(f.state) { inner =>
+        match inner.current_snapshot {
+            .Some(s) => std.sync.Shared.with(s) { snap => snap.jwks.keys.len() },
+            .None => inner.static_jwks.keys.len(),
+        }
+    }
+}
+
+pub fn JwksFetcher.fetch_count(f: JwksFetcher) -> u64 {
+    std.sync.Shared.with_mutex(f.state) { inner => inner.fetch_count }
+}
+
+pub fn JwksFetcher.verified_cache_count(f: JwksFetcher) -> u64 {
+    std.sync.Shared.with_mutex(f.token_cache) { tc => tc.verified_cache.len() }
+}
+
+pub fn JwksFetcher.contains_cached_token_key(f: JwksFetcher, key: str) -> bool {
+    std.sync.Shared.with_mutex(f.token_cache) { tc => tc.verified_cache.contains(key) }
+}
+
+pub fn JwksFetcher.acquire_snapshot(f: JwksFetcher) -> Option<std.sync.Shared<JwksSnapshot>> {
+    std.sync.Shared.with_mutex(f.state) { inner =>
+        match inner.current_snapshot {
+            .Some(snap) => .Some(snap.share()),
+            .None => .None,
+        }
+    }
+}
+
+priv fn JwksFetcher.current_generation(f: JwksFetcher) -> u64 {
+    std.sync.Shared.with_mutex(f.state) { inner => inner.jwks_generation }
+}
+
+/// Fetches JWKS JSON bytes and parses keys OUTSIDE `f.state` mutex, then atomically swaps snapshot.
+pub fn JwksFetcher.load_from_url(
+    f: JwksFetcher,
+    url: str,
+    now_ns: i64,
+    ttl_ns: Option<i64>,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FetchError } {
+    let raw = fetch_jwks_bytes(url, f.max_bytes, f.timeout_ms)?
+    let jwks_str = try { std.bytes.to_str(raw.view_of())? } catch { _ => fail FetchError.JwksParseFailed }
+
+    let core_parsed = zdb_core.security.jwt.JwksCache.new()
+    let loaded = try {
+        core_parsed.load_from_jwks_json(jwks_str, now_ns, ttl_ns)?
+    } catch {
+        _ => fail FetchError.JwksParseFailed
+    }
+    let parsed = PortableJwks.from_core_cache(core_parsed)
+
+    let old = std.sync.Shared.with_mutex(f.state) { inner =>
+        if inner.current_snapshot is .Some(cur) {
+            std.sync.Shared.with(cur) { snap =>
+                let vals = snap.jwks.keys.values_view()
+                for i in 0..vals.len() {
+                    let entry = vals[i]
+                    if !parsed.keys.contains(entry.kid) {
+                        parsed.put_key(entry.kid, entry.material.duplicate(), entry.expires_at_ns)
+                    }
+                }
+            }
+        }
+        let svals = inner.static_jwks.keys.values_view()
+        for i in 0..svals.len() {
+            let entry = svals[i]
+            parsed.put_key(entry.kid, entry.material.duplicate(), entry.expires_at_ns)
+        }
+        if inner.static_jwks.default_kid is .Some(dk) {
+            parsed.default_kid = .Some(dk.clone())
+        }
+        publish_snapshot_locked(mut inner, move parsed)
+    }
+    release_opt_snapshot(move old)
+    loaded
+}
+
+/// Forces an immediate fetch from `f.url` and atomically swaps in a fresh immutable `JwksSnapshot`.
+pub fn JwksFetcher.refresh_now(
+    f: JwksFetcher,
+    now_ns: i64,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FetchError } {
+    if f.url.len() == 0u64 { return 0u64 }
+
+    std.sync.Shared.with_mutex(f.state) { inner =>
+        inner.last_attempt_ns = now_ns
+    }
+
+    let raw = fetch_jwks_bytes(f.url, f.max_bytes, f.timeout_ms)?
+    let jwks_str = try { std.bytes.to_str(raw.view_of())? } catch { _ => fail FetchError.JwksParseFailed }
+
+    let core_parsed = zdb_core.security.jwt.JwksCache.new()
+    let loaded = try {
+        core_parsed.load_from_jwks_json(jwks_str, now_ns, .Some(f.ttl_ns))?
+    } catch {
+        _ => fail FetchError.JwksParseFailed
+    }
+    let parsed = PortableJwks.from_core_cache(core_parsed)
+
+    let old = std.sync.Shared.with_mutex(f.state) { inner =>
+        let svals = inner.static_jwks.keys.values_view()
+        for i in 0..svals.len() {
+            let entry = svals[i]
+            parsed.put_key(entry.kid, entry.material.duplicate(), entry.expires_at_ns)
+        }
+        if inner.static_jwks.default_kid is .Some(dk) {
+            parsed.default_kid = .Some(dk.clone())
+        }
+        let prev = publish_snapshot_locked(mut inner, move parsed)
+        inner.last_fetch_ns = now_ns
+        inner.fetch_count = inner.fetch_count + 1u64
+        prev
+    }
+    release_opt_snapshot(move old)
+    loaded
+}
+
+priv fn JwksFetcher.maybe_refresh(
+    f: JwksFetcher,
+    now_ns: i64,
+    force_on_miss: bool,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    if f.url.len() == 0u64 { return false }
+
+    let acquired = std.sync.Shared.with_mutex(f.state) { inner =>
+        let ttl_expired = inner.last_fetch_ns == 0 || (now_ns - inner.last_fetch_ns) >= f.ttl_ns
+        let should_try = force_on_miss || ttl_expired
+        let cooldown_ok = inner.last_attempt_ns == 0 || (now_ns - inner.last_attempt_ns) >= f.refresh_cooldown_ns
+        if !should_try || !cooldown_ok || inner.refresh_in_flight {
+            false
+        } else {
+            inner.refresh_in_flight = true
+            inner.last_attempt_ns = now_ns
+            true
+        }
+    }
+    if !acquired { return false }
+
+    let raw_res: Result<Vec<u8>, FetchError> = try { fetch_jwks_bytes(f.url, f.max_bytes, f.timeout_ms)? }
+    let raw = match move raw_res {
+        .Ok(r) => r,
+        .Err(_) => {
+            std.sync.Shared.with_mutex(f.state) { inner => inner.refresh_in_flight = false }
+            return false
+        }
+    }
+    let jwks_str = match try { std.bytes.to_str(raw.view_of())? } {
+        .Ok(s) => s,
+        .Err(_) => {
+            std.sync.Shared.with_mutex(f.state) { inner => inner.refresh_in_flight = false }
+            return false
+        }
+    }
+
+    let core_parsed = zdb_core.security.jwt.JwksCache.new()
+    let load_res: Result<u64, zdb_core.security.jwt.JwtError> = try {
+        core_parsed.load_from_jwks_json(jwks_str, now_ns, .Some(f.ttl_ns))?
+    }
+    if load_res is .Err(_) {
+        std.sync.Shared.with_mutex(f.state) { inner => inner.refresh_in_flight = false }
+        return false
+    }
+    let parsed = PortableJwks.from_core_cache(core_parsed)
+
+    let old = std.sync.Shared.with_mutex(f.state) { inner =>
+        let svals = inner.static_jwks.keys.values_view()
+        for i in 0..svals.len() {
+            let entry = svals[i]
+            parsed.put_key(entry.kid, entry.material.duplicate(), entry.expires_at_ns)
+        }
+        if inner.static_jwks.default_kid is .Some(dk) {
+            parsed.default_kid = .Some(dk.clone())
+        }
+        let prev = publish_snapshot_locked(mut inner, move parsed)
+        inner.last_fetch_ns = now_ns
+        inner.fetch_count = inner.fetch_count + 1u64
+        inner.refresh_in_flight = false
+        prev
+    }
+    release_opt_snapshot(move old)
+    true
+}
+
+priv fn JwksFetcher.lookup_verified_cache(
+    f: JwksFetcher,
+    cache_key: str,
+    now_ns: i64,
+    cur_gen: u64,
+    security_version: u64,
+) -> Option<zdb_core.security.jwt.AuthContext> {
+    let now_sec = floor_div_i64(now_ns, 1_000_000_000i64)
+    std.sync.Shared.with_mutex(f.token_cache) { tc =>
+        match tc.verified_cache.get_view_str(cache_key) {
+            .Some(entry) => {
+                let key_expired = if entry.key_expires_at_ns is .Some(ke) { now_ns >= ke } else { false }
+                let nbf_ok = if entry.nbf_sec is .Some(nbf) { now_sec >= nbf } else { true }
+                if entry.jwks_gen == cur_gen && !key_expired && now_sec < entry.exp_sec && nbf_ok {
+                    let cloned = CachedAuthEntry.clone_entry(entry).auth
+                    cloned.security_version = security_version
+                    return .Some(move cloned)
+                }
+                let _ = tc.verified_cache.remove(cache_key)
+                .None
+            }
+            .None => .None,
+        }
+    }
+}
+
+priv fn JwksFetcher.store_verified_cache(
+    f: JwksFetcher,
+    cache_key: str,
+    auth: zdb_core.security.jwt.AuthContext,
+    now_ns: i64,
+    jwks_gen: u64,
+    key_expires_at_ns: Option<i64>,
+) {
+    let exp_sec = auth.effective_exp_sec() ?? { return }
+    let now_sec = floor_div_i64(now_ns, 1_000_000_000i64)
+    if now_sec >= exp_sec { return }
+
+    let cloned_auth = zdb_core.security.jwt.AuthContext {
+        uid: auth.uid.clone(),
+        claims: auth.claims.clone(),
+        security_version: auth.security_version,
+        authenticated: auth.authenticated,
+        exp_sec: auth.exp_sec,
+    }
+    let nbf_sec = extract_nbf_sec(cloned_auth)
+    let new_entry = CachedAuthEntry {
+        auth: move cloned_auth,
+        exp_sec,
+        nbf_sec,
+        jwks_gen,
+        key_expires_at_ns,
+    }
+
+    std.sync.Shared.with_mutex(f.token_cache) { tc =>
+        if tc.verified_cache.contains(cache_key) {
+            tc.verified_cache.insert(cache_key.clone(), move new_entry)
+            return
+        }
+        if tc.evict_len == tc.evict_ring.len() {
+            let oldest_key = tc.evict_ring[tc.evict_head].clone()
+            let _ = tc.verified_cache.remove(oldest_key)
+            tc.verified_cache.insert(cache_key.clone(), move new_entry)
+            tc.evict_ring[tc.evict_head] = cache_key.clone()
+            tc.evict_head = (tc.evict_head + 1u64) % tc.evict_ring.len()
+        } else {
+            tc.verified_cache.insert(cache_key.clone(), move new_entry)
+            let tail = (tc.evict_head + tc.evict_len) % tc.evict_ring.len()
+            tc.evict_ring[tail] = cache_key.clone()
+            tc.evict_len = tc.evict_len + 1u64
+        }
+    }
+}
+
+/// Thread-safely validates a JWT against the cached JWKS without holding the JWKS mutex
+/// during HTTP/HTTPS fetch or asymmetric signature verification.
+pub fn JwksFetcher.validate_token(
+    f: JwksFetcher,
+    validator_cfg: zdb_core.security.jwt.JwtValidationConfig,
+    token: str,
+    security_version: u64,
+) -> zdb_core.security.jwt.AuthContext needs {
+    zdb_core.io.clock.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+} fails { zdb_core.security.jwt.JwtError } {
+    let now_ns = zdb_core.io.clock.Clock.now_ns()
+    let _ = f.maybe_refresh(now_ns, false)
+
+    let cache_key = compute_token_cache_key(token, validator_cfg)
+    let cur_gen = f.current_generation()
+    if f.lookup_verified_cache(cache_key, now_ns, cur_gen, security_version) is .Some(cached_auth) {
+        return cached_auth
+    }
+
+    let first_res: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = {
+        match f.acquire_snapshot() {
+            .None => .Err(.UnknownKeyId),
+            .Some(snap1) => {
+                defer std.sync.Shared.release(move snap1)
+                let (gen1, min_exp1, res) = std.sync.Shared.with(snap1) { s =>
+                    let single_jwks = s.jwks.to_single_core_cache(token)
+                    let r: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+                        zdb_core.security.jwt.validate_jwt_at_ns(single_jwks, validator_cfg, token, now_ns, security_version)?
+                    }
+                    (s.generation, s.min_key_exp_ns, move r)
+                }
+                match move res {
+                    .Ok(auth) => {
+                        f.store_verified_cache(cache_key, auth, now_ns, gen1, min_exp1)
+                        .Ok(move auth)
+                    }
+                    .Err(e) => .Err(e),
+                }
+            }
+        }
+    }
+
+    match move first_res {
+        .Ok(auth) => auth,
+        .Err(err) => {
+            if (err == .UnknownKeyId || err == .KeyExpired) && f.url.len() > 0u64 {
+                let refresh_now_ns = zdb_core.io.clock.Clock.now_ns()
+                if f.maybe_refresh(refresh_now_ns, true) {
+                    match f.acquire_snapshot() {
+                        .None => fail err,
+                        .Some(snap2) => {
+                            defer std.sync.Shared.release(move snap2)
+                            let (gen2, min_exp2, res2) = std.sync.Shared.with(snap2) { s =>
+                                let single_jwks = s.jwks.to_single_core_cache(token)
+                                let r2: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+                                    zdb_core.security.jwt.validate_jwt_at_ns(
+                                        single_jwks,
+                                        validator_cfg,
+                                        token,
+                                        refresh_now_ns,
+                                        security_version,
+                                    )?
+                                }
+                                (s.generation, s.min_key_exp_ns, move r2)
+                            }
+                            let auth2 = res2?
+                            f.store_verified_cache(cache_key, auth2, refresh_now_ns, gen2, min_exp2)
+                            return auth2
+                        }
+                    }
+                }
+            }
+            fail err
+        }
+    }
+}
+
+/// Fetches JWKS JSON bytes from `https://`, `http://`, `file://`, or a local file path and loads into `jwks`.
+pub fn load_jwks_into_cache(
+    mut jwks: zdb_core.security.jwt.JwksCache,
+    url: str,
+    now_ns: i64,
+    ttl_ns: Option<i64>,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FetchError } {
+    let raw = fetch_jwks_bytes(url, default_max_jwks_bytes, default_timeout_ms)?
+    let s = try { std.bytes.to_str(raw.view_of())? } catch { _ => fail FetchError.JwksParseFailed }
+    try { jwks.load_from_jwks_json(s, now_ns, ttl_ns)? } catch { _ => fail FetchError.JwksParseFailed }
+}
+
+/// Fetches raw JWKS JSON bytes with strict size cap and single end-to-end deadline.
+pub fn fetch_jwks_bytes(
+    url: str,
+    max_bytes: u64,
+    timeout_ms: u32,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FetchError } {
+    if url.len() == 0u64 { fail .InvalidUrl }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c == '\r' || c == '\n' || c == 0u8 { fail .InvalidUrl }
+    }
+    if url.starts_with("https://") || url.starts_with("http://") {
+        return fetch_http_jwks(url, max_bytes, timeout_ms)?
+    }
+    if url.starts_with("file://") {
+        return fetch_file_jwks(url[7u64..url.len()].clone(), max_bytes)?
+    }
+    if url.contains("://") {
+        fail .UnsupportedScheme
+    }
+    fetch_file_jwks(url, max_bytes)?
+}
+
+priv fn fetch_file_jwks(
+    file_path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { FetchError } {
+    if file_path.len() == 0u64 { fail .InvalidUrl }
+    let st = try { std.sys.Fs.stat(file_path)? } catch { _ => fail FetchError.FileReadFailed }
+    if st.len > max_bytes { fail .ResponseTooLarge }
+    let data = try {
+        std.sys.Fs.read_regular_bounded(file_path, max_bytes)?
+    } catch {
+        _ => fail FetchError.FileReadFailed
+    }
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    out.push_bytes(data.view_of())
+    out
+}
+
+pub fn is_loopback_jwks_host(raw_host: str) -> bool {
+    let host = raw_host.trim()
+    if host.len() >= 2u64 && host.byte(0u64) == '[' && host.byte(host.len() - 1u64) == ']' {
+        host = host[1u64..(host.len() - 1u64)].clone()
+    }
+    if host.len() == 0u64 { return false }
+    if std.text.eq_ignore_ascii_case(host, "localhost") { return true }
+    if host == "::1" || host == "127.0.0.1" { return true }
+    let ip_res: Result<std.sys.IpAddr, std.Malformed> = try { std.sys.IpAddr.parse(host)? }
+    match ip_res {
+        .Ok(.V4(v4)) => (v4.addr >> 24u32) == 127u32,
+        .Ok(.V6(v6)) => v6.hi == 0u64 && v6.lo == 1u64,
+        .Err(_) => false,
+    }
+}
+
+priv struct ParsedHttpUrl {
+    is_https: bool,
+    host: str,
+    host_header: str,
+    port: u16,
+    request_target: str,
+}
+
+priv fn parse_http_url(url: str) -> ParsedHttpUrl fails { FetchError } {
+    let (is_https, rest_start) = if url.starts_with("https://") {
+        (true, 8u64)
+    } else if url.starts_with("http://") {
+        (false, 7u64)
+    } else {
+        fail .UnsupportedScheme
+    }
+    let rest = url[rest_start..url.len()]
+    let slash_pos: Option<u64> = .None
+    let query_pos: Option<u64> = .None
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '#' { break }
+        if c == '/' && slash_pos is .None { slash_pos = .Some(i) }
+        if c == '?' && query_pos is .None && slash_pos is .None { query_pos = .Some(i) }
+    }
+    // Strip fragment if any
+    let no_frag_end = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == '#' {
+            no_frag_end = i
+            break
+        }
+    }
+    let auth_end = match slash_pos {
+        .Some(p) => p,
+        .None => match query_pos {
+            .Some(q) => q,
+            .None => no_frag_end,
+        },
+    }
+    let authority = rest[0u64..auth_end]
+    if authority.len() == 0u64 { fail .InvalidUrl }
+    if authority.contains("@") { fail .InvalidUrl }
+
+    let request_target = if slash_pos is .Some(p) {
+        if p < no_frag_end { rest[p..no_frag_end].clone() } else { "/" }
+    } else if query_pos is .Some(q) {
+        "/${rest[q..no_frag_end]}"
+    } else {
+        "/"
+    }
+
+    let default_port: u16 = if is_https { 443u16 } else { 80u16 }
+    let (host, port) = if authority.byte(0u64) == '[' {
+        let close_b: Option<u64> = .None
+        for i in 1..authority.len() {
+            if authority.byte(i) == ']' {
+                close_b = .Some(i)
+                break
+            }
+        }
+        let cb = close_b ?? { fail FetchError.InvalidUrl }
+        let h = authority[1u64..cb].clone()
+        if h.len() == 0u64 { fail .InvalidUrl }
+        if cb + 1u64 == authority.len() {
+            (move h, default_port)
+        } else if authority.byte(cb + 1u64) == ':' {
+            let pstr = authority[(cb + 2u64)..authority.len()]
+            let pv = try { std.text.parse_u64(pstr)? } catch { _ => fail FetchError.InvalidUrl }
+            if pv == 0u64 || pv > 65535u64 { fail .InvalidUrl }
+            (move h, pv.to_u16())
+        } else {
+            fail .InvalidUrl
+        }
+    } else {
+        let colon_pos: Option<u64> = .None
+        let colon_count: u64 = 0u64
+        for i in 0..authority.len() {
+            if authority.byte(i) == ':' {
+                colon_pos = .Some(i)
+                colon_count = colon_count + 1u64
+            }
+        }
+        if colon_count > 1u64 { fail .InvalidUrl }
+        match colon_pos {
+            .Some(cp) => {
+                let h = authority[0u64..cp].clone()
+                if h.len() == 0u64 { fail .InvalidUrl }
+                let pstr = authority[(cp + 1u64)..authority.len()]
+                let pv = try { std.text.parse_u64(pstr)? } catch { _ => fail FetchError.InvalidUrl }
+                if pv == 0u64 || pv > 65535u64 { fail .InvalidUrl }
+                (move h, pv.to_u16())
+            }
+            .None => (authority.clone(), default_port),
+        }
+    }
+
+    ParsedHttpUrl {
+        is_https,
+        host,
+        host_header: authority.clone(),
+        port,
+        request_target,
+    }
+}
+
+priv fn poll_fd_until(
+    fd_ref: std.os.BorrowedFd,
+    want_write: bool,
+    want_read: bool,
+    deadline_ns: u64,
+) needs { std.sys.Poll, std.sys.Clock } fails { FetchError } {
+    let poller = try { std.sys.Poll.open()? } catch { _ => fail FetchError.HttpError }
+    let interest = if want_write && want_read {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let tok = std.sys.Token { raw: 1u64 }
+    let reg_res: Result<(), std.sys.IoError> = try { std.sys.Poll.register_fd(mut poller, fd_ref, tok, interest)? }
+    if reg_res is .Err(_) {
+        let _ = try { std.sys.Poll.close(mut poller)? }
+        fail .HttpError
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, fd_ref)? }
+            let _ = try { std.sys.Poll.close(mut poller)? }
+            fail .RequestTimedOut
+        }
+        let rem_ns = deadline_ns - now
+        let w_res: Result<u64, std.sys.IoError> = try { std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns))? }
+        match w_res {
+            .Err(_) => {
+                let _ = try { std.sys.Poll.deregister_fd(mut poller, fd_ref)? }
+                let _ = try { std.sys.Poll.close(mut poller)? }
+                fail .HttpError
+            }
+            .Ok(n) => {
+                if n == 0u64 {
+                    if poller.was_interrupted() { continue }
+                    let _ = try { std.sys.Poll.deregister_fd(mut poller, fd_ref)? }
+                    let _ = try { std.sys.Poll.close(mut poller)? }
+                    fail .RequestTimedOut
+                }
+                for ev in events {
+                    if ev.token.raw == tok.raw {
+                        let _ = try { std.sys.Poll.deregister_fd(mut poller, fd_ref)? }
+                        let _ = try { std.sys.Poll.close(mut poller)? }
+                        return
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return .None }
+    let i: u64 = 0u64
+    while i + 3u64 < buf.len {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv struct ParsedHttpRespHead {
+    status: u16,
+    content_length: Option<u64>,
+    is_chunked: bool,
+}
+
+priv fn parse_http_resp_head(head_bytes: [u8]) -> ParsedHttpRespHead fails { FetchError } {
+    let head_str = try { std.bytes.to_str(head_bytes)? } catch { _ => fail FetchError.HttpError }
+    let line_idx: u64 = 0u64
+    let status: u16 = 0u16
+    let content_length: Option<u64> = .None
+    let is_chunked = false
+
+    for raw_line in head_str.split("\r\n") {
+        if line_idx == 0u64 {
+            // HTTP/1.1 200 OK
+            if !raw_line.starts_with("HTTP/1.") { fail .HttpError }
+            let sp1: Option<u64> = .None
+            for i in 0..raw_line.len() {
+                if raw_line.byte(i) == ' ' {
+                    sp1 = .Some(i)
+                    break
+                }
+            }
+            let s1 = sp1 ?? { fail FetchError.HttpError }
+            if s1 + 4u64 > raw_line.len() { fail .HttpError }
+            let code_str = raw_line[(s1 + 1u64)..(s1 + 4u64)]
+            let code = try { std.text.parse_u64(code_str)? } catch { _ => fail FetchError.HttpError }
+            if code < 100u64 || code > 599u64 { fail .HttpError }
+            status = code.to_u16()
+            line_idx = line_idx + 1u64
+            continue
+        }
+        line_idx = line_idx + 1u64
+        if raw_line.len() == 0u64 { continue }
+        let colon: Option<u64> = .None
+        for i in 0..raw_line.len() {
+            if raw_line.byte(i) == ':' {
+                colon = .Some(i)
+                break
+            }
+        }
+        let c = colon ?? { fail FetchError.HttpError }
+        let name = raw_line[0u64..c].trim()
+        let val = raw_line[(c + 1u64)..raw_line.len()].trim()
+        if std.text.eq_ignore_ascii_case(name, "content-length") {
+            let cl = try { std.text.parse_u64(val)? } catch { _ => fail FetchError.HttpError }
+            if content_length is .Some(prev) {
+                if prev != cl { fail .HttpError }
+            }
+            content_length = .Some(cl)
+        } else if std.text.eq_ignore_ascii_case(name, "transfer-encoding") {
+            if contains_icase(val, "chunked") {
+                is_chunked = true
+            }
+        }
+    }
+    if status == 0u16 { fail .HttpError }
+    if is_chunked && content_length is .Some(_) { fail .HttpError }
+    ParsedHttpRespHead { status, content_length, is_chunked }
+}
+
+priv fn contains_icase(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if haystack.len() < needle.len() { return false }
+    let limit = haystack.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        if std.text.eq_ignore_ascii_case(haystack[i..(i + needle.len())], needle) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn parse_chunked_body_step(
+    raw: std.bytes.Bytes,
+    mut pos: u64,
+    mut out: Vec<u8>,
+    max_bytes: u64,
+) -> bool fails { FetchError } {
+    while true {
+        let rem = raw.view_of()[pos..raw.len()]
+        let crlf: Option<u64> = .None
+        let k: u64 = 0u64
+        while k + 1u64 < rem.len {
+            if rem[k] == '\r' && rem[k + 1u64] == '\n' {
+                crlf = .Some(k)
+                break
+            }
+            k = k + 1u64
+        }
+        let line_len = match crlf {
+            .Some(l) => l,
+            .None => {
+                if rem.len > 128u64 { fail .HttpError }
+                return false
+            }
+        }
+        let line_bytes = rem[0u64..line_len]
+        let semi = line_bytes.len
+        for i in 0..line_bytes.len {
+            if line_bytes[i] == ';' {
+                semi = i
+                break
+            }
+        }
+        let hex_str = try { std.bytes.to_str(line_bytes[0u64..semi])? } catch { _ => fail FetchError.HttpError }
+        let trimmed = hex_str.trim()
+        if trimmed.len() == 0u64 { fail .HttpError }
+        let chunk_sz: u64 = 0u64
+        for i in 0..trimmed.len() {
+            let ch = trimmed.byte(i)
+            let d: u64 = if ch >= '0' && ch <= '9' {
+                (ch - '0').to_u64()
+            } else if ch >= 'a' && ch <= 'f' {
+                (ch - 'a' + 10u8).to_u64()
+            } else if ch >= 'A' && ch <= 'F' {
+                (ch - 'A' + 10u8).to_u64()
+            } else {
+                fail .HttpError
+            }
+            if chunk_sz > (std.u64.MAX >> 4u64) { fail .ResponseTooLarge }
+            chunk_sz = (chunk_sz << 4u64) | d
+        }
+
+        if chunk_sz == 0u64 {
+            // Look for final empty CRLF (or trailers ending in \r\n\r\n)
+            let after_zero = pos + line_len + 2u64
+            if raw.len() >= after_zero + 2u64 && raw.view_of()[after_zero] == '\r' && raw.view_of()[after_zero + 1u64] == '\n' {
+                return true
+            }
+            if raw.len() > after_zero {
+                if find_header_end(raw.view_of()[(pos + line_len)..raw.len()]) is .Some(_) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        if chunk_sz > max_bytes || out.len() + chunk_sz > max_bytes {
+            fail .ResponseTooLarge
+        }
+        let data_start = pos + line_len + 2u64
+        let needed = data_start + chunk_sz + 2u64
+        if raw.len() < needed {
+            return false
+        }
+        let rv = raw.view_of()
+        if rv[data_start + chunk_sz] != '\r' || rv[data_start + chunk_sz + 1u64] != '\n' {
+            fail .HttpError
+        }
+        out.push_bytes(rv[data_start..(data_start + chunk_sz)])
+        pos = needed
+    }
+    false
+}
+
+priv fn build_get_request(u: ParsedHttpUrl) -> std.bytes.Bytes {
+    let req = std.bytes.Bytes.with_capacity(256u64)
+    req.push_str("GET ")
+    req.push_str(u.request_target)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(u.host_header)
+    req.push_str("\r\nUser-Agent: zdb\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    req
+}
+
+priv fn map_connect_err(e: zdb_server.net_util.NetError) -> FetchError {
+    match e {
+        .ConnectTimeout => .RequestTimedOut,
+        .WriteTimeout => .RequestTimedOut,
+        .UnexpectedEof => .UnexpectedEof,
+        _ => .HttpError,
+    }
+}
+
+priv fn fetch_http_plain_with_deadline(
+    move fd: std.os.Fd,
+    req: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { FetchError } {
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        zdb_server.net_util.write_all_bounded(fd, req.view_of(), deadline_ns)?
+    } catch {
+        e => fail map_connect_err(e)
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let hdr_end_opt: Option<u64> = .None
+    while hdr_end_opt is .None {
+        if std.sys.Clock.now() >= deadline_ns { fail .RequestTimedOut }
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let r_res: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(fd, mut chunk, 4096u64)? }
+        match r_res {
+            .Ok(n) => {
+                if n == 0u64 { fail .UnexpectedEof }
+                rx.push_bytes(chunk.view_of())
+                if find_header_end(rx.view_of()) is .Some(he) {
+                    if he > default_max_header_bytes { fail .HeadersTooLarge }
+                    hdr_end_opt = .Some(he)
+                } else if rx.len() > default_max_header_bytes {
+                    fail .HeadersTooLarge
+                }
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    poll_fd_until(fd.borrow(), false, true, deadline_ns)?
+                } else {
+                    fail .HttpError
+                }
+            }
+        }
+    }
+
+    let hdr_end = hdr_end_opt ?? { fail FetchError.HttpError }
+    let head = parse_http_resp_head(rx.view_of()[0u64..hdr_end])?
+    // Disable redirects (`3xx` fails closed) and reject any non-200 status.
+    if head.status != 200u16 { fail .HttpError }
+    if head.content_length is .Some(clen) {
+        if clen > max_bytes { fail .ResponseTooLarge }
+    }
+
+    let body_start = hdr_end + 4u64
+    let body_buf = std.bytes.Bytes.with_capacity(4096u64)
+    if rx.len() > body_start {
+        let initial = rx.view_of()[body_start..rx.len()]
+        if initial.len > max_bytes && !head.is_chunked {
+            fail .ResponseTooLarge
+        }
+        body_buf.push_bytes(initial)
+    }
+
+    if head.is_chunked {
+        let out: Vec<u8> = Vec.with_capacity(1024u64)
+        let pos: u64 = 0u64
+        while true {
+            if parse_chunked_body_step(body_buf, mut pos, mut out, max_bytes)? {
+                return out
+            }
+            if std.sys.Clock.now() >= deadline_ns { fail .RequestTimedOut }
+            let chunk = std.bytes.Bytes.with_capacity(4096u64)
+            let r_res: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(fd, mut chunk, 4096u64)? }
+            match r_res {
+                .Ok(n) => {
+                    if n == 0u64 { fail .UnexpectedEof }
+                    body_buf.push_bytes(chunk.view_of())
+                    if body_buf.len() > max_bytes + 65536u64 { fail .ResponseTooLarge }
+                }
+                .Err(e) => {
+                    if e.kind == .WouldBlock {
+                        poll_fd_until(fd.borrow(), false, true, deadline_ns)?
+                    } else {
+                        fail .UnexpectedEof
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    if head.content_length is .Some(expected) {
+        while body_buf.len() < expected {
+            if std.sys.Clock.now() >= deadline_ns { fail .RequestTimedOut }
+            let want = expected - body_buf.len()
+            let cap = if want < 4096u64 { want } else { 4096u64 }
+            let chunk = std.bytes.Bytes.with_capacity(cap)
+            let r_res: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(fd, mut chunk, cap)? }
+            match r_res {
+                .Ok(n) => {
+                    if n == 0u64 { fail .UnexpectedEof }
+                    if body_buf.len() + n > max_bytes { fail .ResponseTooLarge }
+                    body_buf.push_bytes(chunk.view_of())
+                }
+                .Err(e) => {
+                    if e.kind == .WouldBlock {
+                        poll_fd_until(fd.borrow(), false, true, deadline_ns)?
+                    } else {
+                        fail .UnexpectedEof
+                    }
+                }
+            }
+        }
+        let out: Vec<u8> = Vec.with_capacity(expected)
+        out.push_bytes(body_buf.view_of()[0u64..expected])
+        return out
+    }
+
+    while true {
+        if std.sys.Clock.now() >= deadline_ns { fail .RequestTimedOut }
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let r_res: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(fd, mut chunk, 4096u64)? }
+        match r_res {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                if body_buf.len() + n > max_bytes { fail .ResponseTooLarge }
+                body_buf.push_bytes(chunk.view_of())
+            }
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    poll_fd_until(fd.borrow(), false, true, deadline_ns)?
+                } else {
+                    fail .UnexpectedEof
+                }
+            }
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(body_buf.len())
+    out.push_bytes(body_buf.view_of())
+    out
+}
+
+priv fn fetch_https_tls_with_deadline(
+    move fd: std.os.Fd,
+    host: str,
+    req: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FetchError } {
+    let sname = try { tls.ServerName.parse(host)? } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail FetchError.InvalidUrl
+        }
+    }
+    let roots = try { tls.TrustStore.system()? } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail FetchError.TlsFailed
+        }
+    }
+    let seed_vec = try { std.sys.Random.bytes(32u64)? } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail FetchError.TlsFailed
+        }
+    }
+    if seed_vec.len() < 32u64 {
+        std.sys.Net.close_quiet(move fd)
+        fail .TlsFailed
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = seed_vec[i] }
+    let alpn: Vec<str> = Vec.new()
+    alpn.push("http/1.1")
+    let cfg = tls.ClientConfig {
+        server_name: move sname,
+        roots: move roots,
+        alpn: move alpn,
+    }
+    let now_wall = std.sys.Clock.wall()
+    let hs = try {
+        tls.io.Handshake.client_manual(move cfg, move fd, seed, now_wall)?
+    } catch {
+        _ => fail FetchError.TlsFailed
+    }
+
+    let stream: tls.io.Stream = loop (cur: tls.io.Handshake = hs) {
+        if std.sys.Clock.now() >= deadline_ns {
+            cur.close()
+            fail .RequestTimedOut
+        }
+        let drv = try { tls.io.Handshake.advance(move cur)? } catch { _ => fail FetchError.TlsFailed }
+        match move drv {
+            .Open { stream } => break stream,
+            .Waiting { hs: next } => {
+                let want_w = next.wants_write()
+                let want_r = !want_w
+                let p_res: Result<(), FetchError> = try {
+                    poll_fd_until(next.borrow_fd(), want_w, want_r, deadline_ns)?
+                }
+                if p_res is .Err(e) {
+                    next.close()
+                    fail e
+                }
+                continue(next)
+            }
+        }
+    }
+
+    // Send HTTP request over TLS stream bounded by `deadline_ns`
+    let req_view = req.view_of()
+    let sent: u64 = 0u64
+    let cur_stream = stream
+    while sent < req_view.len {
+        if std.sys.Clock.now() >= deadline_ns {
+            cur_stream.close()
+            fail .RequestTimedOut
+        }
+        let (s2, flow) = tls.io.Stream.write(move cur_stream, req_view[sent..req_view.len])
+        cur_stream = move s2
+        match flow {
+            .Moved { n } => sent = sent + n,
+            .Blocked => {
+                let want_w = cur_stream.wants_write()
+                let want_r = cur_stream.needs_recv() || !want_w
+                let p_res: Result<(), FetchError> = try {
+                    poll_fd_until(cur_stream.borrow_fd(), want_w, want_r, deadline_ns)?
+                }
+                if p_res is .Err(e) {
+                    cur_stream.close()
+                    fail e
+                }
+            }
+            .Ended | .Failed { .. } => {
+                cur_stream.close()
+                fail .TlsFailed
+            }
+        }
+    }
+    while cur_stream.wants_write() {
+        if std.sys.Clock.now() >= deadline_ns {
+            cur_stream.close()
+            fail .RequestTimedOut
+        }
+        match cur_stream.flush() {
+            .Done => break,
+            .Pending => {
+                let p_res: Result<(), FetchError> = try {
+                    poll_fd_until(cur_stream.borrow_fd(), true, false, deadline_ns)?
+                }
+                if p_res is .Err(e) {
+                    cur_stream.close()
+                    fail e
+                }
+            }
+            .Failed { .. } => {
+                cur_stream.close()
+                fail .TlsFailed
+            }
+        }
+    }
+
+    // Read response headers
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let hdr_end_opt: Option<u64> = .None
+    while hdr_end_opt is .None {
+        if std.sys.Clock.now() >= deadline_ns {
+            cur_stream.close()
+            fail .RequestTimedOut
+        }
+        let tmp = std.bytes.Bytes.with_capacity(4096u64)
+        let (s2, flow) = tls.io.Stream.read(move cur_stream, mut tmp)
+        cur_stream = move s2
+        match flow {
+            .Moved { n } => {
+                let _ = n
+                rx.push_bytes(tmp.view_of())
+                if find_header_end(rx.view_of()) is .Some(he) {
+                    if he > default_max_header_bytes {
+                        cur_stream.close()
+                        fail .HeadersTooLarge
+                    }
+                    hdr_end_opt = .Some(he)
+                } else if rx.len() > default_max_header_bytes {
+                    cur_stream.close()
+                    fail .HeadersTooLarge
+                }
+            }
+            .Blocked => {
+                let want_w = cur_stream.wants_write()
+                let p_res: Result<(), FetchError> = try {
+                    poll_fd_until(cur_stream.borrow_fd(), want_w, true, deadline_ns)?
+                }
+                if p_res is .Err(e) {
+                    cur_stream.close()
+                    fail e
+                }
+            }
+            .Ended => {
+                cur_stream.close()
+                fail .UnexpectedEof
+            }
+            .Failed { .. } => {
+                cur_stream.close()
+                fail .TlsFailed
+            }
+        }
+    }
+
+    let hdr_end = hdr_end_opt ?? {
+        cur_stream.close()
+        fail FetchError.HttpError
+    }
+    let head_res: Result<ParsedHttpRespHead, FetchError> = try { parse_http_resp_head(rx.view_of()[0u64..hdr_end])? }
+    let head = match head_res {
+        .Ok(h) => h,
+        .Err(e) => {
+            cur_stream.close()
+            fail e
+        }
+    }
+    if head.status != 200u16 {
+        cur_stream.close()
+        fail .HttpError
+    }
+    if head.content_length is .Some(clen) {
+        if clen > max_bytes {
+            cur_stream.close()
+            fail .ResponseTooLarge
+        }
+    }
+
+    let body_start = hdr_end + 4u64
+    let body_buf = std.bytes.Bytes.with_capacity(4096u64)
+    if rx.len() > body_start {
+        let initial = rx.view_of()[body_start..rx.len()]
+        if initial.len > max_bytes && !head.is_chunked {
+            cur_stream.close()
+            fail .ResponseTooLarge
+        }
+        body_buf.push_bytes(initial)
+    }
+
+    if head.is_chunked {
+        let out: Vec<u8> = Vec.with_capacity(1024u64)
+        let pos: u64 = 0u64
+        while true {
+            let done_res: Result<bool, FetchError> = try { parse_chunked_body_step(body_buf, mut pos, mut out, max_bytes)? }
+            match done_res {
+                .Ok(true) => {
+                    cur_stream.close()
+                    return out
+                }
+                .Ok(false) => {}
+                .Err(e) => {
+                    cur_stream.close()
+                    fail e
+                }
+            }
+            if std.sys.Clock.now() >= deadline_ns {
+                cur_stream.close()
+                fail .RequestTimedOut
+            }
+            let tmp = std.bytes.Bytes.with_capacity(4096u64)
+            let (s2, flow) = tls.io.Stream.read(move cur_stream, mut tmp)
+            cur_stream = move s2
+            match flow {
+                .Moved { n } => {
+                    let _ = n
+                    body_buf.push_bytes(tmp.view_of())
+                    if body_buf.len() > max_bytes + 65536u64 {
+                        cur_stream.close()
+                        fail .ResponseTooLarge
+                    }
+                }
+                .Blocked => {
+                    let want_w = cur_stream.wants_write()
+                    let p_res: Result<(), FetchError> = try {
+                        poll_fd_until(cur_stream.borrow_fd(), want_w, true, deadline_ns)?
+                    }
+                    if p_res is .Err(e) {
+                        cur_stream.close()
+                        fail e
+                    }
+                }
+                .Ended | .Failed { .. } => {
+                    cur_stream.close()
+                    fail .UnexpectedEof
+                }
+            }
+        }
+        cur_stream.close()
+        return out
+    }
+
+    if head.content_length is .Some(expected) {
+        while body_buf.len() < expected {
+            if std.sys.Clock.now() >= deadline_ns {
+                cur_stream.close()
+                fail .RequestTimedOut
+            }
+            let tmp = std.bytes.Bytes.with_capacity(4096u64)
+            let (s2, flow) = tls.io.Stream.read(move cur_stream, mut tmp)
+            cur_stream = move s2
+            match flow {
+                .Moved { n } => {
+                    if body_buf.len() + n > max_bytes {
+                        cur_stream.close()
+                        fail .ResponseTooLarge
+                    }
+                    body_buf.push_bytes(tmp.view_of())
+                }
+                .Blocked => {
+                    let want_w = cur_stream.wants_write()
+                    let p_res: Result<(), FetchError> = try {
+                        poll_fd_until(cur_stream.borrow_fd(), want_w, true, deadline_ns)?
+                    }
+                    if p_res is .Err(e) {
+                        cur_stream.close()
+                        fail e
+                    }
+                }
+                .Ended | .Failed { .. } => {
+                    cur_stream.close()
+                    fail .UnexpectedEof
+                }
+            }
+        }
+        cur_stream.close()
+        let out: Vec<u8> = Vec.with_capacity(expected)
+        out.push_bytes(body_buf.view_of()[0u64..expected])
+        return out
+    }
+
+    while true {
+        if std.sys.Clock.now() >= deadline_ns {
+            cur_stream.close()
+            fail .RequestTimedOut
+        }
+        let tmp = std.bytes.Bytes.with_capacity(4096u64)
+        let (s2, flow) = tls.io.Stream.read(move cur_stream, mut tmp)
+        cur_stream = move s2
+        match flow {
+            .Moved { n } => {
+                if body_buf.len() + n > max_bytes {
+                    cur_stream.close()
+                    fail .ResponseTooLarge
+                }
+                body_buf.push_bytes(tmp.view_of())
+            }
+            .Blocked => {
+                let want_w = cur_stream.wants_write()
+                let p_res: Result<(), FetchError> = try {
+                    poll_fd_until(cur_stream.borrow_fd(), want_w, true, deadline_ns)?
+                }
+                if p_res is .Err(e) {
+                    cur_stream.close()
+                    fail e
+                }
+            }
+            .Ended => break,
+            .Failed { .. } => {
+                cur_stream.close()
+                fail .UnexpectedEof
+            }
+        }
+    }
+    cur_stream.close()
+    let out: Vec<u8> = Vec.with_capacity(body_buf.len())
+    out.push_bytes(body_buf.view_of())
+    out
+}
+
+priv fn fetch_http_jwks(
+    url: str,
+    max_bytes: u64,
+    timeout_ms: u32,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FetchError } {
+    let parsed = parse_http_url(url)?
+    if !parsed.is_https && !is_loopback_jwks_host(parsed.host) {
+        fail .InsecureJwksScheme
+    }
+
+    let eff_ms = if timeout_ms > 0u32 { timeout_ms } else { default_timeout_ms }
+    let deadline_ns = std.sys.Clock.now().saturating_add(eff_ms.to_u64().saturating_mul(1_000_000u64))
+
+    let addr = try {
+        zdb_server.net_util.resolve_host_port(parsed.host, parsed.port)?
+    } catch {
+        _ => {
+            if std.sys.Clock.now() >= deadline_ns { fail FetchError.RequestTimedOut }
+            fail FetchError.HttpError
+        }
+    }
+    if std.sys.Clock.now() >= deadline_ns { fail .RequestTimedOut }
+
+    let fd = try {
+        zdb_server.net_util.connect_tcp_nonblocking_deadline(addr, deadline_ns)?
+    } catch {
+        e => fail map_connect_err(e)
+    }
+
+    let req = build_get_request(parsed)
+    if parsed.is_https {
+        fetch_https_tls_with_deadline(move fd, parsed.host, req, max_bytes, deadline_ns)?
+    } else {
+        fetch_http_plain_with_deadline(move fd, req, max_bytes, deadline_ns)?
+    }
+}
+
+// --- Unit Tests ---
+
+test "JwksFetcher loads file:// JWKS, enforces size cap, and rate-limits unknown-kid refresh" {
+    let sim = zdb_core.io.clock.SimClock.new(1_735_300_000i64 * 1_000_000_000i64)
+    defer sim.close()
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(sim.handle()),
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        tls.Unaudited,
+    } {
+        let base_dir = "/tmp/zdb_test_jwks_file_${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir(base_dir)?
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(base_dir)? }
+        }
+        let jwks_path = "${base_dir}/jwks.json"
+        let file_url = "file://${jwks_path}"
+
+        let seed1 = std.crypto.ed25519_keygen()?
+        let pk1 = std.crypto.ed25519_public(seed1)
+        let seed2 = std.crypto.ed25519_keygen()?
+        let pk2 = std.crypto.ed25519_public(seed2)
+
+        let x1_enc = zdb_core.security.jwt.encode_base64url(pk1)
+        let x2_enc = zdb_core.security.jwt.encode_base64url(pk2)
+
+        let jwks_v1 = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"kid\":\"k1\",\"x\":\"${x1_enc}\"}]}"
+        std.sys.Fs.write_atomic(jwks_path, jwks_v1)?
+        let fetcher = JwksFetcher.new(JwksFetcherConfig {
+            url: file_url.clone(),
+            ttl_ns: 300i64 * 1_000_000_000i64,
+            refresh_cooldown_ns: 10i64 * 1_000_000_000i64,
+            max_bytes: 256u64 * 1024u64,
+        })
+        defer fetcher.close()
+
+        let loaded = fetcher.refresh_now(zdb_core.io.clock.Clock.now_ns())?
+        assert loaded == 1u64
+        assert fetcher.fetch_count() == 1u64
+
+        let val_cfg = zdb_core.security.jwt.JwtValidationConfig {
+            expected_issuer: .Some("https://auth.local"),
+            expected_audience: .Some("zdb-api"),
+            require_exp: true,
+            require_kid: true,
+        }
+
+        let exp_s: i64 = 1_735_300_000i64 + 3600i64
+        let claims = "{\"sub\":\"alice\",\"iss\":\"https://auth.local\",\"aud\":\"zdb-api\",\"exp\":${exp_s}}"
+        let jwt1 = zdb_core.security.jwt.sign_compact_jwt(
+            "{\"alg\":\"EdDSA\",\"typ\":\"JWT\",\"kid\":\"k1\"}",
+            claims,
+            .EdDSA(seed1),
+        )
+
+        let ctx1 = fetcher.validate_token(val_cfg, jwt1, 1u64)?
+        assert ctx1.uid == "alice"
+        assert fetcher.fetch_count() == 1u64
+
+        // Second validation hits verified-token SHA-256 cache and honors caller's security_version
+        let ctx1_cached = fetcher.validate_token(val_cfg, jwt1, 42u64)?
+        assert ctx1_cached.uid == "alice"
+        assert ctx1_cached.security_version == 42u64
+
+        // Rotate JWKS on disk to include k2
+        let jwks_v2 = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"kid\":\"k1\",\"x\":\"${x1_enc}\"},{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"kid\":\"k2\",\"x\":\"${x2_enc}\"}]}"
+        std.sys.Fs.write_atomic(jwks_path, jwks_v2)?
+
+        let jwt2 = zdb_core.security.jwt.sign_compact_jwt(
+            "{\"alg\":\"EdDSA\",\"typ\":\"JWT\",\"kid\":\"k2\"}",
+            claims,
+            .EdDSA(seed2),
+        )
+
+        // Within 10s cooldown -> unknown kid must NOT trigger a fetch (anti-DoS rate limit)
+        sim.advance_ns(5i64 * 1_000_000_000i64)
+        let r_cool: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+            fetcher.validate_token(val_cfg, jwt2, 1u64)?
+        }
+        assert r_cool is .Err(.UnknownKeyId)
+        assert fetcher.fetch_count() == 1u64
+
+        // Past 10s cooldown -> unknown kid triggers automatic refresh and succeeds
+        sim.advance_ns(6i64 * 1_000_000_000i64)
+        let ctx2 = fetcher.validate_token(val_cfg, jwt2, 1u64)?
+        assert ctx2.uid == "alice"
+        assert fetcher.fetch_count() == 2u64
+
+        // Unsupported schemes and size cap rejections
+        let r_ftp: Result<Vec<u8>, FetchError> = try { fetch_jwks_bytes("ftp://example.com/jwks.json", 4096u64, 1000u32)? }
+        assert r_ftp is .Err(.UnsupportedScheme)
+        let r_big: Result<Vec<u8>, FetchError> = try { fetch_jwks_bytes(file_url, 16u64, 1000u32)? }
+        assert r_big is .Err(.ResponseTooLarge)
+    }
+}
+
+test "JwksFetcher fetches JWKS over HTTP loopback" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        tls.Unaudited,
+        std.tasks.PoolTasks,
+    } {
+        let seed = std.crypto.ed25519_keygen()?
+        let pk = std.crypto.ed25519_public(seed)
+        let x_enc = zdb_core.security.jwt.encode_base64url(pk)
+        let body = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"kid\":\"http-k1\",\"x\":\"${x_enc}\"}]}"
+
+        let srv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move srv)
+        let port = std.sys.Net.local_port(srv)?
+
+        scope {
+            let t = fork {
+                let s_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(srv)? }
+                match move s_res {
+                    .Ok(s) => {
+                        defer std.sys.Net.close_quiet(move s)
+                        let req = std.bytes.Bytes.with_capacity(1024u64)
+                        let _ = try { std.sys.Net.recv_upto(s, mut req, 1024u64)? }
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+                        let _ = try { std.sys.Net.send(s, resp)? }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            defer std.tasks.Task.join_ok(move t)
+
+            let url = "http://127.0.0.1:${port}/.well-known/jwks.json"
+            let fetcher = JwksFetcher.new(JwksFetcherConfig { url })
+            defer fetcher.close()
+
+            let loaded = fetcher.refresh_now(1_735_300_000i64 * 1_000_000_000i64)?
+            assert loaded == 1u64
+            assert fetcher.key_count() == 1u64
+        }
+    }
+}
+
+test "JwksFetcher enforces HTTPS for non-loopback, rejects redirects, times out stalled HTTP, and fails closed on disabled TLS" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        tls.Unaudited,
+        std.tasks.PoolTasks,
+    } {
+        // 1. Plaintext http:// to non-loopback hosts must be rejected
+        let r_insec: Result<Vec<u8>, FetchError> = try {
+            fetch_jwks_bytes("http://auth.example.com/.well-known/jwks.json", 4096u64, 500u32)?
+        }
+        assert r_insec is .Err(.InsecureJwksScheme)
+
+        // 2. Stalled loopback server must time out within timeout_ms
+        let srv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move srv)
+        let port = std.sys.Net.local_port(srv)?
+
+        let stop_ch = std.sync.Channel.new<u8>(1u64)
+        defer std.sync.Channel.close_drain(move stop_ch) { move _ => {} }
+
+        scope {
+            let t = fork {
+                let s_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(srv)? }
+                match move s_res {
+                    .Ok(s) => {
+                        defer std.sys.Net.close_quiet(move s)
+                        let _ = try { stop_ch.recv()? }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            defer {
+                let _ = stop_ch.send(1u8)
+                std.tasks.Task.join_ok(move t)
+            }
+
+            let url = "http://127.0.0.1:${port}/jwks.json"
+            let r_tmo: Result<Vec<u8>, FetchError> = try {
+                fetch_jwks_bytes(url, 4096u64, 80u32)?
+            }
+            let _ = stop_ch.send(1u8)
+            assert r_tmo is .Err(.RequestTimedOut)
+        }
+
+        // 3. HTTP 3xx redirect fails closed
+        let redir_srv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move redir_srv)
+        let rport = std.sys.Net.local_port(redir_srv)?
+        scope {
+            let t2 = fork {
+                let s_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(redir_srv)? }
+                match move s_res {
+                    .Ok(s) => {
+                        defer std.sys.Net.close_quiet(move s)
+                        let req = std.bytes.Bytes.with_capacity(512u64)
+                        let _ = try { std.sys.Net.recv_upto(s, mut req, 512u64)? }
+                        let _ = try { std.sys.Net.send(s, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/evil\r\nContent-Length: 0\r\n\r\n")? }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            defer std.tasks.Task.join_ok(move t2)
+            let r_redir: Result<Vec<u8>, FetchError> = try {
+                fetch_jwks_bytes("http://127.0.0.1:${rport}/jwks.json", 4096u64, 1000u32)?
+            }
+            assert r_redir is .Err(.HttpError)
+        }
+    }
+
+    // 4. Negative TLS layer check (`tls.Disabled` fails closed with `TlsFailed`)
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        tls.Disabled,
+    } {
+        let srv3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move srv3)
+        let p3 = std.sys.Net.local_port(srv3)?
+        let r_tls: Result<Vec<u8>, FetchError> = try {
+            fetch_jwks_bytes("https://127.0.0.1:${p3}/jwks.json", 4096u64, 1000u32)?
+        }
+        assert r_tls is .Err(.TlsFailed)
+    }
+}
+
+test "JwksFetcher refcounted snapshot swap, O(1) saturated 4096+ token cache eviction, and concurrent access" {
+    let sim = zdb_core.io.clock.SimClock.new(1_735_300_000i64 * 1_000_000_000i64)
+    defer sim.close()
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(sim.handle()),
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        tls.Unaudited,
+        std.tasks.PoolTasks,
+    } {
+        let fetcher = JwksFetcher.new(JwksFetcherConfig { url: "" })
+        defer fetcher.close()
+
+        let sec1 = "0123456789abcdef0123456789abcdef-v1"
+        let sec2 = "0123456789abcdef0123456789abcdef-v2"
+        let v1_bytes: Vec<u8> = Vec.with_capacity(sec1.len())
+        v1_bytes.push_bytes(sec1)
+        let v2_bytes: Vec<u8> = Vec.with_capacity(sec2.len())
+        v2_bytes.push_bytes(sec2)
+
+        fetcher.put_static_key("k1", .HS256(v1_bytes.clone()))
+        fetcher.set_default_kid("k1")
+
+        // 1. Retain snapshot v1 BEFORE swapping in k2; verify v1 stays valid until released
+        let snap_v1 = fetcher.acquire_snapshot() ?? { assert false; fail std.Overflow {} }
+        assert snap_v1.strong_count() == 2u64
+
+        fetcher.put_static_key("k2", .HS256(v2_bytes.clone()))
+        let snap_v2 = fetcher.acquire_snapshot() ?? { assert false; fail std.Overflow {} }
+        defer std.sync.Shared.release(move snap_v2)
+
+        let gen1 = std.sync.Shared.with(snap_v1) { s => s.generation }
+        let gen2 = std.sync.Shared.with(snap_v2) { s => s.generation }
+        assert gen2 > gen1
+        assert snap_v1.strong_count() == 1u64
+        let s1_has_k1 = std.sync.Shared.with(snap_v1) { s => s.jwks.keys.contains("k1") }
+        let s1_has_k2 = std.sync.Shared.with(snap_v1) { s => s.jwks.keys.contains("k2") }
+        assert s1_has_k1
+        assert !s1_has_k2
+        std.sync.Shared.release(move snap_v1)
+
+        // 2. O(1) FIFO ring eviction under saturated cache (4224 > 4096 distinct tokens)
+        let val_cfg = zdb_core.security.jwt.JwtValidationConfig {
+            expected_issuer: .Some("https://auth.local"),
+            expected_audience: .Some("zdb-api"),
+            require_exp: true,
+            require_kid: true,
+        }
+        let total_tokens = max_verified_token_cache_entries + 128u64
+        let first_jwt = ""
+        let last_jwt = ""
+        let exp_s: i64 = 1_735_300_000i64 + 3600i64
+
+        for i in 0..total_tokens {
+            let claims = "{\"sub\":\"user-${i}\",\"iss\":\"https://auth.local\",\"aud\":\"zdb-api\",\"exp\":${exp_s}}"
+            let jwt = zdb_core.security.jwt.sign_compact_jwt(
+                "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"k1\"}",
+                claims,
+                .HS256(v1_bytes.clone()),
+            )
+            let _ = fetcher.validate_token(val_cfg, jwt, 1u64)?
+            if i == 0u64 { first_jwt = jwt.clone() }
+            if i + 1u64 == total_tokens { last_jwt = move jwt }
+        }
+        assert fetcher.verified_cache_count() == max_verified_token_cache_entries
+
+        let k_first = compute_token_cache_key(first_jwt, val_cfg)
+        let k_last = compute_token_cache_key(last_jwt, val_cfg)
+        assert !fetcher.contains_cached_token_key(k_first)
+        assert fetcher.contains_cached_token_key(k_last)
+
+        // 3. Concurrent reader verification across 4 workers while rotating static keys
+        let ok_count = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move ok_count)
+        let sim_h = sim.handle()
+        defer std.sync.Shared.release_atomic(move sim_h)
+
+        let f_cfg = JwksFetcherConfig {
+            url: fetcher.url.clone(),
+            ttl_ns: fetcher.ttl_ns,
+            refresh_cooldown_ns: fetcher.refresh_cooldown_ns,
+            max_bytes: fetcher.max_bytes,
+            timeout_ms: fetcher.timeout_ms,
+        }
+        let f_state = fetcher.state_handle()
+        defer std.sync.Shared.release_mutex_with(move f_state) { move inner =>
+            let JwksStateInner {
+                static_jwks: _,
+                current_snapshot,
+                jwks_generation: _,
+                refresh_in_flight: _,
+                last_fetch_ns: _,
+                last_attempt_ns: _,
+                fetch_count: _,
+            } = move inner
+            release_opt_snapshot(move current_snapshot)
+        }
+        let f_tc = fetcher.token_cache_handle()
+        defer std.sync.Shared.release_mutex(move f_tc)
+
+        scope {
+            let t0 = fork {
+                let f_w = JwksFetcher.from_handles(f_cfg, f_state.share(), f_tc.share())
+                defer f_w.close()
+                let c_w = ok_count.share()
+                defer std.sync.Shared.release_atomic(move c_w)
+                let clk_w = sim_h.share()
+                provide { zdb_core.io.clock.SimClockLayer(move clk_w) } {
+                    for _j in 0..64 {
+                        let r: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+                            f_w.validate_token(val_cfg, last_jwt, 7u64)?
+                        }
+                        if r is .Ok(_) {
+                            let _ = std.sync.Shared.with(c_w) { a => a.fetch_add(1u64, .Relaxed) }
+                        }
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move t0)
+            let t1 = fork {
+                let f_w = JwksFetcher.from_handles(f_cfg, f_state.share(), f_tc.share())
+                defer f_w.close()
+                let c_w = ok_count.share()
+                defer std.sync.Shared.release_atomic(move c_w)
+                let clk_w = sim_h.share()
+                provide { zdb_core.io.clock.SimClockLayer(move clk_w) } {
+                    for _j in 0..64 {
+                        let r: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+                            f_w.validate_token(val_cfg, last_jwt, 7u64)?
+                        }
+                        if r is .Ok(_) {
+                            let _ = std.sync.Shared.with(c_w) { a => a.fetch_add(1u64, .Relaxed) }
+                        }
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move t1)
+            let t2 = fork {
+                let f_w = JwksFetcher.from_handles(f_cfg, f_state.share(), f_tc.share())
+                defer f_w.close()
+                let c_w = ok_count.share()
+                defer std.sync.Shared.release_atomic(move c_w)
+                let clk_w = sim_h.share()
+                provide { zdb_core.io.clock.SimClockLayer(move clk_w) } {
+                    for _j in 0..64 {
+                        let r: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+                            f_w.validate_token(val_cfg, last_jwt, 7u64)?
+                        }
+                        if r is .Ok(_) {
+                            let _ = std.sync.Shared.with(c_w) { a => a.fetch_add(1u64, .Relaxed) }
+                        }
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move t2)
+            let t3 = fork {
+                let f_w = JwksFetcher.from_handles(f_cfg, f_state.share(), f_tc.share())
+                defer f_w.close()
+                let c_w = ok_count.share()
+                defer std.sync.Shared.release_atomic(move c_w)
+                let clk_w = sim_h.share()
+                provide { zdb_core.io.clock.SimClockLayer(move clk_w) } {
+                    for _j in 0..64 {
+                        let r: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+                            f_w.validate_token(val_cfg, last_jwt, 7u64)?
+                        }
+                        if r is .Ok(_) {
+                            let _ = std.sync.Shared.with(c_w) { a => a.fetch_add(1u64, .Relaxed) }
+                        }
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move t3)
+            for k in 0..16 {
+                fetcher.put_static_key("rot-${k}", .HS256(v2_bytes.clone()))
+            }
+        }
+        assert std.sync.Shared.with(ok_count) { a => a.load(.Acquire) } == 4u64 * 64u64
+    }
+}

@@ -1,0 +1,529 @@
+namespace zdb_server.archive.sigv4
+
+/// Pure-Blood AWS Signature Version 4 (SigV4) request signer for S3-compatible object stores
+/// (AWS S3, Cloudflare R2, MinIO, GCS S3-interop, Garage, Ceph RGW).
+pub struct Credentials {
+    pub access_key_id: str,
+    pub secret_access_key: str,
+    pub aws_region: str = "us-east-1",
+    pub service: str = "s3",
+    pub session_token: str = "",
+}
+
+pub fn Credentials.is_configured(c: Credentials) -> bool {
+    c.access_key_id.len() > 0u64 && c.secret_access_key.len() > 0u64
+}
+
+pub fn Credentials.duplicate(c: Credentials) -> Credentials {
+    Credentials {
+        access_key_id: c.access_key_id.clone(),
+        secret_access_key: c.secret_access_key.clone(),
+        aws_region: c.aws_region.clone(),
+        service: c.service.clone(),
+        session_token: c.session_token.clone(),
+    }
+}
+
+pub struct HeaderEntry {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct SignedHeaders {
+    pub host: str,
+    pub amz_date: str,        // 16 bytes: YYYYMMDDTHHMMSSZ
+    pub content_sha256: str,  // 64 lowercase hex chars
+    pub security_token: Option<str>,
+    pub authorization: str,
+}
+
+pub const empty_payload_sha256_hex: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/// Formats an HTTP `Host` header value matching RFC 9110 / AWS SigV4 rules:
+/// omits default ports (80 for HTTP, 443 for HTTPS) and brackets IPv6 literals.
+pub fn format_host_header(host: str, port: u16, is_https: bool) -> str {
+    let default_port: u16 = if is_https { 443u16 } else { 80u16 }
+    let has_colon = std.bytes.find_byte_opt(host, ':') is .Some(_)
+    let is_ipv6 = has_colon && !(host.len() >= 2u64 && host.byte(0u64) == '[' && host.byte(host.len() - 1u64) == ']')
+    if port == default_port {
+        if is_ipv6 { return "[${host}]" }
+        return host.clone()
+    }
+    if is_ipv6 { return "[${host}]:${port}" }
+    "${host}:${port}"
+}
+
+priv fn push_2_digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + ((v / 10u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + (v % 10u64)).to_u8())
+}
+
+priv fn push_4_digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + ((v / 1000u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((v / 100u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((v / 10u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + (v % 10u64)).to_u8())
+}
+
+/// Formats Unix epoch seconds (UTC) into AWS SigV4 `YYYYMMDDTHHMMSSZ` (16 bytes).
+pub fn format_amz_date(unix_sec: i64) -> str {
+    let clamped = if unix_sec < 0 { 0i64 } else { unix_sec }
+    let days = clamped / 86400i64
+    let sod = (clamped % 86400i64).to_u64()
+
+    let hour = sod / 3600u64
+    let minute = (sod % 3600u64) / 60u64
+    let second = sod % 60u64
+
+    // Howard Hinnant's civil-from-days algorithm (UTC proleptic Gregorian calendar).
+    let z = days + 719468i64
+    let era = if z >= 0 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = (z - era * 146097i64).to_u64()
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let day = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let month = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = (y + (if month <= 2u64 { 1i64 } else { 0i64 })).to_u64()
+
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    push_4_digits(mut out, year)
+    push_2_digits(mut out, month)
+    push_2_digits(mut out, day)
+    out.push_byte('T')
+    push_2_digits(mut out, hour)
+    push_2_digits(mut out, minute)
+    push_2_digits(mut out, second)
+    out.push_byte('Z')
+    out.into_str_lossy()
+}
+
+/// Computes lowercase hex SHA-256 of `data` (64 ASCII bytes).
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_str(digest)
+}
+
+priv fn is_unreserved_uri_byte(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') ||
+        c == '-' || c == '_' || c == '.' || c == '~'
+}
+
+priv fn hex_digit_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    .None
+}
+
+priv fn upper_hex_char(nibble: u8) -> u8 {
+    if nibble < 10u8 { '0' + nibble } else { 'A' + (nibble - 10u8) }
+}
+
+/// Percent-encodes a string according to AWS SigV4 URI encoding rules.
+pub fn uri_encode(input: str, encode_slash: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let c = input.byte(i)
+        if is_unreserved_uri_byte(c) || (!encode_slash && c == '/') {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(upper_hex_char((c >> 4u8) & 0x0Fu8))
+            out.push_byte(upper_hex_char(c & 0x0Fu8))
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Percent-decodes `%XX` sequences in `input` (leaving malformed `%` sequences literal).
+pub fn percent_decode(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0u64
+    while i < input.len() {
+        if input.byte(i) == '%' && i + 2u64 < input.len() {
+            match (hex_digit_value(input.byte(i + 1u64)), hex_digit_value(input.byte(i + 2u64))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi << 4u8) | lo)
+                    i = i + 3u64
+                    continue
+                }
+                _ => {}
+            }
+        }
+        out.push_byte(input.byte(i))
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Canonicalizes an S3 request path: ensures a leading `'/'` and URI-encodes each segment (preserving `'/'`).
+pub fn canonical_uri(raw_path: str) -> str {
+    if raw_path.len() == 0u64 { return "/" }
+    let encoded = uri_encode(raw_path, false)
+    if encoded.len() > 0u64 && encoded.byte(0u64) == '/' {
+        return encoded
+    }
+    "/${encoded}"
+}
+
+priv struct QueryPair {
+    key: str,
+    val: str,
+}
+
+/// Canonicalizes an HTTP query string according to AWS SigV4.
+pub fn canonical_query_string(raw_query: str) -> str {
+    if raw_query.len() == 0u64 { return "" }
+    let pairs: Vec<QueryPair> = Vec.new()
+    for part in raw_query.split("&") {
+        if part.len() == 0u64 { continue }
+        let raw_k = part.clone()
+        let raw_v = ""
+        if std.bytes.find_byte_opt(part, '=') is .Some(eq) {
+            raw_k = part[0u64..eq].clone()
+            raw_v = part[(eq + 1u64)..part.len()].clone()
+        }
+        let enc_k = uri_encode(percent_decode(raw_k), true)
+        let enc_v = uri_encode(percent_decode(raw_v), true)
+        pairs.push(QueryPair { key: move enc_k, val: move enc_v })
+    }
+    pairs.sort_by { (a: QueryPair, b: QueryPair) -> Ordering =>
+        let kc = std.bytes.cmp(a.key, b.key)
+        if kc != .Equal { return kc }
+        std.bytes.cmp(a.val, b.val)
+    }
+    let out = std.bytes.Bytes.with_capacity(raw_query.len() + 8u64)
+    for idx in 0..pairs.len() {
+        if idx > 0u64 { out.push_byte('&') }
+        out.push_str(pairs[idx].key)
+        out.push_byte('=')
+        out.push_str(pairs[idx].val)
+    }
+    out.into_str_lossy()
+}
+
+/// Derives the AWS SigV4 signing key:
+/// `HMAC(HMAC(HMAC(HMAC("AWS4" + secret, date), region), service), "aws4_request")`.
+pub fn derive_signing_key(
+    secret_access_key: str,
+    date_stamp: str,
+    aws_region: str,
+    service: str,
+) -> [u8; 32] {
+    let k_secret = std.bytes.Bytes.with_capacity(4u64 + secret_access_key.len())
+    k_secret.push_str("AWS4")
+    k_secret.push_str(secret_access_key)
+
+    let k_date = std.crypto.hmac_sha256(k_secret.view_of(), date_stamp)
+    let k_sl = k_secret.slice_mut(0u64, k_secret.len())
+    std.mem.volatile_zero_slice(mut k_sl)
+    defer std.mem.volatile_zero(mut k_date)
+
+    let k_region = std.crypto.hmac_sha256(k_date, aws_region)
+    defer std.mem.volatile_zero(mut k_region)
+
+    let k_service = std.crypto.hmac_sha256(k_region, service)
+    defer std.mem.volatile_zero(mut k_service)
+
+    std.crypto.hmac_sha256(k_service, "aws4_request")
+}
+
+priv fn trim_and_collapse_spaces(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let in_space = false
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if c == ' ' || c == '\t' {
+            if !in_space {
+                out.push_byte(' ')
+                in_space = true
+            }
+        } else {
+            out.push_byte(c)
+            in_space = false
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    out.into_str_lossy()
+}
+
+pub struct CanonicalResult {
+    pub canonical_request: str,
+    pub signed_headers: str,
+}
+
+/// Builds the AWS SigV4 Canonical Request and semicolon-delimited `SignedHeaders` list.
+pub fn build_canonical_request(
+    method: str,
+    raw_path: str,
+    raw_query: str,
+    headers: [HeaderEntry],
+    payload_sha256_hex: str,
+) -> CanonicalResult {
+    let canon_uri = canonical_uri(raw_path)
+    let canon_query = canonical_query_string(raw_query)
+
+    let norm: Vec<HeaderEntry> = Vec.with_capacity(headers.len)
+    for h in headers {
+        norm.push(HeaderEntry {
+            name: ascii_lower_str(h.name),
+            value: trim_and_collapse_spaces(h.value),
+        })
+    }
+    norm.sort_by { (a: HeaderEntry, b: HeaderEntry) -> Ordering =>
+        std.bytes.cmp(a.name, b.name)
+    }
+
+    let signed_hdrs = std.bytes.Bytes.with_capacity(64u64)
+    let canon_hdrs = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0..norm.len() {
+        if i > 0u64 { signed_hdrs.push_byte(';') }
+        signed_hdrs.push_str(norm[i].name)
+        canon_hdrs.push_str(norm[i].name)
+        canon_hdrs.push_byte(':')
+        canon_hdrs.push_str(norm[i].value)
+        canon_hdrs.push_byte('\n')
+    }
+
+    let signed_headers_str = signed_hdrs.into_str_lossy()
+    let canon_hdrs_str = canon_hdrs.into_str_lossy()
+    let canonical_request = "${method}\n${canon_uri}\n${canon_query}\n${canon_hdrs_str}\n${signed_headers_str}\n${payload_sha256_hex}"
+
+    CanonicalResult {
+        canonical_request,
+        signed_headers: signed_headers_str,
+    }
+}
+
+/// Builds the AWS SigV4 String-to-Sign (`AWS4-HMAC-SHA256`).
+pub fn build_string_to_sign(
+    amz_date: str,
+    date_stamp: str,
+    aws_region: str,
+    service: str,
+    canonical_request: str,
+) -> str {
+    let canon_hash = sha256_hex(canonical_request)
+    "AWS4-HMAC-SHA256\n${amz_date}\n${date_stamp}/${aws_region}/${service}/aws4_request\n${canon_hash}"
+}
+
+/// Computes the AWS SigV4 `Authorization` header value for an explicit header set and timestamp.
+pub fn sign_custom_request(
+    creds: Credentials,
+    method: str,
+    raw_path: str,
+    raw_query: str,
+    headers: [HeaderEntry],
+    payload_sha256_hex: str,
+    amz_date: str,
+) -> str {
+    let reg = if creds.aws_region.len() > 0u64 { creds.aws_region } else { "us-east-1" }
+    let service = if creds.service.len() > 0u64 { creds.service } else { "s3" }
+    let date_stamp = if amz_date.len() >= 8u64 { amz_date[0u64..8u64].clone() } else { "" }
+
+    let canon = build_canonical_request(method, raw_path, raw_query, headers, payload_sha256_hex)
+    let sts = build_string_to_sign(amz_date, date_stamp, reg, service, canon.canonical_request)
+
+    let signing_key = derive_signing_key(creds.secret_access_key, date_stamp, reg, service)
+    defer std.mem.volatile_zero(mut signing_key)
+
+    let sig_bytes = std.crypto.hmac_sha256(signing_key, sts)
+    let sig_hex = std.enc.hex_str(sig_bytes)
+
+    "AWS4-HMAC-SHA256 Credential=${creds.access_key_id}/${date_stamp}/${reg}/${service}/aws4_request, SignedHeaders=${canon.signed_headers}, Signature=${sig_hex}"
+}
+
+/// Signs an S3 HTTP request at an explicit Unix UTC timestamp (`unix_sec`).
+pub fn sign_request_at(
+    creds: Credentials,
+    method: str,
+    host_header: str,
+    raw_path: str,
+    raw_query: str,
+    payload: [u8],
+    unix_sec: i64,
+) -> SignedHeaders {
+    let amz_date = format_amz_date(unix_sec)
+    let content_sha256 = if payload.len == 0u64 {
+        empty_payload_sha256_hex
+    } else {
+        sha256_hex(payload)
+    }
+
+    let hdrs: Vec<HeaderEntry> = Vec.with_capacity(4u64)
+    hdrs.push(HeaderEntry { name: "host", value: host_header.clone() })
+    hdrs.push(HeaderEntry { name: "x-amz-content-sha256", value: content_sha256.clone() })
+    hdrs.push(HeaderEntry { name: "x-amz-date", value: amz_date.clone() })
+    if creds.session_token.len() > 0u64 {
+        hdrs.push(HeaderEntry { name: "x-amz-security-token", value: creds.session_token.clone() })
+    }
+
+    let authorization = sign_custom_request(
+        creds,
+        method,
+        raw_path,
+        raw_query,
+        hdrs.view_of(),
+        content_sha256,
+        amz_date,
+    )
+
+    let security_token: Option<str> = if creds.session_token.len() > 0u64 {
+        .Some(creds.session_token.clone())
+    } else {
+        .None
+    }
+
+    SignedHeaders {
+        host: host_header.clone(),
+        amz_date,
+        content_sha256,
+        security_token,
+        authorization,
+    }
+}
+
+/// Signs an S3 HTTP request using the current real UTC wall-clock time.
+pub fn sign_request(
+    creds: Credentials,
+    method: str,
+    host_header: str,
+    raw_path: str,
+    raw_query: str,
+    payload: [u8],
+) -> SignedHeaders needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let now_sec = ts.ns / 1_000_000_000i64
+    sign_request_at(creds, method, host_header, raw_path, raw_query, payload, now_sec)
+}
+
+// --- Unit Tests & Official AWS SigV4 Known-Answer Vectors ---
+
+test "SigV4 UTC timestamp formatting and host header formatting" {
+    assert format_amz_date(0i64) == "19700101T000000Z"
+    assert format_amz_date(1369353600i64) == "20130524T000000Z"
+    assert format_amz_date(1440938160i64) == "20150830T123600Z"
+    assert format_amz_date(11016i64 * 86400i64 + 86399i64) == "20000229T235959Z"
+
+    assert format_host_header("s3.us-east-1.amazonaws.com", 443u16, true) == "s3.us-east-1.amazonaws.com"
+    assert format_host_header("127.0.0.1", 9000u16, false) == "127.0.0.1:9000"
+    assert format_host_header("::1", 9000u16, false) == "[::1]:9000"
+    assert format_host_header("archive.local", 80u16, false) == "archive.local"
+}
+
+test "SigV4 official AWS S3 GET Object known-answer vector" {
+    let creds = Credentials {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE",
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        aws_region: "us-east-1",
+        service: "s3",
+    }
+    let headers = [
+        HeaderEntry { name: "Host", value: "examplebucket.s3.amazonaws.com" },
+        HeaderEntry { name: "Range", value: "bytes=0-9" },
+        HeaderEntry { name: "x-amz-content-sha256", value: empty_payload_sha256_hex },
+        HeaderEntry { name: "x-amz-date", value: "20130524T000000Z" },
+    ]
+    let canon = build_canonical_request("GET", "/test.txt", "", headers, empty_payload_sha256_hex)
+    assert canon.signed_headers == "host;range;x-amz-content-sha256;x-amz-date"
+    assert canon.canonical_request == "GET\n/test.txt\n\nhost:examplebucket.s3.amazonaws.com\nrange:bytes=0-9\nx-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nx-amz-date:20130524T000000Z\n\nhost;range;x-amz-content-sha256;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    let canon_hash = sha256_hex(canon.canonical_request)
+    assert canon_hash == "7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972"
+
+    let auth = sign_custom_request(
+        creds,
+        "GET",
+        "/test.txt",
+        "",
+        headers,
+        empty_payload_sha256_hex,
+        "20130524T000000Z",
+    )
+    assert auth == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+}
+
+test "SigV4 official AWS S3 PUT Object and GET Bucket List known-answer vectors" {
+    let creds = Credentials {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE",
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        aws_region: "us-east-1",
+        service: "s3",
+    }
+
+    let payload = "Welcome to Amazon S3."
+    let payload_hash = sha256_hex(payload)
+    assert payload_hash == "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+
+    let headers = [
+        HeaderEntry { name: "date", value: "Fri, 24 May 2013 00:00:00 GMT" },
+        HeaderEntry { name: "host", value: "examplebucket.s3.amazonaws.com" },
+        HeaderEntry { name: "x-amz-content-sha256", value: payload_hash.clone() },
+        HeaderEntry { name: "x-amz-date", value: "20130524T000000Z" },
+        HeaderEntry { name: "x-amz-storage-class", value: "REDUCED_REDUNDANCY" },
+    ]
+    let auth = sign_custom_request(
+        creds,
+        "PUT",
+        "/test$$file.text",
+        "",
+        headers,
+        payload_hash,
+        "20130524T000000Z",
+    )
+    assert auth == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class, Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+
+    let signed = sign_request_at(
+        creds,
+        "GET",
+        "examplebucket.s3.amazonaws.com",
+        "/",
+        "prefix=J&max-keys=2",
+        "",
+        1369353600i64,
+    )
+    assert signed.amz_date == "20130524T000000Z"
+    assert signed.content_sha256 == empty_payload_sha256_hex
+    assert signed.security_token is .None
+    assert signed.authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+}
+
+test "SigV4 sign_request_at includes x-amz-security-token and canonicalizes query encoding" {
+    let creds = Credentials {
+        access_key_id: "ASIAIOSFODNN7EXAMPLE",
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        aws_region: "eu-west-1",
+        service: "s3",
+        session_token: "AQoDYXdzEJr///example-token",
+    }
+    let signed = sign_request_at(
+        creds,
+        "PUT",
+        "zdb-archive.s3.eu-west-1.amazonaws.com",
+        "/zdb-backups/backups/snap-1/MANIFEST",
+        "list-type=2&prefix=wal/1/",
+        "manifest-bytes",
+        1735300000i64,
+    )
+    assert signed.security_token == .Some("AQoDYXdzEJr///example-token")
+    assert signed.authorization.contains("Credential=ASIAIOSFODNN7EXAMPLE/20241227/eu-west-1/s3/aws4_request")
+    assert signed.authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token")
+
+    let cq1 = canonical_query_string("prefix=wal/1/&list-type=2")
+    let cq2 = canonical_query_string("list-type=2&prefix=wal%2f1%2F")
+    assert cq1 == "list-type=2&prefix=wal%2F1%2F"
+    assert cq2 == cq1
+}

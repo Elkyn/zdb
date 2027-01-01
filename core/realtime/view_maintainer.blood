@@ -1,0 +1,2393 @@
+namespace zdb_core.realtime.view_maintainer
+
+@derive(Show)
+pub struct InvalidateSignal {
+    sub_id: u64,
+    partition_id: str,
+    revision: u64,
+    trigger_path: Option<zdb_core.model.path.Path> = .None,
+    trigger_doc: Option<zdb_core.model.value.Value> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViewDeltaKind {
+    Enter,
+    Update,
+    Exit,
+    Refill,
+}
+
+pub fn ViewDeltaKind.to_u8(k: ViewDeltaKind) -> u8 {
+    match k {
+        .Enter => 0u8,
+        .Update => 1u8,
+        .Exit => 2u8,
+        .Refill => 3u8,
+    }
+}
+
+pub fn ViewDeltaKind.from_u8(b: u8) -> Option<ViewDeltaKind> {
+    match b {
+        0u8 => .Some(.Enter),
+        1u8 => .Some(.Update),
+        2u8 => .Some(.Exit),
+        3u8 => .Some(.Refill),
+        _ => .None,
+    }
+}
+
+@derive(Show)
+pub struct ViewDelta {
+    kind: ViewDeltaKind,
+    record_path: zdb_core.model.path.Path,
+    old_rank: Option<u64> = .None,
+    new_rank: Option<u64> = .None,
+    record: Option<zdb_core.model.record.RecordEnvelope> = .None,
+    full_payload: Option<zdb_core.model.value.Value> = .None,
+    revision: u64,
+    ordinal: u32,
+}
+
+@derive(Eq, Show)
+pub struct ViewKey {
+    query_hash: u64,
+    security_context_key: str,
+}
+
+@derive(Eq, Show)
+pub struct OwnedFulltextSpec {
+    field: Option<str>,
+    text: str,
+    match_mode: zdb_core.codec.wire_payloads.FulltextMatchMode,
+}
+
+pub fn OwnedFulltextSpec.from_query(
+    ftq: zdb_core.codec.wire_payloads.FulltextQuery,
+) -> OwnedFulltextSpec {
+    OwnedFulltextSpec {
+        field: ftq.field.clone(),
+        text: ftq.text.clone(),
+        match_mode: ftq.match_mode,
+    }
+}
+
+pub fn OwnedFulltextSpec.as_query(
+    spec: OwnedFulltextSpec,
+) -> zdb_core.codec.wire_payloads.FulltextQuery {
+    zdb_core.codec.wire_payloads.FulltextQuery {
+        field: spec.field.clone(),
+        text: spec.text.clone(),
+        match_mode: spec.match_mode,
+    }
+}
+
+@derive(Show)
+pub struct OwnedQuerySpec {
+    collection_path: zdb_core.model.path.Path,
+    filters: Vec<zdb_core.codec.wire_codec.QueryFilter>,
+    filter_tree: Option<zdb_core.codec.wire_payloads.FilterNode>,
+    or_groups: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>>,
+    fulltext: Option<OwnedFulltextSpec>,
+    order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy>,
+    limit: Option<u32>,
+    shallow: bool,
+    depth: Option<u16>,
+    projection: Vec<str>,
+    count_only: bool,
+    include_refs: Vec<str>,
+}
+
+pub fn OwnedQuerySpec.from_ast(ast: zdb_core.codec.wire_payloads.QueryAst) -> OwnedQuerySpec {
+    OwnedQuerySpec {
+        collection_path: ast.collection_path.clone(),
+        filters: ast.filters.clone(),
+        filter_tree: ast.filter_tree.clone(),
+        or_groups: ast.or_groups.clone(),
+        fulltext: match ast.fulltext {
+            .Some(ftq) => .Some(OwnedFulltextSpec.from_query(ftq)),
+            .None => .None,
+        },
+        order_by: ast.order_by.clone(),
+        limit: ast.limit,
+        shallow: ast.shallow,
+        depth: ast.depth,
+        projection: ast.projection.clone(),
+        count_only: ast.count_only,
+        include_refs: ast.include_refs.clone(),
+    }
+}
+
+pub fn OwnedQuerySpec.as_full_query_ast(
+    spec: OwnedQuerySpec,
+    limit_override: Option<u32>,
+    page_cursor: Option<zdb_core.codec.wire_codec.PageCursor>,
+) -> zdb_core.codec.wire_payloads.QueryAst {
+    let eff_limit: Option<u32> = match limit_override {
+        .Some(l) => .Some(l),
+        .None => spec.limit,
+    }
+    zdb_core.codec.wire_payloads.QueryAst {
+        collection_path: spec.collection_path.clone(),
+        filters: spec.filters.clone(),
+        filter_tree: spec.filter_tree.clone(),
+        or_groups: spec.or_groups.clone(),
+        fulltext: match spec.fulltext {
+            .Some(fts) => .Some(fts.as_query()),
+            .None => .None,
+        },
+        order_by: spec.order_by.clone(),
+        limit: eff_limit,
+        page_cursor: page_cursor.clone(),
+        shallow: spec.shallow,
+        depth: spec.depth,
+        projection: Vec.new(),
+        count_only: false,
+        include_refs: Vec.new(),
+    }
+}
+
+@derive(Show)
+pub struct SharedView {
+    view_id: u64,
+    query_hash: u64,
+    security_context_key: str,
+    partition_id: str,
+    spec: OwnedQuerySpec,
+    eff_order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy>,
+    auth: Option<zdb_core.realtime.types.RealtimeAuth>,
+    budget: zdb_core.realtime.types.RealtimeBudget,
+    limit_k: u64,
+    items: Vec<zdb_core.model.record.RecordEnvelope>,
+    retained_bytes: u64 = 0,
+    last_revision: u64 = 0,
+    last_ordinal: u32 = 0u32,
+    has_last_event: bool = false,
+    security_version: u64 = 1,
+    subscribers: Vec<u64>,
+    tenant_refcounts: Map<str, u64>,
+}
+
+priv fn SharedView.should_accept_event(v: SharedView, revision: u64, ordinal: u32) -> bool {
+    if !v.has_last_event {
+        return true
+    }
+    if revision > v.last_revision {
+        return true
+    }
+    if revision < v.last_revision {
+        return false
+    }
+    ordinal > v.last_ordinal
+}
+
+priv fn SharedView.mark_event_seen(mut v: SharedView, revision: u64, ordinal: u32) {
+    if !v.has_last_event ||
+        revision > v.last_revision ||
+        (revision == v.last_revision && ordinal > v.last_ordinal)
+    {
+        v.last_revision = revision
+        v.last_ordinal = ordinal
+        v.has_last_event = true
+    }
+}
+
+priv struct ClassCSub {
+    sub_id: u64,
+    partition_id: str,
+    throttle_window_ns: u64,
+    last_emitted_ns: i64 = 0,
+    has_emitted: bool = false,
+    pending_revision: Option<u64> = .None,
+    pending_trigger_path: Option<zdb_core.model.path.Path> = .None,
+    pending_trigger_doc: Option<zdb_core.model.value.Value> = .None,
+}
+
+@derive(Show)
+pub struct ViewSubscriptionAttachment {
+    view_id: u64,
+    snapshot_items: Vec<zdb_core.model.record.RecordEnvelope>,
+    snapshot_revision: u64,
+    security_version: u64,
+}
+
+@derive(Show)
+pub struct ViewEvalOutput {
+    view_id: u64,
+    subscriber_ids: Vec<u64>,
+    deltas: Vec<ViewDelta>,
+    budget_exceeded: bool = false,
+    revoked: bool = false,
+}
+
+priv struct SubViewBinding {
+    view_id: u64,
+    tenant_key: str,
+}
+
+@derive(Copy)
+priv struct TenantViewStats {
+    retained_bytes: u64 = 0,
+    view_count: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViewError {
+    IndexRequired,
+    QueryTooExpensive,
+    TooManyPartitions,
+    PermissionDenied,
+    QueryExecutionFailed,
+    ViewMemoryBudgetExceeded,
+    ViewAccessRevoked,
+    HostError(zdb_core.realtime.types.RealtimeHostError),
+}
+
+priv fn map_host_err(e: zdb_core.realtime.types.RealtimeHostError) -> ViewError {
+    match e {
+        .IndexRequired => .IndexRequired,
+        .QueryTooExpensive => .QueryTooExpensive,
+        .TooManyPartitions => .TooManyPartitions,
+        .PermissionDenied => .PermissionDenied,
+        .QueryExecutionFailed => .QueryExecutionFailed,
+        other => .HostError(other),
+    }
+}
+
+priv fn map_failure_code(code: zdb_core.model.record.ErrorCode) -> ViewError {
+    match code {
+        .IndexRequired => .IndexRequired,
+        .QueryTooExpensive => .QueryTooExpensive,
+        .TooManyPartitions => .TooManyPartitions,
+        .PermissionDenied => .PermissionDenied,
+        _ => .QueryExecutionFailed,
+    }
+}
+
+/// Estimates the decoded in-memory byte footprint of a retained `RecordEnvelope`
+/// inside `SharedView.items`.
+pub fn estimate_record_envelope_bytes(rec: zdb_core.model.record.RecordEnvelope) -> u64 {
+    zdb_core.realtime.types.estimate_record_bytes(rec)
+}
+
+priv fn estimate_items_bytes(items: [zdb_core.model.record.RecordEnvelope]) -> u64 {
+    let total: u64 = 0
+    for rec in items {
+        total = std.u64.saturating_add(total, estimate_record_envelope_bytes(rec))
+    }
+    total
+}
+
+/// Maintains:
+/// - Bounded Class B sorted top-K views (`LIMIT K`) with view mutualization/sharing across
+///   identical `(query_hash, security_context_key)` and bounded K+1 / re-scan refill.
+/// - Per-view, per-tenant, and global retained payload byte budgets on `SharedView.items`.
+/// - Class C throttled invalidation token emission (`InvalidateSignal`).
+pub struct ViewMaintainer {
+    next_view_id: u64 = 1,
+    max_view_retained_bytes: u64 = zdb_core.realtime.types.default_max_view_retained_bytes,
+    max_tenant_view_bytes: u64 = zdb_core.realtime.types.default_max_tenant_view_bytes,
+    max_total_view_bytes: u64 = zdb_core.realtime.types.default_max_total_view_bytes,
+    total_retained_bytes: u64 = 0,
+    priv tenant_view_stats: Map<str, TenantViewStats>,
+    views: Map<u64, SharedView>,
+    priv by_view_key: Map<str, u64>,
+    priv sub_to_view: Map<u64, SubViewBinding>,
+    priv class_c_subs: Map<u64, ClassCSub>,
+    priv pending_class_c_subs: Set<u64>,
+}
+
+pub fn ViewMaintainer.new() -> ViewMaintainer {
+    ViewMaintainer {
+        next_view_id: 1,
+        max_view_retained_bytes: zdb_core.realtime.types.default_max_view_retained_bytes,
+        max_tenant_view_bytes: zdb_core.realtime.types.default_max_tenant_view_bytes,
+        max_total_view_bytes: zdb_core.realtime.types.default_max_total_view_bytes,
+        total_retained_bytes: 0,
+        tenant_view_stats: Map.new(),
+        views: Map.new(),
+        by_view_key: Map.new(),
+        sub_to_view: Map.new(),
+        class_c_subs: Map.new(),
+        pending_class_c_subs: Set.new(),
+    }
+}
+
+pub fn ViewMaintainer.shared_view_count(vm: ViewMaintainer) -> u64 {
+    vm.views.len()
+}
+
+pub fn ViewMaintainer.total_retained_bytes(vm: ViewMaintainer) -> u64 {
+    vm.total_retained_bytes
+}
+
+pub fn ViewMaintainer.tenant_retained_bytes(vm: ViewMaintainer, tenant_key: str) -> u64 {
+    match vm.tenant_view_stats.get_view_str(tenant_key) {
+        .Some(st) => st.retained_bytes,
+        .None => 0,
+    }
+}
+
+pub fn ViewMaintainer.get_view_for_sub(vm: ViewMaintainer, sub_id: u64) -> Option<view SharedView> {
+    let binding = match vm.sub_to_view.get_view(sub_id) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    vm.views.get_view(binding.view_id)
+}
+
+pub fn ViewMaintainer.get_view_id_for_sub(vm: ViewMaintainer, sub_id: u64) -> Option<u64> {
+    match vm.sub_to_view.get_view(sub_id) {
+        .Some(b) => .Some(b.view_id),
+        .None => .None,
+    }
+}
+
+pub fn ViewMaintainer.get_view_subscribers(vm: ViewMaintainer, view_id: u64) -> Vec<u64> {
+    match vm.views.get_view(view_id) {
+        .Some(v) => v.subscribers.clone(),
+        .None => Vec.new(),
+    }
+}
+
+/// Checks whether moving `sub_ids` (any Class B subs on a rebinding connection) to
+/// `new_tenant_key` fits within `max_tenant_view_bytes`.
+pub fn ViewMaintainer.can_rebind_subs_tenant(
+    vm: ViewMaintainer,
+    sub_ids: [u64],
+    new_tenant_key: str,
+) -> bool {
+    if vm.max_tenant_view_bytes == 0 || sub_ids.len() == 0 {
+        return true
+    }
+    let seen_views: Set<u64> = Set.new()
+    let extra_bytes: u64 = 0
+    for sid in sub_ids {
+        let binding = match vm.sub_to_view.get_view(sid) {
+            .Some(b) => b,
+            .None => continue,
+        }
+        if binding.tenant_key == new_tenant_key {
+            continue
+        }
+        if seen_views.contains(binding.view_id) {
+            continue
+        }
+        seen_views.insert(binding.view_id)
+        if vm.views.get_view(binding.view_id) is .Some(v) {
+            if !v.tenant_refcounts.contains_str(new_tenant_key) {
+                extra_bytes = std.u64.saturating_add(extra_bytes, v.retained_bytes)
+            }
+        }
+    }
+    std.u64.saturating_add(vm.tenant_retained_bytes(new_tenant_key), extra_bytes) <= vm.max_tenant_view_bytes
+}
+
+/// Transfers tenant view-memory accounting for all Class B subscriptions in `sub_ids`
+/// to `new_tenant_key` after `can_rebind_subs_tenant` succeeds.
+pub fn ViewMaintainer.rebind_subs_tenant(
+    mut vm: ViewMaintainer,
+    sub_ids: [u64],
+    new_tenant_key: str,
+) {
+    for sid in sub_ids {
+        let b_idx = match vm.sub_to_view.index_of_opt(sid) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        let vid: u64 = 0
+        let old_t = ""
+        let same = false
+        vm.sub_to_view.with_value_mut(b_idx) { mut b =>
+            if b.tenant_key == new_tenant_key {
+                same = true
+            } else {
+                vid = b.view_id
+                old_t = b.tenant_key.clone()
+                b.tenant_key = new_tenant_key.clone()
+            }
+        }
+        if same {
+            continue
+        }
+        vm.add_tenant_ref_to_view(vid, new_tenant_key)
+        vm.remove_tenant_ref_from_view(vid, old_t)
+    }
+}
+
+/// Updates `view.auth`'s effective expiration timestamp on a valid non-ephemeral JWT
+/// refresh so a shared view with active refreshed subscribers does not prematurely expire
+/// while unrefreshed/abandoned views still stop admitting records once their `exp` passes.
+pub fn ViewMaintainer.refresh_view_auth_expiry(
+    mut vm: ViewMaintainer,
+    sub_id: u64,
+    new_auth: zdb_core.realtime.types.RealtimeAuth,
+) {
+    let vid = match vm.get_view_id_for_sub(sub_id) {
+        .Some(id) => id,
+        .None => return,
+    }
+    let v_idx = match vm.views.index_of_opt(vid) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let new_exp = new_auth.effective_exp_sec()
+    vm.views.with_value_mut(v_idx) { mut v =>
+        if v.auth is .Some(cur_auth) {
+            if v.subscribers.len() <= 1 {
+                v.auth = .Some(zdb_core.realtime.types.RealtimeAuth {
+                    exp_sec: new_exp,
+                    ..cur_auth.clone()
+                })
+            } else if new_exp is .Some(ne) {
+                if cur_auth.effective_exp_sec() is .Some(ce) {
+                    if ne > ce {
+                        v.auth = .Some(zdb_core.realtime.types.RealtimeAuth {
+                            exp_sec: .Some(ne),
+                            ..cur_auth.clone()
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn is_view_auth_expired(v: SharedView) -> bool needs { zdb_core.io.clock.Clock } {
+    let auth = match v.auth {
+        .Some(a) => a,
+        .None => return false,
+    }
+    let exp = match auth.effective_exp_sec() {
+        .Some(e) => e,
+        .None => return false,
+    }
+    let now_sec = zdb_core.io.clock.Clock.now_ns() / zdb_core.realtime.types.ns_per_s
+    now_sec >= exp
+}
+
+/// Attaches a Class B subscription to an existing mutualized view (if `query_hash` +
+/// `security_context_key` match) or creates a new bounded top-K view from `RealtimeHost`.
+/// Enforces per-view, per-tenant (`tenant_key`), and global retained payload byte budgets.
+pub fn ViewMaintainer.attach_class_b(
+    mut vm: ViewMaintainer,
+    sub_id: u64,
+    tenant_key: str,
+    partition_id: str,
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    auth: Option<zdb_core.realtime.types.RealtimeAuth>,
+    budget: zdb_core.realtime.types.RealtimeBudget,
+) -> ViewSubscriptionAttachment needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { ViewError } {
+    let qhash = zdb_core.realtime.types.query_hash(ast)
+    let sec_key = build_security_context_key(auth)
+    let composite_key = build_composite_view_key(qhash, sec_key)
+    let cur_sec_ver = zdb_core.realtime.types.RealtimeHost.current_security_version()
+
+    if vm.by_view_key.get_view_str(composite_key) is .Some(existing_vid) {
+        let vid = existing_vid
+        let need_refresh = match vm.views.get_view(vid) {
+            .Some(v) => v.security_version < cur_sec_ver,
+            .None => false,
+        }
+        if need_refresh {
+            let refresh_res: Result<Vec<ViewDelta>, ViewError> = try {
+                vm.refresh_view_from_storage(vid, cur_sec_ver)?
+            }
+            match refresh_res {
+                .Ok(_) => {}
+                .Err(.ViewAccessRevoked) => {}
+                .Err(e) => fail e,
+            }
+        }
+        if !vm.can_attach_tenant_to_existing_view(vid, tenant_key) {
+            fail ViewError.ViewMemoryBudgetExceeded
+        }
+
+        let snap_items: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new()
+        let snap_rev: u64 = 0
+        let view_sec_ver: u64 = cur_sec_ver
+        let v_idx = match vm.views.index_of_opt(vid) {
+            .Some(i) => i,
+            .None => fail ViewError.QueryExecutionFailed,
+        }
+        vm.views.with_value_mut(v_idx) { mut v =>
+            snap_items = clone_projected_items(v.items.view_of(), v.spec.projection.view_of())
+            snap_rev = v.last_revision
+            view_sec_ver = v.security_version
+            v.subscribers.push(sub_id)
+            if auth is .Some(a) {
+                if v.auth is .Some(va) {
+                    if a.effective_exp_sec() is .Some(ne) {
+                        if va.effective_exp_sec() is .Some(ce) {
+                            if ne > ce {
+                                v.auth = .Some(zdb_core.realtime.types.RealtimeAuth {
+                                    exp_sec: .Some(ne),
+                                    ..va.clone()
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        vm.add_tenant_ref_to_view(vid, tenant_key)
+        vm.sub_to_view.insert(sub_id, SubViewBinding {
+            view_id: vid,
+            tenant_key: tenant_key.clone(),
+        })
+        return ViewSubscriptionAttachment {
+            view_id: vid,
+            snapshot_items: move snap_items,
+            snapshot_revision: snap_rev,
+            security_version: view_sec_ver,
+        }
+    }
+
+    // Execute initial top-K query (without projection so SharedView keeps sort/filter fields)
+    let spec = OwnedQuerySpec.from_ast(ast)
+    let full_ast = spec.as_full_query_ast(.None, .None)
+
+    let outcome = try {
+        zdb_core.realtime.types.RealtimeHost.execute_query(
+            partition_id,
+            full_ast,
+            .None,
+            auth,
+            budget,
+            .None,
+        )?
+    } catch {
+        e => fail map_host_err(e)
+    }
+
+    let res = match outcome {
+        .Err(f) => fail map_failure_code(f.code),
+        .Ok(r) => r,
+    }
+
+    let initial_bytes = estimate_items_bytes(res.items.view_of())
+    if !vm.can_admit_new_view(tenant_key, initial_bytes) {
+        fail ViewError.ViewMemoryBudgetExceeded
+    }
+
+    let vid = vm.next_view_id
+    vm.next_view_id = vm.next_view_id + 1
+
+    let lim_k = std.num.min(
+        (spec.limit ?? budget.max_results.to_u32()).to_u64(),
+        budget.max_results,
+    )
+    let snap_items = clone_projected_items(res.items.view_of(), spec.projection.view_of())
+
+    let subs_list: Vec<u64> = Vec.new()
+    subs_list.push(sub_id)
+
+    let view_rec = SharedView {
+        view_id: vid,
+        query_hash: qhash,
+        security_context_key: move sec_key,
+        partition_id: partition_id.clone(),
+        spec: move spec,
+        eff_order_by: move res.eff_order_by,
+        auth: auth.clone(),
+        budget: budget.clone(),
+        limit_k: lim_k,
+        items: move res.items,
+        retained_bytes: initial_bytes,
+        last_revision: res.snapshot_revision,
+        last_ordinal: std.u32.MAX,
+        has_last_event: res.snapshot_revision > 0,
+        security_version: cur_sec_ver,
+        subscribers: move subs_list,
+        tenant_refcounts: Map.new(),
+    }
+
+    vm.views.insert(vid, move view_rec)
+    vm.add_tenant_ref_to_view(vid, tenant_key)
+    vm.by_view_key.insert(move composite_key, vid)
+    vm.sub_to_view.insert(sub_id, SubViewBinding {
+        view_id: vid,
+        tenant_key: tenant_key.clone(),
+    })
+    vm.total_retained_bytes = vm.total_retained_bytes + initial_bytes
+
+    ViewSubscriptionAttachment {
+        view_id: vid,
+        snapshot_items: move snap_items,
+        snapshot_revision: res.snapshot_revision,
+        security_version: cur_sec_ver,
+    }
+}
+
+pub fn ViewMaintainer.detach_class_b(mut vm: ViewMaintainer, sub_id: u64) -> bool {
+    let binding = match vm.sub_to_view.remove(sub_id) {
+        .Some(b) => b,
+        .None => return false,
+    }
+    let vid = binding.view_id
+    let tenant_key = binding.tenant_key
+
+    let v_idx = match vm.views.index_of_opt(vid) {
+        .Some(i) => i,
+        .None => return true,
+    }
+
+    let is_empty_subs = false
+    vm.views.with_value_mut(v_idx) { mut v =>
+        let j: u64 = 0
+        while j < v.subscribers.len() {
+            if v.subscribers[j] == sub_id {
+                let _ = v.subscribers.swap_remove(j) catch { std.NotFound => break }
+                break
+            }
+            j = j + 1
+        }
+        is_empty_subs = v.subscribers.is_empty()
+    }
+
+    vm.remove_tenant_ref_from_view(vid, tenant_key)
+
+    if is_empty_subs {
+        if vm.views.remove(vid) is .Some(v) {
+            vm.total_retained_bytes = std.u64.saturating_sub(vm.total_retained_bytes, v.retained_bytes)
+            let ckey = build_composite_view_key(v.query_hash, v.security_context_key)
+            let _ = vm.by_view_key.remove(ckey)
+        }
+    }
+    true
+}
+
+priv fn insert_record_at(
+    mut items: Vec<zdb_core.model.record.RecordEnvelope>,
+    pos: u64,
+    move rec: zdb_core.model.record.RecordEnvelope,
+) {
+    if pos >= items.len() {
+        items.push(move rec)
+    } else {
+        let _ = try {
+            items.insert(pos, move rec)?
+            true
+        } catch {
+            std.NotFound => false
+        }
+    }
+}
+
+priv fn restore_view_watermark(
+    mut vm: ViewMaintainer,
+    vid: u64,
+    prev_last_rev: u64,
+    prev_last_ord: u32,
+    prev_has_last: bool,
+) {
+    if vm.views.index_of_opt(vid) is .Some(ri) {
+        vm.views.with_value_mut(ri) { mut v =>
+            v.last_revision = prev_last_rev
+            v.last_ordinal = prev_last_ord
+            v.has_last_event = prev_has_last
+        }
+    }
+}
+
+/// Evaluates a `ChangeEvent` against a specific `SharedView` (identified via a candidate `sub_id`),
+/// maintaining sorted top-K order and performing bounded K+1 / re-scan refill on exit/rank-drop.
+pub fn ViewMaintainer.apply_event_to_view_for_sub(
+    mut vm: ViewMaintainer,
+    sub_id: u64,
+    ev: zdb_core.model.mutation.ChangeEvent,
+) -> Option<ViewEvalOutput> needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { ViewError } {
+    let vid = match vm.sub_to_view.get_view(sub_id) {
+        .Some(b) => b.view_id,
+        .None => return .None,
+    }
+    let v_idx = match vm.views.index_of_opt(vid) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+
+    let prev_last_rev: u64 = 0
+    let prev_last_ord: u32 = 0u32
+    let prev_has_last = false
+    let skip_event = false
+    let cur_sec_ver = zdb_core.realtime.types.RealtimeHost.current_security_version()
+
+    let old_idx: Option<u64> = .None
+    let matches_now = false
+    let limit_k: u64 = 0
+    let items_len: u64 = 0
+    let cur_retained: u64 = 0
+    let subs_copy: Vec<u64> = Vec.new()
+    let eff_ob_copy: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new()
+    let proj_copy: Vec<str> = Vec.new()
+    let expired = false
+
+    vm.views.with_value_mut(v_idx) { mut v =>
+        if v.partition_id != ev.partition_id || !v.should_accept_event(ev.revision, ev.ordinal) {
+            skip_event = true
+        } else {
+            prev_last_rev = v.last_revision
+            prev_last_ord = v.last_ordinal
+            prev_has_last = v.has_last_event
+            v.mark_event_seen(ev.revision, ev.ordinal)
+            v.security_version = cur_sec_ver
+            old_idx = find_record_index(v.items.view_of(), ev.record_path)
+            expired = is_view_auth_expired(v)
+            matches_now = record_matches_view(v, ev, expired)
+            limit_k = v.limit_k
+            items_len = v.items.len()
+            cur_retained = v.retained_bytes
+            subs_copy = v.subscribers.clone()
+            eff_ob_copy = v.eff_order_by.clone()
+            proj_copy = v.spec.projection.clone()
+        }
+    }
+
+    if skip_event {
+        return .None
+    }
+
+    if old_idx is .None && !matches_now {
+        return .None
+    }
+
+    let deltas: Vec<ViewDelta> = Vec.new()
+
+    if old_idx is .None && matches_now {
+        if limit_k == 0 {
+            return .None
+        }
+        let new_rec = zdb_core.model.record.RecordEnvelope {
+            partition_id: ev.partition_id.clone(),
+            path: ev.record_path.clone(),
+            revision: ev.revision,
+            generation: 1,
+            deleted: false,
+            payload: ev.after_or_delta.clone(),
+        }
+        let new_rec_bytes = estimate_record_envelope_bytes(new_rec)
+
+        if items_len < limit_k {
+            let next_bytes = std.u64.saturating_add(cur_retained, new_rec_bytes)
+            if !vm.can_resize_view(vid, next_bytes) {
+                restore_view_watermark(mut vm, vid, prev_last_rev, prev_last_ord, prev_has_last)
+                fail ViewError.ViewMemoryBudgetExceeded
+            }
+            let pos: u64 = 0
+            let proj_rec = clone_with_projection(new_rec, proj_copy.view_of())
+            let full_p: Option<zdb_core.model.value.Value> = if !proj_copy.is_empty() {
+                .Some(new_rec.payload.clone())
+            } else {
+                .None
+            }
+            if vm.views.index_of_opt(vid) is .Some(vi2) {
+                vm.views.with_value_mut(vi2) { mut v =>
+                    pos = find_insert_pos(v.items.view_of(), new_rec, eff_ob_copy.view_of())
+                    insert_record_at(mut v.items, pos, new_rec.clone())
+                }
+            }
+            vm.apply_view_retained_bytes(vid, next_bytes)
+            deltas.push(ViewDelta {
+                kind: .Enter,
+                record_path: ev.record_path.clone(),
+                new_rank: .Some(pos),
+                record: .Some(move proj_rec),
+                full_payload: move full_p,
+                revision: ev.revision,
+                ordinal: ev.ordinal,
+            })
+        } else {
+            let last_idx = items_len - 1
+            let beats_worst = false
+            let evicted_bytes: u64 = 0
+            if vm.views.get_view(vid) is .Some(v) {
+                let last_rec = v.items[last_idx]
+                if compare_records(new_rec, last_rec, eff_ob_copy.view_of()) == .Less {
+                    beats_worst = true
+                    evicted_bytes = estimate_record_envelope_bytes(last_rec)
+                }
+            }
+            if !beats_worst {
+                return .None
+            }
+            let after_evict = std.u64.saturating_sub(cur_retained, evicted_bytes)
+            let next_bytes = std.u64.saturating_add(after_evict, new_rec_bytes)
+            if !vm.can_resize_view(vid, next_bytes) {
+                restore_view_watermark(mut vm, vid, prev_last_rev, prev_last_ord, prev_has_last)
+                fail ViewError.ViewMemoryBudgetExceeded
+            }
+
+            let evicted_path = zdb_core.model.path.Path.root()
+            let pos: u64 = 0
+            let proj_rec = clone_with_projection(new_rec, proj_copy.view_of())
+            let full_p: Option<zdb_core.model.value.Value> = if !proj_copy.is_empty() {
+                .Some(new_rec.payload.clone())
+            } else {
+                .None
+            }
+            if vm.views.index_of_opt(vid) is .Some(vi2) {
+                vm.views.with_value_mut(vi2) { mut v =>
+                    if v.items.try_remove(last_idx) is .Some(evicted) {
+                        evicted_path = evicted.path
+                    }
+                    pos = find_insert_pos(v.items.view_of(), new_rec, eff_ob_copy.view_of())
+                    insert_record_at(mut v.items, pos, new_rec.clone())
+                }
+            }
+            vm.apply_view_retained_bytes(vid, next_bytes)
+            deltas.push(ViewDelta {
+                kind: .Exit,
+                record_path: move evicted_path,
+                old_rank: .Some(last_idx),
+                revision: ev.revision,
+                ordinal: ev.ordinal,
+            })
+            deltas.push(ViewDelta {
+                kind: .Enter,
+                record_path: ev.record_path.clone(),
+                new_rank: .Some(pos),
+                record: .Some(move proj_rec),
+                full_payload: move full_p,
+                revision: ev.revision,
+                ordinal: ev.ordinal,
+            })
+        }
+
+        return .Some(ViewEvalOutput {
+            view_id: vid,
+            subscriber_ids: move subs_copy,
+            deltas: move deltas,
+        })
+    }
+
+    if old_idx is .Some(idx) && !matches_now {
+        let was_full = (items_len == limit_k && limit_k > 0)
+        let removed_path = zdb_core.model.path.Path.root()
+        let removed_bytes: u64 = 0
+        if vm.views.index_of_opt(vid) is .Some(vi2) {
+            vm.views.with_value_mut(vi2) { mut v =>
+                if v.items.try_remove(idx) is .Some(removed) {
+                    removed_bytes = estimate_record_envelope_bytes(removed)
+                    removed_path = removed.path
+                }
+            }
+        }
+        vm.apply_view_retained_bytes(vid, std.u64.saturating_sub(cur_retained, removed_bytes))
+        deltas.push(ViewDelta {
+            kind: .Exit,
+            record_path: move removed_path,
+            old_rank: .Some(idx),
+            revision: ev.revision,
+            ordinal: ev.ordinal,
+        })
+
+        if was_full {
+            let refill_opt = try {
+                vm.fetch_next_k_plus_one(vid)?
+            } catch {
+                e => {
+                    restore_view_watermark(mut vm, vid, prev_last_rev, prev_last_ord, prev_has_last)
+                    fail e
+                }
+            }
+            if refill_opt is .Some(refill_rec) {
+                let already_present = match vm.views.get_view(vid) {
+                    .Some(v) => find_record_index(v.items.view_of(), refill_rec.path) is .Some(_),
+                    .None => true,
+                }
+                if !already_present {
+                    let refill_bytes = estimate_record_envelope_bytes(refill_rec)
+                    let cur_ret_now = match vm.views.get_view(vid) {
+                        .Some(v) => v.retained_bytes,
+                        .None => 0,
+                    }
+                    let next_bytes = std.u64.saturating_add(cur_ret_now, refill_bytes)
+                    if !vm.can_resize_view(vid, next_bytes) {
+                        restore_view_watermark(mut vm, vid, prev_last_rev, prev_last_ord, prev_has_last)
+                        fail ViewError.ViewMemoryBudgetExceeded
+                    }
+                    let rpath = refill_rec.path.clone()
+                    let proj_rec = clone_with_projection(refill_rec, proj_copy.view_of())
+                    let full_p: Option<zdb_core.model.value.Value> = if !proj_copy.is_empty() {
+                        .Some(refill_rec.payload.clone())
+                    } else {
+                        .None
+                    }
+                    let pos: u64 = 0
+                    if vm.views.index_of_opt(vid) is .Some(vi2) {
+                        vm.views.with_value_mut(vi2) { mut v =>
+                            pos = find_insert_pos(v.items.view_of(), refill_rec, eff_ob_copy.view_of())
+                            insert_record_at(mut v.items, pos, refill_rec.clone())
+                        }
+                    }
+                    vm.apply_view_retained_bytes(vid, next_bytes)
+                    deltas.push(ViewDelta {
+                        kind: .Refill,
+                        record_path: move rpath,
+                        new_rank: .Some(pos),
+                        record: .Some(move proj_rec),
+                        full_payload: move full_p,
+                        revision: ev.revision,
+                        ordinal: ev.ordinal,
+                    })
+                }
+            }
+        }
+
+        return .Some(ViewEvalOutput {
+            view_id: vid,
+            subscriber_ids: move subs_copy,
+            deltas: move deltas,
+        })
+    }
+
+    // Case: old_idx is .Some(idx) && matches_now (existing top-K item updated)
+    let idx = match old_idx {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let was_full = (items_len == limit_k && limit_k > 0)
+    let old_gen: u64 = 1
+    let old_bytes: u64 = 0
+    let worsened = false
+
+    let new_rec = zdb_core.model.record.RecordEnvelope {
+        partition_id: ev.partition_id.clone(),
+        path: ev.record_path.clone(),
+        revision: ev.revision,
+        generation: 1,
+        deleted: false,
+        payload: ev.after_or_delta.clone(),
+    }
+
+    if vm.views.get_view(vid) is .Some(v) {
+        let old_rec = v.items[idx]
+        old_gen = old_rec.generation
+        old_bytes = estimate_record_envelope_bytes(old_rec)
+        worsened = compare_records(old_rec, new_rec, eff_ob_copy.view_of()) == .Less
+    }
+    new_rec = zdb_core.model.record.RecordEnvelope {
+        generation: old_gen,
+        ..new_rec
+    }
+
+    if worsened && was_full {
+        let rec_deltas = try {
+            vm.reconcile_view_with_rescan(vid, ev.revision, ev.ordinal)?
+        } catch {
+            e => {
+                restore_view_watermark(mut vm, vid, prev_last_rev, prev_last_ord, prev_has_last)
+                fail e
+            }
+        }
+        if rec_deltas.is_empty() {
+            return .None
+        }
+        return .Some(ViewEvalOutput {
+            view_id: vid,
+            subscriber_ids: move subs_copy,
+            deltas: move rec_deltas,
+        })
+    }
+
+    let new_bytes = estimate_record_envelope_bytes(new_rec)
+    let next_bytes = std.u64.saturating_add(
+        std.u64.saturating_sub(cur_retained, old_bytes),
+        new_bytes,
+    )
+    if !vm.can_resize_view(vid, next_bytes) {
+        restore_view_watermark(mut vm, vid, prev_last_rev, prev_last_ord, prev_has_last)
+        fail ViewError.ViewMemoryBudgetExceeded
+    }
+
+    let proj_rec = clone_with_projection(new_rec, proj_copy.view_of())
+    let full_p: Option<zdb_core.model.value.Value> = if !proj_copy.is_empty() {
+        .Some(new_rec.payload.clone())
+    } else {
+        .None
+    }
+    let new_pos: u64 = 0
+    if vm.views.index_of_opt(vid) is .Some(vi2) {
+        vm.views.with_value_mut(vi2) { mut v =>
+            let _ = v.items.try_remove(idx)
+            new_pos = find_insert_pos(v.items.view_of(), new_rec, eff_ob_copy.view_of())
+            insert_record_at(mut v.items, new_pos, new_rec.clone())
+        }
+    }
+    vm.apply_view_retained_bytes(vid, next_bytes)
+    deltas.push(ViewDelta {
+        kind: .Update,
+        record_path: ev.record_path.clone(),
+        old_rank: .Some(idx),
+        new_rank: .Some(new_pos),
+        record: .Some(move proj_rec),
+        full_payload: move full_p,
+        revision: ev.revision,
+        ordinal: ev.ordinal,
+    })
+
+    .Some(ViewEvalOutput {
+        view_id: vid,
+        subscriber_ids: move subs_copy,
+        deltas: move deltas,
+    })
+}
+
+/// Re-evaluates all mutualized views whose `security_version < new_security_version`
+/// and returns per-view deltas for affected subscribers.
+pub fn ViewMaintainer.reconcile_security_version(
+    mut vm: ViewMaintainer,
+    new_security_version: u64,
+) -> Vec<ViewEvalOutput> needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { ViewError } {
+    let target_vids: Vec<u64> = Vec.new()
+    vm.views.for_each { vid, v =>
+        if v.security_version < new_security_version {
+            target_vids.push(vid)
+        }
+    }
+
+    let out: Vec<ViewEvalOutput> = Vec.new()
+    for vid in target_vids {
+        let subs = vm.get_view_subscribers(vid)
+        try {
+            let deltas = vm.refresh_view_from_storage(vid, new_security_version)?
+            if !deltas.is_empty() {
+                out.push(ViewEvalOutput {
+                    view_id: vid,
+                    subscriber_ids: move subs,
+                    deltas: move deltas,
+                })
+            }
+        } catch {
+            ViewError.ViewAccessRevoked => {
+                out.push(ViewEvalOutput {
+                    view_id: vid,
+                    subscriber_ids: move subs,
+                    deltas: Vec.new(),
+                    revoked: true,
+                })
+            }
+            ViewError.ViewMemoryBudgetExceeded => {
+                if vm.views.index_of_opt(vid) is .Some(vi) {
+                    vm.views.with_value_mut(vi) { mut v =>
+                        v.items.clear()
+                    }
+                    vm.apply_view_retained_bytes(vid, 0)
+                }
+                out.push(ViewEvalOutput {
+                    view_id: vid,
+                    subscriber_ids: move subs,
+                    deltas: Vec.new(),
+                    budget_exceeded: true,
+                })
+            }
+            e => fail e,
+        }
+    }
+    out
+}
+
+// --- Class C Throttled Invalidation ---
+
+pub fn ViewMaintainer.register_class_c(
+    mut vm: ViewMaintainer,
+    sub_id: u64,
+    partition_id: str,
+    throttle_window_ns: u64,
+) {
+    if vm.class_c_subs.index_of_opt(sub_id) is .Some(i) {
+        vm.class_c_subs.with_value_mut(i) { mut existing =>
+            existing.throttle_window_ns = throttle_window_ns
+        }
+        return
+    }
+    vm.class_c_subs.insert(sub_id, ClassCSub {
+        sub_id: sub_id,
+        partition_id: partition_id.clone(),
+        throttle_window_ns: throttle_window_ns,
+    })
+}
+
+pub fn ViewMaintainer.unregister_class_c(mut vm: ViewMaintainer, sub_id: u64) -> bool {
+    let _ = vm.pending_class_c_subs.remove(sub_id)
+    vm.class_c_subs.remove(sub_id).is_some()
+}
+
+/// Records a Class C invalidation event at `now_ns`.
+/// Emits `InvalidateSignal` immediately if outside the throttle window, otherwise coalesces
+/// the latest revision to be emitted on `flush_class_c_signals`.
+pub fn ViewMaintainer.record_class_c_invalidation(
+    mut vm: ViewMaintainer,
+    sub_id: u64,
+    revision: u64,
+    now_ns: i64,
+) -> Option<InvalidateSignal> {
+    vm.record_class_c_invalidation_for_event(sub_id, revision, .None, .None, now_ns)
+}
+
+pub fn ViewMaintainer.record_class_c_invalidation_for_event(
+    mut vm: ViewMaintainer,
+    sub_id: u64,
+    revision: u64,
+    trigger_path: Option<zdb_core.model.path.Path>,
+    trigger_doc: Option<zdb_core.model.value.Value>,
+    now_ns: i64,
+) -> Option<InvalidateSignal> {
+    let idx = match vm.class_c_subs.index_of_opt(sub_id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let emitted: Option<InvalidateSignal> = .None
+    let clear_pending = false
+    let mark_pending = false
+
+    vm.class_c_subs.with_value_mut(idx) { mut st =>
+        let window_elapsed = if !st.has_emitted || st.throttle_window_ns == 0 {
+            true
+        } else if now_ns >= st.last_emitted_ns {
+            (now_ns - st.last_emitted_ns).to_u64() >= st.throttle_window_ns
+        } else {
+            false
+        }
+
+        if window_elapsed {
+            st.has_emitted = true
+            st.last_emitted_ns = now_ns
+            st.pending_revision = .None
+            st.pending_trigger_path = .None
+            st.pending_trigger_doc = .None
+            clear_pending = true
+            emitted = .Some(InvalidateSignal {
+                sub_id: sub_id,
+                partition_id: st.partition_id.clone(),
+                revision: revision,
+                trigger_path: trigger_path.clone(),
+                trigger_doc: trigger_doc.clone(),
+            })
+        } else if st.pending_revision is .None || revision >= (st.pending_revision ?? 0) {
+            st.pending_revision = .Some(revision)
+            st.pending_trigger_path = trigger_path.clone()
+            // Never retain unbounded trigger_doc copies inside throttled Class C state.
+            st.pending_trigger_doc = .None
+            mark_pending = true
+        }
+    }
+
+    if clear_pending {
+        let _ = vm.pending_class_c_subs.remove(sub_id)
+    } else if mark_pending {
+        vm.pending_class_c_subs.insert(sub_id)
+    }
+    emitted
+}
+
+pub fn ViewMaintainer.flush_class_c_signals(
+    mut vm: ViewMaintainer,
+    now_ns: i64,
+) -> Vec<InvalidateSignal> {
+    if vm.pending_class_c_subs.is_empty() {
+        return Vec.new()
+    }
+    let out: Vec<InvalidateSignal> = Vec.new()
+    let flushed_ids: Vec<u64> = Vec.new()
+
+    for sid in vm.pending_class_c_subs.items_view() {
+        let idx = match vm.class_c_subs.index_of_opt(sid) {
+            .Some(i) => i,
+            .None => {
+                flushed_ids.push(sid)
+                continue
+            }
+        }
+        vm.class_c_subs.with_value_mut(idx) { mut st =>
+            match st.pending_revision {
+                .None => flushed_ids.push(sid),
+                .Some(rev) => {
+                    let window_elapsed = if !st.has_emitted || st.throttle_window_ns == 0 {
+                        true
+                    } else if now_ns >= st.last_emitted_ns {
+                        (now_ns - st.last_emitted_ns).to_u64() >= st.throttle_window_ns
+                    } else {
+                        false
+                    }
+                    if window_elapsed {
+                        st.has_emitted = true
+                        st.last_emitted_ns = now_ns
+                        st.pending_revision = .None
+                        let tp = std.mem.take(mut st.pending_trigger_path)
+                        let td = std.mem.take(mut st.pending_trigger_doc)
+                        out.push(InvalidateSignal {
+                            sub_id: st.sub_id,
+                            partition_id: st.partition_id.clone(),
+                            revision: rev,
+                            trigger_path: move tp,
+                            trigger_doc: move td,
+                        })
+                        flushed_ids.push(sid)
+                    }
+                }
+            }
+        }
+    }
+
+    for sid in flushed_ids {
+        let _ = vm.pending_class_c_subs.remove(sid)
+    }
+    out
+}
+
+// --- Internal Helpers ---
+
+priv fn ViewMaintainer.can_admit_new_view(
+    vm: ViewMaintainer,
+    tenant_key: str,
+    view_bytes: u64,
+) -> bool {
+    if vm.max_view_retained_bytes > 0 && view_bytes > vm.max_view_retained_bytes {
+        return false
+    }
+    if vm.max_total_view_bytes > 0 &&
+        std.u64.saturating_add(vm.total_retained_bytes, view_bytes) > vm.max_total_view_bytes
+    {
+        return false
+    }
+    if vm.max_tenant_view_bytes > 0 {
+        if std.u64.saturating_add(vm.tenant_retained_bytes(tenant_key), view_bytes) > vm.max_tenant_view_bytes {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ViewMaintainer.can_attach_tenant_to_existing_view(
+    vm: ViewMaintainer,
+    vid: u64,
+    tenant_key: str,
+) -> bool {
+    let v = match vm.views.get_view(vid) {
+        .Some(view_ref) => view_ref,
+        .None => return false,
+    }
+    if v.tenant_refcounts.contains_str(tenant_key) {
+        return true
+    }
+    if vm.max_tenant_view_bytes > 0 {
+        if std.u64.saturating_add(vm.tenant_retained_bytes(tenant_key), v.retained_bytes) > vm.max_tenant_view_bytes {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ViewMaintainer.can_resize_view(vm: ViewMaintainer, vid: u64, new_bytes: u64) -> bool {
+    let v = match vm.views.get_view(vid) {
+        .Some(view_ref) => view_ref,
+        .None => return false,
+    }
+    if new_bytes <= v.retained_bytes {
+        return true
+    }
+    let growth = new_bytes - v.retained_bytes
+    if vm.max_view_retained_bytes > 0 && new_bytes > vm.max_view_retained_bytes {
+        return false
+    }
+    if vm.max_total_view_bytes > 0 &&
+        std.u64.saturating_add(vm.total_retained_bytes, growth) > vm.max_total_view_bytes
+    {
+        return false
+    }
+    if vm.max_tenant_view_bytes > 0 {
+        for tkey in v.tenant_refcounts.keys_view() {
+            if std.u64.saturating_add(vm.tenant_retained_bytes(tkey), growth) > vm.max_tenant_view_bytes {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn ViewMaintainer.apply_view_retained_bytes(
+    mut vm: ViewMaintainer,
+    vid: u64,
+    new_bytes: u64,
+) {
+    let v_idx = match vm.views.index_of_opt(vid) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let old_bytes: u64 = 0
+    let tenant_keys: Vec<str> = Vec.new()
+    vm.views.with_value_mut(v_idx) { mut v =>
+        old_bytes = v.retained_bytes
+        if new_bytes != old_bytes {
+            v.retained_bytes = new_bytes
+            for tk in v.tenant_refcounts.keys_view() {
+                tenant_keys.push(tk.clone())
+            }
+        }
+    }
+    if new_bytes == old_bytes {
+        return
+    }
+    if new_bytes > old_bytes {
+        let growth = new_bytes - old_bytes
+        vm.total_retained_bytes = vm.total_retained_bytes + growth
+        for tk in tenant_keys {
+            if vm.tenant_view_stats.index_of_str_opt(tk) is .Some(ti) {
+                vm.tenant_view_stats.with_value_mut(ti) { mut st =>
+                    st.retained_bytes = st.retained_bytes + growth
+                }
+            }
+        }
+    } else {
+        let shrink = old_bytes - new_bytes
+        vm.total_retained_bytes = std.u64.saturating_sub(vm.total_retained_bytes, shrink)
+        for tk in tenant_keys {
+            if vm.tenant_view_stats.index_of_str_opt(tk) is .Some(ti) {
+                vm.tenant_view_stats.with_value_mut(ti) { mut st =>
+                    st.retained_bytes = std.u64.saturating_sub(st.retained_bytes, shrink)
+                }
+            }
+        }
+    }
+}
+
+priv fn ViewMaintainer.prune_tenant_stats_if_empty(mut vm: ViewMaintainer, tenant_key: str) {
+    let empty = match vm.tenant_view_stats.get_view_str(tenant_key) {
+        .Some(st) => st.view_count == 0 && st.retained_bytes == 0,
+        .None => false,
+    }
+    if empty {
+        let _ = vm.tenant_view_stats.remove(tenant_key)
+    }
+}
+
+priv fn ViewMaintainer.add_tenant_ref_to_view(
+    mut vm: ViewMaintainer,
+    vid: u64,
+    tenant_key: str,
+) {
+    let v_idx = match vm.views.index_of_opt(vid) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let added_new_ref = false
+    let view_ret_bytes: u64 = 0
+    vm.views.with_value_mut(v_idx) { mut v =>
+        view_ret_bytes = v.retained_bytes
+        if v.tenant_refcounts.index_of_str_opt(tenant_key) is .Some(ri) {
+            v.tenant_refcounts.with_value_mut(ri) { mut rc =>
+                rc = rc + 1
+            }
+        } else {
+            v.tenant_refcounts.insert(tenant_key.clone(), 1)
+            added_new_ref = true
+        }
+    }
+    if !added_new_ref {
+        return
+    }
+    if vm.tenant_view_stats.index_of_str_opt(tenant_key) is .Some(ti) {
+        vm.tenant_view_stats.with_value_mut(ti) { mut st =>
+            st.view_count = st.view_count + 1
+            st.retained_bytes = st.retained_bytes + view_ret_bytes
+        }
+    } else {
+        vm.tenant_view_stats.insert(tenant_key.clone(), TenantViewStats {
+            retained_bytes: view_ret_bytes,
+            view_count: 1,
+        })
+    }
+}
+
+priv fn ViewMaintainer.remove_tenant_ref_from_view(
+    mut vm: ViewMaintainer,
+    vid: u64,
+    tenant_key: str,
+) {
+    let v_idx = match vm.views.index_of_opt(vid) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let removed_last_ref = false
+    let view_ret_bytes: u64 = 0
+    vm.views.with_value_mut(v_idx) { mut v =>
+        view_ret_bytes = v.retained_bytes
+        if v.tenant_refcounts.index_of_str_opt(tenant_key) is .Some(ri) {
+            let dec_to_zero = false
+            v.tenant_refcounts.with_value_mut(ri) { mut rc =>
+                if rc > 1 {
+                    rc = rc - 1
+                } else {
+                    dec_to_zero = true
+                }
+            }
+            if dec_to_zero {
+                let _ = v.tenant_refcounts.remove(tenant_key)
+                removed_last_ref = true
+            }
+        }
+    }
+    if !removed_last_ref {
+        return
+    }
+    let prune = false
+    if vm.tenant_view_stats.index_of_str_opt(tenant_key) is .Some(ti) {
+        vm.tenant_view_stats.with_value_mut(ti) { mut st =>
+            st.retained_bytes = std.u64.saturating_sub(st.retained_bytes, view_ret_bytes)
+            st.view_count = std.u64.saturating_sub(st.view_count, 1)
+            prune = (st.view_count == 0)
+        }
+    }
+    if prune {
+        vm.prune_tenant_stats_if_empty(tenant_key)
+    }
+}
+
+priv fn ViewMaintainer.fetch_next_k_plus_one(
+    vm: ViewMaintainer,
+    vid: u64,
+) -> Option<zdb_core.model.record.RecordEnvelope> needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { ViewError } {
+    let v = match vm.views.get_view(vid) {
+        .Some(vr) => vr,
+        .None => return .None,
+    }
+    if is_view_auth_expired(v) {
+        return .None
+    }
+    let epoch = zdb_core.realtime.types.RealtimeHost.database_epoch()
+    let sec_ver = zdb_core.realtime.types.RealtimeHost.current_security_version()
+    let cur_rev = try {
+        zdb_core.realtime.types.RealtimeHost.current_revision(v.partition_id)?
+    } catch {
+        e => fail map_host_err(e)
+    }
+
+    let ast_no_cursor = v.spec.as_full_query_ast(.Some(1u32), .None)
+    let out = try {
+        zdb_core.realtime.types.RealtimeHost.execute_query(
+            v.partition_id,
+            ast_no_cursor,
+            .None,
+            v.auth,
+            v.budget,
+            .Some(1u32),
+        )?
+    } catch {
+        e => fail map_host_err(e)
+    }
+    let res = match out {
+        .Err(_) => return .None,
+        .Ok(r) => r,
+    }
+    if res.plan_kind == .ShortCircuitDenied {
+        return .None
+    }
+    if v.items.is_empty() {
+        if res.items.is_empty() {
+            return .None
+        }
+        return .Some(res.items[0].clone())
+    }
+
+    if res.needs_in_memory_sort ||
+        res.plan_kind == .FulltextIndexScan ||
+        !v.spec.or_groups.is_empty()
+    {
+        let topk_ast = v.spec.as_full_query_ast(.Some(v.limit_k.to_u32()), .None)
+        let topk_out = try {
+            zdb_core.realtime.types.RealtimeHost.execute_query(
+                v.partition_id,
+                topk_ast,
+                .None,
+                v.auth,
+                v.budget,
+                .Some(v.limit_k.to_u32()),
+            )?
+        } catch {
+            e => fail map_host_err(e)
+        }
+        let topk_res = match topk_out {
+            .Err(_) => return .None,
+            .Ok(r) => r,
+        }
+        for cand in topk_res.items {
+            if find_record_index(v.items.view_of(), cand.path) is .None {
+                return .Some(cand.clone())
+            }
+        }
+        return .None
+    }
+
+    let last_rec = v.items[v.items.len() - 1]
+    let tuple: Vec<zdb_core.model.value.Value> = Vec.with_capacity(res.cursor_sort_fields.len())
+    for ob in res.cursor_sort_fields {
+        let fv: zdb_core.model.value.Value = if ob.field == "__path__" {
+            .String(last_rec.path.bytes.clone())
+        } else {
+            zdb_core.model.schema.get_field_by_path(last_rec.payload, ob.field)
+        }
+        tuple.push(move fv)
+    }
+    let pc = zdb_core.codec.wire_codec.PageCursor {
+        database_epoch: epoch,
+        query_hash: zdb_core.realtime.types.query_hash(v.spec.as_full_query_ast(.Some(1u32), .None)),
+        security_version: sec_ver,
+        snapshot_revision: cur_rev,
+        last_sort_tuple: move tuple,
+        last_path: last_rec.path.clone(),
+    }
+    let next_ast = v.spec.as_full_query_ast(.Some(1u32), .Some(pc.clone()))
+    let next_out = try {
+        zdb_core.realtime.types.RealtimeHost.execute_query(
+            v.partition_id,
+            next_ast,
+            .Some(pc),
+            v.auth,
+            v.budget,
+            .Some(1u32),
+        )?
+    } catch {
+        e => fail map_host_err(e)
+    }
+    match next_out {
+        .Ok(nr) => {
+            if nr.items.is_empty() {
+                .None
+            } else {
+                .Some(nr.items[0].clone())
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn ViewMaintainer.refresh_view_from_storage(
+    mut vm: ViewMaintainer,
+    vid: u64,
+    new_sec_ver: u64,
+) -> Vec<ViewDelta> needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { ViewError } {
+    let (rev, ord) = match vm.views.get_view(vid) {
+        .Some(v) => (v.last_revision, v.last_ordinal),
+        .None => return Vec.new(),
+    }
+    let deltas = try {
+        vm.reconcile_view_with_rescan(vid, rev, ord)?
+    } catch {
+        e => {
+            // Fail closed on any refresh failure: purge stale cached items and keep
+            // `view.security_version` un-advanced so subsequent reconciliation still runs.
+            if vm.views.index_of_opt(vid) is .Some(vi) {
+                vm.views.with_value_mut(vi) { mut v =>
+                    v.items.clear()
+                }
+                vm.apply_view_retained_bytes(vid, 0)
+            }
+            fail e
+        }
+    }
+    if vm.views.index_of_opt(vid) is .Some(vi) {
+        vm.views.with_value_mut(vi) { mut v =>
+            v.security_version = new_sec_ver
+        }
+    }
+    deltas
+}
+
+priv fn ViewMaintainer.reconcile_view_with_rescan(
+    mut vm: ViewMaintainer,
+    vid: u64,
+    revision: u64,
+    ordinal: u32,
+) -> Vec<ViewDelta> needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { ViewError } {
+    let expired = match vm.views.get_view(vid) {
+        .Some(v) => is_view_auth_expired(v),
+        .None => return Vec.new(),
+    }
+    if expired {
+        if vm.views.index_of_opt(vid) is .Some(vi) {
+            vm.views.with_value_mut(vi) { mut v =>
+                v.items.clear()
+            }
+            vm.apply_view_retained_bytes(vid, 0)
+        }
+        fail ViewError.ViewAccessRevoked
+    }
+
+    let (pid, ast, auth_opt, budget, proj_copy) = match vm.views.get_view(vid) {
+        .Some(v) => (
+            v.partition_id.clone(),
+            v.spec.as_full_query_ast(.None, .None),
+            v.auth.clone(),
+            v.budget.clone(),
+            v.spec.projection.clone(),
+        ),
+        .None => return Vec.new(),
+    }
+
+    let out = try {
+        zdb_core.realtime.types.RealtimeHost.execute_query(
+            pid,
+            ast,
+            .None,
+            auth_opt,
+            budget,
+            .None,
+        )?
+    } catch {
+        e => fail map_host_err(e)
+    }
+
+    let res = match out {
+        .Err(_) => {
+            if vm.views.index_of_opt(vid) is .Some(vi) {
+                vm.views.with_value_mut(vi) { mut v =>
+                    v.items.clear()
+                }
+                vm.apply_view_retained_bytes(vid, 0)
+            }
+            fail ViewError.ViewAccessRevoked
+        }
+        .Ok(r) => r,
+    }
+    if res.plan_kind == .ShortCircuitDenied {
+        if vm.views.index_of_opt(vid) is .Some(vi) {
+            vm.views.with_value_mut(vi) { mut v =>
+                v.items.clear()
+            }
+            vm.apply_view_retained_bytes(vid, 0)
+        }
+        fail ViewError.ViewAccessRevoked
+    }
+
+    let new_view_bytes = estimate_items_bytes(res.items.view_of())
+    if !vm.can_resize_view(vid, new_view_bytes) {
+        fail ViewError.ViewMemoryBudgetExceeded
+    }
+
+    let deltas: Vec<ViewDelta> = Vec.new()
+    if vm.views.get_view(vid) is .Some(v) {
+        // 1. Items in old view no longer in new top-K -> exit
+        let old_i: u64 = 0
+        for old_r in v.items {
+            if find_record_index(res.items.view_of(), old_r.path) is .None {
+                deltas.push(ViewDelta {
+                    kind: .Exit,
+                    record_path: old_r.path.clone(),
+                    old_rank: .Some(old_i),
+                    revision: revision,
+                    ordinal: ordinal,
+                })
+            }
+            old_i = old_i + 1
+        }
+
+        // 2. Items in new top-K -> update or refill
+        let new_i: u64 = 0
+        for new_r in res.items {
+            if find_record_index(v.items.view_of(), new_r.path) is .Some(prev_i) {
+                let old_r = v.items[prev_i]
+                if prev_i != new_i ||
+                    old_r.revision != new_r.revision ||
+                    zdb_core.model.value.Value.compare(old_r.payload, new_r.payload) != .Equal
+                {
+                    let proj_rec = clone_with_projection(new_r, proj_copy.view_of())
+                    let full_p: Option<zdb_core.model.value.Value> = if !proj_copy.is_empty() {
+                        .Some(new_r.payload.clone())
+                    } else {
+                        .None
+                    }
+                    deltas.push(ViewDelta {
+                        kind: .Update,
+                        record_path: new_r.path.clone(),
+                        old_rank: .Some(prev_i),
+                        new_rank: .Some(new_i),
+                        record: .Some(move proj_rec),
+                        full_payload: move full_p,
+                        revision: revision,
+                        ordinal: ordinal,
+                    })
+                }
+            } else {
+                let proj_rec = clone_with_projection(new_r, proj_copy.view_of())
+                let full_p: Option<zdb_core.model.value.Value> = if !proj_copy.is_empty() {
+                    .Some(new_r.payload.clone())
+                } else {
+                    .None
+                }
+                deltas.push(ViewDelta {
+                    kind: .Refill,
+                    record_path: new_r.path.clone(),
+                    new_rank: .Some(new_i),
+                    record: .Some(move proj_rec),
+                    full_payload: move full_p,
+                    revision: revision,
+                    ordinal: ordinal,
+                })
+            }
+            new_i = new_i + 1
+        }
+    }
+
+    if vm.views.index_of_opt(vid) is .Some(vi) {
+        vm.views.with_value_mut(vi) { mut v =>
+            v.items.clear()
+            for r in res.items {
+                v.items.push(r.clone())
+            }
+        }
+        vm.apply_view_retained_bytes(vid, new_view_bytes)
+    }
+
+    deltas
+}
+
+priv fn record_matches_view(
+    v: SharedView,
+    ev: zdb_core.model.mutation.ChangeEvent,
+    auth_expired: bool,
+) -> bool needs { zdb_core.realtime.types.RealtimeHost } {
+    if ev.op == .Delete || !(ev.after_or_delta is .Object(_)) {
+        return false
+    }
+    let path = ev.record_path
+    let col = v.spec.collection_path
+    if !path.has_prefix(col) || path.eql(col) {
+        return false
+    }
+    let base_depth = col.depth()
+    if v.spec.shallow {
+        if path.depth() != base_depth + 1 {
+            return false
+        }
+    } else if v.spec.depth is .Some(md) {
+        let d = path.depth()
+        if d < base_depth || (d - base_depth) > md.to_u64() {
+            return false
+        }
+    }
+    if !zdb_core.realtime.types.matches_all_filters(ev.after_or_delta, path, v.spec.filters.view_of()) {
+        return false
+    }
+    if v.spec.filter_tree is .Some(tree) {
+        if !matches_filter_node(ev.after_or_delta, path, tree) {
+            return false
+        }
+    }
+    if !v.spec.or_groups.is_empty() {
+        let matched_or = for grp in v.spec.or_groups {
+            if zdb_core.realtime.types.matches_all_filters(ev.after_or_delta, path, grp.view_of()) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched_or {
+            return false
+        }
+    }
+    if v.spec.fulltext is .Some(ft) {
+        if !matches_fulltext_doc(ev.after_or_delta, ft) {
+            return false
+        }
+    }
+    if v.auth is .Some(ctx) {
+        if auth_expired {
+            return false
+        }
+        if !zdb_core.realtime.types.RealtimeHost.rls_can_list(path, ctx, ev.after_or_delta, v.security_version) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn matches_fulltext_doc(
+    doc: zdb_core.model.value.Value,
+    ft: OwnedFulltextSpec,
+) -> bool {
+    let q_tokens = zdb_core.realtime.types.tokenize_fulltext(ft.text)
+    if q_tokens.is_empty() {
+        return false
+    }
+    let target_val: zdb_core.model.value.Value = match ft.field {
+        .Some(fld) => {
+            if fld.len() == 0 {
+                doc
+            } else {
+                zdb_core.model.schema.get_field_by_path(doc, fld)
+            }
+        }
+        .None => doc,
+    }
+    if target_val is .Absent {
+        return false
+    }
+    let doc_set: Set<str> = Set.new()
+    collect_value_tokens_into_set(target_val, mut doc_set)
+    if doc_set.is_empty() {
+        return false
+    }
+    match ft.match_mode {
+        .AllTerms => {
+            for qt in q_tokens {
+                if !doc_set.contains_str(qt) {
+                    break false
+                }
+            } else {
+                true
+            }
+        }
+        .AnyTerm => {
+            for qt in q_tokens {
+                if doc_set.contains_str(qt) {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn collect_value_tokens_into_set(
+    val: zdb_core.model.value.Value,
+    mut set: Set<str>,
+) {
+    match val {
+        .String(s) => {
+            let toks = zdb_core.realtime.types.tokenize_fulltext(s)
+            for t in move toks {
+                if !set.contains_str(t) {
+                    set.insert(move t)
+                }
+            }
+        }
+        .Array(items) => {
+            for item in items {
+                collect_value_tokens_into_set(item, mut set)
+            }
+        }
+        .Object(fields) => {
+            for f in fields {
+                collect_value_tokens_into_set(f.value, mut set)
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn build_security_context_key(auth_opt: Option<zdb_core.realtime.types.RealtimeAuth>) -> str {
+    let auth = match auth_opt {
+        .Some(a) => a,
+        .None => return "anon",
+    }
+    let h = std.hash.WyHash.new(0x5A44425F534543u64)
+    zdb_core.realtime.types.hash_value_into(mut h, auth.claims)
+    let auth_bit: u64 = if auth.authenticated { 1 } else { 0 }
+    let digest = h.finish()
+    let b = std.bytes.Bytes.new()
+    b.push_str(auth.uid)
+    b.push_byte(':')
+    b.push_u64(auth_bit)
+    b.push_byte(':')
+    b.push_hex(digest, 1, .Lower)
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "${auth.uid}:$auth_bit:$digest"
+    }
+}
+
+priv fn build_composite_view_key(query_hash: u64, sec_ctx_key: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(query_hash, 1, .Lower)
+    b.push_byte(':')
+    b.push_str(sec_ctx_key)
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "$query_hash:$sec_ctx_key"
+    }
+}
+
+priv fn matches_filter_node(
+    doc: zdb_core.model.value.Value,
+    path: zdb_core.model.path.Path,
+    node: zdb_core.codec.wire_payloads.FilterNode,
+) -> bool {
+    match node {
+        .Predicate(f) => zdb_core.realtime.types.matches_all_filters(doc, path, [f.clone()]),
+        .AndNodes(nodes) => {
+            for n in nodes {
+                if !matches_filter_node(doc, path, n) {
+                    break false
+                }
+            } else {
+                true
+            }
+        }
+        .OrNodes(nodes) => {
+            for n in nodes {
+                if matches_filter_node(doc, path, n) {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn find_record_index(
+    items: [zdb_core.model.record.RecordEnvelope],
+    path: zdb_core.model.path.Path,
+) -> Option<u64> {
+    let i: u64 = 0
+    for r in items {
+        if r.path.eql(path) {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn find_insert_pos(
+    items: [zdb_core.model.record.RecordEnvelope],
+    rec: zdb_core.model.record.RecordEnvelope,
+    ob: [zdb_core.codec.wire_codec.QueryOrderBy],
+) -> u64 {
+    let i: u64 = 0
+    for existing in items {
+        if compare_records(rec, existing, ob) == .Less {
+            return i
+        }
+        i = i + 1
+    }
+    items.len()
+}
+
+pub fn compare_records(
+    a: zdb_core.model.record.RecordEnvelope,
+    b: zdb_core.model.record.RecordEnvelope,
+    ob: [zdb_core.codec.wire_codec.QueryOrderBy],
+) -> Ordering {
+    for item in ob {
+        if item.field == "__path__" {
+            let p_ord = std.bytes.cmp(a.path.bytes, b.path.bytes)
+            if p_ord != .Equal {
+                return if item.direction == .Asc { p_ord } else { invert_order(p_ord) }
+            }
+            continue
+        }
+        let va = zdb_core.model.schema.get_field_by_path(a.payload, item.field)
+        let vb = zdb_core.model.schema.get_field_by_path(b.payload, item.field)
+        let ord = zdb_core.model.value.Value.compare(va, vb)
+        if ord != .Equal {
+            return if item.direction == .Asc { ord } else { invert_order(ord) }
+        }
+    }
+    std.bytes.cmp(a.path.bytes, b.path.bytes)
+}
+
+priv fn invert_order(ord: Ordering) -> Ordering {
+    match ord {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+priv fn clone_with_projection(
+    rec: zdb_core.model.record.RecordEnvelope,
+    projection: [str],
+) -> zdb_core.model.record.RecordEnvelope {
+    if projection.len() == 0 || !(rec.payload is .Object(_)) {
+        return rec.clone()
+    }
+    let fields: Vec<zdb_core.model.value.Field> = Vec.new()
+    for fname in projection {
+        let v = rec.payload.get_field(fname)
+        if v is .Absent {
+            continue
+        }
+        let dup = for ex in fields {
+            if ex.key == fname {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup {
+            continue
+        }
+        fields.push(zdb_core.model.value.Field {
+            key: fname.clone(),
+            value: move v,
+        })
+    }
+    if fields.len() > 1 {
+        fields.sort_by { (a: zdb_core.model.value.Field, b: zdb_core.model.value.Field) -> Ordering =>
+            std.bytes.cmp(a.key, b.key)
+        }
+    }
+    zdb_core.model.record.RecordEnvelope {
+        partition_id: rec.partition_id.clone(),
+        path: rec.path.clone(),
+        revision: rec.revision,
+        generation: rec.generation,
+        deleted: rec.deleted,
+        payload: .Object(move fields),
+    }
+}
+
+priv fn clone_projected_items(
+    items: [zdb_core.model.record.RecordEnvelope],
+    projection: [str],
+) -> Vec<zdb_core.model.record.RecordEnvelope> {
+    let out: Vec<zdb_core.model.record.RecordEnvelope> = Vec.with_capacity(items.len())
+    for r in items {
+        out.push(clone_with_projection(r, projection))
+    }
+    out
+}
+
+// --- Unit Tests (ported from `core/realtime/view_maintainer.zig`) ---
+
+test "ViewMaintainer mutualization, top-K enter/exit, K+1 refill on delete & rank drop, and Class C throttling" {
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000)
+    defer clk.close()
+    let host = zdb_core.realtime.types.MemRealtimeHost.new("acme")
+    defer host.close()
+
+    host.set_enforce_indexes(true)
+    host.add_index(zdb_core.realtime.types.MemIndexSpec {
+        collection_pattern: "/orgs/$$orgId/posts/$$postId",
+        fields: [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }],
+    })
+
+    // Seed 4 posts with scores 10, 20, 30, 40
+    let scores = [10i64, 20i64, 30i64, 40i64]
+    let i: u64 = 1
+    for sc in scores {
+        let obj = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "score", value: .Int64(sc) },
+        ])?
+        let _ = host.put(zdb_core.model.path.Path.parse("/orgs/acme/posts/p${i}")?, obj, "seed-${i}")
+        i = i + 1
+    }
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
+    } {
+        let vm = ViewMaintainer.new()
+        let q = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+            order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }],
+            limit: .Some(2u32),
+        }
+
+        // Sub 1 and Sub 2 share the exact same mutualized view!
+        let att1 = vm.attach_class_b(101u64, "acme", "acme", q, .None, zdb_core.realtime.types.RealtimeBudget {})?
+        let att2 = vm.attach_class_b(102u64, "acme", "acme", q, .None, zdb_core.realtime.types.RealtimeBudget {})?
+        assert vm.shared_view_count() == 1
+        assert att1.view_id == att2.view_id
+        assert att1.snapshot_items.len() == 2
+        assert att1.snapshot_items[0].path.bytes == "/orgs/acme/posts/p4"
+        assert att1.snapshot_items[1].path.bytes == "/orgs/acme/posts/p3"
+
+        // Delete p4 -> p3 moves to #1 and p2 (score=20) refills #2!
+        let _ = host.delete(zdb_core.model.path.Path.parse("/orgs/acme/posts/p4")?, "del-p4")
+        let evs_del = host.scan_journal_from("acme", 4u64)
+        let out_del_opt = vm.apply_event_to_view_for_sub(101u64, evs_del[0])?
+        assert out_del_opt is .Some(_)
+        if out_del_opt is .Some(out_del) {
+            assert out_del.deltas.len() == 2
+            assert out_del.deltas[0].kind == .Exit
+            assert out_del.deltas[1].kind == .Refill
+            assert out_del.deltas[1].record_path.bytes == "/orgs/acme/posts/p2"
+        }
+
+        // Lower p3's score from 30 -> 5 -> p1 (score=10) refills into top-2 and p3 exits!
+        let low_obj = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "score", value: .Int64(5i64) },
+        ])?
+        let _ = host.put(zdb_core.model.path.Path.parse("/orgs/acme/posts/p3")?, low_obj, "drop-p3")
+        let evs_drop = host.scan_journal_from("acme", 5u64)
+        let out_drop_opt = vm.apply_event_to_view_for_sub(101u64, evs_drop[0])?
+        assert out_drop_opt is .Some(_)
+        if vm.get_view_for_sub(101u64) is .Some(v) {
+            assert v.items.len() == 2
+            assert v.items[0].path.bytes == "/orgs/acme/posts/p2"
+            assert v.items[1].path.bytes == "/orgs/acme/posts/p1"
+        } else {
+            assert false
+        }
+
+        // Class C throttling
+        vm.register_class_c(201u64, "acme", 50 * zdb_core.realtime.types.ns_per_ms)
+        let sig1_opt = vm.record_class_c_invalidation(201u64, 10u64, zdb_core.io.clock.Clock.now_ns())
+        assert sig1_opt is .Some(_)
+        if sig1_opt is .Some(sig1) {
+            assert sig1.revision == 10u64
+        }
+
+        clk.advance_ms(10i64)
+        assert vm.record_class_c_invalidation(201u64, 11u64, zdb_core.io.clock.Clock.now_ns()) is .None
+        assert vm.record_class_c_invalidation(201u64, 12u64, zdb_core.io.clock.Clock.now_ns()) is .None
+
+        clk.advance_ms(45i64)
+        let flushed = vm.flush_class_c_signals(zdb_core.io.clock.Clock.now_ns())
+        assert flushed.len() == 1
+        assert flushed[0].revision == 12u64
+
+        assert vm.detach_class_b(101u64)
+        assert vm.shared_view_count() == 1
+        assert vm.detach_class_b(102u64)
+        assert vm.shared_view_count() == 0
+        assert vm.total_retained_bytes() == 0
+        assert vm.tenant_retained_bytes("acme") == 0
+    }
+}
+
+test "ViewMaintainer K+1 refill with projection, include_refs, and implicit index order" {
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000)
+    defer clk.close()
+    let host = zdb_core.realtime.types.MemRealtimeHost.new("acme")
+    defer host.close()
+
+    host.set_enforce_indexes(true)
+    host.add_index(zdb_core.realtime.types.MemIndexSpec {
+        collection_pattern: "/orgs/$$orgId/posts/$$postId",
+        fields: [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }],
+    })
+
+    let scores = [10i64, 20i64, 30i64]
+    let i: u64 = 1
+    for sc in scores {
+        let obj = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "score", value: .Int64(sc) },
+            zdb_core.model.value.Field { key: "title", value: .String("t${i}") },
+        ])?
+        let _ = host.put(zdb_core.model.path.Path.parse("/orgs/acme/posts/p${i}")?, obj, "seed-${i}")
+        i = i + 1
+    }
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
+    } {
+        let vm = ViewMaintainer.new()
+
+        // 1. Projected + include_refs + explicit order_by (uses O(1) PageCursor refill)
+        let q_ordered = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+            order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }],
+            limit: .Some(2u32),
+            projection: ["title"],
+            include_refs: ["author"],
+        }
+        let att = vm.attach_class_b(301u64, "acme", "acme", q_ordered, .None, zdb_core.realtime.types.RealtimeBudget {})?
+        assert att.snapshot_items.len() == 2
+        assert att.snapshot_items[0].path.bytes == "/orgs/acme/posts/p3"
+        assert att.snapshot_items[1].path.bytes == "/orgs/acme/posts/p2"
+        assert att.snapshot_items[0].payload.get_field("score") is .Absent
+
+        // 2. Implicit-order query (empty order_by, range filter on score) + projection
+        let q_implicit = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+            filters: [zdb_core.codec.wire_codec.QueryFilter { field: "score", op: .Gt, value: .Int64(0i64) }],
+            order_by: Vec.new(),
+            limit: .Some(2u32),
+            projection: ["title"],
+        }
+        let att_imp = vm.attach_class_b(302u64, "acme", "acme", q_implicit, .None, zdb_core.realtime.types.RealtimeBudget {})?
+        assert att_imp.snapshot_items.len() == 2
+        assert att_imp.snapshot_items[0].path.bytes == "/orgs/acme/posts/p1"
+        assert att_imp.snapshot_items[1].path.bytes == "/orgs/acme/posts/p2"
+
+        // Delete p3 -> sub 301 refills p1 via K+1 PageCursor even with projection + include_refs!
+        let _ = host.delete(zdb_core.model.path.Path.parse("/orgs/acme/posts/p3")?, "del-p3")
+        let evs_del = host.scan_journal_from("acme", 3u64)
+        let out_del_opt = vm.apply_event_to_view_for_sub(301u64, evs_del[0])?
+        assert out_del_opt is .Some(_)
+        if out_del_opt is .Some(out_del) {
+            assert out_del.deltas.len() == 2
+            assert out_del.deltas[0].kind == .Exit
+            assert out_del.deltas[1].kind == .Refill
+            assert out_del.deltas[1].record_path.bytes == "/orgs/acme/posts/p1"
+            // Refill delta keeps projected record AND full_payload for RLS!
+            if out_del.deltas[1].record is .Some(rec) {
+                assert rec.payload.get_field("score") is .Absent
+            } else {
+                assert false
+            }
+            if out_del.deltas[1].full_payload is .Some(fp) {
+                assert fp.get_field("score") == zdb_core.model.value.Value.Int64(10i64)
+            } else {
+                assert false
+            }
+        }
+
+        // Also verify sub 302 refills remaining record when p1 is deleted
+        let _ = host.delete(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?, "del-p1")
+        let evs_del2 = host.scan_journal_from("acme", 4u64)
+        let out_imp_opt = vm.apply_event_to_view_for_sub(302u64, evs_del2[0])?
+        assert out_imp_opt is .Some(_)
+        if out_imp_opt is .Some(out_imp) {
+            assert out_imp.deltas[0].kind == .Exit
+            assert out_imp.deltas[0].record_path.bytes == "/orgs/acme/posts/p1"
+        }
+    }
+}
+
+test "security.realtime.view_maintainer: failed RLS refresh purges cached rows and leaves security_version un-advanced" {
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000)
+    defer clk.close()
+    let host = zdb_core.realtime.types.MemRealtimeHost.new("acme")
+    defer host.close()
+
+    host.add_rls_policy(zdb_core.realtime.types.MemRlsPolicy {
+        pattern: "/orgs/$$orgId/posts/$$postId",
+        rule: .FieldEquals { field: "tag", value: .String("small") },
+    })
+
+    let small_payload = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "body", value: .String("secret-before-revocation") },
+        zdb_core.model.value.Field { key: "tag", value: .String("small") },
+    ])?
+    let _ = host.put(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?, small_payload, "m-small")
+
+    let big_b = std.bytes.Bytes.new()
+    let bi: u64 = 0
+    while bi < 6 * 1024 {
+        big_b.push_byte('x')
+        bi = bi + 1
+    }
+    let big_str = big_b.to_str()?
+    let big_payload = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "body", value: .String(big_str) },
+        zdb_core.model.value.Field { key: "tag", value: .String("big") },
+    ])?
+    let _ = host.put(zdb_core.model.path.Path.parse("/orgs/acme/posts/p2")?, big_payload, "m-big")
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
+    } {
+        let vm = ViewMaintainer.new()
+        vm.max_view_retained_bytes = 4 * 1024
+        vm.max_tenant_view_bytes = 16 * 1024
+        vm.max_total_view_bytes = 64 * 1024
+
+        let auth = zdb_core.realtime.types.RealtimeAuth {
+            uid: "alice",
+            claims: .Object(Vec.new()),
+            authenticated: true,
+        }
+        let q = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+            limit: .Some(10u32),
+        }
+
+        // Initial subscribe succeeds and caches p1 under initial security_version.
+        let att1 = vm.attach_class_b(1u64, "u:alice", "acme", q, .Some(auth.clone()), zdb_core.realtime.types.RealtimeBudget {})?
+        assert att1.snapshot_items.len() == 1
+        assert att1.snapshot_items[0].path.bytes == "/orgs/acme/posts/p1"
+
+        // Revoke access to "small" and promote "big" (which exceeds 4 KiB view budget).
+        host.clear_rls_policies()
+        host.add_rls_policy(zdb_core.realtime.types.MemRlsPolicy {
+            pattern: "/orgs/$$orgId/posts/$$postId",
+            rule: .FieldEquals { field: "tag", value: .String("big") },
+        })
+        let new_sv = host.bump_security_version()
+
+        // 1. Concurrent resubscribe triggers refresh_view_from_storage -> ViewMemoryBudgetExceeded.
+        let r1: Result<ViewSubscriptionAttachment, ViewError> = try {
+            vm.attach_class_b(2u64, "u:alice", "acme", q, .Some(auth.clone()), zdb_core.realtime.types.RealtimeBudget {})?
+        }
+        assert r1 is .Err(.ViewMemoryBudgetExceeded)
+
+        // 2. View MUST have purged cached revoked rows AND kept security_version < new_sv!
+        assert vm.total_retained_bytes() == 0
+        if vm.views.get_view(att1.view_id) is .Some(v) {
+            assert v.items.len() == 0
+            assert v.security_version < new_sv
+        } else {
+            assert false
+        }
+
+        // 3. A second retry MUST STILL fail with ViewMemoryBudgetExceeded (never serving stale p1!).
+        let r2: Result<ViewSubscriptionAttachment, ViewError> = try {
+            vm.attach_class_b(3u64, "u:alice", "acme", q, .Some(auth.clone()), zdb_core.realtime.types.RealtimeBudget {})?
+        }
+        assert r2 is .Err(.ViewMemoryBudgetExceeded)
+
+        // 4. Subsequent reconcile_security_version MUST NOT skip the view (still sees stale security_version).
+        let evals = vm.reconcile_security_version(new_sv)?
+        assert evals.len() == 1
+        assert evals[0].budget_exceeded
+    }
+}
+
+test "ViewMaintainer query_hash matches core.query.ast.query_hash and PageCursor refill passes cursor validation" {
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000)
+    defer clk.close()
+    let host = zdb_core.realtime.types.MemRealtimeHost.new("acme")
+    defer host.close()
+
+    host.set_enforce_indexes(true)
+    host.add_index(zdb_core.realtime.types.MemIndexSpec {
+        collection_pattern: "/orgs/$$orgId/posts/$$postId",
+        fields: [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }],
+    })
+
+    let q_base = zdb_core.codec.wire_payloads.QueryAst {
+        collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+        order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }],
+        limit: .Some(2u32),
+    }
+    let q_one = zdb_core.codec.wire_payloads.QueryAst {
+        collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+        order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }],
+        limit: .Some(1u32),
+    }
+    assert zdb_core.realtime.types.query_hash(q_base) == zdb_core.query.ast.query_hash(q_base)
+    assert zdb_core.realtime.types.query_hash(q_one) == zdb_core.query.ast.query_hash(q_one)
+
+    let scores = [10i64, 20i64, 30i64]
+    let idx: u64 = 1
+    for sc in scores {
+        let doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "score", value: .Int64(sc) },
+        ])?
+        let _ = host.put(zdb_core.model.path.Path.parse("/orgs/acme/posts/p${idx}")?, doc, "seed-${idx}")
+        idx = idx + 1
+    }
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
+    } {
+        let vm = ViewMaintainer.new()
+        let att = vm.attach_class_b(1u64, "acme", "acme", q_base, .None, zdb_core.realtime.types.RealtimeBudget {})?
+        assert att.snapshot_items.len() == 2
+        assert att.snapshot_items[0].path.bytes == "/orgs/acme/posts/p3"
+        assert att.snapshot_items[1].path.bytes == "/orgs/acme/posts/p2"
+
+        let _ = host.delete(zdb_core.model.path.Path.parse("/orgs/acme/posts/p3")?, "del-p3")
+        let evs = host.scan_journal_from("acme", 3u64)
+        let out_opt = vm.apply_event_to_view_for_sub(1u64, evs[0])?
+        assert out_opt is .Some(_)
+        if out_opt is .Some(out) {
+            assert out.deltas.len() == 2
+            assert out.deltas[0].kind == .Exit
+            assert out.deltas[0].record_path.bytes == "/orgs/acme/posts/p3"
+            assert out.deltas[1].kind == .Refill
+            assert out.deltas[1].record_path.bytes == "/orgs/acme/posts/p1"
+        }
+    }
+}
+

@@ -1,0 +1,14 @@
+namespace zdb_core_posix.real_clock
+
+/// Real wall-clock backed by Blood `std.sys.Clock`.
+pub layer RealClock: zdb_core.io.clock.Clock needs { std.sys.Clock } {
+    fn now_ns() -> i64 {
+        std.sys.Clock.wall().ns
+    }
+}
+
+test "RealClock returns positive timestamp" {
+    provide { std.sys.Clock.Live, RealClock } {
+        assert zdb_core.io.clock.Clock.now_ns() > 0
+    }
+}

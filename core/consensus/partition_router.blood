@@ -1,0 +1,1347 @@
+namespace zdb_core.consensus.partition_router
+
+@derive(Copy, Eq, Show)
+pub enum RouterError {
+    RouteNotFound,
+    PartitionRetired,
+    InvalidHashRange,
+    NoMatchingSplitChild,
+    BoundaryResolveFailed,
+    InvalidPath,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RouteState {
+    Active,
+    Moving,
+    Splitting,
+    Retired,
+}
+
+pub fn RouteState.to_u8(s: RouteState) -> u8 {
+    match s {
+        .Active => 0u8,
+        .Moving => 1u8,
+        .Splitting => 2u8,
+        .Retired => 3u8,
+    }
+}
+
+pub fn RouteState.from_u8(v: u8) -> Option<RouteState> {
+    match v {
+        0u8 => .Some(.Active),
+        1u8 => .Some(.Moving),
+        2u8 => .Some(.Splitting),
+        3u8 => .Some(.Retired),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct ChildRouteSpec {
+    pub group_id: str,
+    pub partition_id: str,
+    pub storage_partition_id: str = "",
+    pub min_hash: u64,
+    pub max_hash: u64,
+}
+
+pub fn ChildRouteSpec.duplicate(c: ChildRouteSpec) -> ChildRouteSpec {
+    ChildRouteSpec {
+        group_id: c.group_id.clone(),
+        partition_id: c.partition_id.clone(),
+        storage_partition_id: c.storage_partition_id.clone(),
+        min_hash: c.min_hash,
+        max_hash: c.max_hash,
+    }
+}
+
+pub fn ChildRouteSpec.effective_storage_pid(c: ChildRouteSpec) -> str {
+    if c.storage_partition_id.len() > 0u64 {
+        c.storage_partition_id.clone()
+    } else {
+        c.partition_id.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub struct PartitionRoute {
+    pub partition_id: str,
+    pub storage_partition_id: str = "",
+    pub group_id: str,
+    pub epoch: u64,
+    pub state: RouteState,
+    pub leader_node_id: Option<u32> = .None,
+    pub replica_nodes: Vec<u32> = Vec.new(),
+    pub min_hash: u64 = 0u64,
+    pub max_hash: u64 = std.u64.MAX,
+    pub redirect_group_id: Option<str> = .None,
+    pub split_children: Vec<ChildRouteSpec> = Vec.new(),
+}
+
+pub fn PartitionRoute.effective_storage_pid(r: PartitionRoute) -> str {
+    if r.storage_partition_id.len() > 0u64 {
+        r.storage_partition_id.clone()
+    } else {
+        r.partition_id.clone()
+    }
+}
+
+pub fn PartitionRoute.duplicate(r: PartitionRoute) -> PartitionRoute {
+    let reps: Vec<u32> = Vec.with_capacity(r.replica_nodes.len())
+    for n in r.replica_nodes.view_of() {
+        reps.push(n)
+    }
+    let children: Vec<ChildRouteSpec> = Vec.with_capacity(r.split_children.len())
+    for c in r.split_children.view_of() {
+        children.push(c.duplicate())
+    }
+    let redir: Option<str> = match r.redirect_group_id {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    PartitionRoute {
+        partition_id: r.partition_id.clone(),
+        storage_partition_id: r.storage_partition_id.clone(),
+        group_id: r.group_id.clone(),
+        epoch: r.epoch,
+        state: r.state,
+        leader_node_id: r.leader_node_id,
+        replica_nodes: move reps,
+        min_hash: r.min_hash,
+        max_hash: r.max_hash,
+        redirect_group_id: move redir,
+        split_children: move children,
+    }
+}
+
+@derive(Eq, Show)
+pub struct CursorVectorUpdate {
+    pub partitions: Vec<zdb_core.codec.wire_codec.PartitionRevision>,
+}
+
+@derive(Eq, Show)
+pub enum RouteRefreshSignal {
+    NotLeader {
+        group_id: str,
+        epoch: u64,
+        leader_node_id: Option<u32>,
+    },
+    PartitionMoved {
+        old_group_id: str,
+        new_group_id: str,
+        new_epoch: u64,
+        partition_id: str,
+    },
+    PartitionSplit {
+        old_group_id: str,
+        new_epoch: u64,
+        children: Vec<ChildRouteSpec>,
+    },
+    EpochStale {
+        group_id: str,
+        expected_epoch: u64,
+        actual_epoch: u64,
+    },
+}
+
+@derive(Eq, Show)
+pub struct ResolvedRoute {
+    pub partition_id: str,
+    pub group_id: str,
+    pub epoch: u64,
+    pub leader_node_id: Option<u32>,
+    pub state: RouteState,
+}
+
+@derive(Eq, Show)
+pub struct ResolvedCollectionPartition {
+    pub partition_id: str,
+    pub storage_partition_id: str,
+    pub group_id: str,
+    pub epoch: u64,
+    pub leader_node_id: Option<u32>,
+    pub state: RouteState,
+    pub min_hash: u64,
+    pub max_hash: u64,
+}
+
+/// Deterministic FNV-1a 64-bit hash used to route documents across split child ranges.
+pub fn hash_key(path: zdb_core.model.path.Path) -> u64 {
+    zdb_core.model.path.fnv1a64(path.bytes)
+}
+
+pub struct PartitionRouter {
+    routes: Vec<PartitionRoute>,
+}
+
+pub fn PartitionRouter.new() -> PartitionRouter {
+    PartitionRouter { routes: Vec.new() }
+}
+
+pub fn PartitionRouter.duplicate(r: PartitionRouter) -> PartitionRouter {
+    let out: Vec<PartitionRoute> = Vec.with_capacity(r.routes.len())
+    for item in r.routes.view_of() {
+        out.push(item.duplicate())
+    }
+    PartitionRouter { routes: move out }
+}
+
+pub fn PartitionRouter.route_count(r: PartitionRouter) -> u64 {
+    r.routes.len()
+}
+
+pub fn PartitionRouter.upsert_route(mut r: PartitionRouter, route: PartitionRoute) {
+    let i: u64 = 0u64
+    while i < r.routes.len() {
+        if r.routes[i].group_id == route.group_id {
+            if route.epoch >= r.routes[i].epoch {
+                r.routes[i] = route.duplicate()
+            }
+            return
+        }
+        i = i + 1u64
+    }
+    r.routes.push(route.duplicate())
+}
+
+pub fn PartitionRouter.remove_route(mut r: PartitionRouter, group_id: str) -> bool {
+    let i: u64 = 0u64
+    while i < r.routes.len() {
+        if r.routes[i].group_id == group_id {
+            try { let _ = r.routes.remove(i)? } catch { std.NotFound { .. } => return false }
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn PartitionRouter.get_route(r: PartitionRouter, group_id: str) -> Option<PartitionRoute> {
+    for rt in r.routes.view_of() {
+        if rt.group_id == group_id {
+            return .Some(rt.duplicate())
+        }
+    }
+    .None
+}
+
+pub fn PartitionRouter.get_route_by_partition(r: PartitionRouter, partition_id: str) -> Option<PartitionRoute> {
+    // Prefer an active route if multiple states exist during migration/split.
+    for rt in r.routes.view_of() {
+        if rt.partition_id == partition_id && rt.state == .Active {
+            return .Some(rt.duplicate())
+        }
+    }
+    for rt in r.routes.view_of() {
+        if rt.partition_id == partition_id {
+            return .Some(rt.duplicate())
+        }
+    }
+    .None
+}
+
+pub fn PartitionRouter.list_routes(r: PartitionRouter) -> Vec<PartitionRoute> {
+    let out: Vec<PartitionRoute> = Vec.with_capacity(r.routes.len())
+    for rt in r.routes.view_of() {
+        out.push(rt.duplicate())
+    }
+    out
+}
+
+pub fn PartitionRouter.set_route_state(
+    mut r: PartitionRouter,
+    group_id: str,
+    state: RouteState,
+    new_epoch: u64,
+) fails { RouterError } {
+    let i: u64 = 0u64
+    while i < r.routes.len() {
+        if r.routes[i].group_id == group_id {
+            r.routes[i].state = state
+            if new_epoch > r.routes[i].epoch {
+                r.routes[i].epoch = new_epoch
+            }
+            return
+        }
+        i = i + 1u64
+    }
+    fail RouterError.RouteNotFound
+}
+
+pub fn PartitionRouter.select_split_child(
+    children: [ChildRouteSpec],
+    key_hash: u64,
+) -> ChildRouteSpec fails { RouterError } {
+    if children.len() == 0u64 {
+        fail RouterError.NoMatchingSplitChild
+    }
+    for c in children {
+        if c.min_hash > c.max_hash {
+            fail RouterError.InvalidHashRange
+        }
+        if key_hash >= c.min_hash && key_hash <= c.max_hash {
+            return c.duplicate()
+        }
+    }
+    fail RouterError.NoMatchingSplitChild
+}
+
+priv fn find_route_index_by_group(routes: [PartitionRoute], group_id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < routes.len() {
+        if routes[i].group_id == group_id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn resolve_from_route_idx(
+    routes: [PartitionRoute],
+    start_idx: u64,
+    key_hash: u64,
+) -> ResolvedRoute fails { RouterError } {
+    let cur_idx = start_idx
+    let hops: u32 = 0u32
+    while hops < 8u32 {
+        let rt = routes[cur_idx]
+        match rt.state {
+            .Active => {
+                return ResolvedRoute {
+                    partition_id: rt.partition_id.clone(),
+                    group_id: rt.group_id.clone(),
+                    epoch: rt.epoch,
+                    leader_node_id: rt.leader_node_id,
+                    state: rt.state,
+                }
+            }
+            .Moving => {
+                match rt.redirect_group_id {
+                    .Some(tgt_gid) => {
+                        match find_route_index_by_group(routes, tgt_gid) {
+                            .Some(next_idx) => {
+                                cur_idx = next_idx
+                                hops = hops + 1u32
+                            }
+                            .None => {
+                                return ResolvedRoute {
+                                    partition_id: rt.partition_id.clone(),
+                                    group_id: tgt_gid.clone(),
+                                    epoch: rt.epoch,
+                                    leader_node_id: .None,
+                                    state: .Moving,
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        return ResolvedRoute {
+                            partition_id: rt.partition_id.clone(),
+                            group_id: rt.group_id.clone(),
+                            epoch: rt.epoch,
+                            leader_node_id: rt.leader_node_id,
+                            state: .Moving,
+                        }
+                    }
+                }
+            }
+            .Splitting => {
+                let child = PartitionRouter.select_split_child(rt.split_children.view_of(), key_hash)?
+                match find_route_index_by_group(routes, child.group_id) {
+                    .Some(next_idx) => {
+                        cur_idx = next_idx
+                        hops = hops + 1u32
+                    }
+                    .None => {
+                        return ResolvedRoute {
+                            partition_id: move child.partition_id,
+                            group_id: move child.group_id,
+                            epoch: rt.epoch,
+                            leader_node_id: rt.leader_node_id,
+                            state: .Active,
+                        }
+                    }
+                }
+            }
+            .Retired => {
+                // If an active route exists for the child/redirect, follow it; otherwise PartitionRetired.
+                if rt.redirect_group_id is .Some(tgt_gid) {
+                    if find_route_index_by_group(routes, tgt_gid) is .Some(next_idx) {
+                        cur_idx = next_idx
+                        hops = hops + 1u32
+                        continue
+                    }
+                }
+                if rt.split_children.len() > 0u64 {
+                    let child = PartitionRouter.select_split_child(rt.split_children.view_of(), key_hash)?
+                    if find_route_index_by_group(routes, child.group_id) is .Some(next_idx) {
+                        cur_idx = next_idx
+                        hops = hops + 1u32
+                        continue
+                    }
+                }
+                fail RouterError.PartitionRetired
+            }
+        }
+    }
+    fail RouterError.RouteNotFound
+}
+
+pub fn PartitionRouter.resolve_path(
+    r: PartitionRouter,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    path: zdb_core.model.path.Path,
+) -> ResolvedRoute fails { RouterError } {
+    let resolved = try {
+        boundaries.resolve(path)?
+    } catch {
+        _ => fail RouterError.BoundaryResolveFailed
+    }
+    let pid = resolved.partition_id
+    let key_hash = hash_key(resolved.boundary_path)
+
+    // 1. Prefer matching Active route covering key_hash.
+    let i: u64 = 0u64
+    while i < r.routes.len() {
+        let rt = r.routes[i]
+        if rt.partition_id == pid && rt.state == .Active && key_hash >= rt.min_hash && key_hash <= rt.max_hash {
+            return ResolvedRoute {
+                partition_id: rt.partition_id.clone(),
+                group_id: rt.group_id.clone(),
+                epoch: rt.epoch,
+                leader_node_id: rt.leader_node_id,
+                state: rt.state,
+            }
+        }
+        i = i + 1u64
+    }
+
+    // 2. Fallback to Moving or Splitting routes covering key_hash (or full range of pid).
+    let j: u64 = 0u64
+    while j < r.routes.len() {
+        let rt = r.routes[j]
+        if rt.partition_id == pid && rt.state != .Retired && key_hash >= rt.min_hash && key_hash <= rt.max_hash {
+            return resolve_from_route_idx(r.routes.view_of(), j, key_hash)?
+        }
+        j = j + 1u64
+    }
+
+    // 3. Check retired routes for pid (may redirect or fail PartitionRetired).
+    let k: u64 = 0u64
+    while k < r.routes.len() {
+        let rt = r.routes[k]
+        if rt.partition_id == pid && key_hash >= rt.min_hash && key_hash <= rt.max_hash {
+            return resolve_from_route_idx(r.routes.view_of(), k, key_hash)?
+        }
+        k = k + 1u64
+    }
+
+    fail RouterError.RouteNotFound
+}
+
+priv fn push_unique_collection_partition(
+    mut out: Vec<ResolvedCollectionPartition>,
+    move item: ResolvedCollectionPartition,
+) {
+    for existing in out.view_of() {
+        if existing.group_id == item.group_id && existing.partition_id == item.partition_id {
+            return
+        }
+    }
+    out.push(move item)
+}
+
+priv struct CollectionRuleMatch {
+    base_partition: str,
+    has_bucket: bool,
+    bucket_count: u32,
+}
+
+priv fn has_wildcard_segment(path: zdb_core.model.path.Path) -> bool {
+    let it = path.segments()
+    while it.next() is .Some(seg) {
+        if seg == "*" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_matching_collection_rule(
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    collection_path: zdb_core.model.path.Path,
+) -> Option<CollectionRuleMatch> {
+    let col_segs: Vec<str> = Vec.new()
+    let it = collection_path.segments()
+    while it.next() is .Some(seg) {
+        col_segs.push(seg)
+    }
+    let col_len = col_segs.len()
+    let best: Option<CollectionRuleMatch> = .None
+    let best_lits: u64 = 0u64
+    for rule in boundaries.rules.view_of() {
+        if rule.segments.len() != col_len + 1u64 {
+            continue
+        }
+        let matched = true
+        let i: u64 = 0u64
+        while i < col_len {
+            match rule.segments[i] {
+                .Literal(lit) => {
+                    if lit != col_segs[i] {
+                        matched = false
+                        break
+                    }
+                }
+                .Param(_) => {}
+            }
+            i = i + 1u64
+        }
+        if !matched {
+            continue
+        }
+        let base_pid: Option<str> = if rule.partition_is_literal {
+            .Some(rule.partition_source.clone())
+        } else {
+            let found_pid: Option<str> = .None
+            let j: u64 = 0u64
+            while j < col_len {
+                match rule.segments[j] {
+                    .Param(pname) => {
+                        if pname == rule.partition_source {
+                            found_pid = .Some(col_segs[j].clone())
+                            break
+                        }
+                    }
+                    .Literal(_) => {}
+                }
+                j = j + 1u64
+            }
+            move found_pid
+        }
+        if move base_pid is .Some(bp) {
+            if best is .None || rule.literal_count > best_lits {
+                best_lits = rule.literal_count
+                best = .Some(CollectionRuleMatch {
+                    base_partition: move bp,
+                    has_bucket: rule.bucket_var is .Some(_),
+                    bucket_count: rule.bucket_count,
+                })
+            }
+        }
+    }
+    best
+}
+
+priv fn child_storage_pid(parent: PartitionRoute, ch: ChildRouteSpec) -> str {
+    if ch.storage_partition_id.len() > 0u64 {
+        ch.storage_partition_id.clone()
+    } else {
+        parent.effective_storage_pid()
+    }
+}
+
+priv fn collect_route_by_idx(
+    routes: [PartitionRoute],
+    idx: u64,
+    mut out: Vec<ResolvedCollectionPartition>,
+    depth: u32,
+) {
+    if depth > 32u32 || idx >= routes.len() {
+        return
+    }
+    let rt = routes[idx]
+    match rt.state {
+        .Active => {
+            let it = ResolvedCollectionPartition {
+                partition_id: rt.partition_id.clone(),
+                storage_partition_id: rt.effective_storage_pid(),
+                group_id: rt.group_id.clone(),
+                epoch: rt.epoch,
+                leader_node_id: rt.leader_node_id,
+                state: rt.state,
+                min_hash: rt.min_hash,
+                max_hash: rt.max_hash,
+            }
+            push_unique_collection_partition(mut out, move it)
+        }
+        .Moving => {
+            if rt.redirect_group_id is .Some(tgt_gid) {
+                if find_route_index_by_group(routes, tgt_gid) is .Some(tidx) {
+                    collect_route_by_idx(routes, tidx, mut out, depth + 1u32)
+                }
+            }
+        }
+        .Splitting => {
+            for ch in rt.split_children.view_of() {
+                if find_route_index_by_group(routes, ch.group_id) is .Some(cidx) {
+                    collect_route_by_idx(routes, cidx, mut out, depth + 1u32)
+                } else {
+                    let it = ResolvedCollectionPartition {
+                        partition_id: ch.partition_id.clone(),
+                        storage_partition_id: child_storage_pid(rt, ch),
+                        group_id: ch.group_id.clone(),
+                        epoch: rt.epoch,
+                        leader_node_id: rt.leader_node_id,
+                        state: .Active,
+                        min_hash: ch.min_hash,
+                        max_hash: ch.max_hash,
+                    }
+                    push_unique_collection_partition(mut out, move it)
+                }
+            }
+        }
+        .Retired => {
+            if rt.split_children.len() > 0u64 {
+                for ch in rt.split_children.view_of() {
+                    if find_route_index_by_group(routes, ch.group_id) is .Some(cidx) {
+                        collect_route_by_idx(routes, cidx, mut out, depth + 1u32)
+                    } else {
+                        let it = ResolvedCollectionPartition {
+                            partition_id: ch.partition_id.clone(),
+                            storage_partition_id: child_storage_pid(rt, ch),
+                            group_id: ch.group_id.clone(),
+                            epoch: rt.epoch,
+                            leader_node_id: rt.leader_node_id,
+                            state: .Active,
+                            min_hash: ch.min_hash,
+                            max_hash: ch.max_hash,
+                        }
+                        push_unique_collection_partition(mut out, move it)
+                    }
+                }
+            } else if rt.redirect_group_id is .Some(tgt_gid) {
+                if find_route_index_by_group(routes, tgt_gid) is .Some(tidx) {
+                    collect_route_by_idx(routes, tidx, mut out, depth + 1u32)
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_routes_for_partition(
+    routes: [PartitionRoute],
+    pid: str,
+    mut out: Vec<ResolvedCollectionPartition>,
+) {
+    let i: u64 = 0u64
+    while i < routes.len() {
+        if routes[i].partition_id == pid {
+            collect_route_by_idx(routes, i, mut out, 0u32)
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn collect_all_active_leaf_routes(
+    routes: [PartitionRoute],
+    mut out: Vec<ResolvedCollectionPartition>,
+) {
+    for rt in routes {
+        if rt.state == .Active {
+            let it = ResolvedCollectionPartition {
+                partition_id: rt.partition_id.clone(),
+                storage_partition_id: rt.effective_storage_pid(),
+                group_id: rt.group_id.clone(),
+                epoch: rt.epoch,
+                leader_node_id: rt.leader_node_id,
+                state: rt.state,
+                min_hash: rt.min_hash,
+                max_hash: rt.max_hash,
+            }
+            push_unique_collection_partition(mut out, move it)
+        } else if rt.state == .Splitting || (rt.state == .Retired && rt.split_children.len() > 0u64) {
+            for ch in rt.split_children.view_of() {
+                if find_route_index_by_group(routes, ch.group_id) is .None {
+                    let it = ResolvedCollectionPartition {
+                        partition_id: ch.partition_id.clone(),
+                        storage_partition_id: child_storage_pid(rt, ch),
+                        group_id: ch.group_id.clone(),
+                        epoch: rt.epoch,
+                        leader_node_id: rt.leader_node_id,
+                        state: .Active,
+                        min_hash: ch.min_hash,
+                        max_hash: ch.max_hash,
+                    }
+                    push_unique_collection_partition(mut out, move it)
+                }
+            }
+        }
+    }
+}
+
+priv fn sort_collection_partitions(mut items: Vec<ResolvedCollectionPartition>) {
+    let n = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = items[i]
+        let cur_copy = ResolvedCollectionPartition {
+            partition_id: cur.partition_id.clone(),
+            storage_partition_id: cur.storage_partition_id.clone(),
+            group_id: cur.group_id.clone(),
+            epoch: cur.epoch,
+            leader_node_id: cur.leader_node_id,
+            state: cur.state,
+            min_hash: cur.min_hash,
+            max_hash: cur.max_hash,
+        }
+        let j = i
+        while j > 0u64 {
+            let prev = items[j - 1u64]
+            let pid_cmp = std.bytes.cmp(prev.partition_id, cur_copy.partition_id)
+            let swap_needed = if pid_cmp == .Greater {
+                true
+            } else if pid_cmp == .Equal {
+                prev.min_hash > cur_copy.min_hash
+            } else {
+                false
+            }
+            if !swap_needed {
+                break
+            }
+            items[j] = ResolvedCollectionPartition {
+                partition_id: prev.partition_id.clone(),
+                storage_partition_id: prev.storage_partition_id.clone(),
+                group_id: prev.group_id.clone(),
+                epoch: prev.epoch,
+                leader_node_id: prev.leader_node_id,
+                state: prev.state,
+                min_hash: prev.min_hash,
+                max_hash: prev.max_hash,
+            }
+            j = j - 1u64
+        }
+        items[j] = move cur_copy
+        i = i + 1u64
+    }
+}
+
+pub fn PartitionRouter.resolve_collection_partitions(
+    r: PartitionRouter,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    collection_path: zdb_core.model.path.Path,
+) -> Vec<ResolvedCollectionPartition> fails { RouterError } {
+    let out: Vec<ResolvedCollectionPartition> = Vec.new()
+    if has_wildcard_segment(collection_path) || collection_path.depth() == 0u64 {
+        collect_all_active_leaf_routes(r.routes.view_of(), mut out)
+        if out.len() == 0u64 {
+            fail RouterError.RouteNotFound
+        }
+        sort_collection_partitions(mut out)
+        return out
+    }
+    if find_matching_collection_rule(boundaries, collection_path) is .Some(rule_match) {
+        if rule_match.has_bucket && rule_match.bucket_count > 1u32 {
+            let bi: u32 = 0u32
+            while bi < rule_match.bucket_count {
+                let bpid = "${rule_match.base_partition}#b${bi}"
+                collect_routes_for_partition(r.routes.view_of(), bpid, mut out)
+                bi = bi + 1u32
+            }
+        } else {
+            collect_routes_for_partition(r.routes.view_of(), rule_match.base_partition, mut out)
+        }
+        if out.len() == 0u64 {
+            fail RouterError.RouteNotFound
+        }
+        sort_collection_partitions(mut out)
+        return out
+    }
+    let single_res: Result<str, zdb_core.model.path.BoundaryError> = try {
+        .Ok(boundaries.resolve_collection_partition(collection_path)?)
+    } catch {
+        e => .Err(e)
+    }
+    match move single_res {
+        .Ok(pid) => {
+            collect_routes_for_partition(r.routes.view_of(), pid, mut out)
+        }
+        .Err(_) => {
+            // Collection spans multiple bucket partitions: probe candidate routes via synthetic child paths
+            // or matching rules in BoundaryRegistry.
+            let sample_rec = try {
+                zdb_core.model.path.Path.parse("${collection_path.bytes}/__probe__")?
+            } catch {
+                _ => fail RouterError.BoundaryResolveFailed
+            }
+            let has_matched = false
+            let matched_bucket_count: u32 = 0u32
+            let matched_part_src: str = ""
+            let matched_is_literal = false
+            for rule in boundaries.rules.view_of() {
+                if zdb_core.model.path.BoundaryRegistry.match_collection_or_record_pattern(rule.pattern, sample_rec) {
+                    has_matched = true
+                    matched_bucket_count = rule.bucket_count
+                    matched_part_src = rule.partition_source.clone()
+                    matched_is_literal = rule.partition_is_literal
+                    break
+                }
+            }
+            if has_matched {
+                if matched_bucket_count > 1u32 {
+                    let bi: u32 = 0u32
+                    while bi < matched_bucket_count {
+                        let cand_pid = if matched_is_literal {
+                            "${matched_part_src}_${bi}"
+                        } else {
+                            "p${bi}"
+                        }
+                        collect_routes_for_partition(r.routes.view_of(), cand_pid, mut out)
+                        let alt_pid = "${matched_part_src}#${bi}"
+                        collect_routes_for_partition(r.routes.view_of(), alt_pid, mut out)
+                        bi = bi + 1u32
+                    }
+                    if out.len() == 0u64 {
+                        // Also try probing distinct bucket partition_ids directly from sample paths
+                        let si: u32 = 0u32
+                        let limit = matched_bucket_count * 8u32
+                        while si < limit {
+                            let probe_str = "${collection_path.bytes}/__k_${si}__"
+                            let p_res: Result<zdb_core.model.path.Path, zdb_core.model.path.PathError> = try {
+                                .Ok(zdb_core.model.path.Path.parse(probe_str)?)
+                            } catch {
+                                e => .Err(e)
+                            }
+                            if p_res is .Ok(pp) {
+                                let b_res: Result<str, zdb_core.model.path.BoundaryError> = try {
+                                    .Ok(boundaries.resolve(pp)?.partition_id)
+                                } catch {
+                                    e => .Err(e)
+                                }
+                                if b_res is .Ok(bpid) {
+                                    collect_routes_for_partition(r.routes.view_of(), bpid, mut out)
+                                }
+                            }
+                            si = si + 1u32
+                        }
+                    }
+                } else {
+                    let bpid = try {
+                        boundaries.resolve(sample_rec)?.partition_id
+                    } catch {
+                        _ => fail RouterError.BoundaryResolveFailed
+                    }
+                    collect_routes_for_partition(r.routes.view_of(), bpid, mut out)
+                }
+            } else {
+                // Fallback: probe sample_rec directly through boundaries.resolve
+                let bpid = try {
+                    boundaries.resolve(sample_rec)?.partition_id
+                } catch {
+                    _ => fail RouterError.BoundaryResolveFailed
+                }
+                collect_routes_for_partition(r.routes.view_of(), bpid, mut out)
+            }
+        }
+    }
+    if out.len() == 0u64 {
+        fail RouterError.RouteNotFound
+    }
+    sort_collection_partitions(mut out)
+    out
+}
+
+pub fn PartitionRouter.handle_not_leader(
+    mut r: PartitionRouter,
+    sig: RouteRefreshSignal,
+) -> bool {
+    match sig {
+        .NotLeader { group_id, epoch, leader_node_id } => {
+            let i: u64 = 0u64
+            while i < r.routes.len() {
+                if r.routes[i].group_id == group_id {
+                    if epoch >= r.routes[i].epoch {
+                        r.routes[i].epoch = epoch
+                        r.routes[i].leader_node_id = leader_node_id
+                    }
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn PartitionRouter.handle_partition_moved(
+    mut r: PartitionRouter,
+    sig: RouteRefreshSignal,
+) -> bool {
+    match sig {
+        .PartitionMoved { old_group_id, new_group_id, new_epoch, partition_id } => {
+            let old_idx_opt = find_route_index_by_group(r.routes.view_of(), old_group_id)
+            let new_idx_opt = find_route_index_by_group(r.routes.view_of(), new_group_id)
+            if old_idx_opt is .Some(oi) {
+                if new_epoch >= r.routes[oi].epoch {
+                    r.routes[oi].epoch = new_epoch
+                    r.routes[oi].state = .Moving
+                    r.routes[oi].redirect_group_id = .Some(new_group_id.clone())
+                }
+            }
+            match new_idx_opt {
+                .Some(ni) => {
+                    if new_epoch >= r.routes[ni].epoch {
+                        r.routes[ni].epoch = new_epoch
+                        r.routes[ni].state = .Active
+                        r.routes[ni].partition_id = partition_id.clone()
+                    }
+                }
+                .None => {
+                    r.routes.push(PartitionRoute {
+                        partition_id: partition_id.clone(),
+                        group_id: new_group_id.clone(),
+                        epoch: new_epoch,
+                        state: .Active,
+                    })
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn PartitionRouter.handle_partition_split(
+    mut r: PartitionRouter,
+    sig: RouteRefreshSignal,
+) -> bool {
+    match sig {
+        .PartitionSplit { old_group_id, new_epoch, children } => {
+            if children.len() == 0u64 {
+                return false
+            }
+            for ch in children.view_of() {
+                if ch.min_hash > ch.max_hash {
+                    return false
+                }
+            }
+            let old_leader: Option<u32> = .None
+            let old_reps: Vec<u32> = Vec.new()
+            let old_storage_pid: str = ""
+            if find_route_index_by_group(r.routes.view_of(), old_group_id) is .Some(oi) {
+                old_leader = r.routes[oi].leader_node_id
+                old_storage_pid = r.routes[oi].effective_storage_pid()
+                for rep in r.routes[oi].replica_nodes.view_of() {
+                    old_reps.push(rep)
+                }
+                if new_epoch >= r.routes[oi].epoch {
+                    r.routes[oi].epoch = new_epoch
+                    r.routes[oi].state = .Splitting
+                    let ch_copy: Vec<ChildRouteSpec> = Vec.with_capacity(children.len())
+                    for c in children.view_of() {
+                        let dup = c.duplicate()
+                        if dup.storage_partition_id.len() == 0u64 && old_storage_pid.len() > 0u64 {
+                            dup.storage_partition_id = old_storage_pid.clone()
+                        }
+                        ch_copy.push(move dup)
+                    }
+                    r.routes[oi].split_children = move ch_copy
+                }
+            }
+            for ch in children.view_of() {
+                let eff_spid = if ch.storage_partition_id.len() > 0u64 {
+                    ch.storage_partition_id.clone()
+                } else {
+                    old_storage_pid.clone()
+                }
+                match find_route_index_by_group(r.routes.view_of(), ch.group_id) {
+                    .Some(ci) => {
+                        if new_epoch >= r.routes[ci].epoch {
+                            r.routes[ci].epoch = new_epoch
+                            r.routes[ci].state = .Active
+                            r.routes[ci].partition_id = ch.partition_id.clone()
+                            if eff_spid.len() > 0u64 {
+                                r.routes[ci].storage_partition_id = move eff_spid
+                            }
+                            r.routes[ci].min_hash = ch.min_hash
+                            r.routes[ci].max_hash = ch.max_hash
+                        }
+                    }
+                    .None => {
+                        let reps: Vec<u32> = Vec.with_capacity(old_reps.len())
+                        for rep in old_reps.view_of() {
+                            reps.push(rep)
+                        }
+                        r.routes.push(PartitionRoute {
+                            partition_id: ch.partition_id.clone(),
+                            storage_partition_id: move eff_spid,
+                            group_id: ch.group_id.clone(),
+                            epoch: new_epoch,
+                            state: .Active,
+                            leader_node_id: old_leader,
+                            replica_nodes: move reps,
+                            min_hash: ch.min_hash,
+                            max_hash: ch.max_hash,
+                        })
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn PartitionRouter.apply_refresh_signal(
+    mut r: PartitionRouter,
+    sig: RouteRefreshSignal,
+) -> bool {
+    match sig {
+        .NotLeader { .. } => r.handle_not_leader(sig),
+        .PartitionMoved { .. } => r.handle_partition_moved(sig),
+        .PartitionSplit { .. } => r.handle_partition_split(sig),
+        .EpochStale { group_id, expected_epoch: _, actual_epoch } => {
+            let i: u64 = 0u64
+            while i < r.routes.len() {
+                if r.routes[i].group_id == group_id {
+                    if actual_epoch > r.routes[i].epoch {
+                        r.routes[i].epoch = actual_epoch
+                    }
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+    }
+}
+
+pub fn PartitionRouter.build_updated_cursor_vector(
+    existing: zdb_core.codec.wire_codec.Cursor,
+    updates: [zdb_core.codec.wire_codec.PartitionRevision],
+) -> CursorVectorUpdate {
+    let out: Vec<zdb_core.codec.wire_codec.PartitionRevision> = Vec.new()
+    if existing.partition_id.len() > 0u64 {
+        out.push(zdb_core.codec.wire_codec.PartitionRevision {
+            partition_id: existing.partition_id.clone(),
+            revision: existing.revision,
+        })
+    }
+    for p in existing.partition_cursors.view_of() {
+        out.push(zdb_core.codec.wire_codec.PartitionRevision {
+            partition_id: p.partition_id.clone(),
+            revision: p.revision,
+        })
+    }
+    for u in updates {
+        let found = false
+        let i: u64 = 0u64
+        while i < out.len() {
+            if out[i].partition_id == u.partition_id {
+                if u.revision > out[i].revision {
+                    out[i].revision = u.revision
+                }
+                found = true
+                break
+            }
+            i = i + 1u64
+        }
+        if !found {
+            out.push(zdb_core.codec.wire_codec.PartitionRevision {
+                partition_id: u.partition_id.clone(),
+                revision: u.revision,
+            })
+        }
+    }
+    // Sort deterministically by partition_id ASC
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = zdb_core.codec.wire_codec.PartitionRevision {
+            partition_id: out[i].partition_id.clone(),
+            revision: out[i].revision,
+        }
+        let j = i
+        while j > 0u64 && std.bytes.cmp(out[j - 1u64].partition_id, cur.partition_id) == .Greater {
+            out[j] = zdb_core.codec.wire_codec.PartitionRevision {
+                partition_id: out[j - 1u64].partition_id.clone(),
+                revision: out[j - 1u64].revision,
+            }
+            j = j - 1u64
+        }
+        out[j] = move cur
+        i = i + 1u64
+    }
+    CursorVectorUpdate { partitions: move out }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "PartitionRouter resolve, NotLeader, PartitionMoved, and Retired handling" {
+    let breg = zdb_core.model.path.BoundaryRegistry.new()
+    breg.add_rule(r#"/orgs/$orgId/notes/$noteId"#, "orgId", false, .None, 0u32)?
+
+    let router = PartitionRouter.new()
+    router.upsert_route(PartitionRoute {
+        partition_id: "acme",
+        group_id: "g_acme_1",
+        epoch: 1u64,
+        state: .Active,
+        leader_node_id: .Some(1u32),
+        replica_nodes: [1u32, 2u32, 3u32].to_vec(),
+    })
+
+    let p = zdb_core.model.path.Path.parse("/orgs/acme/notes/n1")?
+    let r1 = router.resolve_path(breg, p)?
+    assert r1.partition_id == "acme"
+    assert r1.group_id == "g_acme_1"
+    assert r1.epoch == 1u64
+    assert r1.leader_node_id == .Some(1u32)
+
+    assert router.handle_not_leader(.NotLeader {
+        group_id: "g_acme_1",
+        epoch: 2u64,
+        leader_node_id: .Some(2u32),
+    })
+    let r2 = router.resolve_path(breg, p)?
+    assert r2.leader_node_id == .Some(2u32)
+    assert r2.epoch == 2u64
+
+    assert router.handle_partition_moved(.PartitionMoved {
+        old_group_id: "g_acme_1",
+        new_group_id: "g_acme_2",
+        new_epoch: 5u64,
+        partition_id: "acme",
+    })
+    let r3 = router.resolve_path(breg, p)?
+    assert r3.group_id == "g_acme_2"
+    assert r3.epoch == 5u64
+    assert r3.state == .Active
+
+    router.set_route_state("g_acme_2", .Retired, 6u64)?
+    router.set_route_state("g_acme_1", .Retired, 6u64)?
+    let retired_res: Result<ResolvedRoute, RouterError> = try {
+        .Ok(router.resolve_path(breg, p)?)
+    } catch {
+        e => .Err(e)
+    }
+    assert retired_res is .Err(.PartitionRetired)
+}
+
+test "PartitionRouter PartitionSplit routing, collection scatter resolve, and cursor vector update" {
+    let breg = zdb_core.model.path.BoundaryRegistry.new()
+    breg.add_rule(r#"/orgs/$orgId/notes/$noteId"#, "orgId", false, .None, 0u32)?
+
+    let router = PartitionRouter.new()
+    router.upsert_route(PartitionRoute {
+        partition_id: "acme",
+        group_id: "g_acme_0",
+        epoch: 1u64,
+        state: .Active,
+        leader_node_id: .Some(1u32),
+    })
+
+    let mid: u64 = 0x8000_0000_0000_0000u64
+    let children = [
+        ChildRouteSpec {
+            group_id: "g_acme_left",
+            partition_id: "acme_left",
+            min_hash: 0u64,
+            max_hash: mid - 1u64,
+        },
+        ChildRouteSpec {
+            group_id: "g_acme_right",
+            partition_id: "acme_right",
+            min_hash: mid,
+            max_hash: std.u64.MAX,
+        },
+    ].to_vec()
+    assert router.handle_partition_split(.PartitionSplit {
+        old_group_id: "g_acme_0",
+        new_epoch: 3u64,
+        children: move children,
+    })
+
+    let p1 = zdb_core.model.path.Path.parse("/orgs/acme/notes/doc_a")?
+    let p2 = zdb_core.model.path.Path.parse("/orgs/acme/notes/doc_b")?
+    let h1 = hash_key(p1)
+    let h2 = hash_key(p2)
+    let res1 = router.resolve_path(breg, p1)?
+    let res2 = router.resolve_path(breg, p2)?
+    if h1 < mid { assert res1.group_id == "g_acme_left" } else { assert res1.group_id == "g_acme_right" }
+    if h2 < mid { assert res2.group_id == "g_acme_left" } else { assert res2.group_id == "g_acme_right" }
+
+    let col = zdb_core.model.path.Path.parse("/orgs/acme/notes")?
+    let parts = router.resolve_collection_partitions(breg, col)?
+    assert parts.len() == 2u64
+    assert parts[0].partition_id == "acme_left"
+    assert parts[1].partition_id == "acme_right"
+
+    let cur = zdb_core.codec.wire_codec.Cursor {
+        database_epoch: 1u64,
+        partition_id: "acme",
+        revision: 10u64,
+        query_hash: 0u64,
+        security_version: 0u64,
+    }
+    let updated = PartitionRouter.build_updated_cursor_vector(cur, [
+        zdb_core.codec.wire_codec.PartitionRevision { partition_id: "acme_right", revision: 15u64 },
+        zdb_core.codec.wire_codec.PartitionRevision { partition_id: "acme_left", revision: 12u64 },
+    ])
+    assert updated.partitions.len() == 3u64
+    assert updated.partitions[0].partition_id == "acme"
+    assert updated.partitions[1].partition_id == "acme_left"
+    assert updated.partitions[1].revision == 12u64
+    assert updated.partitions[2].partition_id == "acme_right"
+}
+
+test "PartitionRouter resolve_collection_partitions expands bucketed rules before resolve_collection_partition" {
+    let breg = zdb_core.model.path.BoundaryRegistry.new()
+    breg.add_rule(r#"/orgs/$orgId/messages/$messageId"#, "orgId", false, .Some("messageId"), 3u32)?
+
+    let router = PartitionRouter.new()
+    let b: u32 = 0u32
+    while b < 3u32 {
+        router.upsert_route(PartitionRoute {
+            partition_id: "acme#b${b}",
+            group_id: "g_acme_b${b}",
+            epoch: 1u64,
+            state: .Active,
+            leader_node_id: .Some(1u32),
+        })
+        b = b + 1u32
+    }
+
+    let col = zdb_core.model.path.Path.parse("/orgs/acme/messages")?
+    let parts = router.resolve_collection_partitions(breg, col)?
+    assert parts.len() == 3u64
+    assert parts[0].partition_id == "acme#b0"
+    assert parts[1].partition_id == "acme#b1"
+    assert parts[2].partition_id == "acme#b2"
+
+    // Wildcard collection also resolves across all bucketed routes (and split children)
+    let wild = zdb_core.model.path.Path.parse("/orgs/*/messages")?
+    let wild_parts = router.resolve_collection_partitions(breg, wild)?
+    assert wild_parts.len() == 3u64
+    assert wild_parts[0].partition_id == "acme#b0"
+    assert wild_parts[1].partition_id == "acme#b1"
+    assert wild_parts[2].partition_id == "acme#b2"
+}
+
+test "PartitionRouter resolve_collection_partitions follows retired split parent and retired redirect" {
+    let breg = zdb_core.model.path.BoundaryRegistry.new()
+    breg.add_rule(r#"/orgs/$orgId/notes/$noteId"#, "orgId", false, .None, 0u32)?
+
+    let router = PartitionRouter.new()
+    router.upsert_route(PartitionRoute {
+        partition_id: "acme",
+        group_id: "g_acme_0",
+        epoch: 1u64,
+        state: .Active,
+        leader_node_id: .Some(1u32),
+    })
+
+    let mid: u64 = 0x8000_0000_0000_0000u64
+    let children = [
+        ChildRouteSpec {
+            group_id: "g_acme_0#s0",
+            partition_id: "acme#s0",
+            min_hash: 0u64,
+            max_hash: mid - 1u64,
+        },
+        ChildRouteSpec {
+            group_id: "g_acme_0#s1",
+            partition_id: "acme#s1",
+            min_hash: mid,
+            max_hash: std.u64.MAX,
+        },
+    ].to_vec()
+    assert router.handle_partition_split(.PartitionSplit {
+        old_group_id: "g_acme_0",
+        new_epoch: 2u64,
+        children: move children,
+    })
+    router.set_route_state("g_acme_0", .Retired, 3u64)?
+
+    let col = zdb_core.model.path.Path.parse("/orgs/acme/notes")?
+    let parts = router.resolve_collection_partitions(breg, col)?
+    assert parts.len() == 2u64
+    assert parts[0].partition_id == "acme#s0"
+    assert parts[0].storage_partition_id == "acme"
+    assert parts[1].partition_id == "acme#s1"
+    assert parts[1].storage_partition_id == "acme"
+
+    // Also verify retired route with redirect_group_id
+    router.upsert_route(PartitionRoute {
+        partition_id: "beta",
+        group_id: "g_beta_0",
+        epoch: 1u64,
+        state: .Active,
+        leader_node_id: .Some(1u32),
+    })
+    assert router.handle_partition_moved(.PartitionMoved {
+        old_group_id: "g_beta_0",
+        new_group_id: "g_beta_1",
+        new_epoch: 2u64,
+        partition_id: "beta_moved",
+    })
+    router.set_route_state("g_beta_0", .Retired, 3u64)?
+    let beta_col = zdb_core.model.path.Path.parse("/orgs/beta/notes")?
+    let beta_parts = router.resolve_collection_partitions(breg, beta_col)?
+    assert beta_parts.len() == 1u64
+    assert beta_parts[0].group_id == "g_beta_1"
+    assert beta_parts[0].partition_id == "beta_moved"
+}
+
+test "PartitionRouter resolve_path hashes boundary_path for split routing on subpath operations" {
+    let breg = zdb_core.model.path.BoundaryRegistry.new()
+    breg.add_rule(r#"/orgs/$orgId/notes/$noteId"#, "orgId", false, .None, 0u32)?
+
+    let router = PartitionRouter.new()
+    router.upsert_route(PartitionRoute {
+        partition_id: "acme",
+        group_id: "g_acme_0",
+        epoch: 1u64,
+        state: .Active,
+        leader_node_id: .Some(1u32),
+    })
+
+    let mid: u64 = 0x8000_0000_0000_0000u64
+    let children = [
+        ChildRouteSpec {
+            group_id: "g_acme_s0",
+            partition_id: "acme#s0",
+            storage_partition_id: "acme",
+            min_hash: 0u64,
+            max_hash: mid - 1u64,
+        },
+        ChildRouteSpec {
+            group_id: "g_acme_s1",
+            partition_id: "acme#s1",
+            storage_partition_id: "acme",
+            min_hash: mid,
+            max_hash: std.u64.MAX,
+        },
+    ].to_vec()
+    assert router.handle_partition_split(.PartitionSplit {
+        old_group_id: "g_acme_0",
+        new_epoch: 2u64,
+        children: move children,
+    })
+    router.set_route_state("g_acme_0", .Retired, 3u64)?
+
+    // Pick a record whose boundary_path and subpath hash onto opposite sides of `mid`
+    let found_diff = false
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let bp = zdb_core.model.path.Path.parse("/orgs/acme/notes/doc_${i}")?
+        let sp = zdb_core.model.path.Path.parse("/orgs/acme/notes/doc_${i}/score")?
+        let hb = hash_key(bp)
+        let hs = hash_key(sp)
+        if (hb < mid) != (hs < mid) {
+            let r_bp = router.resolve_path(breg, bp)?
+            let r_sp = router.resolve_path(breg, sp)?
+            assert r_bp.group_id == r_sp.group_id
+            assert r_bp.partition_id == r_sp.partition_id
+            found_diff = true
+            break
+        }
+        i = i + 1u64
+    }
+    assert found_diff
+}

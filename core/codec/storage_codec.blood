@@ -1,0 +1,1278 @@
+namespace zdb_core.codec.storage_codec
+
+pub const max_value_depth: u64 = 64
+pub const max_decode_elements: u32 = 16_777_216u32
+
+@derive(Copy, Eq, Show)
+pub enum KeyFamily {
+    Record,
+    Index,
+    ChangeJournal,
+    Receipt,
+    Meta,
+}
+
+pub fn KeyFamily.to_u8(kf: KeyFamily) -> u8 {
+    match kf {
+        .Record => 0x01u8,
+        .Index => 0x02u8,
+        .ChangeJournal => 0x03u8,
+        .Receipt => 0x04u8,
+        .Meta => 0x05u8,
+    }
+}
+
+pub fn KeyFamily.from_u8(b: u8) -> Option<KeyFamily> {
+    match b {
+        0x01u8 => .Some(.Record),
+        0x02u8 => .Some(.Index),
+        0x03u8 => .Some(.ChangeJournal),
+        0x04u8 => .Some(.Receipt),
+        0x05u8 => .Some(.Meta),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StorageCodecError {
+    AbsentNotEncodable,
+    InvalidEncoding,
+    UnexpectedEof,
+    InvalidPath,
+    InvalidUtf8,
+    MaxDepthExceeded,
+}
+
+/// Escapes `0x00` as `0x00, 0xFF` without appending a terminator (for prefix bounds).
+pub fn encode_bytes_no_term(mut buf: Vec<u8>, bytes: [u8]) {
+    for b in bytes {
+        if b == 0x00u8 {
+            buf.push(0x00u8)
+            buf.push(0xFFu8)
+        } else {
+            buf.push(b)
+        }
+    }
+}
+
+/// Escapes `0x00` as `0x00, 0xFF` and appends `0x00, 0x00` terminator.
+pub fn encode_bytes(mut buf: Vec<u8>, bytes: [u8]) {
+    encode_bytes_no_term(mut buf, bytes)
+    buf.push(0x00u8)
+    buf.push(0x00u8)
+}
+
+pub fn decode_bytes(input: [u8], mut pos: u64) -> Vec<u8> fails { StorageCodecError } {
+    let out: Vec<u8> = Vec.new()
+    while pos < input.len() {
+        let b = input[pos]
+        pos = pos + 1
+        if b == 0x00u8 {
+            if pos >= input.len() {
+                fail StorageCodecError.UnexpectedEof
+            }
+            let next = input[pos]
+            pos = pos + 1
+            if next == 0x00u8 {
+                return out
+            } else if next == 0xFFu8 {
+                out.push(0x00u8)
+            } else {
+                fail StorageCodecError.InvalidEncoding
+            }
+        } else {
+            out.push(b)
+        }
+    }
+    fail StorageCodecError.UnexpectedEof
+}
+
+pub fn encode_u16_be(mut buf: Vec<u8>, v: u16) {
+    buf.push_u16_be(v)
+}
+
+pub fn encode_u32_be(mut buf: Vec<u8>, v: u32) {
+    buf.push_u32_be(v)
+}
+
+pub fn encode_u64_be(mut buf: Vec<u8>, v: u64) {
+    buf.push_u64_be(v)
+}
+
+pub fn read_u16_be(input: [u8], mut pos: u64) -> u16 fails { StorageCodecError } {
+    if pos + 2 > input.len() {
+        fail StorageCodecError.UnexpectedEof
+    }
+    let v = (input[pos].to_u16() << 8) | input[pos + 1].to_u16()
+    pos = pos + 2
+    v
+}
+
+pub fn read_u32_be(input: [u8], mut pos: u64) -> u32 fails { StorageCodecError } {
+    if pos + 4 > input.len() {
+        fail StorageCodecError.UnexpectedEof
+    }
+    let v = (input[pos].to_u32() << 24) |
+            (input[pos + 1].to_u32() << 16) |
+            (input[pos + 2].to_u32() << 8) |
+            input[pos + 3].to_u32()
+    pos = pos + 4
+    v
+}
+
+pub fn read_u64_be(input: [u8], mut pos: u64) -> u64 fails { StorageCodecError } {
+    if pos + 8 > input.len() {
+        fail StorageCodecError.UnexpectedEof
+    }
+    let v = (input[pos].to_u64() << 56) |
+            (input[pos + 1].to_u64() << 48) |
+            (input[pos + 2].to_u64() << 40) |
+            (input[pos + 3].to_u64() << 32) |
+            (input[pos + 4].to_u64() << 24) |
+            (input[pos + 5].to_u64() << 16) |
+            (input[pos + 6].to_u64() << 8) |
+            input[pos + 7].to_u64()
+    pos = pos + 8
+    v
+}
+
+priv fn check_decode_count(input: [u8], pos: u64, count: u32, min_bytes_per_elem: u64) fails { StorageCodecError } {
+    if count > max_decode_elements {
+        fail StorageCodecError.InvalidEncoding
+    }
+    let remaining = input.len() - pos
+    let needed = count.to_u64() * min_bytes_per_elem
+    if needed > remaining {
+        fail StorageCodecError.UnexpectedEof
+    }
+}
+
+// --- Key Builders ---
+
+pub fn encode_record_key(partition_id: str, path: zdb_core.model.path.Path) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    buf.push(KeyFamily.Record.to_u8())
+    encode_bytes(mut buf, partition_id)
+    encode_bytes(mut buf, path.bytes)
+    buf
+}
+
+@derive(Eq, Show)
+pub struct KeyRange {
+    start: Vec<u8>,
+    end: Vec<u8>,
+}
+
+/// Builds `[0x01 | enc_bytes(partition_id) | enc_bytes_no_term(prefix ++ "/"), ... ++ "\xFF"]`
+/// for scanning records strictly under `prefix` (excluding `prefix` itself, including when `prefix` is `/`).
+pub fn encode_record_prefix_range(partition_id: str, prefix: zdb_core.model.path.Path) -> KeyRange {
+    let start: Vec<u8> = Vec.new()
+    start.push(KeyFamily.Record.to_u8())
+    encode_bytes(mut start, partition_id)
+    encode_bytes_no_term(mut start, prefix.bytes)
+    if !prefix.is_root() {
+        start.push(0x2Fu8) // '/'
+    }
+
+    let end: Vec<u8> = Vec.with_capacity(start.len() + 1)
+    end.push_bytes(start.view_of())
+    end.push(0xFFu8)
+
+    if prefix.is_root() {
+        start.push(0x00u8)
+        start.push(0x01u8)
+    }
+
+    KeyRange { start: move start, end: move end }
+}
+
+@derive(Show)
+pub struct IndexKeyComponent {
+    value: zdb_core.model.value.Value,
+    direction: zdb_core.model.schema.SortDirection = .Asc,
+}
+
+pub const kv_tag_null: u8 = 0x01u8
+pub const kv_tag_boolean: u8 = 0x02u8
+pub const kv_tag_number: u8 = 0x03u8
+pub const kv_tag_timestamp: u8 = 0x04u8
+pub const kv_tag_string: u8 = 0x05u8
+pub const kv_tag_bytes: u8 = 0x06u8
+pub const kv_tag_reference: u8 = 0x07u8
+pub const kv_tag_array: u8 = 0x08u8
+pub const kv_tag_object: u8 = 0x09u8
+pub const kv_tag_geo_cell: u8 = 0x0Au8
+
+priv const num_sub_neg_inf: u8 = 0x00u8
+priv const num_sub_neg_finite: u8 = 0x01u8
+priv const num_sub_zero: u8 = 0x02u8
+priv const num_sub_pos_finite: u8 = 0x03u8
+priv const num_sub_pos_inf: u8 = 0x04u8
+priv const num_sub_nan: u8 = 0x05u8
+
+priv const exp_bias: i32 = 32768
+
+/// Encodes a `0x02` Geo index key:
+/// `0x02 | enc_bytes(partition_id) | index_id (u32 BE) | [prefix_comps...] | 0x0A | hilbert_u64_be | enc_bytes(record_path)`
+pub fn encode_geo_index_key(
+    partition_id: str,
+    index_id: u32,
+    prefix_comps: [IndexKeyComponent],
+    hilbert_u64: u64,
+    record_path: zdb_core.model.path.Path,
+) -> Vec<u8> fails { StorageCodecError } {
+    let buf: Vec<u8> = Vec.new()
+    buf.push(KeyFamily.Index.to_u8())
+    encode_bytes(mut buf, partition_id)
+    encode_u32_be(mut buf, index_id)
+    for comp in prefix_comps {
+        encode_key_value_directed(mut buf, comp.value, comp.direction)?
+    }
+    buf.push(kv_tag_geo_cell)
+    encode_u64_be(mut buf, hilbert_u64)
+    encode_bytes(mut buf, record_path.bytes)
+    buf
+}
+
+pub fn encode_index_key(
+    partition_id: str,
+    index_id: u32,
+    components: [IndexKeyComponent],
+    path: zdb_core.model.path.Path,
+) -> Vec<u8> fails { StorageCodecError } {
+    let buf: Vec<u8> = Vec.new()
+    buf.push(KeyFamily.Index.to_u8())
+    encode_bytes(mut buf, partition_id)
+    encode_u32_be(mut buf, index_id)
+    for comp in components {
+        encode_key_value_directed(mut buf, comp.value, comp.direction)?
+    }
+    encode_bytes(mut buf, path.bytes)
+    buf
+}
+
+pub fn encode_change_journal_key(partition_id: str, revision: u64, ordinal: u32) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    buf.push(KeyFamily.ChangeJournal.to_u8())
+    encode_bytes(mut buf, partition_id)
+    encode_u64_be(mut buf, revision)
+    encode_u32_be(mut buf, ordinal)
+    buf
+}
+
+pub fn encode_receipt_key(partition_id: str, client_id: str, mutation_id: str) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    buf.push(KeyFamily.Receipt.to_u8())
+    encode_bytes(mut buf, partition_id)
+    encode_bytes(mut buf, client_id)
+    encode_bytes(mut buf, mutation_id)
+    buf
+}
+
+pub fn encode_meta_key(partition_id: str, meta_key: str) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    buf.push(KeyFamily.Meta.to_u8())
+    encode_bytes(mut buf, partition_id)
+    encode_bytes(mut buf, meta_key)
+    buf
+}
+
+// --- Unified Order-Preserving Key Value Encoding ---
+
+pub fn encode_key_value_directed(
+    mut buf: Vec<u8>,
+    val: zdb_core.model.value.Value,
+    direction: zdb_core.model.schema.SortDirection,
+) fails { StorageCodecError } {
+    let start_len = buf.len()
+    encode_key_value(mut buf, val)?
+    if direction == .Desc {
+        let mut_slice = buf.slice_mut(start_len, buf.len())
+        let i: u64 = 0
+        while i < mut_slice.len() {
+            mut_slice[i] = mut_slice[i] ^ 0xFFu8
+            i = i + 1
+        }
+    }
+}
+
+pub fn encode_key_value_alloc(
+    val: zdb_core.model.value.Value,
+    direction: zdb_core.model.schema.SortDirection,
+) -> Vec<u8> fails { StorageCodecError } {
+    let buf: Vec<u8> = Vec.new()
+    encode_key_value_directed(mut buf, val, direction)?
+    buf
+}
+
+pub fn encode_key_value(mut buf: Vec<u8>, val: zdb_core.model.value.Value) fails { StorageCodecError } {
+    encode_key_value_depth(mut buf, val, 0)?
+}
+
+priv fn encode_key_value_depth(
+    mut buf: Vec<u8>,
+    val: zdb_core.model.value.Value,
+    depth: u64,
+) fails { StorageCodecError } {
+    if depth > max_value_depth {
+        fail StorageCodecError.MaxDepthExceeded
+    }
+    match val {
+        .Absent => fail StorageCodecError.AbsentNotEncodable,
+        .Null => buf.push(kv_tag_null),
+        .Boolean(b) => {
+            buf.push(kv_tag_boolean)
+            buf.push(if b { 1u8 } else { 0u8 })
+        }
+        .Int64(i) => encode_number_int64(mut buf, i),
+        .Float64(f) => encode_number_float64(mut buf, f),
+        .Timestamp(ts) => {
+            buf.push(kv_tag_timestamp)
+            let ordered = std.i64.cast_unsigned(ts) ^ (1u64 << 63)
+            encode_u64_be(mut buf, ordered)
+        }
+        .String(s) => {
+            buf.push(kv_tag_string)
+            encode_bytes(mut buf, s)
+        }
+        .Bytes(b) => {
+            buf.push(kv_tag_bytes)
+            encode_bytes(mut buf, b.view_of())
+        }
+        .Reference(p) => {
+            buf.push(kv_tag_reference)
+            encode_bytes(mut buf, p.bytes)
+        }
+        .Array(items) => {
+            buf.push(kv_tag_array)
+            for item in items {
+                buf.push(0x01u8)
+                encode_key_value_depth(mut buf, item, depth + 1)?
+            }
+            buf.push(0x00u8)
+        }
+        .Object(fields) => {
+            buf.push(kv_tag_object)
+            for f in fields {
+                buf.push(0x01u8)
+                encode_bytes(mut buf, f.key)
+                encode_key_value_depth(mut buf, f.value, depth + 1)?
+            }
+            buf.push(0x00u8)
+        }
+    }
+}
+
+priv fn encode_number_int64(mut buf: Vec<u8>, i: i64) {
+    buf.push(kv_tag_number)
+    if i == 0 {
+        buf.push(num_sub_zero)
+        return
+    }
+    let is_neg = i < 0
+    let u = std.i64.cast_unsigned(i)
+    let mag: u64 = if is_neg { u.wrapping_neg() } else { u }
+    let lz = std.u64.leading_zeros(mag)
+    let unbiased_exp: i32 = 63 - lz.to_i32()
+    let biased: u16 = (exp_bias + unbiased_exp).to_u16()
+    let mantissa_norm: u64 = mag << lz
+    encode_normalized_number(mut buf, is_neg, biased, mantissa_norm)
+}
+
+priv fn encode_number_float64(mut buf: Vec<u8>, f: f64) {
+    buf.push(kv_tag_number)
+    if std.f64.is_nan(f) {
+        buf.push(num_sub_nan)
+        return
+    }
+    if std.f64.is_infinite(f) {
+        buf.push(if f < 0.0 { num_sub_neg_inf } else { num_sub_pos_inf })
+        return
+    }
+    if f == 0.0 {
+        buf.push(num_sub_zero)
+        return
+    }
+
+    let bits = std.f64.to_bits(f)
+    let is_neg = (bits >> 63) != 0u64
+    let raw_exp = ((bits >> 52) & 0x7FFu64).to_i32()
+    let raw_frac = bits & ((1u64 << 52) - 1u64)
+
+    if raw_exp == 0 {
+        let lz = std.u64.leading_zeros(raw_frac)
+        let unbiased_exp: i32 = -1074 + (63 - lz.to_i32())
+        let biased: u16 = (exp_bias + unbiased_exp).to_u16()
+        let mantissa_norm: u64 = raw_frac << lz
+        encode_normalized_number(mut buf, is_neg, biased, mantissa_norm)
+    } else {
+        let unbiased_exp: i32 = raw_exp - 1023
+        let biased: u16 = (exp_bias + unbiased_exp).to_u16()
+        let mantissa_norm: u64 = (1u64 << 63) | (raw_frac << 11)
+        encode_normalized_number(mut buf, is_neg, biased, mantissa_norm)
+    }
+}
+
+priv fn encode_normalized_number(mut buf: Vec<u8>, is_neg: bool, biased: u16, mantissa_norm: u64) {
+    if is_neg {
+        buf.push(num_sub_neg_finite)
+        encode_u16_be(mut buf, biased ^ 0xFFFFu16)
+        encode_u64_be(mut buf, mantissa_norm ^ 0xFFFFFFFFFFFFFFFFu64)
+    } else {
+        buf.push(num_sub_pos_finite)
+        encode_u16_be(mut buf, biased)
+        encode_u64_be(mut buf, mantissa_norm)
+    }
+}
+
+pub fn decode_key_value(input: [u8], mut pos: u64) -> zdb_core.model.value.Value fails { StorageCodecError } {
+    decode_key_value_internal(input, mut pos, 0)?
+}
+
+priv fn decode_key_value_internal(
+    input: [u8],
+    mut pos: u64,
+    depth: u64,
+) -> zdb_core.model.value.Value fails { StorageCodecError } {
+    if depth > max_value_depth {
+        fail StorageCodecError.MaxDepthExceeded
+    }
+    if pos >= input.len() {
+        fail StorageCodecError.UnexpectedEof
+    }
+    let tag = input[pos]
+    pos = pos + 1
+
+    match tag {
+        0x01u8 => .Null,
+        0x02u8 => {
+            if pos >= input.len() {
+                fail StorageCodecError.UnexpectedEof
+            }
+            let b = input[pos]
+            pos = pos + 1
+            match b {
+                0x00u8 => .Boolean(false),
+                0x01u8 => .Boolean(true),
+                _ => fail StorageCodecError.InvalidEncoding,
+            }
+        }
+        0x03u8 => decode_number(input, mut pos)?,
+        0x04u8 => {
+            let ordered = read_u64_be(input, mut pos)?
+            let raw = std.u64.cast_signed(ordered ^ (1u64 << 63))
+            .Timestamp(raw)
+        }
+        0x05u8 => {
+            let b = decode_bytes(input, mut pos)?
+            let s = try {
+                Vec.into_str(move b)?
+            } catch {
+                std.Malformed { .. } => fail StorageCodecError.InvalidUtf8
+            }
+            .String(move s)
+        }
+        0x06u8 => {
+            let b = decode_bytes(input, mut pos)?
+            .Bytes(move b)
+        }
+        0x07u8 => {
+            let raw = decode_bytes(input, mut pos)?
+            let p = try {
+                zdb_core.model.path.Path.parse_bytes(raw.view_of())?
+            } catch {
+                zdb_core.model.path.PathError.InvalidPath => fail StorageCodecError.InvalidPath
+            }
+            .Reference(move p)
+        }
+        0x08u8 => {
+            let list: Vec<zdb_core.model.value.Value> = Vec.new()
+            while true {
+                if pos >= input.len() {
+                    fail StorageCodecError.UnexpectedEof
+                }
+                let marker = input[pos]
+                pos = pos + 1
+                if marker == 0x00u8 {
+                    break
+                }
+                if marker != 0x01u8 {
+                    fail StorageCodecError.InvalidEncoding
+                }
+                list.push(decode_key_value_internal(input, mut pos, depth + 1)?)
+            }
+            .Array(move list)
+        }
+        0x09u8 => {
+            let list: Vec<zdb_core.model.value.Field> = Vec.new()
+            while true {
+                if pos >= input.len() {
+                    fail StorageCodecError.UnexpectedEof
+                }
+                let marker = input[pos]
+                pos = pos + 1
+                if marker == 0x00u8 {
+                    break
+                }
+                if marker != 0x01u8 {
+                    fail StorageCodecError.InvalidEncoding
+                }
+                let kb = decode_bytes(input, mut pos)?
+                let k = try {
+                    Vec.into_str(move kb)?
+                } catch {
+                    std.Malformed { .. } => fail StorageCodecError.InvalidUtf8
+                }
+                let v = decode_key_value_internal(input, mut pos, depth + 1)?
+                list.push(zdb_core.model.value.Field { key: move k, value: move v })
+            }
+            .Object(move list)
+        }
+        _ => fail StorageCodecError.InvalidEncoding,
+    }
+}
+
+priv fn decode_number(input: [u8], mut pos: u64) -> zdb_core.model.value.Value fails { StorageCodecError } {
+    if pos >= input.len() {
+        fail StorageCodecError.UnexpectedEof
+    }
+    let sub = input[pos]
+    pos = pos + 1
+
+    match sub {
+        0x00u8 => .Float64(std.f64.NEG_INFINITY),
+        0x02u8 => .Int64(0),
+        0x04u8 => .Float64(std.f64.INFINITY),
+        0x05u8 => .Float64(std.f64.NAN),
+        0x01u8 | 0x03u8 => {
+            let is_neg = sub == num_sub_neg_finite
+            let raw_exp = read_u16_be(input, mut pos)?
+            let raw_mant = read_u64_be(input, mut pos)?
+            let biased: u16 = if is_neg { raw_exp ^ 0xFFFFu16 } else { raw_exp }
+            let mantissa_norm: u64 = if is_neg { raw_mant ^ 0xFFFFFFFFFFFFFFFFu64 } else { raw_mant }
+            if (mantissa_norm >> 63) == 0u64 {
+                fail StorageCodecError.InvalidEncoding
+            }
+
+            let unbiased_exp: i32 = biased.to_i32() - exp_bias
+
+            if unbiased_exp == 63 && is_neg && mantissa_norm == (1u64 << 63) {
+                return .Int64(std.i64.MIN)
+            }
+            if unbiased_exp >= 0 && unbiased_exp <= 62 {
+                let shift = (63 - unbiased_exp).to_u64()
+                let low_mask = (1u64 << shift) - 1u64
+                if (mantissa_norm & low_mask) == 0u64 {
+                    let mag = (mantissa_norm >> shift).to_i64()
+                    return .Int64(if is_neg { -mag } else { mag })
+                }
+            }
+
+            let sign_bit: u64 = if is_neg { 1u64 << 63 } else { 0u64 }
+            if unbiased_exp >= -1022 && unbiased_exp <= 1023 {
+                let f_exp = (unbiased_exp + 1023).to_u64()
+                let f_frac = (mantissa_norm >> 11) & ((1u64 << 52) - 1u64)
+                let bits = sign_bit | (f_exp << 52) | f_frac
+                return .Float64(std.f64.from_bits(bits))
+            }
+            if unbiased_exp >= -1074 && unbiased_exp < -1022 {
+                let shift = (63 - (unbiased_exp + 1074)).to_u64()
+                let f_frac = mantissa_norm >> shift
+                let bits = sign_bit | f_frac
+                return .Float64(std.f64.from_bits(bits))
+            }
+            fail StorageCodecError.InvalidEncoding
+        }
+        _ => fail StorageCodecError.InvalidEncoding,
+    }
+}
+
+// --- Exact Tag-Preserving Payload Encoding (for 0x01 RecordEnvelope, 0x03 ChangeEvent, 0x04 Receipt) ---
+
+pub fn encode_payload_value(mut buf: Vec<u8>, val: zdb_core.model.value.Value) fails { StorageCodecError } {
+    encode_payload_value_depth(mut buf, val, 0)?
+}
+
+priv fn encode_payload_value_depth(
+    mut buf: Vec<u8>,
+    val: zdb_core.model.value.Value,
+    depth: u64,
+) fails { StorageCodecError } {
+    if depth > max_value_depth {
+        fail StorageCodecError.MaxDepthExceeded
+    }
+    buf.push(val.tag().to_u8())
+    match val {
+        .Absent | .Null => {}
+        .Boolean(b) => buf.push(if b { 1u8 } else { 0u8 }),
+        .Int64(i) => encode_u64_be(mut buf, std.i64.cast_unsigned(i)),
+        .Float64(f) => encode_u64_be(mut buf, std.f64.to_bits(f)),
+        .Timestamp(ts) => encode_u64_be(mut buf, std.i64.cast_unsigned(ts)),
+        .String(s) => {
+            encode_u32_be(mut buf, s.len().to_u32())
+            buf.push_str(s)
+        }
+        .Bytes(b) => {
+            encode_u32_be(mut buf, b.len().to_u32())
+            buf.push_bytes(b.view_of())
+        }
+        .Reference(p) => {
+            encode_u32_be(mut buf, p.bytes.len().to_u32())
+            buf.push_str(p.bytes)
+        }
+        .Array(items) => {
+            encode_u32_be(mut buf, items.len().to_u32())
+            for item in items {
+                encode_payload_value_depth(mut buf, item, depth + 1)?
+            }
+        }
+        .Object(fields) => {
+            encode_u32_be(mut buf, fields.len().to_u32())
+            for f in fields {
+                encode_u32_be(mut buf, f.key.len().to_u32())
+                buf.push_str(f.key)
+                encode_payload_value_depth(mut buf, f.value, depth + 1)?
+            }
+        }
+    }
+}
+
+pub fn decode_payload_value(input: [u8], mut pos: u64) -> zdb_core.model.value.Value fails { StorageCodecError } {
+    decode_payload_value_internal(true, input, mut pos, 0)?
+}
+
+pub fn decode_payload_value_trusted(input: [u8], mut pos: u64) -> zdb_core.model.value.Value fails { StorageCodecError } {
+    decode_payload_value_internal(false, input, mut pos, 0)?
+}
+
+priv fn decode_payload_value_internal(
+    validate_utf8: bool,
+    input: [u8],
+    mut pos: u64,
+    depth: u64,
+) -> zdb_core.model.value.Value fails { StorageCodecError } {
+    if depth > max_value_depth {
+        fail StorageCodecError.MaxDepthExceeded
+    }
+    if pos >= input.len() {
+        fail StorageCodecError.UnexpectedEof
+    }
+    let raw_tag = input[pos]
+    pos = pos + 1
+    let tag = match zdb_core.model.value.ValueTag.from_u8(raw_tag) {
+        .Some(t) => t,
+        .None => fail StorageCodecError.InvalidEncoding,
+    }
+
+    match tag {
+        .Absent => .Absent,
+        .Null => .Null,
+        .Boolean => {
+            if pos >= input.len() {
+                fail StorageCodecError.UnexpectedEof
+            }
+            let b = input[pos]
+            pos = pos + 1
+            match b {
+                0u8 => .Boolean(false),
+                1u8 => .Boolean(true),
+                _ => fail StorageCodecError.InvalidEncoding,
+            }
+        }
+        .Int64 => .Int64(std.u64.cast_signed(read_u64_be(input, mut pos)?)),
+        .Float64 => .Float64(std.f64.from_bits(read_u64_be(input, mut pos)?)),
+        .Timestamp => .Timestamp(std.u64.cast_signed(read_u64_be(input, mut pos)?)),
+        .String => {
+            let len = read_u32_be(input, mut pos)?.to_u64()
+            if len > input.len() - pos {
+                fail StorageCodecError.UnexpectedEof
+            }
+            let slice = input[pos..(pos + len)]
+            pos = pos + len
+            let s = if validate_utf8 {
+                try {
+                    std.bytes.to_str(slice)?
+                } catch {
+                    std.Malformed { .. } => fail StorageCodecError.InvalidUtf8
+                }
+            } else {
+                let v: Vec<u8> = Vec.with_capacity(len)
+                v.push_bytes(slice)
+                try {
+                    Vec.into_str(move v)?
+                } catch {
+                    std.Malformed { .. } => fail StorageCodecError.InvalidUtf8
+                }
+            }
+            .String(move s)
+        }
+        .Bytes => {
+            let len = read_u32_be(input, mut pos)?.to_u64()
+            if len > input.len() - pos {
+                fail StorageCodecError.UnexpectedEof
+            }
+            let out: Vec<u8> = Vec.with_capacity(len)
+            out.push_bytes(input[pos..(pos + len)])
+            pos = pos + len
+            .Bytes(move out)
+        }
+        .Reference => {
+            let len = read_u32_be(input, mut pos)?.to_u64()
+            if len > input.len() - pos {
+                fail StorageCodecError.UnexpectedEof
+            }
+            let slice = input[pos..(pos + len)]
+            pos = pos + len
+            let p = try {
+                zdb_core.model.path.Path.parse_bytes(slice)?
+            } catch {
+                zdb_core.model.path.PathError.InvalidPath => fail StorageCodecError.InvalidPath
+            }
+            .Reference(move p)
+        }
+        .Array => {
+            let count = read_u32_be(input, mut pos)?
+            check_decode_count(input, pos, count, 1)?
+            let out: Vec<zdb_core.model.value.Value> = Vec.with_capacity(count.to_u64())
+            let i: u32 = 0u32
+            while i < count {
+                out.push(decode_payload_value_internal(validate_utf8, input, mut pos, depth + 1)?)
+                i = i + 1u32
+            }
+            .Array(move out)
+        }
+        .Object => {
+            let count = read_u32_be(input, mut pos)?
+            check_decode_count(input, pos, count, 5)?
+            let out: Vec<zdb_core.model.value.Field> = Vec.with_capacity(count.to_u64())
+            let i: u32 = 0u32
+            while i < count {
+                let klen = read_u32_be(input, mut pos)?.to_u64()
+                if klen > input.len() - pos {
+                    fail StorageCodecError.UnexpectedEof
+                }
+                let kslice = input[pos..(pos + klen)]
+                pos = pos + klen
+                let k = try {
+                    std.bytes.to_str(kslice)?
+                } catch {
+                    std.Malformed { .. } => fail StorageCodecError.InvalidUtf8
+                }
+                let val = decode_payload_value_internal(validate_utf8, input, mut pos, depth + 1)?
+                out.push(zdb_core.model.value.Field { key: move k, value: move val })
+                i = i + 1u32
+            }
+            .Object(move out)
+        }
+    }
+}
+
+pub fn encode_record_value(rec: zdb_core.model.record.RecordEnvelope) -> Vec<u8> fails { StorageCodecError } {
+    let buf: Vec<u8> = Vec.new()
+    encode_u64_be(mut buf, rec.revision)
+    encode_u64_be(mut buf, rec.generation)
+    buf.push(if rec.deleted { 1u8 } else { 0u8 })
+    encode_payload_value(mut buf, rec.payload)?
+    buf
+}
+
+pub fn decode_record_value(
+    partition_id: str,
+    path: zdb_core.model.path.Path,
+    encoded: [u8],
+) -> zdb_core.model.record.RecordEnvelope fails { StorageCodecError } {
+    decode_record_value_internal(true, partition_id, path, encoded)?
+}
+
+pub fn decode_record_value_trusted(
+    partition_id: str,
+    path: zdb_core.model.path.Path,
+    encoded: [u8],
+) -> zdb_core.model.record.RecordEnvelope fails { StorageCodecError } {
+    decode_record_value_internal(false, partition_id, path, encoded)?
+}
+
+priv fn decode_record_value_internal(
+    validate_utf8: bool,
+    partition_id: str,
+    path: zdb_core.model.path.Path,
+    encoded: [u8],
+) -> zdb_core.model.record.RecordEnvelope fails { StorageCodecError } {
+    let pos: u64 = 0
+    let rev = read_u64_be(encoded, mut pos)?
+    let gen = read_u64_be(encoded, mut pos)?
+    if pos >= encoded.len() {
+        fail StorageCodecError.UnexpectedEof
+    }
+    let del_byte = encoded[pos]
+    pos = pos + 1
+    let deleted = match del_byte {
+        0u8 => false,
+        1u8 => true,
+        _ => fail StorageCodecError.InvalidEncoding,
+    }
+    let payload = decode_payload_value_internal(validate_utf8, encoded, mut pos, 0)?
+    zdb_core.model.record.RecordEnvelope {
+        partition_id: partition_id.clone(),
+        path: path.clone(),
+        revision: rev,
+        generation: gen,
+        deleted: deleted,
+        payload: move payload,
+    }
+}
+
+pub fn encode_receipt_value(receipt: zdb_core.model.mutation.MutationReceipt) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    encode_u64_be(mut buf, receipt.revision)
+    encode_u64_be(mut buf, receipt.generation)
+    encode_u16_be(mut buf, receipt.status.to_u16())
+    let result_start = buf.len()
+    let res_enc: Result<(), StorageCodecError> = try {
+        encode_payload_value(mut buf, receipt.result)?
+    }
+    if res_enc is .Err(_) {
+        buf.truncate(result_start)
+        buf.push(zdb_core.model.value.ValueTag.Absent.to_u8())
+    }
+    if receipt.request_hash is .Some(rh) {
+        buf.push(0x01u8)
+        buf.push_bytes(rh)
+    }
+    buf
+}
+
+pub fn decode_receipt_value(encoded: [u8]) -> zdb_core.model.mutation.MutationReceipt fails { StorageCodecError } {
+    let pos: u64 = 0
+    let rev = read_u64_be(encoded, mut pos)?
+    let gen = read_u64_be(encoded, mut pos)?
+    let raw_status = read_u16_be(encoded, mut pos)?
+    let status = match zdb_core.model.record.ErrorCode.from_u16(raw_status) {
+        .Some(s) => s,
+        .None => fail StorageCodecError.InvalidEncoding,
+    }
+    let res = decode_payload_value(encoded, mut pos)?
+    let req_hash: Option<[u8; 32]> = if pos < encoded.len() {
+        if encoded.len() - pos == 33 && encoded[pos] == 0x01u8 {
+            let h: [u8; 32] = [0u8; 32]
+            let i: u64 = 0
+            while i < 32 {
+                h[i] = encoded[pos + 1 + i]
+                i = i + 1
+            }
+            .Some(h)
+        } else {
+            fail StorageCodecError.InvalidEncoding
+        }
+    } else {
+        .None
+    }
+    zdb_core.model.mutation.MutationReceipt {
+        revision: rev,
+        generation: gen,
+        status: status,
+        result: move res,
+        request_hash: req_hash,
+    }
+}
+
+pub fn encode_change_event_value(ev: zdb_core.model.mutation.ChangeEvent) -> Vec<u8> fails { StorageCodecError } {
+    let buf: Vec<u8> = Vec.new()
+    encode_u64_be(mut buf, ev.tx_id)
+    encode_u32_be(mut buf, ev.mutation_id.len().to_u32())
+    buf.push_str(ev.mutation_id)
+    encode_u32_be(mut buf, ev.record_path.bytes.len().to_u32())
+    buf.push_str(ev.record_path.bytes)
+    buf.push(ev.op.to_u8())
+    encode_u32_be(mut buf, ev.changed_fields.len().to_u32())
+    for cf in ev.changed_fields {
+        encode_u32_be(mut buf, cf.len().to_u32())
+        buf.push_str(cf)
+    }
+    encode_payload_value(mut buf, ev.before_indexed_fields)?
+    encode_payload_value(mut buf, ev.after_or_delta)?
+    buf
+}
+
+pub fn decode_change_event_value(
+    partition_id: str,
+    revision: u64,
+    ordinal: u32,
+    encoded: [u8],
+) -> zdb_core.model.mutation.ChangeEvent fails { StorageCodecError } {
+    let pos: u64 = 0
+    let tx_id = read_u64_be(encoded, mut pos)?
+
+    let mid_len = read_u32_be(encoded, mut pos)?.to_u64()
+    if mid_len > encoded.len() - pos {
+        fail StorageCodecError.UnexpectedEof
+    }
+    let mid = try {
+        std.bytes.to_str(encoded[pos..(pos + mid_len)])?
+    } catch {
+        std.Malformed { .. } => fail StorageCodecError.InvalidUtf8
+    }
+    pos = pos + mid_len
+
+    let path_len = read_u32_be(encoded, mut pos)?.to_u64()
+    if path_len > encoded.len() - pos {
+        fail StorageCodecError.UnexpectedEof
+    }
+    let rpath = try {
+        zdb_core.model.path.Path.parse_bytes(encoded[pos..(pos + path_len)])?
+    } catch {
+        zdb_core.model.path.PathError.InvalidPath => fail StorageCodecError.InvalidPath
+    }
+    pos = pos + path_len
+
+    if pos >= encoded.len() {
+        fail StorageCodecError.UnexpectedEof
+    }
+    let op = match zdb_core.model.mutation.ChangeOp.from_u8(encoded[pos]) {
+        .Some(o) => o,
+        .None => fail StorageCodecError.InvalidEncoding,
+    }
+    pos = pos + 1
+
+    let cf_count = read_u32_be(encoded, mut pos)?
+    check_decode_count(encoded, pos, cf_count, 4)?
+    let cf: Vec<str> = Vec.with_capacity(cf_count.to_u64())
+    let i: u32 = 0u32
+    while i < cf_count {
+        let flen = read_u32_be(encoded, mut pos)?.to_u64()
+        if flen > encoded.len() - pos {
+            fail StorageCodecError.UnexpectedEof
+        }
+        let fs = try {
+            std.bytes.to_str(encoded[pos..(pos + flen)])?
+        } catch {
+            std.Malformed { .. } => fail StorageCodecError.InvalidUtf8
+        }
+        pos = pos + flen
+        cf.push(move fs)
+        i = i + 1u32
+    }
+
+    let before = decode_payload_value(encoded, mut pos)?
+    let after = decode_payload_value(encoded, mut pos)?
+
+    zdb_core.model.mutation.ChangeEvent {
+        partition_id: partition_id.clone(),
+        revision: revision,
+        ordinal: ordinal,
+        tx_id: tx_id,
+        mutation_id: move mid,
+        record_path: move rpath,
+        op: op,
+        changed_fields: move cf,
+        before_indexed_fields: move before,
+        after_or_delta: move after,
+    }
+}
+
+test "StorageCodec unified number & total order preservation" {
+    let b0: Vec<u8> = [0x00u8].to_vec()
+    let b00: Vec<u8> = [0x00u8, 0x00u8].to_vec()
+    let b0ff: Vec<u8> = [0x00u8, 0xFFu8].to_vec()
+    let bff: Vec<u8> = [0xFFu8].to_vec()
+
+    let arr1: Vec<zdb_core.model.value.Value> = Vec.new()
+    arr1.push(.Int64(1))
+    let arr2: Vec<zdb_core.model.value.Value> = Vec.new()
+    arr2.push(.Int64(1))
+    arr2.push(.String("x"))
+
+    let obj1: Vec<zdb_core.model.value.Field> = Vec.new()
+    obj1.push(zdb_core.model.value.Field { key: "a", value: .Int64(1) })
+    let obj2: Vec<zdb_core.model.value.Field> = Vec.new()
+    obj2.push(zdb_core.model.value.Field { key: "a", value: .Int64(1) })
+    obj2.push(zdb_core.model.value.Field { key: "b", value: .Null })
+
+    let samples: Vec<zdb_core.model.value.Value> = Vec.new()
+    samples.push(.Null)
+    samples.push(.Boolean(false))
+    samples.push(.Boolean(true))
+    samples.push(.Float64(std.f64.NEG_INFINITY))
+    samples.push(.Float64(-1e300))
+    samples.push(.Int64(std.i64.MIN))
+    samples.push(.Float64(-9223372036854775808.0))
+    samples.push(.Int64(-9007199254740993))
+    samples.push(.Int64(-9007199254740992))
+    samples.push(.Float64(-9007199254740992.0))
+    samples.push(.Float64(-1.5))
+    samples.push(.Int64(-1))
+    samples.push(.Float64(-1e-310))
+    samples.push(.Float64(-5e-324))
+    samples.push(.Float64(-0.0))
+    samples.push(.Int64(0))
+    samples.push(.Float64(0.0))
+    samples.push(.Float64(5e-324))
+    samples.push(.Float64(1e-310))
+    samples.push(.Float64(0.5))
+    samples.push(.Int64(5))
+    samples.push(.Float64(5.0))
+    samples.push(.Int64(9007199254740992))
+    samples.push(.Float64(9007199254740992.0))
+    samples.push(.Int64(9007199254740993))
+    samples.push(.Int64(std.i64.MAX))
+    samples.push(.Float64(9223372036854775808.0))
+    samples.push(.Float64(1e300))
+    samples.push(.Float64(std.f64.INFINITY))
+    samples.push(.Float64(std.f64.NAN))
+    samples.push(.Timestamp(std.i64.MIN))
+    samples.push(.Timestamp(0))
+    samples.push(.Timestamp(std.i64.MAX))
+    samples.push(.String(""))
+    samples.push(.String("a"))
+    samples.push(.String("a\x00b"))
+    samples.push(.String("b"))
+    samples.push(.Bytes(move b0))
+    samples.push(.Bytes(move b00))
+    samples.push(.Bytes(move b0ff))
+    samples.push(.Bytes(move bff))
+    samples.push(.Reference(zdb_core.model.path.Path.root()))
+    samples.push(.Reference(zdb_core.model.path.Path.parse("/orgs/acme")?))
+    samples.push(.Array(Vec.new()))
+    samples.push(.Array(move arr1))
+    samples.push(.Array(move arr2))
+    samples.push(.Object(Vec.new()))
+    samples.push(.Object(move obj1))
+    samples.push(.Object(move obj2))
+
+    for a in samples {
+        let enc_a = encode_key_value_alloc(a, .Asc)?
+        let desc_a = encode_key_value_alloc(a, .Desc)?
+
+        let pos: u64 = 0
+        let dec_a = decode_key_value(enc_a.view_of(), mut pos)?
+        assert pos == enc_a.len()
+        assert zdb_core.model.value.Value.compare(a, dec_a) == .Equal
+
+        for b in samples {
+            let enc_b = encode_key_value_alloc(b, .Asc)?
+            let desc_b = encode_key_value_alloc(b, .Desc)?
+
+            let expected = zdb_core.model.value.Value.compare(a, b)
+            assert std.bytes.cmp(enc_a.view_of(), enc_b.view_of()) == expected
+            let expected_desc: Ordering = match expected {
+                .Less => .Greater,
+                .Greater => .Less,
+                .Equal => .Equal,
+            }
+            assert std.bytes.cmp(desc_a.view_of(), desc_b.view_of()) == expected_desc
+        }
+    }
+}
+
+test "StorageCodec record prefix range and envelope roundtrips" {
+    let range = encode_record_prefix_range("acme", zdb_core.model.path.Path.parse("/orgs/acme/posts")?)
+    let k_child = encode_record_key("acme", zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?)
+    let k_sibling = encode_record_key("acme", zdb_core.model.path.Path.parse("/orgs/acme/posts2/p1")?)
+    let k_self = encode_record_key("acme", zdb_core.model.path.Path.parse("/orgs/acme/posts")?)
+
+    assert std.bytes.cmp(k_child.view_of(), range.start.view_of()) != .Less
+    assert std.bytes.cmp(k_child.view_of(), range.end.view_of()) == .Less
+    assert std.bytes.cmp(k_sibling.view_of(), range.end.view_of()) != .Less
+    assert std.bytes.cmp(k_self.view_of(), range.start.view_of()) == .Less
+
+    let root_range = encode_record_prefix_range("acme", zdb_core.model.path.Path.root())
+    let k_root = encode_record_key("acme", zdb_core.model.path.Path.root())
+    let k_top = encode_record_key("acme", zdb_core.model.path.Path.parse("/orgs")?)
+    assert std.bytes.cmp(k_root.view_of(), root_range.start.view_of()) == .Less
+    assert std.bytes.cmp(k_top.view_of(), root_range.start.view_of()) != .Less
+    assert std.bytes.cmp(k_top.view_of(), root_range.end.view_of()) == .Less
+}
+
+test "StorageCodec rejects truncated untrusted u32 counts before allocating" {
+    let bad_arr: [u8; 5] = [zdb_core.model.value.ValueTag.Array.to_u8(), 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let pos: u64 = 0
+    let r1: Result<zdb_core.model.value.Value, StorageCodecError> = try { decode_payload_value(bad_arr, mut pos)? }
+    assert r1 is .Err(.InvalidEncoding)
+
+    let trunc_obj: [u8; 5] = [zdb_core.model.value.ValueTag.Object.to_u8(), 0x00u8, 0x00u8, 0x03u8, 0xE8u8]
+    pos = 0
+    let r2: Result<zdb_core.model.value.Value, StorageCodecError> = try { decode_payload_value(trunc_obj, mut pos)? }
+    assert r2 is .Err(.UnexpectedEof)
+
+    let bad_ev: [u8; 22] = [0u8; 22]
+    bad_ev[15] = 1u8
+    bad_ev[16] = 0x2Fu8 // '/'
+    bad_ev[18] = 0xFFu8
+    bad_ev[19] = 0xFFu8
+    bad_ev[20] = 0xFFu8
+    bad_ev[21] = 0xFFu8
+    let r3: Result<zdb_core.model.mutation.ChangeEvent, StorageCodecError> = try { decode_change_event_value("acme", 1, 0u32, bad_ev)? }
+    assert r3 is .Err(.InvalidEncoding)
+}
+
+test "decode_record_value_trusted matches decode_record_value and preserves bounds checks" {
+    let p = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?
+    let tags: Vec<zdb_core.model.value.Value> = [zdb_core.model.value.Value.String("blood"), zdb_core.model.value.Value.String("zdb")].to_vec()
+    let payload = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "author", value: .String("alice") },
+        zdb_core.model.value.Field { key: "score", value: .Int64(42) },
+        zdb_core.model.value.Field { key: "tags", value: .Array(move tags) },
+        zdb_core.model.value.Field { key: "ref", value: .Reference(zdb_core.model.path.Path.parse("/orgs/acme/users/u1")?) },
+    ])?
+
+    let env = zdb_core.model.record.RecordEnvelope {
+        partition_id: "acme",
+        path: p.clone(),
+        revision: 7,
+        generation: 2,
+        deleted: false,
+        payload: move payload,
+    }
+    let encoded = encode_record_value(env)?
+    let dec_strict = decode_record_value("acme", p, encoded.view_of())?
+    let dec_trusted = decode_record_value_trusted("acme", p, encoded.view_of())?
+
+    assert dec_strict.revision == dec_trusted.revision
+    assert dec_strict.generation == dec_trusted.generation
+    assert dec_strict.deleted == dec_trusted.deleted
+    assert zdb_core.model.value.Value.compare(dec_strict.payload, dec_trusted.payload) == .Equal
+
+    let trunc = encoded.view_of()[0..(encoded.len() - 2)]
+    let r_trunc: Result<zdb_core.model.record.RecordEnvelope, StorageCodecError> = try { decode_record_value_trusted("acme", p, trunc)? }
+    assert r_trunc is .Err(.UnexpectedEof)
+
+    let bad_utf8: [u8; 24] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+        0u8,
+        zdb_core.model.value.ValueTag.String.to_u8(),
+        0u8, 0u8, 0u8, 2u8,
+        0xFFu8, 0xFEu8,
+    ]
+    let r_utf8: Result<zdb_core.model.record.RecordEnvelope, StorageCodecError> = try { decode_record_value("acme", p, bad_utf8)? }
+    assert r_utf8 is .Err(.InvalidUtf8)
+}
+
+priv fn build_nested_array(levels: u64) -> zdb_core.model.value.Value {
+    let cur: zdb_core.model.value.Value = .Null
+    let i: u64 = 0
+    while i < levels {
+        let elem: Vec<zdb_core.model.value.Value> = Vec.with_capacity(1)
+        elem.push(move cur)
+        cur = .Array(move elem)
+        i = i + 1
+    }
+    cur
+}
+
+priv fn build_nested_object(levels: u64) -> zdb_core.model.value.Value {
+    let cur: zdb_core.model.value.Value = .Null
+    let i: u64 = 0
+    while i < levels {
+        let fields: Vec<zdb_core.model.value.Field> = Vec.with_capacity(1)
+        fields.push(zdb_core.model.value.Field { key: "n", value: move cur })
+        cur = .Object(move fields)
+        i = i + 1
+    }
+    cur
+}
+
+test "StorageCodec enforces max_value_depth recursion limit without stack overflow" {
+    let deep_arr: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < max_value_depth + 16 {
+        deep_arr.push(zdb_core.model.value.ValueTag.Array.to_u8())
+        encode_u32_be(mut deep_arr, 1u32)
+        i = i + 1
+    }
+    deep_arr.push(zdb_core.model.value.ValueTag.Null.to_u8())
+
+    let pos: u64 = 0
+    let r_da: Result<zdb_core.model.value.Value, StorageCodecError> = try { decode_payload_value(deep_arr.view_of(), mut pos)? }
+    assert r_da is .Err(.MaxDepthExceeded)
+    pos = 0
+    let r_dat: Result<zdb_core.model.value.Value, StorageCodecError> = try { decode_payload_value_trusted(deep_arr.view_of(), mut pos)? }
+    assert r_dat is .Err(.MaxDepthExceeded)
+
+    let deep_obj: Vec<u8> = Vec.new()
+    i = 0
+    while i < max_value_depth + 16 {
+        deep_obj.push(zdb_core.model.value.ValueTag.Object.to_u8())
+        encode_u32_be(mut deep_obj, 1u32)
+        encode_u32_be(mut deep_obj, 1u32)
+        deep_obj.push(0x6Bu8) // 'k'
+        i = i + 1
+    }
+    deep_obj.push(zdb_core.model.value.ValueTag.Null.to_u8())
+    pos = 0
+    let r_do: Result<zdb_core.model.value.Value, StorageCodecError> = try { decode_payload_value(deep_obj.view_of(), mut pos)? }
+    assert r_do is .Err(.MaxDepthExceeded)
+
+    let deep_key_arr: Vec<u8> = Vec.new()
+    i = 0
+    while i < max_value_depth + 16 {
+        deep_key_arr.push(kv_tag_array)
+        deep_key_arr.push(0x01u8)
+        i = i + 1
+    }
+    deep_key_arr.push(kv_tag_null)
+    i = 0
+    while i < max_value_depth + 16 {
+        deep_key_arr.push(0x00u8)
+        i = i + 1
+    }
+    pos = 0
+    let r_dka: Result<zdb_core.model.value.Value, StorageCodecError> = try { decode_key_value(deep_key_arr.view_of(), mut pos)? }
+    assert r_dka is .Err(.MaxDepthExceeded)
+
+    let exact_arr: Vec<u8> = Vec.new()
+    i = 0
+    while i < max_value_depth {
+        exact_arr.push(zdb_core.model.value.ValueTag.Array.to_u8())
+        encode_u32_be(mut exact_arr, 1u32)
+        i = i + 1
+    }
+    exact_arr.push(zdb_core.model.value.ValueTag.Null.to_u8())
+    pos = 0
+    let _ok_val = decode_payload_value(exact_arr.view_of(), mut pos)?
+    assert pos == exact_arr.len()
+}
+
+test "StorageCodec encode_payload_value and encode_key_value enforce max_value_depth symmetrically with decode" {
+    let arr_ok = build_nested_array(max_value_depth)
+    let pbuf: Vec<u8> = Vec.new()
+    encode_payload_value(mut pbuf, arr_ok)?
+    let pos: u64 = 0
+    let dec = decode_payload_value(pbuf.view_of(), mut pos)?
+    assert pos == pbuf.len()
+    assert zdb_core.model.value.Value.compare(arr_ok, dec) == .Equal
+
+    let kbuf: Vec<u8> = Vec.new()
+    encode_key_value(mut kbuf, arr_ok)?
+    pos = 0
+    let kdec = decode_key_value(kbuf.view_of(), mut pos)?
+    assert pos == kbuf.len()
+    assert zdb_core.model.value.Value.compare(arr_ok, kdec) == .Equal
+
+    let arr_too_deep = build_nested_array(max_value_depth + 1)
+    let pbuf2: Vec<u8> = Vec.new()
+    let r_ep1: Result<(), StorageCodecError> = try { encode_payload_value(mut pbuf2, arr_too_deep)? }
+    assert r_ep1 is .Err(.MaxDepthExceeded)
+    let kbuf2: Vec<u8> = Vec.new()
+    let r_ek1: Result<(), StorageCodecError> = try { encode_key_value(mut kbuf2, arr_too_deep)? }
+    assert r_ek1 is .Err(.MaxDepthExceeded)
+
+    let obj_too_deep = build_nested_object(max_value_depth + 1)
+    let pbuf3: Vec<u8> = Vec.new()
+    let r_ep2: Result<(), StorageCodecError> = try { encode_payload_value(mut pbuf3, obj_too_deep)? }
+    assert r_ep2 is .Err(.MaxDepthExceeded)
+    let kbuf3: Vec<u8> = Vec.new()
+    let r_ek2: Result<(), StorageCodecError> = try { encode_key_value(mut kbuf3, obj_too_deep)? }
+    assert r_ek2 is .Err(.MaxDepthExceeded)
+
+    let env = zdb_core.model.record.RecordEnvelope {
+        partition_id: "acme",
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/deep")?,
+        revision: 1,
+        generation: 1,
+        deleted: false,
+        payload: move obj_too_deep,
+    }
+    let r_er: Result<Vec<u8>, StorageCodecError> = try { encode_record_value(env)? }
+    assert r_er is .Err(.MaxDepthExceeded)
+}

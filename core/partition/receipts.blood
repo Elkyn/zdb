@@ -1,0 +1,778 @@
+namespace zdb_core.partition.receipts
+
+pub const scoped_client_id_len: u64 = 66u64
+pub const default_sweep_max_bytes: u64 = 4u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum ReceiptError {
+    CorruptReceipt,
+    StorageFailure,
+    ReceiptExpired,
+    IdempotencyConflict,
+    RecordTooLarge,
+}
+
+pub enum IdempotencyCheck {
+    Fresh,
+    Replay(zdb_core.model.mutation.MutationReceipt),
+    Conflict(zdb_core.model.mutation.MutationReceipt),
+    Expired,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReceiptSweepStats {
+    pub scanned: u64,
+    pub deleted: u64,
+    pub has_more: bool,
+}
+
+@derive(Copy, Eq)
+pub struct Receipts {}
+
+@derive(Eq, Show)
+pub struct ClientIds {
+    pub scoped: str,
+    pub raw: str,
+}
+
+priv fn sha256_update_u8(mut h: std.crypto.Sha256, v: u8) {
+    let b = [v]
+    h.update(b)
+}
+
+priv fn sha256_update_u32_be(mut h: std.crypto.Sha256, v: u32) {
+    let b = [
+        ((v >> 24) & 0xFFu32).to_u8(),
+        ((v >> 16) & 0xFFu32).to_u8(),
+        ((v >> 8) & 0xFFu32).to_u8(),
+        (v & 0xFFu32).to_u8(),
+    ]
+    h.update(b)
+}
+
+priv fn sha256_update_u64_be(mut h: std.crypto.Sha256, v: u64) {
+    let b = [
+        ((v >> 56) & 0xFFu64).to_u8(),
+        ((v >> 48) & 0xFFu64).to_u8(),
+        ((v >> 40) & 0xFFu64).to_u8(),
+        ((v >> 32) & 0xFFu64).to_u8(),
+        ((v >> 24) & 0xFFu64).to_u8(),
+        ((v >> 16) & 0xFFu64).to_u8(),
+        ((v >> 8) & 0xFFu64).to_u8(),
+        (v & 0xFFu64).to_u8(),
+    ]
+    h.update(b)
+}
+
+priv fn sha256_update_len_bytes(mut h: std.crypto.Sha256, data: [u8]) {
+    sha256_update_u64_be(mut h, data.len)
+    h.update(data)
+}
+
+priv fn sha256_update_opt_u64(mut h: std.crypto.Sha256, v: Option<u64>) {
+    match v {
+        .None => sha256_update_u8(mut h, 0u8),
+        .Some(x) => {
+            sha256_update_u8(mut h, 1u8)
+            sha256_update_u64_be(mut h, x)
+        }
+    }
+}
+
+priv fn sha256_update_value(mut h: std.crypto.Sha256, v: zdb_core.model.value.Value) {
+    match v {
+        .Absent => sha256_update_u8(mut h, 0u8),
+        .Null => sha256_update_u8(mut h, 1u8),
+        .Boolean(b) => {
+            sha256_update_u8(mut h, 2u8)
+            sha256_update_u8(mut h, if b { 1u8 } else { 0u8 })
+        }
+        .Int64(n) => {
+            sha256_update_u8(mut h, 3u8)
+            sha256_update_u64_be(mut h, std.i64.cast_unsigned(n))
+        }
+        .Float64(f) => {
+            sha256_update_u8(mut h, 4u8)
+            sha256_update_u64_be(mut h, std.f64.to_bits(f))
+        }
+        .Timestamp(ts) => {
+            sha256_update_u8(mut h, 5u8)
+            sha256_update_u64_be(mut h, std.i64.cast_unsigned(ts))
+        }
+        .String(s) => {
+            sha256_update_u8(mut h, 6u8)
+            sha256_update_len_bytes(mut h, s)
+        }
+        .Bytes(bs) => {
+            sha256_update_u8(mut h, 7u8)
+            sha256_update_len_bytes(mut h, bs.view_of())
+        }
+        .Reference(p) => {
+            sha256_update_u8(mut h, 8u8)
+            sha256_update_len_bytes(mut h, p.bytes)
+        }
+        .Array(items) => {
+            sha256_update_u8(mut h, 9u8)
+            sha256_update_u64_be(mut h, items.len())
+            for item in items.view_of() {
+                sha256_update_value(mut h, item)
+            }
+        }
+        .Object(fields) => {
+            sha256_update_u8(mut h, 10u8)
+            sha256_update_u64_be(mut h, fields.len())
+            for f in fields.view_of() {
+                sha256_update_len_bytes(mut h, f.key)
+                sha256_update_value(mut h, f.value)
+            }
+        }
+    }
+}
+
+pub fn Receipts.scoped_client_id(client_id: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(client_id)
+    let digest = h.finish()
+    let hex = std.enc.hex_32(digest)
+    "u:$hex"
+}
+
+pub fn Receipts.scoped_client_id_for_auth(
+    client_id: str,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+) -> str {
+    match auth_opt {
+        .None => client_id.clone(),
+        .Some(ctx) => {
+            let h = std.crypto.Sha256.new()
+            h.update("zdb:receipt:v1\x00")
+            sha256_update_u8(mut h, if ctx.authenticated { 1u8 } else { 0u8 })
+            let uid = if ctx.authenticated { ctx.uid } else { "" }
+            sha256_update_len_bytes(mut h, uid)
+            sha256_update_len_bytes(mut h, client_id)
+            let digest = h.finish()
+            let hex = std.enc.hex_32(digest)
+            "p:$hex"
+        }
+    }
+}
+
+pub fn Receipts.hashes_equal(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn Receipts.compute_mutation_hash(env: zdb_core.model.mutation.MutationEnvelope) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update("zdb.receipt.mutation_hash.v1")
+    sha256_update_u8(mut h, env.op.to_u8())
+    sha256_update_len_bytes(mut h, env.path.bytes)
+    sha256_update_opt_u64(mut h, env.record_generation)
+    sha256_update_u64_be(mut h, env.cas_expected_revision)
+    sha256_update_u64_be(mut h, env.cas_expected_generation)
+    sha256_update_value(mut h, env.payload)
+    match env.tx {
+        .None => sha256_update_u8(mut h, 0u8),
+        .Some(tp) => {
+            sha256_update_u8(mut h, 1u8)
+            sha256_update_len_bytes(mut h, tp.partition_id)
+            sha256_update_u64_be(mut h, tp.read_set.len())
+            for r in tp.read_set.view_of() {
+                sha256_update_len_bytes(mut h, r.path.bytes)
+                sha256_update_u64_be(mut h, r.expected_revision)
+                sha256_update_u64_be(mut h, r.expected_generation)
+            }
+            sha256_update_u64_be(mut h, tp.range_reads.len())
+            for rr in tp.range_reads.view_of() {
+                sha256_update_u32_be(mut h, rr.index_id)
+                sha256_update_len_bytes(mut h, rr.start_key.view_of())
+                sha256_update_len_bytes(mut h, rr.end_key.view_of())
+                sha256_update_u64_be(mut h, rr.snapshot_revision)
+            }
+            sha256_update_u64_be(mut h, tp.ops.len())
+            for sub in tp.ops.view_of() {
+                sha256_update_u8(mut h, sub.op.to_u8())
+                sha256_update_len_bytes(mut h, sub.path.bytes)
+                sha256_update_value(mut h, sub.payload)
+                sha256_update_u64_be(mut h, sub.cas_expected_revision)
+                sha256_update_u64_be(mut h, sub.cas_expected_generation)
+                sha256_update_opt_u64(mut h, sub.record_generation)
+            }
+        }
+    }
+    h.finish()
+}
+
+pub fn Receipts.compute_delete_subtree_hash(
+    prefix: zdb_core.model.path.Path,
+    expected_generation: Option<u64>,
+    max_sync_delete_records: u64,
+) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update("zdb.receipt.delete_subtree.v1")
+    sha256_update_len_bytes(mut h, prefix.bytes)
+    sha256_update_opt_u64(mut h, expected_generation)
+    sha256_update_u64_be(mut h, max_sync_delete_records)
+    h.finish()
+}
+
+pub fn Receipts.lookup(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    client_id: str,
+    mutation_id: str,
+    snapshot_seq: Option<u64>,
+) -> Option<zdb_core.model.mutation.MutationReceipt>
+    needs { zdb_core.io.storage_io.StorageIo }
+    fails { ReceiptError }
+{
+    let key = zdb_core.codec.storage_codec.encode_receipt_key(partition_id, client_id, mutation_id)
+    let opt = try {
+        lsm.get(key.view_of(), snapshot_seq)?
+    } catch {
+        _ => fail ReceiptError.StorageFailure
+    }
+    match opt {
+        .None => .None,
+        .Some(raw) => {
+            let rec = try {
+                zdb_core.codec.storage_codec.decode_receipt_value(raw.view_of())?
+            } catch {
+                _ => fail ReceiptError.CorruptReceipt
+            }
+            .Some(move rec)
+        }
+    }
+}
+
+pub fn Receipts.lookup_with_legacy_fallback(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    clients: ClientIds,
+    mutation_id: str,
+    snapshot_seq: Option<u64>,
+) -> Option<zdb_core.model.mutation.MutationReceipt>
+    needs { zdb_core.io.storage_io.StorageIo }
+    fails { ReceiptError }
+{
+    let scoped = Receipts.lookup(lsm, partition_id, clients.scoped, mutation_id, snapshot_seq)?
+    if scoped is .Some(_) {
+        return scoped
+    }
+    if std.bytes.cmp(clients.raw, clients.scoped) != .Equal {
+        if Receipts.lookup(lsm, partition_id, clients.raw, mutation_id, snapshot_seq)? is .Some(legacy) {
+            if legacy.request_hash is .None {
+                return .Some(move legacy)
+            }
+        }
+    }
+    .None
+}
+
+pub fn Receipts.check_idempotency_or_expired_scoped(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    clients: ClientIds,
+    mutation_id: str,
+    base_revision: u64,
+    expected_request_hash: Option<[u8; 32]>,
+    snapshot_seq: Option<u64>,
+) -> IdempotencyCheck
+    needs { zdb_core.io.storage_io.StorageIo }
+    fails { ReceiptError }
+{
+    let floor = try {
+        zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(
+            lsm,
+            partition_id,
+            snapshot_seq,
+        )?
+    } catch {
+        _ => fail ReceiptError.StorageFailure
+    }
+    let existing = Receipts.lookup_with_legacy_fallback(
+        lsm,
+        partition_id,
+        clients,
+        mutation_id,
+        snapshot_seq,
+    )?
+    match move existing {
+        .Some(rec) => {
+            if floor > 0u64 && rec.revision <= floor {
+                return .Expired
+            }
+            if expected_request_hash is .Some(eh) {
+                if rec.request_hash is .Some(rh) {
+                    if !Receipts.hashes_equal(eh, rh) {
+                        return .Conflict(move rec)
+                    }
+                }
+            }
+            .Replay(move rec)
+        }
+        .None => {
+            if base_revision > 0u64 && base_revision <= floor {
+                return .Expired
+            }
+            .Fresh
+        }
+    }
+}
+
+pub fn Receipts.check_idempotency_or_expired(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    raw_client_id: str,
+    mutation_id: str,
+    base_revision: u64,
+    expected_request_hash: Option<[u8; 32]>,
+    snapshot_seq: Option<u64>,
+) -> IdempotencyCheck
+    needs { zdb_core.io.storage_io.StorageIo }
+    fails { ReceiptError }
+{
+    let scoped = Receipts.scoped_client_id(raw_client_id)
+    Receipts.check_idempotency_or_expired_scoped(
+        lsm,
+        partition_id,
+        ClientIds { scoped: scoped, raw: raw_client_id.clone() },
+        mutation_id,
+        base_revision,
+        expected_request_hash,
+        snapshot_seq,
+    )?
+}
+
+pub fn Receipts.put_to_batch(
+    mut batch: zdb_core.storage.wal.WriteBatch,
+    partition_id: str,
+    client_id: str,
+    mutation_id: str,
+    receipt: zdb_core.model.mutation.MutationReceipt,
+) {
+    let key = zdb_core.codec.storage_codec.encode_receipt_key(partition_id, client_id, mutation_id)
+    let val = zdb_core.codec.storage_codec.encode_receipt_value(receipt)
+    batch.put(key.view_of(), val.view_of())
+}
+
+priv fn receipt_partition_range(partition_id: str) -> zdb_core.codec.storage_codec.KeyRange {
+    let start: Vec<u8> = Vec.new()
+    start.push(zdb_core.codec.storage_codec.KeyFamily.Receipt.to_u8())
+    zdb_core.codec.storage_codec.encode_bytes(mut start, partition_id)
+
+    let end: Vec<u8> = Vec.new()
+    for b in start.view_of() {
+        end.push(b)
+    }
+    end.push(0xFFu8)
+    end.push(0xFFu8)
+    zdb_core.codec.storage_codec.KeyRange { start: move start, end: move end }
+}
+
+pub fn Receipts.stage_sweep_up_to_floor_bounded_bytes(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    mut batch: zdb_core.storage.wal.WriteBatch,
+    partition_id: str,
+    floor_revision: u64,
+    max_deletes: u64,
+    max_bytes: u64,
+    snapshot_seq: Option<u64>,
+) -> ReceiptSweepStats
+    needs { zdb_core.io.storage_io.StorageIo }
+    fails { ReceiptError }
+{
+    let range = receipt_partition_range(partition_id)
+    let iter = try {
+        lsm.iterator(range.start.view_of(), range.end.view_of(), snapshot_seq)?
+    } catch {
+        _ => fail ReceiptError.StorageFailure
+    }
+
+    let scanned: u64 = 0u64
+    let deleted: u64 = 0u64
+    let staged_bytes: u64 = 0u64
+    let has_more = false
+
+    while true {
+        let opt_entry = try {
+            iter.next()?
+        } catch {
+            _ => {
+                iter.close()
+                fail ReceiptError.StorageFailure
+            }
+        }
+        match move opt_entry {
+            .None => break,
+            .Some(entry) => {
+                scanned = scanned + 1u64
+                let rec = try {
+                    zdb_core.codec.storage_codec.decode_receipt_value(entry.value.view_of())?
+                } catch {
+                    _ => {
+                        iter.close()
+                        fail ReceiptError.CorruptReceipt
+                    }
+                }
+                if rec.revision <= floor_revision {
+                    let entry_bytes = 9u64 + entry.key.len()
+                    if max_deletes > 0u64 && deleted >= max_deletes {
+                        has_more = true
+                        break
+                    }
+                    if max_bytes > 0u64 && (entry_bytes > max_bytes || staged_bytes > max_bytes - entry_bytes) {
+                        if deleted == 0u64 {
+                            iter.close()
+                            fail ReceiptError.RecordTooLarge
+                        }
+                        has_more = true
+                        break
+                    }
+                    batch.delete(entry.key.view_of())
+                    deleted = deleted + 1u64
+                    staged_bytes = staged_bytes + entry_bytes
+                }
+            }
+        }
+    }
+
+    iter.close()
+    ReceiptSweepStats {
+        scanned: scanned,
+        deleted: deleted,
+        has_more: has_more,
+    }
+}
+
+pub fn Receipts.stage_sweep_up_to_floor_bounded(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    mut batch: zdb_core.storage.wal.WriteBatch,
+    partition_id: str,
+    floor_revision: u64,
+    max_deletes: u64,
+    snapshot_seq: Option<u64>,
+) -> ReceiptSweepStats
+    needs { zdb_core.io.storage_io.StorageIo }
+    fails { ReceiptError }
+{
+    Receipts.stage_sweep_up_to_floor_bounded_bytes(
+        lsm,
+        mut batch,
+        partition_id,
+        floor_revision,
+        max_deletes,
+        default_sweep_max_bytes,
+        snapshot_seq,
+    )?
+}
+
+pub fn Receipts.stage_sweep_up_to_floor(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    mut batch: zdb_core.storage.wal.WriteBatch,
+    partition_id: str,
+    floor_revision: u64,
+    snapshot_seq: Option<u64>,
+) -> u64
+    needs { zdb_core.io.storage_io.StorageIo }
+    fails { ReceiptError }
+{
+    let stats = Receipts.stage_sweep_up_to_floor_bounded(
+        lsm,
+        mut batch,
+        partition_id,
+        floor_revision,
+        0u64,
+        snapshot_seq,
+    )?
+    stats.deleted
+}
+
+test "partition_receipts_put_lookup_and_scoped_client_id" {
+    let cid = "alice@example.com"
+    let scoped = Receipts.scoped_client_id(cid)
+    assert scoped.len() == scoped_client_id_len
+    assert std.bytes.cmp(scoped[0..2], "u:") == .Equal
+    assert scoped == Receipts.scoped_client_id(cid)
+    assert scoped != Receipts.scoped_client_id("bob@example.com")
+
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(201u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("rcpt_1", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+
+        let path = zdb_core.model.path.Path.parse("/items/1")?
+        let env = zdb_core.model.mutation.MutationEnvelope {
+            client_id: cid,
+            mutation_id: "m-1",
+            base_revision: 1u64,
+            op: .Set,
+            path: path,
+            payload: .Int64(42),
+        }
+        let hash = Receipts.compute_mutation_hash(env)
+        let rec = zdb_core.model.mutation.MutationReceipt {
+            revision: 7u64,
+            generation: 2u64,
+            status: .Ok,
+            result: .Int64(42),
+            request_hash: .Some(hash),
+        }
+
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        Receipts.put_to_batch(mut batch, "p0", scoped, "m-1", rec)
+        let _ = lsm.apply_write_batch(batch, true)?
+
+        let found = Receipts.lookup(lsm, "p0", scoped, "m-1", .None)?
+        match found {
+            .Some(r) => {
+                assert r.revision == 7u64
+                assert r.generation == 2u64
+                assert r.status == .Ok
+                match r.request_hash {
+                    .Some(rh) => assert Receipts.hashes_equal(rh, hash),
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "partition_receipts_legacy_raw_client_fallback" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(202u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("rcpt_2", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+
+        let raw_cid = "legacy-client"
+        let scoped = Receipts.scoped_client_id(raw_cid)
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        Receipts.put_to_batch(
+            mut batch,
+            "p0",
+            raw_cid,
+            "m-legacy",
+            zdb_core.model.mutation.MutationReceipt {
+                revision: 3u64,
+                generation: 1u64,
+                status: .Ok,
+            },
+        )
+        let _ = lsm.apply_write_batch(batch, true)?
+
+        // Direct scoped lookup misses; legacy fallback hits
+        assert Receipts.lookup(lsm, "p0", scoped, "m-legacy", .None)? is .None
+        let fallback = Receipts.lookup_with_legacy_fallback(
+            lsm,
+            "p0",
+            ClientIds { scoped: scoped, raw: raw_cid },
+            "m-legacy",
+            .None,
+        )?
+        assert fallback is .Some(_)
+    }
+}
+
+test "partition_receipts_idempotency_conflict_and_expired" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(203u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("rcpt_3", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+
+        let p = zdb_core.model.path.Path.parse("/items/a")?
+        let env1 = zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1",
+            mutation_id: "m1",
+            base_revision: 5u64,
+            op: .Set,
+            path: p.clone(),
+            payload: .String("hello"),
+        }
+        let env2 = zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1",
+            mutation_id: "m1",
+            base_revision: 5u64,
+            op: .Set,
+            path: p,
+            payload: .String("different"),
+        }
+        let h1 = Receipts.compute_mutation_hash(env1)
+        let h2 = Receipts.compute_mutation_hash(env2)
+        assert !Receipts.hashes_equal(h1, h2)
+
+        // Fresh before storing
+        assert Receipts.check_idempotency_or_expired(lsm, "p0", "c1", "m1", 5u64, .Some(h1), .None)? is .Fresh
+
+        let scoped = Receipts.scoped_client_id("c1")
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        Receipts.put_to_batch(
+            mut batch,
+            "p0",
+            scoped,
+            "m1",
+            zdb_core.model.mutation.MutationReceipt {
+                revision: 6u64,
+                generation: 1u64,
+                status: .Ok,
+                request_hash: .Some(h1),
+            },
+        )
+        let _ = lsm.apply_write_batch(batch, true)?
+
+        // Same hash => Replay
+        assert Receipts.check_idempotency_or_expired(lsm, "p0", "c1", "m1", 5u64, .Some(h1), .None)? is .Replay(_)
+        // Different hash => Conflict
+        assert Receipts.check_idempotency_or_expired(lsm, "p0", "c1", "m1", 5u64, .Some(h2), .None)? is .Conflict(_)
+
+        // Raise GC floor to 10; missing receipt with base_revision < 10 => Expired; base_revision 0 => Fresh
+        let gc_batch = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut gc_batch, "p0", 10u64)
+        let _ = lsm.apply_write_batch(gc_batch, true)?
+        assert Receipts.check_idempotency_or_expired(lsm, "p0", "c1", "missing", 5u64, .None, .None)? is .Expired
+        assert Receipts.check_idempotency_or_expired(lsm, "p0", "c1", "missing", 0u64, .None, .None)? is .Fresh
+    }
+}
+
+test "partition_receipts_bounded_sweep_up_to_floor" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(204u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("rcpt_4", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        Receipts.put_to_batch(mut batch, "p0", "u1", "m1", zdb_core.model.mutation.MutationReceipt { revision: 2u64, generation: 1u64, status: .Ok })
+        Receipts.put_to_batch(mut batch, "p0", "u1", "m2", zdb_core.model.mutation.MutationReceipt { revision: 5u64, generation: 1u64, status: .Ok })
+        Receipts.put_to_batch(mut batch, "p0", "u1", "m3", zdb_core.model.mutation.MutationReceipt { revision: 12u64, generation: 1u64, status: .Ok })
+        let _ = lsm.apply_write_batch(batch, true)?
+
+        // Sweep floor = 5 with max_deletes = 1
+        let sweep1 = zdb_core.storage.wal.WriteBatch.new()
+        let st1 = Receipts.stage_sweep_up_to_floor_bounded(lsm, mut sweep1, "p0", 5u64, 1u64, .None)?
+        assert st1.deleted == 1u64
+        assert st1.has_more
+        let _ = lsm.apply_write_batch(sweep1, true)?
+
+        // Sweep remaining <= 5
+        let sweep2 = zdb_core.storage.wal.WriteBatch.new()
+        let deleted2 = Receipts.stage_sweep_up_to_floor(lsm, mut sweep2, "p0", 5u64, .None)?
+        assert deleted2 == 1u64
+        let _ = lsm.apply_write_batch(sweep2, true)?
+
+        assert Receipts.lookup(lsm, "p0", "u1", "m1", .None)? is .None
+        assert Receipts.lookup(lsm, "p0", "u1", "m2", .None)? is .None
+        assert Receipts.lookup(lsm, "p0", "u1", "m3", .None)? is .Some(_)
+    }
+}
+
+test "partition_receipts_auth_scoped_isolation_and_unswept_expiry" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(205u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("rcpt_5", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+
+        let claims_a = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "tenant_id", value: .String("tA") },
+        ])?
+        let claims_b = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "tenant_id", value: .String("tB") },
+        ])?
+        let auth_a = zdb_core.security.jwt.AuthContext { uid: "u1", claims: claims_a, authenticated: true }
+        let auth_b = zdb_core.security.jwt.AuthContext { uid: "u2", claims: claims_b, authenticated: true }
+
+        let sc_anon = Receipts.scoped_client_id_for_auth("c1", .None)
+        let sc_a = Receipts.scoped_client_id_for_auth("c1", .Some(auth_a))
+        let sc_b = Receipts.scoped_client_id_for_auth("c1", .Some(auth_b))
+        assert sc_anon != sc_a
+        assert sc_a != sc_b
+
+        let p = zdb_core.model.path.Path.parse("/items/a")?
+        let env = zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1",
+            mutation_id: "m_scoped",
+            base_revision: 1u64,
+            op: .Set,
+            path: p,
+            payload: .String("v1"),
+        }
+        let h1 = Receipts.compute_mutation_hash(env)
+        let wb = zdb_core.storage.wal.WriteBatch.new()
+        Receipts.put_to_batch(mut wb, "p0", sc_a, "m_scoped", zdb_core.model.mutation.MutationReceipt {
+            revision: 5u64,
+            generation: 1u64,
+            status: .Ok,
+            request_hash: .Some(h1),
+        })
+        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut wb, "p0", 5u64)
+        let _ = lsm.apply_write_batch(wb, true)?
+
+        // Different principal cannot hijack u1's receipt
+        assert Receipts.check_idempotency_or_expired_scoped(
+            lsm,
+            "p0",
+            ClientIds { scoped: sc_b, raw: "c1" },
+            "m_scoped",
+            0u64,
+            .Some(h1),
+            .None,
+        )? is .Fresh
+
+        // Unswept receipt with rec.revision <= floor (5 <= 5) returns Expired
+        assert Receipts.check_idempotency_or_expired_scoped(
+            lsm,
+            "p0",
+            ClientIds { scoped: sc_a.clone(), raw: "c1" },
+            "m_scoped",
+            0u64,
+            .Some(h1),
+            .None,
+        )? is .Expired
+
+        // Missing receipt with base_revision <= floor (5 <= 5) returns Expired
+        assert Receipts.check_idempotency_or_expired_scoped(
+            lsm,
+            "p0",
+            ClientIds { scoped: sc_a, raw: "c1" },
+            "m_missing",
+            5u64,
+            .None,
+            .None,
+        )? is .Expired
+    }
+}

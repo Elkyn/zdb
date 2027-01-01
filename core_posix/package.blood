@@ -1,0 +1,9 @@
+Package {
+    name: "zdb_core_posix"
+    caps: [.Fs, .Clock]
+    test_caps: [.Fs, .Clock, .Env, .Scheduler]
+    deps: [
+        Dep { name: "zdb_core", caps: [] }
+    ]
+    ffi: Ffi {}
+}

@@ -1,0 +1,830 @@
+namespace zdb_core.partition.tx_executor
+
+pub const max_occ_journal_scan_events: u64 = 4096u64
+pub const max_occ_journal_scan_bytes: u64 = 4u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum TxError {
+    TxConflict,
+    CrossPartitionTxNotSupported,
+    PermissionDenied,
+    JournalRetentionExpired,
+    CorruptRecord,
+    CorruptIndexKey,
+    CorruptJournalEntry,
+    StorageFailure,
+    InvalidArgument,
+}
+
+@derive(Copy, Eq)
+pub struct TxExecutor {}
+
+pub fn TxExecutor.extract_primary_range_path(
+    partition_id: str,
+    key: [u8],
+) -> Option<zdb_core.model.path.Path> {
+    if key.len == 0u64 {
+        return .None
+    }
+    if key[0u64] == '/' {
+        let parsed = try {
+            zdb_core.model.path.Path.parse_bytes(key)?
+        } catch {
+            zdb_core.model.path.PathError.InvalidPath => return .None
+        }
+        return .Some(move parsed)
+    }
+    if key[0u64] != zdb_core.codec.storage_codec.KeyFamily.Record.to_u8() {
+        return .None
+    }
+    let off: u64 = 1u64
+    let decoded_pid = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
+    }
+    if std.bytes.cmp(decoded_pid.view_of(), partition_id) != .Equal {
+        return .None
+    }
+    let raw_path: Vec<u8> = Vec.new()
+    while off < key.len {
+        let b = key[off]
+        off = off + 1u64
+        if b == 0x00u8 {
+            if off >= key.len {
+                break
+            }
+            let next = key[off]
+            off = off + 1u64
+            if next == 0x00u8 {
+                break
+            } else if next == 0xFFu8 {
+                raw_path.push(0x00u8)
+            } else {
+                return .None
+            }
+        } else if b == 0xFFu8 && off == key.len {
+            // Prefix range end sentinel byte
+            break
+        } else {
+            raw_path.push(b)
+        }
+    }
+    if raw_path.len() == 0u64 {
+        return .None
+    }
+    // Strip trailing '/' from collection prefix start/end keys (except root "/")
+    if raw_path.len() > 1u64 && raw_path[raw_path.len() - 1u64] == '/' {
+        raw_path.truncate(raw_path.len() - 1u64)
+    }
+    let parsed = try {
+        zdb_core.model.path.Path.parse_bytes(raw_path.view_of())?
+    } catch {
+        zdb_core.model.path.PathError.InvalidPath => return .None
+    }
+    .Some(move parsed)
+}
+
+pub fn TxExecutor.extract_partition_bound_vars(
+    reg: zdb_core.model.path.BoundaryRegistry,
+    partition_id: str,
+) -> Vec<zdb_core.security.rls_compiler.PathVar> {
+    let vars: Vec<zdb_core.security.rls_compiler.PathVar> = Vec.new()
+    for rule in reg.rules.view_of() {
+        if !rule.partition_is_literal && rule.bucket_count == 0u32 && rule.partition_source.len() > 0u64 {
+            let dup = for existing in vars.view_of() {
+                if existing.name == rule.partition_source {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                vars.push(zdb_core.security.rls_compiler.PathVar {
+                    name: rule.partition_source.clone(),
+                    value: partition_id.clone(),
+                })
+            }
+        }
+    }
+    vars
+}
+
+priv fn key_in_half_open_range(key: [u8], start: [u8], end: [u8]) -> bool {
+    (start.len == 0u64 || std.bytes.cmp(key, start) != .Less) &&
+    (end.len == 0u64 || std.bytes.cmp(key, end) == .Less)
+}
+
+priv fn any_key_in_range(keys: [Vec<u8>], start: [u8], end: [u8]) -> bool {
+    for k in keys {
+        if key_in_half_open_range(k.view_of(), start, end) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_record_visible_for_list(
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+    auth: zdb_core.security.jwt.AuthContext,
+    membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+    path: zdb_core.model.path.Path,
+    val: zdb_core.model.value.Value,
+) -> bool {
+    if val is .Absent {
+        return false
+    }
+    rls.can_list(path, auth, .Some(val.clone()), membership)
+}
+
+pub fn TxExecutor.event_intersects_range_authorized(
+    partition_id: str,
+    index_mgr: zdb_core.partition.index_manager.IndexManager,
+    rr: zdb_core.model.mutation.RangeReadEntry,
+    ev: zdb_core.model.mutation.ChangeEvent,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    rls_opt: Option<zdb_core.security.rls_compiler.RlsEngine>,
+    membership_opt: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+) -> bool fails { TxError } {
+    let start = rr.start_key.view_of()
+    let end = rr.end_key.view_of()
+
+    if rr.index_id == 0u32 {
+        let raw_hit = if start.len > 0u64 && start[0u64] == '/' {
+            std.bytes.cmp(ev.record_path.bytes, start) != .Less &&
+            (end.len == 0u64 || std.bytes.cmp(ev.record_path.bytes, end) != .Greater)
+        } else {
+            false
+        }
+        let rec_key = zdb_core.codec.storage_codec.encode_record_key(partition_id, ev.record_path)
+        if !raw_hit && !key_in_half_open_range(rec_key.view_of(), start, end) {
+            return false
+        }
+        match (rls_opt, auth_opt) {
+            (.Some(rls), .Some(auth)) => {
+                let vis_before = is_record_visible_for_list(
+                    rls,
+                    auth,
+                    membership_opt,
+                    ev.record_path,
+                    ev.before_indexed_fields,
+                )
+                let vis_after = if ev.op == .Delete {
+                    false
+                } else {
+                    is_record_visible_for_list(
+                        rls,
+                        auth,
+                        membership_opt,
+                        ev.record_path,
+                        ev.after_or_delta,
+                    )
+                }
+                return vis_before || vis_after
+            }
+            _ => return true,
+        }
+    }
+
+    let def = match zdb_core.partition.index_manager.IndexManager.get_index(index_mgr, rr.index_id) {
+        .Some(d) => d,
+        // Conservative conflict if index definition is unknown
+        .None => return true,
+    }
+    if !zdb_core.partition.index_manager.IndexManager.matches_path(def, ev.record_path) {
+        return false
+    }
+
+    let before_hit = if ev.before_indexed_fields is .Absent {
+        false
+    } else {
+        let bkeys = try {
+            zdb_core.partition.index_manager.IndexManager.build_record_index_keys(
+                partition_id,
+                def,
+                ev.record_path,
+                ev.before_indexed_fields,
+            )?
+        } catch {
+            _ => fail TxError.CorruptIndexKey
+        }
+        any_key_in_range(bkeys.view_of(), start, end)
+    }
+
+    let after_hit = if ev.op == .Delete || ev.after_or_delta is .Absent {
+        false
+    } else {
+        let akeys = try {
+            zdb_core.partition.index_manager.IndexManager.build_record_index_keys(
+                partition_id,
+                def,
+                ev.record_path,
+                ev.after_or_delta,
+            )?
+        } catch {
+            _ => fail TxError.CorruptIndexKey
+        }
+        any_key_in_range(akeys.view_of(), start, end)
+    }
+
+    if !before_hit && !after_hit {
+        return false
+    }
+
+    match (rls_opt, auth_opt) {
+        (.Some(rls), .Some(auth)) => {
+            let vis_before = before_hit && is_record_visible_for_list(
+                rls,
+                auth,
+                membership_opt,
+                ev.record_path,
+                ev.before_indexed_fields,
+            )
+            let vis_after = after_hit && is_record_visible_for_list(
+                rls,
+                auth,
+                membership_opt,
+                ev.record_path,
+                ev.after_or_delta,
+            )
+            vis_before || vis_after
+        }
+        _ => true,
+    }
+}
+
+pub fn TxExecutor.event_intersects_range(
+    partition_id: str,
+    index_mgr: zdb_core.partition.index_manager.IndexManager,
+    rr: zdb_core.model.mutation.RangeReadEntry,
+    ev: zdb_core.model.mutation.ChangeEvent,
+) -> bool fails { TxError } {
+    TxExecutor.event_intersects_range_authorized(
+        partition_id,
+        index_mgr,
+        rr,
+        ev,
+        .None,
+        .None,
+        .None,
+    )?
+}
+
+priv fn check_range_read_rls_authorized(
+    partition_id: str,
+    index_mgr: zdb_core.partition.index_manager.IndexManager,
+    boundaries_opt: Option<zdb_core.model.path.BoundaryRegistry>,
+    rr: zdb_core.model.mutation.RangeReadEntry,
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+    auth: zdb_core.security.jwt.AuthContext,
+    membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+) fails { TxError } {
+    if rr.index_id == 0u32 && rr.start_key.len() == 0u64 {
+        fail TxError.PermissionDenied
+    }
+    let bound_vars: Vec<zdb_core.security.rls_compiler.PathVar> = match boundaries_opt {
+        .Some(breg) => TxExecutor.extract_partition_bound_vars(breg, partition_id),
+        .None => Vec.new(),
+    }
+    if rr.index_id == 0u32 {
+        let path_opt = TxExecutor.extract_primary_range_path(partition_id, rr.start_key.view_of())
+        match path_opt {
+            .None => fail TxError.PermissionDenied,
+            .Some(target_path) => {
+                if !rls.is_collection_pattern_list_feasible(
+                    target_path.bytes,
+                    bound_vars.view_of(),
+                    auth,
+                    membership,
+                ) {
+                    fail TxError.PermissionDenied
+                }
+            }
+        }
+    } else {
+        let def = match zdb_core.partition.index_manager.IndexManager.get_index(index_mgr, rr.index_id) {
+            .Some(d) => d,
+            .None => fail TxError.PermissionDenied,
+        }
+        if rr.start_key.len() > 0u64 && rr.start_key[0u64] == '/' {
+            let sp = try {
+                zdb_core.model.path.Path.parse_bytes(rr.start_key.view_of())?
+            } catch {
+                zdb_core.model.path.PathError.InvalidPath => fail TxError.PermissionDenied
+            }
+            if !rls.is_collection_pattern_list_feasible(
+                sp.bytes,
+                bound_vars.view_of(),
+                auth,
+                membership,
+            ) {
+                fail TxError.PermissionDenied
+            }
+        }
+        if def.collection_group {
+            let cg_id = match zdb_core.model.path.BoundaryRegistry.extract_collection_group_id(def.collection_pattern) {
+                .Some(id) => id,
+                .None => def.collection_pattern,
+            }
+            if !rls.is_collection_group_list_feasible(cg_id, .None, auth, membership) {
+                fail TxError.PermissionDenied
+            }
+        } else {
+            if !rls.is_collection_pattern_list_feasible(
+                def.collection_pattern,
+                bound_vars.view_of(),
+                auth,
+                membership,
+            ) {
+                fail TxError.PermissionDenied
+            }
+        }
+    }
+}
+
+pub fn TxExecutor.validate_occ_with_boundaries(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    index_mgr: zdb_core.partition.index_manager.IndexManager,
+    boundaries_opt: Option<zdb_core.model.path.BoundaryRegistry>,
+    tx: zdb_core.model.mutation.TxPayload,
+    current_revision: u64,
+    snapshot_seq: Option<u64>,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    rls_opt: Option<zdb_core.security.rls_compiler.RlsEngine>,
+    membership_opt: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+) needs { zdb_core.io.storage_io.StorageIo } fails { TxError } {
+    if tx.partition_id != partition_id {
+        fail TxError.InvalidArgument
+    }
+
+    if boundaries_opt is .Some(breg) {
+        for rs in tx.read_set.view_of() {
+            let rb = try {
+                breg.resolve(rs.path)?
+            } catch {
+                _ => fail TxError.InvalidArgument
+            }
+            if rb.partition_id != tx.partition_id {
+                fail TxError.CrossPartitionTxNotSupported
+            }
+        }
+        for op in tx.ops.view_of() {
+            let rb = try {
+                breg.resolve(op.path)?
+            } catch {
+                _ => fail TxError.InvalidArgument
+            }
+            if rb.partition_id != tx.partition_id {
+                fail TxError.CrossPartitionTxNotSupported
+            }
+        }
+    }
+
+    // 1. Validate point read-set
+    for rs in tx.read_set.view_of() {
+        let key = zdb_core.codec.storage_codec.encode_record_key(partition_id, rs.path)
+        let opt_raw = try {
+            lsm.get(key.view_of(), snapshot_seq)?
+        } catch {
+            _ => fail TxError.StorageFailure
+        }
+        match opt_raw {
+            .None => {
+                match (rls_opt, auth_opt) {
+                    (.Some(rls), .Some(auth)) => {
+                        if !rls.can_get(rs.path, auth, .None, membership_opt) {
+                            fail TxError.PermissionDenied
+                        }
+                    }
+                    _ => {}
+                }
+                if rs.expected_generation != 0u64 || rs.expected_revision != 0u64 {
+                    fail TxError.TxConflict
+                }
+            }
+            .Some(raw) => {
+                let env = try {
+                    zdb_core.codec.storage_codec.decode_record_value(
+                        partition_id,
+                        rs.path,
+                        raw.view_of(),
+                    )?
+                } catch {
+                    _ => fail TxError.CorruptRecord
+                }
+                match (rls_opt, auth_opt) {
+                    (.Some(rls), .Some(auth)) => {
+                        let rec_opt: Option<zdb_core.model.value.Value> = if env.deleted {
+                            .None
+                        } else {
+                            .Some(env.payload.clone())
+                        }
+                        if !rls.can_get(rs.path, auth, rec_opt, membership_opt) {
+                            fail TxError.PermissionDenied
+                        }
+                    }
+                    _ => {}
+                }
+                if rs.expected_generation == 0u64 {
+                    if !env.deleted || env.revision != rs.expected_revision {
+                        fail TxError.TxConflict
+                    }
+                } else {
+                    if env.deleted || env.generation != rs.expected_generation || env.revision != rs.expected_revision {
+                        fail TxError.TxConflict
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Validate range-reads
+    if tx.range_reads.len() == 0u64 {
+        return
+    }
+
+    // Verify range-read authorization & primary lower bound before touching journal
+    for rr in tx.range_reads.view_of() {
+        if rr.index_id == 0u32 && rr.start_key.len() == 0u64 {
+            match (rls_opt, auth_opt) {
+                (.Some(_), .Some(_)) => fail TxError.PermissionDenied,
+                _ => fail TxError.InvalidArgument,
+            }
+        }
+        match (rls_opt, auth_opt) {
+            (.Some(rls), .Some(auth)) => {
+                check_range_read_rls_authorized(
+                    partition_id,
+                    index_mgr,
+                    boundaries_opt,
+                    rr,
+                    rls,
+                    auth,
+                    membership_opt,
+                )?
+            }
+            _ => {}
+        }
+    }
+
+    // Determine earliest snapshot_revision that needs journal scanning
+    let min_snap_rev: u64 = std.u64.MAX
+    let need_scan = false
+    for rr in tx.range_reads.view_of() {
+        if rr.snapshot_revision < current_revision {
+            need_scan = true
+            if rr.snapshot_revision < min_snap_rev {
+                min_snap_rev = rr.snapshot_revision
+            }
+        }
+    }
+    if !need_scan {
+        return
+    }
+
+    let budget = zdb_core.partition.change_journal.ScanBudget {
+        max_events: max_occ_journal_scan_events,
+        max_bytes: max_occ_journal_scan_bytes,
+        max_scanned_keys: max_occ_journal_scan_events * 2u64,
+    }
+    let page = try {
+        zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_after(
+            lsm,
+            partition_id,
+            min_snap_rev,
+            .None,
+            snapshot_seq,
+            budget,
+        )?
+    } catch {
+        zdb_core.partition.change_journal.JournalError.JournalRetentionExpired => fail TxError.JournalRetentionExpired,
+        zdb_core.partition.change_journal.JournalError.CorruptJournalEntry => fail TxError.CorruptJournalEntry,
+        _ => fail TxError.StorageFailure,
+    }
+    if page.reached_limit {
+        // Fail closed when OCC journal scan budget is exceeded
+        fail TxError.TxConflict
+    }
+
+    for ev in page.events.view_of() {
+        if ev.revision > current_revision {
+            continue
+        }
+        for rr in tx.range_reads.view_of() {
+            if ev.revision > rr.snapshot_revision {
+                if TxExecutor.event_intersects_range_authorized(
+                    partition_id,
+                    index_mgr,
+                    rr,
+                    ev,
+                    auth_opt,
+                    rls_opt,
+                    membership_opt,
+                )? {
+                    fail TxError.TxConflict
+                }
+            }
+        }
+    }
+}
+
+pub fn TxExecutor.validate_occ_authorized(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    index_mgr: zdb_core.partition.index_manager.IndexManager,
+    tx: zdb_core.model.mutation.TxPayload,
+    current_revision: u64,
+    snapshot_seq: Option<u64>,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    rls_opt: Option<zdb_core.security.rls_compiler.RlsEngine>,
+    membership_opt: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+) needs { zdb_core.io.storage_io.StorageIo } fails { TxError } {
+    TxExecutor.validate_occ_with_boundaries(
+        lsm,
+        partition_id,
+        index_mgr,
+        .None,
+        tx,
+        current_revision,
+        snapshot_seq,
+        auth_opt,
+        rls_opt,
+        membership_opt,
+    )?
+}
+
+pub fn TxExecutor.validate_occ(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    index_mgr: zdb_core.partition.index_manager.IndexManager,
+    tx: zdb_core.model.mutation.TxPayload,
+    current_revision: u64,
+    snapshot_seq: Option<u64>,
+) needs { zdb_core.io.storage_io.StorageIo } fails { TxError } {
+    TxExecutor.validate_occ_authorized(
+        lsm,
+        partition_id,
+        index_mgr,
+        tx,
+        current_revision,
+        snapshot_seq,
+        .None,
+        .None,
+        .None,
+    )?
+}
+
+test "partition_tx_executor_occ_read_set_and_range_reads" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(501u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("tx_exec", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let im = zdb_core.partition.index_manager.IndexManager.new()
+        defer im.close()
+
+        let p1 = zdb_core.model.path.Path.parse("/items/i1")?
+        let p2 = zdb_core.model.path.Path.parse("/items/i2")?
+        let v1 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "k", value: .Int64(10) },
+        ])?
+
+        // Seed i1 at rev=1, gen=1 and journal entry at rev=2 for /items/i2
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        let rk1 = zdb_core.codec.storage_codec.encode_record_key("p0", p1)
+        let rv1 = zdb_core.codec.storage_codec.encode_record_value(zdb_core.model.record.RecordEnvelope {
+            partition_id: "p0",
+            path: p1.clone(),
+            revision: 1u64,
+            generation: 1u64,
+            deleted: false,
+            payload: v1.clone(),
+        })?
+        batch.put(rk1.view_of(), rv1.view_of())
+
+        zdb_core.partition.change_journal.ChangeJournal.append_to_batch(
+            mut batch,
+            "p0",
+            zdb_core.model.mutation.ChangeEvent {
+                partition_id: "p0",
+                revision: 2u64,
+                ordinal: 0u32,
+                tx_id: 2u64,
+                mutation_id: "m2",
+                record_path: p2.clone(),
+                op: .Insert,
+                changed_fields: Vec.new(),
+                before_indexed_fields: .Absent,
+                after_or_delta: v1.clone(),
+            },
+        )?
+        let _ = lsm.apply_write_batch(batch, true)?
+
+        // Valid read_set + non-overlapping snapshot_revision=2 passes
+        let items_prefix = zdb_core.model.path.Path.parse("/items")?
+        let prange = zdb_core.codec.storage_codec.encode_record_prefix_range("p0", items_prefix)
+        assert TxExecutor.extract_primary_range_path("p0", prange.start.view_of()) is .Some(_)
+
+        let rs_ok: Vec<zdb_core.model.mutation.ReadSetEntry> = Vec.new()
+        rs_ok.push(zdb_core.model.mutation.ReadSetEntry {
+            path: p1.clone(),
+            expected_revision: 1u64,
+            expected_generation: 1u64,
+        })
+        let rr_ok: Vec<zdb_core.model.mutation.RangeReadEntry> = Vec.new()
+        rr_ok.push(zdb_core.model.mutation.RangeReadEntry {
+            index_id: 0u32,
+            start_key: prange.start.clone(),
+            end_key: prange.end.clone(),
+            snapshot_revision: 2u64,
+        })
+        let ops: Vec<zdb_core.model.mutation.TxSubOp> = Vec.new()
+        ops.push(zdb_core.model.mutation.TxSubOp {
+            op: .Set,
+            path: p1.clone(),
+            payload: v1.clone(),
+        })
+        TxExecutor.validate_occ(
+            lsm,
+            "p0",
+            im,
+            zdb_core.model.mutation.TxPayload {
+                partition_id: "p0",
+                read_set: move rs_ok,
+                range_reads: move rr_ok,
+                ops: move ops,
+            },
+            2u64,
+            .None,
+        )?
+
+        // Stale range_read snapshot_revision=1 conflicts with rev=2 insert in /items
+        let rr_stale: Vec<zdb_core.model.mutation.RangeReadEntry> = Vec.new()
+        rr_stale.push(zdb_core.model.mutation.RangeReadEntry {
+            index_id: 0u32,
+            start_key: prange.start,
+            end_key: prange.end,
+            snapshot_revision: 1u64,
+        })
+        let ops2: Vec<zdb_core.model.mutation.TxSubOp> = Vec.new()
+        ops2.push(zdb_core.model.mutation.TxSubOp {
+            op: .Set,
+            path: p1,
+            payload: v1,
+        })
+        let conflict: Result<(), TxError> = try {
+            TxExecutor.validate_occ(
+                lsm,
+                "p0",
+                im,
+                zdb_core.model.mutation.TxPayload {
+                    partition_id: "p0",
+                    read_set: Vec.new(),
+                    range_reads: move rr_stale,
+                    ops: move ops2,
+                },
+                2u64,
+                .None,
+            )?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        assert conflict is .Err(.TxConflict)
+    }
+}
+
+test "partition_tx_occ_open_bounds_cross_partition_and_retention" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(503u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("tx_3", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let im = zdb_core.partition.index_manager.IndexManager.new()
+        defer im.close()
+
+        let p1 = zdb_core.model.path.Path.parse("/items/i1")?
+        let p_other = zdb_core.model.path.Path.parse("/other/o1")?
+        let tomb = zdb_core.model.record.RecordEnvelope {
+            partition_id: "items",
+            path: p1.clone(),
+            revision: 3u64,
+            generation: 1u64,
+            deleted: true,
+            payload: .Absent,
+        }
+        let wb = zdb_core.storage.wal.WriteBatch.new()
+        wb.put(
+            zdb_core.codec.storage_codec.encode_record_key("items", p1).view_of(),
+            zdb_core.codec.storage_codec.encode_record_value(tomb)?.view_of(),
+        )
+        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut wb, "items", 2u64)
+        let _ = lsm.apply_write_batch(wb, true)?
+
+        // Cross-partition read_set rejected
+        let rs_cross: Vec<zdb_core.model.mutation.ReadSetEntry> = Vec.new()
+        rs_cross.push(zdb_core.model.mutation.ReadSetEntry {
+            path: p_other,
+            expected_revision: 0u64,
+            expected_generation: 0u64,
+        })
+        let cross_res: Result<(), TxError> = try {
+            TxExecutor.validate_occ_with_boundaries(
+                lsm,
+                "items",
+                im,
+                .Some(zdb_core.model.path.BoundaryRegistry.init_auto()),
+                zdb_core.model.mutation.TxPayload {
+                    partition_id: "items",
+                    read_set: move rs_cross,
+                    range_reads: Vec.new(),
+                    ops: Vec.new(),
+                },
+                3u64,
+                .None,
+                .None,
+                .None,
+                .None,
+            )?
+            .Ok(())
+        } catch { e => .Err(e) }
+        assert cross_res is .Err(.CrossPartitionTxNotSupported)
+
+        // Tombstone with expected_generation == 0 but expected_revision != rec.revision conflicts
+        let rs_tomb: Vec<zdb_core.model.mutation.ReadSetEntry> = Vec.new()
+        rs_tomb.push(zdb_core.model.mutation.ReadSetEntry {
+            path: p1.clone(),
+            expected_revision: 1u64,
+            expected_generation: 0u64,
+        })
+        let tomb_res: Result<(), TxError> = try {
+            TxExecutor.validate_occ_with_boundaries(
+                lsm,
+                "items",
+                im,
+                .Some(zdb_core.model.path.BoundaryRegistry.init_auto()),
+                zdb_core.model.mutation.TxPayload {
+                    partition_id: "items",
+                    read_set: move rs_tomb,
+                    range_reads: Vec.new(),
+                    ops: Vec.new(),
+                },
+                3u64,
+                .None,
+                .None,
+                .None,
+                .None,
+            )?
+            .Ok(())
+        } catch { e => .Err(e) }
+        assert tomb_res is .Err(.TxConflict)
+
+        // Open upper bound range_read with snapshot_revision < floor (1 < 2) => JournalRetentionExpired
+        let sk: Vec<u8> = Vec.new()
+        sk.push_bytes("/items")
+        let rr_open: Vec<zdb_core.model.mutation.RangeReadEntry> = Vec.new()
+        rr_open.push(zdb_core.model.mutation.RangeReadEntry {
+            index_id: 0u32,
+            start_key: move sk,
+            end_key: Vec.new(),
+            snapshot_revision: 1u64,
+        })
+        let ret_res: Result<(), TxError> = try {
+            TxExecutor.validate_occ_with_boundaries(
+                lsm,
+                "items",
+                im,
+                .Some(zdb_core.model.path.BoundaryRegistry.init_auto()),
+                zdb_core.model.mutation.TxPayload {
+                    partition_id: "items",
+                    read_set: Vec.new(),
+                    range_reads: move rr_open,
+                    ops: Vec.new(),
+                },
+                3u64,
+                .None,
+                .None,
+                .None,
+                .None,
+            )?
+            .Ok(())
+        } catch { e => .Err(e) }
+        assert ret_res is .Err(.JournalRetentionExpired)
+    }
+}

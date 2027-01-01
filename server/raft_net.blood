@@ -1,0 +1,3073 @@
+/// TCP multi-group Raft transport (`ZDB-ENC2` + `ZMRF` mux) and multi-group `CoreRaftEngine`.
+///
+/// Mirrors `server/raft_net.zig` 1:1 with strict lock independence per shard group,
+/// bounded non-blocking socket I/O with cooperative shutdown, and zero mutex holds across I/O.
+namespace zdb_server.raft_net
+
+pub const max_raft_wire_frame_bytes: u64 = 32u64 * 1024u64 * 1024u64
+pub const default_raft_io_timeout_ms: u32 = 1500u32
+pub const max_peer_outbound_queue_bytes: u64 = 16u64 * 1024u64 * 1024u64
+pub const schema_lag_log_throttle_ns: i64 = 5_000_000_000i64
+
+@derive(Copy, Eq, Show)
+pub enum RaftNetError {
+    InvalidNodeId,
+    InvalidPeerSpec,
+    DuplicateNodeId,
+    DuplicatePeerAddr,
+    MissingSelfNode,
+    ClusterSecretRequired,
+    RoleSeparatedSecretRequired,
+    BindFailed,
+    ConnectFailed,
+    GroupNotFound,
+    NotLeader(Option<u32>),
+    Timeout,
+    Stopped,
+    CryptoFailed,
+    IoFailed,
+    RaftFailed(zdb_core.consensus.raft.RaftError),
+}
+
+@derive(Eq, Show)
+pub struct PeerSpec {
+    pub node_id: u32,
+    pub addr: str,
+}
+
+pub fn PeerSpec.duplicate(p: PeerSpec) -> PeerSpec {
+    PeerSpec { node_id: p.node_id, addr: p.addr.clone() }
+}
+
+priv fn trim_ascii_ws(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = s.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+priv fn parse_u32_decimal_nonzero(s: str) -> Option<u32> {
+    if s.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 0xFFFFFFFFu64 { return .None }
+        i = i + 1u64
+    }
+    if acc == 0u64 { return .None }
+    .Some(acc.to_u32())
+}
+
+/// Parses a node identifier into a non-zero `u32`: accepts numeric decimal IDs directly or
+/// deterministically hashes string node IDs (e.g., `"node-1"`) using FNV-1a.
+pub fn parse_node_id(raw: str) -> u32 fails { RaftNetError } {
+    let trimmed = trim_ascii_ws(raw)
+    if trimmed.len() == 0u64 { fail .InvalidNodeId }
+    if parse_u32_decimal_nonzero(trimmed) is .Some(id) {
+        return id
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let h = zdb_core.model.path.fnv1a64(bytes.view_of())
+    ((h % 0xFFFFFFFEu64) + 1u64).to_u32()
+}
+
+/// Parses comma-separated peer specs `<node_id>=<host:port>`.
+pub fn parse_peer_specs(csv: str) -> Vec<PeerSpec> fails { RaftNetError } {
+    let out: Vec<PeerSpec> = Vec.new()
+    let trimmed_csv = trim_ascii_ws(csv)
+    if trimmed_csv.len() == 0u64 { return out }
+
+    for raw_item in trimmed_csv.split(",") {
+        let item = trim_ascii_ws(raw_item)
+        if item.len() == 0u64 { continue }
+        let sep_pos = try {
+            item.find("@")?
+        } catch {
+            _ => try {
+                item.find("=")?
+            } catch {
+                _ => fail .InvalidPeerSpec
+            }
+        }
+        let id_str = trim_ascii_ws(item[0u64..sep_pos])
+        let addr_str = trim_ascii_ws(item[(sep_pos + 1u64)..item.len()])
+        if id_str.len() == 0u64 || addr_str.len() == 0u64 {
+            fail .InvalidPeerSpec
+        }
+        let _ = try {
+            zdb_server.net_util.split_host_port(addr_str)?
+        } catch {
+            _ => fail .InvalidPeerSpec
+        }
+        let nid = parse_node_id(id_str)?
+        for existing in out.view_of() {
+            if existing.node_id == nid { fail .DuplicateNodeId }
+            if existing.addr == addr_str { fail .DuplicatePeerAddr }
+        }
+        out.push(PeerSpec { node_id: nid, addr: addr_str })
+    }
+    out
+}
+
+priv fn atomic_load_bool(a: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(a) { x => x.load(.Acquire) }
+}
+
+priv fn atomic_store_bool(a: std.sync.Shared<std.sync.Atomic<bool>>, v: bool) {
+    std.sync.Shared.with(a) { x => x.store(v, .Release) }
+}
+
+priv fn atomic_load_u64(a: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(a) { x => x.load(.Acquire) }
+}
+
+priv fn atomic_fetch_add_u64(a: std.sync.Shared<std.sync.Atomic<u64>>, v: u64) -> u64 {
+    std.sync.Shared.with(a) { x => x.fetch_add(v, .Relaxed) }
+}
+
+priv fn atomic_store_u64(a: std.sync.Shared<std.sync.Atomic<u64>>, v: u64) {
+    std.sync.Shared.with(a) { x => x.store(v, .Release) }
+}
+
+pub service RaftEngineLockHost {
+    fn lock_exclusive();
+    fn unlock_exclusive();
+}
+
+priv layer NoopRaftEngineLockHost : RaftEngineLockHost {
+    fn lock_exclusive() {}
+    fn unlock_exclusive() {}
+}
+
+// ============================================================================
+// Reusable WakeSignal (Channel-based condition wake without busy-spin)
+// ============================================================================
+
+pub linear struct WakeSignal {
+    ch: std.sync.Shared<std.sync.Channel<u8>>,
+}
+
+pub fn WakeSignal.new() -> WakeSignal {
+    WakeSignal {
+        ch: std.sync.Shared.new(std.sync.Channel.new<u8>(1u64)),
+    }
+}
+
+pub fn WakeSignal.share(w: WakeSignal) -> WakeSignal {
+    WakeSignal {
+        ch: std.sync.Shared.share(w.ch),
+    }
+}
+
+pub fn WakeSignal.notify(w: WakeSignal) {
+    std.sync.Shared.with(w.ch) { c =>
+        let _ = c.try_send(1u8)
+    }
+}
+
+pub fn WakeSignal.wait_timeout(w: WakeSignal, timeout_ns: u64) -> bool {
+    std.sync.Shared.with(w.ch) { c =>
+        match c.recv_timeout(timeout_ns) {
+            .Ok(_) => true,
+            .Err(.Timeout) => false,
+            .Err(.Closed) => true,
+        }
+    }
+}
+
+pub fn WakeSignal.close_signal(w: WakeSignal) {
+    std.sync.Shared.with(w.ch) { c =>
+        std.sync.Channel.close(c)
+    }
+}
+
+pub fn WakeSignal.release(move w: WakeSignal) {
+    let WakeSignal { ch } = move w
+    std.sync.Shared.release_with(move ch) { move c =>
+        std.sync.Channel.release(move c)
+    }
+}
+
+// ============================================================================
+// Peer TCP Raft Network (ZDB-ENC2 + ZMRF multi-group mux)
+// ============================================================================
+
+priv struct GroupInboxReg {
+    group_id: str,
+    inbox: zdb_core.consensus.raft_transport.ChannelNetworkIo,
+    wake: WakeSignal,
+    inbound_pending: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+priv struct OutboundFrame {
+    data: Vec<u8>,
+}
+
+priv struct PeerSendQueue {
+    frames: Vec<OutboundFrame>,
+    queued_bytes: u64,
+}
+
+priv struct PeerSenderInfo {
+    peer_id: u32,
+    addr: str,
+    queue: std.sync.Shared<std.sync.Mutex<PeerSendQueue>>,
+    wake: WakeSignal,
+}
+
+priv struct TcpNetShared {
+    self_node_id: u32,
+    listen_port: u16,
+    cluster_secret: str,
+    cluster_secret_prev: str,
+    allowed_node_ids: Vec<u32>,
+    inboxes: Vec<GroupInboxReg>,
+    senders: Vec<PeerSenderInfo>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    packets_sent: std.sync.Shared<std.sync.Atomic<u64>>,
+    packets_recv: std.sync.Shared<std.sync.Atomic<u64>>,
+    send_errors: std.sync.Shared<std.sync.Atomic<u64>>,
+    send_dropped_overflow: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+priv fn release_tcp_net_shared(move s: TcpNetShared) {
+    let TcpNetShared {
+        inboxes,
+        senders,
+        stop,
+        packets_sent,
+        packets_recv,
+        send_errors,
+        send_dropped_overflow,
+        ..
+    } = move s
+    for reg in move inboxes {
+        let GroupInboxReg { inbox, wake, inbound_pending, .. } = move reg
+        inbox.close()
+        wake.release()
+        std.sync.Shared.release_atomic(move inbound_pending)
+    }
+    for ps in move senders {
+        let PeerSenderInfo { queue, wake, .. } = move ps
+        std.sync.Shared.release_mutex(move queue)
+        wake.release()
+    }
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move packets_sent)
+    std.sync.Shared.release_atomic(move packets_recv)
+    std.sync.Shared.release_atomic(move send_errors)
+    std.sync.Shared.release_atomic(move send_dropped_overflow)
+}
+
+pub linear struct PeerTcpRaftNetwork {
+    pub self_node_id: u32,
+    pub listen_addr: str,
+    pub listen_port: u16,
+    shared: std.sync.Shared<std.sync.Mutex<TcpNetShared>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    listener: Option<std.os.Fd>,
+    poller: Option<std.sys.Poller>,
+    accept_waker: Option<std.sys.Waker>,
+}
+
+pub linear struct RaftNetStopHandle {
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    shared: std.sync.Shared<std.sync.Mutex<TcpNetShared>>,
+    accept_waker: Option<std.sys.Waker>,
+}
+
+pub fn RaftNetStopHandle.request_stop(h: RaftNetStopHandle) {
+    atomic_store_bool(h.stop, true)
+    if h.accept_waker is .Some(w) {
+        w.wake()
+    }
+    std.sync.Shared.with_mutex(h.shared) { st =>
+        for ps in st.senders.view_of() {
+            ps.wake.close_signal()
+        }
+        for reg in st.inboxes.view_of() {
+            reg.wake.close_signal()
+        }
+    }
+}
+
+pub fn RaftNetStopHandle.close(move h: RaftNetStopHandle) {
+    let RaftNetStopHandle { stop, shared, accept_waker } = move h
+    if move accept_waker is .Some(w) { w.release() }
+    std.sync.Shared.release_mutex_with(move shared) { move s => release_tcp_net_shared(move s) }
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn read_plaintext_frame(
+    fd: std.os.Fd,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { RaftNetError } {
+    let len_le: [u8; 4] = [0u8; 4]
+    try {
+        zdb_server.net_util.read_exact_poll(fd, .Some(std.sync.Shared.share(stop)), mut len_le)?
+    } catch {
+        _ => fail .IoFailed
+    }
+    let plen = std.bytes.load_u32_le(len_le, 0u64).to_u64()
+    if plen < 4u64 || plen > max_bytes { fail .IoFailed }
+    let buf: Vec<u8> = Vec.filled(plen, 0u8)
+    let sl = buf.slice_mut(0u64, plen)
+    try {
+        zdb_server.net_util.read_exact_poll(fd, .Some(std.sync.Shared.share(stop)), mut sl)?
+    } catch {
+        _ => fail .IoFailed
+    }
+    buf
+}
+
+priv fn deliver_inbound_wire_frame(
+    shared: std.sync.Shared<std.sync.Mutex<TcpNetShared>>,
+    self_node_id: u32,
+    peer_node_id_opt: Option<u32>,
+    allowed_node_ids: [u32],
+    frame: [u8],
+) -> bool {
+    if frame.len < 4u64 { return false }
+    let from_node = std.bytes.load_u32_le(frame, 0u64)
+    if peer_node_id_opt is .Some(expected_peer) {
+        if from_node != expected_peer {
+            return false
+        }
+    }
+    let allowed = false
+    for aid in allowed_node_ids {
+        if aid == from_node {
+            allowed = true
+            break
+        }
+    }
+    if !allowed { return false }
+
+    let mux_slice = frame[4u64..frame.len]
+    let pkt = try {
+        zdb_core.consensus.multi_raft.decode_mux_packet(mux_slice)?
+    } catch {
+        _ => return true
+    }
+
+    // Look up the group's ChannelNetworkIo handle + wake handle under short mutex, then release.
+    let target: Option<(zdb_core.consensus.raft_transport.ChannelNetworkIo, WakeSignal, std.sync.Shared<std.sync.Atomic<u64>>)> =
+        std.sync.Shared.with_mutex(shared) { st =>
+            let _ = atomic_fetch_add_u64(st.packets_recv, 1u64)
+            for reg in st.inboxes.view_of() {
+                if reg.group_id == pkt.group_id {
+                    return .Some((reg.inbox.share(), reg.wake.share(), std.sync.Shared.share(reg.inbound_pending)))
+                }
+            }
+            .None
+        }
+
+    if move target is .Some((ch, wake, inb_ctr)) {
+        defer ch.close()
+        defer wake.release()
+        defer std.sync.Shared.release_atomic(move inb_ctr)
+        provide {
+            zdb_core.consensus.raft_transport.ChannelNetworkLayer(ch.handle()),
+        } {
+            let _ = try {
+                zdb_core.io.network_io.NetworkIo.send(from_node, self_node_id, pkt.payload.view_of())?
+            }
+        }
+        let _ = atomic_fetch_add_u64(inb_ctr, 1u64)
+        wake.notify()
+    }
+    true
+}
+
+priv fn run_inbound_conn(
+    move fd: std.os.Fd,
+    move shared: std.sync.Shared<std.sync.Mutex<TcpNetShared>>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    self_node_id: u32,
+    cluster_secret: str,
+    cluster_secret_prev: str,
+    allowed_node_ids: [u32],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    defer std.sys.Net.close_quiet(move fd)
+    defer std.sync.Shared.release_mutex_with(move shared) { move s => release_tcp_net_shared(move s) }
+    defer std.sync.Shared.release_atomic(move stop)
+
+    let sc_res: Result<zdb_server.cluster_crypto.SecureChannel, zdb_server.cluster_crypto.ClusterCryptoError> =
+        if cluster_secret.len() > 0u64 {
+            try {
+                .Ok(zdb_server.cluster_crypto.SecureChannel.handshake_responder_for_role(
+                    fd,
+                    .Some(std.sync.Shared.share(stop)),
+                    cluster_secret,
+                    cluster_secret_prev,
+                    .RaftPeer,
+                    self_node_id,
+                    .Some(allowed_node_ids),
+                )?)
+            } catch {
+                e => .Err(e)
+            }
+        } else {
+            .Ok(zdb_server.cluster_crypto.SecureChannel.plaintext())
+        }
+
+    let sc = match move sc_res {
+        .Ok(c) => move c,
+        .Err(_) => return,
+    }
+    defer sc.wipe()
+
+    while !atomic_load_bool(stop) {
+        let frame_res: Result<Vec<u8>, RaftNetError> =
+            if cluster_secret.len() > 0u64 {
+                try {
+                    .Ok(sc.recv_record(
+                        fd,
+                        .Some(std.sync.Shared.share(stop)),
+                        max_raft_wire_frame_bytes + 4u64,
+                    )?)
+                } catch {
+                    _ => .Err(.IoFailed)
+                }
+            } else {
+                try {
+                    .Ok(read_plaintext_frame(fd, stop, max_raft_wire_frame_bytes + 4u64)?)
+                } catch {
+                    e => .Err(e)
+                }
+            }
+        let peer_id_opt: Option<u32> = if sc.enabled { .Some(sc.peer_node_id) } else { .None }
+        match move frame_res {
+            .Ok(frame) => {
+                if !deliver_inbound_wire_frame(shared, self_node_id, peer_id_opt, allowed_node_ids, frame.view_of()) {
+                    break
+                }
+            }
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn try_connect_peer(
+    self_node_id: u32,
+    addr: str,
+    cluster_secret: str,
+) -> Option<(std.os.Fd, zdb_server.cluster_crypto.SecureChannel)>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random }
+{
+    let sa = try {
+        zdb_server.net_util.resolve_connect_address(addr)?
+    } catch {
+        _ => return .None
+    }
+    let fd = try {
+        zdb_server.net_util.connect_tcp_with_timeout(sa, default_raft_io_timeout_ms)?
+    } catch {
+        _ => return .None
+    }
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)? }
+    if cluster_secret.len() > 0u64 {
+        let ch_res: Result<zdb_server.cluster_crypto.SecureChannel, zdb_server.cluster_crypto.ClusterCryptoError> = try {
+            .Ok(zdb_server.cluster_crypto.SecureChannel.handshake_initiator_for_role(
+                fd,
+                cluster_secret,
+                .RaftPeer,
+                self_node_id,
+            )?)
+        } catch {
+            e => .Err(e)
+        }
+        match move ch_res {
+            .Ok(ch) => .Some((move fd, move ch)),
+            .Err(_) => {
+                std.sys.Net.close_quiet(move fd)
+                .None
+            }
+        }
+    } else {
+        .Some((move fd, zdb_server.cluster_crypto.SecureChannel.plaintext()))
+    }
+}
+
+priv fn run_peer_sender(
+    self_node_id: u32,
+    addr: str,
+    cluster_secret: str,
+    move queue: std.sync.Shared<std.sync.Mutex<PeerSendQueue>>,
+    move wake: WakeSignal,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move packets_sent: std.sync.Shared<std.sync.Atomic<u64>>,
+    move send_errors: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    defer std.sync.Shared.release_mutex(move queue)
+    defer wake.release()
+    defer std.sync.Shared.release_atomic(move stop)
+    defer std.sync.Shared.release_atomic(move packets_sent)
+    defer std.sync.Shared.release_atomic(move send_errors)
+
+    let conn_fd: Option<std.os.Fd> = .None
+    let sc: zdb_server.cluster_crypto.SecureChannel = zdb_server.cluster_crypto.SecureChannel.plaintext()
+    defer {
+        match move conn_fd {
+            .Some(fd) => std.sys.Net.close_quiet(move fd),
+            .None => {},
+        }
+        sc.wipe()
+    }
+
+    let backoff_ns: u64 = 10_000_000u64
+
+    while !atomic_load_bool(stop) {
+        // Drain one frame without holding queue mutex across I/O.
+        let next_frame: Option<OutboundFrame> = std.sync.Shared.with_mutex(queue) { mut q =>
+            if q.frames.len() == 0u64 {
+                return .None
+            }
+            let f = try { q.frames.remove(0u64)? } catch { _ => return .None }
+            q.queued_bytes = if q.queued_bytes >= f.data.len() { q.queued_bytes - f.data.len() } else { 0u64 }
+            .Some(move f)
+        }
+
+        let frame = match move next_frame {
+            .Some(f) => move f,
+            .None => {
+                let _ = wake.wait_timeout(50_000_000u64)
+                continue
+            }
+        }
+
+        // Ensure connected & handshaken outside mutex.
+        let active_fd: std.os.Fd = match move conn_fd {
+            .Some(existing_fd) => move existing_fd,
+            .None => {
+                match try_connect_peer(self_node_id, addr, cluster_secret) {
+                    .Some((new_fd, new_sc)) => {
+                        sc.wipe()
+                        sc = move new_sc
+                        backoff_ns = 10_000_000u64
+                        move new_fd
+                    }
+                    .None => {
+                        conn_fd = .None
+                        let _ = atomic_fetch_add_u64(send_errors, 1u64)
+                        let _ = wake.wait_timeout(backoff_ns)
+                        backoff_ns = std.num.min(backoff_ns * 2u64, 250_000_000u64)
+                        continue
+                    }
+                }
+            }
+        }
+
+        let sent = if cluster_secret.len() > 0u64 {
+            let sl = frame.data.slice_mut(0u64, frame.data.len())
+            try {
+                sc.send_record_in_place_bounded(
+                    active_fd,
+                    mut sl,
+                    default_raft_io_timeout_ms,
+                    .Some(std.sync.Shared.share(stop)),
+                )?
+                true
+            } catch {
+                _ => false
+            }
+        } else {
+            let len_le: [u8; 4] = [0u8; 4]
+            let plen = frame.data.len().to_u32()
+            len_le[0u64] = (plen & 0xFFu32).to_u8()
+            len_le[1u64] = ((plen >> 8u32) & 0xFFu32).to_u8()
+            len_le[2u64] = ((plen >> 16u32) & 0xFFu32).to_u8()
+            len_le[3u64] = ((plen >> 24u32) & 0xFFu32).to_u8()
+            let deadline = std.sys.Clock.now().saturating_add(
+                default_raft_io_timeout_ms.to_u64().saturating_mul(1_000_000u64),
+            )
+            try {
+                zdb_server.net_util.write_two_bounded_with_stop(
+                    active_fd,
+                    len_le,
+                    frame.data.view_of(),
+                    deadline,
+                    .Some(std.sync.Shared.share(stop)),
+                )?
+                true
+            } catch {
+                _ => false
+            }
+        }
+
+        if sent {
+            conn_fd = .Some(move active_fd)
+            let _ = atomic_fetch_add_u64(packets_sent, 1u64)
+        } else {
+            std.sys.Net.close_quiet(move active_fd)
+            conn_fd = .None
+            let _ = atomic_fetch_add_u64(send_errors, 1u64)
+            sc.wipe()
+            sc = zdb_server.cluster_crypto.SecureChannel.plaintext()
+        }
+    }
+}
+
+pub fn PeerTcpRaftNetwork.start(
+    self_node_id: u32,
+    listen_addr: str,
+    peers: [PeerSpec],
+    cluster_secret: str,
+    cluster_secret_prev: str = "",
+    other_domain_secret: str = "",
+) -> PeerTcpRaftNetwork needs {
+    std.sys.Net,
+    std.sys.Poll,
+} fails { RaftNetError } {
+    try {
+        zdb_server.cluster_crypto.validate_cluster_secret_for_address(listen_addr, cluster_secret)?
+    } catch {
+        _ => fail .ClusterSecretRequired
+    }
+    if other_domain_secret.len() > 0u64 {
+        try {
+            zdb_server.cluster_crypto.validate_role_separated_secrets(listen_addr, cluster_secret, other_domain_secret)?
+        } catch {
+            _ => fail .RoleSeparatedSecretRequired
+        }
+    }
+
+    let listen_sa = try {
+        zdb_server.net_util.parse_listen_address(listen_addr)?
+    } catch {
+        _ => fail .BindFailed
+    }
+    let listener = try {
+        std.sys.Net.listen(listen_sa, std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?
+    } catch {
+        _ => fail .BindFailed
+    }
+    let actual_port: u16 = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move listener)
+            fail .BindFailed
+        }
+    }
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)? }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move listener)
+            fail .BindFailed
+        }
+    }
+    let waker = try {
+        poller.waker(std.sys.Token { raw: 2u64 })?
+    } catch {
+        _ => {
+            let _ = try { std.sys.Poll.close(mut poller)? }
+            std.sys.Net.close_quiet(move listener)
+            fail .BindFailed
+        }
+    }
+
+    let stop = std.sync.Shared.new_atomic(false)
+    let packets_sent = std.sync.Shared.new_atomic(0u64)
+    let packets_recv = std.sync.Shared.new_atomic(0u64)
+    let send_errors = std.sync.Shared.new_atomic(0u64)
+    let send_dropped = std.sync.Shared.new_atomic(0u64)
+
+    let allowed_ids: Vec<u32> = Vec.with_capacity(peers.len)
+    let senders: Vec<PeerSenderInfo> = Vec.new()
+    for p in peers {
+        allowed_ids.push(p.node_id)
+        if p.node_id != self_node_id {
+            senders.push(PeerSenderInfo {
+                peer_id: p.node_id,
+                addr: p.addr.clone(),
+                queue: std.sync.Shared.new_mutex(PeerSendQueue {
+                    frames: Vec.new(),
+                    queued_bytes: 0u64,
+                }),
+                wake: WakeSignal.new(),
+            })
+        }
+    }
+
+    let shared = std.sync.Shared.new_mutex(TcpNetShared {
+        self_node_id: self_node_id,
+        listen_port: actual_port,
+        cluster_secret: cluster_secret.clone(),
+        cluster_secret_prev: cluster_secret_prev.clone(),
+        allowed_node_ids: move allowed_ids,
+        inboxes: Vec.new(),
+        senders: move senders,
+        stop: std.sync.Shared.share(stop),
+        packets_sent: move packets_sent,
+        packets_recv: move packets_recv,
+        send_errors: move send_errors,
+        send_dropped_overflow: move send_dropped,
+    })
+
+    PeerTcpRaftNetwork {
+        self_node_id: self_node_id,
+        listen_addr: listen_addr.clone(),
+        listen_port: actual_port,
+        shared: move shared,
+        stop: move stop,
+        listener: .Some(move listener),
+        poller: .Some(move poller),
+        accept_waker: .Some(move waker),
+    }
+}
+
+pub fn PeerTcpRaftNetwork.stop_handle(net: PeerTcpRaftNetwork) -> RaftNetStopHandle {
+    RaftNetStopHandle {
+        stop: std.sync.Shared.share(net.stop),
+        shared: std.sync.Shared.share(net.shared),
+        accept_waker: match net.accept_waker {
+            .Some(w) => .Some(w.share()),
+            .None => .None,
+        },
+    }
+}
+
+priv struct PeerSenderArgs {
+    self_node_id: u32,
+    addr: str,
+    cluster_secret: str,
+    queue: std.sync.Shared<std.sync.Mutex<PeerSendQueue>>,
+    wake: WakeSignal,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    packets_sent: std.sync.Shared<std.sync.Atomic<u64>>,
+    send_errors: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+priv struct InboundConnArgs {
+    fd: std.os.Fd,
+    shared: std.sync.Shared<std.sync.Mutex<TcpNetShared>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    self_node_id: u32,
+    cluster_secret: str,
+    cluster_secret_prev: str,
+    allowed_node_ids: Vec<u32>,
+}
+
+/// Runs the cooperative accept loop and per-peer sender loops inside a structured `scope { fork }`
+/// until `stop_handle().request_stop()` is called.
+pub fn PeerTcpRaftNetwork.serve(
+    move net: PeerTcpRaftNetwork,
+) needs {
+    std.tasks.Tasks,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let PeerTcpRaftNetwork {
+        self_node_id,
+        shared,
+        stop,
+        listener: listener_opt,
+        poller: poller_opt,
+        accept_waker,
+        ..
+    } = move net
+    defer std.sync.Shared.release_mutex_with(move shared) { move s => release_tcp_net_shared(move s) }
+    defer std.sync.Shared.release_atomic(move stop)
+    defer { if move accept_waker is .Some(w) { w.release() } }
+
+    let listener = match move listener_opt {
+        .Some(fd) => move fd,
+        .None => {
+            if move poller_opt is .Some(p) {
+                let pm = move p
+                let _ = try { std.sys.Poll.close(mut pm)? }
+            }
+            return
+        }
+    }
+    let poller = match move poller_opt {
+        .Some(p) => move p,
+        .None => {
+            std.sys.Net.close_quiet(move listener)
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    defer { let _ = try { std.sys.Poll.close(mut poller)? } }
+
+    let (cluster_secret, cluster_secret_prev, allowed_ids, sender_args, packets_sent, send_errors) =
+        std.sync.Shared.with_mutex(shared) { st =>
+            let aids: Vec<u32> = Vec.with_capacity(st.allowed_node_ids.len())
+            for id in st.allowed_node_ids.view_of() { aids.push(id) }
+            let sargs: Vec<(str, std.sync.Shared<std.sync.Mutex<PeerSendQueue>>, WakeSignal)> = Vec.new()
+            for ps in st.senders.view_of() {
+                sargs.push((ps.addr.clone(), std.sync.Shared.share(ps.queue), ps.wake.share()))
+            }
+            (
+                st.cluster_secret.clone(),
+                st.cluster_secret_prev.clone(),
+                move aids,
+                move sargs,
+                std.sync.Shared.share(st.packets_sent),
+                std.sync.Shared.share(st.send_errors),
+            )
+        }
+    defer std.sync.Shared.release_atomic(move packets_sent)
+    defer std.sync.Shared.release_atomic(move send_errors)
+
+    let sender_count = sender_args.len()
+    let sender_ch = std.sync.Channel.new<PeerSenderArgs>(std.num.max(sender_count, 1u64))
+    defer std.sync.Channel.close_drain(move sender_ch) { move sa =>
+        let PeerSenderArgs { queue: q, wake: w, stop: stp, packets_sent: ps, send_errors: se, .. } = move sa
+        std.sync.Shared.release_mutex(move q)
+        w.release()
+        std.sync.Shared.release_atomic(move stp)
+        std.sync.Shared.release_atomic(move ps)
+        std.sync.Shared.release_atomic(move se)
+    }
+    for item in move sender_args {
+        let (saddr, sq, sw) = move item
+        let args = PeerSenderArgs {
+            self_node_id: self_node_id,
+            addr: saddr,
+            cluster_secret: cluster_secret.clone(),
+            queue: move sq,
+            wake: move sw,
+            stop: std.sync.Shared.share(stop),
+            packets_sent: std.sync.Shared.share(packets_sent),
+            send_errors: std.sync.Shared.share(send_errors),
+        }
+        match move sender_ch.try_send(move args) {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let PeerSenderArgs { queue: q, wake: w, stop: stp, packets_sent: ps, send_errors: se, .. } = move item
+                std.sync.Shared.release_mutex(move q)
+                w.release()
+                std.sync.Shared.release_atomic(move stp)
+                std.sync.Shared.release_atomic(move ps)
+                std.sync.Shared.release_atomic(move se)
+            }
+        }
+    }
+
+    let conn_ch = std.sync.Channel.new<InboundConnArgs>(1024u64)
+    defer std.sync.Channel.close_drain(move conn_ch) { move ia =>
+        let InboundConnArgs { fd: rfd, shared: rsh, stop: rstp, .. } = move ia
+        std.sys.Net.close_quiet(move rfd)
+        std.sync.Shared.release_mutex_with(move rsh) { move s => release_tcp_net_shared(move s) }
+        std.sync.Shared.release_atomic(move rstp)
+    }
+
+    let worker_count = std.num.max(allowed_ids.len() * 2u64 + 4u64, 32u64)
+    let busy_cnt = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move busy_cnt)
+    let worker_ch = std.sync.Channel.new<std.sync.Shared<std.sync.Atomic<u64>>>(worker_count)
+    defer std.sync.Channel.close_drain(move worker_ch) { move bc => std.sync.Shared.release_atomic(move bc) }
+
+    scope {
+        let sender_tasks = Vec.new()
+        let si: u64 = 0u64
+        while si < sender_count {
+            sender_tasks.push(fork {
+                if try { sender_ch.recv()? } is .Ok(sa) {
+                    let PeerSenderArgs { self_node_id: sid, addr, cluster_secret: sec, queue, wake, stop: stp, packets_sent: ps, send_errors: se } = move sa
+                    run_peer_sender(sid, addr, sec, move queue, move wake, move stp, move ps, move se)
+                }
+            })
+            si = si + 1u64
+        }
+
+        let conn_workers = Vec.new()
+
+        let listen_tok = std.sys.Token { raw: 1u64 }
+        let reg_ok = try {
+            std.sys.Poll.register_fd(mut poller, listener.borrow(), listen_tok, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            _ => false
+        }
+
+        if reg_ok {
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16u64)
+            while !atomic_load_bool(stop) {
+                let _ = try {
+                    std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000u64))?
+                } catch {
+                    _ => {
+                        if atomic_load_bool(stop) { break }
+                        continue
+                    }
+                }
+                if atomic_load_bool(stop) { break }
+
+                while !atomic_load_bool(stop) {
+                    let conn_res: Result<std.os.Fd, std.sys.IoError> = try {
+                        .Ok(std.sys.Net.accept_nonblocking(listener)?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    match move conn_res {
+                        .Ok(conn_fd) => {
+                            let _ = try { std.sys.Net.set_nonblocking(conn_fd, true)? }
+                            let aids_copy: Vec<u32> = Vec.with_capacity(allowed_ids.len())
+                            for id in allowed_ids.view_of() { aids_copy.push(id) }
+                            let ia = InboundConnArgs {
+                                fd: move conn_fd,
+                                shared: std.sync.Shared.share(shared),
+                                stop: std.sync.Shared.share(stop),
+                                self_node_id: self_node_id,
+                                cluster_secret: cluster_secret.clone(),
+                                cluster_secret_prev: cluster_secret_prev.clone(),
+                                allowed_node_ids: move aids_copy,
+                            }
+                            match move conn_ch.try_send(move ia) {
+                                .Ok(()) => {
+                                    let needed = std.sync.Shared.with(busy_cnt) { a => a.fetch_add(1u64, .AcqRel) } + 1u64
+                                    if needed > conn_workers.len() && conn_workers.len() < worker_count {
+                                        match move worker_ch.try_send(std.sync.Shared.share(busy_cnt)) {
+                                            .Ok(()) => {
+                                                conn_workers.push(fork {
+                                                    if try { worker_ch.recv()? } is .Ok(bc) {
+                                                        defer std.sync.Shared.release_atomic(move bc)
+                                                        while true {
+                                                            let r: Result<InboundConnArgs, std.sync.ChannelClosed> = try { conn_ch.recv()? }
+                                                            match move r {
+                                                                .Ok(item_ia) => {
+                                                                    let InboundConnArgs { fd, shared: ish, stop: stp, self_node_id: sid, cluster_secret: sec, cluster_secret_prev: secp, allowed_node_ids } = move item_ia
+                                                                    run_inbound_conn(move fd, move ish, move stp, sid, sec, secp, allowed_node_ids.view_of())
+                                                                    let _ = std.sync.Shared.with(bc) { a => a.fetch_sub(1u64, .AcqRel) }
+                                                                }
+                                                                .Err(_) => break,
+                                                            }
+                                                        }
+                                                    }
+                                                })
+                                            }
+                                            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                                                std.sync.Shared.release_atomic(move item)
+                                            }
+                                        }
+                                    }
+                                }
+                                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                                    let InboundConnArgs { fd: rfd, shared: rsh, stop: rstp, .. } = move item
+                                    std.sys.Net.close_quiet(move rfd)
+                                    std.sync.Shared.release_mutex_with(move rsh) { move s => release_tcp_net_shared(move s) }
+                                    std.sync.Shared.release_atomic(move rstp)
+                                }
+                            }
+                        }
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        std.sync.Channel.close(conn_ch)
+        std.sync.Channel.close(sender_ch)
+        std.sync.Channel.close(worker_ch)
+        for cw in move conn_workers {
+            std.tasks.Task.join_ok(move cw)
+        }
+        for st in move sender_tasks {
+            std.tasks.Task.join_ok(move st)
+        }
+    }
+}
+
+pub fn PeerTcpRaftNetwork.register_group(
+    net: PeerTcpRaftNetwork,
+    group_id: str,
+    move wake: WakeSignal,
+    move inbound_pending: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> zdb_core.consensus.raft_transport.ChannelNetworkIo {
+    let ch = zdb_core.consensus.raft_transport.ChannelNetworkIo.new()
+    std.sync.Shared.with_mutex(net.shared) { mut st =>
+        st.inboxes.push(GroupInboxReg {
+            group_id: group_id.clone(),
+            inbox: ch.share(),
+            wake: wake.share(),
+            inbound_pending: std.sync.Shared.share(inbound_pending),
+        })
+    }
+    wake.release()
+    std.sync.Shared.release_atomic(move inbound_pending)
+    ch
+}
+
+pub fn PeerTcpRaftNetwork.send_group_packet(
+    shared: std.sync.Shared<std.sync.Mutex<TcpNetShared>>,
+    self_node_id: u32,
+    group_id: str,
+    to: u32,
+    payload: [u8],
+) {
+    let mux = zdb_core.consensus.multi_raft.encode_mux_packet(group_id, payload)
+    if to == self_node_id {
+        let target: Option<(zdb_core.consensus.raft_transport.ChannelNetworkIo, WakeSignal, std.sync.Shared<std.sync.Atomic<u64>>)> =
+            std.sync.Shared.with_mutex(shared) { st =>
+                for reg in st.inboxes.view_of() {
+                    if reg.group_id == group_id {
+                        return .Some((reg.inbox.share(), reg.wake.share(), std.sync.Shared.share(reg.inbound_pending)))
+                    }
+                }
+                .None
+            }
+        if move target is .Some((ch, wake, inb_ctr)) {
+            defer ch.close()
+            defer wake.release()
+            defer std.sync.Shared.release_atomic(move inb_ctr)
+            provide {
+                zdb_core.consensus.raft_transport.ChannelNetworkLayer(ch.handle()),
+            } {
+                let _ = try {
+                    zdb_core.io.network_io.NetworkIo.send(self_node_id, self_node_id, payload)?
+                }
+            }
+            let _ = atomic_fetch_add_u64(inb_ctr, 1u64)
+            wake.notify()
+        }
+        return
+    }
+
+    let frame: Vec<u8> = Vec.with_capacity(4u64 + mux.len())
+    zdb_core.codec.wire_codec.write_u32_le(mut frame, self_node_id)
+    frame.push_bytes(mux.view_of())
+
+    let sender_opt: Option<(std.sync.Shared<std.sync.Mutex<PeerSendQueue>>, WakeSignal, std.sync.Shared<std.sync.Atomic<u64>>)> =
+        std.sync.Shared.with_mutex(shared) { st =>
+            for ps in st.senders.view_of() {
+                if ps.peer_id == to {
+                    return .Some((
+                        std.sync.Shared.share(ps.queue),
+                        ps.wake.share(),
+                        std.sync.Shared.share(st.send_dropped_overflow),
+                    ))
+                }
+            }
+            .None
+        }
+
+    if move sender_opt is .Some((q_handle, wake, dropped_ctr)) {
+        defer std.sync.Shared.release_mutex(move q_handle)
+        defer wake.release()
+        defer std.sync.Shared.release_atomic(move dropped_ctr)
+        std.sync.Shared.with_mutex(q_handle) { mut q =>
+            while q.queued_bytes + frame.len() > max_peer_outbound_queue_bytes && q.frames.len() > 0u64 {
+                let dropped = try { q.frames.remove(0u64)? } catch { _ => break }
+                q.queued_bytes = if q.queued_bytes >= dropped.data.len() { q.queued_bytes - dropped.data.len() } else { 0u64 }
+                let _ = atomic_fetch_add_u64(dropped_ctr, 1u64)
+            }
+            q.queued_bytes = q.queued_bytes + frame.len()
+            q.frames.push(OutboundFrame { data: move frame })
+        }
+        wake.notify()
+    }
+}
+
+pub fn PeerTcpRaftNetwork.close(move net: PeerTcpRaftNetwork) needs { std.sys.Net, std.sys.Poll } {
+    let PeerTcpRaftNetwork {
+        shared,
+        stop,
+        listener,
+        poller,
+        accept_waker,
+        ..
+    } = move net
+    atomic_store_bool(stop, true)
+    if move accept_waker is .Some(w) {
+        w.wake()
+        w.release()
+    }
+    if move listener is .Some(fd) {
+        std.sys.Net.close_quiet(move fd)
+    }
+    if move poller is .Some(p) {
+        let pm = move p
+        let _ = try { std.sys.Poll.close(mut pm)? }
+    }
+    std.sync.Shared.with_mutex(shared) { st =>
+        for ps in st.senders.view_of() { ps.wake.close_signal() }
+        for reg in st.inboxes.view_of() { reg.wake.close_signal() }
+    }
+    std.sync.Shared.release_mutex_with(move shared) { move s => release_tcp_net_shared(move s) }
+    std.sync.Shared.release_atomic(move stop)
+}
+
+// ============================================================================
+// Per-Group NetworkIo Adapter (ChannelNetworkIo inbound + PeerTcpRaftNetwork outbound)
+// ============================================================================
+
+priv struct TcpGroupNetState {
+    group_id: str,
+    self_node_id: u32,
+    inbox: zdb_core.consensus.raft_transport.ChannelNetworkIo,
+    shared: std.sync.Shared<std.sync.Mutex<TcpNetShared>>,
+}
+
+priv fn close_tcp_group_net_state(move st: std.sync.Shared<std.sync.Mutex<TcpGroupNetState>>) {
+    std.sync.Shared.release_mutex_with(move st) { move inner =>
+        let TcpGroupNetState { inbox, shared, .. } = move inner
+        inbox.close()
+        std.sync.Shared.release_mutex_with(move shared) { move s => release_tcp_net_shared(move s) }
+    }
+}
+
+priv fn tcp_group_net_send(
+    st: std.sync.Shared<std.sync.Mutex<TcpGroupNetState>>,
+    _from: u32,
+    to: u32,
+    payload: [u8],
+) {
+    let (gid, sid, sh) = std.sync.Shared.with_mutex(st) { inner =>
+        (inner.group_id.clone(), inner.self_node_id, std.sync.Shared.share(inner.shared))
+    }
+    defer std.sync.Shared.release_mutex_with(move sh) { move s => release_tcp_net_shared(move s) }
+    PeerTcpRaftNetwork.send_group_packet(sh, sid, gid, to, payload)
+}
+
+priv fn tcp_group_net_poll(
+    st: std.sync.Shared<std.sync.Mutex<TcpGroupNetState>>,
+    node: u32,
+) -> Option<zdb_core.io.network_io.NetMessage> {
+    let ch = std.sync.Shared.with_mutex(st) { inner =>
+        inner.inbox.share()
+    }
+    defer ch.close()
+    provide {
+        zdb_core.consensus.raft_transport.ChannelNetworkLayer(ch.handle()),
+    } {
+        try { zdb_core.io.network_io.NetworkIo.poll_recv(node)? } catch { _ => .None }
+    }
+}
+
+pub layer GroupTcpNetworkLayer(
+    move state: std.sync.Shared<std.sync.Mutex<TcpGroupNetState>>,
+) : zdb_core.io.network_io.NetworkIo {
+    defer close_tcp_group_net_state(move state)
+    fn send(from: u32, to: u32, payload: [u8]) fails { zdb_core.io.network_io.NetworkError } {
+        tcp_group_net_send(state, from, to, payload)
+    }
+    fn poll_recv(node: u32) -> Option<zdb_core.io.network_io.NetMessage> fails { zdb_core.io.network_io.NetworkError } {
+        tcp_group_net_poll(state, node)
+    }
+    fn tick() {}
+}
+
+// ============================================================================
+// CoreRaftEngine (Independent Per-Group Locks + Batched Proposals + ReadIndex)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RaftEngineConfig {
+    pub node_id: u32 = 1u32,
+    pub all_nodes: Vec<u32>,
+    pub num_groups: u32 = 1u32,
+    pub storage_dir: Option<str> = .None,
+    pub election_timeout_min_ns: i64 = 150_000_000i64,
+    pub election_timeout_max_ns: i64 = 300_000_000i64,
+    pub heartbeat_interval_ns: i64 = 40_000_000i64,
+    pub sync_writes: bool = true,
+    pub auto_compact_threshold: u64 = 256u64,
+    pub retain_log_entries: u64 = 10_000u64,
+    pub tick_interval_ms: u64 = 10u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinearizableReadResult {
+    Ready { read_index: u64, applied_index: u64, security_version: u64 },
+    NotLeader { leader_hint: Option<u32> },
+    Timeout,
+    Error,
+}
+
+priv struct ProposalResultSlot {
+    pub val: Option<Result<zdb_core.partition.partition_engine.MutateOutcome, RaftNetError>> = .None,
+}
+
+priv struct PendingBatchSlot {
+    cmd: zdb_core.consensus.raft.RaftCommand,
+    done_flag: std.sync.Shared<std.sync.WaitFlag>,
+    result: std.sync.Shared<std.sync.Mutex<ProposalResultSlot>>,
+}
+
+priv struct InFlightProposal {
+    index: u64,
+    term: u64,
+    done_flag: std.sync.Shared<std.sync.WaitFlag>,
+    result: std.sync.Shared<std.sync.Mutex<ProposalResultSlot>>,
+}
+
+pub struct RaftGroupState {
+    pub group_id: str,
+    pub group_index: u32,
+    pub raft: zdb_core.consensus.raft.RaftNode,
+    pub active_reads: u64,
+    pub last_schema_lag_log_ns: i64,
+    pub suppressed_schema_lag_logs: u64,
+    inbound_pending: std.sync.Shared<std.sync.Atomic<u64>>,
+    last_inbound_activity_ns: i64,
+    pending_batch: Vec<PendingBatchSlot>,
+    in_flight: Vec<InFlightProposal>,
+    waiters: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+    inbox: zdb_core.consensus.raft_transport.ChannelNetworkIo,
+}
+
+priv fn release_raft_group_state(move st: RaftGroupState) needs { zdb_core.io.storage_io.StorageIo } {
+    let RaftGroupState {
+        raft,
+        inbound_pending,
+        pending_batch,
+        in_flight,
+        waiters,
+        inbox,
+        ..
+    } = move st
+    std.sync.Shared.release_atomic(move inbound_pending)
+    for pb in move pending_batch {
+        let PendingBatchSlot { done_flag, result, .. } = move pb
+        std.sync.Shared.with(done_flag) { wf => wf.notify_all() }
+        std.sync.Shared.release_with(move done_flag) { move wf => std.sync.WaitFlag.close(move wf) }
+        std.sync.Shared.release_mutex(move result)
+    }
+    for inf in move in_flight {
+        let InFlightProposal { done_flag, result, .. } = move inf
+        std.sync.Shared.with(done_flag) { wf => wf.notify_all() }
+        std.sync.Shared.release_with(move done_flag) { move wf => std.sync.WaitFlag.close(move wf) }
+        std.sync.Shared.release_mutex(move result)
+    }
+    for wf in move waiters {
+        std.sync.Shared.with(wf) { f => f.notify_all() }
+        std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+    }
+    raft.close()
+    inbox.close()
+}
+
+pub fn RaftGroupState.has_pending_work_locked(
+    st: RaftGroupState,
+) -> bool needs { zdb_core.io.clock.Clock } {
+    if st.pending_batch.len() > 0u64 { return true }
+    if st.in_flight.len() > 0u64 { return true }
+    if st.active_reads > 0u64 { return true }
+    if atomic_load_u64(st.inbound_pending) > 0u64 { return true }
+    if st.raft.commit_index > st.raft.applied_index { return true }
+    if st.raft.role == .Leader && st.raft.log.last_index() > st.raft.commit_index {
+        return true
+    }
+    let now_ns = zdb_core.io.clock.Clock.now_ns()
+    match st.raft.role {
+        .Leader => {
+            if st.raft.peers.len() > 0u64 && (now_ns - st.raft.last_heartbeat_sent_ns) >= st.raft.config.heartbeat_interval_ns {
+                return true
+            }
+        }
+        .Follower | .Candidate => {
+            if now_ns >= st.raft.election_deadline_ns {
+                return true
+            }
+        }
+    }
+    if st.last_inbound_activity_ns != 0i64 &&
+       st.raft.config.inbound_snapshot_timeout_ns > 0i64 &&
+       (now_ns - st.last_inbound_activity_ns) > st.raft.config.inbound_snapshot_timeout_ns
+    {
+        return true
+    }
+    if st.raft.auto_compact_target_index() is .Some(_) {
+        return true
+    }
+    false
+}
+
+priv fn is_catalog_fresh_locked(
+    g0: zdb_core.consensus.raft.RaftNode,
+) -> bool needs { zdb_core.io.clock.Clock } {
+    if g0.applied_index < g0.commit_index { return false }
+    if g0.role == .Leader { return true }
+    if g0.leader_id is .None { return false }
+    let now_ns = zdb_core.io.clock.Clock.now_ns()
+    if g0.last_leader_contact_ns == 0i64 { return false }
+    if (now_ns - g0.last_leader_contact_ns) > g0.config.election_timeout_max_ns { return false }
+    if !g0.is_catalog_caught_up() { return false }
+    true
+}
+
+/// Checks and records whether a `SchemaVersionLagging` warning should be logged right now,
+/// throttling repetitive messages to at most once every 5 seconds.
+pub fn RaftGroupState.record_schema_lag_log_check(mut st: RaftGroupState, now_ns: i64) -> bool {
+    if st.last_schema_lag_log_ns == 0i64 || (now_ns - st.last_schema_lag_log_ns) >= schema_lag_log_throttle_ns {
+        st.last_schema_lag_log_ns = now_ns
+        st.suppressed_schema_lag_logs = 0u64
+        true
+    } else {
+        st.suppressed_schema_lag_logs = st.suppressed_schema_lag_logs + 1u64
+        false
+    }
+}
+
+priv fn update_g0_atomics(
+    st: RaftGroupState,
+    g0_role: std.sync.Shared<std.sync.Atomic<u64>>,
+    g0_fresh_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { zdb_core.io.clock.Clock } {
+    if st.group_index != 0u32 { return }
+    let r: u64 = match st.raft.role {
+        .Follower => 0u64,
+        .Candidate => 1u64,
+        .Leader => 2u64,
+    }
+    atomic_store_u64(g0_role, r)
+    if st.raft.role == .Leader {
+        let until = zdb_core.io.clock.Clock.now_ns() + st.raft.config.election_timeout_max_ns
+        atomic_store_u64(g0_fresh_until_ns, if until > 0i64 { until.to_u64() } else { 0u64 })
+    } else if is_catalog_fresh_locked(st.raft) {
+        let until = st.raft.last_leader_contact_ns + st.raft.config.election_timeout_max_ns
+        atomic_store_u64(g0_fresh_until_ns, if until > 0i64 { until.to_u64() } else { 0u64 })
+    } else {
+        atomic_store_u64(g0_fresh_until_ns, 0u64)
+    }
+}
+
+pub linear struct RaftGroupSlot {
+    pub group_id: str,
+    pub group_index: u32,
+    state: std.sync.Shared<std.sync.Mutex<RaftGroupState>>,
+    wake: WakeSignal,
+}
+
+pub linear struct CoreRaftEngine {
+    pub node_id: u32,
+    pub num_groups: u32,
+    pub tick_interval_ms: u64,
+    groups: Vec<RaftGroupSlot>,
+    net: Option<PeerTcpRaftNetwork>,
+    tcp_shared: Option<std.sync.Shared<std.sync.Mutex<TcpNetShared>>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    engine_mutex: Option<std.sync.Shared<std.sync.Mutex<u8>>>,
+    engine_lock_acquisitions: std.sync.Shared<std.sync.Atomic<u64>>,
+    delta_wake: std.sync.Shared<std.sync.Mutex<Option<WakeSignal>>>,
+    g0_held: std.sync.Shared<std.sync.Atomic<u64>>,
+    g0_role: std.sync.Shared<std.sync.Atomic<u64>>,
+    g0_fresh_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+priv fn notify_all_group_waiters(mut st: RaftGroupState) {
+    let drained: Vec<std.sync.Shared<std.sync.WaitFlag>> = std.mem.take(mut st.waiters)
+    for wf in move drained {
+        std.sync.Shared.with(wf) { f => f.notify_all() }
+        std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+    }
+}
+
+priv fn clone_cmd(cmd: zdb_core.consensus.raft.RaftCommand) -> zdb_core.consensus.raft.RaftCommand {
+    let raw = zdb_core.consensus.raft.encode_command(cmd)
+    try {
+        zdb_core.consensus.raft.decode_command(raw.view_of())?
+    } catch {
+        _ => .DropIndex(zdb_core.consensus.raft.DropIndexCmd { index_id: 0u32 })
+    }
+}
+
+priv fn make_group_net_state(
+    st: RaftGroupState,
+    self_node_id: u32,
+    ts: std.sync.Shared<std.sync.Mutex<TcpNetShared>>,
+) -> std.sync.Shared<std.sync.Mutex<TcpGroupNetState>> {
+    std.sync.Shared.new_mutex(TcpGroupNetState {
+        group_id: st.group_id.clone(),
+        self_node_id: self_node_id,
+        inbox: st.inbox.share(),
+        shared: std.sync.Shared.share(ts),
+    })
+}
+
+priv fn notify_delta_wake(dw: std.sync.Shared<std.sync.Mutex<Option<WakeSignal>>>) {
+    let w_opt: Option<WakeSignal> = std.sync.Shared.with_mutex(dw) { opt =>
+        match opt {
+            .Some(ref_w) => .Some(ref_w.share()),
+            .None => .None,
+        }
+    }
+    if move w_opt is .Some(w) {
+        w.notify()
+        w.release()
+    }
+}
+
+priv fn step_group_locked(
+    mut st: RaftGroupState,
+    self_node_id: u32,
+    tcp_shared: Option<std.sync.Shared<std.sync.Mutex<TcpNetShared>>>,
+    engine_mutex: Option<std.sync.Shared<std.sync.Mutex<u8>>>,
+    engine_lock_acquisitions: std.sync.Shared<std.sync.Atomic<u64>>,
+    g0_role: std.sync.Shared<std.sync.Atomic<u64>>,
+    g0_fresh_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> bool needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, RaftEngineLockHost } {
+    if tcp_shared is .Some(ts) {
+        let gns = make_group_net_state(st, self_node_id, ts)
+        provide { GroupTcpNetworkLayer(move gns) } {
+            step_group_inner(mut st, engine_mutex, engine_lock_acquisitions, g0_role, g0_fresh_until_ns)
+        }
+    } else {
+        provide {
+            zdb_core.consensus.raft_transport.ChannelNetworkLayer(st.inbox.handle()),
+        } {
+            step_group_inner(mut st, engine_mutex, engine_lock_acquisitions, g0_role, g0_fresh_until_ns)
+        }
+    }
+}
+
+priv fn step_group_inner(
+    mut st: RaftGroupState,
+    engine_mutex: Option<std.sync.Shared<std.sync.Mutex<u8>>>,
+    engine_lock_acquisitions: std.sync.Shared<std.sync.Atomic<u64>>,
+    g0_role: std.sync.Shared<std.sync.Atomic<u64>>,
+    g0_fresh_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> bool needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo, RaftEngineLockHost } {
+    let prev_applied = st.raft.applied_index
+    if st.pending_batch.len() > 0u64 {
+        let batch_items = std.mem.take(mut st.pending_batch)
+        let cmds: Vec<zdb_core.consensus.raft.RaftCommand> = Vec.with_capacity(batch_items.len())
+        for slot in batch_items.view_of() {
+            cmds.push(clone_cmd(slot.cmd))
+        }
+        let outcomes_res: Result<Vec<zdb_core.consensus.raft.BatchProposalOutcome>, zdb_core.consensus.raft.RaftError> = try {
+            .Ok(st.raft.propose_command_batch(cmds.view_of())?)
+        } catch {
+            e => .Err(e)
+        }
+        match move outcomes_res {
+            .Ok(outcomes) => {
+                let idx: u64 = 0u64
+                for item in move batch_items {
+                    let PendingBatchSlot { done_flag, result, .. } = move item
+                    let out = if idx < outcomes.len() {
+                        outcomes[idx]
+                    } else {
+                        zdb_core.consensus.raft.BatchProposalOutcome.Err(.InvalidArgument)
+                    }
+                    idx = idx + 1u64
+                    match out {
+                        .Proposed { index, term } => {
+                            st.in_flight.push(InFlightProposal {
+                                index: index,
+                                term: term,
+                                done_flag: move done_flag,
+                                result: move result,
+                            })
+                        }
+                        .NotLeader { leader_hint } => {
+                            std.sync.Shared.with_mutex(result) { mut r =>
+                                r.val = .Some(.Err(.NotLeader(leader_hint)))
+                            }
+                            std.sync.Shared.with(done_flag) { wf => wf.notify_all() }
+                            std.sync.Shared.release_with(move done_flag) { move wf => std.sync.WaitFlag.close(move wf) }
+                            std.sync.Shared.release_mutex(move result)
+                        }
+                        .Err(re) => {
+                            std.sync.Shared.with_mutex(result) { mut r =>
+                                r.val = .Some(.Err(.RaftFailed(re)))
+                            }
+                            std.sync.Shared.with(done_flag) { wf => wf.notify_all() }
+                            std.sync.Shared.release_with(move done_flag) { move wf => std.sync.WaitFlag.close(move wf) }
+                            std.sync.Shared.release_mutex(move result)
+                        }
+                    }
+                }
+            }
+            .Err(re) => {
+                for item in move batch_items {
+                    let PendingBatchSlot { done_flag, result, .. } = move item
+                    std.sync.Shared.with_mutex(result) { mut r =>
+                        r.val = .Some(.Err(.RaftFailed(re)))
+                    }
+                    std.sync.Shared.with(done_flag) { wf => wf.notify_all() }
+                    std.sync.Shared.release_with(move done_flag) { move wf => std.sync.WaitFlag.close(move wf) }
+                    std.sync.Shared.release_mutex(move result)
+                }
+            }
+        }
+    }
+
+    let inb_count = atomic_load_u64(st.inbound_pending)
+    if inb_count > 0u64 {
+        atomic_store_u64(st.inbound_pending, 0u64)
+        st.last_inbound_activity_ns = zdb_core.io.clock.Clock.now_ns()
+    } else if st.last_inbound_activity_ns != 0i64 &&
+              st.raft.config.inbound_snapshot_timeout_ns > 0i64 &&
+              (zdb_core.io.clock.Clock.now_ns() - st.last_inbound_activity_ns) > st.raft.config.inbound_snapshot_timeout_ns
+    {
+        st.last_inbound_activity_ns = 0i64
+    }
+
+    let step_res: Result<(), zdb_core.consensus.raft.RaftError> = if engine_mutex is .Some(em) {
+        std.sync.Shared.with_mutex(em) { _ =>
+            let _ = atomic_fetch_add_u64(engine_lock_acquisitions, 1u64)
+            RaftEngineLockHost.lock_exclusive()
+            let r: Result<(), zdb_core.consensus.raft.RaftError> = try {
+                st.raft.step()?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            RaftEngineLockHost.unlock_exclusive()
+            r
+        }
+    } else {
+        let _ = atomic_fetch_add_u64(engine_lock_acquisitions, 1u64)
+        RaftEngineLockHost.lock_exclusive()
+        let r: Result<(), zdb_core.consensus.raft.RaftError> = try {
+            st.raft.step()?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        RaftEngineLockHost.unlock_exclusive()
+        r
+    }
+    if step_res is .Err(re) {
+        if re == .SchemaVersionLagging {
+            let now_ns = zdb_core.io.clock.Clock.now_ns()
+            let _should_log = st.record_schema_lag_log_check(now_ns)
+        }
+    }
+
+    let i: u64 = 0u64
+    while i < st.in_flight.len() {
+        let inf = st.in_flight[i]
+        let pr = st.raft.poll_proposal(inf.index, inf.term)
+        match move pr {
+            .Pending => {
+                i = i + 1u64
+            }
+            .Committed(mut_out) => {
+                let removed = try { st.in_flight.remove(i)? } catch { _ => break }
+                let InFlightProposal { done_flag, result, .. } = move removed
+                std.sync.Shared.with_mutex(result) { mut r =>
+                    r.val = .Some(.Ok(move mut_out))
+                }
+                std.sync.Shared.with(done_flag) { wf => wf.notify_all() }
+                std.sync.Shared.release_with(move done_flag) { move wf => std.sync.WaitFlag.close(move wf) }
+                std.sync.Shared.release_mutex(move result)
+            }
+            .NotLeader { leader_hint } => {
+                let removed = try { st.in_flight.remove(i)? } catch { _ => break }
+                let InFlightProposal { done_flag, result, .. } = move removed
+                std.sync.Shared.with_mutex(result) { mut r =>
+                    r.val = .Some(.Err(.NotLeader(leader_hint)))
+                }
+                std.sync.Shared.with(done_flag) { wf => wf.notify_all() }
+                std.sync.Shared.release_with(move done_flag) { move wf => std.sync.WaitFlag.close(move wf) }
+                std.sync.Shared.release_mutex(move result)
+            }
+        }
+    }
+
+    update_g0_atomics(st, g0_role, g0_fresh_until_ns)
+    notify_all_group_waiters(mut st)
+    st.raft.applied_index > prev_applied
+}
+
+priv fn group_ticker_loop(
+    self_node_id: u32,
+    tick_interval_ms: u64,
+    move state: std.sync.Shared<std.sync.Mutex<RaftGroupState>>,
+    move wake: WakeSignal,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move tcp_shared: Option<std.sync.Shared<std.sync.Mutex<TcpNetShared>>>,
+    move engine_mutex: Option<std.sync.Shared<std.sync.Mutex<u8>>>,
+    move engine_lock_acquisitions: std.sync.Shared<std.sync.Atomic<u64>>,
+    move delta_wake: std.sync.Shared<std.sync.Mutex<Option<WakeSignal>>>,
+    move g0_role: std.sync.Shared<std.sync.Atomic<u64>>,
+    move g0_fresh_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, RaftEngineLockHost } {
+    defer std.sync.Shared.release_mutex_with(move state) { move st => release_raft_group_state(move st) }
+    defer wake.release()
+    defer std.sync.Shared.release_atomic(move stop)
+    defer {
+        if move tcp_shared is .Some(ts) {
+            std.sync.Shared.release_mutex_with(move ts) { move s => release_tcp_net_shared(move s) }
+        }
+    }
+    defer {
+        if move engine_mutex is .Some(em) {
+            std.sync.Shared.release_mutex(move em)
+        }
+    }
+    defer std.sync.Shared.release_atomic(move engine_lock_acquisitions)
+    defer std.sync.Shared.release_mutex_with(move delta_wake) { move opt =>
+        if move opt is .Some(w) { w.release() }
+    }
+    defer std.sync.Shared.release_atomic(move g0_role)
+    defer std.sync.Shared.release_atomic(move g0_fresh_until_ns)
+
+    let wait_ns = (if tick_interval_ms > 0u64 { tick_interval_ms } else { 10u64 }) * 1_000_000u64
+
+    while !atomic_load_bool(stop) {
+        let applied_advanced = std.sync.Shared.with_mutex(state) { mut st =>
+            if st.has_pending_work_locked() {
+                step_group_locked(
+                    mut st,
+                    self_node_id,
+                    tcp_shared,
+                    engine_mutex,
+                    engine_lock_acquisitions,
+                    g0_role,
+                    g0_fresh_until_ns,
+                )
+            } else {
+                false
+            }
+        }
+        if applied_advanced {
+            notify_delta_wake(delta_wake)
+        }
+
+        if atomic_load_bool(stop) { break }
+        let _ = wake.wait_timeout(wait_ns)
+    }
+}
+
+pub fn CoreRaftEngine.init(
+    cfg: RaftEngineConfig,
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    move net: Option<PeerTcpRaftNetwork>,
+    move engine_mutex: Option<std.sync.Shared<std.sync.Mutex<u8>>> = .None,
+) -> CoreRaftEngine needs {
+    std.sys.Net,
+    std.sys.Poll,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} fails { RaftNetError } {
+    let num_groups = if cfg.num_groups > 0u32 { cfg.num_groups } else { 1u32 }
+    let stop = std.sync.Shared.new_atomic(false)
+    let engine_lock_acquisitions = std.sync.Shared.new_atomic(0u64)
+
+    let tcp_shared: Option<std.sync.Shared<std.sync.Mutex<TcpNetShared>>> =
+        if net is .Some(ref_n) {
+            .Some(std.sync.Shared.share(ref_n.shared))
+        } else {
+            .None
+        }
+
+    let sorted_nodes: Vec<u32> = Vec.with_capacity(cfg.all_nodes.len())
+    for nid in cfg.all_nodes.view_of() {
+        sorted_nodes.push(nid)
+    }
+    let si: u64 = 1u64
+    while si < sorted_nodes.len() {
+        let key = sorted_nodes[si]
+        let sj = si
+        while sj > 0u64 && sorted_nodes[sj - 1u64] > key {
+            sorted_nodes[sj] = sorted_nodes[sj - 1u64]
+            sj = sj - 1u64
+        }
+        sorted_nodes[sj] = key
+        si = si + 1u64
+    }
+
+    let self_rank: u64 = 0u64
+    let rnk_i: u64 = 0u64
+    while rnk_i < sorted_nodes.len() {
+        if sorted_nodes[rnk_i] == cfg.node_id {
+            self_rank = rnk_i
+            break
+        }
+        rnk_i = rnk_i + 1u64
+    }
+    let n_nodes_u32: u32 = std.num.max(sorted_nodes.len(), 1u64).to_u32()
+
+    let groups: Vec<RaftGroupSlot> = Vec.with_capacity(num_groups.to_u64())
+    let gid: u32 = 0u32
+    while gid < num_groups {
+        let group_id = if num_groups == 1u32 && gid == 0u32 {
+            "__raft__"
+        } else {
+            "__raft_g${gid}__"
+        }
+        let wake = WakeSignal.new()
+        let inb_pending = std.sync.Shared.new_atomic(0u64)
+        let inbox = if net is .Some(ref_n) {
+            ref_n.register_group(group_id, wake.share(), std.sync.Shared.share(inb_pending))
+        } else {
+            zdb_core.consensus.raft_transport.ChannelNetworkIo.new()
+        }
+
+        let prefer_self = num_groups > 1u32 && (gid % n_nodes_u32) == self_rank.to_u32()
+        let eff_min_ns: i64 = if prefer_self {
+            110i64 * 1_000_000i64
+        } else if num_groups > 1u32 {
+            240i64 * 1_000_000i64
+        } else {
+            cfg.election_timeout_min_ns
+        }
+        let eff_max_ns: i64 = if prefer_self {
+            160i64 * 1_000_000i64
+        } else if num_groups > 1u32 {
+            360i64 * 1_000_000i64
+        } else {
+            cfg.election_timeout_max_ns
+        }
+
+        let rcfg = zdb_core.consensus.raft.RaftConfig {
+            group_id: group_id.clone(),
+            shard_group_index: gid,
+            shard_group_count: num_groups,
+            election_timeout_min_ns: eff_min_ns,
+            election_timeout_max_ns: eff_max_ns,
+            heartbeat_interval_ns: cfg.heartbeat_interval_ns,
+            sync_writes: cfg.sync_writes,
+            auto_compact_threshold: cfg.auto_compact_threshold,
+            retain_log_entries: cfg.retain_log_entries,
+            storage_dir: match cfg.storage_dir {
+                .Some(sd) => .Some(sd.clone()),
+                .None => .None,
+            },
+        }
+        let rls_share = std.sync.Shared.share(pe.rls_shared)
+        let ms_share = pe.membership_share()
+        let st_share: Option<zdb_core.security.revocation.SecurityVersionTracker> = match pe.security_tracker {
+            .Some(st) => .Some(st.share()),
+            .None => .None,
+        }
+        let raft_res: Result<zdb_core.consensus.raft.RaftNode, zdb_core.consensus.raft.RaftError> = try {
+            .Ok(zdb_core.consensus.raft.RaftNode.init(
+                cfg.node_id,
+                sorted_nodes.view_of(),
+                rcfg,
+                cfg.node_id.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64) ^ gid.to_u64(),
+                pe,
+                .Some(move rls_share),
+                move ms_share,
+                move st_share,
+            )?)
+        } catch {
+            e => .Err(e)
+        }
+        let raft = match move raft_res {
+            .Ok(rn) => move rn,
+            .Err(e) => {
+                inbox.close()
+                wake.release()
+                std.sync.Shared.release_atomic(move inb_pending)
+                if move tcp_shared is .Some(ts) {
+                    std.sync.Shared.release_mutex_with(move ts) { move s => release_tcp_net_shared(move s) }
+                }
+                if move net is .Some(n) { n.close() }
+                if move engine_mutex is .Some(em) { std.sync.Shared.release_mutex(move em) }
+                std.sync.Shared.release_atomic(move stop)
+                std.sync.Shared.release_atomic(move engine_lock_acquisitions)
+                for g in move groups {
+                    let RaftGroupSlot { state: gs, wake: gw, .. } = move g
+                    gw.close_signal()
+                    gw.release()
+                    std.sync.Shared.release_mutex_with(move gs) { move st => release_raft_group_state(move st) }
+                }
+                fail .RaftFailed(e)
+            }
+        }
+
+        let state = std.sync.Shared.new_mutex(RaftGroupState {
+            group_id: group_id.clone(),
+            group_index: gid,
+            raft: move raft,
+            active_reads: 0u64,
+            last_schema_lag_log_ns: 0i64,
+            suppressed_schema_lag_logs: 0u64,
+            inbound_pending: move inb_pending,
+            last_inbound_activity_ns: 0i64,
+            pending_batch: Vec.new(),
+            in_flight: Vec.new(),
+            waiters: Vec.new(),
+            inbox: move inbox,
+        })
+
+        groups.push(RaftGroupSlot {
+            group_id: group_id,
+            group_index: gid,
+            state: move state,
+            wake: move wake,
+        })
+        gid = gid + 1u32
+    }
+
+    let g0_held = std.sync.Shared.new_atomic(0u64)
+    let g0_role = std.sync.Shared.new_atomic(0u64)
+    let g0_fresh_until_ns = std.sync.Shared.new_atomic(0u64)
+    if groups.len() > 0u64 {
+        std.sync.Shared.with_mutex(groups[0u64].state) { st0 =>
+            update_g0_atomics(st0, g0_role, g0_fresh_until_ns)
+        }
+    }
+
+    CoreRaftEngine {
+        node_id: cfg.node_id,
+        num_groups: num_groups,
+        tick_interval_ms: cfg.tick_interval_ms,
+        groups: move groups,
+        net: move net,
+        tcp_shared: move tcp_shared,
+        stop: move stop,
+        engine_mutex: move engine_mutex,
+        engine_lock_acquisitions: move engine_lock_acquisitions,
+        delta_wake: std.sync.Shared.new_mutex(.None),
+        g0_held: move g0_held,
+        g0_role: move g0_role,
+        g0_fresh_until_ns: move g0_fresh_until_ns,
+    }
+}
+
+priv struct GroupTickerArgs {
+    self_node_id: u32,
+    tick_interval_ms: u64,
+    state: std.sync.Shared<std.sync.Mutex<RaftGroupState>>,
+    wake: WakeSignal,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    tcp_shared: Option<std.sync.Shared<std.sync.Mutex<TcpNetShared>>>,
+    engine_mutex: Option<std.sync.Shared<std.sync.Mutex<u8>>>,
+    engine_lock_acquisitions: std.sync.Shared<std.sync.Atomic<u64>>,
+    delta_wake: std.sync.Shared<std.sync.Mutex<Option<WakeSignal>>>,
+    g0_role: std.sync.Shared<std.sync.Atomic<u64>>,
+    g0_fresh_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+pub linear struct CoreRaftHandle {
+    pub node_id: u32,
+    pub num_groups: u32,
+    groups: Vec<RaftGroupSlot>,
+    net_stop: Option<RaftNetStopHandle>,
+    tcp_shared: Option<std.sync.Shared<std.sync.Mutex<TcpNetShared>>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    engine_lock_acquisitions: std.sync.Shared<std.sync.Atomic<u64>>,
+    delta_wake: std.sync.Shared<std.sync.Mutex<Option<WakeSignal>>>,
+    g0_held: std.sync.Shared<std.sync.Atomic<u64>>,
+    g0_role: std.sync.Shared<std.sync.Atomic<u64>>,
+    g0_fresh_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+pub fn CoreRaftHandle.share(h: CoreRaftHandle) -> CoreRaftHandle {
+    let gs: Vec<RaftGroupSlot> = Vec.with_capacity(h.groups.len())
+    for g in h.groups.view_of() {
+        gs.push(RaftGroupSlot {
+            group_id: g.group_id.clone(),
+            group_index: g.group_index,
+            state: std.sync.Shared.share(g.state),
+            wake: g.wake.share(),
+        })
+    }
+    let ns: Option<RaftNetStopHandle> = match h.net_stop {
+        .Some(ref_ns) => .Some(RaftNetStopHandle {
+            stop: std.sync.Shared.share(ref_ns.stop),
+            shared: std.sync.Shared.share(ref_ns.shared),
+            accept_waker: match ref_ns.accept_waker {
+                .Some(w) => .Some(w.share()),
+                .None => .None,
+            },
+        }),
+        .None => .None,
+    }
+    CoreRaftHandle {
+        node_id: h.node_id,
+        num_groups: h.num_groups,
+        groups: move gs,
+        net_stop: move ns,
+        tcp_shared: match h.tcp_shared {
+            .Some(ts) => .Some(std.sync.Shared.share(ts)),
+            .None => .None,
+        },
+        stop: std.sync.Shared.share(h.stop),
+        engine_lock_acquisitions: std.sync.Shared.share(h.engine_lock_acquisitions),
+        delta_wake: std.sync.Shared.share(h.delta_wake),
+        g0_held: std.sync.Shared.share(h.g0_held),
+        g0_role: std.sync.Shared.share(h.g0_role),
+        g0_fresh_until_ns: std.sync.Shared.share(h.g0_fresh_until_ns),
+    }
+}
+
+pub fn CoreRaftHandle.close(move h: CoreRaftHandle) needs { zdb_core.io.storage_io.StorageIo } {
+    let CoreRaftHandle {
+        groups,
+        net_stop,
+        tcp_shared,
+        stop,
+        engine_lock_acquisitions,
+        delta_wake,
+        g0_held,
+        g0_role,
+        g0_fresh_until_ns,
+        ..
+    } = move h
+    for g in move groups {
+        let RaftGroupSlot { state, wake, .. } = move g
+        wake.release()
+        std.sync.Shared.release_mutex_with(move state) { move st => release_raft_group_state(move st) }
+    }
+    if move net_stop is .Some(ns) { ns.close() }
+    if move tcp_shared is .Some(ts) {
+        std.sync.Shared.release_mutex_with(move ts) { move s => release_tcp_net_shared(move s) }
+    }
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move engine_lock_acquisitions)
+    std.sync.Shared.release_mutex_with(move delta_wake) { move opt =>
+        if move opt is .Some(w) { w.release() }
+    }
+    std.sync.Shared.release_atomic(move g0_held)
+    std.sync.Shared.release_atomic(move g0_role)
+    std.sync.Shared.release_atomic(move g0_fresh_until_ns)
+}
+
+pub fn CoreRaftHandle.set_on_core_deltas_wake(h: CoreRaftHandle, move wake: WakeSignal) {
+    let prev = std.sync.Shared.with_mutex(h.delta_wake) { mut opt =>
+        let old = move opt
+        opt = .Some(move wake)
+        move old
+    }
+    if move prev is .Some(pw) { pw.release() }
+}
+
+pub fn CoreRaftEngine.handle(eng: CoreRaftEngine) -> CoreRaftHandle {
+    let gs: Vec<RaftGroupSlot> = Vec.with_capacity(eng.groups.len())
+    for g in eng.groups.view_of() {
+        gs.push(RaftGroupSlot {
+            group_id: g.group_id.clone(),
+            group_index: g.group_index,
+            state: std.sync.Shared.share(g.state),
+            wake: g.wake.share(),
+        })
+    }
+    let ns: Option<RaftNetStopHandle> = if eng.net is .Some(ref_n) {
+        .Some(ref_n.stop_handle())
+    } else {
+        .None
+    }
+    CoreRaftHandle {
+        node_id: eng.node_id,
+        num_groups: eng.num_groups,
+        groups: move gs,
+        net_stop: move ns,
+        tcp_shared: match eng.tcp_shared {
+            .Some(ts) => .Some(std.sync.Shared.share(ts)),
+            .None => .None,
+        },
+        stop: std.sync.Shared.share(eng.stop),
+        engine_lock_acquisitions: std.sync.Shared.share(eng.engine_lock_acquisitions),
+        delta_wake: std.sync.Shared.share(eng.delta_wake),
+        g0_held: std.sync.Shared.share(eng.g0_held),
+        g0_role: std.sync.Shared.share(eng.g0_role),
+        g0_fresh_until_ns: std.sync.Shared.share(eng.g0_fresh_until_ns),
+    }
+}
+
+pub fn CoreRaftHandle.request_stop(h: CoreRaftHandle) {
+    atomic_store_bool(h.stop, true)
+    if h.net_stop is .Some(ref_ns) {
+        ref_ns.request_stop()
+    }
+    for g in h.groups.view_of() {
+        g.wake.close_signal()
+        std.sync.Shared.with_mutex(g.state) { mut st =>
+            notify_all_group_waiters(mut st)
+        }
+    }
+}
+
+pub fn CoreRaftHandle.group_count(h: CoreRaftHandle) -> u32 { h.num_groups }
+
+pub fn CoreRaftHandle.group_for_partition(h: CoreRaftHandle, partition_id: str) -> u32 {
+    if h.num_groups <= 1u32 { return 0u32 }
+    let bytes = std.bytes.of_str(partition_id)
+    (zdb_core.model.path.fnv1a64(bytes.view_of()) % h.num_groups.to_u64()).to_u32()
+}
+
+pub fn CoreRaftHandle.is_leader(h: CoreRaftHandle, group_id: u32) -> bool {
+    let gid = group_id.to_u64()
+    if gid >= h.groups.len() { return false }
+    std.sync.Shared.with_mutex(h.groups[gid].state) { st => st.raft.is_leader() }
+}
+
+pub fn CoreRaftHandle.leader_hint(h: CoreRaftHandle, group_id: u32) -> Option<u32> {
+    let gid = group_id.to_u64()
+    if gid >= h.groups.len() { return .None }
+    std.sync.Shared.with_mutex(h.groups[gid].state) { st => st.raft.leader_id }
+}
+
+pub fn CoreRaftHandle.all_group_statuses(h: CoreRaftHandle) -> Vec<zdb_server.background_workers.RaftGroupStatusSnapshot> {
+    let out: Vec<zdb_server.background_workers.RaftGroupStatusSnapshot> = Vec.with_capacity(h.groups.len())
+    for g in h.groups.view_of() {
+        let snap = std.sync.Shared.with_mutex(g.state) { st =>
+            let role_u8: u8 = match st.raft.role {
+                .Follower => 0u8,
+                .Candidate => 1u8,
+                .Leader => 2u8,
+            }
+            zdb_server.background_workers.RaftGroupStatusSnapshot {
+                group_id: st.group_index,
+                node_id: h.node_id,
+                role: role_u8,
+                term: st.raft.current_term(),
+                leader_id: st.raft.leader_id,
+                commit_index: st.raft.commit_index,
+                applied_index: st.raft.applied_index,
+                snapshot_index: st.raft.log.snapshot_index(),
+                healthy: true,
+                consecutive_step_errors: 0u32,
+            }
+        }
+        out.push(move snap)
+    }
+    out
+}
+
+pub fn CoreRaftHandle.has_pending_work(h: CoreRaftHandle, group_id: u32) -> bool needs { zdb_core.io.clock.Clock } {
+    let gid = group_id.to_u64()
+    if gid >= h.groups.len() { return false }
+    std.sync.Shared.with_mutex(h.groups[gid].state) { st => st.has_pending_work_locked() }
+}
+
+pub fn CoreRaftHandle.engine_lock_acquisitions_count(h: CoreRaftHandle) -> u64 {
+    atomic_load_u64(h.engine_lock_acquisitions)
+}
+
+pub fn CoreRaftHandle.with_group_locked<R: ?Discard>(
+    h: CoreRaftHandle,
+    group_id: u32,
+    body: |mut RaftGroupState| -> R from { body },
+) -> Option<R> {
+    let gid = group_id.to_u64()
+    if gid >= h.groups.len() { return .None }
+    if group_id == 0u32 {
+        let _ = atomic_fetch_add_u64(h.g0_held, 1u64)
+    }
+    let out = std.sync.Shared.with_mutex(h.groups[gid].state, body)
+    if group_id == 0u32 {
+        let _ = std.sync.Shared.with(h.g0_held) { a => a.fetch_sub(1u64, .AcqRel) }
+    }
+    .Some(move out)
+}
+
+pub fn CoreRaftHandle.propose_command(
+    h: CoreRaftHandle,
+    group_id: u32,
+    move cmd: zdb_core.consensus.raft.RaftCommand,
+    timeout_ms: u64,
+) -> zdb_core.partition.partition_engine.MutateOutcome needs { std.sys.Clock } fails { RaftNetError } {
+    let gid = group_id.to_u64()
+    if gid >= h.groups.len() { fail .GroupNotFound }
+
+    let done_flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let result = std.sync.Shared.new_mutex(ProposalResultSlot {})
+    defer std.sync.Shared.release_with(move done_flag) { move wf => std.sync.WaitFlag.close(move wf) }
+    defer std.sync.Shared.release_mutex(move result)
+
+    std.sync.Shared.with_mutex(h.groups[gid].state) { mut st =>
+        st.pending_batch.push(PendingBatchSlot {
+            cmd: move cmd,
+            done_flag: std.sync.Shared.share(done_flag),
+            result: std.sync.Shared.share(result),
+        })
+    }
+    h.groups[gid].wake.notify()
+
+    let timeout_ns = timeout_ms.saturating_mul(1_000_000u64)
+    let _ = std.sync.Shared.with(done_flag) { wf => wf.wait_timeout(timeout_ns) }
+
+    let final_opt = std.sync.Shared.with_mutex(result) { mut r =>
+        let taken = move r.val
+        r.val = .None
+        move taken
+    }
+    match move final_opt {
+        .Some(.Ok(out)) => move out,
+        .Some(.Err(e)) => fail e,
+        .None => fail .Timeout,
+    }
+}
+
+pub fn CoreRaftHandle.propose_set_index_ready(
+    h: CoreRaftHandle,
+    partition_id: str,
+    index_id: u32,
+    timeout_ms: u64,
+) -> zdb_server.background_workers.AdminProposeOutcome needs { std.sys.Clock } {
+    // Index state / readiness catalog metadata is always owned by Group 0.
+    let gid: u32 = 0u32
+    let cmd = zdb_core.consensus.raft.RaftCommand.SetIndexState(zdb_core.consensus.raft.SetIndexStateCmd {
+        partition_id: partition_id.clone(),
+        index_id: index_id,
+        state: .Ready,
+    })
+    let res: Result<zdb_core.partition.partition_engine.MutateOutcome, RaftNetError> = try {
+        .Ok(h.propose_command(gid, move cmd, timeout_ms)?)
+    } catch {
+        e => .Err(e)
+    }
+    match move res {
+        .Ok(_) => .Applied,
+        .Err(.NotLeader(_)) => .NotLeader,
+        .Err(.Timeout) => .Timeout,
+        .Err(_) => .Error,
+    }
+}
+
+pub fn CoreRaftHandle.propose_advance_gc_floor(
+    h: CoreRaftHandle,
+    group_id: u32,
+    partition_id: str,
+    new_gc_floor: u64,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    let cmd = zdb_core.consensus.raft.RaftCommand.AdvanceGcFloor(zdb_core.consensus.raft.AdvanceGcFloorCmd {
+        partition_id: partition_id.clone(),
+        new_gc_floor: new_gc_floor,
+    })
+    let res: Result<zdb_core.partition.partition_engine.MutateOutcome, RaftNetError> = try {
+        .Ok(h.propose_command(group_id, move cmd, timeout_ms)?)
+    } catch {
+        e => .Err(e)
+    }
+    res is .Ok(_)
+}
+
+priv fn await_single_group_read(
+    groups: Vec<RaftGroupSlot>,
+    node_id: u32,
+    tcp_shared: Option<std.sync.Shared<std.sync.Mutex<TcpNetShared>>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    g0_role: std.sync.Shared<std.sync.Atomic<u64>>,
+    g0_fresh_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    gid: u64,
+    deadline_ns: u64,
+) -> LinearizableReadResult needs { std.sys.Clock, zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } {
+    let start_res: zdb_core.consensus.raft.ReadIndexStartResult = std.sync.Shared.with_mutex(groups[gid].state) { mut st =>
+        let started = if tcp_shared is .Some(ts) {
+            let gns = make_group_net_state(st, node_id, ts)
+            provide { GroupTcpNetworkLayer(move gns) } {
+                st.raft.start_read_index()
+            }
+        } else {
+            provide { zdb_core.consensus.raft_transport.ChannelNetworkLayer(st.inbox.handle()) } {
+                st.raft.start_read_index()
+            }
+        }
+        if started is .Started { .. } {
+            st.active_reads = st.active_reads + 1u64
+        }
+        started
+    }
+
+    let req_id: u64 = match start_res {
+        .Started { request_id, .. } => request_id,
+        .NotLeader { leader_hint } => {
+            if gid == 0u64 {
+                std.sync.Shared.with_mutex(groups[0u64].state) { st0 =>
+                    update_g0_atomics(st0, g0_role, g0_fresh_until_ns)
+                }
+            }
+            return .NotLeader { leader_hint: leader_hint }
+        }
+    }
+
+    groups[gid].wake.notify()
+
+    while !atomic_load_bool(stop) {
+        let wf = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let poll_res: zdb_core.consensus.raft.ReadIndexPollResult = std.sync.Shared.with_mutex(groups[gid].state) { mut st =>
+            let pr = if tcp_shared is .Some(ts) {
+                let gns = make_group_net_state(st, node_id, ts)
+                provide { GroupTcpNetworkLayer(move gns) } {
+                    st.raft.poll_read_index(req_id)
+                }
+            } else {
+                provide { zdb_core.consensus.raft_transport.ChannelNetworkLayer(st.inbox.handle()) } {
+                    st.raft.poll_read_index(req_id)
+                }
+            }
+            if pr == .Pending {
+                st.waiters.push(std.sync.Shared.share(wf))
+            } else if st.active_reads > 0u64 {
+                st.active_reads = st.active_reads - 1u64
+            }
+            if gid == 0u64 {
+                update_g0_atomics(st, g0_role, g0_fresh_until_ns)
+            }
+            pr
+        }
+
+        match poll_res {
+            .Ready { read_index, applied_index, security_version } => {
+                std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+                return .Ready { read_index: read_index, applied_index: applied_index, security_version: security_version }
+            }
+            .NotLeader { leader_hint } => {
+                std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+                return .NotLeader { leader_hint: leader_hint }
+            }
+            .Pending => {
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+                    std.sync.Shared.with_mutex(groups[gid].state) { mut st =>
+                        if st.active_reads > 0u64 { st.active_reads = st.active_reads - 1u64 }
+                    }
+                    return .Timeout
+                }
+                let rem = std.num.min(deadline_ns - now, 25_000_000u64)
+                let _ = std.sync.Shared.with(wf) { f => f.wait_timeout(rem) }
+                std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+            }
+        }
+    }
+    .Error
+}
+
+priv fn await_linearizable_read_shared(
+    groups: Vec<RaftGroupSlot>,
+    node_id: u32,
+    num_groups: u32,
+    tcp_shared: Option<std.sync.Shared<std.sync.Mutex<TcpNetShared>>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    g0_held: std.sync.Shared<std.sync.Atomic<u64>>,
+    g0_role: std.sync.Shared<std.sync.Atomic<u64>>,
+    g0_fresh_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    group_id: u32,
+    timeout_ms: u64,
+) -> LinearizableReadResult needs { std.sys.Clock, zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } {
+    let gid = group_id.to_u64()
+    if gid >= groups.len() { return .Error }
+
+    let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+
+    if num_groups > 1u32 && gid > 0u64 {
+        let g0_ok = false
+        while !atomic_load_bool(stop) {
+            if atomic_load_u64(g0_held) > 0u64 {
+                // Group 0 mutex is currently held externally (e.g. `with_group_locked(0)`):
+                // inspect lock-free atomics instead of acquiring `groups[0].state` (prevents ABBA deadlock).
+                let r0 = atomic_load_u64(g0_role)
+                let fresh_until = atomic_load_u64(g0_fresh_until_ns)
+                let now_wall = zdb_core.io.clock.Clock.now_ns()
+                if r0 == 2u64 || (fresh_until > 0u64 && now_wall >= 0i64 && now_wall.to_u64() <= fresh_until) {
+                    g0_ok = true
+                    break
+                }
+                let now_m = std.sys.Clock.now()
+                if now_m >= deadline_ns { return .Timeout }
+                let wf_h = std.sync.WaitFlag.new()
+                let _ = wf_h.wait_timeout(std.num.min(deadline_ns - now_m, 10_000_000u64))
+                std.sync.WaitFlag.close(move wf_h)
+                continue
+            }
+
+            let (g0_is_leader, g0_fresh) = std.sync.Shared.with_mutex(groups[0u64].state) { st0 =>
+                update_g0_atomics(st0, g0_role, g0_fresh_until_ns)
+                let is_l = st0.raft.role == .Leader
+                let fresh = if is_l { true } else { is_catalog_fresh_locked(st0.raft) }
+                (is_l, fresh)
+            }
+            if g0_is_leader {
+                let g0_res = await_single_group_read(
+                    groups,
+                    node_id,
+                    tcp_shared,
+                    stop,
+                    g0_role,
+                    g0_fresh_until_ns,
+                    0u64,
+                    deadline_ns,
+                )
+                match g0_res {
+                    .Ready { .. } => {
+                        g0_ok = true
+                        break
+                    }
+                    .Timeout => return .Timeout,
+                    .Error => return .Error,
+                    .NotLeader { .. } => {
+                        // Group 0 stepped down during ReadIndex; continue waiting up to deadline_ns for failover/catch-up.
+                        if std.sys.Clock.now() >= deadline_ns { return .Timeout }
+                        continue
+                    }
+                }
+            }
+            if g0_fresh {
+                g0_ok = true
+                break
+            }
+
+            // Wait up to `deadline_ns` for Group 0 leader election / heartbeat catch-up.
+            let now_m = std.sys.Clock.now()
+            if now_m >= deadline_ns { return .Timeout }
+            if atomic_load_u64(g0_held) > 0u64 { continue }
+
+            let wf0 = std.sync.Shared.new(std.sync.WaitFlag.new())
+            let wait_queued = std.sync.Shared.with_mutex(groups[0u64].state) { mut st0 =>
+                update_g0_atomics(st0, g0_role, g0_fresh_until_ns)
+                if st0.raft.role == .Leader || is_catalog_fresh_locked(st0.raft) {
+                    false
+                } else {
+                    st0.waiters.push(std.sync.Shared.share(wf0))
+                    true
+                }
+            }
+            if !wait_queued {
+                std.sync.Shared.release_with(move wf0) { move f => std.sync.WaitFlag.close(move f) }
+                continue
+            }
+            groups[0u64].wake.notify()
+            let rem0 = std.num.min(deadline_ns - now_m, 25_000_000u64)
+            let _ = std.sync.Shared.with(wf0) { f => f.wait_timeout(rem0) }
+            std.sync.Shared.release_with(move wf0) { move f => std.sync.WaitFlag.close(move f) }
+        }
+        if !g0_ok { return .Error }
+    }
+
+    await_single_group_read(
+        groups,
+        node_id,
+        tcp_shared,
+        stop,
+        g0_role,
+        g0_fresh_until_ns,
+        gid,
+        deadline_ns,
+    )
+}
+
+pub fn CoreRaftHandle.await_linearizable_read(
+    h: CoreRaftHandle,
+    group_id: u32,
+    timeout_ms: u64,
+) -> LinearizableReadResult needs { std.sys.Clock, zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } {
+    await_linearizable_read_shared(
+        h.groups,
+        h.node_id,
+        h.num_groups,
+        h.tcp_shared,
+        h.stop,
+        h.g0_held,
+        h.g0_role,
+        h.g0_fresh_until_ns,
+        group_id,
+        timeout_ms,
+    )
+}
+
+pub fn CoreRaftHandle.trigger_election_timeout(
+    h: CoreRaftHandle,
+    group_id: u32,
+) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { RaftNetError } {
+    let gid = group_id.to_u64()
+    if gid >= h.groups.len() { fail .GroupNotFound }
+    let res: Result<(), zdb_core.consensus.raft.RaftError> = std.sync.Shared.with_mutex(h.groups[gid].state) { mut st =>
+        let r: Result<(), zdb_core.consensus.raft.RaftError> = if h.tcp_shared is .Some(ts) {
+            let gns = make_group_net_state(st, h.node_id, ts)
+            provide { GroupTcpNetworkLayer(move gns) } {
+                try { st.raft.trigger_election_timeout()?; .Ok(()) } catch { e => .Err(e) }
+            }
+        } else {
+            provide { zdb_core.consensus.raft_transport.ChannelNetworkLayer(st.inbox.handle()) } {
+                try { st.raft.trigger_election_timeout()?; .Ok(()) } catch { e => .Err(e) }
+            }
+        }
+        update_g0_atomics(st, h.g0_role, h.g0_fresh_until_ns)
+        r
+    }
+    if res is .Err(e) { fail .RaftFailed(e) }
+    h.groups[gid].wake.notify()
+}
+
+/// Runs the TCP network transport (if configured) and all per-group Raft ticker tasks
+/// inside a structured `scope { fork }` until `request_stop()` is called, then cleans up.
+pub fn CoreRaftEngine.run(
+    move eng: CoreRaftEngine,
+) needs {
+    std.tasks.Tasks,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Random,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} {
+    provide { NoopRaftEngineLockHost } {
+        eng.run_with_host_lock()
+    }
+}
+
+pub fn CoreRaftEngine.run_with_host_lock(
+    move eng: CoreRaftEngine,
+) needs {
+    std.tasks.Tasks,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Random,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+    RaftEngineLockHost,
+} {
+    let CoreRaftEngine {
+        node_id,
+        tick_interval_ms,
+        groups,
+        net,
+        tcp_shared,
+        stop,
+        engine_mutex,
+        engine_lock_acquisitions,
+        delta_wake,
+        g0_held,
+        g0_role,
+        g0_fresh_until_ns,
+        ..
+    } = move eng
+
+    let n_groups = groups.len()
+    let ticker_ch = std.sync.Channel.new<GroupTickerArgs>(std.num.max(n_groups, 1u64))
+    defer {
+        for g in move groups {
+            let RaftGroupSlot { state, wake, .. } = move g
+            wake.release()
+            std.sync.Shared.release_mutex_with(move state) { move st => release_raft_group_state(move st) }
+        }
+        if move tcp_shared is .Some(ts) {
+            std.sync.Shared.release_mutex_with(move ts) { move s => release_tcp_net_shared(move s) }
+        }
+        if move engine_mutex is .Some(em) { std.sync.Shared.release_mutex(move em) }
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_atomic(move engine_lock_acquisitions)
+        std.sync.Shared.release_mutex_with(move delta_wake) { move opt =>
+            if move opt is .Some(w) { w.release() }
+        }
+        std.sync.Shared.release_atomic(move g0_held)
+        std.sync.Shared.release_atomic(move g0_role)
+        std.sync.Shared.release_atomic(move g0_fresh_until_ns)
+    }
+    defer std.sync.Channel.close_drain(move ticker_ch) { move ga =>
+        let GroupTickerArgs { state, wake, stop: stp, tcp_shared: rts, engine_mutex: rem, engine_lock_acquisitions: rla, delta_wake: rdw, g0_role: r0r, g0_fresh_until_ns: r0f, .. } = move ga
+        std.sync.Shared.release_mutex_with(move state) { move st => release_raft_group_state(move st) }
+        wake.release()
+        std.sync.Shared.release_atomic(move stp)
+        if move rts is .Some(ts) {
+            std.sync.Shared.release_mutex_with(move ts) { move s => release_tcp_net_shared(move s) }
+        }
+        if move rem is .Some(em) { std.sync.Shared.release_mutex(move em) }
+        std.sync.Shared.release_atomic(move rla)
+        std.sync.Shared.release_mutex_with(move rdw) { move opt =>
+            if move opt is .Some(w) { w.release() }
+        }
+        std.sync.Shared.release_atomic(move r0r)
+        std.sync.Shared.release_atomic(move r0f)
+    }
+
+    let start_now_ns = zdb_core.io.clock.Clock.now_ns()
+    for g in groups.view_of() {
+        std.sync.Shared.with_mutex(g.state) { mut st =>
+            if st.raft.role == .Follower && st.raft.leader_id is .None {
+                let min_ns = st.raft.config.election_timeout_min_ns
+                let max_ns = st.raft.config.election_timeout_max_ns
+                let span_u64 = if max_ns > min_ns { (max_ns - min_ns).to_u64() } else { 1u64 }
+                let h = (node_id.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64)) ^ (st.group_index.to_u64().wrapping_mul(0xBF58476D1CE4E5B9u64))
+                let jitter = (h % span_u64).to_i64()
+                st.raft.election_deadline_ns = start_now_ns + min_ns + jitter
+            }
+        }
+        let gts: Option<std.sync.Shared<std.sync.Mutex<TcpNetShared>>> =
+            if tcp_shared is .Some(ts) {
+                Option<std.sync.Shared<std.sync.Mutex<TcpNetShared>>>.Some(std.sync.Shared.share(ts))
+            } else {
+                Option<std.sync.Shared<std.sync.Mutex<TcpNetShared>>>.None
+            }
+        let gem: Option<std.sync.Shared<std.sync.Mutex<u8>>> =
+            if engine_mutex is .Some(em) {
+                Option<std.sync.Shared<std.sync.Mutex<u8>>>.Some(std.sync.Shared.share(em))
+            } else {
+                Option<std.sync.Shared<std.sync.Mutex<u8>>>.None
+            }
+        let args = GroupTickerArgs {
+            self_node_id: node_id,
+            tick_interval_ms: tick_interval_ms,
+            state: std.sync.Shared.share(g.state),
+            wake: g.wake.share(),
+            stop: std.sync.Shared.share(stop),
+            tcp_shared: move gts,
+            engine_mutex: move gem,
+            engine_lock_acquisitions: std.sync.Shared.share(engine_lock_acquisitions),
+            delta_wake: std.sync.Shared.share(delta_wake),
+            g0_role: std.sync.Shared.share(g0_role),
+            g0_fresh_until_ns: std.sync.Shared.share(g0_fresh_until_ns),
+        }
+        match move ticker_ch.try_send(move args) {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let GroupTickerArgs { state, wake, stop: stp, tcp_shared: rts, engine_mutex: rem, engine_lock_acquisitions: rla, delta_wake: rdw, g0_role: r0r, g0_fresh_until_ns: r0f, .. } = move item
+                std.sync.Shared.release_mutex_with(move state) { move st => release_raft_group_state(move st) }
+                wake.release()
+                std.sync.Shared.release_atomic(move stp)
+                if move rts is .Some(ts) {
+                    std.sync.Shared.release_mutex_with(move ts) { move s => release_tcp_net_shared(move s) }
+                }
+                if move rem is .Some(em) { std.sync.Shared.release_mutex(move em) }
+                std.sync.Shared.release_atomic(move rla)
+                std.sync.Shared.release_mutex_with(move rdw) { move opt =>
+                    if move opt is .Some(w) { w.release() }
+                }
+                std.sync.Shared.release_atomic(move r0r)
+                std.sync.Shared.release_atomic(move r0f)
+            }
+        }
+    }
+
+    scope {
+        let tasks = Vec.new()
+        let gi: u64 = 0u64
+        while gi < n_groups {
+            tasks.push(fork {
+                if try { ticker_ch.recv()? } is .Ok(ga) {
+                    let GroupTickerArgs { self_node_id, tick_interval_ms: tms, state, wake, stop: stp, tcp_shared: rts, engine_mutex: rem, engine_lock_acquisitions: rla, delta_wake: rdw, g0_role: r0r, g0_fresh_until_ns: r0f } = move ga
+                    group_ticker_loop(self_node_id, tms, move state, move wake, move stp, move rts, move rem, move rla, move rdw, move r0r, move r0f)
+                }
+            })
+            gi = gi + 1u64
+        }
+
+        if move net is .Some(tcp_net) {
+            tcp_net.serve()
+        }
+
+        std.sync.Channel.close(ticker_ch)
+        for t in move tasks {
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+pub fn CoreRaftEngine.set_on_core_deltas_wake(eng: CoreRaftEngine, move wake: WakeSignal) {
+    let prev = std.sync.Shared.with_mutex(eng.delta_wake) { mut opt =>
+        let old = move opt
+        opt = .Some(move wake)
+        move old
+    }
+    if move prev is .Some(pw) { pw.release() }
+}
+
+pub fn CoreRaftEngine.request_stop(eng: CoreRaftEngine) {
+    atomic_store_bool(eng.stop, true)
+    if eng.net is .Some(ref_n) {
+        let sh = ref_n.stop_handle()
+        sh.request_stop()
+        sh.close()
+    }
+    for g in eng.groups.view_of() {
+        g.wake.close_signal()
+        std.sync.Shared.with_mutex(g.state) { mut st =>
+            notify_all_group_waiters(mut st)
+        }
+    }
+}
+
+pub fn CoreRaftEngine.close(move eng: CoreRaftEngine) needs { std.sys.Net, std.sys.Poll, zdb_core.io.storage_io.StorageIo } {
+    let CoreRaftEngine {
+        groups,
+        net,
+        tcp_shared,
+        stop,
+        engine_mutex,
+        engine_lock_acquisitions,
+        delta_wake,
+        g0_held,
+        g0_role,
+        g0_fresh_until_ns,
+        ..
+    } = move eng
+
+    atomic_store_bool(stop, true)
+    for g in groups.view_of() {
+        g.wake.close_signal()
+        std.sync.Shared.with_mutex(g.state) { mut st =>
+            notify_all_group_waiters(mut st)
+        }
+    }
+    for g in move groups {
+        let RaftGroupSlot { state, wake, .. } = move g
+        wake.release()
+        std.sync.Shared.release_mutex_with(move state) { move st => release_raft_group_state(move st) }
+    }
+    if move net is .Some(n) { n.close() }
+    if move tcp_shared is .Some(ts) {
+        std.sync.Shared.release_mutex_with(move ts) { move s => release_tcp_net_shared(move s) }
+    }
+    if move engine_mutex is .Some(em) { std.sync.Shared.release_mutex(move em) }
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move engine_lock_acquisitions)
+    std.sync.Shared.release_mutex_with(move delta_wake) { move opt =>
+        if move opt is .Some(w) { w.release() }
+    }
+    std.sync.Shared.release_atomic(move g0_held)
+    std.sync.Shared.release_atomic(move g0_role)
+    std.sync.Shared.release_atomic(move g0_fresh_until_ns)
+}
+
+pub fn CoreRaftEngine.group_count(eng: CoreRaftEngine) -> u32 {
+    eng.num_groups
+}
+
+pub fn CoreRaftEngine.group_for_partition(eng: CoreRaftEngine, partition_id: str) -> u32 {
+    if eng.num_groups <= 1u32 { return 0u32 }
+    let bytes = std.bytes.of_str(partition_id)
+    (zdb_core.model.path.fnv1a64(bytes.view_of()) % eng.num_groups.to_u64()).to_u32()
+}
+
+pub fn CoreRaftEngine.is_leader(eng: CoreRaftEngine, group_id: u32) -> bool {
+    let gid = group_id.to_u64()
+    if gid >= eng.groups.len() { return false }
+    std.sync.Shared.with_mutex(eng.groups[gid].state) { st =>
+        st.raft.is_leader()
+    }
+}
+
+pub fn CoreRaftEngine.leader_hint(eng: CoreRaftEngine, group_id: u32) -> Option<u32> {
+    let gid = group_id.to_u64()
+    if gid >= eng.groups.len() { return .None }
+    std.sync.Shared.with_mutex(eng.groups[gid].state) { st =>
+        st.raft.leader_id
+    }
+}
+
+pub fn CoreRaftEngine.all_group_statuses(eng: CoreRaftEngine) -> Vec<zdb_server.background_workers.RaftGroupStatusSnapshot> {
+    let out: Vec<zdb_server.background_workers.RaftGroupStatusSnapshot> = Vec.with_capacity(eng.groups.len())
+    for g in eng.groups.view_of() {
+        let snap = std.sync.Shared.with_mutex(g.state) { st =>
+            let role_u8: u8 = match st.raft.role {
+                .Follower => 0u8,
+                .Candidate => 1u8,
+                .Leader => 2u8,
+            }
+            zdb_server.background_workers.RaftGroupStatusSnapshot {
+                group_id: st.group_index,
+                node_id: eng.node_id,
+                role: role_u8,
+                term: st.raft.current_term(),
+                leader_id: st.raft.leader_id,
+                commit_index: st.raft.commit_index,
+                applied_index: st.raft.applied_index,
+                snapshot_index: st.raft.log.snapshot_index(),
+                healthy: true,
+                consecutive_step_errors: 0u32,
+            }
+        }
+        out.push(move snap)
+    }
+    out
+}
+
+pub fn CoreRaftEngine.has_pending_work(eng: CoreRaftEngine, group_id: u32) -> bool needs { zdb_core.io.clock.Clock } {
+    let gid = group_id.to_u64()
+    if gid >= eng.groups.len() { return false }
+    std.sync.Shared.with_mutex(eng.groups[gid].state) { st =>
+        st.has_pending_work_locked()
+    }
+}
+
+pub fn CoreRaftEngine.engine_lock_acquisitions_count(eng: CoreRaftEngine) -> u64 {
+    atomic_load_u64(eng.engine_lock_acquisitions)
+}
+
+pub fn CoreRaftEngine.with_group_locked<R: ?Discard>(
+    eng: CoreRaftEngine,
+    group_id: u32,
+    body: |mut RaftGroupState| -> R from { body },
+) -> Option<R> {
+    let gid = group_id.to_u64()
+    if gid >= eng.groups.len() { return .None }
+    if group_id == 0u32 {
+        let _ = atomic_fetch_add_u64(eng.g0_held, 1u64)
+    }
+    let out = std.sync.Shared.with_mutex(eng.groups[gid].state, body)
+    if group_id == 0u32 {
+        let _ = std.sync.Shared.with(eng.g0_held) { a => a.fetch_sub(1u64, .AcqRel) }
+    }
+    .Some(move out)
+}
+
+pub fn CoreRaftEngine.propose_command(
+    eng: CoreRaftEngine,
+    group_id: u32,
+    move cmd: zdb_core.consensus.raft.RaftCommand,
+    timeout_ms: u64,
+) -> zdb_core.partition.partition_engine.MutateOutcome needs { std.sys.Clock } fails { RaftNetError } {
+    let gid = group_id.to_u64()
+    if gid >= eng.groups.len() { fail .GroupNotFound }
+
+    let done_flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let result = std.sync.Shared.new_mutex(ProposalResultSlot {})
+    defer std.sync.Shared.release_with(move done_flag) { move wf => std.sync.WaitFlag.close(move wf) }
+    defer std.sync.Shared.release_mutex(move result)
+
+    std.sync.Shared.with_mutex(eng.groups[gid].state) { mut st =>
+        st.pending_batch.push(PendingBatchSlot {
+            cmd: move cmd,
+            done_flag: std.sync.Shared.share(done_flag),
+            result: std.sync.Shared.share(result),
+        })
+    }
+    eng.groups[gid].wake.notify()
+
+    let timeout_ns = timeout_ms.saturating_mul(1_000_000u64)
+    let _ = std.sync.Shared.with(done_flag) { wf => wf.wait_timeout(timeout_ns) }
+
+    let final_opt = std.sync.Shared.with_mutex(result) { mut r =>
+        let taken = move r.val
+        r.val = .None
+        move taken
+    }
+    match move final_opt {
+        .Some(.Ok(out)) => move out,
+        .Some(.Err(e)) => fail e,
+        .None => fail .Timeout,
+    }
+}
+
+pub fn CoreRaftEngine.propose_set_index_ready(
+    eng: CoreRaftEngine,
+    partition_id: str,
+    index_id: u32,
+    timeout_ms: u64,
+) -> zdb_server.background_workers.AdminProposeOutcome needs { std.sys.Clock } {
+    // Index state / readiness catalog metadata is always owned by Group 0.
+    let gid: u32 = 0u32
+    let cmd = zdb_core.consensus.raft.RaftCommand.SetIndexState(zdb_core.consensus.raft.SetIndexStateCmd {
+        partition_id: partition_id.clone(),
+        index_id: index_id,
+        state: .Ready,
+    })
+    let res: Result<zdb_core.partition.partition_engine.MutateOutcome, RaftNetError> = try {
+        .Ok(eng.propose_command(gid, move cmd, timeout_ms)?)
+    } catch {
+        e => .Err(e)
+    }
+    match move res {
+        .Ok(_) => .Applied,
+        .Err(.NotLeader(_)) => .NotLeader,
+        .Err(.Timeout) => .Timeout,
+        .Err(_) => .Error,
+    }
+}
+
+pub fn CoreRaftEngine.propose_advance_gc_floor(
+    eng: CoreRaftEngine,
+    group_id: u32,
+    partition_id: str,
+    new_gc_floor: u64,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    let cmd = zdb_core.consensus.raft.RaftCommand.AdvanceGcFloor(zdb_core.consensus.raft.AdvanceGcFloorCmd {
+        partition_id: partition_id.clone(),
+        new_gc_floor: new_gc_floor,
+    })
+    let res: Result<zdb_core.partition.partition_engine.MutateOutcome, RaftNetError> = try {
+        .Ok(eng.propose_command(group_id, move cmd, timeout_ms)?)
+    } catch {
+        e => .Err(e)
+    }
+    res is .Ok(_)
+}
+
+pub fn CoreRaftEngine.await_linearizable_read(
+    eng: CoreRaftEngine,
+    group_id: u32,
+    timeout_ms: u64,
+) -> LinearizableReadResult needs { std.sys.Clock, zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } {
+    await_linearizable_read_shared(
+        eng.groups,
+        eng.node_id,
+        eng.num_groups,
+        eng.tcp_shared,
+        eng.stop,
+        eng.g0_held,
+        eng.g0_role,
+        eng.g0_fresh_until_ns,
+        group_id,
+        timeout_ms,
+    )
+}
+
+pub fn CoreRaftEngine.trigger_election_timeout(
+    eng: CoreRaftEngine,
+    group_id: u32,
+) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { RaftNetError } {
+    let gid = group_id.to_u64()
+    if gid >= eng.groups.len() { fail .GroupNotFound }
+    let res: Result<(), zdb_core.consensus.raft.RaftError> = std.sync.Shared.with_mutex(eng.groups[gid].state) { mut st =>
+        let r: Result<(), zdb_core.consensus.raft.RaftError> = if eng.tcp_shared is .Some(ts) {
+            let gns = make_group_net_state(st, eng.node_id, ts)
+            provide { GroupTcpNetworkLayer(move gns) } {
+                try { st.raft.trigger_election_timeout()?; .Ok(()) } catch { e => .Err(e) }
+            }
+        } else {
+            provide { zdb_core.consensus.raft_transport.ChannelNetworkLayer(st.inbox.handle()) } {
+                try { st.raft.trigger_election_timeout()?; .Ok(()) } catch { e => .Err(e) }
+            }
+        }
+        update_g0_atomics(st, eng.g0_role, eng.g0_fresh_until_ns)
+        r
+    }
+    if res is .Err(e) { fail .RaftFailed(e) }
+    eng.groups[gid].wake.notify()
+}
+
+// ============================================================================
+// Unit Tests (1:1 parity with server/raft_net.zig: 3 tests)
+// ============================================================================
+
+priv fn open_test_pe_inner() -> zdb_core.partition.partition_engine.PartitionEngine
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftNetError }
+{
+    let lsm = try {
+        zdb_core.storage.lsm.LsmEngine.open("raftnet_test", zdb_core.storage.lsm.LsmConfig {})?
+    } catch { _ => fail .IoFailed }
+    defer lsm.close()
+    let boundaries = try { zdb_core.model.path.BoundaryRegistry.init_default(4u32)? } catch { _ => fail .IoFailed }
+    let ms_none: Option<zdb_core.security.revocation.MembershipStore> = .None
+    let st_none: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+    let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+        lsm,
+        move boundaries,
+        zdb_core.model.schema.SchemaRegistry.new(),
+        zdb_core.security.rls_compiler.RlsEngine.new(),
+        ms_none,
+        st_none,
+        zdb_core.model.record.RecordConfig {},
+    )
+    match move ms_none { .Some(m) => m.close(), .None => {} }
+    match move st_none { .Some(t) => t.close(), .None => {} }
+    pe
+}
+
+test "raft_net per-group lock independence: Group 1 ticks and commits while Group 0 mutex held" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = "/tmp/zdb_blood_raftnet_t1"
+        let _ = try { std.sys.Fs.remove_tree(dir)? }
+        let _ = try { std.sys.Fs.make_dir_all(dir)? }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(dir)
+        defer posix.close()
+
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            let pe = open_test_pe_inner()?
+            defer pe.close()
+
+            let nodes: Vec<u32> = [1u32]
+            let cfg = RaftEngineConfig {
+                node_id: 1u32,
+                all_nodes: move nodes,
+                num_groups: 2u32,
+                sync_writes: false,
+                tick_interval_ms: 5u64,
+            }
+            let eng = CoreRaftEngine.init(cfg, pe, .None)?
+            let rh = eng.handle()
+            defer rh.close()
+
+            let run_ch = std.sync.Channel.new<CoreRaftEngine>(1u64)
+            defer std.sync.Channel.close_drain(move run_ch) { move rem => rem.close() }
+
+            match move run_ch.send(move eng) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => { item.close(); fail RaftNetError.Stopped }
+            }
+            scope {
+                let t_eng = fork {
+                    if try { run_ch.recv()? } is .Ok(e) {
+                        e.run()
+                    }
+                }
+                defer {
+                    rh.request_stop()
+                    std.tasks.Task.join_ok(move t_eng)
+                }
+
+                rh.trigger_election_timeout(0u32)?
+                rh.trigger_election_timeout(1u32)?
+                std.tasks.sleep(std.time.millis(20))?
+
+                // Hold Group 0's mutex while Group 1's independent ticker steps, proposes & commits!
+                let g1_committed: bool = rh.with_group_locked(0u32) { _g0 =>
+                    let cmd = zdb_core.consensus.raft.RaftCommand.RegisterBoundary(zdb_core.consensus.raft.RegisterBoundaryCmd {
+                        pattern: r#"/orgs/$org/notes/$id"#,
+                        partition_source: "org",
+                        partition_is_literal: false,
+                    })
+                    let res: Result<zdb_core.partition.partition_engine.MutateOutcome, RaftNetError> = try {
+                        .Ok(rh.propose_command(1u32, move cmd, 2000u64)?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    res is .Ok(_)
+                } ?? false
+                assert g1_committed
+            }
+        }
+    }
+}
+
+test "raft_net WaitFlag wakeup, ReadIndex linearizability, and idle skips engine_mutex" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = "/tmp/zdb_blood_raftnet_t2"
+        let _ = try { std.sys.Fs.remove_tree(dir)? }
+        let _ = try { std.sys.Fs.make_dir_all(dir)? }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(dir)
+        defer posix.close()
+
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            let pe = open_test_pe_inner()?
+            defer pe.close()
+
+            let em = std.sync.Shared.new_mutex(0u8)
+            defer std.sync.Shared.release_mutex(move em)
+            let nodes: Vec<u32> = [1u32]
+            let cfg = RaftEngineConfig {
+                node_id: 1u32,
+                all_nodes: move nodes,
+                num_groups: 1u32,
+                sync_writes: false,
+                tick_interval_ms: 25u64,
+            }
+            let eng = CoreRaftEngine.init(cfg, pe, .None, .Some(std.sync.Shared.share(em)))?
+            let rh = eng.handle()
+            defer rh.close()
+
+            // Follower before election is idle -> skips engine_mutex on ticks.
+            let before = rh.engine_lock_acquisitions_count()
+            assert !rh.has_pending_work(0u32)
+
+            let run_ch = std.sync.Channel.new<CoreRaftEngine>(1u64)
+            defer std.sync.Channel.close_drain(move run_ch) { move rem => rem.close() }
+
+            match move run_ch.send(move eng) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => { item.close(); fail RaftNetError.Stopped }
+            }
+            scope {
+                let t_eng = fork {
+                    if try { run_ch.recv()? } is .Ok(e) {
+                        e.run()
+                    }
+                }
+                defer {
+                    rh.request_stop()
+                    std.tasks.Task.join_ok(move t_eng)
+                }
+
+                std.tasks.sleep(std.time.millis(60))?
+                let after_idle = rh.engine_lock_acquisitions_count()
+                assert after_idle == before
+
+                // Trigger election and assert ReadIndex transitions cleanly via WaitFlag wakeup.
+                rh.trigger_election_timeout(0u32)?
+                std.tasks.sleep(std.time.millis(30))?
+                let rres = rh.await_linearizable_read(0u32, 2000u64)
+                assert rres is .Ready { .. }
+            }
+        }
+    }
+}
+
+test "raft_net idle follower with 15000 applied entries has_pending_work false and throttles SchemaVersionLagging logs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = "/tmp/zdb_blood_raftnet_t3"
+        let _ = try { std.sys.Fs.remove_tree(dir)? }
+        let _ = try { std.sys.Fs.make_dir_all(dir)? }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(dir)
+        defer posix.close()
+
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            let pe = open_test_pe_inner()?
+            defer pe.close()
+
+            let nodes: Vec<u32> = [1u32, 2u32, 3u32]
+            let cfg = RaftEngineConfig {
+                node_id: 1u32,
+                all_nodes: move nodes,
+                num_groups: 1u32,
+                sync_writes: false,
+                tick_interval_ms: 50u64,
+            }
+            let eng = CoreRaftEngine.init(cfg, pe, .None)?
+            defer eng.close()
+
+            let check_ok = eng.with_group_locked(0u32) { mut st =>
+                let orig_snap = st.raft.log.hard_state.snapshot_index
+                let orig_commit = st.raft.commit_index
+                let orig_applied = st.raft.applied_index
+
+                st.raft.log.hard_state.snapshot_index = 5000u64
+                st.raft.commit_index = 15000u64
+                st.raft.applied_index = 15000u64
+                if st.has_pending_work_locked() { return false }
+
+                // Exact boundary (5000 + 10000 + 256 = 15256) is still idle.
+                st.raft.commit_index = 15256u64
+                st.raft.applied_index = 15256u64
+                if st.has_pending_work_locked() { return false }
+
+                // Crossing threshold (15257 > 15256) triggers profitable compaction work.
+                st.raft.commit_index = 15257u64
+                st.raft.applied_index = 15257u64
+                if !st.has_pending_work_locked() { return false }
+
+                st.raft.log.hard_state.snapshot_index = orig_snap
+                st.raft.commit_index = orig_commit
+                st.raft.applied_index = orig_applied
+
+                let t0: i64 = 10_000_000_000i64
+                assert st.record_schema_lag_log_check(t0)
+                assert !st.record_schema_lag_log_check(t0 + 1_000_000_000i64)
+                assert !st.record_schema_lag_log_check(t0 + 4_999_999_999i64)
+                assert st.suppressed_schema_lag_logs == 2u64
+                assert st.record_schema_lag_log_check(t0 + schema_lag_log_throttle_ns)
+                assert st.suppressed_schema_lag_logs == 0u64
+                true
+            } ?? false
+            assert check_ok
+        }
+    }
+}

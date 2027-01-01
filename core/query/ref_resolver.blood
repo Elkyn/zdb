@@ -1,0 +1,587 @@
+namespace zdb_core.query.ref_resolver
+
+pub const max_included_targets: u64 = 256u64
+pub const max_included_bytes: u64 = 4u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum RefError {
+    QueryTooExpensive,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RefStatus {
+    Ok,
+    NotFound,
+    CycleSkipped,
+    BudgetExceeded,
+}
+
+pub fn RefStatus.to_wire(s: RefStatus) -> zdb_core.codec.wire_payloads.RefStatus {
+    match s {
+        .Ok => .Ok,
+        .NotFound | .CycleSkipped | .BudgetExceeded => .NotFound,
+    }
+}
+
+pub struct RefResult {
+    pub path: zdb_core.model.path.Path,
+    pub status: RefStatus,
+    pub record: Option<zdb_core.model.record.RecordEnvelope> = .None,
+}
+
+pub fn RefResult.duplicate(r: RefResult) -> RefResult {
+    let rec_copy: Option<zdb_core.model.record.RecordEnvelope> = match r.record {
+        .Some(env) => Option.Some(env.clone()),
+        .None => Option.None,
+    }
+    RefResult {
+        path: r.path.clone(),
+        status: r.status,
+        record: move rec_copy,
+    }
+}
+
+pub fn estimate_value_bytes(val: zdb_core.model.value.Value) -> u64 {
+    match val {
+        .Absent | .Null => 0u64,
+        .Boolean(_) => 1u64,
+        .Int64(_) | .Float64(_) | .Timestamp(_) => 8u64,
+        .String(s) => s.len(),
+        .Bytes(b) => b.len(),
+        .Reference(p) => p.bytes.len(),
+        .Array(items) => {
+            let total: u64 = 0u64
+            for item in items {
+                total = total + estimate_value_bytes(item)
+            }
+            total
+        }
+        .Object(fields) => {
+            let total: u64 = 0u64
+            for f in fields {
+                total = total + f.key.len() + estimate_value_bytes(f.value)
+            }
+            total
+        }
+    }
+}
+
+pub fn estimate_record_bytes(rec: zdb_core.model.record.RecordEnvelope) -> u64 {
+    rec.path.bytes.len() + estimate_value_bytes(rec.payload) + 64u64
+}
+
+pub fn make_resolved_key(partition_id: str, boundary_path: zdb_core.model.path.Path) -> str {
+    let out: Vec<u8> = Vec.with_capacity(partition_id.len() + 1u64 + boundary_path.bytes.len())
+    out.push_bytes(partition_id)
+    out.push(0x00u8)
+    out.push_bytes(boundary_path.bytes)
+    std.text.from_utf8(out) ?? ""
+}
+
+@derive(Copy)
+pub struct RefResolver {}
+
+priv fn get_many_impl(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    targets: [zdb_core.model.path.Path],
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    snapshot_seq: Option<u64>,
+    max_targets: u64,
+    max_bytes: u64,
+    fail_on_budget: bool,
+) -> Vec<RefResult> needs { zdb_core.io.storage_io.StorageIo } fails { RefError } {
+    let boundaries = pe.boundaries_snapshot()
+    let raw_seen: Map<str, bool> = Map.new()
+    let seen: Map<str, bool> = Map.new()
+    let results: Vec<RefResult> = Vec.with_capacity(targets.len())
+    let unique_inputs: u64 = 0u64
+    let used_bytes: u64 = 0u64
+
+    for target in targets {
+        // Count and deduplicate raw target paths BEFORE boundaries.resolve / subpath rejection
+        // so >max_targets distinct subpath aliases cannot bypass the target cap.
+        if raw_seen.get_view_str(target.bytes) is .Some(_) {
+            continue
+        }
+        raw_seen.insert(target.bytes.clone(), true)
+        if unique_inputs >= max_targets || used_bytes >= max_bytes {
+            if fail_on_budget {
+                fail RefError.QueryTooExpensive
+            }
+            results.push(RefResult {
+                path: target.clone(),
+                status: .BudgetExceeded,
+                record: .None,
+            })
+            continue
+        }
+        unique_inputs = unique_inputs + 1u64
+
+        let res_opt: Option<zdb_core.model.path.ResolvedBoundary> = try {
+            Option.Some(zdb_core.model.path.BoundaryRegistry.resolve(boundaries, target)?)
+        } catch {
+            zdb_core.model.path.BoundaryError.InvalidPattern |
+            zdb_core.model.path.BoundaryError.NoMatchingBoundary => Option.None
+        }
+        let resolved = match move res_opt {
+            .None => {
+                results.push(RefResult { path: target.clone(), status: .NotFound, record: .None })
+                continue
+            }
+            .Some(r) => r,
+        }
+        if resolved.subpath.len() > 0u64 {
+            results.push(RefResult { path: target.clone(), status: .NotFound, record: .None })
+            continue
+        }
+
+        let rkey = make_resolved_key(resolved.partition_id, resolved.boundary_path)
+        if seen.get_view_str(rkey) is .Some(_) {
+            continue
+        }
+        seen.insert(move rkey, true)
+
+        let env_opt: Option<zdb_core.model.record.RecordEnvelope> = try {
+            zdb_core.partition.partition_engine.PartitionEngine.get_envelope_in_partition(
+                pe,
+                resolved.partition_id,
+                resolved.boundary_path,
+                snapshot_seq,
+            )?
+        } catch {
+            zdb_core.partition.partition_engine.PartitionError.NotFound |
+            zdb_core.partition.partition_engine.PartitionError.InvalidPath |
+            zdb_core.partition.partition_engine.PartitionError.InvalidArgument |
+            zdb_core.partition.partition_engine.PartitionError.PermissionDenied |
+            zdb_core.partition.partition_engine.PartitionError.CorruptData |
+            zdb_core.partition.partition_engine.PartitionError.StorageFailure |
+            zdb_core.partition.partition_engine.PartitionError.RecordDeleted |
+            zdb_core.partition.partition_engine.PartitionError.GenerationMismatch |
+            zdb_core.partition.partition_engine.PartitionError.CasConflict |
+            zdb_core.partition.partition_engine.PartitionError.TxConflict |
+            zdb_core.partition.partition_engine.PartitionError.CrossPartitionTxNotSupported |
+            zdb_core.partition.partition_engine.PartitionError.TypeMismatch |
+            zdb_core.partition.partition_engine.PartitionError.NumericOverflow |
+            zdb_core.partition.partition_engine.PartitionError.ReceiptExpired |
+            zdb_core.partition.partition_engine.PartitionError.BatchLimitExceeded |
+            zdb_core.partition.partition_engine.PartitionError.RecordTooLarge |
+            zdb_core.partition.partition_engine.PartitionError.SchemaValidationFailed |
+            zdb_core.partition.partition_engine.PartitionError.ArrayIndexLimitExceeded |
+            zdb_core.partition.partition_engine.PartitionError.JournalRetentionExpired |
+            zdb_core.partition.partition_engine.PartitionError.IdempotencyConflict => Option.None
+        }
+
+        match move env_opt {
+            .None => {
+                results.push(RefResult {
+                    path: resolved.boundary_path.clone(),
+                    status: .NotFound,
+                    record: .None,
+                })
+            }
+            .Some(env) => {
+                if env.deleted {
+                    results.push(RefResult {
+                        path: resolved.boundary_path.clone(),
+                        status: .NotFound,
+                        record: .None,
+                    })
+                    continue
+                }
+                let allowed = match auth_opt {
+                    .None => true,
+                    .Some(ctx) => pe.rls_can_get(resolved.boundary_path, ctx, .Some(env.payload.clone())),
+                }
+                if !allowed {
+                    results.push(RefResult {
+                        path: resolved.boundary_path.clone(),
+                        status: .NotFound,
+                        record: .None,
+                    })
+                    continue
+                }
+                let rec_bytes = estimate_record_bytes(env)
+                if used_bytes + rec_bytes > max_bytes {
+                    if fail_on_budget {
+                        fail RefError.QueryTooExpensive
+                    }
+                    results.push(RefResult {
+                        path: resolved.boundary_path.clone(),
+                        status: .BudgetExceeded,
+                        record: .None,
+                    })
+                    continue
+                }
+                used_bytes = used_bytes + rec_bytes
+                results.push(RefResult {
+                    path: env.path.clone(),
+                    status: .Ok,
+                    record: .Some(move env),
+                })
+            }
+        }
+    }
+
+    results
+}
+
+pub fn RefResolver.get_many_checked(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    targets: [zdb_core.model.path.Path],
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    snapshot_seq: Option<u64>,
+    max_targets: u64,
+    max_bytes: u64,
+) -> Vec<RefResult> needs { zdb_core.io.storage_io.StorageIo } fails { RefError } {
+    get_many_impl(pe, targets, auth_opt, snapshot_seq, max_targets, max_bytes, true)?
+}
+
+pub fn RefResolver.get_many(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    targets: [zdb_core.model.path.Path],
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    snapshot_seq: Option<u64>,
+    max_targets: u64,
+    max_bytes: u64,
+) -> Vec<RefResult> needs { zdb_core.io.storage_io.StorageIo } {
+    try {
+        get_many_impl(pe, targets, auth_opt, snapshot_seq, max_targets, max_bytes, false)?
+    } catch {
+        RefError.QueryTooExpensive => Vec.new()
+    }
+}
+
+priv fn check_cycle_target(
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    p: zdb_core.model.path.Path,
+    base_keys: Map<str, bool>,
+    mut seen_cycle: Map<str, bool>,
+    mut results: Vec<RefResult>,
+) -> bool {
+    let ref_res_opt: Option<zdb_core.model.path.ResolvedBoundary> = try {
+        Option.Some(zdb_core.model.path.BoundaryRegistry.resolve(boundaries, p)?)
+    } catch {
+        zdb_core.model.path.BoundaryError.InvalidPattern |
+        zdb_core.model.path.BoundaryError.NoMatchingBoundary => Option.None
+    }
+    match ref_res_opt {
+        .Some(r) => {
+            if r.subpath.len() == 0u64 {
+                let rk = make_resolved_key(r.partition_id, r.boundary_path)
+                if base_keys.get_view_str(rk) is .Some(_) {
+                    if !(seen_cycle.get_view_str(rk) is .Some(_)) {
+                        seen_cycle.insert(move rk, true)
+                        results.push(RefResult {
+                            path: r.boundary_path.clone(),
+                            status: .CycleSkipped,
+                            record: .None,
+                        })
+                    }
+                    return true
+                }
+            }
+            false
+        }
+        .None => false,
+    }
+}
+
+priv fn resolve_included_refs_impl(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    base_records: [zdb_core.model.record.RecordEnvelope],
+    include_refs: [str],
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    snapshot_seq: Option<u64>,
+    max_targets: u64,
+    max_bytes: u64,
+    fail_on_budget: bool,
+) -> Vec<RefResult> needs { zdb_core.io.storage_io.StorageIo } fails { RefError } {
+    if include_refs.len() == 0u64 || base_records.len() == 0u64 {
+        return Vec.new()
+    }
+    let boundaries = pe.boundaries_snapshot()
+    let base_keys: Map<str, bool> = Map.new()
+    for rec in base_records {
+        let base_res_opt: Option<zdb_core.model.path.ResolvedBoundary> = try {
+            Option.Some(zdb_core.model.path.BoundaryRegistry.resolve(boundaries, rec.path)?)
+        } catch {
+            zdb_core.model.path.BoundaryError.InvalidPattern |
+            zdb_core.model.path.BoundaryError.NoMatchingBoundary => Option.None
+        }
+        if base_res_opt is .Some(r) {
+            let k = make_resolved_key(r.partition_id, r.boundary_path)
+            if !(base_keys.get_view_str(k) is .Some(_)) {
+                base_keys.insert(move k, true)
+            }
+        }
+    }
+
+    let targets: Vec<zdb_core.model.path.Path> = Vec.new()
+    let results: Vec<RefResult> = Vec.new()
+    let seen_cycle: Map<str, bool> = Map.new()
+
+    for rec in base_records {
+        for field_name in include_refs {
+            let fv = zdb_core.model.schema.get_field_by_path(rec.payload, field_name)
+            match fv {
+                .Reference(p) => {
+                    if !check_cycle_target(boundaries, p, base_keys, mut seen_cycle, mut results) {
+                        targets.push(p.clone())
+                    }
+                }
+                .Array(items) => {
+                    for item in items {
+                        if item is .Reference(p) {
+                            if !check_cycle_target(boundaries, p, base_keys, mut seen_cycle, mut results) {
+                                targets.push(p.clone())
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let resolved_list = get_many_impl(
+        pe,
+        targets.view_of(),
+        auth_opt,
+        snapshot_seq,
+        max_targets,
+        max_bytes,
+        fail_on_budget,
+    )?
+    std.Vec.drain_with(move resolved_list) { move item =>
+        results.push(move item)
+    }
+    results
+}
+
+pub fn RefResolver.resolve_included_refs_checked(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    base_records: [zdb_core.model.record.RecordEnvelope],
+    include_refs: [str],
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    snapshot_seq: Option<u64>,
+    max_targets: u64,
+    max_bytes: u64,
+) -> Vec<RefResult> needs { zdb_core.io.storage_io.StorageIo } fails { RefError } {
+    resolve_included_refs_impl(pe, base_records, include_refs, auth_opt, snapshot_seq, max_targets, max_bytes, true)?
+}
+
+pub fn RefResolver.resolve_included_refs(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    base_records: [zdb_core.model.record.RecordEnvelope],
+    include_refs: [str],
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    snapshot_seq: Option<u64>,
+    max_targets: u64,
+    max_bytes: u64,
+) -> Vec<RefResult> needs { zdb_core.io.storage_io.StorageIo } {
+    try {
+        resolve_included_refs_impl(pe, base_records, include_refs, auth_opt, snapshot_seq, max_targets, max_bytes, false)?
+    } catch {
+        RefError.QueryTooExpensive => Vec.new()
+    }
+}
+
+test "ref_resolver_masks_rls_denial_as_not_found" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(901u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("ref_rls", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let boundaries = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/secrets/$id"#,
+            can_get: .Some("auth != null && record.owner == auth.uid"),
+        })?
+        let mem_none: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_none: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm,
+            move boundaries,
+            zdb_core.model.schema.SchemaRegistry.new(),
+            move rls,
+            mem_none,
+            trk_none,
+            zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_none { .Some(m) => m.close(), .None => {} }
+        match move trk_none { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let sp_alice = zdb_core.model.path.Path.parse("/secrets/s1")?
+        let sp_bob = zdb_core.model.path.Path.parse("/secrets/s2")?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set, path: sp_alice.clone(),
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+            ])?,
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m2", op: .Set, path: sp_bob.clone(),
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "owner", value: .String("bob") },
+            ])?,
+        }, .None)?
+
+        let tp = zdb_core.model.path.Path.parse("/posts/p1")?
+        let post_env = zdb_core.model.record.RecordEnvelope {
+            partition_id: "posts",
+            path: tp.clone(),
+            revision: 1u64,
+            generation: 1u64,
+            deleted: false,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "refs", value: .Array([.Reference(sp_alice.clone()), .Reference(sp_bob.clone())]) },
+            ])?,
+        }
+
+        let auth_alice = zdb_core.security.jwt.AuthContext {
+            uid: "alice",
+            claims: zdb_core.model.value.Value.Object(Vec.new()),
+            authenticated: true,
+        }
+        let refs = RefResolver.resolve_included_refs(
+            pe,
+            [move post_env],
+            ["refs"],
+            .Some(auth_alice),
+            .None,
+            max_included_targets,
+            max_included_bytes,
+        )
+        assert refs.len() == 2u64
+        assert refs[0].status == .Ok
+        assert refs[1].status == .NotFound
+    }
+}
+
+test "ref_resolver_subpath_target_cap_and_byte_budget_fail_with_query_too_expensive" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(8081u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("ref_sec_test", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let boundaries = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_none: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_none: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm,
+            move boundaries,
+            zdb_core.model.schema.SchemaRegistry.new(),
+            move rls,
+            mem_none,
+            trk_none,
+            zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_none { .Some(m) => m.close(), .None => {} }
+        match move trk_none { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let blob_bytes: Vec<u8> = Vec.with_capacity(220u64 * 1024u64)
+        let bi: u64 = 0u64
+        while bi < 220u64 * 1024u64 {
+            blob_bytes.push(88u8)
+            bi = bi + 1u64
+        }
+        let big_blob = std.text.from_utf8(blob_bytes) ?? ""
+        let big_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "blob", value: .String(big_blob) },
+        ])?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "seed-ax", op: .Set,
+            path: zdb_core.model.path.Path.parse("/a/x")?,
+            payload: big_doc.clone(),
+        }, .None)?
+
+        // 1. Subpath aliases rejected as NotFound while exact /a/x succeeds
+        let sub_res = RefResolver.get_many_checked(
+            pe,
+            [
+                zdb_core.model.path.Path.parse("/a/x/0000")?,
+                zdb_core.model.path.Path.parse("/a/x/0001")?,
+                zdb_core.model.path.Path.parse("/a/x")?,
+            ],
+            .None,
+            .None,
+            max_included_targets,
+            max_included_bytes,
+        )?
+        assert sub_res.len() == 3u64
+        assert sub_res[0].status == .NotFound
+        assert sub_res[0].record is .None
+        assert sub_res[1].status == .NotFound
+        assert sub_res[1].record is .None
+        assert sub_res[2].status == .Ok
+        assert sub_res[2].record is .Some(_)
+
+        // 2. Exceeding 256 targets via distinct subpath aliases fails QueryTooExpensive in both entrypoints
+        let many_paths: Vec<zdb_core.model.path.Path> = Vec.with_capacity(max_included_targets + 1u64)
+        let ref_vals: Vec<zdb_core.model.value.Value> = Vec.with_capacity(max_included_targets + 1u64)
+        let pi: u64 = 0u64
+        while pi <= max_included_targets {
+            let p = zdb_core.model.path.Path.parse("/a/x/sub${pi}")?
+            many_paths.push(p.clone())
+            ref_vals.push(.Reference(p))
+            pi = pi + 1u64
+        }
+        let r_many: Result<Vec<RefResult>, RefError> = try {
+            .Ok(RefResolver.get_many_checked(pe, many_paths.view_of(), .None, .None, max_included_targets, max_included_bytes)?)
+        } catch {
+            e => .Err(e)
+        }
+        assert r_many is .Err(.QueryTooExpensive)
+
+        let src_env = zdb_core.model.record.RecordEnvelope {
+            partition_id: "a",
+            path: zdb_core.model.path.Path.parse("/a/src")?,
+            revision: 1u64,
+            generation: 1u64,
+            deleted: false,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "links", value: .Array(move ref_vals) },
+            ])?,
+        }
+        let r_inc: Result<Vec<RefResult>, RefError> = try {
+            .Ok(RefResolver.resolve_included_refs_checked(pe, [move src_env], ["links"], .None, .None, max_included_targets, max_included_bytes)?)
+        } catch {
+            e => .Err(e)
+        }
+        assert r_inc is .Err(.QueryTooExpensive)
+
+        // 3. Exceeding 4 MiB byte budget across 20 distinct 220 KiB docs fails QueryTooExpensive
+        let big_paths: Vec<zdb_core.model.path.Path> = Vec.with_capacity(20u64)
+        let ti: u64 = 0u64
+        while ti < 20u64 {
+            let tp = zdb_core.model.path.Path.parse("/b/doc${ti}")?
+            big_paths.push(tp.clone())
+            let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "seed-b-${ti}", op: .Set,
+                path: tp,
+                payload: big_doc.clone(),
+            }, .None)?
+            ti = ti + 1u64
+        }
+        let r_bytes: Result<Vec<RefResult>, RefError> = try {
+            .Ok(RefResolver.get_many_checked(pe, big_paths.view_of(), .None, .None, max_included_targets, max_included_bytes)?)
+        } catch {
+            e => .Err(e)
+        }
+        assert r_bytes is .Err(.QueryTooExpensive)
+    }
+}

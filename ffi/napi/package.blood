@@ -1,0 +1,10 @@
+Package {
+    name: "zdb_napi"
+    caps: [.Fs, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "zdb_core", caps: [] }
+        Dep { name: "zdb_core_posix", caps: [.Fs, .Clock], allow_ffi: true }
+        Dep { name: "zdb_cabi", caps: [.Fs, .Clock, .Random, .Scheduler], allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["zdb_napi_*", "napi_*"] }
+}

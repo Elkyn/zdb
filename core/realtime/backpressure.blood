@@ -1,0 +1,1327 @@
+namespace zdb_core.realtime.backpressure
+
+pub const default_max_pending_bytes: u64 = 1024 * 1024
+pub const default_max_tenant_pending_bytes: u64 = 16 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+pub struct BackpressureConfig {
+    max_pending_bytes: u64 = default_max_pending_bytes, // 1 MiB per connection
+    max_tenant_pending_bytes: u64 = default_max_tenant_pending_bytes, // 16 MiB per tenant
+    max_subscriptions_per_conn: u64 = 256,
+    max_subscriptions_per_tenant: u64 = 4096,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackpressureError {
+    ConnectionNotFound,
+    QuotaExceeded,
+}
+
+@derive(Show)
+pub enum OutboundPayload {
+    ChangeEvent(zdb_core.model.mutation.ChangeEvent),
+    ViewDelta(zdb_core.realtime.view_maintainer.ViewDelta),
+    Invalidate(zdb_core.realtime.view_maintainer.InvalidateSignal),
+}
+
+@derive(Show)
+pub struct OutboundItem {
+    sub_id: u64,
+    byte_size: u64,
+    payload: OutboundPayload,
+}
+
+@derive(Copy, Eq, Show)
+pub enum EnqueueStatus {
+    Enqueued,
+    DroppedForceResync,
+    ConnectionNotFound,
+}
+
+@derive(Show)
+pub struct DrainResult {
+    items: Vec<OutboundItem>,
+    force_resync: Option<zdb_core.realtime.types.ResyncSignal>,
+}
+
+priv struct SharedSlot {
+    refcount: u64 = 0,
+    payload: Option<OutboundPayload> = .None,
+}
+
+priv struct QueuedEntry {
+    sub_id: u64,
+    byte_size: u64,
+    payload: Option<OutboundPayload>,
+    shared_id: Option<u64>,
+}
+
+@derive(Copy)
+priv struct TenantState {
+    conn_count: u64 = 0,
+    sub_count: u64 = 0,
+    pending_bytes: u64 = 0,
+}
+
+priv fn default_backpressure_resync() -> zdb_core.realtime.types.ResyncSignal {
+    zdb_core.realtime.types.ResyncSignal {
+        code: .ForceResync,
+        reason: .Backpressure,
+        message: "outbound queue exceeded max_pending_bytes; resync required",
+    }
+}
+
+priv struct ConnQueue {
+    conn_id: u64,
+    tenant_id: str,
+    sub_ids: Vec<u64>,
+    queue: Vec<QueuedEntry>,
+    pending_bytes: u64 = 0,
+    force_resync_pending: bool = false,
+    force_resync_signal: Option<zdb_core.realtime.types.ResyncSignal> = .None,
+    resync_subs: Map<u64, zdb_core.realtime.types.ResyncSignal>,
+}
+
+priv fn ConnQueue.new(conn_id: u64, tenant_id: str) -> ConnQueue {
+    ConnQueue {
+        conn_id: conn_id,
+        tenant_id: tenant_id.clone(),
+        sub_ids: Vec.new(),
+        queue: Vec.new(),
+        pending_bytes: 0,
+        force_resync_pending: false,
+        force_resync_signal: .None,
+        resync_subs: Map.new(),
+    }
+}
+
+/// Bounded per-connection and per-tenant outbound queue manager.
+/// - Enforces `max_subscriptions_per_conn`, `max_subscriptions_per_tenant`,
+///   `max_pending_bytes`, and `max_tenant_pending_bytes`.
+/// - Exceeding byte bounds drops queued deltas cleanly, emits `FORCE_RESYNC`,
+///   and guarantees bounded memory (`pending_socket_bytes`).
+pub struct BackpressureManager {
+    config: BackpressureConfig,
+    priv connections: Map<u64, ConnQueue>,
+    priv tenants: Map<str, TenantState>,
+    priv sub_to_conn: Map<u64, u64>,
+    priv shared_pool: Vec<SharedSlot>,
+    priv shared_free: Vec<u64>,
+    total_pending_socket_bytes: u64 = 0,
+    resync_triggered_count: u64 = 0,
+    dropped_events_count: u64 = 0,
+}
+
+pub fn BackpressureManager.new(config: BackpressureConfig) -> BackpressureManager {
+    BackpressureManager {
+        config: config,
+        connections: Map.new(),
+        tenants: Map.new(),
+        sub_to_conn: Map.new(),
+        shared_pool: Vec.new(),
+        shared_free: Vec.new(),
+        total_pending_socket_bytes: 0,
+        resync_triggered_count: 0,
+        dropped_events_count: 0,
+    }
+}
+
+pub fn BackpressureManager.pending_socket_bytes(bp: BackpressureManager) -> u64 {
+    bp.total_pending_socket_bytes
+}
+
+pub fn BackpressureManager.connection_pending_bytes(bp: BackpressureManager, conn_id: u64) -> u64 {
+    match bp.connections.get_view(conn_id) {
+        .Some(cq) => cq.pending_bytes,
+        .None => 0,
+    }
+}
+
+pub fn BackpressureManager.tenant_pending_bytes(bp: BackpressureManager, tenant_id: str) -> u64 {
+    match bp.tenants.get_view_str(tenant_id) {
+        .Some(t) => t.pending_bytes,
+        .None => 0,
+    }
+}
+
+pub fn BackpressureManager.tenant_count(bp: BackpressureManager) -> u64 {
+    bp.tenants.len()
+}
+
+pub fn BackpressureManager.tenant_sub_count(bp: BackpressureManager, tenant_id: str) -> Option<u64> {
+    match bp.tenants.get_view_str(tenant_id) {
+        .Some(t) => .Some(t.sub_count),
+        .None => .None,
+    }
+}
+
+pub fn BackpressureManager.tenant_conn_count(bp: BackpressureManager, tenant_id: str) -> Option<u64> {
+    match bp.tenants.get_view_str(tenant_id) {
+        .Some(t) => .Some(t.conn_count),
+        .None => .None,
+    }
+}
+
+pub fn BackpressureManager.connection_exists(bp: BackpressureManager, conn_id: u64) -> bool {
+    bp.connections.contains(conn_id)
+}
+
+pub fn BackpressureManager.connection_tenant_id(bp: BackpressureManager, conn_id: u64) -> Option<str> {
+    match bp.connections.get_view(conn_id) {
+        .Some(cq) => .Some(cq.tenant_id.clone()),
+        .None => .None,
+    }
+}
+
+pub fn BackpressureManager.connection_sub_ids(bp: BackpressureManager, conn_id: u64) -> Vec<u64> {
+    match bp.connections.get_view(conn_id) {
+        .Some(cq) => cq.sub_ids.clone(),
+        .None => Vec.new(),
+    }
+}
+
+pub fn BackpressureManager.connection_resync_sub_ids(bp: BackpressureManager, conn_id: u64) -> Vec<u64> {
+    match bp.connections.get_view(conn_id) {
+        .Some(cq) => {
+            let out: Vec<u64> = Vec.with_capacity(cq.resync_subs.len())
+            for sid in cq.resync_subs.keys_view() {
+                out.push(sid)
+            }
+            out
+        }
+        .None => Vec.new(),
+    }
+}
+
+pub fn BackpressureManager.has_queued_non_exit_view_delta(
+    bp: BackpressureManager,
+    conn_id: u64,
+    sub_id: u64,
+    path_bytes: str,
+) -> bool {
+    let cq = match bp.connections.get_view(conn_id) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    for entry in cq.queue {
+        if entry.sub_id != sub_id {
+            continue
+        }
+        if entry.payload is .Some(p) {
+            if p is .ViewDelta(vd) {
+                if vd.kind != .Exit && vd.record_path.bytes == path_bytes {
+                    return true
+                }
+            }
+        } else if entry.shared_id is .Some(sid) {
+            if sid < bp.shared_pool.len() {
+                if bp.shared_pool[sid].payload is .Some(sp) {
+                    if sp is .ViewDelta(vd) {
+                        if vd.kind != .Exit && vd.record_path.bytes == path_bytes {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn BackpressureManager.is_force_resync_pending(bp: BackpressureManager, conn_id: u64) -> bool {
+    match bp.connections.get_view(conn_id) {
+        .Some(cq) => cq.force_resync_pending || !cq.resync_subs.is_empty(),
+        .None => false,
+    }
+}
+
+pub fn BackpressureManager.is_sub_force_resync_pending(bp: BackpressureManager, sub_id: u64) -> bool {
+    let conn_id = match bp.sub_to_conn.get_view(sub_id) {
+        .Some(cid) => cid,
+        .None => return false,
+    }
+    match bp.connections.get_view(conn_id) {
+        .Some(cq) => cq.resync_subs.contains(sub_id) || (cq.force_resync_pending && cq.resync_subs.is_empty()),
+        .None => false,
+    }
+}
+
+/// Consumes and returns any pending `ResyncSignal` for `sub_id` without clearing
+/// sibling subscriptions' pending resync state on the same connection.
+pub fn BackpressureManager.take_sub_force_resync(
+    mut bp: BackpressureManager,
+    sub_id: u64,
+) -> Option<zdb_core.realtime.types.ResyncSignal> {
+    let conn_id = match bp.sub_to_conn.get_view(sub_id) {
+        .Some(cid) => cid,
+        .None => return .None,
+    }
+    let idx = match bp.connections.index_of_opt(conn_id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let out: Option<zdb_core.realtime.types.ResyncSignal> = .None
+    bp.connections.with_value_mut(idx) { mut cq =>
+        if cq.resync_subs.remove(sub_id) is .Some(sig) {
+            if cq.resync_subs.is_empty() {
+                cq.force_resync_pending = false
+                cq.force_resync_signal = .None
+            }
+            out = .Some(move sig)
+        } else if cq.force_resync_pending && cq.resync_subs.is_empty() {
+            let sig = cq.force_resync_signal.clone() ?? default_backpressure_resync()
+            cq.force_resync_pending = false
+            cq.force_resync_signal = .None
+            out = .Some(move sig)
+        }
+    }
+    out
+}
+
+pub fn BackpressureManager.clear_sub_force_resync(mut bp: BackpressureManager, sub_id: u64) {
+    let _ = bp.take_sub_force_resync(sub_id)
+}
+
+pub fn BackpressureManager.clear_force_resync(mut bp: BackpressureManager, conn_id: u64) {
+    if bp.connections.index_of_opt(conn_id) is .Some(idx) {
+        bp.connections.with_value_mut(idx) { mut cq =>
+            cq.force_resync_pending = false
+            cq.force_resync_signal = .None
+            cq.resync_subs.clear()
+        }
+    }
+}
+
+/// Drains and returns per-subscription pending `ResyncSignal` pairs for `conn_id`
+/// in O(subs on conn_id) without discarding queued items unless overflowed.
+pub fn BackpressureManager.drain_connection_resync_subs(
+    mut bp: BackpressureManager,
+    conn_id: u64,
+) -> Vec<(u64, zdb_core.realtime.types.ResyncSignal)> {
+    let idx = match bp.connections.index_of_opt(conn_id) {
+        .Some(i) => i,
+        .None => return Vec.new(),
+    }
+    let out: Vec<(u64, zdb_core.realtime.types.ResyncSignal)> = Vec.new()
+    bp.connections.with_value_mut(idx) { mut cq =>
+        if cq.force_resync_pending || !cq.resync_subs.is_empty() {
+            let def_sig = cq.force_resync_signal.clone() ?? default_backpressure_resync()
+            let was_conn_wide = cq.force_resync_pending && cq.resync_subs.is_empty()
+            for sid in cq.sub_ids {
+                if cq.resync_subs.get_cloned(sid) is .Some(sig) {
+                    out.push((sid, move sig))
+                } else if was_conn_wide {
+                    out.push((sid, def_sig.clone()))
+                }
+            }
+            cq.resync_subs.clear()
+            cq.force_resync_pending = false
+            cq.force_resync_signal = .None
+        }
+    }
+    out
+}
+
+/// Purges all queued outbound items for `conn_id` and marks the entire
+/// connection for mandatory `FORCE_RESYNC` with `reason`.
+pub fn BackpressureManager.force_resync_connection(
+    mut bp: BackpressureManager,
+    conn_id: u64,
+    reason: zdb_core.codec.wire_codec.SubscribeResyncReason,
+) {
+    let idx = match bp.connections.index_of_opt(conn_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let freed_bytes: u64 = 0
+    let dropped: u64 = 0
+    let shared_ids_to_release: Vec<u64> = Vec.new()
+    let tenant_id = ""
+    let def_msg = default_backpressure_resync().message
+
+    bp.connections.with_value_mut(idx) { mut cq =>
+        tenant_id = cq.tenant_id.clone()
+        let old_q = std.mem.take(mut cq.queue)
+        dropped = old_q.len()
+        for entry in move old_q {
+            freed_bytes = freed_bytes + entry.byte_size
+            if entry.shared_id is .Some(sid) {
+                shared_ids_to_release.push(sid)
+            }
+        }
+        cq.pending_bytes = std.u64.saturating_sub(cq.pending_bytes, freed_bytes)
+        cq.resync_subs.clear()
+        cq.force_resync_pending = true
+        cq.force_resync_signal = .Some(zdb_core.realtime.types.ResyncSignal {
+            code: .ForceResync,
+            reason: reason,
+            message: match reason {
+                .Backpressure => def_msg.clone(),
+                _ => "connection forced to resync",
+            },
+        })
+    }
+
+    for sid in shared_ids_to_release {
+        bp.release_shared_payload(sid)
+    }
+    bp.dropped_events_count = bp.dropped_events_count + dropped
+    bp.release_tenant_and_total_bytes(tenant_id, freed_bytes)
+    bp.resync_triggered_count = bp.resync_triggered_count + 1
+}
+
+/// Marks `sub_id` for mandatory `FORCE_RESYNC` with an explicit `ResyncSignal`,
+/// immediately purging all queued outbound items belonging to `sub_id`.
+pub fn BackpressureManager.mark_force_resync_for_sub(
+    mut bp: BackpressureManager,
+    sub_id: u64,
+    signal: zdb_core.realtime.types.ResyncSignal,
+) -> bool {
+    let conn_id = match bp.sub_to_conn.get_view(sub_id) {
+        .Some(cid) => cid,
+        .None => return false,
+    }
+    let idx = match bp.connections.index_of_opt(conn_id) {
+        .Some(i) => i,
+        .None => return false,
+    }
+
+    let freed_bytes: u64 = 0
+    let dropped: u64 = 0
+    let shared_ids_to_release: Vec<u64> = Vec.new()
+    let tenant_id = ""
+    let was_new_resync = false
+
+    bp.connections.with_value_mut(idx) { mut cq =>
+        tenant_id = cq.tenant_id.clone()
+        if !cq.queue.is_empty() {
+            let old_q = std.mem.take(mut cq.queue)
+            let kept: Vec<QueuedEntry> = Vec.with_capacity(old_q.len())
+            for entry in move old_q {
+                if entry.sub_id == sub_id {
+                    freed_bytes = freed_bytes + entry.byte_size
+                    dropped = dropped + 1
+                    if entry.shared_id is .Some(sid) {
+                        shared_ids_to_release.push(sid)
+                    }
+                } else {
+                    kept.push(move entry)
+                }
+            }
+            cq.queue = move kept
+            cq.pending_bytes = std.u64.saturating_sub(cq.pending_bytes, freed_bytes)
+        }
+        was_new_resync = !cq.resync_subs.contains(sub_id)
+        cq.resync_subs.insert(sub_id, signal.clone())
+    }
+
+    for sid in shared_ids_to_release {
+        bp.release_shared_payload(sid)
+    }
+    bp.dropped_events_count = bp.dropped_events_count + dropped
+    bp.release_tenant_and_total_bytes(tenant_id, freed_bytes)
+    if was_new_resync {
+        bp.resync_triggered_count = bp.resync_triggered_count + 1
+    }
+    true
+}
+
+pub fn BackpressureManager.drain_all_for_connection(
+    mut bp: BackpressureManager,
+    conn_id: u64,
+) -> DrainResult {
+    bp.drain_connection(conn_id)
+}
+
+pub fn BackpressureManager.register_connection(
+    mut bp: BackpressureManager,
+    conn_id: u64,
+    tenant_id: str,
+) {
+    if bp.connections.contains(conn_id) {
+        return
+    }
+    bp.ensure_tenant(tenant_id)
+    bp.connections.insert(conn_id, ConnQueue.new(conn_id, tenant_id))
+    if bp.tenants.index_of_str_opt(tenant_id) is .Some(ti) {
+        bp.tenants.with_value_mut(ti) { mut t =>
+            t.conn_count = t.conn_count + 1
+        }
+    }
+}
+
+/// Atomically moves `conn_id` from its current tenant quota bucket to `new_tenant_id`,
+/// enforcing `max_subscriptions_per_tenant` before mutating state and pruning the old
+/// tenant entry when it becomes empty.
+pub fn BackpressureManager.rebind_connection_tenant(
+    mut bp: BackpressureManager,
+    conn_id: u64,
+    new_tenant_id: str,
+) fails { BackpressureError } {
+    let idx = match bp.connections.index_of_opt(conn_id) {
+        .Some(i) => i,
+        .None => fail BackpressureError.ConnectionNotFound,
+    }
+    let old_tid = ""
+    let subs_moved: u64 = 0
+    let bytes_moved: u64 = 0
+    let same = false
+    if bp.connections.get_view(conn_id) is .Some(cq) {
+        if cq.tenant_id == new_tenant_id {
+            same = true
+        } else {
+            old_tid = cq.tenant_id.clone()
+            subs_moved = cq.sub_ids.len()
+            bytes_moved = cq.pending_bytes
+        }
+    }
+    if same {
+        return
+    }
+
+    if subs_moved > 0 && bp.config.max_subscriptions_per_tenant > 0 {
+        let existing_subs: u64 = match bp.tenants.get_view_str(new_tenant_id) {
+            .Some(nt) => nt.sub_count,
+            .None => 0,
+        }
+        if std.u64.saturating_add(existing_subs, subs_moved) > bp.config.max_subscriptions_per_tenant {
+            fail BackpressureError.QuotaExceeded
+        }
+    }
+
+    bp.ensure_tenant(new_tenant_id)
+
+    if bp.tenants.index_of_str_opt(old_tid) is .Some(oi) {
+        bp.tenants.with_value_mut(oi) { mut old_t =>
+            old_t.sub_count = std.u64.saturating_sub(old_t.sub_count, subs_moved)
+            old_t.pending_bytes = std.u64.saturating_sub(old_t.pending_bytes, bytes_moved)
+            old_t.conn_count = std.u64.saturating_sub(old_t.conn_count, 1)
+        }
+        bp.prune_tenant_if_empty(old_tid)
+    }
+
+    if bp.tenants.index_of_str_opt(new_tenant_id) is .Some(ni) {
+        bp.tenants.with_value_mut(ni) { mut new_t =>
+            new_t.sub_count = new_t.sub_count + subs_moved
+            new_t.pending_bytes = new_t.pending_bytes + bytes_moved
+            new_t.conn_count = new_t.conn_count + 1
+        }
+    }
+
+    bp.connections.with_value_mut(idx) { mut cq =>
+        cq.tenant_id = new_tenant_id.clone()
+    }
+}
+
+pub fn BackpressureManager.unregister_connection(mut bp: BackpressureManager, conn_id: u64) {
+    let cq = match bp.connections.remove(conn_id) {
+        .Some(c) => c,
+        .None => return,
+    }
+    if bp.tenants.index_of_str_opt(cq.tenant_id) is .Some(ti) {
+        bp.tenants.with_value_mut(ti) { mut t =>
+            t.sub_count = std.u64.saturating_sub(t.sub_count, cq.sub_ids.len())
+            t.pending_bytes = std.u64.saturating_sub(t.pending_bytes, cq.pending_bytes)
+            t.conn_count = std.u64.saturating_sub(t.conn_count, 1)
+        }
+        bp.prune_tenant_if_empty(cq.tenant_id)
+    }
+    bp.total_pending_socket_bytes = std.u64.saturating_sub(bp.total_pending_socket_bytes, cq.pending_bytes)
+
+    for sid in cq.sub_ids {
+        let _ = bp.sub_to_conn.remove(sid)
+    }
+    for entry in cq.queue {
+        if entry.shared_id is .Some(shid) {
+            bp.release_shared_payload(shid)
+        }
+    }
+}
+
+pub fn BackpressureManager.add_subscription(
+    mut bp: BackpressureManager,
+    conn_id: u64,
+    sub_id: u64,
+) fails { BackpressureError } {
+    let c_idx = match bp.connections.index_of_opt(conn_id) {
+        .Some(i) => i,
+        .None => fail BackpressureError.ConnectionNotFound,
+    }
+    let tenant_id = ""
+    let conn_subs_len: u64 = 0
+    if bp.connections.get_view(conn_id) is .Some(cq) {
+        tenant_id = cq.tenant_id.clone()
+        conn_subs_len = cq.sub_ids.len()
+    }
+    let t_idx = match bp.tenants.index_of_str_opt(tenant_id) {
+        .Some(i) => i,
+        .None => fail BackpressureError.ConnectionNotFound,
+    }
+    let tenant_subs_len: u64 = match bp.tenants.get_view_str(tenant_id) {
+        .Some(t) => t.sub_count,
+        .None => 0,
+    }
+
+    if bp.config.max_subscriptions_per_conn > 0 && conn_subs_len >= bp.config.max_subscriptions_per_conn {
+        fail BackpressureError.QuotaExceeded
+    }
+    if bp.config.max_subscriptions_per_tenant > 0 && tenant_subs_len >= bp.config.max_subscriptions_per_tenant {
+        fail BackpressureError.QuotaExceeded
+    }
+
+    bp.connections.with_value_mut(c_idx) { mut cq =>
+        cq.sub_ids.push(sub_id)
+    }
+    bp.sub_to_conn.insert(sub_id, conn_id)
+    bp.tenants.with_value_mut(t_idx) { mut t =>
+        t.sub_count = t.sub_count + 1
+    }
+}
+
+pub fn BackpressureManager.remove_subscription(mut bp: BackpressureManager, sub_id: u64) {
+    let conn_id = match bp.sub_to_conn.remove(sub_id) {
+        .Some(cid) => cid,
+        .None => return,
+    }
+    let idx = match bp.connections.index_of_opt(conn_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+
+    let removed_sub = false
+    let freed_bytes: u64 = 0
+    let shared_ids_to_release: Vec<u64> = Vec.new()
+    let tenant_id = ""
+
+    bp.connections.with_value_mut(idx) { mut cq =>
+        tenant_id = cq.tenant_id.clone()
+        let j: u64 = 0
+        while j < cq.sub_ids.len() {
+            if cq.sub_ids[j] == sub_id {
+                let _ = cq.sub_ids.swap_remove(j) catch { std.NotFound => break }
+                removed_sub = true
+                break
+            }
+            j = j + 1
+        }
+        let _ = cq.resync_subs.remove(sub_id)
+        if cq.resync_subs.is_empty() && cq.force_resync_pending {
+            cq.force_resync_pending = false
+            cq.force_resync_signal = .None
+        }
+
+        if !cq.queue.is_empty() {
+            let old_q = std.mem.take(mut cq.queue)
+            let kept: Vec<QueuedEntry> = Vec.with_capacity(old_q.len())
+            for entry in move old_q {
+                if entry.sub_id == sub_id {
+                    freed_bytes = freed_bytes + entry.byte_size
+                    if entry.shared_id is .Some(shid) {
+                        shared_ids_to_release.push(shid)
+                    }
+                } else {
+                    kept.push(move entry)
+                }
+            }
+            cq.queue = move kept
+            cq.pending_bytes = std.u64.saturating_sub(cq.pending_bytes, freed_bytes)
+        }
+    }
+
+    if removed_sub {
+        if bp.tenants.index_of_str_opt(tenant_id) is .Some(ti) {
+            bp.tenants.with_value_mut(ti) { mut t =>
+                t.sub_count = std.u64.saturating_sub(t.sub_count, 1)
+            }
+        }
+    }
+    for shid in shared_ids_to_release {
+        bp.release_shared_payload(shid)
+    }
+    bp.release_tenant_and_total_bytes(tenant_id, freed_bytes)
+}
+
+pub fn BackpressureManager.alloc_shared_payload(
+    mut bp: BackpressureManager,
+    move payload: OutboundPayload,
+) -> u64 {
+    if bp.shared_free.try_pop() is .Some(slot_id) {
+        bp.shared_pool[slot_id] = SharedSlot {
+            refcount: 1,
+            payload: .Some(move payload),
+        }
+        return slot_id
+    }
+    let slot_id = bp.shared_pool.len()
+    bp.shared_pool.push(SharedSlot {
+        refcount: 1,
+        payload: .Some(move payload),
+    })
+    slot_id
+}
+
+pub fn BackpressureManager.release_shared_payload(mut bp: BackpressureManager, shared_id: u64) {
+    if shared_id >= bp.shared_pool.len() {
+        return
+    }
+    if bp.shared_pool[shared_id].refcount > 1 {
+        bp.shared_pool[shared_id].refcount = bp.shared_pool[shared_id].refcount - 1
+    } else if bp.shared_pool[shared_id].refcount == 1 {
+        bp.shared_pool[shared_id] = SharedSlot {
+            refcount: 0,
+            payload: .None,
+        }
+        bp.shared_free.push(shared_id)
+    }
+}
+
+pub fn BackpressureManager.enqueue_change_event(
+    mut bp: BackpressureManager,
+    sub_id: u64,
+    ev: zdb_core.model.mutation.ChangeEvent,
+) -> EnqueueStatus {
+    let conn_id = match bp.sub_to_conn.get_view(sub_id) {
+        .Some(cid) => cid,
+        .None => return .ConnectionNotFound,
+    }
+    let bytes = estimate_event_bytes(ev)
+    if bp.check_and_trip_quota(conn_id, sub_id, bytes) is .Some(st) {
+        return st
+    }
+    bp.enqueue_payload(conn_id, sub_id, bytes, .ChangeEvent(ev.clone()))
+}
+
+pub fn BackpressureManager.enqueue_view_delta(
+    mut bp: BackpressureManager,
+    sub_id: u64,
+    vd: zdb_core.realtime.view_maintainer.ViewDelta,
+) -> EnqueueStatus {
+    let conn_id = match bp.sub_to_conn.get_view(sub_id) {
+        .Some(cid) => cid,
+        .None => return .ConnectionNotFound,
+    }
+    let bytes = estimate_view_delta_bytes(vd)
+    if bp.check_and_trip_quota(conn_id, sub_id, bytes) is .Some(st) {
+        return st
+    }
+    bp.enqueue_payload(conn_id, sub_id, bytes, .ViewDelta(vd.clone()))
+}
+
+pub fn BackpressureManager.enqueue_invalidate(
+    mut bp: BackpressureManager,
+    sig: zdb_core.realtime.view_maintainer.InvalidateSignal,
+) -> EnqueueStatus {
+    let conn_id = match bp.sub_to_conn.get_view(sig.sub_id) {
+        .Some(cid) => cid,
+        .None => return .ConnectionNotFound,
+    }
+    let bytes = estimate_invalidate_bytes(sig)
+    if bp.check_and_trip_quota(conn_id, sig.sub_id, bytes) is .Some(st) {
+        return st
+    }
+    bp.enqueue_payload(conn_id, sig.sub_id, bytes, .Invalidate(sig.clone()))
+}
+
+/// Zero-clone enqueue of a ref-counted shared immutable payload (used for 1->N fan-out).
+pub fn BackpressureManager.enqueue_shared_payload(
+    mut bp: BackpressureManager,
+    sub_id: u64,
+    byte_size: u64,
+    shared_id: u64,
+) -> EnqueueStatus {
+    let conn_id = match bp.sub_to_conn.get_view(sub_id) {
+        .Some(cid) => cid,
+        .None => return .ConnectionNotFound,
+    }
+    if bp.check_and_trip_quota(conn_id, sub_id, byte_size) is .Some(st) {
+        return st
+    }
+    if shared_id >= bp.shared_pool.len() || bp.shared_pool[shared_id].refcount == 0 {
+        return .ConnectionNotFound
+    }
+    bp.shared_pool[shared_id].refcount = bp.shared_pool[shared_id].refcount + 1
+
+    let c_idx = match bp.connections.index_of_opt(conn_id) {
+        .Some(i) => i,
+        .None => {
+            bp.release_shared_payload(shared_id)
+            return .ConnectionNotFound
+        }
+    }
+    let tenant_id = ""
+    bp.connections.with_value_mut(c_idx) { mut cq =>
+        tenant_id = cq.tenant_id.clone()
+        cq.queue.push(QueuedEntry {
+            sub_id: sub_id,
+            byte_size: byte_size,
+            payload: .None,
+            shared_id: .Some(shared_id),
+        })
+        cq.pending_bytes = cq.pending_bytes + byte_size
+    }
+    if bp.tenants.index_of_str_opt(tenant_id) is .Some(ti) {
+        bp.tenants.with_value_mut(ti) { mut t =>
+            t.pending_bytes = t.pending_bytes + byte_size
+        }
+    }
+    bp.total_pending_socket_bytes = bp.total_pending_socket_bytes + byte_size
+    .Enqueued
+}
+
+/// Filters queued items for a single connection.
+pub fn BackpressureManager.filter_connection_queued(
+    mut bp: BackpressureManager,
+    conn_id: u64,
+    keep: |OutboundItem| -> bool,
+) {
+    let cq = match bp.connections.remove(conn_id) {
+        .Some(c) => c,
+        .None => return,
+    }
+    if cq.queue.is_empty() {
+        bp.connections.insert(conn_id, move cq)
+        return
+    }
+
+    let old_q = std.mem.take(mut cq.queue)
+    let tenant_id = cq.tenant_id.clone()
+    let kept: Vec<QueuedEntry> = Vec.with_capacity(old_q.len())
+    let freed_bytes: u64 = 0
+    let dropped: u64 = 0
+
+    for entry in move old_q {
+        let item_opt = bp.materialize_entry_view(entry)
+        let allow = match item_opt {
+            .Some(it) => keep(it),
+            .None => false,
+        }
+        if allow {
+            kept.push(move entry)
+        } else {
+            freed_bytes = freed_bytes + entry.byte_size
+            dropped = dropped + 1
+            if entry.shared_id is .Some(shid) {
+                bp.release_shared_payload(shid)
+            }
+        }
+    }
+
+    cq.queue = move kept
+    cq.pending_bytes = std.u64.saturating_sub(cq.pending_bytes, freed_bytes)
+    bp.connections.insert(conn_id, move cq)
+    bp.dropped_events_count = bp.dropped_events_count + dropped
+    bp.release_tenant_and_total_bytes(tenant_id, freed_bytes)
+}
+
+/// Filters all queued items across every connection (used on live ACL revocation).
+pub fn BackpressureManager.filter_all_queued(
+    mut bp: BackpressureManager,
+    keep: |OutboundItem| -> bool,
+) {
+    let cids: Vec<u64> = Vec.with_capacity(bp.connections.len())
+    for cid in bp.connections.keys_view() {
+        cids.push(cid)
+    }
+    for cid in cids {
+        bp.filter_connection_queued(cid, { it => keep(it) })
+    }
+}
+
+/// Extracts and removes all queued outbound items belonging to `sub_id` on `conn_id`,
+/// updating connection/tenant/global byte counters.
+pub fn BackpressureManager.extract_sub_items(
+    mut bp: BackpressureManager,
+    conn_id: u64,
+    sub_id: u64,
+) -> Vec<OutboundItem> {
+    let cq = match bp.connections.remove(conn_id) {
+        .Some(c) => c,
+        .None => return Vec.new(),
+    }
+    if cq.queue.is_empty() {
+        bp.connections.insert(conn_id, move cq)
+        return Vec.new()
+    }
+
+    let old_q = std.mem.take(mut cq.queue)
+    let tenant_id = cq.tenant_id.clone()
+    let kept: Vec<QueuedEntry> = Vec.new()
+    let extracted: Vec<OutboundItem> = Vec.new()
+    let freed_bytes: u64 = 0
+
+    for entry in move old_q {
+        if entry.sub_id == sub_id {
+            freed_bytes = freed_bytes + entry.byte_size
+            if bp.take_entry_into_item(move entry) is .Some(it) {
+                extracted.push(move it)
+            }
+        } else {
+            kept.push(move entry)
+        }
+    }
+
+    cq.queue = move kept
+    cq.pending_bytes = std.u64.saturating_sub(cq.pending_bytes, freed_bytes)
+    bp.connections.insert(conn_id, move cq)
+    bp.release_tenant_and_total_bytes(tenant_id, freed_bytes)
+    extracted
+}
+
+/// Drains outbound items (and any pending `FORCE_RESYNC` signal) for `conn_id`.
+pub fn BackpressureManager.drain_connection(
+    mut bp: BackpressureManager,
+    conn_id: u64,
+) -> DrainResult {
+    let idx = match bp.connections.index_of_opt(conn_id) {
+        .Some(i) => i,
+        .None => return DrainResult {
+            items: Vec.new(),
+            force_resync: .None,
+        },
+    }
+
+    let resync_sig: Option<zdb_core.realtime.types.ResyncSignal> = .None
+    let old_q: Vec<QueuedEntry> = Vec.new()
+    let tenant_id = ""
+    let freed_bytes: u64 = 0
+
+    bp.connections.with_value_mut(idx) { mut cq =>
+        if cq.force_resync_pending || !cq.resync_subs.is_empty() {
+            let sig = cq.force_resync_signal.clone() ?? default_backpressure_resync()
+            if !cq.force_resync_pending && !cq.resync_subs.is_empty() {
+                for v in cq.resync_subs.values_view() {
+                    sig = v.clone()
+                    break
+                }
+            }
+            cq.force_resync_pending = false
+            cq.force_resync_signal = .None
+            cq.resync_subs.clear()
+            resync_sig = .Some(move sig)
+        } else if !cq.queue.is_empty() {
+            tenant_id = cq.tenant_id.clone()
+            freed_bytes = cq.pending_bytes
+            cq.pending_bytes = 0
+            old_q = std.mem.take(mut cq.queue)
+        }
+    }
+
+    if resync_sig is .Some(_) {
+        return DrainResult {
+            items: Vec.new(),
+            force_resync: move resync_sig,
+        }
+    }
+
+    if old_q.is_empty() {
+        return DrainResult {
+            items: Vec.new(),
+            force_resync: .None,
+        }
+    }
+
+    let out: Vec<OutboundItem> = Vec.with_capacity(old_q.len())
+    for entry in move old_q {
+        if bp.take_entry_into_item(move entry) is .Some(it) {
+            out.push(move it)
+        }
+    }
+    bp.release_tenant_and_total_bytes(tenant_id, freed_bytes)
+    DrainResult {
+        items: move out,
+        force_resync: .None,
+    }
+}
+
+priv fn BackpressureManager.materialize_entry_view(
+    bp: BackpressureManager,
+    entry: QueuedEntry,
+) -> Option<OutboundItem> {
+    if entry.payload is .Some(p) {
+        return .Some(OutboundItem {
+            sub_id: entry.sub_id,
+            byte_size: entry.byte_size,
+            payload: p.clone(),
+        })
+    }
+    if entry.shared_id is .Some(sid) {
+        if sid < bp.shared_pool.len() {
+            if bp.shared_pool[sid].payload is .Some(sp) {
+                return .Some(OutboundItem {
+                    sub_id: entry.sub_id,
+                    byte_size: entry.byte_size,
+                    payload: sp.clone(),
+                })
+            }
+        }
+    }
+    .None
+}
+
+priv fn BackpressureManager.take_entry_into_item(
+    mut bp: BackpressureManager,
+    move entry: QueuedEntry,
+) -> Option<OutboundItem> {
+    if entry.payload is .Some(p) {
+        return .Some(OutboundItem {
+            sub_id: entry.sub_id,
+            byte_size: entry.byte_size,
+            payload: move p,
+        })
+    }
+    if entry.shared_id is .Some(sid) {
+        let out: Option<OutboundItem> = if sid < bp.shared_pool.len() {
+            if bp.shared_pool[sid].payload is .Some(sp) {
+                .Some(OutboundItem {
+                    sub_id: entry.sub_id,
+                    byte_size: entry.byte_size,
+                    payload: sp.clone(),
+                })
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        bp.release_shared_payload(sid)
+        return out
+    }
+    .None
+}
+
+priv fn BackpressureManager.trip_connection_overflow(mut bp: BackpressureManager, conn_id: u64) {
+    let idx = match bp.connections.index_of_opt(conn_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let old_q: Vec<QueuedEntry> = Vec.new()
+    let freed_bytes: u64 = 0
+    let tenant_id = ""
+    let def_sig = default_backpressure_resync()
+
+    bp.connections.with_value_mut(idx) { mut cq =>
+        tenant_id = cq.tenant_id.clone()
+        freed_bytes = cq.pending_bytes
+        cq.pending_bytes = 0
+        old_q = std.mem.take(mut cq.queue)
+        cq.force_resync_pending = true
+        if cq.force_resync_signal is .None {
+            cq.force_resync_signal = .Some(def_sig.clone())
+        }
+        for sid in cq.sub_ids {
+            if !cq.resync_subs.contains(sid) {
+                cq.resync_subs.insert(sid, def_sig.clone())
+            }
+        }
+    }
+
+    bp.dropped_events_count = bp.dropped_events_count + old_q.len() + 1
+    for entry in move old_q {
+        if entry.shared_id is .Some(shid) {
+            bp.release_shared_payload(shid)
+        }
+    }
+    bp.release_tenant_and_total_bytes(tenant_id, freed_bytes)
+    bp.resync_triggered_count = bp.resync_triggered_count + 1
+}
+
+priv fn BackpressureManager.check_and_trip_quota(
+    mut bp: BackpressureManager,
+    conn_id: u64,
+    sub_id: u64,
+    byte_size: u64,
+) -> Option<EnqueueStatus> {
+    let (already_resync, conn_bytes, tenant_id) = match bp.connections.get_view(conn_id) {
+        .Some(cq) => (
+            cq.resync_subs.contains(sub_id) || (cq.force_resync_pending && cq.resync_subs.is_empty()),
+            cq.pending_bytes,
+            cq.tenant_id.clone(),
+        ),
+        .None => return .Some(.ConnectionNotFound),
+    }
+
+    if already_resync {
+        bp.dropped_events_count = bp.dropped_events_count + 1
+        return .Some(.DroppedForceResync)
+    }
+
+    let tenant_bytes = bp.tenant_pending_bytes(tenant_id)
+    let conn_over = bp.config.max_pending_bytes > 0 &&
+        (std.u64.saturating_add(conn_bytes, byte_size) > bp.config.max_pending_bytes)
+    let tenant_over = bp.config.max_tenant_pending_bytes > 0 &&
+        (std.u64.saturating_add(tenant_bytes, byte_size) > bp.config.max_tenant_pending_bytes)
+    if conn_over || tenant_over {
+        bp.trip_connection_overflow(conn_id)
+        return .Some(.DroppedForceResync)
+    }
+    .None
+}
+
+priv fn BackpressureManager.enqueue_payload(
+    mut bp: BackpressureManager,
+    conn_id: u64,
+    sub_id: u64,
+    byte_size: u64,
+    move payload: OutboundPayload,
+) -> EnqueueStatus {
+    if bp.check_and_trip_quota(conn_id, sub_id, byte_size) is .Some(st) {
+        return st
+    }
+    let idx = match bp.connections.index_of_opt(conn_id) {
+        .Some(i) => i,
+        .None => return .ConnectionNotFound,
+    }
+    let tenant_id = ""
+    bp.connections.with_value_mut(idx) { mut cq =>
+        tenant_id = cq.tenant_id.clone()
+        cq.queue.push(QueuedEntry {
+            sub_id: sub_id,
+            byte_size: byte_size,
+            payload: .Some(payload.clone()),
+            shared_id: .None,
+        })
+        cq.pending_bytes = cq.pending_bytes + byte_size
+    }
+    if bp.tenants.index_of_str_opt(tenant_id) is .Some(ti) {
+        bp.tenants.with_value_mut(ti) { mut t =>
+            t.pending_bytes = t.pending_bytes + byte_size
+        }
+    }
+    bp.total_pending_socket_bytes = bp.total_pending_socket_bytes + byte_size
+    .Enqueued
+}
+
+priv fn BackpressureManager.release_tenant_and_total_bytes(
+    mut bp: BackpressureManager,
+    tenant_id: str,
+    bytes: u64,
+) {
+    if bytes == 0 {
+        return
+    }
+    if bp.tenants.index_of_str_opt(tenant_id) is .Some(ti) {
+        bp.tenants.with_value_mut(ti) { mut t =>
+            t.pending_bytes = std.u64.saturating_sub(t.pending_bytes, bytes)
+        }
+    }
+    bp.total_pending_socket_bytes = std.u64.saturating_sub(bp.total_pending_socket_bytes, bytes)
+}
+
+priv fn BackpressureManager.ensure_tenant(mut bp: BackpressureManager, tenant_id: str) {
+    if bp.tenants.contains_str(tenant_id) {
+        return
+    }
+    bp.tenants.insert(tenant_id.clone(), TenantState {})
+}
+
+priv fn BackpressureManager.prune_tenant_if_empty(mut bp: BackpressureManager, tenant_id: str) {
+    let empty = match bp.tenants.get_view_str(tenant_id) {
+        .Some(t) => t.sub_count == 0 && t.pending_bytes == 0 && t.conn_count == 0,
+        .None => false,
+    }
+    if empty {
+        let _ = bp.tenants.remove(tenant_id)
+    }
+}
+
+pub fn estimate_event_bytes(ev: zdb_core.model.mutation.ChangeEvent) -> u64 {
+    let total = 64 + ev.partition_id.len() + ev.mutation_id.len() + ev.record_path.bytes.len()
+    for cf in ev.changed_fields {
+        total = total + 4 + cf.len()
+    }
+    total = total + zdb_core.model.record.estimate_payload_bytes(ev.before_indexed_fields)
+    total = total + zdb_core.model.record.estimate_payload_bytes(ev.after_or_delta)
+    total
+}
+
+pub fn estimate_view_delta_bytes(vd: zdb_core.realtime.view_maintainer.ViewDelta) -> u64 {
+    let total = 64 + vd.record_path.bytes.len()
+    if vd.record is .Some(r) {
+        total = total + r.partition_id.len() + r.path.bytes.len() +
+            zdb_core.model.record.estimate_payload_bytes(r.payload)
+    }
+    if vd.full_payload is .Some(fp) {
+        total = total + zdb_core.model.record.estimate_payload_bytes(fp)
+    }
+    total
+}
+
+pub fn estimate_invalidate_bytes(sig: zdb_core.realtime.view_maintainer.InvalidateSignal) -> u64 {
+    let total = 32 + sig.partition_id.len()
+    if sig.trigger_path is .Some(tp) {
+        total = total + tp.bytes.len()
+    }
+    if sig.trigger_doc is .Some(td) {
+        total = total + zdb_core.model.record.estimate_payload_bytes(td)
+    }
+    total
+}
+
+test "BackpressureManager bounds memory, enforces quotas, and triggers FORCE_RESYNC" {
+    let bp = BackpressureManager.new(BackpressureConfig {
+        max_pending_bytes: 256,
+        max_tenant_pending_bytes: 512,
+        max_subscriptions_per_conn: 2,
+        max_subscriptions_per_tenant: 3,
+    })
+
+    bp.register_connection(1u64, "acme")
+    bp.register_connection(2u64, "acme")
+
+    bp.add_subscription(1u64, 10u64)?
+    bp.add_subscription(1u64, 11u64)?
+    // 3rd sub on conn 1 exceeds max_subscriptions_per_conn = 2
+    let r1: Result<(), BackpressureError> = try { bp.add_subscription(1u64, 12u64)? }
+    assert r1 is .Err(.QuotaExceeded)
+    bp.add_subscription(2u64, 20u64)?
+    // 4th sub on tenant acme exceeds max_subscriptions_per_tenant = 3
+    let r2: Result<(), BackpressureError> = try { bp.add_subscription(2u64, 21u64)? }
+    assert r2 is .Err(.QuotaExceeded)
+
+    let payload = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field {
+            key: "body",
+            value: .String("0123456789abcdef0123456789abcdef0123456789abcdef"),
+        },
+    ])?
+
+    let ev = zdb_core.model.mutation.ChangeEvent {
+        partition_id: "acme",
+        revision: 1u64,
+        ordinal: 0u32,
+        tx_id: 1u64,
+        mutation_id: "m1",
+        record_path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+        op: .Insert,
+        changed_fields: ["body"].to_vec(),
+        before_indexed_fields: .Absent,
+        after_or_delta: payload,
+    }
+
+    // Enqueue 1 succeeds (under 256 bytes)
+    let s1 = bp.enqueue_change_event(10u64, ev)
+    assert s1 == .Enqueued
+    assert bp.pending_socket_bytes() > 0
+    assert bp.pending_socket_bytes() <= 256
+
+    // Enqueue 2 exceeds 256 bytes -> drops queue cleanly & sets FORCE_RESYNC
+    let s2 = bp.enqueue_change_event(10u64, ev)
+    assert s2 == .DroppedForceResync
+    assert bp.pending_socket_bytes() == 0
+    assert !bp.is_force_resync_pending(10u64) // conn_id=1
+    assert bp.is_force_resync_pending(1u64)
+
+    let drained = bp.drain_connection(1u64)
+    assert drained.force_resync is .Some(_)
+    if drained.force_resync is .Some(sig) {
+        assert sig.code == .ForceResync
+    }
+    assert drained.items.is_empty()
+}
+
+test "BackpressureManager charges full recursive trigger_doc bytes on InvalidateSignal (16 subs x 64 KiB vs 128 KiB budget)" {
+    let bp = BackpressureManager.new(BackpressureConfig {
+        max_pending_bytes: 128 * 1024,
+        max_tenant_pending_bytes: 512 * 1024,
+        max_subscriptions_per_conn: 64,
+        max_subscriptions_per_tenant: 64,
+    })
+
+    bp.register_connection(1u64, "acme")
+    for i in 1u64..17u64 {
+        bp.add_subscription(1u64, i)?
+    }
+
+    let blob_vec = Vec.filled(64 * 1024, 0x41u8) // 'A'
+    let blob = Vec.into_str(move blob_vec)?
+    let doc = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "blob", value: .String(move blob) },
+    ])?
+
+    let trig_path = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?
+    let enqueued_count: u64 = 0
+    let dropped_count: u64 = 0
+
+    for i in 1u64..17u64 {
+        let sig = zdb_core.realtime.view_maintainer.InvalidateSignal {
+            sub_id: i,
+            partition_id: "acme",
+            revision: 1u64,
+            trigger_path: .Some(trig_path.clone()),
+            trigger_doc: .Some(doc.clone()),
+        }
+        assert estimate_invalidate_bytes(sig) > 64 * 1024
+        let st = bp.enqueue_invalidate(sig)
+        match st {
+            .Enqueued => enqueued_count = enqueued_count + 1,
+            .DroppedForceResync => dropped_count = dropped_count + 1,
+            .ConnectionNotFound => assert false,
+        }
+        assert bp.pending_socket_bytes() <= 128 * 1024
+    }
+
+    // With >64 KiB per invalidate signal and 128 KiB budget, at most 1 signal can fit before triggering FORCE_RESYNC
+    assert enqueued_count <= 1
+    assert dropped_count >= 15
+    assert bp.is_force_resync_pending(1u64)
+    assert bp.pending_socket_bytes() == 0
+
+    let drained = bp.drain_connection(1u64)
+    assert drained.force_resync is .Some(_)
+    if drained.force_resync is .Some(sig) {
+        assert sig.code == .ForceResync
+    }
+}
+
+test "BackpressureManager rebind_connection_tenant isolates principals, transfers counts, enforces quotas, and prunes empty buckets" {
+    let bp = BackpressureManager.new(BackpressureConfig {
+        max_pending_bytes: 1024,
+        max_tenant_pending_bytes: 2048,
+        max_subscriptions_per_conn: 2,
+        max_subscriptions_per_tenant: 3,
+    })
+
+    // Register pre-auth connections under isolated per-connection buckets
+    bp.register_connection(1u64, "unauth:1")
+    bp.register_connection(2u64, "unauth:2")
+    bp.register_connection(3u64, "unauth:3")
+    assert bp.tenant_count() == 3
+
+    // Authenticate conns 1 & 2 as Alice, conn 3 as Bob -> old unauth:* buckets pruned
+    bp.rebind_connection_tenant(1u64, "u:alice")?
+    bp.rebind_connection_tenant(2u64, "u:alice")?
+    bp.rebind_connection_tenant(3u64, "u:bob")?
+    assert bp.tenant_count() == 2
+    assert bp.tenant_sub_count("unauth:1") is .None
+    assert bp.tenant_sub_count("unauth:2") is .None
+    assert bp.tenant_sub_count("unauth:3") is .None
+
+    // Alice fills her entire tenant quota (3 subs across 2 connections)
+    bp.add_subscription(1u64, 101u64)?
+    bp.add_subscription(1u64, 102u64)?
+    bp.add_subscription(2u64, 103u64)?
+    let r_over: Result<(), BackpressureError> = try { bp.add_subscription(2u64, 104u64)? }
+    assert r_over is .Err(.QuotaExceeded)
+
+    // Bob's isolated bucket is completely unaffected by Alice exhausting her quota!
+    bp.add_subscription(3u64, 201u64)?
+    bp.add_subscription(3u64, 202u64)?
+
+    // Rebinding conn 3 (2 subs) into full u:alice (3 subs > cap 3) MUST fail atomically without mutating either bucket
+    let r_rebind: Result<(), BackpressureError> = try { bp.rebind_connection_tenant(3u64, "u:alice")? }
+    assert r_rebind is .Err(.QuotaExceeded)
+    assert bp.tenant_sub_count("u:alice") == .Some(3)
+    assert bp.tenant_sub_count("u:bob") == .Some(2)
+
+    // Rebinding conn 3 (2 subs) into fresh u:carol transfers sub_count and prunes empty u:bob
+    bp.rebind_connection_tenant(3u64, "u:carol")?
+    assert bp.tenant_sub_count("u:bob") is .None
+    assert bp.tenant_sub_count("u:carol") == .Some(2)
+    assert bp.tenant_conn_count("u:carol") == .Some(1)
+
+    // Unregistering all connections prunes all tenant buckets cleanly
+    bp.unregister_connection(1u64)
+    bp.unregister_connection(2u64)
+    bp.unregister_connection(3u64)
+    assert bp.tenant_count() == 0
+}

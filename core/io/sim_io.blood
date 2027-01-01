@@ -1,0 +1,736 @@
+namespace zdb_core.io.sim_io
+
+@derive(Copy, Eq, Show)
+pub struct StorageFaultConfig {
+    torn_write_prob_ppm: u32 = 0u32,
+    reorder_before_fsync: bool = false,
+    bit_flip_prob_ppm: u32 = 0u32,
+    enospc_after_bytes: Option<u64> = .None,
+}
+
+priv struct DirtyWrite {
+    offset: u64,
+    data: Vec<u8>,
+}
+
+priv struct SimFile {
+    durable: Vec<u8> = Vec.new(),
+    working: Vec<u8> = Vec.new(),
+    dirty_writes: Vec<DirtyWrite> = Vec.new(),
+    exists_durable: bool = false,
+}
+
+priv struct OpenHandle {
+    path: str,
+    read: bool,
+    write: bool,
+}
+
+pub struct SimStorageState {
+    rng: zdb_core.io.rng.Rng,
+    faults: StorageFaultConfig,
+    files: Map<str, SimFile>,
+    dirs: Set<str>,
+    handles: Map<u64, OpenHandle>,
+    next_handle: u64 = 1,
+    dir_sync_count: u64 = 0,
+}
+
+/// Fault-injecting deterministic in-memory StorageIo for DST.
+/// Supports torn writes, un-fsynced write reordering, bit flips, ENOSPC, and power-loss crash().
+pub linear struct SimStorageIo {
+    priv state: std.sync.Shared<std.sync.Mutex<SimStorageState>>,
+}
+
+pub fn SimStorageIo.new(seed: u64, faults: StorageFaultConfig) -> SimStorageIo {
+    SimStorageIo {
+        state: std.sync.Shared.new_mutex(SimStorageState {
+            rng: zdb_core.io.rng.Rng.init(seed),
+            faults: faults,
+            files: Map.new(),
+            dirs: Set.new(),
+            handles: Map.new(),
+        }),
+    }
+}
+
+pub fn SimStorageIo.share(sim: SimStorageIo) -> SimStorageIo {
+    SimStorageIo {
+        state: sim.state.share(),
+    }
+}
+
+pub fn SimStorageIo.handle(sim: SimStorageIo) -> std.sync.Shared<std.sync.Mutex<SimStorageState>> {
+    sim.state.share()
+}
+
+pub fn SimStorageIo.close(move sim: SimStorageIo) {
+    let SimStorageIo { state } = move sim
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn close_sim_storage_state(move state: std.sync.Shared<std.sync.Mutex<SimStorageState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn total_bytes_used_locked(st: SimStorageState) -> u64 {
+    let total: u64 = 0
+    for f in st.files.values_view() {
+        total = total + f.working.len()
+    }
+    total
+}
+
+pub fn SimStorageIo.total_bytes_used(sim: SimStorageIo) -> u64 {
+    std.sync.Shared.with_mutex(sim.state) { mut st =>
+        total_bytes_used_locked(st)
+    }
+}
+
+pub fn SimStorageIo.dir_sync_count(sim: SimStorageIo) -> u64 {
+    std.sync.Shared.with_mutex(sim.state) { mut st =>
+        st.dir_sync_count
+    }
+}
+
+pub fn SimStorageIo.set_fault_config(sim: SimStorageIo, faults: StorageFaultConfig) {
+    std.sync.Shared.with_mutex(sim.state) { mut st =>
+        st.faults = faults
+    }
+}
+
+priv fn write_into_vec(mut buf: Vec<u8>, data: [u8], offset: u64) {
+    let end = offset + data.len()
+    if end > buf.len() {
+        buf.resize_u8(end, 0u8)
+    }
+    buf.copy_from_slice(offset, data, 0, data.len())
+}
+
+/// Simulates an abrupt power-loss crash:
+/// - Closes all open file descriptors
+/// - Reverts un-fsynced writes (or applies a random subset / torn prefixes if `reorder_before_fsync` is set)
+/// - Removes files that were never fsynced
+pub fn SimStorageIo.crash(sim: SimStorageIo) {
+    std.sync.Shared.with_mutex(sim.state) { mut st =>
+        st.handles.clear()
+        let to_remove: Vec<str> = Vec.new()
+        for k in st.files.keys_view() {
+            if st.files.get_view_str(k) is .Some(f) {
+                if !f.exists_durable {
+                    to_remove.push(k.clone())
+                }
+            }
+        }
+        for k in to_remove {
+            let _ = st.files.remove(k)
+        }
+        let rng = st.rng
+        let faults = st.faults
+        let fvals = st.files.values_view_mut()
+        for f in mut fvals {
+            if faults.reorder_before_fsync && f.dirty_writes.len() > 0 {
+                let dlen = f.dirty_writes.len()
+                let di: u64 = 0
+                while di < dlen {
+                    if rng.next_bool() {
+                        let dw_len = f.dirty_writes[di].data.len()
+                        let dw_off = f.dirty_writes[di].offset
+                        let apply_len: u64 = if faults.torn_write_prob_ppm > 0u32 && dw_len > 1 && rng.chance_ppm(faults.torn_write_prob_ppm) {
+                            rng.u64_range(1, dw_len - 1)
+                        } else {
+                            dw_len
+                        }
+                        let tmp = f.dirty_writes[di].data.slice(0, apply_len)
+                        write_into_vec(mut f.durable, tmp.view_of(), dw_off)
+                    }
+                    di = di + 1
+                }
+            }
+            f.dirty_writes.clear()
+            f.working = f.durable.clone()
+        }
+        st.rng = rng
+    }
+}
+
+priv fn sim_open(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, path: str, flags: zdb_core.io.storage_io.OpenFlags) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+    if path.len() == 0 {
+        fail zdb_core.io.storage_io.StorageError.InvalidPath
+    }
+    std.sync.Shared.with_mutex(state) { mut st =>
+        if st.files.contains_str(path) {
+            if flags.create && flags.exclusive {
+                fail zdb_core.io.storage_io.StorageError.PathAlreadyExists
+            }
+            if flags.truncate && flags.write {
+                let _ = st.files.modify(path.clone()) { mut f =>
+                    f.working.clear()
+                    f.dirty_writes.clear()
+                }
+            }
+        } else {
+            if !flags.create {
+                fail zdb_core.io.storage_io.StorageError.FileNotFound
+            }
+            st.files.insert(path.clone(), SimFile {})
+        }
+
+        let handle = st.next_handle
+        st.next_handle = st.next_handle + 1
+        st.handles.insert(handle, OpenHandle {
+            path: path.clone(),
+            read: flags.read,
+            write: flags.write,
+        })
+        handle
+    }
+}
+
+priv fn sim_close(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, handle: u64) {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let _ = st.handles.remove(handle)
+    }
+}
+
+priv fn sim_pread(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, handle: u64, mut buf: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let h = match st.handles.get_view(handle) {
+            .Some(v) => v,
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidHandle,
+        }
+        if !h.read {
+            fail zdb_core.io.storage_io.StorageError.AccessDenied
+        }
+        let hpath = h.path.clone()
+        let f = match st.files.get_view_str(hpath) {
+            .Some(fv) => fv,
+            .None => fail zdb_core.io.storage_io.StorageError.FileNotFound,
+        }
+        if offset >= f.working.len() || buf.len() == 0 {
+            return 0
+        }
+        let avail = f.working.len() - offset
+        let read_n = if avail < buf.len() { avail } else { buf.len() }
+        let src = f.working.view_of()
+        let i: u64 = 0
+        while i < read_n {
+            buf[i] = src[offset + i]
+            i = i + 1
+        }
+        if read_n > 0 && st.faults.bit_flip_prob_ppm > 0u32 && st.rng.chance_ppm(st.faults.bit_flip_prob_ppm) {
+            let byte_idx = st.rng.u64_less_than(read_n)
+            let bit_idx = st.rng.u32_less_than(8u32).to_u8()
+            buf[byte_idx] = buf[byte_idx] ^ (1u8 << bit_idx)
+        }
+        read_n
+    }
+}
+
+priv fn sim_pwrite(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, handle: u64, data: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let h = match st.handles.get_view(handle) {
+            .Some(v) => v,
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidHandle,
+        }
+        if !h.write {
+            fail zdb_core.io.storage_io.StorageError.AccessDenied
+        }
+        let hpath = h.path.clone()
+        if data.len() == 0 {
+            return 0
+        }
+        let end = try {
+            std.u64.checked_add(offset, data.len())?
+        } catch {
+            std.Overflow => fail zdb_core.io.storage_io.StorageError.InputOutput
+        }
+        let cur_len = match st.files.get_view_str(hpath) {
+            .Some(fv) => fv.working.len(),
+            .None => fail zdb_core.io.storage_io.StorageError.FileNotFound,
+        }
+        let growth: u64 = if end > cur_len { end - cur_len } else { 0 }
+        if st.faults.enospc_after_bytes is .Some(quota) {
+            if total_bytes_used_locked(st) + growth > quota {
+                fail zdb_core.io.storage_io.StorageError.NoSpaceLeft
+            }
+        }
+
+        let write_len: u64 = if st.faults.torn_write_prob_ppm > 0u32 && data.len() > 1 && st.rng.chance_ppm(st.faults.torn_write_prob_ppm) {
+            st.rng.u64_range(1, data.len() - 1)
+        } else {
+            data.len()
+        }
+        let slice = data[0..write_len]
+        let dup: Vec<u8> = Vec.with_capacity(slice.len())
+        dup.push_bytes(slice)
+
+        if st.files.index_of_str_opt(hpath) is .Some(fidx) {
+            let vals = st.files.values_view_mut()
+            write_into_vec(mut vals[fidx].working, slice, offset)
+            vals[fidx].dirty_writes.push(DirtyWrite { offset: offset, data: move dup })
+        }
+        write_len
+    }
+}
+
+priv fn sim_fsync(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, handle: u64) fails { zdb_core.io.storage_io.StorageError } {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let hpath = match st.handles.get_view(handle) {
+            .Some(v) => v.path.clone(),
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidHandle,
+        }
+        if !st.files.contains_str(hpath) {
+            fail zdb_core.io.storage_io.StorageError.FileNotFound
+        }
+        let _ = st.files.modify(hpath) { mut f =>
+            f.durable.clear()
+            f.durable.push_bytes(f.working.view_of())
+            f.exists_durable = true
+            f.dirty_writes.clear()
+        }
+    }
+}
+
+priv fn sim_truncate(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, handle: u64, new_len: u64) fails { zdb_core.io.storage_io.StorageError } {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let h = match st.handles.get_view(handle) {
+            .Some(v) => v,
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidHandle,
+        }
+        if !h.write {
+            fail zdb_core.io.storage_io.StorageError.AccessDenied
+        }
+        let hpath = h.path.clone()
+        if !st.files.contains_str(hpath) {
+            fail zdb_core.io.storage_io.StorageError.FileNotFound
+        }
+        let _ = st.files.modify(hpath) { mut f =>
+            f.working.resize_u8(new_len, 0u8)
+        }
+    }
+}
+
+priv fn sim_file_size(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, handle: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let hpath = match st.handles.get_view(handle) {
+            .Some(v) => v.path.clone(),
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidHandle,
+        }
+        match st.files.get_view_str(hpath) {
+            .Some(f) => f.working.len(),
+            .None => fail zdb_core.io.storage_io.StorageError.FileNotFound,
+        }
+    }
+}
+
+priv fn sim_rename(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, old_path: str, new_path: str) fails { zdb_core.io.storage_io.StorageError } {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let f = match st.files.remove(old_path) {
+            .Some(fv) => fv,
+            .None => fail zdb_core.io.storage_io.StorageError.FileNotFound,
+        }
+        if old_path == new_path {
+            st.files.insert(old_path.clone(), move f)
+            return
+        }
+        st.files.insert(new_path.clone(), move f)
+        let hvals = st.handles.values_view_mut()
+        for h in mut hvals {
+            if h.path == old_path {
+                h.path = new_path.clone()
+            }
+        }
+    }
+}
+
+priv fn sim_remove(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, path: str) fails { zdb_core.io.storage_io.StorageError } {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        if st.files.remove(path) is .None {
+            fail zdb_core.io.storage_io.StorageError.FileNotFound
+        }
+    }
+}
+
+priv fn trim_end_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+priv fn sim_list_dir(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, path: str) -> Vec<str> {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let norm = trim_end_slashes(path)
+        let seen: Set<str> = Set.new()
+        let out: Vec<str> = Vec.new()
+        for full in st.files.keys_view() {
+            let rel = if norm.len() == 0 || norm == "." {
+                full
+            } else if full.starts_with(norm) && full.len() > norm.len() && full.byte(norm.len()) == '/' {
+                full[(norm.len() + 1)..full.len()]
+            } else {
+                continue
+            }
+            let name = match std.bytes.find_byte_opt(rel, '/') {
+                .Some(idx) => rel[0..idx].clone(),
+                .None => rel.clone(),
+            }
+            if name.len() == 0 {
+                continue
+            }
+            if !seen.contains(name) {
+                seen.insert(name.clone())
+                out.push(move name)
+            }
+        }
+        out
+    }
+}
+
+priv fn sim_mkdir_all(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, path: str) {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        if path.len() > 0 {
+            let _ = st.dirs.insert(path.clone())
+        }
+    }
+}
+
+priv fn sim_sync_dir(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, _path: str) {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.dir_sync_count = st.dir_sync_count + 1
+    }
+}
+
+pub layer SimStorageLayer(move state: std.sync.Shared<std.sync.Mutex<SimStorageState>>): zdb_core.io.storage_io.StorageIo {
+    defer close_sim_storage_state(move state)
+    fn open(path: str, flags: zdb_core.io.storage_io.OpenFlags) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        sim_open(state, path, flags)?
+    }
+    fn close(handle: u64) {
+        sim_close(state, handle)
+    }
+    fn pread(handle: u64, mut buf: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        sim_pread(state, handle, mut buf, offset)?
+    }
+    fn pwrite(handle: u64, data: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        sim_pwrite(state, handle, data, offset)?
+    }
+    fn fsync(handle: u64) fails { zdb_core.io.storage_io.StorageError } {
+        sim_fsync(state, handle)?
+    }
+    fn truncate(handle: u64, new_len: u64) fails { zdb_core.io.storage_io.StorageError } {
+        sim_truncate(state, handle, new_len)?
+    }
+    fn file_size(handle: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        sim_file_size(state, handle)?
+    }
+    fn rename(old_path: str, new_path: str) fails { zdb_core.io.storage_io.StorageError } {
+        sim_rename(state, old_path, new_path)?
+    }
+    fn remove(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        sim_remove(state, path)?
+    }
+    fn list_dir(path: str) -> Vec<str> fails { zdb_core.io.storage_io.StorageError } {
+        sim_list_dir(state, path)
+    }
+    fn mkdir_all(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        sim_mkdir_all(state, path)
+    }
+    fn sync_dir(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        sim_sync_dir(state, path)
+    }
+    fn advise(_handle: u64, _offset: u64, _len: u64, _advice: zdb_core.io.storage_io.FileAdvice) {}
+}
+
+// --- SimNetworkIo ---
+
+@derive(Copy, Eq, Show)
+pub struct NetworkFaultConfig {
+    min_latency_ns: i64 = 1_000_000, // 1 ms
+    max_latency_ns: i64 = 5_000_000, // 5 ms
+    drop_prob_ppm: u32 = 0u32,
+    dup_prob_ppm: u32 = 0u32,
+    reorder_prob_ppm: u32 = 0u32,
+}
+
+priv struct InFlightPacket {
+    from: u32,
+    to: u32,
+    deliver_ns: i64,
+    seq: u64,
+    payload: Vec<u8>,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LinkKey {
+    from: u32,
+    to: u32,
+}
+
+pub struct SimNetworkState {
+    clock: zdb_core.io.clock.SimClock,
+    rng: zdb_core.io.rng.Rng,
+    faults: NetworkFaultConfig,
+    in_flight: Vec<InFlightPacket> = Vec.new(),
+    blocked_links: Set<LinkKey> = Set.new(),
+    next_seq: u64 = 1,
+}
+
+/// Deterministic simulated NetworkIo with latency, jitter, packet drop, duplication,
+/// reordering, and asymmetric network partitions.
+pub linear struct SimNetworkIo {
+    priv state: std.sync.Shared<std.sync.Mutex<SimNetworkState>>,
+}
+
+pub fn SimNetworkIo.new(move clock: zdb_core.io.clock.SimClock, seed: u64, faults: NetworkFaultConfig) -> SimNetworkIo {
+    SimNetworkIo {
+        state: std.sync.Shared.new_mutex(SimNetworkState {
+            clock: move clock,
+            rng: zdb_core.io.rng.Rng.init(seed),
+            faults: faults,
+        }),
+    }
+}
+
+pub fn SimNetworkIo.share(net: SimNetworkIo) -> SimNetworkIo {
+    SimNetworkIo {
+        state: net.state.share(),
+    }
+}
+
+pub fn SimNetworkIo.handle(net: SimNetworkIo) -> std.sync.Shared<std.sync.Mutex<SimNetworkState>> {
+    net.state.share()
+}
+
+pub fn SimNetworkIo.close(move net: SimNetworkIo) {
+    let SimNetworkIo { state } = move net
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        st.clock.close()
+    }
+}
+
+priv fn close_sim_network_state(move state: std.sync.Shared<std.sync.Mutex<SimNetworkState>>) {
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        st.clock.close()
+    }
+}
+
+pub fn SimNetworkIo.set_partition(net: SimNetworkIo, from: u32, to: u32, blocked: bool) {
+    std.sync.Shared.with_mutex(net.state) { mut st =>
+        let key = LinkKey { from: from, to: to }
+        if blocked {
+            let _ = st.blocked_links.insert(key)
+        } else {
+            let _ = st.blocked_links.remove(key)
+        }
+    }
+}
+
+pub fn SimNetworkIo.isolate_node(net: SimNetworkIo, node: u32, peers: [u32], isolated: bool) {
+    for p in peers {
+        if p == node {
+            continue
+        }
+        net.set_partition(node, p, isolated)
+        net.set_partition(p, node, isolated)
+    }
+}
+
+pub fn SimNetworkIo.heal_all(net: SimNetworkIo) {
+    std.sync.Shared.with_mutex(net.state) { mut st =>
+        st.blocked_links.clear()
+    }
+}
+
+pub fn SimNetworkIo.set_fault_config(net: SimNetworkIo, faults: NetworkFaultConfig) {
+    std.sync.Shared.with_mutex(net.state) { mut st =>
+        st.faults = faults
+    }
+}
+
+pub fn SimNetworkIo.fault_config(net: SimNetworkIo) -> NetworkFaultConfig {
+    std.sync.Shared.with_mutex(net.state) { mut st =>
+        st.faults
+    }
+}
+
+priv fn sim_net_send(state: std.sync.Shared<std.sync.Mutex<SimNetworkState>>, from: u32, to: u32, payload: [u8]) {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        if st.blocked_links.contains(LinkKey { from: from, to: to }) {
+            return // silently dropped by partition
+        }
+        if st.rng.chance_ppm(st.faults.drop_prob_ppm) {
+            return
+        }
+        let now = st.clock.now_ns()
+        let max_lat = std.num.max(st.faults.min_latency_ns, st.faults.max_latency_ns)
+        let delay = st.rng.i64_range(st.faults.min_latency_ns, max_lat)
+        if st.rng.chance_ppm(st.faults.reorder_prob_ppm) {
+            delay = delay + st.rng.i64_range(1, max_lat + 1)
+        }
+
+        let dup_payload: Vec<u8> = Vec.with_capacity(payload.len())
+        dup_payload.push_bytes(payload)
+        let seq = st.next_seq
+        st.next_seq = st.next_seq + 1
+        st.in_flight.push(InFlightPacket {
+            from: from,
+            to: to,
+            deliver_ns: now + delay,
+            seq: seq,
+            payload: move dup_payload,
+        })
+
+        if st.rng.chance_ppm(st.faults.dup_prob_ppm) {
+            let dup2: Vec<u8> = Vec.with_capacity(payload.len())
+            dup2.push_bytes(payload)
+            let extra_delay = st.rng.i64_range(st.faults.min_latency_ns, max_lat)
+            let seq2 = st.next_seq
+            st.next_seq = st.next_seq + 1
+            st.in_flight.push(InFlightPacket {
+                from: from,
+                to: to,
+                deliver_ns: now + extra_delay,
+                seq: seq2,
+                payload: move dup2,
+            })
+        }
+    }
+}
+
+priv fn sim_net_poll_recv(state: std.sync.Shared<std.sync.Mutex<SimNetworkState>>, node: u32) -> Option<zdb_core.io.network_io.NetMessage> {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let now = st.clock.now_ns()
+        let best_idx: Option<u64> = .None
+        let i: u64 = 0
+        for pkt in st.in_flight {
+            if pkt.to == node && pkt.deliver_ns <= now {
+                if best_idx is .Some(bi) {
+                    let best_ns = st.in_flight[bi].deliver_ns
+                    let best_seq = st.in_flight[bi].seq
+                    if pkt.deliver_ns < best_ns || (pkt.deliver_ns == best_ns && pkt.seq < best_seq) {
+                        best_idx = .Some(i)
+                    }
+                } else {
+                    best_idx = .Some(i)
+                }
+            }
+            i = i + 1
+        }
+        let idx = match best_idx {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let pkt = try {
+            st.in_flight.remove(idx)?
+        } catch {
+            std.NotFound => return .None
+        }
+        .Some(zdb_core.io.network_io.NetMessage {
+            from: pkt.from,
+            to: pkt.to,
+            payload: move pkt.payload,
+        })
+    }
+}
+
+priv fn sim_net_tick(state: std.sync.Shared<std.sync.Mutex<SimNetworkState>>) {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.clock.advance_ms(1)
+    }
+}
+
+pub layer SimNetworkLayer(move state: std.sync.Shared<std.sync.Mutex<SimNetworkState>>): zdb_core.io.network_io.NetworkIo {
+    defer close_sim_network_state(move state)
+    fn send(from: u32, to: u32, payload: [u8]) fails { zdb_core.io.network_io.NetworkError } {
+        sim_net_send(state, from, to, payload)
+    }
+    fn poll_recv(node: u32) -> Option<zdb_core.io.network_io.NetMessage> fails { zdb_core.io.network_io.NetworkError } {
+        sim_net_poll_recv(state, node)
+    }
+    fn tick() {
+        sim_net_tick(state)
+    }
+}
+
+test "SimStorageIo crash durability and ENOSPC" {
+    let sim = SimStorageIo.new(42u64, StorageFaultConfig { enospc_after_bytes: .Some(32) })
+    defer sim.close()
+
+    provide { SimStorageLayer(sim.handle()) } {
+        let h = zdb_core.io.storage_io.StorageIo.open("wal.log", zdb_core.io.storage_io.OpenFlags { read: true, write: true, create: true })?
+        zdb_core.io.storage_io.pwrite_all(h, "durable-1", 0)?
+        zdb_core.io.storage_io.StorageIo.fsync(h)?
+        zdb_core.io.storage_io.pwrite_all(h, "unflushed", 9)?
+
+        let r_enospc: Result<(), zdb_core.io.storage_io.StorageError> = try {
+            zdb_core.io.storage_io.pwrite_all(h, "01234567890123456789", 18)?
+        }
+        assert r_enospc is .Err(.NoSpaceLeft)
+
+        sim.crash()
+
+        let h2 = zdb_core.io.storage_io.StorageIo.open("wal.log", zdb_core.io.storage_io.OpenFlags { read: true })?
+        defer zdb_core.io.storage_io.StorageIo.close(h2)
+        assert zdb_core.io.storage_io.StorageIo.file_size(h2)? == 9
+        let buf: [u8; 16] = [0u8; 16]
+        let n = zdb_core.io.storage_io.StorageIo.pread(h2, mut buf, 0)?
+        assert std.bytes.eq(buf[0..n], "durable-1")
+    }
+}
+
+test "SimNetworkIo latency, asymmetric partition, and healing" {
+    let clk = zdb_core.io.clock.SimClock.new(0)
+    defer clk.close()
+    let net = SimNetworkIo.new(clk.share(), 99u64, NetworkFaultConfig {
+        min_latency_ns: 1_000_000,
+        max_latency_ns: 2_000_000,
+    })
+    defer net.close()
+
+    provide { SimNetworkLayer(net.handle()) } {
+        net.set_partition(1u32, 2u32, true)
+        zdb_core.io.network_io.NetworkIo.send(1u32, 2u32, "dropped")?
+        zdb_core.io.network_io.NetworkIo.send(2u32, 1u32, "allowed")?
+        clk.advance_ms(10)
+
+        assert (zdb_core.io.network_io.NetworkIo.poll_recv(2u32)?) is .None
+        let msg = match zdb_core.io.network_io.NetworkIo.poll_recv(1u32)? {
+            .Some(m) => m,
+            .None => { assert false; return },
+        }
+        assert std.bytes.eq(msg.payload.view_of(), "allowed")
+
+        net.heal_all()
+        zdb_core.io.network_io.NetworkIo.send(1u32, 2u32, "restored")?
+        clk.advance_ms(10)
+        let msg2 = match zdb_core.io.network_io.NetworkIo.poll_recv(2u32)? {
+            .Some(m) => m,
+            .None => { assert false; return },
+        }
+        assert std.bytes.eq(msg2.payload.view_of(), "restored")
+
+        net.set_fault_config(NetworkFaultConfig {
+            min_latency_ns: 0,
+            max_latency_ns: 0,
+            drop_prob_ppm: 1_000_000u32,
+        })
+        assert net.fault_config().drop_prob_ppm == 1_000_000u32
+        zdb_core.io.network_io.NetworkIo.send(1u32, 2u32, "dropped-by-fault")?
+        clk.advance_ms(10)
+        assert (zdb_core.io.network_io.NetworkIo.poll_recv(2u32)?) is .None
+
+        net.set_fault_config(NetworkFaultConfig {
+            min_latency_ns: 0,
+            max_latency_ns: 0,
+        })
+        zdb_core.io.network_io.NetworkIo.send(1u32, 2u32, "delivered-after-clear")?
+        let msg3 = match zdb_core.io.network_io.NetworkIo.poll_recv(2u32)? {
+            .Some(m) => m,
+            .None => { assert false; return },
+        }
+        assert std.bytes.eq(msg3.payload.view_of(), "delivered-after-clear")
+    }
+}

@@ -1,0 +1,892 @@
+namespace zdb_core.consensus.raft_transport
+
+pub const rpc_magic: u32 = 0x5A524654u32 // "ZRFT"
+pub const rpc_version: u8 = 2u8
+
+@derive(Copy, Eq, Show)
+pub enum TransportError {
+    InvalidMagic,
+    UnsupportedVersion,
+    UnknownMsgType,
+    CorruptChecksum,
+    UnexpectedEof,
+    InvalidEncoding,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RaftMsgType {
+    RequestVoteReq,
+    RequestVoteResp,
+    AppendEntriesReq,
+    AppendEntriesResp,
+    InstallSnapshotReq,
+    InstallSnapshotResp,
+    ReadIndexReq,
+    ReadIndexResp,
+    ClientProposalReq,
+    ClientProposalResp,
+}
+
+pub fn RaftMsgType.to_u8(t: RaftMsgType) -> u8 {
+    match t {
+        .RequestVoteReq => 1u8,
+        .RequestVoteResp => 2u8,
+        .AppendEntriesReq => 3u8,
+        .AppendEntriesResp => 4u8,
+        .InstallSnapshotReq => 5u8,
+        .InstallSnapshotResp => 6u8,
+        .ReadIndexReq => 7u8,
+        .ReadIndexResp => 8u8,
+        .ClientProposalReq => 9u8,
+        .ClientProposalResp => 10u8,
+    }
+}
+
+pub fn RaftMsgType.from_u8(v: u8) -> Option<RaftMsgType> {
+    match v {
+        1u8 => .Some(.RequestVoteReq),
+        2u8 => .Some(.RequestVoteResp),
+        3u8 => .Some(.AppendEntriesReq),
+        4u8 => .Some(.AppendEntriesResp),
+        5u8 => .Some(.InstallSnapshotReq),
+        6u8 => .Some(.InstallSnapshotResp),
+        7u8 => .Some(.ReadIndexReq),
+        8u8 => .Some(.ReadIndexResp),
+        9u8 => .Some(.ClientProposalReq),
+        10u8 => .Some(.ClientProposalResp),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RequestVoteReq {
+    pub term: u64,
+    pub candidate_id: u32,
+    pub last_log_index: u64,
+    pub last_log_term: u64,
+    pub is_pre_vote: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RequestVoteResp {
+    pub term: u64,
+    pub vote_granted: bool,
+    pub is_pre_vote: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct AppendEntriesReq {
+    pub term: u64,
+    pub leader_id: u32,
+    pub prev_log_index: u64,
+    pub prev_log_term: u64,
+    pub leader_commit: u64,
+    pub security_version: u64,
+    pub heartbeat_seq: u64,
+    pub entries: Vec<zdb_core.consensus.raft_log.LogEntry>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct AppendEntriesResp {
+    pub term: u64,
+    pub success: bool,
+    pub match_index: u64,
+    pub conflict_index: u64 = 0u64,
+    pub conflict_term: u64 = 0u64,
+    pub heartbeat_seq: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct InstallSnapshotReq {
+    pub term: u64,
+    pub leader_id: u32,
+    pub last_included_index: u64,
+    pub last_included_term: u64,
+    pub offset: u64 = 0u64,
+    pub done: bool = true,
+    pub data: Vec<u8>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct InstallSnapshotResp {
+    pub term: u64,
+    pub last_included_index: u64,
+    pub success: bool,
+    pub next_offset: u64 = 0u64,
+    pub done: bool = true,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReadIndexReq {
+    pub request_id: u64,
+    pub from_node: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReadIndexResp {
+    pub request_id: u64,
+    pub ok: bool,
+    pub read_index: u64,
+    pub leader_hint: Option<u32>,
+    pub security_version: u64,
+}
+
+@derive(Eq, Show)
+pub struct ClientProposalReq {
+    pub request_id: u64,
+    pub kind: zdb_core.consensus.raft_log.EntryKind,
+    pub data: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub struct ClientProposalResp {
+    pub request_id: u64,
+    pub ok: bool,
+    pub leader_hint: Option<u32>,
+    pub log_index: u64,
+    pub revision: u64,
+    pub generation: u64,
+    pub error_code: u16,
+    pub payload: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub enum RaftRpcMessage {
+    RequestVoteReq(RequestVoteReq),
+    RequestVoteResp(RequestVoteResp),
+    AppendEntriesReq(AppendEntriesReq),
+    AppendEntriesResp(AppendEntriesResp),
+    InstallSnapshotReq(InstallSnapshotReq),
+    InstallSnapshotResp(InstallSnapshotResp),
+    ReadIndexReq(ReadIndexReq),
+    ReadIndexResp(ReadIndexResp),
+    ClientProposalReq(ClientProposalReq),
+    ClientProposalResp(ClientProposalResp),
+}
+
+@derive(Eq, Show)
+pub struct DecodedEnvelope {
+    pub from: u32,
+    pub to: u32,
+    pub msg: RaftRpcMessage,
+}
+
+priv fn write_opt_node_id(mut buf: Vec<u8>, v: Option<u32>) {
+    match v {
+        .Some(n) => {
+            buf.push(1u8)
+            zdb_core.codec.wire_codec.write_u32_le(mut buf, n)
+        }
+        .None => buf.push(0u8),
+    }
+}
+
+priv fn read_opt_node_id(input: [u8], mut pos: u64) -> Option<u32> fails { TransportError } {
+    if pos >= input.len() {
+        fail TransportError.UnexpectedEof
+    }
+    let flag = input[pos]
+    pos = pos + 1u64
+    if flag == 0u8 {
+        return .None
+    } else if flag == 1u8 {
+        let v = try {
+            zdb_core.codec.wire_codec.read_u32_le(input, mut pos)?
+        } catch {
+            _ => fail TransportError.UnexpectedEof
+        }
+        return .Some(v)
+    } else {
+        fail TransportError.InvalidEncoding
+    }
+}
+
+priv fn read_bool(input: [u8], mut pos: u64) -> bool fails { TransportError } {
+    if pos >= input.len() {
+        fail TransportError.UnexpectedEof
+    }
+    let b = input[pos]
+    pos = pos + 1u64
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail TransportError.InvalidEncoding
+    }
+}
+
+priv fn read_u16_t(input: [u8], mut pos: u64) -> u16 fails { TransportError } {
+    try {
+        zdb_core.codec.wire_codec.read_u16_le(input, mut pos)?
+    } catch {
+        _ => fail TransportError.UnexpectedEof
+    }
+}
+
+priv fn read_u32_t(input: [u8], mut pos: u64) -> u32 fails { TransportError } {
+    try {
+        zdb_core.codec.wire_codec.read_u32_le(input, mut pos)?
+    } catch {
+        _ => fail TransportError.UnexpectedEof
+    }
+}
+
+priv fn read_u64_t(input: [u8], mut pos: u64) -> u64 fails { TransportError } {
+    try {
+        zdb_core.codec.wire_codec.read_u64_le(input, mut pos)?
+    } catch {
+        _ => fail TransportError.UnexpectedEof
+    }
+}
+
+priv fn read_bytes_t(input: [u8], mut pos: u64) -> Vec<u8> fails { TransportError } {
+    let slice = try {
+        zdb_core.codec.wire_codec.read_bytes_slice(input, mut pos)?
+    } catch {
+        _ => fail TransportError.UnexpectedEof
+    }
+    let out: Vec<u8> = Vec.with_capacity(slice.len())
+    if slice.len() > 0u64 {
+        out.push_bytes(slice)
+    }
+    out
+}
+
+pub fn encode_rpc(msg: RaftRpcMessage) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_u32_le(mut buf, rpc_magic)
+    buf.push(rpc_version)
+
+    match msg {
+        .RequestVoteReq(m) => {
+            buf.push(RaftMsgType.RequestVoteReq.to_u8())
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.term)
+            zdb_core.codec.wire_codec.write_u32_le(mut buf, m.candidate_id)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.last_log_index)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.last_log_term)
+            buf.push(if m.is_pre_vote { 1u8 } else { 0u8 })
+        }
+        .RequestVoteResp(m) => {
+            buf.push(RaftMsgType.RequestVoteResp.to_u8())
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.term)
+            buf.push(if m.vote_granted { 1u8 } else { 0u8 })
+            buf.push(if m.is_pre_vote { 1u8 } else { 0u8 })
+        }
+        .AppendEntriesReq(m) => {
+            buf.push(RaftMsgType.AppendEntriesReq.to_u8())
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.term)
+            zdb_core.codec.wire_codec.write_u32_le(mut buf, m.leader_id)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.prev_log_index)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.prev_log_term)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.leader_commit)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.security_version)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.heartbeat_seq)
+            zdb_core.codec.wire_codec.write_u32_le(mut buf, m.entries.len().to_u32())
+            for e in m.entries {
+                zdb_core.codec.wire_codec.write_u64_le(mut buf, e.index)
+                zdb_core.codec.wire_codec.write_u64_le(mut buf, e.term)
+                buf.push(e.kind.to_u8())
+                zdb_core.codec.wire_codec.write_bytes(mut buf, e.data.view_of())
+            }
+        }
+        .AppendEntriesResp(m) => {
+            buf.push(RaftMsgType.AppendEntriesResp.to_u8())
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.term)
+            buf.push(if m.success { 1u8 } else { 0u8 })
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.match_index)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.conflict_index)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.conflict_term)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.heartbeat_seq)
+        }
+        .InstallSnapshotReq(m) => {
+            buf.push(RaftMsgType.InstallSnapshotReq.to_u8())
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.term)
+            zdb_core.codec.wire_codec.write_u32_le(mut buf, m.leader_id)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.last_included_index)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.last_included_term)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.offset)
+            buf.push(if m.done { 1u8 } else { 0u8 })
+            zdb_core.codec.wire_codec.write_bytes(mut buf, m.data.view_of())
+        }
+        .InstallSnapshotResp(m) => {
+            buf.push(RaftMsgType.InstallSnapshotResp.to_u8())
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.term)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.last_included_index)
+            buf.push(if m.success { 1u8 } else { 0u8 })
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.next_offset)
+            buf.push(if m.done { 1u8 } else { 0u8 })
+        }
+        .ReadIndexReq(m) => {
+            buf.push(RaftMsgType.ReadIndexReq.to_u8())
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.request_id)
+            zdb_core.codec.wire_codec.write_u32_le(mut buf, m.from_node)
+        }
+        .ReadIndexResp(m) => {
+            buf.push(RaftMsgType.ReadIndexResp.to_u8())
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.request_id)
+            buf.push(if m.ok { 1u8 } else { 0u8 })
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.read_index)
+            write_opt_node_id(mut buf, m.leader_hint)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.security_version)
+        }
+        .ClientProposalReq(m) => {
+            buf.push(RaftMsgType.ClientProposalReq.to_u8())
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.request_id)
+            buf.push(m.kind.to_u8())
+            zdb_core.codec.wire_codec.write_bytes(mut buf, m.data.view_of())
+        }
+        .ClientProposalResp(m) => {
+            buf.push(RaftMsgType.ClientProposalResp.to_u8())
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.request_id)
+            buf.push(if m.ok { 1u8 } else { 0u8 })
+            write_opt_node_id(mut buf, m.leader_hint)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.log_index)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.revision)
+            zdb_core.codec.wire_codec.write_u64_le(mut buf, m.generation)
+            zdb_core.codec.wire_codec.write_u16_le(mut buf, m.error_code)
+            zdb_core.codec.wire_codec.write_bytes(mut buf, m.payload.view_of())
+        }
+    }
+
+    let crc = std.hash.crc32c(buf.view_of())
+    zdb_core.codec.wire_codec.write_u32_le(mut buf, crc)
+    buf
+}
+
+pub fn decode_rpc(bytes: [u8]) -> RaftRpcMessage fails { TransportError } {
+    if bytes.len() < 10u64 {
+        fail TransportError.UnexpectedEof
+    }
+    let body = bytes[0..(bytes.len() - 4u64)]
+    let crc_off = bytes.len() - 4u64
+    let expected_crc = read_u32_t(bytes, mut crc_off)?
+    if std.hash.crc32c(body) != expected_crc {
+        fail TransportError.CorruptChecksum
+    }
+
+    let pos: u64 = 0u64
+    let magic = read_u32_t(body, mut pos)?
+    if magic != rpc_magic {
+        fail TransportError.InvalidMagic
+    }
+    if pos >= body.len() {
+        fail TransportError.UnexpectedEof
+    }
+    let ver = body[pos]
+    pos = pos + 1u64
+    if ver != rpc_version {
+        fail TransportError.UnsupportedVersion
+    }
+    if pos >= body.len() {
+        fail TransportError.UnexpectedEof
+    }
+    let msg_type = match RaftMsgType.from_u8(body[pos]) {
+        .Some(t) => t,
+        .None => fail TransportError.UnknownMsgType,
+    }
+    pos = pos + 1u64
+
+    match msg_type {
+        .RequestVoteReq => {
+            let term = read_u64_t(body, mut pos)?
+            let cand = read_u32_t(body, mut pos)?
+            let lli = read_u64_t(body, mut pos)?
+            let llt = read_u64_t(body, mut pos)?
+            let pre = read_bool(body, mut pos)?
+            if pos != body.len() {
+                fail TransportError.InvalidEncoding
+            }
+            .RequestVoteReq(RequestVoteReq {
+                term: term,
+                candidate_id: cand,
+                last_log_index: lli,
+                last_log_term: llt,
+                is_pre_vote: pre,
+            })
+        }
+        .RequestVoteResp => {
+            let term = read_u64_t(body, mut pos)?
+            let granted = read_bool(body, mut pos)?
+            let pre = read_bool(body, mut pos)?
+            if pos != body.len() {
+                fail TransportError.InvalidEncoding
+            }
+            .RequestVoteResp(RequestVoteResp {
+                term: term,
+                vote_granted: granted,
+                is_pre_vote: pre,
+            })
+        }
+        .AppendEntriesReq => {
+            let term = read_u64_t(body, mut pos)?
+            let leader_id = read_u32_t(body, mut pos)?
+            let pli = read_u64_t(body, mut pos)?
+            let plt = read_u64_t(body, mut pos)?
+            let lc = read_u64_t(body, mut pos)?
+            let sec_ver = read_u64_t(body, mut pos)?
+            let hb_seq = read_u64_t(body, mut pos)?
+            let count = read_u32_t(body, mut pos)?.to_u64()
+            if count * 21u64 > body.len() - pos {
+                fail TransportError.InvalidEncoding
+            }
+            let entries: Vec<zdb_core.consensus.raft_log.LogEntry> = Vec.with_capacity(count)
+            let i: u64 = 0u64
+            while i < count {
+                let idx = read_u64_t(body, mut pos)?
+                let eterm = read_u64_t(body, mut pos)?
+                if pos >= body.len() {
+                    fail TransportError.UnexpectedEof
+                }
+                let ekind = match zdb_core.consensus.raft_log.EntryKind.from_u8(body[pos]) {
+                    .Some(k) => k,
+                    .None => fail TransportError.InvalidEncoding,
+                }
+                pos = pos + 1u64
+                let data = read_bytes_t(body, mut pos)?
+                entries.push(zdb_core.consensus.raft_log.LogEntry {
+                    index: idx,
+                    term: eterm,
+                    kind: ekind,
+                    data: move data,
+                })
+                i = i + 1u64
+            }
+            if pos != body.len() {
+                fail TransportError.InvalidEncoding
+            }
+            .AppendEntriesReq(AppendEntriesReq {
+                term: term,
+                leader_id: leader_id,
+                prev_log_index: pli,
+                prev_log_term: plt,
+                leader_commit: lc,
+                security_version: sec_ver,
+                heartbeat_seq: hb_seq,
+                entries: move entries,
+            })
+        }
+        .AppendEntriesResp => {
+            let term = read_u64_t(body, mut pos)?
+            let success = read_bool(body, mut pos)?
+            let match_idx = read_u64_t(body, mut pos)?
+            let conf_idx = read_u64_t(body, mut pos)?
+            let conf_term = read_u64_t(body, mut pos)?
+            let hb_seq = read_u64_t(body, mut pos)?
+            if pos != body.len() {
+                fail TransportError.InvalidEncoding
+            }
+            .AppendEntriesResp(AppendEntriesResp {
+                term: term,
+                success: success,
+                match_index: match_idx,
+                conflict_index: conf_idx,
+                conflict_term: conf_term,
+                heartbeat_seq: hb_seq,
+            })
+        }
+        .InstallSnapshotReq => {
+            let term = read_u64_t(body, mut pos)?
+            let leader_id = read_u32_t(body, mut pos)?
+            let lii = read_u64_t(body, mut pos)?
+            let lit = read_u64_t(body, mut pos)?
+            let offset = read_u64_t(body, mut pos)?
+            let done = read_bool(body, mut pos)?
+            let data = read_bytes_t(body, mut pos)?
+            if pos != body.len() {
+                fail TransportError.InvalidEncoding
+            }
+            .InstallSnapshotReq(InstallSnapshotReq {
+                term: term,
+                leader_id: leader_id,
+                last_included_index: lii,
+                last_included_term: lit,
+                offset: offset,
+                done: done,
+                data: move data,
+            })
+        }
+        .InstallSnapshotResp => {
+            let term = read_u64_t(body, mut pos)?
+            let lii = read_u64_t(body, mut pos)?
+            let success = read_bool(body, mut pos)?
+            let next_offset: u64 = 0u64
+            let done: bool = true
+            if pos < body.len() {
+                next_offset = read_u64_t(body, mut pos)?
+                done = read_bool(body, mut pos)?
+            }
+            if pos != body.len() {
+                fail TransportError.InvalidEncoding
+            }
+            .InstallSnapshotResp(InstallSnapshotResp {
+                term: term,
+                last_included_index: lii,
+                success: success,
+                next_offset: next_offset,
+                done: done,
+            })
+        }
+        .ReadIndexReq => {
+            let req_id = read_u64_t(body, mut pos)?
+            let from_node = read_u32_t(body, mut pos)?
+            if pos != body.len() {
+                fail TransportError.InvalidEncoding
+            }
+            .ReadIndexReq(ReadIndexReq {
+                request_id: req_id,
+                from_node: from_node,
+            })
+        }
+        .ReadIndexResp => {
+            let req_id = read_u64_t(body, mut pos)?
+            let ok = read_bool(body, mut pos)?
+            let ridx = read_u64_t(body, mut pos)?
+            let hint = read_opt_node_id(body, mut pos)?
+            let sec_ver = read_u64_t(body, mut pos)?
+            if pos != body.len() {
+                fail TransportError.InvalidEncoding
+            }
+            .ReadIndexResp(ReadIndexResp {
+                request_id: req_id,
+                ok: ok,
+                read_index: ridx,
+                leader_hint: hint,
+                security_version: sec_ver,
+            })
+        }
+        .ClientProposalReq => {
+            let req_id = read_u64_t(body, mut pos)?
+            if pos >= body.len() {
+                fail TransportError.UnexpectedEof
+            }
+            let kind = match zdb_core.consensus.raft_log.EntryKind.from_u8(body[pos]) {
+                .Some(k) => k,
+                .None => fail TransportError.InvalidEncoding,
+            }
+            pos = pos + 1u64
+            let data = read_bytes_t(body, mut pos)?
+            if pos != body.len() {
+                fail TransportError.InvalidEncoding
+            }
+            .ClientProposalReq(ClientProposalReq {
+                request_id: req_id,
+                kind: kind,
+                data: move data,
+            })
+        }
+        .ClientProposalResp => {
+            let req_id = read_u64_t(body, mut pos)?
+            let ok = read_bool(body, mut pos)?
+            let hint = read_opt_node_id(body, mut pos)?
+            let lidx = read_u64_t(body, mut pos)?
+            let rev = read_u64_t(body, mut pos)?
+            let gen = read_u64_t(body, mut pos)?
+            let ecode = read_u16_t(body, mut pos)?
+            let payload = read_bytes_t(body, mut pos)?
+            if pos != body.len() {
+                fail TransportError.InvalidEncoding
+            }
+            .ClientProposalResp(ClientProposalResp {
+                request_id: req_id,
+                ok: ok,
+                leader_hint: hint,
+                log_index: lidx,
+                revision: rev,
+                generation: gen,
+                error_code: ecode,
+                payload: move payload,
+            })
+        }
+    }
+}
+
+pub fn send_rpc(
+    from: u32,
+    to: u32,
+    msg: RaftRpcMessage,
+) needs { zdb_core.io.network_io.NetworkIo } fails { zdb_core.io.network_io.NetworkError } {
+    let raw = encode_rpc(msg)
+    zdb_core.io.network_io.NetworkIo.send(from, to, raw.view_of())?
+}
+
+@derive(Copy, Eq, Show)
+pub enum PollRpcError {
+    Network(zdb_core.io.network_io.NetworkError),
+    Transport(TransportError),
+}
+
+pub fn poll_recv_rpc(
+    node: u32,
+) -> Option<DecodedEnvelope> needs { zdb_core.io.network_io.NetworkIo } fails { PollRpcError } {
+    let raw_opt = try {
+        zdb_core.io.network_io.NetworkIo.poll_recv(node)?
+    } catch {
+        e => fail PollRpcError.Network(e)
+    }
+    let raw = match move raw_opt {
+        .Some(m) => move m,
+        .None => return .None,
+    }
+    let msg = try {
+        decode_rpc(raw.payload.view_of())?
+    } catch {
+        e => fail PollRpcError.Transport(e)
+    }
+    .Some(DecodedEnvelope {
+        from: raw.from,
+        to: raw.to,
+        msg: move msg,
+    })
+}
+
+// --- ChannelNetworkIo ---
+
+priv struct NodeInbox {
+    node: u32,
+    queue: Vec<zdb_core.io.network_io.NetMessage>,
+}
+
+priv struct ChannelNetworkState {
+    inboxes: Vec<NodeInbox>,
+    blocked: Vec<u64>,
+}
+
+priv fn link_key(from: u32, to: u32) -> u64 {
+    (from.to_u64() << 32) | to.to_u64()
+}
+
+/// Thread-safe in-process `NetworkIo` channel bus for multi-threaded local Raft clusters
+/// and deterministic zero-fault unit tests.
+pub linear struct ChannelNetworkIo {
+    state: std.sync.Shared<std.sync.Mutex<ChannelNetworkState>>,
+}
+
+pub fn ChannelNetworkIo.new() -> ChannelNetworkIo {
+    ChannelNetworkIo {
+        state: std.sync.Shared.new_mutex(ChannelNetworkState {
+            inboxes: Vec.new(),
+            blocked: Vec.new(),
+        }),
+    }
+}
+
+pub fn ChannelNetworkIo.share(c: ChannelNetworkIo) -> ChannelNetworkIo {
+    ChannelNetworkIo {
+        state: std.sync.Shared.share(c.state),
+    }
+}
+
+pub fn ChannelNetworkIo.handle(c: ChannelNetworkIo) -> std.sync.Shared<std.sync.Mutex<ChannelNetworkState>> {
+    std.sync.Shared.share(c.state)
+}
+
+pub fn ChannelNetworkIo.close(move c: ChannelNetworkIo) {
+    let ChannelNetworkIo { state } = move c
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn ChannelNetworkIo.set_link_blocked(c: ChannelNetworkIo, from: u32, to: u32, is_blocked: bool) {
+    let k = link_key(from, to)
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        if is_blocked {
+            let found = for bk in st.blocked.view_of() {
+                if bk == k {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                st.blocked.push(k)
+            }
+        } else {
+            let i: u64 = 0u64
+            while i < st.blocked.len() {
+                if st.blocked[i] == k {
+                    let _rm_ok = try {
+                        let _ = st.blocked.remove(i)?
+                        true
+                    } catch {
+                        std.NotFound { .. } => {
+                            i = i + 1u64
+                            false
+                        }
+                    }
+                } else {
+                    i = i + 1u64
+                }
+            }
+        }
+    }
+}
+
+priv fn chan_send(
+    state: std.sync.Shared<std.sync.Mutex<ChannelNetworkState>>,
+    from: u32,
+    to: u32,
+    payload: [u8],
+) {
+    let k = link_key(from, to)
+    std.sync.Shared.with_mutex(state) { mut st =>
+        for bk in st.blocked.view_of() {
+            if bk == k {
+                return
+            }
+        }
+        let dup: Vec<u8> = Vec.with_capacity(payload.len())
+        if payload.len() > 0u64 {
+            dup.push_bytes(payload)
+        }
+        let msg = zdb_core.io.network_io.NetMessage {
+            from: from,
+            to: to,
+            payload: move dup,
+        }
+        let i: u64 = 0u64
+        while i < st.inboxes.len() {
+            if st.inboxes[i].node == to {
+                st.inboxes[i].queue.push(move msg)
+                return
+            }
+            i = i + 1u64
+        }
+        let q: Vec<zdb_core.io.network_io.NetMessage> = Vec.with_capacity(4u64)
+        q.push(move msg)
+        st.inboxes.push(NodeInbox { node: to, queue: move q })
+    }
+}
+
+priv fn chan_poll_recv(
+    state: std.sync.Shared<std.sync.Mutex<ChannelNetworkState>>,
+    node: u32,
+) -> Option<zdb_core.io.network_io.NetMessage> {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let found_i: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < st.inboxes.len() {
+            if st.inboxes[i].node == node {
+                if st.inboxes[i].queue.len() > 0u64 {
+                    found_i = .Some(i)
+                }
+                break
+            }
+            i = i + 1u64
+        }
+        match found_i {
+            .None => .None,
+            .Some(idx) => {
+                let msg = try {
+                    st.inboxes[idx].queue.remove(0u64)?
+                } catch {
+                    std.NotFound { .. } => return .None
+                }
+                .Some(move msg)
+            }
+        }
+    }
+}
+
+priv fn close_chan_state(move state: std.sync.Shared<std.sync.Mutex<ChannelNetworkState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub layer ChannelNetworkLayer(
+    move state: std.sync.Shared<std.sync.Mutex<ChannelNetworkState>>,
+) : zdb_core.io.network_io.NetworkIo {
+    defer close_chan_state(move state)
+    fn send(from: u32, to: u32, payload: [u8]) fails { zdb_core.io.network_io.NetworkError } {
+        chan_send(state, from, to, payload)
+    }
+    fn poll_recv(node: u32) -> Option<zdb_core.io.network_io.NetMessage> fails { zdb_core.io.network_io.NetworkError } {
+        chan_poll_recv(state, node)
+    }
+    fn tick() {}
+}
+
+test "RaftTransport RPC binary framing roundtrips and checksum verification" {
+    let ch = ChannelNetworkIo.new()
+    defer ch.close()
+
+    provide {
+        ChannelNetworkLayer(ch.handle()),
+    } {
+        let entries: Vec<zdb_core.consensus.raft_log.LogEntry> = [
+            zdb_core.consensus.raft_log.LogEntry.from_slice(4u64, 2u64, .Command, "set:/orgs/acme/posts/p1"),
+            zdb_core.consensus.raft_log.LogEntry.from_slice(5u64, 2u64, .SecurityMutation, "revoke:alice"),
+        ].to_vec()
+        send_rpc(1u32, 2u32, .AppendEntriesReq(AppendEntriesReq {
+            term: 2u64,
+            leader_id: 1u32,
+            prev_log_index: 3u64,
+            prev_log_term: 1u64,
+            leader_commit: 3u64,
+            security_version: 7u64,
+            heartbeat_seq: 42u64,
+            entries: move entries,
+        }))?
+
+        let env = match poll_recv_rpc(2u32)? {
+            .Some(e) => move e,
+            .None => { assert false; return },
+        }
+        assert env.from == 1u32
+        assert env.to == 2u32
+        match env.msg {
+            .AppendEntriesReq(req) => {
+                assert req.security_version == 7u64
+                assert req.heartbeat_seq == 42u64
+                assert req.entries.len() == 2u64
+                assert std.bytes.eq(req.entries[1].data.view_of(), "revoke:alice")
+            }
+            _ => assert false,
+        }
+
+        // Corrupt checksum detection + protocol v1 rejection
+        let raw = encode_rpc(.ReadIndexResp(ReadIndexResp {
+            request_id: 9u64,
+            ok: true,
+            read_index: 12u64,
+            leader_hint: .Some(1u32),
+            security_version: 3u64,
+        }))
+        assert raw[4] == rpc_version
+
+        let v1_frame: Vec<u8> = Vec.with_capacity(raw.len())
+        v1_frame.push_bytes(raw.view_of())
+        v1_frame[4] = 1u8
+        let v1_crc = std.hash.crc32c(v1_frame.view_of()[0..(v1_frame.len() - 4u64)])
+        let ci = v1_frame.len() - 4u64
+        v1_frame[ci] = (v1_crc & 0xFFu32).to_u8()
+        v1_frame[ci + 1u64] = ((v1_crc >> 8) & 0xFFu32).to_u8()
+        v1_frame[ci + 2u64] = ((v1_crc >> 16) & 0xFFu32).to_u8()
+        v1_frame[ci + 3u64] = ((v1_crc >> 24) & 0xFFu32).to_u8()
+
+        let r_v1 = try {
+            let _ = decode_rpc(v1_frame.view_of())?
+            0u8
+        } catch {
+            TransportError.UnsupportedVersion => 1u8,
+            TransportError.InvalidMagic |
+            TransportError.UnknownMsgType |
+            TransportError.CorruptChecksum |
+            TransportError.UnexpectedEof |
+            TransportError.InvalidEncoding => 2u8,
+        }
+        assert r_v1 == 1u8
+
+        raw[raw.len() - 1u64] = raw[raw.len() - 1u64] ^ 0xFFu8
+        let r_crc = try {
+            let _ = decode_rpc(raw.view_of())?
+            0u8
+        } catch {
+            TransportError.CorruptChecksum => 1u8,
+            TransportError.InvalidMagic |
+            TransportError.UnsupportedVersion |
+            TransportError.UnknownMsgType |
+            TransportError.UnexpectedEof |
+            TransportError.InvalidEncoding => 2u8,
+        }
+        assert r_crc == 1u8
+    }
+}

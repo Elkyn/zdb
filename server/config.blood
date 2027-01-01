@@ -1,0 +1,1209 @@
+namespace zdb_server.config
+
+@derive(Copy, Eq, Show)
+pub enum ConfigError {
+    InvalidMode,
+    InvalidFlag,
+    MissingFlagValue,
+    InvalidPort,
+    InvalidNumber,
+    InvalidBool,
+    InvalidLogFormat,
+    SecretFileReadFailed,
+    UnsafeDevBind,
+    UnsafeGatewayHs256,
+    MetricsAuthRequiresJwtVerifier,
+    WeakJwtSecret,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ServerMode {
+    SingleNode,
+    Core,
+    Gateway,
+}
+
+pub fn ServerMode.from_str(s: str) -> ServerMode fails { ConfigError } {
+    if s == "single-node" || s == "single_node" { return .SingleNode }
+    if s == "core" { return .Core }
+    if s == "gateway" { return .Gateway }
+    fail .InvalidMode
+}
+
+pub fn ServerMode.to_str(m: ServerMode) -> str {
+    match m {
+        .SingleNode => "single-node",
+        .Core => "core",
+        .Gateway => "gateway",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiagSource {
+    Flag,
+    Env,
+}
+
+@derive(Eq, Show)
+pub struct ParseDiagnostic {
+    pub source: DiagSource = .Flag,
+    pub name: str = "",
+    pub value: str = "",
+    pub detail: str = "",
+}
+
+pub fn ParseDiagnostic.new() -> ParseDiagnostic {
+    ParseDiagnostic {}
+}
+
+pub fn ParseDiagnostic.set(mut d: ParseDiagnostic, source: DiagSource, name: str, val: str, detail: str) {
+    d.source = source
+    d.name = name.clone()
+    d.value = val.clone()
+    d.detail = detail.clone()
+}
+
+pub fn ParseDiagnostic.format_message(d: ParseDiagnostic) -> str {
+    let src_label = match d.source {
+        .Env => "env var",
+        .Flag => "flag",
+    }
+    if d.value.len() > 0u64 {
+        "invalid $src_label '${d.name}' (value='${d.value}'): ${d.detail}"
+    } else {
+        "invalid $src_label '${d.name}': ${d.detail}"
+    }
+}
+
+pub struct ServerConfig {
+    pub mode: ServerMode = .SingleNode,
+    pub data_dir: str = "./zdb_data",
+    pub listen: str = "127.0.0.1:7654",
+    pub core_rpc_listen: str = "127.0.0.1:7655",
+    pub raft_listen: str = "127.0.0.1:7656",
+    pub archive_endpoint: str = "",
+    pub archive_bucket: str = "zdb-backups",
+    pub archive_signing_key: str = "",
+    pub archive_bearer_token: str = "",
+    pub archive_access_key_id: str = "",
+    pub archive_secret_access_key: str = "",
+    pub archive_region: str = "us-east-1",
+    pub archive_session_token: str = "",
+    pub restore_root: str = "",
+    pub allowed_origins: str = "",
+    pub jwks_url: str = "",
+    pub jwt_issuer: str = "",
+    pub jwt_audience: str = "",
+    pub jwt_hs256_secret: str = "",
+    pub cluster_secret: str = "",
+    pub cluster_secret_prev: str = "",
+    pub gateway_secret: str = "",
+    pub gateway_secret_prev: str = "",
+    pub raft_secret: str = "",
+    pub raft_secret_prev: str = "",
+    pub node_id: str = "node-1",
+    pub peers: Vec<str> = Vec.new(),
+    pub core_endpoints: Vec<str> = Vec.new(),
+    pub raft_groups: u32 = 1u32,
+    pub raft_enabled: bool = false,
+    pub raft_enabled_explicit: bool = false,
+    pub backup_interval_sec: u64 = 0u64,
+    pub gc_interval_sec: u64 = 0u64,
+    pub gc_retention_sec: u64 = 86400u64,
+    pub allow_anonymous_dev: bool = false,
+    pub unsafe_dev_bind: bool = false,
+    pub unsafe_gateway_hs256: bool = false,
+    pub metrics_require_auth: bool = false,
+    pub dev_mode: bool = false,
+    pub unindexed_scan_threshold: u32 = 0u32,
+    pub log_format: zdb_server.logger.Format = .Json,
+    pub show_help: bool = false,
+    pub ws_max_pending_bytes: u64 = 1048576u64,
+    pub ws_max_subs_per_conn: u64 = 256u64,
+    pub ws_idle_timeout_sec: u64 = 3600u64,
+    pub ws_auth_deadline_ms: u32 = 5000u32,
+    pub block_cache_mb: u32 = 32u32,
+}
+
+pub fn ServerConfig.init_default() -> ServerConfig {
+    ServerConfig {}
+}
+
+pub fn ServerConfig.effective_gateway_secret(cfg: ServerConfig) -> str {
+    if cfg.gateway_secret.len() > 0u64 { cfg.gateway_secret.clone() } else { cfg.cluster_secret.clone() }
+}
+
+pub fn ServerConfig.effective_gateway_secret_prev(cfg: ServerConfig) -> str {
+    if cfg.gateway_secret_prev.len() > 0u64 { cfg.gateway_secret_prev.clone() } else { cfg.cluster_secret_prev.clone() }
+}
+
+pub fn ServerConfig.effective_raft_secret(cfg: ServerConfig) -> str {
+    if cfg.raft_secret.len() > 0u64 { cfg.raft_secret.clone() } else { cfg.cluster_secret.clone() }
+}
+
+pub fn ServerConfig.effective_raft_secret_prev(cfg: ServerConfig) -> str {
+    if cfg.raft_secret_prev.len() > 0u64 { cfg.raft_secret_prev.clone() } else { cfg.cluster_secret_prev.clone() }
+}
+
+pub fn ServerConfig.validate(cfg: ServerConfig) fails { ConfigError } {
+    if cfg.allow_anonymous_dev && !cfg.unsafe_dev_bind && !is_loopback_listen_addr(cfg.listen) {
+        fail .UnsafeDevBind
+    }
+    if cfg.mode == .Gateway && cfg.jwt_hs256_secret.len() > 0u64 && !cfg.unsafe_gateway_hs256 {
+        fail .UnsafeGatewayHs256
+    }
+    if cfg.metrics_require_auth && !cfg.allow_anonymous_dev &&
+        cfg.jwt_hs256_secret.len() == 0u64 && cfg.jwks_url.len() == 0u64
+    {
+        fail .MetricsAuthRequiresJwtVerifier
+    }
+    if !cfg.allow_anonymous_dev && cfg.jwt_hs256_secret.len() > 0u64 && cfg.jwt_hs256_secret.len() < 32u64 {
+        fail .WeakJwtSecret
+    }
+}
+
+priv struct ParseState {
+    explicit_allow_anon: bool = false,
+    explicit_unindexed_threshold: bool = false,
+    explicit_log_format: bool = false,
+    explicit_listen: bool = false,
+    port_from_env: Option<u16> = .None,
+    node_id_explicit: bool = false,
+    node_id_from_pod_name: bool = false,
+}
+
+pub const max_secret_file_bytes: u64 = 64u64 * 1024u64
+
+pub fn ServerConfig.parse_from_process() -> ServerConfig needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let diag = ParseDiagnostic.new()
+    ServerConfig.parse_from_process_with_diagnostics(mut diag)?
+}
+
+pub fn ServerConfig.parse_from_process_with_diagnostics(
+    mut diag: ParseDiagnostic,
+) -> ServerConfig needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let argv: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while true {
+        if std.sys.Env.arg(i) is .Some(a) {
+            argv.push(move a)
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    let env_map: Map<str, str> = Map.new()
+    for ent in std.sys.Env.vars_bytes() {
+        let k_res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(ent.key.view_of())? }
+        let v_res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(ent.value.view_of())? }
+        match (k_res, v_res) {
+            (.Ok(k), .Ok(v)) => env_map.insert(move k, move v),
+            _ => {}
+        }
+    }
+    parse_slice_internal(argv.view_of(), .Some(env_map), mut diag)?
+}
+
+pub fn ServerConfig.parse_slice(
+    argv: [str],
+    env_map: Option<Map<str, str>>,
+) -> ServerConfig needs { std.sys.Fs } fails { ConfigError } {
+    let diag = ParseDiagnostic.new()
+    parse_slice_internal(argv, env_map, mut diag)?
+}
+
+pub fn ServerConfig.parse_slice_with_diagnostics(
+    argv: [str],
+    env_map: Option<Map<str, str>>,
+    mut diag: ParseDiagnostic,
+) -> ServerConfig needs { std.sys.Fs } fails { ConfigError } {
+    parse_slice_internal(argv, env_map, mut diag)?
+}
+
+priv fn parse_slice_internal(
+    argv: [str],
+    env_map: Option<Map<str, str>>,
+    mut diag: ParseDiagnostic,
+) -> ServerConfig needs { std.sys.Fs } fails { ConfigError } {
+    let cfg = ServerConfig.init_default()
+    let state = ParseState {}
+
+    // Quick scan for --help / -h before validating env vars so --help always works
+    for arg in argv {
+        if arg == "--help" || arg == "-h" {
+            cfg.show_help = true
+            return cfg
+        }
+    }
+
+    if env_map is .Some(env) {
+        apply_env(mut cfg, env, mut state, mut diag)?
+    }
+    apply_args(mut cfg, argv, mut state, mut diag)?
+
+    // Apply --dev defaults unless explicitly overridden by env or CLI flags
+    if cfg.dev_mode {
+        if !state.explicit_allow_anon {
+            cfg.allow_anonymous_dev = true
+        }
+        if !state.explicit_unindexed_threshold {
+            cfg.unindexed_scan_threshold = 1000u32
+        }
+        if !state.explicit_log_format {
+            cfg.log_format = .Pretty
+        }
+    }
+
+    // Apply PORT= env var after --dev / allow_anonymous_dev resolution so dev mode binds loopback.
+    if state.port_from_env is .Some(port) {
+        if !state.explicit_listen {
+            let bind_host = if cfg.dev_mode || cfg.allow_anonymous_dev { "127.0.0.1" } else { "0.0.0.0" }
+            cfg.listen = "$bind_host:$port"
+        }
+    }
+
+    resolve_stateful_set_node_id(mut cfg, state)
+    cfg
+}
+
+priv fn record_diag(mut diag: ParseDiagnostic, source: DiagSource, name: str, val: str, detail: str) {
+    diag.set(source, name, val, detail)
+}
+
+priv fn env_get(env: Map<str, str>, key: str) -> Option<str> {
+    env.lookup(key)
+}
+
+priv fn env_get2(env: Map<str, str>, k1: str, k2: str) -> Option<str> {
+    match env.lookup(k1) {
+        .Some(v) => .Some(v),
+        .None => env.lookup(k2),
+    }
+}
+
+priv fn apply_env(
+    mut cfg: ServerConfig,
+    env: Map<str, str>,
+    mut state: ParseState,
+    mut diag: ParseDiagnostic,
+) needs { std.sys.Fs } fails { ConfigError } {
+    if env_get(env, "ZDB_MODE") is .Some(v) {
+        cfg.mode = try { ServerMode.from_str(v)? } catch {
+            _ => {
+                record_diag(mut diag, .Env, "ZDB_MODE", v, "expected single-node, core, or gateway")
+                fail .InvalidMode
+            }
+        }
+    }
+    if env_get(env, "ZDB_DATA_DIR") is .Some(v) {
+        cfg.data_dir = v.clone()
+    }
+    if env_get(env, "ZDB_HTTP_ADDR") is .Some(v) {
+        cfg.listen = v.clone()
+        state.explicit_listen = true
+    }
+    if !state.explicit_listen {
+        if env_get(env, "PORT") is .Some(port_str) {
+            let port = try { std.num.parse_u16(port_str)? } catch {
+                _ => {
+                    record_diag(mut diag, .Env, "PORT", port_str, "expected TCP port integer 0..65535")
+                    fail .InvalidPort
+                }
+            }
+            state.port_from_env = .Some(port)
+        }
+    }
+    if env_get(env, "ZDB_CORE_RPC_ADDR") is .Some(v) {
+        cfg.core_rpc_listen = v.clone()
+    }
+    if env_get(env, "ZDB_RAFT_ADDR") is .Some(v) {
+        cfg.raft_listen = v.clone()
+    }
+    if env_get(env, "ZDB_NODE_ID") is .Some(v) {
+        if v.len() > 0u64 {
+            cfg.node_id = v.clone()
+            state.node_id_explicit = true
+        }
+    } else if env_get(env, "ZDB_RAFT_NODE_ID") is .Some(v) {
+        if v.len() > 0u64 {
+            cfg.node_id = v.clone()
+            state.node_id_explicit = true
+        }
+    } else if env_get(env, "POD_NAME") is .Some(v) {
+        if v.len() > 0u64 {
+            cfg.node_id = v.clone()
+            state.node_id_from_pod_name = true
+        }
+    }
+    if env_get(env, "ZDB_PEERS") is .Some(v) {
+        cfg.peers = split_csv_list(v)
+    }
+    if env_get(env, "ZDB_RAFT_PEERS") is .Some(v) {
+        cfg.peers = split_csv_list(v)
+    }
+    if env_get(env, "ZDB_RAFT_ENABLED") is .Some(v) {
+        cfg.raft_enabled = parse_bool_checked(v, .Env, "ZDB_RAFT_ENABLED", mut diag)?
+        cfg.raft_enabled_explicit = true
+    }
+    if env_get(env, "ZDB_CORE_ENDPOINTS") is .Some(v) {
+        cfg.core_endpoints = split_csv_list(v)
+    }
+    if env_get(env, "ZDB_ARCHIVE_ENDPOINT") is .Some(v) {
+        cfg.archive_endpoint = v.clone()
+    }
+    if env_get(env, "ZDB_ARCHIVE_BUCKET") is .Some(v) {
+        if v.len() > 0u64 { cfg.archive_bucket = v.clone() }
+    }
+    if env_get(env, "ZDB_ARCHIVE_SIGNING_KEY") is .Some(v) {
+        cfg.archive_signing_key = v.clone()
+    }
+    if env_get(env, "ZDB_ARCHIVE_SIGNING_KEY_FILE") is .Some(v) {
+        cfg.archive_signing_key = read_secret_file(v, .Env, "ZDB_ARCHIVE_SIGNING_KEY_FILE", mut diag)?
+    }
+    if env_get(env, "ZDB_ARCHIVE_BEARER_TOKEN") is .Some(v) {
+        cfg.archive_bearer_token = v.clone()
+    }
+    if env_get2(env, "ZDB_ARCHIVE_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID") is .Some(v) {
+        cfg.archive_access_key_id = v.clone()
+    }
+    if env_get2(env, "ZDB_ARCHIVE_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY") is .Some(v) {
+        cfg.archive_secret_access_key = v.clone()
+    }
+    if env_get2(env, "ZDB_ARCHIVE_REGION", "AWS_REGION") is .Some(v) {
+        if v.len() > 0u64 { cfg.archive_region = v.clone() }
+    }
+    if env_get2(env, "ZDB_ARCHIVE_SESSION_TOKEN", "AWS_SESSION_TOKEN") is .Some(v) {
+        cfg.archive_session_token = v.clone()
+    }
+    if env_get(env, "ZDB_RESTORE_ROOT") is .Some(v) {
+        cfg.restore_root = v.clone()
+    }
+    if env_get(env, "ZDB_ALLOWED_ORIGINS") is .Some(v) {
+        cfg.allowed_origins = v.clone()
+    }
+    if env_get(env, "ZDB_JWKS_URL") is .Some(v) {
+        cfg.jwks_url = v.clone()
+    }
+    if env_get(env, "ZDB_JWT_ISSUER") is .Some(v) {
+        cfg.jwt_issuer = v.clone()
+    }
+    if env_get(env, "ZDB_JWT_AUDIENCE") is .Some(v) {
+        cfg.jwt_audience = v.clone()
+    }
+    if env_get(env, "ZDB_JWT_HS256_SECRET") is .Some(v) {
+        cfg.jwt_hs256_secret = v.clone()
+    }
+    if env_get(env, "ZDB_JWT_HS256_SECRET_FILE") is .Some(v) {
+        cfg.jwt_hs256_secret = read_secret_file(v, .Env, "ZDB_JWT_HS256_SECRET_FILE", mut diag)?
+    }
+    if env_get(env, "ZDB_CLUSTER_SECRET") is .Some(v) {
+        cfg.cluster_secret = v.clone()
+    }
+    if env_get(env, "ZDB_CLUSTER_SECRET_FILE") is .Some(v) {
+        cfg.cluster_secret = read_secret_file(v, .Env, "ZDB_CLUSTER_SECRET_FILE", mut diag)?
+    }
+    if env_get(env, "ZDB_CLUSTER_SECRET_PREV") is .Some(v) {
+        cfg.cluster_secret_prev = v.clone()
+    }
+    if env_get(env, "ZDB_CLUSTER_SECRET_PREV_FILE") is .Some(v) {
+        cfg.cluster_secret_prev = read_secret_file(v, .Env, "ZDB_CLUSTER_SECRET_PREV_FILE", mut diag)?
+    }
+    if env_get(env, "ZDB_GATEWAY_SECRET") is .Some(v) {
+        cfg.gateway_secret = v.clone()
+    }
+    if env_get(env, "ZDB_GATEWAY_SECRET_FILE") is .Some(v) {
+        cfg.gateway_secret = read_secret_file(v, .Env, "ZDB_GATEWAY_SECRET_FILE", mut diag)?
+    }
+    if env_get(env, "ZDB_GATEWAY_SECRET_PREV") is .Some(v) {
+        cfg.gateway_secret_prev = v.clone()
+    }
+    if env_get(env, "ZDB_GATEWAY_SECRET_PREV_FILE") is .Some(v) {
+        cfg.gateway_secret_prev = read_secret_file(v, .Env, "ZDB_GATEWAY_SECRET_PREV_FILE", mut diag)?
+    }
+    if env_get(env, "ZDB_RAFT_SECRET") is .Some(v) {
+        cfg.raft_secret = v.clone()
+    }
+    if env_get(env, "ZDB_RAFT_SECRET_FILE") is .Some(v) {
+        cfg.raft_secret = read_secret_file(v, .Env, "ZDB_RAFT_SECRET_FILE", mut diag)?
+    }
+    if env_get(env, "ZDB_RAFT_SECRET_PREV") is .Some(v) {
+        cfg.raft_secret_prev = v.clone()
+    }
+    if env_get(env, "ZDB_RAFT_SECRET_PREV_FILE") is .Some(v) {
+        cfg.raft_secret_prev = read_secret_file(v, .Env, "ZDB_RAFT_SECRET_PREV_FILE", mut diag)?
+    }
+    if env_get(env, "ZDB_WS_AUTH_DEADLINE_MS") is .Some(v) {
+        cfg.ws_auth_deadline_ms = parse_u32_checked(v, .Env, "ZDB_WS_AUTH_DEADLINE_MS", mut diag)?
+    }
+    if env_get(env, "ZDB_RAFT_GROUPS") is .Some(v) {
+        let g = parse_u32_checked(v, .Env, "ZDB_RAFT_GROUPS", mut diag)?
+        cfg.raft_groups = if g == 0u32 { 1u32 } else { g }
+    }
+    if env_get(env, "ZDB_BACKUP_INTERVAL_SEC") is .Some(v) {
+        cfg.backup_interval_sec = parse_u64_checked(v, .Env, "ZDB_BACKUP_INTERVAL_SEC", mut diag)?
+    }
+    if env_get(env, "ZDB_GC_INTERVAL_SEC") is .Some(v) {
+        cfg.gc_interval_sec = parse_u64_checked(v, .Env, "ZDB_GC_INTERVAL_SEC", mut diag)?
+    }
+    if env_get(env, "ZDB_GC_RETENTION_SEC") is .Some(v) {
+        cfg.gc_retention_sec = parse_u64_checked(v, .Env, "ZDB_GC_RETENTION_SEC", mut diag)?
+    }
+    if env_get(env, "ZDB_DEV") is .Some(v) {
+        cfg.dev_mode = parse_bool_checked(v, .Env, "ZDB_DEV", mut diag)?
+    }
+    if env_get(env, "ZDB_ALLOW_ANONYMOUS_DEV") is .Some(v) {
+        cfg.allow_anonymous_dev = parse_bool_checked(v, .Env, "ZDB_ALLOW_ANONYMOUS_DEV", mut diag)?
+        state.explicit_allow_anon = true
+    }
+    if env_get(env, "ZDB_UNSAFE_DEV_BIND") is .Some(v) {
+        cfg.unsafe_dev_bind = parse_bool_checked(v, .Env, "ZDB_UNSAFE_DEV_BIND", mut diag)?
+    }
+    if env_get(env, "ZDB_UNSAFE_GATEWAY_HS256") is .Some(v) {
+        cfg.unsafe_gateway_hs256 = parse_bool_checked(v, .Env, "ZDB_UNSAFE_GATEWAY_HS256", mut diag)?
+    }
+    if env_get(env, "ZDB_METRICS_REQUIRE_AUTH") is .Some(v) {
+        cfg.metrics_require_auth = parse_bool_checked(v, .Env, "ZDB_METRICS_REQUIRE_AUTH", mut diag)?
+    }
+    if env_get(env, "ZDB_UNINDEXED_SCAN_THRESHOLD") is .Some(v) {
+        cfg.unindexed_scan_threshold = parse_u32_checked(v, .Env, "ZDB_UNINDEXED_SCAN_THRESHOLD", mut diag)?
+        state.explicit_unindexed_threshold = true
+    }
+    if env_get(env, "ZDB_LOG_FORMAT") is .Some(v) {
+        cfg.log_format = try { zdb_server.logger.Format.from_str(v)? } catch {
+            _ => {
+                record_diag(mut diag, .Env, "ZDB_LOG_FORMAT", v, "expected json or pretty")
+                fail .InvalidLogFormat
+            }
+        }
+        state.explicit_log_format = true
+    }
+    if env_get(env, "ZDB_WS_MAX_PENDING_BYTES") is .Some(v) {
+        cfg.ws_max_pending_bytes = parse_u64_checked(v, .Env, "ZDB_WS_MAX_PENDING_BYTES", mut diag)?
+    }
+    if env_get(env, "ZDB_WS_MAX_SUBS_PER_CONN") is .Some(v) {
+        cfg.ws_max_subs_per_conn = parse_u64_checked(v, .Env, "ZDB_WS_MAX_SUBS_PER_CONN", mut diag)?
+    }
+    if env_get(env, "ZDB_WS_IDLE_TIMEOUT_SEC") is .Some(v) {
+        cfg.ws_idle_timeout_sec = parse_u64_checked(v, .Env, "ZDB_WS_IDLE_TIMEOUT_SEC", mut diag)?
+    }
+    if env_get(env, "ZDB_BLOCK_CACHE_MB") is .Some(v) {
+        cfg.block_cache_mb = parse_u32_checked(v, .Env, "ZDB_BLOCK_CACHE_MB", mut diag)?
+    }
+}
+
+priv fn apply_args(
+    mut cfg: ServerConfig,
+    argv: [str],
+    mut state: ParseState,
+    mut diag: ParseDiagnostic,
+) needs { std.sys.Fs } fails { ConfigError } {
+    let i: u64 = 0u64
+    while i < argv.len {
+        let arg = argv[i]
+        if arg == "-h" || arg == "--help" {
+            cfg.show_help = true
+            return
+        }
+        if !arg.starts_with("--") {
+            record_diag(mut diag, .Flag, arg, "", "unexpected positional argument or malformed flag (expected --flag)")
+            fail .InvalidFlag
+        }
+        let body: view str = arg[2..arg.len()]
+        let key: view str = body
+        let val_opt: Option<view str> = .None
+        let eq_res: Result<u64, std.NotFound> = try { body.find("=")? }
+        if eq_res is .Ok(eq_idx) {
+            key = body[0..eq_idx]
+            val_opt = .Some(body[(eq_idx + 1u64)..body.len()])
+        }
+
+        if key == "allow-anonymous-dev" {
+            cfg.allow_anonymous_dev = if val_opt is .Some(v) {
+                parse_bool_checked(v.to_owned(), .Flag, "--allow-anonymous-dev", mut diag)?
+            } else { true }
+            state.explicit_allow_anon = true
+            i = i + 1u64
+            continue
+        }
+        if key == "unsafe-dev-bind" {
+            cfg.unsafe_dev_bind = if val_opt is .Some(v) {
+                parse_bool_checked(v.to_owned(), .Flag, "--unsafe-dev-bind", mut diag)?
+            } else { true }
+            i = i + 1u64
+            continue
+        }
+        if key == "unsafe-gateway-hs256" {
+            cfg.unsafe_gateway_hs256 = if val_opt is .Some(v) {
+                parse_bool_checked(v.to_owned(), .Flag, "--unsafe-gateway-hs256", mut diag)?
+            } else { true }
+            i = i + 1u64
+            continue
+        }
+        if key == "metrics-require-auth" {
+            cfg.metrics_require_auth = if val_opt is .Some(v) {
+                parse_bool_checked(v.to_owned(), .Flag, "--metrics-require-auth", mut diag)?
+            } else { true }
+            i = i + 1u64
+            continue
+        }
+        if key == "dev" {
+            cfg.dev_mode = if val_opt is .Some(v) {
+                parse_bool_checked(v.to_owned(), .Flag, "--dev", mut diag)?
+            } else { true }
+            i = i + 1u64
+            continue
+        }
+        if key == "raft-enabled" {
+            cfg.raft_enabled = if val_opt is .Some(v) {
+                parse_bool_checked(v.to_owned(), .Flag, "--raft-enabled", mut diag)?
+            } else { true }
+            cfg.raft_enabled_explicit = true
+            i = i + 1u64
+            continue
+        }
+
+        let key_owned = key.to_owned()
+        if !is_known_value_flag(key_owned) {
+            record_diag(mut diag, .Flag, arg, "", "unknown CLI flag (run --help for supported flags)")
+            fail .InvalidFlag
+        }
+
+        let val: str = if val_opt is .Some(v) {
+            v.to_owned()
+        } else {
+            if i + 1u64 >= argv.len {
+                record_diag(mut diag, .Flag, arg, "", "flag requires a value")
+                fail .MissingFlagValue
+            }
+            i = i + 1u64
+            argv[i].clone()
+        }
+
+        if key_owned == "mode" {
+            cfg.mode = try { ServerMode.from_str(val)? } catch {
+                _ => {
+                    record_diag(mut diag, .Flag, "--mode", val, "expected single-node, core, or gateway")
+                    fail .InvalidMode
+                }
+            }
+        } else if key_owned == "data-dir" {
+            cfg.data_dir = val
+        } else if key_owned == "listen" {
+            cfg.listen = val
+            state.explicit_listen = true
+        } else if key_owned == "core-rpc-listen" {
+            cfg.core_rpc_listen = val
+        } else if key_owned == "raft-listen" {
+            cfg.raft_listen = val
+        } else if key_owned == "archive-endpoint" {
+            cfg.archive_endpoint = val
+        } else if key_owned == "archive-bucket" {
+            if val.len() > 0u64 { cfg.archive_bucket = val }
+        } else if key_owned == "archive-signing-key" {
+            cfg.archive_signing_key = val
+        } else if key_owned == "archive-signing-key-file" {
+            cfg.archive_signing_key = read_secret_file(val, .Flag, "--archive-signing-key-file", mut diag)?
+        } else if key_owned == "archive-bearer-token" {
+            cfg.archive_bearer_token = val
+        } else if key_owned == "archive-access-key-id" {
+            cfg.archive_access_key_id = val
+        } else if key_owned == "archive-secret-access-key" {
+            cfg.archive_secret_access_key = val
+        } else if key_owned == "archive-region" {
+            if val.len() > 0u64 { cfg.archive_region = val }
+        } else if key_owned == "archive-session-token" {
+            cfg.archive_session_token = val
+        } else if key_owned == "restore-root" {
+            cfg.restore_root = val
+        } else if key_owned == "allowed-origins" {
+            cfg.allowed_origins = val
+        } else if key_owned == "jwks-url" {
+            cfg.jwks_url = val
+        } else if key_owned == "jwt-issuer" {
+            cfg.jwt_issuer = val
+        } else if key_owned == "jwt-audience" {
+            cfg.jwt_audience = val
+        } else if key_owned == "jwt-hs256-secret" {
+            cfg.jwt_hs256_secret = val
+        } else if key_owned == "jwt-hs256-secret-file" {
+            cfg.jwt_hs256_secret = read_secret_file(val, .Flag, "--jwt-hs256-secret-file", mut diag)?
+        } else if key_owned == "cluster-secret" {
+            cfg.cluster_secret = val
+        } else if key_owned == "cluster-secret-file" {
+            cfg.cluster_secret = read_secret_file(val, .Flag, "--cluster-secret-file", mut diag)?
+        } else if key_owned == "cluster-secret-prev" {
+            cfg.cluster_secret_prev = val
+        } else if key_owned == "cluster-secret-prev-file" {
+            cfg.cluster_secret_prev = read_secret_file(val, .Flag, "--cluster-secret-prev-file", mut diag)?
+        } else if key_owned == "gateway-secret" {
+            cfg.gateway_secret = val
+        } else if key_owned == "gateway-secret-file" {
+            cfg.gateway_secret = read_secret_file(val, .Flag, "--gateway-secret-file", mut diag)?
+        } else if key_owned == "gateway-secret-prev" {
+            cfg.gateway_secret_prev = val
+        } else if key_owned == "gateway-secret-prev-file" {
+            cfg.gateway_secret_prev = read_secret_file(val, .Flag, "--gateway-secret-prev-file", mut diag)?
+        } else if key_owned == "raft-secret" {
+            cfg.raft_secret = val
+        } else if key_owned == "raft-secret-file" {
+            cfg.raft_secret = read_secret_file(val, .Flag, "--raft-secret-file", mut diag)?
+        } else if key_owned == "raft-secret-prev" {
+            cfg.raft_secret_prev = val
+        } else if key_owned == "raft-secret-prev-file" {
+            cfg.raft_secret_prev = read_secret_file(val, .Flag, "--raft-secret-prev-file", mut diag)?
+        } else if key_owned == "ws-auth-deadline-ms" {
+            cfg.ws_auth_deadline_ms = parse_u32_checked(val, .Flag, "--ws-auth-deadline-ms", mut diag)?
+        } else if key_owned == "raft-groups" {
+            let g = parse_u32_checked(val, .Flag, "--raft-groups", mut diag)?
+            cfg.raft_groups = if g == 0u32 { 1u32 } else { g }
+        } else if key_owned == "backup-interval-sec" {
+            cfg.backup_interval_sec = parse_u64_checked(val, .Flag, "--backup-interval-sec", mut diag)?
+        } else if key_owned == "gc-interval-sec" {
+            cfg.gc_interval_sec = parse_u64_checked(val, .Flag, "--gc-interval-sec", mut diag)?
+        } else if key_owned == "gc-retention-sec" {
+            cfg.gc_retention_sec = parse_u64_checked(val, .Flag, "--gc-retention-sec", mut diag)?
+        } else if key_owned == "unindexed-scan-threshold" {
+            cfg.unindexed_scan_threshold = parse_u32_checked(val, .Flag, "--unindexed-scan-threshold", mut diag)?
+            state.explicit_unindexed_threshold = true
+        } else if key_owned == "log-format" {
+            cfg.log_format = try { zdb_server.logger.Format.from_str(val)? } catch {
+                _ => {
+                    record_diag(mut diag, .Flag, "--log-format", val, "expected json or pretty")
+                    fail .InvalidLogFormat
+                }
+            }
+            state.explicit_log_format = true
+        } else if key_owned == "node-id" {
+            cfg.node_id = val
+            state.node_id_explicit = true
+        } else if key_owned == "peers" || key_owned == "raft-peers" {
+            cfg.peers = split_csv_list(val)
+        } else if key_owned == "core-endpoints" {
+            cfg.core_endpoints = split_csv_list(val)
+        } else if key_owned == "ws-max-pending-bytes" {
+            cfg.ws_max_pending_bytes = parse_u64_checked(val, .Flag, "--ws-max-pending-bytes", mut diag)?
+        } else if key_owned == "ws-max-subs-per-conn" {
+            cfg.ws_max_subs_per_conn = parse_u64_checked(val, .Flag, "--ws-max-subs-per-conn", mut diag)?
+        } else if key_owned == "ws-idle-timeout-sec" {
+            cfg.ws_idle_timeout_sec = parse_u64_checked(val, .Flag, "--ws-idle-timeout-sec", mut diag)?
+        } else if key_owned == "block-cache-mb" {
+            cfg.block_cache_mb = parse_u32_checked(val, .Flag, "--block-cache-mb", mut diag)?
+        } else {
+            record_diag(mut diag, .Flag, arg, "", "unknown CLI flag (run --help for supported flags)")
+            fail .InvalidFlag
+        }
+
+        i = i + 1u64
+    }
+}
+
+priv fn find_last_byte(s: str, needle: u8) -> Option<u64> {
+    let raw: [u8] = s
+    let i = raw.len
+    while i > 0u64 {
+        i = i - 1u64
+        if raw[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_first_byte(s: str, needle: u8) -> Option<u64> {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == needle {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn resolve_stateful_set_node_id(mut cfg: ServerConfig, state: ParseState) {
+    if cfg.peers.len() > 0u64 {
+        for peer in cfg.peers {
+            let sep_opt: Option<u64> = match find_first_byte(peer, '=') {
+                .Some(idx) => .Some(idx),
+                .None => find_first_byte(peer, '@'),
+            }
+            if sep_opt is .Some(sep) {
+                let peer_id = peer[0..sep]
+                let ep = peer[(sep + 1u64)..peer.len()]
+                if peer_id.len() == 0u64 || ep.len() == 0u64 { continue }
+                let host: str = match find_last_byte(ep, ':') {
+                    .Some(c) => ep[0..c],
+                    .None => ep,
+                }
+                let exact_host = host == cfg.node_id
+                let fqdn_prefix = host.len() > cfg.node_id.len() &&
+                    host.starts_with(cfg.node_id) &&
+                    host.byte(cfg.node_id.len()) == '.'
+                if (exact_host || fqdn_prefix) && peer_id != cfg.node_id {
+                    cfg.node_id = peer_id.clone()
+                    return
+                }
+            }
+        }
+    }
+
+    if state.node_id_from_pod_name && !state.node_id_explicit {
+        if find_last_byte(cfg.node_id, '-') is .Some(dash) {
+            let suffix = cfg.node_id[(dash + 1u64)..cfg.node_id.len()]
+            if suffix.len() > 0u64 {
+                let ord_opt: Option<u32> = try { .Some(std.num.parse_u32(suffix)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+                if ord_opt is .Some(ordinal) {
+                    let one_based = ordinal + 1u32
+                    cfg.node_id = "$one_based"
+                }
+            }
+        }
+    }
+}
+
+priv fn is_known_value_flag(key: str) -> bool {
+    key == "mode" ||
+    key == "data-dir" ||
+    key == "listen" ||
+    key == "core-rpc-listen" ||
+    key == "raft-listen" ||
+    key == "archive-endpoint" ||
+    key == "archive-bucket" ||
+    key == "archive-signing-key" ||
+    key == "archive-signing-key-file" ||
+    key == "archive-bearer-token" ||
+    key == "archive-access-key-id" ||
+    key == "archive-secret-access-key" ||
+    key == "archive-region" ||
+    key == "archive-session-token" ||
+    key == "restore-root" ||
+    key == "allowed-origins" ||
+    key == "jwks-url" ||
+    key == "jwt-issuer" ||
+    key == "jwt-audience" ||
+    key == "jwt-hs256-secret" ||
+    key == "jwt-hs256-secret-file" ||
+    key == "cluster-secret" ||
+    key == "cluster-secret-file" ||
+    key == "cluster-secret-prev" ||
+    key == "cluster-secret-prev-file" ||
+    key == "gateway-secret" ||
+    key == "gateway-secret-file" ||
+    key == "gateway-secret-prev" ||
+    key == "gateway-secret-prev-file" ||
+    key == "raft-secret" ||
+    key == "raft-secret-file" ||
+    key == "raft-secret-prev" ||
+    key == "raft-secret-prev-file" ||
+    key == "ws-auth-deadline-ms" ||
+    key == "raft-groups" ||
+    key == "backup-interval-sec" ||
+    key == "gc-interval-sec" ||
+    key == "gc-retention-sec" ||
+    key == "unindexed-scan-threshold" ||
+    key == "log-format" ||
+    key == "node-id" ||
+    key == "peers" ||
+    key == "raft-peers" ||
+    key == "core-endpoints" ||
+    key == "ws-max-pending-bytes" ||
+    key == "ws-max-subs-per-conn" ||
+    key == "ws-idle-timeout-sec" ||
+    key == "block-cache-mb"
+}
+
+/// Returns true if `addr` (e.g. `127.0.0.1:7654`, `localhost:7654`, `[::1]:7654`, `::1:7654`)
+/// targets a loopback interface.
+pub fn is_loopback_listen_addr(addr: str) -> bool {
+    let trimmed = trim_ascii_ws(addr)
+    if trimmed.len() == 0u64 { return false }
+
+    let host: str = if trimmed.starts_with("[") {
+        let end = find_first_byte(trimmed, ']') ?? { return false }
+        trimmed[1..end].clone()
+    } else if trimmed.starts_with("::1") && (trimmed.len() == 3u64 || trimmed.byte(3u64) == ':') {
+        "::1"
+    } else if find_last_byte(trimmed, ':') is .Some(colon) {
+        let prefix = trimmed[0..colon].clone()
+        if find_first_byte(prefix, ':') is .Some(_) {
+            trimmed
+        } else {
+            prefix
+        }
+    } else {
+        trimmed
+    }
+
+    is_loopback_host(host)
+}
+
+pub fn is_loopback_host(raw_host: str) -> bool {
+    let host = trim_ascii_ws(raw_host)
+    if host.len() >= 2u64 && host.byte(0u64) == '[' && host.byte(host.len() - 1u64) == ']' {
+        host = host[1u64..(host.len() - 1u64)].clone()
+    }
+    if host.len() == 0u64 { return false }
+    if std.text.eq_ignore_ascii_case(host, "localhost") { return true }
+    if host == "::1" || host == "127.0.0.1" { return true }
+    let ip_res: Result<std.sys.Ipv4Addr, std.Malformed> = try { std.sys.Ipv4Addr.parse(host)? }
+    if ip_res is .Ok(ip4) {
+        return ip4.octets()[0] == 127u8
+    }
+    false
+}
+
+priv fn trim_ascii_ws(s: str) -> str {
+    let raw: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = raw.len
+    while start < end && is_ws(raw[start]) {
+        start = start + 1u64
+    }
+    while end > start && is_ws(raw[end - 1u64]) {
+        end = end - 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn trim_end_crlf(raw: [u8]) -> [u8] {
+    let end = raw.len
+    while end > 0u64 && (raw[end - 1u64] == '\r' || raw[end - 1u64] == '\n') {
+        end = end - 1u64
+    }
+    raw[0..end]
+}
+
+priv fn parse_bool_checked(
+    v: str,
+    source: DiagSource,
+    name: str,
+    mut diag: ParseDiagnostic,
+) -> bool fails { ConfigError } {
+    let trimmed = trim_ascii_ws(v)
+    if trimmed == "1" ||
+        std.text.eq_ignore_ascii_case(trimmed, "true") ||
+        std.text.eq_ignore_ascii_case(trimmed, "yes") ||
+        std.text.eq_ignore_ascii_case(trimmed, "on")
+    {
+        return true
+    }
+    if trimmed.len() == 0u64 ||
+        trimmed == "0" ||
+        std.text.eq_ignore_ascii_case(trimmed, "false") ||
+        std.text.eq_ignore_ascii_case(trimmed, "no") ||
+        std.text.eq_ignore_ascii_case(trimmed, "off")
+    {
+        return false
+    }
+    record_diag(mut diag, source, name, v, "unrecognized boolean value (expected true/false, 1/0, yes/no, on/off)")
+    fail .InvalidBool
+}
+
+priv fn parse_u32_checked(
+    v: str,
+    source: DiagSource,
+    name: str,
+    mut diag: ParseDiagnostic,
+) -> u32 fails { ConfigError } {
+    let trimmed = trim_ascii_ws(v)
+    if trimmed.len() == 0u64 || trimmed.byte(0u64) == '+' {
+        record_diag(mut diag, source, name, v, "expected unsigned 32-bit integer")
+        fail .InvalidNumber
+    }
+    try { std.num.parse_u32(trimmed)? } catch {
+        _ => {
+            record_diag(mut diag, source, name, v, "expected unsigned 32-bit integer")
+            fail .InvalidNumber
+        }
+    }
+}
+
+priv fn parse_u64_checked(
+    v: str,
+    source: DiagSource,
+    name: str,
+    mut diag: ParseDiagnostic,
+) -> u64 fails { ConfigError } {
+    let trimmed = trim_ascii_ws(v)
+    if trimmed.len() == 0u64 || trimmed.byte(0u64) == '+' {
+        record_diag(mut diag, source, name, v, "expected unsigned 64-bit integer")
+        fail .InvalidNumber
+    }
+    try { std.num.parse_u64(trimmed)? } catch {
+        _ => {
+            record_diag(mut diag, source, name, v, "expected unsigned 64-bit integer")
+            fail .InvalidNumber
+        }
+    }
+}
+
+priv fn read_secret_file(
+    path: str,
+    source: DiagSource,
+    name: str,
+    mut diag: ParseDiagnostic,
+) -> str needs { std.sys.Fs } fails { ConfigError } {
+    if path.len() == 0u64 {
+        record_diag(mut diag, source, name, path, "secret file path must not be empty")
+        fail .SecretFileReadFailed
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, max_secret_file_bytes)?
+    } catch {
+        e => {
+            let detail = match e.kind {
+                .Invalid => "secret file invalid or exceeds 64 KiB limit",
+                _ => "failed to read secret file",
+            }
+            record_diag(mut diag, source, name, path, detail)
+            fail .SecretFileReadFailed
+        }
+    }
+    let trimmed = trim_end_crlf(bytes.view_of())
+    let out = try { std.text.from_utf8_slice(trimmed)? } catch {
+        _ => {
+            record_diag(mut diag, source, name, path, "secret file is not valid UTF-8")
+            fail .SecretFileReadFailed
+        }
+    }
+    let sl = bytes.slice_mut(0u64, bytes.len())
+    std.mem.volatile_zero_slice(mut sl)
+    out
+}
+
+priv fn split_csv_list(csv: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for raw in csv.split(",") {
+        let trimmed = trim_ascii_ws(raw.clone())
+        if trimmed.len() > 0u64 {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+// --- Unit Tests ---
+
+test "ServerConfig parses cluster/Raft env vars, K8s StatefulSet node IDs, GC, and --dev defaults" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        // 1. K8s StatefulSet pod name resolution against ZDB_RAFT_PEERS
+        let env: Map<str, str> = Map.new()
+        env.insert("ZDB_MODE", "core")
+        env.insert("POD_NAME", "zdb-core-0")
+        env.insert("ZDB_NODE_ID", "zdb-core-0")
+        env.insert("ZDB_RAFT_ENABLED", "true")
+        env.insert(
+            "ZDB_RAFT_PEERS",
+            "1=zdb-core-0.zdb-core-headless.zdb.svc.cluster.local:9100,2=zdb-core-1.zdb-core-headless.zdb.svc.cluster.local:9100,3=zdb-core-2.zdb-core-headless.zdb.svc.cluster.local:9100",
+        )
+        env.insert("ZDB_GC_INTERVAL_SEC", "60")
+        env.insert("ZDB_GC_RETENTION_SEC", "43200")
+
+        let cfg = ServerConfig.parse_slice([], .Some(env))?
+        assert cfg.mode == .Core
+        assert cfg.raft_enabled
+        assert cfg.node_id == "1"
+        assert cfg.peers.len() == 3u64
+        assert cfg.gc_interval_sec == 60u64
+        assert cfg.gc_retention_sec == 43200u64
+        assert cfg.log_format == .Json
+
+        // 2. --dev defaults and explicit override precedence
+        let cfg_dev = ServerConfig.parse_slice(["--dev"], .None)?
+        assert cfg_dev.dev_mode
+        assert cfg_dev.allow_anonymous_dev
+        assert cfg_dev.unindexed_scan_threshold == 1000u32
+        assert cfg_dev.log_format == .Pretty
+
+        let cfg_ov = ServerConfig.parse_slice(
+            ["--dev", "--unindexed-scan-threshold=250", "--log-format=json", "--allow-anonymous-dev=false"],
+            .None,
+        )?
+        assert cfg_ov.dev_mode
+        assert !cfg_ov.allow_anonymous_dev
+        assert cfg_ov.unindexed_scan_threshold == 250u32
+        assert cfg_ov.log_format == .Json
+
+        // 3. --help / -h sets show_help without error
+        let cfg_help = ServerConfig.parse_slice(["--help"], .None)?
+        assert cfg_help.show_help
+
+        // 4. Diagnostics name exact offending flag/env var
+        let diag1 = ParseDiagnostic.new()
+        let r1: Result<ServerConfig, ConfigError> = try {
+            ServerConfig.parse_slice_with_diagnostics(["--bogus-option"], .None, mut diag1)?
+        }
+        assert r1 is .Err(.InvalidFlag)
+        assert diag1.name == "--bogus-option"
+
+        let env_bad: Map<str, str> = Map.new()
+        env_bad.insert("ZDB_GC_INTERVAL_SEC", "not-a-number")
+        let diag2 = ParseDiagnostic.new()
+        let r2: Result<ServerConfig, ConfigError> = try {
+            ServerConfig.parse_slice_with_diagnostics([], .Some(env_bad), mut diag2)?
+        }
+        assert r2 is .Err(.InvalidNumber)
+        assert diag2.name == "ZDB_GC_INTERVAL_SEC"
+        assert diag2.value == "not-a-number"
+    }
+}
+
+test "ServerConfig parses S3 SigV4 credentials (ZDB_* with AWS_* fallback) and metrics_require_auth" {
+    provide { std.sys.SystemFs } {
+        // 1. AWS_* fallback env vars
+        let env1: Map<str, str> = Map.new()
+        env1.insert("AWS_ACCESS_KEY_ID", "AKIAFALLBACK")
+        env1.insert("AWS_SECRET_ACCESS_KEY", "secret-fallback")
+        env1.insert("AWS_REGION", "eu-central-1")
+        env1.insert("AWS_SESSION_TOKEN", "sts-fallback")
+        env1.insert("ZDB_METRICS_REQUIRE_AUTH", "true")
+
+        let cfg1 = ServerConfig.parse_slice([], .Some(env1))?
+        assert cfg1.archive_access_key_id == "AKIAFALLBACK"
+        assert cfg1.archive_secret_access_key == "secret-fallback"
+        assert cfg1.archive_region == "eu-central-1"
+        assert cfg1.archive_session_token == "sts-fallback"
+        assert cfg1.metrics_require_auth
+
+        // 2. ZDB_ARCHIVE_* overrides AWS_*, and CLI overrides env
+        let env2: Map<str, str> = Map.new()
+        env2.insert("AWS_ACCESS_KEY_ID", "AKIAFALLBACK")
+        env2.insert("ZDB_ARCHIVE_ACCESS_KEY_ID", "AKIAZDB")
+        env2.insert("AWS_SECRET_ACCESS_KEY", "secret-fallback")
+        env2.insert("ZDB_ARCHIVE_SECRET_ACCESS_KEY", "secret-zdb")
+        env2.insert("AWS_REGION", "eu-central-1")
+        env2.insert("ZDB_ARCHIVE_REGION", "ap-northeast-1")
+
+        let cfg2 = ServerConfig.parse_slice(
+            ["--archive-region=us-west-2", "--archive-session-token=cli-token", "--metrics-require-auth"],
+            .Some(env2),
+        )?
+        assert cfg2.archive_access_key_id == "AKIAZDB"
+        assert cfg2.archive_secret_access_key == "secret-zdb"
+        assert cfg2.archive_region == "us-west-2"
+        assert cfg2.archive_session_token == "cli-token"
+        assert cfg2.metrics_require_auth
+    }
+}
+
+test "ServerConfig ZDB_HTTP_ADDR overrides invalid PORT, fail-closed InvalidBool, and MetricsAuthRequiresJwtVerifier" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        // 1. ZDB_HTTP_ADDR takes precedence over PORT (even if PORT is invalid) and default archive_bucket is zdb-backups
+        let env1: Map<str, str> = Map.new()
+        env1.insert("ZDB_HTTP_ADDR", "127.0.0.1:9999")
+        env1.insert("PORT", "not-a-valid-port")
+        let cfg1 = ServerConfig.parse_slice([], .Some(env1))?
+        assert cfg1.listen == "127.0.0.1:9999"
+        assert cfg1.archive_bucket == "zdb-backups"
+
+        // 2. Removed --message-buckets flag is rejected as InvalidFlag
+        let r_rm: Result<ServerConfig, ConfigError> = try {
+            ServerConfig.parse_slice(["--message-buckets=16"], .None)?
+        }
+        assert r_rm is .Err(.InvalidFlag)
+
+        // 3. Unrecognized boolean fails closed with InvalidBool and records diagnostic
+        let env_bool: Map<str, str> = Map.new()
+        env_bool.insert("ZDB_METRICS_REQUIRE_AUTH", "ture")
+        let diag_bool = ParseDiagnostic.new()
+        let r_bool: Result<ServerConfig, ConfigError> = try {
+            ServerConfig.parse_slice_with_diagnostics([], .Some(env_bool), mut diag_bool)?
+        }
+        assert r_bool is .Err(.InvalidBool)
+        assert diag_bool.name == "ZDB_METRICS_REQUIRE_AUTH"
+        assert diag_bool.value == "ture"
+
+        // 4. metrics_require_auth without JWT verifier fails closed unless allow_anonymous_dev is set
+        let cfg_m1 = ServerConfig.parse_slice(["--metrics-require-auth"], .None)?
+        let vm1: Result<(), ConfigError> = try { cfg_m1.validate()? }
+        assert vm1 == .Err(.MetricsAuthRequiresJwtVerifier)
+
+        let cfg_m2 = ServerConfig.parse_slice(["--metrics-require-auth", "--jwt-hs256-secret=test-secret-key-at-least-32-bytes"], .None)?
+        cfg_m2.validate()?
+
+        let cfg_m3 = ServerConfig.parse_slice(["--metrics-require-auth", "--allow-anonymous-dev"], .None)?
+        cfg_m3.validate()?
+
+        // 5. Weak HS256 secret (<32 bytes) fails closed unless allow_anonymous_dev is enabled
+        let cfg_w = ServerConfig.parse_slice(["--jwt-hs256-secret=too-short-secret"], .None)?
+        let vw: Result<(), ConfigError> = try { cfg_w.validate()? }
+        assert vw == .Err(.WeakJwtSecret)
+
+        // 6 & 7. Secret file flags load and trim trailing newlines
+        let tmp = std.r#test.TempDir.with_prefix("zdb_cfg_sec_")?
+        defer tmp.close_quiet()
+        let dir_path = tmp.path()
+
+        std.sys.write_text("$dir_path/jwt.sec", "jwt-file-secret-0123456789abcdef01234567\r\n")?
+        std.sys.write_text("$dir_path/gw.sec", "gw-file-secret-0123456789abcdef012345678\n")?
+        std.sys.write_text("$dir_path/raft.sec", "raft-file-secret-0123456789abcdef0123456\n\n")?
+        std.sys.write_text("$dir_path/arch.sec", "archive-sign-key-0123456789abcdef\r\n")?
+        std.sys.write_text("$dir_path/gw_prev.sec", "gw-prev-secret-0123456789abcdef012345678\r\n")?
+        std.sys.write_text("$dir_path/raft_prev.sec", "raft-prev-secret-0123456789abcdef0123456\n")?
+        std.sys.write_text("$dir_path/cluster.sec", "cluster-file-secret-0123456789abcdef0123\r\n\n")?
+        std.sys.write_text("$dir_path/cluster_prev.sec", "cluster-prev-secret-0123456789abcdef0123\n")?
+
+        let cfg_cli = ServerConfig.parse_slice([
+            "--jwt-hs256-secret-file=$dir_path/jwt.sec",
+            "--gateway-secret-file=$dir_path/gw.sec",
+            "--raft-secret-file=$dir_path/raft.sec",
+            "--archive-signing-key-file=$dir_path/arch.sec",
+            "--gateway-secret-prev-file=$dir_path/gw_prev.sec",
+            "--raft-secret-prev-file=$dir_path/raft_prev.sec",
+            "--cluster-secret-file=$dir_path/cluster.sec",
+            "--cluster-secret-prev-file=$dir_path/cluster_prev.sec",
+            "--allowed-origins=https://app.example.com,https://admin.example.com",
+        ], .None)?
+        cfg_cli.validate()?
+        assert cfg_cli.jwt_hs256_secret == "jwt-file-secret-0123456789abcdef01234567"
+        assert cfg_cli.gateway_secret == "gw-file-secret-0123456789abcdef012345678"
+        assert cfg_cli.raft_secret == "raft-file-secret-0123456789abcdef0123456"
+        assert cfg_cli.archive_signing_key == "archive-sign-key-0123456789abcdef"
+        assert cfg_cli.gateway_secret_prev == "gw-prev-secret-0123456789abcdef012345678"
+        assert cfg_cli.raft_secret_prev == "raft-prev-secret-0123456789abcdef0123456"
+        assert cfg_cli.cluster_secret == "cluster-file-secret-0123456789abcdef0123"
+        assert cfg_cli.cluster_secret_prev == "cluster-prev-secret-0123456789abcdef0123"
+        assert cfg_cli.allowed_origins == "https://app.example.com,https://admin.example.com"
+
+        let env_sec: Map<str, str> = Map.new()
+        env_sec.insert("ZDB_GATEWAY_SECRET_PREV_FILE", "$dir_path/gw_prev.sec")
+        env_sec.insert("ZDB_RAFT_SECRET_PREV_FILE", "$dir_path/raft_prev.sec")
+        env_sec.insert("ZDB_CLUSTER_SECRET_FILE", "$dir_path/cluster.sec")
+        env_sec.insert("ZDB_ALLOWED_ORIGINS", "https://spa.example.com")
+        let cfg_env = ServerConfig.parse_slice([], .Some(env_sec))?
+        assert cfg_env.gateway_secret_prev == "gw-prev-secret-0123456789abcdef012345678"
+        assert cfg_env.raft_secret_prev == "raft-prev-secret-0123456789abcdef0123456"
+        assert cfg_env.cluster_secret == "cluster-file-secret-0123456789abcdef0123"
+        assert cfg_env.allowed_origins == "https://spa.example.com"
+
+        // 8. Split Gateway refuses symmetric HS256 JWT secret by default (UnsafeGatewayHs256)
+        let cfg_gw1 = ServerConfig.parse_slice(["--mode=gateway", "--jwt-hs256-secret=gateway-secret-key-at-least-32-bytes"], .None)?
+        let vgw1: Result<(), ConfigError> = try { cfg_gw1.validate()? }
+        assert vgw1 == .Err(.UnsafeGatewayHs256)
+
+        let cfg_gw2 = ServerConfig.parse_slice(["--mode=gateway", "--jwks-url=https://auth.example.com/.well-known/jwks.json"], .None)?
+        cfg_gw2.validate()?
+
+        let cfg_gw3 = ServerConfig.parse_slice(["--mode=gateway", "--jwt-hs256-secret=gateway-secret-key-at-least-32-bytes", "--unsafe-gateway-hs256"], .None)?
+        assert cfg_gw3.unsafe_gateway_hs256
+        cfg_gw3.validate()?
+
+        let env_gw: Map<str, str> = Map.new()
+        env_gw.insert("ZDB_MODE", "gateway")
+        env_gw.insert("ZDB_JWT_HS256_SECRET", "gateway-secret-key-at-least-32-bytes")
+        env_gw.insert("ZDB_UNSAFE_GATEWAY_HS256", "true")
+        let cfg_gw4 = ServerConfig.parse_slice([], .Some(env_gw))?
+        assert cfg_gw4.unsafe_gateway_hs256
+        cfg_gw4.validate()?
+
+        let cfg_gw5 = ServerConfig.parse_slice(["--mode=gateway", "--jwt-hs256-secret=gateway-secret-key-at-least-32-bytes", "--unsafe-gateway-hs256=false"], .None)?
+        assert !cfg_gw5.unsafe_gateway_hs256
+        let vgw5: Result<(), ConfigError> = try { cfg_gw5.validate()? }
+        assert vgw5 == .Err(.UnsafeGatewayHs256)
+    }
+}

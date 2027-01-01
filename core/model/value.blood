@@ -1,0 +1,456 @@
+namespace zdb_core.model.value
+
+pub const max_value_depth: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum ValueTag {
+    Absent,
+    Null,
+    Boolean,
+    Int64,
+    Float64,
+    Timestamp,
+    String,
+    Bytes,
+    Reference,
+    Array,
+    Object,
+}
+
+pub fn ValueTag.to_u8(t: ValueTag) -> u8 {
+    match t {
+        .Absent => 0u8,
+        .Null => 1u8,
+        .Boolean => 2u8,
+        .Int64 => 3u8,
+        .Float64 => 4u8,
+        .Timestamp => 5u8,
+        .String => 6u8,
+        .Bytes => 7u8,
+        .Reference => 8u8,
+        .Array => 9u8,
+        .Object => 10u8,
+    }
+}
+
+pub fn ValueTag.from_u8(b: u8) -> Option<ValueTag> {
+    match b {
+        0u8 => .Some(.Absent),
+        1u8 => .Some(.Null),
+        2u8 => .Some(.Boolean),
+        3u8 => .Some(.Int64),
+        4u8 => .Some(.Float64),
+        5u8 => .Some(.Timestamp),
+        6u8 => .Some(.String),
+        7u8 => .Some(.Bytes),
+        8u8 => .Some(.Reference),
+        9u8 => .Some(.Array),
+        10u8 => .Some(.Object),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ValueError {
+    InvalidUtf8,
+    InvalidPath,
+    NonCanonicalObject,
+    AbsentInObject,
+    MaxDepthExceeded,
+}
+
+@derive(Show)
+pub struct Field {
+    key: str,
+    value: Value,
+}
+
+/// Canonical ZDB Value model, shared across storage, wire, and FFI boundaries.
+@derive(Show)
+pub enum Value {
+    Absent,
+    Null,
+    Boolean(bool),
+    Int64(i64),
+    Float64(f64),
+    Timestamp(i64), // UTC microseconds since 1970-01-01T00:00:00Z
+    String(str),    // valid UTF-8, binary collation
+    Bytes(Vec<u8>),
+    Reference(zdb_core.model.path.Path),
+    Array(Vec<Value>),
+    Object(Vec<Field>), // strictly sorted ascending by key, unique keys, no absent values
+}
+
+impl std.Eq for Value {
+    pub fn eq(a: Value, b: Value) -> bool {
+        Value.compare(a, b) == Ordering.Equal
+    }
+}
+
+impl std.Ord for Value {
+    pub fn cmp(a: Value, b: Value) -> Ordering {
+        Value.compare(a, b)
+    }
+
+    pub fn unordered(_a: Value) -> bool {
+        false
+    }
+}
+
+impl std.Eq for Field {
+    pub fn eq(a: Field, b: Field) -> bool {
+        a.key == b.key && Value.eql(a.value, b.value)
+    }
+}
+
+pub fn Value.tag(v: Value) -> ValueTag {
+    match v {
+        .Absent => .Absent,
+        .Null => .Null,
+        .Boolean(_) => .Boolean,
+        .Int64(_) => .Int64,
+        .Float64(_) => .Float64,
+        .Timestamp(_) => .Timestamp,
+        .String(_) => .String,
+        .Bytes(_) => .Bytes,
+        .Reference(_) => .Reference,
+        .Array(_) => .Array,
+        .Object(_) => .Object,
+    }
+}
+
+pub fn Value.type_rank(v: Value) -> u8 {
+    match v {
+        .Absent => 0u8,
+        .Null => 1u8,
+        .Boolean(_) => 2u8,
+        .Int64(_) | .Float64(_) => 3u8,
+        .Timestamp(_) => 4u8,
+        .String(_) => 5u8,
+        .Bytes(_) => 6u8,
+        .Reference(_) => 7u8,
+        .Array(_) => 8u8,
+        .Object(_) => 9u8,
+    }
+}
+
+priv fn invert_order(ord: Ordering) -> Ordering {
+    match ord {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+priv fn float_class_rank(f: f64) -> u8 {
+    if std.f64.is_nan(f) {
+        return 3u8 // NaN is highest
+    }
+    if std.f64.is_infinite(f) {
+        if f < 0.0 { return 0u8 } else { return 2u8 } // -Inf = 0, +Inf = 2
+    }
+    1u8 // finite = 1
+}
+
+pub fn compare_float_float(a: f64, b: f64) -> Ordering {
+    let ca = float_class_rank(a)
+    let cb = float_class_rank(b)
+    if ca != cb {
+        return ca.cmp(cb)
+    }
+    if ca != 1u8 {
+        return .Equal // both -Inf, both +Inf, or both NaN
+    }
+    if a == 0.0 && b == 0.0 {
+        return .Equal // -0.0 == +0.0
+    }
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn compare_int_float(i: i64, f: f64) -> Ordering {
+    let cf = float_class_rank(f)
+    if cf == 0u8 {
+        return .Greater // i > -Inf
+    }
+    if cf >= 2u8 {
+        return .Less // i < +Inf < NaN
+    }
+    // Exact boundary checks:
+    // -9223372036854775808.0 == -2^63 == minInt(i64)
+    //  9223372036854775808.0 == +2^63 == maxInt(i64) + 1
+    if f < -9223372036854775808.0 {
+        return .Greater
+    }
+    if f >= 9223372036854775808.0 {
+        return .Less
+    }
+    let trunc_f = std.f64.trunc(f)
+    let ti = trunc_f.to_i64()
+    let frac = f - trunc_f
+
+    let int_ord = i.cmp(ti)
+    if int_ord != .Equal {
+        return int_ord
+    }
+    if frac > 0.0 {
+        return .Less
+    }
+    if frac < 0.0 {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Strict total ordering across all ZDB Value types.
+/// - Absent < Null < Boolean < number(Int64/Float64) < Timestamp < String < Bytes < Reference < Array < Object
+/// - Numbers compare losslessly across Int64 and Float64:
+///   -Inf < finite numbers < +Inf < NaN (all NaNs compare Equal; -0.0 == +0.0 == Int64(0))
+pub fn Value.compare(a: Value, b: Value) -> Ordering {
+    let ra = a.type_rank()
+    let rb = b.type_rank()
+    if ra != rb {
+        return ra.cmp(rb)
+    }
+
+    match (a, b) {
+        (.Absent, .Absent) | (.Null, .Null) => .Equal,
+        (.Boolean(va), .Boolean(vb)) => {
+            let ua: u8 = if va { 1u8 } else { 0u8 }
+            let ub: u8 = if vb { 1u8 } else { 0u8 }
+            ua.cmp(ub)
+        }
+        (.Int64(ia), .Int64(ib)) => ia.cmp(ib),
+        (.Int64(ia), .Float64(fb)) => compare_int_float(ia, fb),
+        (.Float64(fa), .Int64(ib)) => invert_order(compare_int_float(ib, fa)),
+        (.Float64(fa), .Float64(fb)) => compare_float_float(fa, fb),
+        (.Timestamp(ta), .Timestamp(tb)) => ta.cmp(tb),
+        (.String(sa), .String(sb)) => std.bytes.cmp(sa, sb),
+        (.Bytes(ba), .Bytes(bb)) => std.bytes.cmp(ba, bb),
+        (.Reference(pa), .Reference(pb)) => std.bytes.cmp(pa.bytes, pb.bytes),
+        (.Array(aa), .Array(ab)) => {
+            let min_len = if aa.len() < ab.len() { aa.len() } else { ab.len() }
+            let i: u64 = 0
+            while i < min_len {
+                let ord = Value.compare(aa[i], ab[i])
+                if ord != .Equal {
+                    return ord
+                }
+                i = i + 1
+            }
+            aa.len().cmp(ab.len())
+        }
+        (.Object(oa), .Object(ob)) => {
+            let min_len = if oa.len() < ob.len() { oa.len() } else { ob.len() }
+            let i: u64 = 0
+            while i < min_len {
+                let k_ord = std.bytes.cmp(oa[i].key, ob[i].key)
+                if k_ord != .Equal {
+                    return k_ord
+                }
+                let v_ord = Value.compare(oa[i].value, ob[i].value)
+                if v_ord != .Equal {
+                    return v_ord
+                }
+                i = i + 1
+            }
+            oa.len().cmp(ob.len())
+        }
+        _ => .Equal,
+    }
+}
+
+pub fn Value.eql(a: Value, b: Value) -> bool {
+    Value.compare(a, b) == .Equal
+}
+
+pub fn Value.validate(v: Value) fails { ValueError } {
+    validate_depth(v, 0)?
+}
+
+priv fn validate_depth(v: Value, depth: u64) fails { ValueError } {
+    if depth > max_value_depth {
+        fail ValueError.MaxDepthExceeded
+    }
+    match v {
+        .Absent | .Null | .Boolean(_) | .Int64(_) | .Float64(_) | .Timestamp(_) | .Bytes(_) => {}
+        .String(s) => {
+            try {
+                std.bytes.validate_utf8(s)?
+            } catch {
+                std.Malformed { .. } => fail ValueError.InvalidUtf8
+            }
+        }
+        .Reference(p) => {
+            let _ = try {
+                zdb_core.model.path.Path.parse(p.bytes)?
+            } catch {
+                zdb_core.model.path.PathError.InvalidPath => fail ValueError.InvalidPath
+            }
+        }
+        .Array(items) => {
+            for item in items {
+                validate_depth(item, depth + 1)?
+            }
+        }
+        .Object(fields) => {
+            let prev_key: Option<str> = .None
+            for f in fields {
+                try {
+                    std.bytes.validate_utf8(f.key)?
+                } catch {
+                    std.Malformed { .. } => fail ValueError.InvalidUtf8
+                }
+                if f.value is .Absent {
+                    fail ValueError.AbsentInObject
+                }
+                if prev_key is .Some(pk) {
+                    if std.bytes.cmp(pk, f.key) != .Less {
+                        fail ValueError.NonCanonicalObject
+                    }
+                }
+                prev_key = .Some(f.key.clone())
+                validate_depth(f.value, depth + 1)?
+            }
+        }
+    }
+}
+
+/// Looks up a field inside an `.Object` using binary search (keys are canonically sorted).
+pub fn Value.get_field(v: Value, key: str) -> Value {
+    match v {
+        .Object(fields) => {
+            let lo: u64 = 0
+            let hi: u64 = fields.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let c = std.bytes.cmp(key, fields[mid].key)
+                match c {
+                    .Less => hi = mid,
+                    .Greater => lo = mid + 1,
+                    .Equal => return fields[mid].value.clone(),
+                }
+            }
+            .Absent
+        }
+        _ => .Absent,
+    }
+}
+
+priv struct IndexedField {
+    orig_idx: u64,
+    field: Field,
+}
+
+/// Builds a canonical `.Object` from arbitrary unsorted fields:
+/// - Strips `.Absent` values
+/// - Clones keys and values
+/// - Sorts ascending by `key`
+/// - If duplicate keys exist in input, the last occurrence wins
+pub fn build_canonical_object(input: [Field]) -> Value fails { ValueError } {
+    let list: Vec<IndexedField> = Vec.new()
+    let idx: u64 = 0
+    for f in input {
+        try {
+            std.bytes.validate_utf8(f.key)?
+        } catch {
+            std.Malformed { .. } => fail ValueError.InvalidUtf8
+        }
+        if f.value is .Absent {
+            idx = idx + 1
+            continue
+        }
+        f.value.validate()?
+        list.push(IndexedField {
+            orig_idx: idx,
+            field: Field {
+                key: f.key.clone(),
+                value: f.value.clone(),
+            },
+        })
+        idx = idx + 1
+    }
+
+    if list.len() > 1 {
+        list.sort_by { (a: IndexedField, b: IndexedField) -> Ordering =>
+            let kc = std.bytes.cmp(a.field.key, b.field.key)
+            if kc != .Equal {
+                return kc
+            }
+            a.orig_idx.cmp(b.orig_idx)
+        }
+    }
+
+    let out: Vec<Field> = Vec.with_capacity(list.len())
+    for item in move list {
+        if out.len() > 0 && out[out.len() - 1].key == item.field.key {
+            out.truncate(out.len() - 1)
+        }
+        out.push(move item.field)
+    }
+
+    .Object(move out)
+}
+
+test "Value strict total ordering and int64/float64 exact comparison" {
+    // Cross-type rank ordering
+    assert Value.compare(.Absent, .Null) == .Less
+    assert Value.compare(.Null, .Boolean(false)) == .Less
+    assert Value.compare(.Boolean(true), .Float64(std.f64.NEG_INFINITY)) == .Less
+    assert Value.compare(.Float64(std.f64.NAN), .Timestamp(std.i64.MIN)) == .Less
+    assert Value.compare(.Timestamp(std.i64.MAX), .String("")) == .Less
+    assert Value.compare(.String("z"), .Bytes(Vec.new())) == .Less
+    let b255: Vec<u8> = Vec.new()
+    b255.push(0xFFu8)
+    assert Value.compare(.Bytes(move b255), .Reference(zdb_core.model.path.Path.root())) == .Less
+    assert Value.compare(.Reference(zdb_core.model.path.Path.parse("/z")?), .Array(Vec.new())) == .Less
+    assert Value.compare(.Array(Vec.new()), .Object(Vec.new())) == .Less
+
+    // Special float & zero equivalences
+    assert Value.compare(.Float64(-0.0), .Float64(0.0)) == .Equal
+    assert Value.compare(.Int64(0), .Float64(-0.0)) == .Equal
+    assert Value.compare(.Float64(std.f64.NAN), .Float64(-std.f64.NAN)) == .Equal
+    assert Value.compare(.Float64(std.f64.NEG_INFINITY), .Int64(std.i64.MIN)) == .Less
+    assert Value.compare(.Int64(std.i64.MAX), .Float64(std.f64.INFINITY)) == .Less
+    assert Value.compare(.Float64(std.f64.INFINITY), .Float64(std.f64.NAN)) == .Less
+
+    // 2^53 precision boundary
+    let two53: i64 = 9007199254740992
+    assert Value.compare(.Int64(two53), .Float64(9007199254740992.0)) == .Equal
+    assert Value.compare(.Int64(two53 + 1), .Float64(9007199254740992.0)) == .Greater
+    assert Value.compare(.Int64(two53 + 1), .Float64(9007199254740994.0)) == .Less
+
+    // Fractional comparisons near 0, positive, negative
+    assert Value.compare(.Int64(0), .Float64(0.5)) == .Less
+    assert Value.compare(.Int64(0), .Float64(-0.5)) == .Greater
+    assert Value.compare(.Int64(-1), .Float64(-1.5)) == .Greater
+    assert Value.compare(.Int64(-2), .Float64(-1.5)) == .Less
+
+    // minInt(i64) and maxInt(i64)
+    assert Value.compare(.Int64(std.i64.MIN), .Float64(-9223372036854775808.0)) == .Equal
+    assert Value.compare(.Int64(std.i64.MAX), .Float64(9223372036854775808.0)) == .Less
+    assert Value.compare(.Int64(std.i64.MAX), .Float64(9223372036854774784.0)) == .Greater
+
+    // Canonical object construction strips absent and sorts keys
+    let obj = build_canonical_object([
+        Field { key: "z", value: .Int64(1) },
+        Field { key: "gone", value: .Absent },
+        Field { key: "a", value: .Null },
+    ])?
+    obj.validate()?
+    match obj {
+        .Object(fields) => {
+            assert fields.len() == 2
+            assert fields[0].key == "a"
+            assert fields[1].key == "z"
+        }
+        _ => assert false
+    }
+    assert Value.eql(obj.get_field("a"), .Null)
+    assert Value.eql(obj.get_field("gone"), .Absent)
+}

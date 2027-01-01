@@ -1,0 +1,588 @@
+namespace zdb_core.storage.compress
+
+@derive(Copy, Eq, Show)
+pub enum CompressError {
+    CorruptInput,
+    OutputTooLarge,
+}
+
+priv const hash_log: u64 = 12
+priv const hash_shift: u32 = 20u32
+priv const hash_size: u64 = 4096
+priv const min_match: u64 = 4
+priv const last_literals_guard: u64 = 5
+priv const mf_limit: u64 = 12
+priv const skip_strength: u32 = 6u32
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Raw,
+    Lz4,
+}
+
+pub fn Mode.to_u8(m: Mode) -> u8 {
+    match m {
+        .Raw => 0x00u8,
+        .Lz4 => 0x01u8,
+    }
+}
+
+pub fn Mode.from_u8(b: u8) -> Option<Mode> {
+    match b {
+        0x00u8 => .Some(.Raw),
+        0x01u8 => .Some(.Lz4),
+        _ => .None,
+    }
+}
+
+priv fn read_u16_le(src: [u8], pos: u64) -> u16 {
+    src[pos].to_u16() | (src[pos + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(src: [u8], pos: u64) -> u32 {
+    src[pos].to_u32() |
+        (src[pos + 1].to_u32() << 8) |
+        (src[pos + 2].to_u32() << 16) |
+        (src[pos + 3].to_u32() << 24)
+}
+
+priv fn write_u16_le(mut dst: [u8], pos: u64, v: u16) {
+    dst[pos] = (v & 0xFFu16).to_u8()
+    dst[pos + 1] = (v >> 8).to_u8()
+}
+
+priv fn write_u32_le(mut dst: [u8], pos: u64, v: u32) {
+    dst[pos] = (v & 0xFFu32).to_u8()
+    dst[pos + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    dst[pos + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    dst[pos + 3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+@overflow(wrap)
+priv fn hash4(v: u32) -> u64 {
+    ((v * 2654435761u32) >> hash_shift).to_u64()
+}
+
+priv fn copy_slice(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, len: u64) {
+    let i: u64 = 0
+    while i < len {
+        dst[dst_off + i] = src[src_off + i]
+        i = i + 1
+    }
+}
+
+/// Pure-Blood LZ4-style fast block compression.
+/// Wire format: `[mode: u8 (0=raw, 1=lz4)][uncompressed_len: u32 LE][payload...]`
+/// Falls back to raw storage if compression does not reduce size.
+pub fn compress(src: [u8]) -> Vec<u8> {
+    let max_cap = 5 + src.len() + (src.len() / 255) + 16
+    let out = Vec.filled<u8>(max_cap, 0u8)
+
+    {
+        let hdr = out.slice_mut(0, 5)
+        write_u32_le(mut hdr, 1, src.len().to_u32())
+    }
+
+    if src.len() < mf_limit {
+        out[0] = Mode.Raw.to_u8()
+        out.copy_from_slice(5, src, 0, src.len())
+        out.truncate(5 + src.len())
+        return out
+    }
+
+    let comp_opt = {
+        let dst = out.slice_mut(5, max_cap)
+        compress_lz4_block(src, mut dst)
+    }
+
+    match comp_opt {
+        .Some(comp_len) => {
+            if comp_len >= src.len() {
+                out[0] = Mode.Raw.to_u8()
+                out.copy_from_slice(5, src, 0, src.len())
+                out.truncate(5 + src.len())
+                out
+            } else {
+                out[0] = Mode.Lz4.to_u8()
+                out.truncate(5 + comp_len)
+                out
+            }
+        }
+        .None => {
+            out[0] = Mode.Raw.to_u8()
+            out.copy_from_slice(5, src, 0, src.len())
+            out.truncate(5 + src.len())
+            out
+        }
+    }
+}
+
+/// Decompresses a block produced by `compress`.
+/// Strictly validates bounds, offsets, and exact output/input lengths.
+pub fn decompress(src: [u8], max_out_len: u64) -> Vec<u8> fails { CompressError } {
+    if src.len() < 5 {
+        fail CompressError.CorruptInput
+    }
+    let mode_raw = src[0]
+    let uncomp_len = read_u32_le(src, 1).to_u64()
+    if uncomp_len > max_out_len {
+        fail CompressError.OutputTooLarge
+    }
+
+    let payload = src[5..src.len()]
+    let mode = match Mode.from_u8(mode_raw) {
+        .Some(m) => m,
+        .None => fail CompressError.CorruptInput,
+    }
+
+    let out = Vec.filled<u8>(uncomp_len, 0u8)
+    match mode {
+        .Raw => {
+            if payload.len() != uncomp_len {
+                fail CompressError.CorruptInput
+            }
+            out.copy_from_slice(0, payload, 0, uncomp_len)
+        }
+        .Lz4 => {
+            let dst = out.slice_mut(0, uncomp_len)
+            decompress_lz4_block(payload, mut dst)?
+        }
+    }
+    out
+}
+
+priv fn write_ext_len(mut dst: [u8], mut pos: u64, len: u64) -> bool {
+    let rem = len
+    while rem >= 255 {
+        if pos >= dst.len() {
+            return false
+        }
+        dst[pos] = 255u8
+        pos = pos + 1
+        rem = rem - 255
+    }
+    if pos >= dst.len() {
+        return false
+    }
+    dst[pos] = rem.to_u8()
+    pos = pos + 1
+    true
+}
+
+priv fn compress_lz4_block(src: [u8], mut dst: [u8]) -> Option<u64> {
+    if src.len() < mf_limit {
+        return .None
+    }
+
+    let table: [u32; 4096] = [0u32; 4096]
+    let ip: u64 = 0
+    let anchor: u64 = 0
+    let op: u64 = 0
+    let mflimit_pos = src.len() - mf_limit
+    let match_limit = src.len() - last_literals_guard
+
+    // Seed first position
+    table[hash4(read_u32_le(src, 0))] = 0u32
+    ip = 1
+
+    while ip <= mflimit_pos {
+        let forward_ip = ip
+        let step: u64 = 1
+        let search_match_nb: u32 = 1u32 << skip_strength
+        let match_pos: u64 = 0
+        let found = false
+
+        while true {
+            ip = forward_ip
+            forward_ip = forward_ip + step
+            step = (search_match_nb >> skip_strength).to_u64()
+            search_match_nb = search_match_nb + 1u32
+
+            if forward_ip > mflimit_pos {
+                break
+            }
+
+            let h = hash4(read_u32_le(src, ip))
+            let cand = table[h].to_u64()
+            table[h] = ip.to_u32()
+
+            if cand < ip && ip - cand <= 65535 {
+                if read_u32_le(src, cand) == read_u32_le(src, ip) {
+                    match_pos = cand
+                    found = true
+                    break
+                }
+            }
+        }
+
+        if !found {
+            break
+        }
+
+        // Backtrack while bytes match before anchor
+        while ip > anchor && match_pos > 0 && src[ip - 1] == src[match_pos - 1] {
+            ip = ip - 1
+            match_pos = match_pos - 1
+        }
+
+        // Encode literal length
+        let lit_len = ip - anchor
+        if op >= dst.len() {
+            return .None
+        }
+        let token_idx = op
+        op = op + 1
+        if lit_len >= 15 {
+            dst[token_idx] = 15u8 << 4
+            if !write_ext_len(mut dst, mut op, lit_len - 15) {
+                return .None
+            }
+        } else {
+            dst[token_idx] = lit_len.to_u8() << 4
+        }
+
+        // Copy literals
+        if op + lit_len > dst.len() {
+            return .None
+        }
+        copy_slice(mut dst, op, src, anchor, lit_len)
+        op = op + lit_len
+
+        // Encode match
+        let offset = (ip - match_pos).to_u16()
+        if op + 2 > dst.len() {
+            return .None
+        }
+        write_u16_le(mut dst, op, offset)
+        op = op + 2
+
+        // Extend match forward
+        let m_ip = ip + min_match
+        let m_ref = match_pos + min_match
+        while m_ip < match_limit && src[m_ip] == src[m_ref] {
+            m_ip = m_ip + 1
+            m_ref = m_ref + 1
+        }
+        let match_len_minus_4 = m_ip - ip - min_match
+        if match_len_minus_4 >= 15 {
+            dst[token_idx] = dst[token_idx] | 15u8
+            if !write_ext_len(mut dst, mut op, match_len_minus_4 - 15) {
+                return .None
+            }
+        } else {
+            dst[token_idx] = dst[token_idx] | match_len_minus_4.to_u8()
+        }
+
+        ip = m_ip
+        anchor = ip
+
+        if ip <= mflimit_pos {
+            table[hash4(read_u32_le(src, ip - 2))] = (ip - 2).to_u32()
+            let h2 = hash4(read_u32_le(src, ip))
+            let cand2 = table[h2].to_u64()
+            table[h2] = ip.to_u32()
+            if cand2 < ip && ip - cand2 <= 65535 && read_u32_le(src, cand2) == read_u32_le(src, ip) {
+                if op >= dst.len() {
+                    return .None
+                }
+                dst[op] = 0u8
+            }
+        }
+    }
+
+    // Encode trailing literals
+    let last_lits = src.len() - anchor
+    if op >= dst.len() {
+        return .None
+    }
+    let last_tok = op
+    op = op + 1
+    if last_lits >= 15 {
+        dst[last_tok] = 15u8 << 4
+        if !write_ext_len(mut dst, mut op, last_lits - 15) {
+            return .None
+        }
+    } else {
+        dst[last_tok] = last_lits.to_u8() << 4
+    }
+    if op + last_lits > dst.len() {
+        return .None
+    }
+    copy_slice(mut dst, op, src, anchor, last_lits)
+    op = op + last_lits
+
+    .Some(op)
+}
+
+priv fn read_ext_len(src: [u8], mut ip: u64, base: u64, max_remaining: u64) -> u64 fails { CompressError } {
+    if base > max_remaining {
+        fail CompressError.CorruptInput
+    }
+    let total = base
+    if base == 15 {
+        while true {
+            if ip >= src.len() {
+                fail CompressError.CorruptInput
+            }
+            let s = src[ip].to_u64()
+            ip = ip + 1
+            if s > max_remaining - total {
+                fail CompressError.CorruptInput
+            }
+            total = total + s
+            if s != 255 {
+                break
+            }
+        }
+    }
+    total
+}
+
+priv fn decompress_lz4_block(src: [u8], mut dst: [u8]) fails { CompressError } {
+    if dst.len() == 0 {
+        if src.len() == 0 {
+            return
+        }
+        fail CompressError.CorruptInput
+    }
+
+    let ip: u64 = 0
+    let op: u64 = 0
+
+    while ip < src.len() {
+        let token = src[ip]
+        ip = ip + 1
+
+        let lit_base = (token >> 4).to_u64()
+        let lit_len = read_ext_len(src, mut ip, lit_base, dst.len() - op)?
+
+        if lit_len > src.len() - ip {
+            fail CompressError.CorruptInput
+        }
+        if lit_len > dst.len() - op {
+            fail CompressError.CorruptInput
+        }
+
+        copy_slice(mut dst, op, src, ip, lit_len)
+        ip = ip + lit_len
+        op = op + lit_len
+
+        // If we've reached end of input, this was the final literal run.
+        if ip == src.len() {
+            break
+        }
+
+        // Read 2-byte match offset
+        if src.len() - ip < 2 {
+            fail CompressError.CorruptInput
+        }
+        let offset = read_u16_le(src, ip).to_u64()
+        ip = ip + 2
+        if offset == 0 || offset > op {
+            fail CompressError.CorruptInput
+        }
+
+        let match_base = (token & 0x0Fu8).to_u64()
+        if dst.len() - op < min_match {
+            fail CompressError.CorruptInput
+        }
+        let extra_match = read_ext_len(src, mut ip, match_base, dst.len() - op - min_match)?
+        let match_len = min_match + extra_match
+
+        if match_len > dst.len() - op {
+            fail CompressError.CorruptInput
+        }
+
+        // Byte-by-byte copy handles overlapping RLE matches (offset < match_len) safely
+        let m_src = op - offset
+        let m_dst = op
+        let m_end = op + match_len
+        while m_dst < m_end {
+            dst[m_dst] = dst[m_src]
+            m_dst = m_dst + 1
+            m_src = m_src + 1
+        }
+        op = m_end
+    }
+
+    if op != dst.len() {
+        fail CompressError.CorruptInput
+    }
+}
+
+test "compress and decompress roundtrip across empty, compressible, incompressible, and RLE data" {
+    // 1. Empty
+    {
+        let c = compress("")
+        let d = decompress(c.view_of(), 1024)?
+        assert d.len() == 0
+    }
+
+    // 2. Highly compressible repetitive key/value block
+    {
+        let b = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < 200 {
+            b.push_str("/orgs/acme/posts/post-")
+            b.push_u64(i)
+            b.push_str("=value-")
+            b.push_u64(i % 10)
+            b.push_str(";")
+            i = i + 1
+        }
+        let raw = b.view_of()
+        let c = compress(raw)
+        assert c[0] == Mode.Lz4.to_u8()
+        assert c.len() < raw.len() / 2
+
+        let d = decompress(c.view_of(), raw.len())?
+        assert std.bytes.cmp(d.view_of(), raw) == .Equal
+    }
+
+    // 3. RLE run (overlapping match offset = 1)
+    {
+        let rle = Vec.filled<u8>(4096, 'A')
+        let c = compress(rle.view_of())
+        assert c[0] == Mode.Lz4.to_u8()
+        assert c.len() < 64
+
+        let d = decompress(c.view_of(), 4096)?
+        assert std.bytes.cmp(d.view_of(), rle.view_of()) == .Equal
+    }
+
+    // 4. Random incompressible data
+    {
+        let rng = zdb_core.io.rng.Rng.init(12345u64)
+        let raw = Vec.filled<u8>(2048, 0u8)
+        let mut_slice = raw.slice_mut(0, 2048)
+        rng.fill_bytes(mut mut_slice)
+        let c = compress(raw.view_of())
+        assert c[0] == Mode.Raw.to_u8()
+        let d = decompress(c.view_of(), 4096)?
+        assert std.bytes.cmp(d.view_of(), raw.view_of()) == .Equal
+    }
+}
+
+test "decompress rejects corrupt, truncated, zero-offset, and oversized inputs" {
+    let err1 = try {
+        let _ = decompress([0x01u8, 0u8, 0u8], 100)?
+        false
+    } catch {
+        CompressError.CorruptInput => true
+        CompressError.OutputTooLarge => false
+    }
+    assert err1
+
+    let err2 = try {
+        let _ = decompress([0xFFu8, 0u8, 0u8, 0u8, 0u8], 100)?
+        false
+    } catch {
+        CompressError.CorruptInput => true
+        CompressError.OutputTooLarge => false
+    }
+    assert err2
+
+    // OutputTooLarge
+    let c = compress("hello world hello world hello world")
+    let err3 = try {
+        let _ = decompress(c.view_of(), 4)?
+        false
+    } catch {
+        CompressError.OutputTooLarge => true
+        CompressError.CorruptInput => false
+    }
+    assert err3
+
+    // Corrupt offset = 0 in LZ4 stream
+    let bad_offset: [u8; 9] = [
+        0x01u8, // mode = lz4
+        10u8, 0u8, 0u8, 0u8, // uncomp_len = 10
+        0x10u8, // token: 1 literal, match 4
+        'a',
+        0u8, 0u8, // offset = 0 (invalid!)
+    ]
+    let err4 = try {
+        let _ = decompress(bad_offset, 100)?
+        false
+    } catch {
+        CompressError.CorruptInput => true
+        CompressError.OutputTooLarge => false
+    }
+    assert err4
+
+    // Truncated stream
+    let err5 = try {
+        let _ = decompress(c.view_of()[0..(c.len() - 1)], 1024)?
+        false
+    } catch {
+        CompressError.CorruptInput => true
+        CompressError.OutputTooLarge => false
+    }
+    assert err5
+
+    // Raw mode length mismatch
+    let bad_raw: [u8; 7] = [0x00u8, 5u8, 0u8, 0u8, 0u8, 1u8, 2u8]
+    let err6 = try {
+        let _ = decompress(bad_raw, 100)?
+        false
+    } catch {
+        CompressError.CorruptInput => true
+        CompressError.OutputTooLarge => false
+    }
+    assert err6
+}
+
+test "decompress returns CorruptInput on extended-length 255 when fewer than 255 output bytes remain" {
+    // 1. Literal extended-length byte 255 with uncomp_len = 20 (< 255)
+    let bad_lit_ext: [u8; 8] = [
+        0x01u8,
+        20u8, 0u8, 0u8, 0u8,
+        0xF0u8,
+        255u8,
+        0u8,
+    ]
+    let err1 = try {
+        let _ = decompress(bad_lit_ext, 1024)?
+        false
+    } catch {
+        CompressError.CorruptInput => true
+        CompressError.OutputTooLarge => false
+    }
+    assert err1
+
+    // 2. Match extended-length byte 255 with small remaining output buffer
+    let bad_match_ext: [u8; 12] = [
+        0x01u8,
+        20u8, 0u8, 0u8, 0u8,
+        0x2Fu8,
+        'a',
+        'b',
+        1u8, 0u8,
+        255u8,
+        0u8,
+    ]
+    let err2 = try {
+        let _ = decompress(bad_match_ext, 1024)?
+        false
+    } catch {
+        CompressError.CorruptInput => true
+        CompressError.OutputTooLarge => false
+    }
+    assert err2
+
+    // 3. Base 15 literal run when uncomp_len = 10 (< 15)
+    let bad_lit_base: [u8; 7] = [
+        0x01u8,
+        10u8, 0u8, 0u8, 0u8,
+        0xF0u8,
+        0u8,
+    ]
+    let err3 = try {
+        let _ = decompress(bad_lit_base, 1024)?
+        false
+    } catch {
+        CompressError.CorruptInput => true
+        CompressError.OutputTooLarge => false
+    }
+    assert err3
+}

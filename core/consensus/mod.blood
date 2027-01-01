@@ -1,0 +1,10 @@
+namespace zdb_core.consensus
+
+pub const raft_rpc_magic: u32 = zdb_core.consensus.raft_transport.rpc_magic
+pub const raft_rpc_version: u8 = zdb_core.consensus.raft_transport.rpc_version
+pub const raft_snapshot_magic: u32 = zdb_core.consensus.raft_snapshot.snapshot_magic
+pub const raft_snapshot_version: u8 = zdb_core.consensus.raft_snapshot.snapshot_version
+pub const snapshot_chunk_magic: u32 = zdb_core.consensus.raft_snapshot.snapshot_chunk_magic
+pub const mig_snapshot_magic: u32 = zdb_core.consensus.partition_migrator.mig_snapshot_magic
+pub const mux_packet_magic: u32 = zdb_core.consensus.multi_raft.mux_magic
+pub const default_max_inbound_snapshot_bytes: u64 = zdb_core.consensus.raft.default_max_inbound_snapshot_bytes

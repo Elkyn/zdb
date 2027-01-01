@@ -1,0 +1,2256 @@
+namespace zdb_core.consensus.multi_raft
+
+pub const mux_magic: u32 = 0x5A4D5246u32 // "ZMRF"
+pub const mux_version: u8 = 1u8
+pub const max_mux_group_id_len: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+pub enum MultiRaftError {
+    InvalidPacket,
+    GroupAlreadyExists,
+    GroupNotFound,
+    NodeAlreadyExists,
+    NodeNotFound,
+    NodeCrashed,
+    NotLeader,
+    NoLeaderAvailable,
+    Timeout,
+    PartitionRetired,
+    InvalidConfig,
+    RaftFailure(zdb_core.consensus.raft.RaftError),
+    RouterFailure(zdb_core.consensus.partition_router.RouterError),
+    MigratorFailure(zdb_core.consensus.partition_migrator.MigratorError),
+    StorageFailure,
+    BoundaryFailure,
+    InvalidPath,
+}
+
+@derive(Eq, Show)
+pub struct MuxPacket {
+    pub group_id: str,
+    pub payload: Vec<u8>,
+}
+
+pub fn encode_mux_packet(group_id: str, payload: [u8]) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(9u64 + group_id.len() + payload.len())
+    zdb_core.codec.wire_codec.write_u32_le(mut buf, mux_magic)
+    buf.push(mux_version)
+    zdb_core.codec.wire_codec.write_bytes(mut buf, group_id)
+    buf.push_bytes(payload)
+    buf
+}
+
+pub fn decode_mux_packet(bytes: [u8]) -> MuxPacket fails { MultiRaftError } {
+    if bytes.len() < 9u64 {
+        fail MultiRaftError.InvalidPacket
+    }
+    let pos: u64 = 0u64
+    let magic = try {
+        zdb_core.codec.wire_codec.read_u32_le(bytes, mut pos)?
+    } catch {
+        _ => fail MultiRaftError.InvalidPacket
+    }
+    if magic != mux_magic {
+        fail MultiRaftError.InvalidPacket
+    }
+    let ver = bytes[pos]
+    pos = pos + 1u64
+    if ver != mux_version {
+        fail MultiRaftError.InvalidPacket
+    }
+    let gid_len = try {
+        zdb_core.codec.wire_codec.read_u32_le(bytes, mut pos)?.to_u64()
+    } catch {
+        _ => fail MultiRaftError.InvalidPacket
+    }
+    if gid_len == 0u64 || gid_len > max_mux_group_id_len || pos + gid_len > bytes.len() {
+        fail MultiRaftError.InvalidPacket
+    }
+    let gid_bytes: Vec<u8> = Vec.with_capacity(gid_len)
+    gid_bytes.push_bytes(bytes[pos..(pos + gid_len)])
+    pos = pos + gid_len
+    let gid = try {
+        std.text.from_utf8(gid_bytes)?
+    } catch {
+        _ => fail MultiRaftError.InvalidPacket
+    }
+    let payload: Vec<u8> = Vec.with_capacity(bytes.len() - pos)
+    if pos < bytes.len() {
+        payload.push_bytes(bytes[pos..bytes.len()])
+    }
+    MuxPacket { group_id: move gid, payload: move payload }
+}
+
+// ============================================================================
+// Multiplexed Per-Group NetworkIo Effect Layer
+// ============================================================================
+
+priv struct OutboxPacket {
+    to: u32,
+    data: Vec<u8>,
+}
+
+priv struct GroupNetState {
+    group_id: str,
+    node_id: u32,
+    inbox: Vec<zdb_core.io.network_io.NetMessage>,
+    outbox: Vec<OutboxPacket>,
+}
+
+priv fn group_net_send(
+    state: std.sync.Shared<std.sync.Mutex<GroupNetState>>,
+    _from: u32,
+    to: u32,
+    payload: [u8],
+) {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let wrapped = encode_mux_packet(st.group_id, payload)
+        st.outbox.push(OutboxPacket { to: to, data: move wrapped })
+    }
+}
+
+priv fn group_net_poll(
+    state: std.sync.Shared<std.sync.Mutex<GroupNetState>>,
+    _node: u32,
+) -> Option<zdb_core.io.network_io.NetMessage> {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        if st.inbox.len() == 0u64 {
+            return .None
+        }
+        let msg = try {
+            st.inbox.remove(0u64)?
+        } catch {
+            std.NotFound { .. } => return .None
+        }
+        .Some(move msg)
+    }
+}
+
+priv fn close_group_net_state(move state: std.sync.Shared<std.sync.Mutex<GroupNetState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub layer GroupNetworkLayer(
+    move state: std.sync.Shared<std.sync.Mutex<GroupNetState>>,
+) : zdb_core.io.network_io.NetworkIo {
+    defer close_group_net_state(move state)
+    fn send(from: u32, to: u32, payload: [u8]) fails { zdb_core.io.network_io.NetworkError } {
+        group_net_send(state, from, to, payload)
+    }
+    fn poll_recv(node: u32) -> Option<zdb_core.io.network_io.NetMessage> fails { zdb_core.io.network_io.NetworkError } {
+        group_net_poll(state, node)
+    }
+    fn tick() {}
+}
+
+// ============================================================================
+// Group Host & MultiRaftNode
+// ============================================================================
+
+@derive(Show)
+pub struct GroupConfig {
+    pub group_id: str,
+    pub partition_id: str,
+    pub storage_partition_id: str = "",
+    pub peers: Vec<u32>,
+    pub min_hash: u64 = 0u64,
+    pub max_hash: u64 = std.u64.MAX,
+    pub raft_config: zdb_core.consensus.raft.RaftConfig = zdb_core.consensus.raft.RaftConfig {},
+}
+
+pub fn GroupConfig.duplicate(c: GroupConfig) -> GroupConfig {
+    let peers_copy: Vec<u32> = Vec.with_capacity(c.peers.len())
+    for p in c.peers.view_of() {
+        peers_copy.push(p)
+    }
+    GroupConfig {
+        group_id: c.group_id.clone(),
+        partition_id: c.partition_id.clone(),
+        storage_partition_id: c.storage_partition_id.clone(),
+        peers: move peers_copy,
+        min_hash: c.min_hash,
+        max_hash: c.max_hash,
+        raft_config: c.raft_config.duplicate(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct RedirectHint {
+    pub partition_id: str,
+    pub group_id: str,
+    pub leader_node_id: Option<u32>,
+    pub epoch: u64,
+}
+
+@derive(Eq, Show)
+pub struct SplitChildGroupSpec {
+    pub group_id: str,
+    pub partition_id: str,
+    pub min_hash: u64,
+    pub max_hash: u64,
+    pub replica_nodes: Vec<u32>,
+}
+
+pub linear struct RaftGroupHost {
+    pub group_id: str,
+    pub partition_id: str,
+    pub storage_partition_id: str,
+    pub min_hash: u64,
+    pub max_hash: u64,
+    pub is_active: bool,
+    pub pe: zdb_core.partition.partition_engine.PartitionEngine,
+    pub raft: zdb_core.consensus.raft.RaftNode,
+    net_state: std.sync.Shared<std.sync.Mutex<GroupNetState>>,
+}
+
+pub fn RaftGroupHost.close(move h: RaftGroupHost) needs { zdb_core.io.storage_io.StorageIo } {
+    let RaftGroupHost {
+        group_id: _,
+        partition_id: _,
+        storage_partition_id: _,
+        min_hash: _,
+        max_hash: _,
+        is_active: _,
+        pe,
+        raft,
+        net_state,
+    } = move h
+    raft.close()
+    pe.close()
+    std.sync.Shared.release_mutex(move net_state)
+}
+
+priv fn clone_boundary_registry(
+    b: zdb_core.model.path.BoundaryRegistry,
+) -> zdb_core.model.path.BoundaryRegistry {
+    let rules_copy: Vec<zdb_core.model.path.BoundaryRule> = Vec.with_capacity(b.rules.len())
+    for r in b.rules.view_of() {
+        let segs: Vec<zdb_core.model.path.PatternSegment> = Vec.with_capacity(r.segments.len())
+        for seg in r.segments.view_of() {
+            match seg {
+                .Literal(s) => segs.push(.Literal(s.clone())),
+                .Param(p) => segs.push(.Param(p.clone())),
+            }
+        }
+        rules_copy.push(zdb_core.model.path.BoundaryRule {
+            pattern: r.pattern.clone(),
+            segments: move segs,
+            partition_source: r.partition_source.clone(),
+            partition_is_literal: r.partition_is_literal,
+            bucket_var: r.bucket_var.clone(),
+            bucket_count: r.bucket_count,
+            literal_count: r.literal_count,
+        })
+    }
+    zdb_core.model.path.BoundaryRegistry {
+        rules: move rules_copy,
+        auto_boundary: b.auto_boundary,
+    }
+}
+
+priv fn clone_field_rules_mr(fields: [zdb_core.model.schema.FieldRule]) -> Vec<zdb_core.model.schema.FieldRule> {
+    let out: Vec<zdb_core.model.schema.FieldRule> = Vec.with_capacity(fields.len())
+    for f in fields {
+        out.push(zdb_core.model.schema.FieldRule {
+            name: f.name.clone(),
+            field_type: f.field_type,
+            required: f.required,
+            nullable: f.nullable,
+        })
+    }
+    out
+}
+
+priv fn clone_schema_registry(reg: zdb_core.model.schema.SchemaRegistry) -> zdb_core.model.schema.SchemaRegistry {
+    let schemas_copy: Vec<zdb_core.model.schema.CollectionSchema> = Vec.with_capacity(reg.schemas.len())
+    for s in reg.schemas.view_of() {
+        schemas_copy.push(zdb_core.model.schema.CollectionSchema {
+            pattern: s.pattern.clone(),
+            fields: clone_field_rules_mr(s.fields.view_of()),
+            strict_fields: s.strict_fields,
+        })
+    }
+    let idx_copy: Vec<zdb_core.model.schema.IndexDef> = Vec.with_capacity(reg.indexes.len())
+    for d in reg.indexes.view_of() {
+        idx_copy.push(zdb_core.partition.index_manager.clone_index_def(d))
+    }
+    let rules_copy: Vec<zdb_core.model.schema.SchemaRule> = Vec.with_capacity(reg.rules.len())
+    for r in reg.rules.view_of() {
+        rules_copy.push(zdb_core.model.schema.SchemaRule {
+            collection_pattern: r.collection_pattern.clone(),
+            match_pattern: r.match_pattern.clone(),
+            mode: r.mode,
+            strict_fields: r.strict_fields,
+            fields: clone_field_rules_mr(r.fields.view_of()),
+        })
+    }
+    zdb_core.model.schema.SchemaRegistry {
+        schemas: move schemas_copy,
+        indexes: move idx_copy,
+        rules: move rules_copy,
+    }
+}
+
+priv fn clone_str_vec_mr(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for s in xs {
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn clone_expr_node_mr(n: zdb_core.security.rls_parser.ExprNode) -> zdb_core.security.rls_parser.ExprNode {
+    match n {
+        .Literal(v) => .Literal(v.clone()),
+        .AuthObj => .AuthObj,
+        .AuthUid => .AuthUid,
+        .AuthAuthenticated => .AuthAuthenticated,
+        .AuthClaim(segs) => .AuthClaim(clone_str_vec_mr(segs.view_of())),
+        .PathVar(name) => .PathVar(name.clone()),
+        .RecordSelf => .RecordSelf,
+        .RecordField(segs) => .RecordField(clone_str_vec_mr(segs.view_of())),
+        .NewRecordSelf => .NewRecordSelf,
+        .NewRecordField(segs) => .NewRecordField(clone_str_vec_mr(segs.view_of())),
+        .List(items) => {
+            let icopy: Vec<u32> = Vec.with_capacity(items.len())
+            for x in items.view_of() {
+                icopy.push(x)
+            }
+            .List(move icopy)
+        }
+        .IsMember { org_node, roles } => .IsMember {
+            org_node: org_node,
+            roles: clone_str_vec_mr(roles.view_of()),
+        },
+        .Not(inner) => .Not(inner),
+        .Binary { op, lhs, rhs } => .Binary { op: op, lhs: lhs, rhs: rhs },
+    }
+}
+
+priv fn clone_compiled_rule(
+    rule: zdb_core.security.rls_compiler.CompiledRule,
+) -> zdb_core.security.rls_compiler.CompiledRule {
+    let nodes_copy: Vec<zdb_core.security.rls_parser.ExprNode> = Vec.with_capacity(rule.parsed.nodes.len())
+    for nd in rule.parsed.nodes.view_of() {
+        nodes_copy.push(clone_expr_node_mr(nd))
+    }
+    zdb_core.security.rls_compiler.CompiledRule {
+        parsed: zdb_core.security.rls_parser.ParsedRule {
+            nodes: move nodes_copy,
+            root: rule.parsed.root,
+        },
+    }
+}
+
+priv fn clone_rls_engine(eng: zdb_core.security.rls_compiler.RlsEngine) -> zdb_core.security.rls_compiler.RlsEngine {
+    let pols_copy: Vec<zdb_core.security.rls_compiler.CompiledPolicy> = Vec.with_capacity(eng.policies.len())
+    for cp in eng.policies.view_of() {
+        let cg: Option<zdb_core.security.rls_compiler.CompiledRule> = if cp.can_get is .Some(r) {
+            .Some(clone_compiled_rule(r))
+        } else {
+            .None
+        }
+        let cl: Option<zdb_core.security.rls_compiler.CompiledRule> = if cp.can_list is .Some(r) {
+            .Some(clone_compiled_rule(r))
+        } else {
+            .None
+        }
+        let cc: Option<zdb_core.security.rls_compiler.CompiledRule> = if cp.can_create is .Some(r) {
+            .Some(clone_compiled_rule(r))
+        } else {
+            .None
+        }
+        let cu: Option<zdb_core.security.rls_compiler.CompiledRule> = if cp.can_update is .Some(r) {
+            .Some(clone_compiled_rule(r))
+        } else {
+            .None
+        }
+        let cd: Option<zdb_core.security.rls_compiler.CompiledRule> = if cp.can_delete is .Some(r) {
+            .Some(clone_compiled_rule(r))
+        } else {
+            .None
+        }
+        pols_copy.push(zdb_core.security.rls_compiler.CompiledPolicy {
+            pattern: cp.pattern.clone(),
+            can_get: move cg,
+            can_list: move cl,
+            can_create: move cc,
+            can_update: move cu,
+            can_delete: move cd,
+        })
+    }
+    zdb_core.security.rls_compiler.RlsEngine {
+        policies: move pols_copy,
+    }
+}
+
+priv fn open_group_host(
+    node_id: u32,
+    data_dir: str,
+    seed: u64,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    schemas: zdb_core.model.schema.SchemaRegistry,
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+    rls_mut: std.sync.Shared<std.sync.Mutex<zdb_core.security.rls_compiler.RlsEngine>>,
+    membership: zdb_core.security.revocation.MembershipStore,
+    security_tracker: zdb_core.security.revocation.SecurityVersionTracker,
+    cfg: GroupConfig,
+) -> RaftGroupHost needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { MultiRaftError } {
+    if cfg.group_id.len() == 0u64 || cfg.partition_id.len() == 0u64 || cfg.peers.len() == 0u64 {
+        fail MultiRaftError.InvalidConfig
+    }
+    let lsm_path = "${data_dir}/g_${cfg.group_id}"
+    let lsm = try {
+        zdb_core.storage.lsm.LsmEngine.open(lsm_path, zdb_core.storage.lsm.LsmConfig {})?
+    } catch {
+        _ => fail MultiRaftError.StorageFailure
+    }
+
+    let b_copy = clone_boundary_registry(boundaries)
+    let s_copy = clone_schema_registry(schemas)
+    let r_copy = clone_rls_engine(rls)
+    let ms_o: Option<zdb_core.security.revocation.MembershipStore> = .Some(membership.share())
+    let st_o: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(security_tracker.share())
+    let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+        lsm,
+        move b_copy,
+        move s_copy,
+        move r_copy,
+        ms_o,
+        st_o,
+        zdb_core.model.record.RecordConfig {},
+    )
+    lsm.close()
+    match move ms_o { .Some(m) => m.close(), .None => {} }
+    match move st_o { .Some(t) => t.close(), .None => {} }
+
+    let r_cfg = cfg.raft_config.duplicate()
+    r_cfg.group_id = cfg.group_id.clone()
+    let group_seed = seed ^ zdb_core.model.path.fnv1a64(cfg.group_id)
+
+    let rn_res: Result<zdb_core.consensus.raft.RaftNode, MultiRaftError> = try {
+        .Ok(zdb_core.consensus.raft.RaftNode.init(
+            node_id,
+            cfg.peers.view_of(),
+            r_cfg,
+            group_seed,
+            pe,
+            .Some(std.sync.Shared.share(rls_mut)),
+            .Some(membership.share()),
+            .Some(security_tracker.share()),
+        )?)
+    } catch {
+        e => .Err(.RaftFailure(e))
+    }
+    let rn = match move rn_res {
+        .Ok(r) => move r,
+        .Err(e) => {
+            pe.close()
+            fail e
+        }
+    }
+
+    let net_state = std.sync.Shared.new_mutex(GroupNetState {
+        group_id: cfg.group_id.clone(),
+        node_id: node_id,
+        inbox: Vec.new(),
+        outbox: Vec.new(),
+    })
+
+    let eff_storage_pid = if cfg.storage_partition_id.len() > 0u64 {
+        cfg.storage_partition_id.clone()
+    } else {
+        cfg.partition_id.clone()
+    }
+
+    RaftGroupHost {
+        group_id: cfg.group_id.clone(),
+        partition_id: cfg.partition_id.clone(),
+        storage_partition_id: move eff_storage_pid,
+        min_hash: cfg.min_hash,
+        max_hash: cfg.max_hash,
+        is_active: true,
+        pe: move pe,
+        raft: move rn,
+        net_state: move net_state,
+    }
+}
+
+pub linear struct MultiRaftNode {
+    pub node_id: u32,
+    pub data_dir: str,
+    pub seed: u64,
+    pub is_crashed: bool,
+    pub rls_mut: std.sync.Shared<std.sync.Mutex<zdb_core.security.rls_compiler.RlsEngine>>,
+    pub membership: zdb_core.security.revocation.MembershipStore,
+    pub security_tracker: zdb_core.security.revocation.SecurityVersionTracker,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    schemas: zdb_core.model.schema.SchemaRegistry,
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+    groups: Vec<RaftGroupHost>,
+    group_configs: Vec<GroupConfig>,
+}
+
+pub fn MultiRaftNode.init_with_catalog(
+    node_id: u32,
+    data_dir: str,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    schemas: zdb_core.model.schema.SchemaRegistry,
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+    seed: u64,
+) -> MultiRaftNode {
+    let sec_trk = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+    let mem = zdb_core.security.revocation.MembershipStore.new(sec_trk)
+    let rls_mtx = std.sync.Shared.new_mutex(clone_rls_engine(rls))
+    MultiRaftNode {
+        node_id: node_id,
+        data_dir: data_dir.clone(),
+        seed: seed,
+        is_crashed: false,
+        rls_mut: move rls_mtx,
+        membership: move mem,
+        security_tracker: move sec_trk,
+        boundaries: clone_boundary_registry(boundaries),
+        schemas: clone_schema_registry(schemas),
+        rls: clone_rls_engine(rls),
+        groups: Vec.new_linear(),
+        group_configs: Vec.new(),
+    }
+}
+
+pub fn MultiRaftNode.init(
+    node_id: u32,
+    data_dir: str,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    seed: u64,
+) -> MultiRaftNode {
+    MultiRaftNode.init_with_catalog(
+        node_id,
+        data_dir,
+        boundaries,
+        zdb_core.model.schema.SchemaRegistry.new(),
+        zdb_core.security.rls_compiler.RlsEngine.new(),
+        seed,
+    )
+}
+
+pub fn MultiRaftNode.set_catalog(
+    mut n: MultiRaftNode,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    schemas: zdb_core.model.schema.SchemaRegistry,
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+) {
+    n.boundaries = clone_boundary_registry(boundaries)
+    n.schemas = clone_schema_registry(schemas)
+    n.rls = clone_rls_engine(rls)
+    std.sync.Shared.with_mutex(n.rls_mut) { mut rm =>
+        rm = clone_rls_engine(rls)
+    }
+}
+
+pub fn MultiRaftNode.close(move n: MultiRaftNode) needs { zdb_core.io.storage_io.StorageIo } {
+    let MultiRaftNode {
+        node_id: _,
+        data_dir: _,
+        seed: _,
+        is_crashed: _,
+        rls_mut,
+        membership,
+        security_tracker,
+        boundaries: _,
+        schemas: _,
+        rls: _,
+        groups,
+        group_configs: _,
+    } = move n
+    std.Vec.drain_with(move groups) { move g =>
+        g.close()
+    }
+    membership.close()
+    security_tracker.close()
+    std.sync.Shared.release_mutex(move rls_mut)
+}
+
+pub fn MultiRaftNode.find_group_idx(n: MultiRaftNode, group_id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < n.groups.len() {
+        if n.groups[i].group_id == group_id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn MultiRaftNode.group_count(n: MultiRaftNode) -> u64 {
+    n.groups.len()
+}
+
+pub fn MultiRaftNode.add_group(
+    mut n: MultiRaftNode,
+    cfg: GroupConfig,
+) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { MultiRaftError } {
+    if n.is_crashed {
+        fail MultiRaftError.NodeCrashed
+    }
+    for gc in n.group_configs.view_of() {
+        if gc.group_id == cfg.group_id {
+            fail MultiRaftError.GroupAlreadyExists
+        }
+    }
+    let host = open_group_host(
+        n.node_id,
+        n.data_dir,
+        n.seed,
+        n.boundaries,
+        n.schemas,
+        n.rls,
+        n.rls_mut,
+        n.membership,
+        n.security_tracker,
+        cfg,
+    )?
+    n.group_configs.push(cfg.duplicate())
+    std.Vec.push_linear(mut n.groups, move host)
+}
+
+pub fn MultiRaftNode.pump_inbox(
+    mut n: MultiRaftNode,
+) needs { zdb_core.io.network_io.NetworkIo } {
+    if n.is_crashed {
+        return
+    }
+    while true {
+        let pkt_res: Result<Option<zdb_core.io.network_io.NetMessage>, zdb_core.io.network_io.NetworkError> = try {
+            .Ok(zdb_core.io.network_io.NetworkIo.poll_recv(n.node_id)?)
+        } catch {
+            e => .Err(e)
+        }
+        let pkt_opt: Option<zdb_core.io.network_io.NetMessage> = match move pkt_res {
+            .Ok(o) => move o,
+            .Err(_) => .None,
+        }
+        let pkt = match move pkt_opt {
+            .Some(p) => move p,
+            .None => break,
+        }
+        let mux_res: Result<MuxPacket, MultiRaftError> = try {
+            .Ok(decode_mux_packet(pkt.payload.view_of())?)
+        } catch {
+            e => .Err(e)
+        }
+        if move mux_res is .Ok(mux) {
+            if n.find_group_idx(mux.group_id) is .Some(gi) {
+                let inner_msg = zdb_core.io.network_io.NetMessage {
+                    from: pkt.from,
+                    to: pkt.to,
+                    payload: move mux.payload,
+                }
+                std.sync.Shared.with_mutex(n.groups[gi].net_state) { mut gs =>
+                    gs.inbox.push(move inner_msg)
+                }
+            }
+        }
+    }
+}
+
+priv fn flush_group_outbox(
+    from_node: u32,
+    net_state: std.sync.Shared<std.sync.Mutex<GroupNetState>>,
+) needs { zdb_core.io.network_io.NetworkIo } {
+    let drained: Vec<OutboxPacket> = std.sync.Shared.with_mutex(net_state) { mut gs =>
+        std.mem.replace(mut gs.outbox, Vec.new())
+    }
+    for out in drained.view_of() {
+        let _sent: Result<(), zdb_core.io.network_io.NetworkError> = try {
+            zdb_core.io.network_io.NetworkIo.send(from_node, out.to, out.data.view_of())?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+    }
+}
+
+pub fn MultiRaftNode.step_all(
+    mut n: MultiRaftNode,
+) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { MultiRaftError } {
+    if n.is_crashed {
+        return
+    }
+    n.pump_inbox()
+
+    let gi: u64 = 0u64
+    while gi < n.groups.len() {
+        if n.groups[gi].is_active {
+            let ns_share = std.sync.Shared.share(n.groups[gi].net_state)
+            let step_res: Result<(), zdb_core.consensus.raft.RaftError> = try {
+                provide {
+                    GroupNetworkLayer(move ns_share),
+                } {
+                    n.groups[gi].raft.step()?
+                }
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            flush_group_outbox(n.node_id, n.groups[gi].net_state)
+            if step_res is .Err(re) {
+                fail MultiRaftError.RaftFailure(re)
+            }
+        }
+        gi = gi + 1u64
+    }
+}
+
+pub fn MultiRaftNode.is_group_leader(n: MultiRaftNode, group_id: str) -> bool {
+    if n.is_crashed {
+        return false
+    }
+    match n.find_group_idx(group_id) {
+        .Some(gi) => n.groups[gi].raft.is_leader(),
+        .None => false,
+    }
+}
+
+pub fn MultiRaftNode.group_applied_index(n: MultiRaftNode, group_id: str) -> Option<u64> {
+    if n.is_crashed {
+        return .None
+    }
+    match n.find_group_idx(group_id) {
+        .Some(gi) => .Some(n.groups[gi].raft.applied_index),
+        .None => .None,
+    }
+}
+
+pub fn MultiRaftNode.group_current_term(n: MultiRaftNode, group_id: str) -> Option<u64> {
+    if n.is_crashed {
+        return .None
+    }
+    match n.find_group_idx(group_id) {
+        .Some(gi) => .Some(n.groups[gi].raft.log.current_term()),
+        .None => .None,
+    }
+}
+
+pub fn MultiRaftNode.crash(mut n: MultiRaftNode) needs { zdb_core.io.storage_io.StorageIo } {
+    if n.is_crashed {
+        return
+    }
+    let old_groups = std.mem.replace(mut n.groups, Vec.new_linear())
+    std.Vec.drain_with(move old_groups) { move g =>
+        g.close()
+    }
+    n.is_crashed = true
+}
+
+pub fn MultiRaftNode.reopen(
+    mut n: MultiRaftNode,
+) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { MultiRaftError } {
+    if !n.is_crashed {
+        return
+    }
+    // Reset in-memory security state cleanly; each reopened RaftNode reloads durable catalog state.
+    let new_trk = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+    let new_mem = zdb_core.security.revocation.MembershipStore.new(new_trk)
+    let new_rls = std.sync.Shared.new_mutex(clone_rls_engine(n.rls))
+
+    let old_mem = std.mem.replace(mut n.membership, move new_mem)
+    old_mem.close()
+    let old_trk = std.mem.replace(mut n.security_tracker, move new_trk)
+    old_trk.close()
+    let old_rls = std.mem.replace(mut n.rls_mut, move new_rls)
+    std.sync.Shared.release_mutex(move old_rls)
+
+    let reopened: Vec<RaftGroupHost> = Vec.new_linear()
+    let gi: u64 = 0u64
+    while gi < n.group_configs.len() {
+        let host_res: Result<RaftGroupHost, MultiRaftError> = try {
+            .Ok(open_group_host(
+                n.node_id,
+                n.data_dir,
+                n.seed,
+                n.boundaries,
+                n.schemas,
+                n.rls,
+                n.rls_mut,
+                n.membership,
+                n.security_tracker,
+                n.group_configs[gi],
+            )?)
+        } catch {
+            e => .Err(e)
+        }
+        match move host_res {
+            .Ok(h) => std.Vec.push_linear(mut reopened, move h),
+            .Err(e) => {
+                std.Vec.drain_with(move reopened) { move g => g.close() }
+                fail e
+            }
+        }
+        gi = gi + 1u64
+    }
+    let empty_old = std.mem.replace(mut n.groups, move reopened)
+    std.Vec.drain_with(move empty_old) { move g => g.close() }
+    n.is_crashed = false
+}
+
+// ============================================================================
+// MultiRaftCluster Coordinator
+// ============================================================================
+
+pub linear struct MultiRaftCluster {
+    pub boundaries: zdb_core.model.path.BoundaryRegistry,
+    pub schemas: zdb_core.model.schema.SchemaRegistry,
+    pub rls: zdb_core.security.rls_compiler.RlsEngine,
+    pub router: zdb_core.consensus.partition_router.PartitionRouter,
+    pub epoch: u64,
+    pub nodes: Vec<MultiRaftNode>,
+    sim_clock: Option<zdb_core.io.clock.SimClock>,
+}
+
+pub fn MultiRaftCluster.init_with_catalog(
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    schemas: zdb_core.model.schema.SchemaRegistry,
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+) -> MultiRaftCluster {
+    MultiRaftCluster {
+        boundaries: clone_boundary_registry(boundaries),
+        schemas: clone_schema_registry(schemas),
+        rls: clone_rls_engine(rls),
+        router: zdb_core.consensus.partition_router.PartitionRouter.new(),
+        epoch: 1u64,
+        nodes: Vec.new_linear(),
+        sim_clock: .None,
+    }
+}
+
+pub fn MultiRaftCluster.init_sim_with_catalog(
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    schemas: zdb_core.model.schema.SchemaRegistry,
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+    move sim_clk: zdb_core.io.clock.SimClock,
+) -> MultiRaftCluster {
+    MultiRaftCluster {
+        boundaries: clone_boundary_registry(boundaries),
+        schemas: clone_schema_registry(schemas),
+        rls: clone_rls_engine(rls),
+        router: zdb_core.consensus.partition_router.PartitionRouter.new(),
+        epoch: 1u64,
+        nodes: Vec.new_linear(),
+        sim_clock: .Some(move sim_clk),
+    }
+}
+
+pub fn MultiRaftCluster.init(
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+) -> MultiRaftCluster {
+    MultiRaftCluster.init_with_catalog(
+        boundaries,
+        zdb_core.model.schema.SchemaRegistry.new(),
+        zdb_core.security.rls_compiler.RlsEngine.new(),
+    )
+}
+
+pub fn MultiRaftCluster.init_sim(
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    move sim_clk: zdb_core.io.clock.SimClock,
+) -> MultiRaftCluster {
+    MultiRaftCluster.init_sim_with_catalog(
+        boundaries,
+        zdb_core.model.schema.SchemaRegistry.new(),
+        zdb_core.security.rls_compiler.RlsEngine.new(),
+        move sim_clk,
+    )
+}
+
+pub fn MultiRaftCluster.set_catalog(
+    mut c: MultiRaftCluster,
+    schemas: zdb_core.model.schema.SchemaRegistry,
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+) {
+    c.schemas = clone_schema_registry(schemas)
+    c.rls = clone_rls_engine(rls)
+    let ni: u64 = 0u64
+    while ni < c.nodes.len() {
+        c.nodes[ni].set_catalog(c.boundaries, c.schemas, c.rls)
+        ni = ni + 1u64
+    }
+}
+
+pub fn MultiRaftCluster.attach_sim_clock(
+    mut c: MultiRaftCluster,
+    move sim_clk: zdb_core.io.clock.SimClock,
+) {
+    let old = std.mem.replace(mut c.sim_clock, .Some(move sim_clk))
+    if move old is .Some(sc) {
+        sc.close()
+    }
+}
+
+pub fn MultiRaftCluster.close(move c: MultiRaftCluster) needs { zdb_core.io.storage_io.StorageIo } {
+    let MultiRaftCluster { boundaries: _, schemas: _, rls: _, router: _, epoch: _, nodes, sim_clock } = move c
+    std.Vec.drain_with(move nodes) { move n =>
+        n.close()
+    }
+    if move sim_clock is .Some(sc) {
+        sc.close()
+    }
+}
+
+priv fn find_node_idx(c: MultiRaftCluster, node_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < c.nodes.len() {
+        if c.nodes[i].node_id == node_id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn MultiRaftCluster.has_node(c: MultiRaftCluster, node_id: u32) -> bool {
+    find_node_idx(c, node_id).is_some()
+}
+
+pub fn MultiRaftCluster.is_node_crashed(c: MultiRaftCluster, node_id: u32) -> bool {
+    match find_node_idx(c, node_id) {
+        .Some(ni) => c.nodes[ni].is_crashed,
+        .None => false,
+    }
+}
+
+pub fn MultiRaftCluster.add_node(
+    mut c: MultiRaftCluster,
+    node_id: u32,
+    data_dir: str,
+    seed: u64,
+) fails { MultiRaftError } {
+    if find_node_idx(c, node_id).is_some() {
+        fail MultiRaftError.NodeAlreadyExists
+    }
+    let node = MultiRaftNode.init_with_catalog(node_id, data_dir, c.boundaries, c.schemas, c.rls, seed)
+    std.Vec.push_linear(mut c.nodes, move node)
+}
+
+pub fn MultiRaftCluster.crash_node(
+    mut c: MultiRaftCluster,
+    node_id: u32,
+) needs { zdb_core.io.storage_io.StorageIo } fails { MultiRaftError } {
+    let ni = match find_node_idx(c, node_id) {
+        .Some(i) => i,
+        .None => fail MultiRaftError.NodeNotFound,
+    }
+    c.nodes[ni].crash()
+}
+
+pub fn MultiRaftCluster.reopen_node(
+    mut c: MultiRaftCluster,
+    node_id: u32,
+) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { MultiRaftError } {
+    let ni = match find_node_idx(c, node_id) {
+        .Some(i) => i,
+        .None => fail MultiRaftError.NodeNotFound,
+    }
+    c.nodes[ni].reopen()?
+}
+
+pub fn MultiRaftCluster.create_partition_group_with_range(
+    mut c: MultiRaftCluster,
+    group_id: str,
+    partition_id: str,
+    storage_partition_id: str,
+    min_hash: u64,
+    max_hash: u64,
+    replica_nodes: [u32],
+    raft_cfg: zdb_core.consensus.raft.RaftConfig,
+) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { MultiRaftError } {
+    if replica_nodes.len == 0u64 {
+        fail MultiRaftError.InvalidConfig
+    }
+    for nid in replica_nodes {
+        let ni = match find_node_idx(c, nid) {
+            .Some(i) => i,
+            .None => fail MultiRaftError.NodeNotFound,
+        }
+        if c.nodes[ni].is_crashed {
+            fail MultiRaftError.NodeCrashed
+        }
+    }
+
+    let peers_vec: Vec<u32> = Vec.with_capacity(replica_nodes.len)
+    for nid in replica_nodes {
+        peers_vec.push(nid)
+    }
+
+    let cfg = GroupConfig {
+        group_id: group_id.clone(),
+        partition_id: partition_id.clone(),
+        storage_partition_id: if storage_partition_id.len() > 0u64 {
+            storage_partition_id.clone()
+        } else {
+            partition_id.clone()
+        },
+        peers: move peers_vec,
+        min_hash: min_hash,
+        max_hash: max_hash,
+        raft_config: raft_cfg.duplicate(),
+    }
+
+    for nid in replica_nodes {
+        if find_node_idx(c, nid) is .Some(ni) {
+            c.nodes[ni].add_group(cfg)?
+        }
+    }
+
+    let rep_copy: Vec<u32> = Vec.with_capacity(replica_nodes.len)
+    for nid in replica_nodes {
+        rep_copy.push(nid)
+    }
+    c.epoch = c.epoch + 1u64
+    c.router.upsert_route(zdb_core.consensus.partition_router.PartitionRoute {
+        partition_id: partition_id.clone(),
+        storage_partition_id: if storage_partition_id.len() > 0u64 {
+            storage_partition_id.clone()
+        } else {
+            partition_id.clone()
+        },
+        group_id: group_id.clone(),
+        epoch: c.epoch,
+        state: .Active,
+        leader_node_id: .None,
+        replica_nodes: move rep_copy,
+        min_hash: min_hash,
+        max_hash: max_hash,
+    })
+}
+
+pub fn MultiRaftCluster.create_partition_group(
+    mut c: MultiRaftCluster,
+    group_id: str,
+    partition_id: str,
+    replica_nodes: [u32],
+    raft_cfg: zdb_core.consensus.raft.RaftConfig,
+) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { MultiRaftError } {
+    c.create_partition_group_with_range(
+        group_id,
+        partition_id,
+        partition_id,
+        0u64,
+        std.u64.MAX,
+        replica_nodes,
+        raft_cfg,
+    )?
+}
+
+pub fn MultiRaftCluster.step_ticks(
+    mut c: MultiRaftCluster,
+    ticks: u64,
+    advance_ms: i64,
+) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { MultiRaftError } {
+    let t: u64 = 0u64
+    while t < ticks {
+        if advance_ms > 0i64 {
+            if c.sim_clock is .Some(sc) {
+                sc.advance_ms(advance_ms)
+            }
+        }
+        zdb_core.io.network_io.NetworkIo.tick()
+        let ni: u64 = 0u64
+        while ni < c.nodes.len() {
+            c.nodes[ni].step_all()?
+            ni = ni + 1u64
+        }
+        t = t + 1u64
+    }
+    c.refresh_leader_hints()
+}
+
+priv fn MultiRaftCluster.refresh_leader_hints(mut c: MultiRaftCluster) {
+    let routes = c.router.list_routes()
+    for rt in routes.view_of() {
+        if rt.state == .Active {
+            if c.find_group_leader(rt.group_id) is .Some(pair) {
+                let lid = pair.0
+                if rt.leader_node_id != .Some(lid) {
+                    let _ = c.router.handle_not_leader(.NotLeader {
+                        group_id: rt.group_id.clone(),
+                        epoch: rt.epoch,
+                        leader_node_id: .Some(lid),
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Returns `(leader_node_id, leader_term)` for `group_id` if a non-crashed leader exists.
+/// When multiple stale leaders exist momentarily during a term change, selects the highest-term leader.
+pub fn MultiRaftCluster.find_group_leader(
+    c: MultiRaftCluster,
+    group_id: str,
+) -> Option<(u32, u64)> {
+    let best_node: Option<u32> = .None
+    let best_term: u64 = 0u64
+    let ni: u64 = 0u64
+    while ni < c.nodes.len() {
+        if !c.nodes[ni].is_crashed {
+            if c.nodes[ni].find_group_idx(group_id) is .Some(gi) {
+                if c.nodes[ni].groups[gi].raft.is_leader() {
+                    let term = c.nodes[ni].groups[gi].raft.log.current_term()
+                    if best_node.is_none() || term > best_term {
+                        best_node = .Some(c.nodes[ni].node_id)
+                        best_term = term
+                    }
+                }
+            }
+        }
+        ni = ni + 1u64
+    }
+    match best_node {
+        .Some(nid) => .Some((nid, best_term)),
+        .None => .None,
+    }
+}
+
+/// Returns a shared `PartitionEngine` handle for the current leader of `group_id` (used by M7 ScatterGatherExecutor).
+/// Caller MUST `.close()` the returned `PartitionEngine` share when done.
+pub fn MultiRaftCluster.leader_pe_share(
+    c: MultiRaftCluster,
+    group_id: str,
+) -> Option<zdb_core.partition.partition_engine.PartitionEngine> {
+    let pair = match c.find_group_leader(group_id) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let ni = match find_node_idx(c, pair.0) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let gi = match c.nodes[ni].find_group_idx(group_id) {
+        .Some(g) => g,
+        .None => return .None,
+    }
+    .Some(c.nodes[ni].groups[gi].pe.share())
+}
+
+pub fn MultiRaftCluster.wait_for_group_leader(
+    mut c: MultiRaftCluster,
+    group_id: str,
+    max_ticks: u64,
+    advance_ms: i64,
+) -> u32 needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { MultiRaftError } {
+    let t: u64 = 0u64
+    while t < max_ticks {
+        if c.find_group_leader(group_id) is .Some(pair) {
+            c.refresh_leader_hints()
+            return pair.0
+        }
+        c.step_ticks(1u64, advance_ms)?
+        t = t + 1u64
+    }
+    if c.find_group_leader(group_id) is .Some(pair) {
+        c.refresh_leader_hints()
+        return pair.0
+    }
+    fail MultiRaftError.NoLeaderAvailable
+}
+
+pub fn MultiRaftCluster.wait_for_all_leaders(
+    mut c: MultiRaftCluster,
+    max_ticks: u64,
+    advance_ms: i64,
+) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { MultiRaftError } {
+    let t: u64 = 0u64
+    while t <= max_ticks {
+        let all_ok = true
+        let routes = c.router.list_routes()
+        for rt in routes.view_of() {
+            if rt.state == .Active && c.find_group_leader(rt.group_id).is_none() {
+                all_ok = false
+                break
+            }
+        }
+        if all_ok {
+            c.refresh_leader_hints()
+            return
+        }
+        if t == max_ticks {
+            break
+        }
+        c.step_ticks(1u64, advance_ms)?
+        t = t + 1u64
+    }
+    fail MultiRaftError.NoLeaderAvailable
+}
+
+pub fn MultiRaftCluster.propose_and_commit_on_group(
+    mut c: MultiRaftCluster,
+    group_id: str,
+    cmd: zdb_core.consensus.raft.RaftCommand,
+    max_ticks: u64,
+) -> Option<zdb_core.partition.partition_engine.MutateOutcome>
+    needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo }
+    fails { MultiRaftError }
+{
+    let leader_id = c.wait_for_group_leader(group_id, max_ticks, 5i64)?
+    let ni = match find_node_idx(c, leader_id) {
+        .Some(i) => i,
+        .None => fail MultiRaftError.NodeNotFound,
+    }
+    let gi = match c.nodes[ni].find_group_idx(group_id) {
+        .Some(g) => g,
+        .None => fail MultiRaftError.GroupNotFound,
+    }
+
+    let ns_share = c.nodes[ni].net_state_share_for(gi)
+    let prop_res: Result<zdb_core.consensus.raft.ProposalSubmitResult, zdb_core.consensus.raft.RaftError> = try {
+        let res = provide {
+            GroupNetworkLayer(move ns_share),
+        } {
+            c.nodes[ni].groups[gi].raft.propose_command(cmd)?
+        }
+        .Ok(res)
+    } catch {
+        e => .Err(e)
+    }
+    flush_group_outbox(c.nodes[ni].node_id, c.nodes[ni].groups[gi].net_state)
+
+    let sub = match prop_res {
+        .Ok(s) => s,
+        .Err(re) => fail MultiRaftError.RaftFailure(re),
+    }
+    let (pidx, pterm) = match sub {
+        .Proposed { index, term } => (index, term),
+        .NotLeader { .. } => fail MultiRaftError.NotLeader,
+    }
+
+    let step_i: u64 = 0u64
+    while step_i < max_ticks {
+        let poll = c.nodes[ni].groups[gi].raft.poll_proposal(pidx, pterm)
+        match move poll {
+            .Committed(out) => return .Some(move out),
+            .NotLeader { .. } => {
+                if c.nodes[ni].groups[gi].raft.is_leader() &&
+                   c.nodes[ni].groups[gi].raft.log.current_term() == pterm &&
+                   c.nodes[ni].groups[gi].raft.applied_index >= pidx &&
+                   c.nodes[ni].groups[gi].raft.commit_index >= pidx
+                {
+                    return .None
+                }
+                fail MultiRaftError.NotLeader
+            }
+            .Pending => {
+                if c.nodes[ni].groups[gi].raft.applied_index >= pidx &&
+                   c.nodes[ni].groups[gi].raft.commit_index >= pidx
+                {
+                    return .None
+                }
+            }
+        }
+        c.step_ticks(1u64, 5i64)?
+        step_i = step_i + 1u64
+    }
+    fail MultiRaftError.Timeout
+}
+
+priv fn MultiRaftNode.net_state_share_for(
+    n: MultiRaftNode,
+    gi: u64,
+) -> std.sync.Shared<std.sync.Mutex<GroupNetState>> {
+    std.sync.Shared.share(n.groups[gi].net_state)
+}
+
+pub fn MultiRaftCluster.grant_membership(
+    mut c: MultiRaftCluster,
+    group_id: str,
+    cmd: zdb_core.consensus.raft.GrantMembershipCmd,
+) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { MultiRaftError } {
+    let _ = c.propose_and_commit_on_group(
+        group_id,
+        .GrantMembership(zdb_core.consensus.raft.GrantMembershipCmd {
+            partition_id: cmd.partition_id.clone(),
+            org_id: cmd.org_id.clone(),
+            uid: cmd.uid.clone(),
+            role: cmd.role.clone(),
+        }),
+        200u64,
+    )?
+}
+
+pub fn MultiRaftCluster.add_group_index(
+    mut c: MultiRaftCluster,
+    group_id: str,
+    def: zdb_core.model.schema.IndexDef,
+) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { MultiRaftError } {
+    let cloned_def = zdb_core.partition.index_manager.clone_index_def(def)
+    let _ = c.propose_and_commit_on_group(
+        group_id,
+        .AddIndex(move cloned_def),
+        200u64,
+    )?
+}
+
+pub fn MultiRaftCluster.is_cross_partition_tx(
+    c: MultiRaftCluster,
+    env: zdb_core.model.mutation.MutationEnvelope,
+) -> bool {
+    if env.op != .Tx {
+        return false
+    }
+    let tp = match env.tx {
+        .Some(t) => t,
+        .None => return false,
+    }
+    if tp.ops.len() == 0u64 {
+        return false
+    }
+    let first_gid: Option<str> = .None
+    for sub in tp.ops.view_of() {
+        let rr_res: Result<zdb_core.consensus.partition_router.ResolvedRoute, zdb_core.consensus.partition_router.RouterError> = try {
+            .Ok(c.router.resolve_path(c.boundaries, sub.path)?)
+        } catch {
+            e => .Err(e)
+        }
+        let rr = match move rr_res {
+            .Ok(r) => move r,
+            .Err(_) => return true,
+        }
+        match first_gid {
+            .None => first_gid = .Some(move rr.group_id),
+            .Some(fg) => {
+                if fg != rr.group_id {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn MultiRaftCluster.mutate(
+    mut c: MultiRaftCluster,
+    env: zdb_core.model.mutation.MutationEnvelope,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+) -> zdb_core.partition.partition_engine.MutateOutcome
+    needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo }
+    fails { MultiRaftError }
+{
+    if c.is_cross_partition_tx(env) {
+        fail MultiRaftError.InvalidConfig
+    }
+    let rr = try {
+        c.router.resolve_path(c.boundaries, env.path)?
+    } catch {
+        e => match e {
+            .PartitionRetired => fail MultiRaftError.PartitionRetired,
+            other => fail MultiRaftError.RouterFailure(other),
+        },
+    }
+    let eff_env = env.clone()
+
+    let cloned_auth: Option<zdb_core.security.jwt.AuthContext> = match auth {
+        .Some(a) => .Some(zdb_core.security.jwt.AuthContext {
+            authenticated: a.authenticated,
+            uid: a.uid.clone(),
+            security_version: a.security_version,
+            claims: a.claims.clone(),
+        }),
+        .None => .None,
+    }
+
+    let out_opt = c.propose_and_commit_on_group(
+        rr.group_id,
+        .Mutate(zdb_core.consensus.raft.MutateCmd {
+            env: move eff_env,
+            auth: move cloned_auth,
+        }),
+        200u64,
+    )?
+    match move out_opt {
+        .Some(out) => move out,
+        .None => zdb_core.partition.partition_engine.MutateOutcome {
+            partition_id: move rr.partition_id,
+            revision: 0u64,
+            generation: 0u64,
+            status: .Ok,
+            result: zdb_core.model.value.Value.Absent,
+            replayed: false,
+        },
+    }
+}
+
+priv fn clone_read_set(
+    rs: [zdb_core.model.mutation.ReadSetEntry],
+) -> Vec<zdb_core.model.mutation.ReadSetEntry> {
+    let out: Vec<zdb_core.model.mutation.ReadSetEntry> = Vec.with_capacity(rs.len)
+    for r in rs {
+        out.push(zdb_core.model.mutation.ReadSetEntry {
+            path: r.path.clone(),
+            expected_revision: r.expected_revision,
+            expected_generation: r.expected_generation,
+        })
+    }
+    out
+}
+
+priv fn clone_range_reads(
+    rrs: [zdb_core.model.mutation.RangeReadEntry],
+) -> Vec<zdb_core.model.mutation.RangeReadEntry> {
+    let out: Vec<zdb_core.model.mutation.RangeReadEntry> = Vec.with_capacity(rrs.len)
+    for rr in rrs {
+        let sk: Vec<u8> = Vec.with_capacity(rr.start_key.len())
+        sk.push_bytes(rr.start_key.view_of())
+        let ek: Vec<u8> = Vec.with_capacity(rr.end_key.len())
+        ek.push_bytes(rr.end_key.view_of())
+        out.push(zdb_core.model.mutation.RangeReadEntry {
+            index_id: rr.index_id,
+            start_key: move sk,
+            end_key: move ek,
+            snapshot_revision: rr.snapshot_revision,
+        })
+    }
+    out
+}
+
+priv fn clone_tx_ops(
+    ops: [zdb_core.model.mutation.TxSubOp],
+) -> Vec<zdb_core.model.mutation.TxSubOp> {
+    let out: Vec<zdb_core.model.mutation.TxSubOp> = Vec.with_capacity(ops.len)
+    for op in ops {
+        out.push(zdb_core.model.mutation.TxSubOp {
+            op: op.op,
+            path: op.path.clone(),
+            payload: op.payload.clone(),
+            cas_expected_revision: op.cas_expected_revision,
+            cas_expected_generation: op.cas_expected_generation,
+            record_generation: op.record_generation,
+        })
+    }
+    out
+}
+
+pub fn MultiRaftCluster.linearizable_read(
+    mut c: MultiRaftCluster,
+    path: zdb_core.model.path.Path,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+) -> zdb_core.model.value.Value
+    needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo }
+    fails { MultiRaftError }
+{
+    let rr = try {
+        c.router.resolve_path(c.boundaries, path)?
+    } catch {
+        e => match e {
+            .PartitionRetired => fail MultiRaftError.PartitionRetired,
+            other => fail MultiRaftError.RouterFailure(other),
+        },
+    }
+    let leader_id = c.wait_for_group_leader(rr.group_id, 200u64, 5i64)?
+    let ni = match find_node_idx(c, leader_id) {
+        .Some(i) => i,
+        .None => fail MultiRaftError.NodeNotFound,
+    }
+    let gi = match c.nodes[ni].find_group_idx(rr.group_id) {
+        .Some(g) => g,
+        .None => fail MultiRaftError.GroupNotFound,
+    }
+
+    let ns_share = c.nodes[ni].net_state_share_for(gi)
+    let start_res = provide {
+        GroupNetworkLayer(move ns_share),
+    } {
+        c.nodes[ni].groups[gi].raft.start_read_index()
+    }
+    flush_group_outbox(c.nodes[ni].node_id, c.nodes[ni].groups[gi].net_state)
+    let req_id = match start_res {
+        .Started { request_id, read_index: _ } => request_id,
+        .NotLeader { .. } => fail MultiRaftError.NotLeader,
+    }
+
+    let t: u64 = 0u64
+    while t < 200u64 {
+        let ns_poll = c.nodes[ni].net_state_share_for(gi)
+        let st = provide {
+            GroupNetworkLayer(move ns_poll),
+        } {
+            c.nodes[ni].groups[gi].raft.poll_read_index(req_id)
+        }
+        flush_group_outbox(c.nodes[ni].node_id, c.nodes[ni].groups[gi].net_state)
+        match st {
+            .Ready { .. } => {
+                let gm = try {
+                    zdb_core.partition.partition_engine.PartitionEngine.get_with_metadata(
+                        c.nodes[ni].groups[gi].pe,
+                        path,
+                        auth,
+                        .None,
+                    )?
+                } catch {
+                    zdb_core.partition.partition_engine.PartitionError.PermissionDenied => fail MultiRaftError.RaftFailure(.PermissionDenied),
+                    _ => fail MultiRaftError.StorageFailure,
+                }
+                if gm.found {
+                    return move gm.projected
+                } else {
+                    return zdb_core.model.value.Value.Absent
+                }
+            }
+            .NotLeader { .. } => fail MultiRaftError.NotLeader,
+            .Pending => {}
+        }
+        c.step_ticks(1u64, 5i64)?
+        t = t + 1u64
+    }
+    fail MultiRaftError.Timeout
+}
+
+pub fn MultiRaftCluster.follower_read_with_fallback(
+    mut c: MultiRaftCluster,
+    follower_node_id: u32,
+    path: zdb_core.model.path.Path,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    opts: zdb_core.consensus.raft.FollowerReadOptions,
+) -> zdb_core.consensus.raft.FollowerReadOutcome
+    needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo }
+    fails { MultiRaftError }
+{
+    let rr = try {
+        c.router.resolve_path(c.boundaries, path)?
+    } catch {
+        e => match e {
+            .PartitionRetired => fail MultiRaftError.PartitionRetired,
+            other => fail MultiRaftError.RouterFailure(other),
+        },
+    }
+    let ni = match find_node_idx(c, follower_node_id) {
+        .Some(i) => i,
+        .None => fail MultiRaftError.NodeNotFound,
+    }
+    if c.nodes[ni].is_crashed {
+        fail MultiRaftError.NodeCrashed
+    }
+    let gi = match c.nodes[ni].find_group_idx(rr.group_id) {
+        .Some(g) => g,
+        .None => fail MultiRaftError.GroupNotFound,
+    }
+    let f_out = try {
+        c.nodes[ni].groups[gi].raft.follower_read(path, auth, opts)?
+    } catch {
+        e => fail MultiRaftError.RaftFailure(e)
+    }
+    match move f_out {
+        .Ok { value, served_by_follower, applied_index, security_version } => .Ok {
+            value: move value,
+            served_by_follower: served_by_follower,
+            applied_index: applied_index,
+            security_version: security_version,
+        },
+        .PermissionDenied => .PermissionDenied,
+        .FallbackReadIndex { .. } => {
+            let val = c.linearizable_read(path, auth)?
+            let l_sec = c.nodes[ni].groups[gi].pe.current_security_version()
+            .Ok {
+                value: move val,
+                served_by_follower: false,
+                applied_index: c.nodes[ni].groups[gi].raft.applied_index,
+                security_version: l_sec,
+            }
+        }
+    }
+}
+
+pub fn MultiRaftCluster.transfer_group_leader(
+    mut c: MultiRaftCluster,
+    group_id: str,
+    target_node_id: u32,
+    max_ticks: u64,
+) -> u32 needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { MultiRaftError } {
+    let tgt_ni = match find_node_idx(c, target_node_id) {
+        .Some(i) => i,
+        .None => fail MultiRaftError.NodeNotFound,
+    }
+    if c.nodes[tgt_ni].is_crashed {
+        fail MultiRaftError.NodeCrashed
+    }
+    let tgt_gi = match c.nodes[tgt_ni].find_group_idx(group_id) {
+        .Some(g) => g,
+        .None => fail MultiRaftError.GroupNotFound,
+    }
+
+    // Step until target is caught up with current leader
+    c.step_ticks(4u64, 5i64)?
+
+    // Yield current leader(s)
+    let ni: u64 = 0u64
+    while ni < c.nodes.len() {
+        if !c.nodes[ni].is_crashed {
+            if c.nodes[ni].find_group_idx(group_id) is .Some(gi) {
+                c.nodes[ni].groups[gi].raft.yield_leadership()
+            }
+        }
+        ni = ni + 1u64
+    }
+
+    // Trigger election on target node under its GroupNetworkLayer
+    let ns_share = c.nodes[tgt_ni].net_state_share_for(tgt_gi)
+    let trig_res: Result<(), zdb_core.consensus.raft.RaftError> = try {
+        provide {
+            GroupNetworkLayer(move ns_share),
+        } {
+            c.nodes[tgt_ni].groups[tgt_gi].raft.trigger_election_timeout()?
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    flush_group_outbox(c.nodes[tgt_ni].node_id, c.nodes[tgt_ni].groups[tgt_gi].net_state)
+    if trig_res is .Err(re) {
+        fail MultiRaftError.RaftFailure(re)
+    }
+
+    let t: u64 = 0u64
+    while t < max_ticks {
+        if c.find_group_leader(group_id) is .Some(pair) {
+            c.refresh_leader_hints()
+            return pair.0
+        }
+        c.step_ticks(1u64, 5i64)?
+        t = t + 1u64
+    }
+    fail MultiRaftError.Timeout
+}
+
+pub fn MultiRaftCluster.quiesce_source_group(
+    mut c: MultiRaftCluster,
+    group_id: str,
+    max_ticks: u64,
+) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { MultiRaftError } {
+    let leader_id = c.wait_for_group_leader(group_id, max_ticks, 5i64)?
+    let lni = match find_node_idx(c, leader_id) {
+        .Some(i) => i,
+        .None => fail MultiRaftError.NodeNotFound,
+    }
+    let lgi = match c.nodes[lni].find_group_idx(group_id) {
+        .Some(g) => g,
+        .None => fail MultiRaftError.GroupNotFound,
+    }
+    let target_idx = c.nodes[lni].groups[lgi].raft.log.last_index()
+
+    let t: u64 = 0u64
+    while t < max_ticks {
+        let all_caught_up = true
+        let ni: u64 = 0u64
+        while ni < c.nodes.len() {
+            if !c.nodes[ni].is_crashed {
+                if c.nodes[ni].find_group_idx(group_id) is .Some(gi) {
+                    if c.nodes[ni].groups[gi].raft.applied_index < target_idx {
+                        all_caught_up = false
+                        break
+                    }
+                }
+            }
+            ni = ni + 1u64
+        }
+        if all_caught_up {
+            return
+        }
+        c.step_ticks(1u64, 5i64)?
+        t = t + 1u64
+    }
+}
+
+pub fn MultiRaftCluster.replicate_group_via_install_snapshot(
+    mut c: MultiRaftCluster,
+    group_id: str,
+    target_node_id: u32,
+    max_ticks: u64,
+) -> u64 needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { MultiRaftError } {
+    let leader_id = c.wait_for_group_leader(group_id, max_ticks, 5i64)?
+    let lni = match find_node_idx(c, leader_id) {
+        .Some(i) => i,
+        .None => fail MultiRaftError.NodeNotFound,
+    }
+    let lgi = match c.nodes[lni].find_group_idx(group_id) {
+        .Some(g) => g,
+        .None => fail MultiRaftError.GroupNotFound,
+    }
+    let tni = match find_node_idx(c, target_node_id) {
+        .Some(i) => i,
+        .None => fail MultiRaftError.NodeNotFound,
+    }
+    let tgi = match c.nodes[tni].find_group_idx(group_id) {
+        .Some(g) => g,
+        .None => fail MultiRaftError.GroupNotFound,
+    }
+
+    let leader_applied = c.nodes[lni].groups[lgi].raft.applied_index
+    if leader_applied > 0u64 {
+        try {
+            c.nodes[lni].groups[lgi].raft.compact_log(leader_applied)?
+        } catch {
+            e => fail MultiRaftError.RaftFailure(e)
+        }
+    }
+
+    let t: u64 = 0u64
+    while t < max_ticks {
+        if !c.nodes[tni].is_crashed && c.nodes[tni].groups[tgi].raft.applied_index >= leader_applied {
+            return c.nodes[tni].groups[tgi].raft.snapshots_installed
+        }
+        c.step_ticks(1u64, 5i64)?
+        t = t + 1u64
+    }
+    c.nodes[tni].groups[tgi].raft.snapshots_installed
+}
+
+pub fn MultiRaftCluster.migrate_partition_group(
+    mut c: MultiRaftCluster,
+    old_group_id: str,
+    new_group_id: str,
+    partition_id: str,
+    target_replicas: [u32],
+    raft_cfg: zdb_core.consensus.raft.RaftConfig,
+    purge_source: bool,
+) -> zdb_core.consensus.partition_migrator.MigrationOutcome
+    needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo }
+    fails { MultiRaftError }
+{
+    c.quiesce_source_group(old_group_id, 50u64)?
+    let old_leader = c.wait_for_group_leader(old_group_id, 100u64, 5i64)?
+    let src_ni = match find_node_idx(c, old_leader) {
+        .Some(i) => i,
+        .None => fail MultiRaftError.NodeNotFound,
+    }
+    let src_gi = match c.nodes[src_ni].find_group_idx(old_group_id) {
+        .Some(g) => g,
+        .None => fail MultiRaftError.GroupNotFound,
+    }
+
+    // Create destination Raft group and elect leader
+    c.create_partition_group(new_group_id, partition_id, target_replicas, raft_cfg)?
+    let _new_leader = c.wait_for_group_leader(new_group_id, 200u64, 5i64)?
+
+    // Snapshot & delta install onto all target replicas of new_group_id
+    let mig_epoch = c.epoch + 1u64
+    let first_outcome: Option<zdb_core.consensus.partition_migrator.MigrationOutcome> = .None
+    for rep_nid in target_replicas {
+        if find_node_idx(c, rep_nid) is .Some(dni) {
+            if c.nodes[dni].find_group_idx(new_group_id) is .Some(dgi) {
+                let out = try {
+                    zdb_core.consensus.partition_migrator.PartitionMigrator.migrate_partition(
+                        c.nodes[src_ni].groups[src_gi].pe,
+                        c.nodes[dni].groups[dgi].pe,
+                        zdb_core.consensus.partition_migrator.MigrationOptions {
+                            old_group_id: old_group_id.clone(),
+                            new_group_id: new_group_id.clone(),
+                            partition_id: partition_id.clone(),
+                            new_epoch: mig_epoch,
+                            purge_source: false,
+                        },
+                    )?
+                } catch {
+                    e => fail MultiRaftError.MigratorFailure(e)
+                }
+                if first_outcome.is_none() {
+                    first_outcome = .Some(move out)
+                }
+            }
+        }
+    }
+
+    if purge_source {
+        let ni: u64 = 0u64
+        while ni < c.nodes.len() {
+            if !c.nodes[ni].is_crashed {
+                if c.nodes[ni].find_group_idx(old_group_id) is .Some(gi) {
+                    let _ = try {
+                        zdb_core.consensus.partition_migrator.PartitionMigrator.purge_partition(
+                            c.nodes[ni].groups[gi].pe,
+                            partition_id,
+                        )?
+                    } catch {
+                        e => fail MultiRaftError.MigratorFailure(e)
+                    }
+                    c.nodes[ni].groups[gi].is_active = false
+                }
+            }
+            ni = ni + 1u64
+        }
+    }
+
+    c.epoch = mig_epoch
+    let _ = c.router.handle_partition_moved(.PartitionMoved {
+        old_group_id: old_group_id.clone(),
+        new_group_id: new_group_id.clone(),
+        new_epoch: mig_epoch,
+        partition_id: partition_id.clone(),
+    })
+    let _retired = try {
+        c.router.set_route_state(old_group_id, .Retired, mig_epoch)?
+        true
+    } catch {
+        zdb_core.consensus.partition_router.RouterError.RouteNotFound |
+        zdb_core.consensus.partition_router.RouterError.PartitionRetired |
+        zdb_core.consensus.partition_router.RouterError.InvalidHashRange |
+        zdb_core.consensus.partition_router.RouterError.NoMatchingSplitChild |
+        zdb_core.consensus.partition_router.RouterError.BoundaryResolveFailed |
+        zdb_core.consensus.partition_router.RouterError.InvalidPath => false
+    }
+    c.refresh_leader_hints()
+
+    match move first_outcome {
+        .Some(o) => move o,
+        .None => fail MultiRaftError.GroupNotFound,
+    }
+}
+
+pub fn MultiRaftCluster.split_partition_group(
+    mut c: MultiRaftCluster,
+    old_group_id: str,
+    source_partition_id: str,
+    children: [SplitChildGroupSpec],
+    raft_cfg: zdb_core.consensus.raft.RaftConfig,
+    purge_source: bool,
+) -> zdb_core.consensus.partition_migrator.SplitOutcome
+    needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo }
+    fails { MultiRaftError }
+{
+    if children.len < 2u64 {
+        fail MultiRaftError.InvalidConfig
+    }
+    c.quiesce_source_group(old_group_id, 50u64)?
+    let old_leader = c.wait_for_group_leader(old_group_id, 100u64, 5i64)?
+    let src_ni = match find_node_idx(c, old_leader) {
+        .Some(i) => i,
+        .None => fail MultiRaftError.NodeNotFound,
+    }
+    let src_gi = match c.nodes[src_ni].find_group_idx(old_group_id) {
+        .Some(g) => g,
+        .None => fail MultiRaftError.GroupNotFound,
+    }
+
+    // Create each child Raft group first, preserving storage_partition_id = source_partition_id
+    for ch in children {
+        c.create_partition_group_with_range(
+            ch.group_id,
+            ch.partition_id,
+            source_partition_id,
+            ch.min_hash,
+            ch.max_hash,
+            ch.replica_nodes.view_of(),
+            raft_cfg,
+        )?
+    }
+    c.wait_for_all_leaders(200u64, 5i64)?
+
+    let split_epoch = c.epoch + 1u64
+    let split_cfgs: Vec<zdb_core.consensus.partition_migrator.SplitChildConfig> = Vec.with_capacity(children.len)
+    for ch in children {
+        split_cfgs.push(zdb_core.consensus.partition_migrator.SplitChildConfig {
+            group_id: ch.group_id.clone(),
+            partition_id: ch.partition_id.clone(),
+            min_hash: ch.min_hash,
+            max_hash: ch.max_hash,
+        })
+    }
+
+    // Split into every child group's replicas and collect child outcomes
+    let final_children: Vec<zdb_core.consensus.partition_migrator.SplitChildResult> = Vec.with_capacity(children.len)
+    let ci: u64 = 0u64
+    while ci < children.len {
+        let ch = children[ci]
+        let recorded: Option<zdb_core.consensus.partition_migrator.SplitChildResult> = .None
+        for rep_nid in ch.replica_nodes.view_of() {
+            if find_node_idx(c, rep_nid) is .Some(dni) {
+                if c.nodes[dni].find_group_idx(ch.group_id) is .Some(dgi) {
+                    let cfgs_dup: Vec<zdb_core.consensus.partition_migrator.SplitChildConfig> = Vec.with_capacity(split_cfgs.len())
+                    for sc in split_cfgs.view_of() {
+                        cfgs_dup.push(zdb_core.consensus.partition_migrator.SplitChildConfig {
+                            group_id: sc.group_id.clone(),
+                            partition_id: sc.partition_id.clone(),
+                            min_hash: sc.min_hash,
+                            max_hash: sc.max_hash,
+                        })
+                    }
+                    let sout = try {
+                        zdb_core.consensus.partition_migrator.PartitionMigrator.split_partition(
+                            c.nodes[src_ni].groups[src_gi].pe,
+                            c.nodes[dni].groups[dgi].pe,
+                            zdb_core.consensus.partition_migrator.SplitOptions {
+                                old_group_id: old_group_id.clone(),
+                                source_partition_id: source_partition_id.clone(),
+                                new_epoch: split_epoch,
+                                children: move cfgs_dup,
+                                purge_source: false,
+                                preserve_storage_partition_id: true,
+                                target_child_index: .Some(ci),
+                            },
+                        )?
+                    } catch {
+                        e => fail MultiRaftError.MigratorFailure(e)
+                    }
+                    if recorded.is_none() && sout.children.len() > 0u64 {
+                        recorded = .Some(zdb_core.consensus.partition_migrator.SplitChildResult {
+                            group_id: sout.children[0u64].group_id.clone(),
+                            partition_id: sout.children[0u64].partition_id.clone(),
+                            copied_keys: sout.children[0u64].copied_keys,
+                            final_revision: sout.children[0u64].final_revision,
+                        })
+                    }
+                }
+            }
+        }
+        if move recorded is .Some(rec) {
+            final_children.push(move rec)
+        }
+        ci = ci + 1u64
+    }
+
+    if purge_source {
+        let ni: u64 = 0u64
+        while ni < c.nodes.len() {
+            if !c.nodes[ni].is_crashed {
+                if c.nodes[ni].find_group_idx(old_group_id) is .Some(gi) {
+                    let _ = try {
+                        zdb_core.consensus.partition_migrator.PartitionMigrator.purge_partition(
+                            c.nodes[ni].groups[gi].pe,
+                            source_partition_id,
+                        )?
+                    } catch {
+                        e => fail MultiRaftError.MigratorFailure(e)
+                    }
+                    c.nodes[ni].groups[gi].is_active = false
+                }
+            }
+            ni = ni + 1u64
+        }
+    }
+
+    c.epoch = split_epoch
+    let route_children: Vec<zdb_core.consensus.partition_router.ChildRouteSpec> = Vec.with_capacity(children.len)
+    for ch in children {
+        route_children.push(zdb_core.consensus.partition_router.ChildRouteSpec {
+            group_id: ch.group_id.clone(),
+            partition_id: ch.partition_id.clone(),
+            storage_partition_id: source_partition_id.clone(),
+            min_hash: ch.min_hash,
+            max_hash: ch.max_hash,
+        })
+    }
+    let _ = c.router.handle_partition_split(.PartitionSplit {
+        old_group_id: old_group_id.clone(),
+        new_epoch: split_epoch,
+        children: move route_children,
+    })
+    let _retired = try {
+        c.router.set_route_state(old_group_id, .Retired, split_epoch)?
+        true
+    } catch {
+        zdb_core.consensus.partition_router.RouterError.RouteNotFound |
+        zdb_core.consensus.partition_router.RouterError.PartitionRetired |
+        zdb_core.consensus.partition_router.RouterError.InvalidHashRange |
+        zdb_core.consensus.partition_router.RouterError.NoMatchingSplitChild |
+        zdb_core.consensus.partition_router.RouterError.BoundaryResolveFailed |
+        zdb_core.consensus.partition_router.RouterError.InvalidPath => false
+    }
+    c.refresh_leader_hints()
+
+    zdb_core.consensus.partition_migrator.SplitOutcome {
+        old_group_id: old_group_id.clone(),
+        source_partition_id: source_partition_id.clone(),
+        new_epoch: split_epoch,
+        children: move final_children,
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "MultiRaft MuxPacket encode/decode roundtrip and malformed packet rejection" {
+    let enc = encode_mux_packet("group_acme_0", [1u8, 2u8, 3u8, 4u8])
+    let dec = decode_mux_packet(enc.view_of())?
+    assert dec.group_id == "group_acme_0"
+    assert std.bytes.eq(dec.payload.view_of(), [1u8, 2u8, 3u8, 4u8])
+
+    let bad: Result<MuxPacket, MultiRaftError> = try {
+        .Ok(decode_mux_packet([0u8, 1u8, 2u8])?)
+    } catch {
+        e => .Err(e)
+    }
+    assert bad is .Err(.InvalidPacket)
+}
+
+test "MultiRaftCluster 3-node multi-group election, mutate, linearizable_read, transfer, crash recovery, migrate, and split" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(9100u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000i64)
+    defer clk.close()
+    let net = zdb_core.io.sim_io.SimNetworkIo.new(clk.share(), 9101u64, zdb_core.io.sim_io.NetworkFaultConfig {})
+    defer net.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimNetworkLayer(net.handle()),
+    } {
+        let breg = zdb_core.model.path.BoundaryRegistry.new()
+        breg.add_rule(r#"/orgs/$orgId/notes/$noteId"#, "orgId", false, .None, 0u32)?
+
+        let cluster = MultiRaftCluster.init_sim(breg, clk.share())
+        defer cluster.close()
+
+        cluster.add_node(1u32, "mr_n1", 101u64)?
+        cluster.add_node(2u32, "mr_n2", 202u64)?
+        cluster.add_node(3u32, "mr_n3", 303u64)?
+
+        let rcfg = zdb_core.consensus.raft.RaftConfig { auto_compact_threshold: 0u64 }
+        cluster.create_partition_group("g_acme", "acme", [1u32, 2u32, 3u32], rcfg)?
+        cluster.create_partition_group("g_beta", "beta", [1u32, 2u32, 3u32], rcfg)?
+        cluster.wait_for_all_leaders(250u64, 5i64)?
+
+        let p_acme = zdb_core.model.path.Path.parse("/orgs/acme/notes/n1")?
+        let p_beta = zdb_core.model.path.Path.parse("/orgs/beta/notes/n2")?
+        let doc_a = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "msg", value: .String("hello-acme") },
+        ])?
+        let doc_b = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "msg", value: .String("hello-beta") },
+        ])?
+
+        let oa = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set, path: p_acme.clone(), payload: doc_a.clone(),
+        }, .None)?
+        let ob = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m2", op: .Set, path: p_beta.clone(), payload: doc_b.clone(),
+        }, .None)?
+        assert oa.partition_id == "acme"
+        assert oa.generation == 1u64
+        assert ob.partition_id == "beta"
+        assert ob.generation == 1u64
+
+        let ra = cluster.linearizable_read(p_acme, .None)?
+        let rb = cluster.linearizable_read(p_beta, .None)?
+        assert zdb_core.model.value.Value.eql(ra, doc_a)
+        assert zdb_core.model.value.Value.eql(rb, doc_b)
+
+        // Check ScatterGather leader_pe_share integration helper
+        match cluster.leader_pe_share("g_acme") {
+            .Some(pe_sh) => pe_sh.close(),
+            .None => assert false,
+        }
+
+        // Crash & reopen follower node 3, then transfer leadership for g_acme to node 3
+        let orig_l = cluster.find_group_leader("g_acme")
+        let target_n: u32 = match orig_l {
+            .Some(pair) => if pair.0 == 3u32 { 2u32 } else { 3u32 },
+            .None => 3u32,
+        }
+        cluster.crash_node(target_n)?
+        assert cluster.is_node_crashed(target_n)
+        cluster.reopen_node(target_n)?
+        assert !cluster.is_node_crashed(target_n)
+
+        let new_l = cluster.transfer_group_leader("g_acme", target_n, 200u64)?
+        assert new_l == target_n
+
+        // Live partition migration of beta -> g_beta_v2
+        let mig = cluster.migrate_partition_group(
+            "g_beta",
+            "g_beta_v2",
+            "beta",
+            [1u32, 2u32, 3u32],
+            rcfg,
+            true,
+        )?
+        assert mig.final_revision == 1u64
+        let rb2 = cluster.linearizable_read(p_beta, .None)?
+        assert zdb_core.model.value.Value.eql(rb2, doc_b)
+
+        // Live partition split of acme -> g_acme_l + g_acme_r
+        let mid: u64 = 0x8000_0000_0000_0000u64
+        let sp = cluster.split_partition_group(
+            "g_acme",
+            "acme",
+            [
+                SplitChildGroupSpec {
+                    group_id: "g_acme_l",
+                    partition_id: "acme_l",
+                    min_hash: 0u64,
+                    max_hash: mid - 1u64,
+                    replica_nodes: [1u32, 2u32, 3u32].to_vec(),
+                },
+                SplitChildGroupSpec {
+                    group_id: "g_acme_r",
+                    partition_id: "acme_r",
+                    min_hash: mid,
+                    max_hash: std.u64.MAX,
+                    replica_nodes: [1u32, 2u32, 3u32].to_vec(),
+                },
+            ],
+            rcfg,
+            true,
+        )?
+        assert sp.children.len() == 2u64
+        let ra2 = cluster.linearizable_read(p_acme, .None)?
+        assert zdb_core.model.value.Value.eql(ra2, doc_a)
+
+        // Live update on split child preserves creation-incarnation generation == 1; delete+recreate -> 2
+        let doc_a2 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "msg", value: .String("updated-acme") },
+        ])?
+        let oa2 = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m3", op: .Set, path: p_acme.clone(), payload: doc_a2.clone(),
+        }, .None)?
+        assert oa2.generation == 1u64
+        let _oa_del = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m4", op: .Delete, path: p_acme.clone(),
+        }, .None)?
+        let oa3 = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m5", op: .Set, path: p_acme.clone(), payload: doc_a2.clone(),
+        }, .None)?
+        assert oa3.generation == 2u64
+    }
+}
+
+test "MultiRaftCluster catalog propagation (SchemaRegistry + RlsEngine) across mutate, read, reopen, migrate, and split" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(9200u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(2_000_000i64)
+    defer clk.close()
+    let net = zdb_core.io.sim_io.SimNetworkIo.new(clk.share(), 9201u64, zdb_core.io.sim_io.NetworkFaultConfig {})
+    defer net.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimNetworkLayer(net.handle()),
+    } {
+        let breg = zdb_core.model.path.BoundaryRegistry.new()
+        breg.add_rule(r#"/orgs/$orgId/notes/$noteId"#, "orgId", false, .None, 0u32)?
+
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        schemas.add_schema(zdb_core.model.schema.CollectionSchema {
+            pattern: r#"/orgs/$orgId/notes/$noteId"#,
+            fields: [zdb_core.model.schema.FieldRule {
+                name: "title",
+                field_type: .String,
+                required: true,
+                nullable: false,
+            }].to_vec(),
+            strict_fields: false,
+        })
+
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/notes/$noteId"#,
+            can_get: .Some(r#"isMember($orgId)"#),
+            can_list: .Some(r#"isMember($orgId)"#),
+            can_create: .Some(r#"isMember($orgId)"#),
+            can_update: .Some(r#"isMember($orgId)"#),
+            can_delete: .Some(r#"isMember($orgId)"#),
+        })?
+
+        let cluster = MultiRaftCluster.init_sim_with_catalog(breg, schemas, rls, clk.share())
+        defer cluster.close()
+
+        cluster.add_node(1u32, "mrc_n1", 111u64)?
+        cluster.add_node(2u32, "mrc_n2", 222u64)?
+        cluster.add_node(3u32, "mrc_n3", 333u64)?
+
+        let rcfg = zdb_core.consensus.raft.RaftConfig { auto_compact_threshold: 0u64 }
+        cluster.create_partition_group("g_acme", "acme", [1u32, 2u32, 3u32], rcfg)?
+        cluster.wait_for_all_leaders(250u64, 5i64)?
+
+        // Grant Alice membership via Raft; Bob has no membership
+        cluster.grant_membership("g_acme", zdb_core.consensus.raft.GrantMembershipCmd {
+            partition_id: "acme",
+            org_id: "acme",
+            uid: "alice",
+            role: "admin",
+        })?
+        cluster.step_ticks(10u64, 5i64)?
+
+        let alice = zdb_core.security.jwt.AuthContext {
+            authenticated: true,
+            uid: "alice",
+            security_version: 1u64,
+            claims: .Object(Vec.new()),
+        }
+        let bob = zdb_core.security.jwt.AuthContext {
+            authenticated: true,
+            uid: "bob",
+            security_version: 1u64,
+            claims: .Object(Vec.new()),
+        }
+
+        let p = zdb_core.model.path.Path.parse("/orgs/acme/notes/n1")?
+        let valid_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "title", value: .String("ok") },
+        ])?
+        let bad_schema_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "other", value: .Int64(1i64) },
+        ])?
+
+        // Bob is denied by propagated RLS policy
+        let bob_out = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "bob", mutation_id: "mb1", op: .Set, path: p.clone(), payload: valid_doc.clone(),
+        }, .Some(bob.clone()))?
+        assert bob_out.status == .PermissionDenied
+
+        // Schema violation is rejected by propagated SchemaRegistry
+        let bad_out = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "alice", mutation_id: "ma0", op: .Set, path: p.clone(), payload: bad_schema_doc,
+        }, .Some(alice.clone()))?
+        assert bad_out.status == .SchemaValidationFailed
+
+        // Alice succeeds and reads back
+        let alice_out = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "alice", mutation_id: "ma1", op: .Set, path: p.clone(), payload: valid_doc.clone(),
+        }, .Some(alice.clone()))?
+        assert alice_out.status == .Ok
+        assert alice_out.generation == 1u64
+
+        let got_a = cluster.linearizable_read(p, .Some(alice.clone()))?
+        assert zdb_core.model.value.Value.eql(got_a, valid_doc)
+
+        // Crash & reopen node 3, then migrate group -> g_acme_v2 and split -> still preserves RLS + Schema
+        cluster.crash_node(3u32)?
+        cluster.reopen_node(3u32)?
+        cluster.step_ticks(20u64, 5i64)?
+
+        let _mig = cluster.migrate_partition_group("g_acme", "g_acme_v2", "acme", [1u32, 2u32, 3u32], rcfg, true)?
+        let bob_mig_out = cluster.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "bob", mutation_id: "mb2", op: .Set, path: p.clone(), payload: valid_doc.clone(),
+        }, .Some(bob))?
+        assert bob_mig_out.status == .PermissionDenied
+        let got_a2 = cluster.linearizable_read(p, .Some(alice.clone()))?
+        assert zdb_core.model.value.Value.eql(got_a2, valid_doc)
+
+        let mid: u64 = 0x8000_0000_0000_0000u64
+        let _sp = cluster.split_partition_group(
+            "g_acme_v2",
+            "acme",
+            [
+                SplitChildGroupSpec {
+                    group_id: "g_acme_l",
+                    partition_id: "acme_l",
+                    min_hash: 0u64,
+                    max_hash: mid - 1u64,
+                    replica_nodes: [1u32, 2u32, 3u32].to_vec(),
+                },
+                SplitChildGroupSpec {
+                    group_id: "g_acme_r",
+                    partition_id: "acme_r",
+                    min_hash: mid,
+                    max_hash: std.u64.MAX,
+                    replica_nodes: [1u32, 2u32, 3u32].to_vec(),
+                },
+            ],
+            rcfg,
+            true,
+        )?
+        let got_a3 = cluster.linearizable_read(p, .Some(alice))?
+        assert zdb_core.model.value.Value.eql(got_a3, valid_doc)
+    }
+}

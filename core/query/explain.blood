@@ -1,0 +1,132 @@
+namespace zdb_core.query.explain
+
+@derive(Copy, Eq, Show)
+pub enum PlanKind {
+    PrimaryScan,
+    IndexEq,
+    IndexRange,
+    IndexGeo,
+    IndexFulltext,
+    IndexVector,
+    CompositeScan,
+    OrUnion,
+    FallbackScan,
+    ShortCircuitDenied,
+    CollectionGroupScan,
+}
+
+pub fn PlanKind.to_u8(k: PlanKind) -> u8 {
+    match k {
+        .PrimaryScan => 0u8,
+        .IndexEq => 1u8,
+        .IndexRange => 2u8,
+        .IndexGeo => 3u8,
+        .IndexFulltext => 4u8,
+        .IndexVector => 5u8,
+        .CompositeScan => 6u8,
+        .OrUnion => 7u8,
+        .FallbackScan => 8u8,
+        .ShortCircuitDenied => 9u8,
+        .CollectionGroupScan => 10u8,
+    }
+}
+
+pub fn PlanKind.from_u8(b: u8) -> Option<PlanKind> {
+    match b {
+        0u8 => .Some(.PrimaryScan),
+        1u8 => .Some(.IndexEq),
+        2u8 => .Some(.IndexRange),
+        3u8 => .Some(.IndexGeo),
+        4u8 => .Some(.IndexFulltext),
+        5u8 => .Some(.IndexVector),
+        6u8 => .Some(.CompositeScan),
+        7u8 => .Some(.OrUnion),
+        8u8 => .Some(.FallbackScan),
+        9u8 => .Some(.ShortCircuitDenied),
+        10u8 => .Some(.CollectionGroupScan),
+        _ => .None,
+    }
+}
+
+pub fn PlanKind.as_str(k: PlanKind) -> str {
+    match k {
+        .PrimaryScan => "primary_scan",
+        .IndexEq => "index_eq",
+        .IndexRange => "index_range",
+        .IndexGeo => "index_geo",
+        .IndexFulltext => "index_fulltext",
+        .IndexVector => "index_vector",
+        .CompositeScan => "composite_scan",
+        .OrUnion => "or_union",
+        .FallbackScan => "fallback_scan",
+        .ShortCircuitDenied => "short_circuit_denied",
+        .CollectionGroupScan => "collection_group_scan",
+    }
+}
+
+pub struct ExplainReport {
+    pub kind: PlanKind,
+    pub index_id: Option<str> = .None,
+    pub index_name: Option<str> = .None,
+    pub partitions_scanned: u32 = 0u32,
+    pub records_scanned: u64 = 0u64,
+    pub index_entries_scanned: u64 = 0u64,
+    pub bytes_scanned: u64 = 0u64,
+    pub rls_filtered: u64 = 0u64,
+    pub results_returned: u64 = 0u64,
+    pub estimated_cost: u64 = 0u64,
+    pub used_fallback: bool = false,
+    pub suggested_indexes: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = Vec.new(),
+    pub snapshot_revision: u64 = 0u64,
+    pub database_epoch: u64 = 0u64,
+    pub explain_only: bool = false,
+}
+
+pub fn ExplainReport.new(kind: PlanKind) -> ExplainReport {
+    ExplainReport { kind: kind }
+}
+
+pub fn ExplainReport.duplicate(r: ExplainReport) -> ExplainReport {
+    let idx_id: Option<str> = match r.index_id {
+        .Some(s) => Option.Some(s.clone()),
+        .None => Option.None,
+    }
+    let idx_name: Option<str> = match r.index_name {
+        .Some(s) => Option.Some(s.clone()),
+        .None => Option.None,
+    }
+    let suggs: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = Vec.with_capacity(r.suggested_indexes.len())
+    for si in r.suggested_indexes.view_of() {
+        suggs.push(si.clone())
+    }
+    ExplainReport {
+        kind: r.kind,
+        index_id: move idx_id,
+        index_name: move idx_name,
+        partitions_scanned: r.partitions_scanned,
+        records_scanned: r.records_scanned,
+        index_entries_scanned: r.index_entries_scanned,
+        bytes_scanned: r.bytes_scanned,
+        rls_filtered: r.rls_filtered,
+        results_returned: r.results_returned,
+        estimated_cost: r.estimated_cost,
+        used_fallback: r.used_fallback,
+        suggested_indexes: move suggs,
+        snapshot_revision: r.snapshot_revision,
+        database_epoch: r.database_epoch,
+        explain_only: r.explain_only,
+    }
+}
+
+test "explain_report_plan_kind_roundtrip" {
+    let v: u8 = 0u8
+    while v <= 10u8 {
+        let k = PlanKind.from_u8(v).get()?
+        assert k.to_u8() == v
+        v = v + 1u8
+    }
+    assert PlanKind.from_u8(11u8) is .None
+    let rep = ExplainReport.new(.IndexEq)
+    assert rep.kind == .IndexEq
+    assert rep.records_scanned == 0u64
+}

@@ -1,0 +1,2592 @@
+/// Binary WebSocket / `/v1/rpc` wire protocol handlers (`0x5A44`).
+///
+/// Mirrors `server/wire_handlers.zig` 1:1.
+namespace zdb_server.wire_handlers
+
+pub const max_admin_index_fields: u32 = 64u32
+
+pub struct WireDispatchResult {
+    pub response_frame: Vec<u8>,
+    pub updated_auth: Option<(zdb_core.security.jwt.AuthContext, bool)> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WireHandlerError {
+    NotLeader(Option<u32>),
+    StorageFailed,
+    Timeout,
+    PermissionDenied,
+    InvalidRequest,
+    CasConflict,
+    Rejected(zdb_core.model.record.ErrorCode),
+}
+
+pub fn finish_wire_frame_in_place(
+    mut buf: std.bytes.Bytes,
+    msg_type: zdb_core.codec.wire_codec.MsgType,
+    flags: u16,
+    req_id: u32,
+) {
+    if buf.len() < zdb_core.codec.wire_codec.header_size { return }
+    let payload_len = (buf.len() - zdb_core.codec.wire_codec.header_size).to_u32()
+    let hdr = zdb_core.codec.wire_codec.FrameHeader {
+        msg_type: msg_type,
+        flags: flags,
+        request_id: req_id,
+        payload_len: payload_len,
+    }
+    let encoded = zdb_core.codec.wire_codec.FrameHeader.encode(hdr)
+    let sl = buf.slice_mut(0u64, 16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        sl[i] = encoded[i]
+        i = i + 1u64
+    }
+}
+
+pub fn encode_error_frame(req_id: u32, code: zdb_core.model.record.ErrorCode, msg: str) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.encode_error_resp(mut payload, zdb_core.codec.wire_codec.ErrorResp {
+        code: code,
+        message: msg.clone(),
+    })
+    zdb_core.codec.wire_codec.encode_frame(.ErrorResp, 0u16, req_id, payload.view_of())
+}
+
+pub fn encode_error_frame_with_detail(req_id: u32, code: zdb_core.model.record.ErrorCode, msg: str, detail: str) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.encode_error_resp(mut payload, zdb_core.codec.wire_codec.ErrorResp {
+        code: code,
+        message: msg.clone(),
+        detail: detail.clone(),
+    })
+    zdb_core.codec.wire_codec.encode_frame(.ErrorResp, 0u16, req_id, payload.view_of())
+}
+
+priv fn write_u8(mut buf: Vec<u8>, b: u8) {
+    buf.push(b)
+}
+
+/// Verifies whether `auth_opt` is authorized for at least one path inside `partition_id`
+/// during `SyncPullReq` (denying cross-tenant partition sync).
+pub fn caller_has_authorized_partition_scope_for_sync(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    partition_id: str,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+) -> bool {
+    let auth = match auth_opt {
+        .Some(a) => a,
+        .None => return true, // Caller checks require_auth before reaching here.
+    }
+    if zdb_server.http_ws.is_admin_claims(auth) { return true }
+    if !auth.authenticated { return false }
+
+    let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match pe.membership {
+        .Some(ms) => .Some(ms.lookup()),
+        .None => .None,
+    }
+    // Check partition-scoped membership if partition_id starts with "org:" or matches org claim.
+    if partition_id.starts_with("org:") {
+        let org_id = partition_id[4u64..partition_id.len()].clone()
+        if mem is .Some(m) {
+            if m.is_member(org_id, auth.uid, .None) { return true }
+        }
+        if auth.claims is .Object(fields) {
+            for f in fields.view_of() {
+                if f.key == "org_id" || f.key == "org" || f.key == "tenant_id" {
+                    if f.value == .String(org_id.clone()) { return true }
+                }
+            }
+        }
+        // Fallback: check RLS feasibility on `/orgs/<org_id>`
+        if (try {
+            let p = zdb_core.model.path.Path.parse("/orgs/${org_id}")?
+            std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
+                rls.is_operation_feasible(.List, p, auth, mem) || rls.is_operation_feasible(.Get, p, auth, mem)
+            }
+        } catch { _ => false }) {
+            return true
+        }
+        return false
+    }
+    // Global/non-org partitions require explicit RLS feasibility or authenticated caller.
+    true
+}
+
+priv const gc_max_batch_entries: u64 = 64u64
+priv const gc_max_coalesced_batch_bytes: u64 = 1024u64 * 1024u64
+priv const gc_coalesce_wait_ns: u64 = 80_000u64
+
+priv fn estimate_mutation_envelope_bytes(env: zdb_core.model.mutation.MutationEnvelope) -> u64 {
+    let total: u64 = 64u64 + env.client_id.len() + env.mutation_id.len() + env.path.bytes.len()
+    if env.tx is .Some(ref_tx) {
+        total = total + ref_tx.partition_id.len() + ref_tx.ops.len() * 64u64
+    }
+    total
+}
+
+priv fn clone_mutation_envelope(e: zdb_core.model.mutation.MutationEnvelope) -> zdb_core.model.mutation.MutationEnvelope {
+    let tx_cp: Option<zdb_core.model.mutation.TxPayload> = match e.tx {
+        .None => .None,
+        .Some(ref_tx) => {
+            let rs_cp: Vec<zdb_core.model.mutation.ReadSetEntry> = Vec.with_capacity(ref_tx.read_set.len())
+            for r in ref_tx.read_set.view_of() {
+                rs_cp.push(zdb_core.model.mutation.ReadSetEntry {
+                    path: r.path.clone(),
+                    expected_revision: r.expected_revision,
+                    expected_generation: r.expected_generation,
+                })
+            }
+            let rr_cp: Vec<zdb_core.model.mutation.RangeReadEntry> = Vec.with_capacity(ref_tx.range_reads.len())
+            for rr in ref_tx.range_reads.view_of() {
+                rr_cp.push(zdb_core.model.mutation.RangeReadEntry {
+                    index_id: rr.index_id,
+                    start_key: rr.start_key.clone(),
+                    end_key: rr.end_key.clone(),
+                    snapshot_revision: rr.snapshot_revision,
+                })
+            }
+            let ops_cp: Vec<zdb_core.model.mutation.TxSubOp> = Vec.with_capacity(ref_tx.ops.len())
+            for op in ref_tx.ops.view_of() {
+                ops_cp.push(zdb_core.model.mutation.TxSubOp {
+                    op: op.op,
+                    path: op.path.clone(),
+                    record_generation: op.record_generation,
+                    payload: op.payload.clone(),
+                    cas_expected_revision: op.cas_expected_revision,
+                    cas_expected_generation: op.cas_expected_generation,
+                })
+            }
+            .Some(zdb_core.model.mutation.TxPayload {
+                partition_id: ref_tx.partition_id.clone(),
+                read_set: move rs_cp,
+                range_reads: move rr_cp,
+                ops: move ops_cp,
+            })
+        }
+    }
+    zdb_core.model.mutation.MutationEnvelope {
+        client_id: e.client_id.clone(),
+        mutation_id: e.mutation_id.clone(),
+        base_revision: e.base_revision,
+        record_generation: e.record_generation,
+        op: e.op,
+        path: e.path.clone(),
+        payload: e.payload.clone(),
+        cas_expected_revision: e.cas_expected_revision,
+        cas_expected_generation: e.cas_expected_generation,
+        tx: move tx_cp,
+    }
+}
+
+priv fn clone_auth_opt(a_opt: Option<zdb_core.security.jwt.AuthContext>) -> Option<zdb_core.security.jwt.AuthContext> {
+    match a_opt {
+        .None => .None,
+        .Some(a) => .Some(zdb_core.security.jwt.AuthContext {
+            uid: a.uid.clone(),
+            claims: a.claims.clone(),
+            security_version: a.security_version,
+            authenticated: a.authenticated,
+            exp_sec: a.exp_sec,
+        }),
+    }
+}
+
+priv fn wire_err_from_partition_err(pe: zdb_core.partition.partition_engine.PartitionError) -> WireHandlerError {
+    match pe {
+        .PermissionDenied => .PermissionDenied,
+        .CasConflict => .CasConflict,
+        .GenerationMismatch => .Rejected(.GenerationMismatch),
+        .TxConflict => .Rejected(.TxConflict),
+        .RecordDeleted => .Rejected(.RecordDeleted),
+        .SchemaValidationFailed => .Rejected(.SchemaValidationFailed),
+        .RecordTooLarge => .Rejected(.RecordTooLarge),
+        .TypeMismatch => .Rejected(.TypeMismatch),
+        .NumericOverflow => .Rejected(.NumericOverflow),
+        .ArrayIndexLimitExceeded => .Rejected(.ArrayIndexLimitExceeded),
+        .CrossPartitionTxNotSupported => .Rejected(.CrossPartitionTxNotSupported),
+        .InvalidPath => .Rejected(.InvalidPath),
+        .InvalidArgument => .Rejected(.InvalidArgument),
+        .NotFound => .Rejected(.NotFound),
+        _ => .StorageFailed,
+    }
+}
+
+priv fn wire_err_from_raft_err(re: zdb_core.consensus.raft.RaftError) -> WireHandlerError {
+    match re {
+        .PermissionDenied => .PermissionDenied,
+        .InvalidPath => .Rejected(.InvalidPath),
+        .IndexNotFound => .Rejected(.NotFound),
+        .InvalidIndexDef | .InvalidPattern | .InvalidArgument | .DuplicateIndexId | .IndexIdConflict | .InvalidPolicy | .InvalidEncoding | .FrameTooLarge => .InvalidRequest,
+        _ => .StorageFailed,
+    }
+}
+
+priv fn wire_err_from_error_code(ec: zdb_core.model.record.ErrorCode) -> WireHandlerError {
+    match ec {
+        .PermissionDenied => .PermissionDenied,
+        .CasConflict => .CasConflict,
+        .NotLeader => .NotLeader(.None),
+        .InvalidArgument | .InvalidPath | .SchemaValidationFailed | .RecordTooLarge | .TypeMismatch | .NumericOverflow | .ArrayIndexLimitExceeded | .CrossPartitionTxNotSupported => .Rejected(ec),
+        .GenerationMismatch | .TxConflict | .RecordDeleted | .NotFound => .Rejected(ec),
+        _ => .StorageFailed,
+    }
+}
+
+priv fn format_leader_hint(hint: Option<u32>) -> str {
+    match hint {
+        .Some(lid) => "leader_id=${lid}",
+        .None => "",
+    }
+}
+
+pub fn encode_not_leader_frame(req_id: u32, hint: Option<u32>) -> Vec<u8> {
+    encode_error_frame_with_detail(req_id, .NotLeader, "not raft leader", format_leader_hint(hint))
+}
+
+priv fn await_linearizable_read_group_err(
+    ref_r: zdb_server.raft_net.CoreRaftHandle,
+    gid: u32,
+) -> Result<(), (zdb_core.model.record.ErrorCode, str, str)>
+    needs { std.sys.Clock, zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo }
+{
+    if !ref_r.is_leader(gid) {
+        return .Err((.NotLeader, "not raft leader", format_leader_hint(ref_r.leader_hint(gid))))
+    }
+    match ref_r.await_linearizable_read(gid, 3000u64) {
+        .Ready { .. } => .Ok(()),
+        .NotLeader { leader_hint } => .Err((.NotLeader, "not raft leader", format_leader_hint(leader_hint))),
+        .Timeout => .Err((.InternalError, "linearizable read barrier timeout", "")),
+        .Error => .Err((.InternalError, "linearizable read barrier failed", "")),
+    }
+}
+
+pub fn ensure_linearizable_read_barrier(
+    rt: zdb_server.http_ws.ServerRuntime,
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    exact_get: bool,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    max_partitions: u32,
+) -> Result<(), (zdb_core.model.record.ErrorCode, str, str)>
+    needs { std.sys.Clock, zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo }
+{
+    let ref_r = match rt.raft {
+        .Some(r) => r.share(),
+        .None => return .Ok(()),
+    }
+    defer ref_r.close()
+    let gcount = ref_r.group_count()
+    if gcount <= 1u32 {
+        return await_linearizable_read_group_err(ref_r, 0u32)
+    }
+
+    if !exact_get && ast.collection_group is .Some(cg) {
+        if auth_opt is .Some(ctx) {
+            rt.engine_lock.lock_shared()
+            let mlookup: Option<zdb_core.security.rls_compiler.MembershipLookup> = match rt.partition_engine.membership {
+                .Some(ms) => .Some(ms.lookup()),
+                .None => .None,
+            }
+            let feasible = std.sync.Shared.with_mutex(rt.partition_engine.rls_shared) { rls =>
+                rls.is_collection_group_list_feasible(cg.collection_id, cg.scope_prefix, ctx, mlookup)
+            }
+            rt.engine_lock.unlock_shared()
+            if !feasible {
+                return await_linearizable_read_group_err(ref_r, 0u32)
+            }
+        }
+        if cg.scope_prefix is .Some(scope) {
+            rt.engine_lock.lock_shared()
+            let breg = rt.partition_engine.boundaries_snapshot()
+            let single_pid = zdb_core.query.planner.resolve_single_partition_for_collection_group_scope_for_col(
+                breg,
+                scope,
+                .Some(cg.collection_id.clone()),
+            )
+            rt.engine_lock.unlock_shared()
+            if single_pid is .Some(spid) {
+                return await_linearizable_read_group_err(ref_r, ref_r.group_for_partition(spid))
+            }
+        }
+
+        // Multi-partition collection_group fan-out: upfront leadership check, bounded partition count, linearize 1..gcount + g0.
+        let statuses_before = ref_r.all_group_statuses()
+        let g0_term_before: u64 = 0u64
+        for st in statuses_before.view_of() {
+            if st.role != 2u8 {
+                return .Err((.NotLeader, "not raft leader", format_leader_hint(st.leader_id)))
+            }
+            if st.group_id == 0u32 {
+                g0_term_before = st.term
+            }
+        }
+
+        rt.engine_lock.lock_shared()
+        let pids_res: Result<Vec<str>, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(zdb_core.partition.partition_engine.PartitionEngine.discover_partitions_bounded(
+                rt.partition_engine,
+                max_partitions.to_u64() + 1u64,
+                .None,
+            )?)
+        } catch {
+            e => .Err(e)
+        }
+        rt.engine_lock.unlock_shared()
+        let pids = match move pids_res {
+            .Ok(p) => move p,
+            .Err(_) => return .Err((.InternalError, "partition discovery failed", "")),
+        }
+        if pids.len() > max_partitions.to_u64() {
+            return .Err((.TooManyPartitions, "collection_group exceeds max_partitions", ""))
+        }
+
+        let gi: u32 = 1u32
+        while gi < gcount {
+            match await_linearizable_read_group_err(ref_r, gi) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(e),
+            }
+            gi = gi + 1u32
+        }
+        let statuses_after = ref_r.all_group_statuses()
+        let g0_changed = false
+        for st in statuses_after.view_of() {
+            if st.group_id == 0u32 && (st.role != 2u8 || st.term != g0_term_before) {
+                g0_changed = true
+                break
+            }
+        }
+        if g0_changed {
+            return await_linearizable_read_group_err(ref_r, 0u32)
+        }
+        return .Ok(())
+    }
+
+    rt.engine_lock.lock_shared()
+    let breg = rt.partition_engine.boundaries_snapshot()
+    let pid_opt: Option<str> = if exact_get {
+        try { .Some(breg.resolve(ast.collection_path)?.partition_id) } catch { _ => .None }
+    } else {
+        try { .Some(breg.resolve_collection_partition(ast.collection_path)?) } catch { _ => .None }
+    }
+    rt.engine_lock.unlock_shared()
+    let gid: u32 = match move pid_opt {
+        .Some(pid) => ref_r.group_for_partition(pid),
+        .None => 0u32,
+    }
+    await_linearizable_read_group_err(ref_r, gid)
+}
+
+priv fn map_partition_err_code(pe: zdb_core.partition.partition_engine.PartitionError) -> u8 {
+    match pe {
+        .PermissionDenied => 0u8,
+        .SchemaValidationFailed | .RecordTooLarge | .TypeMismatch | .NumericOverflow | .ArrayIndexLimitExceeded | .InvalidArgument | .InvalidPath => 1u8,
+        .CasConflict | .GenerationMismatch | .TxConflict => 3u8,
+        _ => 2u8,
+    }
+}
+
+priv fn wire_err_from_code(c: u8) -> WireHandlerError {
+    if c == 0u8 { .PermissionDenied }
+    else if c == 1u8 { .InvalidRequest }
+    else if c == 3u8 { .CasConflict }
+    else { .StorageFailed }
+}
+
+priv fn resolve_auto_boundary_pid_fast(path: zdb_core.model.path.Path) -> Option<str> {
+    let b = path.bytes
+    if b.len() < 4u64 || b.byte(0u64) != 47u8 { return .None }
+    let i: u64 = 1u64
+    let seg0_end: Option<u64> = .None
+    while i < b.len() {
+        if b.byte(i) == 47u8 {
+            seg0_end = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    match seg0_end {
+        .Some(e) => {
+            if e > 1u64 && e + 1u64 < b.len() {
+                .Some(b[1u64..e].clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Pipelined 2-phase Leader-Follower Group Commit mutation execution on a single node:
+/// Multiple concurrent writers coalesce into a single batch (up to 64 writes),
+/// Phase 1 applies under exclusive `engine_lock` with zero `fsync`, detaches WAL ticket,
+/// and releases `engine_lock` BEFORE Phase 2 (`sync_detached_wal` `fsync`).
+pub fn execute_mutate_single_node(
+    rt: zdb_server.http_ws.ServerRuntime,
+    env: zdb_core.model.mutation.MutationEnvelope,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    min_schema_version: u64 = 0u64,
+    has_exact_schema_version: bool = false,
+) -> zdb_core.partition.partition_engine.MutateOutcome
+    needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { WireHandlerError }
+{
+    let env_cp = clone_mutation_envelope(env)
+    let auth_cp = clone_auth_opt(auth_opt)
+    execute_mutate_single_node_moved(
+        rt,
+        move env_cp,
+        move auth_cp,
+        min_schema_version,
+        has_exact_schema_version,
+    )?
+}
+
+priv fn execute_mutate_single_node_moved(
+    rt: zdb_server.http_ws.ServerRuntime,
+    move env: zdb_core.model.mutation.MutationEnvelope,
+    move auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    min_schema_version: u64 = 0u64,
+    has_exact_schema_version: bool = false,
+) -> zdb_core.partition.partition_engine.MutateOutcome
+    needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { WireHandlerError }
+{
+    let start_ns = std.sys.Clock.now()
+    let est_bytes = estimate_mutation_envelope_bytes(env)
+    let reply_ch = std.sync.Shared.new(std.sync.Channel.new<zdb_server.http_ws.GroupCommitReply>(1u64))
+
+    let my_id: u64 = 0u64
+    let is_leader = false
+    let should_signal_coalesce = false
+    std.sync.Shared.with_mutex(rt.gc_state) { mut st =>
+        my_id = st.next_id
+        st.next_id = st.next_id + 1u64
+        st.queue.push(zdb_server.http_ws.GroupCommitEntry.new(
+            my_id,
+            move env,
+            move auth_opt,
+            min_schema_version,
+            has_exact_schema_version,
+            start_ns,
+            est_bytes,
+            std.sync.Shared.share(reply_ch),
+        ))
+        if !st.leader_active && st.queue.len() == 1u64 {
+            st.leader_active = true
+            is_leader = true
+        } else if st.leader_waiting_coalesce && st.queue.len() >= 2u64 {
+            should_signal_coalesce = true
+        }
+    }
+    if should_signal_coalesce {
+        std.sync.Shared.with(rt.gc_coalesce_sig) { c => let _ = c.try_send(1u8) }
+    }
+
+    if !is_leader {
+        while true {
+            let msg_res: Result<zdb_server.http_ws.GroupCommitReply, ()> = std.sync.Shared.with(reply_ch) { ch =>
+                try { .Ok(ch.recv()?) } catch { _ => .Err(()) }
+            }
+            match move msg_res {
+                .Ok(.BecomeLeader) => {
+                    is_leader = true
+                    break
+                }
+                .Ok(.Done(res)) => {
+                    std.sync.Shared.release_with(move reply_ch) { move ch =>
+                        std.sync.Channel.close_drain(move ch) { move _ => {} }
+                    }
+                    match move res {
+                        .Ok(out) => return out,
+                        .Err(ec) => fail wire_err_from_code(ec),
+                    }
+                }
+                .Err(()) => {
+                    std.sync.Shared.release_with(move reply_ch) { move ch =>
+                        std.sync.Channel.close_drain(move ch) { move _ => {} }
+                    }
+                    fail .StorageFailed
+                }
+            }
+        }
+    }
+
+    // Adaptive 0ns-at-1c coalescing: only wait briefly if prior batch saw >1 concurrent writers.
+    let need_coalesce = std.sync.Shared.with_mutex(rt.gc_state) { mut st =>
+        if st.queue.len() == 1u64 && st.prev_batch_len > 1u64 {
+            std.sync.Shared.with(rt.gc_coalesce_sig) { ch =>
+                while ch.try_recv() is .Ok(_) {}
+            }
+            st.leader_waiting_coalesce = true
+            true
+        } else {
+            false
+        }
+    }
+    if need_coalesce {
+        std.sync.Shared.with(rt.gc_coalesce_sig) { ch =>
+            let _ = ch.recv_timeout(gc_coalesce_wait_ns)
+            while ch.try_recv() is .Ok(_) {}
+        }
+        std.sync.Shared.with_mutex(rt.gc_state) { mut st =>
+            st.leader_waiting_coalesce = false
+        }
+    }
+
+    // Drain up to 64 entries bounded by gc_max_coalesced_batch_bytes (always taking >= 1).
+    let batch_ids: Vec<u64> = Vec.with_capacity(gc_max_batch_entries)
+    let batch_envs: Vec<zdb_core.model.mutation.MutationEnvelope> = Vec.with_capacity(gc_max_batch_entries)
+    let batch_auths: Vec<Option<zdb_core.security.jwt.AuthContext>> = Vec.with_capacity(gc_max_batch_entries)
+    let batch_min_vers: Vec<u64> = Vec.with_capacity(gc_max_batch_entries)
+    let batch_has_exacts: Vec<bool> = Vec.with_capacity(gc_max_batch_entries)
+    let batch_starts: Vec<u64> = Vec.with_capacity(gc_max_batch_entries)
+    let batch_chs: Vec<std.sync.Shared<std.sync.Channel<zdb_server.http_ws.GroupCommitReply>>> = Vec.with_capacity(gc_max_batch_entries)
+
+    std.sync.Shared.with_mutex(rt.gc_state) { mut st =>
+        let old_q = std.mem.take(mut st.queue)
+        let taken_bytes: u64 = 0u64
+        let stop_taking = false
+        for entry in move old_q {
+            let (d, e_ch) = zdb_server.http_ws.GroupCommitEntry.into_parts(move entry)
+            if !stop_taking && batch_ids.len() < gc_max_batch_entries &&
+                (batch_ids.len() == 0u64 || taken_bytes + d.estimated_bytes <= gc_max_coalesced_batch_bytes)
+            {
+                taken_bytes = taken_bytes + d.estimated_bytes
+                batch_ids.push(d.id)
+                batch_envs.push(move d.env)
+                batch_auths.push(move d.auth)
+                batch_min_vers.push(d.min_schema_version)
+                batch_has_exacts.push(d.has_exact_schema_version)
+                batch_starts.push(d.start_ns)
+                batch_chs.push(move e_ch)
+            } else {
+                stop_taking = true
+                st.queue.push(zdb_server.http_ws.GroupCommitEntry.new(
+                    d.id,
+                    move d.env,
+                    move d.auth,
+                    d.min_schema_version,
+                    d.has_exact_schema_version,
+                    d.start_ns,
+                    d.estimated_bytes,
+                    move e_ch,
+                ))
+            }
+        }
+        st.prev_batch_len = batch_ids.len()
+        st.batch_count = st.batch_count + 1u64
+    }
+
+    // --- PHASE 1 (Apply under exclusive `engine_lock`, ZERO `fsync`) ---
+    let batch_len = batch_ids.len()
+    let batch_results: Vec<Result<zdb_core.partition.partition_engine.MutateOutcome, u8>> = Vec.with_capacity(batch_len)
+
+    rt.engine_lock.lock_exclusive_drained(rt.lsm)
+    let prev_defer = rt.partition_engine.is_defer_wal_sync()
+    let vis_guard = rt.lsm.begin_applied_visibility()
+    rt.partition_engine.set_defer_wal_sync(true)
+    rt.lsm.begin_wal_pipeline_batch()
+    let before_seq = rt.lsm.latest_seq()
+
+    let bi: u64 = 0u64
+    while bi < batch_len {
+        let exact_v: Option<u64> = if batch_has_exacts[bi] || batch_min_vers[bi] > 0u64 {
+            .Some(batch_min_vers[bi])
+        } else {
+            .None
+        }
+        let mres: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(rt.partition_engine.mutate_with_schema_version(batch_envs[bi], batch_auths[bi], exact_v)?)
+        } catch {
+            pe => .Err(pe)
+        }
+        match move mres {
+            .Ok(o) => batch_results.push(.Ok(move o)),
+            .Err(pe) => batch_results.push(.Err(map_partition_err_code(pe))),
+        }
+        bi = bi + 1u64
+    }
+
+    let after_seq = rt.lsm.latest_seq()
+    let committed_delta = if after_seq > before_seq { after_seq - before_seq } else { 0u64 }
+    let wal_ticket_opt: Option<zdb_core.storage.wal.WalFlushTicket> = .None
+    let detach_failed = false
+    if committed_delta > 0u64 {
+        let tres: Result<zdb_core.storage.wal.WalFlushTicket, zdb_core.storage.lsm.LsmError> = try {
+            .Ok(rt.lsm.detach_pending_wal(committed_delta)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move tres {
+            .Ok(tk) => { wal_ticket_opt = .Some(move tk) }
+            .Err(_) => {
+                detach_failed = true
+                rt.lsm.set_poisoned()
+                rt.lsm.abort_wal_pipeline_batch()
+            }
+        }
+    } else {
+        rt.lsm.abort_wal_pipeline_batch()
+    }
+    rt.partition_engine.set_defer_wal_sync(prev_defer)
+    vis_guard.close()
+    rt.engine_lock.unlock_exclusive()
+
+    // --- PHASE 2 (Durable WAL pwrite + fsync, ZERO `engine_lock` held!) ---
+    let sync_failed = detach_failed
+    if !detach_failed {
+        if move wal_ticket_opt is .Some(tk) {
+            let sync_ok = try {
+                let tk_mut = move tk
+                rt.lsm.sync_detached_wal(mut tk_mut)?
+                true
+            } catch {
+                _ => false
+            }
+            if !sync_ok {
+                sync_failed = true
+                rt.lsm.set_poisoned()
+            }
+        }
+    }
+
+    if sync_failed {
+        std.sync.Shared.with(rt.ready_atomic) { a => a.store(false, .Release) }
+        let ri: u64 = 0u64
+        while ri < batch_results.len() {
+            if batch_results[ri] is .Ok(_) {
+                batch_results[ri] = .Err(2u8)
+            }
+            ri = ri + 1u64
+        }
+    } else if committed_delta > 0u64 {
+        let dseq = rt.lsm.latest_durable_seq()
+        std.sync.Shared.with(rt.cached_seq_atomic) { a =>
+            let cur_cached = a.load(.Relaxed)
+            while dseq > cur_cached {
+                let (prev, swapped) = a.compare_exchange(cur_cached, dseq, .Release, .Relaxed)
+                if swapped { break }
+                cur_cached = prev
+            }
+        }
+    }
+
+    let ok_starts: Vec<u64> = Vec.with_capacity(batch_len)
+    let my_res_opt: Option<Result<zdb_core.partition.partition_engine.MutateOutcome, u8>> = .None
+    let wi: u64 = 0u64
+    for ch in move batch_chs {
+        let id = batch_ids[wi]
+        let st_ns = batch_starts[wi]
+        if id == my_id {
+            my_res_opt = match batch_results[wi] {
+                .Ok(o) => {
+                    ok_starts.push(st_ns)
+                    .Some(.Ok(zdb_core.partition.partition_engine.MutateOutcome {
+                        partition_id: o.partition_id.clone(),
+                        revision: o.revision,
+                        generation: o.generation,
+                        status: o.status,
+                        result: o.result.clone(),
+                        replayed: o.replayed,
+                    }))
+                }
+                .Err(ec) => .Some(.Err(ec)),
+            }
+            std.sync.Shared.release_with(move ch) { move c =>
+                std.sync.Channel.close_drain(move c) { move _ => {} }
+            }
+        } else {
+            if batch_results[wi] is .Ok(_) {
+                ok_starts.push(st_ns)
+            }
+            std.sync.Shared.with(ch) { c =>
+                match batch_results[wi] {
+                    .Ok(o) => {
+                        let _ = c.try_send(.Done(.Ok(zdb_core.partition.partition_engine.MutateOutcome {
+                            partition_id: o.partition_id.clone(),
+                            revision: o.revision,
+                            generation: o.generation,
+                            status: o.status,
+                            result: o.result.clone(),
+                            replayed: o.replayed,
+                        })))
+                    }
+                    .Err(ec) => {
+                        let _ = c.try_send(.Done(.Err(ec)))
+                    }
+                }
+            }
+            std.sync.Shared.release_with(move ch) { move c =>
+                std.sync.Channel.close_drain(move c) { move _ => {} }
+            }
+        }
+        wi = wi + 1u64
+    }
+
+    // Hand off leadership immediately to the next queued batch head (zero thundering herd).
+    std.sync.Shared.with_mutex(rt.gc_state) { mut st =>
+        if st.queue.len() > 0u64 {
+            st.leader_active = true
+            std.sync.Shared.with(st.queue[0u64].reply_ch) { ch =>
+                let _ = ch.try_send(.BecomeLeader)
+            }
+        } else {
+            st.leader_active = false
+        }
+    }
+
+    std.sync.Shared.release_with(move reply_ch) { move c =>
+        std.sync.Channel.close_drain(move c) { move _ => {} }
+    }
+
+    if ok_starts.len() > 0u64 {
+        let end_ns = std.sys.Clock.now()
+        for s_ns in ok_starts.view_of() {
+            let dur_us = if end_ns > s_ns { (end_ns - s_ns) / 1000u64 } else { 0u64 }
+            rt.metrics.record_commit(dur_us)
+        }
+        if !sync_failed {
+            rt.catchup_secondary_indexes_after_durable()
+            let has_active_subs = std.sync.Shared.with_mutex(rt.realtime) { r => r.active_count() > 0u64 }
+            if has_active_subs {
+                zdb_server.http_ws.broadcast_pending_deltas(rt)
+            }
+        }
+    }
+
+    match move my_res_opt {
+        .Some(.Ok(out)) => out,
+        .Some(.Err(ec)) => fail wire_err_from_code(ec),
+        .None => fail .StorageFailed,
+    }
+}
+
+pub fn execute_mutate(
+    rt: zdb_server.http_ws.ServerRuntime,
+    move env: zdb_core.model.mutation.MutationEnvelope,
+    move auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    min_schema_version: u64 = 0u64,
+    has_exact_schema_version: bool = false,
+) -> zdb_core.partition.partition_engine.MutateOutcome
+    needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { WireHandlerError }
+{
+    if rt.raft is .Some(ref_r) {
+        let gid: u32 = if env.op == .Tx {
+            match env.tx {
+                .Some(ref_tx) => if ref_r.group_count() > 1u32 {
+                    ref_r.group_for_partition(ref_tx.partition_id)
+                } else {
+                    0u32
+                },
+                .None => fail .InvalidRequest,
+            }
+        } else {
+            rt.engine_lock.lock_shared()
+            let breg = rt.partition_engine.boundaries_snapshot()
+            let pid_res: Result<str, zdb_core.model.path.BoundaryError> = try {
+                .Ok(breg.resolve(env.path)?.partition_id)
+            } catch {
+                e => .Err(e)
+            }
+            rt.engine_lock.unlock_shared()
+            let pid = match move pid_res {
+                .Ok(p) => move p,
+                .Err(_) => fail .InvalidRequest,
+            }
+            if ref_r.group_count() > 1u32 { ref_r.group_for_partition(pid) } else { 0u32 }
+        }
+        let eff_min_schema = if min_schema_version > 0u64 || has_exact_schema_version {
+            min_schema_version
+        } else {
+            rt.engine_lock.lock_shared()
+            let sv = rt.partition_engine.active_schema_version()
+            rt.engine_lock.unlock_shared()
+            sv
+        }
+        let cmd = zdb_core.consensus.raft.RaftCommand.Mutate(zdb_core.consensus.raft.MutateCmd {
+            env: move env,
+            auth: move auth_opt,
+            min_schema_version: eff_min_schema,
+            has_exact_schema_version: has_exact_schema_version,
+        })
+        let t0_ns = std.sys.Clock.now()
+        let out = try {
+            ref_r.propose_command(gid, move cmd, 5000u64)?
+        } catch {
+            zdb_server.raft_net.RaftNetError.NotLeader(h) => fail .NotLeader(h),
+            zdb_server.raft_net.RaftNetError.Timeout => fail .Timeout,
+            zdb_server.raft_net.RaftNetError.RaftFailed(re) => fail wire_err_from_raft_err(re),
+            _ => fail .StorageFailed,
+        }
+        if out.status != .Ok {
+            fail wire_err_from_error_code(out.status)
+        }
+        let dur_us = (std.sys.Clock.now() - t0_ns) / 1000u64
+        rt.metrics.record_commit(dur_us)
+        rt.catchup_secondary_indexes_after_durable()
+        return out
+    }
+    execute_mutate_single_node_moved(rt, move env, move auth_opt, min_schema_version, has_exact_schema_version)?
+}
+
+priv fn handle_auth_req(
+    rt: zdb_server.http_ws.ServerRuntime,
+    conn_id_opt: Option<u64>,
+    ws_conn_opt: Option<zdb_server.http_ws.WsConnHandle>,
+    req_id: u32,
+    payload: [u8],
+) -> WireDispatchResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+{
+    let pos: u64 = 0u64
+    let token = try {
+        zdb_core.codec.wire_codec.read_str(payload, mut pos)?
+    } catch {
+        _ => return WireDispatchResult { response_frame: encode_error_frame(req_id, .InvalidArgument, "invalid AuthReq") }
+    }
+    if token.len() == 0u64 && rt.config.allow_anonymous_dev {
+        if conn_id_opt is .Some(cid) {
+            if ws_conn_opt is .Some(wc) {
+                let _ = wc.bump_auth_generation()
+                wc.clear_outbound()
+                let _ = wc.pop_all_sub_ids()
+                wc.set_auth(.None, false)
+            }
+            rt.engine_lock.lock_exclusive_drained(rt.lsm)
+            let prh = std.sync.Shared.share(rt.prh_state)
+            let rebind_ok: bool = provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
+                std.sync.Shared.with_mutex(rt.realtime) { mut r =>
+                    r.unsubscribe_connection(cid)
+                    try {
+                        r.rebind_connection_tenant(cid, "anon")?
+                        true
+                    } catch {
+                        _ => false
+                    }
+                }
+            }
+            rt.engine_lock.unlock_exclusive()
+            if !rebind_ok {
+                return WireDispatchResult { response_frame: encode_error_frame(req_id, .InternalError, "rebind tenant failed") }
+            }
+        }
+        let sec_ver = rt.partition_engine.current_security_version()
+        let out: Vec<u8> = Vec.new()
+        write_u8(mut out, 0u8)
+        zdb_core.codec.wire_codec.write_bytes(mut out, "")
+        zdb_core.codec.wire_codec.write_u64_le(mut out, sec_ver)
+        let frame = zdb_core.codec.wire_codec.encode_frame(.AuthResp, 0u16, req_id, out.view_of())
+        return WireDispatchResult { response_frame: move frame }
+    }
+
+    let ares = zdb_server.http_ws.authenticate_bearer(rt, .Some(token))
+    match move ares {
+        .Err(_) => WireDispatchResult { response_frame: encode_error_frame(req_id, .PermissionDenied, "authentication failed") },
+        .Ok((.None, _)) => WireDispatchResult { response_frame: encode_error_frame(req_id, .PermissionDenied, "empty token") },
+        .Ok((.Some(ctx), is_adm)) => {
+            let need_broadcast = false
+            let rebind_err: Option<zdb_core.model.record.ErrorCode> = .None
+            if conn_id_opt is .Some(cid) {
+                let tenant = zdb_server.http_ws.derive_ws_quota_tenant(.Some(ctx.clone()))
+                let rt_auth = zdb_server.http_ws.rt_from_auth(ctx.clone())
+                let prev_auth_opt: Option<zdb_core.security.jwt.AuthContext> = match ws_conn_opt {
+                    .Some(wc) => wc.get_auth().auth,
+                    .None => .None,
+                }
+                let same_identity = match prev_auth_opt {
+                    .Some(pa) => {
+                        let old_rt = zdb_server.http_ws.rt_from_auth(pa)
+                        zdb_core.realtime.engine.RealtimeEngine.auth_claims_equivalent(.Some(old_rt), .Some(rt_auth.clone()))
+                    }
+                    .None => false,
+                }
+                if prev_auth_opt is .Some(_) {
+                    if !same_identity {
+                        if ws_conn_opt is .Some(wc) {
+                            let _ = wc.bump_auth_generation()
+                            wc.clear_outbound()
+                            let sids = wc.pop_all_sub_ids()
+                            rt.engine_lock.lock_exclusive_drained(rt.lsm)
+                            let prh = std.sync.Shared.share(rt.prh_state)
+                            provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
+                                std.sync.Shared.with_mutex(rt.realtime) { mut r =>
+                                    for sid in sids.view_of() {
+                                        let _ = r.unsubscribe(sid)
+                                    }
+                                    try {
+                                        r.rebind_connection_tenant(cid, tenant)?
+                                    } catch {
+                                        zdb_core.realtime.engine.RealtimeError.QuotaExceeded => rebind_err = .Some(.BatchLimitExceeded),
+                                        _ => rebind_err = .Some(.InternalError),
+                                    }
+                                }
+                            }
+                            rt.engine_lock.unlock_exclusive()
+                        }
+                    } else {
+                        if ws_conn_opt is .Some(wc) {
+                            let sids = wc.copy_sub_ids()
+                            rt.engine_lock.lock_exclusive_drained(rt.lsm)
+                            let prh = std.sync.Shared.share(rt.prh_state)
+                            provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
+                                std.sync.Shared.with_mutex(rt.realtime) { mut r =>
+                                    try {
+                                        r.rebind_connection_tenant(cid, tenant)?
+                                    } catch {
+                                        zdb_core.realtime.engine.RealtimeError.QuotaExceeded => rebind_err = .Some(.BatchLimitExceeded),
+                                        _ => rebind_err = .Some(.InternalError),
+                                    }
+                                    if rebind_err is .None {
+                                        for sid in sids.view_of() {
+                                            let _ = r.rebind_subscription_auth(sid, rt_auth.clone())
+                                        }
+                                    }
+                                }
+                            }
+                            rt.engine_lock.unlock_exclusive()
+                            if rebind_err is .None {
+                                need_broadcast = true
+                            }
+                        }
+                    }
+                } else {
+                    rt.engine_lock.lock_exclusive_drained(rt.lsm)
+                    let prh = std.sync.Shared.share(rt.prh_state)
+                    provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
+                        std.sync.Shared.with_mutex(rt.realtime) { mut r =>
+                            try {
+                                r.rebind_connection_tenant(cid, tenant)?
+                            } catch {
+                                zdb_core.realtime.engine.RealtimeError.QuotaExceeded => rebind_err = .Some(.BatchLimitExceeded),
+                                _ => rebind_err = .Some(.InternalError),
+                            }
+                        }
+                    }
+                    rt.engine_lock.unlock_exclusive()
+                }
+            }
+            if rebind_err is .Some(ec) {
+                return WireDispatchResult {
+                    response_frame: encode_error_frame(req_id, ec, if ec == .BatchLimitExceeded { "quota exceeded" } else { "rebind tenant failed" }),
+                }
+            }
+            if need_broadcast {
+                zdb_server.http_ws.broadcast_pending_deltas(rt)
+            }
+            let out: Vec<u8> = Vec.new()
+            write_u8(mut out, 1u8)
+            zdb_core.codec.wire_codec.write_bytes(mut out, ctx.uid)
+            zdb_core.codec.wire_codec.write_u64_le(mut out, ctx.security_version)
+            let frame = zdb_core.codec.wire_codec.encode_frame(.AuthResp, 0u16, req_id, out.view_of())
+            WireDispatchResult {
+                response_frame: move frame,
+                updated_auth: .Some((move ctx, is_adm)),
+            }
+        }
+    }
+}
+
+priv fn handle_query_req(
+    rt: zdb_server.http_ws.ServerRuntime,
+    req_id: u32,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    is_admin: bool,
+    payload: [u8],
+) -> Vec<u8>
+    needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+{
+    if !rt.config.allow_anonymous_dev && auth_opt is .None {
+        return encode_error_frame(req_id, .PermissionDenied, "authentication required")
+    }
+    let decoded = try {
+        zdb_core.codec.wire_payloads.decode_query_payload(payload)?
+    } catch {
+        _ => return encode_error_frame(req_id, .InvalidArgument, "invalid QueryReq payload")
+    }
+    let qb = zdb_core.query.budgets.QueryBudget {
+        max_partitions: if decoded.ast.collection_group is .Some(_) {
+            zdb_core.query.budgets.default_collection_group_max_partitions
+        } else {
+            zdb_core.query.budgets.default_max_partitions
+        },
+        max_scan_records: if rt.config.unindexed_scan_threshold > 0u32 {
+            rt.config.unindexed_scan_threshold.to_u64()
+        } else {
+            zdb_core.query.budgets.default_max_scan_records
+        },
+        allow_fallback_scan: rt.config.unindexed_scan_threshold > 0u32,
+    }
+    if !decoded.exact_get {
+        let vres: Result<(), zdb_core.query.planner.PlanError> = try {
+            zdb_core.query.planner.Planner.validate_ast(decoded.ast, qb)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if vres is .Err(pe) {
+            let code: zdb_core.model.record.ErrorCode = if pe == .BudgetExceeded { .QueryTooExpensive } else { .InvalidArgument }
+            return encode_error_frame(req_id, code, "invalid query")
+        }
+    }
+
+    if ensure_linearizable_read_barrier(rt, decoded.ast, decoded.exact_get, auth_opt, qb.max_partitions) is .Err((ec, msg, det)) {
+        return encode_error_frame_with_detail(req_id, ec, msg, det)
+    }
+
+    let t0_ns = std.sys.Clock.now()
+    rt.engine_lock.lock_shared()
+
+    if decoded.exact_get {
+        let read_snap_seq = rt.lsm.latest_applied_seq()
+        let pid_opt: Option<str> = if !(std.sync.Shared.with(rt.has_custom_boundaries) { a => a.load(.Acquire) }) {
+            resolve_auto_boundary_pid_fast(decoded.ast.collection_path)
+        } else {
+            let breg = rt.partition_engine.boundaries_snapshot()
+            try { .Some(breg.resolve(decoded.ast.collection_path)?.partition_id) } catch { _ => .None }
+        }
+        let pid = match move pid_opt {
+            .Some(p) => move p,
+            .None => {
+                rt.engine_lock.unlock_shared()
+                return encode_error_frame(req_id, .InvalidPath, "no matching boundary")
+            }
+        }
+        let got_res: Result<zdb_core.partition.partition_engine.GetWithMetadataResult, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(rt.partition_engine.get_with_metadata(decoded.ast.collection_path, auth_opt, .Some(read_snap_seq))?)
+        } catch {
+            e => .Err(e)
+        }
+        match move got_res {
+            .Err(.PermissionDenied) => {
+                rt.engine_lock.unlock_shared()
+                return encode_error_frame(req_id, .PermissionDenied, "permission denied")
+            }
+            .Err(.InvalidPath) => {
+                rt.engine_lock.unlock_shared()
+                return encode_error_frame(req_id, .InvalidPath, "no matching boundary")
+            }
+            .Err(_) => {
+                rt.engine_lock.unlock_shared()
+                return encode_error_frame(req_id, .InternalError, "exact get failed")
+            }
+            .Ok(got) => {
+                let snap_rev: u64 = if (got.found || auth_opt is .None) && pid.len() > 0u64 {
+                    try {
+                        zdb_core.partition.partition_engine.PartitionEngine.current_revision(
+                            rt.partition_engine,
+                            pid,
+                            .Some(read_snap_seq),
+                        )?
+                    } catch {
+                        _ => 0u64
+                    }
+                } else {
+                    0u64
+                }
+
+                let items: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new()
+                if got.found {
+                    items.push(zdb_core.model.record.RecordEnvelope {
+                        partition_id: pid,
+                        path: decoded.ast.collection_path.clone(),
+                        revision: got.revision,
+                        generation: got.generation,
+                        deleted: false,
+                        payload: got.projected.clone(),
+                    })
+                }
+
+                let ref_results: Vec<zdb_core.codec.wire_payloads.RefResult> = Vec.new()
+                if items.len() == 1u64 && decoded.ast.include_refs.len() > 0u64 {
+                    if items[0u64].payload is .Object(_) {
+                        let ref_res: Result<Vec<zdb_core.query.ref_resolver.RefResult>, zdb_core.query.ref_resolver.RefError> = try {
+                            .Ok(zdb_core.query.ref_resolver.RefResolver.resolve_included_refs_checked(
+                                rt.partition_engine,
+                                items.view_of(),
+                                decoded.ast.include_refs.view_of(),
+                                auth_opt,
+                                .Some(read_snap_seq),
+                                zdb_core.query.ref_resolver.max_included_targets,
+                                zdb_core.query.ref_resolver.max_included_bytes,
+                            )?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                        match move ref_res {
+                            .Err(.QueryTooExpensive) => {
+                                rt.engine_lock.unlock_shared()
+                                return encode_error_frame(req_id, .QueryTooExpensive, "included references budget exceeded")
+                            }
+                            .Ok(raw_refs) => {
+                                for rr in raw_refs.view_of() {
+                                    let rec_opt: Option<zdb_core.model.record.RecordEnvelope> = match rr.record {
+                                        .Some(env) => .Some(env.clone()),
+                                        .None => .None,
+                                    }
+                                    ref_results.push(zdb_core.codec.wire_payloads.RefResult {
+                                        path: rr.path.clone(),
+                                        status: rr.status.to_wire(),
+                                        record: move rec_opt,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                let epoch = rt.partition_engine.database_epoch()
+                rt.engine_lock.unlock_shared()
+
+                let dur_us = (std.sys.Clock.now() - t0_ns) / 1000u64
+                rt.metrics.record_query_with_latency(dur_us, 1u64, items.len())
+
+                let out: Vec<u8> = Vec.new()
+                let ext = zdb_core.codec.wire_payloads.QueryRespExt {
+                    distances: Vec.new(),
+                    scores: Vec.new(),
+                    has_bm25_scores: false,
+                    bm25_scores: Vec.new(),
+                    aggregate_result: .None,
+                    geo_distances: Vec.new(),
+                }
+                zdb_core.codec.wire_payloads.encode_query_resp_payload_with_ext(
+                    mut out,
+                    snap_rev,
+                    epoch,
+                    items.len(),
+                    items.view_of(),
+                    .None,
+                    ref_results.view_of(),
+                    ext,
+                )
+                return zdb_core.codec.wire_codec.encode_frame(.QueryResp, 0u16, req_id, out.view_of())
+            }
+        }
+    }
+
+    let qres: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {
+        .Ok(zdb_core.query.executor.Executor.execute(
+            rt.partition_engine,
+            decoded.ast,
+            auth_opt,
+            qb,
+        )?)
+    } catch {
+        e => .Err(e)
+    }
+    rt.engine_lock.unlock_shared()
+
+    match move qres {
+        .Err(qe) => {
+            let code: zdb_core.model.record.ErrorCode = match qe {
+                .BudgetExceeded | .QueryTooExpensive => .QueryTooExpensive,
+                .UnindexedScanExceeded => .IndexRequired,
+                .StaleCursorEpoch | .StaleCursorSecurity | .CursorQueryMismatch | .CursorExpired => .CursorExpired,
+                .InvalidQueryAst | .UnsupportedQuery => .InvalidArgument,
+                .AggregateFailed(ae) => match ae {
+                    .TooManyGroups | .MemoryLimitExceeded => .QueryTooExpensive,
+                    .NumericOverflow => .NumericOverflow,
+                    .NonNumericField => .TypeMismatch,
+                    .InvalidGroupKey | .InvalidSpec => .InvalidArgument,
+                },
+                _ => .InternalError,
+            }
+            encode_error_frame(req_id, code, "query failed")
+        }
+        .Ok(.Rejected(pf)) => {
+            let detail = if pf.suggested_indexes.len() > 0u64 {
+                zdb_core.codec.wire_payloads.format_suggested_index_json(pf.suggested_indexes[0u64])
+            } else { "" }
+            encode_error_frame_with_detail(req_id, pf.code, pf.message, detail)
+        }
+        .Ok(.Ok(res)) => {
+            let dur_us = (std.sys.Clock.now() - t0_ns) / 1000u64
+            rt.metrics.record_query_with_latency(dur_us, res.explain.records_scanned, res.records.len())
+
+            let exposed_snap_rev: u64 = if auth_opt is .Some(_) && !is_admin && res.count == 0u64 && res.records.len() == 0u64 {
+                0u64
+            } else {
+                res.explain.snapshot_revision
+            }
+
+            let out: Vec<u8> = Vec.new()
+            let bm25_f32: Vec<f32> = Vec.with_capacity(res.fulltext_scores.len())
+            for s in res.fulltext_scores.view_of() { bm25_f32.push(s.to_f32()) }
+            let geo_f32: Vec<f32> = Vec.with_capacity(res.geo_distances_f64.len())
+            for d in res.geo_distances_f64.view_of() { geo_f32.push(d.to_f32()) }
+            let scores_f32: Vec<f32> = if res.hybrid_scores.len() > 0u64 {
+                let hyb_v: Vec<f32> = Vec.with_capacity(res.hybrid_scores.len())
+                for hs in res.hybrid_scores.view_of() { hyb_v.push(hs.to_f32()) }
+                move hyb_v
+            } else {
+                bm25_f32.clone()
+            }
+            let ext = zdb_core.codec.wire_payloads.QueryRespExt {
+                distances: res.vector_distances,
+                scores: move scores_f32,
+                has_bm25_scores: bm25_f32.len() > 0u64,
+                bm25_scores: move bm25_f32,
+                aggregate_result: res.aggregate,
+                geo_distances: move geo_f32,
+            }
+            let ref_results: Vec<zdb_core.codec.wire_payloads.RefResult> = Vec.with_capacity(res.included_refs.len())
+            for rr in move res.included_refs {
+                ref_results.push(zdb_core.codec.wire_payloads.RefResult {
+                    path: rr.path,
+                    status: rr.status.to_wire(),
+                    record: move rr.record,
+                })
+            }
+            zdb_core.codec.wire_payloads.encode_query_resp_payload_with_ext(
+                mut out,
+                exposed_snap_rev,
+                rt.partition_engine.database_epoch(),
+                res.count,
+                res.records.view_of(),
+                res.page_cursor,
+                ref_results.view_of(),
+                ext,
+            )
+            let flags: u16 = if res.page_cursor is .Some(_) { zdb_core.codec.wire_codec.flag_has_cursor } else { 0u16 }
+            zdb_core.codec.wire_codec.encode_frame(.QueryResp, flags, req_id, out.view_of())
+        }
+    }
+}
+
+priv fn handle_explain_req(
+    rt: zdb_server.http_ws.ServerRuntime,
+    req_id: u32,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    is_admin: bool,
+    payload: [u8],
+) -> Vec<u8> needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    if !rt.config.allow_anonymous_dev && auth_opt is .None {
+        return encode_error_frame(req_id, .PermissionDenied, "authentication required")
+    }
+    let decoded = try {
+        zdb_core.codec.wire_payloads.decode_query_payload(payload)?
+    } catch {
+        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed ExplainReq")
+    }
+    let qb = zdb_core.query.budgets.QueryBudget {
+        max_partitions: if decoded.ast.collection_group is .Some(_) {
+            zdb_core.query.budgets.default_collection_group_max_partitions
+        } else {
+            zdb_core.query.budgets.default_max_partitions
+        },
+        max_scan_records: if rt.config.unindexed_scan_threshold > 0u32 {
+            rt.config.unindexed_scan_threshold.to_u64()
+        } else {
+            zdb_core.query.budgets.default_max_scan_records
+        },
+        allow_fallback_scan: rt.config.unindexed_scan_threshold > 0u32,
+    }
+    let vres: Result<(), zdb_core.query.planner.PlanError> = try {
+        zdb_core.query.planner.Planner.validate_ast(decoded.ast, qb)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if vres is .Err(pe) {
+        let code: zdb_core.model.record.ErrorCode = if pe == .BudgetExceeded { .QueryTooExpensive } else { .InvalidArgument }
+        return encode_error_frame(req_id, code, "invalid query")
+    }
+    if ensure_linearizable_read_barrier(rt, decoded.ast, false, auth_opt, qb.max_partitions) is .Err((ec, msg, det)) {
+        return encode_error_frame_with_detail(req_id, ec, msg, det)
+    }
+    let t0_ns = std.sys.Clock.now()
+    rt.engine_lock.lock_shared()
+    let q_res: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {
+        .Ok(zdb_core.query.executor.Executor.execute(
+            rt.partition_engine,
+            decoded.ast,
+            auth_opt,
+            qb,
+        )?)
+    } catch {
+        e => .Err(e)
+    }
+    rt.engine_lock.unlock_shared()
+    let elapsed_us = (std.sys.Clock.now() - t0_ns) / 1000u64
+
+    match move q_res {
+        .Err(qe) => {
+            let code: zdb_core.model.record.ErrorCode = match qe {
+                .BudgetExceeded | .QueryTooExpensive => .QueryTooExpensive,
+                .UnindexedScanExceeded => .IndexRequired,
+                .StaleCursorEpoch | .StaleCursorSecurity | .CursorQueryMismatch | .CursorExpired => .CursorExpired,
+                .AggregateFailed(ae) => match ae {
+                    .TooManyGroups | .MemoryLimitExceeded => .QueryTooExpensive,
+                    .NumericOverflow => .NumericOverflow,
+                    .NonNumericField => .TypeMismatch,
+                    .InvalidGroupKey | .InvalidSpec => .InvalidArgument,
+                },
+                _ => .InvalidArgument,
+            }
+            encode_error_frame(req_id, code, "explain failed")
+        }
+        .Ok(.Rejected(pf)) => {
+            let detail = if pf.suggested_indexes.len() > 0u64 {
+                zdb_core.codec.wire_payloads.format_suggested_index_json(pf.suggested_indexes[0u64])
+            } else { "" }
+            encode_error_frame_with_detail(req_id, pf.code, pf.message, detail)
+        }
+        .Ok(.Ok(res)) => {
+            let out: Vec<u8> = Vec.new()
+            if is_admin {
+                write_u8(mut out, res.explain.kind.to_u8())
+                let iid_opt: Option<u32> = match res.explain.index_id {
+                    .Some(s) => try { .Some(std.num.parse_u32(s)?) } catch { _ => .None },
+                    .None => .None,
+                }
+                match iid_opt {
+                    .Some(iid) => {
+                        write_u8(mut out, 1u8)
+                        zdb_core.codec.wire_codec.write_u32_le(mut out, iid)
+                    }
+                    .None => write_u8(mut out, 0u8),
+                }
+                zdb_core.codec.wire_codec.write_bytes(mut out, res.explain.index_name ?? "")
+                zdb_core.codec.wire_codec.write_u64_le(mut out, res.explain.records_scanned)
+                zdb_core.codec.wire_codec.write_u64_le(mut out, res.explain.results_returned)
+                zdb_core.codec.wire_codec.write_u64_le(mut out, res.explain.rls_filtered)
+                zdb_core.codec.wire_codec.write_u64_le(mut out, elapsed_us)
+                zdb_core.codec.wire_codec.write_u64_le(mut out, res.explain.estimated_cost)
+            } else {
+                write_u8(mut out, zdb_core.query.explain.PlanKind.PrimaryScan.to_u8())
+                write_u8(mut out, 0u8)
+                zdb_core.codec.wire_codec.write_bytes(mut out, "")
+                zdb_core.codec.wire_codec.write_u64_le(mut out, res.explain.results_returned)
+                zdb_core.codec.wire_codec.write_u64_le(mut out, res.explain.results_returned)
+                zdb_core.codec.wire_codec.write_u64_le(mut out, 0u64)
+                zdb_core.codec.wire_codec.write_u64_le(mut out, 0u64)
+                zdb_core.codec.wire_codec.write_u64_le(mut out, 0u64)
+            }
+            zdb_core.codec.wire_codec.encode_frame(.ExplainResp, 0u16, req_id, out.view_of())
+        }
+    }
+}
+
+priv fn handle_mutate_req(
+    rt: zdb_server.http_ws.ServerRuntime,
+    req_id: u32,
+    msg_type: zdb_core.codec.wire_codec.MsgType,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    payload: [u8],
+) -> Vec<u8>
+    needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+{
+    if !rt.config.allow_anonymous_dev && auth_opt is .None {
+        return encode_error_frame(req_id, .PermissionDenied, "authentication required")
+    }
+    let env = if msg_type == .TxReq {
+        try { zdb_core.codec.wire_payloads.decode_tx_req(payload)? } catch { _ => return encode_error_frame(req_id, .InvalidArgument, "invalid TxReq") }
+    } else {
+        try { zdb_core.codec.wire_payloads.decode_mutation_envelope(payload)? } catch { _ => return encode_error_frame(req_id, .InvalidArgument, "invalid MutateReq") }
+    }
+    let out = try {
+        execute_mutate(rt, env, auth_opt.clone())?
+    } catch {
+        WireHandlerError.NotLeader(h) => return encode_not_leader_frame(req_id, h),
+        WireHandlerError.PermissionDenied => return encode_error_frame(req_id, .PermissionDenied, "permission denied"),
+        WireHandlerError.InvalidRequest => return encode_error_frame(req_id, .InvalidArgument, "invalid mutation"),
+        WireHandlerError.CasConflict => return encode_error_frame(req_id, .CasConflict, "cas conflict"),
+        WireHandlerError.Rejected(ec) => return encode_error_frame(req_id, ec, "${ec}"),
+        WireHandlerError.Timeout => return encode_error_frame(req_id, .InternalError, "timeout"),
+        WireHandlerError.StorageFailed => return encode_error_frame(req_id, .InternalError, "storage failed"),
+    }
+    zdb_server.http_ws.broadcast_pending_deltas(rt)
+    let buf: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.encode_mutation_receipt(mut buf, zdb_core.model.mutation.MutationReceipt {
+        revision: out.revision,
+        generation: out.generation,
+        status: out.status,
+        result: move out.result,
+    })
+    let resp_type: zdb_core.codec.wire_codec.MsgType = if msg_type == .TxReq { .TxResp } else { .MutateResp }
+    zdb_core.codec.wire_codec.encode_frame(resp_type, 0u16, req_id, buf.view_of())
+}
+
+priv fn handle_subscribe_req(
+    rt: zdb_server.http_ws.ServerRuntime,
+    conn_id_opt: Option<u64>,
+    ws_conn_opt: Option<zdb_server.http_ws.WsConnHandle>,
+    req_id: u32,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    payload: [u8],
+) -> Vec<u8>
+    needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+{
+    let cid = match conn_id_opt {
+        .Some(id) => id,
+        .None => return encode_error_frame(req_id, .InvalidArgument, "subscribe requires WebSocket connection"),
+    }
+    if !rt.config.allow_anonymous_dev && auth_opt is .None {
+        return encode_error_frame(req_id, .PermissionDenied, "authentication required")
+    }
+    if ws_conn_opt is .Some(wc) {
+        let max_subs = if rt.config.ws_max_subs_per_conn > 0u64 { rt.config.ws_max_subs_per_conn } else { 256u64 }
+        if wc.sub_count() >= max_subs {
+            return encode_error_frame(req_id, .BatchLimitExceeded, "max subscriptions per connection exceeded")
+        }
+    }
+
+    let pos: u64 = 0u64
+    let raw_path = try { zdb_core.codec.wire_codec.read_str(payload, mut pos)? } catch {
+        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed SubscribeReq"),
+    }
+    let target_path = try { zdb_core.model.path.Path.parse(raw_path)? } catch {
+        _ => return encode_error_frame(req_id, .InvalidPath, "invalid subscription path"),
+    }
+    if pos >= payload.len {
+        return encode_error_frame(req_id, .InvalidArgument, "missing subscription kind")
+    }
+    let kind_b = payload[pos]
+    pos = pos + 1u64
+    let kind = match zdb_core.realtime.types.SubscriptionKind.from_u8(kind_b) {
+        .Some(k) => k,
+        .None => return encode_error_frame(req_id, .InvalidArgument, "invalid subscription kind"),
+    }
+    if pos >= payload.len {
+        return encode_error_frame(req_id, .InvalidArgument, "missing cursor flag")
+    }
+    let has_cur = payload[pos] != 0u8
+    pos = pos + 1u64
+    let resume_cursor: Option<zdb_core.codec.wire_codec.Cursor> = if has_cur {
+        let c = try { zdb_core.codec.wire_codec.decode_cursor(payload, mut pos)? } catch {
+            _ => return encode_error_frame(req_id, .InvalidArgument, "malformed Cursor"),
+        }
+        .Some(move c)
+    } else {
+        .None
+    }
+    let qspec_opt = try {
+        zdb_core.codec.wire_payloads.decode_optional_subscribe_query_spec(payload, mut pos)?
+    } catch {
+        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed SubscribeReq query spec"),
+    }
+
+    if rt.raft is .Some(ref_r) {
+        let breg = rt.partition_engine.boundaries_snapshot()
+        let pid_opt: Option<str> = if kind == .ExactPath {
+            try { .Some(breg.resolve(target_path)?.partition_id) } catch { _ => .None }
+        } else {
+            try { .Some(breg.resolve_collection_partition(target_path)?) } catch { _ => .None }
+        }
+        if pid_opt is .Some(pid) {
+            let gid = ref_r.group_for_partition(pid)
+            match ref_r.await_linearizable_read(gid, 2000u64) {
+                .Ready { .. } => {}
+                .NotLeader { .. } => return encode_error_frame(req_id, .NotLeader, "not leader"),
+                _ => return encode_error_frame(req_id, .InternalError, "leader read check failed"),
+            }
+        }
+    }
+
+    let is_query_sub = match qspec_opt {
+        .Some(qs) => qs.filters.len() > 0u64 || qs.order_by.len() > 0u64 ||
+            qs.limit is .Some(_) || qs.or_groups.len() > 0u64 ||
+            qs.fulltext is .Some(_) || qs.count_only,
+        .None => false,
+    }
+    let rt_auth: Option<zdb_core.realtime.types.RealtimeAuth> = match auth_opt {
+        .Some(a) => .Some(zdb_server.http_ws.rt_from_auth(a)),
+        .None => .None,
+    }
+
+    let prh = std.sync.Shared.share(rt.prh_state)
+    rt.engine_lock.lock_exclusive_drained(rt.lsm)
+    let sub_res: Result<zdb_core.realtime.engine.UnifiedSubscribeOutcome, zdb_core.realtime.engine.RealtimeError> =
+        provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
+            std.sync.Shared.with_mutex(rt.realtime) { mut r =>
+                try {
+                    if is_query_sub {
+                        match move qspec_opt {
+                            .Some(qs) => {
+                                let ast = zdb_core.codec.wire_payloads.QueryAst {
+                                    collection_path: target_path,
+                                    filters: move qs.filters,
+                                    or_groups: move qs.or_groups,
+                                    fulltext: move qs.fulltext,
+                                    order_by: move qs.order_by,
+                                    limit: qs.limit,
+                                    count_only: qs.count_only,
+                                }
+                                .Ok(r.subscribe_query(cid, ast, rt_auth, resume_cursor)?)
+                            }
+                            .None => .Ok(r.subscribe_class_a(cid, target_path, kind, rt_auth, resume_cursor)?),
+                        }
+                    } else {
+                        .Ok(r.subscribe_class_a(cid, target_path, kind, rt_auth, resume_cursor)?)
+                    }
+                } catch {
+                    e => .Err(e)
+                }
+            }
+        }
+    rt.engine_lock.unlock_exclusive()
+
+    match move sub_res {
+        .Err(.IndexRequired) => encode_error_frame(req_id, .IndexRequired, "index required"),
+        .Err(.QueryTooExpensive) => encode_error_frame(req_id, .QueryTooExpensive, "query too expensive"),
+        .Err(.TooManyPartitions) => encode_error_frame(req_id, .TooManyPartitions, "too many partitions"),
+        .Err(.PermissionDenied) => encode_error_frame(req_id, .PermissionDenied, "permission denied"),
+        .Err(.QuotaExceeded) => encode_error_frame(req_id, .BatchLimitExceeded, "quota exceeded"),
+        .Err(_) => encode_error_frame(req_id, .InternalError, "subscribe failed"),
+        .Ok(.Resync(rs)) => {
+            let out: Vec<u8> = Vec.new()
+            zdb_core.codec.wire_codec.write_u64_le(mut out, 0u64)
+            zdb_core.codec.wire_codec.write_u16_le(mut out, rs.code.to_u16())
+            write_u8(mut out, rs.reason.to_u8())
+            zdb_core.codec.wire_codec.write_bytes(mut out, rs.message)
+            zdb_core.codec.wire_codec.encode_frame(.SubscribeResync, 0u16, req_id, out.view_of())
+        }
+        .Ok(.Ok(ack)) => {
+            if ws_conn_opt is .Some(wc) {
+                wc.add_sub_id(ack.subscription_id)
+            }
+            let out: Vec<u8> = Vec.new()
+            zdb_core.codec.wire_codec.write_u64_le(mut out, ack.subscription_id)
+            zdb_core.codec.wire_codec.encode_cursor(mut out, ack.cursor)
+            zdb_core.codec.wire_codec.write_u32_le(mut out, ack.snapshot.len().to_u32())
+            for rec in ack.snapshot.view_of() {
+                zdb_core.codec.wire_payloads.encode_wire_record_envelope(mut out, rec)
+            }
+            let total_deltas = ack.deltas.len() + ack.view_deltas.len()
+            zdb_core.codec.wire_codec.write_u32_le(mut out, total_deltas.to_u32())
+            for ev in ack.deltas.view_of() {
+                zdb_core.codec.wire_payloads.encode_wire_change_event(mut out, ev)
+            }
+            for vd in ack.view_deltas.view_of() {
+                let ev = zdb_core.realtime.engine.view_delta_to_change_event(vd, ack.cursor.partition_id)
+                zdb_core.codec.wire_payloads.encode_wire_change_event(mut out, ev)
+            }
+            zdb_core.codec.wire_codec.encode_frame(.SubscribeAck, 0u16, req_id, out.view_of())
+        }
+    }
+}
+
+priv fn handle_unsubscribe_req(
+    rt: zdb_server.http_ws.ServerRuntime,
+    ws_conn_opt: Option<zdb_server.http_ws.WsConnHandle>,
+    req_id: u32,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    payload: [u8],
+) -> Vec<u8> needs { zdb_core.io.storage_io.StorageIo } {
+    if !rt.config.allow_anonymous_dev && auth_opt is .None {
+        return encode_error_frame(req_id, .PermissionDenied, "authentication required")
+    }
+    if ws_conn_opt is .None {
+        return encode_error_frame(req_id, .PermissionDenied, "unsubscribe requires owning WebSocket connection")
+    }
+    let pos: u64 = 0u64
+    let sub_id = try { zdb_core.codec.wire_codec.read_u64_le(payload, mut pos)? } catch {
+        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed UnsubscribeReq"),
+    }
+    if ws_conn_opt is .Some(wc) {
+        if wc.remove_sub_id(sub_id) {
+            rt.engine_lock.lock_exclusive_drained(rt.lsm)
+            let _ = std.sync.Shared.with_mutex(rt.realtime) { mut r => r.unsubscribe(sub_id) }
+            rt.engine_lock.unlock_exclusive()
+        }
+    }
+    let out: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_u64_le(mut out, sub_id)
+    zdb_core.codec.wire_codec.encode_frame(.Pong, 0u16, req_id, out.view_of())
+}
+
+priv fn check_sync_partition_scope(
+    rt: zdb_server.http_ws.ServerRuntime,
+    pid: str,
+    gc_floor: u64,
+    cur_sv: u64,
+    ctx: zdb_core.security.jwt.AuthContext,
+    now_sec: i64,
+    mem: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+) -> bool needs { zdb_core.io.storage_io.StorageIo } {
+    if ctx.exp_sec is .Some(exp) {
+        if now_sec >= exp { return false }
+    }
+    let probe_res: Result<zdb_core.partition.change_journal.BoundedScanResult, zdb_core.partition.change_journal.JournalError> = try {
+        Result.Ok(zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_cursor(
+            rt.partition_engine.lsm,
+            pid,
+            gc_floor,
+            0u32,
+            .None,
+            zdb_core.partition.change_journal.ScanBudget {
+                max_events: 2048u64,
+                max_bytes: 4u64 * 1024u64 * 1024u64,
+                max_scanned_keys: 8192u64,
+            },
+        )?)
+    } catch {
+        e => Result.Err(e)
+    }
+    if move probe_res is .Ok(ps) {
+        for ev in ps.events.view_of() {
+            let san = std.sync.Shared.with_mutex(rt.partition_engine.rls_shared) { rls =>
+                zdb_core.security.revocation.sanitize_outbound_change_event(
+                    rls,
+                    .List,
+                    ev,
+                    ctx,
+                    ctx.security_version,
+                    cur_sv,
+                    mem,
+                    ctx.exp_sec,
+                    .Some(now_sec),
+                )
+            }
+            if san is .Some(_) {
+                return true
+            }
+        }
+    }
+    // 2. Scan a bounded window of live records in pid (up to 512 keys)
+    let range = zdb_core.codec.storage_codec.encode_record_prefix_range(pid, zdb_core.model.path.Path.root())
+    let it_res: Result<zdb_core.storage.mvcc.SnapshotIterator, zdb_core.storage.lsm.LsmError> = try {
+        .Ok(rt.partition_engine.lsm.iterator(range.start.view_of(), range.end.view_of(), .None)?)
+    } catch {
+        e => .Err(e)
+    }
+    if move it_res is .Ok(it) {
+        defer it.close()
+        let scanned: u64 = 0u64
+        while scanned < 512u64 {
+            let nxt = try { it.next()? } catch { _ => break }
+            let kv = match move nxt { .Some(k) => move k, .None => break }
+            scanned = scanned + 1u64
+            let kpos: u64 = 1u64
+            let rpid_res: Result<str, zdb_core.codec.storage_codec.StorageCodecError> = try {
+                let pb = zdb_core.codec.storage_codec.decode_bytes(kv.key.view_of(), mut kpos)?
+                try { std.bytes.to_str(pb)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 }
+            }
+            let rpid = match rpid_res { .Ok(s) => s, .Err(_) => continue }
+            let rp_res: Result<zdb_core.model.path.Path, zdb_core.codec.storage_codec.StorageCodecError> = try {
+                let rp = zdb_core.codec.storage_codec.decode_bytes(kv.key.view_of(), mut kpos)?
+                let ps = try { std.bytes.to_str(rp)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 }
+                try { zdb_core.model.path.Path.parse(ps)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding }
+            }
+            let p = match rp_res { .Ok(pv) => pv, .Err(_) => continue }
+            let rec_res: Result<zdb_core.model.record.RecordEnvelope, zdb_core.codec.storage_codec.StorageCodecError> = try {
+                .Ok(zdb_core.codec.storage_codec.decode_record_value_trusted(rpid, p.clone(), kv.value.view_of())?)
+            } catch {
+                e => .Err(e)
+            }
+            if move rec_res is .Ok(rec) {
+                if rec.deleted { continue }
+                let ok = std.sync.Shared.with_mutex(rt.partition_engine.rls_shared) { rls =>
+                    rls.can_list(rec.path, ctx, .Some(rec.payload.clone()), mem)
+                }
+                if ok { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn handle_sync_pull_req(
+    rt: zdb_server.http_ws.ServerRuntime,
+    req_id: u32,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    payload: [u8],
+) -> Vec<u8>
+    needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+{
+    if !rt.config.allow_anonymous_dev && auth_opt is .None {
+        return encode_error_frame(req_id, .PermissionDenied, "authentication required")
+    }
+    let pos: u64 = 0u64
+    let part_id = try {
+        zdb_core.codec.wire_codec.read_str(payload, mut pos)?
+    } catch {
+        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed SyncPullReq"),
+    }
+    if part_id.len() == 0u64 || part_id.len() > 256u64 {
+        return encode_error_frame(req_id, .InvalidArgument, "invalid partition_id length")
+    }
+    let after_rev = try {
+        zdb_core.codec.wire_codec.read_u64_le(payload, mut pos)?
+    } catch {
+        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed SyncPullReq"),
+    }
+    let expected_epoch: Option<u64> = .None
+    if pos < payload.len {
+        let has_ep = payload[pos] != 0u8
+        pos = pos + 1u64
+        if has_ep {
+            let ee = try { zdb_core.codec.wire_codec.read_u64_le(payload, mut pos)? } catch {
+                _ => return encode_error_frame(req_id, .InvalidArgument, "malformed SyncPullReq epoch"),
+            }
+            expected_epoch = .Some(ee)
+        }
+    }
+    let after_ordinal: Option<u32> = .None
+    if pos < payload.len {
+        let has_ord = payload[pos] != 0u8
+        pos = pos + 1u64
+        if has_ord {
+            let ao = try { zdb_core.codec.wire_codec.read_u32_le(payload, mut pos)? } catch {
+                _ => return encode_error_frame(req_id, .InvalidArgument, "malformed SyncPullReq ordinal"),
+            }
+            after_ordinal = .Some(ao)
+        }
+    }
+
+    if rt.raft is .Some(ref_r) {
+        let gid = ref_r.group_for_partition(part_id)
+        match ref_r.await_linearizable_read(gid, 2000u64) {
+            .Ready { .. } => {}
+            .NotLeader { .. } => return encode_error_frame(req_id, .NotLeader, "not leader"),
+            _ => return encode_error_frame(req_id, .InternalError, "leader read check failed"),
+        }
+    }
+
+    rt.engine_lock.lock_shared()
+    let epoch = rt.partition_engine.database_epoch()
+    if expected_epoch is .Some(ee) {
+        if ee != epoch {
+            rt.engine_lock.unlock_shared()
+            return encode_error_frame(req_id, .ForceResync, "database_epoch changed")
+        }
+    }
+
+    let cur_rev = try {
+        zdb_core.partition.partition_engine.PartitionEngine.current_revision(rt.partition_engine, part_id, .None)?
+    } catch {
+        _ => 0u64
+    }
+    let gc_floor = try {
+        zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.partition_engine.lsm, part_id, .None)?
+    } catch {
+        _ => 0u64
+    }
+    let cur_sv = rt.partition_engine.current_security_version()
+    let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match rt.partition_engine.membership {
+        .Some(ms) => .Some(ms.lookup()),
+        .None => .None,
+    }
+    let now_sec = zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64
+    let is_restricted_auth = match auth_opt {
+        .Some(a) => !zdb_server.http_ws.is_admin_claims(a),
+        .None => false,
+    }
+
+    let filtered: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+    let resp_rev: u64 = cur_rev
+    let has_more = false
+    let last_ordinal: u32 = std.u32.MAX
+    let cur_after_rev = after_rev
+    let cur_after_ord = after_ordinal
+    let batch_idx: u64 = 0u64
+    let total_raw_events: u64 = 0u64
+
+    while true {
+        let rem_events = if total_raw_events < 8192u64 { 8192u64 - total_raw_events } else { 1u64 }
+        let max_ev = std.num.min(2048u64, std.num.max(1u64, rem_events))
+        let (start_rev, start_ord): (u64, u32) = match cur_after_ord {
+            .Some(ord) => {
+                if ord < std.u32.MAX { (cur_after_rev, ord + 1u32) }
+                else if cur_after_rev < std.u64.MAX { (cur_after_rev + 1u64, 0u32) }
+                else { (std.u64.MAX, std.u32.MAX) }
+            }
+            .None => {
+                if cur_after_rev == std.u64.MAX { (0u64, 0u32) }
+                else { (cur_after_rev + 1u64, 0u32) }
+            }
+        }
+        let scan_res: Result<zdb_core.partition.change_journal.BoundedScanResult, zdb_core.partition.change_journal.JournalError> = try {
+            let ret_check_rev = if cur_after_rev == std.u64.MAX { 0u64 } else { cur_after_rev }
+            let _ = zdb_core.partition.change_journal.ChangeJournal.check_retention(
+                rt.partition_engine.lsm,
+                part_id,
+                ret_check_rev,
+                .None,
+            )?
+            .Ok(zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_cursor(
+                rt.partition_engine.lsm,
+                part_id,
+                start_rev,
+                start_ord,
+                .None,
+                zdb_core.partition.change_journal.ScanBudget {
+                    max_events: max_ev,
+                    max_bytes: 4u64 * 1024u64 * 1024u64,
+                    max_scanned_keys: 8192u64,
+                },
+            )?)
+        } catch {
+            je => .Err(je)
+        }
+        match move scan_res {
+            .Err(.JournalRetentionExpired) => {
+                if batch_idx == 0u64 && is_restricted_auth {
+                    if auth_opt is .Some(a) {
+                        if !check_sync_partition_scope(rt, part_id, gc_floor, cur_sv, a, now_sec, mem) {
+                            has_more = false
+                            resp_rev = if after_rev == std.u64.MAX { 0u64 } else { after_rev }
+                            gc_floor = 0u64
+                            last_ordinal = after_ordinal ?? std.u32.MAX
+                            break
+                        }
+                    }
+                }
+                rt.engine_lock.unlock_shared()
+                return encode_error_frame(req_id, .CursorExpired, "change journal retention expired")
+            }
+            .Err(_) => {
+                rt.engine_lock.unlock_shared()
+                return encode_error_frame(req_id, .InternalError, "scan error")
+            }
+            .Ok(sr) => {
+                let trunc = sr.reached_limit || sr.has_more
+                has_more = trunc
+                let ev_count = sr.events.len()
+                let tail_ev_rev = if ev_count > 0u64 { sr.events[ev_count - 1u64].revision } else { sr.next_revision }
+                let tail_ev_ord = if ev_count > 0u64 { sr.events[ev_count - 1u64].ordinal } else { std.u32.MAX }
+                resp_rev = if trunc { tail_ev_rev } else { cur_rev }
+                last_ordinal = if trunc { tail_ev_ord } else { std.u32.MAX }
+                total_raw_events = total_raw_events + ev_count
+                for ev in sr.events.view_of() {
+                    let include_ev: Option<zdb_core.model.mutation.ChangeEvent> = match auth_opt {
+                        .None => .Some(ev.clone()),
+                        .Some(auth) => {
+                            std.sync.Shared.with_mutex(rt.partition_engine.rls_shared) { rls =>
+                                zdb_core.security.revocation.sanitize_outbound_change_event(
+                                    rls,
+                                    .List,
+                                    ev,
+                                    auth,
+                                    auth.security_version,
+                                    cur_sv,
+                                    mem,
+                                    auth.exp_sec,
+                                    .Some(now_sec),
+                                )
+                            }
+                        }
+                    }
+                    if move include_ev is .Some(fev) {
+                        filtered.push(move fev)
+                    }
+                }
+                if auth_opt is .Some(_) && filtered.len() == 0u64 && trunc {
+                    let prev_ord = cur_after_ord ?? std.u32.MAX
+                    let made_progress = ev_count > 0u64 && (tail_ev_rev != cur_after_rev || tail_ev_ord != prev_ord)
+                    if !made_progress || batch_idx + 1u64 >= 4u64 || total_raw_events >= 8192u64 {
+                        break
+                    }
+                    cur_after_rev = tail_ev_rev
+                    cur_after_ord = if tail_ev_ord < std.u32.MAX { .Some(tail_ev_ord) } else { .None }
+                    batch_idx = batch_idx + 1u64
+                    continue
+                }
+                break
+            }
+        }
+    }
+
+    // Unconditionally redact history metadata when authenticated sync_pull yields zero authorized events.
+    if auth_opt is .Some(_) && filtered.len() == 0u64 {
+        has_more = false
+        resp_rev = if after_rev == std.u64.MAX { 0u64 } else { after_rev }
+        gc_floor = 0u64
+        last_ordinal = after_ordinal ?? std.u32.MAX
+    }
+    rt.engine_lock.unlock_shared()
+
+    let out: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_u64_le(mut out, epoch)
+    zdb_core.codec.wire_codec.write_u64_le(mut out, resp_rev)
+    zdb_core.codec.wire_codec.write_u64_le(mut out, gc_floor)
+    zdb_core.codec.wire_codec.write_u64_le(mut out, cur_sv)
+    zdb_core.codec.wire_codec.write_u32_le(mut out, filtered.len().to_u32())
+    for ev in filtered.view_of() {
+        zdb_core.codec.wire_payloads.encode_wire_change_event(mut out, ev)
+    }
+    write_u8(mut out, if has_more { 1u8 } else { 0u8 })
+    zdb_core.codec.wire_codec.write_u32_le(mut out, last_ordinal)
+    zdb_core.codec.wire_codec.encode_frame(.SyncPullResp, 0u16, req_id, out.view_of())
+}
+
+priv fn index_defs_match(a: zdb_core.model.schema.IndexDef, b: zdb_core.model.schema.IndexDef) -> bool {
+    if a.collection_pattern != b.collection_pattern || a.kind != b.kind || a.collection_group != b.collection_group {
+        return false
+    }
+    if a.fields.len() != b.fields.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.fields.len() {
+        if a.fields[i].name != b.fields[i].name || a.fields[i].direction != b.fields[i].direction {
+            return false
+        }
+        i = i + 1u64
+    }
+    if a.kind == .Vector {
+        if a.vector_dims != b.vector_dims || a.vector_metric != b.vector_metric {
+            return false
+        }
+    }
+    if a.kind == .Geo {
+        if a.geo_curve != b.geo_curve || a.geo_min_level != b.geo_min_level || a.geo_max_level != b.geo_max_level {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_matching_index_in_mgr(
+    im: zdb_core.partition.index_manager.IndexManager,
+    probe: zdb_core.model.schema.IndexDef,
+) -> Option<zdb_core.model.schema.IndexDef> {
+    let list = im.list_indexes()
+    for d in move list {
+        if index_defs_match(d, probe) {
+            return .Some(move d)
+        }
+    }
+    .None
+}
+
+priv fn clone_index_fields(fields: [zdb_core.model.schema.IndexField]) -> Vec<zdb_core.model.schema.IndexField> {
+    let out: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(fields.len)
+    for f in fields {
+        out.push(zdb_core.model.schema.IndexField { name: f.name.clone(), direction: f.direction })
+    }
+    out
+}
+
+priv fn clone_index_def(d: zdb_core.model.schema.IndexDef, override_state: Option<zdb_core.model.schema.IndexState>) -> zdb_core.model.schema.IndexDef {
+    zdb_core.model.schema.IndexDef {
+        id: d.id,
+        name: d.name.clone(),
+        collection_pattern: d.collection_pattern.clone(),
+        kind: d.kind,
+        fields: clone_index_fields(d.fields.view_of()),
+        state: override_state ?? d.state,
+        max_array_index_elements: d.max_array_index_elements,
+        vector_dims: d.vector_dims,
+        vector_metric: d.vector_metric,
+        vector_m: d.vector_m,
+        vector_ef_construction: d.vector_ef_construction,
+        geo_curve: d.geo_curve,
+        geo_min_level: d.geo_min_level,
+        geo_max_level: d.geo_max_level,
+        collection_group: d.collection_group,
+    }
+}
+
+priv fn handle_admin_index_req(
+    rt: zdb_server.http_ws.ServerRuntime,
+    req_id: u32,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    has_valid_admin_token: bool,
+    payload: [u8],
+) -> Vec<u8>
+    needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+{
+    if !zdb_server.http_ws.is_admin_auth(auth_opt, has_valid_admin_token, rt.config, rt.opts) {
+        return encode_error_frame(req_id, .PermissionDenied, "admin privileges required")
+    }
+    let pos: u64 = 0u64
+    if pos >= payload.len {
+        return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq")
+    }
+    let action = payload[pos]
+    pos = pos + 1u64
+
+    let id = try {
+        zdb_core.codec.wire_codec.read_u32_le(payload, mut pos)?
+    } catch {
+        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq"),
+    }
+    let name = try {
+        zdb_core.codec.wire_codec.read_str(payload, mut pos)?
+    } catch {
+        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq"),
+    }
+    let pat = try {
+        zdb_core.codec.wire_codec.read_str(payload, mut pos)?
+    } catch {
+        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq"),
+    }
+    if pos + 2u64 > payload.len {
+        return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq")
+    }
+    let kind = match zdb_core.model.schema.IndexKind.from_u8(payload[pos]) {
+        .Some(k) => k,
+        .None => return encode_error_frame(req_id, .InvalidArgument, "invalid IndexKind"),
+    }
+    pos = pos + 1u64
+    let state = match zdb_core.model.schema.IndexState.from_u8(payload[pos]) {
+        .Some(s) => s,
+        .None => return encode_error_frame(req_id, .InvalidArgument, "invalid IndexState"),
+    }
+    pos = pos + 1u64
+    let max_arr = try {
+        zdb_core.codec.wire_codec.read_u32_le(payload, mut pos)?
+    } catch {
+        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq"),
+    }
+    let fcount = try {
+        zdb_core.codec.wire_codec.read_u32_le(payload, mut pos)?
+    } catch {
+        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq"),
+    }
+    if fcount > max_admin_index_fields {
+        return encode_error_frame(req_id, .InvalidArgument, "invalid AdminIndexReq field count")
+    }
+
+    let fields: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(fcount.to_u64())
+    let fi: u32 = 0u32
+    while fi < fcount {
+        let fname = try {
+            zdb_core.codec.wire_codec.read_str(payload, mut pos)?
+        } catch {
+            _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq field"),
+        }
+        if pos >= payload.len {
+            return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq dir")
+        }
+        let dir = match zdb_core.model.schema.SortDirection.from_u8(payload[pos]) {
+            .Some(d) => d,
+            .None => return encode_error_frame(req_id, .InvalidArgument, "invalid SortDirection"),
+        }
+        pos = pos + 1u64
+        fields.push(zdb_core.model.schema.IndexField { name: fname, direction: dir })
+        fi = fi + 1u32
+    }
+
+    let vector_dims: u32 = 0u32
+    let vector_metric: zdb_core.model.schema.VectorMetric = .Cosine
+    let vector_m: u16 = zdb_core.model.schema.default_vector_m
+    let vector_ef_c: u16 = zdb_core.model.schema.default_vector_ef_construction
+    let geo_curve: zdb_core.model.schema.GeoCurve = .Hilbert64
+    let geo_min_level: u8 = zdb_core.model.schema.default_geo_min_level
+    let geo_max_level: u8 = zdb_core.model.schema.default_geo_max_level
+    let collection_group: bool = false
+
+    if kind == .Vector && pos < payload.len {
+        vector_dims = try {
+            zdb_core.codec.wire_codec.read_u32_le(payload, mut pos)?
+        } catch {
+            _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq vector_dims"),
+        }
+        if pos >= payload.len {
+            return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq vector_metric")
+        }
+        vector_metric = match zdb_core.model.schema.VectorMetric.from_u8(payload[pos]) {
+            .Some(vm) => vm,
+            .None => return encode_error_frame(req_id, .InvalidArgument, "invalid VectorMetric"),
+        }
+        pos = pos + 1u64
+        if pos + 4u64 <= payload.len {
+            vector_m = try {
+                zdb_core.codec.wire_codec.read_u16_le(payload, mut pos)?
+            } catch {
+                _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq vector_m"),
+            }
+            vector_ef_c = try {
+                zdb_core.codec.wire_codec.read_u16_le(payload, mut pos)?
+            } catch {
+                _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq vector_ef_construction"),
+            }
+        }
+    }
+    if pos < payload.len {
+        let v3_flags = payload[pos]
+        pos = pos + 1u64
+        if (v3_flags & 0xF9u8) != 0u8 {
+            return encode_error_frame(req_id, .InvalidArgument, "invalid AdminIndexReq v3_flags")
+        }
+        collection_group = (v3_flags & 0x04u8) != 0u8
+        if (v3_flags & 0x02u8) != 0u8 {
+            if pos + 3u64 > payload.len {
+                return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq geo metadata")
+            }
+            geo_curve = match zdb_core.model.schema.GeoCurve.from_u8(payload[pos]) {
+                .Some(gc) => gc,
+                .None => return encode_error_frame(req_id, .InvalidArgument, "invalid GeoCurve"),
+            }
+            geo_min_level = payload[pos + 1u64]
+            geo_max_level = payload[pos + 2u64]
+            pos = pos + 3u64
+        }
+        if pos != payload.len {
+            return encode_error_frame(req_id, .InvalidArgument, "trailing bytes in AdminIndexReq")
+        }
+    }
+
+    if action == 0u8 {
+        if pat.len() == 0u64 || (id != 0u32 && name.len() == 0u64) {
+            return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef")
+        }
+        for f in fields.view_of() {
+            if f.name.len() == 0u64 {
+                return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef")
+            }
+        }
+        if collection_group {
+            if kind == .Vector || kind == .Fulltext {
+                return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef")
+            }
+            if zdb_core.model.path.BoundaryRegistry.extract_collection_group_id(pat) is .None {
+                return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef")
+            }
+        } else if pat.starts_with("**/") {
+            return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef")
+        }
+        if kind != .Fulltext && !(kind == .Scalar && collection_group) && fields.len() == 0u64 {
+            return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef")
+        }
+        if kind == .ArrayContains && fields.len() != 1u64 {
+            return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef")
+        }
+        if kind == .Vector && (fields.len() != 1u64 || vector_dims == 0u32 || vector_dims.to_u64() > zdb_core.model.schema.max_vector_dimensions) {
+            return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef")
+        }
+        if kind == .Geo {
+            if fields.len() == 0u64 || fields.len() > 9u64 || fields[fields.len() - 1u64].direction != .Asc ||
+               geo_min_level < 1u8 || geo_max_level > 30u8 || geo_min_level > geo_max_level {
+                return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef")
+            }
+        }
+    } else if action == 1u8 || action == 2u8 {
+        if id == 0u32 {
+            return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef")
+        }
+    } else if action != 3u8 {
+        return encode_error_frame(req_id, .InvalidArgument, "unknown AdminIndex action")
+    }
+
+    let eff_max_arr: u64 = if max_arr > 0u32 { max_arr.to_u64() } else { zdb_core.model.schema.default_max_array_index_elements }
+    let resolved_id: u32 = id
+    let already_exists_idempotent = false
+    let eff_name = name.clone()
+
+    if action == 0u8 && id == 0u32 && rt.raft is .None {
+        rt.engine_lock.lock_shared()
+        let probe_def = zdb_core.model.schema.IndexDef {
+            id: 0u32,
+            name: name.clone(),
+            collection_pattern: pat.clone(),
+            kind: kind,
+            fields: clone_index_fields(fields.view_of()),
+            state: state,
+            max_array_index_elements: eff_max_arr,
+            vector_dims: vector_dims,
+            vector_metric: vector_metric,
+            vector_m: vector_m,
+            vector_ef_construction: vector_ef_c,
+            geo_curve: geo_curve,
+            geo_min_level: geo_min_level,
+            geo_max_level: geo_max_level,
+            collection_group: collection_group,
+        }
+        if find_matching_index_in_mgr(rt.partition_engine.index_mgr, probe_def) is .Some(existing) {
+            resolved_id = existing.id
+            already_exists_idempotent = true
+        } else {
+            resolved_id = rt.partition_engine.index_mgr.next_auto_index_id()
+            if eff_name.len() == 0u64 {
+                eff_name = "idx_${resolved_id}"
+            }
+        }
+        rt.engine_lock.unlock_shared()
+    } else if action == 0u8 && eff_name.len() == 0u64 && id != 0u32 {
+        eff_name = "idx_${id}"
+    }
+
+    if rt.raft is .Some(ref_r) {
+        if (action == 0u8 && !already_exists_idempotent) || action == 1u8 || action == 2u8 {
+            let cmd = if action == 0u8 {
+                zdb_core.consensus.raft.RaftCommand.AddIndex(zdb_core.model.schema.IndexDef {
+                    id: id,
+                    name: eff_name.clone(),
+                    collection_pattern: pat.clone(),
+                    kind: kind,
+                    fields: clone_index_fields(fields.view_of()),
+                    state: state,
+                    max_array_index_elements: eff_max_arr,
+                    vector_dims: vector_dims,
+                    vector_metric: vector_metric,
+                    vector_m: vector_m,
+                    vector_ef_construction: vector_ef_c,
+                    geo_curve: geo_curve,
+                    geo_min_level: geo_min_level,
+                    geo_max_level: geo_max_level,
+                    collection_group: collection_group,
+                })
+            } else if action == 1u8 {
+                zdb_core.consensus.raft.RaftCommand.SetIndexState(zdb_core.consensus.raft.SetIndexStateCmd {
+                    partition_id: "__catalog__",
+                    index_id: resolved_id,
+                    state: state,
+                })
+            } else {
+                zdb_core.consensus.raft.RaftCommand.DropIndex(zdb_core.consensus.raft.DropIndexCmd {
+                    index_id: resolved_id,
+                })
+            }
+            let rres: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_server.raft_net.RaftNetError> = try {
+                .Ok(ref_r.propose_command(0u32, move cmd, 5000u64)?)
+            } catch {
+                e => .Err(e)
+            }
+            match rres {
+                .Ok(_) => {}
+                .Err(.NotLeader(h)) => return encode_not_leader_frame(req_id, h),
+                .Err(.RaftFailed(.InvalidIndexDef)) => return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef"),
+                .Err(.RaftFailed(.InvalidArgument)) => return encode_error_frame(req_id, .InvalidArgument, "InvalidArgument"),
+                .Err(.RaftFailed(.IndexNotFound)) => return encode_error_frame(req_id, .NotFound, "IndexNotFound"),
+                .Err(_) => return encode_error_frame(req_id, .InternalError, "raft proposal failed"),
+            }
+            if action == 0u8 && state == .Building {
+                let should_wake_raft_builder = false
+                rt.engine_lock.lock_exclusive_drained(rt.lsm)
+                let probe_def = zdb_core.model.schema.IndexDef {
+                    id: id,
+                    name: name.clone(),
+                    collection_pattern: pat.clone(),
+                    kind: kind,
+                    fields: clone_index_fields(fields.view_of()),
+                    state: state,
+                    max_array_index_elements: eff_max_arr,
+                    vector_dims: vector_dims,
+                    vector_metric: vector_metric,
+                    vector_m: vector_m,
+                    vector_ef_construction: vector_ef_c,
+                    geo_curve: geo_curve,
+                    geo_min_level: geo_min_level,
+                    geo_max_level: geo_max_level,
+                    collection_group: collection_group,
+                }
+                let applied_opt: Option<zdb_core.model.schema.IndexDef> = if id != 0u32 {
+                    rt.partition_engine.index_mgr.get_index(id)
+                } else {
+                    find_matching_index_in_mgr(rt.partition_engine.index_mgr, probe_def)
+                }
+                if applied_opt is .Some(def_to_build) {
+                    if def_to_build.state == .Building {
+                        let parts = try {
+                            zdb_core.partition.partition_engine.PartitionEngine.discover_partitions(rt.partition_engine, .None)?
+                        } catch {
+                            _ => Vec.new()
+                        }
+                        let enqueued = false
+                        for p in parts.view_of() {
+                            if p == zdb_core.partition.security_catalog.catalog_partition_id { continue }
+                            let _ = try {
+                                rt.online_index_builder.start_build(p, clone_index_def(def_to_build, .None))?
+                                enqueued = true
+                            }
+                        }
+                        if !enqueued {
+                            let _ = try {
+                                rt.online_index_builder.start_build("default", clone_index_def(def_to_build, .None))?
+                            }
+                        }
+                        should_wake_raft_builder = true
+                    }
+                }
+                rt.engine_lock.unlock_exclusive()
+                if should_wake_raft_builder {
+                    rt.index_wake.notify()
+                    std.sync.Shared.with_mutex(rt.worker_rt) { wr =>
+                        zdb_server.background_workers.wake_index_builder(wr)
+                    }
+                }
+            }
+        }
+    } else if !already_exists_idempotent {
+        let should_wake_builder = false
+        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        if action == 0u8 {
+            let final_id = resolved_id
+            if id == 0u32 && rt.partition_engine.index_mgr.get_index(final_id) is .Some(_) {
+                final_id = rt.partition_engine.index_mgr.next_auto_index_id()
+                if name.len() == 0u64 {
+                    eff_name = "idx_${final_id}"
+                }
+            }
+            let new_def = zdb_core.model.schema.IndexDef {
+                id: final_id,
+                name: eff_name.clone(),
+                collection_pattern: pat.clone(),
+                kind: kind,
+                fields: clone_index_fields(fields.view_of()),
+                state: state,
+                max_array_index_elements: eff_max_arr,
+                vector_dims: vector_dims,
+                vector_metric: vector_metric,
+                vector_m: vector_m,
+                vector_ef_construction: vector_ef_c,
+                geo_curve: geo_curve,
+                geo_min_level: geo_min_level,
+                geo_max_level: geo_max_level,
+                collection_group: collection_group,
+            }
+            let add_ok = try {
+                rt.partition_engine.index_mgr.add_index(clone_index_def(new_def, .None))?
+                true
+            } catch {
+                _ => false
+            }
+            if !add_ok {
+                rt.engine_lock.unlock_exclusive()
+                return encode_error_frame(req_id, .InvalidArgument, "add index failed")
+            }
+            if state == .Ready {
+                let parts = try {
+                    zdb_core.partition.partition_engine.PartitionEngine.discover_partitions(rt.partition_engine, .None)?
+                } catch {
+                    _ => Vec.new()
+                }
+                for p in parts.view_of() {
+                    if p == zdb_core.partition.security_catalog.catalog_partition_id { continue }
+                    let bf_ok = try {
+                        let _ = rt.partition_engine.backfill_index(p, final_id)?
+                        true
+                    } catch {
+                        _ => false
+                    }
+                    if !bf_ok {
+                        let _ = rt.partition_engine.index_mgr.remove_index(final_id)
+                        rt.engine_lock.unlock_exclusive()
+                        return encode_error_frame(req_id, .InternalError, "backfill index failed")
+                    }
+                }
+            }
+            let persist_ok = try {
+                zdb_core.partition.index_manager.IndexManager.persist_index_def(
+                    rt.lsm,
+                    zdb_core.partition.security_catalog.catalog_partition_id,
+                    clone_index_def(new_def, .None),
+                )?
+                true
+            } catch {
+                _ => false
+            }
+            if !persist_ok {
+                let _ = rt.partition_engine.index_mgr.remove_index(final_id)
+                rt.engine_lock.unlock_exclusive()
+                return encode_error_frame(req_id, .InternalError, "persist index failed")
+            }
+            if state == .Building {
+                let parts = try {
+                    zdb_core.partition.partition_engine.PartitionEngine.discover_partitions(rt.partition_engine, .None)?
+                } catch {
+                    _ => Vec.new()
+                }
+                let enqueued = false
+                for p in parts.view_of() {
+                    if p == zdb_core.partition.security_catalog.catalog_partition_id { continue }
+                    let _ = try {
+                        rt.online_index_builder.start_build(p, clone_index_def(new_def, .None))?
+                        enqueued = true
+                    }
+                }
+                if !enqueued {
+                    let _ = try {
+                        rt.online_index_builder.start_build("default", clone_index_def(new_def, .None))?
+                    }
+                }
+                should_wake_builder = true
+            }
+        } else if action == 1u8 {
+            let prev = match rt.partition_engine.index_mgr.get_index(resolved_id) {
+                .Some(d) => move d,
+                .None => {
+                    rt.engine_lock.unlock_exclusive()
+                    return encode_error_frame(req_id, .NotFound, "IndexNotFound")
+                }
+            }
+            let prev_state = prev.state
+            if !rt.partition_engine.index_mgr.set_index_state(resolved_id, state) {
+                rt.engine_lock.unlock_exclusive()
+                return encode_error_frame(req_id, .NotFound, "IndexNotFound")
+            }
+            if state == .Ready && prev_state != .Ready {
+                let parts = try {
+                    zdb_core.partition.partition_engine.PartitionEngine.discover_partitions(rt.partition_engine, .None)?
+                } catch {
+                    _ => Vec.new()
+                }
+                for p in parts.view_of() {
+                    if p == zdb_core.partition.security_catalog.catalog_partition_id { continue }
+                    let _ = try {
+                        let _ = rt.partition_engine.backfill_index(p, resolved_id)?
+                    }
+                }
+            }
+            if rt.partition_engine.index_mgr.get_index(resolved_id) is .Some(updated) {
+                let persist_ok = try {
+                    zdb_core.partition.index_manager.IndexManager.persist_index_def(
+                        rt.lsm,
+                        zdb_core.partition.security_catalog.catalog_partition_id,
+                        updated,
+                    )?
+                    true
+                } catch {
+                    _ => false
+                }
+                if !persist_ok {
+                    let _ = rt.partition_engine.index_mgr.set_index_state(resolved_id, prev_state)
+                    rt.engine_lock.unlock_exclusive()
+                    return encode_error_frame(req_id, .InternalError, "persist index state failed")
+                }
+            }
+        } else if action == 2u8 {
+            if rt.partition_engine.index_mgr.get_index(resolved_id) is .Some(existing) {
+                let prev_state = existing.state
+                let dropping_def = clone_index_def(existing, .Some(.Dropping))
+                let _ = rt.partition_engine.index_mgr.set_index_state(resolved_id, .Dropping)
+                let persist_ok = try {
+                    zdb_core.partition.index_manager.IndexManager.persist_index_def(
+                        rt.lsm,
+                        zdb_core.partition.security_catalog.catalog_partition_id,
+                        dropping_def,
+                    )?
+                    true
+                } catch {
+                    _ => false
+                }
+                if !persist_ok {
+                    let _ = rt.partition_engine.index_mgr.set_index_state(resolved_id, prev_state)
+                    rt.engine_lock.unlock_exclusive()
+                    return encode_error_frame(req_id, .InternalError, "persist index drop failed")
+                }
+            }
+        }
+        rt.engine_lock.unlock_exclusive()
+        if should_wake_builder {
+            rt.index_wake.notify()
+            std.sync.Shared.with_mutex(rt.worker_rt) { wr =>
+                zdb_server.background_workers.wake_index_builder(wr)
+            }
+        }
+    }
+
+    rt.engine_lock.lock_shared()
+    let defs = rt.partition_engine.index_mgr.list_indexes()
+    rt.engine_lock.unlock_shared()
+
+    let out: Vec<u8> = Vec.new()
+    write_u8(mut out, 1u8)
+    zdb_core.codec.wire_codec.write_u32_le(mut out, defs.len().to_u32())
+    for d in defs.view_of() {
+        zdb_core.codec.wire_codec.write_u32_le(mut out, d.id)
+        zdb_core.codec.wire_codec.write_bytes(mut out, d.name)
+        zdb_core.codec.wire_codec.write_bytes(mut out, d.collection_pattern)
+        write_u8(mut out, d.kind.to_u8())
+        write_u8(mut out, d.state.to_u8())
+        zdb_core.codec.wire_codec.write_u32_le(mut out, d.fields.len().to_u32())
+        for f in d.fields.view_of() {
+            zdb_core.codec.wire_codec.write_bytes(mut out, f.name)
+            write_u8(mut out, f.direction.to_u8())
+        }
+    }
+    // Trailing v3 metadata extension block
+    write_u8(mut out, 0x01u8)
+    for d in defs.view_of() {
+        let meta_flags: u8 = 0u8
+        if d.kind == .Vector { meta_flags = meta_flags | 0x01u8 }
+        if d.kind == .Geo { meta_flags = meta_flags | 0x02u8 }
+        if d.collection_group { meta_flags = meta_flags | 0x04u8 }
+        write_u8(mut out, meta_flags)
+        if (meta_flags & 0x01u8) != 0u8 {
+            zdb_core.codec.wire_codec.write_u32_le(mut out, d.vector_dims)
+            write_u8(mut out, d.vector_metric.to_u8())
+            zdb_core.codec.wire_codec.write_u16_le(mut out, d.vector_m)
+            zdb_core.codec.wire_codec.write_u16_le(mut out, d.vector_ef_construction)
+        }
+        if (meta_flags & 0x02u8) != 0u8 {
+            write_u8(mut out, d.geo_curve.to_u8())
+            write_u8(mut out, d.geo_min_level)
+            write_u8(mut out, d.geo_max_level)
+        }
+    }
+    zdb_core.codec.wire_codec.encode_frame(.AdminIndexResp, 0u16, req_id, out.view_of())
+}
+
+pub fn handle_wire_frame(
+    rt: zdb_server.http_ws.ServerRuntime,
+    conn_id_opt: Option<u64>,
+    move ws_conn_opt: Option<zdb_server.http_ws.WsConnHandle>,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    has_valid_admin_token: bool,
+    raw_frame: [u8],
+) -> WireDispatchResult
+    needs {
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        tls.Tls,
+        zdb_core.io.storage_io.StorageIo,
+        zdb_core.io.clock.Clock,
+    }
+{
+    defer {
+        if move ws_conn_opt is .Some(c) { c.close() }
+    }
+    let hdr = try {
+        zdb_core.codec.wire_codec.FrameHeader.decode(raw_frame)?
+    } catch {
+        _ => return WireDispatchResult { response_frame: encode_error_frame(0u32, .InvalidArgument, "invalid frame header") }
+    }
+    if raw_frame.len < zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64() {
+        return WireDispatchResult { response_frame: encode_error_frame(hdr.request_id, .InvalidArgument, "truncated frame payload") }
+    }
+    let payload = raw_frame[zdb_core.codec.wire_codec.header_size..(zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64())]
+    let is_adm = zdb_server.http_ws.is_admin_auth(auth_opt, has_valid_admin_token, rt.config, rt.opts)
+
+    match hdr.msg_type {
+        .Ping => {
+            if conn_id_opt is .Some(_) && auth_opt is .None && !rt.config.allow_anonymous_dev {
+                return WireDispatchResult {
+                    response_frame: encode_error_frame(hdr.request_id, .PermissionDenied, "authentication required"),
+                }
+            }
+            if payload.len > 1024u64 {
+                return WireDispatchResult {
+                    response_frame: encode_error_frame(hdr.request_id, .InvalidArgument, "ping payload exceeds 1024 bytes"),
+                }
+            }
+            WireDispatchResult {
+                response_frame: zdb_core.codec.wire_codec.encode_frame(.Pong, 0u16, hdr.request_id, payload),
+            }
+        }
+        .AuthReq => handle_auth_req(rt, conn_id_opt, ws_conn_opt, hdr.request_id, payload),
+        .QueryReq => WireDispatchResult {
+            response_frame: handle_query_req(rt, hdr.request_id, auth_opt, is_adm, payload),
+        },
+        .ExplainReq => WireDispatchResult {
+            response_frame: handle_explain_req(rt, hdr.request_id, auth_opt, is_adm, payload),
+        },
+        .MutateReq | .TxReq => WireDispatchResult {
+            response_frame: handle_mutate_req(rt, hdr.request_id, hdr.msg_type, auth_opt, payload),
+        },
+        .SubscribeReq => WireDispatchResult {
+            response_frame: handle_subscribe_req(rt, conn_id_opt, ws_conn_opt, hdr.request_id, auth_opt, payload),
+        },
+        .UnsubscribeReq => WireDispatchResult {
+            response_frame: handle_unsubscribe_req(rt, ws_conn_opt, hdr.request_id, auth_opt, payload),
+        },
+        .SyncPullReq => WireDispatchResult {
+            response_frame: handle_sync_pull_req(rt, hdr.request_id, auth_opt, payload),
+        },
+        .AdminIndexReq => WireDispatchResult {
+            response_frame: handle_admin_index_req(rt, hdr.request_id, auth_opt, has_valid_admin_token, payload),
+        },
+        _ => WireDispatchResult {
+            response_frame: encode_error_frame(hdr.request_id, .InvalidArgument, "unsupported message type"),
+        },
+    }
+}

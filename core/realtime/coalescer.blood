@@ -1,0 +1,481 @@
+namespace zdb_core.realtime.coalescer
+
+priv struct CoalescedEntry {
+    first_seen_ns: i64,
+    event: zdb_core.model.mutation.ChangeEvent,
+}
+
+priv struct SubBuffer {
+    last_revision: u64 = 0,
+    last_ordinal: u32 = 0u32,
+    has_last_event: bool = false,
+    by_path: Map<str, CoalescedEntry>,
+    passthrough: Vec<zdb_core.model.mutation.ChangeEvent>,
+}
+
+priv fn SubBuffer.new(start_revision: u64) -> SubBuffer {
+    SubBuffer {
+        last_revision: start_revision,
+        last_ordinal: std.u32.MAX,
+        has_last_event: start_revision > 0,
+        by_path: Map.new(),
+        passthrough: Vec.new(),
+    }
+}
+
+priv fn SubBuffer.should_accept(sub: SubBuffer, revision: u64, ordinal: u32) -> bool {
+    if !sub.has_last_event {
+        return true
+    }
+    if revision > sub.last_revision {
+        return true
+    }
+    if revision < sub.last_revision {
+        return false
+    }
+    ordinal > sub.last_ordinal
+}
+
+priv fn SubBuffer.mark_seen(mut sub: SubBuffer, revision: u64, ordinal: u32) {
+    if !sub.has_last_event ||
+        revision > sub.last_revision ||
+        (revision == sub.last_revision && ordinal > sub.last_ordinal)
+    {
+        sub.last_revision = revision
+        sub.last_ordinal = ordinal
+        sub.has_last_event = true
+    }
+}
+
+/// Burst coalescer per `(subscription_id, record_path)` within a configurable `Clock` window,
+/// paired with strict `(revision, ordinal)` deduplication.
+pub struct Coalescer {
+    window_ns: u64,
+    priv subs: Map<u64, SubBuffer>,
+    priv buffered_subs: Set<u64>,
+    total_buffered: u64 = 0,
+}
+
+pub fn Coalescer.new(window_ns: u64) -> Coalescer {
+    Coalescer {
+        window_ns: window_ns,
+        subs: Map.new(),
+        buffered_subs: Set.new(),
+        total_buffered: 0,
+    }
+}
+
+pub fn Coalescer.register_sub(mut c: Coalescer, sub_id: u64, start_revision: u64) {
+    if c.subs.index_of_opt(sub_id) is .Some(i) {
+        c.subs.with_value_mut(i) { mut existing =>
+            if start_revision > existing.last_revision {
+                existing.last_revision = start_revision
+                existing.last_ordinal = std.u32.MAX
+                existing.has_last_event = true
+            }
+        }
+        return
+    }
+    c.subs.insert(sub_id, SubBuffer.new(start_revision))
+}
+
+pub fn Coalescer.unregister_sub(mut c: Coalescer, sub_id: u64) {
+    let _ = c.buffered_subs.remove(sub_id)
+    if c.subs.remove(sub_id) is .Some(buf) {
+        let count = buf.passthrough.len() + buf.by_path.len()
+        c.total_buffered = std.u64.saturating_sub(c.total_buffered, count)
+    }
+}
+
+/// Fast-path deduplication watermark update when `window_ns == 0` and bypassing buffer.
+/// Returns `false` if `(revision, ordinal)` was already seen.
+pub fn Coalescer.mark_seen_direct(
+    mut c: Coalescer,
+    sub_id: u64,
+    revision: u64,
+    ordinal: u32,
+) -> bool {
+    if c.subs.index_of_opt(sub_id) is .None {
+        c.register_sub(sub_id, 0)
+    }
+    let accepted = false
+    if c.subs.index_of_opt(sub_id) is .Some(i) {
+        c.subs.with_value_mut(i) { mut sub =>
+            if sub.should_accept(revision, ordinal) {
+                sub.mark_seen(revision, ordinal)
+                accepted = true
+            }
+        }
+    }
+    accepted
+}
+
+/// Pushes `ev` into `sub_id`'s coalescer buffer.
+/// Returns `false` if `(ev.revision, ev.ordinal)` was already seen (deduplicated).
+pub fn Coalescer.push_event(
+    mut c: Coalescer,
+    sub_id: u64,
+    ev: zdb_core.model.mutation.ChangeEvent,
+) -> bool needs { zdb_core.io.clock.Clock } {
+    if c.subs.index_of_opt(sub_id) is .None {
+        c.register_sub(sub_id, 0)
+    }
+    let idx = match c.subs.index_of_opt(sub_id) {
+        .Some(i) => i,
+        .None => return false,
+    }
+
+    let accepted = false
+    let pushed_new = false
+    let win_ns = c.window_ns
+    let now_ns: i64 = if win_ns > 0 { zdb_core.io.clock.Clock.now_ns() } else { 0 }
+
+    c.subs.with_value_mut(idx) { mut sub =>
+        if sub.should_accept(ev.revision, ev.ordinal) {
+            accepted = true
+            sub.mark_seen(ev.revision, ev.ordinal)
+
+            if win_ns == 0 {
+                sub.passthrough.push(ev.clone())
+                pushed_new = true
+            } else if sub.by_path.index_of_str_opt(ev.record_path.bytes) is .Some(pi) {
+                sub.by_path.with_value_mut(pi) { mut entry =>
+                    let merged = merge_events(entry.event, ev)
+                    entry.event = move merged
+                }
+            } else {
+                sub.by_path.insert(
+                    ev.record_path.bytes.clone(),
+                    CoalescedEntry {
+                        first_seen_ns: now_ns,
+                        event: ev.clone(),
+                    },
+                )
+                pushed_new = true
+            }
+        }
+    }
+
+    if !accepted {
+        return false
+    }
+    if pushed_new {
+        c.buffered_subs.insert(sub_id)
+        c.total_buffered = c.total_buffered + 1
+    }
+    true
+}
+
+/// Flushes all events whose burst window has elapsed (or all events if `window_ns == 0`),
+/// sorted by `(revision, ordinal)`.
+pub fn Coalescer.flush_ready(
+    mut c: Coalescer,
+    sub_id: u64,
+) -> Vec<zdb_core.model.mutation.ChangeEvent> needs { zdb_core.io.clock.Clock } {
+    c.flush_internal(sub_id, false)
+}
+
+/// Flushes all buffered events for `sub_id` regardless of window elapsed,
+/// sorted by `(revision, ordinal)`.
+pub fn Coalescer.flush_all(
+    mut c: Coalescer,
+    sub_id: u64,
+) -> Vec<zdb_core.model.mutation.ChangeEvent> needs { zdb_core.io.clock.Clock } {
+    c.flush_internal(sub_id, true)
+}
+
+/// Removes any buffered events for `sub_id` that fail `keep` (e.g. on live ACL revocation).
+pub fn Coalescer.filter_pending(
+    mut c: Coalescer,
+    sub_id: u64,
+    keep: |zdb_core.model.mutation.ChangeEvent| -> bool,
+) {
+    let idx = match c.subs.index_of_opt(sub_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let is_now_empty = false
+    let dropped_count: u64 = 0
+    c.subs.with_value_mut(idx) { mut sub =>
+        let before_pt = sub.passthrough.len()
+        sub.passthrough.retain { ev => keep(ev) }
+        dropped_count = dropped_count + (before_pt - sub.passthrough.len())
+
+        let remove_keys: Vec<str> = Vec.new()
+        sub.by_path.for_each { k, entry =>
+            if !keep(entry.event) {
+                remove_keys.push(k.clone())
+            }
+        }
+        for k in remove_keys {
+            if sub.by_path.remove(k) is .Some(_) {
+                dropped_count = dropped_count + 1
+            }
+        }
+        is_now_empty = sub.passthrough.is_empty() && sub.by_path.is_empty()
+    }
+    c.total_buffered = std.u64.saturating_sub(c.total_buffered, dropped_count)
+    if is_now_empty {
+        let _ = c.buffered_subs.remove(sub_id)
+    }
+}
+
+/// Purges any buffered events matching `target_path` for `sub_id`.
+/// Returns `(found, was_insert)` indicating whether a buffered event was removed and
+/// whether its coalesced op was `.Insert`.
+pub fn Coalescer.purge_path(
+    mut c: Coalescer,
+    sub_id: u64,
+    target_path: zdb_core.model.path.Path,
+) -> (bool, bool) {
+    let idx = match c.subs.index_of_opt(sub_id) {
+        .Some(i) => i,
+        .None => return (false, false),
+    }
+    let found = false
+    let was_insert = false
+    let dropped_count: u64 = 0
+    let is_now_empty = false
+
+    c.subs.with_value_mut(idx) { mut sub =>
+        let before_pt = sub.passthrough.len()
+        sub.passthrough.retain { ev =>
+            if ev.record_path.eql(target_path) {
+                found = true
+                was_insert = (ev.op == .Insert)
+                false
+            } else {
+                true
+            }
+        }
+        dropped_count = dropped_count + (before_pt - sub.passthrough.len())
+
+        if sub.by_path.remove(target_path.bytes) is .Some(removed) {
+            found = true
+            was_insert = (removed.event.op == .Insert)
+            dropped_count = dropped_count + 1
+        }
+        is_now_empty = sub.passthrough.is_empty() && sub.by_path.is_empty()
+    }
+
+    c.total_buffered = std.u64.saturating_sub(c.total_buffered, dropped_count)
+    if is_now_empty {
+        let _ = c.buffered_subs.remove(sub_id)
+    }
+    (found, was_insert)
+}
+
+pub fn Coalescer.buffered_count(c: Coalescer, sub_id: u64) -> u64 {
+    match c.subs.get_view(sub_id) {
+        .Some(sub) => sub.passthrough.len() + sub.by_path.len(),
+        .None => 0,
+    }
+}
+
+/// Returns subscription IDs that currently have buffered events (O(buffered subs)).
+pub fn Coalescer.buffered_sub_ids(c: Coalescer) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(c.buffered_subs.len())
+    for sid in c.buffered_subs.items_view() {
+        out.push(sid)
+    }
+    out
+}
+
+priv fn Coalescer.flush_internal(
+    mut c: Coalescer,
+    sub_id: u64,
+    force: bool,
+) -> Vec<zdb_core.model.mutation.ChangeEvent> needs { zdb_core.io.clock.Clock } {
+    let idx = match c.subs.index_of_opt(sub_id) {
+        .Some(i) => i,
+        .None => return Vec.new(),
+    }
+    let win_ns = c.window_ns
+    let now_ns = zdb_core.io.clock.Clock.now_ns()
+    let out: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+    let drained_count: u64 = 0
+    let is_now_empty = false
+
+    c.subs.with_value_mut(idx) { mut sub =>
+        if !sub.passthrough.is_empty() {
+            drained_count = drained_count + sub.passthrough.len()
+            let pt = std.mem.take(mut sub.passthrough)
+            for ev in move pt {
+                out.push(move ev)
+            }
+        }
+
+        if !sub.by_path.is_empty() {
+            let remove_keys: Vec<str> = Vec.new()
+            sub.by_path.for_each { k, entry =>
+                let elapsed_ok = if force {
+                    true
+                } else if now_ns >= entry.first_seen_ns {
+                    (now_ns - entry.first_seen_ns).to_u64() >= win_ns
+                } else {
+                    false
+                }
+                if elapsed_ok {
+                    remove_keys.push(k.clone())
+                }
+            }
+            for k in remove_keys {
+                if sub.by_path.remove(k) is .Some(rem) {
+                    out.push(move rem.event)
+                    drained_count = drained_count + 1
+                }
+            }
+        }
+        is_now_empty = sub.passthrough.is_empty() && sub.by_path.is_empty()
+    }
+
+    c.total_buffered = std.u64.saturating_sub(c.total_buffered, drained_count)
+    if is_now_empty {
+        let _ = c.buffered_subs.remove(sub_id)
+    }
+
+    if out.len() > 1 {
+        out.sort_by { (a: zdb_core.model.mutation.ChangeEvent, b: zdb_core.model.mutation.ChangeEvent) -> Ordering =>
+            if a.revision != b.revision {
+                a.revision.cmp(b.revision)
+            } else {
+                a.ordinal.cmp(b.ordinal)
+            }
+        }
+    }
+    out
+}
+
+priv fn merge_events(
+    prev: zdb_core.model.mutation.ChangeEvent,
+    next: zdb_core.model.mutation.ChangeEvent,
+) -> zdb_core.model.mutation.ChangeEvent {
+    let combined_op: zdb_core.model.mutation.ChangeOp = match prev.op {
+        .Insert => match next.op {
+            .Insert | .Update => .Insert,
+            .Delete => .Delete,
+            .ViewExit | .ViewInvalidate => next.op,
+        },
+        .Update => match next.op {
+            .Insert | .Update => .Update,
+            .Delete => .Delete,
+            .ViewExit | .ViewInvalidate => next.op,
+        },
+        .Delete => match next.op {
+            .Insert | .Update => .Update,
+            .Delete => .Delete,
+            .ViewExit | .ViewInvalidate => next.op,
+        },
+        .ViewExit | .ViewInvalidate => next.op,
+    }
+
+    // Merge changed_fields (union without duplicates)
+    let cf_list: Vec<str> = Vec.new()
+    for f in prev.changed_fields {
+        append_unique_field(mut cf_list, f)
+    }
+    for f in next.changed_fields {
+        append_unique_field(mut cf_list, f)
+    }
+
+    let before_val = if !(prev.before_indexed_fields is .Absent) {
+        prev.before_indexed_fields.clone()
+    } else {
+        next.before_indexed_fields.clone()
+    }
+
+    let after_val: zdb_core.model.value.Value = if combined_op == .Delete ||
+        combined_op == .ViewExit ||
+        combined_op == .ViewInvalidate
+    {
+        .Absent
+    } else {
+        next.after_or_delta.clone()
+    }
+
+    zdb_core.model.mutation.ChangeEvent {
+        partition_id: next.partition_id.clone(),
+        revision: next.revision,
+        ordinal: next.ordinal,
+        tx_id: next.tx_id,
+        mutation_id: next.mutation_id.clone(),
+        record_path: next.record_path.clone(),
+        op: combined_op,
+        changed_fields: move cf_list,
+        before_indexed_fields: move before_val,
+        after_or_delta: move after_val,
+    }
+}
+
+priv fn append_unique_field(mut list: Vec<str>, field: str) {
+    for existing in list {
+        if existing == field {
+            return
+        }
+    }
+    list.push(field.clone())
+}
+
+test "Coalescer burst coalescing and (revision, ordinal) deduplication" {
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000_000)
+    defer clk.close()
+    provide { zdb_core.io.clock.SimClockLayer(clk.handle()) } {
+        let coalescer = Coalescer.new(20 * zdb_core.realtime.types.ns_per_ms)
+        coalescer.register_sub(1u64, 0u64)
+
+        let p1 = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?
+        let doc1 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "likes", value: .Int64(1) },
+        ])?
+        let doc2 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "likes", value: .Int64(2) },
+            zdb_core.model.value.Field { key: "title", value: .String("hi") },
+        ])?
+
+        let ev1 = zdb_core.model.mutation.ChangeEvent {
+            partition_id: "acme",
+            revision: 1u64,
+            ordinal: 0u32,
+            tx_id: 1u64,
+            mutation_id: "m1",
+            record_path: p1.clone(),
+            op: .Insert,
+            changed_fields: ["likes"].to_vec(),
+            before_indexed_fields: .Absent,
+            after_or_delta: doc1.clone(),
+        }
+        let ev2 = zdb_core.model.mutation.ChangeEvent {
+            partition_id: "acme",
+            revision: 2u64,
+            ordinal: 0u32,
+            tx_id: 2u64,
+            mutation_id: "m2",
+            record_path: p1,
+            op: .Update,
+            changed_fields: ["likes", "title"].to_vec(),
+            before_indexed_fields: doc1,
+            after_or_delta: doc2,
+        }
+
+        assert coalescer.push_event(1u64, ev1)
+        // Duplicate (1, 0) rejected
+        assert !coalescer.push_event(1u64, ev1)
+
+        clk.advance_ms(5)
+        assert coalescer.push_event(1u64, ev2)
+
+        // Not ready yet before 20ms window elapses
+        let early = coalescer.flush_ready(1u64)
+        assert early.len() == 0
+
+        // Advance past 20ms window -> single coalesced .Insert with rev=2 and merged fields
+        clk.advance_ms(20)
+        let ready = coalescer.flush_ready(1u64)
+        assert ready.len() == 1
+        assert ready[0].op == .Insert
+        assert ready[0].revision == 2u64
+        assert ready[0].changed_fields.len() == 2
+        assert zdb_core.model.value.Value.eql(ready[0].after_or_delta.get_field("likes"), .Int64(2))
+        assert coalescer.total_buffered == 0
+    }
+}

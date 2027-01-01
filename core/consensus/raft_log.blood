@@ -1,0 +1,905 @@
+namespace zdb_core.consensus.raft_log
+
+pub const hard_state_meta_key: str = "raft_hard_state"
+pub const applied_index_meta_key: str = "raft_applied_index"
+pub const log_key_prefix: str = "raft_log:"
+pub const snap_installing_meta_key: str = "__raft_snap_installing__"
+
+@derive(Copy, Eq, Show)
+pub enum RaftLogError {
+    CorruptRaftState,
+    LogIndexMismatch,
+    IndexCompacted,
+    StorageError(zdb_core.storage.lsm.LsmError),
+}
+
+priv fn wrap_lsm(e: zdb_core.storage.lsm.LsmError) -> RaftLogError {
+    .StorageError(e)
+}
+
+@derive(Copy, Eq, Show)
+pub enum EntryKind {
+    Noop,
+    Command,
+    SecurityMutation,
+    IndexAdmin,
+}
+
+pub fn EntryKind.to_u8(k: EntryKind) -> u8 {
+    match k {
+        .Noop => 0u8,
+        .Command => 1u8,
+        .SecurityMutation => 2u8,
+        .IndexAdmin => 3u8,
+    }
+}
+
+pub fn EntryKind.from_u8(v: u8) -> Option<EntryKind> {
+    match v {
+        0u8 => .Some(.Noop),
+        1u8 => .Some(.Command),
+        2u8 => .Some(.SecurityMutation),
+        3u8 => .Some(.IndexAdmin),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct LogEntry {
+    pub index: u64,
+    pub term: u64,
+    pub kind: EntryKind = .Command,
+    pub data: Vec<u8> = Vec.new(),
+}
+
+pub fn LogEntry.duplicate(e: LogEntry) -> LogEntry {
+    let d: Vec<u8> = Vec.with_capacity(e.data.len())
+    if e.data.len() > 0 {
+        d.push_bytes(e.data.view_of())
+    }
+    LogEntry {
+        index: e.index,
+        term: e.term,
+        kind: e.kind,
+        data: move d,
+    }
+}
+
+pub fn LogEntry.from_slice(index: u64, term: u64, kind: EntryKind, data: [u8]) -> LogEntry {
+    let d: Vec<u8> = Vec.with_capacity(data.len())
+    if data.len() > 0 {
+        d.push_bytes(data)
+    }
+    LogEntry {
+        index: index,
+        term: term,
+        kind: kind,
+        data: move d,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct HardState {
+    pub current_term: u64 = 0u64,
+    pub voted_for: Option<u32> = .None,
+    pub raft_applied_index: u64 = 0u64,
+    pub snapshot_index: u64 = 0u64,
+    pub snapshot_term: u64 = 0u64,
+}
+
+priv fn write_u32_le_arr(mut buf: [u8; 45], off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn write_u64_le_arr(mut buf: [u8; 45], off: u64, v: u64) {
+    buf[off] = (v & 0xFFu64).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu64).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFFu64).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFFu64).to_u8()
+    buf[off + 4] = ((v >> 32) & 0xFFu64).to_u8()
+    buf[off + 5] = ((v >> 40) & 0xFFu64).to_u8()
+    buf[off + 6] = ((v >> 48) & 0xFFu64).to_u8()
+    buf[off + 7] = ((v >> 56) & 0xFFu64).to_u8()
+}
+
+priv fn read_u32_le_slice(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() |
+        (b[off + 1].to_u32() << 8) |
+        (b[off + 2].to_u32() << 16) |
+        (b[off + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le_slice(b: [u8], off: u64) -> u64 {
+    b[off].to_u64() |
+        (b[off + 1].to_u64() << 8) |
+        (b[off + 2].to_u64() << 16) |
+        (b[off + 3].to_u64() << 24) |
+        (b[off + 4].to_u64() << 32) |
+        (b[off + 5].to_u64() << 40) |
+        (b[off + 6].to_u64() << 48) |
+        (b[off + 7].to_u64() << 56)
+}
+
+pub fn HardState.encode(hs: HardState) -> [u8; 45] {
+    let buf: [u8; 45] = [0u8; 45]
+    write_u64_le_arr(mut buf, 0, hs.current_term)
+    match hs.voted_for {
+        .Some(vf) => {
+            buf[8] = 1u8
+            write_u32_le_arr(mut buf, 9, vf)
+        }
+        .None => {
+            buf[8] = 0u8
+            write_u32_le_arr(mut buf, 9, 0u32)
+        }
+    }
+    write_u64_le_arr(mut buf, 13, hs.raft_applied_index)
+    write_u64_le_arr(mut buf, 21, hs.snapshot_index)
+    write_u64_le_arr(mut buf, 29, hs.snapshot_term)
+    let crc = std.hash.crc32c(buf[0..37])
+    write_u32_le_arr(mut buf, 37, crc)
+    buf[41] = 'R'
+    buf[42] = 'H'
+    buf[43] = 'S'
+    buf[44] = 'T'
+    buf
+}
+
+pub fn HardState.decode(bytes: [u8]) -> HardState fails { RaftLogError } {
+    if bytes.len() != 45 {
+        fail RaftLogError.CorruptRaftState
+    }
+    if bytes[41] != 'R' || bytes[42] != 'H' || bytes[43] != 'S' || bytes[44] != 'T' {
+        fail RaftLogError.CorruptRaftState
+    }
+    let expected_crc = read_u32_le_slice(bytes, 37)
+    if std.hash.crc32c(bytes[0..37]) != expected_crc {
+        fail RaftLogError.CorruptRaftState
+    }
+    let has_vote = bytes[8]
+    if has_vote > 1u8 {
+        fail RaftLogError.CorruptRaftState
+    }
+    let raw_vf = read_u32_le_slice(bytes, 9)
+    HardState {
+        current_term: read_u64_le_slice(bytes, 0),
+        voted_for: if has_vote == 1u8 { .Some(raw_vf) } else { .None },
+        raft_applied_index: read_u64_le_slice(bytes, 13),
+        snapshot_index: read_u64_le_slice(bytes, 21),
+        snapshot_term: read_u64_le_slice(bytes, 29),
+    }
+}
+
+/// Checks if a `0x05` meta_key belongs to Raft internal persistence (`raft_hard_state`, `raft_applied_index`, or `raft_log:*`),
+/// so snapshot capture/installation never clobbers a node's own Raft hard state, applied watermark, or log.
+pub fn is_raft_internal_meta_key(meta_key: [u8]) -> bool {
+    if std.bytes.eq(meta_key, hard_state_meta_key) || std.bytes.eq(meta_key, applied_index_meta_key) {
+        return true
+    }
+    if meta_key.len() >= log_key_prefix.len() {
+        return std.bytes.eq(meta_key[0..log_key_prefix.len()], log_key_prefix)
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub struct StagedCompaction {
+    pub active: bool = false,
+    pub drop_count: u64 = 0u64,
+    pub next_hs: HardState = HardState {},
+}
+
+/// Persistent Raft log + HardState stored atomically in `LsmEngine` under `0x05 | group_id | ...`.
+pub linear struct RaftLog {
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    group_id: str,
+    sync_writes: bool,
+    pub hard_state: HardState,
+    pub entries: Vec<LogEntry>,
+}
+
+pub fn RaftLog.open(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    group_id: str,
+    sync_writes: bool,
+) -> RaftLog needs { zdb_core.io.storage_io.StorageIo } fails { RaftLogError } {
+    let shared_lsm = lsm.share()
+    let rl = RaftLog {
+        lsm: move shared_lsm,
+        group_id: group_id.clone(),
+        sync_writes: sync_writes,
+        hard_state: HardState {},
+        entries: Vec.new(),
+    }
+    try {
+        rl.reload()?
+    } catch {
+        e => {
+            rl.close()
+            fail e
+        }
+    }
+    rl
+}
+
+pub fn RaftLog.close(move rl: RaftLog) needs { zdb_core.io.storage_io.StorageIo } {
+    let RaftLog { lsm, group_id: _, sync_writes: _, hard_state: _, entries: _ } = move rl
+    lsm.close()
+}
+
+pub fn RaftLog.reload(mut rl: RaftLog) needs { zdb_core.io.storage_io.StorageIo } fails { RaftLogError } {
+    rl.entries.clear()
+    rl.hard_state = HardState {}
+
+    let hs_key = zdb_core.codec.storage_codec.encode_meta_key(rl.group_id, hard_state_meta_key)
+    let raw_hs = try {
+        rl.lsm.get(hs_key.view_of(), .None)?
+    } catch {
+        e => fail wrap_lsm(e)
+    }
+    if raw_hs is .Some(bytes) {
+        rl.hard_state = HardState.decode(bytes.view_of())?
+    }
+
+    let marker_key = zdb_core.codec.storage_codec.encode_meta_key(rl.group_id, snap_installing_meta_key)
+    let marker_raw = try {
+        rl.lsm.get(marker_key.view_of(), .None)?
+    } catch {
+        e => fail wrap_lsm(e)
+    }
+    let snap_install_in_progress = marker_raw.is_some()
+
+    let start_key = encode_log_range_start(rl.group_id)
+    let end_key = encode_log_range_end(rl.group_id)
+    let it = try {
+        rl.lsm.iterator(start_key.view_of(), end_key.view_of(), .None)?
+    } catch {
+        e => fail wrap_lsm(e)
+    }
+
+    while true {
+        let opt_kv = try {
+            it.next()?
+        } catch {
+            _ => {
+                it.close()
+                fail RaftLogError.CorruptRaftState
+            }
+        }
+        match move opt_kv {
+            .None => break,
+            .Some(kv) => {
+                let idx = try {
+                    decode_log_index_from_key(kv.key.view_of(), rl.group_id)?
+                } catch {
+                    e => {
+                        it.close()
+                        fail e
+                    }
+                }
+                if idx <= rl.hard_state.snapshot_index {
+                    continue
+                }
+                let entry = try {
+                    decode_log_entry_value(idx, kv.value.view_of())?
+                } catch {
+                    e => {
+                        it.close()
+                        fail e
+                    }
+                }
+                let expected_idx = rl.hard_state.snapshot_index + rl.entries.len() + 1u64
+                if entry.index != expected_idx {
+                    if snap_install_in_progress {
+                        break
+                    }
+                    it.close()
+                    fail RaftLogError.CorruptRaftState
+                }
+                rl.entries.push(move entry)
+            }
+        }
+    }
+    it.close()
+}
+
+pub fn RaftLog.current_term(rl: RaftLog) -> u64 {
+    rl.hard_state.current_term
+}
+
+pub fn RaftLog.voted_for(rl: RaftLog) -> Option<u32> {
+    rl.hard_state.voted_for
+}
+
+pub fn RaftLog.applied_index(rl: RaftLog) -> u64 {
+    rl.hard_state.raft_applied_index
+}
+
+pub fn RaftLog.snapshot_index(rl: RaftLog) -> u64 {
+    rl.hard_state.snapshot_index
+}
+
+pub fn RaftLog.snapshot_term(rl: RaftLog) -> u64 {
+    rl.hard_state.snapshot_term
+}
+
+pub fn RaftLog.last_index(rl: RaftLog) -> u64 {
+    rl.hard_state.snapshot_index + rl.entries.len()
+}
+
+pub fn RaftLog.last_term(rl: RaftLog) -> u64 {
+    if rl.entries.len() == 0u64 {
+        return rl.hard_state.snapshot_term
+    }
+    rl.entries[rl.entries.len() - 1u64].term
+}
+
+pub fn RaftLog.term_at(rl: RaftLog, index: u64) -> Option<u64> {
+    if index == 0u64 {
+        return .Some(0u64)
+    }
+    if index == rl.hard_state.snapshot_index {
+        return .Some(rl.hard_state.snapshot_term)
+    }
+    if index < rl.hard_state.snapshot_index {
+        return .None
+    }
+    let offset = index - rl.hard_state.snapshot_index - 1u64
+    if offset >= rl.entries.len() {
+        return .None
+    }
+    .Some(rl.entries[offset].term)
+}
+
+pub fn RaftLog.get_entry(rl: RaftLog, index: u64) -> Option<LogEntry> {
+    if index <= rl.hard_state.snapshot_index {
+        return .None
+    }
+    let offset = index - rl.hard_state.snapshot_index - 1u64
+    if offset >= rl.entries.len() {
+        return .None
+    }
+    .Some(rl.entries[offset].duplicate())
+}
+
+pub fn RaftLog.slice_from(rl: RaftLog, start_index: u64, max_entries: u64) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = Vec.new()
+    if start_index <= rl.hard_state.snapshot_index || start_index > rl.last_index() || max_entries == 0u64 {
+        return out
+    }
+    let offset = start_index - rl.hard_state.snapshot_index - 1u64
+    let avail = rl.entries.len() - offset
+    let take = if avail < max_entries { avail } else { max_entries }
+    let i: u64 = 0u64
+    while i < take {
+        out.push(rl.entries[offset + i].duplicate())
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn RaftLog.set_hard_state(
+    mut rl: RaftLog,
+    term: u64,
+    voted_for: Option<u32>,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftLogError } {
+    let next = HardState {
+        current_term: term,
+        voted_for: voted_for,
+        raft_applied_index: rl.hard_state.raft_applied_index,
+        snapshot_index: rl.hard_state.snapshot_index,
+        snapshot_term: rl.hard_state.snapshot_term,
+    }
+    rl.persist_hard_state(next)?
+}
+
+pub fn RaftLog.set_applied_index(
+    mut rl: RaftLog,
+    applied_idx: u64,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftLogError } {
+    let wb = zdb_core.storage.wal.WriteBatch.new()
+    let next = rl.stage_applied_index_update(mut wb, applied_idx)
+    try {
+        let _ = rl.lsm.apply_write_batch(wb, rl.sync_writes)?
+    } catch {
+        e => fail wrap_lsm(e)
+    }
+    rl.commit_staged_hard_state(next)
+}
+
+pub fn RaftLog.stage_applied_index_update(
+    rl: RaftLog,
+    mut wb: zdb_core.storage.wal.WriteBatch,
+    applied_idx: u64,
+) -> HardState {
+    let next = HardState {
+        current_term: rl.hard_state.current_term,
+        voted_for: rl.hard_state.voted_for,
+        raft_applied_index: applied_idx,
+        snapshot_index: rl.hard_state.snapshot_index,
+        snapshot_term: rl.hard_state.snapshot_term,
+    }
+    rl.stage_hard_state(mut wb, next)
+    rl.stage_applied_index_meta(mut wb, applied_idx)
+    next
+}
+
+pub fn RaftLog.commit_staged_hard_state(mut rl: RaftLog, next: HardState) {
+    rl.hard_state = next
+}
+
+pub fn RaftLog.persist_hard_state(
+    mut rl: RaftLog,
+    next: HardState,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftLogError } {
+    let wb = zdb_core.storage.wal.WriteBatch.new()
+    rl.stage_hard_state(mut wb, next)
+    try {
+        let _ = rl.lsm.apply_write_batch(wb, rl.sync_writes)?
+    } catch {
+        e => fail wrap_lsm(e)
+    }
+    rl.hard_state = next
+}
+
+pub fn RaftLog.append_entry(
+    mut rl: RaftLog,
+    term: u64,
+    kind: EntryKind,
+    data: [u8],
+) -> LogEntry needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftLogError } {
+    let next_idx = rl.last_index() + 1u64
+    let entry = LogEntry.from_slice(next_idx, term, kind, data)
+    let batch: Vec<LogEntry> = Vec.with_capacity(1u64)
+    batch.push(move entry)
+    rl.append_entries(batch.view_of())?
+    rl.entries[rl.entries.len() - 1u64].duplicate()
+}
+
+pub fn RaftLog.append_entries(
+    mut rl: RaftLog,
+    entries: [LogEntry],
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftLogError } {
+    if entries.len() == 0u64 {
+        return
+    }
+    let expected_idx = rl.last_index() + 1u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].index != expected_idx {
+            fail RaftLogError.LogIndexMismatch
+        }
+        expected_idx = expected_idx + 1u64
+        i = i + 1u64
+    }
+
+    let wb = zdb_core.storage.wal.WriteBatch.new()
+    let owned: Vec<LogEntry> = Vec.with_capacity(entries.len())
+    let j: u64 = 0u64
+    while j < entries.len() {
+        let k = encode_log_key(rl.group_id, entries[j].index)
+        let v = encode_log_entry_value(entries[j])
+        wb.put(k.view_of(), v.view_of())
+        owned.push(entries[j].duplicate())
+        j = j + 1u64
+    }
+
+    try {
+        let _ = rl.lsm.apply_write_batch(wb, rl.sync_writes)?
+    } catch {
+        e => fail wrap_lsm(e)
+    }
+
+    for ent in move owned {
+        rl.entries.push(move ent)
+    }
+}
+
+pub fn RaftLog.truncate_from(
+    mut rl: RaftLog,
+    from_index: u64,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftLogError } {
+    if from_index <= rl.hard_state.snapshot_index {
+        fail RaftLogError.IndexCompacted
+    }
+    if from_index > rl.last_index() {
+        return
+    }
+    let offset = from_index - rl.hard_state.snapshot_index - 1u64
+    let wb = zdb_core.storage.wal.WriteBatch.new()
+    let i = offset
+    while i < rl.entries.len() {
+        let k = encode_log_key(rl.group_id, rl.entries[i].index)
+        wb.delete(k.view_of())
+        i = i + 1u64
+    }
+    try {
+        let _ = rl.lsm.apply_write_batch(wb, rl.sync_writes)?
+    } catch {
+        e => fail wrap_lsm(e)
+    }
+    rl.entries.truncate(offset)
+}
+
+pub fn RaftLog.append_from_leader(
+    mut rl: RaftLog,
+    prev_log_index: u64,
+    entries: [LogEntry],
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftLogError } {
+    if entries.len() == 0u64 {
+        return
+    }
+    if prev_log_index < rl.hard_state.snapshot_index {
+        fail RaftLogError.IndexCompacted
+    }
+
+    let first_new_pos: u64 = 0u64
+    let truncate_at: Option<u64> = .None
+
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let expected_idx = prev_log_index + 1u64 + i
+        if entries[i].index != expected_idx {
+            fail RaftLogError.LogIndexMismatch
+        }
+        if rl.term_at(entries[i].index) is .Some(existing_term) {
+            if existing_term != entries[i].term {
+                truncate_at = .Some(entries[i].index)
+                first_new_pos = i
+                break
+            }
+            first_new_pos = i + 1u64
+        } else {
+            first_new_pos = i
+            break
+        }
+        i = i + 1u64
+    }
+
+    if truncate_at is .None && first_new_pos >= entries.len() {
+        return
+    }
+
+    let wb = zdb_core.storage.wal.WriteBatch.new()
+    let keep_len = rl.entries.len()
+    if truncate_at is .Some(t_idx) {
+        let offset = t_idx - rl.hard_state.snapshot_index - 1u64
+        let j = offset
+        while j < rl.entries.len() {
+            let k = encode_log_key(rl.group_id, rl.entries[j].index)
+            wb.delete(k.view_of())
+            j = j + 1u64
+        }
+        keep_len = offset
+    }
+
+    let owned: Vec<LogEntry> = Vec.with_capacity(entries.len() - first_new_pos)
+    let p = first_new_pos
+    while p < entries.len() {
+        let k = encode_log_key(rl.group_id, entries[p].index)
+        let v = encode_log_entry_value(entries[p])
+        wb.put(k.view_of(), v.view_of())
+        owned.push(entries[p].duplicate())
+        p = p + 1u64
+    }
+
+    try {
+        let _ = rl.lsm.apply_write_batch(wb, rl.sync_writes)?
+    } catch {
+        e => fail wrap_lsm(e)
+    }
+
+    rl.entries.truncate(keep_len)
+    for ent in move owned {
+        rl.entries.push(move ent)
+    }
+}
+
+pub fn RaftLog.stage_compact_up_to(
+    rl: RaftLog,
+    mut wb: zdb_core.storage.wal.WriteBatch,
+    snap_index: u64,
+    snap_term: u64,
+) -> StagedCompaction {
+    if snap_index <= rl.hard_state.snapshot_index {
+        return StagedCompaction { active: false }
+    }
+    let retain_suffix = match rl.term_at(snap_index) {
+        .Some(t) => t == snap_term,
+        .None => false,
+    }
+    let drop_count: u64 = if retain_suffix {
+        let c: u64 = 0u64
+        while c < rl.entries.len() && rl.entries[c].index <= snap_index {
+            c = c + 1u64
+        }
+        c
+    } else {
+        rl.entries.len()
+    }
+
+    let i: u64 = 0u64
+    while i < drop_count {
+        let k = encode_log_key(rl.group_id, rl.entries[i].index)
+        wb.delete(k.view_of())
+        i = i + 1u64
+    }
+
+    let next_applied = if rl.hard_state.raft_applied_index < snap_index {
+        snap_index
+    } else {
+        rl.hard_state.raft_applied_index
+    }
+    let next_hs = HardState {
+        current_term: rl.hard_state.current_term,
+        voted_for: rl.hard_state.voted_for,
+        raft_applied_index: next_applied,
+        snapshot_index: snap_index,
+        snapshot_term: snap_term,
+    }
+    rl.stage_hard_state(mut wb, next_hs)
+    rl.stage_applied_index_meta(mut wb, next_hs.raft_applied_index)
+
+    StagedCompaction {
+        active: true,
+        drop_count: drop_count,
+        next_hs: next_hs,
+    }
+}
+
+pub fn RaftLog.commit_staged_compaction(mut rl: RaftLog, staged: StagedCompaction) {
+    if !staged.active {
+        return
+    }
+    if staged.drop_count >= rl.entries.len() {
+        rl.entries.clear()
+    } else if staged.drop_count > 0u64 {
+        let rem = rl.entries.len() - staged.drop_count
+        let i: u64 = 0u64
+        while i < rem {
+            rl.entries[i] = rl.entries[staged.drop_count + i].duplicate()
+            i = i + 1u64
+        }
+        rl.entries.truncate(rem)
+    }
+    rl.hard_state = staged.next_hs
+}
+
+pub fn RaftLog.compact_up_to(
+    mut rl: RaftLog,
+    snap_index: u64,
+    snap_term: u64,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftLogError } {
+    if snap_index <= rl.hard_state.snapshot_index {
+        return
+    }
+    let wb = zdb_core.storage.wal.WriteBatch.new()
+    let staged = rl.stage_compact_up_to(mut wb, snap_index, snap_term)
+    try {
+        let _ = rl.lsm.apply_write_batch(wb, rl.sync_writes)?
+    } catch {
+        e => fail wrap_lsm(e)
+    }
+    rl.commit_staged_compaction(staged)
+}
+
+pub fn RaftLog.first_index_of_term(rl: RaftLog, term: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < rl.entries.len() {
+        if rl.entries[i].term == term {
+            return rl.entries[i].index
+        }
+        i = i + 1u64
+    }
+    rl.hard_state.snapshot_index + 1u64
+}
+
+priv fn RaftLog.stage_hard_state(
+    rl: RaftLog,
+    mut wb: zdb_core.storage.wal.WriteBatch,
+    hs: HardState,
+) {
+    let hs_key = zdb_core.codec.storage_codec.encode_meta_key(rl.group_id, hard_state_meta_key)
+    let enc = hs.encode()
+    wb.put(hs_key.view_of(), enc)
+}
+
+priv fn RaftLog.stage_applied_index_meta(
+    rl: RaftLog,
+    mut wb: zdb_core.storage.wal.WriteBatch,
+    applied_idx: u64,
+) {
+    let key = zdb_core.codec.storage_codec.encode_meta_key(rl.group_id, applied_index_meta_key)
+    let buf: Vec<u8> = Vec.with_capacity(8u64)
+    buf.push_u64_be(applied_idx)
+    wb.put(key.view_of(), buf.view_of())
+}
+
+pub fn encode_log_key(group_id: str, index: u64) -> Vec<u8> {
+    let meta_buf: Vec<u8> = Vec.with_capacity(log_key_prefix.len() + 8u64)
+    meta_buf.push_bytes(log_key_prefix)
+    meta_buf.push_u64_be(index)
+    let buf: Vec<u8> = Vec.new()
+    buf.push(zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8())
+    zdb_core.codec.storage_codec.encode_bytes(mut buf, group_id)
+    zdb_core.codec.storage_codec.encode_bytes(mut buf, meta_buf.view_of())
+    buf
+}
+
+pub fn encode_log_range_start(group_id: str) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    buf.push(zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8())
+    zdb_core.codec.storage_codec.encode_bytes(mut buf, group_id)
+    zdb_core.codec.storage_codec.encode_bytes_no_term(mut buf, log_key_prefix)
+    buf
+}
+
+pub fn encode_log_range_end(group_id: str) -> Vec<u8> {
+    let buf = encode_log_range_start(group_id)
+    buf.push(0xFFu8)
+    buf
+}
+
+priv fn decode_log_index_from_key(key: [u8], expected_group_id: str) -> u64 fails { RaftLogError } {
+    if key.len() == 0u64 || key[0] != zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8() {
+        fail RaftLogError.CorruptRaftState
+    }
+    let pos: u64 = 1u64
+    let gid = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut pos)?
+    } catch {
+        _ => fail RaftLogError.CorruptRaftState
+    }
+    if !std.bytes.eq(gid.view_of(), expected_group_id) {
+        fail RaftLogError.CorruptRaftState
+    }
+    let meta_name = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut pos)?
+    } catch {
+        _ => fail RaftLogError.CorruptRaftState
+    }
+    if meta_name.len() != log_key_prefix.len() + 8u64 {
+        fail RaftLogError.CorruptRaftState
+    }
+    if !std.bytes.eq(meta_name.view_of()[0..log_key_prefix.len()], log_key_prefix) {
+        fail RaftLogError.CorruptRaftState
+    }
+    let off = log_key_prefix.len()
+    try {
+        zdb_core.codec.storage_codec.read_u64_be(meta_name.view_of(), mut off)?
+    } catch {
+        _ => fail RaftLogError.CorruptRaftState
+    }
+}
+
+priv fn encode_log_entry_value(e: LogEntry) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(9u64 + e.data.len())
+    out.push_u64_le(e.term)
+    out.push(e.kind.to_u8())
+    if e.data.len() > 0u64 {
+        out.push_bytes(e.data.view_of())
+    }
+    out
+}
+
+priv fn decode_log_entry_value(index: u64, val: [u8]) -> LogEntry fails { RaftLogError } {
+    if val.len() < 9u64 {
+        fail RaftLogError.CorruptRaftState
+    }
+    let term = read_u64_le_slice(val, 0u64)
+    let kind = match EntryKind.from_u8(val[8]) {
+        .Some(k) => k,
+        .None => fail RaftLogError.CorruptRaftState,
+    }
+    LogEntry.from_slice(index, term, kind, val[9..val.len()])
+}
+
+test "RaftLog persistence, conflict truncation, crash recovery, and compaction" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(111u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+    defer clk.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        {
+            let lsm = zdb_core.storage.lsm.LsmEngine.open("raft_log_test", zdb_core.storage.lsm.LsmConfig {})?
+            defer lsm.close()
+
+            let log = RaftLog.open(lsm, "__raft__", true)?
+            defer log.close()
+
+            log.set_hard_state(2u64, .Some(1u32))?
+            let _ = log.append_entry(1u64, .Command, "cmd-1")?
+            let _ = log.append_entry(1u64, .Command, "cmd-2")?
+            let _ = log.append_entry(2u64, .Command, "cmd-3-stale")?
+            assert log.last_index() == 3u64
+            assert log.last_term() == 2u64
+
+            let leader_entries: Vec<LogEntry> = [
+                LogEntry.from_slice(3u64, 3u64, .Command, "cmd-3-leader"),
+                LogEntry.from_slice(4u64, 3u64, .Noop, ""),
+            ].to_vec()
+            log.append_from_leader(2u64, leader_entries.view_of())?
+            log.set_hard_state(3u64, .None)?
+            log.set_applied_index(3u64)?
+        }
+
+        sim.crash()
+        {
+            let lsm = zdb_core.storage.lsm.LsmEngine.open("raft_log_test", zdb_core.storage.lsm.LsmConfig {})?
+            defer lsm.close()
+
+            let log = RaftLog.open(lsm, "__raft__", true)?
+            defer log.close()
+
+            assert log.current_term() == 3u64
+            assert log.voted_for() is .None
+            assert log.applied_index() == 3u64
+            assert log.last_index() == 4u64
+            match log.get_entry(3u64) {
+                .Some(e) => assert std.bytes.eq(e.data.view_of(), "cmd-3-leader"),
+                .None => assert false,
+            }
+            match log.get_entry(4u64) {
+                .Some(e) => assert e.kind == .Noop,
+                .None => assert false,
+            }
+
+            log.compact_up_to(2u64, 1u64)?
+            assert log.snapshot_index() == 2u64
+            assert log.snapshot_term() == 1u64
+            assert log.term_at(1u64) is .None
+            assert log.term_at(2u64) == .Some(1u64)
+            assert log.term_at(3u64) == .Some(3u64)
+            assert log.last_index() == 4u64
+        }
+    }
+}
+
+test "RaftLog compact_up_to discards conflicting suffix and is_raft_internal_meta_key covers applied index" {
+    assert is_raft_internal_meta_key(hard_state_meta_key)
+    assert is_raft_internal_meta_key(applied_index_meta_key)
+    assert is_raft_internal_meta_key("raft_log:00000001")
+    assert !is_raft_internal_meta_key("security_version")
+    assert !is_raft_internal_meta_key("raft_acl_member:acme")
+
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(222u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+    defer clk.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("raft_log_suffix_test", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+
+        let log = RaftLog.open(lsm, "__raft__", true)?
+        defer log.close()
+
+        let _ = log.append_entry(1u64, .Command, "stale-1")?
+        let _ = log.append_entry(1u64, .Command, "stale-2")?
+        let _ = log.append_entry(1u64, .Command, "stale-3")?
+        let _ = log.append_entry(1u64, .Command, "stale-4")?
+        assert log.last_index() == 4u64
+
+        // Snapshot at index 3, term 2 conflicts with entry 3 (term 1) -> must discard entry 4 too!
+        log.compact_up_to(3u64, 2u64)?
+        assert log.snapshot_index() == 3u64
+        assert log.snapshot_term() == 2u64
+        assert log.last_index() == 3u64
+        assert log.last_term() == 2u64
+        assert log.get_entry(4u64) is .None
+
+        log.reload()?
+        assert log.last_index() == 3u64
+        assert log.get_entry(4u64) is .None
+    }
+}

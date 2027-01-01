@@ -1,0 +1,1319 @@
+namespace zdb_tests.harness.cluster_single_raft_tests
+
+priv fn make_empty_claims() -> zdb_core.model.value.Value {
+    .Object(Vec.new())
+}
+
+priv fn make_alice_auth() -> zdb_core.security.jwt.AuthContext {
+    zdb_core.security.jwt.AuthContext {
+        uid: "alice",
+        claims: make_empty_claims(),
+        security_version: 2u64,
+        authenticated: true,
+        exp_sec: .None,
+    }
+}
+
+priv fn write_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFFu32).to_u8())
+    buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn read_u32_le_slice(b: [u8]) -> u32 {
+    b[0u64].to_u32()
+        | (b[1u64].to_u32() << 8u32)
+        | (b[2u64].to_u32() << 16u32)
+        | (b[3u64].to_u32() << 24u32)
+}
+
+// ============================================================================
+// Localhost TCP NetworkIo Mesh
+// ============================================================================
+
+priv struct TcpOutMsg {
+    pub from: u32,
+    pub to: u32,
+    pub payload: Vec<u8>,
+}
+
+pub struct TcpNetState {
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub inboxes: Vec<(u32, Vec<zdb_core.io.network_io.NetMessage>)>,
+    pub outbox: std.sync.Shared<std.sync.Channel<TcpOutMsg>>,
+}
+
+priv fn close_tcp_net_state(move st: std.sync.Shared<std.sync.Mutex<TcpNetState>>) {
+    std.sync.Shared.release_mutex_with(move st) { move inner =>
+        let TcpNetState { stop, inboxes: _, outbox } = move inner
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_with(move outbox) { move ch =>
+            std.sync.Channel.close_drain(move ch) { move _ => {} }
+        }
+    }
+}
+
+pub layer TcpNetworkLayer(
+    move state: std.sync.Shared<std.sync.Mutex<TcpNetState>>,
+): zdb_core.io.network_io.NetworkIo {
+    defer close_tcp_net_state(move state)
+
+    fn send(from: u32, to: u32, payload: [u8]) fails { zdb_core.io.network_io.NetworkError } {
+        let stop_flag = std.sync.Shared.with_mutex(state) { st =>
+            std.sync.Shared.with(st.stop) { a => a.load(.Acquire) }
+        }
+        if stop_flag { return }
+        let outbox_c = std.sync.Shared.with_mutex(state) { st =>
+            std.sync.Shared.share(st.outbox)
+        }
+        defer std.sync.Shared.release_with(move outbox_c) { move ch =>
+            std.sync.Channel.close_drain(move ch) { move _ => {} }
+        }
+        let sent_ok = std.sync.Shared.with(outbox_c) { ch =>
+            let cp: Vec<u8> = Vec.with_capacity(payload.len())
+            if payload.len() > 0u64 { cp.push_bytes(payload) }
+            match move ch.try_send(TcpOutMsg { from: from, to: to, payload: move cp }) {
+                .Ok(()) => true,
+                .Err(.Full { item: _ }) | .Err(.Closed { item: _ }) => false,
+            }
+        }
+        if !sent_ok {
+            fail zdb_core.io.network_io.NetworkError.WouldBlock
+        }
+    }
+
+    fn poll_recv(node: u32) -> Option<zdb_core.io.network_io.NetMessage> fails { zdb_core.io.network_io.NetworkError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let i: u64 = 0u64
+            while i < st.inboxes.len() {
+                if st.inboxes[i].0 == node {
+                    if st.inboxes[i].1.is_empty() { return .None }
+                    let msg = try {
+                        st.inboxes[i].1.remove(0u64)?
+                    } catch {
+                        std.NotFound { .. } => return .None
+                    }
+                    return .Some(move msg)
+                }
+                i = i + 1u64
+            }
+            .None
+        }
+    }
+
+    fn tick() {}
+}
+
+priv fn push_inbound(
+    state: std.sync.Shared<std.sync.Mutex<TcpNetState>>,
+    to_id: u32,
+    move msg: zdb_core.io.network_io.NetMessage,
+) {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let i: u64 = 0u64
+        while i < st.inboxes.len() {
+            if st.inboxes[i].0 == to_id {
+                st.inboxes[i].1.push(move msg)
+                return
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn run_tcp_reader(
+    move cfd: std.os.Fd,
+    to_id: u32,
+    move state: std.sync.Shared<std.sync.Mutex<TcpNetState>>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll } {
+    defer std.sys.Net.close_quiet(move cfd)
+    defer close_tcp_net_state(move state)
+    defer std.sync.Shared.release_atomic(move stop)
+    let _ = try { std.sys.Net.set_nonblocking(cfd, true)? }
+    while !(std.sync.Shared.with(stop) { a => a.load(.Acquire) }) {
+        let hdr_buf: [u8; 8] = [0u8; 8]
+        let hdr_ok: bool = match try {
+            zdb_server.net_util.read_exact_poll_timeout(cfd, .Some(std.sync.Shared.share(stop)), mut hdr_buf, 250u32)?
+        } {
+            .Ok(()) => true,
+            .Err(zdb_server.net_util.NetError.RequestTimedOut) => continue,
+            .Err(_) => false,
+        }
+        if !hdr_ok { break }
+        let from_id = read_u32_le_slice(hdr_buf[0u64..4u64])
+        let len = read_u32_le_slice(hdr_buf[4u64..8u64]).to_u64()
+        if len > 32u64 * 1024u64 * 1024u64 { break }
+        let payload = if len == 0u64 {
+            Vec.new()
+        } else {
+            let p_vec: Vec<u8> = Vec.filled(len, 0u8)
+            let p_sl = p_vec.slice_mut(0u64, p_vec.len())
+            let p_ok: bool = (try {
+                zdb_server.net_util.read_exact_poll_timeout(cfd, .Some(std.sync.Shared.share(stop)), mut p_sl, 2000u32)?
+            }) is .Ok(())
+            if !p_ok { break }
+            move p_vec
+        }
+        push_inbound(state, to_id, zdb_core.io.network_io.NetMessage {
+            from: from_id,
+            to: to_id,
+            payload: move payload,
+        })
+    }
+}
+
+priv fn close_tcp_conn_ch(
+    move ch: std.sync.Channel<(std.os.Fd, std.sync.Shared<std.sync.Mutex<TcpNetState>>, std.sync.Shared<std.sync.Atomic<bool>>)>,
+) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move ch) { move item =>
+        let (cfd, st, sp) = move item
+        std.sys.Net.close_quiet(move cfd)
+        close_tcp_net_state(move st)
+        std.sync.Shared.release_atomic(move sp)
+    }
+}
+
+priv fn run_tcp_accept(
+    move lfd: std.os.Fd,
+    node_id: u32,
+    move state: std.sync.Shared<std.sync.Mutex<TcpNetState>>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move lfd)
+    defer close_tcp_net_state(move state)
+    defer std.sync.Shared.release_atomic(move stop)
+    let _ = try { std.sys.Net.set_nonblocking(lfd, true)? }
+    let conn_ch = std.sync.Channel.unbounded<(std.os.Fd, std.sync.Shared<std.sync.Mutex<TcpNetState>>, std.sync.Shared<std.sync.Atomic<bool>>)>()
+    defer close_tcp_conn_ch(move conn_ch)
+    scope {
+        let readers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer {
+            std.Vec.drain_with(move readers) { move t =>
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+        while !(std.sync.Shared.with(stop) { a => a.load(.Acquire) }) {
+            let ready: bool = (try {
+                zdb_server.net_util.wait_socket_readable(lfd.borrow(), std.sys.Clock.now().saturating_add(25_000_000u64))?
+            }) is .Ok(())
+            if !ready { continue }
+            let acc_res: Result<std.os.Fd, std.sys.IoError> = try {
+                .Ok(std.sys.Net.accept(lfd)?)
+            } catch {
+                e => .Err(e)
+            }
+            if move acc_res is .Ok(cfd) {
+                let st_c = std.sync.Shared.share(state)
+                let stop_c = std.sync.Shared.share(stop)
+                match move conn_ch.send((move cfd, move st_c, move stop_c)) {
+                    .Ok(()) => {
+                        std.Vec.push_linear(mut readers, fork {
+                            if try { conn_ch.recv()? } is .Ok(item) {
+                                let (c_w, s_w, p_w) = move item
+                                run_tcp_reader(move c_w, node_id, move s_w, move p_w)
+                            }
+                        })
+                    }
+                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                        let (c_d, s_d, p_d) = move item
+                        std.sys.Net.close_quiet(move c_d)
+                        close_tcp_net_state(move s_d)
+                        std.sync.Shared.release_atomic(move p_d)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_tcp_sender(
+    ports: Vec<(u32, u16)>,
+    move outbox: std.sync.Shared<std.sync.Channel<TcpOutMsg>>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    defer std.sync.Shared.release_with(move outbox) { move ch => std.sync.Channel.close_drain(move ch) { move _ => {} } }
+    defer std.sync.Shared.release_atomic(move stop)
+
+    let conns: Vec<(u64, std.os.Fd)> = Vec.new()
+    defer {
+        for pair in move conns {
+            let (_, fd) = move pair
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+
+    while !(std.sync.Shared.with(stop) { a => a.load(.Acquire) }) {
+        let msg_opt: Option<TcpOutMsg> = std.sync.Shared.with(outbox) { ch =>
+            match try { ch.try_recv()? } {
+                .Ok(m) => .Some(move m),
+                .Err(_) => .None,
+            }
+        }
+        let msg = match move msg_opt {
+            .Some(m) => move m,
+            .None => {
+                let _ = try { std.tasks.sleep(std.time.millis(1))? }
+                continue
+            }
+        }
+
+        let target_port: Option<u16> = .None
+        for pr in ports.view_of() {
+            if pr.0 == msg.to {
+                target_port = .Some(pr.1)
+                break
+            }
+        }
+        let port = match target_port { .Some(p) => p, .None => continue }
+        let lkey = (msg.from.to_u64() << 32u64) | msg.to.to_u64()
+
+        let frame: Vec<u8> = Vec.with_capacity(8u64 + msg.payload.len())
+        write_u32_le(mut frame, msg.from)
+        write_u32_le(mut frame, msg.payload.len().to_u32())
+        if msg.payload.len() > 0u64 { frame.push_bytes(msg.payload.view_of()) }
+
+        let attempt: u32 = 0u32
+        while attempt < 2u32 {
+            let found_idx: Option<u64> = .None
+            let ci: u64 = 0u64
+            while ci < conns.len() {
+                if conns[ci].0 == lkey {
+                    found_idx = .Some(ci)
+                    break
+                }
+                ci = ci + 1u64
+            }
+
+            if found_idx is .None {
+                let sa = match try { zdb_server.net_util.parse_connect_address("127.0.0.1:${port}")? } {
+                    .Ok(a) => a,
+                    .Err(_) => break,
+                }
+                let fd_res: Result<std.os.Fd, zdb_server.net_util.NetError> = try {
+                    .Ok(zdb_server.net_util.connect_tcp_with_timeout(sa, 1000u32)?)
+                } catch {
+                    e => .Err(e)
+                }
+                match move fd_res {
+                    .Ok(nfd) => conns.push((lkey, move nfd)),
+                    .Err(_) => break,
+                }
+                found_idx = .Some(conns.len() - 1u64)
+            }
+
+            if found_idx is .Some(idx) {
+                let ok: bool = (try {
+                    zdb_server.net_util.write_stream_all(conns[idx].1, frame.view_of())?
+                }) is .Ok(())
+                if ok { break }
+                let dead = try { conns.remove(idx)? } catch { std.NotFound { .. } => break }
+                let (_, dfd) = move dead
+                std.sys.Net.close_quiet(move dfd)
+            }
+            attempt = attempt + 1u32
+        }
+    }
+}
+
+// ============================================================================
+// ClusterNode Stack & HTTP Server
+// ============================================================================
+
+priv linear struct NodeStack {
+    pub lsm: zdb_core.storage.lsm.LsmEngine,
+    pub tracker: zdb_core.security.revocation.SecurityVersionTracker,
+    pub ms: zdb_core.security.revocation.MembershipStore,
+    pub pe: zdb_core.partition.partition_engine.PartitionEngine,
+    pub raft: zdb_core.consensus.raft.RaftNode,
+}
+
+priv fn NodeStack.open(
+    node_id: u32,
+    all_ids: [u32],
+    seed: u64,
+) -> NodeStack needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { zdb_core.consensus.raft.RaftError } {
+    let lsm = try {
+        zdb_core.storage.lsm.LsmEngine.open("node_${node_id}", zdb_core.storage.lsm.LsmConfig {})?
+    } catch {
+        _ => fail zdb_core.consensus.raft.RaftError.StorageFailure
+    }
+    let bounds = try {
+        zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+    } catch {
+        _ => { lsm.close(); fail zdb_core.consensus.raft.RaftError.StorageFailure }
+    }
+    let schemas = zdb_core.model.schema.SchemaRegistry.new()
+    let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+    let rp: bool = (try {
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/posts/$postId"#,
+            can_get: .Some(r#"isMember($orgId)"#),
+            can_list: .Some(r#"isMember($orgId)"#),
+            can_create: .Some(r#"isMember($orgId)"#),
+            can_update: .Some(r#"isMember($orgId)"#),
+            can_delete: .Some(r#"isMember($orgId)"#),
+        })?
+    }) is .Ok(())
+    if !rp { lsm.close(); fail zdb_core.consensus.raft.RaftError.InvalidPolicy }
+
+    let tracker = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+    let ms = zdb_core.security.revocation.MembershipStore.new(tracker)
+    let _ = ms.grant_membership("acme", "alice", "editor")
+
+    let ms_opt: Option<zdb_core.security.revocation.MembershipStore> = .Some(ms.share())
+    let tr_opt: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(tracker.share())
+    let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+        lsm, move bounds, schemas, rls, ms_opt, tr_opt, zdb_core.model.record.RecordConfig {},
+    )
+    match move ms_opt { .Some(m) => m.close(), .None => {} }
+    match move tr_opt { .Some(t) => t.close(), .None => {} }
+
+    let cfg = zdb_core.consensus.raft.RaftConfig {
+        election_timeout_min_ns: 100_000_000i64,
+        election_timeout_max_ns: 180_000_000i64,
+        heartbeat_interval_ns: 25_000_000i64,
+        sync_writes: true,
+    }
+    let rn = try {
+        zdb_core.consensus.raft.RaftNode.init(
+            node_id,
+            all_ids,
+            cfg,
+            seed,
+            pe,
+            .Some(std.sync.Shared.share(pe.rls_shared)),
+            .Some(ms.share()),
+            .Some(tracker.share()),
+        )?
+    } catch {
+        e => {
+            pe.close()
+            ms.close()
+            tracker.close()
+            lsm.close()
+            fail e
+        }
+    }
+    NodeStack { lsm: move lsm, tracker: move tracker, ms: move ms, pe: move pe, raft: move rn }
+}
+
+priv fn NodeStack.close(move s: NodeStack) needs { zdb_core.io.storage_io.StorageIo } {
+    let NodeStack { lsm, tracker, ms, pe, raft } = move s
+    raft.close()
+    pe.close()
+    ms.close()
+    tracker.close()
+    lsm.close()
+}
+
+@derive(Copy)
+priv struct ClusterNodeStatus {
+    pub node_id: u32,
+    pub role: zdb_core.consensus.raft.Role,
+    pub term: u64,
+    pub leader_id: Option<u32>,
+    pub commit_index: u64,
+    pub applied_index: u64,
+    pub running: bool,
+}
+
+priv linear struct ClusterNode {
+    pub id: u32,
+    pub all_ids: Vec<u32>,
+    pub seed: u64,
+    pub http_port: u16,
+    pub stack: std.sync.Shared<std.sync.Mutex<Option<NodeStack>>>,
+    pub node_stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub running: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn ClusterNode.create(
+    id: u32,
+    all_ids: [u32],
+    seed: u64,
+    http_port: u16,
+) -> ClusterNode needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { zdb_core.consensus.raft.RaftError } {
+    let st = NodeStack.open(id, all_ids, seed)?
+    let ids_v: Vec<u32> = Vec.with_capacity(all_ids.len())
+    for x in all_ids { ids_v.push(x) }
+    ClusterNode {
+        id: id,
+        all_ids: move ids_v,
+        seed: seed,
+        http_port: http_port,
+        stack: std.sync.Shared.new_mutex(.Some(move st)),
+        node_stop: std.sync.Shared.new_atomic(false),
+        running: std.sync.Shared.new_atomic(true),
+    }
+}
+
+priv fn ClusterNode.stop_node(n: ClusterNode) needs { zdb_core.io.storage_io.StorageIo } {
+    std.sync.Shared.with(n.node_stop) { a => a.store(true, .Release) }
+    std.sync.Shared.with(n.running) { a => a.store(false, .Release) }
+    let old = std.sync.Shared.with_mutex(n.stack) { mut opt =>
+        std.mem.replace(mut opt, .None)
+    }
+    if move old is .Some(s) {
+        s.close()
+    }
+}
+
+priv fn ClusterNode.restart_node(n: ClusterNode) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { zdb_core.consensus.raft.RaftError } {
+    let st = NodeStack.open(n.id, n.all_ids.view_of(), n.seed)?
+    let old = std.sync.Shared.with_mutex(n.stack) { mut opt =>
+        std.mem.replace(mut opt, .Some(move st))
+    }
+    if move old is .Some(prev) {
+        prev.close()
+    }
+    std.sync.Shared.with(n.node_stop) { a => a.store(false, .Release) }
+    std.sync.Shared.with(n.running) { a => a.store(true, .Release) }
+}
+
+priv fn release_node_stack_opt(move stack: std.sync.Shared<std.sync.Mutex<Option<NodeStack>>>) needs { zdb_core.io.storage_io.StorageIo } {
+    std.sync.Shared.release_mutex_with(move stack) { move opt =>
+        if move opt is .Some(s) { s.close() }
+    }
+}
+
+priv fn ClusterNode.close(move n: ClusterNode) needs { zdb_core.io.storage_io.StorageIo } {
+    n.stop_node()
+    let ClusterNode { id: _, all_ids: _, seed: _, http_port: _, stack, node_stop, running } = move n
+    release_node_stack_opt(move stack)
+    std.sync.Shared.release_atomic(move node_stop)
+    std.sync.Shared.release_atomic(move running)
+}
+
+priv fn ClusterNode.status(n: ClusterNode) -> ClusterNodeStatus {
+    let run = std.sync.Shared.with(n.running) { a => a.load(.Acquire) }
+    std.sync.Shared.with_mutex(n.stack) { opt =>
+        match opt {
+            .None => ClusterNodeStatus {
+                node_id: n.id, role: .Follower, term: 0u64, leader_id: .None,
+                commit_index: 0u64, applied_index: 0u64, running: false,
+            },
+            .Some(s) => ClusterNodeStatus {
+                node_id: n.id,
+                role: s.raft.role,
+                term: s.raft.current_term(),
+                leader_id: s.raft.leader_id,
+                commit_index: s.raft.commit_index,
+                applied_index: s.raft.applied_index,
+                running: run,
+            },
+        }
+    }
+}
+
+priv fn ClusterNode.step_down_node(n: ClusterNode) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    std.sync.Shared.with_mutex(n.stack) { mut opt =>
+        let cur = std.mem.replace(mut opt, .None)
+        if move cur is .Some(s) {
+            s.raft.step_down()
+            let prev = std.mem.replace(mut opt, .Some(move s))
+            if move prev is .Some(x) { x.close() }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum NodeCallRes<T> {
+    Ok(T),
+    NotLeader(Option<u32>),
+    TimedOut,
+}
+
+priv fn ClusterNode.mutate(
+    n: ClusterNode,
+    env: zdb_core.model.mutation.MutationEnvelope,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    timeout_ms: u64,
+) -> NodeCallRes<zdb_core.partition.partition_engine.MutateOutcome>
+    needs { std.sys.Clock, std.tasks.Tasks, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, zdb_core.io.network_io.NetworkIo }
+{
+    let prop_res: Result<zdb_core.consensus.raft.ProposalSubmitResult, zdb_core.consensus.raft.RaftError> =
+        std.sync.Shared.with_mutex(n.stack) { mut opt =>
+            let cur = std.mem.replace(mut opt, .None)
+            match move cur {
+                .None => .Ok(.NotLeader { leader_hint: .None }),
+                .Some(s) => {
+                    let r = try { Result<zdb_core.consensus.raft.ProposalSubmitResult, zdb_core.consensus.raft.RaftError>.Ok(s.raft.propose_mutation(env.clone(), auth)?) } catch { e => .Err(e) }
+                    let prev = std.mem.replace(mut opt, .Some(move s))
+                    if move prev is .Some(x) { x.close() }
+                    r
+                }
+            }
+        }
+    let (idx, term) = match prop_res {
+        .Ok(.Proposed { index, term }) => (index, term),
+        .Ok(.NotLeader { leader_hint }) => return .NotLeader(leader_hint),
+        .Err(_) => return .NotLeader(.None),
+    }
+
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    while std.sys.Clock.now() < deadline {
+        let poll = std.sync.Shared.with_mutex(n.stack) { mut opt =>
+            let cur = std.mem.replace(mut opt, .None)
+            match move cur {
+                .None => zdb_core.consensus.raft.ProposalPollResult.NotLeader { leader_hint: .None },
+                .Some(s) => {
+                    let r = s.raft.poll_proposal(idx, term)
+                    let prev = std.mem.replace(mut opt, .Some(move s))
+                    if move prev is .Some(x) { x.close() }
+                    r
+                }
+            }
+        }
+        match move poll {
+            .Committed(o) => return .Ok(move o),
+            .NotLeader { leader_hint } => return .NotLeader(leader_hint),
+            .Pending => {}
+        }
+        let _ = try { std.tasks.sleep(std.time.millis(5))? }
+    }
+    .TimedOut
+}
+
+priv fn ClusterNode.linearizable_read(
+    n: ClusterNode,
+    path: zdb_core.model.path.Path,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    timeout_ms: u64,
+) -> NodeCallRes<zdb_core.model.value.Value>
+    needs { std.sys.Clock, std.tasks.Tasks, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, zdb_core.io.network_io.NetworkIo }
+{
+    let start_res = std.sync.Shared.with_mutex(n.stack) { mut opt =>
+        let cur = std.mem.replace(mut opt, .None)
+        match move cur {
+            .None => zdb_core.consensus.raft.ReadIndexStartResult.NotLeader { leader_hint: .None },
+            .Some(s) => {
+                let r = s.raft.start_read_index()
+                let prev = std.mem.replace(mut opt, .Some(move s))
+                if move prev is .Some(x) { x.close() }
+                r
+            }
+        }
+    }
+    let req_id = match start_res {
+        .Started { request_id, .. } => request_id,
+        .NotLeader { leader_hint } => return .NotLeader(leader_hint),
+    }
+
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    while std.sys.Clock.now() < deadline {
+        let rpoll = std.sync.Shared.with_mutex(n.stack) { mut opt =>
+            let cur = std.mem.replace(mut opt, .None)
+            match move cur {
+                .None => zdb_core.consensus.raft.ReadIndexPollResult.NotLeader { leader_hint: .None },
+                .Some(s) => {
+                    let r = s.raft.poll_read_index(req_id)
+                    let prev = std.mem.replace(mut opt, .Some(move s))
+                    if move prev is .Some(x) { x.close() }
+                    r
+                }
+            }
+        }
+        match rpoll {
+            .Pending => {}
+            .NotLeader { leader_hint } => return .NotLeader(leader_hint),
+            .Ready { .. } => {
+                let val_res: Result<zdb_core.model.value.Value, zdb_core.partition.partition_engine.PartitionError> =
+                    std.sync.Shared.with_mutex(n.stack) { opt =>
+                        match opt {
+                            .None => .Ok(zdb_core.model.value.Value.Absent),
+                            .Some(s) => try {
+                                let gm = zdb_core.partition.partition_engine.PartitionEngine.get_with_metadata(s.pe, path.clone(), auth.clone(), .None)?
+                                .Ok(if gm.found { move gm.projected } else { .Absent })
+                            } catch { e => .Err(e) },
+                        }
+                    }
+                if move val_res is .Ok(v) { return .Ok(move v) }
+                return .NotLeader(.None)
+            }
+        }
+        let _ = try { std.tasks.sleep(std.time.millis(5))? }
+    }
+    .TimedOut
+}
+
+priv fn write_http_resp(
+    fd: std.os.Fd,
+    status: str,
+    body: str,
+) needs { std.sys.Net } {
+    let raw = "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let _ = try { zdb_server.net_util.write_stream_all(fd, raw)? }
+}
+
+priv fn handle_cluster_http_conn(
+    move cfd: std.os.Fd,
+    id: u32,
+    stack: std.sync.Shared<std.sync.Mutex<Option<NodeStack>>>,
+    running: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, zdb_core.io.network_io.NetworkIo } {
+    defer std.sys.Net.close_quiet(move cfd)
+    let _ = try { std.sys.Net.set_nonblocking(cfd, true)? }
+    let req_bytes: Vec<u8> = Vec.new()
+    while req_bytes.len() < 4u64 * 1024u64 * 1024u64 {
+        let ready: bool = (try {
+            zdb_server.net_util.wait_socket_readable(cfd.borrow(), std.sys.Clock.now().saturating_add(500_000_000u64))?
+        }) is .Ok(())
+        if !ready { break }
+        let tmp_b = std.bytes.Bytes.with_capacity(2048u64)
+        let n = try { std.sys.Net.recv_upto(cfd, mut tmp_b, 2048u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        req_bytes.push_bytes(tmp_b.view_of())
+        if zdb_tests.support.http_helpers.find_subbytes(req_bytes.view_of(), "\r\n\r\n") is .Some(_) {
+            break
+        }
+    }
+    let req = std.text.from_utf8_lossy(req_bytes.view_of())
+
+    if zdb_tests.support.http_helpers.find_str(req, "GET /healthz ") == .Some(0u64) {
+        let run = std.sync.Shared.with(running) { a => a.load(.Acquire) }
+        let (role_str, term, ci, ai) = std.sync.Shared.with_mutex(stack) { opt =>
+            match opt {
+                .None => ("follower", 0u64, 0u64, 0u64),
+                .Some(s) => {
+                    let rs = match s.raft.role {
+                        .Leader => "leader",
+                        .Candidate => "candidate",
+                        .Follower => "follower",
+                    }
+                    (rs, s.raft.current_term(), s.raft.commit_index, s.raft.applied_index)
+                }
+            }
+        }
+        let _ = run
+        let body = "{\"node_id\":${id},\"role\":\"${role_str}\",\"term\":${term},\"commit_index\":${ci},\"applied_index\":${ai}}"
+        write_http_resp(cfd, "200 OK", body)
+        return
+    }
+
+    if zdb_tests.support.http_helpers.find_str(req, "POST /v1/admin/stepdown ") == .Some(0u64) {
+        std.sync.Shared.with_mutex(stack) { mut opt =>
+            let cur = std.mem.replace(mut opt, .None)
+            if move cur is .Some(s) {
+                s.raft.step_down()
+                let prev = std.mem.replace(mut opt, .Some(move s))
+                if move prev is .Some(x) { x.close() }
+            }
+        }
+        write_http_resp(cfd, "200 OK", "{\"ok\":true}")
+        return
+    }
+
+    let prefix = "GET /v1/read?path="
+    if zdb_tests.support.http_helpers.find_str(req, prefix) == .Some(0u64) {
+        let start = prefix.len()
+        let end_opt: Option<u64> = .None
+        let pos = start
+        while pos < req.len() {
+            if req.byte(pos) == ' ' {
+                end_opt = .Some(pos)
+                break
+            }
+            pos = pos + 1u64
+        }
+        let end = match end_opt { .Some(e) => e, .None => return }
+        let raw_path = req[start..end].clone()
+        let path_res: Result<zdb_core.model.path.Path, zdb_core.model.path.PathError> = try {
+            .Ok(zdb_core.model.path.Path.parse(raw_path)?)
+        } catch { e => .Err(e) }
+        let path = match path_res {
+            .Ok(p) => p,
+            .Err(_) => { write_http_resp(cfd, "400 Bad Request", "{\"error\":\"INVALID_PATH\"}"); return }
+        }
+
+        let start_res = std.sync.Shared.with_mutex(stack) { mut opt =>
+            let cur = std.mem.replace(mut opt, .None)
+            match move cur {
+                .None => zdb_core.consensus.raft.ReadIndexStartResult.NotLeader { leader_hint: .None },
+                .Some(s) => {
+                    let r = s.raft.start_read_index()
+                    let prev = std.mem.replace(mut opt, .Some(move s))
+                    if move prev is .Some(x) { x.close() }
+                    r
+                }
+            }
+        }
+        let req_id = match start_res {
+            .Started { request_id, .. } => request_id,
+            .NotLeader { .. } => {
+                write_http_resp(cfd, "409 Conflict", "{\"error\":\"NOT_LEADER\"}")
+                return
+            }
+        }
+        let deadline = std.sys.Clock.now().saturating_add(2_000_000_000u64)
+        while std.sys.Clock.now() < deadline {
+            let rp = std.sync.Shared.with_mutex(stack) { mut opt =>
+                let cur = std.mem.replace(mut opt, .None)
+                match move cur {
+                    .None => zdb_core.consensus.raft.ReadIndexPollResult.NotLeader { leader_hint: .None },
+                    .Some(s) => {
+                        let r = s.raft.poll_read_index(req_id)
+                        let prev = std.mem.replace(mut opt, .Some(move s))
+                        if move prev is .Some(x) { x.close() }
+                        r
+                    }
+                }
+            }
+                match rp {
+                    .Pending => {}
+                    .NotLeader { .. } => {
+                        write_http_resp(cfd, "409 Conflict", "{\"error\":\"NOT_LEADER\"}")
+                        return
+                    }
+                    .Ready { .. } => {
+                        let gm_res: Result<zdb_core.partition.partition_engine.GetWithMetadataResult, zdb_core.partition.partition_engine.PartitionError> =
+                            std.sync.Shared.with_mutex(stack) { opt =>
+                                match opt {
+                                    .None => .Err(zdb_core.partition.partition_engine.PartitionError.StorageFailure),
+                                    .Some(s) => try {
+                                        .Ok(zdb_core.partition.partition_engine.PartitionEngine.get_with_metadata(s.pe, path.clone(), .None, .None)?)
+                                    } catch { e => .Err(e) },
+                                }
+                            }
+                        match move gm_res {
+                            .Ok(gm) => {
+                                let vstr = if !gm.found {
+                                    "absent"
+                                } else {
+                                    match gm.projected {
+                                        .String(s) => s,
+                                        .Int64(iv) => "${iv}",
+                                        _ => "ok",
+                                    }
+                                }
+                                write_http_resp(cfd, "200 OK", "{\"value\":\"${vstr}\"}")
+                                return
+                            }
+                            .Err(_) => {
+                                write_http_resp(cfd, "500 Internal Server Error", "{\"error\":\"STORAGE\"}")
+                                return
+                            }
+                        }
+                    }
+                }
+                let _ = try { std.tasks.sleep(std.time.millis(5))? }
+            }
+            write_http_resp(cfd, "504 Gateway Timeout", "{\"error\":\"TIMEOUT\"}")
+            return
+        }
+
+    write_http_resp(cfd, "404 Not Found", "{\"error\":\"NOT_FOUND\"}")
+}
+
+priv fn http_get_loopback(port: u16, req_line: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { zdb_server.net_util.NetError }
+{
+    let sa = zdb_server.net_util.parse_connect_address("127.0.0.1:${port}")?
+    let fd = zdb_server.net_util.connect_tcp_with_timeout(sa, 2000u32)?
+    defer std.sys.Net.close_quiet(move fd)
+    let raw = "${req_line} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    zdb_server.net_util.write_stream_all(fd, raw)?
+    let resp = zdb_tests.support.http_helpers.read_all_raw(fd)
+    std.text.from_utf8_lossy(resp.view_of())
+}
+
+priv fn http_post_stepdown(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { zdb_server.net_util.NetError }
+{
+    let sa = zdb_server.net_util.parse_connect_address("127.0.0.1:${port}")?
+    let fd = zdb_server.net_util.connect_tcp_with_timeout(sa, 2000u32)?
+    defer std.sys.Net.close_quiet(move fd)
+    let raw = "POST /v1/admin/stepdown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    zdb_server.net_util.write_stream_all(fd, raw)?
+    let _ = zdb_tests.support.http_helpers.read_all_raw(fd)
+}
+
+priv fn find_leader_node(nodes: Vec<ClusterNode>) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let st = nodes[i].status()
+        if st.running && st.role == .Leader { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn wait_leader_node(nodes: Vec<ClusterNode>, timeout_ms: u64) -> u64
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    while std.sys.Clock.now() < deadline {
+        if find_leader_node(nodes) is .Some(i) { return i }
+        let _ = try { std.tasks.sleep(std.time.millis(10))? }
+    }
+    assert false
+    0u64
+}
+
+priv fn find_node_idx_by_id(nodes: Vec<ClusterNode>, nid: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].id == nid { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn mutate_with_retry(
+    nodes: Vec<ClusterNode>,
+    start_idx: u64,
+    env: zdb_core.model.mutation.MutationEnvelope,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    timeout_ms: u64,
+) -> zdb_core.partition.partition_engine.MutateOutcome
+    needs { std.sys.Clock, std.tasks.Tasks, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, zdb_core.io.network_io.NetworkIo }
+{
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    let target_idx = start_idx
+    while std.sys.Clock.now() < deadline {
+        let res = nodes[target_idx].mutate(env, auth, 1500u64)
+        match move res {
+            .Ok(out) => return move out,
+            .NotLeader(hint) => {
+                if hint is .Some(hid) {
+                    if find_node_idx_by_id(nodes, hid) is .Some(hi) {
+                        target_idx = hi
+                        continue
+                    }
+                }
+                target_idx = match find_leader_node(nodes) {
+                    .Some(li) => li,
+                    .None => (target_idx + 1u64) % nodes.len(),
+                }
+            }
+            .TimedOut => {
+                target_idx = match find_leader_node(nodes) {
+                    .Some(li) => li,
+                    .None => (target_idx + 1u64) % nodes.len(),
+                }
+            }
+        }
+        let _ = try { std.tasks.sleep(std.time.millis(20))? }
+    }
+    assert false
+    zdb_core.partition.partition_engine.MutateOutcome {
+        partition_id: "", revision: 0u64, generation: 0u64, status: .Ok,
+        result: .Absent, replayed: false,
+    }
+}
+
+priv fn linearizable_read_with_retry(
+    nodes: Vec<ClusterNode>,
+    path: zdb_core.model.path.Path,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    timeout_ms: u64,
+) -> zdb_core.model.value.Value
+    needs { std.sys.Clock, std.tasks.Tasks, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, zdb_core.io.network_io.NetworkIo }
+{
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    let target_idx = match find_leader_node(nodes) { .Some(li) => li, .None => 0u64 }
+    while std.sys.Clock.now() < deadline {
+        let res = nodes[target_idx].linearizable_read(path, auth, 1500u64)
+        match move res {
+            .Ok(v) => return move v,
+            .NotLeader(hint) => {
+                if hint is .Some(hid) {
+                    if find_node_idx_by_id(nodes, hid) is .Some(hi) {
+                        target_idx = hi
+                        continue
+                    }
+                }
+                target_idx = match find_leader_node(nodes) {
+                    .Some(li) => li,
+                    .None => (target_idx + 1u64) % nodes.len(),
+                }
+            }
+            .TimedOut => {
+                target_idx = match find_leader_node(nodes) {
+                    .Some(li) => li,
+                    .None => (target_idx + 1u64) % nodes.len(),
+                }
+            }
+        }
+        let _ = try { std.tasks.sleep(std.time.millis(20))? }
+    }
+    assert false
+    .Absent
+}
+
+priv fn close_cluster_nodes(move nodes: Vec<ClusterNode>) needs { zdb_core.io.storage_io.StorageIo } {
+    for n in move nodes { n.close() }
+}
+
+priv fn run_raft_loop(
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move node_stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move stack: std.sync.Shared<std.sync.Mutex<Option<NodeStack>>>,
+) needs { std.tasks.Tasks, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, zdb_core.io.network_io.NetworkIo } {
+    defer std.sync.Shared.release_atomic(move stop)
+    defer std.sync.Shared.release_atomic(move node_stop)
+    defer release_node_stack_opt(move stack)
+
+    while !(std.sync.Shared.with(stop) { a => a.load(.Acquire) }) {
+        if !(std.sync.Shared.with(node_stop) { a => a.load(.Acquire) }) {
+            std.sync.Shared.with_mutex(stack) { mut opt =>
+                let cur = std.mem.replace(mut opt, .None)
+                if move cur is .Some(s) {
+                    let _ = try { s.raft.step()? }
+                    let prev = std.mem.replace(mut opt, .Some(move s))
+                    if move prev is .Some(x) { x.close() }
+                }
+            }
+        }
+        let _ = try { std.tasks.sleep(std.time.millis(8))? }
+    }
+}
+
+priv fn run_http_loop(
+    move http_lfd: std.os.Fd,
+    node_id: u32,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move stack: std.sync.Shared<std.sync.Mutex<Option<NodeStack>>>,
+    move running: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, zdb_core.io.network_io.NetworkIo } {
+    defer std.sys.Net.close_quiet(move http_lfd)
+    defer std.sync.Shared.release_atomic(move stop)
+    defer release_node_stack_opt(move stack)
+    defer std.sync.Shared.release_atomic(move running)
+    let _ = try { std.sys.Net.set_nonblocking(http_lfd, true)? }
+    while !(std.sync.Shared.with(stop) { a => a.load(.Acquire) }) {
+        let ready: bool = (try {
+            zdb_server.net_util.wait_socket_readable(http_lfd.borrow(), std.sys.Clock.now().saturating_add(20_000_000u64))?
+        }) is .Ok(())
+        if !ready { continue }
+        let acc_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept(http_lfd)?)
+        } catch { e => .Err(e) }
+        if move acc_res is .Ok(cfd) {
+            handle_cluster_http_conn(
+                move cfd,
+                node_id,
+                stack,
+                running,
+            )
+        }
+    }
+}
+
+priv fn close_sr_lfd_ch(move ch: std.sync.Channel<(u32, std.os.Fd)>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move ch) { move item =>
+        let (_, fd) = move item
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn close_sr_http_ch(
+    move ch: std.sync.Channel<(
+        u32,
+        std.os.Fd,
+        std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>,
+        std.sync.Shared<std.sync.Mutex<Option<NodeStack>>>,
+        std.sync.Shared<std.sync.Atomic<bool>>,
+    )>,
+) needs { std.sys.Net, zdb_core.io.storage_io.StorageIo } {
+    std.sync.Channel.close_drain(move ch) { move tup =>
+        let (_, fd, ioh, stk, rn) = move tup
+        std.sys.Net.close_quiet(move fd)
+        std.sync.Shared.release_atomic(move rn)
+        std.sync.Shared.release_mutex(move ioh)
+        release_node_stack_opt(move stk)
+    }
+}
+
+test "ClusterSingleRaftRunner 3-node localhost TCP + PosixStorageIO write, stepdown failover, and read continuity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let base_dir = "/tmp/zdb_blood_harness_single_raft"
+        let _ = try { std.sys.Fs.remove_tree(base_dir)? }
+        let _ = try { std.sys.Fs.make_dir_all(base_dir)? }
+        defer { let _ = try { std.sys.Fs.remove_tree(base_dir)? } }
+
+        let node_ids: [u32; 3] = [1u32, 2u32, 3u32]
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let outbox = std.sync.Shared.new(std.sync.Channel.new<TcpOutMsg>(4096u64))
+        let inboxes: Vec<(u32, Vec<zdb_core.io.network_io.NetMessage>)> = Vec.new()
+        inboxes.push((1u32, Vec.new()))
+        inboxes.push((2u32, Vec.new()))
+        inboxes.push((3u32, Vec.new()))
+
+        let net_state = std.sync.Shared.new_mutex(TcpNetState {
+            stop: std.sync.Shared.share(stop),
+            inboxes: move inboxes,
+            outbox: std.sync.Shared.share(outbox),
+        })
+        defer close_tcp_net_state(move net_state)
+        defer std.sync.Shared.release_with(move outbox) { move ch => std.sync.Channel.close_drain(move ch) { move _ => {} } }
+
+        let ports: Vec<(u32, u16)> = Vec.new()
+        let ch_rlfd = std.sync.Channel.new<(u32, std.os.Fd)>(3u64)
+        defer close_sr_lfd_ch(move ch_rlfd)
+        let root_io = zdb_core_posix.posix_io.PosixStorageIo.new(base_dir)
+        defer root_io.close()
+
+        let seed_base: u64 = 0x5A4442_C105u64
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(root_io.handle()),
+            zdb_core_posix.real_clock.RealClock,
+            TcpNetworkLayer(std.sync.Shared.share(net_state)),
+        } {
+            let ch_r_io = std.sync.Channel.new<(std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>, std.sync.Shared<std.sync.Atomic<bool>>, std.sync.Shared<std.sync.Mutex<Option<NodeStack>>>)>(3u64)
+            let ch_http = std.sync.Channel.new<(u32, std.os.Fd, std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>, std.sync.Shared<std.sync.Mutex<Option<NodeStack>>>, std.sync.Shared<std.sync.Atomic<bool>>)>(3u64)
+            defer std.sync.Channel.close_drain(move ch_r_io) { move tup =>
+                let (ioh, stp, stk) = move tup
+                std.sync.Shared.release_atomic(move stp)
+                std.sync.Shared.release_mutex(move ioh)
+        release_node_stack_opt(move stk)
+            }
+            defer close_sr_http_ch(move ch_http)
+            let nodes: Vec<ClusterNode> = Vec.with_capacity(3u64)
+            defer close_cluster_nodes(move nodes)
+            let ni: u64 = 0u64
+            while ni < 3u64 {
+                let nid = node_ids[ni]
+                let _ = try { std.sys.Fs.make_dir_all("${base_dir}/node_${nid}")? }
+                let sa = zdb_server.net_util.parse_listen_address("127.0.0.1:0")?
+                let rlfd = std.sys.Net.listen(sa, std.sys.ListenOptions { reuse_addr: true, backlog: 64i32 })?
+                let rport = try { std.sys.Net.local_port(rlfd)? } catch { e => { std.sys.Net.close_quiet(move rlfd); fail e } }
+                ports.push((nid, rport))
+                match move ch_rlfd.try_send((nid, move rlfd)) { .Ok(()) => {}, .Err(.Full { item }) | .Err(.Closed { item }) => { let (_, fd_d) = move item; std.sys.Net.close_quiet(move fd_d) } }
+
+                let hlfd = std.sys.Net.listen(sa, std.sys.ListenOptions { reuse_addr: true, backlog: 64i32 })?
+                let hport = try { std.sys.Net.local_port(hlfd)? } catch { e => { std.sys.Net.close_quiet(move hlfd); fail e } }
+
+                let node_res: Result<ClusterNode, zdb_core.consensus.raft.RaftError> = try {
+                    .Ok(ClusterNode.create(
+                        nid,
+                        node_ids,
+                        seed_base.wrapping_mul(131u64).wrapping_add(nid.to_u64().wrapping_mul(977u64)),
+                        hport,
+                    )?)
+                } catch { e => .Err(e) }
+                let node = match move node_res {
+                    .Ok(nd) => move nd,
+                    .Err(e) => { std.sys.Net.close_quiet(move hlfd); fail e }
+                }
+                match move ch_r_io.try_send((root_io.handle(), std.sync.Shared.share(node.node_stop), std.sync.Shared.share(node.stack))) {
+                    .Ok(()) => {}
+                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                        let (ioh, stp, stk) = move item
+                        std.sync.Shared.release_atomic(move stp)
+                        std.sync.Shared.release_mutex(move ioh)
+        release_node_stack_opt(move stk)
+                    }
+                }
+                match move ch_http.try_send((nid, move hlfd, root_io.handle(), std.sync.Shared.share(node.stack), std.sync.Shared.share(node.running))) {
+                    .Ok(()) => {}
+                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                        let (_, fd_d, ioh, stk, rn) = move item
+                        std.sys.Net.close_quiet(move fd_d)
+                        std.sync.Shared.release_atomic(move rn)
+                        std.sync.Shared.release_mutex(move ioh)
+        release_node_stack_opt(move stk)
+                    }
+                }
+                nodes.push(move node)
+                ni = ni + 1u64
+            }
+
+            scope {
+                let t_snd = fork {
+                    run_tcp_sender(ports, std.sync.Shared.share(outbox), std.sync.Shared.share(stop))
+                }
+                let t_acc0 = fork {
+                    if try { ch_rlfd.recv()? } is .Ok((acc_id, fd)) {
+                        run_tcp_accept(move fd, acc_id, std.sync.Shared.share(net_state), std.sync.Shared.share(stop))
+                    }
+                }
+                let t_acc1 = fork {
+                    if try { ch_rlfd.recv()? } is .Ok((acc_id, fd)) {
+                        run_tcp_accept(move fd, acc_id, std.sync.Shared.share(net_state), std.sync.Shared.share(stop))
+                    }
+                }
+                let t_acc2 = fork {
+                    if try { ch_rlfd.recv()? } is .Ok((acc_id, fd)) {
+                        run_tcp_accept(move fd, acc_id, std.sync.Shared.share(net_state), std.sync.Shared.share(stop))
+                    }
+                }
+                let t_r0 = fork {
+                    if try { ch_r_io.recv()? } is .Ok(tup) {
+                        let (ioh, nstop, nstk) = move tup
+                        provide {
+                            zdb_core_posix.posix_io.PosixStorageLayer(ioh),
+                            zdb_core_posix.real_clock.RealClock,
+                            TcpNetworkLayer(std.sync.Shared.share(net_state)),
+                        } {
+                            run_raft_loop(std.sync.Shared.share(stop), move nstop, move nstk)
+                        }
+                    }
+                }
+                let t_r1 = fork {
+                    if try { ch_r_io.recv()? } is .Ok(tup) {
+                        let (ioh, nstop, nstk) = move tup
+                        provide {
+                            zdb_core_posix.posix_io.PosixStorageLayer(ioh),
+                            zdb_core_posix.real_clock.RealClock,
+                            TcpNetworkLayer(std.sync.Shared.share(net_state)),
+                        } {
+                            run_raft_loop(std.sync.Shared.share(stop), move nstop, move nstk)
+                        }
+                    }
+                }
+                let t_r2 = fork {
+                    if try { ch_r_io.recv()? } is .Ok(tup) {
+                        let (ioh, nstop, nstk) = move tup
+                        provide {
+                            zdb_core_posix.posix_io.PosixStorageLayer(ioh),
+                            zdb_core_posix.real_clock.RealClock,
+                            TcpNetworkLayer(std.sync.Shared.share(net_state)),
+                        } {
+                            run_raft_loop(std.sync.Shared.share(stop), move nstop, move nstk)
+                        }
+                    }
+                }
+                let t_h0 = fork {
+                    if try { ch_http.recv()? } is .Ok(tup) {
+                        let (hnid, fd, ioh, nstk, nrun) = move tup
+                        provide {
+                            zdb_core_posix.posix_io.PosixStorageLayer(ioh),
+                            zdb_core_posix.real_clock.RealClock,
+                            TcpNetworkLayer(std.sync.Shared.share(net_state)),
+                        } {
+                            run_http_loop(move fd, hnid, std.sync.Shared.share(stop), move nstk, move nrun)
+                        }
+                    }
+                }
+                let t_h1 = fork {
+                    if try { ch_http.recv()? } is .Ok(tup) {
+                        let (hnid, fd, ioh, nstk, nrun) = move tup
+                        provide {
+                            zdb_core_posix.posix_io.PosixStorageLayer(ioh),
+                            zdb_core_posix.real_clock.RealClock,
+                            TcpNetworkLayer(std.sync.Shared.share(net_state)),
+                        } {
+                            run_http_loop(move fd, hnid, std.sync.Shared.share(stop), move nstk, move nrun)
+                        }
+                    }
+                }
+                let t_h2 = fork {
+                    if try { ch_http.recv()? } is .Ok(tup) {
+                        let (hnid, fd, ioh, nstk, nrun) = move tup
+                        provide {
+                            zdb_core_posix.posix_io.PosixStorageLayer(ioh),
+                            zdb_core_posix.real_clock.RealClock,
+                            TcpNetworkLayer(std.sync.Shared.share(net_state)),
+                        } {
+                            run_http_loop(move fd, hnid, std.sync.Shared.share(stop), move nstk, move nrun)
+                        }
+                    }
+                }
+                    defer {
+                        std.sync.Shared.with(stop) { a => a.store(true, .Release) }
+                        std.tasks.Task.join_ok(move t_h0)
+                        std.tasks.Task.join_ok(move t_h1)
+                        std.tasks.Task.join_ok(move t_h2)
+                        std.tasks.Task.join_ok(move t_r0)
+                        std.tasks.Task.join_ok(move t_r1)
+                        std.tasks.Task.join_ok(move t_r2)
+                        std.tasks.Task.join_ok(move t_acc0)
+                        std.tasks.Task.join_ok(move t_acc1)
+                        std.tasks.Task.join_ok(move t_acc2)
+                        std.tasks.Task.join_ok(move t_snd)
+                    }
+
+                    // 1. Wait for initial leader election over real localhost TCP
+                    let leader1_idx = wait_leader_node(nodes, 5000u64)
+                    let _leader1_id = nodes[leader1_idx].id
+                    let follower_idx = (leader1_idx + 1u64) % 3u64
+
+                    // 2. Verify HTTP /healthz & NOT_LEADER redirect on follower over real HTTP
+                    let health = http_get_loopback(nodes[leader1_idx].http_port, "GET /healthz")?
+                    assert zdb_tests.support.http_helpers.find_str(health, "\"role\":\"leader\"").is_some()
+
+                    let f_read = http_get_loopback(nodes[follower_idx].http_port, "GET /v1/read?path=/orgs/acme/posts/p1")?
+                    assert zdb_tests.support.http_helpers.find_str(f_read, "NOT_LEADER").is_some()
+
+                    // 3. Write before failover (routed through follower -> leader_hint retry!)
+                    let alice = make_alice_auth()
+                    let doc1 = zdb_core.model.value.build_canonical_object([
+                        zdb_core.model.value.Field { key: "title", value: .String("before-failover") },
+                    ])?
+                    let out1 = mutate_with_retry(nodes, follower_idx, zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "c1",
+                        mutation_id: "cluster-m1",
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+                        payload: move doc1,
+                    }, .Some(alice.clone()), 5000u64)
+                    assert out1.status == .Ok
+                    assert out1.revision == 1u64
+
+                    let l_read_ok = false
+                    let lr_deadline = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+                    while std.sys.Clock.now() < lr_deadline {
+                        if find_leader_node(nodes) is .Some(cur_li) {
+                            leader1_idx = cur_li
+                        }
+                        let lr_res: Result<str, zdb_server.net_util.NetError> = try {
+                            .Ok(http_get_loopback(nodes[leader1_idx].http_port, "GET /v1/read?path=/orgs/acme/posts/p1/title")?)
+                        } catch { e => .Err(e) }
+                        if move lr_res is .Ok(body) {
+                            if zdb_tests.support.http_helpers.find_str(body, "before-failover").is_some() {
+                                l_read_ok = true
+                                break
+                            }
+                        }
+                        let _ = try { std.tasks.sleep(std.time.millis(20))? }
+                    }
+                    assert l_read_ok
+
+                    // 4. Trigger leader stepdown / failover via HTTP POST /v1/admin/stepdown
+                    http_post_stepdown(nodes[leader1_idx].http_port)?
+                    let _ = try { std.tasks.sleep(std.time.millis(150))? }
+                    let leader2_idx = wait_leader_node(nodes, 5000u64)
+
+                    // 5. Verify client read & write continuity after failover
+                    let v_before = linearizable_read_with_retry(nodes, zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/title")?, .Some(alice.clone()), 5000u64)
+                    assert v_before == zdb_core.model.value.Value.String("before-failover")
+
+                    let doc2 = zdb_core.model.value.build_canonical_object([
+                        zdb_core.model.value.Field { key: "title", value: .String("after-failover") },
+                    ])?
+                    let out2 = mutate_with_retry(nodes, follower_idx, zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "c1",
+                        mutation_id: "cluster-m2",
+                        op: .Set,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p2")?,
+                        payload: move doc2,
+                    }, .Some(alice.clone()), 5000u64)
+                    assert out2.status == .Ok
+                    assert out2.revision == 2u64
+
+                    let v_after = linearizable_read_with_retry(nodes, zdb_core.model.path.Path.parse("/orgs/acme/posts/p2/title")?, .Some(alice.clone()), 5000u64)
+                    assert v_after == zdb_core.model.value.Value.String("after-failover")
+
+                    // 6. Stop leader2 and verify remaining 2 nodes maintain quorum & continuity, then restart leader2!
+                    let leader2_id = nodes[leader2_idx].id
+                    nodes[leader2_idx].stop_node()
+                    let _ = try { std.tasks.sleep(std.time.millis(200))? }
+                    let leader3_idx = wait_leader_node(nodes, 5000u64)
+                    assert nodes[leader3_idx].id != leader2_id
+
+                    let v_after_stop = linearizable_read_with_retry(nodes, zdb_core.model.path.Path.parse("/orgs/acme/posts/p2/title")?, .Some(alice.clone()), 5000u64)
+                    assert v_after_stop == zdb_core.model.value.Value.String("after-failover")
+
+                    nodes[leader2_idx].restart_node()?
+                    let _ = try { std.tasks.sleep(std.time.millis(250))? }
+                    let _v_restarted = nodes[leader2_idx].linearizable_read(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/title")?, .Some(alice), 2000u64)
+                }
+        }
+    }
+}

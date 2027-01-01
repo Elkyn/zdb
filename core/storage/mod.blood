@@ -1,0 +1,8 @@
+namespace zdb_core.storage
+
+pub const default_block_bytes: u64 = zdb_core.storage.sstable.default_block_bytes
+pub const default_max_memtable_bytes: u64 = zdb_core.storage.memtable.default_max_memtable_bytes
+pub const default_max_segment_bytes: u64 = zdb_core.storage.wal.default_max_segment_bytes
+pub const default_max_frame_bytes: u32 = zdb_core.storage.wal.default_max_frame_bytes
+pub const default_block_cache_bytes: u64 = zdb_core.storage.block_cache.default_max_bytes
+pub const default_bits_per_key: u8 = zdb_core.storage.bloom.default_bits_per_key

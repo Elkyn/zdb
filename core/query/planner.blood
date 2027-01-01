@@ -1,0 +1,3147 @@
+namespace zdb_core.query.planner
+
+@derive(Copy, Eq, Show)
+pub enum PlanError {
+    InvalidQueryAst,
+    UnsupportedQuery,
+    BudgetExceeded,
+    CorruptIndexDef,
+}
+
+pub struct ScanRange {
+    pub start_key: Vec<u8>,
+    pub end_key: Vec<u8>,
+    pub reverse: bool = false,
+}
+
+pub fn ScanRange.duplicate(r: ScanRange) -> ScanRange {
+    let s: Vec<u8> = Vec.with_capacity(r.start_key.len())
+    s.push_bytes(r.start_key.view_of())
+    let e: Vec<u8> = Vec.with_capacity(r.end_key.len())
+    e.push_bytes(r.end_key.view_of())
+    ScanRange {
+        start_key: move s,
+        end_key: move e,
+        reverse: r.reverse,
+    }
+}
+
+pub struct OwnedIndexMeta {
+    pub id: u32,
+    pub name: str,
+    pub collection_pattern: str,
+    pub kind: zdb_core.model.schema.IndexKind,
+    pub fields: Vec<zdb_core.model.schema.IndexField>,
+    pub vector_dims: u32 = 0u32,
+    pub vector_metric: zdb_core.model.schema.VectorMetric = .Cosine,
+    pub collection_group: bool = false,
+    pub state: zdb_core.model.schema.IndexState = .Ready,
+}
+
+pub fn OwnedIndexMeta.from_def(d: zdb_core.model.schema.IndexDef) -> OwnedIndexMeta {
+    let flds: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(d.fields.len())
+    for f in d.fields.view_of() {
+        flds.push(zdb_core.model.schema.IndexField {
+            name: f.name.clone(),
+            direction: f.direction,
+        })
+    }
+    OwnedIndexMeta {
+        id: d.id,
+        name: d.name.clone(),
+        collection_pattern: d.collection_pattern.clone(),
+        kind: d.kind,
+        fields: move flds,
+        vector_dims: d.vector_dims,
+        vector_metric: d.vector_metric,
+        collection_group: d.collection_group,
+        state: d.state,
+    }
+}
+
+pub fn OwnedIndexMeta.duplicate(d: OwnedIndexMeta) -> OwnedIndexMeta {
+    let flds: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(d.fields.len())
+    for f in d.fields.view_of() {
+        flds.push(zdb_core.model.schema.IndexField {
+            name: f.name.clone(),
+            direction: f.direction,
+        })
+    }
+    OwnedIndexMeta {
+        id: d.id,
+        name: d.name.clone(),
+        collection_pattern: d.collection_pattern.clone(),
+        kind: d.kind,
+        fields: move flds,
+        vector_dims: d.vector_dims,
+        vector_metric: d.vector_metric,
+        collection_group: d.collection_group,
+        state: d.state,
+    }
+}
+
+pub struct OrBranchPlan {
+    pub kind: zdb_core.query.explain.PlanKind,
+    pub range: ScanRange,
+    pub index_meta: Option<OwnedIndexMeta> = .None,
+    pub filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new(),
+}
+
+pub fn OrBranchPlan.duplicate(b: OrBranchPlan) -> OrBranchPlan {
+    let im: Option<OwnedIndexMeta> = match b.index_meta {
+        .Some(m) => Option.Some(m.duplicate()),
+        .None => Option.None,
+    }
+    let flts: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(b.filters.len())
+    for f in b.filters.view_of() {
+        flts.push(f.clone())
+    }
+    OrBranchPlan {
+        kind: b.kind,
+        range: b.range.duplicate(),
+        index_meta: move im,
+        filters: move flts,
+    }
+}
+
+pub struct PhysicalPlan {
+    pub kind: zdb_core.query.explain.PlanKind,
+    pub partition_id: str,
+    pub collection_path: zdb_core.model.path.Path,
+    pub collection_prefix: zdb_core.model.path.Path,
+    pub filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new(),
+    pub filter_tree: Option<zdb_core.codec.wire_payloads.FilterNode> = .None,
+    pub or_groups: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = Vec.new(),
+    pub fulltext: Option<zdb_core.codec.wire_payloads.FulltextQuery> = .None,
+    pub vector: Option<zdb_core.codec.wire_payloads.VectorQuery> = .None,
+    pub hybrid: Option<zdb_core.codec.wire_payloads.HybridRrfSpec> = .None,
+    pub fulltext_score: bool = false,
+    pub aggregate: Option<zdb_core.codec.wire_payloads.AggregateSpec> = .None,
+    pub geo: Option<zdb_core.codec.wire_payloads.GeoQuery> = .None,
+    pub collection_group: Option<zdb_core.codec.wire_payloads.CollectionGroupSpec> = .None,
+    pub order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new(),
+    pub limit: Option<u32> = .None,
+    pub effective_limit: u32 = zdb_core.query.budgets.default_max_results,
+    pub shallow: bool = false,
+    pub depth: Option<u16> = .None,
+    pub projection: Vec<str> = Vec.new(),
+    pub count_only: bool = false,
+    pub include_refs: Vec<str> = Vec.new(),
+    pub page_cursor: Option<zdb_core.codec.wire_codec.PageCursor> = .None,
+    pub query_hash: u64 = 0u64,
+    pub primary_range: Option<ScanRange> = .None,
+    pub index_ranges: Vec<ScanRange> = Vec.new(),
+    pub selected_index: Option<OwnedIndexMeta> = .None,
+    pub vector_index: Option<OwnedIndexMeta> = .None,
+    pub fulltext_index: Option<OwnedIndexMeta> = .None,
+    pub geo_index: Option<OwnedIndexMeta> = .None,
+    pub or_branch_plans: Vec<OrBranchPlan> = Vec.new(),
+    pub rls_pushed_predicates: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new(),
+    pub rls_residual_needed: bool = false,
+    pub streaming_agg: bool = false,
+    pub used_fallback: bool = false,
+    pub explain_only: bool = false,
+    pub estimated_cost: u64 = 0u64,
+    pub suggested_indexes: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = Vec.new(),
+    pub budget: zdb_core.query.budgets.QueryBudget = zdb_core.query.budgets.QueryBudget {},
+}
+
+pub fn PhysicalPlan.duplicate(p: PhysicalPlan) -> PhysicalPlan {
+    let filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(p.filters.len())
+    for f in p.filters.view_of() { filters.push(f.clone()) }
+    let ft_tree: Option<zdb_core.codec.wire_payloads.FilterNode> = match p.filter_tree {
+        .Some(n) => Option.Some(zdb_core.query.ast.clone_filter_node(n)),
+        .None => Option.None,
+    }
+    let or_grps: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = Vec.with_capacity(p.or_groups.len())
+    for grp in p.or_groups.view_of() {
+        let gcopy: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(grp.len())
+        for gf in grp.view_of() { gcopy.push(gf.clone()) }
+        or_grps.push(move gcopy)
+    }
+    let ft: Option<zdb_core.codec.wire_payloads.FulltextQuery> = match p.fulltext {
+        .Some(q) => Option.Some(q.clone()),
+        .None => Option.None,
+    }
+    let vec_q: Option<zdb_core.codec.wire_payloads.VectorQuery> = match p.vector {
+        .Some(v) => Option.Some(v.clone()),
+        .None => Option.None,
+    }
+    let agg: Option<zdb_core.codec.wire_payloads.AggregateSpec> = match p.aggregate {
+        .Some(a) => Option.Some(a.clone()),
+        .None => Option.None,
+    }
+    let geo_q: Option<zdb_core.codec.wire_payloads.GeoQuery> = match p.geo {
+        .Some(g) => Option.Some(g.clone()),
+        .None => Option.None,
+    }
+    let cg_q: Option<zdb_core.codec.wire_payloads.CollectionGroupSpec> = match p.collection_group {
+        .Some(c) => Option.Some(c.clone()),
+        .None => Option.None,
+    }
+    let obs: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.with_capacity(p.order_by.len())
+    for ob in p.order_by.view_of() { obs.push(ob.clone()) }
+    let proj: Vec<str> = Vec.with_capacity(p.projection.len())
+    for pr in p.projection.view_of() { proj.push(pr.clone()) }
+    let irefs: Vec<str> = Vec.with_capacity(p.include_refs.len())
+    for ir in p.include_refs.view_of() { irefs.push(ir.clone()) }
+    let pc: Option<zdb_core.codec.wire_codec.PageCursor> = match p.page_cursor {
+        .Some(c) => Option.Some(c.clone()),
+        .None => Option.None,
+    }
+    let pr: Option<ScanRange> = match p.primary_range {
+        .Some(sr) => Option.Some(sr.duplicate()),
+        .None => Option.None,
+    }
+    let irs: Vec<ScanRange> = Vec.with_capacity(p.index_ranges.len())
+    for sr in p.index_ranges.view_of() { irs.push(sr.duplicate()) }
+    let si: Option<OwnedIndexMeta> = match p.selected_index {
+        .Some(m) => Option.Some(m.duplicate()),
+        .None => Option.None,
+    }
+    let vi: Option<OwnedIndexMeta> = match p.vector_index {
+        .Some(m) => Option.Some(m.duplicate()),
+        .None => Option.None,
+    }
+    let fi: Option<OwnedIndexMeta> = match p.fulltext_index {
+        .Some(m) => Option.Some(m.duplicate()),
+        .None => Option.None,
+    }
+    let gi: Option<OwnedIndexMeta> = match p.geo_index {
+        .Some(m) => Option.Some(m.duplicate()),
+        .None => Option.None,
+    }
+    let obps: Vec<OrBranchPlan> = Vec.with_capacity(p.or_branch_plans.len())
+    for bp in p.or_branch_plans.view_of() { obps.push(bp.duplicate()) }
+    let rpp: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(p.rls_pushed_predicates.len())
+    for rf in p.rls_pushed_predicates.view_of() { rpp.push(rf.clone()) }
+    let suggs: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = Vec.with_capacity(p.suggested_indexes.len())
+    for sg in p.suggested_indexes.view_of() { suggs.push(sg.clone()) }
+
+    PhysicalPlan {
+        kind: p.kind,
+        partition_id: p.partition_id.clone(),
+        collection_path: p.collection_path.clone(),
+        collection_prefix: p.collection_prefix.clone(),
+        filters: move filters,
+        filter_tree: move ft_tree,
+        or_groups: move or_grps,
+        fulltext: move ft,
+        vector: move vec_q,
+        hybrid: p.hybrid,
+        fulltext_score: p.fulltext_score,
+        aggregate: move agg,
+        geo: move geo_q,
+        collection_group: move cg_q,
+        order_by: move obs,
+        limit: p.limit,
+        effective_limit: p.effective_limit,
+        shallow: p.shallow,
+        depth: p.depth,
+        projection: move proj,
+        count_only: p.count_only,
+        include_refs: move irefs,
+        page_cursor: move pc,
+        query_hash: p.query_hash,
+        primary_range: move pr,
+        index_ranges: move irs,
+        selected_index: move si,
+        vector_index: move vi,
+        fulltext_index: move fi,
+        geo_index: move gi,
+        or_branch_plans: move obps,
+        rls_pushed_predicates: move rpp,
+        rls_residual_needed: p.rls_residual_needed,
+        streaming_agg: p.streaming_agg,
+        used_fallback: p.used_fallback,
+        explain_only: p.explain_only,
+        estimated_cost: p.estimated_cost,
+        suggested_indexes: move suggs,
+        budget: p.budget.duplicate(),
+    }
+}
+
+pub struct PlanFailure {
+    pub code: zdb_core.model.record.ErrorCode,
+    pub message: str,
+    pub suggested_indexes: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = Vec.new(),
+}
+
+pub enum PlanOutcome {
+    Ok(PhysicalPlan),
+    Rejected(PlanFailure),
+}
+
+pub fn prefix_successor(prefix: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(prefix.len() + 1u64)
+    out.push_bytes(prefix)
+    let i = out.len()
+    while i > 0u64 {
+        let idx = i - 1u64
+        if out[idx] < 0xFFu8 {
+            out[idx] = out[idx] + 1u8
+            let trunc: Vec<u8> = Vec.with_capacity(idx + 1u64)
+            trunc.push_bytes(out.view_of()[0..(idx + 1u64)])
+            return trunc
+        }
+        i = idx
+    }
+    out.push(0xFFu8)
+    out
+}
+
+priv fn encode_index_prefix_bytes(
+    partition_id: str,
+    index_id: u32,
+    components: [zdb_core.codec.storage_codec.IndexKeyComponent],
+) -> Vec<u8> fails { PlanError } {
+    let buf: Vec<u8> = Vec.new()
+    buf.push(zdb_core.codec.storage_codec.KeyFamily.Index.to_u8())
+    zdb_core.codec.storage_codec.encode_bytes(mut buf, partition_id)
+    zdb_core.codec.storage_codec.encode_u32_be(mut buf, index_id)
+    for comp in components {
+        try {
+            zdb_core.codec.storage_codec.encode_key_value_directed(mut buf, comp.value, comp.direction)?
+        } catch {
+            _ => fail PlanError.CorruptIndexDef
+        }
+    }
+    buf
+}
+
+priv fn encode_startswith_prefix_bytes(
+    partition_id: str,
+    index_id: u32,
+    eq_prefix: [zdb_core.codec.storage_codec.IndexKeyComponent],
+    prefix_str: str,
+    dir: zdb_core.model.schema.SortDirection,
+) -> Vec<u8> fails { PlanError } {
+    let buf = encode_index_prefix_bytes(partition_id, index_id, eq_prefix)?
+    let start_pos = buf.len()
+    buf.push(zdb_core.codec.storage_codec.kv_tag_string)
+    zdb_core.codec.storage_codec.encode_bytes_no_term(mut buf, prefix_str)
+    if dir == .Desc {
+        let i = start_pos
+        while i < buf.len() {
+            buf[i] = buf[i] ^ 0xFFu8
+            i = i + 1u64
+        }
+    }
+    buf
+}
+
+priv fn split_segments(s: str) -> Vec<str> {
+    let segs: Vec<str> = Vec.new()
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && bytes[i] == 47u8 {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && bytes[i] != 47u8 {
+            i = i + 1u64
+        }
+        let sub: Vec<u8> = Vec.with_capacity(i - start)
+        sub.push_bytes(bytes[start..i])
+        segs.push(std.text.from_utf8(sub) ?? "")
+    }
+    segs
+}
+
+priv fn is_param_seg(seg: str) -> bool {
+    if seg.len() == 0u64 {
+        return false
+    }
+    let bytes: [u8] = seg
+    if seg == "*" {
+        return true
+    }
+    if bytes[0] == 36u8 {
+        return true
+    }
+    if bytes.len() >= 2u64 && bytes[0] == 123u8 && bytes[bytes.len() - 1u64] == 125u8 {
+        return true
+    }
+    false
+}
+
+priv fn extract_cg_id_for_match(pattern: str) -> Option<str> {
+    if zdb_core.model.path.BoundaryRegistry.extract_collection_group_id(pattern) is .Some(cid) {
+        return Option.Some(move cid)
+    }
+    let pat_segs = split_segments(pattern)
+    if pat_segs.len() == 1u64 && !is_param_seg(pat_segs[0]) {
+        return Option.Some(pat_segs[0].clone())
+    }
+    if pat_segs.len() >= 2u64 && is_param_seg(pat_segs[pat_segs.len() - 1u64]) {
+        let cand = pat_segs[pat_segs.len() - 2u64]
+        if !is_param_seg(cand) {
+            return Option.Some(cand.clone())
+        }
+    }
+    Option.None
+}
+
+/// Matches an index `collection_pattern` against the queried `collection_path` (or `collection_group`).
+/// Supports both exact collection patterns (`"/orgs/$orgId/posts"`) and trailing-param document
+/// patterns (`"/orgs/$orgId/posts/$postId"` matching collection path `"/orgs/acme/posts"`).
+pub fn match_collection_prefix(
+    pattern: str,
+    collection_path: zdb_core.model.path.Path,
+    collection_group_id: Option<str>,
+    index_is_collection_group: bool,
+) -> bool {
+    if collection_group_id is .Some(cg_id) {
+        if !index_is_collection_group {
+            return false
+        }
+        return match extract_cg_id_for_match(pattern) {
+            .Some(extracted) => extracted == cg_id,
+            .None => false,
+        }
+    }
+    let col_segs = split_segments(collection_path.bytes)
+    if index_is_collection_group {
+        if extract_cg_id_for_match(pattern) is .Some(cg_id) {
+            if col_segs.len() >= 1u64 && col_segs[col_segs.len() - 1u64] == cg_id {
+                return true
+            }
+        }
+    }
+    let pat_segs = split_segments(pattern)
+    if pat_segs.len() == 0u64 {
+        return false
+    }
+    let matches_len = if pat_segs.len() == col_segs.len() {
+        col_segs.len()
+    } else if pat_segs.len() >= 2u64 &&
+              col_segs.len() == pat_segs.len() - 1u64 &&
+              is_param_seg(pat_segs[pat_segs.len() - 1u64]) {
+        col_segs.len()
+    } else {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < matches_len {
+        let p = pat_segs[i]
+        let c = col_segs[i]
+        if !is_param_seg(p) && p != c {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Computes fallback document-level suggestion pattern `{collection}/$docId` when no boundary rule matches.
+priv fn collection_suggestion_pattern(col_path: zdb_core.model.path.Path) -> str {
+    if col_path.is_root() {
+        return "/$$docId"
+    }
+    "${col_path.bytes}/$$docId"
+}
+
+priv fn collection_suggestion_pattern_with_boundaries(
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    col_path: zdb_core.model.path.Path,
+) -> str {
+    for rule in boundaries.rules.view_of() {
+        if match_collection_prefix(rule.pattern, col_path, .None, false) {
+            return rule.pattern.clone()
+        }
+    }
+    collection_suggestion_pattern(col_path)
+}
+
+priv fn with_boundary_pattern(
+    s: zdb_core.codec.wire_payloads.SuggestedIndex,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    col_path: zdb_core.model.path.Path,
+) -> zdb_core.codec.wire_payloads.SuggestedIndex {
+    let flds: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(s.fields.len())
+    for f in s.fields.view_of() {
+        flds.push(zdb_core.model.schema.IndexField { name: f.name.clone(), direction: f.direction })
+    }
+    let pat = if s.collection_group {
+        s.collection_pattern.clone()
+    } else {
+        collection_suggestion_pattern_with_boundaries(boundaries, col_path)
+    }
+    zdb_core.codec.wire_payloads.SuggestedIndex {
+        name: s.name.clone(),
+        collection_pattern: move pat,
+        kind: s.kind,
+        fields: move flds,
+        vector_dims: s.vector_dims,
+        vector_metric: s.vector_metric,
+        collection_group: s.collection_group,
+    }
+}
+
+priv fn validate_filter(f: zdb_core.codec.wire_codec.QueryFilter, max_or_branches: u32) fails { PlanError } {
+    if f.field.len() == 0u64 {
+        fail PlanError.InvalidQueryAst
+    }
+    match f.op {
+        .Exists => {
+            if !(f.value is .Boolean(_)) {
+                fail PlanError.InvalidQueryAst
+            }
+        }
+        .StartsWith => {
+            match f.value {
+                .String(s) => {
+                    try {
+                        std.bytes.validate_utf8(s)?
+                    } catch {
+                        std.Malformed { .. } => fail PlanError.InvalidQueryAst
+                    }
+                }
+                _ => fail PlanError.InvalidQueryAst,
+            }
+        }
+        .In => {
+            match f.value {
+                .Array(items) => {
+                    if items.len() > zdb_core.query.ast.max_in_list_len.to_u64() {
+                        fail PlanError.InvalidQueryAst
+                    }
+                    if items.len() > max_or_branches.to_u64() {
+                        fail PlanError.BudgetExceeded
+                    }
+                }
+                _ => fail PlanError.InvalidQueryAst,
+            }
+        }
+        .NotIn | .ArrayContainsAny => {
+            match f.value {
+                .Array(items) => {
+                    if items.len() > max_or_branches.to_u64() {
+                        fail PlanError.BudgetExceeded
+                    }
+                }
+                _ => fail PlanError.InvalidQueryAst,
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn count_filter_tree_nodes(
+    node: zdb_core.codec.wire_payloads.FilterNode,
+    depth: u32,
+    max_or_branches: u32,
+) -> u32 fails { PlanError } {
+    if depth > zdb_core.query.ast.max_filter_tree_depth {
+        fail PlanError.InvalidQueryAst
+    }
+    match node {
+        .Predicate(f) => {
+            validate_filter(f, max_or_branches)?
+            1u32
+        }
+        .AndNodes(ch) | .OrNodes(ch) => {
+            if ch.len() == 0u64 {
+                fail PlanError.InvalidQueryAst
+            }
+            let total: u32 = 1u32
+            for c in ch {
+                total = total + count_filter_tree_nodes(c, depth + 1u32, max_or_branches)?
+                if total > zdb_core.query.ast.max_filter_tree_nodes {
+                    fail PlanError.InvalidQueryAst
+                }
+            }
+            total
+        }
+    }
+}
+
+priv fn effective_hybrid_spec(ast: zdb_core.codec.wire_payloads.QueryAst) -> Option<zdb_core.codec.wire_payloads.HybridRrfSpec> fails { PlanError } {
+    if ast.hybrid is .Some(hyb) {
+        if ast.fulltext_score && !hyb.bm25_only {
+            fail PlanError.InvalidQueryAst
+        }
+        return .Some(hyb)
+    }
+    if ast.fulltext_score {
+        return .Some(zdb_core.codec.wire_payloads.HybridRrfSpec {
+            bm25_only: true,
+            vector_weight: 0.0f32,
+        })
+    }
+    .None
+}
+
+pub fn Planner.validate_ast(
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    budget: zdb_core.query.budgets.QueryBudget,
+) fails { PlanError } {
+    if budget.max_partitions == 0u32 {
+        fail PlanError.BudgetExceeded
+    }
+    if ast.collection_path.bytes.len() == 0u64 {
+        fail PlanError.InvalidQueryAst
+    }
+    let segs = split_segments(ast.collection_path.bytes)
+    if ast.collection_group is .Some(cg) {
+        if cg.collection_id.len() == 0u64 || cg.collection_id.len() > zdb_core.query.ast.max_collection_group_id_len.to_u64() {
+            fail PlanError.InvalidQueryAst
+        }
+        let cid_bytes: [u8] = cg.collection_id
+        for b in cid_bytes {
+            if b == 47u8 {
+                fail PlanError.InvalidQueryAst
+            }
+        }
+        if cg.min_depth is .Some(mind) {
+            if mind < 2u16 || mind.to_u64() > zdb_core.model.path.max_depth {
+                fail PlanError.InvalidQueryAst
+            }
+        }
+        if cg.max_depth is .Some(maxd) {
+            if maxd < 2u16 || maxd.to_u64() > zdb_core.model.path.max_depth {
+                fail PlanError.InvalidQueryAst
+            }
+            if cg.min_depth is .Some(mind) {
+                if mind > maxd {
+                    fail PlanError.InvalidQueryAst
+                }
+            }
+        }
+        if ast.fulltext is .Some(_) || ast.vector is .Some(_) || ast.hybrid is .Some(_) || ast.fulltext_score {
+            fail PlanError.InvalidQueryAst
+        }
+    } else {
+        if (ast.collection_path.depth() % 2u64) != 1u64 {
+            fail PlanError.InvalidQueryAst
+        }
+    }
+    if segs.len() > zdb_core.model.path.max_depth {
+        fail PlanError.InvalidQueryAst
+    }
+
+    if ast.filters.len() > zdb_core.query.ast.max_filters.to_u64() {
+        fail PlanError.InvalidQueryAst
+    }
+    for f in ast.filters.view_of() {
+        validate_filter(f, budget.max_or_branches)?
+    }
+
+    if ast.filter_tree is .Some(tree) {
+        let _ = count_filter_tree_nodes(tree, 1u32, budget.max_or_branches)?
+    }
+
+    if ast.or_groups.len() > zdb_core.query.ast.max_or_groups.to_u64() {
+        fail PlanError.InvalidQueryAst
+    }
+    for grp in ast.or_groups.view_of() {
+        if grp.len() == 0u64 || grp.len() > zdb_core.query.ast.max_or_group_filters.to_u64() {
+            fail PlanError.InvalidQueryAst
+        }
+        for gf in grp.view_of() {
+            validate_filter(gf, budget.max_or_branches)?
+        }
+    }
+
+    if ast.order_by.len() > zdb_core.query.ast.max_order_by.to_u64() {
+        fail PlanError.InvalidQueryAst
+    }
+    for ob in ast.order_by.view_of() {
+        if ob.field.len() == 0u64 {
+            fail PlanError.InvalidQueryAst
+        }
+    }
+
+    if ast.projection.len() > zdb_core.query.ast.max_projection_fields.to_u64() {
+        fail PlanError.InvalidQueryAst
+    }
+    let proj_bytes: u64 = 0u64
+    for pr in ast.projection.view_of() {
+        proj_bytes = proj_bytes + pr.len()
+        if proj_bytes > 4096u64 {
+            fail PlanError.InvalidQueryAst
+        }
+    }
+    if ast.include_refs.len() > zdb_core.query.ast.max_include_refs.to_u64() {
+        fail PlanError.InvalidQueryAst
+    }
+    if ast.limit is .Some(lim) {
+        if lim == 0u32 || lim > zdb_core.query.ast.max_query_limit {
+            fail PlanError.InvalidQueryAst
+        }
+    }
+
+    if ast.fulltext is .Some(ft) {
+        if ft.text.len() > zdb_core.query.ast.max_fulltext_query_len.to_u64() {
+            fail PlanError.BudgetExceeded
+        }
+        if ft.field is .Some(fld) {
+            if fld.len() > 256u64 {
+                fail PlanError.InvalidQueryAst
+            }
+        }
+        if ft.text.len() == 0u64 {
+            fail PlanError.InvalidQueryAst
+        }
+        let tokens = try {
+            zdb_core.partition.fulltext.tokenize_query_unique(ft.text)?
+        } catch {
+            _ => fail PlanError.InvalidQueryAst
+        }
+        if tokens.len() == 0u64 || tokens.len() > zdb_core.query.ast.max_fulltext_query_tokens.to_u64() {
+            fail PlanError.InvalidQueryAst
+        }
+    }
+
+    if ast.vector is .Some(vec) {
+        if vec.field.len() == 0u64 || vec.field.len() > 256u64 || vec.values.len() == 0u64 || vec.values.len() > zdb_core.query.ast.max_vector_dims.to_u64() {
+            fail PlanError.InvalidQueryAst
+        }
+        for qv in vec.values.view_of() {
+            if !std.f32.is_finite(qv) {
+                fail PlanError.InvalidQueryAst
+            }
+        }
+        if vec.max_distance is .Some(md) {
+            if !std.f32.is_finite(md) || md < 0.0f32 {
+                fail PlanError.InvalidQueryAst
+            }
+        }
+    }
+
+    if effective_hybrid_spec(ast)? is .Some(hyb) {
+        if ast.count_only || ast.aggregate is .Some(_) || ast.fulltext is .None {
+            fail PlanError.InvalidQueryAst
+        }
+        if hyb.bm25_only {
+            if ast.vector is .Some(_) || !std.f32.is_finite(hyb.vector_weight) || hyb.vector_weight != 0.0f32 {
+                fail PlanError.InvalidQueryAst
+            }
+        } else if ast.vector is .None {
+            fail PlanError.InvalidQueryAst
+        }
+        if hyb.rrf_k == 0u32 || hyb.rrf_k > 10_000u32 {
+            fail PlanError.InvalidQueryAst
+        }
+        if hyb.candidate_multiplier == 0u16 || hyb.candidate_multiplier > 16u16 {
+            fail PlanError.InvalidQueryAst
+        }
+        if hyb.bm25_k > zdb_core.query.ast.max_hybrid_k || hyb.vector_k > zdb_core.query.ast.max_hybrid_k {
+            fail PlanError.InvalidQueryAst
+        }
+        if !std.f32.is_finite(hyb.bm25_weight) || hyb.bm25_weight < 0.0f32 ||
+           !std.f32.is_finite(hyb.vector_weight) || hyb.vector_weight < 0.0f32 ||
+           (hyb.bm25_weight + hyb.vector_weight) <= 0.0f32 {
+            fail PlanError.InvalidQueryAst
+        }
+        if !std.f32.is_finite(hyb.bm25_k1) || hyb.bm25_k1 < 0.0f32 || hyb.bm25_k1 > 10.0f32 {
+            fail PlanError.InvalidQueryAst
+        }
+        if !std.f32.is_finite(hyb.bm25_b) || hyb.bm25_b < 0.0f32 || hyb.bm25_b > 1.0f32 {
+            fail PlanError.InvalidQueryAst
+        }
+        if ast.limit is .Some(lim) {
+            if lim > zdb_core.query.ast.max_hybrid_k {
+                fail PlanError.BudgetExceeded
+            }
+        }
+    }
+
+    if ast.geo is .Some(g) {
+        if ast.hybrid is .Some(_) || ast.fulltext_score || ast.vector is .Some(_) || ast.fulltext is .Some(_) {
+            fail PlanError.InvalidQueryAst
+        }
+        if g.field.len() == 0u64 || g.field.len() > 256u64 {
+            fail PlanError.InvalidQueryAst
+        }
+        match g.kind {
+            .Near => {
+                let n = match g.near {
+                    .Some(nv) => nv,
+                    .None => fail PlanError.InvalidQueryAst,
+                }
+                if !std.f64.is_finite(n.lat) || !std.f64.is_finite(n.lng) || !std.f64.is_finite(n.radius_meters) {
+                    fail PlanError.InvalidQueryAst
+                }
+                if n.lat < -90.0 || n.lat > 90.0 || n.lng < -180.0 || n.lng > 180.0 || n.radius_meters < 0.0 {
+                    fail PlanError.InvalidQueryAst
+                }
+                if n.radius_meters > budget.effective_max_geo_radius_meters() {
+                    fail PlanError.BudgetExceeded
+                }
+            }
+            .WithinBox => {
+                let b = match g.geo_box {
+                    .Some(bv) => bv,
+                    .None => fail PlanError.InvalidQueryAst,
+                }
+                if !std.f64.is_finite(b.min_lat) || !std.f64.is_finite(b.max_lat) ||
+                   !std.f64.is_finite(b.min_lng) || !std.f64.is_finite(b.max_lng) {
+                    fail PlanError.InvalidQueryAst
+                }
+                if b.min_lat < -90.0 || b.max_lat > 90.0 || b.min_lat > b.max_lat ||
+                   b.min_lng < -180.0 || b.min_lng > 180.0 ||
+                   b.max_lng < -180.0 || b.max_lng > 180.0 {
+                    fail PlanError.InvalidQueryAst
+                }
+            }
+        }
+    }
+
+    if ast.aggregate is .Some(agg) {
+        if ast.count_only || ast.vector is .Some(_) || ast.include_refs.len() > 0u64 || ast.projection.len() > 0u64 || ast.page_cursor is .Some(_) {
+            fail PlanError.InvalidQueryAst
+        }
+        if agg.group_by.len() > zdb_core.query.ast.max_agg_group_by.to_u64() {
+            fail PlanError.InvalidQueryAst
+        }
+        if agg.group_limit is .Some(gl) {
+            if gl == 0u32 || gl > zdb_core.query.budgets.hard_max_agg_groups {
+                fail PlanError.InvalidQueryAst
+            }
+        }
+        let gi: u64 = 0u64
+        while gi < agg.group_by.len() {
+            let gb = agg.group_by[gi]
+            if gb.len() == 0u64 || gb.len() > 256u64 {
+                fail PlanError.InvalidQueryAst
+            }
+            let pj: u64 = 0u64
+            while pj < gi {
+                if agg.group_by[pj] == gb {
+                    fail PlanError.InvalidQueryAst
+                }
+                pj = pj + 1u64
+            }
+            gi = gi + 1u64
+        }
+        if agg.aggs.len() == 0u64 || agg.aggs.len() > zdb_core.query.ast.max_agg_exprs.to_u64() {
+            fail PlanError.InvalidQueryAst
+        }
+        let aliases: Vec<str> = Vec.with_capacity(agg.aggs.len())
+        for ex in agg.aggs.view_of() {
+            if ex.alias.len() == 0u64 || ex.alias.len() > 64u64 {
+                fail PlanError.InvalidQueryAst
+            }
+            for prev in aliases.view_of() {
+                if prev == ex.alias {
+                    fail PlanError.InvalidQueryAst
+                }
+            }
+            for gb in agg.group_by.view_of() {
+                if gb == ex.alias {
+                    fail PlanError.InvalidQueryAst
+                }
+            }
+            aliases.push(ex.alias.clone())
+            match ex.op {
+                .Count => {
+                    if ex.field is .Some(fld) {
+                        if fld.len() == 0u64 || fld.len() > 256u64 {
+                            fail PlanError.InvalidQueryAst
+                        }
+                    }
+                }
+                .Sum | .Avg | .Min | .Max => {
+                    match ex.field {
+                        .Some(fld) => {
+                            if fld.len() == 0u64 || fld.len() > 256u64 {
+                                fail PlanError.InvalidQueryAst
+                            }
+                        }
+                        .None => fail PlanError.InvalidQueryAst,
+                    }
+                }
+            }
+        }
+        for gob in agg.group_order_by.view_of() {
+            if gob.field.len() == 0u64 || gob.field.len() > 256u64 {
+                fail PlanError.InvalidQueryAst
+            }
+            let in_gb = for gb in agg.group_by.view_of() {
+                if gb == gob.field { break true }
+            } else {
+                false
+            }
+            let found = if in_gb {
+                true
+            } else {
+                for al in aliases.view_of() {
+                    if al == gob.field { break true }
+                } else {
+                    false
+                }
+            }
+            if !found {
+                fail PlanError.InvalidQueryAst
+            }
+        }
+    }
+
+    if ast.page_cursor is .Some(_) && ast.count_only {
+        fail PlanError.InvalidQueryAst
+    }
+}
+
+priv fn is_excluded_by_exists_false(
+    filters: [zdb_core.codec.wire_codec.QueryFilter],
+    field_name: str,
+) -> bool {
+    let fnb: [u8] = field_name
+    for f in filters {
+        if f.op == .Exists && (f.value is .Boolean(false)) {
+            if f.field == field_name {
+                return true
+            }
+            let fb: [u8] = f.field
+            if fnb.len() > fb.len() && std.bytes.eq(fnb[0..fb.len()], fb) && fnb[fb.len()] == 46u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn is_field_guaranteed_non_absent(
+    filters: [zdb_core.codec.wire_codec.QueryFilter],
+    field_name: str,
+) -> bool {
+    for f in filters {
+        if f.field != field_name {
+            continue
+        }
+        match f.op {
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .In | .StartsWith | .NotIn | .ArrayContains | .ArrayContainsAny => return true,
+            .Exists => {
+                if f.value is .Boolean(true) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn build_suggested_index(
+    col_path: zdb_core.model.path.Path,
+    filters: [zdb_core.codec.wire_codec.QueryFilter],
+    order_by: [zdb_core.codec.wire_codec.QueryOrderBy],
+) -> zdb_core.codec.wire_payloads.SuggestedIndex {
+    for f in filters {
+        if f.op == .ArrayContains || f.op == .ArrayContainsAny {
+            return zdb_core.codec.wire_payloads.SuggestedIndex {
+                name: "idx_${f.field}_arr",
+                collection_pattern: collection_suggestion_pattern(col_path),
+                kind: .ArrayContains,
+                fields: [zdb_core.model.schema.IndexField { name: f.field.clone(), direction: .Asc }].to_vec(),
+            }
+        }
+    }
+
+    let fields: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+
+    // 1. Equality / IN filters first
+    for f in filters {
+        if f.field == "__path__" || is_excluded_by_exists_false(filters, f.field) {
+            continue
+        }
+        if (f.op == .Eq || f.op == .In) && fields.len() < zdb_core.query.ast.max_suggested_index_fields.to_u64() {
+            let dup = for s in seen.view_of() { if s == f.field { break true } } else { false }
+            if !dup {
+                seen.push(f.field.clone())
+                fields.push(zdb_core.model.schema.IndexField { name: f.field.clone(), direction: .Asc })
+            }
+        }
+    }
+    // 2. Range / Ne / NotIn / StartsWith / Exists(true) filters
+    for f in filters {
+        if f.field == "__path__" || is_excluded_by_exists_false(filters, f.field) {
+            continue
+        }
+        let is_exists_true = f.op == .Exists && (f.value is .Boolean(true))
+        if (f.op == .Gt || f.op == .Ge || f.op == .Lt || f.op == .Le || f.op == .Ne || f.op == .NotIn || f.op == .StartsWith || is_exists_true) &&
+           fields.len() < zdb_core.query.ast.max_suggested_index_fields.to_u64() {
+            let dup = for s in seen.view_of() { if s == f.field { break true } } else { false }
+            if !dup {
+                seen.push(f.field.clone())
+                fields.push(zdb_core.model.schema.IndexField { name: f.field.clone(), direction: .Asc })
+                break
+            }
+        }
+    }
+    // 3. OrderBy fields
+    for ob in order_by {
+        if ob.field != "__path__" && !is_excluded_by_exists_false(filters, ob.field) && fields.len() < zdb_core.query.ast.max_suggested_index_fields.to_u64() {
+            let dup = for s in seen.view_of() { if s == ob.field { break true } } else { false }
+            if !dup {
+                seen.push(ob.field.clone())
+                fields.push(zdb_core.model.schema.IndexField { name: ob.field.clone(), direction: ob.direction })
+            }
+        }
+    }
+    if fields.len() == 0u64 {
+        fields.push(zdb_core.model.schema.IndexField { name: "_key", direction: .Asc })
+    }
+    let kind: zdb_core.model.schema.IndexKind = if fields.len() > 1u64 { .Composite } else { .Scalar }
+    zdb_core.codec.wire_payloads.SuggestedIndex {
+        name: "idx_suggested",
+        collection_pattern: collection_suggestion_pattern(col_path),
+        kind: kind,
+        fields: move fields,
+    }
+}
+
+pub fn build_collection_group_suggested_index(
+    cg: zdb_core.codec.wire_payloads.CollectionGroupSpec,
+    filters: [zdb_core.codec.wire_codec.QueryFilter],
+    order_by: [zdb_core.codec.wire_codec.QueryOrderBy],
+) -> zdb_core.codec.wire_payloads.SuggestedIndex {
+    let dummy_path = zdb_core.model.path.Path.parse("/${cg.collection_id}") ?? zdb_core.model.path.Path.root()
+    let si = build_suggested_index(dummy_path, filters, order_by)
+    zdb_core.codec.wire_payloads.SuggestedIndex {
+        name: "idx_cg_${cg.collection_id}",
+        collection_pattern: "**/${cg.collection_id}/$$docId",
+        kind: si.kind,
+        fields: move si.fields,
+        collection_group: true,
+    }
+}
+
+pub fn build_geo_suggested_index(
+    col_path: zdb_core.model.path.Path,
+    geo: zdb_core.codec.wire_payloads.GeoQuery,
+) -> zdb_core.codec.wire_payloads.SuggestedIndex {
+    zdb_core.codec.wire_payloads.SuggestedIndex {
+        name: "idx_geo_${geo.field}",
+        collection_pattern: collection_suggestion_pattern(col_path),
+        kind: .Geo,
+        fields: [zdb_core.model.schema.IndexField { name: geo.field.clone(), direction: .Asc }],
+    }
+}
+
+pub fn build_vector_suggested_index(
+    col_path: zdb_core.model.path.Path,
+    vec: zdb_core.codec.wire_payloads.VectorQuery,
+) -> zdb_core.codec.wire_payloads.SuggestedIndex {
+    zdb_core.codec.wire_payloads.SuggestedIndex {
+        name: "idx_vec_${vec.field}",
+        collection_pattern: collection_suggestion_pattern(col_path),
+        kind: .Vector,
+        fields: [zdb_core.model.schema.IndexField { name: vec.field.clone(), direction: .Asc }],
+        vector_dims: vec.values.len().to_u32(),
+        vector_metric: vec.metric,
+    }
+}
+
+pub fn build_fulltext_suggested_index(
+    col_path: zdb_core.model.path.Path,
+    ft: zdb_core.codec.wire_payloads.FulltextQuery,
+) -> zdb_core.codec.wire_payloads.SuggestedIndex {
+    match ft.field {
+        .Some(f) => {
+            if f.len() > 0u64 {
+                zdb_core.codec.wire_payloads.SuggestedIndex {
+                    name: "idx_ft_${f}",
+                    collection_pattern: collection_suggestion_pattern(col_path),
+                    kind: .Fulltext,
+                    fields: [zdb_core.model.schema.IndexField { name: f.clone(), direction: .Asc }],
+                }
+            } else {
+                zdb_core.codec.wire_payloads.SuggestedIndex {
+                    name: "idx_ft_all",
+                    collection_pattern: collection_suggestion_pattern(col_path),
+                    kind: .Fulltext,
+                    fields: Vec.new(),
+                }
+            }
+        }
+        .None => zdb_core.codec.wire_payloads.SuggestedIndex {
+            name: "idx_ft_all",
+            collection_pattern: collection_suggestion_pattern(col_path),
+            kind: .Fulltext,
+            fields: Vec.new(),
+        },
+    }
+}
+
+priv fn rule_matches_prefix(rule: zdb_core.model.path.BoundaryRule, scope_segs: [str]) -> bool {
+    let i: u64 = 0u64
+    let check_len = std.num.min(rule.segments.len(), scope_segs.len())
+    while i < check_len {
+        match rule.segments[i] {
+            .Literal(lit) => {
+                if lit != scope_segs[i] {
+                    return false
+                }
+            }
+            .Param(_) => {}
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn resolve_single_partition_for_collection_group_scope_for_col(
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    scope_prefix: zdb_core.model.path.Path,
+    collection_id_opt: Option<str>,
+) -> Option<str> {
+    if scope_prefix.is_root() {
+        return Option.None
+    }
+    let scope_segs = split_segments(scope_prefix.bytes)
+    let scope_len = scope_segs.len()
+    if scope_len == 0u64 || scope_len > zdb_core.model.path.max_depth {
+        return Option.None
+    }
+
+    // 1. Find most specific explicit rule whose prefix covers `scope_prefix`
+    let best_idx: Option<u64> = .None
+    let best_len: u64 = 0u64
+    let best_lits: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < boundaries.rules.len() {
+        let rule = boundaries.rules[ri]
+        if rule.segments.len() <= scope_len && rule_matches_prefix(rule, scope_segs.view_of()) {
+            let better = match best_idx {
+                .None => true,
+                .Some(_) => rule.segments.len() > best_len ||
+                            (rule.segments.len() == best_len && rule.literal_count > best_lits),
+            }
+            if better {
+                best_idx = .Some(ri)
+                best_len = rule.segments.len()
+                best_lits = rule.literal_count
+            }
+        }
+        ri = ri + 1u64
+    }
+
+    let fixed_pid: str = match best_idx {
+        .Some(bi) => {
+            let cover_rule = boundaries.rules[bi]
+            if cover_rule.bucket_var is .Some(_) && cover_rule.bucket_count > 1u32 {
+                return Option.None
+            }
+            if cover_rule.partition_is_literal {
+                cover_rule.partition_source.clone()
+            } else {
+                let found_pid: Option<str> = .None
+                let si: u64 = 0u64
+                while si < cover_rule.segments.len() {
+                    if cover_rule.segments[si] is .Param(pname) {
+                        if pname == cover_rule.partition_source {
+                            found_pid = .Some(scope_segs[si].clone())
+                            break
+                        }
+                    }
+                    si = si + 1u64
+                }
+                match move found_pid {
+                    .Some(p) => p,
+                    .None => return Option.None,
+                }
+            }
+        }
+        .None => {
+            if !boundaries.auto_boundary {
+                return Option.None
+            }
+            for rule in boundaries.rules.view_of() {
+                if rule.segments.len() > scope_len && rule_matches_prefix(rule, scope_segs.view_of()) {
+                    return Option.None
+                }
+            }
+            return Option.Some(scope_segs[0].clone())
+        }
+    }
+
+    // 2. Verify no deeper explicit rule overlapping `scope_prefix` can route matching descendants differently
+    for rule in boundaries.rules.view_of() {
+        if rule.segments.len() <= scope_len || rule.segments.len() < 2u64 {
+            continue
+        }
+        if !rule_matches_prefix(rule, scope_segs.view_of()) {
+            continue
+        }
+        if collection_id_opt is .Some(cid) {
+            let col_seg = rule.segments[rule.segments.len() - 2u64]
+            if col_seg is .Literal(lit) {
+                if lit != cid {
+                    continue
+                }
+            }
+        }
+        if collection_id_opt is .Some(_) && rule.bucket_var is .Some(_) && rule.bucket_count > 1u32 {
+            return Option.None
+        }
+        let rule_pid: Option<str> = if rule.partition_is_literal {
+            .Some(rule.partition_source.clone())
+        } else {
+            let rp: Option<str> = .None
+            let si: u64 = 0u64
+            while si < scope_len && si < rule.segments.len() {
+                if rule.segments[si] is .Param(pname) {
+                    if pname == rule.partition_source {
+                        rp = .Some(scope_segs[si].clone())
+                        break
+                    }
+                }
+                si = si + 1u64
+            }
+            rp
+        }
+        match move rule_pid {
+            .None => return Option.None,
+            .Some(rpid) => {
+                if rpid != fixed_pid {
+                    return Option.None
+                }
+            }
+        }
+    }
+
+    Option.Some(move fixed_pid)
+}
+
+/// Checks if a collection-group `scope_prefix` resolves unambiguously to a single partition.
+pub fn resolve_single_partition_for_collection_group_scope(
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    scope_prefix: zdb_core.model.path.Path,
+) -> Option<str> {
+    resolve_single_partition_for_collection_group_scope_for_col(boundaries, scope_prefix, .None)
+}
+
+priv fn convert_rls_predicate_op(op: zdb_core.security.rls_compiler.PredicateOp) -> Option<zdb_core.codec.wire_codec.FilterOp> {
+    match op {
+        .Eq => .Some(.Eq),
+        .Neq => .Some(.Ne),
+        .Lt => .Some(.Lt),
+        .Lte => .Some(.Le),
+        .Gt => .Some(.Gt),
+        .Gte => .Some(.Ge),
+        .InList => .Some(.In),
+        .ArrayContains => .Some(.ArrayContains),
+    }
+}
+
+priv fn is_filter_index_safe(op: zdb_core.codec.wire_codec.FilterOp, val: zdb_core.model.value.Value) -> bool {
+    match op {
+        .Eq | .Gt | .Ge | .Lt | .Le | .StartsWith | .In | .ArrayContains | .ArrayContainsAny => true,
+        .Exists => match val {
+            .Boolean(true) => true,
+            _ => false,
+        },
+        .Ne | .NotIn => false,
+    }
+}
+
+priv fn filter_targets_field(filters: [zdb_core.codec.wire_codec.QueryFilter], field_name: str) -> bool {
+    for f in filters {
+        if f.field == field_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_non_path_asc_order_by(order_by: [zdb_core.codec.wire_codec.QueryOrderBy]) -> bool {
+    for ob in order_by {
+        if ob.field != "__path__" || ob.direction != .Asc {
+            return true
+        }
+    }
+    false
+}
+
+priv fn can_use_cg_presence_index(
+    filters: [zdb_core.codec.wire_codec.QueryFilter],
+    order_by: [zdb_core.codec.wire_codec.QueryOrderBy],
+) -> bool {
+    if has_non_path_asc_order_by(order_by) {
+        return false
+    }
+    for f in filters {
+        if f.field == "__path__" {
+            continue
+        }
+        if f.op == .Exists && (f.value is .Boolean(false)) {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn compute_index_eq_and_range_for_fields(
+    partition_id: str,
+    def: OwnedIndexMeta,
+    filters: [zdb_core.codec.wire_codec.QueryFilter],
+    order_by: [zdb_core.codec.wire_codec.QueryOrderBy],
+    is_collection_group: bool,
+    require_all_non_absent: bool,
+) -> Option<(ScanRange, u32)> fails { PlanError } {
+    if def.kind != .Scalar && def.kind != .Composite && def.kind != .ArrayContains {
+        return Option.None
+    }
+
+    // Sparse-index safety: a 0x02 index omits docs missing ANY indexed field.
+    for idx_f in def.fields.view_of() {
+        if is_excluded_by_exists_false(filters, idx_f.name) {
+            return Option.None
+        }
+    }
+
+    // Pure collection-group presence index (`fields.len() == 0`)
+    if def.fields.len() == 0u64 {
+        if is_collection_group && can_use_cg_presence_index(filters, order_by) {
+            let pfx = encode_index_prefix_bytes(partition_id, def.id, [])?
+            let end_k = prefix_successor(pfx.view_of())
+            return Option.Some((ScanRange { start_key: move pfx, end_key: move end_k, reverse: false }, 1u32))
+        }
+        return Option.None
+    }
+
+    // Sparse-index completeness for aggregate / count_only (and collection_group allow_presence)
+    if require_all_non_absent {
+        for idx_f in def.fields.view_of() {
+            if !is_field_guaranteed_non_absent(filters, idx_f.name) {
+                return Option.None
+            }
+        }
+    }
+
+    // ArrayContains index: only usable on single field with ArrayContains predicate
+    if def.kind == .ArrayContains {
+        let f0 = def.fields[0]
+        for f in filters {
+            if f.field == f0.name && f.op == .ArrayContains && is_filter_index_safe(f.op, f.value) {
+                let comp = zdb_core.codec.storage_codec.IndexKeyComponent {
+                    value: f.value.clone(),
+                    direction: f0.direction,
+                }
+                let pfx = encode_index_prefix_bytes(partition_id, def.id, [move comp])?
+                let end_k = prefix_successor(pfx.view_of())
+                return Option.Some((ScanRange { start_key: move pfx, end_key: move end_k, reverse: false }, 150u32))
+            }
+        }
+        return Option.None
+    }
+
+    // Scalar or Composite: match equality prefix, then at most one range/StartsWith/Exists(true)/Ne/NotIn field
+    let eq_comps: Vec<zdb_core.codec.storage_codec.IndexKeyComponent> = Vec.new()
+    let matched_eq_count: u32 = 0u32
+    let matched_range: bool = false
+    let range_start: Vec<u8> = Vec.new()
+    let range_end: Vec<u8> = Vec.new()
+
+    let fi: u64 = 0u64
+    while fi < def.fields.len() {
+        let idx_f = def.fields[fi]
+        let eq_val_opt: Option<zdb_core.model.value.Value> = .None
+        for f in filters {
+            if f.field == idx_f.name && f.op == .Eq {
+                eq_val_opt = Option.Some(f.value.clone())
+                break
+            }
+        }
+        match eq_val_opt {
+            .Some(ev) => {
+                eq_comps.push(zdb_core.codec.storage_codec.IndexKeyComponent {
+                    value: move ev,
+                    direction: idx_f.direction,
+                })
+                matched_eq_count = matched_eq_count + 1u32
+                fi = fi + 1u64
+            }
+            .None => {
+                // Check range/StartsWith/Exists(true)/Ne/NotIn on this trailing field
+                let has_low = false
+                let low_incl = true
+                let low_val = zdb_core.model.value.Value.Absent
+                let has_high = false
+                let high_incl = true
+                let high_val = zdb_core.model.value.Value.Absent
+                let sw_opt: Option<str> = .None
+                let has_non_absent_match = false
+
+                for f in filters {
+                    if f.field != idx_f.name {
+                        continue
+                    }
+                    match f.op {
+                        .Gt => {
+                            if !has_low || zdb_core.model.value.Value.compare(f.value, low_val) is .Greater {
+                                has_low = true; low_incl = false; low_val = f.value.clone()
+                            } else if zdb_core.model.value.Value.compare(f.value, low_val) is .Equal {
+                                low_incl = false
+                            }
+                        }
+                        .Ge => {
+                            if !has_low || zdb_core.model.value.Value.compare(f.value, low_val) is .Greater {
+                                has_low = true; low_incl = true; low_val = f.value.clone()
+                            }
+                        }
+                        .Lt => {
+                            if !has_high || zdb_core.model.value.Value.compare(f.value, high_val) is .Less {
+                                has_high = true; high_incl = false; high_val = f.value.clone()
+                            } else if zdb_core.model.value.Value.compare(f.value, high_val) is .Equal {
+                                high_incl = false
+                            }
+                        }
+                        .Le => {
+                            if !has_high || zdb_core.model.value.Value.compare(f.value, high_val) is .Less {
+                                has_high = true; high_incl = true; high_val = f.value.clone()
+                            }
+                        }
+                        .StartsWith => {
+                            if f.value is .String(s) {
+                                sw_opt = Option.Some(s.clone())
+                            }
+                        }
+                        .Exists => {
+                            if f.value is .Boolean(true) {
+                                has_non_absent_match = true
+                            }
+                        }
+                        .Ne | .NotIn => {
+                            has_non_absent_match = true
+                        }
+                        _ => {}
+                    }
+                }
+
+                if sw_opt is .Some(sw_str) {
+                    let s_key = encode_startswith_prefix_bytes(partition_id, def.id, eq_comps.view_of(), sw_str, idx_f.direction)?
+                    let e_key = prefix_successor(s_key.view_of())
+                    range_start = move s_key
+                    range_end = move e_key
+                    matched_range = true
+                } else if has_low || has_high {
+                    let base_pfx = encode_index_prefix_bytes(partition_id, def.id, eq_comps.view_of())?
+                    if idx_f.direction == .Asc {
+                        if has_low {
+                            let lc = zdb_core.codec.storage_codec.IndexKeyComponent { value: move low_val, direction: .Asc }
+                            let lp = encode_index_prefix_bytes(partition_id, def.id, append_comp(eq_comps.view_of(), lc).view_of())?
+                            range_start = if low_incl { move lp } else { prefix_successor(lp.view_of()) }
+                        } else {
+                            range_start = clone_byte_vec(base_pfx)
+                        }
+                        if has_high {
+                            let hc = zdb_core.codec.storage_codec.IndexKeyComponent { value: move high_val, direction: .Asc }
+                            let hp = encode_index_prefix_bytes(partition_id, def.id, append_comp(eq_comps.view_of(), hc).view_of())?
+                            range_end = if high_incl { prefix_successor(hp.view_of()) } else { move hp }
+                        } else {
+                            range_end = prefix_successor(base_pfx.view_of())
+                        }
+                    } else {
+                        // Desc reverses low/high storage bounds
+                        if has_high {
+                            let hc = zdb_core.codec.storage_codec.IndexKeyComponent { value: move high_val, direction: .Desc }
+                            let hp = encode_index_prefix_bytes(partition_id, def.id, append_comp(eq_comps.view_of(), hc).view_of())?
+                            range_start = if high_incl { move hp } else { prefix_successor(hp.view_of()) }
+                        } else {
+                            range_start = clone_byte_vec(base_pfx)
+                        }
+                        if has_low {
+                            let lc = zdb_core.codec.storage_codec.IndexKeyComponent { value: move low_val, direction: .Desc }
+                            let lp = encode_index_prefix_bytes(partition_id, def.id, append_comp(eq_comps.view_of(), lc).view_of())?
+                            range_end = if low_incl { prefix_successor(lp.view_of()) } else { move lp }
+                        } else {
+                            range_end = prefix_successor(base_pfx.view_of())
+                        }
+                    }
+                    matched_range = true
+                } else if has_non_absent_match {
+                    let base_pfx = encode_index_prefix_bytes(partition_id, def.id, eq_comps.view_of())?
+                    range_start = clone_byte_vec(base_pfx)
+                    range_end = prefix_successor(base_pfx.view_of())
+                    matched_range = true
+                }
+                break
+            }
+        }
+    }
+
+    // Check order_by direction compatibility on remaining fields starting at fi
+    let reverse_scan = false
+    let order_matched: u32 = 0u32
+    if order_by.len() > 0u64 {
+        let obi: u64 = 0u64
+        let idx_pos = fi
+        let dir_determined = false
+        while obi < order_by.len() {
+            let ob = order_by[obi]
+            if ob.field == "__path__" && ob.direction == .Asc {
+                break
+            }
+            // Any field already equality-pinned in def.fields[0..fi] is trivially constant across all scanned rows
+            let is_eq_pinned = false
+            let eqi: u64 = 0u64
+            while eqi < fi {
+                if def.fields[eqi].name == ob.field {
+                    is_eq_pinned = true
+                    break
+                }
+                eqi = eqi + 1u64
+            }
+            if is_eq_pinned {
+                order_matched = order_matched + 1u32
+                obi = obi + 1u64
+                continue
+            }
+            if idx_pos >= def.fields.len() {
+                return Option.None
+            }
+            if def.fields[idx_pos].name != ob.field {
+                return Option.None
+            }
+            let want_rev = def.fields[idx_pos].direction != ob.direction
+            if !dir_determined {
+                reverse_scan = want_rev
+                dir_determined = true
+            } else if want_rev != reverse_scan {
+                return Option.None
+            }
+            order_matched = order_matched + 1u32
+            obi = obi + 1u64
+            idx_pos = idx_pos + 1u64
+        }
+    }
+
+    if matched_eq_count == 0u32 && !matched_range && order_matched == 0u32 {
+        return Option.None
+    }
+
+    let final_range = if matched_range {
+        ScanRange { start_key: move range_start, end_key: move range_end, reverse: reverse_scan }
+    } else {
+        let pfx = encode_index_prefix_bytes(partition_id, def.id, eq_comps.view_of())?
+        let end_k = prefix_successor(pfx.view_of())
+        ScanRange { start_key: move pfx, end_key: move end_k, reverse: reverse_scan }
+    }
+
+    let score = (matched_eq_count * 100u32) + (if matched_range { 40u32 } else { 0u32 }) + (order_matched * 50u32)
+    Option.Some((move final_range, score))
+}
+
+priv fn clone_byte_vec(v: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(v.len())
+    out.push_bytes(v.view_of())
+    out
+}
+
+priv fn append_comp(
+    base: [zdb_core.codec.storage_codec.IndexKeyComponent],
+    extra: zdb_core.codec.storage_codec.IndexKeyComponent,
+) -> Vec<zdb_core.codec.storage_codec.IndexKeyComponent> {
+    let out: Vec<zdb_core.codec.storage_codec.IndexKeyComponent> = Vec.with_capacity(base.len() + 1u64)
+    for c in base {
+        out.push(zdb_core.codec.storage_codec.IndexKeyComponent {
+            value: c.value.clone(),
+            direction: c.direction,
+        })
+    }
+    out.push(zdb_core.codec.storage_codec.IndexKeyComponent {
+        value: extra.value.clone(),
+        direction: extra.direction,
+    })
+    out
+}
+
+priv fn check_streaming_agg_eligible(
+    agg_opt: Option<zdb_core.codec.wire_payloads.AggregateSpec>,
+    selected_idx: Option<OwnedIndexMeta>,
+    filters: [zdb_core.codec.wire_codec.QueryFilter],
+) -> bool {
+    let agg = match agg_opt {
+        .Some(a) => a,
+        .None => return false,
+    }
+    if agg.group_by.len() == 0u64 {
+        return false
+    }
+    let def = match selected_idx {
+        .Some(d) => d,
+        .None => return false,
+    }
+    if def.kind != .Scalar && def.kind != .Composite {
+        return false
+    }
+    if def.fields.len() == 0u64 {
+        return false
+    }
+    let fi: u64 = 0u64
+    while fi < def.fields.len() {
+        let is_eq = for f in filters {
+            if f.field == def.fields[fi].name && f.op == .Eq {
+                break true
+            }
+        } else {
+            false
+        }
+        if !is_eq {
+            break
+        }
+        fi = fi + 1u64
+    }
+    let gi: u64 = 0u64
+    while gi < agg.group_by.len() {
+        if fi + gi >= def.fields.len() {
+            return false
+        }
+        if def.fields[fi + gi].name != agg.group_by[gi] {
+            return false
+        }
+        gi = gi + 1u64
+    }
+    // Every field from `fi` onward must be guaranteed non-absent because 0x02 indexes omit absent rows
+    let ri = fi
+    while ri < def.fields.len() {
+        if !is_field_guaranteed_non_absent(filters, def.fields[ri].name) {
+            return false
+        }
+        ri = ri + 1u64
+    }
+    true
+}
+
+priv fn clone_branches(src: [Vec<zdb_core.codec.wire_codec.QueryFilter>]) -> Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> {
+    let out: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = Vec.with_capacity(src.len())
+    for br in src {
+        let copy: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(br.len())
+        for f in br.view_of() { copy.push(f.clone()) }
+        out.push(move copy)
+    }
+    out
+}
+
+priv fn append_filter_to_branches(
+    mut branches: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>>,
+    f: zdb_core.codec.wire_codec.QueryFilter,
+    max_branches: u32,
+) fails { PlanError } {
+    if f.op == .In || f.op == .ArrayContainsAny {
+        let items = match f.value {
+            .Array(arr) => arr,
+            _ => fail PlanError.InvalidQueryAst,
+        }
+        if items.len() == 0u64 {
+            branches = Vec.new()
+            return
+        }
+        if branches.len() * items.len() > max_branches.to_u64() {
+            fail PlanError.BudgetExceeded
+        }
+        let eq_op = if f.op == .ArrayContainsAny {
+            zdb_core.codec.wire_codec.FilterOp.ArrayContains
+        } else {
+            zdb_core.codec.wire_codec.FilterOp.Eq
+        }
+        let next: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = Vec.with_capacity(branches.len() * items.len())
+        for item in items {
+            for br in branches.view_of() {
+                let copy: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(br.len() + 1u64)
+                for bf in br.view_of() { copy.push(bf.clone()) }
+                copy.push(zdb_core.codec.wire_codec.QueryFilter {
+                    field: f.field.clone(),
+                    op: eq_op,
+                    value: item.clone(),
+                })
+                next.push(move copy)
+            }
+        }
+        branches = move next
+        return
+    }
+    for br in mut branches {
+        br.push(f.clone())
+    }
+}
+
+priv fn expand_filter_node_into_branches(
+    mut branches: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>>,
+    node: zdb_core.codec.wire_payloads.FilterNode,
+    max_branches: u32,
+) fails { PlanError } {
+    match node {
+        .Predicate(f) => append_filter_to_branches(mut branches, f, max_branches)?,
+        .AndNodes(children) => {
+            for ch in children {
+                expand_filter_node_into_branches(mut branches, ch, max_branches)?
+            }
+        }
+        .OrNodes(children) => {
+            if children.len() == 0u64 {
+                return
+            }
+            if branches.len() * children.len() > max_branches.to_u64() {
+                fail PlanError.BudgetExceeded
+            }
+            let next: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = Vec.new()
+            for ch in children {
+                let sub = clone_branches(branches.view_of())
+                expand_filter_node_into_branches(mut sub, ch, max_branches)?
+                if next.len() + sub.len() > max_branches.to_u64() {
+                    fail PlanError.BudgetExceeded
+                }
+                for sb in move sub {
+                    next.push(move sb)
+                }
+            }
+            branches = move next
+        }
+    }
+}
+
+priv fn expand_or_branches(
+    filters: [zdb_core.codec.wire_codec.QueryFilter],
+    filter_tree: Option<zdb_core.codec.wire_payloads.FilterNode>,
+    or_groups: [Vec<zdb_core.codec.wire_codec.QueryFilter>],
+    max_branches: u32,
+) -> Option<Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>>> fails { PlanError } {
+    let has_in = for f in filters {
+        if f.op == .In || f.op == .ArrayContainsAny { break true }
+    } else {
+        false
+    }
+    if or_groups.len() == 0u64 && !has_in && filter_tree is .None {
+        return Option.None
+    }
+
+    let branches: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = Vec.new()
+    branches.push(Vec.new())
+
+    for f in filters {
+        append_filter_to_branches(mut branches, f, max_branches)?
+    }
+    if filter_tree is .Some(tree) {
+        expand_filter_node_into_branches(mut branches, tree, max_branches)?
+    }
+    if or_groups.len() > 0u64 {
+        if branches.len() * or_groups.len() > max_branches.to_u64() {
+            fail PlanError.BudgetExceeded
+        }
+        let next: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = Vec.new()
+        for grp in or_groups {
+            let sub = clone_branches(branches.view_of())
+            for gf in grp.view_of() {
+                append_filter_to_branches(mut sub, gf, max_branches)?
+            }
+            if next.len() + sub.len() > max_branches.to_u64() {
+                fail PlanError.BudgetExceeded
+            }
+            for sb in move sub {
+                next.push(move sb)
+            }
+        }
+        branches = move next
+    }
+    if branches.len() <= 1u64 && !has_in && or_groups.len() == 0u64 {
+        // Flattened single conjunction (e.g. AndNodes only)
+        if branches.len() == 1u64 {
+            return Option.Some(move branches)
+        }
+    }
+    Option.Some(move branches)
+}
+
+@derive(Copy)
+pub struct Planner {}
+
+@derive(Copy, Eq, Show)
+pub enum CollectionGroupPolicy {
+    Allowed,
+    Disallowed,
+}
+
+pub fn Planner.plan(
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    index_mgr: zdb_core.partition.index_manager.IndexManager,
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+    budget: zdb_core.query.budgets.QueryBudget,
+) -> PlanOutcome fails { PlanError } {
+    Planner.plan_with_fulltext(ast, boundaries, index_mgr, rls, auth, membership, budget, true)?
+}
+
+pub fn Planner.plan_with_fulltext(
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    index_mgr: zdb_core.partition.index_manager.IndexManager,
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+    budget: zdb_core.query.budgets.QueryBudget,
+    has_fulltext_index: bool,
+) -> PlanOutcome fails { PlanError } {
+    let raw_defs = zdb_core.partition.index_manager.IndexManager.list_indexes(index_mgr)
+    let metas: Vec<OwnedIndexMeta> = Vec.with_capacity(raw_defs.len())
+    for d in raw_defs.view_of() {
+        metas.push(OwnedIndexMeta.from_def(d))
+    }
+    Planner.plan_with_indexes(
+        ast,
+        boundaries,
+        metas.view_of(),
+        rls,
+        auth,
+        membership,
+        budget,
+        has_fulltext_index,
+        .Allowed,
+    )?
+}
+
+pub fn Planner.plan_for_partition(
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    index_mgr: zdb_core.partition.index_manager.IndexManager,
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+    budget: zdb_core.query.budgets.QueryBudget,
+    has_fulltext_index: bool,
+    partition_override: str,
+) -> PlanOutcome fails { PlanError } {
+    let raw_defs = zdb_core.partition.index_manager.IndexManager.list_indexes(index_mgr)
+    let metas: Vec<OwnedIndexMeta> = Vec.with_capacity(raw_defs.len())
+    for d in raw_defs.view_of() {
+        metas.push(OwnedIndexMeta.from_def(d))
+    }
+    Planner.plan_with_indexes_in_partition(
+        ast,
+        boundaries,
+        metas.view_of(),
+        rls,
+        auth,
+        membership,
+        budget,
+        has_fulltext_index,
+        .Allowed,
+        .Some(partition_override.clone()),
+    )?
+}
+
+pub fn Planner.plan_with_indexes(
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    indexes: [OwnedIndexMeta],
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+    budget: zdb_core.query.budgets.QueryBudget,
+    has_fulltext_index: bool,
+    cg_policy: CollectionGroupPolicy,
+) -> PlanOutcome fails { PlanError } {
+    Planner.plan_with_indexes_in_partition(
+        ast,
+        boundaries,
+        indexes,
+        rls,
+        auth,
+        membership,
+        budget,
+        has_fulltext_index,
+        cg_policy,
+        .None,
+    )?
+}
+
+priv fn match_fulltext_index_for_query(idx: OwnedIndexMeta, field_opt: Option<str>) -> bool {
+    if idx.kind != .Fulltext {
+        return false
+    }
+    let is_field_restricted = match field_opt {
+        .Some(fld) => fld.len() > 0u64,
+        .None => false,
+    }
+    if is_field_restricted {
+        if idx.fields.len() == 0u64 {
+            return true
+        }
+        let target = match field_opt {
+            .Some(fld) => fld,
+            .None => "",
+        }
+        for f in idx.fields.view_of() {
+            if f.name == target {
+                return true
+            }
+        }
+        false
+    } else {
+        // Unrestricted search across all fields MUST ONLY match an all-fields index (fields.len() == 0)
+        idx.fields.len() == 0u64
+    }
+}
+
+pub fn Planner.plan_with_indexes_in_partition(
+    ast: zdb_core.codec.wire_payloads.QueryAst,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    indexes: [OwnedIndexMeta],
+    rls: zdb_core.security.rls_compiler.RlsEngine,
+    auth: Option<zdb_core.security.jwt.AuthContext>,
+    membership: Option<zdb_core.security.rls_compiler.MembershipLookup>,
+    budget: zdb_core.query.budgets.QueryBudget,
+    has_fulltext_index: bool,
+    cg_policy: CollectionGroupPolicy,
+    partition_override: Option<str>,
+) -> PlanOutcome fails { PlanError } {
+    Planner.validate_ast(ast, budget)?
+
+    let qhash = zdb_core.query.ast.query_hash(ast)
+    let eff_limit: u32 = match ast.limit {
+        .Some(lim) => std.num.min(lim, budget.max_results),
+        .None => budget.max_results,
+    }
+    if eff_limit == 0u32 {
+        fail PlanError.InvalidQueryAst
+    }
+
+    // Resolve partition & collection prefix
+    let partition_id: str = "default"
+    let col_prefix: zdb_core.model.path.Path = ast.collection_path.clone()
+
+    if ast.collection_group is .Some(cg) {
+        if cg_policy == .Disallowed {
+            fail PlanError.UnsupportedQuery
+        }
+        match partition_override {
+            .Some(opid) => {
+                partition_id = opid.clone()
+                if cg.scope_prefix is .Some(sp) {
+                    col_prefix = sp.clone()
+                } else {
+                    col_prefix = zdb_core.model.path.Path.root()
+                }
+            }
+            .None => {
+                if cg.scope_prefix is .Some(sp) {
+                    col_prefix = sp.clone()
+                    if resolve_single_partition_for_collection_group_scope_for_col(boundaries, sp, .Some(cg.collection_id.clone())) is .Some(pid) {
+                        partition_id = pid
+                    }
+                } else {
+                    col_prefix = zdb_core.model.path.Path.root()
+                }
+            }
+        }
+    } else {
+        partition_id = match partition_override {
+            .Some(opid) => opid.clone(),
+            .None => {
+                let pid = try {
+                    zdb_core.model.path.BoundaryRegistry.resolve_collection_partition(boundaries, ast.collection_path)?
+                } catch {
+                    _ => fail PlanError.InvalidQueryAst
+                }
+                move pid
+            }
+        }
+        col_prefix = ast.collection_path.clone()
+    }
+
+    // Copy base AST slices
+    let user_filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(ast.filters.len())
+    for f in ast.filters.view_of() { user_filters.push(f.clone()) }
+    let eff_filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(ast.filters.len())
+    for f in ast.filters.view_of() { eff_filters.push(f.clone()) }
+    let rls_pushed: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new()
+    let rls_residual = false
+
+    let base_or_grps: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = Vec.with_capacity(ast.or_groups.len())
+    for grp in ast.or_groups.view_of() {
+        let g: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(grp.len())
+        for gf in grp.view_of() { g.push(gf.clone()) }
+        base_or_grps.push(move g)
+    }
+
+    let obs: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.with_capacity(ast.order_by.len())
+    for ob in ast.order_by.view_of() { obs.push(ob.clone()) }
+    let proj: Vec<str> = Vec.with_capacity(ast.projection.len())
+    for pr in ast.projection.view_of() { proj.push(pr.clone()) }
+    let irefs: Vec<str> = Vec.with_capacity(ast.include_refs.len())
+    for ir in ast.include_refs.view_of() { irefs.push(ir.clone()) }
+
+    let primary_kr = zdb_core.codec.storage_codec.encode_record_prefix_range(partition_id, col_prefix)
+    let path_rev = obs.len() == 1u64 && obs[0].field == "__path__" && obs[0].direction == .Desc
+    let primary_range = ScanRange {
+        start_key: move primary_kr.start,
+        end_key: move primary_kr.end,
+        reverse: path_rev,
+    }
+
+    // 1. RLS list constraint check (short-circuit deny vs predicate pushdown)
+    if auth is .Some(ctx) {
+        if ast.collection_group is .Some(cg) {
+            if !rls.is_collection_group_list_feasible(cg.collection_id, cg.scope_prefix, ctx, membership) {
+                return PlanOutcome.Ok(PhysicalPlan {
+                    kind: .ShortCircuitDenied,
+                    partition_id: partition_id,
+                    collection_path: ast.collection_path.clone(),
+                    collection_prefix: col_prefix,
+                    filters: move eff_filters,
+                    or_groups: move base_or_grps,
+                    fulltext: match ast.fulltext { .Some(v) => .Some(v.clone()), .None => .None },
+                    vector: match ast.vector { .Some(v) => .Some(v.clone()), .None => .None },
+                    hybrid: ast.hybrid,
+                    fulltext_score: ast.fulltext_score,
+                    aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
+                    geo: match ast.geo { .Some(v) => .Some(v.clone()), .None => .None },
+                    collection_group: match ast.collection_group { .Some(v) => .Some(v.clone()), .None => .None },
+                    order_by: move obs,
+                    limit: ast.limit,
+                    effective_limit: eff_limit,
+                    shallow: ast.shallow,
+                    depth: ast.depth,
+                    projection: move proj,
+                    count_only: ast.count_only,
+                    include_refs: move irefs,
+                    page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
+                    query_hash: qhash,
+                    primary_range: .Some(move primary_range),
+                    explain_only: budget.explain_only,
+                    budget: budget.duplicate(),
+                })
+            }
+            rls_residual = true
+        } else {
+            let constraint = rls.extract_list_predicates(ast.collection_path, ctx, membership)
+            if !constraint.allowed {
+                return PlanOutcome.Ok(PhysicalPlan {
+                    kind: .ShortCircuitDenied,
+                    partition_id: partition_id,
+                    collection_path: ast.collection_path.clone(),
+                    collection_prefix: col_prefix,
+                    filters: move eff_filters,
+                    or_groups: move base_or_grps,
+                    fulltext: match ast.fulltext { .Some(v) => .Some(v.clone()), .None => .None },
+                    vector: match ast.vector { .Some(v) => .Some(v.clone()), .None => .None },
+                    hybrid: ast.hybrid,
+                    fulltext_score: ast.fulltext_score,
+                    aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
+                    geo: match ast.geo { .Some(v) => .Some(v.clone()), .None => .None },
+                    collection_group: match ast.collection_group { .Some(v) => .Some(v.clone()), .None => .None },
+                    order_by: move obs,
+                    limit: ast.limit,
+                    effective_limit: eff_limit,
+                    shallow: ast.shallow,
+                    depth: ast.depth,
+                    projection: move proj,
+                    count_only: ast.count_only,
+                    include_refs: move irefs,
+                    page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
+                    query_hash: qhash,
+                    primary_range: .Some(move primary_range),
+                    explain_only: budget.explain_only,
+                    budget: budget.duplicate(),
+                })
+            }
+            rls_residual = constraint.has_residual
+            for rp in constraint.predicates.view_of() {
+                if convert_rls_predicate_op(rp.op) is .Some(fop) {
+                    let qf = zdb_core.codec.wire_codec.QueryFilter {
+                        field: rp.field_name.clone(),
+                        op: fop,
+                        value: rp.value.clone(),
+                    }
+                    rls_pushed.push(qf.clone())
+                    eff_filters.push(move qf)
+                } else {
+                    rls_residual = true
+                }
+            }
+        }
+    }
+
+    // Filter candidate READY indexes matching collection pattern (or collection_group)
+    let is_cg = ast.collection_group is .Some(_)
+    let ready_indexes: Vec<OwnedIndexMeta> = Vec.new()
+    match ast.collection_group {
+        .Some(cg) => {
+            for idx in indexes {
+                if idx.state == .Ready && idx.collection_group &&
+                   match_collection_prefix(idx.collection_pattern, ast.collection_path, .Some(cg.collection_id.clone()), true) {
+                    ready_indexes.push(idx.duplicate())
+                }
+            }
+        }
+        .None => {
+            for idx in indexes {
+                if idx.state == .Ready && !idx.collection_group &&
+                   match_collection_prefix(idx.collection_pattern, ast.collection_path, .None, false) {
+                    ready_indexes.push(idx.duplicate())
+                }
+            }
+        }
+    }
+
+    let allow_fb = budget.allow_fallback_scan || budget.unindexed_scan_threshold > 0u64
+
+    // 2. Hybrid RRF (Fulltext + Vector, or bm25_only / fulltext_score)
+    if effective_hybrid_spec(ast)? is .Some(hyb) {
+        let ft_q = match ast.fulltext {
+            .Some(v) => v.clone(),
+            .None => zdb_core.codec.wire_payloads.FulltextQuery { text: "" },
+        }
+        let matched_ft: Option<OwnedIndexMeta> = .None
+        if has_fulltext_index {
+            for idx in ready_indexes.view_of() {
+                if match_fulltext_index_for_query(idx, ft_q.field) {
+                    matched_ft = Option.Some(idx.duplicate())
+                    break
+                }
+            }
+        }
+        if hyb.bm25_only && matched_ft is .None && !allow_fb {
+            return PlanOutcome.Rejected(PlanFailure {
+                code: .IndexRequired,
+                message: "BM25 query requires a ready Fulltext index",
+                suggested_indexes: [with_boundary_pattern(build_fulltext_suggested_index(ast.collection_path, ft_q), boundaries, ast.collection_path)],
+            })
+        }
+        let matched_vec: Option<OwnedIndexMeta> = .None
+        if !hyb.bm25_only {
+            if ast.vector is .Some(vq) {
+                for idx in ready_indexes.view_of() {
+                    if idx.kind == .Vector && idx.fields.len() >= 1u64 && idx.fields[0].name == vq.field && idx.vector_dims == vq.values.len().to_u32() {
+                        matched_vec = Option.Some(idx.duplicate())
+                        break
+                    }
+                }
+            }
+        }
+        if !hyb.bm25_only && matched_vec is .None {
+            if !allow_fb {
+                let vq = match ast.vector {
+                    .Some(v) => v.clone(),
+                    .None => zdb_core.codec.wire_payloads.VectorQuery { field: "vec", values: [] },
+                }
+                return PlanOutcome.Rejected(PlanFailure {
+                    code: .IndexRequired,
+                    message: "Hybrid query requires a ready Vector index",
+                    suggested_indexes: [with_boundary_pattern(build_vector_suggested_index(ast.collection_path, vq), boundaries, ast.collection_path)],
+                })
+            }
+        }
+        if !hyb.bm25_only && matched_ft is .None && !allow_fb {
+            return PlanOutcome.Rejected(PlanFailure {
+                code: .IndexRequired,
+                message: "Hybrid query requires a ready Fulltext index",
+                suggested_indexes: [with_boundary_pattern(build_fulltext_suggested_index(ast.collection_path, ft_q), boundaries, ast.collection_path)],
+            })
+        }
+        let usable_ft = matched_ft is .Some(_)
+        let usable_vec = hyb.bm25_only || matched_vec is .Some(_)
+        let kind: zdb_core.query.explain.PlanKind = if usable_ft && usable_vec {
+            .IndexFulltext
+        } else {
+            .FallbackScan
+        }
+        return PlanOutcome.Ok(PhysicalPlan {
+            kind: kind,
+            partition_id: partition_id,
+            collection_path: ast.collection_path.clone(),
+            collection_prefix: col_prefix,
+            filters: move user_filters,
+            filter_tree: match ast.filter_tree { .Some(v) => .Some(zdb_core.query.ast.clone_filter_node(v)), .None => .None },
+            or_groups: move base_or_grps,
+            fulltext: match ast.fulltext { .Some(v) => .Some(v.clone()), .None => .None },
+            vector: match ast.vector { .Some(v) => .Some(v.clone()), .None => .None },
+            hybrid: .Some(hyb),
+            fulltext_score: ast.fulltext_score,
+            aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
+            geo: match ast.geo { .Some(v) => .Some(v.clone()), .None => .None },
+            order_by: move obs,
+            limit: ast.limit,
+            effective_limit: eff_limit,
+            shallow: ast.shallow,
+            depth: ast.depth,
+            projection: move proj,
+            count_only: ast.count_only,
+            include_refs: move irefs,
+            page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
+            query_hash: qhash,
+            primary_range: .Some(move primary_range),
+            vector_index: move matched_vec,
+            fulltext_index: move matched_ft,
+            rls_pushed_predicates: move rls_pushed,
+            rls_residual_needed: rls_residual,
+            used_fallback: kind == .FallbackScan,
+            explain_only: budget.explain_only,
+            estimated_cost: 200u64,
+            budget: budget.duplicate(),
+        })
+    }
+
+    // 3. Vector Query
+    if ast.vector is .Some(vq) {
+        let matched_vec: Option<OwnedIndexMeta> = .None
+        for idx in ready_indexes.view_of() {
+            if idx.kind == .Vector && idx.fields.len() >= 1u64 && idx.fields[0].name == vq.field && idx.vector_dims == vq.values.len().to_u32() {
+                matched_vec = Option.Some(idx.duplicate())
+                break
+            }
+        }
+        if matched_vec is .None && !allow_fb {
+            return PlanOutcome.Rejected(PlanFailure {
+                code: .IndexRequired,
+                message: "Vector query requires a ready Vector index",
+                suggested_indexes: [build_vector_suggested_index(ast.collection_path, vq)],
+            })
+        }
+        let used_fb = matched_vec is .None
+        let suggs: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = if used_fb {
+            [with_boundary_pattern(build_vector_suggested_index(ast.collection_path, vq), boundaries, ast.collection_path)]
+        } else {
+            Vec.new()
+        }
+        return PlanOutcome.Ok(PhysicalPlan {
+            kind: if used_fb { .FallbackScan } else { .IndexVector },
+            partition_id: partition_id,
+            collection_path: ast.collection_path.clone(),
+            collection_prefix: col_prefix,
+            filters: move user_filters,
+            filter_tree: match ast.filter_tree { .Some(v) => .Some(zdb_core.query.ast.clone_filter_node(v)), .None => .None },
+            or_groups: move base_or_grps,
+            fulltext: match ast.fulltext { .Some(v) => .Some(v.clone()), .None => .None },
+            vector: .Some(vq.clone()),
+            order_by: move obs,
+            limit: ast.limit,
+            effective_limit: eff_limit,
+            shallow: ast.shallow,
+            depth: ast.depth,
+            projection: move proj,
+            count_only: ast.count_only,
+            include_refs: move irefs,
+            page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
+            query_hash: qhash,
+            primary_range: .Some(move primary_range),
+            vector_index: move matched_vec,
+            rls_pushed_predicates: move rls_pushed,
+            rls_residual_needed: rls_residual,
+            used_fallback: used_fb,
+            explain_only: budget.explain_only,
+            estimated_cost: if used_fb { 1000u64 } else { 50u64 },
+            suggested_indexes: move suggs,
+            budget: budget.duplicate(),
+        })
+    }
+
+    // 4. Fulltext Query
+    if ast.fulltext is .Some(ftq) {
+        let matched_ft: Option<OwnedIndexMeta> = .None
+        if has_fulltext_index {
+            for idx in ready_indexes.view_of() {
+                if match_fulltext_index_for_query(idx, ftq.field) {
+                    matched_ft = Option.Some(idx.duplicate())
+                    break
+                }
+            }
+        }
+        let usable_ft = matched_ft is .Some(_)
+        if !usable_ft && !allow_fb {
+            return PlanOutcome.Rejected(PlanFailure {
+                code: .IndexRequired,
+                message: "Fulltext query requires a ready Fulltext index",
+                suggested_indexes: [with_boundary_pattern(build_fulltext_suggested_index(ast.collection_path, ftq), boundaries, ast.collection_path)],
+            })
+        }
+        let used_fb = !usable_ft
+        let suggs: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = if used_fb {
+            [with_boundary_pattern(build_fulltext_suggested_index(ast.collection_path, ftq), boundaries, ast.collection_path)]
+        } else {
+            Vec.new()
+        }
+        return PlanOutcome.Ok(PhysicalPlan {
+            kind: if used_fb { .FallbackScan } else { .IndexFulltext },
+            partition_id: partition_id,
+            collection_path: ast.collection_path.clone(),
+            collection_prefix: col_prefix,
+            filters: move user_filters,
+            filter_tree: match ast.filter_tree { .Some(v) => .Some(zdb_core.query.ast.clone_filter_node(v)), .None => .None },
+            or_groups: move base_or_grps,
+            fulltext: .Some(ftq.clone()),
+            fulltext_score: ast.fulltext_score,
+            aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
+            order_by: move obs,
+            limit: ast.limit,
+            effective_limit: eff_limit,
+            shallow: ast.shallow,
+            depth: ast.depth,
+            projection: move proj,
+            count_only: ast.count_only,
+            include_refs: move irefs,
+            page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
+            query_hash: qhash,
+            primary_range: .Some(move primary_range),
+            fulltext_index: move matched_ft,
+            rls_pushed_predicates: move rls_pushed,
+            rls_residual_needed: rls_residual,
+            used_fallback: used_fb,
+            explain_only: budget.explain_only,
+            estimated_cost: if used_fb { 1000u64 } else { 40u64 },
+            suggested_indexes: move suggs,
+            budget: budget.duplicate(),
+        })
+    }
+
+    // 5. Geo Query (single-collection or collection_group, with OR/IN/FilterTree expansion)
+    if ast.geo is .Some(gq) {
+        let geo_branches: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = if expand_or_branches(
+            eff_filters.view_of(), ast.filter_tree, base_or_grps.view_of(), budget.max_or_branches,
+        )? is .Some(branches) {
+            if branches.len() == 0u64 {
+                return PlanOutcome.Ok(PhysicalPlan {
+                    kind: .OrUnion,
+                    partition_id: partition_id,
+                    collection_path: ast.collection_path.clone(),
+                    collection_prefix: col_prefix,
+                    filters: move user_filters,
+                    filter_tree: match ast.filter_tree { .Some(v) => .Some(zdb_core.query.ast.clone_filter_node(v)), .None => .None },
+                    or_groups: move base_or_grps,
+                    geo: .Some(gq.clone()),
+                    collection_group: match ast.collection_group { .Some(v) => .Some(v.clone()), .None => .None },
+                    aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
+                    order_by: move obs,
+                    limit: ast.limit,
+                    effective_limit: eff_limit,
+                    shallow: ast.shallow,
+                    depth: ast.depth,
+                    projection: move proj,
+                    count_only: ast.count_only,
+                    include_refs: move irefs,
+                    page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
+                    query_hash: qhash,
+                    primary_range: .Some(move primary_range),
+                    rls_pushed_predicates: move rls_pushed,
+                    rls_residual_needed: rls_residual,
+                    explain_only: budget.explain_only,
+                    estimated_cost: 1u64,
+                    budget: budget.duplicate(),
+                })
+            }
+            branches
+        } else {
+            let single_br: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(eff_filters.len())
+            for f in eff_filters.view_of() { single_br.push(f.clone()) }
+            [move single_br].to_vec()
+        }
+
+        let matched_geo: Option<OwnedIndexMeta> = .None
+        for idx in ready_indexes.view_of() {
+            if idx.kind == .Geo && idx.fields.len() >= 1u64 && idx.fields[idx.fields.len() - 1u64].name == gq.field {
+                let all_branches_ok = true
+                for br in geo_branches.view_of() {
+                    let pi: u64 = 0u64
+                    while pi + 1u64 < idx.fields.len() {
+                        let has_eq = for f in br.view_of() {
+                            if f.field == idx.fields[pi].name && f.op == .Eq {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !has_eq {
+                            all_branches_ok = false
+                            break
+                        }
+                        pi = pi + 1u64
+                    }
+                    if !all_branches_ok {
+                        break
+                    }
+                }
+                if all_branches_ok {
+                    matched_geo = Option.Some(idx.duplicate())
+                    break
+                }
+            }
+        }
+        let sugg_geo = match ast.collection_group {
+            .Some(cg) => {
+                let s = build_geo_suggested_index(ast.collection_path, gq)
+                zdb_core.codec.wire_payloads.SuggestedIndex {
+                    name: "idx_cg_${cg.collection_id}_geo_${gq.field}",
+                    collection_pattern: "**/${cg.collection_id}/$$docId",
+                    kind: s.kind,
+                    fields: move s.fields,
+                    collection_group: true,
+                }
+            }
+            .None => with_boundary_pattern(build_geo_suggested_index(ast.collection_path, gq), boundaries, ast.collection_path),
+        }
+        if matched_geo is .None {
+            if !allow_fb {
+                return PlanOutcome.Rejected(PlanFailure {
+                    code: .IndexRequired,
+                    message: "Geo query requires a ready Geo index",
+                    suggested_indexes: [move sugg_geo],
+                })
+            }
+            return PlanOutcome.Ok(PhysicalPlan {
+                kind: if is_cg { .CollectionGroupScan } else { .FallbackScan },
+                partition_id: partition_id,
+                collection_path: ast.collection_path.clone(),
+                collection_prefix: col_prefix,
+                filters: move user_filters,
+                filter_tree: match ast.filter_tree { .Some(v) => .Some(zdb_core.query.ast.clone_filter_node(v)), .None => .None },
+                or_groups: move base_or_grps,
+                geo: .Some(gq.clone()),
+                collection_group: match ast.collection_group { .Some(v) => .Some(v.clone()), .None => .None },
+                aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
+                order_by: move obs,
+                limit: ast.limit,
+                effective_limit: eff_limit,
+                shallow: ast.shallow,
+                depth: ast.depth,
+                projection: move proj,
+                count_only: ast.count_only,
+                include_refs: move irefs,
+                page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
+                query_hash: qhash,
+                primary_range: .Some(move primary_range),
+                rls_pushed_predicates: move rls_pushed,
+                rls_residual_needed: rls_residual,
+                used_fallback: true,
+                explain_only: budget.explain_only,
+                estimated_cost: 1000u64,
+                suggested_indexes: [move sugg_geo],
+                budget: budget.duplicate(),
+            })
+        }
+
+        let geo_idx = matched_geo.get() ?? OwnedIndexMeta {
+            id: 0u32, name: "", collection_pattern: "", kind: .Geo, fields: Vec.new(),
+        }
+
+        let geo_boxes: Vec<zdb_core.partition.geo.GeoBox> = match gq.kind {
+            .Near => {
+                let n = gq.near.get() ?? zdb_core.codec.wire_payloads.GeoNear { lat: 0.0, lng: 0.0, radius_meters: 0.0 }
+                try {
+                    zdb_core.partition.geo.bounding_boxes_for_near(
+                        zdb_core.partition.geo.GeoPoint { lat: n.lat, lng: n.lng },
+                        n.radius_meters,
+                    )?
+                } catch {
+                    _ => fail PlanError.InvalidQueryAst
+                }
+            }
+            .WithinBox => {
+                let b = gq.geo_box.get() ?? zdb_core.codec.wire_payloads.GeoBox { min_lat: 0.0, min_lng: 0.0, max_lat: 0.0, max_lng: 0.0 }
+                let split = zdb_core.partition.geo.split_geo_box(zdb_core.partition.geo.GeoBox {
+                    min_lat: b.min_lat,
+                    min_lng: b.min_lng,
+                    max_lat: b.max_lat,
+                    max_lng: b.max_lng,
+                })
+                let out_b: Vec<zdb_core.partition.geo.GeoBox> = Vec.with_capacity(split.count)
+                out_b.push(split.boxes[0])
+                if split.count > 1u64 {
+                    out_b.push(split.boxes[1])
+                }
+                out_b
+            }
+        }
+        let h_ranges = zdb_core.partition.geo.cover_boxes_hilbert(geo_boxes.view_of(), 64u64)
+        let idx_ranges: Vec<ScanRange> = Vec.with_capacity(h_ranges.len() * geo_branches.len())
+        for br in geo_branches.view_of() {
+            let prefix_comps: Vec<zdb_core.codec.storage_codec.IndexKeyComponent> = Vec.new()
+            let pi: u64 = 0u64
+            while pi + 1u64 < geo_idx.fields.len() {
+                for f in br.view_of() {
+                    if f.field == geo_idx.fields[pi].name && f.op == .Eq {
+                        prefix_comps.push(zdb_core.codec.storage_codec.IndexKeyComponent {
+                            value: f.value.clone(),
+                            direction: geo_idx.fields[pi].direction,
+                        })
+                        break
+                    }
+                }
+                pi = pi + 1u64
+            }
+            for hr in h_ranges.view_of() {
+                let s_buf = encode_index_prefix_bytes(partition_id, geo_idx.id, prefix_comps.view_of())?
+                s_buf.push(zdb_core.codec.storage_codec.kv_tag_geo_cell)
+                zdb_core.codec.storage_codec.encode_u64_be(mut s_buf, hr.start)
+                let e_buf = encode_index_prefix_bytes(partition_id, geo_idx.id, prefix_comps.view_of())?
+                e_buf.push(zdb_core.codec.storage_codec.kv_tag_geo_cell)
+                zdb_core.codec.storage_codec.encode_u64_be(mut e_buf, hr.end)
+                let e_succ = prefix_successor(e_buf.view_of())
+                idx_ranges.push(ScanRange { start_key: move s_buf, end_key: move e_succ, reverse: false })
+            }
+        }
+
+        return PlanOutcome.Ok(PhysicalPlan {
+            kind: if is_cg { .CollectionGroupScan } else { .IndexGeo },
+            partition_id: partition_id,
+            collection_path: ast.collection_path.clone(),
+            collection_prefix: col_prefix,
+            filters: move user_filters,
+            filter_tree: match ast.filter_tree { .Some(v) => .Some(zdb_core.query.ast.clone_filter_node(v)), .None => .None },
+            or_groups: move base_or_grps,
+            geo: .Some(gq.clone()),
+            collection_group: match ast.collection_group { .Some(v) => .Some(v.clone()), .None => .None },
+            aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
+            order_by: move obs,
+            limit: ast.limit,
+            effective_limit: eff_limit,
+            shallow: ast.shallow,
+            depth: ast.depth,
+            projection: move proj,
+            count_only: ast.count_only,
+            include_refs: move irefs,
+            page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
+            query_hash: qhash,
+            primary_range: .Some(move primary_range),
+            index_ranges: move idx_ranges,
+            geo_index: Option.Some(move geo_idx),
+            rls_pushed_predicates: move rls_pushed,
+            rls_residual_needed: rls_residual,
+            explain_only: budget.explain_only,
+            estimated_cost: 60u64,
+            budget: budget.duplicate(),
+        })
+    }
+
+    let require_non_absent_base = ast.aggregate is .Some(_) || ast.count_only
+
+    // 6. OR / IN / FilterTree Union Expansion
+    if expand_or_branches(eff_filters.view_of(), ast.filter_tree, base_or_grps.view_of(), budget.max_or_branches)? is .Some(branches) {
+        if branches.len() == 0u64 {
+            return PlanOutcome.Ok(PhysicalPlan {
+                kind: .OrUnion,
+                partition_id: partition_id,
+                collection_path: ast.collection_path.clone(),
+                collection_prefix: col_prefix,
+                filters: move eff_filters,
+                filter_tree: match ast.filter_tree { .Some(v) => .Some(zdb_core.query.ast.clone_filter_node(v)), .None => .None },
+                or_groups: move base_or_grps,
+                collection_group: match ast.collection_group { .Some(v) => .Some(v.clone()), .None => .None },
+                aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
+                order_by: move obs,
+                limit: ast.limit,
+                effective_limit: eff_limit,
+                shallow: ast.shallow,
+                depth: ast.depth,
+                projection: move proj,
+                count_only: ast.count_only,
+                include_refs: move irefs,
+                page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
+                query_hash: qhash,
+                primary_range: .Some(move primary_range),
+                rls_pushed_predicates: move rls_pushed,
+                rls_residual_needed: rls_residual,
+                explain_only: budget.explain_only,
+                estimated_cost: 1u64,
+                budget: budget.duplicate(),
+            })
+        }
+        let branch_plans: Vec<OrBranchPlan> = Vec.with_capacity(branches.len())
+        let all_indexed = for br in branches.view_of() {
+            let best_idx: Option<OwnedIndexMeta> = .None
+            let best_range: Option<ScanRange> = .None
+            let best_score: u32 = 0u32
+            let req_na = require_non_absent_base || (is_cg && can_use_cg_presence_index(br.view_of(), obs.view_of()))
+            for idx in ready_indexes.view_of() {
+                if compute_index_eq_and_range_for_fields(partition_id, idx, br.view_of(), [], is_cg, req_na)? is .Some(pair) {
+                    if pair.1 > best_score {
+                        best_score = pair.1
+                        best_range = Option.Some(move pair.0)
+                        best_idx = Option.Some(idx.duplicate())
+                    }
+                }
+            }
+            if best_range is .Some(sr) {
+                let im = best_idx.get() ?? OwnedIndexMeta {
+                    id: 0u32, name: "", collection_pattern: "", kind: .Scalar, fields: Vec.new(),
+                }
+                let kind: zdb_core.query.explain.PlanKind = if im.kind == .Composite { .CompositeScan } else { .IndexEq }
+                let bf: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(br.len())
+                for f in br.view_of() { bf.push(f.clone()) }
+                branch_plans.push(OrBranchPlan {
+                    kind: kind,
+                    range: move sr,
+                    index_meta: Option.Some(move im),
+                    filters: move bf,
+                })
+            } else {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_indexed && branch_plans.len() > 0u64 {
+            return PlanOutcome.Ok(PhysicalPlan {
+                kind: if is_cg { .CollectionGroupScan } else { .OrUnion },
+                partition_id: partition_id,
+                collection_path: ast.collection_path.clone(),
+                collection_prefix: col_prefix,
+                filters: move eff_filters,
+                filter_tree: match ast.filter_tree { .Some(v) => .Some(zdb_core.query.ast.clone_filter_node(v)), .None => .None },
+                or_groups: move base_or_grps,
+                collection_group: match ast.collection_group { .Some(v) => .Some(v.clone()), .None => .None },
+                aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
+                order_by: move obs,
+                limit: ast.limit,
+                effective_limit: eff_limit,
+                shallow: ast.shallow,
+                depth: ast.depth,
+                projection: move proj,
+                count_only: ast.count_only,
+                include_refs: move irefs,
+                page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
+                query_hash: qhash,
+                primary_range: .Some(move primary_range),
+                or_branch_plans: move branch_plans,
+                rls_pushed_predicates: move rls_pushed,
+                rls_residual_needed: rls_residual,
+                explain_only: budget.explain_only,
+                estimated_cost: 30u64 * branches.len(),
+                budget: budget.duplicate(),
+            })
+        }
+        let sugg = match ast.collection_group {
+            .Some(cg) => build_collection_group_suggested_index(cg, eff_filters.view_of(), obs.view_of()),
+            .None => with_boundary_pattern(build_suggested_index(ast.collection_path, eff_filters.view_of(), obs.view_of()), boundaries, ast.collection_path),
+        }
+        if !allow_fb {
+            return PlanOutcome.Rejected(PlanFailure {
+                code: .IndexRequired,
+                message: "OR/IN query requires indexes covering all branches",
+                suggested_indexes: [move sugg],
+            })
+        }
+        return PlanOutcome.Ok(PhysicalPlan {
+            kind: if is_cg { .CollectionGroupScan } else { .FallbackScan },
+            partition_id: partition_id,
+            collection_path: ast.collection_path.clone(),
+            collection_prefix: col_prefix,
+            filters: move user_filters,
+            filter_tree: match ast.filter_tree { .Some(v) => .Some(zdb_core.query.ast.clone_filter_node(v)), .None => .None },
+            or_groups: move base_or_grps,
+            collection_group: match ast.collection_group { .Some(v) => .Some(v.clone()), .None => .None },
+            aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
+            order_by: move obs,
+            limit: ast.limit,
+            effective_limit: eff_limit,
+            shallow: ast.shallow,
+            depth: ast.depth,
+            projection: move proj,
+            count_only: ast.count_only,
+            include_refs: move irefs,
+            page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
+            query_hash: qhash,
+            primary_range: .Some(move primary_range),
+            rls_pushed_predicates: move rls_pushed,
+            rls_residual_needed: rls_residual,
+            used_fallback: true,
+            explain_only: budget.explain_only,
+            estimated_cost: 1000u64,
+            suggested_indexes: [move sugg],
+            budget: budget.duplicate(),
+        })
+    }
+
+    // 7. Scalar / Composite / ArrayContains / Presence Index Selection
+    let all_gb_non_absent = match ast.aggregate {
+        .Some(agg) => {
+            if agg.group_by.len() == 0u64 {
+                false
+            } else {
+                for gb in agg.group_by.view_of() {
+                    if !is_field_guaranteed_non_absent(eff_filters.view_of(), gb) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+            }
+        }
+        .None => false,
+    }
+
+    let agg_order_hints: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.with_capacity(obs.len())
+    for ob in obs.view_of() { agg_order_hints.push(ob.clone()) }
+    if agg_order_hints.len() == 0u64 && all_gb_non_absent {
+        if ast.aggregate is .Some(agg) {
+            for gb in agg.group_by.view_of() {
+                let dir = zdb_core.model.schema.SortDirection.Asc
+                for gob in agg.group_order_by.view_of() {
+                    if gob.field == gb { dir = gob.direction; break }
+                }
+                agg_order_hints.push(zdb_core.codec.wire_codec.QueryOrderBy { field: gb.clone(), direction: dir })
+            }
+        }
+    }
+
+    // PrimaryScan if direct collection & no non-__path__ filters / non-__path__-asc ordering
+    let only_path_order = !has_non_path_asc_order_by(agg_order_hints.view_of()) || (obs.len() == 1u64 && obs[0].field == "__path__")
+    let has_non_path_filter = for f in eff_filters.view_of() {
+        if f.field != "__path__" { break true }
+    } else {
+        false
+    }
+    let needs_secondary = is_cg || has_non_path_filter || ast.filter_tree is .Some(_) || !only_path_order
+
+    let best_idx: Option<OwnedIndexMeta> = .None
+    let best_range: Option<ScanRange> = .None
+    let best_score: u32 = 0u32
+
+    if needs_secondary {
+        let allow_cg_presence = is_cg && can_use_cg_presence_index(eff_filters.view_of(), agg_order_hints.view_of())
+        let req_na = require_non_absent_base || allow_cg_presence
+        for idx in ready_indexes.view_of() {
+            if compute_index_eq_and_range_for_fields(partition_id, idx, eff_filters.view_of(), agg_order_hints.view_of(), is_cg, req_na)? is .Some(pair) {
+                let better = if pair.1 > best_score {
+                    true
+                } else if pair.1 == best_score && best_idx is .Some(cur) {
+                    idx.id < cur.id
+                } else {
+                    best_idx is .None
+                }
+                if better {
+                    best_score = pair.1
+                    best_range = Option.Some(move pair.0)
+                    best_idx = Option.Some(idx.duplicate())
+                }
+            }
+        }
+    }
+
+    if best_range is .Some(sr) {
+        let sel = best_idx.get() ?? OwnedIndexMeta {
+            id: 0u32, name: "", collection_pattern: "", kind: .Scalar, fields: Vec.new(),
+        }
+        let has_range = for f in eff_filters.view_of() {
+            let is_exists_true = f.op == .Exists && (f.value is .Boolean(true))
+            if f.op == .Gt || f.op == .Ge || f.op == .Lt || f.op == .Le || f.op == .StartsWith || is_exists_true {
+                break true
+            }
+        } else {
+            false
+        }
+        let plan_kind: zdb_core.query.explain.PlanKind = if is_cg {
+            .CollectionGroupScan
+        } else if sel.kind == .Composite {
+            .CompositeScan
+        } else if has_range || eff_filters.len() == 0u64 {
+            .IndexRange
+        } else {
+            .IndexEq
+        }
+        let is_stream_agg = check_streaming_agg_eligible(ast.aggregate, Option.Some(sel.duplicate()), eff_filters.view_of())
+        return PlanOutcome.Ok(PhysicalPlan {
+            kind: plan_kind,
+            partition_id: partition_id,
+            collection_path: ast.collection_path.clone(),
+            collection_prefix: col_prefix,
+            filters: move eff_filters,
+            filter_tree: match ast.filter_tree { .Some(v) => .Some(zdb_core.query.ast.clone_filter_node(v)), .None => .None },
+            or_groups: move base_or_grps,
+            collection_group: match ast.collection_group { .Some(v) => .Some(v.clone()), .None => .None },
+            aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
+            order_by: move obs,
+            limit: ast.limit,
+            effective_limit: eff_limit,
+            shallow: ast.shallow,
+            depth: ast.depth,
+            projection: move proj,
+            count_only: ast.count_only,
+            include_refs: move irefs,
+            page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
+            query_hash: qhash,
+            primary_range: .Some(move primary_range),
+            index_ranges: [move sr].to_vec(),
+            selected_index: Option.Some(move sel),
+            rls_pushed_predicates: move rls_pushed,
+            rls_residual_needed: rls_residual,
+            streaming_agg: is_stream_agg,
+            explain_only: budget.explain_only,
+            estimated_cost: 20u64,
+            budget: budget.duplicate(),
+        })
+    }
+
+    // 8. Unindexed Path: PrimaryScan if !needs_secondary, else Fallback or Reject(IndexRequired)
+    if !needs_secondary {
+        return PlanOutcome.Ok(PhysicalPlan {
+            kind: .PrimaryScan,
+            partition_id: partition_id,
+            collection_path: ast.collection_path.clone(),
+            collection_prefix: col_prefix,
+            filters: move eff_filters,
+            or_groups: move base_or_grps,
+            aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
+            order_by: move obs,
+            limit: ast.limit,
+            effective_limit: eff_limit,
+            shallow: ast.shallow,
+            depth: ast.depth,
+            projection: move proj,
+            count_only: ast.count_only,
+            include_refs: move irefs,
+            page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
+            query_hash: qhash,
+            primary_range: .Some(move primary_range),
+            rls_pushed_predicates: move rls_pushed,
+            rls_residual_needed: rls_residual,
+            explain_only: budget.explain_only,
+            estimated_cost: 100u64,
+            budget: budget.duplicate(),
+        })
+    }
+
+    let sugg = match ast.collection_group {
+        .Some(cg) => build_collection_group_suggested_index(cg, eff_filters.view_of(), obs.view_of()),
+        .None => with_boundary_pattern(build_suggested_index(ast.collection_path, eff_filters.view_of(), obs.view_of()), boundaries, ast.collection_path),
+    }
+
+    if !allow_fb {
+        return PlanOutcome.Rejected(PlanFailure {
+            code: .IndexRequired,
+            message: if is_cg {
+                "CollectionGroup query requires a compatible READY collection_group index"
+            } else {
+                "Query requires an index (fallback scan disabled by budget)"
+            },
+            suggested_indexes: [move sugg],
+        })
+    }
+
+    PlanOutcome.Ok(PhysicalPlan {
+        kind: if is_cg { .CollectionGroupScan } else { .FallbackScan },
+        partition_id: partition_id,
+        collection_path: ast.collection_path.clone(),
+        collection_prefix: col_prefix,
+        filters: move user_filters,
+        filter_tree: match ast.filter_tree { .Some(v) => .Some(zdb_core.query.ast.clone_filter_node(v)), .None => .None },
+        or_groups: move base_or_grps,
+        collection_group: match ast.collection_group { .Some(v) => .Some(v.clone()), .None => .None },
+        aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
+        order_by: move obs,
+        limit: ast.limit,
+        effective_limit: eff_limit,
+        shallow: ast.shallow,
+        depth: ast.depth,
+        projection: move proj,
+        count_only: ast.count_only,
+        include_refs: move irefs,
+        page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
+        query_hash: qhash,
+        primary_range: .Some(move primary_range),
+        rls_pushed_predicates: move rls_pushed,
+        rls_residual_needed: rls_residual,
+        used_fallback: true,
+        explain_only: budget.explain_only,
+        estimated_cost: 1000u64,
+        suggested_indexes: [move sugg],
+        budget: budget.duplicate(),
+    })
+}
+
+test "planner_index_selection_rls_pushdown_and_fallback_reject" {
+    let boundaries = zdb_core.model.path.BoundaryRegistry.init_auto()
+    let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+    rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+        pattern: r#"/posts/$id"#,
+        can_list: .Some("auth != null && record.author == auth.uid"),
+    })?
+
+    let idx = OwnedIndexMeta {
+        id: 1u32,
+        name: "idx_posts_author_ts",
+        collection_pattern: "/posts",
+        kind: .Composite,
+        fields: [
+            zdb_core.model.schema.IndexField { name: "author", direction: .Asc },
+            zdb_core.model.schema.IndexField { name: "created_at", direction: .Desc },
+        ],
+    }
+
+    let col = zdb_core.model.path.Path.parse("/posts")?
+    let ast = zdb_core.codec.wire_payloads.QueryAst {
+        collection_path: col.clone(),
+        order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "created_at", direction: .Desc }],
+        limit: .Some(10u32),
+    }
+
+    let auth_alice = zdb_core.security.jwt.AuthContext {
+        uid: "alice",
+        claims: .Object(Vec.new()),
+        authenticated: true,
+    }
+
+    // With index + RLS pushdown -> picks CompositeScan with author == "alice" pushed
+    let out1 = Planner.plan_with_indexes(
+        ast,
+        boundaries,
+        [idx.duplicate()],
+        rls,
+        .Some(auth_alice.clone()),
+        .None,
+        zdb_core.query.budgets.QueryBudget {},
+        false,
+        .Allowed,
+    )?
+    match out1 {
+        .Ok(p) => {
+            assert p.kind == .CompositeScan
+            assert p.rls_pushed_predicates.len() == 1u64
+            assert p.rls_pushed_predicates[0].field == "author"
+        }
+        .Rejected(_) => assert false,
+    }
+
+    // Without index and allow_fallback_scan = false -> Rejected(.IndexRequired) with suggestion
+    let out2 = Planner.plan_with_indexes(
+        ast,
+        boundaries,
+        [],
+        rls,
+        .Some(auth_alice),
+        .None,
+        zdb_core.query.budgets.QueryBudget { allow_fallback_scan: false },
+        false,
+        .Allowed,
+    )?
+    match out2 {
+        .Ok(_) => assert false,
+        .Rejected(fail_info) => {
+            assert fail_info.code == .IndexRequired
+            assert fail_info.suggested_indexes.len() == 1u64
+        }
+    }
+
+    // Unauthenticated list denied by RLS -> ShortCircuitDenied
+    let no_auth = zdb_core.security.jwt.AuthContext {
+        uid: "",
+        claims: .Object(Vec.new()),
+        authenticated: false,
+    }
+    let out3 = Planner.plan_with_indexes(
+        ast,
+        boundaries,
+        [idx],
+        rls,
+        .Some(no_auth),
+        .None,
+        zdb_core.query.budgets.QueryBudget {},
+        false,
+        .Allowed,
+    )?
+    match out3 {
+        .Ok(p) => assert p.kind == .ShortCircuitDenied,
+        .Rejected(_) => assert false,
+    }
+}
+
+test "planner_matches_document_pattern_with_trailing_param_and_collection_pattern" {
+    let col_orgs = zdb_core.model.path.Path.parse("/orgs/acme/posts")?
+    let col_root = zdb_core.model.path.Path.parse("/posts")?
+    let col_other = zdb_core.model.path.Path.parse("/orgs/acme/comments")?
+
+    // Document patterns with trailing $param or {param} or * must match the parent collection path
+    assert match_collection_prefix(r#"/orgs/$orgId/posts/$postId"#, col_orgs, .None, false)
+    assert match_collection_prefix("/orgs/{orgId}/posts/{postId}", col_orgs, .None, false)
+    assert match_collection_prefix(r#"/posts/$id"#, col_root, .None, false)
+    // Exact collection patterns continue to match
+    assert match_collection_prefix(r#"/orgs/$orgId/posts"#, col_orgs, .None, false)
+    assert match_collection_prefix("/posts", col_root, .None, false)
+    // Collection-group index pattern matches nested collections as well
+    assert match_collection_prefix(r#"**/posts/$postId"#, col_orgs, .None, true)
+    assert match_collection_prefix("**/posts", col_orgs, .Some("posts"), true)
+
+    // Non-param trailing literal or mismatched collection must NOT match
+    assert !match_collection_prefix(r#"/orgs/$orgId/posts/fixed"#, col_orgs, .None, false)
+    assert !match_collection_prefix(r#"/orgs/$orgId/posts/$postId"#, col_other, .None, false)
+
+    // End-to-end Planner.plan_with_indexes picks index defined with "/orgs/$orgId/posts/$postId"
+    let boundaries = zdb_core.model.path.BoundaryRegistry.init_auto()
+    let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+    let idx = OwnedIndexMeta {
+        id: 7u32,
+        name: "idx_org_posts_created",
+        collection_pattern: r#"/orgs/$orgId/posts/$postId"#,
+        kind: .Composite,
+        fields: [
+            zdb_core.model.schema.IndexField { name: "author", direction: .Asc },
+            zdb_core.model.schema.IndexField { name: "created_at", direction: .Desc },
+        ],
+    }
+    let ast = zdb_core.codec.wire_payloads.QueryAst {
+        collection_path: col_orgs.clone(),
+        filters: [zdb_core.codec.wire_codec.QueryFilter {
+            field: "author",
+            op: .Eq,
+            value: .String("alice"),
+        }],
+        order_by: [zdb_core.codec.wire_codec.QueryOrderBy {
+            field: "created_at",
+            direction: .Desc,
+        }],
+        limit: .Some(10u32),
+    }
+    let out = Planner.plan_with_indexes(
+        ast,
+        boundaries,
+        [idx],
+        rls,
+        .None,
+        .None,
+        zdb_core.query.budgets.QueryBudget { allow_fallback_scan: false },
+        false,
+        .Allowed,
+    )?
+    match out {
+        .Ok(p) => {
+            assert p.kind == .CompositeScan
+            let sel = p.selected_index.get()?
+            assert sel.id == 7u32
+        }
+        .Rejected(_) => assert false,
+    }
+}
+
+test "planner_exists_true_selects_scalar_index_without_fallback" {
+    let boundaries = zdb_core.model.path.BoundaryRegistry.init_auto()
+    let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+    let col = zdb_core.model.path.Path.parse("/users")?
+    let idx = OwnedIndexMeta {
+        id: 11u32,
+        name: "idx_users_email",
+        collection_pattern: r#"/users/$id"#,
+        kind: .Scalar,
+        fields: [zdb_core.model.schema.IndexField { name: "email", direction: .Asc }],
+    }
+
+    // exists true MUST select the READY scalar index without fallback scan
+    let ast_true = zdb_core.codec.wire_payloads.QueryAst {
+        collection_path: col.clone(),
+        filters: [zdb_core.codec.wire_codec.QueryFilter {
+            field: "email",
+            op: .Exists,
+            value: .Boolean(true),
+        }],
+        limit: .Some(10u32),
+    }
+    assert is_field_guaranteed_non_absent(ast_true.filters.view_of(), "email")
+    let out_true = Planner.plan_with_indexes(
+        ast_true,
+        boundaries,
+        [idx.duplicate()],
+        rls,
+        .None,
+        .None,
+        zdb_core.query.budgets.QueryBudget { allow_fallback_scan: false },
+        false,
+        .Allowed,
+    )?
+    match out_true {
+        .Ok(p) => {
+            assert p.kind == .IndexRange
+            assert !p.used_fallback
+            let sel = p.selected_index.get()?
+            assert sel.id == 11u32
+        }
+        .Rejected(_) => assert false,
+    }
+
+    // exists false MUST NOT use sparse scalar index (requires fallback scan)
+    let ast_false = zdb_core.codec.wire_payloads.QueryAst {
+        collection_path: col,
+        filters: [zdb_core.codec.wire_codec.QueryFilter {
+            field: "email",
+            op: .Exists,
+            value: .Boolean(false),
+        }],
+        limit: .Some(10u32),
+    }
+    assert !is_field_guaranteed_non_absent(ast_false.filters.view_of(), "email")
+    let out_false = Planner.plan_with_indexes(
+        ast_false,
+        boundaries,
+        [idx],
+        rls,
+        .None,
+        .None,
+        zdb_core.query.budgets.QueryBudget { allow_fallback_scan: false },
+        false,
+        .Allowed,
+    )?
+    match out_false {
+        .Ok(_) => assert false,
+        .Rejected(fi) => assert fi.code == .IndexRequired,
+    }
+}
+
+test "planner_suggested_index_pattern_uses_boundary_rule_or_docId_fallback" {
+    let col = zdb_core.model.path.Path.parse("/orgs/acme/posts")?
+    let ast = zdb_core.codec.wire_payloads.QueryAst {
+        collection_path: col.clone(),
+        filters: [zdb_core.codec.wire_codec.QueryFilter {
+            field: "owner",
+            op: .Eq,
+            value: .String("alice"),
+        }],
+        order_by: [zdb_core.codec.wire_codec.QueryOrderBy {
+            field: "priority",
+            direction: .Desc,
+        }],
+    }
+    let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+
+    // auto_boundary (no matching rule) -> "/orgs/acme/posts/$docId"
+    let b_auto = zdb_core.model.path.BoundaryRegistry.init_auto()
+    let out_auto = Planner.plan_with_indexes(
+        ast,
+        b_auto,
+        [],
+        rls,
+        .None,
+        .None,
+        zdb_core.query.budgets.QueryBudget { allow_fallback_scan: false },
+        false,
+        .Allowed,
+    )?
+    match out_auto {
+        .Ok(_) => assert false,
+        .Rejected(fi) => {
+            assert fi.code == .IndexRequired
+            assert fi.suggested_indexes.len() == 1u64
+            assert fi.suggested_indexes[0].collection_pattern == r#"/orgs/acme/posts/$docId"#
+            assert fi.suggested_indexes[0].kind == .Composite
+        }
+    }
+
+    // explicit boundary rule matching col -> rule.pattern ("/orgs/$orgId/posts/$postId")
+    let b_def = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+    let out_def = Planner.plan_with_indexes(
+        ast,
+        b_def,
+        [],
+        rls,
+        .None,
+        .None,
+        zdb_core.query.budgets.QueryBudget { allow_fallback_scan: false },
+        false,
+        .Allowed,
+    )?
+    match out_def {
+        .Ok(_) => assert false,
+        .Rejected(fi) => {
+            assert fi.code == .IndexRequired
+            assert fi.suggested_indexes.len() == 1u64
+            assert fi.suggested_indexes[0].collection_pattern == r#"/orgs/$orgId/posts/$postId"#
+        }
+    }
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "zdb_core"
+    caps: []
+}

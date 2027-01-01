@@ -1,0 +1,8 @@
+Package {
+    name: "zdb_wasm"
+    caps: []
+    deps: [
+        Dep { name: "zdb_core", caps: [] }
+    ]
+    ffi: Ffi { symbols: ["zdb_wasm_*", "blood_*"] }
+}

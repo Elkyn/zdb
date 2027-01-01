@@ -1,0 +1,1670 @@
+namespace zdb_tests.security_auth_rls_tests
+
+priv fn clone_page_cursor(pc: zdb_core.codec.wire_codec.PageCursor) -> zdb_core.codec.wire_codec.PageCursor {
+    let tup: Vec<zdb_core.model.value.Value> = Vec.with_capacity(pc.last_sort_tuple.len())
+    for v in pc.last_sort_tuple.view_of() {
+        tup.push(v.clone())
+    }
+    zdb_core.codec.wire_codec.PageCursor {
+        database_epoch: pc.database_epoch,
+        query_hash: pc.query_hash,
+        security_version: pc.security_version,
+        snapshot_revision: pc.snapshot_revision,
+        last_sort_tuple: move tup,
+        last_path: pc.last_path.clone(),
+    }
+}
+
+priv fn make_empty_claims() -> zdb_core.model.value.Value {
+    .Object(Vec.new())
+}
+
+test "security: JwtValidator and JwksCache HS256 and EdDSA validation with RFC 8725 rejections" {
+    let sim_clk = zdb_core.io.clock.SimClock.new(1_700_000_000i64 * 1_000_000_000i64)
+    defer sim_clk.close()
+
+    provide { zdb_core.io.clock.SimClockLayer(sim_clk.handle()) } {
+        let jwks = zdb_core.security.jwt.JwksCache.new()
+        let hmac_secret = "zdb-blackbox-hmac-secret-key-32b"
+        jwks.put_key("hs-key-1", .HS256(std.bytes.of_str(hmac_secret)), .None)
+
+        let ed_seed: [u8; 32] = [0x11u8; 32]
+        let ed_pk = std.crypto.ed25519_public(ed_seed)
+        jwks.put_key("ed-key-1", .EdDSA(ed_pk), .None)
+
+        let validator = zdb_core.security.jwt.JwtValidator.from_owned(
+            move jwks,
+            zdb_core.security.jwt.JwtValidationConfig {
+                expected_issuer: .Some("https://idp.zdb.test"),
+                expected_audience: .Some("zdb-cluster"),
+                clock_skew_seconds: 0i64,
+                require_exp: true,
+                require_kid: true,
+            },
+        )
+
+        // 1. Valid HS256
+        {
+            let tok = zdb_core.security.jwt.sign_compact_jwt(
+                r#"{"alg":"HS256","typ":"JWT","kid":"hs-key-1"}"#,
+                r#"{"sub":"alice","iss":"https://idp.zdb.test","aud":"zdb-cluster","exp":1700000600,"org":"acme"}"#,
+                .HS256(std.bytes.of_str(hmac_secret)),
+            )
+            let ctx = validator.validate(tok, 11u64)?
+            assert ctx.authenticated
+            assert ctx.uid == "alice"
+            assert ctx.security_version == 11u64
+            assert zdb_core.model.value.Value.eql(ctx.claims.get_field("org"), .String("acme"))
+        }
+
+        // 2. Valid EdDSA
+        {
+            let tok = zdb_core.security.jwt.sign_compact_jwt(
+                r#"{"alg":"EdDSA","typ":"JWT","kid":"ed-key-1"}"#,
+                r#"{"sub":"bob","iss":"https://idp.zdb.test","aud":["other","zdb-cluster"],"exp":1700000600}"#,
+                .EdDSA(ed_seed),
+            )
+            let ctx = validator.validate(tok, 12u64)?
+            assert ctx.authenticated
+            assert ctx.uid == "bob"
+            assert ctx.security_version == 12u64
+        }
+
+        // 3. Reject alg=none
+        {
+            let h_b64 = zdb_core.security.jwt.encode_base64url(r#"{"alg":"none","typ":"JWT","kid":"hs-key-1"}"#)
+            let p_b64 = zdb_core.security.jwt.encode_base64url(r#"{"sub":"mallory","iss":"https://idp.zdb.test","aud":"zdb-cluster","exp":1700000600}"#)
+            let tok = "${h_b64}.${p_b64}."
+            let res: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+                validator.validate(tok, 1u64)?
+            }
+            assert res is .Err(.AlgNoneRejected)
+        }
+
+        // 4. Reject expired exp
+        {
+            let tok = zdb_core.security.jwt.sign_compact_jwt(
+                r#"{"alg":"HS256","kid":"hs-key-1"}"#,
+                r#"{"sub":"alice","iss":"https://idp.zdb.test","aud":"zdb-cluster","exp":1699999990}"#,
+                .HS256(std.bytes.of_str(hmac_secret)),
+            )
+            let res: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+                validator.validate(tok, 1u64)?
+            }
+            assert res is .Err(.TokenExpired)
+        }
+
+        // 5. Reject wrong iss
+        {
+            let tok = zdb_core.security.jwt.sign_compact_jwt(
+                r#"{"alg":"EdDSA","kid":"ed-key-1"}"#,
+                r#"{"sub":"bob","iss":"https://wrong.issuer","aud":"zdb-cluster","exp":1700000600}"#,
+                .EdDSA(ed_seed),
+            )
+            let res: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+                validator.validate(tok, 1u64)?
+            }
+            assert res is .Err(.InvalidIssuer)
+        }
+
+        // 6. Reject wrong aud
+        {
+            let tok = zdb_core.security.jwt.sign_compact_jwt(
+                r#"{"alg":"HS256","kid":"hs-key-1"}"#,
+                r#"{"sub":"alice","iss":"https://idp.zdb.test","aud":"wrong-audience","exp":1700000600}"#,
+                .HS256(std.bytes.of_str(hmac_secret)),
+            )
+            let res: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+                validator.validate(tok, 1u64)?
+            }
+            assert res is .Err(.InvalidAudience)
+        }
+
+        // 7. Reject unknown kid
+        {
+            let tok = zdb_core.security.jwt.sign_compact_jwt(
+                r#"{"alg":"HS256","kid":"nonexistent-kid"}"#,
+                r#"{"sub":"alice","iss":"https://idp.zdb.test","aud":"zdb-cluster","exp":1700000600}"#,
+                .HS256(std.bytes.of_str(hmac_secret)),
+            )
+            let res: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+                validator.validate(tok, 1u64)?
+            }
+            assert res is .Err(.UnknownKeyId)
+        }
+    }
+}
+
+test "security: RlsParser compile-time rejections, predicate extraction, and MembershipStore live revocation" {
+    let forbidden: [str; 7] = [
+        r#"get(/orgs/$orgId/users/u1).role == 'admin'"#,
+        r#"exists(/orgs/$orgId/members/u1)"#,
+        r#"getAfter(/orgs/$orgId/posts/p1).published == true"#,
+        "record.authorRef.get().name == auth.uid",
+        "record.authorRef->name == auth.uid",
+        "record.authorRef->orgRef->owner == auth.uid",
+        "record.fields[auth.uid] == true",
+    ]
+    for src in forbidden {
+        let r: Result<zdb_core.security.rls_parser.ParsedRule, zdb_core.security.rls_parser.ParseError> = try {
+            zdb_core.security.rls_parser.parse_rule(src)?
+        }
+        assert r is .Err(.UnsupportedRlsConstruct)
+    }
+
+    let tracker = zdb_core.security.revocation.SecurityVersionTracker.init(1u64)
+    let store = zdb_core.security.revocation.MembershipStore.new(tracker)
+    defer store.close()
+    defer tracker.close()
+
+    let ev_grant = store.grant_membership("acme", "alice", "member")
+    assert ev_grant.new_security_version == 2u64
+
+    let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+    rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+        pattern: r#"/orgs/$orgId/posts/$postId"#,
+        can_get: .Some(r#"isMember($orgId) && record.ownerId == auth.uid"#),
+        can_list: .Some(r#"isMember($orgId) && record.ownerId == auth.uid"#),
+        can_create: .Some(r#"isMember($orgId) && newRecord.ownerId == auth.uid"#),
+        can_update: .Some(r#"isMember($orgId) && record.ownerId == auth.uid"#),
+        can_delete: .Some(r#"isMember($orgId) && record.ownerId == auth.uid"#),
+    })?
+
+    let alice_ver = tracker.current_version()
+    let alice = zdb_core.security.jwt.AuthContext {
+        uid: "alice",
+        claims: make_empty_claims(),
+        security_version: alice_ver,
+        authenticated: true,
+    }
+    let bob = zdb_core.security.jwt.AuthContext {
+        uid: "bob",
+        claims: make_empty_claims(),
+        security_version: alice_ver,
+        authenticated: true,
+    }
+
+    let list_path = zdb_core.model.path.Path.parse("/orgs/acme/posts")?
+    let c_alice = rls.extract_list_predicates(list_path, alice, .Some(store.lookup()))
+    assert c_alice.allowed
+    assert !c_alice.has_residual
+    assert c_alice.predicates.len() == 1u64
+    assert c_alice.predicates[0].field_name == "ownerId"
+    assert c_alice.predicates[0].op == .Eq
+    assert zdb_core.model.value.Value.eql(c_alice.predicates[0].value, .String("alice"))
+
+    let c_bob = rls.extract_list_predicates(list_path, bob, .Some(store.lookup()))
+    assert !c_bob.allowed
+
+    // 3. Live revocation: security_version bumps and filter_outbound_event drops previously-allowed queued events
+    let post_path = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?
+    let post_doc = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "ownerId", value: .String("alice") },
+        zdb_core.model.value.Field { key: "title", value: .String("Private Note") },
+    ])?
+
+    assert rls.can_get(post_path, alice, .Some(post_doc.clone()), .Some(store.lookup()))
+    assert !zdb_core.security.revocation.should_invalidate(alice_ver, tracker.current_version())
+    assert zdb_core.security.revocation.filter_outbound_event(
+        rls, post_path, .Some(post_doc.clone()), alice, alice_ver, tracker.current_version(), .Some(store.lookup()),
+    ) == .Allow
+
+    let ev_revoke = store.revoke_membership("acme", "alice")
+    assert ev_revoke.new_security_version == 3u64
+    assert tracker.current_version() == 3u64
+    assert zdb_core.security.revocation.should_invalidate(alice_ver, tracker.current_version())
+
+    assert zdb_core.security.revocation.filter_outbound_event(
+        rls, post_path, .Some(post_doc), alice, alice_ver, tracker.current_version(), .Some(store.lookup()),
+    ) == .DropRevoked
+
+    let drained = store.drain_events()
+    assert drained.len() == 2u64
+    assert drained[1].new_security_version == 3u64
+}
+
+test "security: RLS, JWT algorithm confusion, RefResolver isolation, and BUILDING index exclusion" {
+    // JWT alg=none, RS256/HS256 confusion, exact exp boundary
+    {
+        let clk = zdb_core.io.clock.SimClock.new(1_700_000_000i64 * 1_000_000_000i64)
+        defer clk.close()
+        provide { zdb_core.io.clock.SimClockLayer(clk.handle()) } {
+            let jwks = zdb_core.security.jwt.JwksCache.new()
+            let rsa_n = Vec.filled(256u64, 0xd5u8)
+            jwks.put_key("rsa-1", .RS256 { n: rsa_n.clone(), e: [0x01u8, 0x00u8, 0x01u8].to_vec() }, .None)
+            jwks.put_key("hs-1", .HS256(std.bytes.of_str("secret-key")), .None)
+
+            let val = zdb_core.security.jwt.JwtValidator.from_owned(
+                move jwks,
+                zdb_core.security.jwt.JwtValidationConfig {
+                    expected_issuer: .Some("https://idp.test"),
+                    expected_audience: .Some("zdb"),
+                    require_exp: true,
+                    require_kid: true,
+                },
+            )
+
+            let conf_tok = zdb_core.security.jwt.sign_compact_jwt(
+                r#"{"alg":"HS256","kid":"rsa-1"}"#,
+                r#"{"sub":"mallory","iss":"https://idp.test","aud":"zdb","exp":1700000600}"#,
+                .HS256(move rsa_n),
+            )
+            let r_conf: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+                val.validate(conf_tok, 1u64)?
+            }
+            assert r_conf is .Err(.AlgorithmMismatch)
+
+            let h_b64 = zdb_core.security.jwt.encode_base64url(r#"{"alg":"NoNe","kid":"rsa-1"}"#)
+            let p_b64 = zdb_core.security.jwt.encode_base64url(r#"{"sub":"mallory","iss":"https://idp.test","aud":"zdb","exp":1700000600}"#)
+            let r_none: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+                val.validate("${h_b64}.${p_b64}.", 1u64)?
+            }
+            assert r_none is .Err(.AlgNoneRejected)
+
+            let exp_tok = zdb_core.security.jwt.sign_compact_jwt(
+                r#"{"alg":"HS256","kid":"hs-1"}"#,
+                r#"{"sub":"alice","iss":"https://idp.test","aud":"zdb","exp":1700000000}"#,
+                .HS256(std.bytes.of_str("secret-key")),
+            )
+            let r_exp: Result<zdb_core.security.jwt.AuthContext, zdb_core.security.jwt.JwtError> = try {
+                val.validate(exp_tok, 1u64)?
+            }
+            assert r_exp is .Err(.TokenExpired)
+        }
+    }
+
+    // RLS compile-time rejections
+    let bad_rules: [str; 10] = [
+        r#"get(/orgs/$orgId/users/u1).admin == true"#,
+        r#"exists(/orgs/$orgId/users/u1)"#,
+        r#"getAfter(/orgs/$orgId/users/u1).ok"#,
+        r#"existsAfter(/orgs/$orgId/users/u1)"#,
+        "record.authorRef->secret == auth.uid",
+        "record.authorRef.get().uid == auth.uid",
+        "record['owner'] == auth.uid",
+        r#"$orgId.len == 4"#,
+        r#"$orgId() == 'acme'"#,
+        "request.auth.uid == record.owner",
+    ]
+    for rule in bad_rules {
+        let r: Result<zdb_core.security.rls_parser.ParsedRule, zdb_core.security.rls_parser.ParseError> = try {
+            zdb_core.security.rls_parser.parse_rule(rule)?
+        }
+        assert r is .Err(.UnsupportedRlsConstruct)
+    }
+
+    // RLS + LIMIT + PageCursor + RefResolver + BUILDING index
+    let sim_io = zdb_core.io.sim_io.SimStorageIo.new(202u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim_io.close()
+    let clock = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+    defer clock.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+        zdb_core.io.clock.SimClockLayer(clock.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("sec_probe", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        schemas.add_index(zdb_core.model.schema.IndexDef {
+            id: 1u32,
+            name: "posts_score_building",
+            collection_pattern: r#"/orgs/$orgId/posts/$postId"#,
+            kind: .Scalar,
+            fields: [zdb_core.model.schema.IndexField { name: "score", direction: .Asc }].to_vec(),
+            state: .Building,
+        })
+        schemas.add_index(zdb_core.model.schema.IndexDef {
+            id: 2u32,
+            name: "posts_likes_ready",
+            collection_pattern: r#"/orgs/$orgId/posts/$postId"#,
+            kind: .Scalar,
+            fields: [zdb_core.model.schema.IndexField { name: "likes", direction: .Asc }].to_vec(),
+            state: .Ready,
+        })
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/posts/$postId"#,
+            can_get: .Some("record.public == true || record.owner == auth.uid"),
+            can_list: .Some("record.public == true || record.owner == auth.uid"),
+        })?
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/users/$userId"#,
+            can_get: .Some(r#"$userId == auth.uid"#),
+        })?
+
+        let no_mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let no_trk: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move boundaries, schemas, rls, no_mem, no_trk, zdb_core.model.record.RecordConfig {},
+        )
+        if move no_mem is .Some(m) { m.close() }
+        if move no_trk is .Some(t) { t.close() }
+        defer pe.close()
+
+        let u_alice = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "name", value: .String("Alice") },
+        ])?
+        let u_bob = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "name", value: .String("BobSecret") },
+        ])?
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c", mutation_id: "u1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/users/alice")?, payload: move u_alice,
+        }, .None)?
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c", mutation_id: "u2", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/users/bob")?, payload: move u_bob,
+        }, .None)?
+
+        let expected_alice_count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < 30u64 {
+            let is_pub = (i % 5u64) == 0u64
+            let is_alice = (i % 3u64) == 0u64
+            let owner = if is_alice { "alice" } else { "bob" }
+            let ref_path = if is_alice {
+                zdb_core.model.path.Path.parse("/orgs/acme/users/alice")?
+            } else {
+                zdb_core.model.path.Path.parse("/orgs/acme/users/bob")?
+            }
+            if is_pub || is_alice { expected_alice_count = expected_alice_count + 1u64 }
+            let doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "authorRef", value: .Reference(ref_path) },
+                zdb_core.model.value.Field { key: "likes", value: .Int64((i * 10u64).to_i64()) },
+                zdb_core.model.value.Field { key: "owner", value: .String(owner) },
+                zdb_core.model.value.Field { key: "public", value: .Boolean(is_pub) },
+                zdb_core.model.value.Field { key: "score", value: .Int64(100i64 - i.to_i64()) },
+            ])?
+            let pad = if i < 10u64 { "0${i}" } else { "${i}" }
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c",
+                mutation_id: "p-${i}",
+                op: .Set,
+                path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p${pad}")?,
+                payload: move doc,
+            }, .None)?
+            i = i + 1u64
+        }
+
+        let alice = zdb_core.security.jwt.AuthContext {
+            uid: "alice", claims: make_empty_claims(), security_version: 1u64, authenticated: true,
+        }
+
+        let b_res = zdb_core.query.executor.Executor.execute(
+            pe,
+            zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+                filters: [zdb_core.codec.wire_codec.QueryFilter { field: "score", op: .Gt, value: .Int64(50i64) }].to_vec(),
+            },
+            .Some(alice.clone()),
+            zdb_core.query.budgets.QueryBudget {},
+        )?
+        match b_res {
+            .Rejected(pf) => assert pf.code == .IndexRequired,
+            .Ok(_) => assert false,
+        }
+
+        let total_seen: u64 = 0u64
+        let cursor: Option<zdb_core.codec.wire_codec.PageCursor> = .None
+        while true {
+            let qres = zdb_core.query.executor.Executor.execute(
+                pe,
+                zdb_core.codec.wire_payloads.QueryAst {
+                    collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+                    order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "likes", direction: .Asc }].to_vec(),
+                    limit: .Some(3u32),
+                    include_refs: ["authorRef"].to_vec(),
+                    page_cursor: cursor,
+                },
+                .Some(alice.clone()),
+                zdb_core.query.budgets.QueryBudget {},
+            )?
+            match move qres {
+                .Rejected(_) => assert false,
+                .Ok(res) => {
+                    for rec in res.records.view_of() {
+                        let is_pub = match rec.payload.get_field("public") {
+                            .Boolean(b) => b,
+                            _ => false,
+                        }
+                        let owner = match rec.payload.get_field("owner") {
+                            .String(s) => s,
+                            _ => "",
+                        }
+                        assert is_pub || owner == "alice"
+                        total_seen = total_seen + 1u64
+                    }
+                    for rr in res.included_refs.view_of() {
+                        if rr.path.bytes == "/orgs/acme/users/bob" {
+                            assert rr.status == .NotFound
+                            assert rr.record is .None
+                        }
+                    }
+                    if res.page_cursor is .Some(npc) {
+                        cursor = .Some(clone_page_cursor(npc))
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        assert total_seen == expected_alice_count
+    }
+}
+
+test "security: RLS ordering comparisons reject cross-type values (null <= 100 is false)" {
+    let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+    let tracker = zdb_core.security.revocation.SecurityVersionTracker.init(1u64)
+    let ms = zdb_core.security.revocation.MembershipStore.new(tracker)
+    defer ms.close()
+    defer tracker.close()
+
+    rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+        pattern: r#"/orgs/$orgId/orders/$id"#,
+        can_create: .Some("newRecord.amount <= 100"),
+    })?
+
+    let auth = zdb_core.security.jwt.AuthContext {
+        uid: "u1", claims: make_empty_claims(), security_version: 1u64, authenticated: true,
+    }
+    let p = zdb_core.model.path.Path.parse("/orgs/acme/orders/o1")?
+
+    let ok_int = zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "amount", value: .Int64(50i64) }])?
+    assert rls.can_create(p, auth, .Some(ok_int), .Some(ms.lookup()))
+
+    let ok_flt = zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "amount", value: .Float64(99.5) }])?
+    assert rls.can_create(p, auth, .Some(ok_flt), .Some(ms.lookup()))
+
+    let bad_null = zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "amount", value: .Null }])?
+    assert !rls.can_create(p, auth, .Some(bad_null), .Some(ms.lookup()))
+
+    let bad_bool = zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "amount", value: .Boolean(false) }])?
+    assert !rls.can_create(p, auth, .Some(bad_bool), .Some(ms.lookup()))
+
+    let bad_str = zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "amount", value: .String("10") }])?
+    assert !rls.can_create(p, auth, .Some(bad_str), .Some(ms.lookup()))
+}
+
+test "security: Multi-Raft transaction preauthorization enforces sequential staged state" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(303u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clock = zdb_core.io.clock.SimClock.new(1_700_000_000i64 * 1_000_000_000i64)
+    defer clock.close()
+    let net = zdb_core.io.sim_io.SimNetworkIo.new(clock.share(), 303u64, zdb_core.io.sim_io.NetworkFaultConfig {})
+    defer net.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clock.handle()),
+        zdb_core.io.sim_io.SimNetworkLayer(net.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("mr_tx_rls", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let b = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        b.add_rule(r#"/orgs/$orgId/wallets/$id"#, "orgId", false, .None, 0u32)?
+        let s = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/wallets/$id"#,
+            can_get: .Some("auth.authenticated"),
+            can_list: .Some("auth.authenticated"),
+            can_create: .Some("newRecord.amount <= 100"),
+            can_update: .Some("newRecord.amount <= 100"),
+        })?
+        let tr = zdb_core.security.revocation.SecurityVersionTracker.init(1u64)
+        let ms = zdb_core.security.revocation.MembershipStore.new(tr)
+        let mem_opt: Option<zdb_core.security.revocation.MembershipStore> = .Some(move ms)
+        let trk_opt: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(move tr)
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move b, s, rls, mem_opt, trk_opt, zdb_core.model.record.RecordConfig {},
+        )
+        defer pe.close()
+
+        let rn = zdb_core.consensus.raft.RaftNode.init(
+            1u32,
+            [1u32],
+            zdb_core.consensus.raft.RaftConfig {
+                group_id: "__raft_g1__",
+                shard_group_index: 1u32,
+                shard_group_count: 2u32,
+                election_timeout_min_ns: 50_000_000i64,
+                election_timeout_max_ns: 80_000_000i64,
+            },
+            303u64,
+            pe,
+            .Some(pe.rls_shared.share()),
+            move mem_opt,
+            move trk_opt,
+        )?
+        defer rn.close()
+
+        let k: u64 = 0u64
+        while k < 20u64 {
+            clock.advance_ms(20i64)
+            rn.step()?
+            if rn.is_leader() { break }
+            k = k + 1u64
+        }
+        assert rn.is_leader()
+
+        let alice = zdb_core.security.jwt.AuthContext {
+            uid: "alice", claims: make_empty_claims(), security_version: 1u64, authenticated: true,
+        }
+
+        let init_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "amount", value: .Int64(90i64) },
+        ])?
+        let _ = rn.propose_mutation(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c",
+            mutation_id: "m-seed",
+            op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/wallets/w1")?,
+            payload: move init_doc,
+        }, .Some(alice.clone()))?
+        rn.step()?
+
+        let tx_env = zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c",
+            mutation_id: "m-double-inc",
+            op: .Tx,
+            path: zdb_core.model.path.Path.root(),
+            tx: .Some(zdb_core.model.mutation.TxPayload {
+                partition_id: "acme",
+                ops: [
+                    zdb_core.model.mutation.TxSubOp {
+                        op: .Increment,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/wallets/w1/amount")?,
+                        payload: .Int64(10i64),
+                    },
+                    zdb_core.model.mutation.TxSubOp {
+                        op: .Increment,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/wallets/w1/amount")?,
+                        payload: .Int64(10i64),
+                    },
+                ].to_vec(),
+            }),
+        }
+        let r_tx: Result<zdb_core.consensus.raft.ProposalSubmitResult, zdb_core.consensus.raft.RaftError> = try {
+            rn.propose_mutation(tx_env, .Some(alice.clone()))?
+        }
+        assert r_tx is .Err(.PermissionDenied)
+
+        let got = pe.get(zdb_core.model.path.Path.parse("/orgs/acme/wallets/w1")?, .Some(alice), .None)?.get()?
+        assert zdb_core.model.value.Value.eql(got.payload.get_field("amount"), .Int64(90i64))
+    }
+}
+
+test "security: sync_pull requires canList, unsubscribe enforces auth/ownership, explain redacts non-admin, and OCC authorizes read_set before conflict" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_sec_rls_auth_")?
+        defer { let _ = try { tmp.close()? } }
+        let data_path = tmp.path()
+
+        let cfg = zdb_server.config.ServerConfig.parse_slice([
+            "--mode=single-node",
+            "--listen=127.0.0.1:0",
+            "--data-dir",
+            data_path.clone(),
+        ], .None)?
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(data_path)
+        defer posix.close()
+
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            let logger = zdb_server.logger.Logger.default()
+            let metrics = zdb_server.metrics.MetricsRegistry.new()
+            let rt = zdb_server.http_ws.ServerRuntime.init(cfg, move logger, move metrics, .None, zdb_server.http_ws.RuntimeOptions {})?
+            defer rt.close()
+
+            // Register boundary rules via admin HTTP /admin/boundaries
+            let b_pats: [str; 3] = [
+                r#"{"action":"register_boundary","pattern":"/orgs/$orgId/items/$id","partition_source":"orgId"}"#,
+                r#"{"action":"register_boundary","pattern":"/orgs/$orgId/secrets/$id","partition_source":"orgId"}"#,
+                r#"{"action":"register_boundary","pattern":"/orgs/$orgId/public/$id","partition_source":"orgId"}"#,
+            ]
+            for bp in b_pats {
+                let bh = zdb_server.http_codec.ParsedHttpHead {
+                    method: "POST",
+                    path_no_query: "/admin/boundaries",
+                    query: "",
+                    content_length: bp.len(),
+                    is_websocket: false,
+                    keep_alive: false,
+                    content_type: .Some("application/json"),
+                }
+                let br = zdb_server.admin_http.handle_http_request(rt, bh, std.bytes.of_str(bp).view_of(), .None, true)
+                assert br.status == 200u16
+            }
+
+            std.sync.Shared.with_mutex(rt.partition_engine.rls_shared) { mut rls =>
+                let _ = try {
+                    rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+                        pattern: r#"/orgs/$orgId/items/$id"#,
+                        can_get: .Some("auth.authenticated"),
+                        can_list: .Some("false"),
+                        can_create: .Some("auth.authenticated"),
+                        can_update: .Some("auth.authenticated"),
+                    })?
+                    rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+                        pattern: r#"/orgs/$orgId/secrets/$id"#,
+                        can_get: .Some("record.owner == auth.uid || record.public == true"),
+                        can_list: .Some("record.owner == auth.uid || record.public == true"),
+                        can_create: .Some("auth.authenticated"),
+                        can_update: .Some("auth.authenticated"),
+                    })?
+                    rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+                        pattern: r#"/orgs/$orgId/public/$id"#,
+                        can_get: .Some("auth.authenticated"),
+                        can_list: .Some("auth.authenticated"),
+                        can_create: .Some("auth.authenticated"),
+                        can_update: .Some("auth.authenticated"),
+                    })?
+                }
+            }
+
+            let admin_claims = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "role", value: .String("admin") },
+            ])?
+            let alice = zdb_core.security.jwt.AuthContext {
+                uid: "alice", claims: make_empty_claims(), security_version: 1u64, authenticated: true,
+            }
+            let bob = zdb_core.security.jwt.AuthContext {
+                uid: "bob", claims: make_empty_claims(), security_version: 1u64, authenticated: true,
+            }
+            let admin = zdb_core.security.jwt.AuthContext {
+                uid: "ops", claims: move admin_claims, security_version: 1u64, authenticated: true,
+            }
+
+            // Seed /orgs/acme/items/i1
+            let item_doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "note", value: .String("NO_ENUM_SECRET") },
+            ])?
+            let _ = rt.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "alice", mutation_id: "m-item", op: .Set,
+                path: zdb_core.model.path.Path.parse("/orgs/acme/items/i1")?, payload: move item_doc,
+            }, .Some(alice.clone()))?
+
+            // Bob calls sync_pull_req -> MUST NOT enumerate /orgs/acme/items/i1 because canList is false!
+            {
+                let sp: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_bytes(mut sp, "acme")
+                zdb_core.codec.wire_codec.write_u64_le(mut sp, 0u64)
+                let sf = zdb_core.codec.wire_codec.encode_frame(.SyncPullReq, 0u16, 1u32, sp.view_of())
+                let resp = zdb_server.wire_handlers.handle_wire_frame(rt, .None, .None, .Some(bob.clone()), false, sf.view_of())
+                assert zdb_tests.support.http_helpers.find_subbytes(resp.response_frame.view_of(), "NO_ENUM_SECRET") is .None
+            }
+
+            // Unauthenticated / non-owning unsubscribe MUST be rejected and NOT cancel an active subscription!
+            {
+                let prh = std.sync.Shared.share(rt.prh_state)
+                provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
+                    let p_unsub = zdb_core.model.path.Path.parse("/orgs/acme/public/p1")?
+                    let target_sid: u64 = std.sync.Shared.with_mutex(rt.realtime) { mut r =>
+                        r.register_connection(99u64, "default")
+                        let sub: Result<zdb_core.realtime.engine.UnifiedSubscribeOutcome, zdb_core.realtime.engine.RealtimeError> = try {
+                            .Ok(r.subscribe_class_a(
+                                99u64,
+                                p_unsub,
+                                .ExactPath,
+                                .Some(zdb_server.http_ws.rt_from_auth(alice.clone())),
+                                .None,
+                            )?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                        match sub {
+                            .Ok(.Ok(ok_s)) => {
+                                assert r.active_count() == 1u64
+                                ok_s.subscription_id
+                            }
+                            _ => {
+                                assert false
+                                0u64
+                            }
+                        }
+                    }
+
+                    let up: Vec<u8> = Vec.new()
+                    zdb_core.codec.wire_codec.write_u64_le(mut up, target_sid)
+                    let uf = zdb_core.codec.wire_codec.encode_frame(.UnsubscribeReq, 0u16, 2u32, up.view_of())
+
+                    let r_unauth = zdb_server.wire_handlers.handle_wire_frame(rt, .None, .None, .None, false, uf.view_of())
+                    assert zdb_core.codec.wire_codec.FrameHeader.decode(r_unauth.response_frame.view_of())?.msg_type == .ErrorResp
+                    assert std.sync.Shared.with_mutex(rt.realtime) { mut r => r.active_count() } == 1u64
+
+                    let r_bob = zdb_server.wire_handlers.handle_wire_frame(rt, .None, .None, .Some(bob.clone()), false, uf.view_of())
+                    assert zdb_core.codec.wire_codec.FrameHeader.decode(r_bob.response_frame.view_of())?.msg_type == .ErrorResp
+                    assert std.sync.Shared.with_mutex(rt.realtime) { mut r => r.active_count() } == 1u64
+
+                    std.sync.Shared.with_mutex(rt.realtime) { mut r =>
+                        let _ = r.unsubscribe(target_sid)
+                        r.unregister_connection(99u64)
+                    }
+                }
+            }
+
+            // Seed 2 Alice secrets + 1 Bob secret; Bob's explain_req MUST redact rls_filtered & records_scanned!
+            {
+                let a_sec = zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+                    zdb_core.model.value.Field { key: "tag", value: .String("vip") },
+                ])?
+                let b_sec = zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "owner", value: .String("bob") },
+                    zdb_core.model.value.Field { key: "tag", value: .String("std") },
+                ])?
+                let _ = rt.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "a", mutation_id: "sa1", op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/secrets/s1")?, payload: a_sec.clone(),
+                }, .Some(alice.clone()))?
+                let _ = rt.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "a", mutation_id: "sa2", op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/secrets/s2")?, payload: move a_sec,
+                }, .Some(alice.clone()))?
+                let _ = rt.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "b", mutation_id: "sb1", op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/secrets/s3")?, payload: move b_sec,
+                }, .Some(bob.clone()))?
+
+                let qp: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_bytes(mut qp, "/orgs/acme/secrets")
+                qp.push(0u8)
+                zdb_core.codec.wire_codec.write_u32_le(mut qp, 0u32)
+                zdb_core.codec.wire_codec.write_u32_le(mut qp, 0u32)
+                zdb_core.codec.wire_codec.write_u32_le(mut qp, 0u32)
+                zdb_core.codec.wire_codec.write_u32_le(mut qp, 0u32)
+                let ef = zdb_core.codec.wire_codec.encode_frame(.ExplainReq, 0u16, 3u32, qp.view_of())
+
+                let bob_exp = zdb_server.wire_handlers.handle_wire_frame(rt, .None, .None, .Some(bob.clone()), false, ef.view_of())
+                let bob_bytes = bob_exp.response_frame.view_of()
+                assert zdb_core.codec.wire_codec.FrameHeader.decode(bob_bytes)?.msg_type == .ExplainResp
+                let bpos = zdb_core.codec.wire_codec.header_size + 1u64
+                let has_iid = bob_bytes[bpos]
+                bpos = bpos + 1u64
+                if has_iid != 0u8 { bpos = bpos + 4u64 }
+                let _ = zdb_core.codec.wire_codec.read_bytes_slice(bob_bytes, mut bpos)?
+                let b_scanned = zdb_core.codec.wire_codec.read_u64_le(bob_bytes, mut bpos)?
+                let b_returned = zdb_core.codec.wire_codec.read_u64_le(bob_bytes, mut bpos)?
+                let b_rls_filt = zdb_core.codec.wire_codec.read_u64_le(bob_bytes, mut bpos)?
+                let b_elapsed = zdb_core.codec.wire_codec.read_u64_le(bob_bytes, mut bpos)?
+                assert b_returned == 1u64
+                assert b_scanned == 1u64
+                assert b_rls_filt == 0u64
+                assert b_elapsed == 0u64
+
+                let adm_exp = zdb_server.wire_handlers.handle_wire_frame(rt, .None, .None, .Some(admin), false, ef.view_of())
+                let adm_bytes = adm_exp.response_frame.view_of()
+                assert zdb_core.codec.wire_codec.FrameHeader.decode(adm_bytes)?.msg_type == .ExplainResp
+                let apos = zdb_core.codec.wire_codec.header_size + 1u64
+                if adm_bytes[apos] != 0u8 { apos = apos + 5u64 } else { apos = apos + 1u64 }
+                let _ = zdb_core.codec.wire_codec.read_bytes_slice(adm_bytes, mut apos)?
+                let a_scanned = zdb_core.codec.wire_codec.read_u64_le(adm_bytes, mut apos)?
+                let _a_ret = zdb_core.codec.wire_codec.read_u64_le(adm_bytes, mut apos)?
+                let a_rls_filt = zdb_core.codec.wire_codec.read_u64_le(adm_bytes, mut apos)?
+                assert a_scanned >= 3u64
+                assert a_rls_filt == 3u64
+            }
+
+            // Transaction OCC read_set probe on existing vs absent protected paths MUST be indistinguishable (.PermissionDenied)
+            {
+                let pub_val = zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "v", value: .Int64(1i64) },
+                ])?
+                let p_s1 = zdb_core.model.path.Path.parse("/orgs/acme/secrets/s1")?
+                let p_absent = zdb_core.model.path.Path.parse("/orgs/acme/secrets/does_not_exist")?
+                let p_probe = zdb_core.model.path.Path.parse("/orgs/acme/public/p_probe")?
+
+                let tx_exists: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+                    .Ok(rt.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "bob",
+                        mutation_id: "probe-exists",
+                        op: .Tx,
+                        path: zdb_core.model.path.Path.root(),
+                        tx: .Some(zdb_core.model.mutation.TxPayload {
+                            partition_id: "acme",
+                            read_set: [zdb_core.model.mutation.ReadSetEntry {
+                                path: move p_s1,
+                                expected_revision: 0u64,
+                                expected_generation: 0u64,
+                            }].to_vec(),
+                            ops: [zdb_core.model.mutation.TxSubOp {
+                                op: .Set,
+                                path: p_probe.clone(),
+                                payload: pub_val.clone(),
+                            }].to_vec(),
+                        }),
+                    }, .Some(bob.clone()))?)
+                } catch {
+                    e => .Err(e)
+                }
+                assert tx_exists is .Err(.PermissionDenied)
+
+                let tx_absent: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+                    .Ok(rt.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "bob",
+                        mutation_id: "probe-absent",
+                        op: .Tx,
+                        path: zdb_core.model.path.Path.root(),
+                        tx: .Some(zdb_core.model.mutation.TxPayload {
+                            partition_id: "acme",
+                            read_set: [zdb_core.model.mutation.ReadSetEntry {
+                                path: move p_absent,
+                                expected_revision: 0u64,
+                                expected_generation: 0u64,
+                            }].to_vec(),
+                            ops: [zdb_core.model.mutation.TxSubOp {
+                                op: .Set,
+                                path: move p_probe,
+                                payload: move pub_val,
+                            }].to_vec(),
+                        }),
+                    }, .Some(bob))?)
+                } catch {
+                    e => .Err(e)
+                }
+                assert tx_absent is .Err(.PermissionDenied)
+            }
+        }
+    }
+}
+
+test "security: fractional JWT exp is enforced in JwtValidator, effectiveExpSec, and RealtimeEngine" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(2002u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clock = zdb_core.io.clock.SimClock.new(1_700_000_000i64 * 1_000_000_000i64)
+    defer clock.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clock.handle()),
+    } {
+        let secret = "pass2-fractional-exp-hs256-secret!"
+        let jwks = zdb_core.security.jwt.JwksCache.new()
+        jwks.put_key("k1", .HS256(std.bytes.of_str(secret)), .None)
+        jwks.set_default_kid("k1")
+
+        let validator = zdb_core.security.jwt.JwtValidator.from_owned(
+            move jwks,
+            zdb_core.security.jwt.JwtValidationConfig {
+                clock_skew_seconds: 0i64,
+                require_exp: true,
+                require_kid: false,
+            },
+        )
+
+        let token = zdb_core.security.jwt.sign_compact_jwt(
+            r#"{"alg":"HS256","kid":"k1"}"#,
+            r#"{"sub":"bob","exp":1700000005.75}"#,
+            .HS256(std.bytes.of_str(secret)),
+        )
+        let bob = validator.validate(token, 1u64)?
+        assert bob.exp_sec == .Some(1_700_000_005i64)
+        assert bob.effective_exp_sec() == .Some(1_700_000_005i64)
+
+        let nan_claims = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "exp", value: .Float64(std.f64.NAN) },
+        ])?
+        let nan_auth = zdb_core.security.jwt.AuthContext {
+            uid: "x", claims: move nan_claims, security_version: 1u64, authenticated: true,
+        }
+        assert nan_auth.effective_exp_sec() == .Some(0i64)
+
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("p2_exp_db", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let b = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        b.add_rule(r#"/orgs/$orgId/docs/$id"#, "orgId", false, .None, 0u32)?
+        let s = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/docs/$id"#,
+            can_get: .Some("auth.authenticated"),
+            can_list: .Some("auth.authenticated"),
+            can_create: .Some("auth.authenticated"),
+            can_update: .Some("auth.authenticated"),
+        })?
+        let tr = zdb_core.security.revocation.SecurityVersionTracker.init(1u64)
+        let ms = zdb_core.security.revocation.MembershipStore.new(tr)
+        let mem_opt: Option<zdb_core.security.revocation.MembershipStore> = .Some(move ms)
+        let trk_opt: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(move tr)
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move b, s, rls, mem_opt, trk_opt, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_opt is .Some(m) { m.close() }
+        if move trk_opt is .Some(t) { t.close() }
+        defer pe.close()
+
+        let ev_ch = std.sync.Channel.new<zdb_core.model.mutation.ChangeEvent>(64u64)
+        defer std.sync.Channel.close_drain(move ev_ch) { move _ => {} }
+        pe.add_listener(std.sync.Channel.sink(ev_ch))
+
+        let prh = zdb_server.http_ws.make_prh_state(pe)
+        provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
+            let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+            rt.register_connection(1u64, "acme")
+            let bob_rt = zdb_server.http_ws.rt_from_auth(bob)
+            let sub = rt.subscribe_class_a(
+                1u64,
+                zdb_core.model.path.Path.parse("/orgs/acme/docs/d1")?,
+                .ExactPath,
+                .Some(bob_rt),
+                .None,
+            )?
+            let sid = match sub {
+                .Ok(ok_s) => ok_s.subscription_id,
+                _ => {
+                    assert false
+                    0u64
+                }
+            }
+
+            // Advance clock past 1700000005.75 (to +10s) -> delta MUST NOT be delivered
+            clock.advance_ns(10_000_000_000i64)
+            let doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "v", value: .Int64(42i64) },
+            ])?
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c", mutation_id: "m-after-exp", op: .Set,
+                path: zdb_core.model.path.Path.parse("/orgs/acme/docs/d1")?, payload: move doc,
+            }, .None)?
+
+            let evs: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+            while true {
+                match ev_ch.try_recv() {
+                    .Ok(ev) => evs.push(move ev),
+                    .Err(_) => break,
+                }
+            }
+            rt.ingest_events(evs.view_of())?
+            let deltas = rt.drain_subscription_events(sid)?
+            assert deltas.events.len() == 0u64
+        }
+    }
+}
+
+test "security: denied increment returns uniform permission_denied without overflow or type oracle" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(2003u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clock = zdb_core.io.clock.SimClock.new(1_700_000_000i64 * 1_000_000_000i64)
+    defer clock.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clock.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("p2_inc_oracle", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let b = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        b.add_rule(r#"/orgs/$orgId/vaults/$id"#, "orgId", false, .None, 0u32)?
+        let s = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/vaults/$id"#,
+            can_get: .Some("record.owner == auth.uid"),
+            can_list: .Some("record.owner == auth.uid"),
+            can_create: .Some("newRecord.owner == auth.uid"),
+            can_update: .Some("record.owner == auth.uid"),
+        })?
+        let tr = zdb_core.security.revocation.SecurityVersionTracker.init(1u64)
+        let ms = zdb_core.security.revocation.MembershipStore.new(tr)
+        let mem_opt: Option<zdb_core.security.revocation.MembershipStore> = .Some(move ms)
+        let trk_opt: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(move tr)
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move b, s, rls, mem_opt, trk_opt, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_opt is .Some(m) { m.close() }
+        if move trk_opt is .Some(t) { t.close() }
+        defer pe.close()
+
+        let alice = zdb_core.security.jwt.AuthContext {
+            uid: "alice", claims: make_empty_claims(), security_version: 1u64, authenticated: true,
+        }
+        let bob = zdb_core.security.jwt.AuthContext {
+            uid: "bob", claims: make_empty_claims(), security_version: 1u64, authenticated: true,
+        }
+
+        let vault_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+            zdb_core.model.value.Field { key: "secret_num", value: .Int64(std.i64.MAX - 5i64) },
+            zdb_core.model.value.Field { key: "label", value: .String("private") },
+        ])?
+        let seed = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "alice", mutation_id: "seed-v1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/vaults/v1")?, payload: move vault_doc,
+        }, .Some(alice.clone()))?
+        assert seed.status == .Ok
+
+        let p_v1_secret = zdb_core.model.path.Path.parse("/orgs/acme/vaults/v1/secret_num")?
+        let p_v1_label = zdb_core.model.path.Path.parse("/orgs/acme/vaults/v1/label")?
+        let p_v_missing = zdb_core.model.path.Path.parse("/orgs/acme/vaults/missing/secret_num")?
+
+        let o1: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "bob", mutation_id: "probe-ovf", op: .Increment,
+                path: p_v1_secret.clone(), payload: .Int64(10i64),
+            }, .Some(bob.clone()))?)
+        } catch { e => .Err(e) }
+        assert o1 is .Err(.PermissionDenied)
+
+        let o2: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "bob", mutation_id: "probe-no-ovf", op: .Increment,
+                path: p_v1_secret.clone(), payload: .Int64(1i64),
+            }, .Some(bob.clone()))?)
+        } catch { e => .Err(e) }
+        assert o2 is .Err(.PermissionDenied)
+
+        let o3: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "bob", mutation_id: "probe-str", op: .Increment,
+                path: move p_v1_label, payload: .Int64(1i64),
+            }, .Some(bob.clone()))?)
+        } catch { e => .Err(e) }
+        assert o3 is .Err(.PermissionDenied)
+
+        let o4: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "bob", mutation_id: "probe-missing", op: .Increment,
+                path: move p_v_missing, payload: .Int64(1i64),
+            }, .Some(bob))?)
+        } catch { e => .Err(e) }
+        assert o4 is .Err(.PermissionDenied)
+
+        let o5: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "alice", mutation_id: "owner-ovf", op: .Increment,
+                path: move p_v1_secret, payload: .Int64(10i64),
+            }, .Some(alice))?)
+        } catch { e => .Err(e) }
+        assert o5 is .Err(.NumericOverflow)
+    }
+}
+
+test "security: transaction op/staged-bytes caps and decodePageCursor DecodeBudget enforcement" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(2006u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clock = zdb_core.io.clock.SimClock.new(1_700_000_000i64 * 1_000_000_000i64)
+    defer clock.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clock.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("p2_tx_cap", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let b = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        b.add_rule(r#"/orgs/$orgId/blobs/$id"#, "orgId", false, .None, 0u32)?
+        let s = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let tr = zdb_core.security.revocation.SecurityVersionTracker.init(1u64)
+        let ms = zdb_core.security.revocation.MembershipStore.new(tr)
+        let mem_opt: Option<zdb_core.security.revocation.MembershipStore> = .Some(move ms)
+        let trk_opt: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(move tr)
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move b, s, rls, mem_opt, trk_opt, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_opt is .Some(m) { m.close() }
+        if move trk_opt is .Some(t) { t.close() }
+        defer pe.close()
+
+        let big_v = Vec.filled(200u64 * 1024u64, 65u8)
+        let big_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "blob", value: .String(std.text.from_utf8_lossy(big_v.view_of())) },
+            zdb_core.model.value.Field { key: "counter", value: .Int64(0i64) },
+        ])?
+        let r0 = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c", mutation_id: "seed-big", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/blobs/b1")?, payload: move big_doc,
+        }, .None)?
+        assert r0.status == .Ok
+
+        let counter_path = zdb_core.model.path.Path.parse("/orgs/acme/blobs/b1/counter")?
+        let inc_ops: Vec<zdb_core.model.mutation.TxSubOp> = Vec.with_capacity(60u64)
+        let i: u64 = 0u64
+        while i < 60u64 {
+            inc_ops.push(zdb_core.model.mutation.TxSubOp {
+                op: .Increment, path: counter_path.clone(), payload: .Int64(1i64),
+            })
+            i = i + 1u64
+        }
+        let r_big_tx: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c",
+                mutation_id: "tx-amp",
+                op: .Tx,
+                path: zdb_core.model.path.Path.root(),
+                tx: .Some(zdb_core.model.mutation.TxPayload {
+                    partition_id: "acme",
+                    ops: move inc_ops,
+                }),
+            }, .None)?)
+        } catch { e => .Err(e) }
+        assert r_big_tx is .Err(.BatchLimitExceeded)
+
+        let max_ops = zdb_core.partition.partition_engine.max_tx_ops + 1u64
+        let many_ops: Vec<zdb_core.model.mutation.TxSubOp> = Vec.with_capacity(max_ops)
+        let j: u64 = 0u64
+        while j < max_ops {
+            many_ops.push(zdb_core.model.mutation.TxSubOp {
+                op: .Increment, path: counter_path.clone(), payload: .Int64(1i64),
+            })
+            j = j + 1u64
+        }
+        let r_many_tx: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c",
+                mutation_id: "tx-many",
+                op: .Tx,
+                path: zdb_core.model.path.Path.root(),
+                tx: .Some(zdb_core.model.mutation.TxPayload {
+                    partition_id: "acme",
+                    ops: move many_ops,
+                }),
+            }, .None)?)
+        } catch { e => .Err(e) }
+        assert r_many_tx is .Err(.BatchLimitExceeded)
+
+        // decodePageCursorWithBudget enforces value count cap & shared DecodeBudget
+        {
+            let pc_buf: Vec<u8> = Vec.new()
+            zdb_core.codec.wire_codec.write_u64_le(mut pc_buf, 1u64)
+            zdb_core.codec.wire_codec.write_u64_le(mut pc_buf, 2u64)
+            zdb_core.codec.wire_codec.write_u64_le(mut pc_buf, 1u64)
+            zdb_core.codec.wire_codec.write_u64_le(mut pc_buf, 1u64)
+            let over_cap = (zdb_core.codec.wire_codec.max_page_cursor_values + 1u64).to_u32()
+            zdb_core.codec.wire_codec.write_u32_le(mut pc_buf, over_cap)
+            let k: u32 = 0u32
+            while k < over_cap {
+                pc_buf.push(zdb_core.model.value.ValueTag.Null.to_u8())
+                k = k + 1u32
+            }
+            zdb_core.codec.wire_codec.write_bytes(mut pc_buf, "/orgs/acme/blobs/b1")
+            let pos: u64 = 0u64
+            let budget = zdb_core.codec.wire_codec.DecodeBudget.new()
+            let r: Result<zdb_core.codec.wire_codec.PageCursor, zdb_core.codec.wire_codec.WireError> = try {
+                zdb_core.codec.wire_codec.decode_page_cursor_with_budget(pc_buf.view_of(), mut pos, mut budget)?
+            }
+            assert r is .Err(.InvalidEncoding)
+        }
+
+        {
+            let pc_buf: Vec<u8> = Vec.new()
+            zdb_core.codec.wire_codec.write_u64_le(mut pc_buf, 1u64)
+            zdb_core.codec.wire_codec.write_u64_le(mut pc_buf, 2u64)
+            zdb_core.codec.wire_codec.write_u64_le(mut pc_buf, 1u64)
+            zdb_core.codec.wire_codec.write_u64_le(mut pc_buf, 1u64)
+            zdb_core.codec.wire_codec.write_u32_le(mut pc_buf, 8u32)
+            let a_i: u32 = 0u32
+            while a_i < 8u32 {
+                pc_buf.push(zdb_core.model.value.ValueTag.Array.to_u8())
+                zdb_core.codec.wire_codec.write_u32_le(mut pc_buf, 10_000u32)
+                let n_i: u32 = 0u32
+                while n_i < 10_000u32 {
+                    pc_buf.push(zdb_core.model.value.ValueTag.Null.to_u8())
+                    n_i = n_i + 1u32
+                }
+                a_i = a_i + 1u32
+            }
+            zdb_core.codec.wire_codec.write_bytes(mut pc_buf, "/orgs/acme/blobs/b1")
+            let pos: u64 = 0u64
+            let budget = zdb_core.codec.wire_codec.DecodeBudget.new()
+            let r: Result<zdb_core.codec.wire_codec.PageCursor, zdb_core.codec.wire_codec.WireError> = try {
+                zdb_core.codec.wire_codec.decode_page_cursor_with_budget(pc_buf.view_of(), mut pos, mut budget)?
+            }
+            assert r is .Err(.InvalidEncoding)
+        }
+    }
+}
+
+test "security: write-only and immutable-field increment mutations return uniform permission_denied without overflow oracle" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(2007u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clock = zdb_core.io.clock.SimClock.new(1_700_000_000i64 * 1_000_000_000i64)
+    defer clock.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clock.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("p2_writeonly_inc_oracle", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let b = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        b.add_rule(r#"/orgs/$orgId/writeonly/$id"#, "orgId", false, .None, 0u32)?
+        b.add_rule(r#"/orgs/$orgId/accounts/$id"#, "orgId", false, .None, 0u32)?
+        let s = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/writeonly/$id"#,
+            can_get: .Some("false"),
+            can_list: .Some("false"),
+            can_create: .Some("false"),
+            can_update: .Some("true"),
+        })?
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/accounts/$id"#,
+            can_get: .Some("false"),
+            can_list: .Some("false"),
+            can_create: .Some("false"),
+            can_update: .Some("newRecord.balance == record.balance"),
+        })?
+
+        let tr = zdb_core.security.revocation.SecurityVersionTracker.init(1u64)
+        let ms = zdb_core.security.revocation.MembershipStore.new(tr)
+        let mem_opt: Option<zdb_core.security.revocation.MembershipStore> = .Some(move ms)
+        let trk_opt: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(move tr)
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move b, s, rls, mem_opt, trk_opt, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_opt is .Some(m) { m.close() }
+        if move trk_opt is .Some(t) { t.close() }
+        defer pe.close()
+
+        let bob = zdb_core.security.jwt.AuthContext {
+            uid: "bob", claims: make_empty_claims(), security_version: 1u64, authenticated: true,
+        }
+        let init_balance: i64 = std.i64.MAX - 5i64
+        let seed_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "balance", value: .Int64(init_balance) },
+            zdb_core.model.value.Field { key: "note", value: .String("hidden") },
+        ])?
+        assert pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "admin", mutation_id: "seed-wo", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/writeonly/w1")?, payload: seed_doc.clone(),
+        }, .None)?.status == .Ok
+        assert pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "admin", mutation_id: "seed-acct", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/accounts/a1")?, payload: move seed_doc,
+        }, .None)?.status == .Ok
+
+        let p_wo_bal = zdb_core.model.path.Path.parse("/orgs/acme/writeonly/w1/balance")?
+        let p_wo_note = zdb_core.model.path.Path.parse("/orgs/acme/writeonly/w1/note")?
+        let p_acc_bal = zdb_core.model.path.Path.parse("/orgs/acme/accounts/a1/balance")?
+
+        // 1. Write-only policy
+        assert (try {
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "bob", mutation_id: "wo-ovf-max", op: .Increment,
+                path: p_wo_bal.clone(), payload: .Int64(std.i64.MAX),
+            }, .Some(bob.clone()))?
+            false
+        } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+        assert (try {
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "bob", mutation_id: "wo-type-probe", op: .Increment,
+                path: move p_wo_note, payload: .Int64(1i64),
+            }, .Some(bob.clone()))?
+            false
+        } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+        assert (try {
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "bob", mutation_id: "wo-tx-ovf", op: .Tx, path: zdb_core.model.path.Path.root(),
+                tx: .Some(zdb_core.model.mutation.TxPayload {
+                    partition_id: "acme",
+                    ops: [zdb_core.model.mutation.TxSubOp {
+                        op: .Increment, path: p_wo_bal.clone(), payload: .Int64(std.i64.MAX),
+                    }].to_vec(),
+                }),
+            }, .Some(bob.clone()))?
+            false
+        } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+        assert (try {
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "bob", mutation_id: "wo-tx-rb", op: .Tx, path: zdb_core.model.path.Path.root(),
+                tx: .Some(zdb_core.model.mutation.TxPayload {
+                    partition_id: "acme",
+                    ops: [
+                        zdb_core.model.mutation.TxSubOp {
+                            op: .Increment, path: move p_wo_bal, payload: .Int64(1i64),
+                        },
+                        zdb_core.model.mutation.TxSubOp {
+                            op: .Increment, path: p_acc_bal.clone(), payload: .Int64(1i64),
+                        },
+                    ].to_vec(),
+                }),
+            }, .Some(bob.clone()))?
+            false
+        } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+        // 2. Write-only immutable-field policy
+        assert (try {
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "bob", mutation_id: "acc-ovf-max", op: .Increment,
+                path: p_acc_bal.clone(), payload: .Int64(std.i64.MAX),
+            }, .Some(bob.clone()))?
+            false
+        } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+        assert (try {
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "bob", mutation_id: "acc-inc-1", op: .Increment,
+                path: p_acc_bal.clone(), payload: .Int64(1i64),
+            }, .Some(bob.clone()))?
+            false
+        } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+        assert (try {
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "bob", mutation_id: "acc-tx-ovf", op: .Tx, path: zdb_core.model.path.Path.root(),
+                tx: .Some(zdb_core.model.mutation.TxPayload {
+                    partition_id: "acme",
+                    ops: [zdb_core.model.mutation.TxSubOp {
+                        op: .Increment, path: p_acc_bal.clone(), payload: .Int64(std.i64.MAX),
+                    }].to_vec(),
+                }),
+            }, .Some(bob.clone()))?
+            false
+        } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+        assert (try {
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "bob", mutation_id: "acc-tx-inc1", op: .Tx, path: zdb_core.model.path.Path.root(),
+                tx: .Some(zdb_core.model.mutation.TxPayload {
+                    partition_id: "acme",
+                    ops: [zdb_core.model.mutation.TxSubOp {
+                        op: .Increment, path: move p_acc_bal, payload: .Int64(1i64),
+                    }].to_vec(),
+                }),
+            }, .Some(bob))?
+            false
+        } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+        // 3. Verify neither hidden record was mutated
+        let w_val = pe.get(zdb_core.model.path.Path.parse("/orgs/acme/writeonly/w1/balance")?, .None, .None)?.get()?
+        assert zdb_core.model.value.Value.eql(w_val.payload, .Int64(init_balance))
+        let a_val = pe.get(zdb_core.model.path.Path.parse("/orgs/acme/accounts/a1/balance")?, .None, .None)?.get()?
+        assert zdb_core.model.value.Value.eql(a_val.payload, .Int64(init_balance))
+    }
+}
+
+test "security: unauthorized mutation/tx/deleteSubtree never leaks gc_floor via receipt_expired" {
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000i64 * 1_000_000_000i64)
+    defer clk.close()
+    let sim_io = zdb_core.io.sim_io.SimStorageIo.new(20260401u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim_io.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("sec_gc_floor_oracle", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+
+        let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        boundaries.add_rule(r#"/orgs/$orgId/private/$docId"#, "orgId", false, .None, 0u32)?
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+
+        let tracker = zdb_core.security.revocation.SecurityVersionTracker.init(1u64)
+        defer tracker.close()
+        let mstore = zdb_core.security.revocation.MembershipStore.new(tracker)
+        defer mstore.close()
+        let _ = mstore.grant_membership("acme", "alice", "editor")
+        let _ = mstore.grant_membership("acme", "former", "editor")
+
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/posts/$postId"#,
+            can_get: .Some(r#"isMember($orgId)"#),
+            can_list: .Some(r#"isMember($orgId)"#),
+            can_create: .Some(r#"isMember($orgId)"#),
+            can_update: .Some(r#"isMember($orgId)"#),
+            can_delete: .Some(r#"isMember($orgId)"#),
+        })?
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/private/$docId"#,
+            can_get: .Some("record.owner == auth.uid"),
+            can_list: .Some("record.owner == auth.uid"),
+            can_create: .Some("newRecord.owner == auth.uid"),
+            can_update: .Some("record.owner == auth.uid"),
+            can_delete: .Some("record.owner == auth.uid"),
+        })?
+
+        let mem_opt: Option<zdb_core.security.revocation.MembershipStore> = .Some(mstore.share())
+        let trk_opt: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(tracker.share())
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move boundaries, schemas, rls, mem_opt, trk_opt, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_opt is .Some(m) { m.close() }
+        if move trk_opt is .Some(t) { t.close() }
+        defer pe.close()
+
+        let alice = zdb_core.security.jwt.AuthContext {
+            uid: "alice", claims: make_empty_claims(), security_version: 1u64, authenticated: true,
+        }
+        let former = zdb_core.security.jwt.AuthContext {
+            uid: "former", claims: make_empty_claims(), security_version: 1u64, authenticated: true,
+        }
+        let mallory = zdb_core.security.jwt.AuthContext {
+            uid: "mallory", claims: make_empty_claims(), security_version: 1u64, authenticated: true,
+        }
+
+        let priv_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+            zdb_core.model.value.Field { key: "secret", value: .Int64(42i64) },
+        ])?
+        assert pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "alice-c", mutation_id: "seed-priv", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/private/d1")?, payload: move priv_doc,
+        }, .Some(alice.clone()))?.status == .Ok
+
+        let former_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "title", value: .String("from-former") },
+        ])?
+        assert pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "former-c", mutation_id: "former-old-mut", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?, payload: move former_doc,
+        }, .Some(former.clone()))?.status == .Ok
+
+        let last_live_rev: u64 = 0u64
+        let i: u64 = 0u64
+        while i < 18u64 {
+            let doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "title", value: .String("v") },
+                zdb_core.model.value.Field { key: "views", value: .Int64(i.to_i64()) },
+            ])?
+            let res = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "alice-c", mutation_id: "seed-post-${i}", op: .Set,
+                path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?, payload: move doc,
+            }, .Some(alice.clone()))?
+            assert res.status == .Ok
+            last_live_rev = res.revision
+            i = i + 1u64
+        }
+
+        let _ = mstore.revoke_membership("acme", "former")
+
+        let gc_eng = zdb_core.partition.gc.GcManager.new(pe, zdb_core.partition.gc.GcConfig {
+            min_retained_revisions: 5u64,
+            retention_ns: 0i64,
+        })
+        defer gc_eng.close()
+        let gc_stats = gc_eng.run_cycle("acme", .Some(12u64))?
+        let gc_floor = zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(lsm, "acme", .None)?
+        assert gc_stats.floor_applied == gc_floor
+        assert gc_floor > 10u64
+        assert last_live_rev > gc_floor
+
+        let probe_revs: [u64; 5] = [0u64, 5u64, gc_floor, gc_floor + 1u64, 100u64]
+        let mallory_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "title", value: .String("probe") },
+        ])?
+        let mallory_priv_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+            zdb_core.model.value.Field { key: "secret", value: .Int64(99i64) },
+        ])?
+
+        let p_post_p1 = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?
+        let p_post_new = zdb_core.model.path.Path.parse("/orgs/acme/posts/p_new")?
+        let p_priv_d1 = zdb_core.model.path.Path.parse("/orgs/acme/private/d1")?
+        let p_posts = zdb_core.model.path.Path.parse("/orgs/acme/posts")?
+        let p_post_nonex = zdb_core.model.path.Path.parse("/orgs/acme/posts/nonexistent")?
+
+        let idx: u64 = 0u64
+        while idx < 5u64 {
+            let base_rev = probe_revs[idx]
+            assert (try {
+                let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "mallory-c", mutation_id: "mal-set-ex-${idx}", op: .Set,
+                    path: p_post_p1.clone(), payload: mallory_doc.clone(),
+                    base_revision: base_rev,
+                }, .Some(mallory.clone()))?
+                false
+            } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+            assert (try {
+                let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "mallory-c", mutation_id: "mal-set-new-${idx}", op: .Set,
+                    path: p_post_new.clone(), payload: mallory_doc.clone(),
+                    base_revision: base_rev,
+                }, .Some(mallory.clone()))?
+                false
+            } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+            assert (try {
+                let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "mallory-c", mutation_id: "mal-priv-${idx}", op: .Set,
+                    path: p_priv_d1.clone(), payload: mallory_priv_doc.clone(),
+                    base_revision: base_rev,
+                }, .Some(mallory.clone()))?
+                false
+            } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+            assert (try {
+                let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "mallory-c", mutation_id: "mal-tx-${idx}", op: .Tx,
+                    path: zdb_core.model.path.Path.root(), base_revision: base_rev,
+                    tx: .Some(zdb_core.model.mutation.TxPayload {
+                        partition_id: "acme",
+                        ops: [zdb_core.model.mutation.TxSubOp {
+                            op: .Set, path: p_post_p1.clone(), payload: mallory_doc.clone(),
+                        }].to_vec(),
+                    }),
+                }, .Some(mallory.clone()))?
+                false
+            } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+            assert (try {
+                let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "mallory-c", mutation_id: "mal-tx-priv-${idx}", op: .Tx,
+                    path: zdb_core.model.path.Path.root(), base_revision: base_rev,
+                    tx: .Some(zdb_core.model.mutation.TxPayload {
+                        partition_id: "acme",
+                        ops: [zdb_core.model.mutation.TxSubOp {
+                            op: .Set, path: p_priv_d1.clone(), payload: mallory_priv_doc.clone(),
+                        }].to_vec(),
+                    }),
+                }, .Some(mallory.clone()))?
+                false
+            } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+            assert (try {
+                let _ = pe.delete_subtree(
+                    p_posts,
+                    .Some(mallory.clone()),
+                    "mallory-c",
+                    "mal-del-pop-${idx}",
+                    base_rev,
+                    .None,
+                    0u64,
+                )?
+                false
+            } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+            assert (try {
+                let _ = pe.delete_subtree(
+                    p_post_nonex,
+                    .Some(mallory.clone()),
+                    "mallory-c",
+                    "mal-del-emp-${idx}",
+                    base_rev,
+                    .None,
+                    0u64,
+                )?
+                false
+            } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+            idx = idx + 1u64
+        }
+
+        // Revoked former member replaying their own expired mutation_id also gets permission_denied
+        assert (try {
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "former-c", mutation_id: "former-old-mut", op: .Set,
+                path: p_post_p1.clone(), payload: move mallory_doc,
+                base_revision: 5u64,
+            }, .Some(former))?
+            false
+        } catch { e => e is zdb_core.partition.partition_engine.PartitionError.PermissionDenied })
+
+        // Authorized writer (`alice`) with base_revision = 5 (< gc_floor) STILL gets receipt_expired without mutating storage
+        let rev_before_alice_expired = pe.current_revision("acme", .None)?
+        let alice_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "title", value: .String("stale-offline-write") },
+        ])?
+        assert (try {
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "alice-c", mutation_id: "alice-stale-set", op: .Set,
+                path: p_post_p1.clone(), payload: alice_doc.clone(),
+                base_revision: 5u64,
+            }, .Some(alice.clone()))?
+            false
+        } catch { e => e is zdb_core.partition.partition_engine.PartitionError.ReceiptExpired })
+
+        assert (try {
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "alice-c", mutation_id: "alice-stale-tx", op: .Tx,
+                path: zdb_core.model.path.Path.root(), base_revision: 5u64,
+                tx: .Some(zdb_core.model.mutation.TxPayload {
+                    partition_id: "acme",
+                    ops: [zdb_core.model.mutation.TxSubOp {
+                        op: .Set, path: p_post_p1.clone(), payload: move alice_doc,
+                    }].to_vec(),
+                }),
+            }, .Some(alice.clone()))?
+            false
+        } catch { e => e is zdb_core.partition.partition_engine.PartitionError.ReceiptExpired })
+
+        assert (try {
+            let _ = pe.delete_subtree(
+                p_posts,
+                .Some(alice.clone()),
+                "alice-c",
+                "alice-stale-del",
+                5u64,
+                .None,
+                0u64,
+            )?
+            false
+        } catch { e => e is zdb_core.partition.partition_engine.PartitionError.ReceiptExpired })
+
+        assert pe.current_revision("acme", .None)? == rev_before_alice_expired
+
+        // Authorized writer's live idempotent replay STILL returns cached receipt, and hash mismatch STILL returns invalid_argument
+        let replay_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "title", value: .String("v") },
+            zdb_core.model.value.Field { key: "views", value: .Int64(17i64) },
+        ])?
+        let replay = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "alice-c", mutation_id: "seed-post-17", op: .Set,
+            path: p_post_p1.clone(), payload: move replay_doc,
+            base_revision: 5u64,
+        }, .Some(alice.clone()))?
+        assert replay.status == .Ok && replay.revision == last_live_rev
+
+        let conflict_doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "title", value: .String("tampered") },
+        ])?
+        let conflict: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "alice-c", mutation_id: "seed-post-17", op: .Set,
+                path: move p_post_p1, payload: move conflict_doc,
+            }, .Some(alice))?)
+        } catch { e => .Err(e) }
+        assert conflict is .Err(.IdempotencyConflict) || conflict is .Err(.InvalidArgument)
+    }
+}

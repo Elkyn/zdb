@@ -1,0 +1,529 @@
+namespace zdb_core.partition
+
+// --- Public Constants ---
+
+pub const scoped_client_id_len: u64 = zdb_core.partition.receipts.scoped_client_id_len
+pub const catalog_partition_id: str = zdb_core.partition.security_catalog.catalog_partition_id
+pub const max_schema_history: u64 = zdb_core.partition.partition_engine.max_schema_history
+pub const max_tx_ops: u64 = zdb_core.partition.partition_engine.max_tx_ops
+pub const max_tx_read_set: u64 = zdb_core.partition.partition_engine.max_tx_read_set
+pub const max_tx_range_reads: u64 = zdb_core.partition.partition_engine.max_tx_range_reads
+pub const max_occ_journal_scan_events: u64 = zdb_core.partition.tx_executor.max_occ_journal_scan_events
+pub const max_occ_journal_scan_bytes: u64 = zdb_core.partition.tx_executor.max_occ_journal_scan_bytes
+pub const default_bm25_k1: f64 = zdb_core.partition.fulltext.default_bm25_k1
+pub const default_bm25_b: f64 = zdb_core.partition.fulltext.default_bm25_b
+pub const default_ef_search: u64 = zdb_core.partition.vector_index.default_ef_search
+
+// --- Public Convenience Constructors ---
+
+pub fn new_partition_engine(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    move boundaries: zdb_core.model.path.BoundaryRegistry,
+    move schemas: zdb_core.model.schema.SchemaRegistry,
+    move rls: zdb_core.security.rls_compiler.RlsEngine,
+    membership: Option<zdb_core.security.revocation.MembershipStore>,
+    security_tracker: Option<zdb_core.security.revocation.SecurityVersionTracker>,
+    record_config: zdb_core.model.record.RecordConfig,
+) -> zdb_core.partition.partition_engine.PartitionEngine {
+    zdb_core.partition.partition_engine.PartitionEngine.new(
+        lsm,
+        move boundaries,
+        move schemas,
+        move rls,
+        membership,
+        security_tracker,
+        record_config,
+    )
+}
+
+pub fn new_index_manager() -> zdb_core.partition.index_manager.IndexManager {
+    zdb_core.partition.index_manager.IndexManager.new()
+}
+
+pub fn new_online_index_builder(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    config: zdb_core.partition.online_index_builder.BuildConfig,
+) -> zdb_core.partition.online_index_builder.OnlineIndexBuilder {
+    zdb_core.partition.online_index_builder.OnlineIndexBuilder.new(pe, config)
+}
+
+pub fn new_gc_manager(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    config: zdb_core.partition.gc.GcConfig,
+) -> zdb_core.partition.gc.GcManager {
+    zdb_core.partition.gc.GcManager.new(pe, config)
+}
+
+pub fn new_global_index_manager() -> zdb_core.partition.global_index.GlobalIndexManager {
+    zdb_core.partition.global_index.GlobalIndexManager.new()
+}
+
+// --- Integration Tests (matching core/partition/mod.zig) ---
+
+test "partition_mod_engine_end_to_end_crud_and_indexes" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1201u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("mod_e2e", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = new_partition_engine(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let fs_ft: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+        fs_ft.push(zdb_core.model.schema.IndexField { name: "title", direction: .Asc })
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 1u32,
+            name: "docs_ft",
+            collection_pattern: "/docs",
+            kind: .Fulltext,
+            fields: move fs_ft,
+        })?
+
+        let fs_vec: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+        fs_vec.push(zdb_core.model.schema.IndexField { name: "emb", direction: .Asc })
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 2u32,
+            name: "docs_vec",
+            collection_pattern: "/docs",
+            kind: .Vector,
+            fields: move fs_vec,
+            vector_dims: 4u32,
+            vector_metric: .Cosine,
+        })?
+
+        let p = zdb_core.model.path.Path.parse("/docs/d1")?
+        let emb: Vec<zdb_core.model.value.Value> = Vec.new()
+        emb.push(.Float64(1.0)); emb.push(.Float64(0.0)); emb.push(.Float64(0.0)); emb.push(.Float64(0.0))
+        let doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "title", value: .String("blood vector search") },
+            zdb_core.model.value.Field { key: "emb", value: .Array(move emb) },
+        ])?
+        let out = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+            pe,
+            zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "m1", op: .Set, path: p.clone(), payload: doc,
+            },
+            .None,
+        )?
+        assert out.revision == 1u64
+
+        let ft = zdb_core.partition.partition_engine.PartitionEngine.fulltext_for(pe, "docs")
+        defer ft.close()
+        let ft_hits = zdb_core.partition.fulltext.FulltextIndex.search(
+            ft, .Some(1u32), "vector", .AllTerms, 10u64,
+        )?
+        assert ft_hits.len() == 1u64
+        assert ft_hits[0].eql(p)
+
+        let vi = zdb_core.partition.partition_engine.PartitionEngine.vector_for(pe, "docs")
+        defer vi.close()
+        let vec_hits = zdb_core.partition.vector_index.VectorIndex.search(
+            vi, 2u32, [1.0f32, 0.0f32, 0.0f32, 0.0f32], 1u64, .None,
+        )?
+        assert vec_hits.len() == 1u64
+        assert vec_hits[0].path.eql(p)
+    }
+}
+
+test "partition_mod_index_manager_sync_and_key_roundtrip" {
+    let im = new_index_manager()
+    defer im.close()
+
+    let reg = zdb_core.model.schema.SchemaRegistry.new()
+    let fs: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+    fs.push(zdb_core.model.schema.IndexField { name: "city", direction: .Asc })
+    fs.push(zdb_core.model.schema.IndexField { name: "rating", direction: .Desc })
+    reg.add_index(zdb_core.model.schema.IndexDef {
+        id: 3u32,
+        name: "places_city_rating",
+        collection_pattern: "/places",
+        kind: .Composite,
+        fields: move fs,
+    })
+    zdb_core.partition.index_manager.IndexManager.sync_from_schema_registry(im, reg)?
+
+    let def = match zdb_core.partition.index_manager.IndexManager.get_index(im, 3u32) {
+        .Some(d) => d,
+        .None => { assert false; return }
+    }
+    let p = zdb_core.model.path.Path.parse("/places/p1")?
+    let v = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "city", value: .String("tokyo") },
+        zdb_core.model.value.Field { key: "rating", value: .Int64(5) },
+    ])?
+    let keys = zdb_core.partition.index_manager.IndexManager.build_record_index_keys("places", def, p, v)?
+    assert keys.len() == 1u64
+    let decoded_p = zdb_core.partition.index_manager.IndexManager.decode_index_key_path(keys[0].view_of(), def)?
+    assert decoded_p.eql(p)
+}
+
+test "partition_mod_receipts_journal_and_occ_replay" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1202u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("mod_occ", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = new_partition_engine(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let p = zdb_core.model.path.Path.parse("/items/a")?
+        let v = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "v", value: .Int64(10) },
+        ])?
+        let env = zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set, path: p.clone(), payload: v.clone(),
+        }
+        let r1 = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, env, .None)?
+        let r2 = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+            pe,
+            zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "m1", op: .Set, path: p, payload: v,
+            },
+            .None,
+        )?
+        assert !r1.replayed
+        assert r2.replayed
+        assert r1.revision == r2.revision
+
+        let events = zdb_core.partition.change_journal.ChangeJournal.scan_from(lsm, "items", 1u64, .None)?
+        assert events.len() == 1u64
+    }
+}
+
+test "partition_mod_denied_empty_bound_range_read_dos" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1203u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("mod_dos", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: "/private/$$id",
+            can_get: .Some("auth.uid == record.owner"),
+            can_list: .Some("auth.uid == record.owner"),
+            can_create: .Some("auth != null"),
+        })?
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = new_partition_engine(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        // Advance GC floor to 10; if range_read checked journal BEFORE auth, it would return ReceiptExpired/CursorExpired
+        let gc_b = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut gc_b, "private", 10u64)
+        let _ = lsm.apply_write_batch(gc_b, true)?
+
+        let anon = zdb_core.security.jwt.AuthContext.anonymous(1u64)
+        let rr: Vec<zdb_core.model.mutation.RangeReadEntry> = Vec.new()
+        rr.push(zdb_core.model.mutation.RangeReadEntry {
+            index_id: 0u32,
+            start_key: Vec.new(),
+            end_key: Vec.new(),
+            snapshot_revision: 0u64,
+        })
+        let p = zdb_core.model.path.Path.parse("/private/d1")?
+        let ops: Vec<zdb_core.model.mutation.TxSubOp> = Vec.new()
+        ops.push(zdb_core.model.mutation.TxSubOp {
+            op: .Set,
+            path: p.clone(),
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "owner", value: .String("x") },
+            ])?,
+        })
+
+        let denied: Result<(), zdb_core.partition.partition_engine.PartitionError> = try {
+            let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+                pe,
+                zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c1",
+                    mutation_id: "dos-1",
+                    op: .Tx,
+                    path: p,
+                    tx: .Some(zdb_core.model.mutation.TxPayload {
+                        partition_id: "private",
+                        range_reads: move rr,
+                        ops: move ops,
+                    }),
+                },
+                .Some(anon),
+            )?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        assert denied is .Err(.PermissionDenied)
+    }
+}
+
+test "partition_mod_legacy_raw_key_receipt_fallback" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1204u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("mod_legacy", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = new_partition_engine(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let p = zdb_core.model.path.Path.parse("/items/leg")?
+        let v = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "k", value: .Int64(1) },
+        ])?
+        let env = zdb_core.model.mutation.MutationEnvelope {
+            client_id: "raw-cid", mutation_id: "m-leg", op: .Set, path: p, payload: v,
+        }
+        let h = zdb_core.partition.receipts.Receipts.compute_mutation_hash(env)
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.receipts.Receipts.put_to_batch(
+            mut batch,
+            "items",
+            "raw-cid",
+            "m-leg",
+            zdb_core.model.mutation.MutationReceipt {
+                revision: 42u64,
+                generation: 9u64,
+                status: .Ok,
+                result: .Int64(777),
+                request_hash: .Some(h),
+            },
+        )
+        let _ = lsm.apply_write_batch(batch, true)?
+
+        let rep = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, env, .None)?
+        assert rep.replayed
+        assert rep.revision == 42u64
+        assert zdb_core.model.value.Value.eql(rep.result, .Int64(777))
+    }
+}
+
+test "partition_mod_check_mutation_rls_and_secondary_index_range_read_rls" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1205u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("mod_sec_rls", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: "/tasks/$$id",
+            can_get: .Some("auth.uid == record.owner"),
+            can_list: .Some("auth.uid == record.owner"),
+            can_create: .Some("auth != null && newRecord.owner == auth.uid"),
+            can_update: .Some("auth.uid == record.owner"),
+        })?
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = new_partition_engine(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let fs: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+        fs.push(zdb_core.model.schema.IndexField { name: "prio", direction: .Asc })
+        zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+            id: 5u32,
+            name: "tasks_prio",
+            collection_pattern: "/tasks",
+            kind: .Scalar,
+            fields: move fs,
+        })?
+
+        let alice = zdb_core.security.jwt.AuthContext { uid: "alice", claims: .Object(Vec.new()), authenticated: true }
+        let bob = zdb_core.security.jwt.AuthContext { uid: "bob", claims: .Object(Vec.new()), authenticated: true }
+
+        // Bob writes a private task with prio=1 at rev 1
+        let p_bob = zdb_core.model.path.Path.parse("/tasks/t_bob")?
+        let v_bob = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "owner", value: .String("bob") },
+            zdb_core.model.value.Field { key: "prio", value: .Int64(1) },
+        ])?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+            pe,
+            zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c-bob", mutation_id: "tb1", op: .Set, path: p_bob, payload: v_bob,
+            },
+            .Some(bob),
+        )?
+
+        // Alice runs a TX with secondary-index range_read snapshot_revision=0 over prio=[1..=1]:
+        // Because Bob's record is invisible to Alice under RLS, Alice does NOT suffer a false conflict oracle!
+        let idx_def = match zdb_core.partition.index_manager.IndexManager.get_index(pe.index_mgr, 5u32) {
+            .Some(d) => d,
+            .None => { assert false; return }
+        }
+        let p_dummy = zdb_core.model.path.Path.parse("/tasks/~")?
+        let start_k = zdb_core.codec.storage_codec.encode_index_key(
+            "tasks",
+            idx_def.id,
+            [zdb_core.codec.storage_codec.IndexKeyComponent { value: .Int64(1), direction: .Asc }],
+            zdb_core.model.path.Path.root(),
+        )?
+        let end_k = zdb_core.codec.storage_codec.encode_index_key(
+            "tasks",
+            idx_def.id,
+            [zdb_core.codec.storage_codec.IndexKeyComponent { value: .Int64(1), direction: .Asc }],
+            p_dummy,
+        )?
+
+        let rr: Vec<zdb_core.model.mutation.RangeReadEntry> = Vec.new()
+        rr.push(zdb_core.model.mutation.RangeReadEntry {
+            index_id: 5u32,
+            start_key: move start_k,
+            end_key: move end_k,
+            snapshot_revision: 0u64,
+        })
+        let p_alice = zdb_core.model.path.Path.parse("/tasks/t_alice")?
+        let ops: Vec<zdb_core.model.mutation.TxSubOp> = Vec.new()
+        ops.push(zdb_core.model.mutation.TxSubOp {
+            op: .Set,
+            path: p_alice.clone(),
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+                zdb_core.model.value.Field { key: "prio", value: .Int64(1) },
+            ])?,
+        })
+
+        let alice_out = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+            pe,
+            zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c-alice",
+                mutation_id: "ta1",
+                op: .Tx,
+                path: p_alice,
+                tx: .Some(zdb_core.model.mutation.TxPayload {
+                    partition_id: "tasks",
+                    range_reads: move rr,
+                    ops: move ops,
+                }),
+            },
+            .Some(alice),
+        )?
+        assert alice_out.revision == 2u64
+    }
+}
+
+test "partition_mod_write_only_immutable_increment_oracle_masking" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1206u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("mod_oracle", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        // Allow create, deny read & update of counter once created
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: "/vault/$$id",
+            can_get: .Some("false"),
+            can_create: .Some("auth != null"),
+            can_update: .Some("false"),
+        })?
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = new_partition_engine(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let auth = zdb_core.security.jwt.AuthContext { uid: "u1", claims: .Object(Vec.new()), authenticated: true }
+        let p = zdb_core.model.path.Path.parse("/vault/v1")?
+        let v = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "pin", value: .Int64(9876) },
+        ])?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+            pe,
+            zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "init", op: .Set, path: p.clone(), payload: v,
+            },
+            .Some(auth.clone()),
+        )?
+
+        let inc_p = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "pin", value: .Int64(1) },
+        ])?
+        let denied: Result<(), zdb_core.partition.partition_engine.PartitionError> = try {
+            let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(
+                pe,
+                zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c1",
+                    mutation_id: "probe",
+                    op: .Increment,
+                    path: p,
+                    payload: inc_p,
+                },
+                .Some(auth),
+            )?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        assert denied is .Err(.PermissionDenied)
+    }
+}

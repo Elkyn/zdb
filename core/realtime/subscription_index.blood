@@ -1,0 +1,634 @@
+namespace zdb_core.realtime.subscription_index
+
+@derive(Copy, Eq, Show)
+pub enum SubscriptionClass {
+    ClassA,
+    ClassB,
+    ClassC,
+}
+
+pub fn SubscriptionClass.to_u8(c: SubscriptionClass) -> u8 {
+    match c {
+        .ClassA => 0u8,
+        .ClassB => 1u8,
+        .ClassC => 2u8,
+    }
+}
+
+pub fn SubscriptionClass.from_u8(b: u8) -> Option<SubscriptionClass> {
+    match b {
+        0u8 => .Some(.ClassA),
+        1u8 => .Some(.ClassB),
+        2u8 => .Some(.ClassC),
+        _ => .None,
+    }
+}
+
+@derive(Show)
+pub struct SubscriptionSpec {
+    sub_id: u64,
+    class: SubscriptionClass,
+    partition_id: str,
+    collection_prefix: zdb_core.model.path.Path,
+    exact_path: Option<zdb_core.model.path.Path> = .None,
+    is_wide_wildcard: bool = false,
+    filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new(),
+}
+
+priv struct IndexedPredBinding {
+    col_key: Vec<u8>,
+    field_name: str,
+    pred_key: Vec<u8>,
+}
+
+priv struct SubEntry {
+    sub_id: u64,
+    class: SubscriptionClass,
+    partition_id: str,
+    collection_prefix: zdb_core.model.path.Path,
+    exact_path: Option<zdb_core.model.path.Path>,
+    is_wide_wildcard: bool,
+    in_collection_bucket: bool,
+    col_key: Vec<u8>,
+    pred_bindings: Vec<IndexedPredBinding>,
+}
+
+priv struct WatchedFieldCount {
+    field_name: str,
+    ref_count: u64,
+}
+
+/// Inverted candidate subscription index mapping
+/// `(partition_id, collection_prefix, field_predicates)` -> candidate subscription IDs.
+/// Ensures writes only evaluate relevant subscriptions and tracks `subscription_candidates_per_write`
+/// and `subscription_fanout`.
+pub struct SubscriptionIndex {
+    priv entries: Map<u64, SubEntry>,
+    priv by_exact_path: Map<str, Vec<u64>>,
+    priv by_collection: Map<Vec<u8>, Vec<u64>>,
+    priv by_wildcard_prefix: Map<Vec<u8>, Vec<u64>>,
+    priv by_field_predicate: Map<Vec<u8>, Vec<u64>>,
+    priv watched_fields_by_col: Map<Vec<u8>, Vec<WatchedFieldCount>>,
+    total_writes_evaluated: u64 = 0,
+    total_candidates_evaluated: u64 = 0,
+    total_fanout_deliveries: u64 = 0,
+}
+
+pub fn SubscriptionIndex.new() -> SubscriptionIndex {
+    SubscriptionIndex {
+        entries: Map.new(),
+        by_exact_path: Map.new(),
+        by_collection: Map.new(),
+        by_wildcard_prefix: Map.new(),
+        by_field_predicate: Map.new(),
+        watched_fields_by_col: Map.new(),
+        total_writes_evaluated: 0,
+        total_candidates_evaluated: 0,
+        total_fanout_deliveries: 0,
+    }
+}
+
+pub fn SubscriptionIndex.subscription_count(idx: SubscriptionIndex) -> u64 {
+    idx.entries.len()
+}
+
+pub fn SubscriptionIndex.subscription_candidates_per_write(idx: SubscriptionIndex) -> f64 {
+    if idx.total_writes_evaluated == 0 {
+        return 0.0
+    }
+    idx.total_candidates_evaluated.to_f64() / idx.total_writes_evaluated.to_f64()
+}
+
+pub fn SubscriptionIndex.subscription_fanout(idx: SubscriptionIndex) -> f64 {
+    if idx.total_writes_evaluated == 0 {
+        return 0.0
+    }
+    idx.total_fanout_deliveries.to_f64() / idx.total_writes_evaluated.to_f64()
+}
+
+pub fn SubscriptionIndex.record_fanout(mut idx: SubscriptionIndex, delivered_count: u64) {
+    idx.total_fanout_deliveries = idx.total_fanout_deliveries + delivered_count
+}
+
+pub fn SubscriptionIndex.register_subscription(mut idx: SubscriptionIndex, spec: SubscriptionSpec) {
+    if idx.entries.contains(spec.sub_id) {
+        let _ = idx.unregister_subscription(spec.sub_id)
+    }
+
+    let col_key = build_collection_key(spec.partition_id, spec.collection_prefix.bytes)
+    let pred_bindings: Vec<IndexedPredBinding> = Vec.new()
+
+    // Extract selective equality / in / array_contains predicates for the inverted field index
+    let has_selective_pred = false
+    if spec.exact_path is .None && !spec.is_wide_wildcard {
+        for f in spec.filters {
+            if f.field == "__path__" {
+                continue
+            }
+            match f.op {
+                .Eq | .ArrayContains => {
+                    if !(f.value is .Absent) {
+                        let pk_res: Result<Vec<u8>, zdb_core.codec.storage_codec.StorageCodecError> = try {
+                            build_predicate_key(col_key.view_of(), f.field, f.value)?
+                        }
+                        if pk_res is .Ok(pkey) {
+                            pred_bindings.push(IndexedPredBinding {
+                                col_key: col_key.clone(),
+                                field_name: f.field.clone(),
+                                pred_key: move pkey,
+                            })
+                            has_selective_pred = true
+                        }
+                    }
+                }
+                .In | .ArrayContainsAny => {
+                    if f.value is .Array(arr) {
+                        if arr.len() > 0 && arr.len() <= 32 {
+                            for cand in arr {
+                                if cand is .Absent {
+                                    continue
+                                }
+                                let pk_res: Result<Vec<u8>, zdb_core.codec.storage_codec.StorageCodecError> = try {
+                                    build_predicate_key(col_key.view_of(), f.field, cand)?
+                                }
+                                if pk_res is .Ok(pkey) {
+                                    pred_bindings.push(IndexedPredBinding {
+                                        col_key: col_key.clone(),
+                                        field_name: f.field.clone(),
+                                        pred_key: move pkey,
+                                    })
+                                }
+                            }
+                            has_selective_pred = true
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if has_selective_pred {
+                break
+            }
+        }
+    }
+
+    let in_collection_bucket = (spec.exact_path is .None) && !spec.is_wide_wildcard && !has_selective_pred
+
+    if spec.exact_path is .Some(ep) {
+        add_to_str_bucket(mut idx.by_exact_path, ep.bytes, spec.sub_id)
+    } else if spec.is_wide_wildcard {
+        add_to_bytes_bucket(mut idx.by_wildcard_prefix, col_key.view_of(), spec.sub_id)
+    } else if has_selective_pred {
+        for pb in pred_bindings {
+            add_to_bytes_bucket(mut idx.by_field_predicate, pb.pred_key.view_of(), spec.sub_id)
+            inc_watched_field(mut idx.watched_fields_by_col, pb.col_key.view_of(), pb.field_name)
+        }
+    } else {
+        add_to_bytes_bucket(mut idx.by_collection, col_key.view_of(), spec.sub_id)
+    }
+
+    let entry = SubEntry {
+        sub_id: spec.sub_id,
+        class: spec.class,
+        partition_id: spec.partition_id.clone(),
+        collection_prefix: spec.collection_prefix.clone(),
+        exact_path: spec.exact_path.clone(),
+        is_wide_wildcard: spec.is_wide_wildcard,
+        in_collection_bucket: in_collection_bucket,
+        col_key: move col_key,
+        pred_bindings: move pred_bindings,
+    }
+    idx.entries.insert(spec.sub_id, move entry)
+}
+
+pub fn SubscriptionIndex.unregister_subscription(mut idx: SubscriptionIndex, sub_id: u64) -> bool {
+    let entry = match idx.entries.remove(sub_id) {
+        .Some(e) => e,
+        .None => return false,
+    }
+
+    if entry.exact_path is .Some(ep) {
+        remove_from_str_bucket(mut idx.by_exact_path, ep.bytes, sub_id)
+    } else if entry.is_wide_wildcard {
+        remove_from_bytes_bucket(mut idx.by_wildcard_prefix, entry.col_key.view_of(), sub_id)
+    } else if entry.in_collection_bucket {
+        remove_from_bytes_bucket(mut idx.by_collection, entry.col_key.view_of(), sub_id)
+    } else {
+        for pb in entry.pred_bindings {
+            remove_from_bytes_bucket(mut idx.by_field_predicate, pb.pred_key.view_of(), sub_id)
+            dec_watched_field(mut idx.watched_fields_by_col, pb.col_key.view_of(), pb.field_name)
+        }
+    }
+
+    true
+}
+
+/// Looks up deduplicated candidate subscription IDs relevant to `ev`.
+/// Updates `total_writes_evaluated` and `total_candidates_evaluated`.
+pub fn SubscriptionIndex.lookup_candidates(
+    mut idx: SubscriptionIndex,
+    ev: zdb_core.model.mutation.ChangeEvent,
+) -> Vec<u64> {
+    idx.total_writes_evaluated = idx.total_writes_evaluated + 1
+
+    let has_collection = !idx.by_collection.is_empty()
+    let has_field_preds = !idx.watched_fields_by_col.is_empty()
+    let has_wildcards = !idx.by_wildcard_prefix.is_empty()
+
+    // Fast-path: exact-path subscribers only (no dedup set or ancestor key allocs needed)
+    if !has_collection && !has_field_preds && !has_wildcards {
+        if idx.by_exact_path.get_view_str(ev.record_path.bytes) is .Some(bucket) {
+            let out: Vec<u64> = Vec.with_capacity(bucket.len())
+            for sid in bucket {
+                out.push(sid)
+            }
+            idx.total_candidates_evaluated = idx.total_candidates_evaluated + out.len()
+            return out
+        }
+        return Vec.new()
+    }
+
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = Vec.new()
+
+    // 1. Exact-path subscribers
+    if idx.by_exact_path.get_view_str(ev.record_path.bytes) is .Some(bucket) {
+        for sid in bucket {
+            if !seen.contains(sid) {
+                seen.insert(sid)
+                out.push(sid)
+            }
+        }
+    }
+
+    // 2. Direct collection & field-predicate subscribers on parent collection
+    if has_collection || has_field_preds {
+        if ev.record_path.parent() is .Some(parent) {
+            let col_key = build_collection_key(ev.partition_id, parent.bytes)
+
+            if has_collection {
+                if idx.by_collection.index_of_slice_opt(col_key.view_of()) is .Some(bi) {
+                    let bvals = idx.by_collection.values_view()[bi]
+                    for sid in bvals {
+                        if !seen.contains(sid) {
+                            seen.insert(sid)
+                            out.push(sid)
+                        }
+                    }
+                }
+            }
+
+            if has_field_preds {
+                if idx.watched_fields_by_col.index_of_slice_opt(col_key.view_of()) is .Some(wi) {
+                    let wfields = idx.watched_fields_by_col.values_view()[wi]
+                    for wf in wfields {
+                        if ev.before_indexed_fields is .Object(_) {
+                            let bval = zdb_core.model.schema.get_field_by_path(ev.before_indexed_fields, wf.field_name)
+                            idx.collect_field_candidates(
+                                col_key.view_of(),
+                                wf.field_name,
+                                bval,
+                                mut seen,
+                                mut out,
+                            )
+                        }
+                        if ev.after_or_delta is .Object(_) {
+                            let aval = zdb_core.model.schema.get_field_by_path(ev.after_or_delta, wf.field_name)
+                            idx.collect_field_candidates(
+                                col_key.view_of(),
+                                wf.field_name,
+                                aval,
+                                mut seen,
+                                mut out,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Ancestor wide-wildcard subscribers (walk all ancestor paths up to root)
+    if has_wildcards {
+        let cur_opt = ev.record_path.parent()
+        while cur_opt is .Some(anc) {
+            let anc_key = build_collection_key(ev.partition_id, anc.bytes)
+            if idx.by_wildcard_prefix.index_of_slice_opt(anc_key.view_of()) is .Some(wi) {
+                let bvals = idx.by_wildcard_prefix.values_view()[wi]
+                for sid in bvals {
+                    if !seen.contains(sid) {
+                        seen.insert(sid)
+                        out.push(sid)
+                    }
+                }
+            }
+            cur_opt = anc.parent()
+        }
+    }
+
+    idx.total_candidates_evaluated = idx.total_candidates_evaluated + out.len()
+    out
+}
+
+priv fn SubscriptionIndex.collect_field_candidates(
+    idx: SubscriptionIndex,
+    col_key: [u8],
+    field_name: str,
+    fv: zdb_core.model.value.Value,
+    mut seen: Set<u64>,
+    mut out: Vec<u64>,
+) {
+    if fv is .Absent {
+        return
+    }
+
+    // Scalar / exact value match
+    let pk_res: Result<Vec<u8>, zdb_core.codec.storage_codec.StorageCodecError> = try {
+        build_predicate_key(col_key, field_name, fv)?
+    }
+    if pk_res is .Ok(pkey) {
+        if idx.by_field_predicate.index_of_slice_opt(pkey.view_of()) is .Some(pi) {
+            let bvals = idx.by_field_predicate.values_view()[pi]
+            for sid in bvals {
+                if !seen.contains(sid) {
+                    seen.insert(sid)
+                    out.push(sid)
+                }
+            }
+        }
+    }
+
+    // Array elements for `array_contains` predicates
+    if fv is .Array(elems) {
+        for elem in elems {
+            if elem is .Absent {
+                continue
+            }
+            let epk_res: Result<Vec<u8>, zdb_core.codec.storage_codec.StorageCodecError> = try {
+                build_predicate_key(col_key, field_name, elem)?
+            }
+            if epk_res is .Ok(pkey) {
+                if idx.by_field_predicate.index_of_slice_opt(pkey.view_of()) is .Some(pi) {
+                    let bvals = idx.by_field_predicate.values_view()[pi]
+                    for sid in bvals {
+                        if !seen.contains(sid) {
+                            seen.insert(sid)
+                            out.push(sid)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn build_collection_key(partition_id: str, col_path: str) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    zdb_core.codec.storage_codec.encode_bytes(mut buf, partition_id)
+    zdb_core.codec.storage_codec.encode_bytes(mut buf, col_path)
+    buf
+}
+
+priv fn build_predicate_key(
+    col_key: [u8],
+    field_name: str,
+    val: zdb_core.model.value.Value,
+) -> Vec<u8> fails { zdb_core.codec.storage_codec.StorageCodecError } {
+    let buf: Vec<u8> = Vec.with_capacity(col_key.len() + field_name.len() + 16)
+    buf.push_bytes(col_key)
+    zdb_core.codec.storage_codec.encode_bytes(mut buf, field_name)
+    zdb_core.codec.storage_codec.encode_key_value(mut buf, val)?
+    buf
+}
+
+priv fn add_to_str_bucket(mut map: Map<str, Vec<u64>>, key: str, sub_id: u64) {
+    if map.index_of_str_opt(key) is .Some(i) {
+        map.with_value_mut(i) { mut list =>
+            if !list.contains(sub_id) {
+                list.push(sub_id)
+            }
+        }
+    } else {
+        let list: Vec<u64> = Vec.new()
+        list.push(sub_id)
+        map.insert(key.clone(), move list)
+    }
+}
+
+priv fn remove_from_str_bucket(mut map: Map<str, Vec<u64>>, key: str, sub_id: u64) {
+    let opt_i = map.index_of_str_opt(key)
+    if opt_i is .Some(i) {
+        let empty = false
+        map.with_value_mut(i) { mut list =>
+            let j: u64 = 0
+            while j < list.len() {
+                if list[j] == sub_id {
+                    let _ = list.swap_remove(j) catch { std.NotFound => break }
+                    break
+                }
+                j = j + 1
+            }
+            empty = list.is_empty()
+        }
+        if empty {
+            let _ = map.remove(key)
+        }
+    }
+}
+
+priv fn add_to_bytes_bucket(mut map: Map<Vec<u8>, Vec<u64>>, key: [u8], sub_id: u64) {
+    if map.index_of_slice_opt(key) is .Some(i) {
+        map.with_value_mut(i) { mut list =>
+            if !list.contains(sub_id) {
+                list.push(sub_id)
+            }
+        }
+    } else {
+        let kvec: Vec<u8> = Vec.with_capacity(key.len())
+        kvec.push_bytes(key)
+        let list: Vec<u64> = Vec.new()
+        list.push(sub_id)
+        map.insert(move kvec, move list)
+    }
+}
+
+priv fn remove_from_bytes_bucket(mut map: Map<Vec<u8>, Vec<u64>>, key: [u8], sub_id: u64) {
+    if map.index_of_slice_opt(key) is .Some(i) {
+        let empty = false
+        map.with_value_mut(i) { mut list =>
+            let j: u64 = 0
+            while j < list.len() {
+                if list[j] == sub_id {
+                    let _ = list.swap_remove(j) catch { std.NotFound => break }
+                    break
+                }
+                j = j + 1
+            }
+            empty = list.is_empty()
+        }
+        if empty {
+            let kvec: Vec<u8> = Vec.with_capacity(key.len())
+            kvec.push_bytes(key)
+            let _ = map.remove(kvec)
+        }
+    }
+}
+
+priv fn inc_watched_field(
+    mut map: Map<Vec<u8>, Vec<WatchedFieldCount>>,
+    col_key: [u8],
+    field_name: str,
+) {
+    if map.index_of_slice_opt(col_key) is .Some(i) {
+        map.with_value_mut(i) { mut list =>
+            let found = for wf in mut list {
+                if wf.field_name == field_name {
+                    wf.ref_count = wf.ref_count + 1
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                list.push(WatchedFieldCount { field_name: field_name.clone(), ref_count: 1 })
+            }
+        }
+    } else {
+        let kvec: Vec<u8> = Vec.with_capacity(col_key.len())
+        kvec.push_bytes(col_key)
+        let list: Vec<WatchedFieldCount> = Vec.new()
+        list.push(WatchedFieldCount { field_name: field_name.clone(), ref_count: 1 })
+        map.insert(move kvec, move list)
+    }
+}
+
+priv fn dec_watched_field(
+    mut map: Map<Vec<u8>, Vec<WatchedFieldCount>>,
+    col_key: [u8],
+    field_name: str,
+) {
+    if map.index_of_slice_opt(col_key) is .Some(i) {
+        let empty = false
+        map.with_value_mut(i) { mut list =>
+            let j: u64 = 0
+            while j < list.len() {
+                if list[j].field_name == field_name {
+                    if list[j].ref_count > 1 {
+                        list[j].ref_count = list[j].ref_count - 1
+                    } else {
+                        let _ = list.swap_remove(j) catch { std.NotFound => break }
+                    }
+                    break
+                }
+                j = j + 1
+            }
+            empty = list.is_empty()
+        }
+        if empty {
+            let kvec: Vec<u8> = Vec.with_capacity(col_key.len())
+            kvec.push_bytes(col_key)
+            let _ = map.remove(kvec)
+        }
+    }
+}
+
+test "SubscriptionIndex routes writes only to matching candidate subscriptions and tracks metrics" {
+    let idx = SubscriptionIndex.new()
+
+    // Sub 1: Class B on status == "open"
+    idx.register_subscription(SubscriptionSpec {
+        sub_id: 1u64,
+        class: .ClassB,
+        partition_id: "acme",
+        collection_prefix: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+        filters: [zdb_core.codec.wire_codec.QueryFilter {
+            field: "status",
+            op: .Eq,
+            value: .String("open"),
+        }].to_vec(),
+    })
+    // Sub 2: Class B on status == "closed"
+    idx.register_subscription(SubscriptionSpec {
+        sub_id: 2u64,
+        class: .ClassB,
+        partition_id: "acme",
+        collection_prefix: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+        filters: [zdb_core.codec.wire_codec.QueryFilter {
+            field: "status",
+            op: .Eq,
+            value: .String("closed"),
+        }].to_vec(),
+    })
+    // Sub 3: Class A exact path /orgs/acme/posts/p99
+    idx.register_subscription(SubscriptionSpec {
+        sub_id: 3u64,
+        class: .ClassA,
+        partition_id: "acme",
+        collection_prefix: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+        exact_path: .Some(zdb_core.model.path.Path.parse("/orgs/acme/posts/p99")?),
+    })
+    // Sub 4: Class C wide wildcard on /orgs/acme
+    idx.register_subscription(SubscriptionSpec {
+        sub_id: 4u64,
+        class: .ClassC,
+        partition_id: "acme",
+        collection_prefix: zdb_core.model.path.Path.parse("/orgs/acme")?,
+        is_wide_wildcard: true,
+    })
+
+    let doc_open = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "status", value: .String("open") },
+    ])?
+
+    let ev1 = zdb_core.model.mutation.ChangeEvent {
+        partition_id: "acme",
+        revision: 1u64,
+        ordinal: 0u32,
+        tx_id: 1u64,
+        mutation_id: "m1",
+        record_path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+        op: .Insert,
+        changed_fields: Vec.new(),
+        before_indexed_fields: .Absent,
+        after_or_delta: doc_open.clone(),
+    }
+
+    let cands1 = idx.lookup_candidates(ev1)
+    // Should match Sub 1 (status=open) and Sub 4 (wildcard), NOT Sub 2 (status=closed) or Sub 3 (exact p99)
+    assert cands1.len() == 2
+    assert cands1.contains(1u64)
+    assert cands1.contains(4u64)
+    idx.record_fanout(2)
+
+    // Transition open -> closed notifies BOTH Sub 1 (exit) and Sub 2 (enter) plus Sub 4 (wildcard)
+    let doc_closed = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "status", value: .String("closed") },
+    ])?
+
+    let ev2 = zdb_core.model.mutation.ChangeEvent {
+        partition_id: "acme",
+        revision: 2u64,
+        ordinal: 0u32,
+        tx_id: 2u64,
+        mutation_id: "m2",
+        record_path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+        op: .Update,
+        changed_fields: Vec.new(),
+        before_indexed_fields: doc_open,
+        after_or_delta: doc_closed,
+    }
+    let cands2 = idx.lookup_candidates(ev2)
+    assert cands2.len() == 3
+    assert cands2.contains(1u64)
+    assert cands2.contains(2u64)
+    assert cands2.contains(4u64)
+    idx.record_fanout(3)
+
+    let cpw = idx.subscription_candidates_per_write()
+    assert cpw > 2.49 && cpw < 2.51
+    let fo = idx.subscription_fanout()
+    assert fo > 2.49 && fo < 2.51
+
+    assert idx.unregister_subscription(2u64)
+    assert idx.subscription_count() == 3
+    assert !idx.unregister_subscription(2u64)
+}

@@ -1,0 +1,1229 @@
+namespace zdb_sim.raft_dst_tests
+
+pub const default_num_seeds: u64 = 128u64
+
+priv linear struct SimNodeRuntime {
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    rls_mut: std.sync.Shared<std.sync.Mutex<zdb_core.security.rls_compiler.RlsEngine>>,
+    tracker: zdb_core.security.revocation.SecurityVersionTracker,
+    ms: zdb_core.security.revocation.MembershipStore,
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    rt_host: zdb_sim.PartitionRealtimeHost,
+    rt_chan: std.sync.Channel<zdb_core.model.mutation.ChangeEvent>,
+    rt: zdb_core.realtime.engine.RealtimeEngine,
+    raft: zdb_core.consensus.raft.RaftNode,
+}
+
+priv fn SimNodeRuntime.close(move rt_state: SimNodeRuntime, move sim_io: zdb_core.io.sim_io.SimStorageIo) {
+    let SimNodeRuntime {
+        lsm,
+        rls_mut,
+        tracker,
+        ms,
+        pe,
+        rt_host,
+        rt_chan,
+        rt: _,
+        raft,
+    } = move rt_state
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+    } {
+        raft.close()
+        rt_host.close()
+        std.sync.Channel.release(move rt_chan)
+        pe.close()
+        ms.close()
+        tracker.close()
+        std.sync.Shared.release_mutex(move rls_mut)
+        lsm.close()
+    }
+    sim_io.close()
+}
+
+priv linear struct SimNode {
+    id: u32,
+    all_ids: Vec<u32>,
+    seed: u64,
+    sim_io: zdb_core.io.sim_io.SimStorageIo,
+    crashed: bool,
+    runtime: Vec<SimNodeRuntime>,
+}
+
+priv fn clone_u32_vec(v: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(v.len())
+    for x in v {
+        out.push(x)
+    }
+    out
+}
+
+priv fn start_node_runtime(
+    node_id: u32,
+    all_ids: [u32],
+    seed: u64,
+    sim_io: zdb_core.io.sim_io.SimStorageIo,
+) -> SimNodeRuntime needs { zdb_core.io.clock.Clock } fails {
+    zdb_core.storage.lsm.LsmError,
+    zdb_core.model.path.BoundaryError,
+    zdb_core.security.rls_parser.ParseError,
+    zdb_core.partition.index_manager.IndexManagerError,
+    zdb_core.consensus.raft.RaftError,
+} {
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("raft_dst_db", zdb_core.storage.lsm.LsmConfig {
+            max_memtable_bytes: 64u64 * 1024u64,
+        })?
+        let rls_init = zdb_core.security.rls_compiler.RlsEngine.new()
+        let pol = zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/posts/$postId"#,
+            can_get: .Some(r#"isMember($orgId)"#),
+            can_list: .Some(r#"isMember($orgId)"#),
+            can_create: .Some(r#"isMember($orgId)"#),
+            can_update: .Some(r#"isMember($orgId)"#),
+            can_delete: .Some(r#"isMember($orgId)"#),
+        }
+        let rls_res: Result<(), zdb_core.security.rls_parser.ParseError> = try {
+            rls_init.register_policy(pol)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        if move rls_res is .Err(e) {
+            lsm.close()
+            fail e
+        }
+
+        let rls_for_raft = zdb_core.security.rls_compiler.RlsEngine.new()
+        let rls_res2: Result<(), zdb_core.security.rls_parser.ParseError> = try {
+            rls_for_raft.register_policy(pol)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        if move rls_res2 is .Err(e) {
+            lsm.close()
+            fail e
+        }
+        let rls_mut = std.sync.Shared.new_mutex(move rls_for_raft)
+
+        let boundaries_res: Result<zdb_core.model.path.BoundaryRegistry, zdb_core.model.path.BoundaryError> = try {
+            Result.Ok(zdb_core.model.path.BoundaryRegistry.init_default(8u32)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        let boundaries = match move boundaries_res {
+            .Ok(b) => move b,
+            .Err(e) => {
+                std.sync.Shared.release_mutex(move rls_mut)
+                lsm.close()
+                fail e
+            }
+        }
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+
+        let tracker = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+        let ms = zdb_core.security.revocation.MembershipStore.new(tracker)
+        let _ = ms.grant_membership("acme", "alice", "editor")
+        let _ = ms.grant_membership("acme", "bob", "viewer")
+
+        let ms_o: Option<zdb_core.security.revocation.MembershipStore> = .Some(ms.share())
+        let trk_o: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(tracker.share())
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm,
+            move boundaries,
+            move schemas,
+            move rls_init,
+            ms_o,
+            trk_o,
+            zdb_core.model.record.RecordConfig {},
+        )
+        match move ms_o { .Some(m) => m.close(), .None => {} }
+        match move trk_o { .Some(t) => t.close(), .None => {} }
+
+        let idx_res: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
+            zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+                id: 1u32,
+                name: "posts_score_desc",
+                collection_pattern: r#"/orgs/$orgId/posts"#,
+                kind: .Scalar,
+                fields: [zdb_core.model.schema.IndexField { name: "score", direction: .Desc }].to_vec(),
+                state: .Ready,
+            })?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        if move idx_res is .Err(e) {
+            pe.close()
+            ms.close()
+            tracker.close()
+            std.sync.Shared.release_mutex(move rls_mut)
+            lsm.close()
+            fail e
+        }
+
+        let rt_host = zdb_sim.PartitionRealtimeHost.new(pe, sim_io)
+        let rt_chan = std.sync.Channel.unbounded<zdb_core.model.mutation.ChangeEvent>()
+        zdb_core.partition.partition_engine.PartitionEngine.add_listener(pe, rt_chan.sink())
+
+        let rt = provide {
+            zdb_sim.PartitionRealtimeHostLayer(rt_host.handle()),
+        } {
+            zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
+        }
+
+        let raft_res: Result<zdb_core.consensus.raft.RaftNode, zdb_core.consensus.raft.RaftError> = try {
+            Result.Ok(zdb_core.consensus.raft.RaftNode.init(
+                node_id,
+                all_ids,
+                zdb_core.consensus.raft.RaftConfig {
+                    sync_writes: true,
+                    auto_compact_threshold: 0u64,
+                },
+                seed,
+                pe,
+                .Some(rls_mut.share()),
+                .Some(ms.share()),
+                .Some(tracker.share()),
+            )?)
+        } catch {
+            e => Result.Err(e)
+        }
+        let raft = match move raft_res {
+            .Ok(rn) => move rn,
+            .Err(e) => {
+                rt_host.close()
+                std.sync.Channel.release(move rt_chan)
+                pe.close()
+                ms.close()
+                tracker.close()
+                std.sync.Shared.release_mutex(move rls_mut)
+                lsm.close()
+                fail e
+            }
+        }
+
+        SimNodeRuntime {
+            lsm: move lsm,
+            rls_mut: move rls_mut,
+            tracker: move tracker,
+            ms: move ms,
+            pe: move pe,
+            rt_host: move rt_host,
+            rt_chan: move rt_chan,
+            rt: move rt,
+            raft: move raft,
+        }
+    }
+}
+
+priv fn SimNode.new(
+    id: u32,
+    all_ids: [u32],
+    seed: u64,
+) -> SimNode needs { zdb_core.io.clock.Clock } fails {
+    zdb_core.storage.lsm.LsmError,
+} {
+    let sim_io = zdb_core.io.sim_io.SimStorageIo.new(seed, zdb_core.io.sim_io.StorageFaultConfig {
+        reorder_before_fsync: true,
+    })
+    let rt_res: Result<SimNodeRuntime, zdb_core.storage.lsm.LsmError> = try {
+        Result.Ok(start_node_runtime(id, all_ids, seed, sim_io)?)
+    } catch {
+        e => {
+            let _ = e
+            Result.Err(zdb_core.storage.lsm.LsmError.EnginePoisoned)
+        }
+    }
+    let runtime = match move rt_res {
+        .Ok(r) => move r,
+        .Err(e) => {
+            sim_io.close()
+            fail e
+        }
+    }
+    let rts: Vec<SimNodeRuntime> = Vec.new_linear()
+    std.Vec.push_linear(mut rts, move runtime)
+    SimNode {
+        id: id,
+        all_ids: clone_u32_vec(all_ids),
+        seed: seed,
+        sim_io: move sim_io,
+        crashed: false,
+        runtime: move rts,
+    }
+}
+
+priv fn SimNode.close(move n: SimNode) {
+    let SimNode {
+        id: _,
+        all_ids: _,
+        seed: _,
+        sim_io,
+        crashed: _,
+        runtime,
+    } = move n
+    std.Vec.drain_with(move runtime) { move rt_s =>
+        rt_s.close(sim_io.share())
+    }
+    sim_io.close()
+}
+
+priv fn SimNode.crash(mut n: SimNode) {
+    let old_rts = std.mem.replace(mut n.runtime, Vec.new_linear())
+    std.Vec.drain_with(move old_rts) { move rt_s =>
+        rt_s.close(n.sim_io.share())
+    }
+    n.sim_io.crash()
+    n.crashed = true
+}
+
+priv fn SimNode.restart(mut n: SimNode) needs { zdb_core.io.clock.Clock } fails {
+    zdb_core.storage.lsm.LsmError,
+    zdb_core.model.path.BoundaryError,
+    zdb_core.security.rls_parser.ParseError,
+    zdb_core.partition.index_manager.IndexManagerError,
+    zdb_core.consensus.raft.RaftError,
+} {
+    if !n.crashed {
+        return
+    }
+    let rt_s = start_node_runtime(n.id, n.all_ids.view_of(), n.seed, n.sim_io)?
+    let old_rts = std.mem.replace(mut n.runtime, Vec.new_linear())
+    std.Vec.drain_with(move old_rts) { move p =>
+        p.close(n.sim_io.share())
+    }
+    std.Vec.push_linear(mut n.runtime, move rt_s)
+    n.crashed = false
+}
+
+priv fn SimNode.is_active_leader(n: SimNode) -> bool {
+    if n.crashed || n.runtime.len() == 0u64 {
+        return false
+    }
+    n.runtime[0].raft.is_leader()
+}
+
+priv fn to_realtime_auth(a: zdb_core.security.jwt.AuthContext) -> zdb_core.realtime.types.RealtimeAuth {
+    zdb_core.realtime.types.RealtimeAuth {
+        uid: a.uid.clone(),
+        claims: a.claims.clone(),
+        security_version: a.security_version,
+        authenticated: a.authenticated,
+        exp_sec: a.exp_sec,
+    }
+}
+
+priv fn step_cluster(
+    mut nodes: Vec<SimNode>,
+    clk: zdb_core.io.clock.SimClock,
+    mut leaders_by_term: std.Map<u64, u32>,
+    ticks: u64,
+    step_ms: i64,
+) needs {
+    zdb_core.io.clock.Clock,
+    zdb_core.io.network_io.NetworkIo,
+} fails {
+    zdb_core.consensus.raft.RaftError,
+    zdb_core.realtime.engine.RealtimeError,
+} {
+    let t: u64 = 0u64
+    while t < ticks {
+        clk.advance_ms(step_ms)
+        let ni: u64 = 0u64
+        while ni < nodes.len() {
+            if !nodes[ni].crashed && nodes[ni].runtime.len() > 0u64 {
+                let sim_io = nodes[ni].sim_io.share()
+                defer sim_io.close()
+                provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+                } {
+                    nodes[ni].runtime[0].raft.step()?
+                    let host_h = nodes[ni].runtime[0].rt_host.handle()
+                    provide {
+                        zdb_sim.PartitionRealtimeHostLayer(host_h),
+                    } {
+                        let evs: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+                        let _ = nodes[ni].runtime[0].rt_chan.drain(mut evs)
+                        if !evs.is_empty() {
+                            nodes[ni].runtime[0].rt.on_committed_events(evs.view_of())?
+                        }
+                        nodes[ni].runtime[0].raft.flush_realtime_revocations(mut nodes[ni].runtime[0].rt)
+                    }
+                    if nodes[ni].runtime[0].raft.is_leader() {
+                        let term = nodes[ni].runtime[0].raft.current_term()
+                        match leaders_by_term.get_view(term) {
+                            .Some(prev) => assert prev == nodes[ni].id,
+                            .None => leaders_by_term.insert(term, nodes[ni].id),
+                        }
+                    }
+                }
+            }
+            ni = ni + 1u64
+        }
+        t = t + 1u64
+    }
+}
+
+priv fn find_leader_idx(nodes: Vec<SimNode>) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].is_active_leader() {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn wait_for_leader_idx(
+    mut nodes: Vec<SimNode>,
+    clk: zdb_core.io.clock.SimClock,
+    mut leaders_by_term: std.Map<u64, u32>,
+    max_ticks: u64,
+) -> u64 needs {
+    zdb_core.io.clock.Clock,
+    zdb_core.io.network_io.NetworkIo,
+} fails {
+    zdb_core.consensus.raft.RaftError,
+    zdb_core.realtime.engine.RealtimeError,
+} {
+    if find_leader_idx(nodes) is .Some(li) {
+        return li
+    }
+    let k: u64 = 0u64
+    while k < max_ticks {
+        step_cluster(mut nodes, clk, mut leaders_by_term, 1u64, 10i64)?
+        if find_leader_idx(nodes) is .Some(li) {
+            return li
+        }
+        k = k + 1u64
+    }
+    assert false
+    0u64
+}
+
+pub fn run_raft_seed(seed: u64) fails {
+    zdb_core.storage.lsm.LsmError,
+    zdb_core.model.path.PathError,
+    zdb_core.model.path.BoundaryError,
+    zdb_core.model.value.ValueError,
+    zdb_core.security.rls_parser.ParseError,
+    zdb_core.partition.index_manager.IndexManagerError,
+    zdb_core.partition.partition_engine.PartitionError,
+    zdb_core.realtime.engine.RealtimeError,
+    zdb_core.consensus.raft.RaftError,
+    zdb_core.consensus.raft_snapshot.SnapshotError,
+} {
+    let rng = zdb_core.io.rng.Rng.init(seed)
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    let sim_net = zdb_core.io.sim_io.SimNetworkIo.new(
+        clk.share(),
+        seed,
+        zdb_core.io.sim_io.NetworkFaultConfig {
+            min_latency_ns: 1_000_000i64,
+            max_latency_ns: 5_000_000i64,
+            drop_prob_ppm: 30_000u32,
+            dup_prob_ppm: 20_000u32,
+            reorder_prob_ppm: 40_000u32,
+        },
+    )
+    defer sim_net.close()
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimNetworkLayer(sim_net.handle()),
+    } {
+        let cluster_size: u64 = if (seed & 1u64) == 0u64 { 3u64 } else { 5u64 }
+        let node_ids: Vec<u32> = Vec.with_capacity(cluster_size)
+        let ni: u64 = 0u64
+        while ni < cluster_size {
+            node_ids.push((ni + 1u64).to_u32())
+            ni = ni + 1u64
+        }
+
+        let nodes: Vec<SimNode> = Vec.new_linear()
+        defer std.Vec.drain_with(move nodes) { move n => n.close() }
+
+        ni = 0u64
+        while ni < cluster_size {
+            let nid = node_ids[ni]
+            let nseed = seed.wrapping_mul(31u64).wrapping_add(nid.to_u64().wrapping_mul(1009u64))
+            let node = SimNode.new(nid, node_ids.view_of(), nseed)?
+            std.Vec.push_linear(mut nodes, move node)
+            ni = ni + 1u64
+        }
+
+        let leaders_by_term: std.Map<u64, u32> = std.Map.new()
+
+        // 1. Elect initial leader
+        let init_leader_idx: Option<u64> = .None
+        let t_init: u64 = 0u64
+        while t_init < 80u64 {
+            step_cluster(mut nodes, clk, mut leaders_by_term, 1u64, 10i64)?
+            init_leader_idx = find_leader_idx(nodes)
+            if init_leader_idx is .Some(_) {
+                break
+            }
+            t_init = t_init + 1u64
+        }
+        let leader_i = match init_leader_idx {
+            .Some(idx) => idx,
+            .None => {
+                assert false
+                return
+            }
+        }
+        let init_leader_id = nodes[leader_i].id
+
+        let claims = zdb_core.model.value.build_canonical_object([])?
+        let alice = zdb_core.security.jwt.AuthContext {
+            uid: "alice",
+            claims: claims.clone(),
+            security_version: 3u64,
+            authenticated: true,
+        }
+        let bob = zdb_core.security.jwt.AuthContext {
+            uid: "bob",
+            claims: move claims,
+            security_version: 3u64,
+            authenticated: true,
+        }
+        let alice_rt = to_realtime_auth(alice)
+
+        // 2. Open Class A + Class B subscriptions on initial leader
+        let posts_col = zdb_core.model.path.Path.parse("/orgs/acme/posts")?
+        let (rt_last_cursor, rt_b_cursor) = {
+            let sim_io = nodes[leader_i].sim_io.share()
+            defer sim_io.close()
+            if nodes[leader_i].runtime.len() == 0u64 {
+                assert false
+                return
+            }
+            let host_h = nodes[leader_i].runtime[0].rt_host.handle()
+            provide {
+                zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+                zdb_sim.PartitionRealtimeHostLayer(host_h),
+            } {
+                nodes[leader_i].runtime[0].rt.register_connection(1u64, "acme")
+                let sub_a = nodes[leader_i].runtime[0].rt.subscribe_class_a(
+                    1u64,
+                    posts_col,
+                    .DirectCollection,
+                    .Some(alice_rt.clone()),
+                    .None,
+                )?
+                let c_a = match move sub_a {
+                    .Ok(ack) => move ack.cursor,
+                    .Resync(_) => {
+                        assert false
+                        return
+                    }
+                }
+                let sub_b = nodes[leader_i].runtime[0].rt.subscribe_class_b(
+                    1u64,
+                    zdb_core.codec.wire_payloads.QueryAst {
+                        collection_path: posts_col.clone(),
+                        order_by: [zdb_core.codec.wire_codec.QueryOrderBy {
+                            field: "score",
+                            direction: .Desc,
+                        }].to_vec(),
+                        limit: .Some(3u32),
+                    },
+                    .Some(alice_rt.clone()),
+                    .None,
+                )?
+                let c_b = match move sub_b {
+                    .Ok(ack) => move ack.cursor,
+                    .Resync(_) => {
+                        assert false
+                        return
+                    }
+                }
+                (move c_a, move c_b)
+            }
+        }
+
+        let rt_seen_revs: std.Set<u64> = std.Set.new()
+        let expected_model: std.Map<str, i64> = std.Map.new()
+
+        // 3. Propose initial batch of writes and verify replication + RT deltas
+        let wi: u64 = 0u64
+        while wi < 6u64 {
+            let cur_li = wait_for_leader_idx(mut nodes, clk, mut leaders_by_term, 50u64)?
+            let pstr = "/orgs/acme/posts/p${wi % 4u64}"
+            let mid = "m-${seed}-pre-${wi}"
+            let sc = rng.u64_range(10u64, 500u64).to_i64()
+            let doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "score", value: .Int64(sc) },
+            ])?
+
+            let parsed_p = zdb_core.model.path.Path.parse(pstr)?
+            let prop_res = {
+                let sim_io = nodes[cur_li].sim_io.share()
+                defer sim_io.close()
+                provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+                } {
+                    if nodes[cur_li].runtime.len() > 0u64 {
+                        nodes[cur_li].runtime[0].raft.propose_mutation(
+                            zdb_core.model.mutation.MutationEnvelope {
+                                client_id: "alice",
+                                mutation_id: move mid,
+                                op: .Set,
+                                path: move parsed_p,
+                                payload: move doc,
+                            },
+                            .Some(alice.clone()),
+                        )?
+                    } else {
+                        zdb_core.consensus.raft.ProposalSubmitResult.NotLeader { leader_hint: .None }
+                    }
+                }
+            }
+
+            if prop_res is .Proposed { index: pidx, term: pterm } {
+                let pi: u64 = 0u64
+                while pi < 40u64 {
+                    step_cluster(mut nodes, clk, mut leaders_by_term, 1u64, 5i64)?
+                    let sio_p = nodes[cur_li].sim_io.share()
+                    let poll = provide {
+                        zdb_core.io.sim_io.SimStorageLayer(sio_p.handle()),
+                    } {
+                        if nodes[cur_li].runtime.len() > 0u64 {
+                            nodes[cur_li].runtime[0].raft.poll_proposal(pidx, pterm)
+                        } else {
+                            zdb_core.consensus.raft.ProposalPollResult.NotLeader { leader_hint: .None }
+                        }
+                    }
+                    sio_p.close()
+                    if poll is .Committed(mo) {
+                        let _ = mo.revision
+                        expected_model.insert(pstr.clone(), sc)
+                        break
+                    } else if poll is .NotLeader {
+                        break
+                    }
+                    pi = pi + 1u64
+                }
+            }
+            wi = wi + 1u64
+        }
+
+        // Drain RT events from initial leader before killing it
+        if find_leader_idx(nodes) is .Some(li) {
+            if nodes[li].id == init_leader_id {
+                let sim_io = nodes[li].sim_io.share()
+                defer sim_io.close()
+                if nodes[li].runtime.len() > 0u64 {
+                    let host_h = nodes[li].runtime[0].rt_host.handle()
+                    let dr = provide {
+                        zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+                        zdb_sim.PartitionRealtimeHostLayer(host_h),
+                    } {
+                        nodes[li].runtime[0].rt.drain_connection(1u64)?
+                    }
+                    for it in dr.items.view_of() {
+                        if it.payload is .ChangeEvent(ev) {
+                            assert !rt_seen_revs.contains(ev.revision)
+                            let _ = rt_seen_revs.insert(ev.revision)
+                            if ev.revision > rt_last_cursor.revision {
+                                rt_last_cursor.revision = ev.revision
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Asymmetric partition and snapshot recovery: isolate lagging_node, compact leader, heal -> InstallSnapshot
+        let cur_l0_idx = wait_for_leader_idx(mut nodes, clk, mut leaders_by_term, 120u64)?
+        let cur_l0_id = nodes[cur_l0_idx].id
+        let lagging_idx: u64 = 0u64
+        let fi: u64 = 0u64
+        while fi < nodes.len() {
+            if nodes[fi].id != cur_l0_id {
+                lagging_idx = fi
+                break
+            }
+            fi = fi + 1u64
+        }
+        let lagging_id = nodes[lagging_idx].id
+        sim_net.isolate_node(lagging_id, node_ids.view_of(), true)
+
+        if cluster_size == 5u64 {
+            let other_a: Option<u32> = .None
+            let other_b: Option<u32> = .None
+            for n in nodes.view_of() {
+                if n.id != cur_l0_id && n.id != lagging_id {
+                    if other_a is .None {
+                        other_a = .Some(n.id)
+                    } else if other_b is .None {
+                        other_b = .Some(n.id)
+                    }
+                }
+            }
+            if other_a is .Some(oa) {
+                if other_b is .Some(ob) {
+                    sim_net.set_partition(oa, ob, true)
+                }
+            }
+        }
+
+        // Commit writes while lagging_node is isolated
+        let wm: u64 = 6u64
+        while wm < 12u64 {
+            let cur_li = wait_for_leader_idx(mut nodes, clk, mut leaders_by_term, 120u64)?
+            let pstr = "/orgs/acme/posts/p${wm % 5u64}"
+            let mid = "m-${seed}-mid-${wm}"
+            let sc = rng.u64_range(10u64, 500u64).to_i64()
+            let doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "score", value: .Int64(sc) },
+            ])?
+
+            let parsed_p = zdb_core.model.path.Path.parse(pstr)?
+            let prop_res = {
+                let sim_io = nodes[cur_li].sim_io.share()
+                defer sim_io.close()
+                provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+                } {
+                    if nodes[cur_li].runtime.len() > 0u64 {
+                        nodes[cur_li].runtime[0].raft.propose_mutation(
+                            zdb_core.model.mutation.MutationEnvelope {
+                                client_id: "alice",
+                                mutation_id: move mid,
+                                op: .Set,
+                                path: move parsed_p,
+                                payload: move doc,
+                            },
+                            .Some(alice.clone()),
+                        )?
+                    } else {
+                        zdb_core.consensus.raft.ProposalSubmitResult.NotLeader { leader_hint: .None }
+                    }
+                }
+            }
+
+            if prop_res is .Proposed { index: pidx, term: pterm } {
+                let pi: u64 = 0u64
+                while pi < 40u64 {
+                    step_cluster(mut nodes, clk, mut leaders_by_term, 1u64, 5i64)?
+                    let sio_p = nodes[cur_li].sim_io.share()
+                    let poll = provide {
+                        zdb_core.io.sim_io.SimStorageLayer(sio_p.handle()),
+                    } {
+                        if nodes[cur_li].runtime.len() > 0u64 {
+                            nodes[cur_li].runtime[0].raft.poll_proposal(pidx, pterm)
+                        } else {
+                            zdb_core.consensus.raft.ProposalPollResult.NotLeader { leader_hint: .None }
+                        }
+                    }
+                    sio_p.close()
+                    if poll is .Committed(_) {
+                        expected_model.insert(pstr.clone(), sc)
+                        break
+                    } else if poll is .NotLeader {
+                        break
+                    }
+                    pi = pi + 1u64
+                }
+            }
+            wm = wm + 1u64
+        }
+
+        // Compact leader log so healed lagging_node MUST catch up via InstallSnapshot
+        if find_leader_idx(nodes) is .Some(li) {
+            let sim_io = nodes[li].sim_io.share()
+            defer sim_io.close()
+            if nodes[li].runtime.len() > 0u64 {
+                provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+                } {
+                    let app = nodes[li].runtime[0].raft.applied_index
+                    nodes[li].runtime[0].raft.compact_log(app)?
+                }
+            }
+        }
+
+        // Advance beyond follower lease window while lagging_node is isolated -> follower_read MUST fall back!
+        step_cluster(mut nodes, clk, mut leaders_by_term, 25u64, 10i64)?
+        {
+            let sim_io = nodes[lagging_idx].sim_io.share()
+            defer sim_io.close()
+            if nodes[lagging_idx].runtime.len() > 0u64 {
+                let fr_lag = provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+                } {
+                    nodes[lagging_idx].runtime[0].raft.follower_read(
+                        zdb_core.model.path.Path.parse("/orgs/acme/posts/p0/score")?,
+                        .Some(alice.clone()),
+                        zdb_core.consensus.raft.FollowerReadOptions {},
+                    )?
+                }
+                assert fr_lag is .FallbackReadIndex { .. }
+            }
+        }
+
+        // Heal partitions and let lagging_node catch up via InstallSnapshot
+        sim_net.heal_all()
+        step_cluster(mut nodes, clk, mut leaders_by_term, 60u64, 10i64)?
+
+        // 5. Leader crash during replay
+        let victim_idx = wait_for_leader_idx(mut nodes, clk, mut leaders_by_term, 150u64)?
+        let victim_id = nodes[victim_idx].id
+        nodes[victim_idx].crash()
+
+        // Elect a new leader among remaining nodes
+        let new_leader_idx: Option<u64> = .None
+        let ti: u64 = 0u64
+        while ti < 100u64 {
+            step_cluster(mut nodes, clk, mut leaders_by_term, 1u64, 10i64)?
+            new_leader_idx = find_leader_idx(nodes)
+            if new_leader_idx is .Some(_) {
+                break
+            }
+            ti = ti + 1u64
+        }
+        let nl_idx = match new_leader_idx {
+            .Some(i) => i,
+            .None => {
+                assert false
+                return
+            }
+        }
+        assert nodes[nl_idx].id != victim_id
+
+        // Verify ZERO committed writes lost on new leader via linearizable ReadIndex!
+        {
+            let sim_io = nodes[nl_idx].sim_io.share()
+            let req_id: u64 = 0u64
+            {
+                defer sim_io.close()
+                provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+                } {
+                    if nodes[nl_idx].runtime.len() > 0u64 {
+                        let ri = nodes[nl_idx].runtime[0].raft.start_read_index()
+                        match ri {
+                            .Started { request_id: rid, read_index: _ } => req_id = rid,
+                            .NotLeader { leader_hint: _ } => assert false,
+                        }
+                    }
+                }
+            }
+
+            let ready = false
+            let rpi: u64 = 0u64
+            while rpi < 40u64 {
+                step_cluster(mut nodes, clk, mut leaders_by_term, 1u64, 5i64)?
+                let sio_r = nodes[nl_idx].sim_io.share()
+                let poll = provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sio_r.handle()),
+                } {
+                    if nodes[nl_idx].runtime.len() > 0u64 {
+                        nodes[nl_idx].runtime[0].raft.poll_read_index(req_id)
+                    } else {
+                        zdb_core.consensus.raft.ReadIndexPollResult.NotLeader { leader_hint: .None }
+                    }
+                }
+                sio_r.close()
+                if poll is .Ready { .. } {
+                    ready = true
+                    break
+                }
+                rpi = rpi + 1u64
+            }
+            assert ready
+
+            let sio_g = nodes[nl_idx].sim_io.share()
+            defer sio_g.close()
+            if nodes[nl_idx].runtime.len() > 0u64 {
+                provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sio_g.handle()),
+                } {
+                    for ek in expected_model.keys_view() {
+                        let exp_sc = match expected_model.get_view_str(ek) {
+                            .Some(v) => v,
+                            .None => 0i64,
+                        }
+                        let rec_opt = zdb_core.partition.partition_engine.PartitionEngine.get(
+                            nodes[nl_idx].runtime[0].pe,
+                            zdb_core.model.path.Path.parse(ek)?,
+                            .Some(alice.clone()),
+                            .None,
+                        )?
+                        match move rec_opt {
+                            .Some(rec) => match rec.payload.get_field("score") {
+                                .Int64(got_sc) => assert got_sc == exp_sc,
+                                _ => assert false,
+                            },
+                            .None => assert false,
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify Class A & Class B RT subscriptions resume on NEW leader with ZERO gaps & ZERO duplicates
+        {
+            let sim_io = nodes[nl_idx].sim_io.share()
+            defer sim_io.close()
+            if nodes[nl_idx].runtime.len() > 0u64 {
+                let host_h = nodes[nl_idx].runtime[0].rt_host.handle()
+                provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+                    zdb_sim.PartitionRealtimeHostLayer(host_h),
+                } {
+                    nodes[nl_idx].runtime[0].rt.register_connection(2u64, "acme")
+                    let res_a = nodes[nl_idx].runtime[0].rt.subscribe_class_a(
+                        2u64,
+                        posts_col,
+                        .DirectCollection,
+                        .Some(alice_rt.clone()),
+                        .Some(move rt_last_cursor),
+                    )?
+                    match move res_a {
+                        .Ok(ack) => {
+                            for ev in ack.deltas.view_of() {
+                                assert !rt_seen_revs.contains(ev.revision)
+                                let _ = rt_seen_revs.insert(ev.revision)
+                            }
+                        }
+                        .Resync(_) => assert false,
+                    }
+
+                    let res_b = nodes[nl_idx].runtime[0].rt.subscribe_class_b(
+                        2u64,
+                        zdb_core.codec.wire_payloads.QueryAst {
+                            collection_path: posts_col.clone(),
+                            order_by: [zdb_core.codec.wire_codec.QueryOrderBy {
+                                field: "score",
+                                direction: .Desc,
+                            }].to_vec(),
+                            limit: .Some(3u32),
+                        },
+                        .Some(alice_rt.clone()),
+                        .Some(move rt_b_cursor),
+                    )?
+                    assert res_b is .Ok(_)
+                }
+            }
+        }
+
+        // 6. Propose final writes + ACL/policy/index commands on new leader
+        {
+            let pstr = "/orgs/acme/posts/p_after_failover"
+            let mid = "m-${seed}-final"
+            let doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "score", value: .Int64(999i64) },
+            ])?
+            let parsed_p = zdb_core.model.path.Path.parse(pstr)?
+            let sub = {
+                let sim_io = nodes[nl_idx].sim_io.share()
+                defer sim_io.close()
+                provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+                } {
+                    if nodes[nl_idx].runtime.len() > 0u64 {
+                        nodes[nl_idx].runtime[0].raft.propose_mutation(
+                            zdb_core.model.mutation.MutationEnvelope {
+                                client_id: "alice",
+                                mutation_id: move mid,
+                                op: .Set,
+                                path: move parsed_p,
+                                payload: move doc,
+                            },
+                            .Some(alice.clone()),
+                        )?
+                    } else {
+                        zdb_core.consensus.raft.ProposalSubmitResult.NotLeader { leader_hint: .None }
+                    }
+                }
+            }
+            let (pidx, pterm) = match sub {
+                .Proposed { index: i, term: tm } => (i, tm),
+                .NotLeader { leader_hint: _ } => {
+                    assert false
+                    return
+                }
+            }
+
+            let committed = false
+            let ci: u64 = 0u64
+            while ci < 50u64 {
+                step_cluster(mut nodes, clk, mut leaders_by_term, 1u64, 5i64)?
+                let sio_p = nodes[nl_idx].sim_io.share()
+                let poll = provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sio_p.handle()),
+                } {
+                    if nodes[nl_idx].runtime.len() > 0u64 {
+                        nodes[nl_idx].runtime[0].raft.poll_proposal(pidx, pterm)
+                    } else {
+                        zdb_core.consensus.raft.ProposalPollResult.NotLeader { leader_hint: .None }
+                    }
+                }
+                sio_p.close()
+                if poll is .Committed(_) {
+                    committed = true
+                    break
+                }
+                ci = ci + 1u64
+            }
+            assert committed
+
+            // Drain Class A on new leader -> must receive p_after_failover and cover 1..=cur_rev
+            let sio_d = nodes[nl_idx].sim_io.share()
+            defer sio_d.close()
+            if nodes[nl_idx].runtime.len() > 0u64 {
+                let host_h = nodes[nl_idx].runtime[0].rt_host.handle()
+                let (dr2, cur_rev) = provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sio_d.handle()),
+                    zdb_sim.PartitionRealtimeHostLayer(host_h),
+                } {
+                    let dr = nodes[nl_idx].runtime[0].rt.drain_connection(2u64)?
+                    let cr = zdb_core.partition.partition_engine.PartitionEngine.current_revision(nodes[nl_idx].runtime[0].pe, "acme", .None)?
+                    (move dr, cr)
+                }
+                let saw_final_rt = false
+                for it in dr2.items.view_of() {
+                    if it.payload is .ChangeEvent(ev) {
+                        assert !rt_seen_revs.contains(ev.revision)
+                        let _ = rt_seen_revs.insert(ev.revision)
+                        if ev.record_path.bytes == pstr {
+                            saw_final_rt = true
+                        }
+                    }
+                }
+                assert saw_final_rt
+                let r: u64 = 1u64
+                while r <= cur_rev {
+                    assert rt_seen_revs.contains(r)
+                    r = r + 1u64
+                }
+
+                // Propose dynamic ACL/policy/index commands via Raft
+                provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sio_d.handle()),
+                } {
+                    let rev_sub = nodes[nl_idx].runtime[0].raft.propose_command(.RevokeMembership(zdb_core.consensus.raft.RevokeMembershipCmd {
+                        partition_id: "acme",
+                        org_id: "acme",
+                        uid: "bob",
+                    }))?
+                    assert rev_sub is .Proposed
+                    let grant_sub = nodes[nl_idx].runtime[0].raft.propose_command(.GrantMembership(zdb_core.consensus.raft.GrantMembershipCmd {
+                        partition_id: "acme",
+                        org_id: "acme",
+                        uid: "carol",
+                        role: "editor",
+                    }))?
+                    assert grant_sub is .Proposed
+                    let pol_sub = nodes[nl_idx].runtime[0].raft.propose_command(.RegisterPolicy(zdb_core.consensus.raft.RegisterPolicyCmd {
+                        partition_id: "acme",
+                        policy: zdb_core.security.rls_parser.RawPolicy {
+                            pattern: r#"/orgs/$orgId/notes/$noteId"#,
+                            can_get: .Some(r#"isMember($orgId)"#),
+                            can_create: .Some(r#"isMember($orgId)"#),
+                        },
+                    }))?
+                    assert pol_sub is .Proposed
+                    let idx_sub = nodes[nl_idx].runtime[0].raft.propose_command(.AddIndex(zdb_core.model.schema.IndexDef {
+                        id: 2u32,
+                        name: "notes_priority",
+                        collection_pattern: r#"/orgs/$orgId/notes"#,
+                        kind: .Scalar,
+                        fields: [zdb_core.model.schema.IndexField { name: "priority", direction: .Asc }].to_vec(),
+                        state: .Building,
+                    }))?
+                    assert idx_sub is .Proposed
+                    let st_sub = nodes[nl_idx].runtime[0].raft.propose_command(.SetIndexState(zdb_core.consensus.raft.SetIndexStateCmd {
+                        partition_id: "acme",
+                        index_id: 2u32,
+                        state: .Ready,
+                    }))?
+                    assert st_sub is .Proposed
+                }
+            }
+            step_cluster(mut nodes, clk, mut leaders_by_term, 60u64, 5i64)?
+        }
+
+        // Crash and restart active leader and verify durable 0x05 recovery
+        let crash_idx = wait_for_leader_idx(mut nodes, clk, mut leaders_by_term, 120u64)?
+        let (had_carol, had_revoked_bob, had_policy, had_idx, pre_crash_sec) = {
+            if nodes[crash_idx].runtime.len() > 0u64 {
+                let hc = nodes[crash_idx].runtime[0].ms.has_membership("acme", "carol")
+                let hrb = !nodes[crash_idx].runtime[0].ms.has_membership("acme", "bob")
+                let note_p = zdb_core.model.path.Path.parse("/orgs/acme/notes/n1")?
+                let hp = std.sync.Shared.with_mutex(nodes[crash_idx].runtime[0].rls_mut) { mut rls =>
+                    rls.find_policy_for_path(note_p) is .Some(_)
+                }
+                let hi = match zdb_core.partition.index_manager.IndexManager.get_index(nodes[crash_idx].runtime[0].pe.index_mgr, 2u32) {
+                    .Some(d) => d.state == .Ready,
+                    .None => false,
+                }
+                let ps = nodes[crash_idx].runtime[0].tracker.current_version()
+                (hc, hrb, hp, hi, ps)
+            } else {
+                (false, false, false, false, 0u64)
+            }
+        }
+        nodes[crash_idx].crash()
+        nodes[crash_idx].restart()?
+        if nodes[crash_idx].runtime.len() > 0u64 {
+            assert pre_crash_sec == nodes[crash_idx].runtime[0].tracker.current_version()
+            if had_carol { assert nodes[crash_idx].runtime[0].ms.has_membership("acme", "carol") }
+            if had_revoked_bob { assert !nodes[crash_idx].runtime[0].ms.has_membership("acme", "bob") }
+            if had_policy {
+                let note_p = zdb_core.model.path.Path.parse("/orgs/acme/notes/n1")?
+                let hp2 = std.sync.Shared.with_mutex(nodes[crash_idx].runtime[0].rls_mut) { mut rls =>
+                    rls.find_policy_for_path(note_p) is .Some(_)
+                }
+                assert hp2
+            }
+            if had_idx {
+                match zdb_core.partition.index_manager.IndexManager.get_index(nodes[crash_idx].runtime[0].pe.index_mgr, 2u32) {
+                    .Some(d) => assert d.state == .Ready,
+                    .None => assert false,
+                }
+            }
+        } else {
+            assert false
+        }
+
+        // Restart victim_leader and converge cleanly
+        nodes[victim_idx].restart()?
+        let net_h = sim_net.handle()
+        std.sync.Shared.with_mutex(net_h) { mut st =>
+            st.faults.drop_prob_ppm = 0u32
+            st.faults.reorder_prob_ppm = 0u32
+            st.faults.dup_prob_ppm = 0u32
+        }
+        std.sync.Shared.release_mutex_with(move net_h) { move st =>
+            st.clock.close()
+        }
+        sim_net.heal_all()
+        step_cluster(mut nodes, clk, mut leaders_by_term, 120u64, 10i64)?
+
+        // 7. Full state-machine parity across ALL converged replicas
+        let ref_idx = wait_for_leader_idx(mut nodes, clk, mut leaders_by_term, 150u64)?
+        let (ref_commit, ref_applied, ref_sec, ref_snap) = {
+            let sim_io = nodes[ref_idx].sim_io.share()
+            defer sim_io.close()
+            if nodes[ref_idx].runtime.len() > 0u64 {
+                let snap = provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+                } {
+                    zdb_core.consensus.raft_snapshot.capture_snapshot_scoped_with_catalog(
+                        nodes[ref_idx].runtime[0].pe,
+                        .None,
+                        .Some(nodes[ref_idx].runtime[0].rls_mut.share()),
+                        .None,
+                        nodes[ref_idx].runtime[0].raft.applied_index,
+                        nodes[ref_idx].runtime[0].raft.current_term(),
+                        0u32,
+                        1u32,
+                    )?
+                }
+                (
+                    nodes[ref_idx].runtime[0].raft.commit_index,
+                    nodes[ref_idx].runtime[0].raft.applied_index,
+                    nodes[ref_idx].runtime[0].tracker.current_version(),
+                    move snap,
+                )
+            } else {
+                assert false
+                return
+            }
+        }
+
+        let ri2: u64 = 0u64
+        while ri2 < nodes.len() {
+            let sim_io = nodes[ri2].sim_io.share()
+            defer sim_io.close()
+            if nodes[ri2].runtime.len() > 0u64 {
+                assert ref_commit == nodes[ri2].runtime[0].raft.commit_index
+                assert ref_applied == nodes[ri2].runtime[0].raft.applied_index
+                assert ref_sec == nodes[ri2].runtime[0].tracker.current_version()
+
+                let n_snap = provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+                } {
+                    zdb_core.consensus.raft_snapshot.capture_snapshot_scoped_with_catalog(
+                        nodes[ri2].runtime[0].pe,
+                        .None,
+                        .Some(nodes[ri2].runtime[0].rls_mut.share()),
+                        .None,
+                        nodes[ri2].runtime[0].raft.applied_index,
+                        nodes[ri2].runtime[0].raft.current_term(),
+                        0u32,
+                        1u32,
+                    )?
+                }
+
+                assert ref_snap.security_version == n_snap.security_version
+                assert ref_snap.kvs.len() == n_snap.kvs.len()
+                let kvi: u64 = 0u64
+                while kvi < ref_snap.kvs.len() {
+                    assert std.bytes.cmp(ref_snap.kvs[kvi].key.view_of(), n_snap.kvs[kvi].key.view_of()) == .Equal
+                    assert std.bytes.cmp(ref_snap.kvs[kvi].value.view_of(), n_snap.kvs[kvi].value.view_of()) == .Equal
+                    kvi = kvi + 1u64
+                }
+                assert ref_snap.members.len() == n_snap.members.len()
+                assert ref_snap.policies.len() == n_snap.policies.len()
+                assert ref_snap.indexes.len() == n_snap.indexes.len()
+
+                // Verify Bob's follower_read denies access after ACL revocation (zero existence oracle)
+                let bob_fr = provide {
+                    zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+                } {
+                    nodes[ri2].runtime[0].raft.follower_read(
+                        zdb_core.model.path.Path.parse("/orgs/acme/posts/p_after_failover/score")?,
+                        .Some(bob.clone()),
+                        zdb_core.consensus.raft.FollowerReadOptions {
+                            min_security_version: ref_snap.security_version,
+                        },
+                    )?
+                }
+                let bob_denied = match bob_fr {
+                    .PermissionDenied => true,
+                    .Ok { value: v, .. } => v is .Absent,
+                    _ => false,
+                }
+                assert bob_denied
+            } else {
+                assert false
+            }
+            ri2 = ri2 + 1u64
+        }
+    }
+}
+
+pub fn run_raft_dst_suite(num_seeds: u64) fails {
+    zdb_core.storage.lsm.LsmError,
+    zdb_core.model.path.PathError,
+    zdb_core.model.path.BoundaryError,
+    zdb_core.model.value.ValueError,
+    zdb_core.security.rls_parser.ParseError,
+    zdb_core.partition.index_manager.IndexManagerError,
+    zdb_core.partition.partition_engine.PartitionError,
+    zdb_core.realtime.engine.RealtimeError,
+    zdb_core.consensus.raft.RaftError,
+    zdb_core.consensus.raft_snapshot.SnapshotError,
+} {
+    let i: u64 = 0u64
+    while i < num_seeds {
+        let seed = 0x5A4442_0400u64 + i
+        run_raft_seed(seed)?
+        i = i + 1u64
+    }
+}
+
+test "Raft DST Jepsen-style 128-seed suite: elections, partitions, crashes, InstallSnapshot, RT failover, ReadIndex" {
+    run_raft_dst_suite(default_num_seeds)?
+}

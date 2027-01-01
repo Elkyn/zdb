@@ -1,0 +1,904 @@
+namespace zdb_napi
+
+@repr(C) @derive(Copy)
+priv struct NapiPropDesc {
+    utf8name: u64,
+    name: u64 = 0u64,
+    method: u64 = 0u64,
+    getter: u64 = 0u64,
+    setter: u64 = 0u64,
+    value: u64 = 0u64,
+    attributes: i32 = 7i32,
+    data: u64 = 0u64,
+}
+
+priv linear struct NapiHandleBox {
+    handle: Option<u64>,
+}
+
+priv const NAPI_OK: i32 = 0i32
+priv const NAPI_UNDEFINED: i32 = 0i32
+priv const NAPI_NULL: i32 = 1i32
+priv const NAPI_NUMBER: i32 = 3i32
+priv const NAPI_STRING: i32 = 4i32
+priv const NAPI_OBJECT: i32 = 6i32
+priv const NAPI_EXTERNAL: i32 = 8i32
+priv const NAPI_BIGINT: i32 = 9i32
+
+extern service Napi {
+    fn napi_define_properties(env: u64, object: u64, property_count: std.ffi.CSize, @ptr properties: [NapiPropDesc]) -> i32 = "napi_define_properties"
+    fn napi_get_cb_info(env: u64, cbinfo: u64, mut argc: std.ffi.CSize, @ptr mut argv: [u64], this_arg: Option<std.ffi.MutPtr<u64>>, data: Option<std.ffi.MutPtr<u64>>) -> i32 = "napi_get_cb_info"
+    fn napi_typeof(env: u64, value: u64, mut result: i32) -> i32 = "napi_typeof"
+    fn napi_get_value_string_utf8_len(env: u64, value: u64, buf: Option<std.ffi.MutPtr<u8>>, bufsize: std.ffi.CSize, mut result: std.ffi.CSize) -> i32 = "napi_get_value_string_utf8"
+    fn napi_get_value_string_utf8_into(env: u64, value: u64, @ptr mut buf: [u8], bufsize: std.ffi.CSize, mut result: std.ffi.CSize) -> i32 = "napi_get_value_string_utf8"
+    fn napi_get_value_uint32(env: u64, value: u64, mut result: u32) -> i32 = "napi_get_value_uint32"
+    fn napi_get_value_int64(env: u64, value: u64, mut result: i64) -> i32 = "napi_get_value_int64"
+    fn napi_get_value_bigint_uint64(env: u64, value: u64, mut result: u64, mut lossless: bool) -> i32 = "napi_get_value_bigint_uint64"
+    fn napi_get_buffer_info(env: u64, value: u64, mut data: u64, mut length: std.ffi.CSize) -> i32 = "napi_get_buffer_info"
+    fn napi_is_buffer(env: u64, value: u64, mut result: bool) -> i32 = "napi_is_buffer"
+    fn napi_get_undefined(env: u64, mut result: u64) -> i32 = "napi_get_undefined"
+    fn napi_create_int32(env: u64, value: i32, mut result: u64) -> i32 = "napi_create_int32"
+    fn napi_create_uint32(env: u64, value: u32, mut result: u64) -> i32 = "napi_create_uint32"
+    fn napi_create_string_utf8(env: u64, @ptr text: [u8], length: std.ffi.CSize, mut result: u64) -> i32 = "napi_create_string_utf8"
+    fn napi_create_string_utf8_empty(env: u64, text: std.ffi.CStr, length: std.ffi.CSize, mut result: u64) -> i32 = "napi_create_string_utf8"
+    fn napi_create_external(env: u64, data: u64, finalize_cb: u64, finalize_hint: u64, mut result: u64) -> i32 = "napi_create_external"
+    fn napi_get_value_external(env: u64, value: u64, mut result: u64) -> i32 = "napi_get_value_external"
+    fn napi_create_buffer_copy_empty(env: u64, length: std.ffi.CSize, data: Option<std.ffi.Ptr<u8>>, result_data: Option<std.ffi.MutPtr<u64>>, mut result: u64) -> i32 = "napi_create_buffer_copy"
+    fn napi_create_buffer_copy_bytes(env: u64, length: std.ffi.CSize, @ptr data: [u8], result_data: Option<std.ffi.MutPtr<u64>>, mut result: u64) -> i32 = "napi_create_buffer_copy"
+    fn napi_throw_error(env: u64, code: Option<std.ffi.CStr>, msg: std.ffi.CStr) -> i32 = "napi_throw_error"
+
+    @c_symbol("zdb_napi_abi_version_cb")
+    fn abi_version_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("zdb_napi_open")
+    fn open_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("zdb_napi_close")
+    fn close_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("zdb_napi_mutate")
+    fn mutate_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("zdb_napi_query")
+    fn query_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("zdb_napi_explain")
+    fn explain_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("zdb_napi_get")
+    fn get_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("zdb_napi_register_index")
+    fn register_index_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("zdb_napi_register_policy")
+    fn register_policy_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("zdb_napi_pull_changes")
+    fn pull_changes_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("zdb_napi_stats_json")
+    fn stats_json_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("zdb_napi_value_compare")
+    fn value_compare_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("zdb_napi_bucket_fnv1a")
+    fn bucket_fnv1a_sym() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("zdb_napi_finalize_handle_box")
+    fn finalize_handle_box_sym() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+}
+
+priv fn throw_err(env: u64, code: std.ffi.CStr, msg: std.ffi.CStr) -> u64 needs { Napi } {
+    let _ = Napi.napi_throw_error(env, .Some(code), msg)
+    0u64
+}
+
+priv fn error_code_cstr(c: zdb_core.model.record.ErrorCode) -> std.ffi.CStr {
+    match c {
+        .Ok => c"OK",
+        .GenerationMismatch => c"GENERATION_MISMATCH",
+        .RecordDeleted => c"RECORD_DELETED",
+        .CasConflict => c"CAS_CONFLICT",
+        .TxConflict => c"TX_CONFLICT",
+        .CrossPartitionTxNotSupported => c"CROSS_PARTITION_TX_NOT_SUPPORTED",
+        .TypeMismatch => c"TYPE_MISMATCH",
+        .NumericOverflow => c"NUMERIC_OVERFLOW",
+        .ReceiptExpired => c"RECEIPT_EXPIRED",
+        .BatchLimitExceeded => c"BATCH_LIMIT_EXCEEDED",
+        .IndexRequired => c"INDEX_REQUIRED",
+        .QueryTooExpensive => c"QUERY_TOO_EXPENSIVE",
+        .TooManyPartitions => c"TOO_MANY_PARTITIONS",
+        .PermissionDenied => c"PERMISSION_DENIED",
+        .CursorExpired => c"CURSOR_EXPIRED",
+        .ForceResync => c"FORCE_RESYNC",
+        .RecordTooLarge => c"RECORD_TOO_LARGE",
+        .SchemaValidationFailed => c"SCHEMA_VALIDATION_FAILED",
+        .ArrayIndexLimitExceeded => c"ARRAY_INDEX_LIMIT_EXCEEDED",
+        .InvalidPath => c"INVALID_PATH",
+        .InvalidArgument => c"INVALID_ARGUMENT",
+        .NotFound => c"NOT_FOUND",
+        .NotLeader => c"NOT_LEADER",
+        .PartitionMoved => c"PARTITION_MOVED",
+        .PartitionSplit => c"PARTITION_SPLIT",
+        .InternalError => c"INTERNAL_ERROR",
+    }
+}
+
+priv fn throw_status_error(env: u64, code: zdb_core.model.record.ErrorCode) -> u64 needs { Napi } {
+    let c = error_code_cstr(code)
+    throw_err(env, c, c)
+}
+
+priv fn get_cb_args(env: u64, cbinfo: u64, max_args: u64) -> Option<(u64, Vec<u64>)> needs { Napi } {
+    let argv: Vec<u64> = Vec.with_capacity(max_args)
+    let i: u64 = 0u64
+    while i < max_args {
+        argv.push(0u64)
+        i = i + 1u64
+    }
+    let argc_c = std.ffi.CSize.from_u64(max_args)
+    let st = Napi.napi_get_cb_info(env, cbinfo, mut argc_c, mut argv.view_of_mut(), .None, .None)
+    if st != NAPI_OK {
+        return .None
+    }
+    .Some((argc_c.to_u64(), move argv))
+}
+
+priv fn read_utf8_string(env: u64, val: u64) -> Option<str> needs { Napi } {
+    let vt: i32 = 0i32
+    if Napi.napi_typeof(env, val, mut vt) != NAPI_OK || vt != NAPI_STRING {
+        return .None
+    }
+    let len_c = std.ffi.CSize.from_u64(0u64)
+    if Napi.napi_get_value_string_utf8_len(env, val, .None, std.ffi.CSize.from_u64(0u64), mut len_c) != NAPI_OK {
+        return .None
+    }
+    let need_len = len_c.to_u64()
+    if need_len == 0u64 {
+        return .Some("")
+    }
+    let buf: Vec<u8> = Vec.with_capacity(need_len + 1u64)
+    let bi: u64 = 0u64
+    while bi <= need_len {
+        buf.push(0u8)
+        bi = bi + 1u64
+    }
+    let copied_c = std.ffi.CSize.from_u64(0u64)
+    if Napi.napi_get_value_string_utf8_into(env, val, mut buf.view_of_mut(), std.ffi.CSize.from_u64(need_len + 1u64), mut copied_c) != NAPI_OK {
+        return .None
+    }
+    let copied = copied_c.to_u64()
+    let trim_len = if copied <= need_len { copied } else { need_len }
+    let s_res: Option<str> = try {
+        std.bytes.to_str(buf.view_of()[0u64..trim_len])?
+    }
+    s_res
+}
+
+priv fn read_buffer_bytes(env: u64, val: u64) -> Option<Vec<u8>> needs { std.Unsafe, Napi } {
+    let is_buf: bool = false
+    if Napi.napi_is_buffer(env, val, mut is_buf) != NAPI_OK || !is_buf {
+        return .None
+    }
+    let data_addr: u64 = 0u64
+    let len_c = std.ffi.CSize.from_u64(0u64)
+    if Napi.napi_get_buffer_info(env, val, mut data_addr, mut len_c) != NAPI_OK {
+        return .None
+    }
+    let n = len_c.to_u64()
+    if n == 0u64 || data_addr == 0u64 {
+        return .Some(Vec.new())
+    }
+    let p = std.ffi.Ptr.from_raw<u8>(data_addr)
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(p.read_at(i))
+        i = i + 1u64
+    }
+    .Some(move out)
+}
+
+priv fn read_u64_arg(env: u64, val: u64) -> Option<u64> needs { Napi } {
+    let vt: i32 = 0i32
+    if Napi.napi_typeof(env, val, mut vt) != NAPI_OK {
+        return .None
+    }
+    if vt == NAPI_BIGINT {
+        let res: u64 = 0u64
+        let lossless: bool = false
+        if Napi.napi_get_value_bigint_uint64(env, val, mut res, mut lossless) != NAPI_OK || !lossless {
+            return .None
+        }
+        return .Some(res)
+    }
+    if vt == NAPI_NUMBER {
+        let res: i64 = 0i64
+        if Napi.napi_get_value_int64(env, val, mut res) != NAPI_OK || res < 0i64 {
+            return .None
+        }
+        return .Some(res.to_u64())
+    }
+    .None
+}
+
+priv fn get_handle_box_token(env: u64, val: u64) -> Option<u64> needs { Napi } {
+    let vt: i32 = 0i32
+    if Napi.napi_typeof(env, val, mut vt) != NAPI_OK || vt != NAPI_EXTERNAL {
+        return .None
+    }
+    let box_tok: u64 = 0u64
+    if Napi.napi_get_value_external(env, val, mut box_tok) != NAPI_OK || box_tok == 0u64 {
+        return .None
+    }
+    .Some(box_tok)
+}
+
+priv fn unwrap_open_handle(env: u64, val: u64) -> Option<u64> needs { Napi } {
+    let box_tok = match get_handle_box_token(env, val) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let res = std.hot.try_with_box_mut<NapiHandleBox, Option<u64>>(box_tok) { mut bx =>
+        bx.handle
+    }
+    match res {
+        .Some(h_opt) => h_opt,
+        .None => .None,
+    }
+}
+
+priv fn read_optional_auth_arg(env: u64, val: u64) -> Option<Option<Vec<u8>>> needs { std.Unsafe, Napi } {
+    let vt: i32 = 0i32
+    if Napi.napi_typeof(env, val, mut vt) != NAPI_OK {
+        return .None
+    }
+    if vt == NAPI_UNDEFINED || vt == NAPI_NULL {
+        return .Some(.None)
+    }
+    if vt == NAPI_STRING {
+        match read_utf8_string(env, val) {
+            .Some(s) => {
+                let raw = std.bytes.of_str(s)
+                let v: Vec<u8> = Vec.with_capacity(raw.len())
+                for b in raw {
+                    v.push(b)
+                }
+                return .Some(.Some(move v))
+            }
+            .None => return .None,
+        }
+    }
+    if vt == NAPI_OBJECT {
+        let is_buf: bool = false
+        if Napi.napi_is_buffer(env, val, mut is_buf) == NAPI_OK && is_buf {
+            match read_buffer_bytes(env, val) {
+                .Some(b) => return .Some(.Some(move b)),
+                .None => return .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn create_buffer_from_bytes(env: u64, bytes: [u8]) -> u64 needs { Napi } {
+    let out: u64 = 0u64
+    if bytes.len() == 0u64 {
+        if Napi.napi_create_buffer_copy_empty(env, std.ffi.CSize.from_u64(0u64), .None, .None, mut out) != NAPI_OK {
+            return throw_err(env, c"ZDB_INTERNAL_ERROR", c"failed to create empty buffer")
+        }
+        return out
+    }
+    if Napi.napi_create_buffer_copy_bytes(env, std.ffi.CSize.from_u64(bytes.len()), bytes, .None, mut out) != NAPI_OK {
+        return throw_err(env, c"ZDB_INTERNAL_ERROR", c"failed to allocate N-API buffer")
+    }
+    out
+}
+
+// --- N-API Finalizer & Callbacks ---
+
+@c_fn("zdb_napi_finalize_handle_box")
+pub fn zdb_napi_finalize_handle_box(_env: u64, data: u64, _hint: u64) {
+    if data == 0u64 {
+        return
+    }
+    provide { std.sys.SystemFs } {
+        if std.hot.try_box_into_inner<NapiHandleBox>(data) is .Some(bx) {
+            let NapiHandleBox { handle: h_opt } = move bx
+            if h_opt is .Some(h) {
+                if zdb_cabi.acquire_posix_handle(h) is .Some(psh) {
+                    provide {
+                        zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+                    } {
+                        zdb_cabi.close_handle(h)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@c_fn("zdb_napi_abi_version_cb")
+pub fn zdb_napi_abi_version_cb(env: u64, _cbinfo: u64) -> u64 {
+    provide { Napi } {
+        let out: u64 = 0u64
+        let _ = Napi.napi_create_uint32(env, 1u32, mut out)
+        out
+    }
+}
+
+@c_fn("zdb_napi_open")
+pub fn zdb_napi_open(env: u64, cbinfo: u64) -> u64 {
+    provide { Napi, std.sys.SystemFs, std.sys.Clock.Live } {
+        let (argc, argv) = match get_cb_args(env, cbinfo, 2u64) {
+            .Some(pair) => pair,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"open(dataDir, configJson?) requires dataDir"),
+        }
+        if argc < 1u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"open(dataDir, configJson?) requires dataDir")
+        }
+        let data_dir = match read_utf8_string(env, argv[0]) {
+            .Some(s) => s,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"dataDir must be a UTF-8 string"),
+        }
+        let cfg_opt: Option<str> = if argc >= 2u64 {
+            let vt: i32 = 0i32
+            if Napi.napi_typeof(env, argv[1], mut vt) == NAPI_OK && vt == NAPI_STRING {
+                match read_utf8_string(env, argv[1]) {
+                    .Some(s) => .Some(s),
+                    .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"configJson must be a UTF-8 string"),
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(data_dir)
+        let psh = posix.handle()
+        let h_res: Result<u64, zdb_core.model.record.ErrorCode> = provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            try { zdb_cabi.open_handle_with_posix(data_dir, cfg_opt, move posix)? }
+        }
+        let h_tok = match h_res {
+            .Ok(tok) => tok,
+            .Err(.InvalidArgument) => return throw_err(env, c"ZDB_OPEN_FAILED", c"invalid ZDB open config JSON"),
+            .Err(_) => return throw_err(env, c"ZDB_OPEN_FAILED", c"failed to open ZDB handle"),
+        }
+        let box_tok = match std.hot.try_box_new_shared(NapiHandleBox { handle: .Some(h_tok) }) {
+            .Ok(t) => t,
+            .Err(moved_bx) => {
+                let NapiHandleBox { handle: h_opt } = move moved_bx
+                if h_opt is .Some(hh) {
+                    if zdb_cabi.acquire_posix_handle(hh) is .Some(psh2) {
+                        provide { zdb_core_posix.posix_io.PosixStorageLayer(move psh2) } {
+                            zdb_cabi.close_handle(hh)
+                        }
+                    }
+                }
+                return throw_err(env, c"ZDB_OUT_OF_MEMORY", c"out of memory")
+            }
+        }
+        let ext: u64 = 0u64
+        if Napi.napi_create_external(env, box_tok, Napi.finalize_handle_box_sym().raw(), 0u64, mut ext) != NAPI_OK {
+            if std.hot.try_box_into_inner<NapiHandleBox>(box_tok) is .Some(bx) {
+                let NapiHandleBox { handle: h_opt } = move bx
+                if h_opt is .Some(hh) {
+                    if zdb_cabi.acquire_posix_handle(hh) is .Some(psh3) {
+                        provide { zdb_core_posix.posix_io.PosixStorageLayer(move psh3) } {
+                            zdb_cabi.close_handle(hh)
+                        }
+                    }
+                }
+            }
+            return throw_err(env, c"ZDB_INTERNAL_ERROR", c"failed to create external handle")
+        }
+        ext
+    }
+}
+
+@c_fn("zdb_napi_close")
+pub fn zdb_napi_close(env: u64, cbinfo: u64) -> u64 {
+    provide { Napi, std.sys.SystemFs } {
+        let (argc, argv) = match get_cb_args(env, cbinfo, 1u64) {
+            .Some(pair) => pair,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"close(handle) requires handle"),
+        }
+        if argc < 1u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"close(handle) requires handle")
+        }
+        let box_tok = match get_handle_box_token(env, argv[0]) {
+            .Some(t) => t,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"invalid ZDB handle"),
+        }
+        let taken_opt = std.hot.try_with_box_mut<NapiHandleBox, Option<u64>>(box_tok) { mut bx =>
+            std.mem.take(mut bx.handle)
+        }
+        if taken_opt is .Some(.Some(h)) {
+            if zdb_cabi.acquire_posix_handle(h) is .Some(psh) {
+                provide { zdb_core_posix.posix_io.PosixStorageLayer(move psh) } {
+                    zdb_cabi.close_handle(h)
+                }
+            }
+        }
+        let undef: u64 = 0u64
+        let _ = Napi.napi_get_undefined(env, mut undef)
+        undef
+    }
+}
+
+@c_fn("zdb_napi_mutate")
+pub fn zdb_napi_mutate(env: u64, cbinfo: u64) -> u64 {
+    provide { std.Unsafe, Napi, std.sys.SystemFs, std.sys.Clock.Live } {
+        let (argc, argv) = match get_cb_args(env, cbinfo, 3u64) {
+            .Some(pair) => pair,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"mutate(handle, wireReqBuffer, authCtx?) requires 2-3 args"),
+        }
+        if argc < 2u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"mutate(handle, wireReqBuffer, authCtx?) requires 2-3 args")
+        }
+        let h = match unwrap_open_handle(env, argv[0]) {
+            .Some(tok) => tok,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let req = match read_buffer_bytes(env, argv[1]) {
+            .Some(b) => b,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"wireReq must be a Buffer"),
+        }
+        let (has_auth, auth_vec): (bool, Vec<u8>) = if argc >= 3u64 {
+            match read_optional_auth_arg(env, argv[2]) {
+                .Some(.Some(v)) => (true, move v),
+                .Some(.None) => (false, Vec.new()),
+                .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"authCtx must be a UTF-8 string or Buffer"),
+            }
+        } else {
+            (false, Vec.new())
+        }
+        let psh = match zdb_cabi.acquire_posix_handle(h) {
+            .Some(s) => s,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let auth_slice: Option<[u8]> = if has_auth { .Some(auth_vec.view_of()) } else { .None }
+        let res = provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            zdb_cabi.execute_mutate_with_auth(h, req.view_of(), auth_slice)
+        }
+        match move res.frame {
+            .Some(frame) => create_buffer_from_bytes(env, frame.view_of()),
+            .None => throw_err(env, c"ZDB_INTERNAL_ERROR", c"mutation failed without frame"),
+        }
+    }
+}
+
+@c_fn("zdb_napi_query")
+pub fn zdb_napi_query(env: u64, cbinfo: u64) -> u64 {
+    provide { std.Unsafe, Napi, std.sys.SystemFs, std.sys.Clock.Live } {
+        let (argc, argv) = match get_cb_args(env, cbinfo, 3u64) {
+            .Some(pair) => pair,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"query(handle, wireReqBuffer, authCtx?) requires 2-3 args"),
+        }
+        if argc < 2u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"query(handle, wireReqBuffer, authCtx?) requires 2-3 args")
+        }
+        let h = match unwrap_open_handle(env, argv[0]) {
+            .Some(tok) => tok,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let req = match read_buffer_bytes(env, argv[1]) {
+            .Some(b) => b,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"wireReq must be a Buffer"),
+        }
+        let (has_auth, auth_vec): (bool, Vec<u8>) = if argc >= 3u64 {
+            match read_optional_auth_arg(env, argv[2]) {
+                .Some(.Some(v)) => (true, move v),
+                .Some(.None) => (false, Vec.new()),
+                .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"authCtx must be a UTF-8 string or Buffer"),
+            }
+        } else {
+            (false, Vec.new())
+        }
+        let psh = match zdb_cabi.acquire_posix_handle(h) {
+            .Some(s) => s,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let auth_slice: Option<[u8]> = if has_auth { .Some(auth_vec.view_of()) } else { .None }
+        let res = provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            zdb_cabi.execute_query_with_auth(h, req.view_of(), auth_slice)
+        }
+        match move res.frame {
+            .Some(frame) => create_buffer_from_bytes(env, frame.view_of()),
+            .None => throw_err(env, c"ZDB_INTERNAL_ERROR", c"query failed without frame"),
+        }
+    }
+}
+
+@c_fn("zdb_napi_explain")
+pub fn zdb_napi_explain(env: u64, cbinfo: u64) -> u64 {
+    provide { std.Unsafe, Napi, std.sys.SystemFs, std.sys.Clock.Live } {
+        let (argc, argv) = match get_cb_args(env, cbinfo, 3u64) {
+            .Some(pair) => pair,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"explain(handle, wireReqBuffer, authCtx?) requires 2-3 args"),
+        }
+        if argc < 2u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"explain(handle, wireReqBuffer, authCtx?) requires 2-3 args")
+        }
+        let h = match unwrap_open_handle(env, argv[0]) {
+            .Some(tok) => tok,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let req = match read_buffer_bytes(env, argv[1]) {
+            .Some(b) => b,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"wireReq must be a Buffer"),
+        }
+        let (has_auth, auth_vec): (bool, Vec<u8>) = if argc >= 3u64 {
+            match read_optional_auth_arg(env, argv[2]) {
+                .Some(.Some(v)) => (true, move v),
+                .Some(.None) => (false, Vec.new()),
+                .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"authCtx must be a UTF-8 string or Buffer"),
+            }
+        } else {
+            (false, Vec.new())
+        }
+        let psh = match zdb_cabi.acquire_posix_handle(h) {
+            .Some(s) => s,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let auth_slice: Option<[u8]> = if has_auth { .Some(auth_vec.view_of()) } else { .None }
+        let res = provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            zdb_cabi.execute_explain_with_auth(h, req.view_of(), auth_slice)
+        }
+        match move res.frame {
+            .Some(frame) => create_buffer_from_bytes(env, frame.view_of()),
+            .None => throw_err(env, c"ZDB_INTERNAL_ERROR", c"explain failed without frame"),
+        }
+    }
+}
+
+@c_fn("zdb_napi_get")
+pub fn zdb_napi_get(env: u64, cbinfo: u64) -> u64 {
+    provide { std.Unsafe, Napi, std.sys.SystemFs, std.sys.Clock.Live } {
+        let (argc, argv) = match get_cb_args(env, cbinfo, 3u64) {
+            .Some(pair) => pair,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"get(handle, path, authCtx?) requires 2-3 args"),
+        }
+        if argc < 2u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"get(handle, path, authCtx?) requires 2-3 args")
+        }
+        let h = match unwrap_open_handle(env, argv[0]) {
+            .Some(tok) => tok,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let path_str = match read_utf8_string(env, argv[1]) {
+            .Some(s) => s,
+            .None => return throw_err(env, c"ZDB_INVALID_PATH", c"path must be a UTF-8 string"),
+        }
+        let (has_auth, auth_vec): (bool, Vec<u8>) = if argc >= 3u64 {
+            let vt: i32 = 0i32
+            if Napi.napi_typeof(env, argv[2], mut vt) == NAPI_OK {
+                if vt == NAPI_STRING {
+                    match read_utf8_string(env, argv[2]) {
+                        .Some(s) => {
+                            let raw = std.bytes.of_str(s)
+                            let v: Vec<u8> = Vec.with_capacity(raw.len())
+                            for b in raw {
+                                v.push(b)
+                            }
+                            (true, move v)
+                        }
+                        .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"invalid auth string"),
+                    }
+                } else if vt == NAPI_OBJECT {
+                    let is_buf: bool = false
+                    if Napi.napi_is_buffer(env, argv[2], mut is_buf) == NAPI_OK && is_buf {
+                        match read_buffer_bytes(env, argv[2]) {
+                            .Some(b) => (true, move b),
+                            .None => (false, Vec.new()),
+                        }
+                    } else {
+                        (false, Vec.new())
+                    }
+                } else {
+                    (false, Vec.new())
+                }
+            } else {
+                (false, Vec.new())
+            }
+        } else {
+            (false, Vec.new())
+        }
+        let psh = match zdb_cabi.acquire_posix_handle(h) {
+            .Some(s) => s,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let auth_slice: Option<[u8]> = if has_auth { .Some(auth_vec.view_of()) } else { .None }
+        let res = provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            zdb_cabi.execute_get(h, path_str, auth_slice)
+        }
+        if res.status != .Ok {
+            return throw_status_error(env, res.status)
+        }
+        match move res.bytes {
+            .Some(b) => create_buffer_from_bytes(env, b.view_of()),
+            .None => throw_err(env, c"ZDB_INTERNAL_ERROR", c"missing get buffer"),
+        }
+    }
+}
+
+@c_fn("zdb_napi_register_index")
+pub fn zdb_napi_register_index(env: u64, cbinfo: u64) -> u64 {
+    provide { std.Unsafe, Napi, std.sys.SystemFs, std.sys.Clock.Live } {
+        let (argc, argv) = match get_cb_args(env, cbinfo, 2u64) {
+            .Some(pair) => pair,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"registerIndex(handle, defJsonOrBuffer) requires 2 args"),
+        }
+        if argc < 2u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"registerIndex(handle, defJsonOrBuffer) requires 2 args")
+        }
+        let h = match unwrap_open_handle(env, argv[0]) {
+            .Some(tok) => tok,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let vt: i32 = 0i32
+        if Napi.napi_typeof(env, argv[1], mut vt) != NAPI_OK {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"invalid index definition argument")
+        }
+        let def_vec: Vec<u8> = if vt == NAPI_STRING {
+            match read_utf8_string(env, argv[1]) {
+                .Some(s) => {
+                    let raw = std.bytes.of_str(s)
+                    let v: Vec<u8> = Vec.with_capacity(raw.len())
+                    for b in raw {
+                        v.push(b)
+                    }
+                    move v
+                }
+                .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"invalid index JSON string"),
+            }
+        } else {
+            match read_buffer_bytes(env, argv[1]) {
+                .Some(b) => move b,
+                .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"index definition must be JSON string or Buffer"),
+            }
+        }
+        let psh = match zdb_cabi.acquire_posix_handle(h) {
+            .Some(s) => s,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let st = provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            zdb_cabi.register_index(h, def_vec.view_of())
+        }
+        if st != .Ok {
+            return throw_status_error(env, st)
+        }
+        let out: u64 = 0u64
+        let _ = Napi.napi_create_uint32(env, st.to_u16().to_u32(), mut out)
+        out
+    }
+}
+
+@c_fn("zdb_napi_register_policy")
+pub fn zdb_napi_register_policy(env: u64, cbinfo: u64) -> u64 {
+    provide { Napi, std.sys.SystemFs, std.sys.Clock.Live } {
+        let (argc, argv) = match get_cb_args(env, cbinfo, 3u64) {
+            .Some(pair) => pair,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"registerPolicy(handle, pattern, rulesJson) requires 3 args"),
+        }
+        if argc < 3u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"registerPolicy(handle, pattern, rulesJson) requires 3 args")
+        }
+        let h = match unwrap_open_handle(env, argv[0]) {
+            .Some(tok) => tok,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let pattern = match read_utf8_string(env, argv[1]) {
+            .Some(s) => s,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pattern must be a string"),
+        }
+        let rules_json = match read_utf8_string(env, argv[2]) {
+            .Some(s) => s,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"rulesJson must be a string"),
+        }
+        let psh = match zdb_cabi.acquire_posix_handle(h) {
+            .Some(s) => s,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let st = provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            zdb_cabi.register_policy(h, pattern, rules_json)
+        }
+        if st != .Ok {
+            return throw_status_error(env, st)
+        }
+        let out: u64 = 0u64
+        let _ = Napi.napi_create_uint32(env, st.to_u16().to_u32(), mut out)
+        out
+    }
+}
+
+@c_fn("zdb_napi_pull_changes")
+pub fn zdb_napi_pull_changes(env: u64, cbinfo: u64) -> u64 {
+    provide { Napi, std.sys.SystemFs, std.sys.Clock.Live } {
+        let (argc, argv) = match get_cb_args(env, cbinfo, 3u64) {
+            .Some(pair) => pair,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pullChanges(handle, partitionId, afterRev) requires 3 args"),
+        }
+        if argc < 3u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pullChanges(handle, partitionId, afterRev) requires 3 args")
+        }
+        let h = match unwrap_open_handle(env, argv[0]) {
+            .Some(tok) => tok,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let pid = match read_utf8_string(env, argv[1]) {
+            .Some(s) => s,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"partitionId must be a string"),
+        }
+        let after_rev = match read_u64_arg(env, argv[2]) {
+            .Some(v) => v,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"afterRev must be a non-negative integer or bigint"),
+        }
+        let psh = match zdb_cabi.acquire_posix_handle(h) {
+            .Some(s) => s,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let res = provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            zdb_cabi.pull_changes(h, pid, after_rev)
+        }
+        match move res.frame {
+            .Some(frame) => create_buffer_from_bytes(env, frame.view_of()),
+            .None => throw_err(env, c"ZDB_INTERNAL_ERROR", c"pullChanges failed"),
+        }
+    }
+}
+
+@c_fn("zdb_napi_stats_json")
+pub fn zdb_napi_stats_json(env: u64, cbinfo: u64) -> u64 {
+    provide { Napi, std.sys.SystemFs, std.sys.Clock.Live } {
+        let (argc, argv) = match get_cb_args(env, cbinfo, 1u64) {
+            .Some(pair) => pair,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"statsJson(handle) requires 1 arg"),
+        }
+        if argc < 1u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"statsJson(handle) requires 1 arg")
+        }
+        let h = match unwrap_open_handle(env, argv[0]) {
+            .Some(tok) => tok,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let psh = match zdb_cabi.acquire_posix_handle(h) {
+            .Some(s) => s,
+            .None => return throw_err(env, c"ZDB_CLOSED", c"ZDB handle is invalid or closed"),
+        }
+        let json_res: Result<str, zdb_core.model.record.ErrorCode> = provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            try { zdb_cabi.stats_json(h)? }
+        }
+        let json = match move json_res {
+            .Ok(j) => j,
+            .Err(_) => return throw_err(env, c"ZDB_INTERNAL_ERROR", c"failed to format stats JSON"),
+        }
+        let out: u64 = 0u64
+        if json.len() == 0u64 {
+            let _ = Napi.napi_create_string_utf8_empty(env, c"", std.ffi.CSize.from_u64(0u64), mut out)
+        } else {
+            let _ = Napi.napi_create_string_utf8(env, std.bytes.of_str(json), std.ffi.CSize.from_u64(json.len()), mut out)
+        }
+        out
+    }
+}
+
+@c_fn("zdb_napi_value_compare")
+pub fn zdb_napi_value_compare(env: u64, cbinfo: u64) -> u64 {
+    provide { std.Unsafe, Napi } {
+        let (argc, argv) = match get_cb_args(env, cbinfo, 2u64) {
+            .Some(pair) => pair,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"valueCompare(aBuf, bBuf) requires 2 Buffer args"),
+        }
+        if argc < 2u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"valueCompare(aBuf, bBuf) requires 2 Buffer args")
+        }
+        let a = match read_buffer_bytes(env, argv[0]) {
+            .Some(b) => b,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"first argument must be a Buffer"),
+        }
+        let b = match read_buffer_bytes(env, argv[1]) {
+            .Some(v) => v,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"second argument must be a Buffer"),
+        }
+        let cmp_res: Result<i32, zdb_core.model.record.ErrorCode> = try {
+            zdb_cabi.value_compare_bytes(a.view_of(), b.view_of())?
+        }
+        let cmp = match cmp_res {
+            .Ok(c) => c,
+            .Err(_) => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"invalid encoded ZDB Value"),
+        }
+        let out: u64 = 0u64
+        let _ = Napi.napi_create_int32(env, cmp, mut out)
+        out
+    }
+}
+
+@c_fn("zdb_napi_bucket_fnv1a")
+pub fn zdb_napi_bucket_fnv1a(env: u64, cbinfo: u64) -> u64 {
+    provide { std.Unsafe, Napi } {
+        let (argc, argv) = match get_cb_args(env, cbinfo, 2u64) {
+            .Some(pair) => pair,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"bucketFnv1a(id, n) requires 2 args"),
+        }
+        if argc < 2u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"bucketFnv1a(id, n) requires 2 args")
+        }
+        let vt: i32 = 0i32
+        if Napi.napi_typeof(env, argv[0], mut vt) != NAPI_OK {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"invalid id arg")
+        }
+        let id_vec: Vec<u8> = if vt == NAPI_STRING {
+            match read_utf8_string(env, argv[0]) {
+                .Some(s) => {
+                    let raw = std.bytes.of_str(s)
+                    let v: Vec<u8> = Vec.with_capacity(raw.len())
+                    for b in raw {
+                        v.push(b)
+                    }
+                    move v
+                }
+                .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"invalid UTF-8 id"),
+            }
+        } else {
+            match read_buffer_bytes(env, argv[0]) {
+                .Some(b) => move b,
+                .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"id must be string or Buffer"),
+            }
+        }
+        let n: u32 = 0u32
+        if Napi.napi_get_value_uint32(env, argv[1], mut n) != NAPI_OK {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"n must be a uint32")
+        }
+        let bucket_idx = zdb_cabi.bucket_fnv1a(id_vec.view_of(), n)
+        let out: u64 = 0u64
+        let _ = Napi.napi_create_uint32(env, bucket_idx, mut out)
+        out
+    }
+}
+
+// --- Module Exports ---
+
+@export("zdb_napi_abi_version")
+pub fn zdb_napi_abi_version() -> u32 {
+    1u32
+}
+
+@export("napi_register_module_v1")
+pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
+    provide { Napi } {
+        let descs: Vec<NapiPropDesc> = Vec.with_capacity(13u64)
+        descs.push(NapiPropDesc { utf8name: c"abiVersion".as_ptr(), method: Napi.abi_version_sym().raw() })
+        descs.push(NapiPropDesc { utf8name: c"open".as_ptr(), method: Napi.open_sym().raw() })
+        descs.push(NapiPropDesc { utf8name: c"close".as_ptr(), method: Napi.close_sym().raw() })
+        descs.push(NapiPropDesc { utf8name: c"mutate".as_ptr(), method: Napi.mutate_sym().raw() })
+        descs.push(NapiPropDesc { utf8name: c"query".as_ptr(), method: Napi.query_sym().raw() })
+        descs.push(NapiPropDesc { utf8name: c"explain".as_ptr(), method: Napi.explain_sym().raw() })
+        descs.push(NapiPropDesc { utf8name: c"get".as_ptr(), method: Napi.get_sym().raw() })
+        descs.push(NapiPropDesc { utf8name: c"registerIndex".as_ptr(), method: Napi.register_index_sym().raw() })
+        descs.push(NapiPropDesc { utf8name: c"registerPolicy".as_ptr(), method: Napi.register_policy_sym().raw() })
+        descs.push(NapiPropDesc { utf8name: c"pullChanges".as_ptr(), method: Napi.pull_changes_sym().raw() })
+        descs.push(NapiPropDesc { utf8name: c"statsJson".as_ptr(), method: Napi.stats_json_sym().raw() })
+        descs.push(NapiPropDesc { utf8name: c"valueCompare".as_ptr(), method: Napi.value_compare_sym().raw() })
+        descs.push(NapiPropDesc { utf8name: c"bucketFnv1a".as_ptr(), method: Napi.bucket_fnv1a_sym().raw() })
+        let _ = Napi.napi_define_properties(env, exports, std.ffi.CSize.from_u64(descs.len()), descs.view_of())
+        exports
+    }
+}

@@ -1,0 +1,763 @@
+namespace zdb_core.security.rls_parser
+
+pub const max_ast_depth: u64 = 32
+pub const max_ast_nodes: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum Operation {
+    Get,
+    List,
+    Create,
+    Update,
+    Delete,
+}
+
+pub fn Operation.to_u8(op: Operation) -> u8 {
+    match op {
+        .Get => 0u8,
+        .List => 1u8,
+        .Create => 2u8,
+        .Update => 3u8,
+        .Delete => 4u8,
+    }
+}
+
+pub fn Operation.from_u8(b: u8) -> Option<Operation> {
+    match b {
+        0u8 => .Some(.Get),
+        1u8 => .Some(.List),
+        2u8 => .Some(.Create),
+        3u8 => .Some(.Update),
+        4u8 => .Some(.Delete),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ParseError {
+    UnsupportedRlsConstruct,
+    UnexpectedToken,
+    UnterminatedString,
+    InvalidNumber,
+    RuleTooComplex,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BinaryOp {
+    Eq,    // ==
+    Neq,   // !=
+    Lt,    // <
+    Lte,   // <=
+    Gt,    // >
+    Gte,   // >=
+    InOp,  // in
+    AndOp, // &&
+    OrOp,  // ||
+}
+
+@derive(Eq, Show)
+pub enum ExprNode {
+    Literal(zdb_core.model.value.Value),
+    AuthObj,
+    AuthUid,
+    AuthAuthenticated,
+    AuthClaim(Vec<str>),
+    PathVar(str), // name without leading '$'
+    RecordSelf,
+    RecordField(Vec<str>),
+    NewRecordSelf,
+    NewRecordField(Vec<str>),
+    List(Vec<u32>), // child node indices in arena
+    IsMember {
+        org_node: u32,
+        roles: Vec<str>, // empty = any role
+    },
+    Not(u32),
+    Binary {
+        op: BinaryOp,
+        lhs: u32,
+        rhs: u32,
+    },
+}
+
+/// Arena-indexed AST for a compiled CEL V1 rule expression.
+@derive(Eq, Show)
+pub struct ParsedRule {
+    nodes: Vec<ExprNode>,
+    root: u32,
+}
+
+@derive(Eq, Show)
+pub struct RawPolicy {
+    pattern: str,
+    can_get: Option<str> = .None,
+    can_list: Option<str> = .None,
+    can_create: Option<str> = .None,
+    can_update: Option<str> = .None,
+    can_delete: Option<str> = .None,
+}
+
+@derive(Copy, Eq, Show)
+priv enum TokenKind {
+    Ident,
+    PathVar,
+    StringLit,
+    IntLit,
+    FloatLit,
+    KwTrue,
+    KwFalse,
+    KwNull,
+    KwIn,
+    Dot,
+    Comma,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Bang,
+    EqEq,
+    NotEq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    AndAnd,
+    OrOr,
+    Eof,
+}
+
+priv struct Token {
+    kind: TokenKind,
+    lexeme: str,
+}
+
+priv struct Lexer {
+    src: str,
+    pos: u64 = 0,
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || is_digit(c)
+}
+
+priv fn is_forbidden_keyword(word: str) -> bool {
+    word == "for" ||
+    word == "while" ||
+    word == "loop" ||
+    word == "fn" ||
+    word == "function" ||
+    word == "return" ||
+    word == "let" ||
+    word == "var" ||
+    word == "const" ||
+    word == "get" ||
+    word == "getAfter" ||
+    word == "exists" ||
+    word == "existsAfter" ||
+    word == "ref" ||
+    word == "deref" ||
+    word == "map" ||
+    word == "filter" ||
+    word == "all"
+}
+
+priv fn Lexer.skip_ws(mut lex: Lexer) {
+    let n = lex.src.len()
+    while lex.pos < n {
+        let c = lex.src.byte(lex.pos)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            lex.pos = lex.pos + 1
+        } else if c == '/' && lex.pos + 1 < n && lex.src.byte(lex.pos + 1) == '/' {
+            lex.pos = lex.pos + 2
+            while lex.pos < n && lex.src.byte(lex.pos) != '\n' {
+                lex.pos = lex.pos + 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn Lexer.next_token(mut lex: Lexer) -> Token fails { ParseError } {
+    lex.skip_ws()
+    let n = lex.src.len()
+    if lex.pos >= n {
+        return Token { kind: .Eof, lexeme: "" }
+    }
+
+    let start = lex.pos
+    let c = lex.src.byte(lex.pos)
+
+    // Multi-char operators
+    if c == '=' && lex.pos + 1 < n && lex.src.byte(lex.pos + 1) == '=' {
+        lex.pos = lex.pos + 2
+        return Token { kind: .EqEq, lexeme: lex.src[start..lex.pos].clone() }
+    }
+    if c == '!' && lex.pos + 1 < n && lex.src.byte(lex.pos + 1) == '=' {
+        lex.pos = lex.pos + 2
+        return Token { kind: .NotEq, lexeme: lex.src[start..lex.pos].clone() }
+    }
+    if c == '<' && lex.pos + 1 < n && lex.src.byte(lex.pos + 1) == '=' {
+        lex.pos = lex.pos + 2
+        return Token { kind: .Lte, lexeme: lex.src[start..lex.pos].clone() }
+    }
+    if c == '>' && lex.pos + 1 < n && lex.src.byte(lex.pos + 1) == '=' {
+        lex.pos = lex.pos + 2
+        return Token { kind: .Gte, lexeme: lex.src[start..lex.pos].clone() }
+    }
+    if c == '&' && lex.pos + 1 < n && lex.src.byte(lex.pos + 1) == '&' {
+        lex.pos = lex.pos + 2
+        return Token { kind: .AndAnd, lexeme: lex.src[start..lex.pos].clone() }
+    }
+    if c == '|' && lex.pos + 1 < n && lex.src.byte(lex.pos + 1) == '|' {
+        lex.pos = lex.pos + 2
+        return Token { kind: .OrOr, lexeme: lex.src[start..lex.pos].clone() }
+    }
+
+    // Explicitly reject multi-hop ref traversal arrow `->`
+    if c == '-' && lex.pos + 1 < n && lex.src.byte(lex.pos + 1) == '>' {
+        fail ParseError.UnsupportedRlsConstruct
+    }
+
+    match c {
+        '.' => {
+            lex.pos = lex.pos + 1
+            return Token { kind: .Dot, lexeme: lex.src[start..lex.pos].clone() }
+        }
+        ',' => {
+            lex.pos = lex.pos + 1
+            return Token { kind: .Comma, lexeme: lex.src[start..lex.pos].clone() }
+        }
+        '(' => {
+            lex.pos = lex.pos + 1
+            return Token { kind: .LParen, lexeme: lex.src[start..lex.pos].clone() }
+        }
+        ')' => {
+            lex.pos = lex.pos + 1
+            return Token { kind: .RParen, lexeme: lex.src[start..lex.pos].clone() }
+        }
+        '[' => {
+            lex.pos = lex.pos + 1
+            return Token { kind: .LBracket, lexeme: lex.src[start..lex.pos].clone() }
+        }
+        ']' => {
+            lex.pos = lex.pos + 1
+            return Token { kind: .RBracket, lexeme: lex.src[start..lex.pos].clone() }
+        }
+        '!' => {
+            lex.pos = lex.pos + 1
+            return Token { kind: .Bang, lexeme: lex.src[start..lex.pos].clone() }
+        }
+        '<' => {
+            lex.pos = lex.pos + 1
+            return Token { kind: .Lt, lexeme: lex.src[start..lex.pos].clone() }
+        }
+        '>' => {
+            lex.pos = lex.pos + 1
+            return Token { kind: .Gt, lexeme: lex.src[start..lex.pos].clone() }
+        }
+        '"' | '\'' => {
+            let quote = c
+            lex.pos = lex.pos + 1
+            let str_start = lex.pos
+            while lex.pos < n {
+                let ch = lex.src.byte(lex.pos)
+                if ch == '\\' {
+                    if lex.pos + 1 >= n {
+                        fail ParseError.UnterminatedString
+                    }
+                    lex.pos = lex.pos + 2
+                    continue
+                }
+                if ch == quote {
+                    let raw = lex.src[str_start..lex.pos].clone()
+                    lex.pos = lex.pos + 1
+                    return Token { kind: .StringLit, lexeme: move raw }
+                }
+                lex.pos = lex.pos + 1
+            }
+            fail ParseError.UnterminatedString
+        }
+        '$' => {
+            lex.pos = lex.pos + 1
+            if lex.pos >= n || !is_ident_start(lex.src.byte(lex.pos)) {
+                fail ParseError.UnsupportedRlsConstruct
+            }
+            let var_start = lex.pos
+            while lex.pos < n && is_ident_cont(lex.src.byte(lex.pos)) {
+                lex.pos = lex.pos + 1
+            }
+            return Token { kind: .PathVar, lexeme: lex.src[var_start..lex.pos].clone() }
+        }
+        _ => {}
+    }
+
+    // Negative or positive numbers
+    if is_digit(c) || (c == '-' && lex.pos + 1 < n && is_digit(lex.src.byte(lex.pos + 1))) {
+        if c == '-' {
+            lex.pos = lex.pos + 1
+        }
+        while lex.pos < n && is_digit(lex.src.byte(lex.pos)) {
+            lex.pos = lex.pos + 1
+        }
+        let is_float = false
+        if lex.pos < n && lex.src.byte(lex.pos) == '.' {
+            is_float = true
+            lex.pos = lex.pos + 1
+            if lex.pos >= n || !is_digit(lex.src.byte(lex.pos)) {
+                fail ParseError.InvalidNumber
+            }
+            while lex.pos < n && is_digit(lex.src.byte(lex.pos)) {
+                lex.pos = lex.pos + 1
+            }
+        }
+        if lex.pos < n && (lex.src.byte(lex.pos) == 'e' || lex.src.byte(lex.pos) == 'E') {
+            is_float = true
+            lex.pos = lex.pos + 1
+            if lex.pos < n && (lex.src.byte(lex.pos) == '+' || lex.src.byte(lex.pos) == '-') {
+                lex.pos = lex.pos + 1
+            }
+            if lex.pos >= n || !is_digit(lex.src.byte(lex.pos)) {
+                fail ParseError.InvalidNumber
+            }
+            while lex.pos < n && is_digit(lex.src.byte(lex.pos)) {
+                lex.pos = lex.pos + 1
+            }
+        }
+        return Token {
+            kind: if is_float { .FloatLit } else { .IntLit },
+            lexeme: lex.src[start..lex.pos].clone(),
+        }
+    }
+
+    if is_ident_start(c) {
+        while lex.pos < n && is_ident_cont(lex.src.byte(lex.pos)) {
+            lex.pos = lex.pos + 1
+        }
+        let word = lex.src[start..lex.pos].clone()
+        if word == "true" {
+            return Token { kind: .KwTrue, lexeme: move word }
+        }
+        if word == "false" {
+            return Token { kind: .KwFalse, lexeme: move word }
+        }
+        if word == "null" {
+            return Token { kind: .KwNull, lexeme: move word }
+        }
+        if word == "in" {
+            return Token { kind: .KwIn, lexeme: move word }
+        }
+        if is_forbidden_keyword(word) {
+            fail ParseError.UnsupportedRlsConstruct
+        }
+        return Token { kind: .Ident, lexeme: move word }
+    }
+
+    // Unsupported operators like '+', '*', '/', '?', ':', '=', etc.
+    fail ParseError.UnsupportedRlsConstruct
+}
+
+priv struct Parser {
+    lexer: Lexer,
+    current: Token,
+    nodes: Vec<ExprNode>,
+    step_count: u64 = 0,
+}
+
+priv fn Parser.new(src: str) -> Parser fails { ParseError } {
+    let lex = Lexer { src: src.clone(), pos: 0 }
+    let first = lex.next_token()?
+    Parser {
+        lexer: move lex,
+        current: move first,
+        nodes: Vec.new(),
+        step_count: 0,
+    }
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token fails { ParseError } {
+    let prev = p.current.clone()
+    p.current = p.lexer.next_token()?
+    prev
+}
+
+priv fn Parser.bump_step(mut p: Parser, depth: u64) fails { ParseError } {
+    if depth > max_ast_depth {
+        fail ParseError.RuleTooComplex
+    }
+    p.step_count = p.step_count + 1
+    if p.step_count > max_ast_nodes {
+        fail ParseError.RuleTooComplex
+    }
+}
+
+priv fn Parser.alloc_node(mut p: Parser, move node: ExprNode) -> u32 fails { ParseError } {
+    if p.nodes.len() >= max_ast_nodes {
+        fail ParseError.RuleTooComplex
+    }
+    let idx = p.nodes.len().to_u32()
+    p.nodes.push(move node)
+    idx
+}
+
+priv fn Parser.parse_or(mut p: Parser, depth: u64) -> u32 fails { ParseError } {
+    p.bump_step(depth)?
+    let lhs = p.parse_and(depth + 1)?
+    while p.current.kind == .OrOr {
+        let _ = p.advance()?
+        p.bump_step(depth)?
+        let rhs = p.parse_and(depth + 1)?
+        lhs = p.alloc_node(.Binary { op: .OrOp, lhs: lhs, rhs: rhs })?
+    }
+    lhs
+}
+
+priv fn Parser.parse_and(mut p: Parser, depth: u64) -> u32 fails { ParseError } {
+    p.bump_step(depth)?
+    let lhs = p.parse_comparison(depth + 1)?
+    while p.current.kind == .AndAnd {
+        let _ = p.advance()?
+        p.bump_step(depth)?
+        let rhs = p.parse_comparison(depth + 1)?
+        lhs = p.alloc_node(.Binary { op: .AndOp, lhs: lhs, rhs: rhs })?
+    }
+    lhs
+}
+
+priv fn Parser.parse_comparison(mut p: Parser, depth: u64) -> u32 fails { ParseError } {
+    p.bump_step(depth)?
+    let lhs = p.parse_unary(depth + 1)?
+    let op_opt: Option<BinaryOp> = match p.current.kind {
+        .EqEq => .Some(.Eq),
+        .NotEq => .Some(.Neq),
+        .Lt => .Some(.Lt),
+        .Lte => .Some(.Lte),
+        .Gt => .Some(.Gt),
+        .Gte => .Some(.Gte),
+        .KwIn => .Some(.InOp),
+        _ => .None,
+    }
+    if op_opt is .Some(op) {
+        let _ = p.advance()?
+        p.bump_step(depth)?
+        let rhs = p.parse_unary(depth + 1)?
+        return p.alloc_node(.Binary { op: op, lhs: lhs, rhs: rhs })?
+    }
+    lhs
+}
+
+priv fn Parser.parse_unary(mut p: Parser, depth: u64) -> u32 fails { ParseError } {
+    p.bump_step(depth)?
+    if p.current.kind == .Bang {
+        let _ = p.advance()?
+        let inner = p.parse_unary(depth + 1)?
+        return p.alloc_node(.Not(inner))?
+    }
+    p.parse_primary(depth + 1)?
+}
+
+priv fn Parser.parse_primary(mut p: Parser, depth: u64) -> u32 fails { ParseError } {
+    p.bump_step(depth)?
+    match p.current.kind {
+        .LParen => {
+            let _ = p.advance()?
+            let inner = p.parse_or(depth + 1)?
+            if p.current.kind != .RParen {
+                fail ParseError.UnexpectedToken
+            }
+            let _ = p.advance()?
+            inner
+        }
+        .LBracket => {
+            let _ = p.advance()?
+            let items: Vec<u32> = Vec.new()
+            if p.current.kind != .RBracket {
+                while true {
+                    let elem = p.parse_unary(depth + 1)?
+                    items.push(elem)
+                    if p.current.kind == .Comma {
+                        let _ = p.advance()?
+                        continue
+                    }
+                    break
+                }
+            }
+            if p.current.kind != .RBracket {
+                fail ParseError.UnexpectedToken
+            }
+            let _ = p.advance()?
+            p.alloc_node(.List(move items))?
+        }
+        .KwNull => {
+            let _ = p.advance()?
+            p.alloc_node(.Literal(.Null))?
+        }
+        .KwTrue => {
+            let _ = p.advance()?
+            p.alloc_node(.Literal(.Boolean(true)))?
+        }
+        .KwFalse => {
+            let _ = p.advance()?
+            p.alloc_node(.Literal(.Boolean(false)))?
+        }
+        .IntLit => {
+            let tok = p.advance()?
+            let v = try {
+                std.num.parse_i64(tok.lexeme)?
+            } catch {
+                _ => fail ParseError.InvalidNumber
+            }
+            p.alloc_node(.Literal(.Int64(v)))?
+        }
+        .FloatLit => {
+            let tok = p.advance()?
+            let v = try {
+                std.num.parse_f64(tok.lexeme)?
+            } catch {
+                _ => fail ParseError.InvalidNumber
+            }
+            p.alloc_node(.Literal(.Float64(v)))?
+        }
+        .StringLit => {
+            let tok = p.advance()?
+            let unescaped = unescape_string(tok.lexeme)?
+            p.alloc_node(.Literal(.String(move unescaped)))?
+        }
+        .PathVar => {
+            let tok = p.advance()?
+            if p.current.kind == .LParen || p.current.kind == .Dot || p.current.kind == .LBracket {
+                fail ParseError.UnsupportedRlsConstruct
+            }
+            p.alloc_node(.PathVar(tok.lexeme))?
+        }
+        .Ident => {
+            let tok = p.advance()?
+            if tok.lexeme == "isMember" {
+                return p.parse_is_member(depth + 1)?
+            }
+            // Any other function call (including user functions or macros) is strictly rejected.
+            if p.current.kind == .LParen {
+                fail ParseError.UnsupportedRlsConstruct
+            }
+            p.parse_member_access(tok.lexeme)?
+        }
+        _ => fail ParseError.UnexpectedToken,
+    }
+}
+
+priv fn Parser.parse_is_member(mut p: Parser, depth: u64) -> u32 fails { ParseError } {
+    if p.current.kind != .LParen {
+        fail ParseError.UnexpectedToken
+    }
+    let _ = p.advance()?
+
+    let org_node = p.parse_unary(depth + 1)?
+
+    // Validate org_node is a safe single-step value
+    match p.nodes[org_node.to_u64()] {
+        .PathVar(_) | .Literal(_) | .AuthClaim(_) | .RecordField(_) | .NewRecordField(_) => {}
+        _ => fail ParseError.UnsupportedRlsConstruct,
+    }
+
+    let roles: Vec<str> = Vec.new()
+    if p.current.kind == .Comma {
+        let _ = p.advance()?
+        if p.current.kind == .StringLit {
+            let rtok = p.advance()?
+            roles.push(unescape_string(rtok.lexeme)?)
+        } else if p.current.kind == .LBracket {
+            let _ = p.advance()?
+            if p.current.kind != .RBracket {
+                while true {
+                    if p.current.kind != .StringLit {
+                        fail ParseError.UnsupportedRlsConstruct
+                    }
+                    let rtok = p.advance()?
+                    roles.push(unescape_string(rtok.lexeme)?)
+                    if p.current.kind == .Comma {
+                        let _ = p.advance()?
+                        continue
+                    }
+                    break
+                }
+            }
+            if p.current.kind != .RBracket {
+                fail ParseError.UnexpectedToken
+            }
+            let _ = p.advance()?
+        } else {
+            fail ParseError.UnsupportedRlsConstruct
+        }
+    }
+
+    if p.current.kind != .RParen {
+        fail ParseError.UnexpectedToken
+    }
+    let _ = p.advance()?
+
+    p.alloc_node(.IsMember {
+        org_node: org_node,
+        roles: move roles,
+    })?
+}
+
+priv fn Parser.parse_member_access(mut p: Parser, root: str) -> u32 fails { ParseError } {
+    let segs: Vec<str> = Vec.new()
+    while p.current.kind == .Dot {
+        let _ = p.advance()?
+        if p.current.kind != .Ident {
+            fail ParseError.UnexpectedToken
+        }
+        let seg = p.advance()?
+        // Reject method calls like `.matches(...)`, `.exists(...)`, `.get(...)`
+        if p.current.kind == .LParen {
+            fail ParseError.UnsupportedRlsConstruct
+        }
+        // Reject CEL macro / indexing syntax
+        if is_forbidden_keyword(seg.lexeme) {
+            fail ParseError.UnsupportedRlsConstruct
+        }
+        segs.push(seg.lexeme)
+    }
+
+    // Reject dynamic bracket indexing like `record["foo"]` or `auth.claims[k]`
+    if p.current.kind == .LBracket {
+        fail ParseError.UnsupportedRlsConstruct
+    }
+
+    if root == "auth" {
+        if segs.len() == 0 {
+            return p.alloc_node(.AuthObj)?
+        }
+        if segs.len() == 1 && segs[0] == "uid" {
+            return p.alloc_node(.AuthUid)?
+        }
+        if segs.len() == 1 && segs[0] == "authenticated" {
+            return p.alloc_node(.AuthAuthenticated)?
+        }
+        if segs[0] == "claims" && segs.len() >= 2 {
+            // Drop leading "claims" segment so AuthClaim stores claim path segments directly
+            let claim_segs = segs.slice(1, segs.len())
+            return p.alloc_node(.AuthClaim(move claim_segs))?
+        }
+        fail ParseError.UnsupportedRlsConstruct
+    }
+
+    if root == "record" {
+        if segs.len() == 0 {
+            return p.alloc_node(.RecordSelf)?
+        }
+        return p.alloc_node(.RecordField(move segs))?
+    }
+
+    if root == "newRecord" {
+        if segs.len() == 0 {
+            return p.alloc_node(.NewRecordSelf)?
+        }
+        return p.alloc_node(.NewRecordField(move segs))?
+    }
+
+    // Any other root identifier (unbound vars, `request`, `resource`, `math`, etc.) is rejected.
+    fail ParseError.UnsupportedRlsConstruct
+}
+
+priv fn unescape_string(raw: str) -> str fails { ParseError } {
+    if std.bytes.find_byte_opt(raw, '\\') is .None {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = raw.byte(i)
+        if ch == '\\' {
+            i = i + 1
+            if i >= n {
+                fail ParseError.UnterminatedString
+            }
+            let esc: u8 = match raw.byte(i) {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                '\\' => '\\',
+                '"' => '"',
+                '\'' => '\'',
+                _ => fail ParseError.UnsupportedRlsConstruct,
+            }
+            out.push_byte(esc)
+        } else {
+            out.push_byte(ch)
+        }
+        i = i + 1
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => fail ParseError.UnsupportedRlsConstruct
+    }
+}
+
+/// Parses a strict CEL V1 subset rule expression into an arena-indexed `ParsedRule` AST.
+/// Rejects `get()`, loops, user functions, and multi-hop traversals at compile time with `UnsupportedRlsConstruct`.
+pub fn parse_rule(expr_src: str) -> ParsedRule fails { ParseError } {
+    let parser = Parser.new(expr_src)?
+    let root = parser.parse_or(0)?
+    if parser.current.kind != .Eof {
+        fail ParseError.UnexpectedToken
+    }
+    ParsedRule {
+        nodes: move parser.nodes,
+        root: root,
+    }
+}
+
+test "security_rls_parser_cel_v1_rejects_forbidden_and_parses_valid" {
+    let forbidden_rules: [str; 11] = [
+        r#"get(/orgs/$orgId/users/u1).role == 'admin'"#,
+        r#"exists(/orgs/$orgId/members/u1)"#,
+        r#"getAfter(/orgs/$orgId/posts/p1).published == true"#,
+        "record.authorRef.get().name == auth.uid",
+        "record.authorRef->name == auth.uid",
+        "customCheck(record.ownerId, auth.uid)",
+        "record.tags.exists(t, t == 'public')",
+        "record.tags.all(t, t != 'banned')",
+        "for (x in record.tags) { true }",
+        "record.fields[auth.uid] == true",
+        "record.likes + 1 > 10",
+    ]
+    for rule_src in forbidden_rules {
+        let res: Result<ParsedRule, ParseError> = try { parse_rule(rule_src)? }
+        assert res is .Err(.UnsupportedRlsConstruct)
+    }
+
+    let valid_rules: [str; 5] = [
+        "auth != null && record.ownerId == auth.uid",
+        r#"isMember($orgId, ['admin', 'editor']) && record.status in ['draft', 'review']"#,
+        r#"record.orgId == $orgId && (record.visibility == 'public' || auth.uid in record.members)"#,
+        "newRecord.ownerId == auth.uid && auth.claims.verified == true && newRecord.likes >= 0",
+        "!(record.locked == true) && record.deletedAt == null",
+    ]
+    for rule_src in valid_rules {
+        let parsed = parse_rule(rule_src)?
+        assert parsed.nodes.len() > 0
+    }
+
+    // Complexity depth limit test
+    let deep = "((((((((((((((((((((((((((((((((((true))))))))))))))))))))))))))))))))))"
+    let deep_res: Result<ParsedRule, ParseError> = try { parse_rule(deep)? }
+    assert deep_res is .Err(.RuleTooComplex)
+
+    // Unterminated string & invalid number
+    let unterm_res: Result<ParsedRule, ParseError> = try { parse_rule("record.a == 'hello")? }
+    assert unterm_res is .Err(.UnterminatedString)
+    let bad_num_res: Result<ParsedRule, ParseError> = try { parse_rule("record.n == 1.")? }
+    assert bad_num_res is .Err(.InvalidNumber)
+}

@@ -1,0 +1,3731 @@
+namespace zdb_core.storage.wal
+
+pub const wal_magic: [u8; 8] = ['Z', 'D', 'B', 'W', 'A', 'L', '0', '1']
+pub const wal_header_bytes: u64 = 16
+pub const frame_header_bytes: u64 = 16 // len_and_flags: u32 | crc32c: u32 | seq: u64
+pub const frame_flag_synced: u32 = 0x8000_0000u32
+pub const default_max_segment_bytes: u64 = 16 * 1024 * 1024
+pub const default_max_frame_bytes: u32 = 32 * 1024 * 1024u32
+
+pub const wal_durable_magic: [u8; 4] = ['Z', 'D', 'B', 'W']
+pub const wal_durable_version_v1: u32 = 1u32
+pub const wal_durable_version: u32 = 2u32
+pub const wal_durable_slot_bytes: u64 = 24 // [magic(4) | generation(4) | durable_seq(8) | crc32c(4) | version_flags(4)]
+pub const wal_durable_meta_bytes: u64 = wal_durable_slot_bytes * 2 // 48 bytes
+pub const wal_durable_meta_filename: str = "wal_durable.meta"
+pub const wal_recycle_filename: str = "wal_recycle.tmp"
+pub const wal_init_filename: str = "wal_init.tmp"
+priv const preallocate_min_segment_bytes: u64 = 64 * 1024
+priv const max_recycled_buf_cap: u64 = 1024 * 1024
+priv const zero_chunk_len: u64 = 65536
+
+@derive(Copy, Eq, Show)
+pub enum WalError {
+    Io(zdb_core.io.storage_io.StorageError),
+    CorruptWal,
+    FrameTooLarge,
+    InvalidBatchPayload,
+    DurableMetaFailed,
+    PipelineBatchOpen,
+}
+
+priv fn wrap_io(e: zdb_core.io.storage_io.StorageError) -> WalError {
+    .Io(e)
+}
+
+@derive(Copy, Eq, Show)
+pub struct WalConfig {
+    max_segment_bytes: u64 = default_max_segment_bytes,
+    max_frame_bytes: u32 = default_max_frame_bytes,
+    min_segment_id: u64 = 1,
+    sync_durable_meta_per_commit: bool = true,
+    preallocate_segments: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct BatchEntry {
+    key: Vec<u8>,
+    value: Vec<u8> = Vec.new(),
+    is_tombstone: bool = false,
+}
+
+pub fn BatchEntry.put(key: [u8], value: [u8]) -> BatchEntry {
+    let k: Vec<u8> = Vec.with_capacity(key.len())
+    k.push_bytes(key)
+    let v: Vec<u8> = Vec.with_capacity(value.len())
+    v.push_bytes(value)
+    BatchEntry { key: move k, value: move v, is_tombstone: false }
+}
+
+pub fn BatchEntry.delete(key: [u8]) -> BatchEntry {
+    let k: Vec<u8> = Vec.with_capacity(key.len())
+    k.push_bytes(key)
+    BatchEntry { key: move k, value: Vec.new(), is_tombstone: true }
+}
+
+@derive(Eq, Show)
+pub struct RangeDelete {
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+}
+
+pub fn RangeDelete.new(start_key: [u8], end_key: [u8]) -> RangeDelete {
+    let sk: Vec<u8> = Vec.with_capacity(start_key.len())
+    sk.push_bytes(start_key)
+    let ek: Vec<u8> = Vec.with_capacity(end_key.len())
+    ek.push_bytes(end_key)
+    RangeDelete { start_key: move sk, end_key: move ek }
+}
+
+/// Atomic multi-key write batch across families `0x01..0x05` + range tombstones.
+@derive(Eq, Show)
+pub struct WriteBatch {
+    entries: Vec<BatchEntry>,
+    range_deletes: Vec<RangeDelete>,
+}
+
+pub fn WriteBatch.new() -> WriteBatch {
+    WriteBatch {
+        entries: Vec.new(),
+        range_deletes: Vec.new(),
+    }
+}
+
+pub fn WriteBatch.clear(mut b: WriteBatch) {
+    b.entries.clear()
+    b.range_deletes.clear()
+}
+
+pub fn WriteBatch.put(mut b: WriteBatch, key: [u8], value: [u8]) {
+    b.entries.push(BatchEntry.put(key, value))
+}
+
+pub fn WriteBatch.delete(mut b: WriteBatch, key: [u8]) {
+    b.entries.push(BatchEntry.delete(key))
+}
+
+pub fn WriteBatch.delete_range(mut b: WriteBatch, start_key: [u8], end_key: [u8]) {
+    b.range_deletes.push(RangeDelete.new(start_key, end_key))
+}
+
+pub fn WriteBatch.serialize(b: WriteBatch, mut buf: Vec<u8>) {
+    buf.push_u32_le(b.entries.len().to_u32())
+    buf.push_u32_le(b.range_deletes.len().to_u32())
+    for e in b.entries {
+        buf.push(if e.is_tombstone { 1u8 } else { 0u8 })
+        buf.push_u32_le(e.key.len().to_u32())
+        let vlen: u32 = if e.is_tombstone { 0u32 } else { e.value.len().to_u32() }
+        buf.push_u32_le(vlen)
+        buf.push_bytes(e.key.view_of())
+        if !e.is_tombstone && e.value.len() > 0 {
+            buf.push_bytes(e.value.view_of())
+        }
+    }
+    for rd in b.range_deletes {
+        buf.push_u32_le(rd.start_key.len().to_u32())
+        buf.push_u32_le(rd.end_key.len().to_u32())
+        buf.push_bytes(rd.start_key.view_of())
+        buf.push_bytes(rd.end_key.view_of())
+    }
+}
+
+priv fn read_u32_le(src: [u8], pos: u64) -> u32 {
+    src[pos].to_u32() |
+        (src[pos + 1].to_u32() << 8) |
+        (src[pos + 2].to_u32() << 16) |
+        (src[pos + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(src: [u8], pos: u64) -> u64 {
+    src[pos].to_u64() |
+        (src[pos + 1].to_u64() << 8) |
+        (src[pos + 2].to_u64() << 16) |
+        (src[pos + 3].to_u64() << 24) |
+        (src[pos + 4].to_u64() << 32) |
+        (src[pos + 5].to_u64() << 40) |
+        (src[pos + 6].to_u64() << 48) |
+        (src[pos + 7].to_u64() << 56)
+}
+
+priv fn write_u32_le(mut dst: [u8], pos: u64, v: u32) {
+    dst[pos] = (v & 0xFFu32).to_u8()
+    dst[pos + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    dst[pos + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    dst[pos + 3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn write_u64_le(mut dst: [u8], pos: u64, v: u64) {
+    dst[pos] = (v & 0xFFu64).to_u8()
+    dst[pos + 1] = ((v >> 8) & 0xFFu64).to_u8()
+    dst[pos + 2] = ((v >> 16) & 0xFFu64).to_u8()
+    dst[pos + 3] = ((v >> 24) & 0xFFu64).to_u8()
+    dst[pos + 4] = ((v >> 32) & 0xFFu64).to_u8()
+    dst[pos + 5] = ((v >> 40) & 0xFFu64).to_u8()
+    dst[pos + 6] = ((v >> 48) & 0xFFu64).to_u8()
+    dst[pos + 7] = ((v >> 56) & 0xFFu64).to_u8()
+}
+
+priv fn copy_slice(mut dst: [u8], dst_off: u64, src: [u8]) {
+    let i: u64 = 0
+    while i < src.len() {
+        dst[dst_off + i] = src[i]
+        i = i + 1
+    }
+}
+
+priv fn pad_u64_8(v: u64) -> str {
+    let tmp = std.bytes.Bytes.new()
+    tmp.push_u64(v)
+    let out = std.bytes.Bytes.new()
+    let len = tmp.len()
+    while len + out.len() < 8 {
+        out.push_byte('0')
+    }
+    out.push_bytes(tmp.view_of())
+    out.to_str() ?? ""
+}
+
+priv fn has_nonzero(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_first_nonzero(bytes: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != 0u8 {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn encoded_batch_size(entries: [BatchEntry], range_deletes: [RangeDelete]) -> u64 {
+    let total: u64 = 8
+    for e in entries {
+        let vlen: u64 = if e.is_tombstone { 0 } else { e.value.len() }
+        total = total + 9 + e.key.len() + vlen
+    }
+    for rd in range_deletes {
+        total = total + 8 + rd.start_key.len() + rd.end_key.len()
+    }
+    total
+}
+
+pub fn encoded_write_batch_size(batch: WriteBatch) -> u64 {
+    encoded_batch_size(batch.entries.view_of(), batch.range_deletes.view_of())
+}
+
+pub fn encode_batch_payload_into(
+    mut dest: [u8],
+    entries: [BatchEntry],
+    range_deletes: [RangeDelete],
+) -> u64 {
+    let pos: u64 = 0
+    write_u32_le(mut dest, pos, entries.len().to_u32())
+    write_u32_le(mut dest, pos + 4, range_deletes.len().to_u32())
+    pos = pos + 8
+
+    for e in entries {
+        dest[pos] = if e.is_tombstone { 1u8 } else { 0u8 }
+        write_u32_le(mut dest, pos + 1, e.key.len().to_u32())
+        let vlen: u64 = if e.is_tombstone { 0 } else { e.value.len() }
+        write_u32_le(mut dest, pos + 5, vlen.to_u32())
+        pos = pos + 9
+        if e.key.len() > 0 {
+            copy_slice(mut dest, pos, e.key.view_of())
+            pos = pos + e.key.len()
+        }
+        if vlen > 0 {
+            copy_slice(mut dest, pos, e.value.view_of())
+            pos = pos + vlen
+        }
+    }
+
+    for rd in range_deletes {
+        write_u32_le(mut dest, pos, rd.start_key.len().to_u32())
+        write_u32_le(mut dest, pos + 4, rd.end_key.len().to_u32())
+        pos = pos + 8
+        if rd.start_key.len() > 0 {
+            copy_slice(mut dest, pos, rd.start_key.view_of())
+            pos = pos + rd.start_key.len()
+        }
+        if rd.end_key.len() > 0 {
+            copy_slice(mut dest, pos, rd.end_key.view_of())
+            pos = pos + rd.end_key.len()
+        }
+    }
+    pos
+}
+
+pub fn encode_write_batch_into(mut dest: [u8], batch: WriteBatch) -> u64 {
+    encode_batch_payload_into(mut dest, batch.entries.view_of(), batch.range_deletes.view_of())
+}
+
+pub fn encode_batch_payload(entries: [BatchEntry], range_deletes: [RangeDelete]) -> Vec<u8> {
+    let total = encoded_batch_size(entries, range_deletes)
+    let buf: Vec<u8> = Vec.filled(total, 0u8)
+    let written = encode_batch_payload_into(mut buf.view_of_mut(), entries, range_deletes)
+    assert written == total
+    buf
+}
+
+@derive(Eq, Show)
+pub struct DecodedBatch {
+    entries: Vec<BatchEntry>,
+    range_deletes: Vec<RangeDelete>,
+}
+
+pub fn decode_batch_payload(payload: [u8]) -> DecodedBatch fails { WalError } {
+    if payload.len() < 8 {
+        fail WalError.InvalidBatchPayload
+    }
+    let entry_count = read_u32_le(payload, 0).to_u64()
+    let rd_count = read_u32_le(payload, 4).to_u64()
+    let pos: u64 = 8
+
+    if entry_count * 9 + rd_count * 8 > payload.len() - pos {
+        fail WalError.InvalidBatchPayload
+    }
+
+    let entries: Vec<BatchEntry> = Vec.with_capacity(entry_count)
+    let rds: Vec<RangeDelete> = Vec.with_capacity(rd_count)
+
+    let i: u64 = 0
+    while i < entry_count {
+        if pos + 9 > payload.len() {
+            fail WalError.InvalidBatchPayload
+        }
+        let tomb = payload[pos]
+        if tomb > 1u8 {
+            fail WalError.InvalidBatchPayload
+        }
+        let klen = read_u32_le(payload, pos + 1).to_u64()
+        let vlen = read_u32_le(payload, pos + 5).to_u64()
+        pos = pos + 9
+        if klen + vlen > payload.len() - pos {
+            fail WalError.InvalidBatchPayload
+        }
+        let k: Vec<u8> = Vec.with_capacity(klen)
+        k.push_bytes(payload[pos..(pos + klen)])
+        pos = pos + klen
+        let v: Vec<u8> = Vec.with_capacity(vlen)
+        if vlen > 0 {
+            v.push_bytes(payload[pos..(pos + vlen)])
+        }
+        pos = pos + vlen
+        entries.push(BatchEntry {
+            key: move k,
+            value: move v,
+            is_tombstone: tomb == 1u8,
+        })
+        i = i + 1
+    }
+
+    let j: u64 = 0
+    while j < rd_count {
+        if pos + 8 > payload.len() {
+            fail WalError.InvalidBatchPayload
+        }
+        let sk_len = read_u32_le(payload, pos).to_u64()
+        let ek_len = read_u32_le(payload, pos + 4).to_u64()
+        pos = pos + 8
+        if sk_len + ek_len > payload.len() - pos {
+            fail WalError.InvalidBatchPayload
+        }
+        let sk: Vec<u8> = Vec.with_capacity(sk_len)
+        sk.push_bytes(payload[pos..(pos + sk_len)])
+        pos = pos + sk_len
+        let ek: Vec<u8> = Vec.with_capacity(ek_len)
+        ek.push_bytes(payload[pos..(pos + ek_len)])
+        pos = pos + ek_len
+        rds.push(RangeDelete {
+            start_key: move sk,
+            end_key: move ek,
+        })
+        j = j + 1
+    }
+
+    if pos != payload.len() {
+        fail WalError.InvalidBatchPayload
+    }
+    DecodedBatch {
+        entries: move entries,
+        range_deletes: move rds,
+    }
+}
+
+@derive(Eq, Show)
+pub struct CommitFrame {
+    seq: u64,
+    payload: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub struct QueuedCommit {
+    seq: u64,
+    payload: Vec<u8>,
+    sync: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GroupFlushResult {
+    frames_flushed: u64,
+    synced: bool,
+}
+
+/// Group commit queue coalescing concurrent write batches onto a single WAL pwrite + fsync.
+pub struct GroupCommitQueue {
+    pending: Vec<QueuedCommit>,
+}
+
+pub fn GroupCommitQueue.new() -> GroupCommitQueue {
+    GroupCommitQueue {
+        pending: Vec.new(),
+    }
+}
+
+pub fn GroupCommitQueue.clear(mut q: GroupCommitQueue) {
+    q.pending.clear()
+}
+
+pub fn GroupCommitQueue.enqueue(mut q: GroupCommitQueue, seq: u64, payload: [u8], sync: bool) {
+    let dup: Vec<u8> = Vec.with_capacity(payload.len())
+    dup.push_bytes(payload)
+    q.pending.push(QueuedCommit {
+        seq: seq,
+        payload: move dup,
+        sync: sync,
+    })
+}
+
+pub fn GroupCommitQueue.pending_count(q: GroupCommitQueue) -> u64 {
+    q.pending.len()
+}
+
+pub fn GroupCommitQueue.flush_detailed(
+    mut q: GroupCommitQueue,
+    wal: Wal,
+) -> GroupFlushResult needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    if q.pending.len() == 0 {
+        return GroupFlushResult { frames_flushed: 0, synced: false }
+    }
+    let count = q.pending.len()
+    let frames: Vec<CommitFrame> = Vec.with_capacity(count)
+    let needs_sync = false
+    for item in q.pending {
+        if item.sync {
+            needs_sync = true
+        }
+        frames.push(CommitFrame {
+            seq: item.seq,
+            payload: item.payload.clone(),
+        })
+    }
+    wal.append_frames(frames.view_of(), needs_sync)?
+    q.clear()
+    GroupFlushResult {
+        frames_flushed: count,
+        synced: needs_sync,
+    }
+}
+
+pub fn GroupCommitQueue.flush(
+    mut q: GroupCommitQueue,
+    wal: Wal,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    let res = q.flush_detailed(wal)?
+    res.frames_flushed
+}
+
+@derive(Eq, Show)
+pub struct SegmentInfo {
+    id: u64,
+    filename: str,
+}
+
+/// Atomic durability boundary exposed to `WalArchiver` so it NEVER reads or uploads
+/// un-synced frames sitting in the OS page cache past the last completed `fdatasync`.
+@derive(Copy, Eq, Show)
+pub struct DurableArchiveFence {
+    segment_id: u64 = 0,
+    byte_offset: u64 = 0,
+    seq: u64 = 0,
+}
+
+/// Detached coalesced WAL flush ticket for Pipelined 2-Phase Group Commit.
+@derive(Eq, Show)
+pub struct WalFlushTicket {
+    ticket_id: u64 = 0,
+    max_seq: u64 = 0,
+    committed_count: u64 = 0,
+    buf: Vec<u8> = Vec.new(),
+}
+
+pub fn WalFlushTicket.empty() -> WalFlushTicket {
+    WalFlushTicket {
+        ticket_id: 0,
+        max_seq: 0,
+        committed_count: 0,
+        buf: Vec.new(),
+    }
+}
+
+priv struct WalIoQueueState {
+    next_flush_ticket_id: u64 = 1,
+    last_flushed_ticket_id: u64 = 0,
+    flush_poisoned: bool = false,
+    flush_poison_err: Option<WalError> = .None,
+    durable_fence: DurableArchiveFence = DurableArchiveFence {},
+    recycled_bufs: Vec<Vec<u8>>,
+    waiters: Vec<std.sync.Sink<()>>,
+}
+
+priv fn close_io_queue_state(move st: WalIoQueueState) {
+    let WalIoQueueState { waiters, .. } = move st
+    std.Vec.drain_with(move waiters) { move s =>
+        s.close()
+        std.sync.Sink.release(move s)
+    }
+}
+
+priv fn wake_waiters_locked(mut waiters: Vec<std.sync.Sink<()>>) {
+    while !std.Vec.is_empty_linear(waiters) {
+        if (try { std.Vec.pop_linear(mut waiters)? }) is .Ok(s) {
+            s.close()
+            std.sync.Sink.release(move s)
+        }
+    }
+}
+
+priv struct WalCoalesceState {
+    coalesce_active: bool = false,
+    coalesce_buf: Vec<u8>,
+    coalesce_max_seq: u64 = 0,
+    coalesce_last_durable_offset: Option<u64> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WalWriteOptions {
+    durable_flag: bool = true,
+    fsync_now: bool = true,
+}
+
+@derive(Copy)
+priv struct WalIoState {
+    active_handle: Option<u64> = .None,
+    durable_meta_handle: Option<u64> = .None,
+    active_offset: u64 = 0,
+    highest_written_seq: u64 = 0,
+    has_durable_meta: bool = false,
+    durable_meta_slot: u8 = 1u8,
+    durable_meta_gen: u32 = 0u32,
+}
+
+@derive(Copy)
+priv struct DecodedDurableSlot {
+    generation: u32,
+    seq: u64,
+}
+
+/// Segmented append-only Write-Ahead Log over `StorageIo`.
+/// Frame layout: `len_and_flags: u32 LE | crc32c: u32 LE | seq: u64 LE | payload: [len]u8`.
+pub linear struct Wal {
+    dir: str,
+    config: WalConfig,
+    priv io_queue: std.sync.Shared<std.sync.Mutex<WalIoQueueState>>,
+    priv coalesce_state: std.sync.Shared<std.sync.Mutex<WalCoalesceState>>,
+    priv wal_io: std.sync.Shared<std.sync.Mutex<WalIoState>>,
+    priv active_segment_id: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv bytes_written: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv persisted_durable_seq: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv pipeline_batch_open: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+pub fn Wal.share(w: Wal) -> Wal {
+    Wal {
+        dir: w.dir.clone(),
+        config: w.config,
+        io_queue: w.io_queue.share(),
+        coalesce_state: w.coalesce_state.share(),
+        wal_io: w.wal_io.share(),
+        active_segment_id: w.active_segment_id.share(),
+        bytes_written: w.bytes_written.share(),
+        persisted_durable_seq: w.persisted_durable_seq.share(),
+        pipeline_batch_open: w.pipeline_batch_open.share(),
+    }
+}
+
+pub fn Wal.close(move w: Wal) needs { zdb_core.io.storage_io.StorageIo } {
+    let Wal {
+        io_queue,
+        coalesce_state,
+        wal_io,
+        active_segment_id,
+        bytes_written,
+        persisted_durable_seq,
+        pipeline_batch_open,
+        ..
+    } = move w
+
+    let h_active: Option<u64> = .None
+    let h_meta: Option<u64> = .None
+    std.sync.Shared.release_mutex_with(move wal_io) { move st =>
+        h_active = st.active_handle
+        h_meta = st.durable_meta_handle
+    }
+    if h_active is .Some(h) {
+        zdb_core.io.storage_io.StorageIo.close(h)
+    }
+    if h_meta is .Some(mh) {
+        zdb_core.io.storage_io.StorageIo.close(mh)
+    }
+
+    std.sync.Shared.release_mutex(move coalesce_state)
+    std.sync.Shared.release_mutex_with(move io_queue) { move st =>
+        close_io_queue_state(move st)
+    }
+    std.sync.Shared.release_atomic(move active_segment_id)
+    std.sync.Shared.release_atomic(move bytes_written)
+    std.sync.Shared.release_atomic(move persisted_durable_seq)
+    std.sync.Shared.release_atomic(move pipeline_batch_open)
+}
+
+priv fn atomic_load_u64(a: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(a) { at => at.load(std.sync.Ordering.Acquire) }
+}
+
+priv fn atomic_store_u64(a: std.sync.Shared<std.sync.Atomic<u64>>, v: u64) {
+    std.sync.Shared.with(a) { at => at.store(v, std.sync.Ordering.Release) }
+}
+
+priv fn atomic_add_u64(a: std.sync.Shared<std.sync.Atomic<u64>>, delta: u64) {
+    let _ = std.sync.Shared.with(a) { at => at.fetch_add(delta, std.sync.Ordering.Relaxed) }
+}
+
+pub fn Wal.active_segment_id(w: Wal) -> u64 {
+    atomic_load_u64(w.active_segment_id)
+}
+
+pub fn Wal.bytes_written(w: Wal) -> u64 {
+    std.sync.Shared.with(w.bytes_written) { at => at.load(std.sync.Ordering.Relaxed) }
+}
+
+pub fn Wal.persisted_durable_seq(w: Wal) -> u64 {
+    atomic_load_u64(w.persisted_durable_seq)
+}
+
+pub fn Wal.set_pipeline_batch_open(w: Wal, open_flag: bool) {
+    std.sync.Shared.with(w.pipeline_batch_open) { at => at.store(open_flag, std.sync.Ordering.Release) }
+}
+
+pub fn Wal.is_pipeline_batch_open(w: Wal) -> bool {
+    std.sync.Shared.with(w.pipeline_batch_open) { at => at.load(std.sync.Ordering.Acquire) }
+}
+
+pub fn Wal.active_offset(w: Wal) -> u64 {
+    std.sync.Shared.with_mutex(w.wal_io) { mut st => st.active_offset }
+}
+
+pub fn Wal.highest_written_seq(w: Wal) -> u64 {
+    std.sync.Shared.with_mutex(w.wal_io) { mut st => st.highest_written_seq }
+}
+
+pub fn Wal.has_durable_meta(w: Wal) -> bool {
+    std.sync.Shared.with_mutex(w.wal_io) { mut st => st.has_durable_meta }
+}
+
+pub fn Wal.durable_meta_slot(w: Wal) -> u8 {
+    std.sync.Shared.with_mutex(w.wal_io) { mut st => st.durable_meta_slot }
+}
+
+pub fn Wal.durable_meta_gen(w: Wal) -> u32 {
+    std.sync.Shared.with_mutex(w.wal_io) { mut st => st.durable_meta_gen }
+}
+
+pub fn Wal.active_handle(w: Wal) -> Option<u64> {
+    std.sync.Shared.with_mutex(w.wal_io) { mut st => st.active_handle }
+}
+
+pub fn Wal.durable_meta_handle(w: Wal) -> Option<u64> {
+    std.sync.Shared.with_mutex(w.wal_io) { mut st => st.durable_meta_handle }
+}
+
+pub fn Wal.clear_active_handle(w: Wal) -> Option<u64> {
+    std.sync.Shared.with_mutex(w.wal_io) { mut st =>
+        let old = st.active_handle
+        st.active_handle = .None
+        old
+    }
+}
+
+pub fn Wal.clear_durable_meta_handle(w: Wal) -> Option<u64> {
+    std.sync.Shared.with_mutex(w.wal_io) { mut st =>
+        let old = st.durable_meta_handle
+        st.durable_meta_handle = .None
+        old
+    }
+}
+
+pub fn Wal.is_flush_poisoned(w: Wal) -> bool {
+    std.sync.Shared.with_mutex(w.io_queue) { mut q => q.flush_poisoned }
+}
+
+pub fn Wal.recycled_buf_count(w: Wal) -> u64 {
+    std.sync.Shared.with_mutex(w.io_queue) { mut q => q.recycled_bufs.len() }
+}
+
+pub fn Wal.coalesce_buf_bytes(w: Wal) -> u64 {
+    std.sync.Shared.with_mutex(w.coalesce_state) { mut c => c.coalesce_buf.len() }
+}
+
+pub fn Wal.coalesce_buf_copy(w: Wal) -> Vec<u8> {
+    std.sync.Shared.with_mutex(w.coalesce_state) { mut c => c.coalesce_buf.clone() }
+}
+
+pub fn Wal.durable_meta_path(w: Wal) -> str {
+    "${w.dir}/$wal_durable_meta_filename"
+}
+
+priv fn durable_meta_temp_path(dir: str) -> str {
+    "$dir/$wal_durable_meta_filename.tmp"
+}
+
+pub fn Wal.segment_path(w: Wal, seg_id: u64) -> str {
+    let p = pad_u64_8(seg_id)
+    "${w.dir}/wal_$p.log"
+}
+
+priv fn recycle_path(dir: str) -> str {
+    "$dir/$wal_recycle_filename"
+}
+
+priv fn init_temp_path(dir: str) -> str {
+    "$dir/$wal_init_filename"
+}
+
+priv fn should_preallocate(cfg: WalConfig) -> bool {
+    cfg.preallocate_segments && cfg.max_segment_bytes >= preallocate_min_segment_bytes
+}
+
+priv fn parse_segment_id(name: str) -> Option<u64> {
+    if !name.starts_with("wal_") || !name.ends_with(".log") {
+        return .None
+    }
+    if name.len() <= 8 {
+        return .None
+    }
+    let inner = name[4..(name.len() - 4)]
+    let v: Option<u64> = try { std.num.parse_u64(inner)? }
+    v
+}
+
+pub fn Wal.list_segments(
+    w: Wal,
+) -> Vec<SegmentInfo> needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    let names = try {
+        zdb_core.io.storage_io.StorageIo.list_dir(w.dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    let out: Vec<SegmentInfo> = Vec.new()
+    for name in names {
+        if parse_segment_id(name) is .Some(id) {
+            out.push(SegmentInfo { id: id, filename: name.clone() })
+        }
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+pub fn Wal.durable_archive_fence(w: Wal) -> DurableArchiveFence {
+    std.sync.Shared.with_mutex(w.io_queue) { mut q => q.durable_fence }
+}
+
+priv fn update_durable_fence(w: Wal, seg_id: u64, byte_offset: u64, seq: u64) {
+    std.sync.Shared.with_mutex(w.io_queue) { mut q =>
+        q.durable_fence = DurableArchiveFence {
+            segment_id: seg_id,
+            byte_offset: byte_offset,
+            seq: std.num.max(q.durable_fence.seq, seq),
+        }
+    }
+}
+
+priv fn poison_write_path(w: Wal, err: WalError) {
+    std.sync.Shared.with_mutex(w.io_queue) { mut q =>
+        q.flush_poisoned = true
+        if q.flush_poison_err is .None {
+            q.flush_poison_err = .Some(err)
+        }
+    }
+}
+
+priv fn encode_durable_slot_v2(generation: u32, seq: u64) -> [u8; 24] {
+    let slot: [u8; 24] = [0u8; 24]
+    slot[0] = wal_durable_magic[0]
+    slot[1] = wal_durable_magic[1]
+    slot[2] = wal_durable_magic[2]
+    slot[3] = wal_durable_magic[3]
+    write_u32_le(mut slot, 4, generation)
+    write_u64_le(mut slot, 8, seq)
+    write_u32_le(mut slot, 20, wal_durable_version)
+    let crc = std.hash.crc32c_from(std.hash.crc32c(slot[0..16]), slot[20..24])
+    write_u32_le(mut slot, 16, crc)
+    slot
+}
+
+priv fn decode_durable_slot_v2(slot: [u8]) -> Option<DecodedDurableSlot> {
+    if slot.len() != 24 {
+        return .None
+    }
+    if !std.bytes.eq(slot[0..4], wal_durable_magic) {
+        return .None
+    }
+    let version_flags = read_u32_le(slot, 20)
+    if version_flags != wal_durable_version {
+        return .None
+    }
+    let expected_crc = read_u32_le(slot, 16)
+    let actual_crc = std.hash.crc32c_from(std.hash.crc32c(slot[0..16]), slot[20..24])
+    if actual_crc != expected_crc {
+        return .None
+    }
+    .Some(DecodedDurableSlot {
+        generation: read_u32_le(slot, 4),
+        seq: read_u64_le(slot, 8),
+    })
+}
+
+priv fn decode_durable_slot_v1(slot: [u8]) -> Option<DecodedDurableSlot> {
+    if slot.len() != 24 {
+        return .None
+    }
+    if !std.bytes.eq(slot[0..4], wal_durable_magic) {
+        return .None
+    }
+    let version = read_u32_le(slot, 4)
+    let reserved = read_u32_le(slot, 20)
+    if version != wal_durable_version_v1 || reserved != 0u32 {
+        return .None
+    }
+    let expected_crc = read_u32_le(slot, 16)
+    let actual_crc = std.hash.crc32c_from(std.hash.crc32c(slot[0..16]), slot[20..24])
+    if actual_crc != expected_crc {
+        return .None
+    }
+    .Some(DecodedDurableSlot {
+        generation: 0u32,
+        seq: read_u64_le(slot, 8),
+    })
+}
+
+@overflow(wrap)
+priv fn is_newer_slot(candidate: DecodedDurableSlot, current: DecodedDurableSlot) -> bool {
+    if candidate.generation == current.generation {
+        return candidate.seq > current.seq
+    }
+    (candidate.generation - current.generation) < 0x8000_0000u32
+}
+
+priv fn load_durable_watermark(w: Wal) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    let path = w.durable_meta_path()
+    let open_res: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+        zdb_core.io.storage_io.StorageIo.open(path, zdb_core.io.storage_io.OpenFlags {
+            read: true,
+            write: true,
+        })?
+    }
+    let h: u64 = match open_res {
+        .Ok(fd) => fd,
+        .Err(zdb_core.io.storage_io.StorageError.FileNotFound) => {
+            atomic_store_u64(w.persisted_durable_seq, 0u64)
+            std.sync.Shared.with_mutex(w.wal_io) { mut st =>
+                st.has_durable_meta = false
+                st.durable_meta_slot = 1u8
+                st.durable_meta_gen = 0u32
+            }
+            return
+        }
+        .Err(e) => fail wrap_io(e),
+    }
+
+    let sz = try {
+        zdb_core.io.storage_io.StorageIo.file_size(h)?
+    } catch {
+        e => {
+            zdb_core.io.storage_io.StorageIo.close(h)
+            fail wrap_io(e)
+        }
+    }
+    if sz < wal_durable_slot_bytes || sz > wal_durable_meta_bytes {
+        zdb_core.io.storage_io.StorageIo.close(h)
+        fail WalError.CorruptWal
+    }
+
+    let buf: [u8; 48] = [0u8; 48]
+    let nr = try {
+        zdb_core.io.storage_io.pread_all(h, mut buf[0..sz], 0)?
+    } catch {
+        e => {
+            zdb_core.io.storage_io.StorageIo.close(h)
+            fail wrap_io(e)
+        }
+    }
+    if nr != sz {
+        zdb_core.io.storage_io.StorageIo.close(h)
+        fail WalError.CorruptWal
+    }
+
+    let slot0: Option<DecodedDurableSlot> = match decode_durable_slot_v2(buf[0..wal_durable_slot_bytes]) {
+        .Some(s) => .Some(s),
+        .None => decode_durable_slot_v1(buf[0..wal_durable_slot_bytes]),
+    }
+    let slot1: Option<DecodedDurableSlot> = if sz == wal_durable_meta_bytes {
+        decode_durable_slot_v2(buf[wal_durable_slot_bytes..wal_durable_meta_bytes])
+    } else {
+        .None
+    }
+
+    let chosen_slot: u8 = 0u8
+    let chosen = DecodedDurableSlot { generation: 0u32, seq: 0u64 }
+    match (slot0, slot1) {
+        (.Some(s0), .Some(s1)) => {
+            if is_newer_slot(s1, s0) {
+                chosen_slot = 1u8
+                chosen = s1
+            } else {
+                chosen_slot = 0u8
+                chosen = s0
+            }
+        }
+        (.Some(s0), .None) => {
+            chosen_slot = 0u8
+            chosen = s0
+        }
+        (.None, .Some(s1)) => {
+            chosen_slot = 1u8
+            chosen = s1
+        }
+        (.None, .None) => {
+            zdb_core.io.storage_io.StorageIo.close(h)
+            fail WalError.CorruptWal
+        }
+    }
+
+    std.sync.Shared.with_mutex(w.wal_io) { mut st =>
+        st.durable_meta_handle = .Some(h)
+        st.durable_meta_slot = chosen_slot
+        st.durable_meta_gen = chosen.generation
+        if chosen.seq > st.highest_written_seq {
+            st.highest_written_seq = chosen.seq
+        }
+        st.has_durable_meta = true
+    }
+    atomic_store_u64(w.persisted_durable_seq, chosen.seq)
+}
+
+@overflow(wrap)
+priv fn persist_durable_watermark_locked(
+    w: Wal,
+    mut st: WalIoState,
+    seq: u64,
+) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    let cur = atomic_load_u64(w.persisted_durable_seq)
+    if st.has_durable_meta && seq <= cur {
+        return
+    }
+    if st.durable_meta_handle is .Some(mh) {
+        let next_slot: u8 = st.durable_meta_slot ^ 1u8
+        let next_gen: u32 = st.durable_meta_gen + 1u32
+        let slot_buf = encode_durable_slot_v2(next_gen, seq)
+        let slot_offset = next_slot.to_u64() * wal_durable_slot_bytes
+        try {
+            zdb_core.io.storage_io.pwrite_all(mh, slot_buf, slot_offset)?
+            zdb_core.io.storage_io.StorageIo.fsync(mh)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        st.durable_meta_slot = next_slot
+        st.durable_meta_gen = next_gen
+        atomic_store_u64(w.persisted_durable_seq, seq)
+        st.has_durable_meta = true
+        return
+    }
+
+    let buf: [u8; 48] = [0u8; 48]
+    let init_gen: u32 = 1u32
+    let slot0_buf = encode_durable_slot_v2(init_gen, seq)
+    copy_slice(mut buf, 0, slot0_buf)
+
+    let tmp_path = durable_meta_temp_path(w.dir)
+    let final_path = w.durable_meta_path()
+
+    let h = try {
+        zdb_core.io.storage_io.StorageIo.open(tmp_path, zdb_core.io.storage_io.OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+        })?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    let handle_open = true
+    errdefer {
+        if handle_open {
+            zdb_core.io.storage_io.StorageIo.close(h)
+        }
+        let _ = try { zdb_core.io.storage_io.StorageIo.remove(tmp_path)? }
+    }
+
+    try {
+        zdb_core.io.storage_io.pwrite_all(h, buf, 0)?
+        zdb_core.io.storage_io.StorageIo.fsync(h)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    zdb_core.io.storage_io.StorageIo.close(h)
+    handle_open = false
+
+    try {
+        zdb_core.io.storage_io.StorageIo.rename(tmp_path, final_path)?
+        zdb_core.io.storage_io.StorageIo.sync_dir(w.dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+
+    let reopened: Option<u64> = try {
+        zdb_core.io.storage_io.StorageIo.open(final_path, zdb_core.io.storage_io.OpenFlags {
+            read: true,
+            write: true,
+        })?
+    }
+    st.durable_meta_handle = reopened
+    st.durable_meta_slot = 0u8
+    st.durable_meta_gen = init_gen
+    atomic_store_u64(w.persisted_durable_seq, seq)
+    st.has_durable_meta = true
+}
+
+priv fn zero_fill_range(
+    h: u64,
+    start_offset: u64,
+    end_offset: u64,
+) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    if start_offset >= end_offset {
+        return
+    }
+    let zbuf: Vec<u8> = Vec.filled(std.num.min(end_offset - start_offset, zero_chunk_len), 0u8)
+    let off = start_offset
+    while off < end_offset {
+        let chunk_len = std.num.min(end_offset - off, zbuf.len())
+        try {
+            zdb_core.io.storage_io.pwrite_all(h, zbuf.view_of()[0..chunk_len], off)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        off = off + chunk_len
+    }
+}
+
+priv fn zero_dirty_tail_range(
+    h: u64,
+    start_offset: u64,
+    end_offset: u64,
+) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    if start_offset >= end_offset {
+        return false
+    }
+    let cap = std.num.min(end_offset - start_offset, zero_chunk_len)
+    let probe_buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let zbuf: Vec<u8> = Vec.filled(cap, 0u8)
+
+    let scrubbed = false
+    let off = start_offset
+    while off < end_offset {
+        let chunk_len = std.num.min(end_offset - off, cap)
+        let nr = try {
+            let pmut = probe_buf.slice_mut(0, chunk_len)
+            zdb_core.io.storage_io.pread_all(h, mut pmut, off)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        if nr == 0 {
+            break
+        }
+        if has_nonzero(probe_buf.view_of()[0..nr]) {
+            try {
+                zdb_core.io.storage_io.pwrite_all(h, zbuf.view_of()[0..nr], off)?
+            } catch {
+                e => fail wrap_io(e)
+            }
+            scrubbed = true
+        }
+        off = off + nr
+    }
+    scrubbed
+}
+
+priv fn rollback_uncommitted_write(
+    cfg: WalConfig,
+    h: u64,
+    prev_offset: u64,
+    write_len: u64,
+) -> bool needs { zdb_core.io.storage_io.StorageIo } {
+    if should_preallocate(cfg) {
+        let sz_res: Result<u64, zdb_core.io.storage_io.StorageError> = try { zdb_core.io.storage_io.StorageIo.file_size(h)? }
+        let cur_size: u64 = match sz_res {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        if cur_size >= cfg.max_segment_bytes && cur_size > prev_offset {
+            let clear_len = std.num.min(
+                std.num.max(write_len, frame_header_bytes),
+                cur_size - prev_offset,
+            )
+            let z_res: Result<(), WalError> = try {
+                zero_fill_range(h, prev_offset, prev_offset + clear_len)?
+            }
+            if z_res is .Ok(_) {
+                return true
+            }
+            let t_res: Result<(), zdb_core.io.storage_io.StorageError> = try {
+                zdb_core.io.storage_io.StorageIo.truncate(h, prev_offset)?
+            }
+            return t_res is .Ok(_)
+        }
+    }
+    let t_res: Result<(), zdb_core.io.storage_io.StorageError> = try {
+        zdb_core.io.storage_io.StorageIo.truncate(h, prev_offset)?
+    }
+    t_res is .Ok(_)
+}
+
+priv fn find_active_segment_end(
+    cfg: WalConfig,
+    h: u64,
+    file_size: u64,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    if file_size < wal_header_bytes {
+        return file_size
+    }
+    let hdr: [u8; 16] = [0u8; 16]
+    let hn = try {
+        zdb_core.io.storage_io.pread_all(h, mut hdr, 0)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    if hn != wal_header_bytes || !std.bytes.eq(hdr[0..8], wal_magic) {
+        return file_size
+    }
+    let offset: u64 = wal_header_bytes
+    while offset + frame_header_bytes <= file_size {
+        let fhdr: [u8; 16] = [0u8; 16]
+        let nr = try {
+            zdb_core.io.storage_io.pread_all(h, mut fhdr, offset)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        if nr != frame_header_bytes {
+            break
+        }
+        let raw_len = read_u32_le(fhdr, 0)
+        let expected_crc = read_u32_le(fhdr, 4)
+        let seq = read_u64_le(fhdr, 8)
+        if raw_len == 0u32 && expected_crc == 0u32 && seq == 0u64 {
+            return offset
+        }
+        let payload_len = (raw_len & (0xFFFFFFFFu32 ^ frame_flag_synced)).to_u64()
+        if payload_len > cfg.max_frame_bytes.to_u64() || offset + frame_header_bytes + payload_len > file_size {
+            return offset
+        }
+        offset = offset + frame_header_bytes + payload_len
+    }
+    offset
+}
+
+priv fn create_segment_locked(
+    w: Wal,
+    mut st: WalIoState,
+    seg_id: u64,
+) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    let final_path = w.segment_path(seg_id)
+    let init_path = init_temp_path(w.dir)
+    let rm_init: Result<(), zdb_core.io.storage_io.StorageError> = try { zdb_core.io.storage_io.StorageIo.remove(init_path)? }
+    if rm_init is .Err(_) {}
+
+    let reused_recycle = false
+    if should_preallocate(w.config) {
+        let rp = recycle_path(w.dir)
+        let r_open: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+            zdb_core.io.storage_io.StorageIo.open(rp, zdb_core.io.storage_io.OpenFlags { read: true })?
+        }
+        if r_open is .Ok(rh) {
+            let rsz_res: Result<u64, zdb_core.io.storage_io.StorageError> = try { zdb_core.io.storage_io.StorageIo.file_size(rh)? }
+            let rsz: u64 = match rsz_res {
+                .Ok(v) => v,
+                .Err(_) => 0u64,
+            }
+            zdb_core.io.storage_io.StorageIo.close(rh)
+            if rsz == w.config.max_segment_bytes {
+                let rn_res: Result<(), zdb_core.io.storage_io.StorageError> = try {
+                    zdb_core.io.storage_io.StorageIo.rename(rp, init_path)?
+                }
+                if rn_res is .Ok(_) {
+                    reused_recycle = true
+                } else {
+                    let rm_rp: Result<(), zdb_core.io.storage_io.StorageError> = try { zdb_core.io.storage_io.StorageIo.remove(rp)? }
+                    if rm_rp is .Err(_) {}
+                }
+            } else {
+                let rm_rp: Result<(), zdb_core.io.storage_io.StorageError> = try { zdb_core.io.storage_io.StorageIo.remove(rp)? }
+                if rm_rp is .Err(_) {}
+            }
+        }
+    }
+
+    let tmp_h = try {
+        if reused_recycle {
+            zdb_core.io.storage_io.StorageIo.open(init_path, zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+                create: false,
+                truncate: false,
+            })?
+        } else {
+            zdb_core.io.storage_io.StorageIo.open(init_path, zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+            })?
+        }
+    } catch {
+        e => fail wrap_io(e)
+    }
+    let tmp_open = true
+    errdefer {
+        if tmp_open {
+            zdb_core.io.storage_io.StorageIo.close(tmp_h)
+        }
+        let rm_init: Result<(), zdb_core.io.storage_io.StorageError> = try { zdb_core.io.storage_io.StorageIo.remove(init_path)? }
+    if rm_init is .Err(_) {}
+    }
+
+    let hdr: [u8; 16] = [0u8; 16]
+    copy_slice(mut hdr, 0, wal_magic)
+    write_u64_le(mut hdr, 8, seg_id)
+    try {
+        zdb_core.io.storage_io.pwrite_all(tmp_h, hdr, 0)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+
+    if should_preallocate(w.config) {
+        try {
+            zero_fill_range(tmp_h, wal_header_bytes, w.config.max_segment_bytes)?
+        } catch {
+            WalError.Io(zdb_core.io.storage_io.StorageError.NoSpaceLeft) => {
+                try {
+                    zdb_core.io.storage_io.StorageIo.truncate(tmp_h, wal_header_bytes)?
+                } catch {
+                    e2 => fail wrap_io(e2)
+                }
+            }
+            e => fail e
+        }
+    }
+
+    try {
+        zdb_core.io.storage_io.StorageIo.fsync(tmp_h)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    zdb_core.io.storage_io.StorageIo.close(tmp_h)
+    tmp_open = false
+
+    try {
+        zdb_core.io.storage_io.StorageIo.rename(init_path, final_path)?
+        zdb_core.io.storage_io.StorageIo.sync_dir(w.dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+
+    let h = try {
+        zdb_core.io.storage_io.StorageIo.open(final_path, zdb_core.io.storage_io.OpenFlags {
+            read: true,
+            write: true,
+            create: false,
+            truncate: false,
+        })?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    atomic_add_u64(w.bytes_written, wal_header_bytes)
+
+    if st.active_handle is .Some(old_h) {
+        zdb_core.io.storage_io.StorageIo.close(old_h)
+    }
+    atomic_store_u64(w.active_segment_id, seg_id)
+    st.active_handle = .Some(h)
+    st.active_offset = wal_header_bytes
+}
+
+pub fn Wal.open(
+    dir: str,
+    config: WalConfig,
+) -> Wal needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    try {
+        zdb_core.io.storage_io.StorageIo.mkdir_all(dir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+
+    let w = Wal {
+        dir: dir.clone(),
+        config: config,
+        io_queue: std.sync.Shared.new_mutex(WalIoQueueState {
+            recycled_bufs: Vec.new(),
+            waiters: Vec.new_linear(),
+        }),
+        coalesce_state: std.sync.Shared.new_mutex(WalCoalesceState {
+            coalesce_buf: Vec.new(),
+        }),
+        wal_io: std.sync.Shared.new_mutex(WalIoState {}),
+        active_segment_id: std.sync.Shared.new_atomic(1u64),
+        bytes_written: std.sync.Shared.new_atomic(0u64),
+        persisted_durable_seq: std.sync.Shared.new_atomic(0u64),
+        pipeline_batch_open: std.sync.Shared.new_atomic(false),
+    }
+
+    let init_res: Result<(), WalError> = try {
+        load_durable_watermark(w)?
+
+        let has_meta = w.has_durable_meta()
+        if !config.sync_durable_meta_per_commit && has_meta {
+            let meta_path = w.durable_meta_path()
+            let rm_meta: Result<(), zdb_core.io.storage_io.StorageError> = try { zdb_core.io.storage_io.StorageIo.remove(meta_path)? }
+            if rm_meta is .Err(_) {}
+            let sd_res: Result<(), zdb_core.io.storage_io.StorageError> = try { zdb_core.io.storage_io.StorageIo.sync_dir(w.dir)? }
+            if sd_res is .Err(_) {}
+            std.sync.Shared.with_mutex(w.wal_io) { mut st =>
+                if st.durable_meta_handle is .Some(mh) {
+                    zdb_core.io.storage_io.StorageIo.close(mh)
+                    st.durable_meta_handle = .None
+                }
+                st.has_durable_meta = false
+            }
+            atomic_store_u64(w.persisted_durable_seq, 0u64)
+        }
+
+        {
+            let init_tmp = init_temp_path(w.dir)
+            let rm_tmp: Result<(), zdb_core.io.storage_io.StorageError> = try { zdb_core.io.storage_io.StorageIo.remove(init_tmp)? }
+            if rm_tmp is .Err(_) {}
+        }
+
+        let segs = w.list_segments()?
+        let floor_seg = std.num.max(1u64, config.min_segment_id)
+
+        std.sync.Shared.with_mutex(w.wal_io) { mut st =>
+            if segs.len() == 0 {
+                create_segment_locked(w, mut st, floor_seg)?
+                if !st.has_durable_meta && config.sync_durable_meta_per_commit {
+                    persist_durable_watermark_locked(w, mut st, 0u64)?
+                }
+            } else {
+                let last_id = segs[segs.len() - 1].id
+                if last_id < floor_seg {
+                    create_segment_locked(w, mut st, floor_seg)?
+                } else {
+                    let path = w.segment_path(last_id)
+                    let h = try {
+                        zdb_core.io.storage_io.StorageIo.open(path, zdb_core.io.storage_io.OpenFlags {
+                            read: true,
+                            write: true,
+                            create: false,
+                        })?
+                    } catch {
+                        e => fail wrap_io(e)
+                    }
+                    let sz = try {
+                        zdb_core.io.storage_io.StorageIo.file_size(h)?
+                    } catch {
+                        e => {
+                            zdb_core.io.storage_io.StorageIo.close(h)
+                            fail wrap_io(e)
+                        }
+                    }
+                    let end_off = try {
+                        find_active_segment_end(config, h, sz)?
+                    } catch {
+                        e => {
+                            zdb_core.io.storage_io.StorageIo.close(h)
+                            fail e
+                        }
+                    }
+                    st.active_handle = .Some(h)
+                    st.active_offset = end_off
+                    atomic_store_u64(w.active_segment_id, last_id)
+                }
+            }
+        }
+
+        let init_fence = DurableArchiveFence {
+            segment_id: w.active_segment_id(),
+            byte_offset: w.active_offset(),
+            seq: w.persisted_durable_seq(),
+        }
+        std.sync.Shared.with_mutex(w.io_queue) { mut q =>
+            q.durable_fence = init_fence
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+
+    match init_res {
+        .Ok(_) => w,
+        .Err(e) => {
+            w.close()
+            fail e
+        },
+    }
+}
+
+priv fn finalize_frame_header_in_place(
+    mut frame_buf: [u8],
+    seq: u64,
+    payload_len: u64,
+    durable_flag: bool,
+) {
+    let raw_len: u32 = payload_len.to_u32() | (if durable_flag { frame_flag_synced } else { 0u32 })
+    write_u32_le(mut frame_buf, 0, raw_len)
+    write_u64_le(mut frame_buf, 8, seq)
+    let crc = std.hash.crc32c_from(
+        std.hash.crc32c(frame_buf[0..4]),
+        frame_buf[8..(frame_header_bytes + payload_len)],
+    )
+    write_u32_le(mut frame_buf, 4, crc)
+}
+
+priv fn stamp_last_coalesced_durable_frame_locked(cfg: WalConfig, mut c: WalCoalesceState) {
+    let .Some(off) = c.coalesce_last_durable_offset else { return }
+    c.coalesce_last_durable_offset = .None
+    if cfg.sync_durable_meta_per_commit {
+        return
+    }
+    if off + frame_header_bytes > c.coalesce_buf.len() {
+        return
+    }
+    let raw_len = read_u32_le(c.coalesce_buf.view_of(), off)
+    let payload_len = (raw_len & (0xFFFFFFFFu32 ^ frame_flag_synced)).to_u64()
+    if off + frame_header_bytes + payload_len > c.coalesce_buf.len() {
+        return
+    }
+    let seq = read_u64_le(c.coalesce_buf.view_of(), off + 8)
+    let slice = c.coalesce_buf.slice_mut(off, off + frame_header_bytes + payload_len)
+    finalize_frame_header_in_place(mut slice, seq, payload_len, true)
+}
+
+priv fn recycle_buffer_locked(mut q: WalIoQueueState, move buf: Vec<u8>) {
+    if buf.cap() > 0 && buf.cap() <= max_recycled_buf_cap && q.recycled_bufs.len() < 4 {
+        buf.clear()
+        q.recycled_bufs.push(move buf)
+    }
+}
+
+priv fn recycle_buffer(w: Wal, move buf: Vec<u8>) {
+    std.sync.Shared.with_mutex(w.io_queue) { mut q =>
+        recycle_buffer_locked(mut q, move buf)
+    }
+}
+
+pub fn Wal.begin_coalesced_batch(w: Wal) {
+    let popped_opt: Option<Vec<u8>> = std.sync.Shared.with_mutex(w.io_queue) { mut q =>
+        if q.recycled_bufs.len() > 0 {
+            let b: Option<Vec<u8>> = try { q.recycled_bufs.pop()? }
+            b
+        } else {
+            .None
+        }
+    }
+    std.sync.Shared.with_mutex(w.coalesce_state) { mut c =>
+        if c.coalesce_buf.cap() == 0 {
+            if move popped_opt is .Some(rb) {
+                c.coalesce_buf = move rb
+            }
+        }
+        c.coalesce_buf.clear()
+        c.coalesce_max_seq = 0u64
+        c.coalesce_last_durable_offset = .None
+        c.coalesce_active = true
+    }
+}
+
+pub fn Wal.abort_coalesced_batch(w: Wal) {
+    std.sync.Shared.with_mutex(w.coalesce_state) { mut c =>
+        c.coalesce_buf.clear()
+        c.coalesce_max_seq = 0u64
+        c.coalesce_last_durable_offset = .None
+        c.coalesce_active = false
+    }
+    w.set_pipeline_batch_open(false)
+}
+
+priv fn acquire_ordered_io_turn(w: Wal) -> u64 fails { WalError } {
+    let my_ticket: u64 = std.sync.Shared.with_mutex(w.io_queue) { mut q =>
+        let t = q.next_flush_ticket_id
+        q.next_flush_ticket_id = t + 1
+        t
+    }
+
+    while true {
+        let (done_res, wait_ch): (Option<Result<u64, WalError>>, Option<std.sync.Channel<()>>) =
+            std.sync.Shared.with_mutex(w.io_queue) { mut q =>
+                if q.last_flushed_ticket_id + 1 >= my_ticket {
+                    if q.flush_poisoned {
+                        let err = q.flush_poison_err ?? WalError.Io(.InputOutput)
+                        q.last_flushed_ticket_id = my_ticket
+                        wake_waiters_locked(mut q.waiters)
+                        (.Some(.Err(err)), .None)
+                    } else {
+                        (.Some(.Ok(my_ticket)), .None)
+                    }
+                } else {
+                    let ch = std.sync.Channel.new<()>(1)
+                    std.Vec.push_linear(mut q.waiters, ch.sink())
+                    (.None, .Some(move ch))
+                }
+            }
+        if move wait_ch is .Some(ch) {
+            let rx: bool = try { ch.recv()?; true } catch { std.sync.ChannelClosed => false }
+            if !rx {}
+            std.sync.Channel.release(move ch)
+        }
+        if done_res is .Some(r) {
+            match r {
+                .Ok(t) => return t,
+                .Err(e) => fail e,
+            }
+        }
+    }
+    my_ticket
+}
+
+priv fn release_ordered_io_turn(w: Wal, my_ticket: u64, poison_err: Option<WalError>) {
+    std.sync.Shared.with_mutex(w.io_queue) { mut q =>
+        if poison_err is .Some(e) {
+            q.flush_poisoned = true
+            if q.flush_poison_err is .None {
+                q.flush_poison_err = .Some(e)
+            }
+        }
+        q.last_flushed_ticket_id = my_ticket
+        wake_waiters_locked(mut q.waiters)
+    }
+}
+
+pub fn Wal.wait_for_pending_flushes(w: Wal) fails { WalError } {
+    while true {
+        let (done_res, wait_ch): (Option<Result<(), WalError>>, Option<std.sync.Channel<()>>) =
+            std.sync.Shared.with_mutex(w.io_queue) { mut q =>
+                if q.last_flushed_ticket_id + 1 >= q.next_flush_ticket_id {
+                    if q.flush_poisoned {
+                        (.Some(.Err(q.flush_poison_err ?? WalError.Io(.InputOutput))), .None)
+                    } else {
+                        (.Some(.Ok(())), .None)
+                    }
+                } else {
+                    let ch = std.sync.Channel.new<()>(1)
+                    std.Vec.push_linear(mut q.waiters, ch.sink())
+                    (.None, .Some(move ch))
+                }
+            }
+        if move wait_ch is .Some(ch) {
+            let rx: bool = try { ch.recv()?; true } catch { std.sync.ChannelClosed => false }
+            if !rx {}
+            std.sync.Channel.release(move ch)
+        }
+        if done_res is .Some(r) {
+            match r {
+                .Ok(_) => return,
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+pub fn Wal.detach_coalesced_locked(w: Wal, committed_count: u64) -> WalFlushTicket fails { WalError } {
+    let max_seq: u64 = 0u64
+    let empty_buf = false
+    let detached_buf: Vec<u8> = Vec.new()
+
+    std.sync.Shared.with_mutex(w.coalesce_state) { mut c =>
+        stamp_last_coalesced_durable_frame_locked(w.config, mut c)
+        max_seq = c.coalesce_max_seq
+        c.coalesce_max_seq = 0u64
+        c.coalesce_active = false
+        if c.coalesce_buf.len() == 0 {
+            empty_buf = true
+        } else {
+            detached_buf = std.mem.replace(mut c.coalesce_buf, Vec.new())
+        }
+    }
+    w.set_pipeline_batch_open(false)
+
+    if empty_buf {
+        std.sync.Shared.with_mutex(w.io_queue) { mut q =>
+            if q.flush_poisoned {
+                fail (q.flush_poison_err ?? WalError.Io(.InputOutput))
+            }
+        }
+        return WalFlushTicket {
+            ticket_id: 0,
+            max_seq: max_seq,
+            committed_count: committed_count,
+            buf: Vec.new(),
+        }
+    }
+
+    let (ticket_id, replacement_buf): (u64, Option<Vec<u8>>) =
+        std.sync.Shared.with_mutex(w.io_queue) { mut q =>
+            if q.flush_poisoned {
+                fail (q.flush_poison_err ?? WalError.Io(.InputOutput))
+            }
+            let tid = q.next_flush_ticket_id
+            q.next_flush_ticket_id = tid + 1
+            let rb: Option<Vec<u8>> = if q.recycled_bufs.len() > 0 {
+                let b: Option<Vec<u8>> = try { q.recycled_bufs.pop()? }
+                b
+            } else {
+                .None
+            }
+            (tid, move rb)
+        }
+
+    if move replacement_buf is .Some(rb) {
+        std.sync.Shared.with_mutex(w.coalesce_state) { mut c =>
+            if c.coalesce_buf.cap() == 0 {
+                c.coalesce_buf = move rb
+            }
+        }
+    }
+
+    WalFlushTicket {
+        ticket_id: ticket_id,
+        max_seq: max_seq,
+        committed_count: committed_count,
+        buf: move detached_buf,
+    }
+}
+
+priv fn rotate_segment_locked(
+    w: Wal,
+    mut st: WalIoState,
+) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    if st.active_handle is .Some(h) {
+        try {
+            zdb_core.io.storage_io.StorageIo.fsync(h)?
+        } catch {
+            e => {
+                let we = wrap_io(e)
+                poison_write_path(w, we)
+                fail we
+            }
+        }
+        if should_preallocate(w.config) {
+            let cur_size = try {
+                zdb_core.io.storage_io.StorageIo.file_size(h)?
+            } catch {
+                e => {
+                    let we = wrap_io(e)
+                    poison_write_path(w, we)
+                    fail we
+                }
+            }
+            if cur_size > st.active_offset {
+                try {
+                    zdb_core.io.storage_io.StorageIo.truncate(h, st.active_offset)?
+                    zdb_core.io.storage_io.StorageIo.fsync(h)?
+                } catch {
+                    e => {
+                        let we = wrap_io(e)
+                        poison_write_path(w, we)
+                        fail we
+                    }
+                }
+            }
+        }
+    }
+    let next_id = w.active_segment_id() + 1
+    try {
+        create_segment_locked(w, mut st, next_id)?
+    } catch {
+        WalError.Io(zdb_core.io.storage_io.StorageError.NoSpaceLeft) => {
+            fail WalError.Io(.NoSpaceLeft)
+        }
+        e => {
+            poison_write_path(w, e)
+            fail e
+        }
+    }
+    update_durable_fence(w, next_id, st.active_offset, st.highest_written_seq)
+}
+
+pub fn Wal.rotate_segment(w: Wal) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    let turn = acquire_ordered_io_turn(w)?
+    defer release_ordered_io_turn(w, turn, .None)
+
+    std.sync.Shared.with_mutex(w.wal_io) { mut st =>
+        rotate_segment_locked(w, mut st)?
+    }
+}
+
+priv fn write_and_sync_raw_locked(
+    w: Wal,
+    mut st: WalIoState,
+    data: [u8],
+    batch_max_seq: u64,
+    fsync_now: bool,
+) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    if data.len() > 0 {
+        if st.active_offset > wal_header_bytes && st.active_offset + data.len() > w.config.max_segment_bytes {
+            rotate_segment_locked(w, mut st)?
+        }
+        let .Some(h) = st.active_handle else {
+            let we = WalError.Io(.InvalidHandle)
+            poison_write_path(w, we)
+            fail we
+        }
+        let prev_offset = st.active_offset
+        let wr_res: Result<(), zdb_core.io.storage_io.StorageError> = try {
+            zdb_core.io.storage_io.pwrite_all(h, data, prev_offset)?
+        }
+        if wr_res is .Err(e) {
+            let we = wrap_io(e)
+            let rolled_back = rollback_uncommitted_write(w.config, h, prev_offset, data.len())
+            if !rolled_back || e != .NoSpaceLeft {
+                poison_write_path(w, we)
+            }
+            fail we
+        }
+        if fsync_now {
+            let fs_res: Result<(), zdb_core.io.storage_io.StorageError> = try {
+                zdb_core.io.storage_io.StorageIo.fsync(h)?
+            }
+            if fs_res is .Err(e) {
+                let we = wrap_io(e)
+                let _ = rollback_uncommitted_write(w.config, h, prev_offset, data.len())
+                poison_write_path(w, we)
+                fail we
+            }
+        }
+        st.active_offset = prev_offset + data.len()
+        if batch_max_seq > st.highest_written_seq {
+            st.highest_written_seq = batch_max_seq
+        }
+        atomic_add_u64(w.bytes_written, data.len())
+        if fsync_now {
+            update_durable_fence(w, w.active_segment_id(), st.active_offset, st.highest_written_seq)
+        }
+    } else if fsync_now {
+        if st.active_handle is .Some(h) {
+            try {
+                zdb_core.io.storage_io.StorageIo.fsync(h)?
+            } catch {
+                e => {
+                    let we = wrap_io(e)
+                    poison_write_path(w, we)
+                    fail we
+                }
+            }
+            update_durable_fence(w, w.active_segment_id(), st.active_offset, st.highest_written_seq)
+        } else {
+            return
+        }
+    }
+
+    if fsync_now && w.config.sync_durable_meta_per_commit {
+        let new_durable = st.highest_written_seq
+        if new_durable > atomic_load_u64(w.persisted_durable_seq) {
+            let m_res: Result<(), WalError> = try {
+                persist_durable_watermark_locked(w, mut st, new_durable)?
+            }
+            if m_res is .Err(_) {
+                poison_write_path(w, WalError.DurableMetaFailed)
+                fail WalError.DurableMetaFailed
+            }
+        }
+    }
+}
+
+pub fn Wal.flush_detached_ordered(
+    w: Wal,
+    mut ticket: WalFlushTicket,
+) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    if ticket.ticket_id == 0u64 {
+        let buf = std.mem.replace(mut ticket.buf, Vec.new())
+        recycle_buffer(w, move buf)
+        std.sync.Shared.with_mutex(w.io_queue) { mut q =>
+            if q.flush_poisoned {
+                fail (q.flush_poison_err ?? WalError.Io(.InputOutput))
+            }
+        }
+        return
+    }
+
+    // 1. Wait for strict FIFO ticket turn
+    while true {
+        let (ready_res, wait_ch): (Option<Result<(), WalError>>, Option<std.sync.Channel<()>>) =
+            std.sync.Shared.with_mutex(w.io_queue) { mut q =>
+                if q.last_flushed_ticket_id + 1 >= ticket.ticket_id {
+                    if q.flush_poisoned {
+                        let err = q.flush_poison_err ?? WalError.Io(.InputOutput)
+                        let buf = std.mem.replace(mut ticket.buf, Vec.new())
+                        recycle_buffer_locked(mut q, move buf)
+                        q.last_flushed_ticket_id = ticket.ticket_id
+                        wake_waiters_locked(mut q.waiters)
+                        (.Some(.Err(err)), .None)
+                    } else {
+                        (.Some(.Ok(())), .None)
+                    }
+                } else {
+                    let ch = std.sync.Channel.new<()>(1)
+                    std.Vec.push_linear(mut q.waiters, ch.sink())
+                    (.None, .Some(move ch))
+                }
+            }
+        if move wait_ch is .Some(ch) {
+            let rx: bool = try { ch.recv()?; true } catch { std.sync.ChannelClosed => false }
+            if !rx {}
+            std.sync.Channel.release(move ch)
+        }
+        if ready_res is .Some(r) {
+            match r {
+                .Ok(_) => break,
+                .Err(e) => fail e,
+            }
+        }
+    }
+
+    // 2. Execute disk write + fsync under wal_io
+    let io_res: Result<(), WalError> = try {
+        std.sync.Shared.with_mutex(w.wal_io) { mut st =>
+            write_and_sync_raw_locked(w, mut st, ticket.buf.view_of(), ticket.max_seq, true)?
+        }
+    }
+    let io_err: Option<WalError> = match io_res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+
+    // 3. Recycle buffer, poison on error, advance ticket watermark, wake waiters
+    std.sync.Shared.with_mutex(w.io_queue) { mut q =>
+        let buf = std.mem.replace(mut ticket.buf, Vec.new())
+        recycle_buffer_locked(mut q, move buf)
+        if io_err is .Some(e) {
+            q.flush_poisoned = true
+            if q.flush_poison_err is .None {
+                q.flush_poison_err = .Some(e)
+            }
+        }
+        q.last_flushed_ticket_id = ticket.ticket_id
+        wake_waiters_locked(mut q.waiters)
+    }
+
+    if io_err is .Some(e) {
+        fail e
+    }
+}
+
+pub fn Wal.append_batch_direct(
+    w: Wal,
+    seq: u64,
+    batch: WriteBatch,
+    opts: WalWriteOptions,
+) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    w.append_batch_entries_direct(
+        seq,
+        batch.entries.view_of(),
+        batch.range_deletes.view_of(),
+        opts,
+    )?
+}
+
+pub fn Wal.append_batch_entries_direct(
+    w: Wal,
+    seq: u64,
+    entries: [BatchEntry],
+    range_deletes: [RangeDelete],
+    opts: WalWriteOptions,
+) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    let durable_flag = opts.durable_flag
+    let fsync_now = opts.fsync_now
+    let payload_len = encoded_batch_size(entries, range_deletes)
+    if payload_len > w.config.max_frame_bytes.to_u64() {
+        fail WalError.FrameTooLarge
+    }
+    let total_bytes = frame_header_bytes + payload_len
+
+    if !fsync_now {
+        let handled = std.sync.Shared.with_mutex(w.coalesce_state) { mut c =>
+            if c.coalesce_active {
+                let start_len = c.coalesce_buf.len()
+                c.coalesce_buf.resize_u8(start_len + total_bytes, 0u8)
+                let f_payload_mut = c.coalesce_buf.slice_mut(start_len + frame_header_bytes, start_len + total_bytes)
+                let written = encode_batch_payload_into(
+                    mut f_payload_mut,
+                    entries,
+                    range_deletes,
+                )
+                assert written == payload_len
+                let frame_slice = c.coalesce_buf.slice_mut(start_len, start_len + total_bytes)
+                let defer_sync_flag = !w.config.sync_durable_meta_per_commit
+                finalize_frame_header_in_place(
+                    mut frame_slice,
+                    seq,
+                    payload_len,
+                    if defer_sync_flag { false } else { durable_flag },
+                )
+                if defer_sync_flag && durable_flag {
+                    c.coalesce_last_durable_offset = .Some(start_len)
+                }
+                if seq > c.coalesce_max_seq {
+                    c.coalesce_max_seq = seq
+                }
+                true
+            } else {
+                false
+            }
+        }
+        if handled {
+            return
+        }
+    }
+
+    let frame_buf: Vec<u8> = Vec.filled(total_bytes, 0u8)
+    let f_payload_mut = frame_buf.slice_mut(frame_header_bytes, total_bytes)
+    let written = encode_batch_payload_into(
+        mut f_payload_mut,
+        entries,
+        range_deletes,
+    )
+    assert written == payload_len
+    let fslice = frame_buf.view_of_mut()
+    finalize_frame_header_in_place(mut fslice, seq, payload_len, durable_flag)
+
+    let turn = acquire_ordered_io_turn(w)?
+    defer release_ordered_io_turn(w, turn, .None)
+
+    std.sync.Shared.with_mutex(w.wal_io) { mut st =>
+        write_and_sync_raw_locked(w, mut st, frame_buf.view_of(), seq, fsync_now)?
+    }
+}
+
+pub fn Wal.append_frame(
+    w: Wal,
+    seq: u64,
+    payload: [u8],
+    sync: bool,
+) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    w.append_frame_with_durability(seq, payload, WalWriteOptions { durable_flag: sync, fsync_now: sync })?
+}
+
+pub fn Wal.append_frame_with_durability(
+    w: Wal,
+    seq: u64,
+    payload: [u8],
+    opts: WalWriteOptions,
+) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    let pvec: Vec<u8> = Vec.with_capacity(payload.len())
+    pvec.push_bytes(payload)
+    let f = CommitFrame { seq: seq, payload: move pvec }
+    w.append_frames_with_durability([f], opts)?
+}
+
+pub fn Wal.append_frames(
+    w: Wal,
+    frames: [CommitFrame],
+    sync: bool,
+) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    w.append_frames_with_durability(frames, WalWriteOptions { durable_flag: sync, fsync_now: sync })?
+}
+
+pub fn Wal.append_frames_with_durability(
+    w: Wal,
+    frames: [CommitFrame],
+    opts: WalWriteOptions,
+) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    let durable_flag = opts.durable_flag
+    let fsync_now = opts.fsync_now
+    if frames.len() == 0 {
+        return
+    }
+    let total_bytes: u64 = 0
+    let batch_max_seq: u64 = 0
+    for f in frames {
+        if f.payload.len() > w.config.max_frame_bytes.to_u64() {
+            fail WalError.FrameTooLarge
+        }
+        total_bytes = total_bytes + frame_header_bytes + f.payload.len()
+        if f.seq > batch_max_seq {
+            batch_max_seq = f.seq
+        }
+    }
+
+    if !fsync_now {
+        let handled = std.sync.Shared.with_mutex(w.coalesce_state) { mut c =>
+            if c.coalesce_active {
+                let start_len = c.coalesce_buf.len()
+                c.coalesce_buf.resize_u8(start_len + total_bytes, 0u8)
+                let cpos = start_len
+                let defer_sync_flag = !w.config.sync_durable_meta_per_commit
+                for f in frames {
+                    let plen = f.payload.len()
+                    let frame_slice = c.coalesce_buf.slice_mut(cpos, cpos + frame_header_bytes + plen)
+                    copy_slice(mut frame_slice, frame_header_bytes, f.payload.view_of())
+                    finalize_frame_header_in_place(
+                        mut frame_slice,
+                        f.seq,
+                        plen,
+                        if defer_sync_flag { false } else { durable_flag },
+                    )
+                    if defer_sync_flag && durable_flag {
+                        c.coalesce_last_durable_offset = .Some(cpos)
+                    }
+                    cpos = cpos + frame_header_bytes + plen
+                }
+                if batch_max_seq > c.coalesce_max_seq {
+                    c.coalesce_max_seq = batch_max_seq
+                }
+                true
+            } else {
+                false
+            }
+        }
+        if handled {
+            return
+        }
+    }
+
+    let buf: Vec<u8> = Vec.filled(total_bytes, 0u8)
+    let single_fdatasync_mode = !w.config.sync_durable_meta_per_commit
+    let pos: u64 = 0
+    let fi: u64 = 0
+    while fi < frames.len() {
+        let plen = frames[fi].payload.len()
+        let frame_slice = buf.slice_mut(pos, pos + frame_header_bytes + plen)
+        copy_slice(mut frame_slice, frame_header_bytes, frames[fi].payload.view_of())
+        let stamp_synced = durable_flag && (!single_fdatasync_mode || fi + 1 == frames.len())
+        finalize_frame_header_in_place(mut frame_slice, frames[fi].seq, plen, stamp_synced)
+        pos = pos + frame_header_bytes + plen
+        fi = fi + 1
+    }
+
+    let turn = acquire_ordered_io_turn(w)?
+    defer release_ordered_io_turn(w, turn, .None)
+
+    std.sync.Shared.with_mutex(w.wal_io) { mut st =>
+        write_and_sync_raw_locked(w, mut st, buf.view_of(), batch_max_seq, fsync_now)?
+    }
+}
+
+pub fn Wal.sync_active(w: Wal) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    if w.is_pipeline_batch_open() {
+        fail WalError.PipelineBatchOpen
+    }
+    let turn = acquire_ordered_io_turn(w)?
+    let poison_err: Option<WalError> = .None
+    defer release_ordered_io_turn(w, turn, poison_err)
+
+    std.sync.Shared.with_mutex(w.wal_io) { mut st =>
+        if w.is_pipeline_batch_open() {
+            fail WalError.PipelineBatchOpen
+        }
+
+        let pending: Vec<u8> = Vec.new()
+        let max_seq: u64 = 0u64
+        std.sync.Shared.with_mutex(w.coalesce_state) { mut c =>
+            if c.coalesce_buf.len() > 0 {
+                stamp_last_coalesced_durable_frame_locked(w.config, mut c)
+                pending = std.mem.replace(mut c.coalesce_buf, Vec.new())
+                max_seq = c.coalesce_max_seq
+            }
+            c.coalesce_max_seq = 0u64
+            c.coalesce_last_durable_offset = .None
+            c.coalesce_active = false
+        }
+
+        try {
+            write_and_sync_raw_locked(w, mut st, pending.view_of(), max_seq, true)?
+        } catch {
+            e => {
+                poison_err = .Some(e)
+                fail e
+            }
+        }
+    }
+}
+
+priv fn has_valid_following_synced_frame_scanning(
+    w: Wal,
+    h: u64,
+    start_offset: u64,
+    file_size: u64,
+    last_valid_seq: u64,
+) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    if start_offset + frame_header_bytes > file_size {
+        return false
+    }
+    let stream_chunk_bytes: u64 = 64 * 1024
+    let overlap_bytes = frame_header_bytes - 1
+    let buf_cap = std.num.min(file_size - start_offset, stream_chunk_bytes)
+    let scan_buf: Vec<u8> = Vec.filled(buf_cap, 0u8)
+
+    let file_off = start_offset
+    let buf_file_start = start_offset
+    let carry: u64 = 0
+
+    while file_off < file_size {
+        let to_read = std.num.min(file_size - file_off, buf_cap - carry)
+        let nr = try {
+            let s_mut = scan_buf.slice_mut(carry, carry + to_read)
+            zdb_core.io.storage_io.pread_all(h, mut s_mut, file_off)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        if nr == 0 {
+            break
+        }
+        let valid_len = carry + nr
+        file_off = file_off + nr
+
+        if !has_nonzero(scan_buf.view_of()[0..valid_len]) {
+            let next_carry = std.num.min(valid_len, overlap_bytes)
+            buf_file_start = buf_file_start + (valid_len - next_carry)
+            carry = next_carry
+            continue
+        }
+
+        let pos: u64 = 0
+        while pos + frame_header_bytes <= valid_len {
+            if scan_buf[pos + 3] == 0u8 {
+                let nz_opt = find_first_nonzero(scan_buf.view_of()[(pos + 3)..valid_len])
+                let .Some(nz_rel) = nz_opt else { break }
+                pos = pos + nz_rel
+                if pos + frame_header_bytes > valid_len {
+                    break
+                }
+            }
+            let nraw = read_u32_le(scan_buf.view_of(), pos)
+            if (nraw & frame_flag_synced) == 0u32 {
+                pos = pos + 1
+                continue
+            }
+            let n_len = (nraw & (0xFFFFFFFFu32 ^ frame_flag_synced)).to_u64()
+            if n_len == 0 || n_len > w.config.max_frame_bytes.to_u64() {
+                pos = pos + 1
+                continue
+            }
+            let abs_off = buf_file_start + pos
+            if abs_off + frame_header_bytes + n_len > file_size {
+                pos = pos + 1
+                continue
+            }
+            let n_crc = read_u32_le(scan_buf.view_of(), pos + 4)
+            let n_seq = read_u64_le(scan_buf.view_of(), pos + 8)
+            if n_seq <= last_valid_seq {
+                pos = pos + 1
+                continue
+            }
+
+            let crc = std.hash.crc32c(scan_buf.view_of()[pos..(pos + 4)])
+            crc = std.hash.crc32c_from(crc, scan_buf.view_of()[(pos + 8)..(pos + 16)])
+
+            if pos + frame_header_bytes + n_len <= valid_len {
+                crc = std.hash.crc32c_from(
+                    crc,
+                    scan_buf.view_of()[(pos + frame_header_bytes)..(pos + frame_header_bytes + n_len)],
+                )
+            } else {
+                let p_rem = n_len
+                let p_off = abs_off + frame_header_bytes
+                let p_buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+                while p_rem > 0 {
+                    let p_want = std.num.min(p_rem, 4096u64)
+                    let npr = try {
+                        let p_mut = p_buf.slice_mut(0, p_want)
+                        zdb_core.io.storage_io.pread_all(h, mut p_mut, p_off)?
+                    } catch {
+                        e => fail wrap_io(e)
+                    }
+                    if npr != p_want {
+                        break
+                    }
+                    crc = std.hash.crc32c_from(crc, p_buf.view_of()[0..npr])
+                    p_off = p_off + npr
+                    p_rem = p_rem - npr
+                }
+                if p_rem > 0 {
+                    pos = pos + 1
+                    continue
+                }
+            }
+            if crc == n_crc {
+                return true
+            }
+            pos = pos + 1
+        }
+
+        let next_carry = std.num.min(valid_len, overlap_bytes)
+        if next_carry > 0 && valid_len > next_carry {
+            scan_buf.copy_within(0, valid_len - next_carry, next_carry)
+        }
+        buf_file_start = buf_file_start + (valid_len - next_carry)
+        carry = next_carry
+    }
+    false
+}
+
+priv fn has_valid_following_synced_frame(
+    w: Wal,
+    h: u64,
+    start_offset: u64,
+    file_size: u64,
+) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    let scan_off = start_offset
+    while scan_off + frame_header_bytes <= file_size {
+        let nfhdr: [u8; 16] = [0u8; 16]
+        let nn = try {
+            zdb_core.io.storage_io.pread_all(h, mut nfhdr, scan_off)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        if nn != frame_header_bytes {
+            return false
+        }
+        let nraw = read_u32_le(nfhdr, 0)
+        let n_synced = (nraw & frame_flag_synced) != 0u32
+        let n_len = (nraw & (0xFFFFFFFFu32 ^ frame_flag_synced)).to_u64()
+        let n_crc = read_u32_le(nfhdr, 4)
+        if n_len > w.config.max_frame_bytes.to_u64() || scan_off + frame_header_bytes + n_len > file_size {
+            return false
+        }
+        let npayload: Vec<u8> = Vec.filled(n_len, 0u8)
+        let npr = try {
+            let npm = npayload.view_of_mut()
+            zdb_core.io.storage_io.pread_all(h, mut npm, scan_off + frame_header_bytes)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        if npr != n_len {
+            return false
+        }
+        let crc = std.hash.crc32c(nfhdr[0..4])
+        crc = std.hash.crc32c_from(crc, nfhdr[8..16])
+        crc = std.hash.crc32c_from(crc, npayload.view_of())
+        if crc != n_crc {
+            return false
+        }
+        if n_synced {
+            return true
+        }
+        scan_off = scan_off + frame_header_bytes + n_len
+    }
+    false
+}
+
+pub fn Wal.recover_and_replay(
+    w: Wal,
+    min_segment_id: u64,
+    on_frame: (u64, [u8]) -> Result<(), WalError> from { on_frame },
+) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    w.recover_and_replay_with_flushed_seq(min_segment_id, 0u64, on_frame)?
+}
+
+pub fn Wal.recover_and_replay_with_flushed_seq(
+    w: Wal,
+    min_segment_id: u64,
+    flushed_seq: u64,
+    on_frame: (u64, [u8]) -> Result<(), WalError> from { on_frame },
+) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    let active_seg_id = w.active_segment_id()
+    if active_seg_id < min_segment_id {
+        fail WalError.CorruptWal
+    }
+    let segs = w.list_segments()?
+    let durable_watermark = w.persisted_durable_seq()
+    let has_meta = w.has_durable_meta()
+    let meta_authoritative = has_meta && w.config.sync_durable_meta_per_commit
+
+    let max_seq: u64 = 0
+    let last_valid_seq = flushed_seq
+
+    for seg in segs {
+        if seg.id < min_segment_id {
+            continue
+        }
+        let path = w.segment_path(seg.id)
+        let is_active = seg.id == active_seg_id
+        let active_h_opt: Option<u64> = if is_active { w.active_handle() } else { .None }
+        let h: u64 = match active_h_opt {
+            .Some(ah) => ah,
+            .None => {
+                try {
+                    zdb_core.io.storage_io.StorageIo.open(path, zdb_core.io.storage_io.OpenFlags {
+                        read: true,
+                        write: true,
+                    })?
+                } catch {
+                    e => fail wrap_io(e)
+                }
+            }
+        }
+        let owns_h = active_h_opt is .None
+        defer {
+            if owns_h {
+                zdb_core.io.storage_io.StorageIo.close(h)
+            }
+        }
+
+        let file_size = try {
+            zdb_core.io.storage_io.StorageIo.file_size(h)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        if file_size < wal_header_bytes {
+            if !is_active || last_valid_seq < durable_watermark {
+                fail WalError.CorruptWal
+            }
+            let hdr: [u8; 16] = [0u8; 16]
+            copy_slice(mut hdr, 0, wal_magic)
+            write_u64_le(mut hdr, 8, seg.id)
+            try {
+                zdb_core.io.storage_io.StorageIo.truncate(h, 0)?
+                zdb_core.io.storage_io.pwrite_all(h, hdr, 0)?
+                zdb_core.io.storage_io.StorageIo.fsync(h)?
+            } catch {
+                e => fail wrap_io(e)
+            }
+            std.sync.Shared.with_mutex(w.wal_io) { mut st =>
+                st.active_offset = wal_header_bytes
+            }
+            continue
+        }
+
+        let hdr: [u8; 16] = [0u8; 16]
+        let hdr_read = try {
+            zdb_core.io.storage_io.pread_all(h, mut hdr, 0)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        if hdr_read != wal_header_bytes || !std.bytes.eq(hdr[0..8], wal_magic) || read_u64_le(hdr, 8) != seg.id {
+            fail WalError.CorruptWal
+        }
+
+        let offset: u64 = wal_header_bytes
+        let truncated = false
+
+        while offset < file_size {
+            if file_size - offset < frame_header_bytes {
+                if !is_active || last_valid_seq < durable_watermark {
+                    fail WalError.CorruptWal
+                }
+                truncated = true
+                break
+            }
+            let fhdr: [u8; 16] = [0u8; 16]
+            let nr = try {
+                zdb_core.io.storage_io.pread_all(h, mut fhdr, offset)?
+            } catch {
+                e => fail wrap_io(e)
+            }
+            if nr != frame_header_bytes {
+                if !is_active || last_valid_seq < durable_watermark {
+                    fail WalError.CorruptWal
+                }
+                truncated = true
+                break
+            }
+
+            let raw_len = read_u32_le(fhdr, 0)
+            let is_synced_frame = (raw_len & frame_flag_synced) != 0u32
+            let payload_len = (raw_len & (0xFFFFFFFFu32 ^ frame_flag_synced)).to_u64()
+            let expected_crc = read_u32_le(fhdr, 4)
+            let seq = read_u64_le(fhdr, 8)
+
+            if is_active && raw_len == 0u32 && expected_crc == 0u32 && seq == 0u64 {
+                if last_valid_seq < durable_watermark || has_valid_following_synced_frame_scanning(w, h, offset + frame_header_bytes, file_size, last_valid_seq)? {
+                    fail WalError.CorruptWal
+                }
+                if should_preallocate(w.config) && file_size >= w.config.max_segment_bytes {
+                    if zero_dirty_tail_range(h, offset + frame_header_bytes, file_size)? {
+                        try {
+                            zdb_core.io.storage_io.StorageIo.fsync(h)?
+                        } catch {
+                            e => fail wrap_io(e)
+                        }
+                    }
+                } else {
+                    truncated = true
+                }
+                break
+            }
+
+            if payload_len > w.config.max_frame_bytes.to_u64() || offset + frame_header_bytes + payload_len > file_size {
+                if !is_active || last_valid_seq < durable_watermark || (!meta_authoritative && has_valid_following_synced_frame_scanning(w, h, offset + 1, file_size, last_valid_seq)?) {
+                    fail WalError.CorruptWal
+                }
+                truncated = true
+                break
+            }
+
+            let payload: Vec<u8> = Vec.filled(payload_len, 0u8)
+            let pr = try {
+                let pmut = payload.view_of_mut()
+                zdb_core.io.storage_io.pread_all(h, mut pmut, offset + frame_header_bytes)?
+            } catch {
+                e => fail wrap_io(e)
+            }
+            if pr != payload_len {
+                if !is_active || last_valid_seq < durable_watermark {
+                    fail WalError.CorruptWal
+                }
+                truncated = true
+                break
+            }
+
+            let crc = std.hash.crc32c(fhdr[0..4])
+            crc = std.hash.crc32c_from(crc, fhdr[8..16])
+            crc = std.hash.crc32c_from(crc, payload.view_of())
+            if crc != expected_crc {
+                let frame_end = offset + frame_header_bytes + payload_len
+                let within_durable_watermark = last_valid_seq < durable_watermark
+                let legacy_corruption = if !meta_authoritative && is_active {
+                    if w.config.sync_durable_meta_per_commit {
+                        if is_synced_frame {
+                            true
+                        } else if frame_end < file_size && has_valid_following_synced_frame(w, h, frame_end, file_size)? {
+                            true
+                        } else {
+                            has_valid_following_synced_frame_scanning(w, h, offset + 1, file_size, last_valid_seq)?
+                        }
+                    } else {
+                        has_valid_following_synced_frame_scanning(w, h, offset + 1, file_size, last_valid_seq)?
+                    }
+                } else {
+                    false
+                }
+                if !is_active || within_durable_watermark || legacy_corruption {
+                    fail WalError.CorruptWal
+                }
+                truncated = true
+                break
+            }
+
+            if seq > flushed_seq && seq != last_valid_seq + 1 {
+                fail WalError.CorruptWal
+            }
+
+            on_frame(seq, payload.view_of())?
+            if seq > max_seq {
+                max_seq = seq
+            }
+            if seq > last_valid_seq {
+                last_valid_seq = seq
+            }
+            offset = offset + frame_header_bytes + payload_len
+        }
+
+        if truncated {
+            if !is_active {
+                fail WalError.CorruptWal
+            }
+            if should_preallocate(w.config) && file_size >= w.config.max_segment_bytes {
+                if zero_dirty_tail_range(h, offset, file_size)? {
+                    try {
+                        zdb_core.io.storage_io.StorageIo.fsync(h)?
+                    } catch {
+                        e => fail wrap_io(e)
+                    }
+                }
+            } else {
+                try {
+                    zdb_core.io.storage_io.StorageIo.truncate(h, offset)?
+                    zdb_core.io.storage_io.StorageIo.fsync(h)?
+                } catch {
+                    e => fail wrap_io(e)
+                }
+            }
+        }
+        if is_active {
+            std.sync.Shared.with_mutex(w.wal_io) { mut st =>
+                st.active_offset = offset
+            }
+        }
+    }
+
+    if last_valid_seq < durable_watermark {
+        fail WalError.CorruptWal
+    }
+
+    let highest_seq = std.sync.Shared.with_mutex(w.wal_io) { mut st =>
+        if last_valid_seq > st.highest_written_seq {
+            st.highest_written_seq = last_valid_seq
+        }
+        st.highest_written_seq
+    }
+    update_durable_fence(w, active_seg_id, w.active_offset(), std.num.max(highest_seq, last_valid_seq))
+    max_seq
+}
+
+pub fn Wal.delete_segments_before(
+    w: Wal,
+    min_keep_segment_id: u64,
+) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
+    let segs = w.list_segments()?
+    let cur_active = w.active_segment_id()
+
+    let has_recycle = !should_preallocate(w.config)
+    let rp = recycle_path(w.dir)
+    if !has_recycle {
+        let r_open: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+            zdb_core.io.storage_io.StorageIo.open(rp, zdb_core.io.storage_io.OpenFlags { read: true })?
+        }
+        if r_open is .Ok(rh) {
+            zdb_core.io.storage_io.StorageIo.close(rh)
+            has_recycle = true
+        }
+    }
+
+    for seg in segs {
+        if seg.id < min_keep_segment_id && seg.id != cur_active {
+            let path = w.segment_path(seg.id)
+            if !has_recycle {
+                let s_open: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+                    zdb_core.io.storage_io.StorageIo.open(path, zdb_core.io.storage_io.OpenFlags { read: true })?
+                }
+                if s_open is .Ok(sh) {
+                    let ssz_res: Result<u64, zdb_core.io.storage_io.StorageError> = try { zdb_core.io.storage_io.StorageIo.file_size(sh)? }
+                    let ssz: u64 = match ssz_res {
+                        .Ok(v) => v,
+                        .Err(_) => 0u64,
+                    }
+                    zdb_core.io.storage_io.StorageIo.close(sh)
+                    if ssz == w.config.max_segment_bytes {
+                        let rn_res: Result<(), zdb_core.io.storage_io.StorageError> = try {
+                            zdb_core.io.storage_io.StorageIo.rename(path, rp)?
+                        }
+                        if rn_res is .Ok(_) {
+                            has_recycle = true
+                            continue
+                        }
+                    }
+                }
+            }
+            let _rm_ok: bool = try {
+                zdb_core.io.storage_io.StorageIo.remove(path)?
+                true
+            } catch {
+                zdb_core.io.storage_io.StorageError.FileNotFound => false
+                e => fail wrap_io(e)
+            }
+        }
+    }
+}
+
+test "Wal group commit, segment rotation, torn tail truncation, and ENOSPC rollback" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(101u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        {
+            let wal = Wal.open("db/wal", WalConfig { max_segment_bytes: 256 })?
+            defer wal.close()
+
+            let q = GroupCommitQueue.new()
+            let p1 = encode_batch_payload([BatchEntry.put("k1", "v1")], [])
+            let p2 = encode_batch_payload([BatchEntry.put("k2", "v2")], [RangeDelete.new("a", "b")])
+
+            q.enqueue(1u64, p1.view_of(), false)
+            q.enqueue(2u64, p2.view_of(), true)
+            assert q.flush(wal)? == 2
+
+            let big: Vec<u8> = Vec.filled(240, 'x')
+            let p3 = encode_batch_payload([BatchEntry.put("big", big.view_of())], [])
+            wal.append_frame(3u64, p3.view_of(), true)?
+            assert wal.active_segment_id() == 2u64
+
+            let h = wal.active_handle().unwrap_or(0u64)
+            assert h != 0u64
+            let garbage: [u8; 8] = [100u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8]
+            zdb_core.io.storage_io.pwrite_all(h, garbage, wal.active_offset())?
+            zdb_core.io.storage_io.StorageIo.fsync(h)?
+        }
+
+        let wal2 = Wal.open("db/wal", WalConfig { max_segment_bytes: 256 })?
+        defer wal2.close()
+
+        let replayed: Vec<u64> = Vec.new()
+        let max_seq = wal2.recover_and_replay(1u64) { seq, payload =>
+            try {
+                let _dec = decode_batch_payload(payload)?
+                replayed.push(seq)
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+        }?
+        assert max_seq == 3u64
+        assert replayed.len() == 3
+        assert replayed[0] == 1u64 && replayed[1] == 2u64 && replayed[2] == 3u64
+
+        // ENOSPC rollback
+        let used = sim.total_bytes_used()
+        sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { enospc_after_bytes: .Some(used + 10) })
+        let p4 = encode_batch_payload([BatchEntry.put("k4", "0123456789abcdef")], [])
+        let off_before = wal2.active_offset()
+        let r_enospc: Result<(), WalError> = try { wal2.append_frame(4u64, p4.view_of(), true)? }
+        assert r_enospc is .Err(.Io(.NoSpaceLeft))
+        assert wal2.active_offset() == off_before
+    }
+}
+
+test "Wal recover_and_replay rejects corrupt frame in historical rotated segment with CorruptWal" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(102u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        {
+            let wal = Wal.open("db2/wal", WalConfig { max_segment_bytes: 64 })?
+            defer wal.close()
+            let p1 = encode_batch_payload([BatchEntry.put("k1", "value-segment-one-payload")], [])
+            wal.append_frame(1u64, p1.view_of(), true)?
+            let p2 = encode_batch_payload([BatchEntry.put("k2", "value-segment-two-payload")], [])
+            wal.append_frame(2u64, p2.view_of(), true)?
+            assert wal.active_segment_id() >= 2u64
+        }
+        {
+            let h = zdb_core.io.storage_io.StorageIo.open("db2/wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+            })?
+            defer zdb_core.io.storage_io.StorageIo.close(h)
+            let b: [u8; 1] = [0u8; 1]
+            let _ = zdb_core.io.storage_io.pread_all(h, mut b, wal_header_bytes + frame_header_bytes)?
+            b[0] = b[0] ^ 0xFFu8
+            zdb_core.io.storage_io.pwrite_all(h, b, wal_header_bytes + frame_header_bytes)?
+            zdb_core.io.storage_io.StorageIo.fsync(h)?
+        }
+        let wal2 = Wal.open("db2/wal", WalConfig { max_segment_bytes: 64 })?
+        defer wal2.close()
+        let count: u64 = 0
+        let res: Result<u64, WalError> = try {
+            wal2.recover_and_replay(1u64) { _seq, _payload =>
+                count = count + 1
+                .Ok(())
+            }?
+        }
+        assert res is .Err(.CorruptWal)
+    }
+}
+
+test "Wal append_frame_with_durability(durable=true, fsync=false) + sync_active fails closed on corruption" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(606u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        let frame2_offset: u64 = 0
+        {
+            let wal = Wal.open("db_c6/wal", WalConfig {})?
+            defer wal.close()
+            let p1 = encode_batch_payload([BatchEntry.put("k1", "v1")], [])
+            let p2 = encode_batch_payload([BatchEntry.put("k2", "v2")], [])
+            let p3 = encode_batch_payload([BatchEntry.put("k3", "v3")], [])
+            wal.append_frame_with_durability(1u64, p1.view_of(), WalWriteOptions { durable_flag: true, fsync_now: false })?
+            frame2_offset = wal.active_offset()
+            wal.append_frame_with_durability(2u64, p2.view_of(), WalWriteOptions { durable_flag: true, fsync_now: false })?
+            wal.append_frame_with_durability(3u64, p3.view_of(), WalWriteOptions { durable_flag: true, fsync_now: false })?
+            wal.sync_active()?
+        }
+        {
+            let h = zdb_core.io.storage_io.StorageIo.open("db_c6/wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+            })?
+            defer zdb_core.io.storage_io.StorageIo.close(h)
+            let b: [u8; 1] = [0u8; 1]
+            let _ = zdb_core.io.storage_io.pread_all(h, mut b, frame2_offset + frame_header_bytes)?
+            b[0] = b[0] ^ 0xFFu8
+            zdb_core.io.storage_io.pwrite_all(h, b, frame2_offset + frame_header_bytes)?
+            zdb_core.io.storage_io.StorageIo.fsync(h)?
+        }
+        let wal2 = Wal.open("db_c6/wal", WalConfig {})?
+        defer wal2.close()
+        let count: u64 = 0
+        let res: Result<u64, WalError> = try {
+            wal2.recover_and_replay(1u64) { _seq, _payload =>
+                count = count + 1
+                .Ok(())
+            }?
+        }
+        assert res is .Err(.CorruptWal)
+    }
+}
+
+test "Final acknowledged WAL frame corruption fails closed with CorruptWal" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(2021u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        let last_frame_offset: u64 = 0
+        {
+            let wal = Wal.open("f2_final/wal", WalConfig {})?
+            defer wal.close()
+            let p1 = encode_batch_payload([BatchEntry.put("k1", "v1")], [])
+            let p2 = encode_batch_payload([BatchEntry.put("k2", "v2-final")], [])
+            wal.append_frame(1u64, p1.view_of(), true)?
+            last_frame_offset = wal.active_offset()
+            wal.append_frame(2u64, p2.view_of(), true)?
+            assert wal.persisted_durable_seq() == 2u64
+        }
+        {
+            let h = zdb_core.io.storage_io.StorageIo.open("f2_final/wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+            })?
+            defer zdb_core.io.storage_io.StorageIo.close(h)
+            let b: [u8; 1] = [0u8; 1]
+            let _ = zdb_core.io.storage_io.pread_all(h, mut b, last_frame_offset + frame_header_bytes)?
+            b[0] = b[0] ^ 0x01u8
+            zdb_core.io.storage_io.pwrite_all(h, b, last_frame_offset + frame_header_bytes)?
+            zdb_core.io.storage_io.StorageIo.fsync(h)?
+        }
+        {
+            let wal2 = Wal.open("f2_final/wal", WalConfig {})?
+            defer wal2.close()
+            assert wal2.persisted_durable_seq() == 2u64
+            let res: Result<u64, WalError> = try {
+                wal2.recover_and_replay(1u64) { _seq, _payload => .Ok(()) }?
+            }
+            assert res is .Err(.CorruptWal)
+        }
+        zdb_core.io.storage_io.StorageIo.remove("f2_final/wal/wal_durable.meta")?
+        {
+            let wal3 = Wal.open("f2_final/wal", WalConfig {})?
+            defer wal3.close()
+            assert wal3.persisted_durable_seq() == 0u64
+            let res: Result<u64, WalError> = try {
+                wal3.recover_and_replay(1u64) { _seq, _payload => .Ok(()) }?
+            }
+            assert res is .Err(.CorruptWal)
+        }
+    }
+}
+
+test "Bit-flipped len field in acknowledged WAL frame fails closed with CorruptWal" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(2022u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        let frame2_offset: u64 = 0
+        {
+            let wal = Wal.open("f2_len/wal", WalConfig {})?
+            defer wal.close()
+            let p1 = encode_batch_payload([BatchEntry.put("k1", "v1")], [])
+            let p2 = encode_batch_payload([BatchEntry.put("k2", "v2")], [])
+            let p3 = encode_batch_payload([BatchEntry.put("k3", "v3")], [])
+            wal.append_frame(1u64, p1.view_of(), true)?
+            frame2_offset = wal.active_offset()
+            wal.append_frame(2u64, p2.view_of(), true)?
+            wal.append_frame(3u64, p3.view_of(), true)?
+        }
+        {
+            let h = zdb_core.io.storage_io.StorageIo.open("f2_len/wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+            })?
+            defer zdb_core.io.storage_io.StorageIo.close(h)
+            let len_bytes: [u8; 4] = [0u8; 4]
+            let _ = zdb_core.io.storage_io.pread_all(h, mut len_bytes, frame2_offset)?
+            len_bytes[2] = len_bytes[2] ^ 0x40u8
+            zdb_core.io.storage_io.pwrite_all(h, len_bytes, frame2_offset)?
+            zdb_core.io.storage_io.StorageIo.fsync(h)?
+        }
+        {
+            let wal2 = Wal.open("f2_len/wal", WalConfig {})?
+            defer wal2.close()
+            let res: Result<u64, WalError> = try { wal2.recover_and_replay(1u64) { _, _ => .Ok(()) }? }
+            assert res is .Err(.CorruptWal)
+        }
+        zdb_core.io.storage_io.StorageIo.remove("f2_len/wal/wal_durable.meta")?
+        {
+            let wal3 = Wal.open("f2_len/wal", WalConfig {})?
+            defer wal3.close()
+            let res: Result<u64, WalError> = try { wal3.recover_and_replay(1u64) { _, _ => .Ok(()) }? }
+            assert res is .Err(.CorruptWal)
+        }
+    }
+}
+
+test "Unacknowledged deferred-sync frames before sync_active with reordered corruption truncate cleanly" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(2023u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        let frame2_offset: u64 = 0
+        {
+            let wal = Wal.open("f2_reorder/wal", WalConfig {})?
+            defer wal.close()
+            let p1 = encode_batch_payload([BatchEntry.put("k1", "acked")], [])
+            let p2 = encode_batch_payload([BatchEntry.put("k2", "unacked-2")], [])
+            let p3 = encode_batch_payload([BatchEntry.put("k3", "unacked-3")], [])
+            wal.append_frame(1u64, p1.view_of(), true)?
+            assert wal.persisted_durable_seq() == 1u64
+            frame2_offset = wal.active_offset()
+            wal.append_frame_with_durability(2u64, p2.view_of(), WalWriteOptions { durable_flag: false, fsync_now: false })?
+            wal.append_frame_with_durability(3u64, p3.view_of(), WalWriteOptions { durable_flag: false, fsync_now: false })?
+            assert wal.persisted_durable_seq() == 1u64
+        }
+        {
+            let h = zdb_core.io.storage_io.StorageIo.open("f2_reorder/wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+            })?
+            defer zdb_core.io.storage_io.StorageIo.close(h)
+            let b: [u8; 1] = [0u8; 1]
+            let _ = zdb_core.io.storage_io.pread_all(h, mut b, frame2_offset + frame_header_bytes)?
+            b[0] = b[0] ^ 0xFFu8
+            zdb_core.io.storage_io.pwrite_all(h, b, frame2_offset + frame_header_bytes)?
+            zdb_core.io.storage_io.StorageIo.fsync(h)?
+        }
+        let wal2 = Wal.open("f2_reorder/wal", WalConfig {})?
+        defer wal2.close()
+        let replayed: Vec<u64> = Vec.new()
+        let max_seq = wal2.recover_and_replay(1u64) { seq, _ =>
+            replayed.push(seq)
+            .Ok(())
+        }?
+        assert max_seq == 1u64
+        assert replayed.len() == 1 && replayed[0] == 1u64
+    }
+}
+
+test "Dual-slot wal_durable.meta survives torn newer slot, upgrades legacy v1, and never truncates fsynced WAL on meta failure" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(3001u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        {
+            let wal = Wal.open("g3_dual/wal", WalConfig {})?
+            defer wal.close()
+            let s: u64 = 1
+            while s <= 3 {
+                let p = encode_batch_payload([BatchEntry.put("k$s", "val")], [])
+                wal.append_frame(s, p.view_of(), true)?
+                s = s + 1
+            }
+            assert wal.persisted_durable_seq() == 3u64
+            assert wal.durable_meta_slot() == 1u8
+            assert wal.durable_meta_gen() == 4u32
+        }
+        {
+            let mh = zdb_core.io.storage_io.StorageIo.open("g3_dual/wal/wal_durable.meta", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+            })?
+            defer zdb_core.io.storage_io.StorageIo.close(mh)
+            assert zdb_core.io.storage_io.StorageIo.file_size(mh)? == wal_durable_meta_bytes
+            let bad: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+            zdb_core.io.storage_io.pwrite_all(mh, bad, wal_durable_slot_bytes + 8)?
+            zdb_core.io.storage_io.StorageIo.fsync(mh)?
+        }
+        {
+            let wal2 = Wal.open("g3_dual/wal", WalConfig {})?
+            defer wal2.close()
+            assert wal2.persisted_durable_seq() == 2u64
+            assert wal2.durable_meta_slot() == 0u8
+            assert wal2.durable_meta_gen() == 3u32
+            let replayed: Vec<u64> = Vec.new()
+            let max_seq = wal2.recover_and_replay(1u64) { seq, _ =>
+            replayed.push(seq)
+            .Ok(())
+        }?
+            assert max_seq == 3u64
+            assert replayed.len() == 3
+        }
+        {
+            let mh = zdb_core.io.storage_io.StorageIo.open("g3_dual/wal/wal_durable.meta", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+            })?
+            defer zdb_core.io.storage_io.StorageIo.close(mh)
+            let bad: [u8; 4] = [0xBAu8, 0xADu8, 0xF0u8, 0x0Du8]
+            zdb_core.io.storage_io.pwrite_all(mh, bad, 8)?
+            zdb_core.io.storage_io.StorageIo.fsync(mh)?
+        }
+        let corrupt_open: Result<Wal, WalError> = try { Wal.open("g3_dual/wal", WalConfig {})? }
+        match move corrupt_open {
+            .Ok(w_unexpected) => {
+                w_unexpected.close()
+                assert false
+            },
+            .Err(e) => assert e is .CorruptWal,
+        }
+
+        // Legacy 24-byte v1 upgrade
+        {
+            {
+                let wal = Wal.open("g3_v1/wal", WalConfig {})?
+                defer wal.close()
+                let p1 = encode_batch_payload([BatchEntry.put("k1", "v1")], [])
+                wal.append_frame(1u64, p1.view_of(), true)?
+            }
+
+            let mh = zdb_core.io.storage_io.StorageIo.open("g3_v1/wal/wal_durable.meta", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+                truncate: true,
+            })?
+            defer zdb_core.io.storage_io.StorageIo.close(mh)
+            let v1: [u8; 24] = [0u8; 24]
+            copy_slice(mut v1, 0, wal_durable_magic)
+            write_u32_le(mut v1, 4, wal_durable_version_v1)
+            write_u64_le(mut v1, 8, 1u64)
+            write_u32_le(mut v1, 20, 0u32)
+            let crc = std.hash.crc32c_from(std.hash.crc32c(v1[0..16]), v1[20..24])
+            write_u32_le(mut v1, 16, crc)
+            zdb_core.io.storage_io.pwrite_all(mh, v1, 0)?
+            zdb_core.io.storage_io.StorageIo.fsync(mh)?
+        }
+        {
+            let wal = Wal.open("g3_v1/wal", WalConfig {})?
+            defer wal.close()
+            assert wal.persisted_durable_seq() == 1u64
+            let p2 = encode_batch_payload([BatchEntry.put("k2", "v2")], [])
+            wal.append_frame(2u64, p2.view_of(), true)?
+            assert wal.persisted_durable_seq() == 2u64
+            let mh = wal.durable_meta_handle().unwrap_or(0u64)
+            assert zdb_core.io.storage_io.StorageIo.file_size(mh)? == wal_durable_meta_bytes
+        }
+
+        // Failure in persistDurableWatermark AFTER WAL fsync MUST NOT truncate already-fsynced WAL frame!
+        {
+            let wal = Wal.open("g3_notrunc/wal", WalConfig {})?
+            defer wal.close()
+            let p1 = encode_batch_payload([BatchEntry.put("k1", "v1")], [])
+            wal.append_frame(1u64, p1.view_of(), true)?
+            let offset_after_1 = wal.active_offset()
+            if wal.durable_meta_handle() is .Some(mh) {
+                zdb_core.io.storage_io.StorageIo.close(mh)
+            }
+            let p2 = encode_batch_payload([BatchEntry.put("k2", "v2-fsynced")], [])
+            let err_res: Result<(), WalError> = try { wal.append_frame(2u64, p2.view_of(), true)? }
+            assert err_res is .Err(.DurableMetaFailed)
+            let _ = wal.clear_durable_meta_handle()
+            assert wal.active_offset() > offset_after_1
+            let ah = wal.active_handle().unwrap_or(0u64)
+            assert zdb_core.io.storage_io.StorageIo.file_size(ah)? >= wal.active_offset()
+        }
+        {
+            let wal_reopen = Wal.open("g3_notrunc/wal", WalConfig {})?
+            defer wal_reopen.close()
+            let replayed: Vec<u64> = Vec.new()
+            let max_seq = wal_reopen.recover_and_replay(1u64) { seq, _ =>
+            replayed.push(seq)
+            .Ok(())
+        }?
+            assert max_seq == 2u64
+            assert replayed.len() == 2 && replayed[0] == 1u64 && replayed[1] == 2u64
+        }
+    }
+}
+
+test "Missing intermediate unflushed WAL segment fails closed with CorruptWal" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(3002u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        {
+            let wal = Wal.open("g3_gap/wal", WalConfig {})?
+            defer wal.close()
+            let p = encode_batch_payload([BatchEntry.put("k", "v")], [])
+            let s: u64 = 101
+            while s <= 105 {
+                wal.append_frame(s, p.view_of(), true)?
+                s = s + 1
+            }
+            wal.rotate_segment()?
+            while s <= 110 {
+                wal.append_frame(s, p.view_of(), true)?
+                s = s + 1
+            }
+            wal.rotate_segment()?
+            while s <= 115 {
+                wal.append_frame(s, p.view_of(), true)?
+                s = s + 1
+            }
+            assert wal.active_segment_id() == 3u64
+            assert wal.persisted_durable_seq() == 115u64
+        }
+
+        zdb_core.io.storage_io.StorageIo.remove("g3_gap/wal/wal_00000002.log")?
+        {
+            let wal2 = Wal.open("g3_gap/wal", WalConfig {})?
+            defer wal2.close()
+            let res: Result<u64, WalError> = try {
+                wal2.recover_and_replay_with_flushed_seq(1u64, 100u64) { _, _ => .Ok(()) }?
+            }
+            assert res is .Err(.CorruptWal)
+        }
+
+        zdb_core.io.storage_io.StorageIo.remove("g3_gap/wal/wal_00000001.log")?
+        {
+            let wal3 = Wal.open("g3_gap/wal", WalConfig {})?
+            defer wal3.close()
+            let res: Result<u64, WalError> = try {
+                wal3.recover_and_replay_with_flushed_seq(1u64, 100u64) { _, _ => .Ok(()) }?
+            }
+            assert res is .Err(.CorruptWal)
+        }
+    }
+}
+
+test "Pre-zeroed WAL segments — clean reopen, torn tail, mid-log corruption, and rotation truncation" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1501u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        let seg_size: u64 = 64 * 1024
+        let cfg = WalConfig { max_segment_bytes: seg_size, preallocate_segments: true }
+
+        // 1. Clean reopen preserves 64 KiB
+        let expected_off_after_2: u64 = 0
+        {
+            let wal = Wal.open("p1_clean/wal", cfg)?
+            defer wal.close()
+            assert zdb_core.io.storage_io.StorageIo.file_size(wal.active_handle().unwrap_or(0u64))? == seg_size
+            assert wal.active_offset() == wal_header_bytes
+
+            let p1 = encode_batch_payload([BatchEntry.put("k1", "val1")], [])
+            let p2 = encode_batch_payload([BatchEntry.put("k2", "val2")], [])
+            wal.append_frame(1u64, p1.view_of(), true)?
+            wal.append_frame(2u64, p2.view_of(), true)?
+            expected_off_after_2 = wal.active_offset()
+            assert expected_off_after_2 > wal_header_bytes && expected_off_after_2 < seg_size
+        }
+        {
+            let wal2 = Wal.open("p1_clean/wal", cfg)?
+            defer wal2.close()
+            assert wal2.active_offset() == expected_off_after_2
+            assert zdb_core.io.storage_io.StorageIo.file_size(wal2.active_handle().unwrap_or(0u64))? == seg_size
+            let replayed: Vec<u64> = Vec.new()
+            let max_seq = wal2.recover_and_replay(1u64) { seq, _ =>
+            replayed.push(seq)
+            .Ok(())
+        }?
+            assert max_seq == 2u64
+            assert replayed.len() == 2
+            let p3 = encode_batch_payload([BatchEntry.put("k3", "val3")], [])
+            wal2.append_frame(3u64, p3.view_of(), true)?
+            assert wal2.active_offset() > expected_off_after_2
+        }
+
+        // 2. Torn unacknowledged frame before zero tail
+        {
+            let valid_end: u64 = 0
+            {
+                let wal = Wal.open("p1_torn/wal", cfg)?
+                defer wal.close()
+                let p1 = encode_batch_payload([BatchEntry.put("t1", "ok1")], [])
+                wal.append_frame(1u64, p1.view_of(), true)?
+                valid_end = wal.active_offset()
+                let torn: [u8; 19] = [0x20u8, 0u8, 0u8, 0u8, 0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 'b', 'a', 'd']
+                let ah = wal.active_handle().unwrap_or(0u64)
+                zdb_core.io.storage_io.pwrite_all(ah, torn, valid_end)?
+                zdb_core.io.storage_io.StorageIo.fsync(ah)?
+            }
+            let wal2 = Wal.open("p1_torn/wal", cfg)?
+            defer wal2.close()
+            let replayed: Vec<u64> = Vec.new()
+            let max_seq = wal2.recover_and_replay(1u64) { seq, _ =>
+            replayed.push(seq)
+            .Ok(())
+        }?
+            assert max_seq == 1u64
+            assert wal2.active_offset() == valid_end
+            let check: [u8; 16] = [0u8; 16]
+            let _ = zdb_core.io.storage_io.pread_all(wal2.active_handle().unwrap_or(0u64), mut check, valid_end)?
+            assert !has_nonzero(check)
+        }
+
+        // 3. Mid-log zeroed corruption fails closed
+        {
+            let frame2_off: u64 = 0
+            {
+                let wal = Wal.open("p1_midzero/wal", cfg)?
+                defer wal.close()
+                let p = encode_batch_payload([BatchEntry.put("m", "payload")], [])
+                wal.append_frame(1u64, p.view_of(), true)?
+                frame2_off = wal.active_offset()
+                wal.append_frame(2u64, p.view_of(), true)?
+                wal.append_frame(3u64, p.view_of(), true)?
+            }
+            {
+                let h = zdb_core.io.storage_io.StorageIo.open("p1_midzero/wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags {
+                    read: true,
+                    write: true,
+                })?
+                defer zdb_core.io.storage_io.StorageIo.close(h)
+                let zeros: [u8; 16] = [0u8; 16]
+                zdb_core.io.storage_io.pwrite_all(h, zeros, frame2_off)?
+                zdb_core.io.storage_io.StorageIo.fsync(h)?
+            }
+            {
+                let wal2 = Wal.open("p1_midzero/wal", cfg)?
+                defer wal2.close()
+                let res: Result<u64, WalError> = try { wal2.recover_and_replay(1u64) { _, _ => .Ok(()) }? }
+                assert res is .Err(.CorruptWal)
+            }
+            zdb_core.io.storage_io.StorageIo.remove("p1_midzero/wal/wal_durable.meta")?
+            {
+                let wal3 = Wal.open("p1_midzero/wal", WalConfig {
+                    max_segment_bytes: seg_size,
+                    preallocate_segments: true,
+                    sync_durable_meta_per_commit: false,
+                })?
+                defer wal3.close()
+                let res: Result<u64, WalError> = try { wal3.recover_and_replay(1u64) { _, _ => .Ok(()) }? }
+                assert res is .Err(.CorruptWal)
+            }
+        }
+
+        // 4. Rotation truncates old segment and pre-allocates new segment
+        {
+            let seg1_exact_end: u64 = 0
+            {
+                let wal = Wal.open("p1_rot/wal", cfg)?
+                defer wal.close()
+                let p1 = encode_batch_payload([BatchEntry.put("r1", "seg1")], [])
+                wal.append_frame(1u64, p1.view_of(), true)?
+                seg1_exact_end = wal.active_offset()
+                wal.rotate_segment()?
+                assert wal.active_segment_id() == 2u64
+                assert zdb_core.io.storage_io.StorageIo.file_size(wal.active_handle().unwrap_or(0u64))? == seg_size
+                let old_h = zdb_core.io.storage_io.StorageIo.open("p1_rot/wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags { read: true })?
+                defer zdb_core.io.storage_io.StorageIo.close(old_h)
+                assert zdb_core.io.storage_io.StorageIo.file_size(old_h)? == seg1_exact_end
+                let p2 = encode_batch_payload([BatchEntry.put("r2", "seg2")], [])
+                wal.append_frame(2u64, p2.view_of(), true)?
+            }
+            let wal2 = Wal.open("p1_rot/wal", cfg)?
+            defer wal2.close()
+            let replayed: Vec<u64> = Vec.new()
+            let max_seq = wal2.recover_and_replay(1u64) { seq, _ =>
+            replayed.push(seq)
+            .Ok(())
+        }?
+            assert max_seq == 2u64
+            assert replayed.len() == 2
+        }
+    }
+}
+
+test "Direct WAL serialization matches encode_batch_payload + append_frames_with_durability byte-for-byte" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1601u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        let cfg = WalConfig {
+            max_segment_bytes: 256 * 1024,
+            preallocate_segments: false,
+            sync_durable_meta_per_commit: false,
+        }
+        let wal_ref = Wal.open("w16_ref/wal", cfg)?
+        defer wal_ref.close()
+        let wal_dir = Wal.open("w16_direct/wal", cfg)?
+        defer wal_dir.close()
+        let wal_ent = Wal.open("w16_entries/wal", cfg)?
+        defer wal_ent.close()
+
+        let wb1 = WriteBatch.new()
+        wb1.put("k1", "value-one")
+        wb1.put("k-empty", "")
+        wb1.delete("k-tomb")
+        wb1.delete_range("ra", "rz")
+        wb1.delete_range("s0", "")
+
+        // Note: construct cleanly via BatchEntry.delete or explicit bytes
+        let e1_vec: Vec<BatchEntry> = Vec.new()
+        e1_vec.push(BatchEntry.put("k1", "value-one"))
+        e1_vec.push(BatchEntry.put("k-empty", ""))
+        let tomb_k: Vec<u8> = Vec.new()
+        tomb_k.push_bytes("k-tomb")
+        let tomb_v: Vec<u8> = Vec.new()
+        tomb_v.push_bytes("ignored-for-tombstone")
+        e1_vec.push(BatchEntry { key: move tomb_k, value: move tomb_v, is_tombstone: true })
+
+        let rds1: Vec<RangeDelete> = Vec.new()
+        rds1.push(RangeDelete.new("ra", "rz"))
+        rds1.push(RangeDelete.new("s0", ""))
+
+        let big_val: Vec<u8> = Vec.filled(6000, 0u8)
+        let bi: u64 = 0
+        while bi < 6000 {
+            big_val[bi] = ((bi * 17 + 3) & 0xFF).to_u8()
+            bi = bi + 1
+        }
+        let wb2 = WriteBatch.new()
+        wb2.put("big-key", big_val.view_of())
+        let entries2 = [BatchEntry.put("big-key", big_val.view_of())]
+
+        wal_ref.begin_coalesced_batch()
+        wal_dir.begin_coalesced_batch()
+        wal_ent.begin_coalesced_batch()
+
+        let p1 = encode_batch_payload(e1_vec.view_of(), rds1.view_of())
+        let p2 = encode_batch_payload(entries2, [])
+        assert p1.len() == encoded_write_batch_size(wb1)
+        assert p1.len() == encoded_batch_size(e1_vec.view_of(), rds1.view_of())
+        assert p2.len() == encoded_write_batch_size(wb2)
+
+        wal_ref.append_frames_with_durability([CommitFrame { seq: 1u64, payload: p1.clone() }], WalWriteOptions { durable_flag: true, fsync_now: false })?
+        wal_ref.append_frames_with_durability([CommitFrame { seq: 2u64, payload: p2.clone() }], WalWriteOptions { durable_flag: false, fsync_now: false })?
+
+        wal_dir.append_batch_direct(1u64, wb1, WalWriteOptions { durable_flag: true, fsync_now: false })?
+        wal_dir.append_batch_direct(2u64, wb2, WalWriteOptions { durable_flag: false, fsync_now: false })?
+
+        wal_ent.append_batch_entries_direct(1u64, e1_vec.view_of(), rds1.view_of(), WalWriteOptions { durable_flag: true, fsync_now: false })?
+        wal_ent.append_batch_entries_direct(2u64, entries2, [], WalWriteOptions { durable_flag: false, fsync_now: false })?
+
+        assert std.bytes.eq(wal_ref.coalesce_buf_copy().view_of(), wal_dir.coalesce_buf_copy().view_of())
+        assert std.bytes.eq(wal_ref.coalesce_buf_copy().view_of(), wal_ent.coalesce_buf_copy().view_of())
+
+        wal_ref.sync_active()?
+        wal_dir.sync_active()?
+        wal_ent.sync_active()?
+
+        wal_ref.append_frames_with_durability([CommitFrame { seq: 3u64, payload: p1 }], WalWriteOptions { durable_flag: true, fsync_now: true })?
+        wal_ref.append_frames_with_durability([CommitFrame { seq: 4u64, payload: p2 }], WalWriteOptions { durable_flag: true, fsync_now: true })?
+
+        wal_dir.append_batch_direct(3u64, wb1, WalWriteOptions { durable_flag: true, fsync_now: true })?
+        wal_dir.append_batch_direct(4u64, wb2, WalWriteOptions { durable_flag: true, fsync_now: true })?
+
+        wal_ent.append_batch_entries_direct(3u64, e1_vec.view_of(), rds1.view_of(), WalWriteOptions { durable_flag: true, fsync_now: true })?
+        wal_ent.append_batch_entries_direct(4u64, entries2, [], WalWriteOptions { durable_flag: true, fsync_now: true })?
+
+        let h_ref = wal_ref.active_handle().unwrap_or(0u64)
+        let h_dir = wal_dir.active_handle().unwrap_or(0u64)
+        let h_ent = wal_ent.active_handle().unwrap_or(0u64)
+        let sz_ref = zdb_core.io.storage_io.StorageIo.file_size(h_ref)?
+        assert sz_ref == zdb_core.io.storage_io.StorageIo.file_size(h_dir)?
+        assert sz_ref == zdb_core.io.storage_io.StorageIo.file_size(h_ent)?
+
+        let b_ref: Vec<u8> = Vec.filled(sz_ref, 0u8)
+        let b_dir: Vec<u8> = Vec.filled(sz_ref, 0u8)
+        let b_ent: Vec<u8> = Vec.filled(sz_ref, 0u8)
+        let m_ref = b_ref.view_of_mut()
+        let m_dir = b_dir.view_of_mut()
+        let m_ent = b_ent.view_of_mut()
+        let _ = zdb_core.io.storage_io.pread_all(h_ref, mut m_ref, 0)?
+        let _ = zdb_core.io.storage_io.pread_all(h_dir, mut m_dir, 0)?
+        let _ = zdb_core.io.storage_io.pread_all(h_ent, mut m_ent, 0)?
+        assert std.bytes.eq(b_ref.view_of(), b_dir.view_of())
+        assert std.bytes.eq(b_ref.view_of(), b_ent.view_of())
+    }
+}
+
+test "Pipelined detach_coalesced_locked + flush_detached_ordered enforces FIFO order, buffer reuse, and poison propagation" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1602u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        {
+            let wal = Wal.open("w16_fifo/wal", WalConfig {
+                preallocate_segments: false,
+                sync_durable_meta_per_commit: true,
+            })?
+            defer wal.close()
+
+            let wb1 = WriteBatch.new()
+            wb1.put("k1", "v1")
+            wal.begin_coalesced_batch()
+            wal.append_batch_direct(1u64, wb1, WalWriteOptions { durable_flag: true, fsync_now: false })?
+            let t1 = wal.detach_coalesced_locked(1u64)?
+
+            let wb2 = WriteBatch.new()
+            wb2.put("k2", "v2")
+            wal.begin_coalesced_batch()
+            wal.append_batch_direct(2u64, wb2, WalWriteOptions { durable_flag: true, fsync_now: false })?
+            let t2 = wal.detach_coalesced_locked(1u64)?
+
+            assert t1.ticket_id == 1u64
+            assert t2.ticket_id == 2u64
+
+            wal.flush_detached_ordered(mut t1)?
+            wal.flush_detached_ordered(mut t2)?
+
+            assert wal.persisted_durable_seq() == 2u64
+            assert wal.recycled_buf_count() >= 1
+        }
+        {
+            let wal2 = Wal.open("w16_fifo/wal", WalConfig { preallocate_segments: false })?
+            defer wal2.close()
+            let replayed: Vec<u64> = Vec.new()
+            let max_seq = wal2.recover_and_replay(1u64) { seq, _ =>
+            replayed.push(seq)
+            .Ok(())
+        }?
+            assert max_seq == 2u64
+            assert replayed.len() == 2 && replayed[0] == 1u64 && replayed[1] == 2u64
+        }
+        {
+            let wal = Wal.open("w16_poison/wal", WalConfig {
+                preallocate_segments: false,
+                sync_durable_meta_per_commit: false,
+            })?
+            defer wal.close()
+
+            let wb1 = WriteBatch.new()
+            wb1.put("p1", "0123456789abcdef0123456789abcdef")
+            wal.begin_coalesced_batch()
+            wal.append_batch_direct(1u64, wb1, WalWriteOptions { durable_flag: true, fsync_now: false })?
+            let t1 = wal.detach_coalesced_locked(1u64)?
+
+            let wb2 = WriteBatch.new()
+            wb2.put("p2", "short")
+            wal.begin_coalesced_batch()
+            wal.append_batch_direct(2u64, wb2, WalWriteOptions { durable_flag: true, fsync_now: false })?
+            let t2 = wal.detach_coalesced_locked(1u64)?
+
+            let used = sim.total_bytes_used()
+            sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { enospc_after_bytes: .Some(used + 4) })
+            let r1: Result<(), WalError> = try { wal.flush_detached_ordered(mut t1)? }
+            assert r1 is .Err(.Io(.NoSpaceLeft))
+
+            sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
+            let r2: Result<(), WalError> = try { wal.flush_detached_ordered(mut t2)? }
+            assert r2 is .Err(.Io(.NoSpaceLeft))
+        }
+    }
+}
+
+test "Single-fdatasync mode recovers torn synced final frame, detects 320 KiB mid-log corruption, and scrubs dirty tail" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1701u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        // 1. Torn synced final frame
+        {
+            let cfg = WalConfig {
+                max_segment_bytes: 64 * 1024,
+                preallocate_segments: true,
+                sync_durable_meta_per_commit: false,
+            }
+            let frame2_off: u64 = 0
+            {
+                let wal = Wal.open("w17_torn_synced/wal", cfg)?
+                defer wal.close()
+                assert !wal.has_durable_meta()
+                let p1 = encode_batch_payload([BatchEntry.put("k1", "committed-v1")], [])
+                let p2 = encode_batch_payload([BatchEntry.put("k2", "in-flight-torn-v2")], [])
+                wal.append_frame(1u64, p1.view_of(), true)?
+                frame2_off = wal.active_offset()
+                wal.append_frame_with_durability(2u64, p2.view_of(), WalWriteOptions { durable_flag: true, fsync_now: false })?
+            }
+            {
+                let h = zdb_core.io.storage_io.StorageIo.open("w17_torn_synced/wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags {
+                    read: true,
+                    write: true,
+                })?
+                defer zdb_core.io.storage_io.StorageIo.close(h)
+                let b: [u8; 1] = [0u8; 1]
+                let _ = zdb_core.io.storage_io.pread_all(h, mut b, frame2_off + frame_header_bytes)?
+                b[0] = b[0] ^ 0xFFu8
+                zdb_core.io.storage_io.pwrite_all(h, b, frame2_off + frame_header_bytes)?
+                zdb_core.io.storage_io.StorageIo.fsync(h)?
+            }
+            let wal2 = Wal.open("w17_torn_synced/wal", cfg)?
+            defer wal2.close()
+            let replayed: Vec<u64> = Vec.new()
+            let max_seq = wal2.recover_and_replay(1u64) { seq, _ =>
+            replayed.push(seq)
+            .Ok(())
+        }?
+            assert max_seq == 1u64
+            assert wal2.active_offset() == frame2_off
+            let p2_new = encode_batch_payload([BatchEntry.put("k2", "new-v2")], [])
+            wal2.append_frame(2u64, p2_new.view_of(), true)?
+        }
+
+        // 2. 320 KiB streaming mid-log corruption
+        {
+            let cfg = WalConfig {
+                max_segment_bytes: 512 * 1024,
+                preallocate_segments: true,
+                sync_durable_meta_per_commit: false,
+            }
+            let frame2_off: u64 = 0
+            {
+                let wal = Wal.open("w17_320k/wal", cfg)?
+                defer wal.close()
+                let p1 = encode_batch_payload([BatchEntry.put("k1", "ok1")], [])
+                wal.append_frame(1u64, p1.view_of(), true)?
+                frame2_off = wal.active_offset()
+                let big_val: Vec<u8> = Vec.filled(320 * 1024, 'Z')
+                let p2 = encode_batch_payload([BatchEntry.put("big", big_val.view_of())], [])
+                wal.append_frame(2u64, p2.view_of(), true)?
+                let p3 = encode_batch_payload([BatchEntry.put("k3", "after-320k")], [])
+                wal.append_frame(3u64, p3.view_of(), true)?
+            }
+            {
+                let h = zdb_core.io.storage_io.StorageIo.open("w17_320k/wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags {
+                    read: true,
+                    write: true,
+                })?
+                defer zdb_core.io.storage_io.StorageIo.close(h)
+                let zeros: [u8; 16] = [0u8; 16]
+                zdb_core.io.storage_io.pwrite_all(h, zeros, frame2_off)?
+                zdb_core.io.storage_io.StorageIo.fsync(h)?
+            }
+            let wal2 = Wal.open("w17_320k/wal", cfg)?
+            defer wal2.close()
+            let res: Result<u64, WalError> = try { wal2.recover_and_replay(1u64) { _, _ => .Ok(()) }? }
+            assert res is .Err(.CorruptWal)
+        }
+
+        // 3. Dirty tail behind (0,0,0) scrubbed on reopen
+        {
+            let cfg = WalConfig {
+                max_segment_bytes: 64 * 1024,
+                preallocate_segments: true,
+                sync_durable_meta_per_commit: false,
+            }
+            let end_after_1: u64 = 0
+            {
+                let wal = Wal.open("w17_dirty_tail/wal", cfg)?
+                defer wal.close()
+                let p1 = encode_batch_payload([BatchEntry.put("d1", "v1")], [])
+                wal.append_frame(1u64, p1.view_of(), true)?
+                end_after_1 = wal.active_offset()
+                let dirty: [u8; 12] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+                let ah = wal.active_handle().unwrap_or(0u64)
+                zdb_core.io.storage_io.pwrite_all(ah, dirty, end_after_1 + 32)?
+                zdb_core.io.storage_io.StorageIo.fsync(ah)?
+            }
+            {
+                let wal1 = Wal.open("w17_dirty_tail/wal", cfg)?
+                defer wal1.close()
+                let max_seq = wal1.recover_and_replay(1u64) { _, _ => .Ok(()) }?
+                assert max_seq == 1u64
+                assert wal1.active_offset() == end_after_1
+                let check: [u8; 12] = [0u8; 12]
+                let _ = zdb_core.io.storage_io.pread_all(wal1.active_handle().unwrap_or(0u64), mut check, end_after_1 + 32)?
+                assert !has_nonzero(check)
+                let p2 = encode_batch_payload([BatchEntry.put("d2", "v2")], [])
+                wal1.append_frame(2u64, p2.view_of(), true)?
+            }
+            {
+                let wal2 = Wal.open("w17_dirty_tail/wal", cfg)?
+                defer wal2.close()
+                let replayed: Vec<u64> = Vec.new()
+                let max_seq = wal2.recover_and_replay(1u64) { seq, _ =>
+            replayed.push(seq)
+            .Ok(())
+        }?
+                assert max_seq == 2u64
+                assert replayed.len() == 2
+            }
+        }
+    }
+}
+
+test "Orphan wal_init.tmp cleanup on open and header seg_id mismatch returns CorruptWal" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1702u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all("w17_k3/wal")?
+        {
+            let th = zdb_core.io.storage_io.StorageIo.open("w17_k3/wal/$wal_init_filename", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+            })?
+            zdb_core.io.storage_io.pwrite_all(th, "partial-orphan-staging-bytes", 0)?
+            zdb_core.io.storage_io.StorageIo.fsync(th)?
+            zdb_core.io.storage_io.StorageIo.close(th)
+        }
+        {
+            let wal = Wal.open("w17_k3/wal", WalConfig {
+                max_segment_bytes: 64 * 1024,
+                preallocate_segments: true,
+                sync_durable_meta_per_commit: false,
+            })?
+            defer wal.close()
+            let r_orphan: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+                zdb_core.io.storage_io.StorageIo.open("w17_k3/wal/$wal_init_filename", zdb_core.io.storage_io.OpenFlags { read: true })?
+            }
+            assert r_orphan is .Err(.FileNotFound)
+            let p1 = encode_batch_payload([BatchEntry.put("k1", "v1")], [])
+            wal.append_frame(1u64, p1.view_of(), true)?
+        }
+        {
+            let h = zdb_core.io.storage_io.StorageIo.open("w17_k3/wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+            })?
+            defer zdb_core.io.storage_io.StorageIo.close(h)
+            let bad_id: [u8; 8] = [0u8; 8]
+            write_u64_le(mut bad_id, 0, 99u64)
+            zdb_core.io.storage_io.pwrite_all(h, bad_id, 8)?
+            zdb_core.io.storage_io.StorageIo.fsync(h)?
+        }
+        {
+            let wal2 = Wal.open("w17_k3/wal", WalConfig {
+                max_segment_bytes: 64 * 1024,
+                preallocate_segments: true,
+                sync_durable_meta_per_commit: false,
+            })?
+            defer wal2.close()
+            let res: Result<u64, WalError> = try { wal2.recover_and_replay(1u64) { _, _ => .Ok(()) }? }
+            assert res is .Err(.CorruptWal)
+        }
+    }
+}
+
+test "durable_archive_fence advances strictly after fdatasync and sync_active guards open pipeline batch" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1703u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        let wal = Wal.open("w17_k6/wal", WalConfig {
+            max_segment_bytes: 64 * 1024,
+            preallocate_segments: true,
+            sync_durable_meta_per_commit: false,
+        })?
+        defer wal.close()
+
+        let f0 = wal.durable_archive_fence()
+        assert f0.segment_id == 1u64 && f0.byte_offset == wal_header_bytes && f0.seq == 0u64
+
+        let p1 = encode_batch_payload([BatchEntry.put("k1", "unsynced")], [])
+        wal.append_frame_with_durability(1u64, p1.view_of(), WalWriteOptions { durable_flag: true, fsync_now: false })?
+        assert wal.active_offset() > wal_header_bytes
+
+        let f_before = wal.durable_archive_fence()
+        assert f_before == f0
+
+        wal.set_pipeline_batch_open(true)
+        let r_pipe: Result<(), WalError> = try { wal.sync_active()? }
+        assert r_pipe is .Err(.PipelineBatchOpen)
+        assert wal.durable_archive_fence().seq == 0u64
+        wal.set_pipeline_batch_open(false)
+
+        wal.sync_active()?
+        let f_after = wal.durable_archive_fence()
+        assert f_after.segment_id == 1u64 && f_after.byte_offset == wal.active_offset() && f_after.seq == 1u64
+
+        wal.rotate_segment()?
+        let f_rot = wal.durable_archive_fence()
+        assert f_rot.segment_id == 2u64 && f_rot.byte_offset == wal_header_bytes && f_rot.seq == 1u64
+
+        if wal.clear_active_handle() is .Some(ah) {
+            zdb_core.io.storage_io.StorageIo.close(ah)
+        }
+        let p2 = encode_batch_payload([BatchEntry.put("k2", "fail-poison")], [])
+        let r_fail: Result<(), WalError> = try { wal.append_frame(2u64, p2.view_of(), true)? }
+        assert r_fail is .Err(.Io(.InvalidHandle))
+        assert wal.is_flush_poisoned()
+        let r_fail2: Result<(), WalError> = try { wal.sync_active()? }
+        assert r_fail2 is .Err(.Io(.InvalidHandle))
+    }
+}
+
+test "Stale wal_durable.meta in single-fdatasync mode detects mid-log corruption, and torn multi-frame batch recovers cleanly" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1805u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        // 1. Stale wal_durable.meta purged on single-fdatasync open
+        {
+            let frame3_off: u64 = 0
+            {
+                let wal_strict = Wal.open("w18_stale_meta/wal", WalConfig {
+                    max_segment_bytes: 64 * 1024,
+                    preallocate_segments: true,
+                    sync_durable_meta_per_commit: true,
+                })?
+                defer wal_strict.close()
+                let p1 = encode_batch_payload([BatchEntry.put("k1", "strict-1")], [])
+                wal_strict.append_frame(1u64, p1.view_of(), true)?
+                assert wal_strict.has_durable_meta()
+                assert wal_strict.persisted_durable_seq() == 1u64
+            }
+            {
+                let wal_fast = Wal.open("w18_stale_meta/wal", WalConfig {
+                    max_segment_bytes: 64 * 1024,
+                    preallocate_segments: true,
+                    sync_durable_meta_per_commit: false,
+                })?
+                defer wal_fast.close()
+                assert !wal_fast.has_durable_meta()
+                assert wal_fast.persisted_durable_seq() == 0u64
+
+                let p2 = encode_batch_payload([BatchEntry.put("k2", "fast-2")], [])
+                let p3 = encode_batch_payload([BatchEntry.put("k3", "fast-3")], [])
+                let p4 = encode_batch_payload([BatchEntry.put("k4", "fast-4")], [])
+                wal_fast.append_frame(2u64, p2.view_of(), true)?
+                frame3_off = wal_fast.active_offset()
+                wal_fast.append_frame(3u64, p3.view_of(), true)?
+                wal_fast.append_frame(4u64, p4.view_of(), true)?
+            }
+            {
+                let h = zdb_core.io.storage_io.StorageIo.open("w18_stale_meta/wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags {
+                    read: true,
+                    write: true,
+                })?
+                defer zdb_core.io.storage_io.StorageIo.close(h)
+                let b: [u8; 1] = [0u8; 1]
+                let _ = zdb_core.io.storage_io.pread_all(h, mut b, frame3_off + frame_header_bytes)?
+                b[0] = b[0] ^ 0xFFu8
+                zdb_core.io.storage_io.pwrite_all(h, b, frame3_off + frame_header_bytes)?
+                zdb_core.io.storage_io.StorageIo.fsync(h)?
+            }
+            for strict_mode in [false, true] {
+                let wal_check = Wal.open("w18_stale_meta/wal", WalConfig {
+                    max_segment_bytes: 64 * 1024,
+                    preallocate_segments: true,
+                    sync_durable_meta_per_commit: strict_mode,
+                })?
+                defer wal_check.close()
+                let res: Result<u64, WalError> = try { wal_check.recover_and_replay(1u64) { _, _ => .Ok(()) }? }
+                assert res is .Err(.CorruptWal)
+            }
+        }
+
+        // 2. Torn multi-frame coalesced batch
+        {
+            let cfg = WalConfig {
+                max_segment_bytes: 64 * 1024,
+                preallocate_segments: true,
+                sync_durable_meta_per_commit: false,
+            }
+            let batch2_start_off: u64 = 0
+            let batch2_end_off: u64 = 0
+            let frame5_off: u64 = 0
+            {
+                let wal = Wal.open("w18_multiframe_tear/wal", cfg)?
+                defer wal.close()
+
+                let wb1 = WriteBatch.new()
+                wb1.put("k1", "committed-batch-1")
+                wal.begin_coalesced_batch()
+                wal.append_batch_direct(1u64, wb1, WalWriteOptions { durable_flag: true, fsync_now: false })?
+                let t1 = wal.detach_coalesced_locked(1u64)?
+                wal.flush_detached_ordered(mut t1)?
+                batch2_start_off = wal.active_offset()
+
+                wal.begin_coalesced_batch()
+                let s: u64 = 2
+                while s <= 5 {
+                    let wb = WriteBatch.new()
+                    wb.put("k$s", "coalesced-frame-payload")
+                    if s == 5 {
+                        frame5_off = batch2_start_off + wal.coalesce_buf_bytes()
+                    }
+                    wal.append_batch_direct(s, wb, WalWriteOptions { durable_flag: true, fsync_now: false })?
+                    s = s + 1
+                }
+                let t2 = wal.detach_coalesced_locked(4u64)?
+                wal.flush_detached_ordered(mut t2)?
+                batch2_end_off = wal.active_offset()
+            }
+            {
+                let h = zdb_core.io.storage_io.StorageIo.open("w18_multiframe_tear/wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags {
+                    read: true,
+                    write: true,
+                })?
+                defer zdb_core.io.storage_io.StorageIo.close(h)
+                let b: [u8; 1] = [0u8; 1]
+                let _ = zdb_core.io.storage_io.pread_all(h, mut b, batch2_start_off + frame_header_bytes)?
+                b[0] = b[0] ^ 0xFFu8
+                zdb_core.io.storage_io.pwrite_all(h, b, batch2_start_off + frame_header_bytes)?
+
+                let frame5_len = batch2_end_off - frame5_off
+                let zeros: Vec<u8> = Vec.filled(frame5_len, 0u8)
+                zdb_core.io.storage_io.pwrite_all(h, zeros.view_of(), frame5_off)?
+                zdb_core.io.storage_io.StorageIo.fsync(h)?
+            }
+            let wal2 = Wal.open("w18_multiframe_tear/wal", cfg)?
+            defer wal2.close()
+            let replayed: Vec<u64> = Vec.new()
+            let max_seq = wal2.recover_and_replay(1u64) { seq, _ =>
+            replayed.push(seq)
+            .Ok(())
+        }?
+            assert max_seq == 1u64
+            assert replayed.len() == 1 && replayed[0] == 1u64
+            assert wal2.active_offset() == batch2_start_off
+        }
+    }
+}
+
+test "Clean NoSpaceLeft during append_batch_entries_direct, append_frames, or rotate_segment does not poison WAL" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1909u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        let wal = Wal.open("w19_enospc/wal", WalConfig {
+            max_segment_bytes: 1024u64,
+            preallocate_segments: false,
+            sync_durable_meta_per_commit: true,
+        })?
+        defer wal.close()
+
+        let entries1 = [BatchEntry.put("k1", "v1")]
+        wal.append_batch_entries_direct(1u64, entries1, [], WalWriteOptions { durable_flag: true, fsync_now: true })?
+        assert !wal.is_flush_poisoned()
+        assert wal.highest_written_seq() == 1u64
+
+        // Trigger clean NoSpaceLeft via enospc_after_bytes tight budget
+        let used = sim.total_bytes_used()
+        sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { enospc_after_bytes: .Some(used + 4) })
+
+        let entries2 = [BatchEntry.put("k2", "0123456789abcdef0123456789abcdef")]
+        let r_dir: Result<(), WalError> = try {
+            wal.append_batch_entries_direct(2u64, entries2, [], WalWriteOptions { durable_flag: true, fsync_now: true })?
+        }
+        assert r_dir is .Err(.Io(.NoSpaceLeft))
+        assert !wal.is_flush_poisoned()
+        assert wal.highest_written_seq() == 1u64
+
+        let p_f = encode_batch_payload([BatchEntry.put("k2b", "0123456789abcdef0123456789abcdef")], [])
+        let r_fr: Result<(), WalError> = try {
+            wal.append_frame(2u64, p_f.view_of(), true)?
+        }
+        assert r_fr is .Err(.Io(.NoSpaceLeft))
+        assert !wal.is_flush_poisoned()
+
+        let r_rot: Result<(), WalError> = try {
+            wal.rotate_segment()?
+        }
+        assert r_rot is .Err(.Io(.NoSpaceLeft))
+        assert !wal.is_flush_poisoned()
+
+        // Lift fault injection and confirm subsequent direct writes still succeed cleanly
+        sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
+        wal.append_batch_entries_direct(2u64, entries2, [], WalWriteOptions { durable_flag: true, fsync_now: true })?
+        assert !wal.is_flush_poisoned()
+        assert wal.highest_written_seq() == 2u64
+    }
+}
+

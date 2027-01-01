@@ -1,0 +1,498 @@
+namespace zdb_core.storage.bloom
+
+@derive(Copy, Eq, Show)
+pub enum BloomError {
+    CorruptBloom,
+}
+
+pub const default_bits_per_key: u8 = 14u8
+
+/// High bit of the serialized `num_hashes` byte tagging v2 single-pass Wyhash + fastRange32 filters.
+/// Legacy v1 filters (with `num_hashes` in `1..30`) always have this bit cleared and decode as
+/// `.V1DualWyhashMod` for 100% backwards-compatible SSTable reads across upgrades.
+pub const v2_hash_flag: u8 = 0x80u8
+pub const max_num_hashes: u8 = 32u8
+
+priv const wyhash_seed_1: u64 = 0x243f6a8885a308d3u64
+priv const wyhash_seed_2: u64 = 0x9e3779b97f4a7c15u64
+
+@derive(Copy, Eq, Show)
+pub enum HashVersion {
+    V1DualWyhashMod,
+    V2SplitWyhashFastrange,
+}
+
+/// Space-efficient versioned Bloom filter using Kirsch-Mitzenmacher double hashing with Wyhash.
+@derive(Eq, Show)
+pub struct BloomFilter {
+    bits: Vec<u64> = Vec.new(),
+    bit_count: u32 = 0u32,
+    num_hashes: u8 = 0u8,
+    hash_version: HashVersion = .V2SplitWyhashFastrange,
+}
+
+pub fn BloomFilter.empty() -> BloomFilter {
+    BloomFilter {
+        bits: Vec.new(),
+        bit_count: 0u32,
+        num_hashes: 0u8,
+        hash_version: .V2SplitWyhashFastrange,
+    }
+}
+
+pub fn BloomFilter.init(expected_keys: u64, bits_per_key: u8) -> BloomFilter {
+    BloomFilter.init_with_version(expected_keys, bits_per_key, .V2SplitWyhashFastrange)
+}
+
+pub fn BloomFilter.init_with_version(
+    expected_keys: u64,
+    bits_per_key: u8,
+    hash_version: HashVersion,
+) -> BloomFilter {
+    if expected_keys == 0 {
+        return BloomFilter {
+            bits: Vec.new(),
+            bit_count: 0u32,
+            num_hashes: 0u8,
+            hash_version: hash_version,
+        }
+    }
+    let bpk = std.num.max(bits_per_key.to_u64(), 4)
+    let raw_bits = std.num.max(std.u64.saturating_mul(expected_keys, bpk), 64)
+    let word_count = (raw_bits - 1) / 64 + 1
+    let bit_count_u64 = std.num.min(std.u64.saturating_mul(word_count, 64), std.u32.MAX.to_u64())
+    let bit_count = bit_count_u64.to_u32()
+    let words = Vec.filled<u64>(word_count, 0u64)
+
+    // Optimal k ~= bits_per_key * ln(2) ~= bits_per_key * 0.693
+    let k_calc = (bpk * 69) / 100
+    let k = std.num.clamp(k_calc, 1, 30).to_u8()
+
+    BloomFilter {
+        bits: move words,
+        bit_count: bit_count,
+        num_hashes: k,
+        hash_version: hash_version,
+    }
+}
+
+priv fn hash_pair_v2(key: [u8]) -> (u32, u32) {
+    let h = zdb_core.io.rng.Rng.wyhash(wyhash_seed_1, key)
+    let h1 = (h & 0xFFFFFFFFu64).to_u32()
+    let h2 = ((h >> 32) & 0xFFFFFFFFu64).to_u32() | 1u32
+    (h1, h2)
+}
+
+priv fn fast_range32(hash_val: u32, bound: u32) -> u64 {
+    (hash_val.to_u64() * bound.to_u64()) >> 32
+}
+
+@overflow(wrap)
+pub fn BloomFilter.add(mut bf: BloomFilter, key: [u8]) {
+    if bf.bit_count == 0u32 || bf.num_hashes == 0u8 {
+        return
+    }
+    match bf.hash_version {
+        .V1DualWyhashMod => {
+            let h1 = zdb_core.io.rng.Rng.wyhash(wyhash_seed_1, key)
+            let h2 = zdb_core.io.rng.Rng.wyhash(wyhash_seed_2, key) | 1u64
+            let m = bf.bit_count.to_u64()
+            let i: u8 = 0u8
+            while i < bf.num_hashes {
+                let bit_pos = (h1 + i.to_u64() * h2) % m
+                let word_idx = bit_pos >> 6
+                bf.bits[word_idx] = bf.bits[word_idx] | (1u64 << (bit_pos & 63))
+                i = i + 1u8
+            }
+        }
+        .V2SplitWyhashFastrange => {
+            let (h1, h2) = hash_pair_v2(key)
+            let m = bf.bit_count
+            let acc = h1
+            let i: u8 = 0u8
+            while i < bf.num_hashes {
+                let bit_pos = fast_range32(acc, m)
+                let word_idx = bit_pos >> 6
+                bf.bits[word_idx] = bf.bits[word_idx] | (1u64 << (bit_pos & 63))
+                acc = acc + h2
+                i = i + 1u8
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn BloomFilter.may_contain(bf: BloomFilter, key: [u8]) -> bool {
+    if bf.bit_count == 0u32 || bf.num_hashes == 0u8 {
+        return false
+    }
+    match bf.hash_version {
+        .V1DualWyhashMod => {
+            let h1 = zdb_core.io.rng.Rng.wyhash(wyhash_seed_1, key)
+            let h2 = zdb_core.io.rng.Rng.wyhash(wyhash_seed_2, key) | 1u64
+            let m = bf.bit_count.to_u64()
+            let i: u8 = 0u8
+            while i < bf.num_hashes {
+                let bit_pos = (h1 + i.to_u64() * h2) % m
+                if (bf.bits[bit_pos >> 6] & (1u64 << (bit_pos & 63))) == 0u64 {
+                    return false
+                }
+                i = i + 1u8
+            }
+            true
+        }
+        .V2SplitWyhashFastrange => {
+            let (h1, h2) = hash_pair_v2(key)
+            let m = bf.bit_count
+            let acc = h1
+            let i: u8 = 0u8
+            while i < bf.num_hashes {
+                let bit_pos = fast_range32(acc, m)
+                if (bf.bits[bit_pos >> 6] & (1u64 << (bit_pos & 63))) == 0u64 {
+                    return false
+                }
+                acc = acc + h2
+                i = i + 1u8
+            }
+            true
+        }
+    }
+}
+
+/// Format: `[bit_count: u32 LE][num_hashes_and_version_flag: u8][word_count: u32 LE][words: word_count * u64 LE]`
+/// Bit 7 (`v2_hash_flag`) of byte 4 is 0 for legacy v1 filters and 1 for v2 filters.
+pub fn BloomFilter.serialize(bf: BloomFilter, mut buf: Vec<u8>) {
+    buf.push_u32_le(bf.bit_count)
+    let hdr_num: u8 = if bf.bit_count == 0u32 || bf.num_hashes == 0u8 {
+        0u8
+    } else if bf.hash_version == .V2SplitWyhashFastrange {
+        bf.num_hashes | v2_hash_flag
+    } else {
+        bf.num_hashes
+    }
+    buf.push(hdr_num)
+    buf.push_u32_le(bf.bits.len().to_u32())
+    for w in bf.bits {
+        buf.push_u64_le(w)
+    }
+}
+
+pub fn BloomFilter.to_bytes(bf: BloomFilter) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(9 + bf.bits.len() * 8)
+    bf.serialize(mut buf)
+    buf
+}
+
+priv fn read_u32_le(src: [u8], pos: u64) -> u32 {
+    src[pos].to_u32() |
+        (src[pos + 1].to_u32() << 8) |
+        (src[pos + 2].to_u32() << 16) |
+        (src[pos + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(src: [u8], pos: u64) -> u64 {
+    src[pos].to_u64() |
+        (src[pos + 1].to_u64() << 8) |
+        (src[pos + 2].to_u64() << 16) |
+        (src[pos + 3].to_u64() << 24) |
+        (src[pos + 4].to_u64() << 32) |
+        (src[pos + 5].to_u64() << 40) |
+        (src[pos + 6].to_u64() << 48) |
+        (src[pos + 7].to_u64() << 56)
+}
+
+pub fn BloomFilter.deserialize(raw: [u8]) -> BloomFilter fails { BloomError } {
+    if raw.len() < 9 {
+        fail BloomError.CorruptBloom
+    }
+    let bit_count = read_u32_le(raw, 0)
+    let raw_num_hashes = raw[4]
+    let word_count = read_u32_le(raw, 5).to_u64()
+    if raw.len() != 9 + word_count * 8 {
+        fail BloomError.CorruptBloom
+    }
+    if bit_count == 0u32 && word_count == 0 {
+        return BloomFilter.empty()
+    }
+    if word_count == 0 || word_count * 64 < bit_count.to_u64() {
+        fail BloomError.CorruptBloom
+    }
+
+    let hash_version: HashVersion = if (raw_num_hashes & v2_hash_flag) != 0u8 {
+        .V2SplitWyhashFastrange
+    } else {
+        .V1DualWyhashMod
+    }
+    let num_hashes = raw_num_hashes & (0xFFu8 ^ v2_hash_flag)
+    if num_hashes < 1u8 || num_hashes > max_num_hashes {
+        fail BloomError.CorruptBloom
+    }
+
+    let words: Vec<u64> = Vec.with_capacity(word_count)
+    let i: u64 = 0
+    while i < word_count {
+        words.push(read_u64_le(raw, 9 + i * 8))
+        i = i + 1
+    }
+    BloomFilter {
+        bits: move words,
+        bit_count: bit_count,
+        num_hashes: num_hashes,
+        hash_version: hash_version,
+    }
+}
+
+/// Scans an `enc_bytes` (`0x00, 0xFF` escaped, `0x00, 0x00` terminated) slice starting at `start_pos`.
+/// Returns the index immediately after the `0x00, 0x00` terminator, or `.None` if invalid/incomplete.
+priv fn find_encoded_bytes_end(key: [u8], start_pos: u64) -> Option<u64> {
+    let pos = start_pos
+    while pos < key.len() {
+        if key[pos] == 0x00u8 {
+            if pos + 1 >= key.len() {
+                return .None
+            }
+            if key[pos + 1] == 0x00u8 {
+                return .Some(pos + 2)
+            } else if key[pos + 1] == 0xFFu8 {
+                pos = pos + 2
+            } else {
+                return .None
+            }
+        } else {
+            pos = pos + 1
+        }
+    }
+    .None
+}
+
+/// Extracts canonical prefix for prefix Bloom filtering:
+/// - `0x01 | enc_bytes(partition_id)` -> `(0x01 | partition_id)`
+/// - `0x02 | enc_bytes(partition_id) | index_id (u32 BE)` -> `(0x02 | partition_id | index_id)`
+/// Returns `.None` for keys from other families or malformed keys.
+pub fn extract_key_prefix(key: [u8]) -> Option<[u8]> {
+    if key.len() < 3 {
+        return .None
+    }
+    match key[0] {
+        0x01u8 => {
+            if find_encoded_bytes_end(key, 1) is .Some(pid_end) {
+                .Some(key[0..pid_end])
+            } else {
+                .None
+            }
+        }
+        0x02u8 => {
+            if find_encoded_bytes_end(key, 1) is .Some(pid_end) {
+                if pid_end + 4 > key.len() {
+                    return .None
+                }
+                .Some(key[0..(pid_end + 4)])
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn format_key(prefix: str, idx: u64, width: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(prefix)
+    let tmp = std.bytes.Bytes.new()
+    tmp.push_u64(idx)
+    let pad = if tmp.len() < width { width - tmp.len() } else { 0 }
+    let p: u64 = 0
+    while p < pad {
+        b.push_byte('0')
+        p = p + 1
+    }
+    b.push_bytes(tmp.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "BloomFilter membership, false positive rate, and serialization" {
+    let n: u64 = 500
+    let bf = BloomFilter.init(n, 10u8)
+
+    let i: u64 = 0
+    while i < n {
+        let k = format_key("key-", i, 6)
+        bf.add(k.view_of())
+        i = i + 1
+    }
+
+    // 0% false negatives
+    i = 0
+    while i < n {
+        let k = format_key("key-", i, 6)
+        assert bf.may_contain(k.view_of())
+        i = i + 1
+    }
+
+    // Check FP rate on 1000 absent keys (should be < 5%)
+    let fps: u64 = 0
+    i = n
+    while i < n + 1000 {
+        let k = format_key("key-", i, 6)
+        if bf.may_contain(k.view_of()) {
+            fps = fps + 1
+        }
+        i = i + 1
+    }
+    assert fps < 50
+
+    // Serialize + deserialize roundtrip
+    let raw: Vec<u8> = Vec.new()
+    bf.serialize(mut raw)
+
+    let bf2 = BloomFilter.deserialize(raw.view_of())?
+    i = 0
+    while i < n {
+        let k = format_key("key-", i, 6)
+        assert bf2.may_contain(k.view_of())
+        i = i + 1
+    }
+
+    let err_trunc = try {
+        let _ = BloomFilter.deserialize(raw.view_of()[0..4])?
+        false
+    } catch {
+        BloomError.CorruptBloom => true
+    }
+    assert err_trunc
+}
+
+test "extract_key_prefix for 0x01 record keys and 0x02 index keys" {
+    let p = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?
+    let pid_with_nul = std.bytes.Bytes.new()
+    pid_with_nul.push_str("acme")
+    pid_with_nul.push_byte(0x00u8)
+    pid_with_nul.push_str("part")
+    let pid_str = std.bytes.Bytes.into_vec(move pid_with_nul)
+
+    // Build 0x01 record key directly using storage_codec escaping
+    let rec_key: Vec<u8> = Vec.new()
+    rec_key.push(0x01u8)
+    zdb_core.codec.storage_codec.encode_bytes(mut rec_key, pid_str.view_of())
+    zdb_core.codec.storage_codec.encode_bytes(mut rec_key, p.bytes)
+
+    let rec_pfx = match extract_key_prefix(rec_key.view_of()) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        }
+    }
+    // 0x01 + "acme" (4) + "\x00\xFF" (2) + "part" (4) + "\x00\x00" (2) = 13 bytes
+    assert rec_pfx.len() == 13
+
+    let comp = zdb_core.codec.storage_codec.IndexKeyComponent {
+        value: .Int64(100),
+        direction: .Asc,
+    }
+    let idx_key = zdb_core.codec.storage_codec.encode_index_key("acme", 42u32, [comp], p)?
+    let idx_pfx = match extract_key_prefix(idx_key.view_of()) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        }
+    }
+    // 0x02 + "acme" (4) + "\x00\x00" (2) + index_id (4) = 11 bytes
+    assert idx_pfx.len() == 11
+    let idx_id = (idx_pfx[7].to_u32() << 24) |
+                 (idx_pfx[8].to_u32() << 16) |
+                 (idx_pfx[9].to_u32() << 8) |
+                 idx_pfx[10].to_u32()
+    assert idx_id == 42u32
+
+    // Non-0x01/0x02 family returns .None
+    let cj_key = zdb_core.codec.storage_codec.encode_change_journal_key("acme", 1u64, 0u32)
+    assert extract_key_prefix(cj_key.view_of()).is_none()
+}
+
+test "BloomFilter v1 backwards compatibility and v2 flag roundtrip" {
+    let n: u64 = 500
+
+    // 1. V1 dual-Wyhash + mod
+    let bf_v1 = BloomFilter.init_with_version(n, 14u8, .V1DualWyhashMod)
+    let i: u64 = 0
+    while i < n {
+        let k = format_key("legacy-k-", i, 5)
+        bf_v1.add(k.view_of())
+        i = i + 1
+    }
+
+    let raw_v1 = bf_v1.to_bytes()
+    assert (raw_v1[4] & v2_hash_flag) == 0u8
+
+    let decoded_v1 = BloomFilter.deserialize(raw_v1.view_of())?
+    assert decoded_v1.hash_version == .V1DualWyhashMod
+    i = 0
+    while i < n {
+        let k = format_key("legacy-k-", i, 5)
+        assert decoded_v1.may_contain(k.view_of())
+        i = i + 1
+    }
+
+    // 2. Default v2 BloomFilter sets bit 7 on hdr[4] and roundtrips cleanly
+    let bf_v2 = BloomFilter.init(n, 14u8)
+    i = 0
+    while i < n {
+        let k = format_key("v2-k-", i, 5)
+        bf_v2.add(k.view_of())
+        i = i + 1
+    }
+
+    let raw_v2 = bf_v2.to_bytes()
+    assert (raw_v2[4] & v2_hash_flag) != 0u8
+
+    let decoded_v2 = BloomFilter.deserialize(raw_v2.view_of())?
+    assert decoded_v2.hash_version == .V2SplitWyhashFastrange
+    i = 0
+    while i < n {
+        let k = format_key("v2-k-", i, 5)
+        assert decoded_v2.may_contain(k.view_of())
+        i = i + 1
+    }
+
+    // 3. Invalid num_hashes (0 or > 32) rejected as CorruptBloom
+    let bad_zero = raw_v1.clone()
+    bad_zero[4] = 0u8
+    let e0 = try {
+        let _ = BloomFilter.deserialize(bad_zero.view_of())?
+        false
+    } catch {
+        BloomError.CorruptBloom => true
+    }
+    assert e0
+
+    bad_zero[4] = 33u8
+    let e33 = try {
+        let _ = BloomFilter.deserialize(bad_zero.view_of())?
+        false
+    } catch {
+        BloomError.CorruptBloom => true
+    }
+    assert e33
+
+    bad_zero[4] = 33u8 | v2_hash_flag
+    let e33v2 = try {
+        let _ = BloomFilter.deserialize(bad_zero.view_of())?
+        false
+    } catch {
+        BloomError.CorruptBloom => true
+    }
+    assert e33v2
+}
+
+test "BloomFilter wyhash compatibility with Zig std.hash.Wyhash" {
+    assert zdb_core.io.rng.Rng.wyhash(wyhash_seed_1, "") == 0x8473c045f958fd5cu64
+    assert zdb_core.io.rng.Rng.wyhash(wyhash_seed_1, "a") == 0x8ab43b1f627d1633u64
+    assert zdb_core.io.rng.Rng.wyhash(wyhash_seed_1, "abc") == 0x81508df51f8b4ea4u64
+    assert zdb_core.io.rng.Rng.wyhash(wyhash_seed_1, "hello") == 0x0dd5f12ba2805ffdu64
+    assert zdb_core.io.rng.Rng.wyhash(wyhash_seed_1, "key-000000") == 0x7040633707106b05u64
+    assert zdb_core.io.rng.Rng.wyhash(wyhash_seed_1, "0123456789abcdef") == 0x4486a83c185bb5d4u64
+    assert zdb_core.io.rng.Rng.wyhash(wyhash_seed_1, "0123456789abcdefg") == 0x4cf5835de1caf35au64
+    assert zdb_core.io.rng.Rng.wyhash(wyhash_seed_1, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == 0x8b0a37e0f2b4a2d6u64
+}

@@ -1,0 +1,582 @@
+namespace zdb_core.partition.security_catalog
+
+pub const catalog_partition_id: str = "__catalog__"
+pub const policy_prefix: str = "rls:"
+pub const member_prefix: str = "mem:"
+pub const boundary_prefix: str = "bnd:"
+pub const security_version_meta_key: str = "security_version"
+pub const catalog_format_v1: u8 = 1u8
+
+@derive(Copy, Eq, Show)
+pub enum SecurityCatalogError {
+    CorruptCatalogEntry,
+    StorageFailure,
+    InvalidPolicy,
+    InvalidBoundary,
+}
+
+@derive(Copy, Eq)
+pub struct SecurityCatalog {}
+
+priv fn push_str(mut buf: Vec<u8>, s: str) {
+    zdb_core.codec.storage_codec.encode_u32_be(mut buf, s.len().to_u32())
+    let i: u64 = 0u64
+    while i < s.len() {
+        buf.push(s.byte(i))
+        i = i + 1u64
+    }
+}
+
+priv fn push_opt_str(mut buf: Vec<u8>, opt: Option<str>) {
+    match opt {
+        .None => buf.push(0u8),
+        .Some(s) => {
+            buf.push(1u8)
+            push_str(mut buf, s)
+        }
+    }
+}
+
+priv fn read_str(data: [u8], mut off: u64) -> str fails { SecurityCatalogError } {
+    let n = try {
+        zdb_core.codec.storage_codec.read_u32_be(data, mut off)?.to_u64()
+    } catch {
+        _ => fail SecurityCatalogError.CorruptCatalogEntry
+    }
+    if off + n > data.len {
+        fail SecurityCatalogError.CorruptCatalogEntry
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(data[off + i])
+        i = i + 1u64
+    }
+    off = off + n
+    try {
+        std.text.from_utf8(out)?
+    } catch {
+        _ => fail SecurityCatalogError.CorruptCatalogEntry
+    }
+}
+
+priv fn read_opt_str(data: [u8], mut off: u64) -> Option<str> fails { SecurityCatalogError } {
+    if off >= data.len {
+        fail SecurityCatalogError.CorruptCatalogEntry
+    }
+    let tag = data[off]
+    off = off + 1u64
+    if tag == 0u8 {
+        .None
+    } else if tag == 1u8 {
+        .Some(read_str(data, mut off)?)
+    } else {
+        fail SecurityCatalogError.CorruptCatalogEntry
+    }
+}
+
+priv fn catalog_prefix_range(prefix: str) -> zdb_core.codec.storage_codec.KeyRange {
+    let start: Vec<u8> = Vec.new()
+    start.push(zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8())
+    zdb_core.codec.storage_codec.encode_bytes(mut start, catalog_partition_id)
+    zdb_core.codec.storage_codec.encode_bytes_no_term(mut start, prefix)
+
+    let end: Vec<u8> = Vec.with_capacity(start.len() + 1u64)
+    for b in start.view_of() {
+        end.push(b)
+    }
+    end.push(0xFFu8)
+    zdb_core.codec.storage_codec.KeyRange { start: move start, end: move end }
+}
+
+priv fn membership_meta_key(org_id: str, uid: str) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.new()
+    buf.push(zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8())
+    zdb_core.codec.storage_codec.encode_bytes(mut buf, catalog_partition_id)
+    let inner: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < member_prefix.len() {
+        inner.push(member_prefix.byte(i))
+        i = i + 1u64
+    }
+    zdb_core.codec.storage_codec.encode_u32_be(mut inner, org_id.len().to_u32())
+    let oi: u64 = 0u64
+    while oi < org_id.len() {
+        inner.push(org_id.byte(oi))
+        oi = oi + 1u64
+    }
+    zdb_core.codec.storage_codec.encode_u32_be(mut inner, uid.len().to_u32())
+    let ui: u64 = 0u64
+    while ui < uid.len() {
+        inner.push(uid.byte(ui))
+        ui = ui + 1u64
+    }
+    zdb_core.codec.storage_codec.encode_bytes(mut buf, inner.view_of())
+    buf
+}
+
+pub fn SecurityCatalog.encode_raw_policy(raw: zdb_core.security.rls_parser.RawPolicy) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(64u64)
+    buf.push(catalog_format_v1)
+    push_str(mut buf, raw.pattern)
+    push_opt_str(mut buf, raw.can_get)
+    push_opt_str(mut buf, raw.can_list)
+    push_opt_str(mut buf, raw.can_create)
+    push_opt_str(mut buf, raw.can_update)
+    push_opt_str(mut buf, raw.can_delete)
+    buf
+}
+
+pub fn SecurityCatalog.decode_raw_policy(
+    encoded: [u8],
+) -> zdb_core.security.rls_parser.RawPolicy fails { SecurityCatalogError } {
+    if encoded.len == 0u64 {
+        fail SecurityCatalogError.CorruptCatalogEntry
+    }
+    let ver = encoded[0u64]
+    if ver != catalog_format_v1 {
+        fail SecurityCatalogError.CorruptCatalogEntry
+    }
+    let off: u64 = 1u64
+    let pattern = read_str(encoded, mut off)?
+    let can_get = read_opt_str(encoded, mut off)?
+    let can_list = read_opt_str(encoded, mut off)?
+    let can_create = read_opt_str(encoded, mut off)?
+    let can_update = read_opt_str(encoded, mut off)?
+    let can_delete = read_opt_str(encoded, mut off)?
+    if off != encoded.len {
+        fail SecurityCatalogError.CorruptCatalogEntry
+    }
+    zdb_core.security.rls_parser.RawPolicy {
+        pattern: move pattern,
+        can_get: move can_get,
+        can_list: move can_list,
+        can_create: move can_create,
+        can_update: move can_update,
+        can_delete: move can_delete,
+    }
+}
+
+priv fn read_persisted_security_version(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    snapshot_seq: Option<u64>,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { SecurityCatalogError } {
+    let key = zdb_core.codec.storage_codec.encode_meta_key(catalog_partition_id, security_version_meta_key)
+    let opt = try {
+        lsm.get(key.view_of(), snapshot_seq)?
+    } catch {
+        _ => fail SecurityCatalogError.StorageFailure
+    }
+    match opt {
+        .None => 1u64,
+        .Some(raw) => {
+            if raw.len() != 8u64 {
+                fail SecurityCatalogError.CorruptCatalogEntry
+            }
+            let off: u64 = 0u64
+            try {
+                zdb_core.codec.storage_codec.read_u64_be(raw.view_of(), mut off)?
+            } catch {
+                _ => fail SecurityCatalogError.CorruptCatalogEntry
+            }
+        }
+    }
+}
+
+pub fn SecurityCatalog.stage_security_version(mut batch: zdb_core.storage.wal.WriteBatch, version: u64) {
+    let key = zdb_core.codec.storage_codec.encode_meta_key(catalog_partition_id, security_version_meta_key)
+    let val: Vec<u8> = Vec.with_capacity(8u64)
+    zdb_core.codec.storage_codec.encode_u64_be(mut val, version)
+    batch.put(key.view_of(), val.view_of())
+}
+
+pub fn SecurityCatalog.persist_policy(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    mut rls: zdb_core.security.rls_compiler.RlsEngine,
+    tracker: zdb_core.security.revocation.SecurityVersionTracker,
+    raw: zdb_core.security.rls_parser.RawPolicy,
+) -> u64
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { SecurityCatalogError }
+{
+    let pat = raw.pattern.clone()
+    let encoded = SecurityCatalog.encode_raw_policy(raw)
+    try {
+        rls.register_policy(raw)?
+    } catch {
+        _ => fail SecurityCatalogError.InvalidPolicy
+    }
+
+    let prev = read_persisted_security_version(lsm, .None)?
+    let next_ver = prev + 1u64
+
+    let batch = zdb_core.storage.wal.WriteBatch.new()
+    let mk = "$policy_prefix$pat"
+    let key = zdb_core.codec.storage_codec.encode_meta_key(catalog_partition_id, mk)
+    batch.put(key.view_of(), encoded.view_of())
+    SecurityCatalog.stage_security_version(mut batch, next_ver)
+
+    try {
+        let _ = lsm.apply_write_batch(batch, true)?
+    } catch {
+        _ => fail SecurityCatalogError.StorageFailure
+    }
+
+    let cur = tracker.current_version()
+    if next_ver > cur {
+        tracker.set_version(next_ver)
+    } else {
+        let _ = tracker.bump()
+    }
+    next_ver
+}
+
+pub fn SecurityCatalog.persist_grant_membership(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    store: zdb_core.security.revocation.MembershipStore,
+    org_id: str,
+    uid: str,
+    role: str,
+) -> u64
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { SecurityCatalogError }
+{
+    let val: Vec<u8> = Vec.with_capacity(32u64)
+    val.push(catalog_format_v1)
+    push_str(mut val, org_id)
+    push_str(mut val, uid)
+    push_str(mut val, role)
+
+    let prev = read_persisted_security_version(lsm, .None)?
+    let next_ver = prev + 1u64
+
+    let batch = zdb_core.storage.wal.WriteBatch.new()
+    let key = membership_meta_key(org_id, uid)
+    batch.put(key.view_of(), val.view_of())
+    SecurityCatalog.stage_security_version(mut batch, next_ver)
+
+    try {
+        let _ = lsm.apply_write_batch(batch, true)?
+    } catch {
+        _ => fail SecurityCatalogError.StorageFailure
+    }
+
+    let _ = store.grant_membership(org_id, uid, role)
+    next_ver
+}
+
+pub fn SecurityCatalog.persist_revoke_membership(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    store: zdb_core.security.revocation.MembershipStore,
+    org_id: str,
+    uid: str,
+) -> u64
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { SecurityCatalogError }
+{
+    let prev = read_persisted_security_version(lsm, .None)?
+    let next_ver = prev + 1u64
+
+    let batch = zdb_core.storage.wal.WriteBatch.new()
+    let key = membership_meta_key(org_id, uid)
+    batch.delete(key.view_of())
+    SecurityCatalog.stage_security_version(mut batch, next_ver)
+
+    try {
+        let _ = lsm.apply_write_batch(batch, true)?
+    } catch {
+        _ => fail SecurityCatalogError.StorageFailure
+    }
+
+    let _ = store.revoke_membership(org_id, uid)
+    next_ver
+}
+
+pub fn SecurityCatalog.load_security_catalog(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    mut rls: zdb_core.security.rls_compiler.RlsEngine,
+    store: zdb_core.security.revocation.MembershipStore,
+    tracker: zdb_core.security.revocation.SecurityVersionTracker,
+    snapshot_seq: Option<u64>,
+) -> u64
+    needs { zdb_core.io.storage_io.StorageIo }
+    fails { SecurityCatalogError }
+{
+    let ver = read_persisted_security_version(lsm, snapshot_seq)?
+
+    // Load RLS policies
+    let rls_range = catalog_prefix_range(policy_prefix)
+    let iter_rls = try {
+        lsm.iterator(rls_range.start.view_of(), rls_range.end.view_of(), snapshot_seq)?
+    } catch {
+        _ => fail SecurityCatalogError.StorageFailure
+    }
+    while true {
+        let opt_entry = try {
+            iter_rls.next()?
+        } catch {
+            _ => {
+                iter_rls.close()
+                fail SecurityCatalogError.StorageFailure
+            }
+        }
+        match move opt_entry {
+            .None => break,
+            .Some(entry) => {
+                let raw = try {
+                    SecurityCatalog.decode_raw_policy(entry.value.view_of())?
+                } catch {
+                    e => {
+                        iter_rls.close()
+                        fail e
+                    }
+                }
+                try {
+                    rls.register_policy(raw)?
+                } catch {
+                    _ => {
+                        iter_rls.close()
+                        fail SecurityCatalogError.InvalidPolicy
+                    }
+                }
+            }
+        }
+    }
+    iter_rls.close()
+
+    // Load Memberships
+    let mem_range = catalog_prefix_range(member_prefix)
+    let iter_mem = try {
+        lsm.iterator(mem_range.start.view_of(), mem_range.end.view_of(), snapshot_seq)?
+    } catch {
+        _ => fail SecurityCatalogError.StorageFailure
+    }
+    while true {
+        let opt_entry = try {
+            iter_mem.next()?
+        } catch {
+            _ => {
+                iter_mem.close()
+                fail SecurityCatalogError.StorageFailure
+            }
+        }
+        match move opt_entry {
+            .None => break,
+            .Some(entry) => {
+                let val = entry.value.view_of()
+                if val.len == 0u64 || val[0u64] != catalog_format_v1 {
+                    iter_mem.close()
+                    fail SecurityCatalogError.CorruptCatalogEntry
+                }
+                let off: u64 = 1u64
+                let org_id = try { read_str(val, mut off)? } catch { e => { iter_mem.close(); fail e } }
+                let uid = try { read_str(val, mut off)? } catch { e => { iter_mem.close(); fail e } }
+                let role = try { read_str(val, mut off)? } catch { e => { iter_mem.close(); fail e } }
+                if off != val.len {
+                    iter_mem.close()
+                    fail SecurityCatalogError.CorruptCatalogEntry
+                }
+                store.put_membership_silent(org_id, uid, role)
+            }
+        }
+    }
+    iter_mem.close()
+
+    tracker.set_version(ver)
+    ver
+}
+
+pub fn SecurityCatalog.stage_boundary(
+    mut batch: zdb_core.storage.wal.WriteBatch,
+    pattern: str,
+    partition_source: str,
+    partition_is_literal: bool,
+    bucket_var: Option<str>,
+    bucket_count: u32,
+) {
+    let mk = "$boundary_prefix$pattern"
+    let key = zdb_core.codec.storage_codec.encode_meta_key(catalog_partition_id, mk)
+
+    let val: Vec<u8> = Vec.with_capacity(64u64)
+    val.push(catalog_format_v1)
+    push_str(mut val, pattern)
+    push_str(mut val, partition_source)
+    val.push(if partition_is_literal { 1u8 } else { 0u8 })
+    push_opt_str(mut val, bucket_var)
+    zdb_core.codec.storage_codec.encode_u32_be(mut val, bucket_count)
+
+    batch.put(key.view_of(), val.view_of())
+}
+
+pub fn SecurityCatalog.persist_boundary(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    pattern: str,
+    partition_source: str,
+    partition_is_literal: bool,
+    bucket_var: Option<str>,
+    bucket_count: u32,
+)
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { SecurityCatalogError }
+{
+    let batch = zdb_core.storage.wal.WriteBatch.new()
+    SecurityCatalog.stage_boundary(
+        mut batch,
+        pattern,
+        partition_source,
+        partition_is_literal,
+        bucket_var,
+        bucket_count,
+    )
+    try {
+        let _ = lsm.apply_write_batch(batch, true)?
+    } catch {
+        _ => fail SecurityCatalogError.StorageFailure
+    }
+}
+
+pub fn SecurityCatalog.load_boundaries(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    mut reg: zdb_core.model.path.BoundaryRegistry,
+    snapshot_seq: Option<u64>,
+) -> u64
+    needs { zdb_core.io.storage_io.StorageIo }
+    fails { SecurityCatalogError }
+{
+    let range = catalog_prefix_range(boundary_prefix)
+    let iter = try {
+        lsm.iterator(range.start.view_of(), range.end.view_of(), snapshot_seq)?
+    } catch {
+        _ => fail SecurityCatalogError.StorageFailure
+    }
+    let count: u64 = 0u64
+    while true {
+        let opt_entry = try {
+            iter.next()?
+        } catch {
+            _ => {
+                iter.close()
+                fail SecurityCatalogError.StorageFailure
+            }
+        }
+        match move opt_entry {
+            .None => break,
+            .Some(entry) => {
+                let val = entry.value.view_of()
+                if val.len == 0u64 || val[0u64] != catalog_format_v1 {
+                    iter.close()
+                    fail SecurityCatalogError.CorruptCatalogEntry
+                }
+                let off: u64 = 1u64
+                let pattern = try { read_str(val, mut off)? } catch { e => { iter.close(); fail e } }
+                let source = try { read_str(val, mut off)? } catch { e => { iter.close(); fail e } }
+                if off >= val.len {
+                    iter.close()
+                    fail SecurityCatalogError.CorruptCatalogEntry
+                }
+                let is_lit_b = val[off]
+                if is_lit_b > 1u8 {
+                    iter.close()
+                    fail SecurityCatalogError.CorruptCatalogEntry
+                }
+                let is_lit = is_lit_b == 1u8
+                off = off + 1u64
+                let bucket_var = try { read_opt_str(val, mut off)? } catch { e => { iter.close(); fail e } }
+                let bucket_count = try {
+                    zdb_core.codec.storage_codec.read_u32_be(val, mut off)?
+                } catch {
+                    _ => {
+                        iter.close()
+                        fail SecurityCatalogError.CorruptCatalogEntry
+                    }
+                }
+                if off != val.len {
+                    iter.close()
+                    fail SecurityCatalogError.CorruptCatalogEntry
+                }
+                try {
+                    reg.add_or_replace_rule(pattern, source, is_lit, bucket_var, bucket_count)?
+                } catch {
+                    _ => {
+                        iter.close()
+                        fail SecurityCatalogError.InvalidBoundary
+                    }
+                }
+                count = count + 1u64
+            }
+        }
+    }
+    iter.close()
+    count
+}
+
+test "partition_security_catalog_persist_and_reload" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(401u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("sec_cat", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+
+        let tracker1 = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+        defer tracker1.close()
+        let store1 = zdb_core.security.revocation.MembershipStore.new(tracker1)
+        defer store1.close()
+        let rls1 = zdb_core.security.rls_compiler.RlsEngine.new()
+
+        let raw = zdb_core.security.rls_parser.RawPolicy {
+            pattern: "/orgs/$$orgId/docs/$$docId",
+            can_get: .Some("isMember($$orgId)"),
+            can_list: .Some("isMember($$orgId)"),
+            can_create: .Some("isMember($$orgId)"),
+        }
+        let v1 = SecurityCatalog.persist_policy(lsm, mut rls1, tracker1, raw)?
+        assert v1 == 2u64
+        let v2 = SecurityCatalog.persist_grant_membership(lsm, store1, "org1", "u1", "admin")?
+        assert v2 == 3u64
+        SecurityCatalog.persist_boundary(lsm, "/orgs/$$orgId", "orgId", false, .None, 0u32)?
+
+        // Reload into fresh security state
+        let tracker2 = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+        defer tracker2.close()
+        let store2 = zdb_core.security.revocation.MembershipStore.new(tracker2)
+        defer store2.close()
+        let rls2 = zdb_core.security.rls_compiler.RlsEngine.new()
+
+        let loaded_ver = SecurityCatalog.load_security_catalog(lsm, mut rls2, store2, tracker2, .None)?
+        assert loaded_ver == 3u64
+        assert tracker2.current_version() == 3u64
+        assert store2.is_member("org1", "u1", .Some("admin"))
+
+        let breg = zdb_core.model.path.BoundaryRegistry.new()
+        let bcount = SecurityCatalog.load_boundaries(lsm, mut breg, .None)?
+        assert bcount == 1u64
+        let p = zdb_core.model.path.Path.parse("/orgs/org1/docs/d1")?
+        let resolved = breg.resolve(p)?
+        assert resolved.partition_id == "org1"
+
+        let auth = zdb_core.security.jwt.AuthContext {
+            uid: "u1",
+            claims: .Object(Vec.new()),
+            authenticated: true,
+            security_version: 3u64,
+        }
+        assert rls2.can_get(p, auth, .None, .Some(store2.lookup()))
+
+        // Revoke and verify reload reflects revocation
+        let v3 = SecurityCatalog.persist_revoke_membership(lsm, store1, "org1", "u1")?
+        assert v3 == 4u64
+        let tracker3 = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+        defer tracker3.close()
+        let store3 = zdb_core.security.revocation.MembershipStore.new(tracker3)
+        defer store3.close()
+        let rls3 = zdb_core.security.rls_compiler.RlsEngine.new()
+        let loaded_ver3 = SecurityCatalog.load_security_catalog(lsm, mut rls3, store3, tracker3, .None)?
+        assert loaded_ver3 == 4u64
+        assert !store3.is_member("org1", "u1", .None)
+    }
+}

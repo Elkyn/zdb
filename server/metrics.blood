@@ -1,0 +1,736 @@
+namespace zdb_server.metrics
+
+pub const num_buckets: u64 = 128u64
+
+priv fn atomic_fetch_min(a: std.sync.Atomic<u64>, val: u64) {
+    let cur = a.load(.Acquire)
+    while val < cur {
+        let (prev, ok) = a.compare_exchange(cur, val, .Release, .Acquire)
+        if ok { break }
+        cur = prev
+    }
+}
+
+priv fn atomic_fetch_max(a: std.sync.Atomic<u64>, val: u64) {
+    let cur = a.load(.Acquire)
+    while val > cur {
+        let (prev, ok) = a.compare_exchange(cur, val, .Release, .Acquire)
+        if ok { break }
+        cur = prev
+    }
+}
+
+/// Logarithmic-bucket HDR-style latency histogram (values in microseconds).
+pub struct HdrHistogram {
+    pub counts: Vec<std.sync.Atomic<u64>>,
+    pub total_count: std.sync.Atomic<u64>,
+    pub total_sum_us: std.sync.Atomic<u64>,
+    pub min_us: std.sync.Atomic<u64>,
+    pub max_us: std.sync.Atomic<u64>,
+}
+
+pub fn HdrHistogram.new() -> HdrHistogram {
+    let counts: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(num_buckets)
+    for _i in 0..num_buckets {
+        counts.push(std.sync.Atomic.new(0u64))
+    }
+    HdrHistogram {
+        counts,
+        total_count: std.sync.Atomic.new(0u64),
+        total_sum_us: std.sync.Atomic.new(0u64),
+        min_us: std.sync.Atomic.new(std.u64.MAX),
+        max_us: std.sync.Atomic.new(0u64),
+    }
+}
+
+pub fn HdrHistogram.bucket_index(value_us: u64) -> u64 {
+    if value_us < 16u64 { return value_us }
+    let msb: u64 = 63u64 - value_us.leading_zeros()
+    let sub: u64 = (value_us >> (msb - 2u64)) & 3u64
+    let idx: u64 = 16u64 + ((msb - 4u64) * 4u64) + sub
+    std.num.min(idx, num_buckets - 1u64)
+}
+
+pub fn HdrHistogram.bucket_upper_bound(idx: u64) -> u64 {
+    if idx < 16u64 { return idx }
+    if idx >= num_buckets - 1u64 { return std.u64.MAX }
+    let rel = idx - 16u64
+    let msb = 4u64 + (rel / 4u64)
+    let sub = rel % 4u64
+    let shift = msb - 2u64
+    let base = (1u64 << msb) | (sub << shift)
+    let step = 1u64 << shift
+    base + step - 1u64
+}
+
+pub fn HdrHistogram.record(h: HdrHistogram, value_us: u64) {
+    let idx = HdrHistogram.bucket_index(value_us)
+    atomic_fetch_min(h.min_us, value_us)
+    atomic_fetch_max(h.max_us, value_us)
+    let _ = h.counts[idx].fetch_add(1u64, .Release)
+    let _ = h.total_count.fetch_add(1u64, .Relaxed)
+    let _ = h.total_sum_us.fetch_add(value_us, .Relaxed)
+}
+
+pub fn HdrHistogram.percentile(h: HdrHistogram, permille: u64) -> u64 {
+    let snap_counts: Vec<u64> = Vec.with_capacity(num_buckets)
+    let total: u64 = 0u64
+    for i in 0..num_buckets {
+        let c = h.counts[i].load(.Acquire)
+        snap_counts.push(c)
+        total = total + c
+    }
+    if total == 0u64 { return 0u64 }
+    let max_v = h.max_us.load(.Acquire)
+    let target = ((total * permille) + 999u64) / 1000u64
+    let clamped_target = std.num.max(1u64, std.num.min(target, total))
+
+    let cumulative: u64 = 0u64
+    for idx in 0..num_buckets {
+        let c = snap_counts[idx]
+        if c == 0u64 { continue }
+        cumulative = cumulative + c
+        if cumulative >= clamped_target {
+            let upper = HdrHistogram.bucket_upper_bound(idx)
+            return std.num.min(upper, max_v)
+        }
+    }
+    max_v
+}
+
+@derive(Copy, Eq, Show)
+pub struct MetricsSnapshot {
+    pub commit_latency_p50: u64,
+    pub commit_latency_p95: u64,
+    pub commit_latency_p99: u64,
+    pub commit_latency_p999: u64,
+    pub write_amplification: f64,
+    pub index_entries_per_write: f64,
+    pub records_scanned_per_result: f64,
+    pub subscription_candidates_per_write: f64,
+    pub subscription_fanout: f64,
+    pub changefeed_lag: u64,
+    pub pending_socket_bytes: u64,
+    pub offline_replay_latency: u64,
+    pub transaction_conflict_rate: f64,
+    pub cache_hit_ratio: f64,
+    pub storage_bytes_per_record: f64,
+    pub commits_total: u64,
+    pub queries_total: u64,
+    pub active_ws_connections: u64,
+    pub active_subscriptions: u64,
+    pub query_latency_p50: u64 = 0u64,
+    pub query_latency_p95: u64 = 0u64,
+    pub query_latency_p99: u64 = 0u64,
+    pub backup_success_total: u64 = 0u64,
+    pub backup_failures_total: u64 = 0u64,
+    pub fulltext_catchup_errors_total: u64 = 0u64,
+    pub realtime_delivery_errors_total: u64 = 0u64,
+    pub block_cache_hits: u64 = 0u64,
+    pub block_cache_misses: u64 = 0u64,
+    pub block_cache_evictions: u64 = 0u64,
+    pub block_cache_bytes: u64 = 0u64,
+    pub group_commit_batches: u64 = 0u64,
+    pub group_commit_fsyncs: u64 = 0u64,
+    pub group_commit_max_group_size: u64 = 0u64,
+    pub bg_flushes_completed: u64 = 0u64,
+    pub bg_compactions_completed: u64 = 0u64,
+    pub archive_errors_total: u64 = 0u64,
+}
+
+priv struct MetricsAtomics {
+    commit_hist: HdrHistogram,
+    query_hist: HdrHistogram,
+    offline_replay_hist: HdrHistogram,
+
+    commits_total: std.sync.Atomic<u64>,
+    queries_total: std.sync.Atomic<u64>,
+    backup_success_total: std.sync.Atomic<u64>,
+    backup_failures_total: std.sync.Atomic<u64>,
+    fulltext_catchup_errors_total: std.sync.Atomic<u64>,
+    engine_fulltext_catchup_errors: std.sync.Atomic<u64>,
+    realtime_delivery_errors_total: std.sync.Atomic<u64>,
+    archive_errors_total: std.sync.Atomic<u64>,
+    total_records_scanned: std.sync.Atomic<u64>,
+    total_query_results: std.sync.Atomic<u64>,
+    total_sub_candidates: std.sync.Atomic<u64>,
+    total_sub_fanout_deliveries: std.sync.Atomic<u64>,
+    total_sub_writes: std.sync.Atomic<u64>,
+}
+
+priv fn MetricsAtomics.new() -> MetricsAtomics {
+    MetricsAtomics {
+        commit_hist: HdrHistogram.new(),
+        query_hist: HdrHistogram.new(),
+        offline_replay_hist: HdrHistogram.new(),
+        commits_total: std.sync.Atomic.new(0u64),
+        queries_total: std.sync.Atomic.new(0u64),
+        backup_success_total: std.sync.Atomic.new(0u64),
+        backup_failures_total: std.sync.Atomic.new(0u64),
+        fulltext_catchup_errors_total: std.sync.Atomic.new(0u64),
+        engine_fulltext_catchup_errors: std.sync.Atomic.new(0u64),
+        realtime_delivery_errors_total: std.sync.Atomic.new(0u64),
+        archive_errors_total: std.sync.Atomic.new(0u64),
+        total_records_scanned: std.sync.Atomic.new(0u64),
+        total_query_results: std.sync.Atomic.new(0u64),
+        total_sub_candidates: std.sync.Atomic.new(0u64),
+        total_sub_fanout_deliveries: std.sync.Atomic.new(0u64),
+        total_sub_writes: std.sync.Atomic.new(0u64),
+    }
+}
+
+@derive(Copy)
+priv struct MetricsGauges {
+    write_amplification: f64 = 1.0,
+    index_entries_per_write: f64 = 0.0,
+    changefeed_lag: u64 = 0u64,
+    pending_socket_bytes: u64 = 0u64,
+    transaction_conflict_rate: f64 = 0.0,
+    cache_hits: u64 = 0u64,
+    cache_misses: u64 = 0u64,
+    storage_bytes: u64 = 0u64,
+    approx_record_count: u64 = 0u64,
+    active_ws_connections: u64 = 0u64,
+    active_subscriptions: u64 = 0u64,
+    block_cache_hits: u64 = 0u64,
+    block_cache_misses: u64 = 0u64,
+    block_cache_evictions: u64 = 0u64,
+    block_cache_bytes: u64 = 0u64,
+    group_commit_batches: u64 = 0u64,
+    group_commit_fsyncs: u64 = 0u64,
+    group_commit_max_group_size: u64 = 0u64,
+    bg_flushes_completed: u64 = 0u64,
+    bg_compactions_completed: u64 = 0u64,
+}
+
+/// Thread-safe server & engine observability metrics registry.
+pub linear struct MetricsRegistry {
+    priv atomics: std.sync.Shared<MetricsAtomics>,
+    priv gauges: std.sync.Shared<std.sync.Mutex<MetricsGauges>>,
+}
+
+pub fn MetricsRegistry.new() -> MetricsRegistry {
+    MetricsRegistry {
+        atomics: std.sync.Shared.new(MetricsAtomics.new()),
+        gauges: std.sync.Shared.new_mutex(MetricsGauges {}),
+    }
+}
+
+pub fn MetricsRegistry.share(r: MetricsRegistry) -> MetricsRegistry {
+    MetricsRegistry {
+        atomics: r.atomics.share(),
+        gauges: r.gauges.share(),
+    }
+}
+
+pub fn MetricsRegistry.close(move r: MetricsRegistry) {
+    let MetricsRegistry { atomics, gauges } = move r
+    std.sync.Shared.release(move atomics)
+    std.sync.Shared.release_mutex(move gauges)
+}
+
+pub fn MetricsRegistry.record_commit(r: MetricsRegistry, latency_us: u64) {
+    std.sync.Shared.with(r.atomics) { a =>
+        a.commit_hist.record(latency_us)
+        let _ = a.commits_total.fetch_add(1u64, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.record_query(r: MetricsRegistry, records_scanned: u64, results_returned: u64) {
+    std.sync.Shared.with(r.atomics) { a =>
+        let _ = a.queries_total.fetch_add(1u64, .Relaxed)
+        let _ = a.total_records_scanned.fetch_add(records_scanned, .Relaxed)
+        let _ = a.total_query_results.fetch_add(results_returned, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.record_query_with_latency(
+    r: MetricsRegistry,
+    latency_us: u64,
+    records_scanned: u64,
+    results_returned: u64,
+) {
+    std.sync.Shared.with(r.atomics) { a =>
+        a.query_hist.record(latency_us)
+        let _ = a.queries_total.fetch_add(1u64, .Relaxed)
+        let _ = a.total_records_scanned.fetch_add(records_scanned, .Relaxed)
+        let _ = a.total_query_results.fetch_add(results_returned, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.record_backup_success(r: MetricsRegistry) {
+    std.sync.Shared.with(r.atomics) { a =>
+        let _ = a.backup_success_total.fetch_add(1u64, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.record_backup_failure(r: MetricsRegistry) {
+    std.sync.Shared.with(r.atomics) { a =>
+        let _ = a.backup_failures_total.fetch_add(1u64, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.record_subscription_dispatch(r: MetricsRegistry, candidates: u64, fanout_delivered: u64) {
+    std.sync.Shared.with(r.atomics) { a =>
+        let _ = a.total_sub_writes.fetch_add(1u64, .Relaxed)
+        let _ = a.total_sub_candidates.fetch_add(candidates, .Relaxed)
+        let _ = a.total_sub_fanout_deliveries.fetch_add(fanout_delivered, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.record_offline_replay(r: MetricsRegistry, latency_us: u64) {
+    std.sync.Shared.with(r.atomics) { a =>
+        a.offline_replay_hist.record(latency_us)
+    }
+}
+
+pub fn MetricsRegistry.record_fulltext_catchup_error(r: MetricsRegistry) {
+    std.sync.Shared.with(r.atomics) { a =>
+        let _ = a.fulltext_catchup_errors_total.fetch_add(1u64, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.set_engine_fulltext_catchup_errors(r: MetricsRegistry, count: u64) {
+    std.sync.Shared.with(r.atomics) { a =>
+        a.engine_fulltext_catchup_errors.store(count, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.record_realtime_delivery_error(r: MetricsRegistry) {
+    std.sync.Shared.with(r.atomics) { a =>
+        let _ = a.realtime_delivery_errors_total.fetch_add(1u64, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.record_archive_error(r: MetricsRegistry) {
+    std.sync.Shared.with(r.atomics) { a =>
+        let _ = a.archive_errors_total.fetch_add(1u64, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.set_archive_errors_total(r: MetricsRegistry, count: u64) {
+    std.sync.Shared.with(r.atomics) { a =>
+        a.archive_errors_total.store(count, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.update_lsm_stats(r: MetricsRegistry, ls: zdb_core.storage.lsm.LsmStats) {
+    std.sync.Shared.with_mutex(r.gauges) { mut g =>
+        g.cache_hits = ls.block_cache_hits
+        g.cache_misses = ls.block_cache_misses
+        g.block_cache_hits = ls.block_cache_hits
+        g.block_cache_misses = ls.block_cache_misses
+        g.block_cache_evictions = ls.block_cache_evictions
+        g.block_cache_bytes = ls.block_cache_bytes
+        g.group_commit_batches = ls.group_commit_batches
+        g.group_commit_fsyncs = ls.group_commit_fsyncs
+        g.group_commit_max_group_size = ls.group_commit_max_group_size
+        g.bg_flushes_completed = ls.bg_flushes_completed
+        g.bg_compactions_completed = ls.bg_compactions_completed
+    }
+}
+
+pub fn MetricsRegistry.record_cache_lookup(r: MetricsRegistry, hit: bool) {
+    std.sync.Shared.with_mutex(r.gauges) { mut g =>
+        if hit {
+            g.cache_hits = g.cache_hits + 1u64
+        } else {
+            g.cache_misses = g.cache_misses + 1u64
+        }
+    }
+}
+
+pub fn MetricsRegistry.add_pending_socket_bytes(r: MetricsRegistry, delta: i64) {
+    std.sync.Shared.with_mutex(r.gauges) { mut g =>
+        if delta >= 0i64 {
+            g.pending_socket_bytes = g.pending_socket_bytes.saturating_add(delta.to_u64())
+        } else {
+            let sub: u64 = if delta == std.i64.MIN {
+                (std.i64.MAX.to_u64()) + 1u64
+            } else {
+                (-delta).to_u64()
+            }
+            g.pending_socket_bytes = if g.pending_socket_bytes > sub { g.pending_socket_bytes - sub } else { 0u64 }
+        }
+    }
+}
+
+pub fn MetricsRegistry.set_connection_counts(r: MetricsRegistry, ws_conns: u64, subs: u64) {
+    std.sync.Shared.with_mutex(r.gauges) { mut g =>
+        g.active_ws_connections = ws_conns
+        g.active_subscriptions = subs
+    }
+}
+
+pub fn MetricsRegistry.update_engine_gauges(
+    r: MetricsRegistry,
+    write_amplification: f64,
+    index_entries_per_write: f64,
+    transaction_conflict_rate: f64,
+    storage_bytes: u64,
+    approx_record_count: u64,
+    changefeed_lag: u64,
+) {
+    std.sync.Shared.with_mutex(r.gauges) { mut g =>
+        g.write_amplification = write_amplification
+        g.index_entries_per_write = index_entries_per_write
+        g.transaction_conflict_rate = transaction_conflict_rate
+        g.storage_bytes = storage_bytes
+        g.approx_record_count = approx_record_count
+        g.changefeed_lag = changefeed_lag
+    }
+}
+
+pub fn MetricsRegistry.snapshot(r: MetricsRegistry) -> MetricsSnapshot {
+    let g = std.sync.Shared.with_mutex(r.gauges) { g => g }
+    std.sync.Shared.with(r.atomics) { a =>
+        let total_scanned = a.total_records_scanned.load(.Relaxed)
+        let total_results = a.total_query_results.load(.Relaxed)
+        let total_sub_w = a.total_sub_writes.load(.Relaxed)
+        let total_sub_c = a.total_sub_candidates.load(.Relaxed)
+        let total_sub_f = a.total_sub_fanout_deliveries.load(.Relaxed)
+
+        let scanned_per_res: f64 = if total_results == 0u64 {
+            total_scanned.to_f64()
+        } else {
+            total_scanned.to_f64() / total_results.to_f64()
+        }
+
+        let sub_cands: f64 = if total_sub_w == 0u64 {
+            0.0
+        } else {
+            total_sub_c.to_f64() / total_sub_w.to_f64()
+        }
+
+        let sub_fanout: f64 = if total_sub_w == 0u64 {
+            0.0
+        } else {
+            total_sub_f.to_f64() / total_sub_w.to_f64()
+        }
+
+        let total_cache = g.cache_hits + g.cache_misses
+        let cache_ratio: f64 = if total_cache == 0u64 {
+            1.0
+        } else {
+            g.cache_hits.to_f64() / total_cache.to_f64()
+        }
+
+        let bytes_per_rec: f64 = if g.approx_record_count == 0u64 {
+            0.0
+        } else {
+            g.storage_bytes.to_f64() / g.approx_record_count.to_f64()
+        }
+
+        let ft_err = a.fulltext_catchup_errors_total.load(.Relaxed)
+            .saturating_add(a.engine_fulltext_catchup_errors.load(.Relaxed))
+
+        MetricsSnapshot {
+            commit_latency_p50: a.commit_hist.percentile(500u64),
+            commit_latency_p95: a.commit_hist.percentile(950u64),
+            commit_latency_p99: a.commit_hist.percentile(990u64),
+            commit_latency_p999: a.commit_hist.percentile(999u64),
+            write_amplification: g.write_amplification,
+            index_entries_per_write: g.index_entries_per_write,
+            records_scanned_per_result: scanned_per_res,
+            subscription_candidates_per_write: sub_cands,
+            subscription_fanout: sub_fanout,
+            changefeed_lag: g.changefeed_lag,
+            pending_socket_bytes: g.pending_socket_bytes,
+            offline_replay_latency: a.offline_replay_hist.percentile(950u64),
+            transaction_conflict_rate: g.transaction_conflict_rate,
+            cache_hit_ratio: cache_ratio,
+            storage_bytes_per_record: bytes_per_rec,
+            commits_total: a.commits_total.load(.Relaxed),
+            queries_total: a.queries_total.load(.Relaxed),
+            active_ws_connections: g.active_ws_connections,
+            active_subscriptions: g.active_subscriptions,
+            query_latency_p50: a.query_hist.percentile(500u64),
+            query_latency_p95: a.query_hist.percentile(950u64),
+            query_latency_p99: a.query_hist.percentile(990u64),
+            backup_success_total: a.backup_success_total.load(.Relaxed),
+            backup_failures_total: a.backup_failures_total.load(.Relaxed),
+            fulltext_catchup_errors_total: ft_err,
+            realtime_delivery_errors_total: a.realtime_delivery_errors_total.load(.Relaxed),
+            block_cache_hits: g.block_cache_hits,
+            block_cache_misses: g.block_cache_misses,
+            block_cache_evictions: g.block_cache_evictions,
+            block_cache_bytes: g.block_cache_bytes,
+            group_commit_batches: g.group_commit_batches,
+            group_commit_fsyncs: g.group_commit_fsyncs,
+            group_commit_max_group_size: g.group_commit_max_group_size,
+            bg_flushes_completed: g.bg_flushes_completed,
+            bg_compactions_completed: g.bg_compactions_completed,
+            archive_errors_total: a.archive_errors_total.load(.Relaxed),
+        }
+    }
+}
+
+pub fn MetricsRegistry.render_prometheus(r: MetricsRegistry) -> str {
+    let s = r.snapshot()
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("# TYPE commit_latency_p50 gauge\ncommit_latency_p50 ")
+    out.push_u64(s.commit_latency_p50)
+    out.push_str("\n# TYPE commit_latency_p95 gauge\ncommit_latency_p95 ")
+    out.push_u64(s.commit_latency_p95)
+    out.push_str("\n# TYPE commit_latency_p99 gauge\ncommit_latency_p99 ")
+    out.push_u64(s.commit_latency_p99)
+    out.push_str("\n# TYPE commit_latency_p999 gauge\ncommit_latency_p999 ")
+    out.push_u64(s.commit_latency_p999)
+    out.push_str("\n# TYPE query_latency_p50 gauge\nquery_latency_p50 ")
+    out.push_u64(s.query_latency_p50)
+    out.push_str("\n# TYPE query_latency_p95 gauge\nquery_latency_p95 ")
+    out.push_u64(s.query_latency_p95)
+    out.push_str("\n# TYPE query_latency_p99 gauge\nquery_latency_p99 ")
+    out.push_u64(s.query_latency_p99)
+    out.push_str("\n# TYPE write_amplification gauge\nwrite_amplification ")
+    out.push_str(std.text.fmt_f64_fixed(s.write_amplification, 4u64))
+    out.push_str("\n# TYPE index_entries_per_write gauge\nindex_entries_per_write ")
+    out.push_str(std.text.fmt_f64_fixed(s.index_entries_per_write, 4u64))
+    out.push_str("\n# TYPE records_scanned_per_result gauge\nrecords_scanned_per_result ")
+    out.push_str(std.text.fmt_f64_fixed(s.records_scanned_per_result, 4u64))
+    out.push_str("\n# TYPE subscription_candidates_per_write gauge\nsubscription_candidates_per_write ")
+    out.push_str(std.text.fmt_f64_fixed(s.subscription_candidates_per_write, 4u64))
+    out.push_str("\n# TYPE subscription_fanout gauge\nsubscription_fanout ")
+    out.push_str(std.text.fmt_f64_fixed(s.subscription_fanout, 4u64))
+    out.push_str("\n# TYPE changefeed_lag gauge\nchangefeed_lag ")
+    out.push_u64(s.changefeed_lag)
+    out.push_str("\n# TYPE pending_socket_bytes gauge\npending_socket_bytes ")
+    out.push_u64(s.pending_socket_bytes)
+    out.push_str("\n# TYPE offline_replay_latency gauge\noffline_replay_latency ")
+    out.push_u64(s.offline_replay_latency)
+    out.push_str("\n# TYPE transaction_conflict_rate gauge\ntransaction_conflict_rate ")
+    out.push_str(std.text.fmt_f64_fixed(s.transaction_conflict_rate, 6u64))
+    out.push_str("\n# TYPE cache_hit_ratio gauge\ncache_hit_ratio ")
+    out.push_str(std.text.fmt_f64_fixed(s.cache_hit_ratio, 4u64))
+    out.push_str("\n# TYPE storage_bytes_per_record gauge\nstorage_bytes_per_record ")
+    out.push_str(std.text.fmt_f64_fixed(s.storage_bytes_per_record, 4u64))
+    out.push_str("\n# TYPE zdb_commits_total counter\nzdb_commits_total ")
+    out.push_u64(s.commits_total)
+    out.push_str("\n# TYPE zdb_queries_total counter\nzdb_queries_total ")
+    out.push_u64(s.queries_total)
+    out.push_str("\n# TYPE zdb_active_ws_connections gauge\nzdb_active_ws_connections ")
+    out.push_u64(s.active_ws_connections)
+    out.push_str("\n# TYPE zdb_active_subscriptions gauge\nzdb_active_subscriptions ")
+    out.push_u64(s.active_subscriptions)
+    out.push_str("\n# TYPE zdb_backup_success_total counter\nzdb_backup_success_total ")
+    out.push_u64(s.backup_success_total)
+    out.push_str("\n# TYPE zdb_backup_failures_total counter\nzdb_backup_failures_total ")
+    out.push_u64(s.backup_failures_total)
+    out.push_str("\n# TYPE zdb_fulltext_catchup_errors_total counter\nzdb_fulltext_catchup_errors_total ")
+    out.push_u64(s.fulltext_catchup_errors_total)
+    out.push_str("\n# TYPE zdb_realtime_delivery_errors_total counter\nzdb_realtime_delivery_errors_total ")
+    out.push_u64(s.realtime_delivery_errors_total)
+    out.push_str("\n# TYPE block_cache_hits counter\nblock_cache_hits ")
+    out.push_u64(s.block_cache_hits)
+    out.push_str("\n# TYPE block_cache_misses counter\nblock_cache_misses ")
+    out.push_u64(s.block_cache_misses)
+    out.push_str("\n# TYPE block_cache_evictions counter\nblock_cache_evictions ")
+    out.push_u64(s.block_cache_evictions)
+    out.push_str("\n# TYPE block_cache_bytes gauge\nblock_cache_bytes ")
+    out.push_u64(s.block_cache_bytes)
+    out.push_str("\n# TYPE group_commit_batches counter\ngroup_commit_batches ")
+    out.push_u64(s.group_commit_batches)
+    out.push_str("\n# TYPE group_commit_fsyncs counter\ngroup_commit_fsyncs ")
+    out.push_u64(s.group_commit_fsyncs)
+    out.push_str("\n# TYPE group_commit_max_group_size gauge\ngroup_commit_max_group_size ")
+    out.push_u64(s.group_commit_max_group_size)
+    out.push_str("\n# TYPE bg_flushes_completed counter\nbg_flushes_completed ")
+    out.push_u64(s.bg_flushes_completed)
+    out.push_str("\n# TYPE bg_compactions_completed counter\nbg_compactions_completed ")
+    out.push_u64(s.bg_compactions_completed)
+    out.push_str("\n# TYPE archive_errors_total counter\narchive_errors_total ")
+    out.push_u64(s.archive_errors_total)
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+pub fn MetricsRegistry.render_json(r: MetricsRegistry) -> str {
+    let s = r.snapshot()
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"commit_latency_p50\":")
+    out.push_u64(s.commit_latency_p50)
+    out.push_str(",\"commit_latency_p95\":")
+    out.push_u64(s.commit_latency_p95)
+    out.push_str(",\"commit_latency_p99\":")
+    out.push_u64(s.commit_latency_p99)
+    out.push_str(",\"commit_latency_p999\":")
+    out.push_u64(s.commit_latency_p999)
+    out.push_str(",\"query_latency_p50\":")
+    out.push_u64(s.query_latency_p50)
+    out.push_str(",\"query_latency_p95\":")
+    out.push_u64(s.query_latency_p95)
+    out.push_str(",\"query_latency_p99\":")
+    out.push_u64(s.query_latency_p99)
+    out.push_str(",\"write_amplification\":")
+    out.push_str(std.text.fmt_f64_fixed(s.write_amplification, 4u64))
+    out.push_str(",\"index_entries_per_write\":")
+    out.push_str(std.text.fmt_f64_fixed(s.index_entries_per_write, 4u64))
+    out.push_str(",\"records_scanned_per_result\":")
+    out.push_str(std.text.fmt_f64_fixed(s.records_scanned_per_result, 4u64))
+    out.push_str(",\"subscription_candidates_per_write\":")
+    out.push_str(std.text.fmt_f64_fixed(s.subscription_candidates_per_write, 4u64))
+    out.push_str(",\"subscription_fanout\":")
+    out.push_str(std.text.fmt_f64_fixed(s.subscription_fanout, 4u64))
+    out.push_str(",\"changefeed_lag\":")
+    out.push_u64(s.changefeed_lag)
+    out.push_str(",\"pending_socket_bytes\":")
+    out.push_u64(s.pending_socket_bytes)
+    out.push_str(",\"offline_replay_latency\":")
+    out.push_u64(s.offline_replay_latency)
+    out.push_str(",\"transaction_conflict_rate\":")
+    out.push_str(std.text.fmt_f64_fixed(s.transaction_conflict_rate, 6u64))
+    out.push_str(",\"cache_hit_ratio\":")
+    out.push_str(std.text.fmt_f64_fixed(s.cache_hit_ratio, 4u64))
+    out.push_str(",\"storage_bytes_per_record\":")
+    out.push_str(std.text.fmt_f64_fixed(s.storage_bytes_per_record, 4u64))
+    out.push_str(",\"commits_total\":")
+    out.push_u64(s.commits_total)
+    out.push_str(",\"queries_total\":")
+    out.push_u64(s.queries_total)
+    out.push_str(",\"active_ws_connections\":")
+    out.push_u64(s.active_ws_connections)
+    out.push_str(",\"active_subscriptions\":")
+    out.push_u64(s.active_subscriptions)
+    out.push_str(",\"backup_success_total\":")
+    out.push_u64(s.backup_success_total)
+    out.push_str(",\"backup_failures_total\":")
+    out.push_u64(s.backup_failures_total)
+    out.push_str(",\"fulltext_catchup_errors_total\":")
+    out.push_u64(s.fulltext_catchup_errors_total)
+    out.push_str(",\"realtime_delivery_errors_total\":")
+    out.push_u64(s.realtime_delivery_errors_total)
+    out.push_str(",\"block_cache_hits\":")
+    out.push_u64(s.block_cache_hits)
+    out.push_str(",\"block_cache_misses\":")
+    out.push_u64(s.block_cache_misses)
+    out.push_str(",\"block_cache_evictions\":")
+    out.push_u64(s.block_cache_evictions)
+    out.push_str(",\"block_cache_bytes\":")
+    out.push_u64(s.block_cache_bytes)
+    out.push_str(",\"group_commit_batches\":")
+    out.push_u64(s.group_commit_batches)
+    out.push_str(",\"group_commit_fsyncs\":")
+    out.push_u64(s.group_commit_fsyncs)
+    out.push_str(",\"group_commit_max_group_size\":")
+    out.push_u64(s.group_commit_max_group_size)
+    out.push_str(",\"bg_flushes_completed\":")
+    out.push_u64(s.bg_flushes_completed)
+    out.push_str(",\"bg_compactions_completed\":")
+    out.push_u64(s.bg_compactions_completed)
+    out.push_str(",\"archive_errors_total\":")
+    out.push_u64(s.archive_errors_total)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+test "MetricsRegistry records query latency and backup success/failure counters" {
+    let reg = MetricsRegistry.new()
+    defer reg.close()
+
+    reg.record_query_with_latency(120u64, 15u64, 5u64)
+    reg.record_query_with_latency(450u64, 25u64, 10u64)
+    reg.record_backup_success()
+    reg.record_backup_success()
+    reg.record_backup_failure()
+    reg.record_fulltext_catchup_error()
+    reg.set_engine_fulltext_catchup_errors(3u64)
+    reg.set_engine_fulltext_catchup_errors(3u64) // idempotent refresh must not double-count
+
+    let snap = reg.snapshot()
+    assert snap.queries_total == 2u64
+    assert snap.query_latency_p50 >= 110u64 && snap.query_latency_p50 <= 160u64
+    assert snap.query_latency_p99 >= 400u64 && snap.query_latency_p99 <= 520u64
+    assert snap.backup_success_total == 2u64
+    assert snap.backup_failures_total == 1u64
+    assert snap.fulltext_catchup_errors_total == 4u64
+
+    let json = reg.render_json()
+    assert json.contains("\"backup_success_total\":2")
+    assert json.contains("\"backup_failures_total\":1")
+    assert json.contains("\"fulltext_catchup_errors_total\":4")
+    assert json.contains("\"query_latency_p99\":")
+
+    let prom = reg.render_prometheus()
+    assert prom.contains("zdb_backup_success_total 2")
+    assert prom.contains("zdb_backup_failures_total 1")
+    assert prom.contains("zdb_fulltext_catchup_errors_total 4")
+    assert prom.contains("query_latency_p99")
+    assert prom.contains("archive_errors_total 0")
+    assert prom.contains("block_cache_hits 0")
+
+    reg.record_archive_error()
+    reg.set_archive_errors_total(7u64)
+    let json2 = reg.render_json()
+    assert json2.contains("\"archive_errors_total\":7")
+    assert json2.contains("\"group_commit_batches\":0")
+    assert json2.contains("\"bg_flushes_completed\":0")
+    assert json2.contains("\"bg_compactions_completed\":0")
+}
+
+priv struct HistStressState {
+    hist: HdrHistogram,
+    sample_idx: u64,
+    start: std.sync.Atomic<bool>,
+    done: std.sync.Atomic<bool>,
+    saw_zero: std.sync.Atomic<bool>,
+}
+
+test "HdrHistogram concurrent record/percentile release-acquire ordering and minInt(i64) pending bytes safety" {
+    provide { std.tasks.PoolTasks } {
+        // 1. add_pending_socket_bytes(std.i64.MIN) must not panic on signed negation overflow
+        let reg = MetricsRegistry.new()
+        defer reg.close()
+        reg.add_pending_socket_bytes(1024i64)
+        assert reg.snapshot().pending_socket_bytes == 1024u64
+        reg.add_pending_socket_bytes(std.i64.MIN)
+        assert reg.snapshot().pending_socket_bytes == 0u64
+
+        // 2. Concurrent record/percentile on fresh histograms must never return 0 once a non-zero bucket is visible
+        let sample_us: u64 = 1000u64
+        let sample_idx = HdrHistogram.bucket_index(sample_us)
+
+        for _iter in 0..64 {
+            let shared = std.sync.Shared.new(HistStressState {
+                hist: HdrHistogram.new(),
+                sample_idx,
+                start: std.sync.Atomic.new(false),
+                done: std.sync.Atomic.new(false),
+                saw_zero: std.sync.Atomic.new(false),
+            })
+            defer std.sync.Shared.release(move shared)
+
+            scope {
+                let t = fork {
+                    let s_reader = shared.share()
+                    defer std.sync.Shared.release(move s_reader)
+                    std.sync.Shared.with(s_reader) { st =>
+                        while !st.start.load(.Acquire) {}
+                        while !st.done.load(.Acquire) {
+                            let visible = st.hist.counts[st.sample_idx].load(.Acquire) > 0u64
+                            let p = st.hist.percentile(990u64)
+                            if visible && p == 0u64 {
+                                st.saw_zero.store(true, .Release)
+                                return
+                            }
+                        }
+                    }
+                }
+                std.sync.Shared.with(shared) { st =>
+                    st.start.store(true, .Release)
+                    for i in 0..64u64 {
+                        st.hist.record(sample_us + i)
+                    }
+                    st.done.store(true, .Release)
+                }
+                std.tasks.Task.join_ok(move t)
+            }
+
+            let failed = std.sync.Shared.with(shared) { st => st.saw_zero.load(.Acquire) }
+            assert !failed
+            let p50 = std.sync.Shared.with(shared) { st => st.hist.percentile(500u64) }
+            let p99 = std.sync.Shared.with(shared) { st => st.hist.percentile(990u64) }
+            assert p50 > 0u64
+            assert p99 >= sample_us
+        }
+    }
+}

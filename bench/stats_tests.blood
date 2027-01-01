@@ -1,0 +1,311 @@
+namespace zdb_bench.stats_tests
+
+priv fn exact_percentile(sorted: [u64], permille: u64) -> u64 {
+    let idx = ((sorted.len() - 1u64) * permille + 999u64) / 1000u64
+    sorted[std.num.min(idx, sorted.len() - 1u64)]
+}
+
+priv fn assert_approx_abs(actual: f64, expected: f64, tol: f64) {
+    assert std.f64.abs(actual - expected) <= tol
+}
+
+priv fn assert_within_rel_tol(actual: f64, expected: f64, max_rel_err: f64) {
+    if expected == 0.0 {
+        assert actual == 0.0
+        return
+    }
+    let rel_err = std.f64.abs(actual - expected) / expected
+    assert rel_err <= max_rel_err
+}
+
+test "LatencyRecorder HDR histogram accuracy across nanoseconds to seconds" {
+    // 1. Exact resolution in [0..255 ns]
+    let rec1 = zdb_bench.stats.LatencyRecorder.init()
+    defer rec1.deinit()
+    let exact1: Vec<u64> = Vec.with_capacity(256u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        exact1.push(i)
+        rec1.record_ns(i)
+        i = i + 1u64
+    }
+    let s1 = rec1.summarize()
+    assert s1.count == 256u64
+    assert s1.p50_ns == exact_percentile(exact1.view_of(), 500u64)
+    assert s1.p95_ns == exact_percentile(exact1.view_of(), 950u64)
+    assert s1.p99_ns == exact_percentile(exact1.view_of(), 990u64)
+    assert s1.p999_ns == exact_percentile(exact1.view_of(), 999u64)
+
+    // 2. Multi-scale synthetic distribution spanning 50 ns to 2.5 seconds (bimodal + heavy tail)
+    let n: u64 = 20_000u64
+    let exact2: Vec<u64> = Vec.with_capacity(n)
+    let rec2 = zdb_bench.stats.LatencyRecorder.init_capacity(n)
+    defer rec2.deinit()
+
+    let total_lo: u64 = 0u64
+    let total_hi: u64 = 0u64
+    let state: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let j: u64 = 0u64
+    while j < n {
+        // Deterministic xorshift64* PRNG (exact match to bench/stats.zig)
+        state = state ^ (state >> 12u64)
+        state = state ^ (state << 25u64)
+        state = state ^ (state >> 27u64)
+        let r = state.wrapping_mul(2685821657736338717u64)
+        let pct = j % 1000u64
+        let sample_ns: u64 = if pct < 500u64 {
+            50u64 + (r % 950u64)
+        } else if pct < 900u64 {
+            1_000u64 + (r % 99_000u64)
+        } else if pct < 985u64 {
+            100_000u64 + (r % 9_900_000u64)
+        } else if pct < 998u64 {
+            10_000_000u64 + (r % 240_000_000u64)
+        } else {
+            250_000_000u64 + (r % 2_250_000_000u64)
+        }
+
+        exact2.push(sample_ns)
+        let (nlo, carry) = std.u64.carrying_add(total_lo, sample_ns, false)
+        total_lo = nlo
+        if carry {
+            total_hi = total_hi + 1u64
+        }
+        rec2.record_ns(sample_ns)
+        j = j + 1u64
+    }
+
+    exact2.sort()
+    let s2 = rec2.summarize()
+
+    let exp_min = exact2[0u64].to_f64() / 1000.0
+    let exp_max = exact2[n - 1u64].to_f64() / 1000.0
+    let total_f64 = total_hi.to_f64() * 18446744073709551616.0 + total_lo.to_f64()
+    let exp_mean = (total_f64 / n.to_f64()) / 1000.0
+    let exp_p50 = exact_percentile(exact2.view_of(), 500u64).to_f64() / 1000.0
+    let exp_p95 = exact_percentile(exact2.view_of(), 950u64).to_f64() / 1000.0
+    let exp_p99 = exact_percentile(exact2.view_of(), 990u64).to_f64() / 1000.0
+    let exp_p999 = exact_percentile(exact2.view_of(), 999u64).to_f64() / 1000.0
+
+    assert s2.count == n
+    assert_approx_abs(s2.min_us, exp_min, 1e-9)
+    assert_approx_abs(s2.max_us, exp_max, 1e-9)
+    assert_approx_abs(s2.mean_us, exp_mean, 1e-6)
+
+    // HDR precision is <= 0.39% per bucket; verify comfortably within <= 1.5% tolerance.
+    assert_within_rel_tol(s2.p50_us, exp_p50, 0.015)
+    assert_within_rel_tol(s2.p95_us, exp_p95, 0.015)
+    assert_within_rel_tol(s2.p99_us, exp_p99, 0.015)
+    assert_within_rel_tol(s2.p999_us, exp_p999, 0.015)
+
+    assert s2.min_us <= s2.p50_us
+    assert s2.p50_us <= s2.p95_us
+    assert s2.p95_us <= s2.p99_us
+    assert s2.p99_us <= s2.p999_us
+    assert s2.p999_us <= s2.max_us
+
+    // 3. Overflow bucket handling (>= 2^39 ns) and merge accuracy
+    let a = zdb_bench.stats.LatencyRecorder.init()
+    defer a.deinit()
+    let b = zdb_bench.stats.LatencyRecorder.init()
+    defer b.deinit()
+
+    a.record_ns(500u64)
+    a.record_ns(5_000u64)
+    b.record_ns(50_000u64)
+    b.record_ns((1u64 << 40u64) + 123u64)
+
+    a.merge(b)
+    let s3 = a.summarize()
+    assert s3.count == 4u64
+    assert_approx_abs(s3.min_us, 0.5, 1e-9)
+    assert s3.p999_ns == (1u64 << 40u64) + 123u64
+}
+
+test "LatencyRecorder zero heap growth across 100,000 recordNs calls" {
+    let expected_bytes = zdb_bench.stats.LatencyRecorder.memory_bytes()
+    // Bounded constant footprint (~33 KiB, strictly < 64 KiB)
+    assert expected_bytes > 0u64 && expected_bytes <= 64u64 * 1024u64
+
+    let rec = zdb_bench.stats.LatencyRecorder.init()
+    defer rec.deinit()
+    assert rec.allocated_bytes() == expected_bytes
+
+    // Snapshot runtime heap counters AFTER init to prove zero heap growth on record_ns/reset
+    let tracker = zdb_bench.stats.TrackingAllocator.init()
+    let allocs_before = tracker.allocs_delta()
+    let bytes_before = tracker.bytes_delta()
+    assert allocs_before == 0u64
+    assert bytes_before == 0u64
+
+    let i: u64 = 0u64
+    while i < 100_000u64 {
+        let shift = i % 34u64
+        let ns = (1u64 << shift) + (i % 1023u64)
+        rec.record_ns(ns)
+        i = i + 1u64
+    }
+
+    // Strict O(1) memory proof: ZERO additional heap allocations after init!
+    let delta = tracker.sample()
+    assert delta.allocs == 0u64
+    assert delta.heap_bytes == 0u64
+    assert rec.count() == 100_000u64
+
+    let sum = rec.summarize()
+    assert sum.count == 100_000u64
+    assert sum.p50_ns > 0u64
+    assert sum.p99_ns >= sum.p50_ns
+    assert sum.p999_ns >= sum.p99_ns
+
+    // Reset and re-record also performs zero allocations
+    rec.reset()
+    assert rec.count() == 0u64
+    rec.record(42_000u64)
+    assert tracker.allocs_delta() == 0u64
+    assert tracker.bytes_delta() == 0u64
+    assert rec.count() == 1u64
+
+    rec.deinit()
+    assert rec.allocated_bytes() == 0u64
+}
+
+test "Empty histogram, throughput, RSS helpers, and JSON summary rendering" {
+    let empty_rec = zdb_bench.stats.LatencyRecorder.init()
+    defer empty_rec.deinit()
+    let empty_sum = empty_rec.summarize()
+    assert empty_sum.count == 0u64
+    assert empty_sum.p99_ns == 0u64
+    assert empty_sum.mean_us == 0.0
+
+    assert_approx_abs(zdb_bench.stats.calc_throughput(1000u64, 500_000_000u64), 2000.0, 1e-9)
+    assert_approx_abs(zdb_bench.stats.calc_throughput(42u64, 0u64), 42.0, 1e-9)
+
+    assert zdb_bench.stats.current_rss_bytes() > 0u64
+    assert zdb_bench.stats.peak_rss_bytes() > 0u64
+
+    let reports: Vec<zdb_bench.stats.WorkloadReport> = Vec.new()
+    reports.push(zdb_bench.stats.WorkloadReport {
+        id: 12u8,
+        name: "Continuous load under compaction + GC",
+        durability_tier: "local_durable_compaction_gc",
+        security_tier: "none",
+        ops: 500u64,
+        elapsed_ms: 1000.25,
+        ops_per_sec: 499.87,
+        p50_us: 10.5,
+        p95_us: 25.0,
+        p99_us: 50.0,
+        p999_us: 90.0,
+        detail: "compactions=12, \"quoted\"\\slash",
+        compactions: .Some(12u64),
+        stalls: .Some(0u64),
+        gc_sweeps: .Some(5u64),
+        recorder_mem_bytes: .Some(101520u64),
+        p99_ratio: .Some(1.12),
+    })
+
+    let summary = zdb_bench.stats.BenchSummary {
+        smoke: true,
+        io_mode: "posix",
+        total_elapsed_ms: 1234.5,
+        reports: move reports,
+        index_sweep: Vec.new(),
+        metrics: zdb_bench.stats.MandatoryMetrics.default(),
+    }
+
+    let out = std.bytes.Bytes.new()
+    zdb_bench.stats.render_embedded_json_block(mut out, zdb_bench.stats.BenchConfigMeta {}, summary)
+    let json_txt = out.to_str()?
+    assert json_txt.contains("=== JSON SUMMARY ===")
+    assert json_txt.contains("\"recorder_mem_bytes\": 101520")
+    assert json_txt.contains("\\\"quoted\\\"\\\\slash")
+    assert json_txt.contains("=== END JSON SUMMARY ===")
+
+    // Extract inner JSON and verify std.json parses it cleanly
+    let begin_marker = "=== JSON SUMMARY ===\n"
+    let end_marker = "\n=== END JSON SUMMARY ==="
+    let s_idx = json_txt.find(begin_marker)? + begin_marker.len()
+    let e_idx = json_txt.find(end_marker)?
+    let inner = json_txt[s_idx..e_idx]
+    let parsed = std.json.Value.parse(inner)?
+    assert parsed.is_object()
+}
+
+test "HdrHistogram single-sample, merge-empty, TrackingAllocator manual accounting, and E2E JSON" {
+    // Single sample edge case
+    let single = zdb_bench.stats.HdrHistogram.new()
+    single.record(12_345u64)
+    let ss = single.summarize()
+    assert ss.count == 1u64
+    assert ss.p50_ns == 12_345u64
+    assert ss.p95_ns == 12_345u64
+    assert ss.p99_ns == 12_345u64
+    assert ss.p999_ns == 12_345u64
+
+    // Merging empty histogram is a no-op; merging into uninitialized LatencyRecorder works
+    let empty_hist = zdb_bench.stats.HdrHistogram.new()
+    single.merge(empty_hist)
+    assert single.sample_count == 1u64
+
+    let rec = zdb_bench.stats.LatencyRecorder.init()
+    rec.deinit()
+    assert rec.allocated_bytes() == 0u64
+    rec.record_ns(777u64)
+    assert rec.allocated_bytes() == zdb_bench.stats.LatencyRecorder.memory_bytes()
+    assert rec.count() == 1u64
+    rec.deinit()
+
+    // TrackingAllocator manual record_alloc / record_resize / record_free parity
+    let ta = zdb_bench.stats.TrackingAllocator.init()
+    ta.record_alloc(1024u64)
+    ta.record_resize(1024u64, 2048u64)
+    assert ta.live_bytes == 2048u64
+    assert ta.peak_bytes == 2048u64
+    assert ta.alloc_count == 1u64
+    ta.record_resize(2048u64, 512u64)
+    assert ta.live_bytes == 512u64
+    assert ta.peak_bytes == 2048u64
+    ta.record_free(512u64)
+    assert ta.live_bytes == 0u64
+    assert ta.free_count == 1u64
+
+    // Padding helpers
+    let pbuf = std.bytes.Bytes.new()
+    zdb_bench.stats.push_pad_left(mut pbuf, "ab", 5u64)
+    pbuf.push_byte('|')
+    zdb_bench.stats.push_pad_right(mut pbuf, "xy", 4u64)
+    assert pbuf.to_str()? == "ab   |  xy"
+
+    // E2E JSON rendering + std.json roundtrip parse
+    let ereports: Vec<zdb_bench.stats.E2eBenchReport> = Vec.new()
+    ereports.push(zdb_bench.stats.E2eBenchReport {
+        id: 1u8,
+        name: "E1 Point-Get (1 client)",
+        clients: 1u64,
+        ops: 2000u64,
+        elapsed_ms: 42.5,
+        ops_per_sec: 47058.82,
+        p50_us: 15.2,
+        p95_us: 28.4,
+        p99_us: 45.1,
+        max_us: 120.0,
+        detail: "ok \"e2e\"",
+    })
+    let esum = zdb_bench.stats.E2eBenchSummary {
+        smoke: true,
+        target_url: "ws://127.0.0.1:7654/ws",
+        auto_spawned: true,
+        total_elapsed_ms: 150.0,
+        reports: move ereports,
+    }
+    let eout = std.bytes.Bytes.new()
+    zdb_bench.stats.render_e2e_json_block(mut eout, esum)
+    let etxt = eout.to_str()?
+    let e_begin = "=== E2E JSON SUMMARY ===\n"
+    let e_end = "\n=== END E2E JSON SUMMARY ==="
+    let es = etxt.find(e_begin)? + e_begin.len()
+    let ee = etxt.find(e_end)?
+    let eparsed = std.json.Value.parse(etxt[es..ee])?
+    assert eparsed.is_object()
+}

@@ -1,0 +1,1980 @@
+namespace zdb_core.storage.sstable
+
+pub const footer_magic: str = "ZDBSST01"
+pub const footer_magic_v2: str = "ZDBSST02"
+pub const sstable_magic: u64 = 0x5A44425353543031u64
+pub const sstable_magic_v2: u64 = 0x5A44425353543032u64
+pub const footer_bytes: u64 = 84u64
+pub const default_block_bytes: u64 = 8192u64
+pub const max_uncompressed_block_bytes: u64 = 16 * 1024 * 1024
+pub const restart_interval: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub enum SstableError {
+    Io(zdb_core.io.storage_io.StorageError),
+    Compress(zdb_core.storage.compress.CompressError),
+    Bloom(zdb_core.storage.bloom.BloomError),
+    CorruptSstable,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SstGetCallbackOutcome {
+    NotFound,
+    Tombstone,
+    Found,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RestartSearchBounds {
+    start_pos: u64,
+    data_end: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SstableConfig {
+    block_bytes: u64 = default_block_bytes,
+    bloom_bits_per_key: u8 = zdb_core.storage.bloom.default_bits_per_key,
+}
+
+pub struct BlockHandle {
+    last_key: Vec<u8>,
+    offset: u64,
+    size: u32,
+}
+
+pub struct SstableBuildStats {
+    file_size: u64,
+    entry_count: u64,
+    min_seq: u64,
+    max_seq: u64,
+    min_key: Vec<u8>,
+    max_key: Vec<u8>,
+    has_unbounded_range_del: bool,
+}
+
+pub enum SstableLookupResult {
+    NotFound,
+    Deleted(u64),
+    Found {
+        value: Vec<u8>,
+        seq: u64,
+    },
+}
+
+@derive(Copy)
+priv struct MetaLoc {
+    offset: u64,
+    size: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct IteratorOptions {
+    fill_cache: bool = true,
+}
+
+priv fn wrap_io(e: zdb_core.io.storage_io.StorageError) -> SstableError {
+    SstableError.Io(e)
+}
+
+priv fn wrap_compress(e: zdb_core.storage.compress.CompressError) -> SstableError {
+    SstableError.Compress(e)
+}
+
+priv fn wrap_bloom(e: zdb_core.storage.bloom.BloomError) -> SstableError {
+    SstableError.Bloom(e)
+}
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32() |
+        (buf[off + 1].to_u32() << 8) |
+        (buf[off + 2].to_u32() << 16) |
+        (buf[off + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    buf[off].to_u64() |
+        (buf[off + 1].to_u64() << 8) |
+        (buf[off + 2].to_u64() << 16) |
+        (buf[off + 3].to_u64() << 24) |
+        (buf[off + 4].to_u64() << 32) |
+        (buf[off + 5].to_u64() << 40) |
+        (buf[off + 6].to_u64() << 48) |
+        (buf[off + 7].to_u64() << 56)
+}
+
+priv fn write_u32_le(mut buf: [u8], off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn write_u64_le(mut buf: [u8], off: u64, v: u64) {
+    buf[off] = (v & 0xFFu64).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu64).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFFu64).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFFu64).to_u8()
+    buf[off + 4] = ((v >> 32) & 0xFFu64).to_u8()
+    buf[off + 5] = ((v >> 40) & 0xFFu64).to_u8()
+    buf[off + 6] = ((v >> 48) & 0xFFu64).to_u8()
+    buf[off + 7] = ((v >> 56) & 0xFFu64).to_u8()
+}
+
+priv fn push_u32_le(mut dst: Vec<u8>, v: u32) {
+    let b: [u8; 4] = [0u8; 4]
+    write_u32_le(mut b, 0, v)
+    dst.push_bytes(b)
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    if src.len() > 0 {
+        out.push_bytes(src)
+    }
+    out
+}
+
+priv fn parent_dir(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i = i - 1
+        if path.byte(i) == '/' {
+            if i == 0 {
+                return "/"
+            }
+            return path[0..i].clone()
+        }
+    }
+    "."
+}
+
+priv fn value_kind_from_u8(b: u8) -> Option<zdb_core.storage.memtable.ValueKind> {
+    match b {
+        0u8 => .Some(.Tombstone),
+        1u8 => .Some(.Put),
+        _ => .None,
+    }
+}
+
+priv fn value_kind_to_u8(k: zdb_core.storage.memtable.ValueKind) -> u8 {
+    match k {
+        .Tombstone => 0u8,
+        .Put => 1u8,
+    }
+}
+
+/// Streams sorted internal entries (`key ASC, seq DESC`) and range tombstones into an immutable SSTable.
+pub linear struct SstableBuilder {
+    handle: u64,
+    path: str,
+    config: SstableConfig,
+    offset: u64,
+    raw_block: Vec<u8>,
+    block_restarts: Vec<u32>,
+    block_entry_count: u64,
+    last_block_key: Vec<u8>,
+    blocks: Vec<BlockHandle>,
+    keys_for_bloom: Vec<Vec<u8>>,
+    prefixes_for_bloom: Vec<Vec<u8>>,
+    last_bloom_key: Vec<u8>,
+    range_tombstones: Vec<zdb_core.storage.memtable.RangeTombstone>,
+    min_key: Vec<u8>,
+    max_key: Vec<u8>,
+    min_seq: u64,
+    max_seq: u64,
+    entry_count: u64,
+    has_unbounded_range_del: bool,
+    finished: bool,
+}
+
+pub fn SstableBuilder.init(
+    path: str,
+    config: SstableConfig,
+) -> SstableBuilder needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    let h = try {
+        zdb_core.io.storage_io.StorageIo.open(path, zdb_core.io.storage_io.OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+        })?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    SstableBuilder {
+        handle: h,
+        path: path.clone(),
+        config: config,
+        offset: 0u64,
+        raw_block: Vec.new(),
+        block_restarts: Vec.new(),
+        block_entry_count: 0u64,
+        last_block_key: Vec.new(),
+        blocks: Vec.new(),
+        keys_for_bloom: Vec.new(),
+        prefixes_for_bloom: Vec.new(),
+        last_bloom_key: Vec.new(),
+        range_tombstones: Vec.new(),
+        min_key: Vec.new(),
+        max_key: Vec.new(),
+        min_seq: 0xFFFFFFFFFFFFFFFFu64,
+        max_seq: 0u64,
+        entry_count: 0u64,
+        has_unbounded_range_del: false,
+        finished: false,
+    }
+}
+
+pub fn SstableBuilder.close(move b: SstableBuilder) needs { zdb_core.io.storage_io.StorageIo } {
+    let SstableBuilder {
+        handle,
+        path,
+        config: _,
+        offset: _,
+        raw_block: _,
+        block_restarts: _,
+        block_entry_count: _,
+        last_block_key: _,
+        blocks: _,
+        keys_for_bloom: _,
+        prefixes_for_bloom: _,
+        last_bloom_key: _,
+        range_tombstones: _,
+        min_key: _,
+        max_key: _,
+        min_seq: _,
+        max_seq: _,
+        entry_count: _,
+        has_unbounded_range_del: _,
+        finished,
+    } = move b
+    if !finished {
+        zdb_core.io.storage_io.StorageIo.close(handle)
+        let rm_res: Result<(), zdb_core.io.storage_io.StorageError> = try { zdb_core.io.storage_io.StorageIo.remove(path)? }
+        if rm_res is .Err(_) {}
+    }
+}
+
+priv fn update_bounds(mut b: SstableBuilder, key: [u8]) {
+    if b.min_key.len() == 0 || std.bytes.cmp(key, b.min_key.view_of()) == .Less {
+        b.min_key = clone_bytes(key)
+    }
+    if b.max_key.len() == 0 || std.bytes.cmp(key, b.max_key.view_of()) == .Greater {
+        b.max_key = clone_bytes(key)
+    }
+}
+
+priv fn flush_data_block(mut b: SstableBuilder) needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    if b.raw_block.len() == 0 {
+        return
+    }
+    let trailer_bytes = (b.block_restarts.len() + 1) * 4
+    b.raw_block.reserve(trailer_bytes)
+    let ri: u64 = 0
+    while ri < b.block_restarts.len() {
+        push_u32_le(mut b.raw_block, b.block_restarts[ri])
+        ri = ri + 1
+    }
+    push_u32_le(mut b.raw_block, b.block_restarts.len().to_u32())
+
+    let comp = zdb_core.storage.compress.compress(b.raw_block.view_of())
+    let crc = std.hash.crc32c(comp.view_of())
+    let crc_bytes: [u8; 4] = [0u8; 4]
+    write_u32_le(mut crc_bytes, 0, crc)
+
+    let block_offset = b.offset
+    try {
+        zdb_core.io.storage_io.pwrite_all(b.handle, comp.view_of(), b.offset)?
+        b.offset = b.offset + comp.len()
+        zdb_core.io.storage_io.pwrite_all(b.handle, crc_bytes, b.offset)?
+        b.offset = b.offset + 4
+    } catch {
+        e => fail wrap_io(e)
+    }
+
+    let lk = std.mem.replace(mut b.last_block_key, Vec.new())
+    b.blocks.push(BlockHandle {
+        last_key: move lk,
+        offset: block_offset,
+        size: (comp.len() + 4).to_u32(),
+    })
+    b.raw_block.clear()
+    b.block_restarts.clear()
+    b.block_entry_count = 0u64
+}
+
+priv fn write_meta_block(
+    mut b: SstableBuilder,
+    data: [u8],
+) -> MetaLoc needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    let off = b.offset
+    if data.len() > 0 {
+        try {
+            zdb_core.io.storage_io.pwrite_all(b.handle, data, off)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        b.offset = b.offset + data.len()
+    }
+    let crc = std.hash.crc32c(data)
+    let crc_bytes: [u8; 4] = [0u8; 4]
+    write_u32_le(mut crc_bytes, 0, crc)
+    try {
+        zdb_core.io.storage_io.pwrite_all(b.handle, crc_bytes, b.offset)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    b.offset = b.offset + 4
+    MetaLoc {
+        offset: off,
+        size: (data.len() + 4).to_u32(),
+    }
+}
+
+/// Appends an internal entry. Entries MUST arrive in strict `(key ASC, seq DESC)` order.
+pub fn SstableBuilder.add_entry_slices(
+    mut b: SstableBuilder,
+    key: [u8],
+    seq: u64,
+    kind: zdb_core.storage.memtable.ValueKind,
+    value: [u8],
+) needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    update_bounds(mut b, key)
+
+    if seq < b.min_seq {
+        b.min_seq = seq
+    }
+    if seq > b.max_seq {
+        b.max_seq = seq
+    }
+    b.entry_count = b.entry_count + 1
+
+    if b.last_bloom_key.len() == 0 || !std.bytes.eq(b.last_bloom_key.view_of(), key) {
+        b.last_bloom_key = clone_bytes(key)
+        b.keys_for_bloom.push(clone_bytes(key))
+        if zdb_core.storage.bloom.extract_key_prefix(key) is .Some(pfx) {
+            b.prefixes_for_bloom.push(clone_bytes(pfx))
+        }
+    }
+
+    let val_slice: [u8] = if kind == .Put { value } else { value[0..0] }
+    let entry_size = 17u64 + key.len() + val_slice.len()
+    let effective_block_target: u64 = if entry_size > 1024u64 {
+        std.num.min(b.config.block_bytes, 4096u64)
+    } else {
+        b.config.block_bytes
+    }
+
+    let extra_restart: u64 = if (b.block_entry_count % restart_interval) == 0u64 { 1u64 } else { 0u64 }
+    let projected_restarts = b.block_restarts.len() + extra_restart
+    let projected_trailer_bytes = (projected_restarts + 1) * 4
+    if b.raw_block.len() > 0 && b.raw_block.len() + entry_size + projected_trailer_bytes > effective_block_target {
+        flush_data_block(mut b)?
+    }
+
+    if (b.block_entry_count % restart_interval) == 0u64 {
+        if b.raw_block.len() > 0xFFFFFFFFu64 {
+            fail SstableError.CorruptSstable
+        }
+        b.block_restarts.push(b.raw_block.len().to_u32())
+    }
+    b.block_entry_count = b.block_entry_count + 1
+
+    let hdr: [u8; 17] = [0u8; 17]
+    write_u32_le(mut hdr, 0, key.len().to_u32())
+    write_u64_le(mut hdr, 4, seq)
+    hdr[12] = value_kind_to_u8(kind)
+    write_u32_le(mut hdr, 13, val_slice.len().to_u32())
+
+    b.raw_block.push_bytes(hdr)
+    b.raw_block.push_bytes(key)
+    if val_slice.len() > 0 {
+        b.raw_block.push_bytes(val_slice)
+    }
+
+    b.last_block_key = clone_bytes(key)
+
+    if b.raw_block.len() + (b.block_restarts.len() + 1) * 4 >= effective_block_target {
+        flush_data_block(mut b)?
+    }
+}
+
+pub fn SstableBuilder.add_entry(
+    mut b: SstableBuilder,
+    entry: zdb_core.storage.memtable.InternalEntry,
+) needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    b.add_entry_slices(entry.key.view_of(), entry.seq, entry.kind, entry.value.view_of())?
+}
+
+pub fn SstableBuilder.add_range_tombstone_slices(
+    mut b: SstableBuilder,
+    start_key: [u8],
+    end_key: [u8],
+    seq: u64,
+) {
+    b.range_tombstones.push(zdb_core.storage.memtable.RangeTombstone {
+        start_key: clone_bytes(start_key),
+        end_key: clone_bytes(end_key),
+        seq: seq,
+    })
+    update_bounds(mut b, start_key)
+    if end_key.len() > 0 {
+        update_bounds(mut b, end_key)
+    } else {
+        b.has_unbounded_range_del = true
+    }
+    if seq < b.min_seq {
+        b.min_seq = seq
+    }
+    if seq > b.max_seq {
+        b.max_seq = seq
+    }
+}
+
+pub fn SstableBuilder.add_range_tombstone(
+    mut b: SstableBuilder,
+    rt: zdb_core.storage.memtable.RangeTombstone,
+) {
+    b.add_range_tombstone_slices(rt.start_key.view_of(), rt.end_key.view_of(), rt.seq)
+}
+
+pub fn SstableBuilder.estimated_file_bytes(b: SstableBuilder) -> u64 {
+    b.offset + b.raw_block.len()
+}
+
+pub fn SstableBuilder.finish(
+    mut b: SstableBuilder,
+) -> SstableBuildStats needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    flush_data_block(mut b)?
+
+    // 1. Index block
+    let idx_buf: Vec<u8> = Vec.new()
+    push_u32_le(mut idx_buf, b.blocks.len().to_u32())
+    let bi: u64 = 0
+    while bi < b.blocks.len() {
+        let meta: [u8; 16] = [0u8; 16]
+        write_u32_le(mut meta, 0, b.blocks[bi].last_key.len().to_u32())
+        write_u64_le(mut meta, 4, b.blocks[bi].offset)
+        write_u32_le(mut meta, 12, b.blocks[bi].size)
+        idx_buf.push_bytes(meta)
+        idx_buf.push_bytes(b.blocks[bi].last_key.view_of())
+        bi = bi + 1
+    }
+    let idx_loc = write_meta_block(mut b, idx_buf.view_of())?
+
+    // 2. Full-key Bloom filter
+    let bf = zdb_core.storage.bloom.BloomFilter.init(b.keys_for_bloom.len(), b.config.bloom_bits_per_key)
+    let ki: u64 = 0
+    while ki < b.keys_for_bloom.len() {
+        bf.add(b.keys_for_bloom[ki].view_of())
+        ki = ki + 1
+    }
+    let bf_buf: Vec<u8> = Vec.new()
+    bf.serialize(mut bf_buf)
+    let bf_loc = write_meta_block(mut b, bf_buf.view_of())?
+
+    // 3. Prefix Bloom filter
+    let pbf = zdb_core.storage.bloom.BloomFilter.init(b.prefixes_for_bloom.len(), b.config.bloom_bits_per_key)
+    let pi: u64 = 0
+    while pi < b.prefixes_for_bloom.len() {
+        pbf.add(b.prefixes_for_bloom[pi].view_of())
+        pi = pi + 1
+    }
+    let pbf_buf: Vec<u8> = Vec.new()
+    pbf.serialize(mut pbf_buf)
+    let pbf_loc = write_meta_block(mut b, pbf_buf.view_of())?
+
+    // 4. Range tombstone meta block
+    let rt_buf: Vec<u8> = Vec.new()
+    push_u32_le(mut rt_buf, b.range_tombstones.len().to_u32())
+    let rti: u64 = 0
+    while rti < b.range_tombstones.len() {
+        let rth: [u8; 16] = [0u8; 16]
+        write_u32_le(mut rth, 0, b.range_tombstones[rti].start_key.len().to_u32())
+        write_u32_le(mut rth, 4, b.range_tombstones[rti].end_key.len().to_u32())
+        write_u64_le(mut rth, 8, b.range_tombstones[rti].seq)
+        rt_buf.push_bytes(rth)
+        rt_buf.push_bytes(b.range_tombstones[rti].start_key.view_of())
+        rt_buf.push_bytes(b.range_tombstones[rti].end_key.view_of())
+        rti = rti + 1
+    }
+    let rt_loc = write_meta_block(mut b, rt_buf.view_of())?
+
+    // 5. Footer (84 bytes)
+    let min_s: u64 = if b.min_seq == 0xFFFFFFFFFFFFFFFFu64 { 0u64 } else { b.min_seq }
+    let ftr: [u8; 84] = [0u8; 84]
+    write_u64_le(mut ftr, 0, idx_loc.offset)
+    write_u32_le(mut ftr, 8, idx_loc.size)
+    write_u64_le(mut ftr, 12, bf_loc.offset)
+    write_u32_le(mut ftr, 20, bf_loc.size)
+    write_u64_le(mut ftr, 24, pbf_loc.offset)
+    write_u32_le(mut ftr, 32, pbf_loc.size)
+    write_u64_le(mut ftr, 36, rt_loc.offset)
+    write_u32_le(mut ftr, 44, rt_loc.size)
+    write_u64_le(mut ftr, 48, min_s)
+    write_u64_le(mut ftr, 56, b.max_seq)
+    write_u64_le(mut ftr, 64, b.entry_count)
+    let ftr_crc = std.hash.crc32c(ftr[0..72])
+    write_u32_le(mut ftr, 72, ftr_crc)
+    write_u64_le(mut ftr, 76, sstable_magic_v2)
+
+    try {
+        zdb_core.io.storage_io.pwrite_all(b.handle, ftr, b.offset)?
+        b.offset = b.offset + footer_bytes
+        zdb_core.io.storage_io.StorageIo.fsync(b.handle)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    zdb_core.io.storage_io.StorageIo.close(b.handle)
+    b.finished = true
+
+    let pdir = parent_dir(b.path)
+    try {
+        zdb_core.io.storage_io.StorageIo.sync_dir(pdir)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+
+    SstableBuildStats {
+        file_size: b.offset,
+        entry_count: b.entry_count,
+        min_seq: min_s,
+        max_seq: b.max_seq,
+        min_key: clone_bytes(b.min_key.view_of()),
+        max_key: clone_bytes(b.max_key.view_of()),
+        has_unbounded_range_del: b.has_unbounded_range_del,
+    }
+}
+
+priv fn data_block_payload_end(block_bytes: [u8], has_restarts: bool) -> u64 fails { SstableError } {
+    if !has_restarts {
+        return block_bytes.len()
+    }
+    if block_bytes.len() < 4 {
+        fail SstableError.CorruptSstable
+    }
+    let num_restarts = read_u32_le(block_bytes, block_bytes.len() - 4).to_u64()
+    if num_restarts == 0 {
+        fail SstableError.CorruptSstable
+    }
+    let trailer_bytes = num_restarts * 4 + 4
+    if trailer_bytes > block_bytes.len() {
+        fail SstableError.CorruptSstable
+    }
+    block_bytes.len() - trailer_bytes
+}
+
+/// Validates a v2 SSTable data block's restart array once at block load time.
+pub fn validate_restart_array(block_bytes: [u8], has_restarts: bool) -> u64 fails { SstableError } {
+    if !has_restarts {
+        return block_bytes.len()
+    }
+    let data_end = data_block_payload_end(block_bytes, true)?
+    if data_end == 0 {
+        fail SstableError.CorruptSstable
+    }
+    let num_restarts = read_u32_le(block_bytes, block_bytes.len() - 4).to_u64()
+    let restarts_base = data_end
+    let prev_off: u64 = 0
+    let i: u64 = 0
+    while i < num_restarts {
+        let off_pos = restarts_base + i * 4
+        let off = read_u32_le(block_bytes, off_pos).to_u64()
+        if i == 0 {
+            if off != 0 {
+                fail SstableError.CorruptSstable
+            }
+        } else {
+            if off <= prev_off {
+                fail SstableError.CorruptSstable
+            }
+        }
+        if off >= data_end {
+            fail SstableError.CorruptSstable
+        }
+        prev_off = off
+        i = i + 1
+    }
+    data_end
+}
+
+priv fn peek_entry_key(data: [u8], off: u64) -> [u8] from { data } fails { SstableError } {
+    if off > data.len() || data.len() - off < 17 {
+        fail SstableError.CorruptSstable
+    }
+    let klen = read_u32_le(data, off).to_u64()
+    let vlen = read_u32_le(data, off + 13).to_u64()
+    if klen + vlen > data.len() - off - 17 {
+        fail SstableError.CorruptSstable
+    }
+    data[(off + 17)..(off + 17 + klen)]
+}
+
+/// Binary-searches the v2 restart array to find the latest restart whose `user_key < target_key`.
+pub fn find_restart_offset(
+    block_bytes: [u8],
+    has_restarts: bool,
+    target_key: [u8],
+) -> RestartSearchBounds fails { SstableError } {
+    if !has_restarts {
+        return RestartSearchBounds {
+            start_pos: 0u64,
+            data_end: block_bytes.len(),
+        }
+    }
+    let data_end = data_block_payload_end(block_bytes, true)?
+    let num_restarts = read_u32_le(block_bytes, block_bytes.len() - 4).to_u64()
+    let restarts_base = data_end
+
+    let lo: u64 = 0
+    let hi: u64 = num_restarts
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let off_pos = restarts_base + mid * 4
+        let entry_off = read_u32_le(block_bytes, off_pos).to_u64()
+        if entry_off >= data_end {
+            fail SstableError.CorruptSstable
+        }
+        let mid_key = peek_entry_key(block_bytes[0..data_end], entry_off)?
+        if std.bytes.cmp(mid_key, target_key) == .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+
+    let start_idx: u64 = if lo > 0 { lo - 1 } else { 0u64 }
+    let start_off_pos = restarts_base + start_idx * 4
+    let start_off = read_u32_le(block_bytes, start_off_pos).to_u64()
+    if start_off >= data_end {
+        fail SstableError.CorruptSstable
+    }
+    if start_idx == 0 && start_off != 0 {
+        fail SstableError.CorruptSstable
+    }
+    RestartSearchBounds {
+        start_pos: start_off,
+        data_end: data_end,
+    }
+}
+
+@derive(Copy)
+priv struct DecodedEntrySlice {
+    key_start: u64,
+    key_end: u64,
+    val_start: u64,
+    val_end: u64,
+    seq: u64,
+    kind: zdb_core.storage.memtable.ValueKind,
+    next_pos: u64,
+}
+
+priv fn decode_entry_slice(buf: [u8], pos: u64) -> DecodedEntrySlice fails { SstableError } {
+    if pos > buf.len() || buf.len() - pos < 17 {
+        fail SstableError.CorruptSstable
+    }
+    let klen = read_u32_le(buf, pos).to_u64()
+    let seq = read_u64_le(buf, pos + 4)
+    let kind_opt = value_kind_from_u8(buf[pos + 12])
+    let .Some(kind) = kind_opt else { fail SstableError.CorruptSstable }
+    let vlen = read_u32_le(buf, pos + 13).to_u64()
+    let p = pos + 17
+    if klen + vlen > buf.len() - p {
+        fail SstableError.CorruptSstable
+    }
+    let key_start = p
+    let key_end = p + klen
+    let val_start = key_end
+    let val_end = val_start + vlen
+    DecodedEntrySlice {
+        key_start: key_start,
+        key_end: key_end,
+        val_start: val_start,
+        val_end: val_end,
+        seq: seq,
+        kind: kind,
+        next_pos: val_end,
+    }
+}
+
+priv struct LocalBlockCache {
+    entries: Vec<Option<Vec<u8>>>,
+    cached_bytes: u64,
+    max_bytes: u64,
+}
+
+priv fn LocalBlockCache.new(num_blocks: u64) -> LocalBlockCache {
+    let entries: Vec<Option<Vec<u8>>> = Vec.filled(num_blocks, .None)
+    LocalBlockCache {
+        entries: entries,
+        cached_bytes: 0u64,
+        max_bytes: 8 * 1024 * 1024,
+    }
+}
+
+priv struct SstableReaderInner {
+    handle: u64,
+    path: str,
+    file_id: u64,
+    file_size: u64,
+    blocks: Vec<BlockHandle>,
+    bloom: zdb_core.storage.bloom.BloomFilter,
+    prefix_bloom: zdb_core.storage.bloom.BloomFilter,
+    range_tombstones: Vec<zdb_core.storage.memtable.RangeTombstone>,
+    min_seq: u64,
+    max_seq: u64,
+    entry_count: u64,
+    has_restarts: bool,
+}
+
+/// Immutable SSTable reader with CRC32C verification, Bloom filters, range tombstones,
+/// optional shared SLRU BlockCache, and atomic refcounting for concurrent readers/compaction.
+pub linear struct SstableReader {
+    priv inner: std.sync.Shared<SstableReaderInner>,
+    priv refcount: std.sync.Shared<std.sync.Atomic<u32>>,
+    priv delete_on_close: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv shared_block_cache: Option<zdb_core.storage.block_cache.BlockCache>,
+    priv local_block_cache: Option<std.sync.Shared<std.sync.Mutex<LocalBlockCache>>>,
+}
+
+priv fn read_verified_block(
+    h: u64,
+    file_size: u64,
+    offset: u64,
+    size: u32,
+) -> Vec<u8> needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    let sz = size.to_u64()
+    if sz < 4 || sz > file_size || offset > file_size - sz {
+        fail SstableError.CorruptSstable
+    }
+    let raw: Vec<u8> = Vec.filled(sz, 0u8)
+    let nr = try {
+        let rm = raw.view_of_mut()
+        zdb_core.io.storage_io.pread_all(h, mut rm, offset)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    if nr != sz {
+        fail SstableError.CorruptSstable
+    }
+    let data_len = sz - 4
+    let expected_crc = read_u32_le(raw.view_of(), data_len)
+    if std.hash.crc32c(raw.view_of()[0..data_len]) != expected_crc {
+        fail SstableError.CorruptSstable
+    }
+    clone_bytes(raw.view_of()[0..data_len])
+}
+
+priv fn parse_index_block(raw: [u8]) -> Vec<BlockHandle> fails { SstableError } {
+    if raw.len() < 4 {
+        fail SstableError.CorruptSstable
+    }
+    let count = read_u32_le(raw, 0).to_u64()
+    let pos: u64 = 4
+    if count * 16 > raw.len() - pos {
+        fail SstableError.CorruptSstable
+    }
+    let out: Vec<BlockHandle> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        if raw.len() - pos < 16 {
+            fail SstableError.CorruptSstable
+        }
+        let klen = read_u32_le(raw, pos).to_u64()
+        let off = read_u64_le(raw, pos + 4)
+        let sz = read_u32_le(raw, pos + 12)
+        pos = pos + 16
+        if klen > raw.len() - pos {
+            fail SstableError.CorruptSstable
+        }
+        let lk = clone_bytes(raw[pos..(pos + klen)])
+        pos = pos + klen
+        out.push(BlockHandle {
+            last_key: move lk,
+            offset: off,
+            size: sz,
+        })
+        i = i + 1
+    }
+    if pos != raw.len() {
+        fail SstableError.CorruptSstable
+    }
+    out
+}
+
+priv fn parse_range_tombstones(raw: [u8]) -> Vec<zdb_core.storage.memtable.RangeTombstone> fails { SstableError } {
+    if raw.len() < 4 {
+        fail SstableError.CorruptSstable
+    }
+    let count = read_u32_le(raw, 0).to_u64()
+    let pos: u64 = 4
+    if count * 16 > raw.len() - pos {
+        fail SstableError.CorruptSstable
+    }
+    let out: Vec<zdb_core.storage.memtable.RangeTombstone> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        if raw.len() - pos < 16 {
+            fail SstableError.CorruptSstable
+        }
+        let sk_len = read_u32_le(raw, pos).to_u64()
+        let ek_len = read_u32_le(raw, pos + 4).to_u64()
+        let seq = read_u64_le(raw, pos + 8)
+        pos = pos + 16
+        if sk_len + ek_len > raw.len() - pos {
+            fail SstableError.CorruptSstable
+        }
+        let sk = clone_bytes(raw[pos..(pos + sk_len)])
+        pos = pos + sk_len
+        let ek = clone_bytes(raw[pos..(pos + ek_len)])
+        pos = pos + ek_len
+        out.push(zdb_core.storage.memtable.RangeTombstone {
+            start_key: move sk,
+            end_key: move ek,
+            seq: seq,
+        })
+        i = i + 1
+    }
+    if pos != raw.len() {
+        fail SstableError.CorruptSstable
+    }
+    out
+}
+
+pub fn SstableReader.open(
+    path: str,
+) -> SstableReader needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    SstableReader.open_with_cache(path, 0u64, .None)?
+}
+
+pub fn SstableReader.open_with_cache(
+    path: str,
+    file_id: u64,
+    move shared_cache: Option<zdb_core.storage.block_cache.BlockCache>,
+) -> SstableReader needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    let h = try {
+        zdb_core.io.storage_io.StorageIo.open(path, zdb_core.io.storage_io.OpenFlags {
+            read: true,
+            random_access: true,
+        })?
+    } catch {
+        e => {
+            if move shared_cache is .Some(c) {
+                c.close()
+            }
+            fail wrap_io(e)
+        }
+    }
+
+    let load_res: Result<SstableReaderInner, SstableError> = try {
+        let fsize = try {
+            zdb_core.io.storage_io.StorageIo.file_size(h)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        if fsize < footer_bytes {
+            fail SstableError.CorruptSstable
+        }
+
+        let ftr: [u8; 84] = [0u8; 84]
+        let fnr = try {
+            zdb_core.io.storage_io.pread_all(h, mut ftr, fsize - footer_bytes)?
+        } catch {
+            e => fail wrap_io(e)
+        }
+        if fnr != footer_bytes {
+            fail SstableError.CorruptSstable
+        }
+
+        let magic = read_u64_le(ftr, 76)
+        let has_restarts = if magic == sstable_magic {
+            false
+        } else if magic == sstable_magic_v2 {
+            true
+        } else {
+            fail SstableError.CorruptSstable
+        }
+        let expected_crc = read_u32_le(ftr, 72)
+        if std.hash.crc32c(ftr[0..72]) != expected_crc {
+            fail SstableError.CorruptSstable
+        }
+
+        let idx_off = read_u64_le(ftr, 0)
+        let idx_sz = read_u32_le(ftr, 8)
+        let bf_off = read_u64_le(ftr, 12)
+        let bf_sz = read_u32_le(ftr, 20)
+        let pbf_off = read_u64_le(ftr, 24)
+        let pbf_sz = read_u32_le(ftr, 32)
+        let rt_off = read_u64_le(ftr, 36)
+        let rt_sz = read_u32_le(ftr, 44)
+        let min_seq = read_u64_le(ftr, 48)
+        let max_seq = read_u64_le(ftr, 56)
+        let entry_count = read_u64_le(ftr, 64)
+
+        let idx_raw = read_verified_block(h, fsize, idx_off, idx_sz)?
+        let blocks = parse_index_block(idx_raw.view_of())?
+
+        let bf_raw = read_verified_block(h, fsize, bf_off, bf_sz)?
+        let bf = try {
+            zdb_core.storage.bloom.BloomFilter.deserialize(bf_raw.view_of())?
+        } catch {
+            e => fail wrap_bloom(e)
+        }
+
+        let pbf_raw = read_verified_block(h, fsize, pbf_off, pbf_sz)?
+        let pbf = try {
+            zdb_core.storage.bloom.BloomFilter.deserialize(pbf_raw.view_of())?
+        } catch {
+            e => fail wrap_bloom(e)
+        }
+
+        let rt_raw = read_verified_block(h, fsize, rt_off, rt_sz)?
+        let rts = parse_range_tombstones(rt_raw.view_of())?
+
+        Result.Ok(SstableReaderInner {
+            handle: h,
+            path: path.clone(),
+            file_id: file_id,
+            file_size: fsize,
+            blocks: move blocks,
+            bloom: move bf,
+            prefix_bloom: move pbf,
+            range_tombstones: move rts,
+            min_seq: min_seq,
+            max_seq: max_seq,
+            entry_count: entry_count,
+            has_restarts: has_restarts,
+        })
+    } catch {
+        e => Result.Err(e)
+    }
+
+    match move load_res {
+        .Ok(inner) => {
+            let num_blocks = inner.blocks.len()
+            let has_shared = shared_cache is .Some(_)
+            let lcache: Option<std.sync.Shared<std.sync.Mutex<LocalBlockCache>>> = if has_shared {
+                .None
+            } else {
+                .Some(std.sync.Shared.new_mutex(LocalBlockCache.new(num_blocks)))
+            }
+            SstableReader {
+                inner: std.sync.Shared.new(move inner),
+                refcount: std.sync.Shared.new_atomic(1u32),
+                delete_on_close: std.sync.Shared.new_atomic(false),
+                shared_block_cache: move shared_cache,
+                local_block_cache: move lcache,
+            }
+        },
+        .Err(e) => {
+            zdb_core.io.storage_io.StorageIo.close(h)
+            if move shared_cache is .Some(c) {
+                c.close()
+            }
+            fail e
+        },
+    }
+}
+
+pub fn SstableReader.retain(r: SstableReader) -> SstableReader {
+    std.sync.Shared.with(r.refcount) { rc =>
+        let _ = rc.fetch_add(1u32, .Relaxed)
+    }
+    let sc: Option<zdb_core.storage.block_cache.BlockCache> = match r.shared_block_cache {
+        .Some(c) => .Some(c.share()),
+        .None => .None,
+    }
+    let lc: Option<std.sync.Shared<std.sync.Mutex<LocalBlockCache>>> = match r.local_block_cache {
+        .Some(l) => .Some(l.share()),
+        .None => .None,
+    }
+    SstableReader {
+        inner: r.inner.share(),
+        refcount: r.refcount.share(),
+        delete_on_close: r.delete_on_close.share(),
+        shared_block_cache: move sc,
+        local_block_cache: move lc,
+    }
+}
+
+pub fn SstableReader.release(move r: SstableReader) needs { zdb_core.io.storage_io.StorageIo } {
+    let SstableReader {
+        inner,
+        refcount,
+        delete_on_close,
+        shared_block_cache,
+        local_block_cache,
+    } = move r
+    let prev: u32 = std.sync.Shared.with(refcount) { rc =>
+        rc.fetch_sub(1u32, .AcqRel)
+    }
+    if prev == 1u32 {
+        let should_delete: bool = std.sync.Shared.with(delete_on_close) { dc =>
+            dc.load(.Acquire)
+        }
+        std.sync.Shared.with(inner) { s =>
+            zdb_core.io.storage_io.StorageIo.close(s.handle)
+            if should_delete && s.path.len() > 0 {
+                let rm_res: Result<(), zdb_core.io.storage_io.StorageError> = try { zdb_core.io.storage_io.StorageIo.remove(s.path)? }
+                if rm_res is .Err(_) {}
+            }
+        }
+    }
+    if move shared_block_cache is .Some(c) {
+        c.close()
+    }
+    if move local_block_cache is .Some(lc) {
+        std.sync.Shared.release_mutex(move lc)
+    }
+    std.sync.Shared.release(move delete_on_close)
+    std.sync.Shared.release(move refcount)
+    std.sync.Shared.release(move inner)
+}
+
+pub fn SstableReader.close(move r: SstableReader) needs { zdb_core.io.storage_io.StorageIo } {
+    r.release()
+}
+
+pub fn SstableReader.mark_for_deletion(r: SstableReader) {
+    std.sync.Shared.with(r.delete_on_close) { dc =>
+        dc.store(true, .Release)
+    }
+}
+
+pub fn SstableReader.file_handle(r: SstableReader) -> u64 {
+    std.sync.Shared.with(r.inner) { s => s.handle }
+}
+
+pub fn SstableReader.cache_file_id(r: SstableReader) -> u64 {
+    std.sync.Shared.with(r.inner) { s => s.file_id }
+}
+
+pub fn SstableReader.file_size(r: SstableReader) -> u64 {
+    std.sync.Shared.with(r.inner) { s => s.file_size }
+}
+
+pub fn SstableReader.block_count(r: SstableReader) -> u64 {
+    std.sync.Shared.with(r.inner) { s => s.blocks.len() }
+}
+
+pub fn SstableReader.compare_last_block_key(r: SstableReader, target_key: [u8]) -> std.Ordering {
+    std.sync.Shared.with(r.inner) { s =>
+        if s.blocks.len() == 0 {
+            return .Less
+        }
+        std.bytes.cmp(s.blocks[s.blocks.len() - 1].last_key.view_of(), target_key)
+    }
+}
+
+pub fn SstableReader.min_seq(r: SstableReader) -> u64 {
+    std.sync.Shared.with(r.inner) { s => s.min_seq }
+}
+
+pub fn SstableReader.max_seq(r: SstableReader) -> u64 {
+    std.sync.Shared.with(r.inner) { s => s.max_seq }
+}
+
+pub fn SstableReader.entry_count(r: SstableReader) -> u64 {
+    std.sync.Shared.with(r.inner) { s => s.entry_count }
+}
+
+pub fn SstableReader.has_restarts(r: SstableReader) -> bool {
+    std.sync.Shared.with(r.inner) { s => s.has_restarts }
+}
+
+pub fn SstableReader.range_tombstones_copy(r: SstableReader) -> Vec<zdb_core.storage.memtable.RangeTombstone> {
+    std.sync.Shared.with(r.inner) { s =>
+        let out: Vec<zdb_core.storage.memtable.RangeTombstone> = Vec.with_capacity(s.range_tombstones.len())
+        let i: u64 = 0
+        while i < s.range_tombstones.len() {
+            out.push(zdb_core.storage.memtable.RangeTombstone {
+                start_key: clone_bytes(s.range_tombstones[i].start_key.view_of()),
+                end_key: clone_bytes(s.range_tombstones[i].end_key.view_of()),
+                seq: s.range_tombstones[i].seq,
+            })
+            i = i + 1
+        }
+        out
+    }
+}
+
+pub fn SstableReader.may_contain(r: SstableReader, user_key: [u8]) -> bool {
+    std.sync.Shared.with(r.inner) { s => s.bloom.may_contain(user_key) }
+}
+
+pub fn SstableReader.may_contain_prefix(r: SstableReader, prefix: [u8]) -> bool {
+    std.sync.Shared.with(r.inner) { s => s.prefix_bloom.may_contain(prefix) }
+}
+
+priv fn find_block_index_inner(s: SstableReaderInner, target_key: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = s.blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.cmp(s.blocks[mid].last_key.view_of(), target_key) == .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+pub fn SstableReader.find_block_handle_for_key(r: SstableReader, key: [u8]) -> Option<BlockHandle> {
+    std.sync.Shared.with(r.inner) { s =>
+        if s.blocks.len() == 0 || !s.bloom.may_contain(key) {
+            return .None
+        }
+        let idx = find_block_index_inner(s, key)
+        if idx >= s.blocks.len() {
+            return .None
+        }
+        .Some(BlockHandle {
+            last_key: clone_bytes(s.blocks[idx].last_key.view_of()),
+            offset: s.blocks[idx].offset,
+            size: s.blocks[idx].size,
+        })
+    }
+}
+
+pub fn SstableReader.max_covering_range_tombstone(
+    r: SstableReader,
+    user_key: [u8],
+    snapshot_seq: u64,
+) -> Option<u64> {
+    std.sync.Shared.with(r.inner) { s =>
+        let best: Option<u64> = .None
+        let i: u64 = 0
+        while i < s.range_tombstones.len() {
+            let rt_seq = s.range_tombstones[i].seq
+            if rt_seq <= snapshot_seq && s.range_tombstones[i].covers(user_key) {
+                match best {
+                    .None => { best = .Some(rt_seq) }
+                    .Some(b) => {
+                        if rt_seq > b {
+                            best = .Some(rt_seq)
+                        }
+                    }
+                }
+            }
+            i = i + 1
+        }
+        best
+    }
+}
+
+priv struct DecodedBlock {
+    buf: Vec<u8>,
+    slice_start: u64,
+    slice_end: u64,
+}
+
+priv fn read_data_block_decoded(
+    h: u64,
+    file_size: u64,
+    has_restarts: bool,
+    blk_offset: u64,
+    blk_size: u32,
+) -> DecodedBlock needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    let bsz = blk_size.to_u64()
+    if bsz < 4 || bsz > file_size || blk_offset > file_size - bsz {
+        fail SstableError.CorruptSstable
+    }
+    let raw: Vec<u8> = Vec.filled(bsz, 0u8)
+    let nr = try {
+        let rm = raw.view_of_mut()
+        zdb_core.io.storage_io.pread_all(h, mut rm, blk_offset)?
+    } catch {
+        e => fail wrap_io(e)
+    }
+    if nr != bsz {
+        fail SstableError.CorruptSstable
+    }
+    let data_len = bsz - 4
+    let expected_crc = read_u32_le(raw.view_of(), data_len)
+    if std.hash.crc32c(raw.view_of()[0..data_len]) != expected_crc {
+        fail SstableError.CorruptSstable
+    }
+
+    if data_len < 5 {
+        fail SstableError.Compress(.CorruptInput)
+    }
+    let mode_raw = raw[0]
+    let uncomp_len = read_u32_le(raw.view_of(), 1).to_u64()
+    if uncomp_len > max_uncompressed_block_bytes {
+        fail SstableError.Compress(.OutputTooLarge)
+    }
+
+    // Mode.Raw == 0x00: zero-copy slice directly into `raw`
+    if mode_raw == 0x00u8 {
+        if data_len - 5 != uncomp_len {
+            fail SstableError.Compress(.CorruptInput)
+        }
+        let _ = validate_restart_array(raw.view_of()[5..(5 + uncomp_len)], has_restarts)?
+        return DecodedBlock {
+            buf: move raw,
+            slice_start: 5u64,
+            slice_end: 5u64 + uncomp_len,
+        }
+    }
+
+    let decomp = try {
+        zdb_core.storage.compress.decompress(raw.view_of()[0..data_len], max_uncompressed_block_bytes)?
+    } catch {
+        e => fail wrap_compress(e)
+    }
+    let _ = validate_restart_array(decomp.view_of(), has_restarts)?
+    let dlen = decomp.len()
+    DecodedBlock {
+        buf: move decomp,
+        slice_start: 0u64,
+        slice_end: dlen,
+    }
+}
+
+priv linear enum BlockSlice {
+    Pinned(zdb_core.storage.block_cache.PinnedBlock),
+    Owned(Vec<u8>, u64, u64),
+}
+
+priv fn BlockSlice.release(move bs: BlockSlice) {
+    match move bs {
+        .Pinned(p) => zdb_core.storage.block_cache.PinnedBlock.release(move p),
+        .Owned(_, _, _) => {},
+    }
+}
+
+priv fn BlockSlice.with_bytes<R: ?Discard>(
+    bs: BlockSlice,
+    f: ([u8]) -> R from { f },
+) -> R {
+    match bs {
+        .Pinned(p) => zdb_core.storage.block_cache.PinnedBlock.with_bytes(p, f),
+        .Owned(buf, start, end) => f(buf.view_of()[start..end]),
+    }
+}
+
+priv fn get_data_block_slice(
+    r: SstableReader,
+    bidx: u64,
+    fill_cache: bool,
+) -> BlockSlice needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    let (h, file_id, file_size, has_restarts, blk_offset, blk_size): (u64, u64, u64, bool, u64, u32) =
+        std.sync.Shared.with(r.inner) { s =>
+            (s.handle, s.file_id, s.file_size, s.has_restarts, s.blocks[bidx].offset, s.blocks[bidx].size)
+        }
+
+    if r.shared_block_cache is .Some(cache) {
+        if cache.get_pinned(file_id, blk_offset) is .Some(pinned) {
+            return BlockSlice.Pinned(move pinned)
+        }
+        let decoded = read_data_block_decoded(h, file_size, has_restarts, blk_offset, blk_size)?
+        if !fill_cache {
+            return BlockSlice.Owned(move decoded.buf, decoded.slice_start, decoded.slice_end)
+        }
+        let pinned = cache.put_owned_slice_and_pin(
+            file_id,
+            blk_offset,
+            move decoded.buf,
+            decoded.slice_start,
+            decoded.slice_end,
+        )
+        return BlockSlice.Pinned(move pinned)
+    }
+
+    if r.local_block_cache is .Some(lc) {
+        let hit_opt: Option<Vec<u8>> = std.sync.Shared.with_mutex(lc) { mut lcache =>
+            if lcache.entries[bidx] is .Some(cached) {
+                .Some(clone_bytes(cached.view_of()))
+            } else {
+                .None
+            }
+        }
+        if hit_opt is .Some(copy) {
+            let clen = copy.len()
+            return BlockSlice.Owned(move copy, 0u64, clen)
+        }
+        let decoded = read_data_block_decoded(h, file_size, has_restarts, blk_offset, blk_size)?
+        if fill_cache {
+            let plen = decoded.slice_end - decoded.slice_start
+            let payload_copy = clone_bytes(decoded.buf.view_of()[decoded.slice_start..decoded.slice_end])
+            std.sync.Shared.with_mutex(lc) { mut lcache =>
+                if lcache.entries[bidx] is .None && lcache.cached_bytes + plen <= lcache.max_bytes {
+                    lcache.cached_bytes = lcache.cached_bytes + plen
+                    lcache.entries[bidx] = .Some(move payload_copy)
+                }
+            }
+        }
+        return BlockSlice.Owned(move decoded.buf, decoded.slice_start, decoded.slice_end)
+    }
+
+    let decoded = read_data_block_decoded(h, file_size, has_restarts, blk_offset, blk_size)?
+    BlockSlice.Owned(move decoded.buf, decoded.slice_start, decoded.slice_end)
+}
+
+pub fn SstableReader.get(
+    r: SstableReader,
+    user_key: [u8],
+    snapshot_seq: u64,
+) -> SstableLookupResult needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    let rt_seq = r.max_covering_range_tombstone(user_key, snapshot_seq)
+    let (should_skip, start_blk, num_blocks, has_restarts): (bool, u64, u64, bool) =
+        std.sync.Shared.with(r.inner) { s =>
+            if !s.bloom.may_contain(user_key) || s.blocks.len() == 0 {
+                (true, 0u64, s.blocks.len(), s.has_restarts)
+            } else {
+                (false, find_block_index_inner(s, user_key), s.blocks.len(), s.has_restarts)
+            }
+        }
+    if should_skip {
+        if rt_seq is .Some(rseq) {
+            return .Deleted(rseq)
+        }
+        return .NotFound
+    }
+
+    let bidx = start_blk
+    while bidx < num_blocks {
+        let bs = get_data_block_slice(r, bidx, true)?
+        let block_out: Result<Option<SstableLookupResult>, SstableError> = BlockSlice.with_bytes(bs) { decomp =>
+            try {
+                let bounds = find_restart_offset(decomp, has_restarts, user_key)?
+                let data = decomp[0..bounds.data_end]
+                let pos = bounds.start_pos
+                while pos < data.len() {
+                    let dec = decode_entry_slice(data, pos)?
+                    pos = dec.next_pos
+                    let ekey = data[dec.key_start..dec.key_end]
+                    let ord = std.bytes.cmp(ekey, user_key)
+                    if ord == .Less {
+                        continue
+                    }
+                    if ord == .Greater {
+                        if rt_seq is .Some(rseq) {
+                            return Result.Ok(.Some(SstableLookupResult.Deleted(rseq)))
+                        }
+                        return Result.Ok(.Some(SstableLookupResult.NotFound))
+                    }
+                    if dec.seq > snapshot_seq {
+                        continue
+                    }
+                    if rt_seq is .Some(rseq) {
+                        if rseq > dec.seq {
+                            return Result.Ok(.Some(SstableLookupResult.Deleted(rseq)))
+                        }
+                    }
+                    if dec.kind == .Tombstone {
+                        return Result.Ok(.Some(SstableLookupResult.Deleted(dec.seq)))
+                    }
+                    return Result.Ok(.Some(SstableLookupResult.Found {
+                        value: clone_bytes(data[dec.val_start..dec.val_end]),
+                        seq: dec.seq,
+                    }))
+                }
+                Result.Ok(.None)
+            } catch {
+                e => Result.Err(e)
+            }
+        }
+        bs.release()
+        match block_out {
+            .Ok(.Some(found)) => return found,
+            .Ok(.None) => {},
+            .Err(e) => fail e,
+        }
+        bidx = bidx + 1
+    }
+
+    if rt_seq is .Some(rseq) {
+        return .Deleted(rseq)
+    }
+    .NotFound
+}
+
+/// Zero-copy point lookup invoking `on_found` directly on the pinned block slice.
+pub fn SstableReader.get_with_callback(
+    r: SstableReader,
+    user_key: [u8],
+    snap_seq: u64,
+    on_found: ([u8]) -> () from { on_found },
+) -> SstGetCallbackOutcome needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    let rt_seq = r.max_covering_range_tombstone(user_key, snap_seq)
+    let (should_skip, start_blk, num_blocks, has_restarts): (bool, u64, u64, bool) =
+        std.sync.Shared.with(r.inner) { s =>
+            if !s.bloom.may_contain(user_key) || s.blocks.len() == 0 {
+                (true, 0u64, s.blocks.len(), s.has_restarts)
+            } else {
+                (false, find_block_index_inner(s, user_key), s.blocks.len(), s.has_restarts)
+            }
+        }
+    if should_skip {
+        if rt_seq is .Some(_) {
+            return .Tombstone
+        }
+        return .NotFound
+    }
+
+    let bidx = start_blk
+    while bidx < num_blocks {
+        let bs = get_data_block_slice(r, bidx, true)?
+        let block_out: Result<Option<SstGetCallbackOutcome>, SstableError> = BlockSlice.with_bytes(bs) { decomp =>
+            try {
+                let bounds = find_restart_offset(decomp, has_restarts, user_key)?
+                let data = decomp[0..bounds.data_end]
+                let pos = bounds.start_pos
+                while pos < data.len() {
+                    let dec = decode_entry_slice(data, pos)?
+                    pos = dec.next_pos
+                    let ekey = data[dec.key_start..dec.key_end]
+                    let ord = std.bytes.cmp(ekey, user_key)
+                    if ord == .Less {
+                        continue
+                    }
+                    if ord == .Greater {
+                        if rt_seq is .Some(_) {
+                            return Result.Ok(.Some(SstGetCallbackOutcome.Tombstone))
+                        }
+                        return Result.Ok(.Some(SstGetCallbackOutcome.NotFound))
+                    }
+                    if dec.seq > snap_seq {
+                        continue
+                    }
+                    if rt_seq is .Some(rseq) {
+                        if rseq > dec.seq {
+                            return Result.Ok(.Some(SstGetCallbackOutcome.Tombstone))
+                        }
+                    }
+                    if dec.kind == .Tombstone {
+                        return Result.Ok(.Some(SstGetCallbackOutcome.Tombstone))
+                    }
+                    on_found(data[dec.val_start..dec.val_end])
+                    return Result.Ok(.Some(SstGetCallbackOutcome.Found))
+                }
+                Result.Ok(.None)
+            } catch {
+                e => Result.Err(e)
+            }
+        }
+        bs.release()
+        match block_out {
+            .Ok(.Some(outcome)) => return outcome,
+            .Ok(.None) => {},
+            .Err(e) => fail e,
+        }
+        bidx = bidx + 1
+    }
+
+    if rt_seq is .Some(_) {
+        return .Tombstone
+    }
+    .NotFound
+}
+
+pub linear struct SstableIterator {
+    priv reader: SstableReader,
+    priv fill_cache: bool,
+    priv num_blocks: u64,
+    priv has_restarts: bool,
+    priv block_idx: u64,
+    priv data_end: u64,
+    priv pos: u64,
+    priv cur_block: Option<BlockSlice>,
+}
+
+pub fn SstableReader.iterator(r: SstableReader) -> SstableIterator {
+    SstableReader.iterator_with_options(r, IteratorOptions {})
+}
+
+pub fn SstableReader.iterator_with_options(r: SstableReader, opts: IteratorOptions) -> SstableIterator {
+    let (num_blocks, has_restarts): (u64, bool) = std.sync.Shared.with(r.inner) { s =>
+        (s.blocks.len(), s.has_restarts)
+    }
+    SstableIterator {
+        reader: r.retain(),
+        fill_cache: opts.fill_cache,
+        num_blocks: num_blocks,
+        has_restarts: has_restarts,
+        block_idx: 0u64,
+        data_end: 0u64,
+        pos: 0u64,
+        cur_block: .None,
+    }
+}
+
+priv fn free_iter_block(mut it: SstableIterator) {
+    let old = std.mem.replace(mut it.cur_block, .None)
+    if move old is .Some(bs) {
+        bs.release()
+    }
+    it.data_end = 0u64
+}
+
+pub fn SstableIterator.close(move it: SstableIterator) needs { zdb_core.io.storage_io.StorageIo } {
+    let SstableIterator {
+        reader,
+        fill_cache: _,
+        num_blocks: _,
+        has_restarts: _,
+        block_idx: _,
+        data_end: _,
+        pos: _,
+        cur_block,
+    } = move it
+    if move cur_block is .Some(bs) {
+        bs.release()
+    }
+    reader.release()
+}
+
+priv fn load_iter_block(
+    mut it: SstableIterator,
+    bidx: u64,
+) needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    free_iter_block(mut it)
+    it.pos = 0u64
+    it.block_idx = bidx
+    if bidx >= it.num_blocks {
+        return
+    }
+    let bs = get_data_block_slice(it.reader, bidx, it.fill_cache)?
+    let end_res: Result<u64, SstableError> = BlockSlice.with_bytes(bs) { bytes =>
+        try {
+            Result.Ok(data_block_payload_end(bytes, it.has_restarts)?)
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    match end_res {
+        .Ok(de) => {
+            it.data_end = de
+            let old_cb = std.mem.replace(mut it.cur_block, .Some(move bs))
+            if move old_cb is .Some(obs) {
+                obs.release()
+            }
+        },
+        .Err(e) => {
+            bs.release()
+            fail e
+        },
+    }
+}
+
+pub fn SstableIterator.seek_to_first(
+    mut it: SstableIterator,
+) needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    load_iter_block(mut it, 0u64)?
+}
+
+pub fn SstableIterator.seek(
+    mut it: SstableIterator,
+    target_key: [u8],
+) needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    free_iter_block(mut it)
+    it.pos = 0u64
+    if it.num_blocks == 0 {
+        it.block_idx = 0u64
+        return
+    }
+    let bidx: u64 = std.sync.Shared.with(it.reader.inner) { s =>
+        find_block_index_inner(s, target_key)
+    }
+    it.block_idx = bidx
+    if bidx >= it.num_blocks {
+        return
+    }
+
+    let bs = get_data_block_slice(it.reader, bidx, it.fill_cache)?
+    let seek_res: Result<RestartSearchBounds, SstableError> = BlockSlice.with_bytes(bs) { bytes =>
+        try {
+            let bounds = find_restart_offset(bytes, it.has_restarts, target_key)?
+            let data = bytes[0..bounds.data_end]
+            let p = bounds.start_pos
+            while p < data.len() {
+                let saved = p
+                let dec = decode_entry_slice(data, p)?
+                p = dec.next_pos
+                if std.bytes.cmp(data[dec.key_start..dec.key_end], target_key) != .Less {
+                    return Result.Ok(RestartSearchBounds {
+                        start_pos: saved,
+                        data_end: bounds.data_end,
+                    })
+                }
+            }
+            Result.Ok(RestartSearchBounds {
+                start_pos: bounds.data_end,
+                data_end: bounds.data_end,
+            })
+        } catch {
+            e => Result.Err(e)
+        }
+    }
+    match seek_res {
+        .Ok(b) => {
+            if b.start_pos < b.data_end {
+                it.data_end = b.data_end
+                it.pos = b.start_pos
+                let old_cb = std.mem.replace(mut it.cur_block, .Some(move bs))
+                if move old_cb is .Some(obs) {
+                    obs.release()
+                }
+            } else {
+                bs.release()
+                load_iter_block(mut it, bidx + 1)?
+            }
+        },
+        .Err(e) => {
+            bs.release()
+            fail e
+        },
+    }
+}
+
+pub fn SstableIterator.next(
+    mut it: SstableIterator,
+) -> Option<zdb_core.storage.memtable.InternalEntry> needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    while true {
+        if it.block_idx >= it.num_blocks {
+            return .None
+        }
+        if it.pos < it.data_end {
+            if it.cur_block is .Some(bs) {
+                let res: Result<Option<(zdb_core.storage.memtable.InternalEntry, u64)>, SstableError> =
+                    BlockSlice.with_bytes(bs) { bytes =>
+                        try {
+                            let data = bytes[0..it.data_end]
+                            let dec = decode_entry_slice(data, it.pos)?
+                            let entry = zdb_core.storage.memtable.InternalEntry {
+                                key: clone_bytes(data[dec.key_start..dec.key_end]),
+                                seq: dec.seq,
+                                kind: dec.kind,
+                                value: clone_bytes(data[dec.val_start..dec.val_end]),
+                            }
+                            Result.Ok(.Some((move entry, dec.next_pos)))
+                        } catch {
+                            e => Result.Err(e)
+                        }
+                    }
+                match res {
+                    .Ok(.Some((entry, next_p))) => {
+                        it.pos = next_p
+                        return .Some(move entry)
+                    },
+                    .Ok(.None) => {},
+                    .Err(e) => fail e,
+                }
+            }
+        }
+        load_iter_block(mut it, it.block_idx + 1)?
+    }
+    .None
+}
+
+pub fn SstableIterator.next_with(
+    mut it: SstableIterator,
+    on_entry: ([u8], u64, zdb_core.storage.memtable.ValueKind, [u8]) -> (),
+) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    while true {
+        if it.block_idx >= it.num_blocks {
+            return false
+        }
+        if it.pos < it.data_end {
+            if it.cur_block is .Some(bs) {
+                let data_end = it.data_end
+                let cur_pos = it.pos
+                let dec_res: Result<DecodedEntrySlice, SstableError> = BlockSlice.with_bytes(bs) { bytes =>
+                    try {
+                        Result.Ok(decode_entry_slice(bytes[0..data_end], cur_pos)?)
+                    } catch {
+                        e => Result.Err(e)
+                    }
+                }
+                let dec = dec_res?
+                it.pos = dec.next_pos
+                BlockSlice.with_bytes(bs) { bytes =>
+                    on_entry(
+                        bytes[dec.key_start..dec.key_end],
+                        dec.seq,
+                        dec.kind,
+                        bytes[dec.val_start..dec.val_end],
+                    )
+                }
+                return true
+            }
+        }
+        load_iter_block(mut it, it.block_idx + 1)?
+    }
+    false
+}
+
+test "SstableBuilder and SstableReader compression, bloom, prefix bloom, MVCC, range tombstones, and CRC verification" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(777u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all("sst")?
+
+        let p1 = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?
+        let p2 = zdb_core.model.path.Path.parse("/orgs/acme/posts/p2")?
+        let p3 = zdb_core.model.path.Path.parse("/orgs/beta/posts/p1")?
+        let k1 = zdb_core.codec.storage_codec.encode_record_key("acme", p1)
+        let k2 = zdb_core.codec.storage_codec.encode_record_key("acme", p2)
+        let k3 = zdb_core.codec.storage_codec.encode_record_key("beta", p3)
+
+        {
+            let b = SstableBuilder.init("sst/001.sst", SstableConfig { block_bytes: 64 })?
+            defer b.close()
+
+            b.add_entry_slices(k1.view_of(), 5u64, .Put, "v1-new")?
+            b.add_entry_slices(k1.view_of(), 2u64, .Put, "v1-old")?
+            b.add_entry_slices(k2.view_of(), 3u64, .Put, "v2")?
+            b.add_entry_slices(k3.view_of(), 4u64, .Put, "v3")?
+            b.add_range_tombstone_slices(k2.view_of(), k3.view_of(), 6u64)
+
+            let stats = b.finish()?
+            assert stats.entry_count == 4u64
+        }
+
+        let r = SstableReader.open("sst/001.sst")?
+        defer r.close()
+
+        let .Some(acme_pfx) = zdb_core.storage.bloom.extract_key_prefix(k1.view_of()) else { assert false }
+        assert r.may_contain_prefix(acme_pfx)
+
+        // Snapshot 2 sees v1-old
+        match r.get(k1.view_of(), 2u64)? {
+            .Found { value, seq } => {
+                assert seq == 2u64
+                assert std.bytes.eq(value.view_of(), "v1-old")
+            },
+            _ => assert false,
+        }
+
+        // Snapshot 5 sees v1-new via zero-copy callback
+        let cb_seen: Vec<u8> = Vec.new()
+        let out = r.get_with_callback(k1.view_of(), 5u64) { v =>
+            cb_seen.push_bytes(v)
+        }?
+        assert out == .Found
+        assert std.bytes.eq(cb_seen.view_of(), "v1-new")
+
+        // Snapshot 6 sees k2 deleted by range tombstone [k2, k3), k3 alive
+        match r.get(k2.view_of(), 6u64)? {
+            .Deleted(seq) => assert seq == 6u64,
+            _ => assert false,
+        }
+        match r.get(k3.view_of(), 6u64)? {
+            .Found { value, seq: _ } => assert std.bytes.eq(value.view_of(), "v3"),
+            _ => assert false,
+        }
+
+        // Iterator seek check
+        let it = r.iterator()
+        defer it.close()
+        it.seek(k2.view_of())?
+        let .Some(e2) = it.next()? else { assert false }
+        assert std.bytes.eq(e2.key.view_of(), k2.view_of())
+        let .Some(e3) = it.next()? else { assert false }
+        assert std.bytes.eq(e3.key.view_of(), k3.view_of())
+        assert it.next()? is .None
+    }
+}
+
+test "SstableReader adaptive block target, Mode.raw zero-copy slice cache, find_block_handle_for_key, and fill_cache=false" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1502u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all("sst")?
+
+        let rng = zdb_core.io.rng.Rng.init(0x5EED15u64)
+        let vals: Vec<Vec<u8>> = Vec.new()
+        let vi: u64 = 0
+        while vi < 6 {
+            let v: Vec<u8> = Vec.filled(2000u64, 0u8)
+            let bi: u64 = 0
+            while bi < 2000 {
+                v[bi] = (rng.next_u64() & 0xFFu64).to_u8()
+                bi = bi + 1
+            }
+            vals.push(move v)
+            vi = vi + 1
+        }
+
+        {
+            let b = SstableBuilder.init("sst/adaptive_blocks.sst", SstableConfig { block_bytes: 8192 })?
+            defer b.close()
+            let i: u64 = 0
+            while i < 6 {
+                let k = "doc-000$i"
+                b.add_entry_slices(k, i + 1, .Put, vals[i].view_of())?
+                i = i + 1
+            }
+            let stats = b.finish()?
+            assert stats.entry_count == 6u64
+        }
+
+        let cache = zdb_core.storage.block_cache.BlockCache.new(1024 * 1024)
+        defer cache.close()
+
+        let r = SstableReader.open_with_cache("sst/adaptive_blocks.sst", 42u64, .Some(cache.share()))?
+        defer r.close()
+        assert r.block_count() >= 3
+
+        assert r.find_block_handle_for_key("doc-0003") is .Some(_);
+        assert r.find_block_handle_for_key("missing-doc") is .None;
+
+        // fill_cache=false scan must not pollute BlockCache
+        {
+            let it = r.iterator_with_options(IteratorOptions { fill_cache: false })
+            defer it.close()
+            it.seek_to_first()?
+            let count: u64 = 0
+            while it.next()? is .Some(_) {
+                count = count + 1
+            }
+            assert count == 6u64
+            assert cache.stats().current_bytes == 0u64
+        }
+
+        // Lookup populates cache via Mode.Raw zero-copy slice
+        match r.get("doc-0002", 10u64)? {
+            .Found { value, seq: _ } => assert std.bytes.eq(value.view_of(), vals[2].view_of()),
+            _ => assert false,
+        }
+        assert cache.stats().current_bytes > 0u64
+    }
+}
+
+test "SstableReader v2 restart points — binary search accuracy, multi-version key before restart boundary, and corruption validation" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1605u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all("sst")?
+
+        {
+            let b = SstableBuilder.init("sst/restarts.sst", SstableConfig { block_bytes: 32 * 1024 })?
+            defer b.close()
+
+            // Place 15 keys first, then key "k015" with two MVCC versions spanning restart boundary 16
+            let i: u64 = 0
+            while i < 15 {
+                let k = if i < 10 { "k00$i" } else { "k0$i" }
+                b.add_entry_slices(k, 10u64, .Put, "val-$i")?
+                i = i + 1
+            }
+            b.add_entry_slices("k015", 20u64, .Put, "k015-seq20")? // index 15 (before restart[1])
+            b.add_entry_slices("k015", 5u64, .Put, "k015-seq5")?   // index 16 (restart[1] = k015)
+            let j: u64 = 16
+            while j < 40 {
+                b.add_entry_slices("k0$j", 10u64, .Put, "val-$j")?
+                j = j + 1
+            }
+            let stats = b.finish()?
+            assert stats.entry_count == 41u64
+        }
+
+        let r = SstableReader.open("sst/restarts.sst")?
+        defer r.close()
+        assert r.has_restarts()
+
+        // Snapshot 25 MUST see seq=20 (before restart[1]) and NOT jump straight to restart[1] (seq=5)!
+        match r.get("k015", 25u64)? {
+            .Found { value, seq } => {
+                assert seq == 20u64
+                assert std.bytes.eq(value.view_of(), "k015-seq20")
+            },
+            _ => assert false,
+        }
+        match r.get("k015", 5u64)? {
+            .Found { value, seq } => {
+                assert seq == 5u64
+                assert std.bytes.eq(value.view_of(), "k015-seq5")
+            },
+            _ => assert false,
+        }
+
+        // Corrupt restart array checks
+        let bad: [u8; 20] = [0u8; 20]
+        write_u32_le(mut bad, 8, 1u32)   // restart[0] = 1 != 0 -> invalid!
+        write_u32_le(mut bad, 12, 5u32)
+        write_u32_le(mut bad, 16, 2u32)
+        let r_bad: Result<u64, SstableError> = try { validate_restart_array(bad, true)? }
+        assert r_bad is .Err(.CorruptSstable)
+    }
+}
+
+test "SstableReader CRC32C block corruption detection" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(888u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all("sst")?
+
+        {
+            let b = SstableBuilder.init("sst/corrupt.sst", SstableConfig {})?
+            defer b.close()
+            b.add_entry_slices("alpha", 1u64, .Put, "payload")?
+            let _ = b.finish()?
+        }
+
+        // Flip bit in first byte (compressed data block 0)
+        {
+            let h = zdb_core.io.storage_io.StorageIo.open("sst/corrupt.sst", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+            })?
+            defer zdb_core.io.storage_io.StorageIo.close(h)
+            let byte: [u8; 1] = [0u8; 1]
+            let _ = zdb_core.io.storage_io.pread_all(h, mut byte, 1)?
+            byte[0] = byte[0] ^ 0xFFu8
+            zdb_core.io.storage_io.pwrite_all(h, byte, 1)?
+            zdb_core.io.storage_io.StorageIo.fsync(h)?
+        }
+
+        let r = SstableReader.open("sst/corrupt.sst")?
+        defer r.close()
+        let res: Result<SstableLookupResult, SstableError> = try { r.get("alpha", 10u64)? }
+        assert res is .Err(.CorruptSstable)
+    }
+}
+
+test "SstableReader concurrent refcount retain and mark_for_deletion removes file on final release" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(999u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all("sst")?
+
+        {
+            let b = SstableBuilder.init("sst/refdel.sst", SstableConfig {})?
+            defer b.close()
+            b.add_entry_slices("k1", 1u64, .Put, "v1")?
+            let _ = b.finish()?
+        }
+
+        {
+            let r1 = SstableReader.open("sst/refdel.sst")?
+            let r2 = r1.retain()
+            defer r2.release()
+            r1.mark_for_deletion()
+            r1.release()
+
+            // File must still exist and be readable via r2!
+            match r2.get("k1", 5u64)? {
+                .Found { value, seq: _ } => assert std.bytes.eq(value.view_of(), "v1"),
+                _ => assert false,
+            }
+        }
+
+        // Final release should have unlinked the file
+        let reopen_res: Result<SstableReader, SstableError> = try { SstableReader.open("sst/refdel.sst")? }
+        match move reopen_res {
+            .Ok(unexpected) => {
+                unexpected.close()
+                assert false
+            },
+            .Err(e) => assert e is .Io(.FileNotFound),
+        }
+    }
+}

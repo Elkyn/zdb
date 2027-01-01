@@ -1,0 +1,748 @@
+namespace zdb_cabi
+
+priv fn alloc_bytes(data: [u8]) -> std.ffi.MutPtr<u8> needs { std.Unsafe, LibcMem } {
+    let n = if data.len() == 0u64 { 1u64 } else { data.len() }
+    let mp = match LibcMem.malloc(std.ffi.CSize.from_u64(n)) {
+        .Some(p) => p,
+        .None => std.ffi.MutPtr.null<u8>(),
+    }
+    if !mp.is_null() {
+        let i: u64 = 0u64
+        while i < data.len() {
+            mp.write_at(i, data[i])
+            i = i + 1u64
+        }
+    }
+    mp
+}
+
+priv fn alloc_zdb_buffer() -> std.ffi.MutPtr<ZdbBuffer> needs { std.Unsafe, LibcMem } {
+    let sz = std.mem.size_of<ZdbBuffer>()
+    let raw = match LibcMem.malloc(std.ffi.CSize.from_u64(sz)) {
+        .Some(p) => p.raw(),
+        .None => 0u64,
+    }
+    let bp = std.ffi.MutPtr.from_raw<ZdbBuffer>(raw)
+    if !bp.is_null() {
+        bp.write(ZdbBuffer { ptr: 0u64, len: 0u64, cap: 0u64, arena_handle: 0u64 })
+    }
+    bp
+}
+
+priv fn free_zdb_buffer_slot(bp: std.ffi.MutPtr<ZdbBuffer>) needs { std.Unsafe, LibcMem } {
+    if !bp.is_null() {
+        LibcMem.free(.Some(std.ffi.MutPtr.from_raw<u8>(bp.raw())))
+    }
+}
+
+priv fn read_zdb_buffer_vec(bp: std.ffi.MutPtr<ZdbBuffer>) -> Vec<u8> needs { std.Unsafe } {
+    let b = bp.read()
+    if b.ptr == 0u64 || b.len == 0u64 {
+        return Vec.new()
+    }
+    let p = std.ffi.Ptr.from_raw<u8>(b.ptr)
+    let out: Vec<u8> = Vec.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        out.push(p.read_at(i))
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn contains_subbytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if haystack.len() < needle.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        let matched = true
+        let j: u64 = 0u64
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j = j + 1u64
+        }
+        if matched {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn build_set_mutate_frame(
+    request_id: u32,
+    client_id: str,
+    mut_id: str,
+    path: str,
+    doc: zdb_core.model.value.Value,
+) -> Vec<u8> {
+    let p: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut p, client_id)
+    zdb_core.codec.wire_codec.write_bytes(mut p, mut_id)
+    zdb_core.codec.wire_codec.write_u64_le(mut p, 0u64)
+    p.push(0u8)
+    p.push(zdb_core.model.mutation.MutationOp.Set.to_u8())
+    zdb_core.codec.wire_codec.write_bytes(mut p, path)
+    zdb_core.codec.wire_codec.encode_value(mut p, doc)
+    zdb_core.codec.wire_codec.write_u64_le(mut p, 0u64)
+    zdb_core.codec.wire_codec.write_u64_le(mut p, 0u64)
+    zdb_core.codec.wire_codec.encode_frame(.MutateReq, 0u16, request_id, p.view_of())
+}
+
+priv fn build_query_frame(
+    request_id: u32,
+    msg_type: zdb_core.codec.wire_codec.MsgType,
+    path: str,
+    flags: u8,
+    include_ref: Option<str>,
+) -> Vec<u8> {
+    let p: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_codec.write_bytes(mut p, path)
+    p.push(flags)
+    zdb_core.codec.wire_codec.write_u32_le(mut p, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut p, 0u32)
+    zdb_core.codec.wire_codec.write_u32_le(mut p, 0u32)
+    match include_ref {
+        .Some(rf) => {
+            zdb_core.codec.wire_codec.write_u32_le(mut p, 1u32)
+            zdb_core.codec.wire_codec.write_bytes(mut p, rf)
+        }
+        .None => zdb_core.codec.wire_codec.write_u32_le(mut p, 0u32),
+    }
+    zdb_core.codec.wire_codec.encode_frame(msg_type, 0u16, request_id, p.view_of())
+}
+
+priv fn alloc_handle_slot() -> std.ffi.MutPtr<std.ffi.MutPtr<u8>> needs { std.Unsafe, LibcMem } {
+    let p = match LibcMem.malloc(std.ffi.CSize.from_u64(8u64)) {
+        .Some(raw_p) => std.ffi.MutPtr.from_raw<std.ffi.MutPtr<u8>>(raw_p.raw()),
+        .None => std.ffi.MutPtr.null<std.ffi.MutPtr<u8>>(),
+    }
+    if !p.is_null() {
+        p.write(std.ffi.MutPtr.null<u8>())
+    }
+    p
+}
+
+priv fn free_handle_slot(slot: std.ffi.MutPtr<std.ffi.MutPtr<u8>>) needs { std.Unsafe, LibcMem } {
+    if !slot.is_null() {
+        LibcMem.free(.Some(std.ffi.MutPtr.from_raw<u8>(slot.raw())))
+    }
+}
+
+test "C-ABI ABI layout, version, null/invalid-handle safety, value_compare, and bucket_fnv1a" {
+    assert std.mem.size_of<ZdbBuffer>() == 32u64
+    assert std.mem.align_of<ZdbBuffer>() == 8u64
+    assert zdb_abi_version() == 1u32
+
+    provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.Clock.Live } {
+        let out_buf = alloc_zdb_buffer()
+        defer free_zdb_buffer_slot(out_buf)
+
+        // NULL / invalid / zero handles fail cleanly without trapping
+        zdb_close(.None)
+        zdb_close(.Some(std.ffi.MutPtr.from_raw<u8>(0xDEAD_BEEFu64)))
+        zdb_buffer_free(.None)
+
+        let dummy = alloc_bytes([1u8, 2u8, 3u8])
+        defer LibcMem.free(.Some(dummy))
+        assert zdb_mutate(.None, .Some(std.ffi.Ptr.as_const(dummy)), std.ffi.CSize.from_u64(3u64), .Some(out_buf)) == status_int(.InvalidArgument)
+        assert zdb_query(.Some(std.ffi.MutPtr.from_raw<u8>(999999u64)), .Some(std.ffi.Ptr.as_const(dummy)), std.ffi.CSize.from_u64(3u64), .Some(out_buf)) == status_int(.InvalidArgument)
+        zdb_buffer_free(.Some(out_buf))
+        assert zdb_get(.None, .Some(c"/a/b"), .None, std.ffi.CSize.from_u64(0u64), .Some(out_buf)) == status_int(.InvalidArgument)
+        assert zdb_stats_json(.None, .Some(out_buf)) == status_int(.InvalidArgument)
+
+        // zdb_value_compare via FFI value encoding
+        let enc_i = zdb_core.codec.ffi_codec.encode_ffi_value(.Int64(5i64))
+        let enc_f = zdb_core.codec.ffi_codec.encode_ffi_value(.Float64(5.0))
+        let enc_s = zdb_core.codec.ffi_codec.encode_ffi_value(.String("hello"))
+        let pi = alloc_bytes(enc_i.view_of())
+        let pf = alloc_bytes(enc_f.view_of())
+        let ps = alloc_bytes(enc_s.view_of())
+        defer LibcMem.free(.Some(pi))
+        defer LibcMem.free(.Some(pf))
+        defer LibcMem.free(.Some(ps))
+        let cmp_raw = match LibcMem.malloc(std.ffi.CSize.from_u64(4u64)) {
+            .Some(p) => p.raw(),
+            .None => 0u64,
+        }
+        assert cmp_raw != 0u64
+        let cmp_ptr = std.ffi.MutPtr.from_raw<i32>(cmp_raw)
+        defer LibcMem.free(.Some(std.ffi.MutPtr.from_raw<u8>(cmp_raw)))
+
+        assert zdb_value_compare(
+            .Some(std.ffi.Ptr.as_const(pi)),
+            std.ffi.CSize.from_u64(enc_i.len()),
+            .Some(std.ffi.Ptr.as_const(pf)),
+            std.ffi.CSize.from_u64(enc_f.len()),
+            .Some(cmp_ptr),
+        ) == status_int(.Ok)
+        assert cmp_ptr.read() == 0i32
+
+        assert zdb_value_compare(
+            .Some(std.ffi.Ptr.as_const(pi)),
+            std.ffi.CSize.from_u64(enc_i.len()),
+            .Some(std.ffi.Ptr.as_const(ps)),
+            std.ffi.CSize.from_u64(enc_s.len()),
+            .Some(cmp_ptr),
+        ) == status_int(.Ok)
+        assert cmp_ptr.read() < 0i32
+
+        // zdb_bucket_fnv1a parity with zdb_core.model.path.bucket
+        let id_bytes = std.bytes.of_str("foobar")
+        let pid = alloc_bytes(id_bytes)
+        defer LibcMem.free(.Some(pid))
+        assert zdb_bucket_fnv1a(.Some(std.ffi.Ptr.as_const(pid)), std.ffi.CSize.from_u64(id_bytes.len()), 16u32) == zdb_core.model.path.bucket("foobar", 16u32)
+    }
+}
+
+test "C-ABI zdb_open config JSON, auth enforcement, DoS guard, index, stats, and pull_changes" {
+    provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.mem.Arena } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_cabi_cfg_")?
+        defer tmp.close_quiet()
+
+        let out_slot = alloc_handle_slot()
+        defer free_handle_slot(out_slot)
+        let dir_c = std.ffi.CStr.from_str(tmp.path())?
+        let rc = zdb_open(.Some(dir_c), .Some(c"{\"allow_anonymous\":false,\"sync_wal\":false}"), .Some(out_slot))
+        assert rc == status_int(.Ok)
+        let h = out_slot.read()
+        assert !h.is_null()
+        defer zdb_close(.Some(h))
+
+        let pat_c = std.ffi.CStr.from_str("/orgs/$$orgId/posts/$$postId")?
+        let rules_c = std.ffi.CStr.from_str("{\"can_get\":\"auth.authenticated\",\"can_list\":\"auth.authenticated\",\"can_create\":\"auth.authenticated\",\"can_update\":\"auth.authenticated\",\"can_delete\":\"auth.authenticated\"}")?
+        assert zdb_register_policy(.Some(h), .Some(pat_c), .Some(rules_c)) == status_int(.Ok)
+
+        let doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "body", value: .String("hello") },
+            zdb_core.model.value.Field { key: "score", value: .Int64(42i64) },
+        ])?
+        let m_frame = build_set_mutate_frame(1u32, "c1", "m1", "/orgs/o1/posts/p1", doc)
+        let mp = alloc_bytes(m_frame.view_of())
+        defer LibcMem.free(.Some(mp))
+
+        let out_buf = alloc_zdb_buffer()
+        defer free_zdb_buffer_slot(out_buf)
+
+        // Unauthenticated zdb_mutate fails with PermissionDenied
+        assert zdb_mutate(.Some(h), .Some(std.ffi.Ptr.as_const(mp)), std.ffi.CSize.from_u64(m_frame.len()), .Some(out_buf)) == status_int(.PermissionDenied)
+        zdb_buffer_free(.Some(out_buf))
+
+        // Authenticated zdb_mutate_auth succeeds
+        let auth_bytes = std.bytes.of_str("{\"uid\":\"u1\",\"authenticated\":true,\"claims\":{\"role\":\"member\"}}")
+        let ap = alloc_bytes(auth_bytes)
+        defer LibcMem.free(.Some(ap))
+        assert zdb_mutate_auth(
+            .Some(h),
+            .Some(std.ffi.Ptr.as_const(mp)),
+            std.ffi.CSize.from_u64(m_frame.len()),
+            .Some(std.ffi.Ptr.as_const(ap)),
+            std.ffi.CSize.from_u64(auth_bytes.len()),
+            .Some(out_buf),
+        ) == status_int(.Ok)
+        zdb_buffer_free(.Some(out_buf))
+
+        // Register JSON scalar index via zdb_register_index
+        let idx_bytes = std.bytes.of_str("{\"id\":1,\"name\":\"idx_score\",\"collection_pattern\":\"/orgs/*/posts\",\"fields\":[{\"name\":\"score\",\"direction\":\"asc\"}]}")
+        let ip = alloc_bytes(idx_bytes)
+        defer LibcMem.free(.Some(ip))
+        assert zdb_register_index(.Some(h), .Some(std.ffi.Ptr.as_const(ip)), std.ffi.CSize.from_u64(idx_bytes.len())) == status_int(.Ok)
+
+        // Query / Explain unauth vs auth
+        let q_frame = build_query_frame(2u32, .QueryReq, "/orgs/o1/posts", 0u8, .None)
+        let qp = alloc_bytes(q_frame.view_of())
+        defer LibcMem.free(.Some(qp))
+        assert zdb_query(.Some(h), .Some(std.ffi.Ptr.as_const(qp)), std.ffi.CSize.from_u64(q_frame.len()), .Some(out_buf)) == status_int(.PermissionDenied)
+        zdb_buffer_free(.Some(out_buf))
+
+        let e_frame = build_query_frame(2u32, .ExplainReq, "/orgs/o1/posts", 0u8, .None)
+        let ep = alloc_bytes(e_frame.view_of())
+        defer LibcMem.free(.Some(ep))
+        assert zdb_explain(.Some(h), .Some(std.ffi.Ptr.as_const(ep)), std.ffi.CSize.from_u64(e_frame.len()), .Some(out_buf)) == status_int(.PermissionDenied)
+        zdb_buffer_free(.Some(out_buf))
+
+        assert zdb_query_auth(
+            .Some(h),
+            .Some(std.ffi.Ptr.as_const(qp)),
+            std.ffi.CSize.from_u64(q_frame.len()),
+            .Some(std.ffi.Ptr.as_const(ap)),
+            std.ffi.CSize.from_u64(auth_bytes.len()),
+            .Some(out_buf),
+        ) == status_int(.Ok)
+        zdb_buffer_free(.Some(out_buf))
+
+        assert zdb_explain_auth(
+            .Some(h),
+            .Some(std.ffi.Ptr.as_const(ep)),
+            std.ffi.CSize.from_u64(e_frame.len()),
+            .Some(std.ffi.Ptr.as_const(ap)),
+            std.ffi.CSize.from_u64(auth_bytes.len()),
+            .Some(out_buf),
+        ) == status_int(.Ok)
+        zdb_buffer_free(.Some(out_buf))
+
+        // DoS guard: fcount = 0xFFFFFFFF -> InvalidArgument
+        let dos_p: Vec<u8> = Vec.new()
+        zdb_core.codec.wire_codec.write_bytes(mut dos_p, "/orgs/o1/posts")
+        dos_p.push(0u8)
+        zdb_core.codec.wire_codec.write_u32_le(mut dos_p, 0xFFFF_FFFFu32)
+        let dos_frame = zdb_core.codec.wire_codec.encode_frame(.QueryReq, 0u16, 3u32, dos_p.view_of())
+        let dp = alloc_bytes(dos_frame.view_of())
+        defer LibcMem.free(.Some(dp))
+        assert zdb_query_auth(
+            .Some(h),
+            .Some(std.ffi.Ptr.as_const(dp)),
+            std.ffi.CSize.from_u64(dos_frame.len()),
+            .Some(std.ffi.Ptr.as_const(ap)),
+            std.ffi.CSize.from_u64(auth_bytes.len()),
+            .Some(out_buf),
+        ) == status_int(.InvalidArgument)
+        zdb_buffer_free(.Some(out_buf))
+
+        // zdb_stats_json returns valid JSON with index count
+        assert zdb_stats_json(.Some(h), .Some(out_buf)) == status_int(.Ok)
+        let stats_bytes = read_zdb_buffer_vec(out_buf)
+        assert stats_bytes.len() > 0u64
+        assert contains_subbytes(stats_bytes.view_of(), std.bytes.of_str("\"index_count\":1"))
+        zdb_buffer_free(.Some(out_buf))
+    }
+}
+
+test "C-ABI persists RLS policies, memberships, and security_version across close and reopen" {
+    provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.mem.Arena } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_cabi_rls_")?
+        defer tmp.close_quiet()
+
+        let alice_bytes = std.bytes.of_str("{\"uid\":\"alice\",\"authenticated\":true,\"claims\":{}}")
+        let bob_bytes = std.bytes.of_str("{\"uid\":\"bob\",\"authenticated\":true,\"claims\":{}}")
+        let ap = alloc_bytes(alice_bytes)
+        let bp = alloc_bytes(bob_bytes)
+        defer LibcMem.free(.Some(ap))
+        defer LibcMem.free(.Some(bp))
+
+        let out_buf = alloc_zdb_buffer()
+        defer free_zdb_buffer_slot(out_buf)
+
+        // 1. Open, grant membership + register RLS policy, write d1 as alice, close
+        let dir_c = std.ffi.CStr.from_str(tmp.path())?
+        let slot1 = alloc_handle_slot()
+        defer free_handle_slot(slot1)
+        let rc1 = zdb_open(.Some(dir_c), .Some(c"{\"allow_anonymous\":false}"), .Some(slot1))
+        assert rc1 == status_int(.Ok)
+        let h1 = slot1.read()
+        assert !h1.is_null()
+        let pat_c = std.ffi.CStr.from_str("/orgs/$$orgId/posts/$$postId")?
+        let rules_c = std.ffi.CStr.from_str("{\"memberships\":[{\"org_id\":\"org1\",\"uid\":\"alice\",\"role\":\"editor\"}],\"can_get\":\"isMember($$orgId)\",\"can_list\":\"isMember($$orgId)\",\"can_create\":\"isMember($$orgId)\",\"can_update\":\"isMember($$orgId)\",\"can_delete\":\"isMember($$orgId)\"}")?
+        assert zdb_register_policy(.Some(h1), .Some(pat_c), .Some(rules_c)) == status_int(.Ok)
+
+        let doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "body", value: .String("persisted-rls") },
+        ])?
+        let m_frame = build_set_mutate_frame(1u32, "cli-rls", "mut-d1", "/orgs/org1/posts/d1", doc)
+        let mp = alloc_bytes(m_frame.view_of())
+        defer LibcMem.free(.Some(mp))
+
+        assert zdb_mutate_auth(.Some(h1), .Some(std.ffi.Ptr.as_const(mp)), std.ffi.CSize.from_u64(m_frame.len()), .Some(std.ffi.Ptr.as_const(bp)), std.ffi.CSize.from_u64(bob_bytes.len()), .Some(out_buf)) == status_int(.PermissionDenied)
+        zdb_buffer_free(.Some(out_buf))
+
+        assert zdb_mutate_auth(.Some(h1), .Some(std.ffi.Ptr.as_const(mp)), std.ffi.CSize.from_u64(m_frame.len()), .Some(std.ffi.Ptr.as_const(ap)), std.ffi.CSize.from_u64(alice_bytes.len()), .Some(out_buf)) == status_int(.Ok)
+        zdb_buffer_free(.Some(out_buf))
+        zdb_close(.Some(h1))
+
+        // After close, old handle rejects operations cleanly
+        assert zdb_stats_json(.Some(h1), .Some(out_buf)) == status_int(.InvalidArgument)
+
+        // 2. Reopen on SAME data_dir WITHOUT calling zdb_register_policy again
+        let slot2 = alloc_handle_slot()
+        defer free_handle_slot(slot2)
+        let rc2 = zdb_open(.Some(dir_c), .Some(c"{\"allow_anonymous\":false}"), .Some(slot2))
+        assert rc2 == status_int(.Ok)
+        let h2 = slot2.read()
+        assert !h2.is_null()
+        defer zdb_close(.Some(h2))
+
+        // Bob gets .Absent (0x01) on point-get after reopen
+        assert zdb_get(.Some(h2), .Some(c"/orgs/org1/posts/d1"), .Some(std.ffi.Ptr.as_const(bp)), std.ffi.CSize.from_u64(bob_bytes.len()), .Some(out_buf)) == status_int(.Ok)
+        let bob_get_bytes = read_zdb_buffer_vec(out_buf)
+        assert bob_get_bytes.len() == 1u64
+        assert zdb_core.codec.ffi_codec.decode_ffi_value(bob_get_bytes.view_of())? == .Absent
+        zdb_buffer_free(.Some(out_buf))
+
+        let q_frame = build_query_frame(2u32, .QueryReq, "/orgs/org1/posts", 0u8, .None)
+        let qp = alloc_bytes(q_frame.view_of())
+        defer LibcMem.free(.Some(qp))
+
+        // Bob's collection query returns 0 visible rows
+        assert zdb_query_auth(.Some(h2), .Some(std.ffi.Ptr.as_const(qp)), std.ffi.CSize.from_u64(q_frame.len()), .Some(std.ffi.Ptr.as_const(bp)), std.ffi.CSize.from_u64(bob_bytes.len()), .Some(out_buf)) == status_int(.Ok)
+        let bob_q = read_zdb_buffer_vec(out_buf)
+        assert bob_q.len() > 0u64
+        assert !contains_subbytes(bob_q.view_of(), std.bytes.of_str("persisted-rls"))
+        zdb_buffer_free(.Some(out_buf))
+
+        // Alice still sees d1 in both point-get and collection query
+        assert zdb_get(.Some(h2), .Some(c"/orgs/org1/posts/d1"), .Some(std.ffi.Ptr.as_const(ap)), std.ffi.CSize.from_u64(alice_bytes.len()), .Some(out_buf)) == status_int(.Ok)
+        let alice_get_bytes = read_zdb_buffer_vec(out_buf)
+        assert contains_subbytes(alice_get_bytes.view_of(), std.bytes.of_str("persisted-rls"))
+        zdb_buffer_free(.Some(out_buf))
+
+        assert zdb_query_auth(.Some(h2), .Some(std.ffi.Ptr.as_const(qp)), std.ffi.CSize.from_u64(q_frame.len()), .Some(std.ffi.Ptr.as_const(ap)), std.ffi.CSize.from_u64(alice_bytes.len()), .Some(out_buf)) == status_int(.Ok)
+        let alice_q = read_zdb_buffer_vec(out_buf)
+        assert contains_subbytes(alice_q.view_of(), std.bytes.of_str("persisted-rls"))
+        zdb_buffer_free(.Some(out_buf))
+    }
+}
+
+test "C-ABI JWT secret blocks unsigned JSON auth bypass and zdb_pull_changes enforces auth" {
+    provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.mem.Arena } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_cabi_jwt_")?
+        defer tmp.close_quiet()
+
+        let cfg = c"{\"allow_anonymous\":false,\"jwt_hs256_secret\":\"super-secret-hs256-key-for-cabi-test\"}"
+        let dir_c = std.ffi.CStr.from_str(tmp.path())?
+        let out_slot = alloc_handle_slot()
+        defer free_handle_slot(out_slot)
+        let rc = zdb_open(.Some(dir_c), .Some(cfg), .Some(out_slot))
+        assert rc == status_int(.Ok)
+        let h = out_slot.read()
+        assert !h.is_null()
+        defer zdb_close(.Some(h))
+
+        let forged = std.bytes.of_str("{\"uid\":\"admin\",\"authenticated\":true,\"claims\":{\"admin\":true}}")
+        let fp = alloc_bytes(forged)
+        defer LibcMem.free(.Some(fp))
+
+        let out_buf = alloc_zdb_buffer()
+        defer free_zdb_buffer_slot(out_buf)
+
+        assert zdb_get(.Some(h), .Some(c"/orgs/acme/posts/p1"), .Some(std.ffi.Ptr.as_const(fp)), std.ffi.CSize.from_u64(forged.len()), .Some(out_buf)) == status_int(.PermissionDenied)
+        zdb_buffer_free(.Some(out_buf))
+
+        assert zdb_pull_changes(.Some(h), .Some(c"acme"), 0u64, .Some(out_buf)) == status_int(.PermissionDenied)
+        zdb_buffer_free(.Some(out_buf))
+
+        let bad_slot = alloc_handle_slot()
+        defer free_handle_slot(bad_slot)
+        let bad_rc = zdb_open(.Some(dir_c), .Some(c"{\"max_payload_bytes\":0}"), .Some(bad_slot))
+        assert bad_rc == status_int(.InvalidArgument)
+        assert bad_slot.read().is_null()
+    }
+}
+
+test "C-ABI zdb_explain_auth redacts rls_filtered and records_scanned for non-admin callers" {
+    provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.mem.Arena } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_cabi_explain_")?
+        defer tmp.close_quiet()
+
+        let dir_c = std.ffi.CStr.from_str(tmp.path())?
+        let out_slot = alloc_handle_slot()
+        defer free_handle_slot(out_slot)
+        let rc = zdb_open(.Some(dir_c), .Some(c"{\"allow_anonymous\":false}"), .Some(out_slot))
+        assert rc == status_int(.Ok)
+        let h = out_slot.read()
+        assert !h.is_null()
+        defer zdb_close(.Some(h))
+
+        let pat_c = std.ffi.CStr.from_str("/orgs/$$orgId/posts/$$postId")?
+        let rules_c = std.ffi.CStr.from_str("{\"can_get\":\"record.public == true || record.owner == auth.uid\",\"can_list\":\"record.public == true || record.owner == auth.uid\",\"can_create\":\"auth.authenticated\",\"can_update\":\"auth.authenticated\"}")?
+        assert zdb_register_policy(.Some(h), .Some(pat_c), .Some(rules_c)) == status_int(.Ok)
+
+        let alice_bytes = std.bytes.of_str("{\"uid\":\"alice\",\"authenticated\":true,\"claims\":{}}")
+        let bob_bytes = std.bytes.of_str("{\"uid\":\"bob\",\"authenticated\":true,\"claims\":{}}")
+        let admin_bytes = std.bytes.of_str("{\"uid\":\"ops\",\"authenticated\":true,\"claims\":{\"role\":\"admin\"}}")
+        let ap = alloc_bytes(alice_bytes)
+        let bp = alloc_bytes(bob_bytes)
+        let admp = alloc_bytes(admin_bytes)
+        defer LibcMem.free(.Some(ap))
+        defer LibcMem.free(.Some(bp))
+        defer LibcMem.free(.Some(admp))
+
+        let doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+            zdb_core.model.value.Field { key: "public", value: .Boolean(false) },
+            zdb_core.model.value.Field { key: "secret_val", value: .Int64(123456i64) },
+        ])?
+        let m_frame = build_set_mutate_frame(1u32, "alice", "m-sec", "/orgs/acme/posts/s1", doc)
+        let mp = alloc_bytes(m_frame.view_of())
+        defer LibcMem.free(.Some(mp))
+
+        let out_buf = alloc_zdb_buffer()
+        defer free_zdb_buffer_slot(out_buf)
+
+        assert zdb_mutate_auth(.Some(h), .Some(std.ffi.Ptr.as_const(mp)), std.ffi.CSize.from_u64(m_frame.len()), .Some(std.ffi.Ptr.as_const(ap)), std.ffi.CSize.from_u64(alice_bytes.len()), .Some(out_buf)) == status_int(.Ok)
+        zdb_buffer_free(.Some(out_buf))
+
+        let e_frame = build_query_frame(2u32, .ExplainReq, "/orgs/acme/posts", 0u8, .None)
+        let ep = alloc_bytes(e_frame.view_of())
+        defer LibcMem.free(.Some(ep))
+
+        // Non-admin Bob sees redacted diagnostics (scanned=0, returned=0, filtered=0)
+        assert zdb_explain_auth(.Some(h), .Some(std.ffi.Ptr.as_const(ep)), std.ffi.CSize.from_u64(e_frame.len()), .Some(std.ffi.Ptr.as_const(bp)), std.ffi.CSize.from_u64(bob_bytes.len()), .Some(out_buf)) == status_int(.Ok)
+        let bbytes = read_zdb_buffer_vec(out_buf)
+        zdb_buffer_free(.Some(out_buf))
+        let bpos = zdb_core.codec.wire_codec.header_size + 1u64
+        if bbytes[bpos] != 0u8 { bpos = bpos + 5u64 } else { bpos = bpos + 1u64 }
+        let _ = zdb_core.codec.wire_codec.read_bytes_slice(bbytes.view_of(), mut bpos)?
+        let b_scanned = zdb_core.codec.wire_codec.read_u64_le(bbytes.view_of(), mut bpos)?
+        let b_returned = zdb_core.codec.wire_codec.read_u64_le(bbytes.view_of(), mut bpos)?
+        let b_filtered = zdb_core.codec.wire_codec.read_u64_le(bbytes.view_of(), mut bpos)?
+        assert b_returned == 0u64
+        assert b_scanned == 0u64
+        assert b_filtered == 0u64
+
+        // Admin retains full diagnostics
+        assert zdb_explain_auth(.Some(h), .Some(std.ffi.Ptr.as_const(ep)), std.ffi.CSize.from_u64(e_frame.len()), .Some(std.ffi.Ptr.as_const(admp)), std.ffi.CSize.from_u64(admin_bytes.len()), .Some(out_buf)) == status_int(.Ok)
+        let abytes = read_zdb_buffer_vec(out_buf)
+        zdb_buffer_free(.Some(out_buf))
+        let apos = zdb_core.codec.wire_codec.header_size + 1u64
+        if abytes[apos] != 0u8 { apos = apos + 5u64 } else { apos = apos + 1u64 }
+        let _ = zdb_core.codec.wire_codec.read_bytes_slice(abytes.view_of(), mut apos)?
+        let a_scanned = zdb_core.codec.wire_codec.read_u64_le(abytes.view_of(), mut apos)?
+        let _ = zdb_core.codec.wire_codec.read_u64_le(abytes.view_of(), mut apos)?
+        let a_filtered = zdb_core.codec.wire_codec.read_u64_le(abytes.view_of(), mut apos)?
+        assert a_scanned >= 1u64
+        assert a_filtered == 1u64
+    }
+}
+
+test "C-ABI zdb_query_auth exact-get hides revision on RLS-denied/missing and bounds include_refs" {
+    provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.mem.Arena } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_cabi_exact_")?
+        defer tmp.close_quiet()
+
+        let dir_c = std.ffi.CStr.from_str(tmp.path())?
+        let out_slot = alloc_handle_slot()
+        defer free_handle_slot(out_slot)
+        let rc = zdb_open(.Some(dir_c), .Some(c"{\"allow_anonymous\":false}"), .Some(out_slot))
+        assert rc == status_int(.Ok)
+        let h = out_slot.read()
+        assert !h.is_null()
+        defer zdb_close(.Some(h))
+
+        let pat_c = std.ffi.CStr.from_str("/orgs/$$orgId/posts/$$postId")?
+        let rules_c = std.ffi.CStr.from_str("{\"can_get\":\"record.owner == auth.uid\",\"can_list\":\"record.owner == auth.uid\",\"can_create\":\"auth.authenticated\",\"can_update\":\"record.owner == auth.uid\"}")?
+        assert zdb_register_policy(.Some(h), .Some(pat_c), .Some(rules_c)) == status_int(.Ok)
+
+        let alice_bytes = std.bytes.of_str("{\"uid\":\"alice\",\"authenticated\":true,\"claims\":{}}")
+        let bob_bytes = std.bytes.of_str("{\"uid\":\"bob\",\"authenticated\":true,\"claims\":{}}")
+        let ap = alloc_bytes(alice_bytes)
+        let bp = alloc_bytes(bob_bytes)
+        defer LibcMem.free(.Some(ap))
+        defer LibcMem.free(.Some(bp))
+
+        let out_buf = alloc_zdb_buffer()
+        defer free_zdb_buffer_slot(out_buf)
+
+        let refs: Vec<zdb_core.model.value.Value> = Vec.with_capacity(zdb_core.query.ref_resolver.max_included_targets + 1u64)
+        let ri: u64 = 0u64
+        while ri <= zdb_core.query.ref_resolver.max_included_targets {
+            let p_str = "/orgs/acme/posts/r${ri}"
+            refs.push(.Reference(zdb_core.model.path.Path.parse(p_str)?))
+            ri = ri + 1u64
+        }
+        let doc1 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "links", value: .Array(move refs) },
+            zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+        ])?
+        let f1 = build_set_mutate_frame(1u32, "alice", "m1", "/orgs/acme/posts/p1", doc1)
+        let fp1 = alloc_bytes(f1.view_of())
+        defer LibcMem.free(.Some(fp1))
+        assert zdb_mutate_auth(.Some(h), .Some(std.ffi.Ptr.as_const(fp1)), std.ffi.CSize.from_u64(f1.len()), .Some(std.ffi.Ptr.as_const(ap)), std.ffi.CSize.from_u64(alice_bytes.len()), .Some(out_buf)) == status_int(.Ok)
+        zdb_buffer_free(.Some(out_buf))
+
+        let doc2 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+        ])?
+        let f2 = build_set_mutate_frame(2u32, "alice", "m2", "/orgs/acme/posts/p2", doc2)
+        let fp2 = alloc_bytes(f2.view_of())
+        defer LibcMem.free(.Some(fp2))
+        assert zdb_mutate_auth(.Some(h), .Some(std.ffi.Ptr.as_const(fp2)), std.ffi.CSize.from_u64(f2.len()), .Some(std.ffi.Ptr.as_const(ap)), std.ffi.CSize.from_u64(alice_bytes.len()), .Some(out_buf)) == status_int(.Ok)
+        zdb_buffer_free(.Some(out_buf))
+
+        // 1. Bob exact-get on RLS-denied p1 -> snap_rev == 0, count == 0
+        let q1 = build_query_frame(10u32, .QueryReq, "/orgs/acme/posts/p1", 0x20u8, .None)
+        let qp1 = alloc_bytes(q1.view_of())
+        defer LibcMem.free(.Some(qp1))
+        assert zdb_query_auth(.Some(h), .Some(std.ffi.Ptr.as_const(qp1)), std.ffi.CSize.from_u64(q1.len()), .Some(std.ffi.Ptr.as_const(bp)), std.ffi.CSize.from_u64(bob_bytes.len()), .Some(out_buf)) == status_int(.Ok)
+        let r1 = read_zdb_buffer_vec(out_buf)
+        zdb_buffer_free(.Some(out_buf))
+        let pos1 = zdb_core.codec.wire_codec.header_size
+        let sr1 = zdb_core.codec.wire_codec.read_u64_le(r1.view_of(), mut pos1)?
+        let _ = zdb_core.codec.wire_codec.read_u64_le(r1.view_of(), mut pos1)?
+        let c1 = zdb_core.codec.wire_codec.read_u64_le(r1.view_of(), mut pos1)?
+        let il1 = zdb_core.codec.wire_codec.read_u32_le(r1.view_of(), mut pos1)?
+        assert sr1 == 0u64 && c1 == 0u64 && il1 == 0u32
+
+        // 2. Bob exact-get on missing path -> snap_rev == 0, count == 0
+        let q2 = build_query_frame(10u32, .QueryReq, "/orgs/acme/posts/missing", 0x20u8, .None)
+        let qp2 = alloc_bytes(q2.view_of())
+        defer LibcMem.free(.Some(qp2))
+        assert zdb_query_auth(.Some(h), .Some(std.ffi.Ptr.as_const(qp2)), std.ffi.CSize.from_u64(q2.len()), .Some(std.ffi.Ptr.as_const(bp)), std.ffi.CSize.from_u64(bob_bytes.len()), .Some(out_buf)) == status_int(.Ok)
+        let r2 = read_zdb_buffer_vec(out_buf)
+        zdb_buffer_free(.Some(out_buf))
+        let pos2 = zdb_core.codec.wire_codec.header_size
+        let sr2 = zdb_core.codec.wire_codec.read_u64_le(r2.view_of(), mut pos2)?
+        let _ = zdb_core.codec.wire_codec.read_u64_le(r2.view_of(), mut pos2)?
+        let c2 = zdb_core.codec.wire_codec.read_u64_le(r2.view_of(), mut pos2)?
+        assert sr2 == 0u64 && c2 == 0u64
+
+        // 3. Alice authorized exact-get on p2 -> snap_rev == 2, count == 1
+        let q3 = build_query_frame(10u32, .QueryReq, "/orgs/acme/posts/p2", 0x20u8, .None)
+        let qp3 = alloc_bytes(q3.view_of())
+        defer LibcMem.free(.Some(qp3))
+        assert zdb_query_auth(.Some(h), .Some(std.ffi.Ptr.as_const(qp3)), std.ffi.CSize.from_u64(q3.len()), .Some(std.ffi.Ptr.as_const(ap)), std.ffi.CSize.from_u64(alice_bytes.len()), .Some(out_buf)) == status_int(.Ok)
+        let r3 = read_zdb_buffer_vec(out_buf)
+        zdb_buffer_free(.Some(out_buf))
+        let pos3 = zdb_core.codec.wire_codec.header_size
+        let sr3 = zdb_core.codec.wire_codec.read_u64_le(r3.view_of(), mut pos3)?
+        let _ = zdb_core.codec.wire_codec.read_u64_le(r3.view_of(), mut pos3)?
+        let c3 = zdb_core.codec.wire_codec.read_u64_le(r3.view_of(), mut pos3)?
+        let il3 = zdb_core.codec.wire_codec.read_u32_le(r3.view_of(), mut pos3)?
+        assert sr3 == 2u64 && c3 == 1u64 && il3 == 1u32
+
+        // 4. Alice exact-get with include_refs exceeding max_included_targets -> QueryTooExpensive
+        let q4 = build_query_frame(10u32, .QueryReq, "/orgs/acme/posts/p1", 0x20u8, .Some("links"))
+        let qp4 = alloc_bytes(q4.view_of())
+        defer LibcMem.free(.Some(qp4))
+        assert zdb_query_auth(.Some(h), .Some(std.ffi.Ptr.as_const(qp4)), std.ffi.CSize.from_u64(q4.len()), .Some(std.ffi.Ptr.as_const(ap)), std.ffi.CSize.from_u64(alice_bytes.len()), .Some(out_buf)) == status_int(.QueryTooExpensive)
+        zdb_buffer_free(.Some(out_buf))
+    }
+}
+
+test "C-ABI anonymous open + zdb_pull_changes after_rev strictly-greater semantics" {
+    provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.mem.Arena } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_cabi_pull_")?
+        defer tmp.close_quiet()
+
+        let dir_c = std.ffi.CStr.from_str(tmp.path())?
+        let out_slot = alloc_handle_slot()
+        defer free_handle_slot(out_slot)
+        let rc = zdb_open(.Some(dir_c), .None, .Some(out_slot))
+        assert rc == status_int(.Ok)
+        let h = out_slot.read()
+        assert !h.is_null()
+        defer zdb_close(.Some(h))
+
+        let out_buf = alloc_zdb_buffer()
+        defer free_zdb_buffer_slot(out_buf)
+
+        let d1 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "v", value: .Int64(1i64) },
+        ])?
+        let m1 = build_set_mutate_frame(1u32, "c1", "m1", "/notes/n1", d1)
+        let mp1 = alloc_bytes(m1.view_of())
+        defer LibcMem.free(.Some(mp1))
+        assert zdb_mutate(.Some(h), .Some(std.ffi.Ptr.as_const(mp1)), std.ffi.CSize.from_u64(m1.len()), .Some(out_buf)) == status_int(.Ok)
+        zdb_buffer_free(.Some(out_buf))
+
+        let d2 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "v", value: .Int64(2i64) },
+        ])?
+        let m2 = build_set_mutate_frame(2u32, "c1", "m2", "/notes/n2", d2)
+        let mp2 = alloc_bytes(m2.view_of())
+        defer LibcMem.free(.Some(mp2))
+        assert zdb_mutate(.Some(h), .Some(std.ffi.Ptr.as_const(mp2)), std.ffi.CSize.from_u64(m2.len()), .Some(out_buf)) == status_int(.Ok)
+        zdb_buffer_free(.Some(out_buf))
+
+        // pull_changes(after_rev = 0) -> 2 events
+        assert zdb_pull_changes(.Some(h), .Some(c"notes"), 0u64, .Some(out_buf)) == status_int(.Ok)
+        let p0 = read_zdb_buffer_vec(out_buf)
+        zdb_buffer_free(.Some(out_buf))
+        let pos0 = zdb_core.codec.wire_codec.header_size + 32u64
+        let cnt0 = zdb_core.codec.wire_codec.read_u32_le(p0.view_of(), mut pos0)?
+        assert cnt0 == 2u32
+
+        // pull_changes(after_rev = 1) -> strictly greater -> 1 event
+        assert zdb_pull_changes(.Some(h), .Some(c"notes"), 1u64, .Some(out_buf)) == status_int(.Ok)
+        let p1 = read_zdb_buffer_vec(out_buf)
+        zdb_buffer_free(.Some(out_buf))
+        let pos1 = zdb_core.codec.wire_codec.header_size + 32u64
+        let cnt1 = zdb_core.codec.wire_codec.read_u32_le(p1.view_of(), mut pos1)?
+        assert cnt1 == 1u32
+    }
+}
+
+test "C-ABI default >32-char UUID clientId, allow_anonymous, sync_wal, in-place policy, and stats telemetry" {
+    provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.mem.Arena } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_cabi_reg_")?
+        defer tmp.close_quiet()
+
+        let dir_c = std.ffi.CStr.from_str(tmp.path())?
+        let out_slot = alloc_handle_slot()
+        defer free_handle_slot(out_slot)
+        let rc = zdb_open(.Some(dir_c), .Some(c"{\"allow_anonymous\":true,\"sync_wal\":false}"), .Some(out_slot))
+        assert rc == status_int(.Ok)
+        let h = out_slot.read()
+        assert !h.is_null()
+        defer zdb_close(.Some(h))
+
+        let out_buf = alloc_zdb_buffer()
+        defer free_zdb_buffer_slot(out_buf)
+
+        // Register a matching scalar index so index_entries_per_write becomes > 0
+        let idx_bytes = std.bytes.of_str("{\"id\":1,\"name\":\"idx_score\",\"collection_pattern\":\"/notes\",\"fields\":[{\"name\":\"score\",\"direction\":\"asc\"}]}")
+        let ip = alloc_bytes(idx_bytes)
+        defer LibcMem.free(.Some(ip))
+        assert zdb_register_index(.Some(h), .Some(std.ffi.Ptr.as_const(ip)), std.ffi.CSize.from_u64(idx_bytes.len())) == status_int(.Ok)
+
+        // Simulate Node-API ZdbEmbeddedClient default clientId (>32-char UUID) and 81-char mutationId
+        let uuid_client = "napi-12345678-1234-1234-1234-123456789abc"
+        let uuid_mut = "napi-12345678-1234-1234-1234-123456789abc-m1-abcdef01-2345-6789-abcd-ef0123456789"
+        let d1 = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "score", value: .Int64(42i64) },
+        ])?
+        let m1 = build_set_mutate_frame(1u32, uuid_client, uuid_mut, "/notes/n1", d1)
+        let mp1 = alloc_bytes(m1.view_of())
+        defer LibcMem.free(.Some(mp1))
+
+        assert zdb_mutate(.Some(h), .Some(std.ffi.Ptr.as_const(mp1)), std.ffi.CSize.from_u64(m1.len()), .Some(out_buf)) == status_int(.Ok)
+        let r1 = read_zdb_buffer_vec(out_buf)
+        zdb_buffer_free(.Some(out_buf))
+        let rp1 = zdb_core.codec.wire_codec.header_size
+        let rev1 = zdb_core.codec.wire_codec.read_u64_le(r1.view_of(), mut rp1)?
+        let gen1 = zdb_core.codec.wire_codec.read_u64_le(r1.view_of(), mut rp1)?
+        assert rev1 == 1u64 && gen1 == 1u64
+
+        // Idempotent replay with same >64-byte mutation_id returns same revision & generation
+        assert zdb_mutate(.Some(h), .Some(std.ffi.Ptr.as_const(mp1)), std.ffi.CSize.from_u64(m1.len()), .Some(out_buf)) == status_int(.Ok)
+        let r2 = read_zdb_buffer_vec(out_buf)
+        zdb_buffer_free(.Some(out_buf))
+        let rp2 = zdb_core.codec.wire_codec.header_size
+        let rev2 = zdb_core.codec.wire_codec.read_u64_le(r2.view_of(), mut rp2)?
+        let gen2 = zdb_core.codec.wire_codec.read_u64_le(r2.view_of(), mut rp2)?
+        assert rev2 == rev1 && gen2 == gen1
+
+        // Verify register_policy updates RLS in-place without wiping PartitionStats (commit_count stays 1, defer_wal_sync stays true)
+        let pat_c = std.ffi.CStr.from_str("/orgs/$$orgId/items/$$itemId")?
+        let rules_c = std.ffi.CStr.from_str("{\"can_get\":\"auth.authenticated\",\"can_list\":\"auth.authenticated\"}")?
+        assert zdb_register_policy(.Some(h), .Some(pat_c), .Some(rules_c)) == status_int(.Ok)
+
+        // Verify sync_wal=false propagated to PartitionEngine and was preserved by register_policy
+        let sh = acquire_engine(h.raw())?
+        let (psh_chk, defer_sync_flag, pe_commit_count) = std.sync.Shared.with_mutex(sh) { mut eng =>
+            (eng.posix.handle(), eng.pe.is_defer_wal_sync(), eng.pe.stats().mutations_total)
+        }
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(move psh_chk) } {
+            release_engine(move sh)
+        }
+        assert defer_sync_flag == true
+        assert pe_commit_count == 1u64
+
+        // Verify stats_json reports real commit_count & non-zero index_entries_per_write
+        assert zdb_stats_json(.Some(h), .Some(out_buf)) == status_int(.Ok)
+        let sb = read_zdb_buffer_vec(out_buf)
+        zdb_buffer_free(.Some(out_buf))
+        let s_str = std.bytes.to_str(sb.view_of())?
+        let parsed = std.json.Value.parse(s_str)?
+        assert parsed.get_view("commit_count").get()?.as_i64().get()? == 1i64
+        assert parsed.get_view("index_entries_per_write").get()?.as_f64().get()? >= 1.0
+    }
+}
+

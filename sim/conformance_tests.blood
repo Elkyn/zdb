@@ -1,0 +1,578 @@
+namespace zdb_sim.conformance_tests
+
+priv fn bytes_from_str(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+test "Conformance 1: Total type ordering and exact int64/float64 comparison" {
+    let empty_bytes: Vec<u8> = Vec.new()
+    let zero_bytes: Vec<u8> = [0x00u8].to_vec()
+    let _ = empty_bytes
+
+    let ordered: [zdb_core.model.value.Value; 25] = [
+        .Absent,
+        .Null,
+        .Boolean(false),
+        .Boolean(true),
+        .Float64(std.f64.NEG_INFINITY),
+        .Int64(std.i64.MIN),
+        .Int64(-9007199254740993),
+        .Float64(-9007199254740992.0),
+        .Float64(-0.5),
+        .Int64(0),
+        .Float64(0.5),
+        .Int64(9007199254740992),
+        .Int64(9007199254740993),
+        .Int64(std.i64.MAX),
+        .Float64(9223372036854775808.0),
+        .Float64(std.f64.INFINITY),
+        .Float64(std.f64.NAN),
+        .Timestamp(-1),
+        .Timestamp(0),
+        .String(""),
+        .String("a"),
+        .Bytes(move zero_bytes),
+        .Reference(zdb_core.model.path.Path.root()),
+        .Array(Vec.new()),
+        .Object(Vec.new()),
+    ]
+
+    let i: u64 = 0u64
+    while i < ordered.len() {
+        let j: u64 = 0u64
+        while j < ordered.len() {
+            let expected: Ordering = i.cmp(j)
+            assert zdb_core.model.value.Value.compare(ordered[i], ordered[j]) == expected
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+
+    assert zdb_core.model.value.Value.compare(.Int64(5), .Float64(5.0)) == .Equal
+    assert zdb_core.model.value.Value.compare(.Int64(0), .Float64(-0.0)) == .Equal
+    assert zdb_core.model.value.Value.compare(.Float64(-0.0), .Float64(0.0)) == .Equal
+    assert zdb_core.model.value.Value.compare(.Float64(std.f64.NAN), .Float64(-std.f64.NAN)) == .Equal
+}
+
+test "Conformance 2: absent vs null in queries, sorting, and patches" {
+    let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+    let schemas = zdb_core.model.schema.SchemaRegistry.new()
+    let engine = zdb_sim.reference_engine.ReferenceEngine.new(
+        boundaries,
+        schemas,
+        zdb_core.model.record.RecordConfig {},
+    )
+
+    // p1: { age: 20 }
+    let o1 = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "age", value: .Int64(20) },
+    ])?
+    let m1 = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "m1",
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+        payload: move o1,
+    }, .None)
+    assert m1 is .Ok(_)
+
+    // p2: { age: null }
+    let o2 = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "age", value: .Null },
+    ])?
+    let m2 = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "m2",
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p2")?,
+        payload: move o2,
+    }, .None)
+    assert m2 is .Ok(_)
+
+    // p3: {} (age is absent)
+    let o3 = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "title", value: .String("no age") },
+    ])?
+    let m3 = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "m3",
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p3")?,
+        payload: move o3,
+    }, .None)
+    assert m3 is .Ok(_)
+
+    // Filter where("age", "!=", 18) must match p1 (20) and p2 (null), NOT p3 (absent)!
+    let ne_res = engine.query_collection(
+        zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+        [zdb_core.codec.wire_codec.QueryFilter { field: "age", op: .Ne, value: .Int64(18) }],
+        [zdb_core.codec.wire_codec.QueryOrderBy { field: "age", direction: .Asc }],
+        10u64,
+        .None,
+    )
+    assert ne_res.len() == 2u64
+    assert ne_res[0].path.bytes == "/orgs/acme/posts/p2" // null < 20
+    assert ne_res[1].path.bytes == "/orgs/acme/posts/p1"
+
+    // Filter where("age", "==", null) matches p2 only
+    let eq_null = engine.query_collection(
+        zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+        [zdb_core.codec.wire_codec.QueryFilter { field: "age", op: .Eq, value: .Null }],
+        [],
+        10u64,
+        .None,
+    )
+    assert eq_null.len() == 1u64
+    assert eq_null[0].path.bytes == "/orgs/acme/posts/p2"
+
+    // Patch: absent deletes field, null sets field to Value.Null
+    let patch_fields: Vec<zdb_core.model.value.Field> = [
+        zdb_core.model.value.Field { key: "age", value: .Absent },
+        zdb_core.model.value.Field { key: "note", value: .Null },
+    ].to_vec()
+    let p_res = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "m4",
+        op: .Patch,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+        payload: .Object(move patch_fields),
+    }, .None)
+    assert p_res is .Ok(_)
+
+    let p1_age = engine.get(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/age")?, .None)?
+    assert p1_age is .Absent
+
+    let p1_note = engine.get(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/note")?, .None)?
+    assert p1_note is .Null
+}
+
+test "Conformance 3: generation resurrection prevention, mutation_id idempotency, and gc_floor_revision" {
+    let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+    let schemas = zdb_core.model.schema.SchemaRegistry.new()
+    let engine = zdb_sim.reference_engine.ReferenceEngine.new(
+        boundaries,
+        schemas,
+        zdb_core.model.record.RecordConfig {},
+    )
+
+    // Create /orgs/acme/users/alice with gen=1
+    let init_user = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "name", value: .String("Alice") },
+    ])?
+    let r1 = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "create-alice",
+        record_generation: .Some(0u64), // create-only
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/users/alice")?,
+        payload: init_user.clone(),
+    }, .None)
+    match r1 {
+        .Ok(rc) => assert rc.generation == 1u64,
+        .Err(_) => assert false,
+    }
+
+    // Duplicate create-only fails with GENERATION_MISMATCH
+    let r_dup_create = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "create-alice-2",
+        record_generation: .Some(0u64),
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/users/alice")?,
+        payload: init_user.clone(),
+    }, .None)
+    match r_dup_create {
+        .Err(code) => assert code == .GenerationMismatch,
+        .Ok(_) => assert false,
+    }
+
+    // Delete /orgs/acme/users/alice -> tombstone preserves generation=1
+    let r_del = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "del-alice",
+        record_generation: .Some(1u64),
+        op: .Delete,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/users/alice")?,
+    }, .None)
+    assert r_del is .Ok(_)
+
+    // Offline patch with record_generation=1 or blind patch on tombstone is rejected (zero resurrection)
+    let patch_name = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "name", value: .String("Alice Edited Offline") },
+    ])?
+    let r_offline_patch = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c2",
+        mutation_id: "offline-patch",
+        record_generation: .Some(1u64),
+        op: .Patch,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/users/alice")?,
+        payload: move patch_name,
+    }, .None)
+    match r_offline_patch {
+        .Err(code) => assert code == .RecordDeleted,
+        .Ok(_) => assert false,
+    }
+
+    // Recreate increments generation to 2
+    let r_recreate = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "recreate-alice",
+        record_generation: .Some(0u64),
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/users/alice")?,
+        payload: move init_user,
+    }, .None)
+    match r_recreate {
+        .Ok(rc) => assert rc.generation == 2u64,
+        .Err(_) => assert false,
+    }
+
+    // Stale offline write expecting gen=1 now fails with GENERATION_MISMATCH
+    let r_stale = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c2",
+        mutation_id: "stale-subpath-set",
+        record_generation: .Some(1u64),
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/users/alice/name")?,
+        payload: .String("Ghost"),
+    }, .None)
+    match r_stale {
+        .Err(code) => assert code == .GenerationMismatch,
+        .Ok(_) => assert false,
+    }
+
+    // Idempotency via mutation_id on increment
+    let inc1 = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c3",
+        mutation_id: "inc-10",
+        op: .Increment,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/users/alice/score")?,
+        payload: .Int64(10),
+    }, .None)
+    let inc1_rev: u64 = match inc1 {
+        .Ok(rc) => rc.revision,
+        .Err(_) => {
+            assert false
+            0u64
+        }
+    }
+
+    let inc_replay = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c3",
+        mutation_id: "inc-10",
+        op: .Increment,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/users/alice/score")?,
+        payload: .Int64(10),
+    }, .None)
+    match inc_replay {
+        .Ok(rc) => assert rc.revision == inc1_rev,
+        .Err(_) => assert false,
+    }
+
+    let score = engine.get(zdb_core.model.path.Path.parse("/orgs/acme/users/alice/score")?, .None)?
+    assert zdb_core.model.value.Value.compare(score, .Int64(10)) == .Equal
+
+    // GC floor expiration -> RECEIPT_EXPIRED
+    engine.advance_gc_floor("acme", 10u64)
+    let expired = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c9",
+        mutation_id: "unseen-old",
+        base_revision: 5u64,
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/users/alice/score")?,
+        payload: .Int64(99),
+    }, .None)
+    match expired {
+        .Err(code) => assert code == .ReceiptExpired,
+        .Ok(_) => assert false,
+    }
+}
+
+test "Conformance 4: subpath TYPE_MISMATCH, subpath delete, increment overflow, and CAS" {
+    let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+    let schemas = zdb_core.model.schema.SchemaRegistry.new()
+    let engine = zdb_sim.reference_engine.ReferenceEngine.new(
+        boundaries,
+        schemas,
+        zdb_core.model.record.RecordConfig {},
+    )
+
+    // Set subpath creates parent record & intermediate objects
+    let s1 = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "m1",
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/meta/likes")?,
+        payload: .Int64(43),
+    }, .None)
+    match s1 {
+        .Ok(rc) => assert rc.generation == 1u64,
+        .Err(_) => assert false,
+    }
+
+    // Trying to set nested field under non-object scalar `likes` -> TYPE_MISMATCH
+    let bad = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "m2",
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/meta/likes/sub")?,
+        payload: .Int64(1),
+    }, .None)
+    match bad {
+        .Err(code) => assert code == .TypeMismatch,
+        .Ok(_) => assert false,
+    }
+
+    // Increment overflow -> NUMERIC_OVERFLOW
+    let s_max = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "m3",
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/big")?,
+        payload: .Int64(std.i64.MAX),
+    }, .None)
+    assert s_max is .Ok(_)
+
+    let ovf = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "m4",
+        op: .Increment,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/big")?,
+        payload: .Int64(1),
+    }, .None)
+    match ovf {
+        .Err(code) => assert code == .NumericOverflow,
+        .Ok(_) => assert false,
+    }
+
+    // Subpath delete removes only field, preserves record & generation
+    let del_sub = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "m5",
+        op: .Delete,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/big")?,
+    }, .None)
+    match del_sub {
+        .Ok(rc) => assert rc.generation == 1u64,
+        .Err(_) => assert false,
+    }
+
+    let env_after = match engine.get_envelope(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?) {
+        .Some(e) => move e,
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert !env_after.deleted
+    match env_after.project_subpath("meta/likes") {
+        .Int64(n) => assert n == 43,
+        _ => assert false,
+    }
+    assert env_after.project_subpath("big") is .Absent
+
+    // CAS mismatch -> CAS_CONFLICT; exact (rev, gen) succeeds
+    let cas_fail = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "m6",
+        op: .CompareAndSet,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/meta/likes")?,
+        payload: .Int64(44),
+        cas_expected_revision: 999u64,
+        cas_expected_generation: 1u64,
+    }, .None)
+    match cas_fail {
+        .Err(code) => assert code == .CasConflict,
+        .Ok(_) => assert false,
+    }
+
+    let cas_ok = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "m7",
+        op: .CompareAndSet,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/meta/likes")?,
+        payload: .Int64(44),
+        cas_expected_revision: env_after.revision,
+        cas_expected_generation: env_after.generation,
+    }, .None)
+    assert cas_ok is .Ok(_)
+}
+
+test "Conformance 5: Single-partition OCC transaction (point, range phantom, cross-partition)" {
+    let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+    let schemas = zdb_core.model.schema.SchemaRegistry.new()
+    let engine = zdb_sim.reference_engine.ReferenceEngine.new(
+        boundaries,
+        schemas,
+        zdb_core.model.record.RecordConfig {},
+    )
+
+    // Seed /orgs/acme/posts/p1
+    let init_r = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "init-p1",
+        op: .Set,
+        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/likes")?,
+        payload: .Int64(1),
+    }, .None)
+    assert init_r is .Ok(_)
+
+    // Cross-partition tx rejected with CROSS_PARTITION_TX_NOT_SUPPORTED
+    let cross = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "tx-cross",
+        op: .Tx,
+        path: zdb_core.model.path.Path.root(),
+        tx: .Some(zdb_core.model.mutation.TxPayload {
+            partition_id: "acme",
+            ops: [
+                zdb_core.model.mutation.TxSubOp {
+                    op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/beta/posts/p1/likes")?,
+                    payload: .Int64(2),
+                },
+            ].to_vec(),
+        }),
+    }, .None)
+    match cross {
+        .Err(code) => assert code == .CrossPartitionTxNotSupported,
+        .Ok(_) => assert false,
+    }
+
+    // Phantom range read conflict: snapshot_rev = 0, range = ["/orgs/acme/posts/", "/orgs/acme/posts/z"]
+    let phantom = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "tx-phantom",
+        op: .Tx,
+        path: zdb_core.model.path.Path.root(),
+        tx: .Some(zdb_core.model.mutation.TxPayload {
+            partition_id: "acme",
+            range_reads: [
+                zdb_core.model.mutation.RangeReadEntry {
+                    index_id: 0u32,
+                    start_key: bytes_from_str("/orgs/acme/posts/"),
+                    end_key: bytes_from_str("/orgs/acme/posts/z"),
+                    snapshot_revision: 0u64,
+                },
+            ].to_vec(),
+            ops: [
+                zdb_core.model.mutation.TxSubOp {
+                    op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p2/likes")?,
+                    payload: .Int64(5),
+                },
+            ].to_vec(),
+        }),
+    }, .None)
+    match phantom {
+        .Err(code) => assert code == .TxConflict,
+        .Ok(_) => assert false,
+    }
+
+    // Valid OCC tx with current read_set and current snapshot_rev = 1 succeeds
+    let valid_tx = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+        client_id: "c1",
+        mutation_id: "tx-valid",
+        op: .Tx,
+        path: zdb_core.model.path.Path.root(),
+        tx: .Some(zdb_core.model.mutation.TxPayload {
+            partition_id: "acme",
+            read_set: [
+                zdb_core.model.mutation.ReadSetEntry {
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?,
+                    expected_revision: 1u64,
+                    expected_generation: 1u64,
+                },
+            ].to_vec(),
+            range_reads: [
+                zdb_core.model.mutation.RangeReadEntry {
+                    index_id: 0u32,
+                    start_key: bytes_from_str("/orgs/acme/posts/"),
+                    end_key: bytes_from_str("/orgs/acme/posts/z"),
+                    snapshot_revision: 1u64,
+                },
+            ].to_vec(),
+            ops: [
+                zdb_core.model.mutation.TxSubOp {
+                    op: .Increment,
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/likes")?,
+                    payload: .Int64(5),
+                },
+                zdb_core.model.mutation.TxSubOp {
+                    op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p2/likes")?,
+                    payload: .Int64(10),
+                },
+            ].to_vec(),
+        }),
+    }, .None)
+    assert valid_tx is .Ok(_)
+
+    let p1_likes = engine.get(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/likes")?, .None)?
+    assert zdb_core.model.value.Value.compare(p1_likes, .Int64(6)) == .Equal
+}
+
+test "Conformance 6: RLS before LIMIT and DST 1,024-seed suite" {
+    let boundaries = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+    let schemas = zdb_core.model.schema.SchemaRegistry.new()
+    let engine = zdb_sim.reference_engine.ReferenceEngine.new(
+        boundaries,
+        schemas,
+        zdb_core.model.record.RecordConfig {},
+    )
+
+    engine.add_rls_policy(zdb_sim.reference_engine.RlsPolicy {
+        pattern: r#"/orgs/$orgId/posts/$postId"#,
+        require_auth: true,
+        require_org_match: true,
+        owner_field: .Some("owner"),
+    })
+
+    let paths: [str; 3] = [
+        "/orgs/acme/posts/p1",
+        "/orgs/acme/posts/p2",
+        "/orgs/acme/posts/p3",
+    ]
+    let owners: [str; 3] = ["bob", "alice", "alice"]
+    let scores: [i64; 3] = [100, 50, 25]
+
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let obj = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "owner", value: .String(owners[i].clone()) },
+            zdb_core.model.value.Field { key: "score", value: .Int64(scores[i]) },
+        ])?
+        let mid = "seed-${i}"
+        let r = engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "admin",
+            mutation_id: move mid,
+            op: .Set,
+            path: zdb_core.model.path.Path.parse(paths[i])?,
+            payload: move obj,
+        }, .Some(zdb_sim.reference_engine.RlsSubject {
+            authenticated: true,
+            subject: "admin",
+            is_admin: true,
+        }))
+        assert r is .Ok(_)
+        i = i + 1u64
+    }
+
+    // Query top 1 as alice: p1 (score 100, owner bob) must be filtered BEFORE LIMIT 1 -> returns p2!
+    let alice_res = engine.query_collection(
+        zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+        [],
+        [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }],
+        1u64,
+        .Some(zdb_sim.reference_engine.RlsSubject {
+            authenticated: true,
+            subject: "alice",
+            org_id: .Some("acme"),
+        }),
+    )
+    assert alice_res.len() == 1u64
+    assert alice_res[0].path.bytes == "/orgs/acme/posts/p2"
+
+    // Run 1,024-seed DST suite
+    zdb_sim.dst.run_suite(1024u64)
+}

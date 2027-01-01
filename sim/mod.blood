@@ -1,0 +1,1040 @@
+namespace zdb_sim
+
+// ============================================================================
+// PartitionRealtimeHostLayer: Bridges RealtimeEngine <-> PartitionEngine/Executor
+// ============================================================================
+
+pub linear struct PartitionRealtimeHostState {
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    sim_storage: zdb_core.io.sim_io.SimStorageIo,
+    snapshots: std.Map<u64, zdb_core.storage.mvcc.Snapshot>,
+    next_snap_id: u64,
+}
+
+pub linear struct PartitionRealtimeHost {
+    priv state: std.sync.Shared<std.sync.Mutex<PartitionRealtimeHostState>>,
+}
+
+pub fn PartitionRealtimeHost.new(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    sim_storage: zdb_core.io.sim_io.SimStorageIo,
+) -> PartitionRealtimeHost {
+    PartitionRealtimeHost {
+        state: std.sync.Shared.new_mutex(PartitionRealtimeHostState {
+            pe: pe.share(),
+            sim_storage: sim_storage.share(),
+            snapshots: std.Map.new(),
+            next_snap_id: 1u64,
+        }),
+    }
+}
+
+pub fn PartitionRealtimeHost.handle(h: PartitionRealtimeHost) -> std.sync.Shared<std.sync.Mutex<PartitionRealtimeHostState>> {
+    h.state.share()
+}
+
+pub fn PartitionRealtimeHost.close(move h: PartitionRealtimeHost) {
+    let PartitionRealtimeHost { state } = move h
+    close_partition_realtime_host(move state)
+}
+
+priv fn close_partition_realtime_host(move state: std.sync.Shared<std.sync.Mutex<PartitionRealtimeHostState>>) {
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        let PartitionRealtimeHostState { pe, sim_storage, snapshots, next_snap_id: _ } = move st
+        provide { zdb_core.io.sim_io.SimStorageLayer(sim_storage.handle()) } {
+            for snap in snapshots.values_view() {
+                pe.lsm.release_snapshot(snap)
+            }
+            pe.close()
+        }
+        sim_storage.close()
+    }
+}
+
+priv fn get_pe_and_storage(
+    state: std.sync.Shared<std.sync.Mutex<PartitionRealtimeHostState>>,
+) -> (zdb_core.partition.partition_engine.PartitionEngine, zdb_core.io.sim_io.SimStorageIo) {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        (st.pe.share(), st.sim_storage.share())
+    }
+}
+
+priv fn get_pe_storage_and_snap(
+    state: std.sync.Shared<std.sync.Mutex<PartitionRealtimeHostState>>,
+    snap_id_opt: Option<u64>,
+) -> (zdb_core.partition.partition_engine.PartitionEngine, zdb_core.io.sim_io.SimStorageIo, Option<u64>) {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let seq_opt: Option<u64> = match snap_id_opt {
+            .Some(sid) => match st.snapshots.get_view(sid) {
+                .Some(sn) => .Some(sn.seq),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        (st.pe.share(), st.sim_storage.share(), seq_opt)
+    }
+}
+
+priv fn realtime_auth_to_auth_ctx(a: zdb_core.realtime.types.RealtimeAuth) -> zdb_core.security.jwt.AuthContext {
+    zdb_core.security.jwt.AuthContext {
+        uid: a.uid.clone(),
+        claims: a.claims.clone(),
+        security_version: a.security_version,
+        authenticated: a.authenticated,
+        exp_sec: a.exp_sec,
+    }
+}
+
+priv fn realtime_budget_to_query_budget(
+    b: zdb_core.realtime.types.RealtimeBudget,
+) -> zdb_core.query.budgets.QueryBudget {
+    zdb_core.query.budgets.QueryBudget {
+        max_scan_records: b.max_scan_records,
+        max_rls_filtered_per_branch: b.max_rls_filtered_per_branch,
+        max_total_rls_filtered: b.max_total_rls_filtered,
+        max_results: b.max_results.to_u32(),
+        max_partitions: b.max_partitions.to_u32(),
+        max_or_branches: b.max_or_branches.to_u32(),
+        allow_fallback_scan: false,
+        explain_only: false,
+        max_agg_groups: b.max_agg_groups.to_u32(),
+        max_agg_memory_bytes: b.max_agg_memory_bytes,
+        max_agg_scan_records: b.max_agg_scan_records.to_u64(),
+        max_geo_radius_meters: b.max_geo_radius_meters,
+        max_total_scan_records: b.max_total_scan_records,
+        max_bm25_rls_candidates: b.max_bm25_rls_candidates,
+        strict_rls_bm25_idf: false,
+    }
+}
+
+priv fn map_plan_kind(k: zdb_core.query.explain.PlanKind) -> zdb_core.realtime.types.RealtimePlanKind {
+    match k {
+        .PrimaryScan | .FallbackScan => .DirectPrefixScan,
+        .IndexEq | .IndexRange | .CompositeScan | .OrUnion => .IndexScan,
+        .IndexGeo => .GeoIndexScan,
+        .IndexFulltext | .IndexVector => .FulltextIndexScan,
+        .ShortCircuitDenied => .ShortCircuitDenied,
+        .CollectionGroupScan => .CollectionGroupScan,
+    }
+}
+
+priv fn decode_record_key_path_sim(partition_id: str, key: [u8]) -> Option<zdb_core.model.path.Path> {
+    if key.len == 0u64 || key[0u64] != zdb_core.codec.storage_codec.KeyFamily.Record.to_u8() {
+        return .None
+    }
+    let off: u64 = 1u64
+    let pid = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded => return .None,
+    }
+    if std.bytes.cmp(pid.view_of(), partition_id) != .Equal {
+        return .None
+    }
+    let raw = try {
+        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    } catch {
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
+        zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
+        zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
+        zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 |
+        zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded => return .None,
+    }
+    let p = try {
+        zdb_core.model.path.Path.parse_bytes(raw.view_of())?
+    } catch {
+        zdb_core.model.path.PathError.InvalidPath => return .None,
+    }
+    .Some(move p)
+}
+
+pub layer PartitionRealtimeHostLayer(
+    move state: std.sync.Shared<std.sync.Mutex<PartitionRealtimeHostState>>,
+): zdb_core.realtime.types.RealtimeHost {
+    defer close_partition_realtime_host(move state)
+
+    fn resolve_collection_partition(
+        target_path: zdb_core.model.path.Path,
+    ) -> str fails { zdb_core.realtime.types.RealtimeHostError } {
+        let (pe_sh, sim_sh) = get_pe_and_storage(state)
+        let breg = pe_sh.boundaries_snapshot()
+        let res: Result<str, zdb_core.model.path.BoundaryError> = try {
+            .Ok(breg.resolve_collection_partition(target_path)?)
+        } catch {
+            e => .Err(e)
+        }
+        provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            pe_sh.close()
+        }
+        sim_sh.close()
+        match move res {
+            .Ok(p) => p,
+            .Err(_) => fail zdb_core.realtime.types.RealtimeHostError.InvalidPath,
+        }
+    }
+
+    fn database_epoch() -> u64 {
+        let (pe_sh, sim_sh) = get_pe_and_storage(state)
+        let ep = pe_sh.database_epoch()
+        provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            pe_sh.close()
+        }
+        sim_sh.close()
+        ep
+    }
+
+    fn current_security_version() -> u64 {
+        let (pe_sh, sim_sh) = get_pe_and_storage(state)
+        let sv = pe_sh.current_security_version()
+        provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            pe_sh.close()
+        }
+        sim_sh.close()
+        sv
+    }
+
+    fn current_revision(partition_id: str) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
+        let (pe_sh, sim_sh) = get_pe_and_storage(state)
+        let res: Result<u64, zdb_core.partition.partition_engine.PartitionError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            defer pe_sh.close()
+            try {
+                .Ok(zdb_core.partition.partition_engine.PartitionEngine.current_revision(pe_sh, partition_id, .None)?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        match res {
+            .Ok(r) => r,
+            .Err(_) => fail zdb_core.realtime.types.RealtimeHostError.StorageError,
+        }
+    }
+
+    fn gc_floor_revision(partition_id: str) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
+        let (pe_sh, sim_sh) = get_pe_and_storage(state)
+        let res: Result<u64, zdb_core.partition.change_journal.JournalError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            defer pe_sh.close()
+            try {
+                .Ok(zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe_sh.lsm, partition_id, .None)?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        match res {
+            .Ok(r) => r,
+            .Err(_) => fail zdb_core.realtime.types.RealtimeHostError.StorageError,
+        }
+    }
+
+    fn open_snapshot() -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
+        let (pe_sh, sim_sh) = get_pe_and_storage(state)
+        let snap = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            defer pe_sh.close()
+            pe_sh.lsm.open_snapshot()
+        }
+        sim_sh.close()
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let sid = st.next_snap_id
+            st.next_snap_id = st.next_snap_id + 1u64
+            st.snapshots.insert(sid, snap)
+            sid
+        }
+    }
+
+    fn release_snapshot(snap_id: u64) {
+        let (pe_sh, sim_sh, snap_opt) = std.sync.Shared.with_mutex(state) { mut st =>
+            (st.pe.share(), st.sim_storage.share(), st.snapshots.remove(snap_id))
+        }
+        provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            defer pe_sh.close()
+            if snap_opt is .Some(snap) {
+                pe_sh.lsm.release_snapshot(snap)
+            }
+        }
+        sim_sh.close()
+    }
+
+    fn current_revision_at(partition_id: str, snap_id: u64) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
+        let (pe_sh, sim_sh, seq_opt) = get_pe_storage_and_snap(state, .Some(snap_id))
+        let res: Result<u64, zdb_core.partition.partition_engine.PartitionError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            defer pe_sh.close()
+            try {
+                .Ok(zdb_core.partition.partition_engine.PartitionEngine.current_revision(pe_sh, partition_id, seq_opt)?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        match res {
+            .Ok(r) => r,
+            .Err(_) => fail zdb_core.realtime.types.RealtimeHostError.StorageError,
+        }
+    }
+
+    fn gc_floor_revision_at(partition_id: str, snap_id: u64) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
+        let (pe_sh, sim_sh, seq_opt) = get_pe_storage_and_snap(state, .Some(snap_id))
+        let res: Result<u64, zdb_core.partition.change_journal.JournalError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            defer pe_sh.close()
+            try {
+                .Ok(zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe_sh.lsm, partition_id, seq_opt)?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        match res {
+            .Ok(r) => r,
+            .Err(_) => fail zdb_core.realtime.types.RealtimeHostError.StorageError,
+        }
+    }
+
+    fn get_record_direct(
+        partition_id: str,
+        path: zdb_core.model.path.Path,
+        snap_id: Option<u64>,
+    ) -> Option<zdb_core.model.record.RecordEnvelope> fails { zdb_core.realtime.types.RealtimeHostError } {
+        let (pe_sh, sim_sh, seq_opt) = get_pe_storage_and_snap(state, snap_id)
+        let res: Result<Option<zdb_core.model.record.RecordEnvelope>, zdb_core.partition.partition_engine.PartitionError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            defer pe_sh.close()
+            try {
+                .Ok(zdb_core.partition.partition_engine.PartitionEngine.get_envelope_in_partition(
+                    pe_sh, partition_id, path, seq_opt,
+                )?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        match move res {
+            .Ok(opt) => match move opt {
+                .Some(rec) => if rec.deleted { .None } else { .Some(move rec) },
+                .None => .None,
+            },
+            .Err(_) => fail zdb_core.realtime.types.RealtimeHostError.StorageError,
+        }
+    }
+
+    fn scan_records_prefix(
+        partition_id: str,
+        prefix: zdb_core.model.path.Path,
+        snap_id: Option<u64>,
+        max_keys: u64,
+    ) -> Vec<zdb_core.realtime.types.SnapshotRecord> fails { zdb_core.realtime.types.RealtimeHostError } {
+        let (pe_sh, sim_sh, seq_opt) = get_pe_storage_and_snap(state, snap_id)
+        let out: Vec<zdb_core.realtime.types.SnapshotRecord> = Vec.new()
+        let ok = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            defer pe_sh.close()
+            let range = zdb_core.codec.storage_codec.encode_record_prefix_range(partition_id, prefix)
+            let iter_res: Result<zdb_core.storage.mvcc.SnapshotIterator, ()> = try {
+                .Ok(pe_sh.lsm.iterator(range.start.view_of(), range.end.view_of(), seq_opt)?)
+            } catch {
+                _ => .Err(())
+            }
+            match move iter_res {
+                .Err(_) => false,
+                .Ok(iter) => {
+                    let scan_ok = true
+                    while out.len() < max_keys {
+                        let nxt: Result<Option<zdb_core.storage.mvcc.KvViewEntry>, ()> = try {
+                            .Ok(iter.next()?)
+                        } catch {
+                            _ => .Err(())
+                        }
+                        match move nxt {
+                            .Err(_) => {
+                                scan_ok = false
+                                break
+                            }
+                            .Ok(.None) => break,
+                            .Ok(.Some(ent)) => {
+                                if decode_record_key_path_sim(partition_id, ent.key.view_of()) is .Some(p) {
+                                    let env_res: Result<zdb_core.model.record.RecordEnvelope, ()> = try {
+                                        .Ok(zdb_core.codec.storage_codec.decode_record_value_trusted(
+                                            partition_id, p, ent.value.view_of(),
+                                        )?)
+                                    } catch {
+                                        _ => .Err(())
+                                    }
+                                    if move env_res is .Ok(env) {
+                                        if !env.deleted {
+                                            let eb = zdb_core.realtime.types.estimate_record_bytes(env)
+                                            out.push(zdb_core.realtime.types.SnapshotRecord {
+                                                record: move env,
+                                                encoded_bytes: eb,
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    iter.close()
+                    scan_ok
+                }
+            }
+        }
+        sim_sh.close()
+        if !ok {
+            fail zdb_core.realtime.types.RealtimeHostError.StorageError
+        }
+        out
+    }
+
+    fn scan_change_journal_bounded(
+        partition_id: str,
+        after_revision: u64,
+        after_ordinal: Option<u32>,
+        max_events: u64,
+        max_bytes: u64,
+        max_scanned_keys: u64,
+    ) -> zdb_core.realtime.types.ScanEventsOutcome fails { zdb_core.realtime.types.RealtimeHostError } {
+        let (pe_sh, sim_sh) = get_pe_and_storage(state)
+        let res: Result<zdb_core.realtime.types.ScanEventsOutcome, zdb_core.partition.change_journal.JournalError> =
+            provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+                defer pe_sh.close()
+                try {
+                    let floor = zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(
+                        pe_sh.lsm, partition_id, .None,
+                    )?
+                    if after_revision < floor {
+                        .Ok(zdb_core.realtime.types.ScanEventsOutcome.CursorExpired)
+                    } else {
+                        let (start_rev, start_ord): (u64, u32) = match after_ordinal {
+                            .Some(ao) => if ao < std.u32.MAX {
+                                (after_revision, ao + 1u32)
+                            } else {
+                                (after_revision + 1u64, 0u32)
+                            },
+                            .None => (after_revision + 1u64, 0u32),
+                        }
+                        let bs = zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_cursor(
+                            pe_sh.lsm,
+                            partition_id,
+                            start_rev,
+                            start_ord,
+                            .None,
+                            zdb_core.partition.change_journal.ScanBudget {
+                                max_events: max_events,
+                                max_bytes: max_bytes,
+                                max_scanned_keys: max_scanned_keys,
+                            },
+                        )?
+                        .Ok(zdb_core.realtime.types.ScanEventsOutcome.Ok {
+                            events: move bs.events,
+                            truncated: bs.has_more,
+                        })
+                    }
+                } catch {
+                    je => .Err(je)
+                }
+            }
+        sim_sh.close()
+        match move res {
+            .Ok(.Ok { events, truncated }) => zdb_core.realtime.types.ScanEventsOutcome.Ok {
+                events: move events,
+                truncated: truncated,
+            },
+            .Ok(.CursorExpired) | .Err(.JournalRetentionExpired) => zdb_core.realtime.types.ScanEventsOutcome.CursorExpired,
+            .Err(_) => fail zdb_core.realtime.types.RealtimeHostError.StorageError,
+        }
+    }
+
+    fn execute_query(
+        partition_id: str,
+        ast: zdb_core.codec.wire_payloads.QueryAst,
+        page_cursor: Option<zdb_core.codec.wire_codec.PageCursor>,
+        auth: Option<zdb_core.realtime.types.RealtimeAuth>,
+        budget: zdb_core.realtime.types.RealtimeBudget,
+        limit_override: Option<u32>,
+    ) -> zdb_core.realtime.types.RealtimeQueryOutcome fails { zdb_core.realtime.types.RealtimeHostError } {
+        let _ = partition_id
+        let (pe_sh, sim_sh) = get_pe_and_storage(state)
+        let eff_ast = ast.clone()
+        if limit_override is .Some(lo) {
+            eff_ast.limit = .Some(lo)
+        }
+        if page_cursor is .Some(pc) {
+            let eff_pc = zdb_core.codec.wire_codec.PageCursor {
+                database_epoch: pc.database_epoch,
+                query_hash: zdb_core.query.ast.query_hash(eff_ast),
+                security_version: pc.security_version,
+                snapshot_revision: pc.snapshot_revision,
+                last_sort_tuple: pc.last_sort_tuple.clone(),
+                last_path: pc.last_path.clone(),
+            }
+            eff_ast.page_cursor = .Some(move eff_pc)
+        }
+        let eff_auth: Option<zdb_core.security.jwt.AuthContext> = match auth {
+            .Some(a) => .Some(realtime_auth_to_auth_ctx(a)),
+            .None => .None,
+        }
+        let qb = realtime_budget_to_query_budget(budget)
+        let exec_res: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> =
+            provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+                defer pe_sh.close()
+                try {
+                    .Ok(zdb_core.query.executor.Executor.execute(pe_sh, eff_ast, eff_auth, qb)?)
+                } catch {
+                    e => .Err(e)
+                }
+            }
+        sim_sh.close()
+        match move exec_res {
+            .Err(.QueryTooExpensive) | .Err(.BudgetExceeded) => .Err(zdb_core.realtime.types.RealtimeQueryFailure {
+                code: .QueryTooExpensive,
+                message: "query budget exceeded",
+            }),
+            .Err(_) => .Err(zdb_core.realtime.types.RealtimeQueryFailure {
+                code: .InternalError,
+                message: "query execution failed",
+            }),
+            .Ok(.Rejected(pf)) => .Err(zdb_core.realtime.types.RealtimeQueryFailure {
+                code: pf.code,
+                message: pf.message,
+            }),
+            .Ok(.Ok(qr)) => {
+                let eff_ob: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.with_capacity(ast.order_by.len())
+                for ob in ast.order_by.view_of() {
+                    eff_ob.push(ob.clone())
+                }
+                let cursor_fields = eff_ob.clone()
+                .Ok(zdb_core.realtime.types.RealtimeQueryResult {
+                    items: move qr.records,
+                    count: qr.count,
+                    snapshot_revision: qr.explain.snapshot_revision,
+                    plan_kind: map_plan_kind(qr.explain.kind),
+                    eff_order_by: move eff_ob,
+                    cursor_sort_fields: move cursor_fields,
+                    needs_in_memory_sort: false,
+                })
+            }
+        }
+    }
+
+    fn rls_can_get(
+        record_path: zdb_core.model.path.Path,
+        auth: zdb_core.realtime.types.RealtimeAuth,
+        doc: zdb_core.model.value.Value,
+        sec_ver: u64,
+    ) -> bool {
+        let _ = sec_ver
+        let (pe_sh, sim_sh) = get_pe_and_storage(state)
+        let allowed = pe_sh.rls_can_get(record_path, realtime_auth_to_auth_ctx(auth), .Some(doc.clone()))
+        provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            pe_sh.close()
+        }
+        sim_sh.close()
+        allowed
+    }
+
+    fn rls_can_list(
+        record_path: zdb_core.model.path.Path,
+        auth: zdb_core.realtime.types.RealtimeAuth,
+        doc: zdb_core.model.value.Value,
+        sec_ver: u64,
+    ) -> bool {
+        let _ = sec_ver
+        let (pe_sh, sim_sh) = get_pe_and_storage(state)
+        let allowed = pe_sh.rls_can_list(record_path, realtime_auth_to_auth_ctx(auth), .Some(doc.clone()))
+        provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            pe_sh.close()
+        }
+        sim_sh.close()
+        allowed
+    }
+
+    fn rls_sanitize_outbound_event(
+        op: zdb_core.realtime.types.RlsOp,
+        ev: zdb_core.model.mutation.ChangeEvent,
+        auth: zdb_core.realtime.types.RealtimeAuth,
+        sub_sec_ver: u64,
+        cur_sec_ver: u64,
+        exp_sec: Option<i64>,
+        now_sec: Option<i64>,
+    ) -> Option<zdb_core.model.mutation.ChangeEvent> {
+        let (pe_sh, sim_sh) = get_pe_and_storage(state)
+        let rls_op: zdb_core.security.rls_parser.Operation = match op {
+            .Get => .Get,
+            .List => .List,
+        }
+        let mem_opt = pe_sh.membership_share()
+        let rls_copy = std.sync.Shared.with_mutex(pe_sh.rls_shared) { mut rls =>
+            let rc = zdb_core.security.rls_compiler.RlsEngine.new()
+            for cp in rls.policies.view_of() {
+                rc.policies.push(cp.clone())
+            }
+            rc
+        }
+        let san = match move mem_opt {
+            .Some(ms) => {
+                let lk: Option<zdb_core.security.rls_compiler.MembershipLookup> = .Some(ms.lookup())
+                let out = zdb_core.security.revocation.sanitize_outbound_change_event(
+                    rls_copy, rls_op, ev, realtime_auth_to_auth_ctx(auth),
+                    sub_sec_ver, cur_sec_ver, lk, exp_sec, now_sec,
+                )
+                ms.close()
+                out
+            }
+            .None => zdb_core.security.revocation.sanitize_outbound_change_event(
+                rls_copy, rls_op, ev, realtime_auth_to_auth_ctx(auth),
+                sub_sec_ver, cur_sec_ver, .None, exp_sec, now_sec,
+            ),
+        }
+        provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            pe_sh.close()
+        }
+        sim_sh.close()
+        san
+    }
+
+    fn rls_filter_outbound_event(
+        op: zdb_core.realtime.types.RlsOp,
+        record_path: zdb_core.model.path.Path,
+        doc: Option<zdb_core.model.value.Value>,
+        auth: zdb_core.realtime.types.RealtimeAuth,
+        sub_sec_ver: u64,
+        cur_sec_ver: u64,
+    ) -> bool {
+        let (pe_sh, sim_sh) = get_pe_and_storage(state)
+        let rls_op: zdb_core.security.rls_parser.Operation = match op {
+            .Get => .Get,
+            .List => .List,
+        }
+        let mem_opt = pe_sh.membership_share()
+        let rls_copy = std.sync.Shared.with_mutex(pe_sh.rls_shared) { mut rls =>
+            let rc = zdb_core.security.rls_compiler.RlsEngine.new()
+            for cp in rls.policies.view_of() {
+                rc.policies.push(cp.clone())
+            }
+            rc
+        }
+        let doc_owned = doc.clone()
+        let res = match move mem_opt {
+            .Some(ms) => {
+                let lk: Option<zdb_core.security.rls_compiler.MembershipLookup> = .Some(ms.lookup())
+                let out = zdb_core.security.revocation.filter_outbound_event_for_op(
+                    rls_copy, rls_op, record_path, doc_owned, realtime_auth_to_auth_ctx(auth),
+                    sub_sec_ver, cur_sec_ver, lk,
+                )
+                ms.close()
+                out
+            }
+            .None => zdb_core.security.revocation.filter_outbound_event_for_op(
+                rls_copy, rls_op, record_path, doc_owned, realtime_auth_to_auth_ctx(auth),
+                sub_sec_ver, cur_sec_ver, .None,
+            ),
+        }
+        provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            pe_sh.close()
+        }
+        sim_sh.close()
+        res == .Allow
+    }
+
+    fn rls_has_list_policy(target_path: zdb_core.model.path.Path) -> bool {
+        let (pe_sh, sim_sh) = get_pe_and_storage(state)
+        let has = std.sync.Shared.with_mutex(pe_sh.rls_shared) { mut rls =>
+            rls.find_policy_for_list(target_path).is_some()
+        }
+        provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            pe_sh.close()
+        }
+        sim_sh.close()
+        has
+    }
+
+    fn rls_list_constraint_allowed(
+        target_path: zdb_core.model.path.Path,
+        auth: zdb_core.realtime.types.RealtimeAuth,
+    ) -> bool {
+        let (pe_sh, sim_sh) = get_pe_and_storage(state)
+        let c = pe_sh.rls_extract_list_predicates(target_path, realtime_auth_to_auth_ctx(auth))
+        provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            pe_sh.close()
+        }
+        sim_sh.close()
+        c.allowed
+    }
+
+    fn rls_read_policies_reference_claim(
+        target_path: zdb_core.model.path.Path,
+        claim_name: str,
+    ) -> bool {
+        let (pe_sh, sim_sh) = get_pe_and_storage(state)
+        let refs = std.sync.Shared.with_mutex(pe_sh.rls_shared) { mut rls =>
+            rls.read_policies_reference_claim(target_path, claim_name)
+        }
+        provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            pe_sh.close()
+        }
+        sim_sh.close()
+        refs
+    }
+}
+
+// ============================================================================
+// MultiNodeSimStorageLayer: Prefix-routed SimStorageIo for MultiRaft DST
+// ============================================================================
+
+priv linear struct NodeStorageEntry {
+    prefix: str,
+    sim: zdb_core.io.sim_io.SimStorageIo,
+}
+
+@derive(Copy, Eq)
+priv struct MultiHandleEntry {
+    node_idx: u64,
+    local_handle: u64,
+}
+
+pub linear struct MultiNodeSimStorageState {
+    nodes: Vec<NodeStorageEntry>,
+    handles: std.Map<u64, MultiHandleEntry>,
+    next_handle: u64,
+}
+
+pub linear struct MultiNodeSimStorage {
+    priv state: std.sync.Shared<std.sync.Mutex<MultiNodeSimStorageState>>,
+}
+
+pub fn MultiNodeSimStorage.new() -> MultiNodeSimStorage {
+    MultiNodeSimStorage {
+        state: std.sync.Shared.new_mutex(MultiNodeSimStorageState {
+            nodes: Vec.new_linear(),
+            handles: std.Map.new(),
+            next_handle: 1u64,
+        }),
+    }
+}
+
+pub fn MultiNodeSimStorage.add_node(
+    s: MultiNodeSimStorage,
+    prefix: str,
+    sim: zdb_core.io.sim_io.SimStorageIo,
+) {
+    std.sync.Shared.with_mutex(s.state) { mut st =>
+        std.Vec.push_linear(mut st.nodes, NodeStorageEntry {
+            prefix: prefix.clone(),
+            sim: sim.share(),
+        })
+    }
+}
+
+pub fn MultiNodeSimStorage.handle(s: MultiNodeSimStorage) -> std.sync.Shared<std.sync.Mutex<MultiNodeSimStorageState>> {
+    s.state.share()
+}
+
+pub fn MultiNodeSimStorage.close(move s: MultiNodeSimStorage) {
+    let MultiNodeSimStorage { state } = move s
+    close_multi_node_storage(move state)
+}
+
+priv fn close_multi_node_storage(move state: std.sync.Shared<std.sync.Mutex<MultiNodeSimStorageState>>) {
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        let MultiNodeSimStorageState { nodes, handles: _, next_handle: _ } = move st
+        std.Vec.drain_with(move nodes) { move e =>
+            let NodeStorageEntry { prefix: _, sim } = move e
+            sim.close()
+        }
+    }
+}
+
+priv fn match_node_for_path(
+    state: std.sync.Shared<std.sync.Mutex<MultiNodeSimStorageState>>,
+    path: str,
+) -> Option<(u64, zdb_core.io.sim_io.SimStorageIo)> {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let i: u64 = 0u64
+        while i < st.nodes.len() {
+            let pfx = st.nodes[i].prefix
+            if path == pfx || (path.starts_with(pfx) && path.len() > pfx.len() && path.byte(pfx.len()) == '/') {
+                return .Some((i, st.nodes[i].sim.share()))
+            }
+            i = i + 1u64
+        }
+        .None
+    }
+}
+
+priv fn lookup_node_for_handle(
+    state: std.sync.Shared<std.sync.Mutex<MultiNodeSimStorageState>>,
+    handle: u64,
+) -> Option<(u64, zdb_core.io.sim_io.SimStorageIo)> {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        match st.handles.get_view(handle) {
+            .Some(ent) => .Some((ent.local_handle, st.nodes[ent.node_idx].sim.share())),
+            .None => .None,
+        }
+    }
+}
+
+pub layer MultiNodeSimStorageLayer(
+    move state: std.sync.Shared<std.sync.Mutex<MultiNodeSimStorageState>>,
+): zdb_core.io.storage_io.StorageIo {
+    defer close_multi_node_storage(move state)
+
+    fn open(path: str, flags: zdb_core.io.storage_io.OpenFlags) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        let (nidx, sim_sh) = match move match_node_for_path(state, path) {
+            .Some((ni, ss)) => (ni, move ss),
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidPath,
+        }
+        let res: Result<u64, zdb_core.io.storage_io.StorageError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            try {
+                .Ok(zdb_core.io.storage_io.StorageIo.open(path, flags)?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        let lh = match res {
+            .Ok(h) => h,
+            .Err(e) => fail e,
+        }
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let gh = st.next_handle
+            st.next_handle = st.next_handle + 1u64
+            st.handles.insert(gh, MultiHandleEntry { node_idx: nidx, local_handle: lh })
+            gh
+        }
+    }
+
+    fn close(handle: u64) {
+        let opt: Option<(u64, zdb_core.io.sim_io.SimStorageIo)> = std.sync.Shared.with_mutex(state) { mut st =>
+            match st.handles.remove(handle) {
+                .Some(ent) => .Some((ent.local_handle, st.nodes[ent.node_idx].sim.share())),
+                .None => .None,
+            }
+        }
+        if move opt is .Some((lh, sim_sh)) {
+            provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+                zdb_core.io.storage_io.StorageIo.close(lh)
+            }
+            sim_sh.close()
+        }
+    }
+
+    fn pread(handle: u64, mut buf: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        let (lh, sim_sh) = match move lookup_node_for_handle(state, handle) {
+            .Some((h, ss)) => (h, move ss),
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidHandle,
+        }
+        let res: Result<u64, zdb_core.io.storage_io.StorageError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            try {
+                .Ok(zdb_core.io.storage_io.StorageIo.pread(lh, mut buf, offset)?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        match res {
+            .Ok(n) => n,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn pwrite(handle: u64, data: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        let (lh, sim_sh) = match move lookup_node_for_handle(state, handle) {
+            .Some((h, ss)) => (h, move ss),
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidHandle,
+        }
+        let res: Result<u64, zdb_core.io.storage_io.StorageError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            try {
+                .Ok(zdb_core.io.storage_io.StorageIo.pwrite(lh, data, offset)?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        match res {
+            .Ok(n) => n,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn fsync(handle: u64) fails { zdb_core.io.storage_io.StorageError } {
+        let (lh, sim_sh) = match move lookup_node_for_handle(state, handle) {
+            .Some((h, ss)) => (h, move ss),
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidHandle,
+        }
+        let res: Result<(), zdb_core.io.storage_io.StorageError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            try {
+                zdb_core.io.storage_io.StorageIo.fsync(lh)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        match res {
+            .Ok(()) => {},
+            .Err(e) => fail e,
+        }
+    }
+
+    fn truncate(handle: u64, new_len: u64) fails { zdb_core.io.storage_io.StorageError } {
+        let (lh, sim_sh) = match move lookup_node_for_handle(state, handle) {
+            .Some((h, ss)) => (h, move ss),
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidHandle,
+        }
+        let res: Result<(), zdb_core.io.storage_io.StorageError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            try {
+                zdb_core.io.storage_io.StorageIo.truncate(lh, new_len)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        match res {
+            .Ok(()) => {},
+            .Err(e) => fail e,
+        }
+    }
+
+    fn file_size(handle: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        let (lh, sim_sh) = match move lookup_node_for_handle(state, handle) {
+            .Some((h, ss)) => (h, move ss),
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidHandle,
+        }
+        let res: Result<u64, zdb_core.io.storage_io.StorageError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            try {
+                .Ok(zdb_core.io.storage_io.StorageIo.file_size(lh)?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        match res {
+            .Ok(sz) => sz,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn rename(old_path: str, new_path: str) fails { zdb_core.io.storage_io.StorageError } {
+        let (_, sim_sh) = match move match_node_for_path(state, old_path) {
+            .Some((ni, ss)) => (ni, move ss),
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidPath,
+        }
+        let res: Result<(), zdb_core.io.storage_io.StorageError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            try {
+                zdb_core.io.storage_io.StorageIo.rename(old_path, new_path)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        match res {
+            .Ok(()) => {},
+            .Err(e) => fail e,
+        }
+    }
+
+    fn remove(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        let (_, sim_sh) = match move match_node_for_path(state, path) {
+            .Some((ni, ss)) => (ni, move ss),
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidPath,
+        }
+        let res: Result<(), zdb_core.io.storage_io.StorageError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            try {
+                zdb_core.io.storage_io.StorageIo.remove(path)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        match res {
+            .Ok(()) => {},
+            .Err(e) => fail e,
+        }
+    }
+
+    fn list_dir(path: str) -> Vec<str> fails { zdb_core.io.storage_io.StorageError } {
+        let (_, sim_sh) = match move match_node_for_path(state, path) {
+            .Some((ni, ss)) => (ni, move ss),
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidPath,
+        }
+        let res: Result<Vec<str>, zdb_core.io.storage_io.StorageError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            try {
+                .Ok(zdb_core.io.storage_io.StorageIo.list_dir(path)?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        match move res {
+            .Ok(list) => move list,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn mkdir_all(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        let (_, sim_sh) = match move match_node_for_path(state, path) {
+            .Some((ni, ss)) => (ni, move ss),
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidPath,
+        }
+        let res: Result<(), zdb_core.io.storage_io.StorageError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            try {
+                zdb_core.io.storage_io.StorageIo.mkdir_all(path)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        match res {
+            .Ok(()) => {},
+            .Err(e) => fail e,
+        }
+    }
+
+    fn sync_dir(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        let (_, sim_sh) = match move match_node_for_path(state, path) {
+            .Some((ni, ss)) => (ni, move ss),
+            .None => fail zdb_core.io.storage_io.StorageError.InvalidPath,
+        }
+        let res: Result<(), zdb_core.io.storage_io.StorageError> = provide { zdb_core.io.sim_io.SimStorageLayer(sim_sh.handle()) } {
+            try {
+                zdb_core.io.storage_io.StorageIo.sync_dir(path)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+        }
+        sim_sh.close()
+        match res {
+            .Ok(()) => {},
+            .Err(e) => fail e,
+        }
+    }
+
+    fn advise(_handle: u64, _offset: u64, _len: u64, _advice: zdb_core.io.storage_io.FileAdvice) {}
+}
+
+// ============================================================================
+// Realtime ChangeEvent Channel Pump
+// ============================================================================
+
+pub fn pump_realtime_channel(
+    ch: std.sync.Channel<zdb_core.model.mutation.ChangeEvent>,
+    mut rt: zdb_core.realtime.engine.RealtimeEngine,
+) needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { zdb_core.realtime.engine.RealtimeError } {
+    let evs: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+    while true {
+        match ch.try_recv() {
+            .Ok(ev) => evs.push(move ev),
+            .Err(_) => break,
+        }
+    }
+    if !evs.is_empty() {
+        rt.on_committed_events(evs.view_of())?
+    }
+}

@@ -1,0 +1,673 @@
+namespace zdb_tests.storage_wal_tests
+
+test "storage: LsmEngine atomic applyBatch, RangeDelete across memtable and SSTables, flush, and leveled compaction" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1001u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let db = zdb_core.storage.lsm.LsmEngine.open("lsm_range", zdb_core.storage.lsm.LsmConfig {
+            max_memtable_bytes: 256u64,
+            l0_compaction_trigger: 2u64,
+            l0_stall_count: 8u64,
+            auto_compact_on_flush: false,
+        })?
+        defer db.close()
+
+        // 1. Atomic multi-key WriteBatch across families 0x01, 0x02, 0x03
+        let wb = zdb_core.storage.wal.WriteBatch.new()
+        wb.put("\x01acme\x00\x00/p1\x00\x00", "rec-p1")
+        wb.put("\x02acme\x00\x00\x00\x00\x00\x01/p1\x00\x00", "")
+        wb.put("\x03acme\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00", "ev-1")
+        let s1 = db.apply_write_batch(wb, true)?
+        assert s1 == 1u64
+
+        let v1 = db.get("\x01acme\x00\x00/p1\x00\x00", .None)?.get()?
+        assert std.bytes.eq(v1.view_of(), "rec-p1")
+        let v2 = db.get("\x02acme\x00\x00\x00\x00\x00\x01/p1\x00\x00", .None)?.get()?
+        assert std.bytes.eq(v2.view_of(), "")
+        let v3 = db.get("\x03acme\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00", .None)?.get()?
+        assert std.bytes.eq(v3.view_of(), "ev-1")
+
+        // 2. Write k/01..k/05 and flush to L0 SSTable, then write k/06..k/08 into MemTable
+        let _ = db.apply_batch([
+            zdb_core.storage.wal.BatchEntry.put("k/01", "v1"),
+            zdb_core.storage.wal.BatchEntry.put("k/02", "v2"),
+            zdb_core.storage.wal.BatchEntry.put("k/03", "v3"),
+            zdb_core.storage.wal.BatchEntry.put("k/04", "v4"),
+            zdb_core.storage.wal.BatchEntry.put("k/05", "v5"),
+        ], [], true)?
+        db.flush()?
+
+        let _ = db.apply_batch([
+            zdb_core.storage.wal.BatchEntry.put("k/06", "v6"),
+            zdb_core.storage.wal.BatchEntry.put("k/07", "v7"),
+            zdb_core.storage.wal.BatchEntry.put("k/08", "v8"),
+        ], [], true)?
+
+        // Apply RangeDelete [k/03, k/07) spanning both SSTable (k/03..k/05) and MemTable (k/06)
+        let _ = db.apply_batch([], [
+            zdb_core.storage.wal.RangeDelete.new("k/03", "k/07"),
+        ], true)?
+
+        assert db.get("k/03", .None)? is .None
+        assert db.get("k/05", .None)? is .None
+        assert db.get("k/06", .None)? is .None
+        let k7 = db.get("k/07", .None)?.get()?
+        assert std.bytes.eq(k7.view_of(), "v7")
+
+        let k_end: [u8; 3] = ['k', '/', 0xFFu8]
+        let scanned = db.scan("k/", k_end, .None)?
+        assert scanned.len() == 4u64
+        assert std.bytes.eq(scanned[0].key.view_of(), "k/01")
+        assert std.bytes.eq(scanned[1].key.view_of(), "k/02")
+        assert std.bytes.eq(scanned[2].key.view_of(), "k/07")
+        assert std.bytes.eq(scanned[3].key.view_of(), "k/08")
+
+        // Flush and trigger leveled compaction L0 -> L1
+        db.flush()?
+        assert db.stats().l0_count >= 2u64
+        let cres = db.compact_step()?
+        assert cres.status == .Compacted
+        assert db.stats().l0_count == 0u64
+
+        let post_comp_scan = db.scan("k/", k_end, .None)?
+        assert post_comp_scan.len() == 4u64
+        assert std.bytes.eq(post_comp_scan[0].key.view_of(), "k/01")
+        assert std.bytes.eq(post_comp_scan[1].key.view_of(), "k/02")
+        assert std.bytes.eq(post_comp_scan[2].key.view_of(), "k/07")
+        assert std.bytes.eq(post_comp_scan[3].key.view_of(), "k/08")
+    }
+}
+
+test "storage: MVCC snapshot isolation across overwrites, deletes, flush, and compaction" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(2002u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let db = zdb_core.storage.lsm.LsmEngine.open("lsm_mvcc", zdb_core.storage.lsm.LsmConfig {
+            max_memtable_bytes: 256u64,
+            l0_compaction_trigger: 2u64,
+            auto_compact_on_flush: false,
+        })?
+        defer db.close()
+
+        let _ = db.apply_batch([
+            zdb_core.storage.wal.BatchEntry.put("doc/a", "v1"),
+            zdb_core.storage.wal.BatchEntry.put("doc/b", "v1"),
+        ], [], true)?
+
+        let snap = db.open_snapshot()
+
+        let _ = db.apply_batch([
+            zdb_core.storage.wal.BatchEntry.put("doc/a", "v2"),
+            zdb_core.storage.wal.BatchEntry.delete("doc/b"),
+        ], [], true)?
+        db.flush()?
+
+        let _ = db.apply_batch([
+            zdb_core.storage.wal.BatchEntry.put("doc/a", "v3"),
+            zdb_core.storage.wal.BatchEntry.put("doc/c", "v3"),
+        ], [], true)?
+        db.flush()?
+
+        let cres = db.compact_step()?
+        assert cres.status == .Compacted
+
+        // Pinned snapshot still observes exact v1 state for doc/a and doc/b, and does not see doc/c
+        let old_a = db.get("doc/a", .Some(snap.seq))?.get()?
+        assert std.bytes.eq(old_a.view_of(), "v1")
+        let old_b = db.get("doc/b", .Some(snap.seq))?.get()?
+        assert std.bytes.eq(old_b.view_of(), "v1")
+        assert db.get("doc/c", .Some(snap.seq))? is .None
+
+        let doc_end: [u8; 5] = ['d', 'o', 'c', '/', 0xFFu8]
+        let old_scan = db.scan("doc/", doc_end, .Some(snap.seq))?
+        assert old_scan.len() == 2u64
+
+        // Latest view sees v3 and deleted doc/b
+        let cur_a = db.get("doc/a", .None)?.get()?
+        assert std.bytes.eq(cur_a.view_of(), "v3")
+        assert db.get("doc/b", .None)? is .None
+
+        db.release_snapshot(snap)
+        assert db.stats().active_snapshots == 0u64
+    }
+}
+
+test "storage: WAL torn tail recovery, NoSpaceLeft, and WriteStall backpressure" {
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+
+    // Part A: Crash recovery truncating torn WAL tail
+    {
+        let sim = zdb_core.io.sim_io.SimStorageIo.new(3003u64, zdb_core.io.sim_io.StorageFaultConfig {})
+        defer sim.close()
+        provide {
+            zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+        } {
+            {
+                let db = zdb_core.storage.lsm.LsmEngine.open("lsm_crash", zdb_core.storage.lsm.LsmConfig {})?
+                defer db.close()
+                let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("k1", "durable-val")], [], true)?
+            }
+
+            {
+                let h = zdb_core.io.storage_io.StorageIo.open("lsm_crash/wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags {
+                    read: true,
+                    write: true,
+                })?
+                defer zdb_core.io.storage_io.StorageIo.close(h)
+                let sz = zdb_core.io.storage_io.StorageIo.file_size(h)?
+                let torn_tail: [u8; 11] = [0x40u8, 0x00u8, 0x00u8, 0x00u8, 0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x02u8, 0x00u8, 0x00u8]
+                let _ = zdb_core.io.storage_io.StorageIo.pwrite(h, torn_tail, sz)?
+                zdb_core.io.storage_io.StorageIo.fsync(h)?
+            }
+
+            let db2 = zdb_core.storage.lsm.LsmEngine.open("lsm_crash", zdb_core.storage.lsm.LsmConfig {})?
+            defer db2.close()
+            let v1 = db2.get("k1", .None)?.get()?
+            assert std.bytes.eq(v1.view_of(), "durable-val")
+
+            let seq2 = db2.apply_batch([zdb_core.storage.wal.BatchEntry.put("k2", "post-recovery")], [], true)?
+            assert seq2 == 2u64
+            let v2 = db2.get("k2", .None)?.get()?
+            assert std.bytes.eq(v2.view_of(), "post-recovery")
+        }
+    }
+
+    // Part B: NoSpaceLeft propagates cleanly without partial memtable visibility
+    {
+        let sim = zdb_core.io.sim_io.SimStorageIo.new(3004u64, zdb_core.io.sim_io.StorageFaultConfig {
+            enospc_after_bytes: .Some(256u64),
+        })
+        defer sim.close()
+        provide {
+            zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+        } {
+            let db = zdb_core.storage.lsm.LsmEngine.open("lsm_enospc", zdb_core.storage.lsm.LsmConfig {})?
+            defer db.close()
+            let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("ok", "yes")], [], true)?
+
+            let big_val = Vec.filled(512u64, 'Z')
+            let enospc_res: Result<u64, zdb_core.storage.lsm.LsmError> = try {
+                db.apply_batch([zdb_core.storage.wal.BatchEntry.put("too-big", big_val.view_of())], [], true)?
+            }
+            assert enospc_res is .Err(.Io(.NoSpaceLeft))
+
+            assert db.get("too-big", .None)? is .None
+            let ok_v = db.get("ok", .None)?.get()?
+            assert std.bytes.eq(ok_v.view_of(), "yes")
+        }
+    }
+
+    // Part C: WriteStall backpressure when L0 reaches l0_stall_count, cleared by compact_step
+    {
+        let sim = zdb_core.io.sim_io.SimStorageIo.new(3005u64, zdb_core.io.sim_io.StorageFaultConfig {})
+        defer sim.close()
+        provide {
+            zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+        } {
+            let db = zdb_core.storage.lsm.LsmEngine.open("lsm_stall", zdb_core.storage.lsm.LsmConfig {
+                max_memtable_bytes: 256u64,
+                l0_compaction_trigger: 2u64,
+                l0_stall_count: 4u64,
+                auto_compact_on_flush: false,
+            })?
+            defer db.close()
+
+            let hit_stall = false
+            let i: u64 = 0u64
+            while i < 10u64 {
+                let k = if i < 10u64 { "stall-00${i}" } else { "stall-0${i}" }
+                let w_res: Result<u64, zdb_core.storage.lsm.LsmError> = try {
+                    db.apply_batch([zdb_core.storage.wal.BatchEntry.put(k, "val")], [], true)?
+                }
+                match w_res {
+                    .Ok(_) => {}
+                    .Err(.WriteStall) => {
+                        hit_stall = true
+                        break
+                    }
+                    .Err(e) => fail e,
+                }
+                db.flush()?
+                i = i + 1u64
+            }
+            assert hit_stall
+            assert db.stats().write_stall_active
+
+            let cres = db.compact_step()?
+            assert cres.status == .Compacted
+            assert !db.stats().write_stall_active
+
+            let after_seq = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("resumed", "ok")], [], true)?
+            assert after_seq > 0u64
+        }
+    }
+}
+
+test "storage: LsmEngine persistence and recovery over PosixStorageIO" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_posix_lsm_")?
+        defer { let _ = try { tmp.close()? } }
+
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+        defer posix.close()
+
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            {
+                let db = zdb_core.storage.lsm.LsmEngine.open("db", zdb_core.storage.lsm.LsmConfig {
+                    max_memtable_bytes: 256u64,
+                    l0_compaction_trigger: 2u64,
+                })?
+                defer db.close()
+
+                let _ = db.apply_batch([
+                    zdb_core.storage.wal.BatchEntry.put("p/1", "one"),
+                    zdb_core.storage.wal.BatchEntry.put("p/2", "two"),
+                    zdb_core.storage.wal.BatchEntry.put("p/3", "three"),
+                ], [], true)?
+                db.flush()?
+
+                let _ = db.apply_batch([
+                    zdb_core.storage.wal.BatchEntry.put("p/4", "four"),
+                ], [
+                    zdb_core.storage.wal.RangeDelete.new("p/2", "p/3"),
+                ], true)?
+            }
+
+            {
+                let db2 = zdb_core.storage.lsm.LsmEngine.open("db", zdb_core.storage.lsm.LsmConfig {
+                    max_memtable_bytes: 256u64,
+                })?
+                defer db2.close()
+
+                let p_end: [u8; 3] = ['p', '/', 0xFFu8]
+                let rows = db2.scan("p/", p_end, .None)?
+                assert rows.len() == 3u64
+                assert std.bytes.eq(rows[0].key.view_of(), "p/1")
+                assert std.bytes.eq(rows[0].value.view_of(), "one")
+                assert std.bytes.eq(rows[1].key.view_of(), "p/3")
+                assert std.bytes.eq(rows[1].value.view_of(), "three")
+                assert std.bytes.eq(rows[2].key.view_of(), "p/4")
+                assert std.bytes.eq(rows[2].value.view_of(), "four")
+            }
+        }
+    }
+}
+
+test "storage: mid-WAL synced CRC corruption returns CorruptWal without truncating commits; syncDir and missing MANIFEST fail closed" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(33u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+    } {
+        let frame2_offset: u64 = 0u64
+        {
+            let wal = zdb_core.storage.wal.Wal.open("wal_mid/wal", zdb_core.storage.wal.WalConfig {
+                max_segment_bytes: 64u64 * 1024u64,
+            })?
+            defer wal.close()
+            assert sim.dir_sync_count() >= 1u64
+
+            let p1 = zdb_core.storage.wal.encode_batch_payload([zdb_core.storage.wal.BatchEntry.put("k1", "v1")], [])
+            wal.append_frame(1u64, p1.view_of(), true)?
+            frame2_offset = wal.active_offset()
+
+            let p2 = zdb_core.storage.wal.encode_batch_payload([zdb_core.storage.wal.BatchEntry.put("k2", "v2")], [])
+            wal.append_frame(2u64, p2.view_of(), true)?
+
+            let p3 = zdb_core.storage.wal.encode_batch_payload([zdb_core.storage.wal.BatchEntry.put("k3", "v3")], [])
+            wal.append_frame(3u64, p3.view_of(), true)?
+        }
+
+        // Flip 1 byte in synced frame 2 (mid-segment, before valid frame 3!)
+        {
+            let h = zdb_core.io.storage_io.StorageIo.open("wal_mid/wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+            })?
+            defer zdb_core.io.storage_io.StorageIo.close(h)
+            let b: [u8; 1] = [0u8; 1]
+            let _ = zdb_core.io.storage_io.pread_all(h, mut b, frame2_offset + zdb_core.storage.wal.frame_header_bytes)?
+            b[0] = b[0] ^ 0x55u8
+            let _ = zdb_core.io.storage_io.StorageIo.pwrite(h, b, frame2_offset + zdb_core.storage.wal.frame_header_bytes)?
+            zdb_core.io.storage_io.StorageIo.fsync(h)?
+        }
+
+        let wal2 = zdb_core.storage.wal.Wal.open("wal_mid/wal", zdb_core.storage.wal.WalConfig {
+            max_segment_bytes: 64u64 * 1024u64,
+        })?
+        defer wal2.close()
+        let ah = wal2.active_handle().get()?
+        let orig_size = zdb_core.io.storage_io.StorageIo.file_size(ah)?
+        let replayed: u64 = 0u64
+        let rep_res: Result<u64, zdb_core.storage.wal.WalError> = try {
+            wal2.recover_and_replay(1u64, { _seq, _payload =>
+                replayed = replayed + 1u64
+                .Ok(())
+            })?
+        }
+        assert rep_res is .Err(.CorruptWal)
+        assert zdb_core.io.storage_io.StorageIo.file_size(ah)? == orig_size
+
+        // Missing MANIFEST when sst/*.sst files exist fails closed with CorruptManifest
+        zdb_core.io.storage_io.StorageIo.mkdir_all("orphan_db/sst")?
+        let sh = zdb_core.io.storage_io.StorageIo.open("orphan_db/sst/00000001.sst", zdb_core.io.storage_io.OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+        })?
+        let _ = zdb_core.io.storage_io.StorageIo.pwrite(sh, "dummy", 0u64)?
+        zdb_core.io.storage_io.StorageIo.fsync(sh)?
+        zdb_core.io.storage_io.StorageIo.close(sh)
+        let man_res: Result<zdb_core.storage.manifest.Manifest, zdb_core.storage.manifest.ManifestError> = try {
+            zdb_core.storage.manifest.Manifest.load_or_create("orphan_db")?
+        }
+        assert man_res is .Err(.CorruptManifest)
+    }
+}
+
+@derive(Copy)
+priv struct PoisonMetaState {
+    meta_handle: u64 = 0u64,
+    fail_meta: bool = false,
+}
+
+priv fn close_poison_meta_state(move st: std.sync.Shared<std.sync.Mutex<PoisonMetaState>>) {
+    std.sync.Shared.release_mutex(move st)
+}
+
+priv layer PoisonMetaStorageLayer(
+    move st: std.sync.Shared<std.sync.Mutex<PoisonMetaState>>,
+): zdb_core.io.storage_io.StorageIo needs { zdb_core.io.storage_io.StorageIo } {
+    defer close_poison_meta_state(move st)
+
+    fn open(path: str, flags: zdb_core.io.storage_io.OpenFlags) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        let h = zdb_core.io.storage_io.StorageIo.open(path, flags)?
+        if path.ends_with("wal_durable.meta") {
+            std.sync.Shared.with_mutex(st) { mut s => s.meta_handle = h }
+        }
+        h
+    }
+    fn close(handle: u64) {
+        zdb_core.io.storage_io.StorageIo.close(handle)
+    }
+    fn pread(handle: u64, mut buf: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.pread(handle, mut buf, offset)?
+    }
+    fn pwrite(handle: u64, data: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        let should_fail = std.sync.Shared.with_mutex(st) { mut s => s.fail_meta && handle == s.meta_handle }
+        if should_fail {
+            fail zdb_core.io.storage_io.StorageError.InputOutput
+        }
+        zdb_core.io.storage_io.StorageIo.pwrite(handle, data, offset)?
+    }
+    fn fsync(handle: u64) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.fsync(handle)?
+    }
+    fn truncate(handle: u64, new_len: u64) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.truncate(handle, new_len)?
+    }
+    fn file_size(handle: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.file_size(handle)?
+    }
+    fn rename(old_path: str, new_path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.rename(old_path, new_path)?
+    }
+    fn remove(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.remove(path)?
+    }
+    fn list_dir(path: str) -> Vec<str> fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.list_dir(path)?
+    }
+    fn mkdir_all(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all(path)?
+    }
+    fn sync_dir(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.sync_dir(path)?
+    }
+    fn advise(handle: u64, offset: u64, len: u64, advice: zdb_core.io.storage_io.FileAdvice) {
+        zdb_core.io.storage_io.StorageIo.advise(handle, offset, len, advice)
+    }
+}
+
+test "storage: applyBatch OOM after WAL append poisons engine and never reuses seq" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(77u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    let pm_st = std.sync.Shared.new_mutex(PoisonMetaState {})
+    defer std.sync.Shared.release_mutex(move pm_st)
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        provide {
+            PoisonMetaStorageLayer(pm_st.share()),
+        } {
+            let big_val = Vec.filled(8192u64, 'X')
+            {
+                let lsm = zdb_core.storage.lsm.LsmEngine.open("oom_db", zdb_core.storage.lsm.LsmConfig {
+                    wal_sync_durable_meta_per_commit: true,
+                })?
+                defer lsm.close()
+
+                let seq1 = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k1", "v1")], [], true)?
+                assert seq1 == 1u64
+
+                // Trigger post-WAL-frame-append failure during durable meta update so engine poisons after seq 2 WAL append
+                std.sync.Shared.with_mutex(pm_st) { mut s => s.fail_meta = true }
+                let r_fail: Result<u64, zdb_core.storage.lsm.LsmError> = try {
+                    lsm.apply_batch([
+                        zdb_core.storage.wal.BatchEntry.put("oom_key_a", big_val.view_of()),
+                        zdb_core.storage.wal.BatchEntry.put("oom_key_b", big_val.view_of()),
+                    ], [], true)?
+                }
+                assert r_fail is .Err(.Wal(.DurableMetaFailed))
+                assert lsm.is_poisoned()
+                assert lsm.latest_applied_seq() == 2u64
+
+                // Subsequent writes, reads, scans, flushes, and checkpoints ALL fail-stop with EnginePoisoned
+                let r_w: Result<u64, zdb_core.storage.lsm.LsmError> = try {
+                    lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k_after", "v")], [], true)?
+                }
+                assert r_w is .Err(.EnginePoisoned)
+
+                let r_g: Result<Option<Vec<u8>>, zdb_core.storage.lsm.LsmError> = try {
+                    lsm.get("k1", .None)?
+                }
+                assert r_g is .Err(.EnginePoisoned)
+
+                let r_s: Result<Vec<zdb_core.storage.mvcc.KvEntry>, zdb_core.storage.lsm.LsmError> = try {
+                    lsm.scan("", "", .None)?
+                }
+                assert r_s is .Err(.EnginePoisoned)
+
+                let r_f: Result<(), zdb_core.storage.lsm.LsmError> = try {
+                    lsm.flush()?
+                }
+                assert r_f is .Err(.EnginePoisoned)
+
+                let r_c: Result<u64, zdb_core.storage.lsm.LsmError> = try {
+                    let cp = lsm.create_checkpoint()?
+                    cp.close()
+                    1u64
+                }
+                assert r_c is .Err(.EnginePoisoned)
+            }
+
+            // Clear fault and clean reopen from WAL replays the full atomic batch cleanly without data loss
+            std.sync.Shared.with_mutex(pm_st) { mut s => s.fail_meta = false }
+            let reopened = zdb_core.storage.lsm.LsmEngine.open("oom_db", zdb_core.storage.lsm.LsmConfig {
+                wal_sync_durable_meta_per_commit: true,
+            })?
+            defer reopened.close()
+            let got_a = reopened.get("oom_key_a", .None)?.get()?
+            let got_b = reopened.get("oom_key_b", .None)?.get()?
+            assert std.bytes.eq(big_val.view_of(), got_a.view_of())
+            assert std.bytes.eq(big_val.view_of(), got_b.view_of())
+        }
+    }
+}
+
+test "storage: WAL corruption on unsynced frame before later synced commit fails closed with CorruptWal" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(99u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+    } {
+        {
+            let wal = zdb_core.storage.wal.Wal.open("wal_multi", zdb_core.storage.wal.WalConfig {})?
+            defer wal.close()
+            wal.append_frame(1u64, "unsynced-frame-one", false)?
+            wal.append_frame(2u64, "unsynced-frame-two", false)?
+            wal.append_frame(3u64, "synced-frame-three", true)?
+        }
+
+        {
+            let seg_path = "wal_multi/wal_00000001.log"
+            let h = zdb_core.io.storage_io.StorageIo.open(seg_path, zdb_core.io.storage_io.OpenFlags {
+                read: true,
+                write: true,
+            })?
+            defer zdb_core.io.storage_io.StorageIo.close(h)
+            let off = zdb_core.storage.wal.wal_header_bytes + zdb_core.storage.wal.frame_header_bytes + 2u64
+            let b: [u8; 1] = [0u8; 1]
+            let _ = zdb_core.io.storage_io.pread_all(h, mut b, off)?
+            b[0] = b[0] ^ 0xFFu8
+            let _ = zdb_core.io.storage_io.StorageIo.pwrite(h, b, off)?
+            zdb_core.io.storage_io.StorageIo.fsync(h)?
+        }
+
+        let wal2 = zdb_core.storage.wal.Wal.open("wal_multi", zdb_core.storage.wal.WalConfig {})?
+        defer wal2.close()
+        let rep_res: Result<u64, zdb_core.storage.wal.WalError> = try {
+            wal2.recover_and_replay(1u64, { _seq, _payload => .Ok(()) })?
+        }
+        assert rep_res is .Err(.CorruptWal)
+    }
+}
+
+test "storage: group commit writes durable-flagged WAL frames that fail closed on corruption and exposes archive_errors_total" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("zdb_c6_wal_gc_")?
+        defer { let _ = try { tmp.close()? } }
+        let data_path = tmp.path()
+
+        // 1. Write via binary wire mutate_req (uses execute_mutate_single_node with defer_wal_sync + sync_wal)
+        {
+            let cfg = zdb_server.config.ServerConfig.parse_slice([
+                "--mode=single-node",
+                "--listen=127.0.0.1:0",
+                "--data-dir",
+                data_path.clone(),
+                "--dev",
+            ], .None)?
+            let posix = zdb_core_posix.posix_io.PosixStorageIo.new(data_path)
+            defer posix.close()
+
+            provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+                zdb_core_posix.real_clock.RealClock,
+            } {
+                let logger = zdb_server.logger.Logger.default()
+                let metrics = zdb_server.metrics.MetricsRegistry.new()
+                let rt = zdb_server.http_ws.ServerRuntime.init(cfg, move logger, move metrics, .None, zdb_server.http_ws.RuntimeOptions {})?
+                defer rt.close()
+
+                let payload_obj = zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "msg", value: .String("durable-group-commit") },
+                ])?
+
+                let muts: [(str, str); 2] = [
+                    ("mut-c6-1", "/orgs/acme/posts/p1"),
+                    ("mut-c6-2", "/orgs/acme/posts/p2"),
+                ]
+                let idx: u64 = 0u64
+                while idx < 2u64 {
+                    let frame = zdb_tests.support.http_helpers.encode_mutate_set_frame(
+                        (idx + 1u64).to_u32(),
+                        "cli-c6",
+                        muts[idx].0,
+                        muts[idx].1,
+                        payload_obj,
+                    )
+                    let res = zdb_server.wire_handlers.handle_wire_frame(rt, .None, .None, .None, false, frame.view_of())
+                    let rhdr = zdb_core.codec.wire_codec.FrameHeader.decode(res.response_frame.view_of())?
+                    assert rhdr.msg_type == .MutateResp
+                    idx = idx + 1u64
+                }
+
+                let ls = rt.lsm.stats()
+                assert ls.group_commit_fsyncs >= 2u64
+                assert rt.lsm.durable_seq() >= ls.current_seq
+
+                let json_m = rt.metrics.render_json()
+                assert json_m.contains("\"archive_errors_total\":0")
+
+                let prom_m = rt.metrics.render_prometheus()
+                assert prom_m.contains("archive_errors_total 0")
+            }
+        }
+
+        // 2. Verify WAL frame 1 on disk carries frame_flag_synced and corrupting its payload forces LsmEngine.open to fail closed with CorruptWal
+        {
+            let posix = zdb_core_posix.posix_io.PosixStorageIo.new(data_path)
+            defer posix.close()
+            provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+                zdb_core_posix.real_clock.RealClock,
+            } {
+                let h = zdb_core.io.storage_io.StorageIo.open("wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags {
+                    read: true,
+                    write: true,
+                })?
+                let sz = zdb_core.io.storage_io.StorageIo.file_size(h)?
+                assert sz > zdb_core.storage.wal.wal_header_bytes + zdb_core.storage.wal.frame_header_bytes + 4u64
+
+                let hdr_bytes: [u8; 4] = [0u8; 4]
+                let _ = zdb_core.io.storage_io.pread_all(h, mut hdr_bytes, zdb_core.storage.wal.wal_header_bytes)?
+                let len_and_flags = hdr_bytes[0].to_u32() |
+                    (hdr_bytes[1].to_u32() << 8) |
+                    (hdr_bytes[2].to_u32() << 16) |
+                    (hdr_bytes[3].to_u32() << 24)
+                assert (len_and_flags & zdb_core.storage.wal.frame_flag_synced) != 0u32
+
+                let corrupt_off = zdb_core.storage.wal.wal_header_bytes + zdb_core.storage.wal.frame_header_bytes
+                let b: [u8; 1] = [0u8; 1]
+                let _ = zdb_core.io.storage_io.pread_all(h, mut b, corrupt_off)?
+                b[0] = b[0] ^ 0xFFu8
+                let _ = zdb_core.io.storage_io.StorageIo.pwrite(h, b, corrupt_off)?
+                zdb_core.io.storage_io.StorageIo.fsync(h)?
+                zdb_core.io.storage_io.StorageIo.close(h)
+
+                let open_res: Result<u64, zdb_core.storage.lsm.LsmError> = try {
+                    let db_bad = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {})?
+                    db_bad.close()
+                    1u64
+                }
+                assert open_res is .Err(.Wal(.CorruptWal))
+            }
+        }
+    }
+}

@@ -1,0 +1,4004 @@
+/// JSON REST (`/v1/query`, `/v1/mutate`, `/v1/schema`) and Admin HTTP (`/admin/*`) handlers.
+///
+/// Mirrors `server/admin_http.zig` 1:1.
+namespace zdb_server.admin_http
+
+pub struct HttpResponseData {
+    pub status: u16,
+    pub content_type: str,
+    pub body: Vec<u8>,
+}
+
+pub fn HttpResponseData.json(status: u16, body_str: str) -> HttpResponseData {
+    HttpResponseData {
+        status: status,
+        content_type: "application/json; charset=utf-8",
+        body: std.bytes.of_str(body_str),
+    }
+}
+
+pub fn HttpResponseData.bytes(status: u16, content_type: str, body: Vec<u8>) -> HttpResponseData {
+    HttpResponseData {
+        status: status,
+        content_type: content_type.clone(),
+        body: body.clone(),
+    }
+}
+
+pub fn HttpResponseData.error_json(status: u16, code: str, msg: str) -> HttpResponseData {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":")
+    zdb_server.json_codec.write_json_string(mut b, code)
+    b.push_str(",\"message\":")
+    zdb_server.json_codec.write_json_string(mut b, msg)
+    b.push_str("}")
+    HttpResponseData {
+        status: status,
+        content_type: "application/json; charset=utf-8",
+        body: b.into_vec(),
+    }
+}
+
+priv fn parse_json_body(body: [u8]) -> Option<std.json.Value> {
+    if body.len == 0u64 { return .None }
+    try {
+        .Some(std.json.Value.parse_bytes(body)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn j_str(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn j_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn j_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn is_loopback_dev_guard_active(rt: zdb_server.http_ws.ServerRuntime) -> bool {
+    zdb_server.config.is_loopback_listen_addr(rt.config.listen) &&
+        (rt.config.allow_anonymous_dev || rt.config.dev_mode)
+}
+
+priv fn ascii_eq_icase(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len { return false }
+    let i: u64 = 0u64
+    while i < ab.len {
+        let ca = if ab[i] >= 65u8 && ab[i] <= 90u8 { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 65u8 && bb[i] <= 90u8 { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn trim_ws_str(s: str) -> str {
+    let b: [u8] = s
+    let start: u64 = 0u64
+    while start < b.len && (b[start] == 32u8 || b[start] == 9u8) { start = start + 1u64 }
+    let end: u64 = b.len
+    while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8) { end = end - 1u64 }
+    s[start..end]
+}
+
+priv fn is_json_content_type(ct: str) -> bool {
+    let semi_opt: Option<u64> = try { .Some(ct.find(";")?) } catch { std.NotFound { .. } => .None }
+    let media = match semi_opt {
+        .Some(semi) => trim_ws_str(ct[0u64..semi]),
+        .None => trim_ws_str(ct),
+    }
+    ascii_eq_icase(media, "application/json")
+}
+
+priv fn check_admin_csrf_and_auth(
+    rt: zdb_server.http_ws.ServerRuntime,
+    head: zdb_server.http_codec.ParsedHttpHead,
+    body: [u8],
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    has_valid_admin_token: bool,
+    require_admin: bool,
+) -> Option<HttpResponseData> {
+    if is_loopback_dev_guard_active(rt) && !zdb_server.http_codec.is_allowed_loopback_host(head.host) {
+        return .Some(HttpResponseData.error_json(403u16, "forbidden", "non-loopback Host header rejected"))
+    }
+    let port = std.sync.Shared.with(rt.bound_port) { a => a.load(.Acquire) }.to_u16()
+    if head.origin is .Some(orig) {
+        if !zdb_server.http_codec.is_origin_allowed(orig, head.host, rt.config.listen, port, rt.config.allowed_origins) {
+            return .Some(HttpResponseData.error_json(403u16, "csrf_rejected", "cross-origin admin request rejected"))
+        }
+    }
+    if head.method == "POST" || head.method == "PUT" || head.method == "DELETE" {
+        match head.content_type {
+            .Some(ct) => {
+                if !is_json_content_type(ct) {
+                    return .Some(HttpResponseData.error_json(403u16, "csrf_rejected", "mutating /admin/* requests require Content-Type: application/json"))
+                }
+            }
+            .None => {
+                let has_non_simple = (head.x_zdb_studio is .Some(_)) || (head.bearer_token is .Some(_))
+                if body.len > 0u64 || !has_non_simple {
+                    return .Some(HttpResponseData.error_json(403u16, "csrf_rejected", "mutating /admin/* requests require Content-Type: application/json"))
+                }
+            }
+        }
+    }
+    if require_admin {
+        if !zdb_server.http_ws.is_admin_auth(auth_opt, has_valid_admin_token, rt.config, rt.opts) {
+            if auth_opt is .None && !has_valid_admin_token && (!rt.config.allow_anonymous_dev || rt.opts.admin_token.len() > 0u64) {
+                return .Some(HttpResponseData.error_json(401u16, "unauthorized", "authentication required"))
+            }
+            return .Some(HttpResponseData.error_json(403u16, "forbidden", "admin privileges required"))
+        }
+    } else {
+        if auth_opt is .None && !has_valid_admin_token && (!rt.config.allow_anonymous_dev || rt.opts.admin_token.len() > 0u64) {
+            return .Some(HttpResponseData.error_json(401u16, "unauthorized", "authentication required"))
+        }
+    }
+    .None
+}
+
+priv fn upsert_claim_field(
+    mut entries: Vec<zdb_core.model.value.Field>,
+    key: str,
+    move val: zdb_core.model.value.Value,
+) {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].key == key {
+            entries[i] = zdb_core.model.value.Field { key: key.clone(), value: move val }
+            return
+        }
+        i = i + 1u64
+    }
+    entries.push(zdb_core.model.value.Field { key: key.clone(), value: move val })
+}
+
+priv fn parse_auth_claims_from_json(
+    av: view std.json.Value,
+    err_prefix: str,
+) -> zdb_core.model.value.Value fails { JsonParseErr } {
+    let entries: Vec<zdb_core.model.value.Field> = Vec.new()
+    if av.get_view("claims") is .Some(cv) {
+        if !(cv.is_null()) {
+            let cmv = try {
+                zdb_server.json_codec.json_value_to_model_value(cv)?
+            } catch {
+                _ => fail JsonParseErr.Invalid("${err_prefix} claims")
+            }
+            match move cmv {
+                .Object(fs) => {
+                    for f in move fs { entries.push(move f) }
+                }
+                _ => fail JsonParseErr.Invalid("${err_prefix} claims"),
+            }
+        }
+    }
+    if av.get_view("role") is .Some(rv) {
+        if !(rv.is_null()) {
+            let rmv = try {
+                zdb_server.json_codec.json_value_to_model_value(rv)?
+            } catch {
+                _ => fail JsonParseErr.Invalid("${err_prefix} role")
+            }
+            upsert_claim_field(mut entries, "role", move rmv)
+        }
+    }
+    if av.get_view("roles") is .Some(rsv) {
+        if !(rsv.is_null()) {
+            let rsmv = try {
+                zdb_server.json_codec.json_value_to_model_value(rsv)?
+            } catch {
+                _ => fail JsonParseErr.Invalid("${err_prefix} roles")
+            }
+            upsert_claim_field(mut entries, "roles", move rsmv)
+        }
+    }
+    if av.get_view("claims") is .None && av.get_view("role") is .None && av.get_view("roles") is .None {
+        let mv = try {
+            zdb_server.json_codec.json_value_to_model_value(av)?
+        } catch {
+            _ => fail JsonParseErr.Invalid("${err_prefix} claims")
+        }
+        return move mv
+    }
+    .Object(move entries)
+}
+
+priv enum JsonParseErr {
+    Invalid(str),
+}
+
+// ============================================================================
+// POST /admin/rls/simulate
+// ============================================================================
+
+priv fn extract_path_vars_sim(
+    pattern: str,
+    target_path: zdb_core.model.path.Path,
+) -> Vec<zdb_core.security.rls_compiler.PathVar> {
+    zdb_core.security.rls_compiler.extract_path_vars(pattern, target_path)
+}
+
+priv fn handle_rls_simulate(
+    rt: zdb_server.http_ws.ServerRuntime,
+    body: [u8],
+) -> HttpResponseData {
+    let root = match parse_json_body(body) {
+        .Some(v) => v,
+        .None => return HttpResponseData.error_json(400u16, "invalid_json", "expected JSON object"),
+    }
+    if !root.is_object() {
+        return HttpResponseData.error_json(400u16, "invalid_json", "expected JSON object")
+    }
+
+    let op_str = j_str(root, "operation") ?? "get"
+    let op = try {
+        zdb_server.json_codec.parse_rls_operation_str(op_str)?
+    } catch {
+        _ => return HttpResponseData.json(400u16, zdb_server.json_codec.format_rls_simulate_resp(false, .None, .None, .Some("invalid operation")))
+    }
+    let path_str = j_str(root, "path") ?? {
+        return HttpResponseData.json(400u16, zdb_server.json_codec.format_rls_simulate_resp(false, .None, .None, .Some("missing path")))
+    }
+    let target_path = try {
+        zdb_core.model.path.Path.parse(path_str)?
+    } catch {
+        _ => return HttpResponseData.json(400u16, zdb_server.json_codec.format_rls_simulate_resp(false, .None, .None, .Some("invalid ZDB path")))
+    }
+
+    // Build AuthContext from `auth` object or default anonymous.
+    let auth_ctx = match root.get_view("auth") {
+        .Some(av) => {
+            if av.is_null() {
+                zdb_core.security.jwt.AuthContext {
+                    uid: "",
+                    claims: .Object(Vec.new()),
+                    security_version: rt.partition_engine.current_security_version(),
+                    authenticated: false,
+                }
+            } else {
+                if !av.is_object() {
+                    return HttpResponseData.error_json(400u16, "invalid_auth", "auth must be an object")
+                }
+                let uid = j_str(av, "uid") ?? ""
+                let is_authed = j_bool(av, "authenticated") ?? (uid.len() > 0u64)
+                let claims_mv: zdb_core.model.value.Value = try {
+                    parse_auth_claims_from_json(av, "invalid auth")?
+                } catch {
+                    JsonParseErr.Invalid(m) => return HttpResponseData.error_json(400u16, "invalid_auth", m),
+                }
+                zdb_core.security.jwt.AuthContext {
+                    uid: uid,
+                    claims: move claims_mv,
+                    security_version: rt.partition_engine.current_security_version(),
+                    authenticated: is_authed,
+                }
+            }
+        }
+        .None => zdb_core.security.jwt.AuthContext {
+            uid: "",
+            claims: .Object(Vec.new()),
+            security_version: rt.partition_engine.current_security_version(),
+            authenticated: false,
+        },
+    }
+
+    let raw_rec_fallback: Option<zdb_core.model.value.Value> = match root.get_view("record") {
+        .Some(rv) => if rv.is_null() { .None } else {
+            .Some(try { zdb_server.json_codec.json_value_to_model_value(rv)? } catch { _ => return HttpResponseData.error_json(400u16, "invalid_record", "invalid record") })
+        },
+        .None => .None,
+    }
+    let raw_old_rec: Option<zdb_core.model.value.Value> = match root.get_view("old_record") {
+        .Some(rv) => if rv.is_null() { .None } else {
+            .Some(try { zdb_server.json_codec.json_value_to_model_value(rv)? } catch { _ => return HttpResponseData.error_json(400u16, "invalid_record", "invalid old_record") })
+        },
+        .None => match raw_rec_fallback {
+            .Some(ref_v) => .Some(ref_v.clone()),
+            .None => .None,
+        },
+    }
+    let raw_new_rec: Option<zdb_core.model.value.Value> = match root.get_view("new_record") {
+        .Some(rv) => if rv.is_null() { .None } else {
+            .Some(try { zdb_server.json_codec.json_value_to_model_value(rv)? } catch { _ => return HttpResponseData.error_json(400u16, "invalid_record", "invalid new_record") })
+        },
+        .None => match raw_rec_fallback {
+            .Some(ref_v) => .Some(ref_v.clone()),
+            .None => .None,
+        },
+    }
+    let old_rec: Option<zdb_core.model.value.Value> = match op {
+        .Create => .None,
+        _ => move raw_old_rec,
+    }
+    let new_rec: Option<zdb_core.model.value.Value> = match op {
+        .Create | .Update => move raw_new_rec,
+        .Get | .List | .Delete => .None,
+    }
+
+    // Optional ephemeral `memberships` override (never mutates live store)
+    let tmp_tracker = zdb_core.security.revocation.SecurityVersionTracker.init(1u64)
+    let tmp_members = zdb_core.security.revocation.MembershipStore.new(tmp_tracker)
+    defer {
+        tmp_members.close()
+        tmp_tracker.close()
+    }
+    let use_override_mem = false
+    if root.get_view("memberships") is .Some(mv) {
+        if !(mv.is_null()) {
+            if !mv.is_array() {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "memberships must be an array")
+            }
+            use_override_mem = true
+            let mi: u64 = 0u64
+            while mi < mv.len() {
+                if mv.at_view(mi) is .Some(item) {
+                    if !item.is_object() {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "memberships entries must be objects")
+                    }
+                    let m_org = j_str(item, "org_id") ?? {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "membership entry missing org_id")
+                    }
+                    let m_uid = j_str(item, "uid") ?? {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "membership entry missing uid")
+                    }
+                    let m_role = j_str(item, "role") ?? "member"
+                    let _ = tmp_members.grant_membership(m_org, m_uid, m_role)
+                }
+                mi = mi + 1u64
+            }
+        }
+    }
+
+    let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = if use_override_mem {
+        .Some(tmp_members.lookup())
+    } else {
+        match rt.partition_engine.membership {
+            .Some(ms) => .Some(ms.lookup()),
+            .None => .None,
+        }
+    }
+
+    let inline_expr_opt: Option<str> = match j_str(root, "expression") {
+        .Some(s) => if s.len() > 0u64 { .Some(s) } else { .None },
+        .None => match j_str(root, "rule") {
+            .Some(s) => if s.len() > 0u64 { .Some(s) } else { .None },
+            .None => .None,
+        },
+    }
+    let explicit_pattern_opt: Option<str> = match j_str(root, "pattern") {
+        .Some(ep) => if ep.len() > 0u64 { .Some(ep) } else { .None },
+        .None => .None,
+    }
+
+    rt.engine_lock.lock_shared()
+    if inline_expr_opt is .Some(expr_src) {
+        let matched_pat: Option<str> = match explicit_pattern_opt {
+            .Some(ep) => .Some(ep),
+            .None => {
+                let pol_pat: Option<str> = std.sync.Shared.with_mutex(rt.partition_engine.rls_shared) { rls =>
+                    let pol_opt = if op == .List { rls.find_policy_for_list(target_path) } else { rls.find_policy_for_path(target_path) }
+                    match pol_opt {
+                        .Some(p) => .Some(p.pattern.clone()),
+                        .None => .None,
+                    }
+                }
+                match pol_pat {
+                    .Some(pp) => .Some(pp),
+                    .None => {
+                        let breg = rt.partition_engine.boundaries_snapshot()
+                        try { .Some(breg.resolve(target_path)?.rule_pattern) } catch { _ => .None }
+                    }
+                }
+            }
+        }
+        rt.engine_lock.unlock_shared()
+
+        let compiled_res: Result<zdb_core.security.rls_compiler.CompiledRule, zdb_core.security.rls_parser.ParseError> = try {
+            .Ok(zdb_core.security.rls_compiler.CompiledRule.compile(expr_src)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move compiled_res {
+            .Err(_) => {
+                let out_err = zdb_server.json_codec.format_rls_simulate_resp(false, matched_pat, .Some(expr_src), .Some("InvalidExpression"))
+                return HttpResponseData.json(200u16, out_err)
+            }
+            .Ok(compiled) => {
+                let pvars = match matched_pat {
+                    .Some(pat) => extract_path_vars_sim(pat, target_path),
+                    .None => Vec.new(),
+                }
+                let ok = compiled.evaluate(auth_ctx, pvars.view_of(), old_rec, new_rec, mem)
+                let out_json = zdb_server.json_codec.format_rls_simulate_resp(ok, matched_pat, .Some(expr_src), .None)
+                return HttpResponseData.json(200u16, out_json)
+            }
+        }
+    }
+
+    // Mode B: Evaluate against active compiled policies in RlsEngine
+    let (allowed, matched_pattern, rendered_expr_opt): (bool, Option<str>, Option<str>) =
+        std.sync.Shared.with_mutex(rt.partition_engine.rls_shared) { rls =>
+            let pol_opt = if op == .List { rls.find_policy_for_list(target_path) } else { rls.find_policy_for_path(target_path) }
+            match pol_opt {
+                .None => (false, .None, .None),
+                .Some(pol) => {
+                    let pat_cp = pol.pattern.clone()
+                    match pol.rule_for(op) {
+                        .None => (false, .Some(pat_cp), .None),
+                        .Some(rule) => {
+                            let fmt_expr = zdb_server.json_codec.format_rls_expr(rule.parsed)
+                            let ok = rls.evaluate(op, target_path, auth_ctx, old_rec, new_rec, mem)
+                            (ok, .Some(pat_cp), .Some(fmt_expr))
+                        }
+                    }
+                }
+            }
+        }
+    rt.engine_lock.unlock_shared()
+
+    let out_json = zdb_server.json_codec.format_rls_simulate_resp(allowed, matched_pattern, rendered_expr_opt, .None)
+    HttpResponseData.json(200u16, out_json)
+}
+
+// ============================================================================
+// POST /admin/security
+// ============================================================================
+
+priv fn handle_admin_security(
+    rt: zdb_server.http_ws.ServerRuntime,
+    body: [u8],
+    default_action: str = "",
+) -> HttpResponseData needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    let root = match parse_json_body(body) {
+        .Some(v) => v,
+        .None => return HttpResponseData.error_json(400u16, "invalid_json", "expected JSON object"),
+    }
+    let action = j_str(root, "action") ?? j_str(root, "op") ?? default_action
+
+    if action == "grant_membership" || action == "grant" {
+        let org_id = j_str(root, "org_id") ?? j_str(root, "org") ?? {
+            return HttpResponseData.error_json(400u16, "missing_org_id", "missing org_id")
+        }
+        let uid = j_str(root, "uid") ?? {
+            return HttpResponseData.error_json(400u16, "missing_uid", "missing uid")
+        }
+        let role = j_str(root, "role") ?? "member"
+        let pid = j_str(root, "partition_id") ?? "org:${org_id}"
+
+        if rt.raft is .Some(ref_r) {
+            let cmd = zdb_core.consensus.raft.RaftCommand.GrantMembership(zdb_core.consensus.raft.GrantMembershipCmd {
+                partition_id: zdb_core.partition.security_catalog.catalog_partition_id,
+                org_id: org_id,
+                uid: uid,
+                role: role,
+            })
+            let _ = try { ref_r.propose_command(0u32, move cmd, 5000u64)? } catch {
+                zdb_server.raft_net.RaftNetError.NotLeader(_) => return HttpResponseData.error_json(503u16, "not_leader", "not leader"),
+                _ => return HttpResponseData.error_json(500u16, "raft_failed", "grant failed"),
+            }
+        } else if rt.partition_engine.membership is .Some(ms) {
+            rt.engine_lock.lock_exclusive_drained(rt.lsm)
+            let new_sv = try {
+                zdb_core.partition.security_catalog.SecurityCatalog.persist_grant_membership(
+                    rt.lsm,
+                    ms,
+                    org_id.clone(),
+                    uid.clone(),
+                    role,
+                )?
+            } catch {
+                _ => {
+                    rt.engine_lock.unlock_exclusive()
+                    return HttpResponseData.error_json(500u16, "storage_error", "failed to persist membership grant")
+                }
+            }
+            let prh = std.sync.Shared.share(rt.prh_state)
+            provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
+                std.sync.Shared.with_mutex(rt.realtime) { mut r =>
+                    let _ = try {
+                        r.on_revocation(.Some(zdb_core.realtime.types.RealtimeRevocationEvent {
+                            org_id: org_id,
+                            uid: uid,
+                            new_security_version: new_sv,
+                        }))?
+                    }
+                }
+            }
+            rt.engine_lock.unlock_exclusive()
+            zdb_server.http_ws.broadcast_pending_deltas(rt)
+        }
+        let sv = rt.partition_engine.current_security_version()
+        return HttpResponseData.json(200u16, "{\"status\":\"ok\",\"security_version\":${sv}}")
+    }
+
+    if action == "revoke_membership" || action == "revoke" {
+        let org_id = j_str(root, "org_id") ?? j_str(root, "org") ?? {
+            return HttpResponseData.error_json(400u16, "missing_org_id", "missing org_id")
+        }
+        let uid = j_str(root, "uid") ?? {
+            return HttpResponseData.error_json(400u16, "missing_uid", "missing uid")
+        }
+        let _pid = j_str(root, "partition_id") ?? zdb_core.partition.security_catalog.catalog_partition_id
+
+        if rt.raft is .Some(ref_r) {
+            let cmd = zdb_core.consensus.raft.RaftCommand.RevokeMembership(zdb_core.consensus.raft.RevokeMembershipCmd {
+                partition_id: zdb_core.partition.security_catalog.catalog_partition_id,
+                org_id: org_id,
+                uid: uid,
+            })
+            let _ = try { ref_r.propose_command(0u32, move cmd, 5000u64)? } catch {
+                zdb_server.raft_net.RaftNetError.NotLeader(_) => return HttpResponseData.error_json(503u16, "not_leader", "not leader"),
+                _ => return HttpResponseData.error_json(500u16, "raft_failed", "revoke failed"),
+            }
+        } else if rt.partition_engine.membership is .Some(ms) {
+            rt.engine_lock.lock_exclusive_drained(rt.lsm)
+            let new_sv = try {
+                zdb_core.partition.security_catalog.SecurityCatalog.persist_revoke_membership(
+                    rt.lsm,
+                    ms,
+                    org_id.clone(),
+                    uid.clone(),
+                )?
+            } catch {
+                _ => {
+                    rt.engine_lock.unlock_exclusive()
+                    return HttpResponseData.error_json(500u16, "storage_error", "failed to persist membership revoke")
+                }
+            }
+            let prh = std.sync.Shared.share(rt.prh_state)
+            provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
+                std.sync.Shared.with_mutex(rt.realtime) { mut r =>
+                    let _ = try {
+                        r.on_revocation(.Some(zdb_core.realtime.types.RealtimeRevocationEvent {
+                            org_id: org_id,
+                            uid: uid,
+                            new_security_version: new_sv,
+                        }))?
+                    }
+                }
+            }
+            rt.engine_lock.unlock_exclusive()
+        }
+        zdb_server.http_ws.broadcast_pending_deltas(rt)
+        let sv = rt.partition_engine.current_security_version()
+        return HttpResponseData.json(200u16, "{\"status\":\"ok\",\"security_version\":${sv}}")
+    }
+
+    if action == "register_policy" {
+        let pattern = j_str(root, "pattern") ?? {
+            return HttpResponseData.error_json(400u16, "missing_pattern", "missing pattern")
+        }
+        let rules_opt = root.get_view("rules")
+        let can_get: Option<str> = match j_str(root, "can_get") {
+            .Some(s) => .Some(s),
+            .None => if rules_opt is .Some(rv) { j_str(rv, "get") } else { .None },
+        }
+        let can_list: Option<str> = match j_str(root, "can_list") {
+            .Some(s) => .Some(s),
+            .None => if rules_opt is .Some(rv) { j_str(rv, "list") } else { .None },
+        }
+        let can_create: Option<str> = match j_str(root, "can_create") {
+            .Some(s) => .Some(s),
+            .None => if rules_opt is .Some(rv) { j_str(rv, "create") } else { .None },
+        }
+        let can_update: Option<str> = match j_str(root, "can_update") {
+            .Some(s) => .Some(s),
+            .None => if rules_opt is .Some(rv) { j_str(rv, "update") } else { .None },
+        }
+        let can_delete: Option<str> = match j_str(root, "can_delete") {
+            .Some(s) => .Some(s),
+            .None => if rules_opt is .Some(rv) { j_str(rv, "delete") } else { .None },
+        }
+        let raw_pol = zdb_core.security.rls_parser.RawPolicy {
+            pattern: pattern,
+            can_get: can_get,
+            can_list: can_list,
+            can_create: can_create,
+            can_update: can_update,
+            can_delete: can_delete,
+        }
+        let compiled_ok = try {
+            let _ = zdb_core.security.rls_compiler.CompiledPolicy.compile(raw_pol)?
+            true
+        } catch {
+            _ => false
+        }
+        if !compiled_ok {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "invalid RLS policy expression")
+        }
+
+        if rt.raft is .Some(ref_r) {
+            let cmd = zdb_core.consensus.raft.RaftCommand.RegisterPolicy(zdb_core.consensus.raft.RegisterPolicyCmd {
+                partition_id: "__catalog__",
+                policy: move raw_pol,
+            })
+            let _ = try { ref_r.propose_command(0u32, move cmd, 5000u64)? } catch {
+                zdb_server.raft_net.RaftNetError.NotLeader(_) => return HttpResponseData.error_json(503u16, "not_leader", "not leader"),
+                _ => return HttpResponseData.error_json(400u16, "policy_error", "failed to register policy"),
+            }
+            let sv = rt.partition_engine.current_security_version()
+            return HttpResponseData.json(200u16, "{\"ok\":true,\"status\":\"ok\",\"security_version\":${sv}}")
+        }
+
+        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        let reg_ok = try {
+            rt.partition_engine.register_policy(raw_pol)?
+            true
+        } catch {
+            _ => false
+        }
+        if !reg_ok {
+            rt.engine_lock.unlock_exclusive()
+            return HttpResponseData.error_json(400u16, "invalid_argument", "failed to register policy")
+        }
+
+        let new_sv: u64 = rt.partition_engine.current_security_version()
+        if rt.partition_engine.membership is .Some(ms) {
+            let ev = ms.record_rule_update(raw_pol.pattern)
+            new_sv = ev.new_security_version
+            let prh = std.sync.Shared.share(rt.prh_state)
+            provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
+                std.sync.Shared.with_mutex(rt.realtime) { mut r =>
+                    let _ = try {
+                        r.on_revocation(.Some(zdb_core.realtime.types.RealtimeRevocationEvent {
+                            org_id: ev.org_id,
+                            uid: ev.uid,
+                            new_security_version: ev.new_security_version,
+                        }))?
+                    }
+                }
+            }
+        } else if rt.partition_engine.security_tracker is .Some(st) {
+            new_sv = st.bump()
+        }
+
+        let encoded = zdb_core.partition.security_catalog.SecurityCatalog.encode_raw_policy(raw_pol)
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        let mk = "${zdb_core.partition.security_catalog.policy_prefix}${raw_pol.pattern}"
+        let key = zdb_core.codec.storage_codec.encode_meta_key(
+            zdb_core.partition.security_catalog.catalog_partition_id,
+            mk,
+        )
+        batch.put(key.view_of(), encoded.view_of())
+        zdb_core.partition.security_catalog.SecurityCatalog.stage_security_version(mut batch, new_sv)
+        let persist_ok = try {
+            let _ = rt.lsm.apply_write_batch(batch, true)?
+            true
+        } catch {
+            _ => false
+        }
+        rt.engine_lock.unlock_exclusive()
+        if !persist_ok {
+            return HttpResponseData.error_json(500u16, "storage_error", "failed to persist policy")
+        }
+        zdb_server.http_ws.broadcast_pending_deltas(rt)
+        return HttpResponseData.json(200u16, "{\"ok\":true,\"status\":\"ok\",\"security_version\":${new_sv}}")
+    }
+
+    if action == "bump_security_version" {
+        if rt.partition_engine.security_tracker is .Some(st) {
+            let sv = st.bump()
+            return HttpResponseData.json(200u16, "{\"status\":\"ok\",\"security_version\":${sv}}")
+        }
+        return HttpResponseData.json(200u16, "{\"status\":\"ok\",\"security_version\":0}")
+    }
+
+    HttpResponseData.error_json(400u16, "unknown_action", "unsupported security action")
+}
+
+// ============================================================================
+// GET /v1/schema
+// ============================================================================
+
+priv fn index_kind_tag(k: zdb_core.model.schema.IndexKind) -> str {
+    match k {
+        .Scalar => "scalar",
+        .Composite => "composite",
+        .ArrayContains => "array_contains",
+        .Fulltext => "fulltext",
+        .Vector => "vector",
+        .Geo => "geo",
+    }
+}
+
+priv fn index_state_tag(s: zdb_core.model.schema.IndexState) -> str {
+    match s {
+        .Building => "building",
+        .Ready => "ready",
+        .Dropping => "dropping",
+    }
+}
+
+priv fn vector_metric_tag(m: zdb_core.model.schema.VectorMetric) -> str {
+    match m {
+        .Cosine => "cosine",
+        .L2 => "l2",
+        .Dot => "dot",
+    }
+}
+
+priv fn build_phase_tag(p: zdb_core.partition.online_index_builder.BuildPhase) -> str {
+    match p {
+        .Backfilling => "backfilling",
+        .CatchingUp => "catching_up",
+        .Validating => "validating",
+        .Ready => "ready",
+        .Failed => "failed",
+    }
+}
+
+priv fn plan_kind_tag(k: zdb_core.query.explain.PlanKind) -> str {
+    match k {
+        .PrimaryScan => "primary_scan",
+        .IndexEq | .IndexRange | .CompositeScan => "index_scan",
+        .OrUnion => "multi_range_index_scan",
+        .IndexGeo => "geo_index_scan",
+        .IndexFulltext => "fulltext_index_scan",
+        .IndexVector => "vector_index_scan",
+        .CollectionGroupScan => "collection_group_scan",
+        .ShortCircuitDenied => "short_circuit_denied",
+        .FallbackScan => "fallback_scan",
+    }
+}
+
+priv fn schema_mode_tag(m: zdb_core.model.schema.SchemaMode) -> str {
+    match m {
+        .Off => "off",
+        .Warn => "warn",
+        .Strict => "strict",
+    }
+}
+
+priv fn field_type_tag(t: zdb_core.model.schema.FieldType) -> str {
+    match t {
+        .Any => "any",
+        .Null => "null",
+        .Boolean => "boolean",
+        .Int64 => "int64",
+        .Float64 => "float64",
+        .Number => "number",
+        .Timestamp => "timestamp",
+        .String => "string",
+        .Bytes => "bytes",
+        .Reference => "reference",
+        .Array => "array",
+        .Object => "object",
+        .Geo => "geo",
+    }
+}
+
+priv fn append_schema_rules_json(mut b: std.bytes.Bytes, rules: [zdb_core.model.schema.SchemaRule]) {
+    b.push_str("[")
+    let si: u64 = 0u64
+    for rule in rules {
+        if si > 0u64 { b.push_str(",") }
+        b.push_str("{\"collection_pattern\":")
+        zdb_server.json_codec.write_json_string(mut b, rule.collection_pattern)
+        b.push_str(",\"mode\":")
+        zdb_server.json_codec.write_json_string(mut b, schema_mode_tag(rule.mode))
+        b.push_str(",\"strict_fields\":")
+        b.push_str(if rule.strict_fields { "true" } else { "false" })
+        b.push_str(",\"fields\":[")
+        let fi: u64 = 0u64
+        for f in rule.fields.view_of() {
+            if fi > 0u64 { b.push_str(",") }
+            b.push_str("{\"name\":")
+            zdb_server.json_codec.write_json_string(mut b, f.name)
+            b.push_str(",\"type\":")
+            zdb_server.json_codec.write_json_string(mut b, field_type_tag(f.field_type))
+            b.push_str(",\"required\":")
+            b.push_str(if f.required { "true" } else { "false" })
+            b.push_str(",\"nullable\":")
+            b.push_str(if f.nullable { "true" } else { "false" })
+            b.push_str("}")
+            fi = fi + 1u64
+        }
+        b.push_str("]}")
+        si = si + 1u64
+    }
+    b.push_str("]")
+}
+
+priv fn append_indexes_json(mut b: std.bytes.Bytes, indexes: [zdb_core.model.schema.IndexDef]) {
+    b.push_str("[")
+    let i: u64 = 0u64
+    for idx in indexes {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("{\"id\":")
+        b.push_u64(idx.id.to_u64())
+        b.push_str(",\"name\":")
+        zdb_server.json_codec.write_json_string(mut b, idx.name)
+        b.push_str(",\"collection_pattern\":")
+        zdb_server.json_codec.write_json_string(mut b, idx.collection_pattern)
+        b.push_str(",\"kind\":")
+        zdb_server.json_codec.write_json_string(mut b, index_kind_tag(idx.kind))
+        b.push_str(",\"state\":")
+        zdb_server.json_codec.write_json_string(mut b, index_state_tag(idx.state))
+        b.push_str(",\"fields\":[")
+        let fi: u64 = 0u64
+        for f in idx.fields.view_of() {
+            if fi > 0u64 { b.push_str(",") }
+            b.push_str("{\"name\":")
+            zdb_server.json_codec.write_json_string(mut b, f.name)
+            b.push_str(",\"direction\":")
+            zdb_server.json_codec.write_json_string(mut b, if f.direction == .Desc { "desc" } else { "asc" })
+            b.push_str("}")
+            fi = fi + 1u64
+        }
+        b.push_str("]")
+        if idx.kind == .Vector {
+            b.push_str(",\"dimensions\":")
+            b.push_u64(idx.vector_dims.to_u64())
+            b.push_str(",\"metric\":")
+            zdb_server.json_codec.write_json_string(mut b, vector_metric_tag(idx.vector_metric))
+            b.push_str(",\"m\":")
+            b.push_u64(idx.vector_m.to_u64())
+            b.push_str(",\"ef_construction\":")
+            b.push_u64(idx.vector_ef_construction.to_u64())
+        } else if idx.kind == .Geo {
+            b.push_str(",\"geo_curve\":\"hilbert64\",\"geo_min_level\":")
+            b.push_u64(idx.geo_min_level.to_u64())
+            b.push_str(",\"geo_max_level\":")
+            b.push_u64(idx.geo_max_level.to_u64())
+        }
+        if idx.collection_group {
+            b.push_str(",\"collection_group\":true")
+        }
+        b.push_str("}")
+        i = i + 1u64
+    }
+    b.push_str("]")
+}
+
+priv fn discover_collection_counts_locked(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+) -> Vec<(str, u64)> needs { zdb_core.io.storage_io.StorageIo } {
+    let counts: Map<str, u64> = Map.new()
+    let rec_start: [u8; 1] = [zdb_core.codec.storage_codec.KeyFamily.Record.to_u8()]
+    let rec_end: [u8; 1] = [zdb_core.codec.storage_codec.KeyFamily.Record.to_u8() + 1u8]
+    let it_res: Result<zdb_core.storage.mvcc.SnapshotIterator, zdb_core.storage.lsm.LsmError> = try {
+        .Ok(lsm.iterator(rec_start, rec_end, .None)?)
+    } catch {
+        e => .Err(e)
+    }
+    if move it_res is .Ok(it) {
+        defer it.close()
+        let scanned: u64 = 0u64
+        while scanned < 5000u64 {
+            let nxt = try { it.next()? } catch { _ => break }
+            let kv = match move nxt { .Some(k) => move k, .None => break }
+            scanned = scanned + 1u64
+            let kpos: u64 = 1u64
+            let pid_res: Result<str, zdb_core.codec.storage_codec.StorageCodecError> = try {
+                let pb = zdb_core.codec.storage_codec.decode_bytes(kv.key.view_of(), mut kpos)?
+                try { std.bytes.to_str(pb)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 }
+            }
+            let pid = match pid_res { .Ok(s) => s, .Err(_) => continue }
+            let path_res: Result<zdb_core.model.path.Path, zdb_core.codec.storage_codec.StorageCodecError> = try {
+                let rp = zdb_core.codec.storage_codec.decode_bytes(kv.key.view_of(), mut kpos)?
+                let ps = try { std.bytes.to_str(rp)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 }
+                try { zdb_core.model.path.Path.parse(ps)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding }
+            }
+            let p = match path_res { .Ok(pv) => pv, .Err(_) => continue }
+            let env_res: Result<zdb_core.model.record.RecordEnvelope, zdb_core.codec.storage_codec.StorageCodecError> = try {
+                .Ok(zdb_core.codec.storage_codec.decode_record_value_trusted(pid, p.clone(), kv.value.view_of())?)
+            } catch {
+                e => .Err(e)
+            }
+            if move env_res is .Ok(env) {
+                if env.deleted { continue }
+                if p.parent() is .Some(par) {
+                    if !par.is_root() {
+                        let cur_opt: Option<u64> = try { .Some(counts.get(par.bytes)?) } catch { std.NotFound { .. } => .None }
+                        match cur_opt {
+                            .Some(c) => { counts.insert(par.bytes.clone(), c + 1u64) }
+                            .None => {
+                                if counts.len() < 200u64 {
+                                    counts.insert(par.bytes.clone(), 1u64)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<(str, u64)> = Vec.new()
+    counts.for_each { k, v =>
+        out.push((k.clone(), v))
+    }
+    // Simple insertion sort by path ascending
+    let i: u64 = 1u64
+    while i < out.len() {
+        let j = i
+        while j > 0u64 && out[j - 1u64].0 > out[j].0 {
+            let tmp_p = out[j - 1u64].0.clone()
+            let tmp_c = out[j - 1u64].1
+            out[j - 1u64] = (out[j].0.clone(), out[j].1)
+            out[j] = (tmp_p, tmp_c)
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn handle_get_schema_json(rt: zdb_server.http_ws.ServerRuntime) -> HttpResponseData needs { zdb_core.io.storage_io.StorageIo } {
+    rt.engine_lock.lock_shared()
+    let indexes = rt.partition_engine.index_mgr.list_indexes()
+    let breg = rt.partition_engine.boundaries_snapshot()
+    let jobs = rt.online_index_builder.all_job_progress()
+    let schema_ver = rt.partition_engine.active_schema_version()
+    let db_epoch = rt.partition_engine.database_epoch()
+    let sec_ver = rt.partition_engine.current_security_version()
+    let rules = zdb_server.http_ws.load_persisted_schema_rules(rt.lsm)
+    let cols = discover_collection_counts_locked(rt.lsm)
+    rt.engine_lock.unlock_shared()
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"schema_version\":")
+    b.push_u64(schema_ver)
+    b.push_str(",\"database_epoch\":")
+    b.push_u64(db_epoch)
+    b.push_str(",\"security_version\":")
+    b.push_u64(sec_ver)
+    b.push_str(",\"dev_mode\":")
+    b.push_str(if rt.config.dev_mode { "true" } else { "false" })
+    b.push_str(",\"unindexed_scan_threshold\":")
+    b.push_u64(rt.config.unindexed_scan_threshold.to_u64())
+    b.push_str(",\"boundaries\":[")
+    let bi: u64 = 0u64
+    for r in breg.rules.view_of() {
+        if bi > 0u64 { b.push_str(",") }
+        b.push_str("{\"pattern\":")
+        zdb_server.json_codec.write_json_string(mut b, r.pattern)
+        b.push_str(",\"partition_source\":")
+        zdb_server.json_codec.write_json_string(mut b, r.partition_source)
+        b.push_str(",\"partition_is_literal\":")
+        b.push_str(if r.partition_is_literal { "true" } else { "false" })
+        b.push_str(",\"bucket_count\":")
+        b.push_u64(r.bucket_count.to_u64())
+        b.push_str("}")
+        bi = bi + 1u64
+    }
+    b.push_str("],\"collections\":[")
+    let ci: u64 = 0u64
+    for ce in cols.view_of() {
+        if ci > 0u64 { b.push_str(",") }
+        b.push_str("{\"path\":")
+        zdb_server.json_codec.write_json_string(mut b, ce.0)
+        b.push_str(",\"count\":")
+        b.push_u64(ce.1)
+        b.push_str("}")
+        ci = ci + 1u64
+    }
+    b.push_str("],\"schemas\":")
+    append_schema_rules_json(mut b, rules.view_of())
+    b.push_str(",\"indexes\":")
+    append_indexes_json(mut b, indexes.view_of())
+    b.push_str(",\"index_jobs\":[")
+    let ji: u64 = 0u64
+    for job in jobs.view_of() {
+        if ji > 0u64 { b.push_str(",") }
+        b.push_str("{\"partition_id\":")
+        zdb_server.json_codec.write_json_string(mut b, job.partition_id)
+        b.push_str(",\"index_id\":")
+        b.push_u64(job.index_id.to_u64())
+        b.push_str(",\"state\":")
+        zdb_server.json_codec.write_json_string(mut b, build_phase_tag(job.phase))
+        b.push_str(",\"scanned_records\":")
+        b.push_u64(job.scanned_records)
+        b.push_str(",\"indexed_entries\":")
+        b.push_u64(job.indexed_keys)
+        b.push_str(",\"replayed_events\":")
+        b.push_u64(job.catchup_events)
+        b.push_str(",\"snapshot_revision\":")
+        b.push_u64(job.snapshot_revision)
+        b.push_str(",\"error_name\":")
+        match job.last_error {
+            .Some(en) => zdb_server.json_codec.write_json_string(mut b, en),
+            .None => b.push_str("null"),
+        }
+        b.push_str("}")
+        ji = ji + 1u64
+    }
+    b.push_str("]}")
+    HttpResponseData {
+        status: 200u16,
+        content_type: "application/json; charset=utf-8",
+        body: b.into_vec(),
+    }
+}
+
+// ============================================================================
+// POST /v1/query
+// ============================================================================
+
+priv fn handle_json_query(
+    rt: zdb_server.http_ws.ServerRuntime,
+    body: [u8],
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    is_admin: bool,
+) -> HttpResponseData
+    needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+{
+    if !rt.config.allow_anonymous_dev && auth_opt is .None {
+        return HttpResponseData.error_json(401u16, "unauthorized", "authentication required")
+    }
+    let root = match parse_json_body(body) {
+        .Some(v) => v,
+        .None => return HttpResponseData.error_json(400u16, "invalid_json", "expected JSON object"),
+    }
+    if !root.is_object() {
+        return HttpResponseData.error_json(400u16, "invalid_json", "expected JSON object")
+    }
+
+    // Optional admin impersonation
+    let impersonated_uid: Option<str> = .None
+    let eff_auth = if root.get_view("impersonate") is .Some(imp) {
+        if !(imp.is_null()) {
+            if !is_admin {
+                return HttpResponseData.error_json(403u16, "forbidden", "impersonation requires admin")
+            }
+            if !imp.is_object() {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "impersonate must be an object")
+            }
+            let imp_uid = j_str(imp, "uid") ?? ""
+            let imp_authed = imp_uid.len() > 0u64
+            let imp_claims = try {
+                parse_auth_claims_from_json(imp, "invalid impersonate")?
+            } catch {
+                JsonParseErr.Invalid(m) => return HttpResponseData.error_json(400u16, "invalid_argument", m),
+            }
+            impersonated_uid = .Some(imp_uid.clone())
+            Option.Some(zdb_core.security.jwt.AuthContext {
+                uid: move imp_uid,
+                claims: move imp_claims,
+                security_version: rt.partition_engine.current_security_version(),
+                authenticated: imp_authed,
+            })
+        } else {
+            auth_opt
+        }
+    } else {
+        auth_opt
+    }
+
+    let pc_str_opt: Option<str> = match root.get_view("page_cursor") {
+        .Some(v) => {
+            if v.is_null() { .None }
+            else if v.as_str_view() is .Some(sv) { .Some(sv.to_owned()) }
+            else { return HttpResponseData.error_json(400u16, "invalid_argument", "page_cursor must be a base64 string") }
+        }
+        .None => match root.get_view("cursor") {
+            .Some(v) => {
+                if v.is_null() { .None }
+                else if v.as_str_view() is .Some(sv) { .Some(sv.to_owned()) }
+                else { return HttpResponseData.error_json(400u16, "invalid_argument", "page_cursor must be a base64 string") }
+            }
+            .None => .None,
+        }
+    }
+    let page_cursor_opt: Option<zdb_core.codec.wire_codec.PageCursor> = match pc_str_opt {
+        .None => .None,
+        .Some(pcs) => if pcs.len() == 0u64 { .None } else {
+            let raw_pc = try { std.enc.base64_decode_vec(pcs, .Standard)? } catch {
+                _ => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid page_cursor base64")
+            }
+            let pc_pos: u64 = 0u64
+            let pc = try { zdb_core.codec.wire_codec.decode_page_cursor(raw_pc.view_of(), mut pc_pos)? } catch {
+                _ => return HttpResponseData.error_json(400u16, "invalid_argument", "malformed page_cursor")
+            }
+            if pc_pos != raw_pc.len() {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "malformed page_cursor")
+            }
+            .Some(move pc)
+        }
+    }
+
+    let col_str = j_str(root, "collection") ?? j_str(root, "path") ?? "/"
+    let col_path = try {
+        zdb_core.model.path.Path.parse(col_str)?
+    } catch {
+        _ => return HttpResponseData.error_json(400u16, "invalid_path", "invalid collection path")
+    }
+
+    let filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new()
+    if root.get_view("filters") is .Some(fv) {
+        if !(fv.is_null()) {
+            if !fv.is_array() {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "filters must be an array")
+            }
+            if fv.len() > 64u64 {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "too many filters (max 64)")
+            }
+            try {
+                zdb_server.json_codec.parse_json_filter_list(fv, mut filters)?
+            } catch {
+                _ => return HttpResponseData.error_json(400u16, "invalid_filters", "invalid filters")
+            }
+        }
+    }
+
+    let or_groups: Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>> = Vec.new()
+    if root.get_view("or_groups") is .Some(ogv) {
+        if !(ogv.is_null()) {
+            if !ogv.is_array() {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "or_groups must be an array")
+            }
+            if ogv.len() > zdb_core.codec.wire_payloads.max_query_or_groups {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "too many or_groups (max 16)")
+            }
+            let gi: u64 = 0u64
+            while gi < ogv.len() {
+                if ogv.at_view(gi) is .Some(grp_jv) {
+                    if !grp_jv.is_array() {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "or_groups entries must be filter arrays")
+                    }
+                    if grp_jv.len() > 64u64 {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "too many filters in or_group (max 64)")
+                    }
+                    let g_list: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new()
+                    try {
+                        zdb_server.json_codec.parse_json_filter_list(grp_jv, mut g_list)?
+                    } catch {
+                        _ => return HttpResponseData.error_json(400u16, "invalid_argument", "malformed or_groups filter")
+                    }
+                    or_groups.push(move g_list)
+                }
+                gi = gi + 1u64
+            }
+        }
+    }
+
+    let order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new()
+    if root.get_view("order_by") is .Some(obv) {
+        if !(obv.is_null()) {
+            if !obv.is_array() || obv.len() > zdb_core.codec.wire_payloads.max_query_order_by {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "invalid order_by")
+            }
+            parse_json_order_by_list(obv, mut order_by)
+        }
+    } else if root.get_view("orderBy") is .Some(obv) {
+        if !(obv.is_null()) {
+            if !obv.is_array() || obv.len() > zdb_core.codec.wire_payloads.max_query_order_by {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "invalid orderBy")
+            }
+            parse_json_order_by_list(obv, mut order_by)
+        }
+    }
+
+    let include_refs: Vec<str> = Vec.new()
+    let inc_arr_opt: Option<view std.json.Value> = match root.get_view("includes") {
+        .Some(v) => .Some(v),
+        .None => root.get_view("include_refs"),
+    }
+    if inc_arr_opt is .Some(iv) {
+        if !(iv.is_null()) {
+            if !iv.is_array() || iv.len() > zdb_core.codec.wire_payloads.max_query_includes {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "too many includes (max 16)")
+            }
+            let ii: u64 = 0u64
+            while ii < iv.len() {
+                if iv.at_view(ii) is .Some(ie) {
+                    match ie.as_str_view() {
+                        .Some(is) => {
+                            if is.len() == 0u64 || is.len() > 256u64 {
+                                return HttpResponseData.error_json(400u16, "invalid_argument", "invalid include field name")
+                            }
+                            include_refs.push(is.to_owned())
+                        }
+                        .None => return HttpResponseData.error_json(400u16, "invalid_argument", "includes must contain strings"),
+                    }
+                }
+                ii = ii + 1u64
+            }
+        }
+    }
+
+    let limit_opt: Option<u32> = match j_u64(root, "limit") {
+        .Some(l) => .Some(std.num.min(l, 10000u64).to_u32()),
+        .None => .None,
+    }
+    let count_only = j_bool(root, "countOnly") ?? j_bool(root, "count_only") ?? false
+    let shallow = j_bool(root, "shallow") ?? false
+    let depth_opt: Option<u16> = match j_u64(root, "depth") {
+        .Some(d) => .Some(std.num.min(d, 32u64).to_u16()),
+        .None => .None,
+    }
+
+    let projection: Vec<str> = Vec.new()
+    let proj_opt: Option<view std.json.Value> = match root.get_view("projection") {
+        .Some(v) => .Some(v),
+        .None => match root.get_view("projections") {
+            .Some(v) => .Some(v),
+            .None => root.get_view("select"),
+        },
+    }
+    if proj_opt is .Some(pv) {
+        if !(pv.is_null()) {
+            if !pv.is_array() || pv.len() > zdb_core.query.ast.max_projection_fields.to_u64() {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "invalid projection")
+            }
+            let pi: u64 = 0u64
+            while pi < pv.len() {
+                if pv.at_view(pi) is .Some(pelem) {
+                    match pelem.as_str_view() {
+                        .Some(ps) => projection.push(ps.to_owned()),
+                        .None => return HttpResponseData.error_json(400u16, "invalid_argument", "projection entries must be strings"),
+                    }
+                }
+                pi = pi + 1u64
+            }
+        }
+    }
+
+    let cg_spec: Option<zdb_core.codec.wire_payloads.CollectionGroupSpec> = {
+        let cg_v_opt: Option<view std.json.Value> = match root.get_view("collectionGroup") {
+            .Some(v) => .Some(v),
+            .None => root.get_view("collection_group"),
+        }
+        match cg_v_opt {
+            .None => .None,
+            .Some(cgv) => {
+                if cgv.is_null() {
+                    .None
+                } else if cgv.as_str_view() is .Some(cg_id) {
+                    if cg_id.len() == 0u64 {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "collection_group cannot be empty")
+                    }
+                    .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec {
+                        collection_id: cg_id.to_owned(),
+                        scope_prefix: if col_str != "/" { .Some(col_path.clone()) } else { .None },
+                    })
+                } else if cgv.is_object() {
+                    let cid = j_str(cgv, "collection_id") ?? j_str(cgv, "collectionId") ?? j_str(cgv, "id") ?? {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "collection_group requires collection_id")
+                    }
+                    let sp_jv_opt: Option<view std.json.Value> = match cgv.get_view("scope_prefix") {
+                        .Some(v) => .Some(v),
+                        .None => cgv.get_view("scopePrefix"),
+                    }
+                    let scope_opt: Option<zdb_core.model.path.Path> = match sp_jv_opt {
+                        .Some(spv) => {
+                            if spv.is_null() {
+                                if col_str != "/" { .Some(col_path.clone()) } else { .None }
+                            } else {
+                                match spv.as_str_view() {
+                                    .Some(sp_s) => {
+                                        if sp_s.len() == 0u64 {
+                                            if col_str != "/" { .Some(col_path.clone()) } else { .None }
+                                        } else {
+                                            let sp_parsed = try {
+                                                zdb_core.model.path.Path.parse(sp_s.to_owned())?
+                                            } catch {
+                                                _ => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid collection_group scope_prefix")
+                                            }
+                                            if sp_parsed.bytes != "/" { .Some(move sp_parsed) } else { .None }
+                                        }
+                                    }
+                                    .None => return HttpResponseData.error_json(400u16, "invalid_argument", "collection_group.scope_prefix must be a string"),
+                                }
+                            }
+                        }
+                        .None => if col_str != "/" { .Some(col_path.clone()) } else { .None },
+                    }
+                    let min_d_u64: Option<u64> = match j_u64(cgv, "min_depth") {
+                        .Some(v) => .Some(v),
+                        .None => j_u64(cgv, "minDepth"),
+                    }
+                    let min_d: Option<u16> = match min_d_u64 {
+                        .Some(d) => .Some(std.num.min(d, std.u16.MAX.to_u64()).to_u16()),
+                        .None => .None,
+                    }
+                    let max_d_u64: Option<u64> = match j_u64(cgv, "max_depth") {
+                        .Some(v) => .Some(v),
+                        .None => j_u64(cgv, "maxDepth"),
+                    }
+                    let max_d: Option<u16> = match max_d_u64 {
+                        .Some(d) => .Some(std.num.min(d, std.u16.MAX.to_u64()).to_u16()),
+                        .None => .None,
+                    }
+                    .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec {
+                        collection_id: cid,
+                        scope_prefix: move scope_opt,
+                        min_depth: min_d,
+                        max_depth: max_d,
+                    })
+                } else {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "invalid collection_group")
+                }
+            }
+        }
+    }
+
+    let ft_spec: Option<zdb_core.codec.wire_payloads.FulltextQuery> =
+        if root.get_view("fulltext") is .Some(ftv) {
+            if ftv.is_null() {
+                .None
+            } else {
+                if !ftv.is_object() {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "fulltext must be an object")
+                }
+                let qtxt_opt: Option<str> = match j_str(ftv, "text") {
+                    .Some(t) => .Some(t),
+                    .None => j_str(ftv, "query"),
+                }
+                if qtxt_opt is .Some(qstr) {
+                    if qstr.len() == 0u64 || qstr.len() > zdb_core.codec.wire_payloads.max_fulltext_query_bytes {
+                        return HttpResponseData.error_json(400u16, "query_too_expensive", "fulltext text length out of range")
+                    }
+                    let ft_fld = j_str(ftv, "field")
+                    if ft_fld is .Some(ff) {
+                        if ff.len() > zdb_core.codec.wire_payloads.max_fulltext_field_bytes {
+                            return HttpResponseData.error_json(400u16, "query_too_expensive", "fulltext field length out of range")
+                        }
+                    }
+                    let mm_str_opt: Option<str> = match j_str(ftv, "match_mode") {
+                        .Some(ms) => .Some(ms),
+                        .None => j_str(ftv, "matchMode"),
+                    }
+                    let mm: zdb_core.codec.wire_payloads.FulltextMatchMode = match mm_str_opt {
+                        .Some(ms) => if ms == "any_term" || ms == "any" { .AnyTerm } else if ms == "all_terms" || ms == "all" { .AllTerms } else {
+                            return HttpResponseData.error_json(400u16, "invalid_argument", "invalid fulltext.match_mode")
+                        },
+                        .None => .AllTerms,
+                    }
+                    .Some(zdb_core.codec.wire_payloads.FulltextQuery {
+                        field: ft_fld,
+                        text: qstr,
+                        match_mode: mm,
+                    })
+                } else {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "fulltext requires non-empty text")
+                }
+            }
+        } else { .None }
+
+    let vec_spec: Option<zdb_core.codec.wire_payloads.VectorQuery> =
+        if root.get_view("vector") is .Some(vv) {
+            if vv.is_null() {
+                .None
+            } else {
+                if !vv.is_object() {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "vector must be an object")
+                }
+                let fld = j_str(vv, "field") ?? {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "vector requires field")
+                }
+                if fld.len() == 0u64 || fld.len() > 256u64 {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "invalid vector.field")
+                }
+                let arr_opt: Option<view std.json.Value> = match vv.get_view("values") {
+                    .Some(a) => .Some(a),
+                    .None => vv.get_view("vec"),
+                }
+                let arr = match arr_opt {
+                    .Some(a) => a,
+                    .None => return HttpResponseData.error_json(400u16, "invalid_argument", "vector requires values array"),
+                }
+                if !arr.is_array() || arr.len() == 0u64 || arr.len() > zdb_core.query.ast.max_vector_dims.to_u64() {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "invalid vector.values")
+                }
+                let vvec: Vec<f32> = Vec.with_capacity(arr.len())
+                let vi: u64 = 0u64
+                while vi < arr.len() {
+                    if arr.at_view(vi) is .Some(el) {
+                        match el.as_f64() {
+                            .Some(fv) => {
+                                let f32v = fv.to_f32()
+                                if !std.f32.is_finite(f32v) {
+                                    return HttpResponseData.error_json(400u16, "invalid_argument", "vector values must be finite numbers")
+                                }
+                                vvec.push(f32v)
+                            }
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "vector values must be numbers"),
+                        }
+                    }
+                    vi = vi + 1u64
+                }
+                let metric: zdb_core.model.schema.VectorMetric = match j_str(vv, "metric") {
+                    .Some(ms) => if ms == "l2" || ms == "euclidean" { .L2 }
+                        else if ms == "dot" || ms == "ip" || ms == "dot_product" { .Dot }
+                        else if ms == "cosine" { .Cosine }
+                        else { return HttpResponseData.error_json(400u16, "invalid_argument", "invalid vector metric") },
+                    .None => .Cosine,
+                }
+                let ef_u64_opt: Option<u64> = try {
+                    zdb_server.json_codec.parse_json_opt_u64(vv, "ef_search")?
+                } catch {
+                    _ => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid vector.ef_search")
+                }
+                let ef_search: u16 = match ef_u64_opt {
+                    .Some(e) => std.num.min(e, std.u16.MAX.to_u64()).to_u16(),
+                    .None => 0u16,
+                }
+                let max_dist_opt: Option<f32> = match vv.get_view("max_distance") {
+                    .Some(mdv) => if mdv.is_null() { .None } else {
+                        match mdv.as_f64() {
+                            .Some(d) => {
+                                let df = d.to_f32()
+                                if !std.f32.is_finite(df) || df < 0.0f32 {
+                                    return HttpResponseData.error_json(400u16, "invalid_argument", "vector.max_distance must be finite >= 0")
+                                }
+                                .Some(df)
+                            }
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "vector.max_distance must be a number"),
+                        }
+                    },
+                    .None => .None,
+                }
+                .Some(zdb_core.codec.wire_payloads.VectorQuery {
+                    field: fld,
+                    values: move vvec,
+                    metric: metric,
+                    ef_search: ef_search,
+                    max_distance: max_dist_opt,
+                })
+            }
+        } else { .None }
+
+    let ft_score_flag = j_bool(root, "fulltext_score") ?? j_bool(root, "fulltextScore") ?? false
+
+    let hyb_spec: Option<zdb_core.codec.wire_payloads.HybridRrfSpec> =
+        if root.get_view("hybrid") is .Some(hv) {
+            if hv.is_null() {
+                .None
+            } else {
+                if !hv.is_object() {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid must be an object")
+                }
+                let spec = zdb_core.codec.wire_payloads.HybridRrfSpec {}
+                if j_bool(hv, "bm25_only") is .Some(bo) {
+                    spec.bm25_only = bo
+                    if bo { spec.vector_weight = 0.0f32 }
+                }
+                if hv.get_view("rrf_k") is .Some(rv) {
+                    if !(rv.is_null()) {
+                        match rv.as_u64() {
+                            .Some(rk) => {
+                                if rk == 0u64 || rk > 10_000u64 {
+                                    return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.rrf_k must be 1..10000")
+                                }
+                                spec.rrf_k = rk.to_u32()
+                            }
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.rrf_k must be 1..10000"),
+                        }
+                    }
+                }
+                if hv.get_view("bm25_weight") is .Some(wv) {
+                    if !(wv.is_null()) {
+                        match wv.as_f64() {
+                            .Some(fv) => {
+                                let f = fv.to_f32()
+                                if !std.f32.is_finite(f) || f < 0.0f32 {
+                                    return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.bm25_weight must be finite >= 0")
+                                }
+                                spec.bm25_weight = f
+                            }
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.bm25_weight must be a finite number"),
+                        }
+                    }
+                }
+                if hv.get_view("vector_weight") is .Some(wv) {
+                    if !(wv.is_null()) {
+                        match wv.as_f64() {
+                            .Some(fv) => {
+                                let f = fv.to_f32()
+                                if !std.f32.is_finite(f) || f < 0.0f32 {
+                                    return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.vector_weight must be finite >= 0")
+                                }
+                                spec.vector_weight = f
+                            }
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.vector_weight must be a finite number"),
+                        }
+                    }
+                }
+                if hv.get_view("bm25_k1") is .Some(kv) {
+                    if !(kv.is_null()) {
+                        match kv.as_f64() {
+                            .Some(fv) => {
+                                let f = fv.to_f32()
+                                if !std.f32.is_finite(f) {
+                                    return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.bm25_k1 must be finite")
+                                }
+                                spec.bm25_k1 = f
+                            }
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.bm25_k1 must be a finite number"),
+                        }
+                    }
+                }
+                if hv.get_view("bm25_b") is .Some(bv) {
+                    if !(bv.is_null()) {
+                        match bv.as_f64() {
+                            .Some(fv) => {
+                                let f = fv.to_f32()
+                                if !std.f32.is_finite(f) {
+                                    return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.bm25_b must be finite")
+                                }
+                                spec.bm25_b = f
+                            }
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.bm25_b must be a finite number"),
+                        }
+                    }
+                }
+                if hv.get_view("bm25_k") is .Some(kv) {
+                    if !(kv.is_null()) {
+                        match kv.as_u64() {
+                            .Some(k) => {
+                                if k > 1000u64 { return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.bm25_k must be 0..1000") }
+                                spec.bm25_k = k.to_u32()
+                            }
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.bm25_k must be 0..1000"),
+                        }
+                    }
+                }
+                if hv.get_view("vector_k") is .Some(kv) {
+                    if !(kv.is_null()) {
+                        match kv.as_u64() {
+                            .Some(k) => {
+                                if k > 1000u64 { return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.vector_k must be 0..1000") }
+                                spec.vector_k = k.to_u32()
+                            }
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.vector_k must be 0..1000"),
+                        }
+                    }
+                }
+                if hv.get_view("candidate_multiplier") is .Some(mv) {
+                    if !(mv.is_null()) {
+                        match mv.as_u64() {
+                            .Some(cm) => {
+                                if cm == 0u64 || cm > 16u64 { return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.candidate_multiplier must be 1..16") }
+                                spec.candidate_multiplier = cm.to_u16()
+                            }
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "hybrid.candidate_multiplier must be 1..16"),
+                        }
+                    }
+                }
+                .Some(spec)
+            }
+        } else { .None }
+
+    let agg_spec_opt: Option<zdb_core.codec.wire_payloads.AggregateSpec> = {
+        let aggv_opt: Option<view std.json.Value> = match root.get_view("aggregations") {
+            .Some(v) => .Some(v),
+            .None => root.get_view("aggregate"),
+        }
+        match aggv_opt {
+            .None => .None,
+            .Some(aggv) => if aggv.is_null() { .None } else {
+                let aggs_arr: view std.json.Value = if aggv.is_array() {
+                    aggv
+                } else if aggv.is_object() {
+                    match aggv.get_view("aggregations") {
+                        .Some(inner) => inner,
+                        .None => match aggv.get_view("aggs") {
+                            .Some(inner) => inner,
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "aggregate object requires aggregations array"),
+                        },
+                    }
+                } else {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "aggregations must be an array or object")
+                }
+                if !aggs_arr.is_array() || aggs_arr.len() == 0u64 || aggs_arr.len() > zdb_core.query.ast.max_agg_exprs.to_u64() {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "aggregations requires 1..8 expressions")
+                }
+                let agg_exprs: Vec<zdb_core.codec.wire_payloads.AggExpr> = Vec.with_capacity(aggs_arr.len())
+                let ai: u64 = 0u64
+                while ai < aggs_arr.len() {
+                    if aggs_arr.at_view(ai) is .Some(it) {
+                        if !it.is_object() {
+                            return HttpResponseData.error_json(400u16, "invalid_argument", "aggregation entry must be an object")
+                        }
+                        let alias = j_str(it, "alias") ?? {
+                            return HttpResponseData.error_json(400u16, "invalid_argument", "aggregation requires alias")
+                        }
+                        let ops = j_str(it, "op") ?? {
+                            return HttpResponseData.error_json(400u16, "invalid_argument", "aggregation requires op")
+                        }
+                        let op: zdb_core.codec.wire_payloads.AggOp = if ascii_eq_icase(ops, "count") { .Count }
+                            else if ascii_eq_icase(ops, "sum") { .Sum }
+                            else if ascii_eq_icase(ops, "avg") { .Avg }
+                            else if ascii_eq_icase(ops, "min") { .Min }
+                            else if ascii_eq_icase(ops, "max") { .Max }
+                            else { return HttpResponseData.error_json(400u16, "invalid_argument", "unknown aggregation op") }
+                        agg_exprs.push(zdb_core.codec.wire_payloads.AggExpr {
+                            alias: alias,
+                            op: op,
+                            field: j_str(it, "field"),
+                        })
+                    }
+                    ai = ai + 1u64
+                }
+                let gb_fields: Vec<str> = Vec.new()
+                let gbv_opt: Option<view std.json.Value> = match root.get_view("group_by") {
+                    .Some(v) => .Some(v),
+                    .None => if aggv.is_object() { aggv.get_view("group_by") } else { .None },
+                }
+                if gbv_opt is .Some(gbv) {
+                    if !(gbv.is_null()) {
+                        if !gbv.is_array() || gbv.len() > zdb_core.query.ast.max_agg_group_by.to_u64() {
+                            return HttpResponseData.error_json(400u16, "invalid_argument", "invalid group_by")
+                        }
+                        let gi: u64 = 0u64
+                        while gi < gbv.len() {
+                            if gbv.at_view(gi) is .Some(ge) {
+                                match ge.as_str_view() {
+                                    .Some(gs) => {
+                                        if gs.len() == 0u64 { return HttpResponseData.error_json(400u16, "invalid_argument", "group_by entries must be non-empty strings") }
+                                        gb_fields.push(gs.to_owned())
+                                    }
+                                    .None => return HttpResponseData.error_json(400u16, "invalid_argument", "group_by entries must be strings"),
+                                }
+                            }
+                            gi = gi + 1u64
+                        }
+                    }
+                }
+                let gob_list: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new()
+                let gobv_opt: Option<view std.json.Value> = match root.get_view("group_order_by") {
+                    .Some(v) => .Some(v),
+                    .None => if aggv.is_object() { aggv.get_view("group_order_by") } else { .None },
+                }
+                if gobv_opt is .Some(gobv) {
+                    if !(gobv.is_null()) {
+                        if !gobv.is_array() || gobv.len() > zdb_core.codec.wire_payloads.max_query_order_by {
+                            return HttpResponseData.error_json(400u16, "invalid_argument", "invalid group_order_by")
+                        }
+                        parse_json_order_by_list(gobv, mut gob_list)
+                    }
+                }
+                let gl_u64_opt: Option<u64> = match j_u64(root, "group_limit") {
+                    .Some(v) => .Some(v),
+                    .None => if aggv.is_object() { j_u64(aggv, "group_limit") } else { .None },
+                }
+                let glim: Option<u32> = match gl_u64_opt {
+                    .Some(v) => if v == 0u64 || v > std.u32.MAX.to_u64() {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "group_limit must be positive")
+                    } else { .Some(v.to_u32()) },
+                    .None => .None,
+                }
+                .Some(zdb_core.codec.wire_payloads.AggregateSpec {
+                    group_by: move gb_fields,
+                    aggs: move agg_exprs,
+                    group_limit: glim,
+                    group_order_by: move gob_list,
+                })
+            }
+        }
+    }
+
+    let geo_spec: Option<zdb_core.codec.wire_payloads.GeoQuery> =
+        if root.get_view("geo") is .Some(gv) {
+            if gv.is_null() {
+                .None
+            } else {
+                if !gv.is_object() {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "geo must be an object")
+                }
+                let gfld = j_str(gv, "field") ?? {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "geo requires field")
+                }
+                let near_v_opt: Option<view std.json.Value> = match gv.get_view("near") {
+                    .Some(v) => if v.is_null() { .None } else { .Some(v) },
+                    .None => .None,
+                }
+                let box_v_opt: Option<view std.json.Value> = match gv.get_view("within_box") {
+                    .Some(v) => if v.is_null() { .None } else { .Some(v) },
+                    .None => match gv.get_view("withinBox") {
+                        .Some(v) => if v.is_null() { .None } else { .Some(v) },
+                        .None => match gv.get_view("box") {
+                            .Some(v) => if v.is_null() { .None } else { .Some(v) },
+                            .None => .None,
+                        },
+                    },
+                }
+                if near_v_opt is .Some(_) && box_v_opt is .Some(_) {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "geo cannot specify both near and within_box")
+                }
+                if near_v_opt is .Some(nv) {
+                    if !nv.is_object() { return HttpResponseData.error_json(400u16, "invalid_argument", "geo.near must be an object") }
+                    let lat = match nv.get_view("lat") {
+                        .Some(v) => match v.as_f64() { .Some(x) => x, .None => return HttpResponseData.error_json(400u16, "invalid_argument", "geo.near requires numeric lat") },
+                        .None => return HttpResponseData.error_json(400u16, "invalid_argument", "geo.near requires lat"),
+                    }
+                    let lng = match nv.get_view("lng") {
+                        .Some(v) => match v.as_f64() { .Some(x) => x, .None => return HttpResponseData.error_json(400u16, "invalid_argument", "geo.near requires numeric lng") },
+                        .None => match nv.get_view("lon") {
+                            .Some(v) => match v.as_f64() { .Some(x) => x, .None => return HttpResponseData.error_json(400u16, "invalid_argument", "geo.near requires numeric lng") },
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "geo.near requires lng"),
+                        },
+                    }
+                    let rad = match nv.get_view("radius_meters") {
+                        .Some(v) => match v.as_f64() { .Some(x) => x, .None => return HttpResponseData.error_json(400u16, "invalid_argument", "geo.near requires numeric radius_meters") },
+                        .None => match nv.get_view("radiusMeters") {
+                            .Some(v) => match v.as_f64() { .Some(x) => x, .None => return HttpResponseData.error_json(400u16, "invalid_argument", "geo.near requires numeric radius_meters") },
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "geo.near requires radius_meters"),
+                        },
+                    }
+                    .Some(zdb_core.codec.wire_payloads.GeoQuery {
+                        field: gfld,
+                        kind: .Near,
+                        near: .Some(zdb_core.codec.wire_payloads.GeoNear { lat: lat, lng: lng, radius_meters: rad }),
+                    })
+                } else if box_v_opt is .Some(bv) {
+                    if !bv.is_object() { return HttpResponseData.error_json(400u16, "invalid_argument", "geo.within_box must be an object") }
+                    let min_lat = match bv.get_view("min_lat") {
+                        .Some(v) => match v.as_f64() { .Some(x) => x, .None => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid min_lat") },
+                        .None => match bv.get_view("minLat") {
+                            .Some(v) => match v.as_f64() { .Some(x) => x, .None => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid minLat") },
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "geo.within_box requires min_lat"),
+                        },
+                    }
+                    let min_lng = match bv.get_view("min_lng") {
+                        .Some(v) => match v.as_f64() { .Some(x) => x, .None => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid min_lng") },
+                        .None => match bv.get_view("minLng") {
+                            .Some(v) => match v.as_f64() { .Some(x) => x, .None => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid minLng") },
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "geo.within_box requires min_lng"),
+                        },
+                    }
+                    let max_lat = match bv.get_view("max_lat") {
+                        .Some(v) => match v.as_f64() { .Some(x) => x, .None => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid max_lat") },
+                        .None => match bv.get_view("maxLat") {
+                            .Some(v) => match v.as_f64() { .Some(x) => x, .None => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid maxLat") },
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "geo.within_box requires max_lat"),
+                        },
+                    }
+                    let max_lng = match bv.get_view("max_lng") {
+                        .Some(v) => match v.as_f64() { .Some(x) => x, .None => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid max_lng") },
+                        .None => match bv.get_view("maxLng") {
+                            .Some(v) => match v.as_f64() { .Some(x) => x, .None => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid maxLng") },
+                            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "geo.within_box requires max_lng"),
+                        },
+                    }
+                    .Some(zdb_core.codec.wire_payloads.GeoQuery {
+                        field: gfld,
+                        kind: .WithinBox,
+                        geo_box: .Some(zdb_core.codec.wire_payloads.GeoBox {
+                            min_lat: min_lat, min_lng: min_lng, max_lat: max_lat, max_lng: max_lng,
+                        }),
+                    })
+                } else {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "geo requires near or within_box")
+                }
+            }
+        } else { .None }
+
+    let ast = zdb_core.codec.wire_payloads.QueryAst {
+        collection_path: col_path,
+        filters: move filters,
+        or_groups: move or_groups,
+        fulltext: move ft_spec,
+        vector: move vec_spec,
+        hybrid: move hyb_spec,
+        fulltext_score: ft_score_flag,
+        aggregate: move agg_spec_opt,
+        geo: move geo_spec,
+        collection_group: move cg_spec,
+        order_by: move order_by,
+        limit: limit_opt,
+        page_cursor: move page_cursor_opt,
+        shallow: shallow,
+        depth: depth_opt,
+        projection: move projection,
+        count_only: count_only,
+        include_refs: move include_refs,
+    }
+
+    let qb = zdb_core.query.budgets.QueryBudget {
+        max_partitions: if ast.collection_group is .Some(_) {
+            zdb_core.query.budgets.default_collection_group_max_partitions
+        } else {
+            zdb_core.query.budgets.default_max_partitions
+        },
+        max_scan_records: if rt.config.unindexed_scan_threshold > 0u32 {
+            rt.config.unindexed_scan_threshold.to_u64()
+        } else {
+            zdb_core.query.budgets.default_max_scan_records
+        },
+        allow_fallback_scan: rt.config.unindexed_scan_threshold > 0u32,
+    }
+    let vres: Result<(), zdb_core.query.planner.PlanError> = try {
+        zdb_core.query.planner.Planner.validate_ast(ast, qb)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    if vres is .Err(pe) {
+        let ecode = if pe == .BudgetExceeded { "query_too_expensive" } else { "invalid_argument" }
+        return HttpResponseData.error_json(400u16, ecode, "invalid query AST")
+    }
+    if zdb_server.wire_handlers.ensure_linearizable_read_barrier(rt, ast, false, eff_auth, qb.max_partitions) is .Err((ec, msg, _det)) {
+        let status: u16 = if ec == .NotLeader { 503u16 } else { 400u16 }
+        return HttpResponseData.error_json(status, ec.name(), msg)
+    }
+
+    let t0_ns = std.sys.Clock.now()
+    rt.engine_lock.lock_shared()
+    let qres: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {
+        .Ok(zdb_core.query.executor.Executor.execute(
+            rt.partition_engine,
+            ast,
+            eff_auth,
+            qb,
+        )?)
+    } catch {
+        e => .Err(e)
+    }
+    rt.engine_lock.unlock_shared()
+
+    match move qres {
+        .Err(qe) => {
+            let err_tag = match qe {
+                .BudgetExceeded | .QueryTooExpensive => "query_too_expensive",
+                .UnindexedScanExceeded => "index_required",
+                .StaleCursorEpoch | .StaleCursorSecurity | .CursorQueryMismatch | .CursorExpired => "cursor_expired",
+                .InvalidQueryAst | .UnsupportedQuery => "invalid_argument",
+                .AggregateFailed(ae) => match ae {
+                    .TooManyGroups | .MemoryLimitExceeded => "query_too_expensive",
+                    .NumericOverflow => "numeric_overflow",
+                    .NonNumericField => "type_mismatch",
+                    .InvalidGroupKey | .InvalidSpec => "invalid_argument",
+                },
+                _ => "query_failed",
+            }
+            HttpResponseData.error_json(400u16, err_tag, "query execution failed")
+        }
+        .Ok(.Rejected(pf)) => {
+            let status: u16 = if pf.code == .PermissionDenied { 403u16 } else { 400u16 }
+            let eb = std.bytes.Bytes.new()
+            eb.push_str("{\"error\":")
+            zdb_server.json_codec.write_json_string(mut eb, pf.code.name())
+            eb.push_str(",\"message\":")
+            zdb_server.json_codec.write_json_string(mut eb, pf.message)
+            if pf.suggested_indexes.len() > 0u64 {
+                eb.push_str(",\"suggested_index\":")
+                eb.push_str(zdb_core.codec.wire_payloads.format_suggested_index_json(pf.suggested_indexes[0u64]))
+            }
+            eb.push_str("}")
+            HttpResponseData { status: status, content_type: "application/json; charset=utf-8", body: eb.into_vec() }
+        }
+        .Ok(.Ok(res)) => {
+            let dur_us = (std.sys.Clock.now() - t0_ns) / 1000u64
+            rt.metrics.record_query_with_latency(dur_us, res.explain.records_scanned, res.records.len())
+
+            let exposed_snap_rev: u64 = if is_admin || res.count > 0u64 || res.records.len() > 0u64 {
+                res.explain.snapshot_revision
+            } else {
+                0u64
+            }
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"count\":")
+            b.push_u64(res.count)
+            b.push_str(",\"snapshot_revision\":")
+            b.push_u64(exposed_snap_rev)
+            b.push_str(",\"database_epoch\":")
+            b.push_u64(rt.partition_engine.database_epoch())
+            b.push_str(",\"has_more\":")
+            b.push_str(if res.has_more { "true" } else { "false" })
+            b.push_str(",\"unindexed_scan_warning\":")
+            b.push_str(if is_admin && res.explain.used_fallback { "true" } else { "false" })
+            b.push_str(",\"impersonated_uid\":")
+            if is_admin {
+                match impersonated_uid {
+                    .Some(iuid) => zdb_server.json_codec.write_json_string(mut b, iuid),
+                    .None => b.push_str("null"),
+                }
+            } else {
+                b.push_str("null")
+            }
+            b.push_str(",\"next_cursor\":")
+            match res.page_cursor {
+                .Some(npc) => {
+                    let pc_wire: Vec<u8> = Vec.new()
+                    zdb_core.codec.wire_codec.encode_page_cursor(mut pc_wire, npc)
+                    let b64 = std.enc.base64_str(pc_wire.view_of(), .Standard)
+                    zdb_server.json_codec.write_json_string(mut b, b64)
+                }
+                .None => b.push_str("null"),
+            }
+            b.push_str(",\"explain\":{\"plan_kind\":")
+            if is_admin {
+                zdb_server.json_codec.write_json_string(mut b, plan_kind_tag(res.explain.kind))
+                b.push_str(",\"index_name\":")
+                match res.explain.index_name {
+                    .Some(iname) => zdb_server.json_codec.write_json_string(mut b, iname),
+                    .None => b.push_str("null"),
+                }
+                b.push_str(",\"records_scanned\":")
+                b.push_u64(res.explain.records_scanned)
+                b.push_str(",\"results_returned\":")
+                b.push_u64(res.explain.results_returned)
+                b.push_str(",\"rls_filtered\":")
+                b.push_u64(res.explain.rls_filtered)
+                b.push_str(",\"elapsed_us\":")
+                b.push_u64(dur_us)
+            } else {
+                zdb_server.json_codec.write_json_string(mut b, "primary_scan")
+                b.push_str(",\"index_name\":null,\"records_scanned\":")
+                b.push_u64(res.explain.results_returned)
+                b.push_str(",\"results_returned\":")
+                b.push_u64(res.explain.results_returned)
+                b.push_str(",\"rls_filtered\":0,\"elapsed_us\":0")
+            }
+            b.push_str("},\"items\":[")
+            let ri: u64 = 0u64
+            for rec in res.records.view_of() {
+                if ri > 0u64 { b.push_str(",") }
+                b.push_str("{\"path\":")
+                zdb_server.json_codec.write_json_string(mut b, rec.path.bytes)
+                b.push_str(",\"revision\":")
+                b.push_u64(rec.revision)
+                b.push_str(",\"generation\":")
+                b.push_u64(rec.generation)
+                if ri < res.vector_distances.len() && std.f64.is_finite(res.vector_distances[ri].to_f64()) {
+                    b.push_str(",\"distance\":")
+                    b.push_str("${res.vector_distances[ri]}")
+                }
+                if ri < res.geo_distances_f64.len() && std.f64.is_finite(res.geo_distances_f64[ri]) {
+                    b.push_str(",\"distance_m\":")
+                    b.push_str("${res.geo_distances_f64[ri]}")
+                }
+                if ri < res.hybrid_scores.len() && std.f64.is_finite(res.hybrid_scores[ri]) {
+                    b.push_str(",\"score\":")
+                    b.push_str("${res.hybrid_scores[ri]}")
+                } else if ri < res.fulltext_scores.len() && std.f64.is_finite(res.fulltext_scores[ri]) {
+                    b.push_str(",\"score\":")
+                    b.push_str("${res.fulltext_scores[ri]}")
+                }
+                if ri < res.fulltext_scores.len() && std.f64.is_finite(res.fulltext_scores[ri]) {
+                    b.push_str(",\"bm25_score\":")
+                    b.push_str("${res.fulltext_scores[ri]}")
+                }
+                b.push_str(",\"value\":")
+                zdb_server.json_codec.write_model_value_json(mut b, rec.payload)
+                b.push_str("}")
+                ri = ri + 1u64
+            }
+            b.push_str("]")
+            if res.aggregate is .Some(ar) {
+                b.push_str(",\"groups\":[")
+                let gi: u64 = 0u64
+                for grp in ar.groups.view_of() {
+                    if gi > 0u64 { b.push_str(",") }
+                    b.push_str("{\"key\":{")
+                    let first_k = true
+                    let ki: u64 = 0u64
+                    while ki < ar.group_by.len() && ki < grp.key_values.len() {
+                        if !(grp.key_values[ki] is .Absent) {
+                            if !first_k { b.push_str(",") }
+                            first_k = false
+                            zdb_server.json_codec.write_json_string(mut b, ar.group_by[ki])
+                            b.push_str(":")
+                            zdb_server.json_codec.write_model_value_json(mut b, grp.key_values[ki])
+                        }
+                        ki = ki + 1u64
+                    }
+                    b.push_str("},\"values\":{")
+                    let ai: u64 = 0u64
+                    while ai < ar.aliases.len() && ai < grp.agg_values.len() {
+                        if ai > 0u64 { b.push_str(",") }
+                        zdb_server.json_codec.write_json_string(mut b, ar.aliases[ai])
+                        b.push_str(":")
+                        zdb_server.json_codec.write_model_value_json(mut b, grp.agg_values[ai])
+                        ai = ai + 1u64
+                    }
+                    b.push_str("}}")
+                    gi = gi + 1u64
+                }
+                b.push_str("]")
+            }
+            b.push_str("}")
+            HttpResponseData {
+                status: 200u16,
+                content_type: "application/json; charset=utf-8",
+                body: b.into_vec(),
+            }
+        }
+    }
+}
+
+// ============================================================================
+// POST /v1/mutate
+// ============================================================================
+
+priv fn parse_mutation_op_str(s: str) -> Option<zdb_core.model.mutation.MutationOp> {
+    if s == "set" || s == "SET" { .Some(.Set) }
+    else if s == "patch" || s == "merge" || s == "PATCH" { .Some(.Patch) }
+    else if s == "increment" || s == "INCREMENT" { .Some(.Increment) }
+    else if s == "cas" || s == "compare_and_set" || s == "CAS" { .Some(.CompareAndSet) }
+    else if s == "delete" || s == "DELETE" { .Some(.Delete) }
+    else if s == "tx" || s == "TX" { .Some(.Tx) }
+    else { .None }
+}
+
+priv fn handle_json_mutate(
+    rt: zdb_server.http_ws.ServerRuntime,
+    body: [u8],
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+) -> HttpResponseData
+    needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+{
+    if !rt.config.allow_anonymous_dev && auth_opt is .None {
+        return HttpResponseData.error_json(401u16, "unauthorized", "authentication required")
+    }
+    let root = match parse_json_body(body) {
+        .Some(v) => v,
+        .None => return HttpResponseData.error_json(400u16, "invalid_json", "expected JSON object"),
+    }
+    if !root.is_object() {
+        return HttpResponseData.error_json(400u16, "invalid_json", "expected JSON object")
+    }
+
+    let op_str = j_str(root, "op") ?? "set"
+    let op = match parse_mutation_op_str(op_str) {
+        .Some(o) => o,
+        .None => return HttpResponseData.error_json(400u16, "invalid_op", "unknown mutation op"),
+    }
+    let path_str = j_str(root, "path") ?? {
+        return HttpResponseData.error_json(400u16, "missing_path", "missing path")
+    }
+    let target_path = try {
+        zdb_core.model.path.Path.parse(path_str)?
+    } catch {
+        _ => return HttpResponseData.error_json(400u16, "invalid_path", "invalid path")
+    }
+
+    let cid = j_str(root, "clientId") ?? j_str(root, "client_id") ?? "http"
+    let mid = j_str(root, "mutationId") ?? j_str(root, "mutation_id") ?? "m-${std.sys.Clock.now()}"
+    let payload_mv: zdb_core.model.value.Value =
+        if root.get_view("payload") is .Some(pv) {
+            try { zdb_server.json_codec.json_value_to_model_value(pv)? } catch { _ => return HttpResponseData.error_json(400u16, "invalid_payload", "invalid payload") }
+        } else if root.get_view("value") is .Some(pv) {
+            try { zdb_server.json_codec.json_value_to_model_value(pv)? } catch { _ => return HttpResponseData.error_json(400u16, "invalid_payload", "invalid payload") }
+        } else if root.get_view("doc") is .Some(pv) {
+            try { zdb_server.json_codec.json_value_to_model_value(pv)? } catch { _ => return HttpResponseData.error_json(400u16, "invalid_payload", "invalid payload") }
+        } else {
+            .Absent
+        }
+    let exp_rev_opt: Option<u64> = try {
+        match zdb_server.json_codec.parse_json_opt_u64(root, "expected_revision")? {
+            .Some(v) => .Some(v),
+            .None => match zdb_server.json_codec.parse_json_opt_u64(root, "casExpectedRevision")? {
+                .Some(v) => .Some(v),
+                .None => zdb_server.json_codec.parse_json_opt_u64(root, "cas_expected_revision")?,
+            },
+        }
+    } catch {
+        _ => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid expected_revision")
+    }
+    let exp_gen_opt: Option<u64> = try {
+        match zdb_server.json_codec.parse_json_opt_u64(root, "expected_generation")? {
+            .Some(v) => .Some(v),
+            .None => match zdb_server.json_codec.parse_json_opt_u64(root, "casExpectedGeneration")? {
+                .Some(v) => .Some(v),
+                .None => match zdb_server.json_codec.parse_json_opt_u64(root, "cas_expected_generation")? {
+                    .Some(v) => .Some(v),
+                    .None => match zdb_server.json_codec.parse_json_opt_u64(root, "recordGeneration")? {
+                        .Some(v) => .Some(v),
+                        .None => zdb_server.json_codec.parse_json_opt_u64(root, "record_generation")?,
+                    },
+                },
+            },
+        }
+    } catch {
+        _ => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid expected_generation")
+    }
+    if exp_rev_opt is .Some(_) && op == .Set {
+        op = .CompareAndSet
+    }
+    let cas_rev = exp_rev_opt ?? 0u64
+    let cas_gen = exp_gen_opt ?? 0u64
+    let tx_part_id: Option<str> = .None
+    let use_tx_cas = (op == .Patch && exp_rev_opt is .Some(_)) ||
+        (op == .Delete && (exp_rev_opt is .Some(_) || exp_gen_opt is .Some(_)))
+    let need_meta_lookup = (exp_rev_opt is .Some(er) && exp_gen_opt is .None && er > 0u64) ||
+        (op == .Delete && exp_rev_opt is .None && exp_gen_opt is .Some(_)) ||
+        use_tx_cas
+    if need_meta_lookup {
+        rt.engine_lock.lock_shared()
+        let mres: Result<zdb_core.partition.partition_engine.GetWithMetadataResult, zdb_core.partition.partition_engine.PartitionError> = try {
+            .Ok(rt.partition_engine.get_with_metadata(target_path.clone(), auth_opt.clone(), .None)?)
+        } catch {
+            e => .Err(e)
+        }
+        if move mres is .Ok(meta) {
+            if exp_rev_opt is .Some(er) {
+                if exp_gen_opt is .None && er > 0u64 && meta.found && meta.revision == er {
+                    cas_gen = meta.generation
+                }
+            } else if op == .Delete && exp_gen_opt is .Some(eg) && meta.found && meta.generation == eg {
+                cas_rev = meta.revision
+            }
+        }
+        if use_tx_cas {
+            let breg = rt.partition_engine.boundaries_snapshot()
+            if try { breg.resolve(target_path.clone())? } is .Ok(rb) {
+                tx_part_id = .Some(rb.partition_id)
+            }
+        }
+        rt.engine_lock.unlock_shared()
+    }
+    let rec_gen: Option<u64> = if op != .CompareAndSet { exp_gen_opt } else { .None }
+
+    let env = if use_tx_cas {
+        let read_set: Vec<zdb_core.model.mutation.ReadSetEntry> = [
+            zdb_core.model.mutation.ReadSetEntry {
+                path: target_path.clone(),
+                expected_revision: cas_rev,
+                expected_generation: cas_gen,
+            },
+        ].to_vec()
+        let sub_ops: Vec<zdb_core.model.mutation.TxSubOp> = [
+            zdb_core.model.mutation.TxSubOp {
+                op: op,
+                path: target_path,
+                record_generation: if op == .Delete && cas_gen > 0u64 { .Some(cas_gen) } else { exp_gen_opt },
+                payload: move payload_mv,
+            },
+        ].to_vec()
+        zdb_core.model.mutation.MutationEnvelope {
+            client_id: cid,
+            mutation_id: mid,
+            op: .Tx,
+            path: zdb_core.model.path.Path.root(),
+            tx: .Some(zdb_core.model.mutation.TxPayload {
+                partition_id: tx_part_id ?? "default",
+                read_set: move read_set,
+                ops: move sub_ops,
+            }),
+        }
+    } else {
+        zdb_core.model.mutation.MutationEnvelope {
+            client_id: cid,
+            mutation_id: mid,
+            base_revision: j_u64(root, "baseRevision") ?? j_u64(root, "base_revision") ?? 0u64,
+            record_generation: rec_gen,
+            op: op,
+            path: target_path,
+            payload: move payload_mv,
+            cas_expected_revision: cas_rev,
+            cas_expected_generation: cas_gen,
+        }
+    }
+
+    let mres: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_server.wire_handlers.WireHandlerError> = try {
+        .Ok(zdb_server.wire_handlers.execute_mutate(rt, env, auth_opt.clone())?)
+    } catch {
+        e => .Err(e)
+    }
+
+    match move mres {
+        .Ok(out) => {
+            if out.status == .CasConflict || out.status == .TxConflict || out.status == .GenerationMismatch {
+                return HttpResponseData.error_json(409u16, "cas_conflict", "compare-and-swap conflict")
+            }
+            zdb_server.http_ws.broadcast_pending_deltas(rt)
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"ok\":true,\"status\":")
+            zdb_server.json_codec.write_json_string(mut b, "${out.status}")
+            b.push_str(",\"revision\":")
+            b.push_u64(out.revision)
+            b.push_str(",\"generation\":")
+            b.push_u64(out.generation)
+            b.push_str(",\"replayed\":")
+            b.push_str(if out.replayed { "true" } else { "false" })
+            b.push_str("}")
+            let http_status: u16 = match out.status {
+                .Ok => 200u16,
+                .PermissionDenied => 403u16,
+                .NotFound => 404u16,
+                .NotLeader => 503u16,
+                _ => 400u16,
+            }
+            HttpResponseData {
+                status: http_status,
+                content_type: "application/json; charset=utf-8",
+                body: b.into_vec(),
+            }
+        }
+        .Err(.NotLeader(_)) => HttpResponseData.error_json(503u16, "not_leader", "not leader"),
+        .Err(.PermissionDenied) => HttpResponseData.error_json(403u16, "permission_denied", "permission denied"),
+        .Err(.CasConflict) => HttpResponseData.error_json(409u16, "cas_conflict", "compare-and-swap conflict"),
+        .Err(.Rejected(ec)) => {
+            if ec == .CasConflict || ec == .GenerationMismatch || ec == .TxConflict {
+                HttpResponseData.error_json(409u16, "cas_conflict", "compare-and-swap conflict")
+            } else if ec == .NotFound {
+                HttpResponseData.error_json(404u16, "not_found", "record not found")
+            } else if ec == .PermissionDenied {
+                HttpResponseData.error_json(403u16, "permission_denied", "permission denied")
+            } else {
+                HttpResponseData.error_json(400u16, ec.name(), "mutation rejected")
+            }
+        }
+        .Err(.InvalidRequest) => HttpResponseData.error_json(400u16, "invalid_request", "invalid mutation"),
+        .Err(.Timeout) => HttpResponseData.error_json(504u16, "timeout", "consensus timeout"),
+        .Err(.StorageFailed) => HttpResponseData.error_json(500u16, "storage_failed", "storage error"),
+    }
+}
+
+// ============================================================================
+// Admin Index / Schema / Boundaries / Backup / Restore / GC HTTP Endpoints
+// ============================================================================
+
+priv fn parse_json_order_by_list(
+    obv: view std.json.Value,
+    mut order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy>,
+) {
+    if !obv.is_array() { return }
+    let oi: u64 = 0u64
+    while oi < obv.len() {
+        if obv.at_view(oi) is .Some(item) {
+            if j_str(item, "field") is .Some(fld) {
+                let dir_s: Option<str> = match j_str(item, "direction") {
+                    .Some(s) => .Some(s),
+                    .None => j_str(item, "dir"),
+                }
+                let desc = match dir_s {
+                    .Some(ds) => ds == "desc" || ds == "DESC",
+                    .None => j_bool(item, "desc") ?? false,
+                }
+                order_by.push(zdb_core.codec.wire_codec.QueryOrderBy {
+                    field: fld,
+                    direction: if desc { .Desc } else { .Asc },
+                })
+            }
+        }
+        oi = oi + 1u64
+    }
+}
+
+priv fn parse_json_vector_query(
+    vv: view std.json.Value,
+    fld: str,
+    arr: view std.json.Value,
+) -> zdb_core.codec.wire_payloads.VectorQuery {
+    let vvec: Vec<f32> = Vec.with_capacity(arr.len())
+    let vi: u64 = 0u64
+    while vi < arr.len() {
+        if arr.at_view(vi) is .Some(el) {
+            let fv = el.as_f64() ?? 0.0f64
+            vvec.push(fv.to_f32())
+        }
+        vi = vi + 1u64
+    }
+    let metric: zdb_core.model.schema.VectorMetric = match j_str(vv, "metric") {
+        .Some(ms) => if ms == "l2" || ms == "euclidean" { .L2 }
+            else if ms == "dot" || ms == "ip" { .Dot }
+            else { .Cosine },
+        .None => .Cosine,
+    }
+    let ef_u64_opt: Option<u64> = try {
+        zdb_server.json_codec.parse_json_opt_u64(vv, "ef_search")?
+    } catch {
+        _ => .None
+    }
+    let ef_search: u16 = match ef_u64_opt {
+        .Some(e) => std.num.min(e, std.u16.MAX.to_u64()).to_u16(),
+        .None => 0u16,
+    }
+    let max_dist_opt: Option<f32> = match vv.get_view("max_distance") {
+        .Some(mdv) => match mdv.as_f64() {
+            .Some(d) => .Some(d.to_f32()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    zdb_core.codec.wire_payloads.VectorQuery {
+        field: fld.clone(),
+        values: move vvec,
+        metric: metric,
+        ef_search: ef_search,
+        max_distance: max_dist_opt,
+    }
+}
+
+priv fn extract_query_param(query_str: str, key: str) -> Option<str> {
+    if query_str.len() == 0u64 { return .None }
+    let q: str = if query_str.byte(0u64) == 63u8 {
+        query_str[1u64..query_str.len()].clone()
+    } else {
+        query_str.clone()
+    }
+    let pos: u64 = 0u64
+    while pos < q.len() {
+        let amp = q.len()
+        let si = pos
+        while si < q.len() {
+            if q.byte(si) == 38u8 {
+                amp = si
+                break
+            }
+            si = si + 1u64
+        }
+        let part = q[pos..amp]
+        let eq_opt: Option<u64> = .None
+        let ei: u64 = 0u64
+        while ei < part.len() {
+            if part.byte(ei) == 61u8 {
+                eq_opt = .Some(ei)
+                break
+            }
+            ei = ei + 1u64
+        }
+        if eq_opt is .Some(eq_i) {
+            if part[0u64..eq_i] == key {
+                let dec_v = zdb_server.archive.sigv4.percent_decode(part[(eq_i + 1u64)..part.len()])
+                if dec_v.len() > 0u64 {
+                    return .Some(dec_v)
+                }
+                return .None
+            }
+        }
+        pos = amp + 1u64
+    }
+    .None
+}
+
+priv fn clone_admin_index_fields(fields: [zdb_core.model.schema.IndexField]) -> Vec<zdb_core.model.schema.IndexField> {
+    let out: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(fields.len)
+    for f in fields {
+        out.push(zdb_core.model.schema.IndexField { name: f.name.clone(), direction: f.direction })
+    }
+    out
+}
+
+priv fn clone_admin_index_def(
+    d: zdb_core.model.schema.IndexDef,
+    override_state: Option<zdb_core.model.schema.IndexState>,
+) -> zdb_core.model.schema.IndexDef {
+    zdb_core.model.schema.IndexDef {
+        id: d.id,
+        name: d.name.clone(),
+        collection_pattern: d.collection_pattern.clone(),
+        kind: d.kind,
+        fields: clone_admin_index_fields(d.fields.view_of()),
+        state: override_state ?? d.state,
+        max_array_index_elements: d.max_array_index_elements,
+        vector_dims: d.vector_dims,
+        vector_metric: d.vector_metric,
+        vector_m: d.vector_m,
+        vector_ef_construction: d.vector_ef_construction,
+        geo_curve: d.geo_curve,
+        geo_min_level: d.geo_min_level,
+        geo_max_level: d.geo_max_level,
+        collection_group: d.collection_group,
+    }
+}
+
+priv fn admin_index_defs_match(a: zdb_core.model.schema.IndexDef, b: zdb_core.model.schema.IndexDef) -> bool {
+    if a.collection_pattern != b.collection_pattern || a.kind != b.kind || a.collection_group != b.collection_group {
+        return false
+    }
+    if a.fields.len() != b.fields.len() { return false }
+    let i: u64 = 0u64
+    while i < a.fields.len() {
+        if a.fields[i].name != b.fields[i].name || a.fields[i].direction != b.fields[i].direction {
+            return false
+        }
+        i = i + 1u64
+    }
+    if a.kind == .Vector {
+        if a.vector_dims != b.vector_dims || a.vector_metric != b.vector_metric { return false }
+    }
+    if a.kind == .Geo {
+        if a.geo_curve != b.geo_curve || a.geo_min_level != b.geo_min_level || a.geo_max_level != b.geo_max_level { return false }
+    }
+    true
+}
+
+priv fn drop_index_http(
+    rt: zdb_server.http_ws.ServerRuntime,
+    index_id: u32,
+) -> HttpResponseData needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    if rt.raft is .Some(ref_r) {
+        let cmd = zdb_core.consensus.raft.RaftCommand.DropIndex(zdb_core.consensus.raft.DropIndexCmd { index_id: index_id })
+        let rres: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_server.raft_net.RaftNetError> = try {
+            .Ok(ref_r.propose_command(0u32, move cmd, 5000u64)?)
+        } catch {
+            e => .Err(e)
+        }
+        match rres {
+            .Ok(_) => {}
+            .Err(.NotLeader(_)) => return HttpResponseData.error_json(503u16, "not_leader", "not leader"),
+            .Err(_) => return HttpResponseData.error_json(500u16, "raft_failed", "drop index failed"),
+        }
+    } else {
+        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        if rt.partition_engine.index_mgr.get_index(index_id) is .Some(existing) {
+            let dropping_def = clone_admin_index_def(existing, .Some(.Dropping))
+            let _ = rt.partition_engine.index_mgr.set_index_state(index_id, .Dropping)
+            let p_ok = try {
+                zdb_core.partition.index_manager.IndexManager.persist_index_def(
+                    rt.lsm,
+                    zdb_core.partition.security_catalog.catalog_partition_id,
+                    dropping_def,
+                )?
+                true
+            } catch {
+                _ => false
+            }
+            if !p_ok {
+                rt.engine_lock.unlock_exclusive()
+                return HttpResponseData.error_json(500u16, "storage_error", "failed to persist dropping index")
+            }
+        }
+        rt.engine_lock.unlock_exclusive()
+    }
+    rt.engine_lock.lock_shared()
+    let defs = rt.partition_engine.index_mgr.list_indexes()
+    rt.engine_lock.unlock_shared()
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"status\":\"ok\",\"id\":")
+    b.push_u64(index_id.to_u64())
+    b.push_str(",\"indexes\":")
+    append_indexes_json(mut b, defs.view_of())
+    b.push_str("}")
+    HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
+}
+
+priv fn handle_admin_index_http(
+    rt: zdb_server.http_ws.ServerRuntime,
+    method: str,
+    query_str: str,
+    body: [u8],
+) -> HttpResponseData needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    if method == "DELETE" {
+        let drop_id: u32 = 0u32
+        if extract_query_param(query_str, "id") is .Some(id_str) {
+            drop_id = try { std.num.parse_u32(id_str)? } catch { _ => 0u32 }
+        }
+        if drop_id == 0u32 && body.len > 0u64 {
+            if parse_json_body(body) is .Some(jv) {
+                if j_u64(jv, "id") is .Some(iv) {
+                    if iv > 0u64 && iv <= std.u32.MAX.to_u64() { drop_id = iv.to_u32() }
+                } else if j_u64(jv, "index_id") is .Some(iv2) {
+                    if iv2 > 0u64 && iv2 <= std.u32.MAX.to_u64() { drop_id = iv2.to_u32() }
+                }
+            }
+        }
+        if drop_id == 0u32 {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "missing or invalid index id")
+        }
+        return drop_index_http(rt, drop_id)
+    }
+
+    let root = match parse_json_body(body) {
+        .Some(v) => v,
+        .None => return HttpResponseData.error_json(400u16, "invalid_json", "expected JSON object"),
+    }
+    if !root.is_object() {
+        return HttpResponseData.error_json(400u16, "invalid_json", "JSON body must be an object")
+    }
+    let action = j_str(root, "action") ?? "create"
+    if action == "list" {
+        return handle_get_schema_json(rt)
+    }
+    if action == "build_status" {
+        let jobs = rt.online_index_builder.all_job_progress()
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"jobs\":[")
+        let i: u64 = 0u64
+        for j in jobs.view_of() {
+            if i > 0u64 { b.push_str(",") }
+            b.push_str("{\"partition_id\":")
+            zdb_server.json_codec.write_json_string(mut b, j.partition_id)
+            b.push_str(",\"index_id\":")
+            b.push_u64(j.index_id.to_u64())
+            b.push_str(",\"state\":")
+            zdb_server.json_codec.write_json_string(mut b, build_phase_tag(j.phase))
+            b.push_str(",\"scanned_records\":")
+            b.push_u64(j.scanned_records)
+            b.push_str(",\"indexed_entries\":")
+            b.push_u64(j.indexed_keys)
+            b.push_str("}")
+            i = i + 1u64
+        }
+        b.push_str("]}")
+        return HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
+    }
+    if action == "drop" || action == "DROP" {
+        let drop_id = (j_u64(root, "id") ?? j_u64(root, "index_id") ?? 0u64).to_u32()
+        if drop_id == 0u32 {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "drop requires positive id")
+        }
+        return drop_index_http(rt, drop_id)
+    }
+    if action != "create" && action != "CREATE" {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "action must be create or drop")
+    }
+
+    let pattern = j_str(root, "collection_pattern") ?? j_str(root, "pattern") ?? {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "missing collection_pattern")
+    }
+    if pattern.len() == 0u64 {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "empty collection_pattern")
+    }
+
+    let fields: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+    if root.get_view("fields") is .Some(fv) {
+        if !(fv.is_null()) {
+            if !fv.is_array() {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "fields must be an array")
+            }
+            let fi: u64 = 0u64
+            while fi < fv.len() && fi < 64u64 {
+                if fv.at_view(fi) is .Some(el) {
+                    if el.as_str_view() is .Some(fname) {
+                        fields.push(zdb_core.model.schema.IndexField { name: fname.to_owned(), direction: .Asc })
+                    } else if el.is_object() {
+                        let fname = j_str(el, "name") ?? j_str(el, "field") ?? j_str(el, "path") ?? {
+                            return HttpResponseData.error_json(400u16, "invalid_argument", "field missing name")
+                        }
+                        let dir_s = j_str(el, "direction") ?? j_str(el, "dir") ?? "asc"
+                        let dir: zdb_core.model.schema.SortDirection = if dir_s == "desc" || dir_s == "DESC" { .Desc } else { .Asc }
+                        fields.push(zdb_core.model.schema.IndexField { name: fname, direction: dir })
+                    } else {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "field entries must be objects or strings")
+                    }
+                }
+                fi = fi + 1u64
+            }
+        }
+    }
+
+    let kind: zdb_core.model.schema.IndexKind = match j_str(root, "kind") {
+        .Some(ks) => {
+            if ks == "scalar" || ks == "SCALAR" { .Scalar }
+            else if ks == "composite" || ks == "COMPOSITE" { .Composite }
+            else if ks == "array_contains" || ks == "array-contains" || ks == "ARRAY_CONTAINS" { .ArrayContains }
+            else if ks == "fulltext" || ks == "FULLTEXT" { .Fulltext }
+            else if ks == "vector" || ks == "VECTOR" { .Vector }
+            else if ks == "geo" || ks == "GEO" { .Geo }
+            else { return HttpResponseData.error_json(400u16, "invalid_argument", "unknown index kind") }
+        }
+        .None => if fields.len() > 1u64 { .Composite } else { .Scalar },
+    }
+
+    let is_collection_group = j_bool(root, "collection_group") ?? false
+    if is_collection_group {
+        if kind == .Vector || kind == .Fulltext {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "collection_group not supported for vector or fulltext")
+        }
+        if zdb_core.model.path.BoundaryRegistry.extract_collection_group_id(pattern) is .None {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "invalid collection_group pattern")
+        }
+    } else if pattern.starts_with("**/") {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "pattern starting with **/ requires collection_group: true")
+    }
+
+    if kind != .Fulltext && !(kind == .Scalar && is_collection_group) && fields.len() == 0u64 {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "index requires at least one field")
+    }
+    if kind == .ArrayContains && fields.len() != 1u64 {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "array_contains index requires 1 field")
+    }
+
+    let geo_min_level: u8 = zdb_core.model.schema.default_geo_min_level
+    let geo_max_level: u8 = zdb_core.model.schema.default_geo_max_level
+    if kind == .Geo {
+        if fields.len() == 0u64 || fields.len() > 9u64 {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "geo index requires 1..9 fields")
+        }
+        if j_u64(root, "geo_min_level") is .Some(gv) {
+            if gv < 1u64 || gv > 30u64 { return HttpResponseData.error_json(400u16, "invalid_argument", "geo_min_level must be 1..30") }
+            geo_min_level = gv.to_u8()
+        }
+        if j_u64(root, "geo_max_level") is .Some(gv) {
+            if gv < 1u64 || gv > 30u64 { return HttpResponseData.error_json(400u16, "invalid_argument", "geo_max_level must be 1..30") }
+            geo_max_level = gv.to_u8()
+        }
+        if geo_min_level > geo_max_level {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "geo_min_level must be <= geo_max_level")
+        }
+    }
+
+    let vector_dims: u32 = 0u32
+    let vector_metric: zdb_core.model.schema.VectorMetric = .Cosine
+    let vector_m: u16 = zdb_core.model.schema.default_vector_m
+    let vector_ef_c: u16 = zdb_core.model.schema.default_vector_ef_construction
+    if kind == .Vector {
+        if fields.len() != 1u64 {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "vector index requires 1 field")
+        }
+        let dims_u64 = j_u64(root, "dimensions") ?? j_u64(root, "dims") ?? {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "vector index requires dimensions (1..4096)")
+        }
+        if dims_u64 == 0u64 || dims_u64 > zdb_core.model.schema.max_vector_dimensions {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "vector dimensions must be 1..4096")
+        }
+        vector_dims = dims_u64.to_u32()
+        if j_str(root, "metric") is .Some(ms) {
+            if ms == "cosine" || ms == "COSINE" { vector_metric = .Cosine }
+            else if ms == "l2" || ms == "L2" || ms == "euclidean" { vector_metric = .L2 }
+            else if ms == "dot" || ms == "DOT" || ms == "ip" { vector_metric = .Dot }
+            else { return HttpResponseData.error_json(400u16, "invalid_argument", "unknown vector metric") }
+        }
+        if j_u64(root, "m") is .Some(mv) {
+            if mv < zdb_core.model.schema.min_vector_m.to_u64() || mv > zdb_core.model.schema.max_vector_m.to_u64() {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "vector m must be 4..64")
+            }
+            vector_m = mv.to_u16()
+        }
+        if j_u64(root, "ef_construction") is .Some(efv) {
+            if efv < zdb_core.model.schema.min_vector_ef_construction.to_u64() || efv > zdb_core.model.schema.max_vector_ef_construction.to_u64() {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "vector ef_construction must be 16..512")
+            }
+            vector_ef_c = efv.to_u16()
+        }
+    }
+
+    let req_id: u32 = match j_u64(root, "id") {
+        .Some(iv) => if iv <= std.u32.MAX.to_u64() { iv.to_u32() } else { return HttpResponseData.error_json(400u16, "invalid_argument", "id out of range") },
+        .None => 0u32,
+    }
+    let is_online = j_bool(root, "online") ?? false
+    let explicit_part_id = j_str(root, "partition_id")
+    let state: zdb_core.model.schema.IndexState = if is_online {
+        .Building
+    } else if j_str(root, "state") is .Some(ss) {
+        if ss == "building" || ss == "BUILDING" { .Building } else { .Ready }
+    } else {
+        .Ready
+    }
+    let max_arr: u64 = match j_u64(root, "max_array_index_elements") {
+        .Some(mv) => if mv > 0u64 { mv } else { zdb_core.model.schema.default_max_array_index_elements },
+        .None => zdb_core.model.schema.default_max_array_index_elements,
+    }
+    let req_name = j_str(root, "name") ?? ""
+
+    let resolved_id: u32 = req_id
+    let created = false
+    let eff_name = req_name.clone()
+
+    if rt.raft is .Some(ref_r) {
+        let probe = zdb_core.model.schema.IndexDef {
+            id: req_id,
+            name: req_name.clone(),
+            collection_pattern: pattern.clone(),
+            kind: kind,
+            fields: clone_admin_index_fields(fields.view_of()),
+            state: state,
+            max_array_index_elements: max_arr,
+            vector_dims: vector_dims,
+            vector_metric: vector_metric,
+            vector_m: vector_m,
+            vector_ef_construction: vector_ef_c,
+            geo_min_level: geo_min_level,
+            geo_max_level: geo_max_level,
+            collection_group: is_collection_group,
+        }
+        let already_exists = false
+        if req_id == 0u32 {
+            rt.engine_lock.lock_shared()
+            for ex in rt.partition_engine.index_mgr.list_indexes().view_of() {
+                if admin_index_defs_match(ex, probe) {
+                    resolved_id = ex.id
+                    eff_name = ex.name.clone()
+                    already_exists = true
+                    break
+                }
+            }
+            rt.engine_lock.unlock_shared()
+        }
+        if !already_exists {
+            let cmd = zdb_core.consensus.raft.RaftCommand.AddIndex(clone_admin_index_def(probe, .None))
+            let rres: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_server.raft_net.RaftNetError> = try {
+                .Ok(ref_r.propose_command(0u32, move cmd, 5000u64)?)
+            } catch {
+                e => .Err(e)
+            }
+            match rres {
+                .Ok(_) => { created = true }
+                .Err(.NotLeader(_)) => return HttpResponseData.error_json(503u16, "not_leader", "not leader"),
+                .Err(_) => return HttpResponseData.error_json(400u16, "invalid_argument", "failed to add index"),
+            }
+        }
+        let wake_raft_builder = false
+        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        let applied_opt: Option<zdb_core.model.schema.IndexDef> = if req_id != 0u32 {
+            rt.partition_engine.index_mgr.get_index(req_id)
+        } else {
+            let matched: Option<zdb_core.model.schema.IndexDef> = .None
+            for ex in rt.partition_engine.index_mgr.list_indexes().view_of() {
+                if admin_index_defs_match(ex, probe) {
+                    matched = .Some(clone_admin_index_def(ex, .None))
+                    break
+                }
+            }
+            move matched
+        }
+        if move applied_opt is .Some(def_applied) {
+            resolved_id = def_applied.id
+            eff_name = def_applied.name.clone()
+            if created && def_applied.state == .Building {
+                if explicit_part_id is .Some(ep) {
+                    let _ = try { rt.online_index_builder.start_build(ep, clone_admin_index_def(def_applied, .None))? }
+                } else {
+                    let parts = try { zdb_core.partition.partition_engine.PartitionEngine.discover_partitions(rt.partition_engine, .None)? } catch { _ => Vec.new() }
+                    let started = false
+                    for p in parts.view_of() {
+                        if p == zdb_core.partition.security_catalog.catalog_partition_id { continue }
+                        let _ = try {
+                            rt.online_index_builder.start_build(p, clone_admin_index_def(def_applied, .None))?
+                            started = true
+                        }
+                    }
+                    if !started {
+                        let _ = try { rt.online_index_builder.start_build("default", clone_admin_index_def(def_applied, .None))? }
+                    }
+                }
+                wake_raft_builder = true
+            }
+        }
+        let defs = rt.partition_engine.index_mgr.list_indexes()
+        rt.engine_lock.unlock_exclusive()
+        if wake_raft_builder { rt.index_wake.notify() }
+
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":true,\"id\":")
+        b.push_u64(resolved_id.to_u64())
+        b.push_str(",\"name\":")
+        zdb_server.json_codec.write_json_string(mut b, eff_name)
+        b.push_str(",\"state\":")
+        zdb_server.json_codec.write_json_string(mut b, index_state_tag(state))
+        b.push_str(",\"created\":")
+        b.push_str(if created { "true" } else { "false" })
+        b.push_str(",\"indexes\":")
+        append_indexes_json(mut b, defs.view_of())
+        b.push_str("}")
+        return HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
+    }
+
+    let should_wake_builder = false
+    rt.engine_lock.lock_exclusive_drained(rt.lsm)
+    let probe = zdb_core.model.schema.IndexDef {
+        id: 0u32,
+        name: req_name.clone(),
+        collection_pattern: pattern.clone(),
+        kind: kind,
+        fields: clone_admin_index_fields(fields.view_of()),
+        state: state,
+        max_array_index_elements: max_arr,
+        vector_dims: vector_dims,
+        vector_metric: vector_metric,
+        vector_m: vector_m,
+        vector_ef_construction: vector_ef_c,
+        geo_min_level: geo_min_level,
+        geo_max_level: geo_max_level,
+        collection_group: is_collection_group,
+    }
+    if req_id != 0u32 {
+        for ex in rt.partition_engine.index_mgr.list_indexes().view_of() {
+            if ex.id == req_id && admin_index_defs_match(ex, probe) {
+                let defs = rt.partition_engine.index_mgr.list_indexes()
+                rt.engine_lock.unlock_exclusive()
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"ok\":true,\"id\":")
+                b.push_u64(ex.id.to_u64())
+                b.push_str(",\"name\":")
+                zdb_server.json_codec.write_json_string(mut b, ex.name)
+                b.push_str(",\"state\":")
+                zdb_server.json_codec.write_json_string(mut b, index_state_tag(ex.state))
+                b.push_str(",\"created\":false,\"indexes\":")
+                append_indexes_json(mut b, defs.view_of())
+                b.push_str("}")
+                return HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
+            }
+        }
+    } else {
+        for ex in rt.partition_engine.index_mgr.list_indexes().view_of() {
+            if admin_index_defs_match(ex, probe) {
+                let defs = rt.partition_engine.index_mgr.list_indexes()
+                rt.engine_lock.unlock_exclusive()
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"ok\":true,\"id\":")
+                b.push_u64(ex.id.to_u64())
+                b.push_str(",\"name\":")
+                zdb_server.json_codec.write_json_string(mut b, ex.name)
+                b.push_str(",\"state\":")
+                zdb_server.json_codec.write_json_string(mut b, index_state_tag(ex.state))
+                b.push_str(",\"created\":false,\"indexes\":")
+                append_indexes_json(mut b, defs.view_of())
+                b.push_str("}")
+                return HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
+            }
+        }
+        resolved_id = rt.partition_engine.index_mgr.next_auto_index_id()
+    }
+    if eff_name.len() == 0u64 {
+        eff_name = "idx_${resolved_id}"
+    }
+    let new_def = zdb_core.model.schema.IndexDef {
+        id: resolved_id,
+        name: eff_name.clone(),
+        collection_pattern: pattern.clone(),
+        kind: kind,
+        fields: clone_admin_index_fields(fields.view_of()),
+        state: state,
+        max_array_index_elements: max_arr,
+        vector_dims: vector_dims,
+        vector_metric: vector_metric,
+        vector_m: vector_m,
+        vector_ef_construction: vector_ef_c,
+        geo_min_level: geo_min_level,
+        geo_max_level: geo_max_level,
+        collection_group: is_collection_group,
+    }
+    let add_ok = try {
+        rt.partition_engine.index_mgr.add_index(clone_admin_index_def(new_def, .None))?
+        true
+    } catch {
+        _ => false
+    }
+    if !add_ok {
+        rt.engine_lock.unlock_exclusive()
+        return HttpResponseData.error_json(400u16, "invalid_argument", "failed to add index")
+    }
+    if state == .Ready {
+        let parts = try {
+            zdb_core.partition.partition_engine.PartitionEngine.discover_partitions(rt.partition_engine, .None)?
+        } catch {
+            _ => Vec.new()
+        }
+        for p in parts.view_of() {
+            if p == zdb_core.partition.security_catalog.catalog_partition_id { continue }
+            let bf_ok = try {
+                let _ = rt.partition_engine.backfill_index(p, resolved_id)?
+                true
+            } catch {
+                _ => false
+            }
+            if !bf_ok {
+                let _ = rt.partition_engine.index_mgr.remove_index(resolved_id)
+                rt.engine_lock.unlock_exclusive()
+                return HttpResponseData.error_json(500u16, "internal_error", "backfill index failed")
+            }
+        }
+    }
+    let persist_ok = try {
+        zdb_core.partition.index_manager.IndexManager.persist_index_def(
+            rt.lsm,
+            zdb_core.partition.security_catalog.catalog_partition_id,
+            clone_admin_index_def(new_def, .None),
+        )?
+        true
+    } catch {
+        _ => false
+    }
+    if !persist_ok {
+        let _ = rt.partition_engine.index_mgr.remove_index(resolved_id)
+        rt.engine_lock.unlock_exclusive()
+        return HttpResponseData.error_json(500u16, "internal_error", "persist index failed")
+    }
+    if state == .Building {
+        if explicit_part_id is .Some(ep) {
+            let _ = try { rt.online_index_builder.start_build(ep, clone_admin_index_def(new_def, .None))? }
+        } else {
+            let parts = try {
+                zdb_core.partition.partition_engine.PartitionEngine.discover_partitions(rt.partition_engine, .None)?
+            } catch {
+                _ => Vec.new()
+            }
+            let enqueued = false
+            for p in parts.view_of() {
+                if p == zdb_core.partition.security_catalog.catalog_partition_id { continue }
+                let _ = try {
+                    rt.online_index_builder.start_build(p, clone_admin_index_def(new_def, .None))?
+                    enqueued = true
+                }
+            }
+            if !enqueued {
+                let _ = try { rt.online_index_builder.start_build("default", clone_admin_index_def(new_def, .None))? }
+            }
+        }
+        should_wake_builder = true
+    }
+    let defs = rt.partition_engine.index_mgr.list_indexes()
+    rt.engine_lock.unlock_exclusive()
+    if should_wake_builder {
+        rt.index_wake.notify()
+        std.sync.Shared.with_mutex(rt.worker_rt) { wr =>
+            zdb_server.background_workers.wake_index_builder(wr)
+        }
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"id\":")
+    b.push_u64(resolved_id.to_u64())
+    b.push_str(",\"name\":")
+    zdb_server.json_codec.write_json_string(mut b, eff_name)
+    b.push_str(",\"state\":")
+    zdb_server.json_codec.write_json_string(mut b, index_state_tag(state))
+    b.push_str(",\"created\":true,\"indexes\":")
+    append_indexes_json(mut b, defs.view_of())
+    b.push_str("}")
+    HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
+}
+
+priv fn handle_admin_boundaries_http(
+    rt: zdb_server.http_ws.ServerRuntime,
+    body: [u8],
+) -> HttpResponseData needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    let root = match parse_json_body(body) {
+        .Some(v) => v,
+        .None => return HttpResponseData.error_json(400u16, "invalid_json", "expected JSON object"),
+    }
+    if !root.is_object() {
+        return HttpResponseData.error_json(400u16, "invalid_json", "JSON body must be an object")
+    }
+    let pat = j_str(root, "pattern") ?? {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "missing pattern")
+    }
+    let psrc = j_str(root, "partition_source") ?? {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "missing partition_source")
+    }
+    let is_lit = j_bool(root, "partition_is_literal") ?? false
+    let bvar = j_str(root, "bucket_var")
+    let bcount: u32 = match j_u64(root, "bucket_count") {
+        .Some(bc) => if bc <= std.u32.MAX.to_u64() { bc.to_u32() } else { return HttpResponseData.error_json(400u16, "invalid_argument", "bucket_count out of range") },
+        .None => 0u32,
+    }
+    if pat.len() < 2u64 || pat.byte(0u64) != 47u8 || pat.byte(pat.len() - 1u64) == 47u8 || psrc.len() == 0u64 {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "invalid boundary pattern")
+    }
+
+    if rt.raft is .Some(ref_r) {
+        let cmd = zdb_core.consensus.raft.RaftCommand.RegisterBoundary(zdb_core.consensus.raft.RegisterBoundaryCmd {
+            pattern: pat.clone(),
+            partition_source: psrc,
+            partition_is_literal: is_lit,
+            bucket_var: bvar,
+            bucket_count: bcount,
+        })
+        let rres: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_server.raft_net.RaftNetError> = try {
+            .Ok(ref_r.propose_command(0u32, move cmd, 5000u64)?)
+        } catch {
+            e => .Err(e)
+        }
+        match rres {
+            .Ok(_) => {}
+            .Err(.NotLeader(_)) => return HttpResponseData.error_json(503u16, "not_leader", "not leader"),
+            .Err(_) => return HttpResponseData.error_json(400u16, "invalid_argument", "register_boundary failed"),
+        }
+    } else {
+        let check_reg = zdb_core.model.path.BoundaryRegistry.new()
+        let rule_ok = try {
+            check_reg.add_rule(pat, psrc, is_lit, bvar, bcount)?
+            true
+        } catch {
+            _ => false
+        }
+        if !rule_ok {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "invalid boundary pattern")
+        }
+        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        let persist_ok = try {
+            zdb_core.partition.security_catalog.SecurityCatalog.persist_boundary(
+                rt.lsm,
+                pat,
+                psrc,
+                is_lit,
+                bvar,
+                bcount,
+            )?
+            true
+        } catch {
+            _ => false
+        }
+        if !persist_ok {
+            rt.engine_lock.unlock_exclusive()
+            return HttpResponseData.error_json(500u16, "storage_error", "failed to persist boundary")
+        }
+        let add_ok = try {
+            rt.partition_engine.add_boundary_rule(pat, psrc, is_lit, bvar, bcount)?
+            true
+        } catch {
+            _ => false
+        }
+        rt.engine_lock.unlock_exclusive()
+        if !add_ok {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "invalid boundary pattern")
+        }
+    }
+    std.sync.Shared.with(rt.has_custom_boundaries) { a => a.store(true, .Release) }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"status\":\"ok\",\"pattern\":")
+    zdb_server.json_codec.write_json_string(mut b, pat)
+    b.push_str("}")
+    HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
+}
+
+priv fn handle_admin_schema_rules_http(
+    rt: zdb_server.http_ws.ServerRuntime,
+    method: str,
+    query_str: str,
+    body: [u8],
+) -> HttpResponseData needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    if method == "DELETE" {
+        let target_col_opt: Option<str> = match extract_query_param(query_str, "collection") {
+            .Some(s) => .Some(s),
+            .None => extract_query_param(query_str, "collection_pattern"),
+        }
+        if target_col_opt is .None && body.len > 0u64 {
+            if parse_json_body(body) is .Some(jv) {
+                target_col_opt = match j_str(jv, "collection_pattern") {
+                    .Some(s) => .Some(s),
+                    .None => match j_str(jv, "collection") {
+                        .Some(s) => .Some(s),
+                        .None => j_str(jv, "pattern"),
+                    },
+                }
+            }
+        }
+        let target_col = match target_col_opt {
+            .Some(s) => s,
+            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "missing collection query parameter"),
+        }
+        let removed = false
+        if rt.raft is .Some(ref_r) {
+            let cmd = zdb_core.consensus.raft.RaftCommand.DeleteSchema(zdb_core.consensus.raft.DeleteSchemaCmd {
+                collection_pattern: target_col.clone(),
+            })
+            let rres: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_server.raft_net.RaftNetError> = try {
+                .Ok(ref_r.propose_command(0u32, move cmd, 5000u64)?)
+            } catch {
+                e => .Err(e)
+            }
+            match rres {
+                .Ok(_) => { removed = true }
+                .Err(.NotLeader(_)) => return HttpResponseData.error_json(503u16, "not_leader", "not leader"),
+                .Err(_) => return HttpResponseData.error_json(500u16, "internal_error", "failed to delete schema rule"),
+            }
+        } else {
+            rt.engine_lock.lock_exclusive_drained(rt.lsm)
+            removed = try {
+                rt.partition_engine.delete_schema_rule(target_col)?
+            } catch {
+                _ => {
+                    rt.engine_lock.unlock_exclusive()
+                    return HttpResponseData.error_json(500u16, "internal_error", "failed to delete schema rule")
+                }
+            }
+            rt.engine_lock.unlock_exclusive()
+        }
+        let rem_s = if removed { "true" } else { "false" }
+        return HttpResponseData.json(200u16, "{\"ok\":true,\"status\":\"ok\",\"removed\":${rem_s}}")
+    }
+
+    let root = match parse_json_body(body) {
+        .Some(v) => v,
+        .None => return HttpResponseData.error_json(400u16, "invalid_json", "expected JSON object"),
+    }
+    if !root.is_object() {
+        return HttpResponseData.error_json(400u16, "invalid_json", "JSON body must be an object")
+    }
+    let action = j_str(root, "action") ?? "put_schema"
+    if action == "register_boundary" {
+        return handle_admin_boundaries_http(rt, body)
+    }
+    if action == "delete_schema" {
+        let pat = j_str(root, "collection_pattern") ?? j_str(root, "collection") ?? j_str(root, "pattern") ?? {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "missing collection_pattern")
+        }
+        let removed = false
+        if rt.raft is .Some(ref_r) {
+            let cmd = zdb_core.consensus.raft.RaftCommand.DeleteSchema(zdb_core.consensus.raft.DeleteSchemaCmd { collection_pattern: pat })
+            let _ = try { ref_r.propose_command(0u32, move cmd, 5000u64)? } catch {
+                _ => return HttpResponseData.error_json(400u16, "schema_error", "delete_schema failed"),
+            }
+            removed = true
+        } else {
+            rt.engine_lock.lock_exclusive_drained(rt.lsm)
+            removed = try {
+                rt.partition_engine.delete_schema_rule(pat)?
+            } catch {
+                _ => {
+                    rt.engine_lock.unlock_exclusive()
+                    return HttpResponseData.error_json(500u16, "internal_error", "delete_schema failed")
+                }
+            }
+            rt.engine_lock.unlock_exclusive()
+        }
+        let rem_s = if removed { "true" } else { "false" }
+        return HttpResponseData.json(200u16, "{\"ok\":true,\"status\":\"ok\",\"removed\":${rem_s}}")
+    }
+
+    let pat = j_str(root, "collection_pattern") ?? j_str(root, "pattern") ?? {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "missing collection_pattern")
+    }
+    if pat.len() < 2u64 || pat.byte(0u64) != 47u8 || pat.byte(pat.len() - 1u64) == 47u8 {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "invalid collection_pattern")
+    }
+    let mode_str = j_str(root, "mode") ?? "strict"
+    let mode: zdb_core.model.schema.SchemaMode = if mode_str == "off" || mode_str == "OFF" {
+        .Off
+    } else if mode_str == "warn" || mode_str == "WARN" {
+        .Warn
+    } else if mode_str == "strict" || mode_str == "STRICT" {
+        .Strict
+    } else {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "mode must be strict, warn, or off")
+    }
+    let strict_fields = j_bool(root, "strict_fields") ?? false
+    let field_rules: Vec<zdb_core.model.schema.FieldRule> = Vec.new()
+    if root.get_view("fields") is .Some(fv) {
+        if !(fv.is_null()) {
+            if !fv.is_array() {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "fields must be an array")
+            }
+            let fi: u64 = 0u64
+            while fi < fv.len() {
+                if fv.at_view(fi) is .Some(item) {
+                    if !item.is_object() {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "field entries must be objects")
+                    }
+                    let fname = j_str(item, "name") ?? {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "field missing name")
+                    }
+                    let type_str = j_str(item, "type") ?? j_str(item, "field_type") ?? "any"
+                    let ftype = try {
+                        zdb_server.json_codec.parse_field_type_str(type_str)?
+                    } catch {
+                        _ => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid field type"),
+                    }
+                    let req = j_bool(item, "required") ?? false
+                    let nul = j_bool(item, "nullable") ?? false
+                    field_rules.push(zdb_core.model.schema.FieldRule {
+                        name: fname,
+                        field_type: ftype,
+                        required: req,
+                        nullable: nul,
+                    })
+                }
+                fi = fi + 1u64
+            }
+        }
+    }
+
+    let match_pat = zdb_server.json_codec.build_schema_match_pattern(pat)
+    let rule = zdb_core.model.schema.SchemaRule {
+        collection_pattern: pat.clone(),
+        match_pattern: match_pat,
+        mode: mode,
+        strict_fields: strict_fields,
+        fields: move field_rules,
+    }
+    if rt.raft is .Some(ref_r) {
+        let cmd = zdb_core.consensus.raft.RaftCommand.PutSchema(move rule)
+        let rres: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_server.raft_net.RaftNetError> = try {
+            .Ok(ref_r.propose_command(0u32, move cmd, 5000u64)?)
+        } catch {
+            e => .Err(e)
+        }
+        match rres {
+            .Ok(_) => {}
+            .Err(.NotLeader(_)) => return HttpResponseData.error_json(503u16, "not_leader", "not leader"),
+            .Err(_) => return HttpResponseData.error_json(500u16, "schema_error", "put_schema failed"),
+        }
+    } else {
+        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        let put_ok = try {
+            rt.partition_engine.put_schema_rule(rule)?
+            true
+        } catch {
+            _ => false
+        }
+        rt.engine_lock.unlock_exclusive()
+        if !put_ok {
+            return HttpResponseData.error_json(500u16, "internal_error", "failed to put schema rule")
+        }
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"status\":\"ok\",\"collection_pattern\":")
+    zdb_server.json_codec.write_json_string(mut b, pat)
+    b.push_str(",\"mode\":")
+    zdb_server.json_codec.write_json_string(mut b, mode_str)
+    b.push_str("}")
+    HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
+}
+
+priv fn handle_admin_backup_http(
+    rt: zdb_server.http_ws.ServerRuntime,
+    body: [u8],
+) -> HttpResponseData needs {
+    std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock,
+} {
+    let root_opt = parse_json_body(body)
+    let backup_id = match root_opt {
+        .Some(v) => j_str(v, "backup_id") ?? "",
+        .None => "",
+    }
+    let client = try {
+        zdb_server.background_workers.open_archive_client(rt.config, rt.config.archive_bucket)?
+    } catch {
+        _ => return HttpResponseData.error_json(400u16, "archive_unconfigured", "backup archive endpoint not configured")
+    }
+    let eff_id = if backup_id.len() > 0u64 {
+        backup_id
+    } else {
+        rt.backup_id_gen.next_unique_id(rt.partition_engine.database_epoch(), zdb_core.io.clock.Clock.now_ns() / 1_000_000i64, 1u64)
+    }
+    let lineage_id = try {
+        zdb_server.archive.wal_archiver.load_or_create_lineage_id(rt.config.data_dir)?
+    } catch {
+        _ => {
+            rt.metrics.record_backup_failure()
+            return HttpResponseData.error_json(500u16, "backup_failed", "manual backup lineage id load failed")
+        }
+    }
+    rt.engine_lock.lock_shared()
+    let cp_res: Result<zdb_core.storage.lsm.Checkpoint, zdb_core.storage.lsm.LsmError> = try {
+        .Ok(rt.lsm.create_checkpoint()?)
+    } catch {
+        e => .Err(e)
+    }
+    rt.engine_lock.unlock_shared()
+    let cp = match move cp_res {
+        .Ok(c) => move c,
+        .Err(_) => {
+            rt.metrics.record_backup_failure()
+            return HttpResponseData.error_json(500u16, "backup_failed", "manual backup checkpoint failed")
+        }
+    }
+    defer cp.close()
+    let opts = zdb_server.archive.backup_restore.BackupOptions {
+        node_id: rt.config.node_id.clone(),
+        lineage_id: .Some(lineage_id),
+        data_dir: rt.config.data_dir.clone(),
+    }
+    let summary_res: Result<zdb_server.archive.backup_restore.BackupSummary, zdb_server.archive.backup_restore.BackupError> = try {
+        .Ok(zdb_server.archive.backup_restore.BackupManager.stream_backup_from_checkpoint_with_options(
+            rt.lsm,
+            cp,
+            client,
+            eff_id,
+            opts,
+        )?)
+    } catch {
+        e => .Err(e)
+    }
+    match move summary_res {
+        .Ok(sum) => {
+            rt.metrics.record_backup_success()
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"ok\":true,\"status\":\"ok\",\"backup_id\":")
+            zdb_server.json_codec.write_json_string(mut b, sum.backup_name)
+            b.push_str(",\"backup_name\":")
+            zdb_server.json_codec.write_json_string(mut b, sum.backup_name)
+            b.push_str(",\"database_epoch\":")
+            b.push_u64(sum.database_epoch)
+            b.push_str(",\"checkpoint_seq\":")
+            b.push_u64(sum.checkpoint_seq)
+            b.push_str(",\"sst_count\":")
+            b.push_u64(sum.sst_count)
+            b.push_str(",\"wal_count\":")
+            b.push_u64(sum.wal_count)
+            b.push_str("}")
+            HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
+        }
+        .Err(_) => {
+            rt.metrics.record_backup_failure()
+            HttpResponseData.error_json(500u16, "backup_failed", "backup failed")
+        }
+    }
+}
+
+priv fn has_invalid_restore_path(raw: str) -> bool {
+    if raw.len() == 0u64 || raw.contains("\0") || raw.contains("\\") { return true }
+    for seg in raw.split("/") {
+        if seg == ".." { return true }
+    }
+    false
+}
+
+priv fn join_path_segs(is_abs: bool, segs: [str]) -> str {
+    let sb = std.bytes.Bytes.new()
+    if is_abs { sb.push_byte(47u8) }
+    let i: u64 = 0u64
+    for s in segs {
+        if i > 0u64 { sb.push_byte(47u8) }
+        sb.push_str(s)
+        i = i + 1u64
+    }
+    if !is_abs && segs.len == 0u64 { return "." }
+    sb.into_str_lossy()
+}
+
+priv fn canonicalize_path_no_symlinks(
+    raw: str,
+    must_exist: bool,
+) -> str needs { std.sys.Fs } fails { JsonParseErr } {
+    if has_invalid_restore_path(raw) {
+        fail JsonParseErr.Invalid("invalid path")
+    }
+    let norm = std.path.OsPath.from_str(raw).normalize().to_str_lossy()
+    let is_abs = norm.starts_with("/")
+    let queue: Vec<str> = Vec.new()
+    for part in norm.split("/") {
+        if part.len() > 0u64 && part != "." {
+            queue.push(part.clone())
+        }
+    }
+    let resolved: Vec<str> = Vec.new()
+    if !is_abs {
+        let cwd_canon = try { std.sys.Fs.resolve(".")? } catch { _ => fail JsonParseErr.Invalid("resolve cwd failed") }
+        is_abs = true
+        for cp in cwd_canon.split("/") {
+            if cp.len() > 0u64 && cp != "." {
+                resolved.push(cp.clone())
+            }
+        }
+    }
+    let idx: u64 = 0u64
+    let hops: u32 = 0u32
+    while idx < queue.len() {
+        let seg = queue[idx].clone()
+        if seg == "." || seg.len() == 0u64 {
+            idx = idx + 1u64
+            continue
+        }
+        if seg == ".." {
+            if resolved.len() > 0u64 {
+                let _ = try { resolved.pop()? }
+            } else if is_abs {
+                // ignore .. at root
+            } else {
+                fail JsonParseErr.Invalid("path escapes root")
+            }
+            idx = idx + 1u64
+            continue
+        }
+        let next_list = resolved.clone()
+        next_list.push(seg.clone())
+        let probe = join_path_segs(is_abs, next_list.view_of())
+        let lst: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.lstat(probe)?) } catch { e => .Err(e) }
+        match lst {
+            .Ok(st) => {
+                if st.kind == .Symlink {
+                    hops = hops + 1u32
+                    if hops > 32u32 { fail JsonParseErr.Invalid("symlink loop") }
+                    let tgt = try { std.sys.Fs.read_link(probe)? } catch { _ => fail JsonParseErr.Invalid("read_link failed") }
+                    if tgt.len() == 0u64 || tgt.contains("\0") {
+                        fail JsonParseErr.Invalid("invalid symlink target")
+                    }
+                    let new_q: Vec<str> = Vec.new()
+                    if tgt.starts_with("/") {
+                        is_abs = true
+                        resolved.clear()
+                    }
+                    for tp in tgt.split("/") {
+                        if tp.len() > 0u64 && tp != "." {
+                            new_q.push(tp.clone())
+                        }
+                    }
+                    let rem = idx + 1u64
+                    while rem < queue.len() {
+                        new_q.push(queue[rem].clone())
+                        rem = rem + 1u64
+                    }
+                    queue = move new_q
+                    idx = 0u64
+                    continue
+                }
+                resolved.push(move seg)
+                idx = idx + 1u64
+            }
+            .Err(_) => {
+                resolved.push(move seg)
+                idx = idx + 1u64
+            }
+        }
+    }
+    let out = join_path_segs(is_abs, resolved.view_of())
+    if must_exist {
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(out)?) } catch { e => .Err(e) }
+        if st_res is .Err(_) {
+            fail JsonParseErr.Invalid("path does not exist")
+        }
+    }
+    out
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == 1u64 && s.byte(0u64) == 47u8 { return "/" }
+    s[0u64..end].clone()
+}
+
+priv fn is_path_strictly_inside(canon_child: str, canon_root: str) -> bool {
+    let clean_child = trim_trailing_slashes(canon_child)
+    let clean_root = trim_trailing_slashes(canon_root)
+    if clean_root == "/" {
+        return clean_child.len() > 1u64 && clean_child.starts_with("/")
+    }
+    if clean_child.len() <= clean_root.len() { return false }
+    clean_child.starts_with(clean_root) && clean_child.byte(clean_root.len()) == 47u8
+}
+
+priv fn is_path_same_or_nested(a: str, b: str) -> bool {
+    let ca = trim_trailing_slashes(a)
+    let cb = trim_trailing_slashes(b)
+    if ca == cb { return true }
+    is_path_strictly_inside(ca, cb) || is_path_strictly_inside(cb, ca)
+}
+
+priv fn handle_admin_restore_http(
+    rt: zdb_server.http_ws.ServerRuntime,
+    body: [u8],
+) -> HttpResponseData needs {
+    std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock,
+} {
+    if rt.config.restore_root.len() == 0u64 {
+        return HttpResponseData.error_json(403u16, "forbidden", "HTTP restore requires --restore-root configuration")
+    }
+    let root = match parse_json_body(body) {
+        .Some(v) => v,
+        .None => return HttpResponseData.error_json(400u16, "invalid_json", "expected JSON object"),
+    }
+    if !root.is_object() {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "JSON body must be an object")
+    }
+    if root.get_view("archive_endpoint") is .Some(epv) {
+        if !(epv.is_null()) {
+            return HttpResponseData.error_json(403u16, "forbidden", "archive_endpoint override is not allowed via HTTP restore")
+        }
+    }
+    if root.get_view("archive_bucket") is .Some(abv) {
+        if !(abv.is_null()) {
+            match abv.as_str_view() {
+                .Some(bstr) => {
+                    if bstr != rt.config.archive_bucket {
+                        return HttpResponseData.error_json(403u16, "forbidden", "caller archive_bucket override rejected")
+                    }
+                }
+                .None => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid archive_bucket"),
+            }
+        }
+    }
+    let backup_id = j_str(root, "backup_id") ?? j_str(root, "backup") ?? {
+        return HttpResponseData.error_json(400u16, "missing_backup_id", "missing backup_id")
+    }
+    if backup_id.len() == 0u64 || backup_id.contains("/") || backup_id.contains("\\") || has_invalid_restore_path(backup_id) {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "invalid backup_id")
+    }
+    let target_dir = j_str(root, "target_data_dir") ?? j_str(root, "target_dir") ?? j_str(root, "data_dir") ?? {
+        return HttpResponseData.error_json(400u16, "missing_target_dir", "missing target_dir")
+    }
+    if has_invalid_restore_path(target_dir) {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "target_data_dir contains invalid path traversal")
+    }
+    let canon_root = try { canonicalize_path_no_symlinks(rt.config.restore_root, true)? } catch {
+        _ => return HttpResponseData.error_json(403u16, "forbidden", "configured restore_root does not exist")
+    }
+    let canon_data = try { canonicalize_path_no_symlinks(rt.config.data_dir, true)? } catch {
+        _ => return HttpResponseData.error_json(500u16, "internal_error", "failed to canonicalize live data_dir")
+    }
+    let canon_target = try { canonicalize_path_no_symlinks(target_dir, false)? } catch {
+        _ => return HttpResponseData.error_json(400u16, "invalid_argument", "failed to canonicalize target_data_dir")
+    }
+    if !is_path_strictly_inside(canon_target, canon_root) {
+        return HttpResponseData.error_json(403u16, "forbidden", "target_data_dir must be strictly inside configured restore_root")
+    }
+    if is_path_same_or_nested(canon_target, canon_data) {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "cannot restore directly over live running data_dir")
+    }
+
+    let archive_bucket = rt.config.archive_bucket.clone()
+    let effective_ep = if rt.config.archive_endpoint.len() > 0u64 {
+        rt.config.archive_endpoint.clone()
+    } else {
+        "${rt.config.data_dir}/archive"
+    }
+    let use_sigv4 = rt.config.archive_access_key_id.len() > 0u64 &&
+        rt.config.archive_secret_access_key.len() > 0u64 &&
+        (effective_ep.starts_with("http://") || effective_ep.starts_with("https://"))
+
+    let res: Result<zdb_server.archive.backup_restore.RestoreSummary, zdb_server.archive.backup_restore.BackupError> = if use_sigv4 {
+        let client_res: Result<zdb_server.archive.local_object_store.ObjectStoreClient, zdb_server.background_workers.WorkerError> = try {
+            .Ok(zdb_server.background_workers.open_archive_client(rt.config, archive_bucket)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move client_res {
+            .Err(_) => .Err(.ObjectStore(.InvalidEndpoint)),
+            .Ok(client) => try {
+                .Ok(zdb_server.archive.backup_restore.BackupManager.restore_from_store_pitr_for_node(
+                    client,
+                    backup_id,
+                    canon_target,
+                    zdb_server.archive.backup_restore.default_max_total_backup_bytes,
+                    .None,
+                    .None,
+                    j_bool(root, "replay_wal") ?? false,
+                    rt.config.node_id,
+                )?)
+            } catch {
+                e => .Err(e)
+            },
+        }
+    } else {
+        let opts = zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
+            backup_id_or_path: backup_id,
+            target_data_dir: canon_target,
+            archive_endpoint: effective_ep,
+            archive_bucket: archive_bucket,
+            signing_key: if rt.config.archive_signing_key.len() > 0u64 { .Some(rt.config.archive_signing_key.clone()) } else { .None },
+            bearer_token: if rt.config.archive_bearer_token.len() > 0u64 { .Some(rt.config.archive_bearer_token.clone()) } else { .None },
+            replay_wal: j_bool(root, "replay_wal") ?? false,
+            node_id: rt.config.node_id.clone(),
+            allow_legacy_lineage: j_bool(root, "allow_legacy_lineage") ?? false,
+        }
+        try {
+            .Ok(zdb_server.archive.backup_restore.BackupManager.restore_from_archive(opts)?)
+        } catch {
+            e => .Err(e)
+        }
+    }
+    match move res {
+        .Ok(s) => HttpResponseData.json(200u16, "{\"ok\":true,\"status\":\"ok\",\"previous_epoch\":${s.previous_epoch},\"new_epoch\":${s.new_epoch},\"sst_count\":${s.sst_count},\"wal_count\":${s.wal_count}}"),
+        .Err(_) => HttpResponseData.error_json(400u16, "restore_failed", "restore failed"),
+    }
+}
+
+priv fn apply_gc_config_overrides(
+    base: zdb_core.partition.gc.GcConfig,
+    retain_opt: Option<u64>,
+    retention_sec_opt: Option<u64>,
+) -> zdb_core.partition.gc.GcConfig {
+    let cfg = base
+    if retain_opt is .Some(ro) {
+        cfg.min_retained_revisions = ro
+        if retention_sec_opt is .None {
+            cfg.retention_ns = 0i64
+        }
+    }
+    if retention_sec_opt is .Some(rs) {
+        cfg.retention_ns = rs.saturating_mul(1_000_000_000u64).to_i64()
+    }
+    cfg
+}
+
+priv fn handle_admin_gc_http(
+    rt: zdb_server.http_ws.ServerRuntime,
+    body: [u8],
+) -> HttpResponseData needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    let pid_opt: Option<str> = .None
+    let explicit_floor_opt: Option<u64> = .None
+    let retain_opt: Option<u64> = .None
+    let retention_sec_opt: Option<u64> = .None
+
+    let has_nonempty_body = false
+    let bi: u64 = 0u64
+    while bi < body.len {
+        let ch = body[bi]
+        if ch != 32u8 && ch != 9u8 && ch != 10u8 && ch != 13u8 {
+            has_nonempty_body = true
+            break
+        }
+        bi = bi + 1u64
+    }
+    if has_nonempty_body {
+        let root = match parse_json_body(body) {
+            .Some(v) => v,
+            .None => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid JSON body"),
+        }
+        if !root.is_object() {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "JSON body must be an object")
+        }
+        if j_str(root, "partition_id") is .Some(pid) {
+            if pid.len() > 0u64 {
+                pid_opt = .Some(pid)
+            }
+        }
+        if root.get_view("target_floor") is .Some(tfv) {
+            if !(tfv.is_null()) {
+                match tfv.as_u64() {
+                    .Some(tf) => { explicit_floor_opt = .Some(tf) }
+                    .None => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid target_floor"),
+                }
+            }
+        }
+        if root.get_view("retain_revisions") is .Some(rrv) {
+            if !(rrv.is_null()) {
+                match rrv.as_u64() {
+                    .Some(rr) => { retain_opt = .Some(rr) }
+                    .None => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid retain_revisions"),
+                }
+            }
+        }
+        if root.get_view("retention_sec") is .Some(rsv) {
+            if !(rsv.is_null()) {
+                match rsv.as_u64() {
+                    .Some(rs) => { retention_sec_opt = .Some(rs) }
+                    .None => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid retention_sec"),
+                }
+            }
+        }
+    }
+
+    let journal_deleted: u64 = 0u64
+    let receipts_deleted: u64 = 0u64
+    let tombstones_deleted: u64 = 0u64
+    let dropped_index_keys_deleted: u64 = 0u64
+    let dropped_indexes_removed: u64 = 0u64
+    let previous_gc_floor: u64 = 0u64
+    let new_gc_floor: u64 = 0u64
+    let has_more = false
+
+    if rt.raft is .Some(ref_r) {
+        let pids: Vec<str> = Vec.new()
+        if pid_opt is .Some(tp) {
+            pids.push(tp)
+        } else {
+            rt.engine_lock.lock_shared()
+            let disc = try {
+                zdb_core.partition.partition_engine.PartitionEngine.discover_partitions(rt.partition_engine, .None)?
+            } catch {
+                _ => {
+                    rt.engine_lock.unlock_shared()
+                    return HttpResponseData.error_json(500u16, "gc_failed", "failed to discover partitions")
+                }
+            }
+            rt.engine_lock.unlock_shared()
+            for dp in move disc {
+                if dp != zdb_core.partition.security_catalog.catalog_partition_id {
+                    pids.push(dp)
+                }
+            }
+        }
+        for pid in pids.view_of() {
+            let gid = ref_r.group_for_partition(pid)
+            let cur_floor = try {
+                zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.lsm, pid, .None)?
+            } catch {
+                _ => 0u64
+            }
+            if cur_floor > previous_gc_floor { previous_gc_floor = cur_floor }
+
+            if ref_r.is_leader(gid) {
+                rt.engine_lock.lock_exclusive_drained(rt.lsm)
+                let saved_cfg = rt.gc_manager.get_config()
+                rt.gc_manager.set_config(apply_gc_config_overrides(saved_cfg, retain_opt, retention_sec_opt))
+                let safe_res: Result<u64, zdb_core.partition.gc.GcError> = try {
+                    .Ok(rt.gc_manager.compute_safe_target_floor(pid, explicit_floor_opt)?)
+                } catch {
+                    e => .Err(e)
+                }
+                rt.gc_manager.set_config(saved_cfg)
+                rt.engine_lock.unlock_exclusive()
+                let safe_floor = match safe_res {
+                    .Ok(sf) => sf,
+                    .Err(_) => return HttpResponseData.error_json(500u16, "gc_failed", "failed to compute gc floor"),
+                }
+                let eff_floor = if safe_floor > cur_floor { safe_floor } else { cur_floor }
+                if eff_floor > cur_floor {
+                    let ok = ref_r.propose_advance_gc_floor(gid, pid, eff_floor, 5000u64)
+                    if !ok {
+                        return HttpResponseData.error_json(503u16, "not_leader", "failed to propose gc floor")
+                    }
+                }
+            } else if explicit_floor_opt is .Some(_) {
+                return HttpResponseData.error_json(503u16, "not_leader", "not leader for partition")
+            }
+
+            let rep_floor = try {
+                zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.lsm, pid, .None)?
+            } catch {
+                _ => cur_floor
+            }
+            rt.engine_lock.lock_exclusive_drained(rt.lsm)
+            let sw_res: Result<zdb_core.partition.gc.GcCycleStats, zdb_core.partition.gc.GcError> = try {
+                .Ok(rt.gc_manager.sweep_up_to_replicated_floor(pid, rep_floor)?)
+            } catch {
+                e => .Err(e)
+            }
+            if sw_res is .Ok(sw) {
+                journal_deleted = journal_deleted + sw.journal_deleted
+                receipts_deleted = receipts_deleted + sw.receipts_deleted
+                tombstones_deleted = tombstones_deleted + sw.tombstones_deleted
+                dropped_index_keys_deleted = dropped_index_keys_deleted + sw.dropped_index_keys_deleted
+                dropped_indexes_removed = dropped_indexes_removed + sw.dropped_indexes_cleaned
+                if sw.floor_applied > new_gc_floor { new_gc_floor = sw.floor_applied }
+            } else {
+                rt.engine_lock.unlock_exclusive()
+                return HttpResponseData.error_json(500u16, "gc_failed", "gc sweep failed")
+            }
+            rt.engine_lock.unlock_exclusive()
+        }
+    } else {
+        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        let saved_cfg = rt.gc_manager.get_config()
+        rt.gc_manager.set_config(apply_gc_config_overrides(saved_cfg, retain_opt, retention_sec_opt))
+        let pids: Vec<str> = Vec.new()
+        if pid_opt is .Some(tp) {
+            pids.push(tp)
+        } else {
+            let disc = try {
+                zdb_core.partition.partition_engine.PartitionEngine.discover_partitions(rt.partition_engine, .None)?
+            } catch {
+                _ => {
+                    rt.gc_manager.set_config(saved_cfg)
+                    rt.engine_lock.unlock_exclusive()
+                    return HttpResponseData.error_json(500u16, "gc_failed", "failed to discover partitions")
+                }
+            }
+            for dp in move disc {
+                if dp != zdb_core.partition.security_catalog.catalog_partition_id {
+                    pids.push(dp)
+                }
+            }
+        }
+        for pid in pids.view_of() {
+            let prev_floor = try {
+                zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.lsm, pid, .None)?
+            } catch {
+                _ => 0u64
+            }
+            if prev_floor > previous_gc_floor { previous_gc_floor = prev_floor }
+            let cyc_res: Result<zdb_core.partition.gc.GcCycleStats, zdb_core.partition.gc.GcError> = try {
+                .Ok(rt.gc_manager.run_cycle(pid, explicit_floor_opt)?)
+            } catch {
+                e => .Err(e)
+            }
+            match move cyc_res {
+                .Ok(cyc) => {
+                    journal_deleted = journal_deleted + cyc.journal_deleted
+                    receipts_deleted = receipts_deleted + cyc.receipts_deleted
+                    tombstones_deleted = tombstones_deleted + cyc.tombstones_deleted
+                    dropped_index_keys_deleted = dropped_index_keys_deleted + cyc.dropped_index_keys_deleted
+                    dropped_indexes_removed = dropped_indexes_removed + cyc.dropped_indexes_cleaned
+                    if cyc.floor_applied > new_gc_floor { new_gc_floor = cyc.floor_applied }
+                }
+                .Err(_) => {
+                    rt.gc_manager.set_config(saved_cfg)
+                    rt.engine_lock.unlock_exclusive()
+                    return HttpResponseData.error_json(500u16, "gc_failed", "gc cycle failed")
+                }
+            }
+        }
+        rt.gc_manager.set_config(saved_cfg)
+        rt.engine_lock.unlock_exclusive()
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"status\":\"ok\",\"journal_deleted\":")
+    b.push_u64(journal_deleted)
+    b.push_str(",\"receipts_deleted\":")
+    b.push_u64(receipts_deleted)
+    b.push_str(",\"tombstones_deleted\":")
+    b.push_u64(tombstones_deleted)
+    b.push_str(",\"dropped_index_keys_deleted\":")
+    b.push_u64(dropped_index_keys_deleted)
+    b.push_str(",\"dropped_indexes_removed\":")
+    b.push_u64(dropped_indexes_removed)
+    b.push_str(",\"snapshots_expired\":0,\"previous_gc_floor\":")
+    b.push_u64(previous_gc_floor)
+    b.push_str(",\"new_gc_floor\":")
+    b.push_u64(new_gc_floor)
+    b.push_str(",\"has_more\":")
+    b.push_str(if has_more { "true" } else { "false" })
+    b.push_str(",\"gc_floor\":")
+    b.push_u64(new_gc_floor)
+    b.push_str("}")
+    HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
+}
+
+pub fn handle_http_request(
+    rt: zdb_server.http_ws.ServerRuntime,
+    head: zdb_server.http_codec.ParsedHttpHead,
+    body: [u8],
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    has_valid_admin_token: bool,
+) -> HttpResponseData needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} {
+    let p = head.path_no_query
+    let is_adm = zdb_server.http_ws.is_admin_auth(auth_opt, has_valid_admin_token, rt.config, rt.opts)
+
+    if p == "/v1/schema" || p == "/v1/query" || p == "/v1/mutate" {
+        if is_loopback_dev_guard_active(rt) && !zdb_server.http_codec.is_allowed_loopback_host(head.host) {
+            return HttpResponseData.error_json(403u16, "forbidden", "non-loopback Host header rejected")
+        }
+    }
+    if p == "/v1/schema" && head.method == "GET" {
+        if !rt.config.allow_anonymous_dev && auth_opt is .None {
+            return HttpResponseData.error_json(401u16, "unauthorized", "authentication required")
+        }
+        return handle_get_schema_json(rt)
+    }
+    if p == "/v1/query" && head.method == "POST" {
+        return handle_json_query(rt, body, auth_opt, is_adm)
+    }
+    if p == "/v1/mutate" && head.method == "POST" {
+        return handle_json_mutate(rt, body, auth_opt)
+    }
+
+    if p.starts_with("/admin/") {
+        let req_admin = (p != "/admin/query" && p != "/admin/mutate")
+        if check_admin_csrf_and_auth(rt, head, body, auth_opt, has_valid_admin_token, req_admin) is .Some(err_resp) {
+            return err_resp
+        }
+        if p == "/admin/schema" && head.method == "GET" {
+            return handle_get_schema_json(rt)
+        }
+        if p == "/admin/memberships" && head.method == "DELETE" {
+            return handle_admin_security(rt, body, "revoke_membership")
+        }
+        if p == "/admin/index" && (head.method == "POST" || head.method == "DELETE") {
+            return handle_admin_index_http(rt, head.method, head.query, body)
+        }
+        if (p == "/admin/schema/rules" || p == "/admin/schema" || p == "/admin/rules") && (head.method == "POST" || head.method == "DELETE") {
+            return handle_admin_schema_rules_http(rt, head.method, head.query, body)
+        }
+        if head.method != "POST" {
+            return HttpResponseData.error_json(405u16, "method_not_allowed", "unsupported method for admin endpoint")
+        }
+        if p == "/admin/security" {
+            return handle_admin_security(rt, body, "")
+        }
+        if p == "/admin/rls" {
+            return handle_admin_security(rt, body, "register_policy")
+        }
+        if p == "/admin/memberships" {
+            return handle_admin_security(rt, body, "grant_membership")
+        }
+        if p == "/admin/rls/simulate" {
+            return handle_rls_simulate(rt, body)
+        }
+        if p == "/admin/query" {
+            return handle_json_query(rt, body, auth_opt, is_adm)
+        }
+        if p == "/admin/mutate" {
+            return handle_json_mutate(rt, body, auth_opt)
+        }
+        if p == "/admin/boundaries" {
+            return handle_admin_boundaries_http(rt, body)
+        }
+        if p == "/admin/backup" {
+            return handle_admin_backup_http(rt, body)
+        }
+        if p == "/admin/restore" {
+            return handle_admin_restore_http(rt, body)
+        }
+        if p == "/admin/gc" {
+            return handle_admin_gc_http(rt, body)
+        }
+        if p == "/admin/raft/compact" {
+            match rt.raft {
+                .None => return HttpResponseData.error_json(400u16, "raft_not_enabled", "raft not enabled"),
+                .Some(ref_r) => {
+                    let compacted: u32 = 0u32
+                    let last_snap: u64 = 0u64
+                    let gcount = ref_r.group_count()
+                    let gi: u32 = 0u32
+                    while gi < gcount {
+                        let c_res: Option<u64> = ref_r.with_group_locked(gi) { mut st =>
+                            if st.raft.applied_index > st.raft.log.snapshot_index() {
+                                let _ = try { st.raft.compact_log(st.raft.applied_index)? }
+                            }
+                            st.raft.log.snapshot_index()
+                        }
+                        if c_res is .Some(si) {
+                            last_snap = si
+                            compacted = compacted + 1u32
+                        }
+                        gi = gi + 1u32
+                    }
+                    return HttpResponseData.json(200u16, "{\"ok\":true,\"compacted_groups\":${compacted},\"snapshot_index\":${last_snap}}")
+                }
+            }
+        }
+        return HttpResponseData.error_json(404u16, "not_found", "unknown admin endpoint")
+    }
+
+    HttpResponseData.error_json(404u16, "not_found", "route not found")
+}
+
+pub fn dispatch_admin_security_action(
+    rt: zdb_server.http_ws.ServerRuntime,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    has_valid_admin_token: bool,
+    action: u8,
+    json_body: [u8],
+) -> HttpResponseData needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} {
+    let is_adm = zdb_server.http_ws.is_admin_auth(auth_opt, has_valid_admin_token, rt.config, rt.opts)
+    // Actions 6 (json_query) and 7 (json_mutate) enforce per-user / RLS authorization.
+    if action == 6u8 {
+        return handle_json_query(rt, json_body, auth_opt, is_adm)
+    }
+    if action == 7u8 {
+        return handle_json_mutate(rt, json_body, auth_opt)
+    }
+    if action == 5u8 {
+        if !rt.config.allow_anonymous_dev && auth_opt is .None && !is_adm {
+            return HttpResponseData.error_json(401u16, "unauthorized", "authentication required")
+        }
+        return handle_get_schema_json(rt)
+    }
+    if !is_adm {
+        return HttpResponseData.error_json(403u16, "forbidden", "admin privileges required")
+    }
+    if action == 1u8 {
+        return handle_admin_security(rt, json_body, "register_policy")
+    }
+    if action == 2u8 {
+        return handle_admin_security(rt, json_body, "grant_membership")
+    }
+    if action == 3u8 {
+        return handle_admin_security(rt, json_body, "revoke_membership")
+    }
+    if action == 4u8 {
+        return handle_admin_boundaries_http(rt, json_body)
+    }
+    if action == 10u8 {
+        return handle_admin_schema_rules_http(rt, "POST", "", json_body)
+    }
+    if action == 11u8 {
+        return handle_admin_schema_rules_http(rt, "DELETE", "", json_body)
+    }
+    if action == 8u8 {
+        return handle_admin_index_http(rt, "POST", "", json_body)
+    }
+    if action == 9u8 {
+        return handle_admin_index_http(rt, "DELETE", "", json_body)
+    }
+    if action == 12u8 {
+        return handle_admin_gc_http(rt, json_body)
+    }
+    if action == 13u8 {
+        return handle_admin_backup_http(rt, json_body)
+    }
+    if action == 14u8 {
+        return handle_rls_simulate(rt, json_body)
+    }
+    HttpResponseData.error_json(400u16, "unknown_action", "unsupported admin security action")
+}

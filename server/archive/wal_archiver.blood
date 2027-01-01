@@ -1,0 +1,2501 @@
+namespace zdb_server.archive.wal_archiver
+
+pub const max_wal_manifest_bytes: u64 = 8u64 * 1024u64 * 1024u64
+pub const max_wal_archive_segment_bytes: u64 = 64u64 * 1024u64 * 1024u64
+pub const default_node_id: str = "node-1"
+pub const wal_lineage_filename: str = "wal_lineage.id"
+pub const wal_lineage_hex_len: u64 = 32u64
+pub const default_superseded_grace_ns: i64 = 60_000_000_000
+
+@derive(Eq, Show)
+pub enum WalArchiveError {
+    CorruptWalArchive,
+    CorruptWalSegment,
+    InvalidWalManifest,
+    InvalidWalSignature,
+    InvalidNodeId,
+    LineageMismatch,
+    EpochChanged,
+    ObjectStore(zdb_server.archive.local_object_store.ObjectStoreError),
+    Io(std.sys.IoError),
+}
+
+priv fn wrap_obj(e: zdb_server.archive.local_object_store.ObjectStoreError) -> WalArchiveError {
+    .ObjectStore(e)
+}
+
+priv fn wrap_sys_io(move e: std.sys.IoError) -> WalArchiveError {
+    .Io(move e)
+}
+
+/// Monotonic sequence-range to archive-observation timestamp mapping for sub-segment PITR precision.
+@derive(Copy, Eq, Show)
+pub struct SeqTimestampSpan {
+    pub min_seq: u64,
+    pub max_seq: u64,
+    pub ts_ns: i64,
+}
+
+/// Metadata recorded in `wal/<epoch>/<node_id>/wal_manifest.json` for each archived WAL segment.
+@derive(Eq)
+pub struct WalSegmentMeta {
+    pub segment_id: u64,
+    pub min_seq: u64,
+    pub max_seq: u64,
+    pub min_ts_ns: i64,
+    pub max_ts_ns: i64,
+    pub crc32c: u32,
+    pub sha256: Option<[u8; 32]> = .None,
+    pub byte_len: u64,
+    pub sealed: bool = false,
+    pub spans: Vec<SeqTimestampSpan> = Vec.new(),
+    pub object_key: str = "",
+}
+
+pub fn WalSegmentMeta.duplicate(m: WalSegmentMeta) -> WalSegmentMeta {
+    let spans_copy: Vec<SeqTimestampSpan> = Vec.with_capacity(m.spans.len())
+    for sp in m.spans {
+        spans_copy.push(sp)
+    }
+    WalSegmentMeta {
+        segment_id: m.segment_id,
+        min_seq: m.min_seq,
+        max_seq: m.max_seq,
+        min_ts_ns: m.min_ts_ns,
+        max_ts_ns: m.max_ts_ns,
+        crc32c: m.crc32c,
+        sha256: m.sha256,
+        byte_len: m.byte_len,
+        sealed: m.sealed,
+        spans: move spans_copy,
+        object_key: m.object_key.clone(),
+    }
+}
+
+/// Resolves the observed archive timestamp (ns) for a WAL frame `seq` within this segment.
+pub fn WalSegmentMeta.timestamp_for_seq(m: WalSegmentMeta, seq: u64) -> i64 {
+    if m.spans.len() == 0u64 {
+        return m.max_ts_ns
+    }
+    for sp in m.spans {
+        if seq >= sp.min_seq && seq <= sp.max_seq {
+            return sp.ts_ns
+        }
+    }
+    if seq < m.spans[0u64].min_seq {
+        return m.min_ts_ns
+    }
+    m.max_ts_ns
+}
+
+/// Epoch- and node-scoped CRC32C-verified WAL archive manifest (`wal/<epoch>/<node_id>/wal_manifest.json`).
+@derive(Eq)
+pub struct WalArchiveManifest {
+    pub database_epoch: u64,
+    pub manifest_crc32c: u32 = 0u32,
+    pub segments: Vec<WalSegmentMeta> = Vec.new(),
+    pub used_legacy_layout: bool = false,
+    pub node_id: str = "",
+    pub lineage_id: str = "",
+    pub max_ts_ns: i64 = 0,
+}
+
+pub fn WalArchiveManifest.duplicate(m: WalArchiveManifest) -> WalArchiveManifest {
+    let segs: Vec<WalSegmentMeta> = Vec.with_capacity(m.segments.len())
+    for s in m.segments {
+        segs.push(s.duplicate())
+    }
+    WalArchiveManifest {
+        database_epoch: m.database_epoch,
+        manifest_crc32c: m.manifest_crc32c,
+        segments: move segs,
+        used_legacy_layout: m.used_legacy_layout,
+        node_id: m.node_id.clone(),
+        lineage_id: m.lineage_id.clone(),
+        max_ts_ns: m.max_ts_ns,
+    }
+}
+
+priv fn push_i64_str(mut out: std.bytes.Bytes, v: i64) {
+    if v >= 0 {
+        out.push_u64(v.to_u64())
+    } else if v == std.i64.MIN {
+        out.push_str("-9223372036854775808")
+    } else {
+        out.push_byte('-')
+        out.push_u64((-v).to_u64())
+    }
+}
+
+priv fn put_u64_le(mut out: [u8; 8], v: u64) {
+    out[0] = (v & 0xFFu64).to_u8()
+    out[1] = ((v >> 8) & 0xFFu64).to_u8()
+    out[2] = ((v >> 16) & 0xFFu64).to_u8()
+    out[3] = ((v >> 24) & 0xFFu64).to_u8()
+    out[4] = ((v >> 32) & 0xFFu64).to_u8()
+    out[5] = ((v >> 40) & 0xFFu64).to_u8()
+    out[6] = ((v >> 48) & 0xFFu64).to_u8()
+    out[7] = ((v >> 56) & 0xFFu64).to_u8()
+}
+
+priv fn put_u32_le(mut out: [u8; 4], v: u32) {
+    out[0] = (v & 0xFFu32).to_u8()
+    out[1] = ((v >> 8) & 0xFFu32).to_u8()
+    out[2] = ((v >> 16) & 0xFFu32).to_u8()
+    out[3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() |
+        (b[off + 1u64].to_u32() << 8) |
+        (b[off + 2u64].to_u32() << 16) |
+        (b[off + 3u64].to_u32() << 24)
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    b[off].to_u64() |
+        (b[off + 1u64].to_u64() << 8) |
+        (b[off + 2u64].to_u64() << 16) |
+        (b[off + 3u64].to_u64() << 24) |
+        (b[off + 4u64].to_u64() << 32) |
+        (b[off + 5u64].to_u64() << 40) |
+        (b[off + 6u64].to_u64() << 48) |
+        (b[off + 7u64].to_u64() << 56)
+}
+
+priv fn format_u32_hex8_lower(v: u32) -> str {
+    let bytes: [u8; 4] = [
+        ((v >> 24) & 0xFFu32).to_u8(),
+        ((v >> 16) & 0xFFu32).to_u8(),
+        ((v >> 8) & 0xFFu32).to_u8(),
+        (v & 0xFFu32).to_u8(),
+    ]
+    std.enc.hex_str(bytes)
+}
+
+priv fn parse_hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(10u8 + (c - 'a')) }
+    if c >= 'A' && c <= 'F' { return .Some(10u8 + (c - 'A')) }
+    .None
+}
+
+priv fn parse_hex32(hex: str) -> Option<[u8; 32]> {
+    if hex.len() != 64u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let hi = parse_hex_nibble(hex.byte(i * 2u64))?
+        let lo = parse_hex_nibble(hex.byte(i * 2u64 + 1u64))?
+        out[i] = (hi << 4) | lo
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn encode_segments_array_json(segments: [WalSegmentMeta]) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < segments.len {
+        if i > 0u64 { out.push_byte(',') }
+        let seg = segments[i]
+        out.push_str("{\"segment_id\":")
+        out.push_u64(seg.segment_id)
+        out.push_str(",\"min_seq\":")
+        out.push_u64(seg.min_seq)
+        out.push_str(",\"max_seq\":")
+        out.push_u64(seg.max_seq)
+        out.push_str(",\"min_ts_ns\":")
+        push_i64_str(mut out, seg.min_ts_ns)
+        out.push_str(",\"max_ts_ns\":")
+        push_i64_str(mut out, seg.max_ts_ns)
+        out.push_str(",\"crc32c\":")
+        out.push_u64(seg.crc32c.to_u64())
+        out.push_str(",\"byte_len\":")
+        out.push_u64(seg.byte_len)
+        out.push_str(",\"sealed\":")
+        out.push_str(if seg.sealed { "true" } else { "false" })
+        out.push_str(",\"spans\":[")
+        let si: u64 = 0u64
+        while si < seg.spans.len() {
+            if si > 0u64 { out.push_byte(',') }
+            let sp = seg.spans[si]
+            out.push_str("{\"min_seq\":")
+            out.push_u64(sp.min_seq)
+            out.push_str(",\"max_seq\":")
+            out.push_u64(sp.max_seq)
+            out.push_str(",\"ts_ns\":")
+            push_i64_str(mut out, sp.ts_ns)
+            out.push_byte('}')
+            si = si + 1u64
+        }
+        out.push_byte(']')
+        if seg.object_key.len() > 0u64 {
+            out.push_str(",\"object_key\":")
+            zdb_server.json_codec.write_json_string(mut out, seg.object_key)
+        }
+        if seg.sha256 is .Some(digest) {
+            out.push_str(",\"sha256\":\"")
+            out.push_str(std.enc.hex_str(digest))
+            out.push_byte('"')
+        }
+        out.push_byte('}')
+        i = i + 1u64
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn compute_wal_manifest_hmac(
+    key: str,
+    database_epoch: u64,
+    node_id: str,
+    lineage_id: str,
+    max_ts_ns: i64,
+    canonical_segments_json: str,
+) -> [u8; 32] {
+    let input = std.bytes.Bytes.with_capacity(
+        64u64 + node_id.len() + lineage_id.len() + canonical_segments_json.len(),
+    )
+    input.push_str("ZDB-WAL-MANIFEST-V1")
+    let buf8: [u8; 8] = [0u8; 8]
+    let buf4: [u8; 4] = [0u8; 4]
+
+    put_u64_le(mut buf8, database_epoch)
+    input.push_bytes(buf8)
+
+    put_u32_le(mut buf4, node_id.len().to_u32())
+    input.push_bytes(buf4)
+    input.push_str(node_id)
+
+    put_u32_le(mut buf4, lineage_id.len().to_u32())
+    input.push_bytes(buf4)
+    input.push_str(lineage_id)
+
+    put_u64_le(mut buf8, max_ts_ns.to_u64())
+    input.push_bytes(buf8)
+
+    put_u32_le(mut buf4, canonical_segments_json.len().to_u32())
+    input.push_bytes(buf4)
+    input.push_str(canonical_segments_json)
+
+    std.crypto.hmac_sha256(key, input.view_of())
+}
+
+pub fn WalArchiveManifest.encode_json(m: WalArchiveManifest) -> str {
+    m.encode_json_signed(.None)
+}
+
+pub fn WalArchiveManifest.encode_json_signed(
+    m: WalArchiveManifest,
+    signing_key: Option<str>,
+) -> str {
+    let segments_json = encode_segments_array_json(m.segments.view_of())
+    let crc = std.hash.crc32c(segments_json)
+
+    let eff_max_ts = m.max_ts_ns
+    for seg in m.segments {
+        if seg.max_ts_ns > eff_max_ts {
+            eff_max_ts = seg.max_ts_ns
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(segments_json.len() + 256u64)
+    out.push_str("{\"version\":1,\"database_epoch\":")
+    out.push_u64(m.database_epoch)
+    out.push_str(",\"node_id\":")
+    zdb_server.json_codec.write_json_string(mut out, m.node_id)
+    out.push_str(",\"lineage_id\":")
+    zdb_server.json_codec.write_json_string(mut out, m.lineage_id)
+    out.push_str(",\"max_ts_ns\":")
+    push_i64_str(mut out, eff_max_ts)
+    out.push_str(",\"manifest_crc32c\":")
+    out.push_u64(crc.to_u64())
+    out.push_str(",\"segments\":")
+    out.push_str(segments_json)
+
+    if signing_key is .Some(key) {
+        if key.len() > 0u64 {
+            let mac = compute_wal_manifest_hmac(
+                key,
+                m.database_epoch,
+                m.node_id,
+                m.lineage_id,
+                eff_max_ts,
+                segments_json,
+            )
+            out.push_str(",\"manifest_hmac_sha256\":\"")
+            out.push_str(std.enc.hex_str(mac))
+            out.push_byte('"')
+        }
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn json_as_u64(v: view std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => try { .Some(std.json.decode<u64>(value.text)?) } catch { std.json.Bad { .. } => .None },
+        _ => .None,
+    }
+}
+
+priv fn json_as_i64(v: view std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => try { .Some(std.json.decode<i64>(value.text)?) } catch { std.json.Bad { .. } => .None },
+        _ => .None,
+    }
+}
+
+priv fn json_as_bool(v: view std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn WalArchiveManifest.decode_json(raw: [u8]) -> WalArchiveManifest fails { WalArchiveError } {
+    WalArchiveManifest.decode_json_verified(raw, .None)?
+}
+
+pub fn WalArchiveManifest.decode_json_verified(
+    raw: [u8],
+    signing_key: Option<str>,
+) -> WalArchiveManifest fails { WalArchiveError } {
+    if raw.len == 0u64 || raw.len > max_wal_manifest_bytes {
+        fail .InvalidWalManifest
+    }
+    let raw_str = try { std.bytes.to_str(raw)? } catch { _ => fail WalArchiveError.InvalidWalManifest }
+    let root = try { std.json.decode<std.json.Value>(raw_str)? } catch { _ => fail WalArchiveError.InvalidWalManifest }
+
+    let version_v = root.get_view("version") ?? { fail .InvalidWalManifest }
+    let version = json_as_u64(version_v) ?? { fail .InvalidWalManifest }
+    if version != 1u64 { fail .InvalidWalManifest }
+
+    let epoch_v = root.get_view("database_epoch") ?? { fail .InvalidWalManifest }
+    let database_epoch = json_as_u64(epoch_v) ?? { fail .InvalidWalManifest }
+
+    let crc_v = root.get_view("manifest_crc32c") ?? { fail .InvalidWalManifest }
+    let crc_u64 = json_as_u64(crc_v) ?? { fail .InvalidWalManifest }
+    if crc_u64 > 0xFFFF_FFFFu64 { fail .InvalidWalManifest }
+    let manifest_crc32c = crc_u64.to_u32()
+
+    let node_id_slice: str = match root.get_view("node_id") {
+        .Some(nv) => match nv {
+            .Null => "",
+            .Str { value } => value.clone(),
+            _ => fail .InvalidWalManifest,
+        },
+        .None => "",
+    }
+    let lineage_id_slice: str = match root.get_view("lineage_id") {
+        .Some(lv) => match lv {
+            .Null => "",
+            .Str { value } => value.clone(),
+            _ => fail .InvalidWalManifest,
+        },
+        .None => "",
+    }
+    let eff_max_ts: i64 = match root.get_view("max_ts_ns") {
+        .Some(tv) => match tv {
+            .Null => 0,
+            _ => json_as_i64(tv) ?? { fail .InvalidWalManifest },
+        },
+        .None => 0,
+    }
+    let manifest_hmac_opt: Option<str> = match root.get_view("manifest_hmac_sha256") {
+        .Some(hv) => match hv {
+            .Null => .None,
+            .Str { value } => .Some(value.clone()),
+            _ => fail .InvalidWalManifest,
+        },
+        .None => .None,
+    }
+
+    let segs_v = root.get_view("segments") ?? { fail .InvalidWalManifest }
+    let segs: Vec<WalSegmentMeta> = match segs_v {
+        .List { items } => {
+            let out: Vec<WalSegmentMeta> = Vec.with_capacity(items.len())
+            for ii in 0..items.len() {
+                let item = items[ii]
+                let seg_id = json_as_u64(item.get_view("segment_id") ?? { fail .InvalidWalManifest }) ?? { fail .InvalidWalManifest }
+                let min_seq = json_as_u64(item.get_view("min_seq") ?? { fail .InvalidWalManifest }) ?? { fail .InvalidWalManifest }
+                let max_seq = json_as_u64(item.get_view("max_seq") ?? { fail .InvalidWalManifest }) ?? { fail .InvalidWalManifest }
+                let min_ts_ns = json_as_i64(item.get_view("min_ts_ns") ?? { fail .InvalidWalManifest }) ?? { fail .InvalidWalManifest }
+                let max_ts_ns = json_as_i64(item.get_view("max_ts_ns") ?? { fail .InvalidWalManifest }) ?? { fail .InvalidWalManifest }
+                let scrc_u64 = json_as_u64(item.get_view("crc32c") ?? { fail .InvalidWalManifest }) ?? { fail .InvalidWalManifest }
+                if scrc_u64 > 0xFFFF_FFFFu64 { fail .InvalidWalManifest }
+                let byte_len = json_as_u64(item.get_view("byte_len") ?? { fail .InvalidWalManifest }) ?? { fail .InvalidWalManifest }
+                let sealed: bool = match item.get_view("sealed") {
+                    .Some(bv) => json_as_bool(bv) ?? { fail .InvalidWalManifest },
+                    .None => false,
+                }
+
+                let spans: Vec<SeqTimestampSpan> = Vec.new()
+                if item.get_view("spans") is .Some(sp_val) {
+                    match sp_val {
+                        .Null => {},
+                        .List { items: sp_items } => {
+                            for sj in 0..sp_items.len() {
+                                let sp_it = sp_items[sj]
+                                let smin = json_as_u64(sp_it.get_view("min_seq") ?? { fail .InvalidWalManifest }) ?? { fail .InvalidWalManifest }
+                                let smax = json_as_u64(sp_it.get_view("max_seq") ?? { fail .InvalidWalManifest }) ?? { fail .InvalidWalManifest }
+                                let sts = json_as_i64(sp_it.get_view("ts_ns") ?? { fail .InvalidWalManifest }) ?? { fail .InvalidWalManifest }
+                                spans.push(SeqTimestampSpan {
+                                    min_seq: smin,
+                                    max_seq: smax,
+                                    ts_ns: sts,
+                                })
+                            }
+                        },
+                        _ => fail .InvalidWalManifest,
+                    }
+                }
+
+                let obj_key: str = match item.get_view("object_key") {
+                    .Some(ov) => match ov {
+                        .Null => "",
+                        .Str { value } => {
+                            if value.len() > 0u64 {
+                                if !is_safe_wal_object_key(value) {
+                                    fail .InvalidWalManifest
+                                }
+                                value.clone()
+                            } else {
+                                ""
+                            }
+                        },
+                        _ => fail .InvalidWalManifest,
+                    },
+                    .None => "",
+                }
+
+                let parsed_sha: Option<[u8; 32]> = match item.get_view("sha256") {
+                    .Some(sv) => match sv {
+                        .Null => .None,
+                        .Str { value } => {
+                            if value.len() == 0u64 {
+                                .None
+                            } else {
+                                .Some(parse_hex32(value) ?? { fail .InvalidWalManifest })
+                            }
+                        },
+                        _ => fail .InvalidWalManifest,
+                    },
+                    .None => .None,
+                }
+
+                if max_ts_ns > eff_max_ts {
+                    eff_max_ts = max_ts_ns
+                }
+
+                out.push(WalSegmentMeta {
+                    segment_id: seg_id,
+                    min_seq: min_seq,
+                    max_seq: max_seq,
+                    min_ts_ns: min_ts_ns,
+                    max_ts_ns: max_ts_ns,
+                    crc32c: scrc_u64.to_u32(),
+                    sha256: parsed_sha,
+                    byte_len: byte_len,
+                    sealed: sealed,
+                    spans: move spans,
+                    object_key: move obj_key,
+                })
+            }
+            move out
+        },
+        _ => fail .InvalidWalManifest,
+    }
+
+    // Verify manifest CRC32C over canonical segments encoding
+    let canonical_segs = encode_segments_array_json(segs.view_of())
+    if std.hash.crc32c(canonical_segs) != manifest_crc32c {
+        fail .CorruptWalArchive
+    }
+
+    // When signing_key is configured, strictly verify HMAC-SHA256 and refuse unsigned manifests or segments.
+    if signing_key is .Some(key) {
+        if key.len() > 0u64 {
+            let got_hex = manifest_hmac_opt ?? { fail .InvalidWalSignature }
+            let got_mac = parse_hex32(got_hex) ?? { fail .InvalidWalSignature }
+            let expected_mac = compute_wal_manifest_hmac(
+                key,
+                database_epoch,
+                node_id_slice,
+                lineage_id_slice,
+                eff_max_ts,
+                canonical_segs,
+            )
+            if !std.crypto.ct_eq(got_mac, expected_mac) {
+                fail .InvalidWalSignature
+            }
+            for seg in segs {
+                if seg.sha256 is .None {
+                    fail .InvalidWalSignature
+                }
+            }
+        }
+    }
+
+    WalArchiveManifest {
+        database_epoch: database_epoch,
+        manifest_crc32c: manifest_crc32c,
+        segments: move segs,
+        used_legacy_layout: false,
+        node_id: move node_id_slice,
+        lineage_id: move lineage_id_slice,
+        max_ts_ns: eff_max_ts,
+    }
+}
+
+// --- Path & Key Safety Validators ---
+
+pub fn is_safe_node_id(node_id: str) -> bool {
+    if node_id.len() == 0u64 || node_id.len() > 128u64 { return false }
+    if node_id == "." || node_id == ".." { return false }
+    for i in 0..node_id.len() {
+        let c = node_id.byte(i)
+        if c == '/' || c == '\\' || c == 0u8 || c < 0x20u8 || c == 0x7Fu8 { return false }
+    }
+    true
+}
+
+pub fn is_safe_lineage_id(lineage_id: str) -> bool {
+    if lineage_id.len() == 0u64 || lineage_id.len() > 128u64 { return false }
+    for i in 0..lineage_id.len() {
+        let c = lineage_id.byte(i)
+        if c == '/' || c == '\\' || c == '"' || c == 0u8 || c <= 0x20u8 || c >= 0x7Fu8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_safe_wal_object_key(key: str) -> bool {
+    if key.len() <= 8u64 || key.len() > 512u64 { return false }
+    if !key.starts_with("wal/") || !key.ends_with(".wal") { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if c == '\\' || c == 0u8 || c < 0x20u8 || c >= 0x7Fu8 { return false }
+    }
+    for part in key.split("/") {
+        if part.len() == 0u64 || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn trim_ascii_whitespace(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end {
+        let c = s.byte(start)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let c = s.byte(end - 1u64)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+/// Reads `{data_dir}/wal_lineage.id` if present, returning `None` if missing.
+pub fn read_lineage_id_optional(data_dir: str) -> Option<str> needs { std.sys.Fs } fails { WalArchiveError } {
+    let path = "${data_dir}/${wal_lineage_filename}"
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    }
+    let fd = match move fd_res {
+        .Ok(f) => f,
+        .Err(e) => {
+            if e.kind == .NotFound { return .None }
+            fail wrap_sys_io(e)
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    let n = try { std.sys.Fs.read_at(fd, 0u64, 256u64, mut buf)? } catch { e => fail wrap_sys_io(e) }
+    let s = try { std.bytes.to_str(buf.view_of()[0u64..n])? } catch { std.Malformed { .. } => return .None }
+    let trimmed = trim_ascii_whitespace(s)
+    if !is_safe_lineage_id(trimmed) { return .None }
+    .Some(move trimmed)
+}
+
+/// Loads the persistent 16-byte random hex archive lineage ID from `{data_dir}/wal_lineage.id`,
+/// atomically creating and fsyncing it on first initialization if missing.
+pub fn load_or_create_lineage_id(
+    data_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { WalArchiveError } {
+    if read_lineage_id_optional(data_dir)? is .Some(existing) {
+        return existing
+    }
+    try { std.sys.Fs.make_dir_all(data_dir)? } catch { e => fail wrap_sys_io(e) }
+
+    let rand_bytes = try { std.sys.Random.bytes(16u64)? } catch { _ => fail WalArchiveError.CorruptWalArchive }
+    let hex = std.enc.hex_str(rand_bytes.view_of())
+
+    let tmp_path = "${data_dir}/${wal_lineage_filename}.tmp"
+    let target_path = "${data_dir}/${wal_lineage_filename}"
+    let _ = try { std.sys.Fs.remove(tmp_path)? }
+    let fd = try { std.sys.Fs.open(tmp_path, .ReadWriteCreateNew)? } catch { e => fail wrap_sys_io(move e) }
+    let wr: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, hex)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if move wr is .Err(we) {
+        let _ = try { std.sys.Fs.remove(tmp_path)? }
+        fail wrap_sys_io(move we)
+    }
+    try { std.sys.Fs.rename(tmp_path, target_path)? } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(tmp_path)? }
+            fail wrap_sys_io(move e)
+        }
+    }
+    let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(data_dir))? }
+    hex
+}
+
+/// Reads `{data_dir}/wal_lineage.id` through a `StorageIo` interface, returning `None` if missing.
+pub fn read_lineage_id_from_storage_io(
+    data_dir: str,
+) -> Option<str> needs { zdb_core.io.storage_io.StorageIo } fails { WalArchiveError } {
+    let path = if data_dir.len() == 0u64 || data_dir == "." {
+        wal_lineage_filename.clone()
+    } else {
+        "${data_dir}/${wal_lineage_filename}"
+    }
+    let open_res: Result<u64, zdb_core.io.storage_io.StorageError> = try {
+        zdb_core.io.storage_io.StorageIo.open(path, zdb_core.io.storage_io.OpenFlags { read: true })?
+    }
+    let h = match open_res {
+        .Ok(fd) => fd,
+        .Err(.FileNotFound) => return .None,
+        .Err(_) => fail .CorruptWalArchive,
+    }
+    defer zdb_core.io.storage_io.StorageIo.close(h)
+
+    let buf: [u8; 256] = [0u8; 256]
+    let total: u64 = 0u64
+    while total < 256u64 {
+        let n = try {
+            zdb_core.io.storage_io.StorageIo.pread(h, mut buf[total..256u64], total)?
+        } catch {
+            _ => fail WalArchiveError.CorruptWalArchive
+        }
+        if n == 0u64 { break }
+        total = total + n
+    }
+    let s = try { std.bytes.to_str(buf[0u64..total])? } catch { std.Malformed { .. } => return .None }
+    let trimmed = trim_ascii_whitespace(s)
+    if !is_safe_lineage_id(trimmed) { return .None }
+    .Some(move trimmed)
+}
+
+/// Legacy epoch-only WAL segment object key (`wal/<epoch>/<segment_id>.wal`).
+pub fn segment_object_key(epoch: u64, segment_id: u64) -> str {
+    "wal/${epoch}/${segment_id}.wal"
+}
+
+/// Legacy epoch-only WAL manifest object key (`wal/<epoch>/wal_manifest.json`).
+pub fn manifest_object_key(epoch: u64) -> str {
+    "wal/${epoch}/wal_manifest.json"
+}
+
+/// Node/lineage-scoped WAL segment object key (`wal/<epoch>/<node_id>/<segment_id>.wal`).
+pub fn segment_object_key_for_node(epoch: u64, node_id: str, segment_id: u64) -> str {
+    if node_id.len() == 0u64 {
+        return segment_object_key(epoch, segment_id)
+    }
+    "wal/${epoch}/${node_id}/${segment_id}.wal"
+}
+
+/// Immutable versioned WAL segment object key (`wal/<epoch>/<node_id>/<segment_id>_v<byte_len>_<crc32c_hex>.wal`).
+pub fn versioned_segment_object_key_for_node(
+    epoch: u64,
+    node_id: str,
+    segment_id: u64,
+    byte_len: u64,
+    crc32c: u32,
+) -> str {
+    let crc_hex = format_u32_hex8_lower(crc32c)
+    if node_id.len() == 0u64 {
+        return "wal/${epoch}/${segment_id}_v${byte_len}_${crc_hex}.wal"
+    }
+    "wal/${epoch}/${node_id}/${segment_id}_v${byte_len}_${crc_hex}.wal"
+}
+
+/// Strictly validates that `key` matches the EXACT immutable versioned segment key owned by
+/// `(epoch, node_id, seg_id, byte_len, crc32c)`:
+/// `wal/<epoch>/<node_id>/<seg_id>_v<byte_len>_<crc32c_hex>.wal` (or without `<node_id>/` if empty).
+/// Refuses unversioned `.wal` files and keys belonging to another epoch, node, segment, size, or CRC.
+pub fn is_owned_versioned_segment_key(
+    key: str,
+    epoch: u64,
+    node_id: str,
+    seg_id: u64,
+    byte_len: u64,
+    crc32c: u32,
+) -> bool {
+    if !is_safe_wal_object_key(key) { return false }
+    if node_id.len() > 0u64 && !is_safe_node_id(node_id) { return false }
+    let expected = versioned_segment_object_key_for_node(epoch, node_id, seg_id, byte_len, crc32c)
+    key == expected
+}
+
+/// Node/lineage-scoped WAL manifest object key (`wal/<epoch>/<node_id>/wal_manifest.json`).
+pub fn manifest_object_key_for_node(epoch: u64, node_id: str) -> str {
+    if node_id.len() == 0u64 {
+        return manifest_object_key(epoch)
+    }
+    "wal/${epoch}/${node_id}/wal_manifest.json"
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScannedWalInfo {
+    pub segment_id: u64,
+    pub valid_end_offset: u64,
+    pub frame_count: u64,
+    pub min_seq: u64,
+    pub max_seq: u64,
+}
+
+/// Validates a WAL segment byte slice, checking the 16-byte WAL header and every frame's CRC32C.
+pub fn scan_valid_wal_prefix(
+    raw: [u8],
+    expected_seg_id: Option<u64>,
+    allow_torn_tail: bool,
+) -> ScannedWalInfo fails { WalArchiveError } {
+    scan_valid_wal_prefix_bounded(raw, expected_seg_id, allow_torn_tail, .None)?
+}
+
+/// Validates a WAL segment byte slice, checking the 16-byte WAL header, every frame's CRC32C,
+/// and optionally enforcing `seq <= max_seq_limit` (durable archive fence).
+pub fn scan_valid_wal_prefix_bounded(
+    raw: [u8],
+    expected_seg_id: Option<u64>,
+    allow_torn_tail: bool,
+    max_seq_limit: Option<u64>,
+) -> ScannedWalInfo fails { WalArchiveError } {
+    if raw.len < zdb_core.storage.wal.wal_header_bytes {
+        if allow_torn_tail {
+            return ScannedWalInfo {
+                segment_id: expected_seg_id ?? 0u64,
+                valid_end_offset: 0u64,
+                frame_count: 0u64,
+                min_seq: 0u64,
+                max_seq: 0u64,
+            }
+        }
+        fail .CorruptWalSegment
+    }
+    if !std.bytes.eq(raw[0u64..8u64], zdb_core.storage.wal.wal_magic) {
+        fail .CorruptWalSegment
+    }
+    let hdr_seg_id = read_u64_le(raw, 8u64)
+    if expected_seg_id is .Some(exp) {
+        if hdr_seg_id != exp {
+            fail .CorruptWalSegment
+        }
+    }
+
+    let offset = zdb_core.storage.wal.wal_header_bytes
+    let frame_count: u64 = 0u64
+    let min_seq: u64 = 0u64
+    let max_seq: u64 = 0u64
+
+    while offset < raw.len {
+        if raw.len - offset < zdb_core.storage.wal.frame_header_bytes {
+            if allow_torn_tail { break }
+            fail .CorruptWalSegment
+        }
+        let raw_len = read_u32_le(raw, offset)
+        let payload_len = (raw_len & (~zdb_core.storage.wal.frame_flag_synced)).to_u64()
+        let expected_crc = read_u32_le(raw, offset + 4u64)
+        let seq = read_u64_le(raw, offset + 8u64)
+
+        if payload_len > zdb_core.storage.wal.default_max_frame_bytes.to_u64() ||
+            offset + zdb_core.storage.wal.frame_header_bytes + payload_len > raw.len
+        {
+            if allow_torn_tail { break }
+            fail .CorruptWalSegment
+        }
+
+        let payload_start = offset + zdb_core.storage.wal.frame_header_bytes
+        let payload_end = payload_start + payload_len
+        let h1 = std.hash.crc32c(raw[offset..(offset + 4u64)])
+        let h2 = std.hash.crc32c_from(h1, raw[(offset + 8u64)..(offset + 16u64)])
+        let actual_crc = std.hash.crc32c_from(h2, raw[payload_start..payload_end])
+        if actual_crc != expected_crc {
+            if allow_torn_tail { break }
+            fail .CorruptWalSegment
+        }
+
+        if max_seq_limit is .Some(limit) {
+            if seq > limit {
+                if allow_torn_tail { break }
+                fail .CorruptWalSegment
+            }
+        }
+
+        if frame_count == 0u64 || seq < min_seq { min_seq = seq }
+        if seq > max_seq { max_seq = seq }
+        frame_count = frame_count + 1u64
+        offset = payload_end
+    }
+
+    ScannedWalInfo {
+        segment_id: hdr_seg_id,
+        valid_end_offset: offset,
+        frame_count: frame_count,
+        min_seq: min_seq,
+        max_seq: max_seq,
+    }
+}
+
+// --- WalArchiver State & Implementation ---
+
+@derive(Copy, Eq, Show)
+pub struct WalArchiveStats {
+    pub segments_scanned: u64 = 0u64,
+    pub segments_uploaded: u64 = 0u64,
+    pub bytes_uploaded: u64 = 0u64,
+    pub max_archived_seq: u64 = 0u64,
+}
+
+@derive(Eq)
+priv struct ArchivedSegmentState {
+    pub segment_id: u64,
+    pub min_seq: u64,
+    pub max_seq: u64,
+    pub min_ts_ns: i64,
+    pub max_ts_ns: i64,
+    pub crc32c: u32,
+    pub sha256: Option<[u8; 32]>,
+    pub byte_len: u64,
+    pub sealed: bool,
+    pub spans: Vec<SeqTimestampSpan>,
+    pub object_key: str,
+}
+
+priv fn ArchivedSegmentState.duplicate(s: ArchivedSegmentState) -> ArchivedSegmentState {
+    let sp: Vec<SeqTimestampSpan> = Vec.with_capacity(s.spans.len())
+    for item in s.spans {
+        sp.push(item)
+    }
+    ArchivedSegmentState {
+        segment_id: s.segment_id,
+        min_seq: s.min_seq,
+        max_seq: s.max_seq,
+        min_ts_ns: s.min_ts_ns,
+        max_ts_ns: s.max_ts_ns,
+        crc32c: s.crc32c,
+        sha256: s.sha256,
+        byte_len: s.byte_len,
+        sealed: s.sealed,
+        spans: move sp,
+        object_key: s.object_key.clone(),
+    }
+}
+
+priv fn ArchivedSegmentState.to_meta(s: ArchivedSegmentState) -> WalSegmentMeta {
+    let sp: Vec<SeqTimestampSpan> = Vec.with_capacity(s.spans.len())
+    for item in s.spans {
+        sp.push(item)
+    }
+    WalSegmentMeta {
+        segment_id: s.segment_id,
+        min_seq: s.min_seq,
+        max_seq: s.max_seq,
+        min_ts_ns: s.min_ts_ns,
+        max_ts_ns: s.max_ts_ns,
+        crc32c: s.crc32c,
+        sha256: s.sha256,
+        byte_len: s.byte_len,
+        sealed: s.sealed,
+        spans: move sp,
+        object_key: s.object_key.clone(),
+    }
+}
+
+@derive(Eq, Show)
+priv struct PendingDelete {
+    pub object_key: str,
+    pub superseded_at_ns: i64,
+}
+
+priv linear struct ArchiveTokenState {
+    active: bool = false,
+    waiters: Vec<std.sync.Sink<()>>,
+}
+
+priv fn wake_all_sinks(move ws: Vec<std.sync.Sink<()>>) {
+    std.Vec.drain_with(move ws) { move s =>
+        s.close()
+        std.sync.Sink.release(move s)
+    }
+}
+
+priv fn acquire_archive_token(lock: std.sync.Shared<std.sync.Mutex<ArchiveTokenState>>) {
+    while true {
+        let wait_ch: Option<std.sync.Channel<()>> = std.sync.Shared.with_mutex(lock) { mut st =>
+            if !st.active {
+                st.active = true
+                .None
+            } else {
+                let ch = std.sync.Channel.new<()>(1)
+                std.Vec.push_linear(mut st.waiters, ch.sink())
+                .Some(move ch)
+            }
+        }
+        if move wait_ch is .Some(ch) {
+            let _rx: bool = try { ch.recv()?; true } catch { std.sync.ChannelClosed => false }
+            std.sync.Channel.release(move ch)
+        } else {
+            return
+        }
+    }
+}
+
+priv fn release_archive_token(lock: std.sync.Shared<std.sync.Mutex<ArchiveTokenState>>) {
+    std.sync.Shared.with_mutex(lock) { mut st =>
+        st.active = false
+        let ws = std.mem.replace(mut st.waiters, Vec.new_linear())
+        wake_all_sinks(move ws)
+    }
+}
+
+priv struct WalArchiverState {
+    pub data_dir: str,
+    pub node_id: str,
+    pub lineage_id: str,
+    pub client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    pub database_epoch: u64,
+    pub generation: u64,
+    pub last_sealed_atomic: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+    pub allow_legacy_lineage_adopt: bool,
+    pub superseded_grace_ns: i64,
+    pub archived: std.Map<u64, ArchivedSegmentState>,
+    pub pending_deletes: Vec<PendingDelete>,
+    pub manifest_loaded: bool,
+    pub manifest_dirty: bool,
+}
+
+priv fn clone_archived_map(m: std.Map<u64, ArchivedSegmentState>) -> std.Map<u64, ArchivedSegmentState> {
+    let out: std.Map<u64, ArchivedSegmentState> = std.Map.new()
+    m.for_each { k, v =>
+        out.insert(k, v.duplicate())
+    }
+    out
+}
+
+priv fn map_get_opt(m: std.Map<u64, ArchivedSegmentState>, k: u64) -> Option<ArchivedSegmentState> {
+    try {
+        let v = m.get(k)?
+        .Some(v.duplicate())
+    } catch {
+        std.NotFound => .None
+    }
+}
+
+priv fn map_has(m: std.Map<u64, ArchivedSegmentState>, k: u64) -> bool {
+    try {
+        let _ = m.get(k)?
+        true
+    } catch {
+        std.NotFound => false
+    }
+}
+
+pub linear struct WalArchiverOptions {
+    pub node_id: str = default_node_id,
+    pub lsm: Option<zdb_core.storage.lsm.LsmEngine> = .None,
+    pub wal: Option<zdb_core.storage.wal.Wal> = .None,
+    pub on_sealed_archived: Option<fn(u64)> = .None,
+    pub last_sealed_atomic: Option<std.sync.Shared<std.sync.Atomic<u64>>> = .None,
+    pub allow_legacy_lineage_adopt: bool = false,
+    pub superseded_grace_ns: i64 = default_superseded_grace_ns,
+}
+
+pub fn WalArchiverOptions.for_node(node_id: str) -> WalArchiverOptions {
+    WalArchiverOptions { node_id: node_id.clone() }
+}
+
+pub fn WalArchiverOptions.for_node_with_grace(node_id: str, superseded_grace_ns: i64) -> WalArchiverOptions {
+    WalArchiverOptions {
+        node_id: node_id.clone(),
+        superseded_grace_ns: superseded_grace_ns,
+    }
+}
+
+/// Continuous incremental WAL archiver watching `{data_dir}/wal/wal_*.log` and uploading
+/// CRC32C-verified WAL prefixes to `wal/<epoch>/<node_id>/<segment_id>_v<len>_<crc>.wal` alongside
+/// `wal/<epoch>/<node_id>/wal_manifest.json`.
+/// Never holds any `Mutex` across blocking disk or object-store I/O.
+pub linear struct WalArchiver {
+    priv archive_lock: std.sync.Shared<std.sync.Mutex<ArchiveTokenState>>,
+    priv state: std.sync.Shared<std.sync.Mutex<WalArchiverState>>,
+    priv lsm_holder: std.sync.Shared<std.sync.Mutex<Option<zdb_core.storage.lsm.LsmEngine>>>,
+    priv wal_holder: std.sync.Shared<std.sync.Mutex<Option<zdb_core.storage.wal.Wal>>>,
+    priv on_sealed_archived: Option<fn(u64)>,
+    priv archive_errors_total: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv manifest_dirty_atomic: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv stop_requested: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+pub fn WalArchiver.init(
+    data_dir: str,
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    database_epoch: u64,
+) -> WalArchiver needs { std.sys.Fs, std.sys.Random, zdb_core.io.storage_io.StorageIo } {
+    WalArchiver.init_with_options(data_dir, client, database_epoch, WalArchiverOptions {})
+}
+
+pub fn WalArchiver.init_with_options(
+    data_dir: str,
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    database_epoch: u64,
+    move opts: WalArchiverOptions,
+) -> WalArchiver needs { std.sys.Fs, std.sys.Random, zdb_core.io.storage_io.StorageIo } {
+    let WalArchiverOptions {
+        node_id,
+        lsm,
+        wal,
+        on_sealed_archived,
+        last_sealed_atomic,
+        allow_legacy_lineage_adopt,
+        superseded_grace_ns,
+    } = move opts
+
+    let effective_node = if is_safe_node_id(node_id) { node_id.clone() } else { default_node_id.clone() }
+    let lineage_res: Result<str, WalArchiveError> = try { load_or_create_lineage_id(data_dir)? }
+    let lineage_init: str = match lineage_res {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+
+    if lsm is .Some(ref_l) {
+        ref_l.enable_wal_archival_pin(true)
+    }
+
+    let state = WalArchiverState {
+        data_dir: data_dir.clone(),
+        node_id: move effective_node,
+        lineage_id: move lineage_init,
+        client: client.duplicate(),
+        database_epoch: database_epoch,
+        generation: 1u64,
+        last_sealed_atomic: move last_sealed_atomic,
+        allow_legacy_lineage_adopt: allow_legacy_lineage_adopt,
+        superseded_grace_ns: superseded_grace_ns,
+        archived: std.Map.new(),
+        pending_deletes: Vec.new(),
+        manifest_loaded: false,
+        manifest_dirty: false,
+    }
+
+    WalArchiver {
+        archive_lock: std.sync.Shared.new_mutex(ArchiveTokenState { active: false, waiters: Vec.new_linear() }),
+        state: std.sync.Shared.new_mutex(move state),
+        lsm_holder: std.sync.Shared.new_mutex(move lsm),
+        wal_holder: std.sync.Shared.new_mutex(move wal),
+        on_sealed_archived: on_sealed_archived,
+        archive_errors_total: std.sync.Shared.new_atomic(0u64),
+        manifest_dirty_atomic: std.sync.Shared.new_atomic(false),
+        stop_requested: std.sync.Shared.new_atomic(false),
+    }
+}
+
+pub fn WalArchiver.share(a: WalArchiver) -> WalArchiver {
+    WalArchiver {
+        archive_lock: a.archive_lock.share(),
+        state: a.state.share(),
+        lsm_holder: a.lsm_holder.share(),
+        wal_holder: a.wal_holder.share(),
+        on_sealed_archived: a.on_sealed_archived,
+        archive_errors_total: a.archive_errors_total.share(),
+        manifest_dirty_atomic: a.manifest_dirty_atomic.share(),
+        stop_requested: a.stop_requested.share(),
+    }
+}
+
+pub fn WalArchiver.close(
+    move a: WalArchiver,
+) needs { zdb_core.io.storage_io.StorageIo } {
+    a.stop_background()
+    let WalArchiver {
+        archive_lock,
+        state,
+        lsm_holder,
+        wal_holder,
+        on_sealed_archived: _,
+        archive_errors_total,
+        manifest_dirty_atomic,
+        stop_requested,
+    } = move a
+
+    std.sync.Shared.release_mutex_with(move lsm_holder) { move opt =>
+        if move opt is .Some(l) { l.close() }
+    }
+
+    std.sync.Shared.release_mutex_with(move wal_holder) { move opt =>
+        if move opt is .Some(w) { w.close() }
+    }
+
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        if move st.last_sealed_atomic is .Some(ls) {
+            std.sync.Shared.release_atomic(move ls)
+        }
+    }
+    std.sync.Shared.release_mutex_with(move archive_lock) { move tok =>
+        let ArchiveTokenState { active: _, waiters } = move tok
+        wake_all_sinks(move waiters)
+    }
+    std.sync.Shared.release_atomic(move archive_errors_total)
+    std.sync.Shared.release_atomic(move manifest_dirty_atomic)
+    std.sync.Shared.release_atomic(move stop_requested)
+}
+
+pub fn WalArchiver.lineage_id(a: WalArchiver) -> str {
+    std.sync.Shared.with_mutex(a.state) { mut st => st.lineage_id.clone() }
+}
+
+pub fn WalArchiver.is_manifest_dirty(a: WalArchiver) -> bool {
+    std.sync.Shared.with(a.manifest_dirty_atomic) { at => at.load(.Acquire) }
+}
+
+pub fn WalArchiver.superseded_grace_ns(a: WalArchiver) -> i64 {
+    std.sync.Shared.with_mutex(a.state) { mut st => st.superseded_grace_ns }
+}
+
+pub fn WalArchiver.archive_errors_total(a: WalArchiver) -> u64 {
+    std.sync.Shared.with(a.archive_errors_total) { at => at.load(.Acquire) }
+}
+
+pub fn WalArchiver.set_node_id(a: WalArchiver, node_id: str) fails { WalArchiveError } {
+    if !is_safe_node_id(node_id) { fail .InvalidNodeId }
+    std.sync.Shared.with_mutex(a.state) { mut st =>
+        if st.node_id == node_id { return }
+        st.node_id = node_id.clone()
+        st.archived.clear()
+        st.pending_deletes.clear()
+        st.manifest_loaded = false
+        st.manifest_dirty = false
+        st.generation = st.generation + 1u64
+        std.sync.Shared.with(a.manifest_dirty_atomic) { at => at.store(false, .Release) }
+    }
+}
+
+pub fn WalArchiver.attach_lsm(
+    a: WalArchiver,
+    move lsm: zdb_core.storage.lsm.LsmEngine,
+) needs { zdb_core.io.storage_io.StorageIo } {
+    lsm.enable_wal_archival_pin(true)
+    let old: Option<zdb_core.storage.lsm.LsmEngine> = std.sync.Shared.with_mutex(a.lsm_holder) { mut slot =>
+        std.mem.replace(mut slot, .Some(move lsm))
+    }
+    if move old is .Some(prev) {
+        prev.close()
+    }
+}
+
+pub fn WalArchiver.attach_wal(
+    a: WalArchiver,
+    move wal: zdb_core.storage.wal.Wal,
+) needs { zdb_core.io.storage_io.StorageIo } {
+    let old: Option<zdb_core.storage.wal.Wal> = std.sync.Shared.with_mutex(a.wal_holder) { mut slot =>
+        std.mem.replace(mut slot, .Some(move wal))
+    }
+    if move old is .Some(prev) {
+        prev.close()
+    }
+}
+
+pub fn WalArchiver.set_database_epoch(a: WalArchiver, new_epoch: u64) {
+    std.sync.Shared.with_mutex(a.state) { mut st =>
+        if st.database_epoch == new_epoch { return }
+        st.archived.clear()
+        st.pending_deletes.clear()
+        st.database_epoch = new_epoch
+        st.manifest_loaded = false
+        st.manifest_dirty = false
+        st.generation = st.generation + 1u64
+        std.sync.Shared.with(a.manifest_dirty_atomic) { at => at.store(false, .Release) }
+    }
+}
+
+priv fn current_durable_fence(
+    wal_holder: std.sync.Shared<std.sync.Mutex<Option<zdb_core.storage.wal.Wal>>>,
+) -> Option<zdb_core.storage.wal.DurableArchiveFence> {
+    std.sync.Shared.with_mutex(wal_holder) { mut slot =>
+        match slot {
+            .Some(ref_w) => .Some(ref_w.durable_archive_fence()),
+            .None => Option<zdb_core.storage.wal.DurableArchiveFence>.None,
+        }
+    }
+}
+
+priv fn current_lsm_durable_seq(
+    lsm_holder: std.sync.Shared<std.sync.Mutex<Option<zdb_core.storage.lsm.LsmEngine>>>,
+) -> Option<u64> {
+    std.sync.Shared.with_mutex(lsm_holder) { mut slot =>
+        match slot {
+            .Some(ref_l) => .Some(ref_l.latest_durable_seq()),
+            .None => Option<u64>.None,
+        }
+    }
+}
+
+priv struct LocalSeg {
+    pub id: u64,
+    pub name: str,
+}
+
+priv fn parse_wal_segment_filename(name: str) -> Option<u64> {
+    if !name.starts_with("wal_") || !name.ends_with(".log") { return .None }
+    if name.len() <= 8u64 { return .None }
+    let inner = name[4u64..(name.len() - 4u64)]
+    try { .Some(std.num.parse_u64(inner)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn read_wal_file_readonly_bounded(
+    path: str,
+    max_read_bytes: Option<u64>,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { WalArchiveError } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    }
+    let fd = match move fd_res {
+        .Ok(f) => f,
+        .Err(e) => {
+            if e.kind == .NotFound { return .None }
+            fail wrap_sys_io(e)
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let sz = try { std.sys.Fs.size(fd)? } catch { e => fail wrap_sys_io(e) }
+    if sz > max_wal_archive_segment_bytes { fail .CorruptWalSegment }
+    let read_sz = match max_read_bytes {
+        .Some(cap) => std.num.min(sz, cap),
+        .None => sz,
+    }
+    let out: Vec<u8> = Vec.with_capacity(read_sz)
+    let chunk = std.bytes.Bytes.with_capacity(16u64 * 1024u64)
+    let offset: u64 = 0u64
+    while offset < read_sz {
+        let want = std.num.min(16u64 * 1024u64, read_sz - offset)
+        chunk.clear()
+        let n = try { std.sys.Fs.read_at(fd, offset, want, mut chunk)? } catch { e => fail wrap_sys_io(e) }
+        if n == 0u64 { break }
+        out.push_bytes(chunk.view_of()[0u64..n])
+        offset = offset + n
+    }
+    .Some(move out)
+}
+
+priv fn archive_once_shared(
+    archive_lock: std.sync.Shared<std.sync.Mutex<ArchiveTokenState>>,
+    state: std.sync.Shared<std.sync.Mutex<WalArchiverState>>,
+    lsm_holder: std.sync.Shared<std.sync.Mutex<Option<zdb_core.storage.lsm.LsmEngine>>>,
+    wal_holder: std.sync.Shared<std.sync.Mutex<Option<zdb_core.storage.wal.Wal>>>,
+    on_sealed_archived: Option<fn(u64)>,
+    archive_errors_total: std.sync.Shared<std.sync.Atomic<u64>>,
+    manifest_dirty_atomic: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> WalArchiveStats needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} fails { WalArchiveError } {
+    acquire_archive_token(archive_lock)
+    let res: Result<WalArchiveStats, WalArchiveError> = try {
+        archive_once_inner(
+            state,
+            lsm_holder,
+            wal_holder,
+            on_sealed_archived,
+            manifest_dirty_atomic,
+        )?
+    }
+    release_archive_token(archive_lock)
+    match res {
+        .Ok(stats) => stats,
+        .Err(err) => {
+            let _ = std.sync.Shared.with(archive_errors_total) { at => at.fetch_add(1u64, .Relaxed) }
+            fail err
+        },
+    }
+}
+
+priv fn archive_once_inner(
+    state: std.sync.Shared<std.sync.Mutex<WalArchiverState>>,
+    lsm_holder: std.sync.Shared<std.sync.Mutex<Option<zdb_core.storage.lsm.LsmEngine>>>,
+    wal_holder: std.sync.Shared<std.sync.Mutex<Option<zdb_core.storage.wal.Wal>>>,
+    on_sealed_archived: Option<fn(u64)>,
+    manifest_dirty_atomic: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> WalArchiveStats needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} fails { WalArchiveError } {
+    // Snapshot state briefly under mutex; perform ALL disk & network I/O outside any mutex.
+    let (
+        data_dir,
+        node_id,
+        lineage_id,
+        client,
+        epoch,
+        generation,
+        allow_legacy,
+        superseded_grace_ns,
+        manifest_loaded,
+        manifest_dirty,
+        archived_snap,
+    ) = std.sync.Shared.with_mutex(state) { mut st =>
+        (
+            st.data_dir.clone(),
+            st.node_id.clone(),
+            st.lineage_id.clone(),
+            st.client.duplicate(),
+            st.database_epoch,
+            st.generation,
+            st.allow_legacy_lineage_adopt,
+            st.superseded_grace_ns,
+            st.manifest_loaded,
+            st.manifest_dirty,
+            clone_archived_map(st.archived),
+        )
+    }
+
+    // 1. Ensure lineage ID exists on disk
+    if lineage_id.len() == 0u64 {
+        lineage_id = load_or_create_lineage_id(data_dir)?
+        std.sync.Shared.with_mutex(state) { mut st =>
+            if st.lineage_id.len() == 0u64 {
+                st.lineage_id = lineage_id.clone()
+            } else {
+                lineage_id = st.lineage_id.clone()
+            }
+        }
+    }
+
+    // 2. Load remote manifest on first run
+    let seeded_from_remote: std.Map<u64, ArchivedSegmentState> = std.Map.new()
+    let remote_manifest_now_loaded = manifest_loaded
+    if !manifest_loaded {
+        let man_key = manifest_object_key_for_node(epoch, node_id)
+        let get_res: Result<Vec<u8>, zdb_server.archive.local_object_store.ObjectStoreError> = try {
+            client.get_object_with_limit(man_key, max_wal_manifest_bytes)?
+        }
+        match move get_res {
+            .Ok(raw) => {
+                let existing = WalArchiveManifest.decode_json_verified(raw.view_of(), client.signing_key)?
+                if existing.database_epoch != epoch {
+                    fail .CorruptWalArchive
+                }
+                if existing.lineage_id.len() > 0u64 {
+                    if lineage_id.len() == 0u64 {
+                        lineage_id = existing.lineage_id.clone()
+                    } else if lineage_id != existing.lineage_id {
+                        fail .LineageMismatch
+                    }
+                } else if lineage_id.len() > 0u64 && !allow_legacy {
+                    fail .LineageMismatch
+                }
+                for seg in existing.segments {
+                    if !map_has(archived_snap, seg.segment_id) && !map_has(seeded_from_remote, seg.segment_id) {
+                        let sp_copy: Vec<SeqTimestampSpan> = Vec.with_capacity(seg.spans.len())
+                        for sp in seg.spans {
+                            sp_copy.push(sp)
+                        }
+                        let st_entry = ArchivedSegmentState {
+                            segment_id: seg.segment_id,
+                            min_seq: seg.min_seq,
+                            max_seq: seg.max_seq,
+                            min_ts_ns: seg.min_ts_ns,
+                            max_ts_ns: seg.max_ts_ns,
+                            crc32c: seg.crc32c,
+                            sha256: seg.sha256,
+                            byte_len: seg.byte_len,
+                            sealed: seg.sealed,
+                            spans: move sp_copy,
+                            object_key: seg.object_key.clone(),
+                        }
+                        archived_snap.insert(seg.segment_id, st_entry.duplicate())
+                        seeded_from_remote.insert(seg.segment_id, move st_entry)
+                    }
+                }
+                remote_manifest_now_loaded = true
+            },
+            .Err(.NotFound) => {
+                remote_manifest_now_loaded = true
+            },
+            .Err(e) => fail wrap_obj(e),
+        }
+    }
+
+    // 3. Sample atomic durable archive fence before reading WAL files
+    let fence_opt = current_durable_fence(wal_holder)
+    let lsm_durable_opt = current_lsm_durable_seq(lsm_holder)
+
+    let wal_dir = "${data_dir}/wal"
+    let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(wal_dir)? }
+    let local_segs: Vec<LocalSeg> = Vec.new()
+    match move list_res {
+        .Ok(entries) => {
+            for entry in entries {
+                if entry.kind != .Dir {
+                    if parse_wal_segment_filename(entry.name) is .Some(seg_id) {
+                        local_segs.push(LocalSeg { id: seg_id, name: entry.name.clone() })
+                    }
+                }
+            }
+        },
+        .Err(e) => {
+            if e.kind != .NotFound {
+                fail wrap_sys_io(move e)
+            }
+        },
+    }
+
+    let stats = WalArchiveStats {}
+    let pending_updates: std.Map<u64, ArchivedSegmentState> = std.Map.new()
+    let superseded_keys: Vec<str> = Vec.new()
+    let bucket_ensured = false
+    let next_dirty = manifest_dirty
+
+    if local_segs.len() > 0u64 {
+        local_segs.sort_by { (a: LocalSeg, b: LocalSeg) -> Ordering => a.id.cmp(b.id) }
+        let highest_seg_id = local_segs[local_segs.len() - 1u64].id
+        let now_ns = zdb_core.io.clock.Clock.now_ns()
+
+        for seg in local_segs {
+            if fence_opt is .Some(fence) {
+                if seg.id > fence.segment_id { continue }
+            }
+            stats.segments_scanned = stats.segments_scanned + 1u64
+            let is_active = match fence_opt {
+                .Some(fence) => seg.id == fence.segment_id,
+                .None => seg.id == highest_seg_id,
+            }
+            let max_read_bytes: Option<u64> = match fence_opt {
+                .Some(fence) => if is_active { .Some(fence.byte_offset) } else { .None },
+                .None => .None,
+            }
+
+            let full_seg_path = "${wal_dir}/${seg.name}"
+            let raw_opt = read_wal_file_readonly_bounded(full_seg_path, max_read_bytes)?
+            let raw = match move raw_opt {
+                .Some(r) => r,
+                .None => continue,
+            }
+
+            let cap_len = match fence_opt {
+                .Some(fence) => if is_active { std.num.min(raw.len(), fence.byte_offset) } else { raw.len() },
+                .None => raw.len(),
+            }
+            let capped_raw = raw.view_of()[0u64..cap_len]
+            let max_seq_limit: Option<u64> = match fence_opt {
+                .Some(fence) => .Some(fence.seq),
+                .None => lsm_durable_opt,
+            }
+
+            let scan = scan_valid_wal_prefix_bounded(capped_raw, .Some(seg.id), is_active, max_seq_limit)?
+            let is_sealed = if is_active {
+                false
+            } else if max_seq_limit is .Some(lim) {
+                // If scanning sealed tail stopped early before end of file (e.g. un-synced tail on segment), not durably sealed yet
+                scan.valid_end_offset == capped_raw.len && scan.max_seq <= lim
+            } else {
+                true
+            }
+            if scan.frame_count == 0u64 || scan.valid_end_offset <= zdb_core.storage.wal.wal_header_bytes {
+                continue
+            }
+
+            let valid_slice = capped_raw[0u64..scan.valid_end_offset]
+            let seg_crc = std.hash.crc32c(valid_slice)
+            let hasher = std.crypto.Sha256.new()
+            hasher.update(valid_slice)
+            let seg_sha256 = hasher.finish()
+
+            let prev_opt = map_get_opt(archived_snap, seg.id)
+            if prev_opt is .Some(prev) {
+                let sha_matches = match prev.sha256 {
+                    .Some(psha) => std.bytes.eq(psha, seg_sha256),
+                    .None => false,
+                }
+                let content_unchanged = prev.byte_len == valid_slice.len &&
+                    prev.max_seq == scan.max_seq &&
+                    prev.crc32c == seg_crc &&
+                    sha_matches
+                if content_unchanged {
+                    if prev.max_seq > stats.max_archived_seq {
+                        stats.max_archived_seq = prev.max_seq
+                    }
+                    if prev.sealed == is_sealed {
+                        continue
+                    }
+                    if !prev.sealed && is_sealed {
+                        let staged = prev.duplicate()
+                        staged.sealed = true
+                        pending_updates.insert(seg.id, move staged)
+                        next_dirty = true
+                        continue
+                    }
+                }
+            }
+
+            if !bucket_ensured {
+                try { client.ensure_bucket()? } catch { e => fail wrap_obj(e) }
+                bucket_ensured = true
+            }
+
+            let obj_key = versioned_segment_object_key_for_node(
+                epoch,
+                node_id,
+                seg.id,
+                valid_slice.len,
+                seg_crc,
+            )
+            try { client.put_object(obj_key, valid_slice)? } catch { e => fail wrap_obj(e) }
+
+            let staged: ArchivedSegmentState = match prev_opt {
+                .Some(prev) => {
+                    let copy = prev.duplicate()
+                    if scan.max_seq > copy.max_seq {
+                        let span_min = std.num.max(scan.min_seq, copy.max_seq + 1u64)
+                        copy.spans.push(SeqTimestampSpan {
+                            min_seq: span_min,
+                            max_seq: scan.max_seq,
+                            ts_ns: now_ns,
+                        })
+                        copy.max_seq = scan.max_seq
+                        if now_ns > copy.max_ts_ns { copy.max_ts_ns = now_ns }
+                    }
+                    if scan.min_seq < copy.min_seq { copy.min_seq = scan.min_seq }
+                    copy.crc32c = seg_crc
+                    copy.sha256 = .Some(seg_sha256)
+                    copy.byte_len = valid_slice.len
+                    copy.sealed = is_sealed
+                    if prev.object_key.len() > 0u64 &&
+                        prev.object_key != obj_key &&
+                        is_owned_versioned_segment_key(
+                            prev.object_key,
+                            epoch,
+                            node_id,
+                            prev.segment_id,
+                            prev.byte_len,
+                            prev.crc32c,
+                        )
+                    {
+                        superseded_keys.push(prev.object_key.clone())
+                    }
+                    copy.object_key = obj_key.clone()
+                    move copy
+                },
+                .None => {
+                    let sp: Vec<SeqTimestampSpan> = Vec.with_capacity(1u64)
+                    sp.push(SeqTimestampSpan {
+                        min_seq: scan.min_seq,
+                        max_seq: scan.max_seq,
+                        ts_ns: now_ns,
+                    })
+                    ArchivedSegmentState {
+                        segment_id: seg.id,
+                        min_seq: scan.min_seq,
+                        max_seq: scan.max_seq,
+                        min_ts_ns: now_ns,
+                        max_ts_ns: now_ns,
+                        crc32c: seg_crc,
+                        sha256: .Some(seg_sha256),
+                        byte_len: valid_slice.len,
+                        sealed: is_sealed,
+                        spans: move sp,
+                        object_key: obj_key.clone(),
+                    }
+                },
+            }
+
+            pending_updates.insert(seg.id, move staged)
+            stats.segments_uploaded = stats.segments_uploaded + 1u64
+            stats.bytes_uploaded = stats.bytes_uploaded + valid_slice.len
+            if scan.max_seq > stats.max_archived_seq { stats.max_archived_seq = scan.max_seq }
+            next_dirty = true
+        }
+    }
+
+    // 4. Upload manifest if dirty or pending updates exist (BEFORE updating published state!)
+    let uploaded_manifest = false
+    if next_dirty || pending_updates.len() > 0u64 {
+        std.sync.Shared.with(manifest_dirty_atomic) { at => at.store(true, .Release) }
+        std.sync.Shared.with_mutex(state) { mut st =>
+            if st.generation == generation {
+                st.manifest_dirty = true
+                if st.lineage_id.len() == 0u64 {
+                    st.lineage_id = lineage_id.clone()
+                }
+                if remote_manifest_now_loaded && !st.manifest_loaded {
+                    seeded_from_remote.for_each { sk, sv =>
+                        if !map_has(st.archived, sk) {
+                            st.archived.insert(sk, sv.duplicate())
+                        }
+                    }
+                    st.manifest_loaded = true
+                }
+            }
+        }
+        if !bucket_ensured {
+            try { client.ensure_bucket()? } catch { e => fail wrap_obj(e) }
+        }
+        let metas: Vec<WalSegmentMeta> = Vec.new()
+        let max_ts_ns: i64 = 0
+        archived_snap.for_each { sid, ast =>
+            if !map_has(pending_updates, sid) {
+                let m = ast.to_meta()
+                if m.max_ts_ns > max_ts_ns { max_ts_ns = m.max_ts_ns }
+                metas.push(move m)
+            }
+        }
+        pending_updates.for_each { _pid, pst =>
+            let m = pst.to_meta()
+            if m.max_ts_ns > max_ts_ns { max_ts_ns = m.max_ts_ns }
+            metas.push(move m)
+        }
+        metas.sort_by { (a: WalSegmentMeta, b: WalSegmentMeta) -> Ordering => a.segment_id.cmp(b.segment_id) }
+
+        let manifest = WalArchiveManifest {
+            database_epoch: epoch,
+            manifest_crc32c: 0u32,
+            segments: move metas,
+            used_legacy_layout: false,
+            node_id: node_id.clone(),
+            lineage_id: lineage_id.clone(),
+            max_ts_ns: max_ts_ns,
+        }
+        let json_bytes = manifest.encode_json_signed(client.signing_key)
+        let man_key = manifest_object_key_for_node(epoch, node_id)
+        try { client.put_object(man_key, json_bytes)? } catch { e => fail wrap_obj(e) }
+        uploaded_manifest = true
+    }
+
+    // 5. Commit published state & collect due deletes under brief mutex
+    let now_commit_ns = zdb_core.io.clock.Clock.now_ns()
+    let max_archived_sealed_seg_id: u64 = 0u64
+    let due_deletes: Vec<str> = Vec.new()
+    let (committed, last_sealed_opt) = std.sync.Shared.with_mutex(state) { mut st =>
+        if st.generation != generation {
+            (false, Option<std.sync.Shared<std.sync.Atomic<u64>>>.None)
+        } else {
+            if st.lineage_id.len() == 0u64 {
+                st.lineage_id = lineage_id.clone()
+            }
+            if remote_manifest_now_loaded && !st.manifest_loaded {
+                seeded_from_remote.for_each { sk, sv =>
+                    if !map_has(st.archived, sk) {
+                        st.archived.insert(sk, sv.duplicate())
+                    }
+                }
+                st.manifest_loaded = true
+            }
+            if uploaded_manifest {
+                pending_updates.for_each { pk, pv =>
+                    st.archived.insert(pk, pv.duplicate())
+                }
+                st.manifest_dirty = false
+                std.sync.Shared.with(manifest_dirty_atomic) { at => at.store(false, .Release) }
+
+                for old_k in superseded_keys {
+                    st.pending_deletes.push(PendingDelete {
+                        object_key: old_k.clone(),
+                        superseded_at_ns: now_commit_ns,
+                    })
+                }
+            }
+
+            st.archived.for_each { _sid, ast =>
+                if ast.sealed && ast.segment_id > max_archived_sealed_seg_id {
+                    max_archived_sealed_seg_id = ast.segment_id
+                }
+            }
+
+            if st.pending_deletes.len() > 0u64 {
+                let kept: Vec<PendingDelete> = Vec.new()
+                for pd in st.pending_deletes {
+                    let elapsed = now_commit_ns - pd.superseded_at_ns
+                    if superseded_grace_ns <= 0 || elapsed >= superseded_grace_ns {
+                        due_deletes.push(pd.object_key.clone())
+                    } else {
+                        kept.push(PendingDelete {
+                            object_key: pd.object_key.clone(),
+                            superseded_at_ns: pd.superseded_at_ns,
+                        })
+                    }
+                }
+                st.pending_deletes = move kept
+            }
+
+            let ls_out: Option<std.sync.Shared<std.sync.Atomic<u64>>> = match st.last_sealed_atomic {
+                .Some(ref_a) => .Some(ref_a.share()),
+                .None => .None,
+            }
+            (true, move ls_out)
+        }
+    }
+
+    if !committed {
+        if move last_sealed_opt is .Some(ls) { std.sync.Shared.release_atomic(move ls) }
+        fail .EpochChanged
+    }
+
+    // 6. Best-effort cleanup of grace-expired superseded versioned objects OUTSIDE mutex
+    for old_key in due_deletes {
+        let _ = try { client.delete_object(old_key)? }
+    }
+
+    // 7. Advance LSM WAL archival pin & callbacks OUTSIDE mutex (ONLY after manifest upload succeeded)
+    if max_archived_sealed_seg_id > 0u64 {
+        let lsm_copy: Option<zdb_core.storage.lsm.LsmEngine> = std.sync.Shared.with_mutex(lsm_holder) { mut slot =>
+            match slot {
+                .Some(ref_l) => .Some(ref_l.share()),
+                .None => Option<zdb_core.storage.lsm.LsmEngine>.None,
+            }
+        }
+        if move lsm_copy is .Some(l) {
+            l.set_archived_wal_segment(max_archived_sealed_seg_id)
+            l.close()
+        }
+        if move last_sealed_opt is .Some(ls) {
+            std.sync.Shared.with(ls) { at => at.store(max_archived_sealed_seg_id, .Release) }
+            std.sync.Shared.release_atomic(move ls)
+        }
+        if on_sealed_archived is .Some(cb) {
+            cb(max_archived_sealed_seg_id)
+        }
+    } else {
+        if move last_sealed_opt is .Some(ls) {
+            std.sync.Shared.release_atomic(move ls)
+        }
+    }
+
+    stats
+}
+
+pub fn WalArchiver.archive_once(
+    a: WalArchiver,
+) -> WalArchiveStats needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} fails { WalArchiveError } {
+    archive_once_shared(
+        a.archive_lock,
+        a.state,
+        a.lsm_holder,
+        a.wal_holder,
+        a.on_sealed_archived,
+        a.archive_errors_total,
+        a.manifest_dirty_atomic,
+    )?
+}
+
+/// Blocking cooperative background archival loop intended to run inside a structured `scope { fork { ... } }`.
+/// Exits promptly when `stop_background()` is called.
+pub fn WalArchiver.run_background_loop(
+    a: WalArchiver,
+    interval_ms: u64,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} {
+    let eff_interval_ms = if interval_ms < 10u64 { 10u64 } else { interval_ms }
+    std.sync.Shared.with(a.stop_requested) { at => at.store(false, .Release) }
+
+    while !(std.sync.Shared.with(a.stop_requested) { at => at.load(.Acquire) }) {
+        let _ = try { a.archive_once()? }
+        let remaining = eff_interval_ms
+        while remaining > 0u64 && !(std.sync.Shared.with(a.stop_requested) { at => at.load(.Acquire) }) {
+            let step = if remaining < 50u64 { remaining } else { 50u64 }
+            std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+            remaining = remaining - step
+        }
+    }
+}
+
+pub fn WalArchiver.stop_background(a: WalArchiver) {
+    std.sync.Shared.with(a.stop_requested) { at => at.store(true, .Release) }
+}
+
+/// Downloads and CRC32C-verifies `wal/<epoch>/<node_id>/wal_manifest.json` from `client`,
+/// falling back to legacy `wal/<epoch>/wal_manifest.json` if the node-scoped manifest is absent.
+pub fn WalArchiver.load_manifest_for_node(
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    database_epoch: u64,
+    node_id: str,
+) -> WalArchiveManifest needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+} fails { WalArchiveError } {
+    if node_id.len() > 0u64 {
+        if !is_safe_node_id(node_id) { fail .InvalidNodeId }
+        let node_key = manifest_object_key_for_node(database_epoch, node_id)
+        let res: Result<Vec<u8>, zdb_server.archive.local_object_store.ObjectStoreError> = try {
+            client.get_object_with_limit(node_key, max_wal_manifest_bytes)?
+        }
+        match move res {
+            .Ok(raw) => {
+                let man = WalArchiveManifest.decode_json_verified(raw.view_of(), client.signing_key)?
+                man.used_legacy_layout = false
+                return man
+            },
+            .Err(.NotFound) => {},
+            .Err(e) => fail wrap_obj(e),
+        }
+    }
+
+    let legacy_key = manifest_object_key(database_epoch)
+    let raw = try {
+        client.get_object_with_limit(legacy_key, max_wal_manifest_bytes)?
+    } catch {
+        e => fail wrap_obj(e)
+    }
+    let man = WalArchiveManifest.decode_json_verified(raw.view_of(), client.signing_key)?
+    man.used_legacy_layout = true
+    man
+}
+
+/// Downloads and CRC32C-verifies the default node's WAL manifest (`node-1`), falling back to legacy layout.
+pub fn WalArchiver.load_manifest(
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    database_epoch: u64,
+) -> WalArchiveManifest needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+} fails { WalArchiveError } {
+    WalArchiver.load_manifest_for_node(client, database_epoch, default_node_id)?
+}
+
+// --- Unit Tests ---
+
+priv fn list_sorted_wal_seg_ids(data_dir: str) -> Vec<u64> needs { std.sys.Fs } {
+    let wal_dir = "${data_dir}/wal"
+    let ids: Vec<u64> = Vec.new()
+    let entries = try { std.sys.Fs.list(wal_dir)? } catch { std.sys.IoError { .. } => return move ids }
+    for entry in entries {
+        if parse_wal_segment_filename(entry.name) is .Some(seg_id) {
+            ids.push(seg_id)
+        }
+    }
+    ids.sort_by { (a: u64, b: u64) -> Ordering => a.cmp(b) }
+    ids
+}
+
+test "WalArchiver reloads manifest on restart, namespaces by node_id, skips unchanged active segments, and advances LSM WAL pin" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+        tls.Unaudited,
+        std.tasks.PoolTasks,
+    } {
+        let base = "/tmp/zdb_wal_c3_${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base)?
+        defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
+        let arch_dir = "${base}/c3_arch"
+        let src_dir = "${base}/c3_src"
+        std.sys.Fs.make_dir_all(src_dir)?
+
+        let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-c3")
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
+        defer posix.close()
+        let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+        defer clk.close()
+
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+        } {
+            let lsm = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {
+                wal_segment_bytes: 128u64,
+                max_memtable_bytes: 64u64 * 1024u64,
+                auto_compact_on_flush: false,
+            })?
+            defer lsm.close()
+
+            let epoch = lsm.stats().database_epoch
+            let pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            let last_sealed_at = std.sync.Shared.new_atomic(0u64)
+            defer std.sync.Shared.release_atomic(move last_sealed_at)
+
+            // Phase 1
+            {
+                let arch1 = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
+                    node_id: "node-alpha",
+                    lsm: .Some(lsm.share()),
+                    last_sealed_atomic: .Some(last_sealed_at.share()),
+                })
+                defer arch1.close()
+
+                assert lsm.is_wal_archival_pin_enabled()
+
+                let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k1", pad)], [], true)?
+                let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k2", pad)], [], true)?
+                let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k3", pad)], [], true)?
+                lsm.flush()?
+                let segs_before = list_sorted_wal_seg_ids(src_dir)
+                assert segs_before.len() >= 2u64
+                assert segs_before[0u64] == 1u64
+
+                let st1 = arch1.archive_once()?
+                assert st1.segments_uploaded >= 2u64
+                let cb_val = std.sync.Shared.with(last_sealed_at) { at => at.load(.Acquire) }
+                assert cb_val >= 1u64
+                assert cb_val == lsm.archived_wal_segment_id()
+
+                let segs_after = list_sorted_wal_seg_ids(src_dir)
+                assert segs_after[0u64] > 1u64
+
+                let st2 = arch1.archive_once()?
+                assert st2.segments_uploaded == 0u64
+            }
+
+            // Phase 2: restart after local segment 1 pruned
+            {
+                let arch2 = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
+                    node_id: "node-alpha",
+                    lsm: .Some(lsm.share()),
+                })
+                defer arch2.close()
+
+                clk.advance_ns(5_000_000_000i64)
+                let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k4", pad)], [], true)?
+                let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k5", pad)], [], true)?
+
+                let st3 = arch2.archive_once()?
+                assert st3.segments_uploaded >= 1u64
+                assert arch2.archive_errors_total() == 0u64
+            }
+
+            // Verify node-alpha manifest + node-beta isolation
+            let man = WalArchiver.load_manifest_for_node(client, epoch, "node-alpha")?
+            assert !man.used_legacy_layout
+            assert man.segments[0u64].segment_id == 1u64
+            assert man.segments.len() >= 3u64
+            assert man.segments[man.segments.len() - 1u64].max_seq == 5u64
+
+            let beta_res: Result<WalArchiveManifest, WalArchiveError> = try {
+                WalArchiver.load_manifest_for_node(client, epoch, "node-beta")?
+            }
+            assert beta_res is .Err(.ObjectStore(.NotFound))
+
+            // Legacy manifest fallback
+            let legacy_man = WalArchiveManifest { database_epoch: 99u64 }
+            let legacy_json = legacy_man.encode_json()
+            let legacy_key = manifest_object_key(99u64)
+            client.put_object(legacy_key, legacy_json)?
+
+            let loaded = WalArchiver.load_manifest_for_node(client, 99u64, "node-any")?
+            assert loaded.used_legacy_layout
+            assert loaded.database_epoch == 99u64
+
+            // Corrupt manifest error counter
+            let bad_key = manifest_object_key_for_node(epoch, "node-corrupt")
+            client.put_object(bad_key, "{corrupt-json")?
+            let arch_bad = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
+                node_id: "node-corrupt",
+            })
+            defer arch_bad.close()
+            let bad_res: Result<WalArchiveStats, WalArchiveError> = try { arch_bad.archive_once()? }
+            assert bad_res is .Err(.InvalidWalManifest)
+            assert arch_bad.archive_errors_total() == 1u64
+        }
+    }
+}
+
+test "WalArchiver manifest upload failure keeps WAL archival pin unchanged and retries cleanly on next cycle" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+        tls.Unaudited,
+        std.tasks.PoolTasks,
+    } {
+        let base = "/tmp/zdb_wal_f5_${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base)?
+        defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
+        let arch_dir = "${base}/f5_arch"
+        let src_dir = "${base}/f5_src"
+        std.sys.Fs.make_dir_all(src_dir)?
+
+        let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-f5")
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
+        defer posix.close()
+        let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+        defer clk.close()
+
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+        } {
+            let lsm = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {
+                wal_segment_bytes: 128u64,
+                max_memtable_bytes: 64u64 * 1024u64,
+                auto_compact_on_flush: false,
+            })?
+            defer lsm.close()
+
+            let epoch = lsm.stats().database_epoch
+            let node_id = "zdb-core-2"
+            let pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+            let arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
+                node_id: node_id.clone(),
+                lsm: .Some(lsm.share()),
+            })
+            defer arch.close()
+
+            assert arch.lineage_id().len() == wal_lineage_hex_len
+
+            let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k1", pad)], [], true)?
+            let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k2", pad)], [], true)?
+            let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k3", pad)], [], true)?
+            lsm.flush()?
+            let segs0 = list_sorted_wal_seg_ids(src_dir)
+            assert segs0.len() >= 2u64
+
+            let blocker_dir = "${arch_dir}/zdb-f5/wal/${epoch}/${node_id}/wal_manifest.json.tmp"
+            std.sys.Fs.make_dir_all(blocker_dir)?
+
+            let cyc1: Result<WalArchiveStats, WalArchiveError> = try { arch.archive_once()? }
+            assert cyc1 is .Err(.ObjectStore(.IsDir))
+            assert arch.archive_errors_total() == 1u64
+            assert arch.is_manifest_dirty()
+            assert lsm.archived_wal_segment_id() == 0u64
+
+            let segs = list_sorted_wal_seg_ids(src_dir)
+            assert segs[0u64] == 1u64
+
+            let man_res: Result<WalArchiveManifest, WalArchiveError> = try {
+                WalArchiver.load_manifest_for_node(client, epoch, node_id)?
+            }
+            assert man_res is .Err(.ObjectStore(.NotFound))
+
+            std.sys.Fs.remove_tree(blocker_dir)?
+
+            let st2 = arch.archive_once()?
+            assert st2.segments_uploaded >= 2u64
+            assert !arch.is_manifest_dirty()
+            assert lsm.archived_wal_segment_id() >= 1u64
+            let segs2 = list_sorted_wal_seg_ids(src_dir)
+            assert segs2[0u64] > 1u64
+
+            let man = WalArchiver.load_manifest_for_node(client, epoch, node_id)?
+            assert man.node_id == node_id
+            assert man.lineage_id == arch.lineage_id()
+            assert man.max_ts_ns > 0
+            assert man.segments[0u64].segment_id == 1u64
+        }
+    }
+}
+
+test "strict legacy lineage seeding fails closed by default and superseded _v*.wal objects are deleted after manifest commit" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+        tls.Unaudited,
+        std.tasks.PoolTasks,
+    } {
+        let base = "/tmp/zdb_wal_h4_${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base)?
+        defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
+        let arch_dir = "${base}/h4_arch"
+        let src_dir = "${base}/h4_src"
+        std.sys.Fs.make_dir_all(src_dir)?
+
+        let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-h4")
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
+        defer posix.close()
+        let clk = zdb_core.io.clock.SimClock.new(1_780_000_000_000_000_000i64)
+        defer clk.close()
+
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+        } {
+            let lsm = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {
+                wal_segment_bytes: 64u64 * 1024u64,
+                max_memtable_bytes: 64u64 * 1024u64,
+                auto_compact_on_flush: false,
+            })?
+            defer lsm.close()
+
+            let epoch = lsm.stats().database_epoch
+            let node_id = "node-h4"
+
+            client.ensure_bucket()?
+            let legacy_man = WalArchiveManifest {
+                database_epoch: epoch,
+                node_id: node_id.clone(),
+                lineage_id: "",
+            }
+            let legacy_json = legacy_man.encode_json()
+            let man_key = manifest_object_key_for_node(epoch, node_id)
+            client.put_object(man_key, legacy_json)?
+
+            let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k1", "v1")], [], true)?
+
+            // Strict archiver fails closed
+            {
+                let strict_arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
+                    node_id: node_id.clone(),
+                })
+                defer strict_arch.close()
+                assert strict_arch.lineage_id().len() > 0u64
+                let r1: Result<WalArchiveStats, WalArchiveError> = try { strict_arch.archive_once()? }
+                assert r1 is .Err(.LineageMismatch)
+                assert strict_arch.archive_errors_total() == 1u64
+            }
+
+            // Opt-in allow_legacy_lineage_adopt = true + grace = 0
+            let arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
+                node_id: node_id.clone(),
+                allow_legacy_lineage_adopt: true,
+                superseded_grace_ns: 0,
+            })
+            defer arch.close()
+
+            let st1 = arch.archive_once()?
+            assert st1.segments_uploaded == 1u64
+
+            let man1 = WalArchiver.load_manifest_for_node(client, epoch, node_id)?
+            assert man1.lineage_id == arch.lineage_id()
+            assert man1.segments.len() == 1u64
+            let v1_key = man1.segments[0u64].object_key
+            assert v1_key.contains("_v")
+            assert client.head_object(v1_key)? is .Some(_)
+
+            clk.advance_ns(5_000_000_000i64)
+            let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k2", "v2-grows-seg1")], [], true)?
+            let st2 = arch.archive_once()?
+            assert st2.segments_uploaded == 1u64
+
+            let man2 = WalArchiver.load_manifest_for_node(client, epoch, node_id)?
+            assert man2.segments.len() == 1u64
+            let v2_key = man2.segments[0u64].object_key
+            assert v1_key != v2_key
+            assert client.head_object(v2_key)? is .Some(_)
+            assert client.head_object(v1_key)? is .None
+        }
+    }
+}
+
+test "WalArchiver enforces ownership validation and 60s restore grace window before deleting superseded WAL segments" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+        tls.Unaudited,
+        std.tasks.PoolTasks,
+    } {
+        assert is_owned_versioned_segment_key("wal/7/node-a/12_v4096_01ab23cd.wal", 7u64, "node-a", 12u64, 4096u64, 0x01ab23cdu32)
+        assert !is_owned_versioned_segment_key("wal/7/node-a/12.wal", 7u64, "node-a", 12u64, 4096u64, 0x01ab23cdu32)
+        assert !is_owned_versioned_segment_key("wal/7/node-b/12_v4096_01ab23cd.wal", 7u64, "node-a", 12u64, 4096u64, 0x01ab23cdu32)
+        assert !is_owned_versioned_segment_key("wal/8/node-a/12_v4096_01ab23cd.wal", 7u64, "node-a", 12u64, 4096u64, 0x01ab23cdu32)
+        assert !is_owned_versioned_segment_key("wal/7/node-a/13_v4096_01ab23cd.wal", 7u64, "node-a", 12u64, 4096u64, 0x01ab23cdu32)
+        assert !is_owned_versioned_segment_key("wal/7/node-a/12_v4097_01ab23cd.wal", 7u64, "node-a", 12u64, 4096u64, 0x01ab23cdu32)
+        assert !is_owned_versioned_segment_key("wal/7/node-a/12_v4096_deadbeef.wal", 7u64, "node-a", 12u64, 4096u64, 0x01ab23cdu32)
+        assert !is_owned_versioned_segment_key("wal/7/../node-a/12_v4096_01ab23cd.wal", 7u64, "node-a", 12u64, 4096u64, 0x01ab23cdu32)
+
+        let base = "/tmp/zdb_wal_i3_${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base)?
+        defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
+        let arch_dir = "${base}/i3_arch"
+        let src_dir = "${base}/i3_src"
+        std.sys.Fs.make_dir_all(src_dir)?
+
+        let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-i3")
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
+        defer posix.close()
+        let clk = zdb_core.io.clock.SimClock.new(1_790_000_000_000_000_000i64)
+        defer clk.close()
+
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+        } {
+            let lsm = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {
+                wal_segment_bytes: 64u64 * 1024u64,
+                max_memtable_bytes: 64u64 * 1024u64,
+                auto_compact_on_flush: false,
+            })?
+            defer lsm.close()
+
+            let epoch = lsm.stats().database_epoch
+            let node_id = "node-i3"
+
+            // Grace window test
+            {
+                let arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
+                    node_id: node_id.clone(),
+                })
+                defer arch.close()
+                assert arch.superseded_grace_ns() == 60_000_000_000
+
+                let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k1", "v1")], [], true)?
+                let _ = arch.archive_once()?
+
+                let man1 = WalArchiver.load_manifest_for_node(client, epoch, node_id)?
+                let v1_key = man1.segments[0u64].object_key
+                assert client.head_object(v1_key)? is .Some(_)
+
+                clk.advance_ns(5_000_000_000i64)
+                let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k2", "v2")], [], true)?
+                let _ = arch.archive_once()?
+
+                let man2 = WalArchiver.load_manifest_for_node(client, epoch, node_id)?
+                let v2_key = man2.segments[0u64].object_key
+                assert v1_key != v2_key
+                assert client.head_object(v2_key)? is .Some(_)
+                assert client.head_object(v1_key)? is .Some(_)
+
+                clk.advance_ns(59_000_000_000i64)
+                let st_mid = arch.archive_once()?
+                assert st_mid.segments_uploaded == 0u64
+                assert client.head_object(v1_key)? is .Some(_)
+
+                clk.advance_ns(1_000_000_000i64)
+                let st_done = arch.archive_once()?
+                assert st_done.segments_uploaded == 0u64
+                assert client.head_object(v1_key)? is .None
+                assert client.head_object(v2_key)? is .Some(_)
+            }
+
+            // Ownership-safe refusal
+            let lineage_id = read_lineage_id_optional(src_dir)? ?? ""
+            assert lineage_id.len() > 0u64
+            let man_key = manifest_object_key_for_node(epoch, node_id)
+
+            // Case 3a: unversioned key
+            {
+                let unversioned_key = segment_object_key_for_node(epoch, node_id, 1u64)
+                client.put_object(unversioned_key, "legacy-unversioned-bytes")?
+
+                let segs: Vec<WalSegmentMeta> = Vec.new()
+                segs.push(WalSegmentMeta {
+                    segment_id: 1u64,
+                    min_seq: 1u64,
+                    max_seq: 1u64,
+                    min_ts_ns: clk.now_ns(),
+                    max_ts_ns: clk.now_ns(),
+                    crc32c: 0x11111111u32,
+                    byte_len: 24u64,
+                    sealed: false,
+                    object_key: unversioned_key.clone(),
+                })
+                let seeded = WalArchiveManifest {
+                    database_epoch: epoch,
+                    node_id: node_id.clone(),
+                    lineage_id: lineage_id.clone(),
+                    max_ts_ns: segs[0u64].max_ts_ns,
+                    segments: move segs,
+                }
+                client.put_object(man_key, seeded.encode_json())?
+
+                let arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
+                    node_id: node_id.clone(),
+                    superseded_grace_ns: 0,
+                })
+                defer arch.close()
+                let st = arch.archive_once()?
+                assert st.segments_uploaded == 1u64
+                assert client.head_object(unversioned_key)? is .Some(_)
+            }
+
+            // Case 3b: foreign-node versioned key
+            {
+                let foreign_key = versioned_segment_object_key_for_node(epoch, "foreign-node", 1u64, 24u64, 0x22222222u32)
+                client.put_object(foreign_key, "foreign-node-wal-bytes!!")?
+
+                let segs: Vec<WalSegmentMeta> = Vec.new()
+                segs.push(WalSegmentMeta {
+                    segment_id: 1u64,
+                    min_seq: 1u64,
+                    max_seq: 1u64,
+                    min_ts_ns: clk.now_ns(),
+                    max_ts_ns: clk.now_ns(),
+                    crc32c: 0x22222222u32,
+                    byte_len: 24u64,
+                    sealed: false,
+                    object_key: foreign_key.clone(),
+                })
+                let seeded = WalArchiveManifest {
+                    database_epoch: epoch,
+                    node_id: node_id.clone(),
+                    lineage_id: lineage_id.clone(),
+                    max_ts_ns: segs[0u64].max_ts_ns,
+                    segments: move segs,
+                }
+                client.put_object(man_key, seeded.encode_json())?
+
+                let arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
+                    node_id: node_id.clone(),
+                    superseded_grace_ns: 0,
+                })
+                defer arch.close()
+                let st = arch.archive_once()?
+                assert st.segments_uploaded == 1u64
+                assert client.head_object(foreign_key)? is .Some(_)
+            }
+        }
+    }
+}
+
+test "WalArchiver enforces durableArchiveFence and never uploads un-synced OS page-cache frames" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+        tls.Unaudited,
+        std.tasks.PoolTasks,
+    } {
+        let base = "/tmp/zdb_wal_k6_${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base)?
+        defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
+        let arch_dir = "${base}/k6_arch"
+        let src_dir = "${base}/k6_src"
+        std.sys.Fs.make_dir_all(src_dir)?
+
+        let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-k6")
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
+        defer posix.close()
+        let clk = zdb_core.io.clock.SimClock.new(1_800_000_000_000_000_000i64)
+        defer clk.close()
+
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+        } {
+            let lsm = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {
+                wal_segment_bytes: 64u64 * 1024u64,
+                max_memtable_bytes: 64u64 * 1024u64,
+                auto_compact_on_flush: false,
+                wal_sync_durable_meta_per_commit: false,
+            })?
+            defer lsm.close()
+
+            let epoch = lsm.stats().database_epoch
+            let node_id = "node-k6"
+
+            let arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
+                node_id: node_id.clone(),
+                lsm: .Some(lsm.share()),
+            })
+            defer arch.close()
+
+            // 1. Durable write seq 1
+            let seq1 = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k1", "durable-v1")], [], true)?
+            let st1 = arch.archive_once()?
+            assert st1.segments_uploaded == 1u64
+            assert st1.max_archived_seq == seq1
+
+            // 2. Un-synced write seq 2
+            let seq2 = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k2", "unsynced-page-cache-v2")], [], false)?
+            assert seq2 == seq1 + 1u64
+            assert lsm.latest_durable_seq() == seq1
+
+            let st2 = arch.archive_once()?
+            assert st2.segments_uploaded == 0u64
+            assert st2.max_archived_seq == seq1
+
+            let man = WalArchiver.load_manifest_for_node(client, epoch, node_id)?
+            assert man.segments.len() == 1u64
+            assert man.segments[0u64].max_seq == seq1
+
+            // 3. After sync_wal(1), durable fence advances and archiver uploads seq 2
+            lsm.sync_wal(1u64)?
+            assert lsm.latest_durable_seq() == seq2
+
+            let st3 = arch.archive_once()?
+            assert st3.segments_uploaded == 1u64
+            assert st3.max_archived_seq == seq2
+        }
+    }
+}
