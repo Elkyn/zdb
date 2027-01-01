@@ -662,7 +662,19 @@ priv fn publish_index(
     rt: WorkerRuntime, id: u32,
 ) needs { std.sys.Stdio, std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, WorkerHost } {
     let raft = WorkerHost.has_raft()
+    let coverage = try { rt.online_index_builder.inspect_coverage(id)? } catch {
+        _ => {
+            rt.logger.err("index_builder", "cannot validate partition coverage", [])
+            return
+        }
+    }
+    if coverage is .None { return }
     WorkerHost.lock_exclusive_drained()
+    if !rt.online_index_builder.accept_coverage(id, coverage) {
+        WorkerHost.unlock_exclusive()
+        wake_index_builder(rt)
+        return
+    }
     let pending = if raft {
         try { zdb_core.partition.index_manager.IndexManager.publication_pending(rt.lsm, id)? }
             catch { _ => {
@@ -673,8 +685,8 @@ priv fn publish_index(
     } else { false }
     let local = !raft || pending
     let result: Result<bool, zdb_core.partition.online_index_builder.OnlineBuildError> = try {
-        if local { rt.online_index_builder.publish_local_if_complete(id)? }
-        else { rt.online_index_builder.ready_for_publication(id)? }
+        if local { rt.online_index_builder.publish_prepared(id)? }
+        else { true }
     }
     if local && result is .Ok(true) { WorkerHost.refresh_health_snapshot() }
     WorkerHost.unlock_exclusive()

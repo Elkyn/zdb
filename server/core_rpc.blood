@@ -1731,6 +1731,7 @@ priv fn receive_core_requests(h: CoreRpcHandle, peer: CorePeerConn) needs {
                 let resp_buf: Vec<u8> = Vec.new()
                 zdb_core.codec.wire_codec.write_u64_le(mut resp_buf, epoch)
                 zdb_core.codec.wire_codec.write_u64_le(mut resp_buf, cur_seq)
+                resp_buf.push(if h.runtime.traffic_ready() { 1u8 } else { 0u8 })
                 let _ = try {
                     send_rpc_packet(
                         peer.fd_sh,
@@ -2458,6 +2459,7 @@ pub fn CoreNode.close(move node: CoreNode) needs { std.sys.Net, std.sys.Poll, zd
 
 @derive(Copy, Eq, Show)
 pub struct PingInfo {
+    pub ready: bool,
     pub database_epoch: u64,
     pub current_seq: u64,
 }
@@ -2963,11 +2965,30 @@ pub fn CoreRpcClient.ping(
     c: CoreRpcClient,
 ) -> PingInfo needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { CoreRpcError } {
     let (_, resp, _) = c.do_rpc(.PingReq, [], [])?
-    if resp.len() < 16u64 { fail .InvalidResponse }
+    decode_ping_info(resp.view_of())?
+}
+
+priv fn decode_ping_info(resp: [u8]) -> PingInfo fails { CoreRpcError } {
+    // The 16-byte form proves reachability only. A gateway needs an
+    // explicit ready bit before it can advertise availability.
+    if resp.len != 16u64 && (resp.len != 17u64 || resp[16] > 1u8) { fail .InvalidResponse }
     PingInfo {
-        database_epoch: read_u64_le_arr(resp.view_of(), 0u64),
-        current_seq: read_u64_le_arr(resp.view_of(), 8u64),
+        ready: resp.len == 17u64 && resp[16] == 1u8,
+        database_epoch: read_u64_le_arr(resp, 0u64),
+        current_seq: read_u64_le_arr(resp, 8u64),
     }
+}
+
+test "Core RPC readiness requires explicit healthy storage and Raft state" {
+    let data: [u8; 18] = [0u8; 18]
+    assert !decode_ping_info(data[0..16])?.ready
+    assert !decode_ping_info(data[0..17])?.ready
+    data[16] = 1u8
+    assert decode_ping_info(data[0..17])?.ready
+    data[16] = 2u8
+    assert (try { decode_ping_info(data[0..17])? }) is .Err(.InvalidResponse)
+    assert (try { decode_ping_info(data[0..15])? }) is .Err(.InvalidResponse)
+    assert (try { decode_ping_info(data)? }) is .Err(.InvalidResponse)
 }
 
 pub fn CoreRpcClient.call_admin_security(

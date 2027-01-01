@@ -489,14 +489,7 @@ pub fn ViewMaintainer.attach_class_b(
             .None => false,
         }
         if need_refresh {
-            let refresh_res: Result<Vec<ViewDelta>, ViewError> = try {
-                vm.refresh_view_from_storage(vid, cur_sec_ver)?
-            }
-            match refresh_res {
-                .Ok(_) => {}
-                .Err(.ViewAccessRevoked) => {}
-                .Err(e) => fail e,
-            }
+            let _ = vm.refresh_view_from_storage(vid, cur_sec_ver)?
         }
         if !vm.can_attach_tenant_to_existing_view(vid, tenant_key) {
             fail ViewError.ViewMemoryBudgetExceeded
@@ -2329,6 +2322,20 @@ test "security.realtime.view_maintainer: failed RLS refresh purges cached rows a
         let evals = vm.reconcile_security_version(new_sv)?
         assert evals.len() == 1
         assert evals[0].budget_exceeded
+
+        host.clear_rls_policies()
+        host.add_rls_policy(zdb_core.realtime.types.MemRlsPolicy {
+            pattern: "/orgs/$$orgId/posts/$$postId",
+            rule: .DenyAll,
+        })
+        let _ = host.bump_security_version()
+        let denied: Result<ViewSubscriptionAttachment, ViewError> = try {
+            vm.attach_class_b(4u64, "u:alice", "acme", q, .Some(auth.clone()), zdb_core.realtime.types.RealtimeBudget {})?
+        }
+        assert denied is .Err(.ViewAccessRevoked)
+        assert vm.get_view_for_sub(4u64) is .None
+        assert vm.get_view_subscribers(att1.view_id).len() == 1
+        assert vm.total_retained_bytes() == 0
     }
 }
 

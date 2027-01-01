@@ -125,6 +125,8 @@ pub struct MetricsSnapshot {
     pub backup_success_total: u64 = 0u64,
     pub backup_failures_total: u64 = 0u64,
     pub fulltext_catchup_errors_total: u64 = 0u64,
+    pub search_partitions_total: u64 = 0u64,
+    pub vector_catchup_errors_total: u64 = 0u64,
     pub realtime_delivery_errors_total: u64 = 0u64,
     pub block_cache_hits: u64 = 0u64,
     pub wal_prune_errors_total: u64 = 0u64,
@@ -151,6 +153,8 @@ priv struct MetricsAtomics {
     backup_success_total: std.sync.Atomic<u64>,
     backup_failures_total: std.sync.Atomic<u64>,
     fulltext_catchup_errors_total: std.sync.Atomic<u64>,
+    search_partitions_total: std.sync.Atomic<u64>,
+    vector_catchup_errors_total: std.sync.Atomic<u64>,
     engine_fulltext_catchup_errors: std.sync.Atomic<u64>,
     realtime_delivery_errors_total: std.sync.Atomic<u64>,
     archive_errors_total: std.sync.Atomic<u64>,
@@ -196,6 +200,8 @@ priv fn MetricsAtomics.new() -> MetricsAtomics {
         backup_success_total: std.sync.Atomic.new(0u64),
         backup_failures_total: std.sync.Atomic.new(0u64),
         fulltext_catchup_errors_total: std.sync.Atomic.new(0u64),
+        search_partitions_total: std.sync.Atomic.new(0u64),
+        vector_catchup_errors_total: std.sync.Atomic.new(0u64),
         engine_fulltext_catchup_errors: std.sync.Atomic.new(0u64),
         realtime_delivery_errors_total: std.sync.Atomic.new(0u64),
         archive_errors_total: std.sync.Atomic.new(0u64),
@@ -301,6 +307,18 @@ pub fn MetricsRegistry.record_subscription_dispatch(r: MetricsRegistry, candidat
 pub fn MetricsRegistry.record_offline_replay(r: MetricsRegistry, latency_us: u64) {
     std.sync.Shared.with(r.atomics) { a =>
         a.offline_replay_hist.record(latency_us)
+    }
+}
+
+pub fn MetricsRegistry.record_vector_catchup_error(r: MetricsRegistry) {
+    std.sync.Shared.with(r.atomics) { a =>
+        let _ = a.vector_catchup_errors_total.fetch_add(1u64, .Relaxed)
+    }
+}
+
+pub fn MetricsRegistry.record_search_partition(r: MetricsRegistry) {
+    std.sync.Shared.with(r.atomics) { a =>
+        let _ = a.search_partitions_total.fetch_add(1u64, .Relaxed)
     }
 }
 
@@ -500,6 +518,8 @@ pub fn MetricsRegistry.snapshot(r: MetricsRegistry) -> MetricsSnapshot {
             backup_success_total: a.backup_success_total.load(.Relaxed),
             backup_failures_total: a.backup_failures_total.load(.Relaxed),
             fulltext_catchup_errors_total: ft_err,
+            search_partitions_total: a.search_partitions_total.load(.Relaxed),
+            vector_catchup_errors_total: a.vector_catchup_errors_total.load(.Relaxed),
             realtime_delivery_errors_total: a.realtime_delivery_errors_total.load(.Relaxed),
             block_cache_hits: block_cache_hits,
             wal_prune_errors_total: wal_prune_errors_total,
@@ -571,6 +591,10 @@ pub fn MetricsRegistry.render_prometheus(r: MetricsRegistry) -> str {
     out.push_u64(s.backup_failures_total)
     out.push_str("\n# TYPE zdb_fulltext_catchup_errors_total counter\nzdb_fulltext_catchup_errors_total ")
     out.push_u64(s.fulltext_catchup_errors_total)
+    out.push_str("\n# TYPE zdb_vector_catchup_errors_total counter\nzdb_vector_catchup_errors_total ")
+    out.push_u64(s.vector_catchup_errors_total)
+    out.push_str("\n# TYPE zdb_search_partitions_total counter\nzdb_search_partitions_total ")
+    out.push_u64(s.search_partitions_total)
     out.push_str("\n# TYPE zdb_realtime_delivery_errors_total counter\nzdb_realtime_delivery_errors_total ")
     out.push_u64(s.realtime_delivery_errors_total)
     out.push_str("\n# TYPE block_cache_hits counter\nblock_cache_hits ")
@@ -656,6 +680,10 @@ pub fn MetricsRegistry.render_json(r: MetricsRegistry) -> str {
     out.push_u64(s.backup_failures_total)
     out.push_str(",\"fulltext_catchup_errors_total\":")
     out.push_u64(s.fulltext_catchup_errors_total)
+    out.push_str(",\"vector_catchup_errors_total\":")
+    out.push_u64(s.vector_catchup_errors_total)
+    out.push_str(",\"search_partitions_total\":")
+    out.push_u64(s.search_partitions_total)
     out.push_str(",\"realtime_delivery_errors_total\":")
     out.push_u64(s.realtime_delivery_errors_total)
     out.push_str(",\"block_cache_hits\":")

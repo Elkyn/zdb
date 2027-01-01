@@ -384,6 +384,7 @@ pub fn RealtimeEngine.subscribe_class_a(
     auth: Option<zdb_core.realtime.types.RealtimeAuth>,
     resume_cursor: Option<zdb_core.codec.wire_codec.Cursor>,
 ) -> UnifiedSubscribeOutcome needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { RealtimeError } {
+    rt.sync_security_version_if_needed()?
     let part_id = try {
         zdb_core.realtime.types.RealtimeHost.resolve_collection_partition(target_path)?
     } catch {
@@ -932,6 +933,7 @@ pub fn RealtimeEngine.subscribe_class_b(
     auth: Option<zdb_core.realtime.types.RealtimeAuth>,
     resume_cursor: Option<zdb_core.codec.wire_codec.Cursor>,
 ) -> UnifiedSubscribeOutcome needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { RealtimeError } {
+    rt.sync_security_version_if_needed()?
     let part_id = try {
         zdb_core.realtime.types.RealtimeHost.resolve_collection_partition(ast.collection_path)?
     } catch {
@@ -1193,6 +1195,7 @@ pub fn RealtimeEngine.subscribe_class_c(
     auth: Option<zdb_core.realtime.types.RealtimeAuth>,
     resume_cursor: Option<zdb_core.codec.wire_codec.Cursor>,
 ) -> UnifiedSubscribeOutcome needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { RealtimeError } {
+    rt.sync_security_version_if_needed()?
     let part_id = try {
         zdb_core.realtime.types.RealtimeHost.resolve_collection_partition(ast.collection_path)?
     } catch {
@@ -5424,6 +5427,17 @@ test "security.realtime.class_b: outright membership revocation fires FORCE_RESY
         assert rt.retained_view_bytes() > 0
 
         let new_sv = host.revoke_membership("acme", "alice")
+        // A subscriber may arrive before the explicit revocation callback.
+        let fresh = alice.clone()
+        fresh.security_version = new_sv
+        let third = rt.subscribe_class_b(3u64, q_posts, .Some(fresh), .None)?
+        if third is .Ok(ack) {
+            assert ack.snapshot.len() == 0 && ack.cursor.revision == 0
+            assert ack.cursor.security_version == new_sv
+            assert rt.unsubscribe(ack.subscription_id)
+        } else { assert false }
+        assert rt.sub_needs_resync(sid1) && rt.sub_needs_resync(sid2)
+        assert rt.shared_views_count() == 0
         rt.on_revocation(.Some(zdb_core.realtime.types.RealtimeRevocationEvent {
             org_id: "acme",
             uid: "alice",

@@ -22,6 +22,8 @@ Open [Studio](http://127.0.0.1:7654/studio) or call `curl -fsS http://127.0.0.1:
 
 The server binds `127.0.0.1:7654` by default. The private core RPC and Raft defaults are `127.0.0.1:7655` and `127.0.0.1:7656`. Explicit flags override `HEMEFOX_` environment variables. With no explicit HTTP address, `PORT` selects a port and binds all interfaces outside anonymous or development mode. Set `--listen` or `HEMEFOX_HTTP_ADDR` to control the interface.
 
+A gateway verifies a bearer token locally before contacting a core for the first policy version. An invalid token gets HTTP 401. If no core can supply the initial version, authenticated HTTP requests, including `/metrics`, get HTTP 503. Use `/healthz` for liveness and `/readyz` before routing traffic. A successful gateway readiness check covers one core. Monitor each core separately to see degraded replicas and individual Raft groups.
+
 ## Operate a single node
 
 Use a dedicated directory on a filesystem with local file locks, durable file and directory sync, and atomic rename. Give the service account access to the directory and its parents. Keep free space for a temporary copy of the files involved in compaction and for accumulated WAL segments if the archive is unavailable. [Storage and recovery](STORAGE.md) describes the lock lifetime, sync modes, recovery diagnostics and capacity limits.
@@ -82,7 +84,7 @@ The gateway and Raft key files have corresponding `--gateway-secret-prev-file` a
 | Endpoint | Use |
 | --- | --- |
 | `GET /healthz` | Process liveness |
-| `GET /readyz` | Readiness for traffic. Check core health separately when using a gateway. |
+| `GET /readyz` | A gateway needs at least one core reporting ready. A failed storage barrier or a halted Raft apply takes the affected core out of service. |
 | `GET /metrics` | Prometheus text |
 | `GET /metrics?format=json` | JSON metrics |
 

@@ -20,6 +20,7 @@ pub enum IndexManagerError {
 }
 
 priv struct IndexManagerState {
+    coverage_generation: u64 = 0u64,
     // Local proof, invalidated by catalog replacement or a state transition.
     prepared: Map<u32, bool> = Map.new(),
     defs: Vec<zdb_core.model.schema.IndexDef>,
@@ -187,6 +188,7 @@ pub fn IndexManager.add_index(
                 fail IndexManagerError.DuplicateIndexName
             }
         }
+        st.coverage_generation = st.coverage_generation + 1u64
         st.defs.push(clone_index_def(def))
     }
 }
@@ -201,6 +203,7 @@ pub fn IndexManager.upsert_index(
         while i < st.defs.len() {
             if st.defs[i].id == def.id {
                 if st.defs[i].state == .Dropping && def.state != .Dropping { fail IndexManagerError.DuplicateIndexId }
+                st.coverage_generation = st.coverage_generation + 1u64
                 let _ = st.prepared.remove(def.id)
                 st.defs[i] = clone_index_def(def)
                 return
@@ -212,6 +215,7 @@ pub fn IndexManager.upsert_index(
                 fail IndexManagerError.DuplicateIndexName
             }
         }
+        st.coverage_generation = st.coverage_generation + 1u64
         st.defs.push(clone_index_def(def))
     }
 }
@@ -235,18 +239,39 @@ pub fn IndexManager.sync_from_schema_registry(
                 i = i + 1u64
             }
             if !found {
+                st.coverage_generation = st.coverage_generation + 1u64
                 st.defs.push(clone_index_def(d))
             }
         }
     }
 }
 
-/// The caller holds the engine mutation gate and has checked every partition
-/// against this exact definition. Foreground mutations maintain Building keys.
+/// A new partition must be included in a fresh coverage scan. Existing
+/// partitions maintain their Building keys as part of ordinary writes.
+pub fn IndexManager.note_partition_created(im: IndexManager) {
+    std.sync.Shared.with_mutex(im.inner) { mut st =>
+        st.coverage_generation = st.coverage_generation + 1u64
+        st.prepared.clear()
+    }
+}
+
+pub fn IndexManager.note_build_started(im: IndexManager, id: u32) {
+    std.sync.Shared.with_mutex(im.inner) { mut st =>
+        st.coverage_generation = st.coverage_generation + 1u64
+        let _ = st.prepared.remove(id)
+    }
+}
+
+pub fn IndexManager.coverage_generation(im: IndexManager) -> u64 {
+    std.sync.Shared.with_mutex(im.inner) { st => st.coverage_generation }
+}
+
+/// Compare the snapshot's catalog generation under the engine gate.
 pub fn IndexManager.confirm_local_coverage(
-    im: IndexManager, def: zdb_core.model.schema.IndexDef,
+    im: IndexManager, def: zdb_core.model.schema.IndexDef, generation: u64,
 ) -> bool {
     std.sync.Shared.with_mutex(im.inner) { mut st =>
+        if generation != st.coverage_generation { return false }
         for current in st.defs.view_of() {
             if current.id == def.id && current.state == .Building && current == def {
                 st.prepared.insert(def.id, true)
@@ -289,6 +314,7 @@ pub fn IndexManager.set_index_state(
         while i < st.defs.len() {
             if st.defs[i].id == index_id {
                 if st.defs[i].state == .Dropping && state != .Dropping { return false }
+                st.coverage_generation = st.coverage_generation + 1u64
                 let _ = st.prepared.remove(index_id)
                 st.defs[i].state = state
                 return true
@@ -304,6 +330,7 @@ pub fn IndexManager.remove_index(im: IndexManager, index_id: u32) -> bool {
         let i: u64 = 0u64
         while i < st.defs.len() {
             if st.defs[i].id == index_id {
+                st.coverage_generation = st.coverage_generation + 1u64
                 let _ = st.prepared.remove(index_id)
                 let k = i
                 while k + 1u64 < st.defs.len() {
@@ -405,6 +432,21 @@ pub fn IndexManager.building_ids(im: IndexManager) -> Vec<u32> {
         let ids: Vec<u32> = Vec.new()
         for d in st.defs.view_of() { if d.state == .Building { ids.push(d.id) } }
         ids
+    }
+}
+
+/// Read only the flags needed by the commit path, without copying field lists.
+pub fn IndexManager.active_search_kinds(im: IndexManager) -> (bool, bool) {
+    std.sync.Shared.with_mutex(im.inner) { st =>
+        let fulltext = false
+        let vector = false
+        for def in st.defs.view_of() {
+            if def.state == .Dropping { continue }
+            if def.kind == .Fulltext { fulltext = true }
+            if def.kind == .Vector { vector = true }
+            if fulltext && vector { break }
+        }
+        (fulltext, vector)
     }
 }
 

@@ -742,6 +742,15 @@ test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup
                         assert bres.ok
                         assert bres.epoch == 1u64
                         assert bres.sst_count >= 1u32
+
+                        // RPC still answers. Readiness must follow the same
+                        // poisoned-storage gate as the direct core endpoint.
+                        core_rt.lsm.set_poisoned()
+                        let unavailable = http_get_body(gw_addr, "/readyz")?
+                        assert unavailable.status == 503u16 && unavailable.body_str().contains(r#""ready":false"#)
+                        let direct = http_get_body(std.sys.SocketAddr.localhost(core_http_port), "/readyz")?
+                        assert direct.status == 503u16
+                        assert http_get_body(gw_addr, "/healthz")?.status == 200u16
                     }
 
                     // Restore into restored_data_dir
@@ -2784,6 +2793,16 @@ test "Live Multi-Raft 3-node Core cluster (--raft-groups=4) + Gateway per-partit
                     r#"{"pattern":"/orgs/$orgId/posts/$postId","partition_source":"orgId","partition_is_literal":false}"#,
                 )?
                 assert bresp.status == 200u16
+                let changed = send_admin_http(
+                    gw_addr, "POST", "/admin/boundaries", .None,
+                    r#"{"pattern":"/orgs/$orgId/posts/$postId","partition_source":"postId","partition_is_literal":false}"#,
+                )?
+                assert changed.status == 400u16
+                let same = send_admin_http(
+                    gw_addr, "POST", "/admin/boundaries", .None,
+                    r#"{"pattern":"/orgs/$orgId/posts/$postId","partition_source":"orgId","partition_is_literal":false}"#,
+                )?
+                assert same.status == 200u16
             }
 
             // Wait for Group 0 replication
@@ -3040,6 +3059,44 @@ test "Dynamic boundaries persist across restart + /studio + /admin/schema + /adm
                     assert idx_drop.status == 200u16
                 }
             }
+        }
+    }
+}
+
+test "gateway first HTTP token requires a live core policy for metrics, commands and queries" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, zdb_core_posix.real_clock.RealClock } {
+        let secret = "local-policy-startup-test-credential"
+        let gw = zdb_server.gateway_main.GatewayServer.start(zdb_server.config.ServerConfig {
+            mode: .Gateway, listen: "127.0.0.1:0", core_endpoints: ["127.0.0.1:0"].to_vec(),
+            jwt_hs256_secret: secret.clone(), unsafe_gateway_hs256: true,
+        })?
+        let addr = std.sys.SocketAddr.localhost(gw.listen_port)
+        let stop = gw.stop_handle()
+        defer stop.close()
+        let srv = std.sync.Channel.new<zdb_server.gateway_main.GatewayServer>(1u64)
+        defer std.sync.Channel.close_drain(move srv) { move g => g.close() }
+        match move srv.try_send(move gw) {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => { item.close(); assert false; return }
+        }
+        scope {
+            let task = fork {
+                if try { srv.recv()? } is .Ok(g) { g.serve() }
+            }
+            defer { stop.request_stop(); std.tasks.Task.join_ok(move task) }
+            let now = zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64
+            let token = make_hs256_jwt_claims(std.bytes.of_str(secret),
+                "{\"sub\":\"staff\",\"role\":\"admin\",\"exp\":${now + 3600i64}}")
+            assert send_admin_http(addr, "GET", "/metrics", .Some("invalid"), "")?.status == 401u16
+            for path in ["/metrics", "/admin/schema", "/v1/query", "/v1/mutate"] {
+                let read = path == "/metrics" || path == "/admin/schema"
+                let res = send_admin_http(addr, if read { "GET" } else { "POST" }, path,
+                    .Some(token.clone()), if read { "" } else { "{}" })?
+                assert res.status == 503u16
+                assert res.body_str().contains("core policy unavailable")
+            }
+            assert http_get_body(addr, "/readyz")?.status == 503u16
+            assert http_get_body(addr, "/healthz")?.status == 200u16
         }
     }
 }

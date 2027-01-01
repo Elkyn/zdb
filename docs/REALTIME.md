@@ -54,7 +54,9 @@ Each WebSocket uses a reader and a writer. The Blood runtime sets a thread budge
 
 Each gateway reserves a primary connection to each core for subscription traffic, including refresh and cleanup. A core processes requests in order on each connection. Per endpoint, the gateway uses up to two additional connections for ordinary requests and one for index administration, backup and garbage collection. The gateway limits these additional connections to eight in total. Ordinary requests can occupy at most seven. The pool retires idle connections after 30 seconds, or sooner when another endpoint needs a slot. Active calls keep their connection until completion or timeout. Allow four RPC slots on each core per gateway that can reach it. On a 32-slot core, seven such gateways leave four slots for reconnects or maintenance. A core closes excess RPC connections at admission.
 
-An encrypted core handshake has a single five-second deadline for reads and writes. After sending a request, a gateway waits up to ten seconds for a reply, or sixty seconds for maintenance. Those budgets exclude connection setup, socket writes and retries. A timed-out request on a separate connection leaves the primary available for subscriptions.
+An encrypted core handshake has a single five-second deadline for reads and writes. After sending a request, a gateway waits up to ten seconds for a reply, or sixty seconds for maintenance. Those budgets exclude connection setup, socket writes and retries. A timed-out request on a separate connection leaves the primary available for subscriptions. If a subscribe request itself times out on the primary, the gateway closes that connection. Other subscriptions on the same connection must resync.
+
+The TypeScript client retires a subscription if the acknowledgement arrives after the local timeout. It retains the request number until a reply or disconnect. If 4,096 timed-out subscriptions still await cleanup, the next timeout closes the socket. A timeout or disconnect while a mutation or transaction is awaiting its receipt returns `OUTCOME_UNKNOWN`.
 
 An upgrade over the WebSocket limit gets HTTP 503. The gateway counts peers in a single source bucket and allows 64 unauthenticated sockets by default. Send credentials on upgrade if many clients connect at once. Check capacity at both layers before adding gateways.
 
@@ -66,7 +68,7 @@ Each core connection has a separate 16 MiB outbound queue shared by the gateway 
 
 ## Recovery during failover
 
-A client connected to a follower can receive HTTP 503 with `not_leader`. With one core endpoint the gateway returns the result of the attempt. With several endpoints the gateway retries explicit redirects during an election. Its budget for starting new rounds is three seconds after a redirect and one second for connection failures. Each attempt has its own socket deadline, so a request can take longer.
+A client connected to a follower can receive HTTP 503 with `not_leader`. A gateway with one endpoint forwards the core's reply, including a redirect. If the connection fails after sending a write, the gateway reports an unknown outcome. With several endpoints the gateway probes readiness before forwarding a write and retries explicit redirects during an election. Its budget for starting new rounds is three seconds after a redirect and one second for connection failures. Each attempt has its own socket deadline, so a request can take longer.
 
 Hemefox checks authorization again after serializing a response, before writing it. If permission changes or a token expires during a read, the JSON API can return HTTP 403. Binary requests on `/v1/rpc` and WebSockets receive an `ErrorResp` with the original request ID when the connection is still usable. Explicit rejections before append retain their permission or leader error.
 
@@ -105,7 +107,11 @@ A full-text or vector build keeps a private in-memory index for each partition. 
 
 If journal retention overtakes a stored secondary index build, the worker compares current records and keys directly. After an interruption during validation, both checks restart. A failed check keeps the index unavailable. Inspect `index_jobs` on `GET /admin/schema` and the server log. Resolve storage failures before retrying. For a persistent mismatch, drop the unfinished definition and create a new index.
 
+Before publishing, the worker checks partition coverage in pages of up to 32 prefixes at a pinned snapshot. Writers continue during the scan. When the worker takes the write lock it checks the database epoch and the generation of the partition and index catalog. A new partition, a rebuilt job or a definition change requires another check.
+
 Once coverage is complete, a standalone server publishes `ready`. A cluster leader proposes the change through Raft. Each replica records that decision with its applied log position. A replica that is still building keeps the index hidden until it completes its own validation. Queries on that member can return `INDEX_REQUIRED` in the meantime.
+
+After a successful durable commit, the server refreshes full-text and vector indexes only for partitions changed by the group. Each index tracks its own revision. Queries catch up to the requested snapshot if necessary. Check `search_partitions_total`, `fulltext_catchup_errors_total` and `vector_catchup_errors_total` in `/metrics?format=json`. The partition counter increases once per distinct partition visited within each commit group, even when both search indexes are enabled.
 
 Dropping an index makes it unavailable for new queries and marks it `dropping` until cleanup finishes across partitions. Its numeric ID remains retired because it identifies a physical key prefix. Reuse the name with a new ID or request automatic allocation. Cleanup reclaims interrupted build checkpoints and removes the definition after the last page of secondary keys.
 
@@ -126,7 +132,7 @@ blood test --release -k 'WS revocation' -k 'Concurrent WS broadcasts' \
 The load driver starts two gateways and a standalone core or three Raft replicas. Each client watches the same document. During each round, every client reads a second document, subscribes to it and unsubscribes. A writer updates the watched document and the driver checks the payload received by each client. The next round waits for all replies, callbacks and health checks. This measures latency at a fixed concurrency. It does not measure maximum throughput.
 
 ```sh
-scripts/build.sh server
+node bench/compare/build_release.mjs
 node bench/compare/run_gateway_load.mjs --check-resync
 export CLIENTS_PER_GATEWAY=24 ROUNDS=100 WARMUP=10 SEED_RECORDS=512
 node bench/compare/run_gateway_load.mjs
@@ -138,7 +144,7 @@ node bench/compare/check_gateway_load.mjs bench/results/gateway*.json
 
 These runs used an Apple M5 Max with 48 GiB RAM, an internal APFS SSD, Darwin 25.4.0 arm64, Blood 0.0.28 in release mode and Node.js 26.13.0. The client and all servers ran on one machine. Each write included a 256-byte text field. The server used the default synchronous WAL with an inline watermark. The driver generates temporary HS256 credentials and uses owner-based read and write policies, encrypted core RPC and plain WebSockets on loopback. Keep these listeners local.
 
-Each link opens the raw measurements, including the binary hash and checkout digest. Times are nearest-rank p99 in milliseconds. The two rightmost columns start when the client sends the write. Resync runs separately, outside the timed rounds.
+Each link opens the raw measurements, including the build record, binary hash and checkout digest. Times are nearest-rank p99 in milliseconds. The two rightmost columns start when the client sends the write. Resync runs separately, outside the timed rounds.
 
 | Topology | Clients | Rounds | Deliveries | Subscribe ACK | Write reply | Last callback |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

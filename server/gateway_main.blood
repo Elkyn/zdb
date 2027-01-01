@@ -1488,7 +1488,7 @@ priv fn GatewayHandle.handle_gw_wire_frame(
     move ws_conn_opt: Option<GwWsConn>,
     http_auth: Option<zdb_core.security.jwt.AuthContext>,
     http_raw_jwt: Option<str>,
-    mut reply_version: u64,
+    mut permit: zdb_server.http_ws.ReplyPermit,
 ) -> Vec<u8>
     needs {
         std.tasks.Tasks,
@@ -1548,10 +1548,14 @@ priv fn GatewayHandle.handle_gw_wire_frame(
                     wc.set_auth(.None, .None)
                 }
             }
+            permit.security_version = h.security.current_version()
+            if ws_conn_opt is .Some(wc) {
+                permit = wc.transport.auth_permit(permit.security_version, hdr.request_id)
+            }
             let resp_p: Vec<u8> = Vec.new()
             resp_p.push(0u8)
             zdb_core.codec.wire_codec.write_bytes(mut resp_p, "")
-            zdb_core.codec.wire_codec.write_u64_le(mut resp_p, h.security.current_version())
+            zdb_core.codec.wire_codec.write_u64_le(mut resp_p, permit.security_version)
             zdb_core.codec.wire_codec.write_bytes(mut resp_p, "")
             return zdb_core.codec.wire_codec.encode_frame(.AuthResp, 0u16, hdr.request_id, resp_p.view_of())
         }
@@ -1566,7 +1570,7 @@ priv fn GatewayHandle.handle_gw_wire_frame(
         if !h.seed_policy(mut ctx) {
             return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InternalError, "core policy unavailable")
         }
-        reply_version = ctx.security_version
+        permit.security_version = ctx.security_version
         if ws_conn_opt is .Some(wc) {
             let (prev_auth, _) = wc.get_auth()
             let was_counted = std.sync.Shared.with(wc.unauth_slot_held) { a => a.swap(false, .AcqRel) }
@@ -1600,6 +1604,7 @@ priv fn GatewayHandle.handle_gw_wire_frame(
             let now_sec = zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64
             if wc.is_auth_expired(now_sec) { preserve = false }
             if !preserve { h.revoke_all_ws_subs(wc) }
+            permit = wc.transport.auth_permit(ctx.security_version, hdr.request_id)
             wc.set_auth(.Some(ctx.clone()), .Some(token.clone()))
         }
         let resp_p: Vec<u8> = Vec.new()
@@ -1655,7 +1660,7 @@ priv fn GatewayHandle.handle_gw_wire_frame(
                 if h.acquire_session(entry.endpoint, entry.session_id) is .Some(client) {
                     defer client.close()
                     if try { client.call_wire_with_policy(auth, raw_jwt, uf.view_of())? } is .Ok((rf, version)) {
-                        reply_version = version
+                        permit.security_version = version
                         let hs = zdb_core.codec.wire_codec.header_size
                         if (try { zdb_core.codec.wire_codec.FrameHeader.decode(rf.view_of())? }) is .Ok(reply) {
                             if reply.msg_type == .Pong && rf.len() == hs + 8u64 {
@@ -1720,7 +1725,8 @@ priv fn GatewayHandle.handle_gw_wire_frame(
             let c_ep = client.endpoint.clone()
             // A cached route can point to a stopped leader. Only a failure
             // before we send the mutation permits a fresh route here.
-            if changes_state && ep_count > 1u64 && (try { client.ping()? }) is .Err(_) {
+            if changes_state && ep_count > 1u64 &&
+                !(try { client.ping()?.ready } catch { _ => false }) {
                 h.clear_route_leader_if(route_hash, c_ep)
                 h.evict_client(c_ep, client)
                 tried_nl.push(c_ep)
@@ -1741,7 +1747,7 @@ priv fn GatewayHandle.handle_gw_wire_frame(
             }
             match move rres {
                 .Ok((rf, version)) => {
-                    reply_version = version
+                    permit.security_version = version
                     if is_not_leader_error_frame(rf.view_of()) && ep_count > 1u64 {
                         h.clear_route_leader_if(route_hash, c_ep)
                         last_nl = .Some(move rf)
@@ -1764,7 +1770,7 @@ priv fn GatewayHandle.handle_gw_wire_frame(
                     tried_nl.push(c_ep)
                     client.close()
                     if changes_state {
-                        reply_version = h.security.current_version()
+                        permit.security_version = h.security.current_version()
                         return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .OutcomeUnknown,
                             "verify committed state before retrying")
                     }
@@ -1833,7 +1839,8 @@ priv fn GatewayHandle.handle_gw_admin_security(
             // A failed readiness check has not sent a command. After the
             // command starts, only an explicit redirect proves non-execution.
             let changes_state = zdb_server.admin_http.admin_changes_state(action)
-            if changes_state && ep_count > 1u64 && (try { client.ping()? }) is .Err(_) {
+            if changes_state && ep_count > 1u64 &&
+                !(try { client.ping()?.ready } catch { _ => false }) {
                 h.clear_route_leader_if(route_hash, c_ep)
                 h.evict_client(c_ep, client)
                 tried_nl.push(c_ep)
@@ -1888,7 +1895,7 @@ priv fn GatewayHandle.monitoring_permit(
     h: GatewayHandle,
     bearer_token: Option<str>,
 ) -> Option<zdb_server.reply_guard.Authorization> needs {
-    std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.clock.Clock
+    std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.clock.Clock
 } {
     let version = h.security.current_version()
     if h.config.allow_anonymous_dev {
@@ -1948,13 +1955,14 @@ priv fn GatewayHandle.dispatch_http(
 
     if m == "GET" && (p == "/readyz" || p == "/ready") {
         let eps = h.configured_endpoints()
-        let attempts = std.num.max(eps.len() + 1u64, 2u64)
-        let ai: u64 = 0u64
-        while ai < attempts {
-            if try { h.acquire_rpc_client_for_route(false, .None, [])? } is .Ok(client) {
+        let checked: Vec<str> = Vec.with_capacity(eps.len())
+        while checked.len() < eps.len() {
+            if try { h.acquire_rpc_client_for_route(false, .None, checked.view_of())? } is .Ok(client) {
                 let cep = client.endpoint.clone()
+                checked.push(cep.clone())
                 if try { client.ping()? } is .Ok(info) {
                     client.close()
+                    if !info.ready { continue }
                     if h.monitoring_permit(head.bearer_token) is .Some(stamp) {
                         return zdb_server.admin_http.HttpResponseData.json(
                             200u16,
@@ -1966,8 +1974,7 @@ priv fn GatewayHandle.dispatch_http(
                     h.evict_client(cep, client)
                     client.close()
                 }
-            }
-            ai = ai + 1u64
+            } else { break }
         }
         return zdb_server.admin_http.HttpResponseData.json(503u16, "{\"ready\":false}")
     }
@@ -1989,7 +1996,10 @@ priv fn GatewayHandle.dispatch_http(
             } catch {
                 _ => return zdb_server.admin_http.HttpResponseData.error_json(401u16, "permission_denied", "invalid bearer token"),
             }
-            stamp = zdb_server.reply_guard.Authorization.create(version, .Some(auth.clone()))
+            if !h.seed_policy(mut auth) {
+                return zdb_server.admin_http.HttpResponseData.error_json(503u16, "unavailable", "core policy unavailable")
+            }
+            stamp = zdb_server.reply_guard.Authorization.create(auth.security_version, .Some(auth.clone()))
             if !zdb_core.security.jwt.is_metrics_authorized(auth) {
                 return zdb_server.admin_http.HttpResponseData.error_json(403u16, "permission_denied", "monitoring or admin role required")
             }
@@ -2014,7 +2024,12 @@ priv fn GatewayHandle.dispatch_http(
                     Result.Ok(h.jwks_fetcher.validate_token(h.jwt_validation_cfg, tok, h.security.current_version())?)
                 } catch { e => Result.Err(e) }
                 match move auth_r {
-                    .Ok(a) => .Some(move a),
+                    .Ok(a) => {
+                        if !h.seed_policy(mut a) {
+                            return zdb_server.admin_http.HttpResponseData.error_json(503u16, "unavailable", "core policy unavailable")
+                        }
+                        .Some(move a)
+                    },
                     .Err(_) => {
                         let ef = zdb_server.wire_handlers.encode_error_frame(0u32, .PermissionDenied, "invalid bearer token")
                         return zdb_server.admin_http.HttpResponseData.bytes(401u16, "application/octet-stream", ef)
@@ -2023,9 +2038,9 @@ priv fn GatewayHandle.dispatch_http(
             }
             .None => .None,
         }
-        let reply_version = h.security.current_version()
-        let rf = h.handle_gw_wire_frame(body, .None, http_auth, head.bearer_token, mut reply_version)
-        let stamp = zdb_server.reply_guard.Authorization.for_wire(reply_version, http_auth, body)
+        let permit = zdb_server.http_ws.ReplyPermit { generation: 0u64, security_version: h.security.current_version() }
+        let rf = h.handle_gw_wire_frame(body, .None, http_auth, head.bearer_token, mut permit)
+        let stamp = zdb_server.reply_guard.Authorization.for_wire(permit.security_version, http_auth, body)
         return zdb_server.admin_http.HttpResponseData.bytes(200u16, "application/octet-stream", rf).protect(stamp)
     }
 
@@ -2083,7 +2098,12 @@ priv fn GatewayHandle.dispatch_http(
                     Result.Ok(h.jwks_fetcher.validate_token(h.jwt_validation_cfg, tok, h.security.current_version())?)
                 } catch { e => Result.Err(e) }
                 match move auth_r {
-                    .Ok(a) => .Some(move a),
+                    .Ok(a) => {
+                        if !h.seed_policy(mut a) {
+                            return zdb_server.admin_http.HttpResponseData.error_json(503u16, "unavailable", "core policy unavailable")
+                        }
+                        .Some(move a)
+                    },
                     .Err(_) => return zdb_server.admin_http.HttpResponseData.error_json(401u16, "permission_denied", "invalid bearer token"),
                 }
             }
@@ -2488,7 +2508,7 @@ priv fn run_gw_ws_session(
                             if frag_opcode == 2u8 {
                                 let permit = conn.transport.reply_permit(full_msg.view_of())
                                 let activating = conn.transport.begin_reply(full_msg.view_of())
-                                let resp_frame = h.handle_gw_wire_frame(full_msg.view_of(), .Some(conn.share()), .None, .None, mut permit.security_version)
+                                let resp_frame = h.handle_gw_wire_frame(full_msg.view_of(), .Some(conn.share()), .None, .None, mut permit)
                                 let sent = resp_frame.len() == 0u64 ||
                                     conn.transport.send_ws_frame_direct(fd, 2u8, resp_frame.view_of(), ws_write_timeout_ms, .Some(permit))
                                 conn.transport.finish_reply(activating, sent)
@@ -2500,7 +2520,7 @@ priv fn run_gw_ws_session(
                         if wf.fin {
                             let permit = conn.transport.reply_permit(payload.view_of())
                             let activating = conn.transport.begin_reply(payload.view_of())
-                            let resp_frame = h.handle_gw_wire_frame(payload.view_of(), .Some(conn.share()), .None, .None, mut permit.security_version)
+                            let resp_frame = h.handle_gw_wire_frame(payload.view_of(), .Some(conn.share()), .None, .None, mut permit)
                             let sent = resp_frame.len() == 0u64 ||
                                 conn.transport.send_ws_frame_direct(fd, 2u8, resp_frame.view_of(), ws_write_timeout_ms, .Some(permit))
                             conn.transport.finish_reply(activating, sent)
@@ -2596,7 +2616,16 @@ priv fn handle_gw_http_conn(
         }
         if !h.config.allow_anonymous_dev && head.content_length > max_pre_auth_ws_frame_bytes {
             let valid = match head.bearer_token {
-                .Some(tok) => (try { h.jwks_fetcher.validate_token(h.jwt_validation_cfg, tok, h.security.current_version())? }) is .Ok(_),
+                .Some(tok) => match try { h.jwks_fetcher.validate_token(h.jwt_validation_cfg, tok, h.security.current_version())? } {
+                    .Ok(auth) => {
+                        if !h.seed_policy(mut auth) {
+                            let _ = try { zdb_server.http_codec.write_http_response_with_keep_alive(fd, 503u16, "text/plain", "core policy unavailable", false)? }
+                            return
+                        }
+                        true
+                    },
+                    .Err(_) => false,
+                },
                 .None => false,
             }
             if !valid {

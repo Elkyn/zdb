@@ -189,12 +189,10 @@ priv struct WriteGateState {
 }
 
 priv linear struct FulltextEntry {
-    pid: str,
     ft: zdb_core.partition.fulltext.FulltextIndex,
 }
 
 priv linear struct VectorEntry {
-    pid: str,
     vi: zdb_core.partition.vector_index.VectorIndex,
 }
 
@@ -214,7 +212,9 @@ priv struct PartitionRuntimeState {
     active_schema_version: u64,
     schemas: zdb_core.model.schema.SchemaRegistry,
     boundaries: zdb_core.model.path.BoundaryRegistry,
+    fulltext_slots: Map<str, u64> = Map.new(),
     fulltext_list: Vec<FulltextEntry>,
+    vector_slots: Map<str, u64> = Map.new(),
     vector_list: Vec<VectorEntry>,
     listener_sinks: Vec<ChangeListener>,
 }
@@ -440,11 +440,11 @@ pub fn PartitionEngine.close(move pe: PartitionEngine) needs { zdb_core.io.stora
         } = move rt
         release_change_sinks(move listener_sinks)
         std.Vec.drain_with(move fulltext_list) { move e =>
-            let FulltextEntry { pid: _, ft } = move e
+            let FulltextEntry { ft } = move e
             ft.close()
         }
         std.Vec.drain_with(move vector_list) { move e =>
-            let VectorEntry { pid: _, vi } = move e
+            let VectorEntry { vi } = move e
             vi.close()
         }
     }
@@ -981,10 +981,8 @@ pub fn PartitionEngine.fulltext_for(
     partition_id: str,
 ) -> zdb_core.partition.fulltext.FulltextIndex {
     std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
-        for e in rt.fulltext_list.view_of() {
-            if e.pid == partition_id {
-                return e.ft.share()
-            }
+        if rt.fulltext_slots.get_view_str(partition_id) is .Some(slot) {
+            return rt.fulltext_list[slot].ft.share()
         }
         let ft = zdb_core.partition.fulltext.FulltextIndex.new(
             partition_id,
@@ -992,8 +990,8 @@ pub fn PartitionEngine.fulltext_for(
             pe.index_mgr,
         )
         let ret = ft.share()
+        rt.fulltext_slots.insert(partition_id.clone(), rt.fulltext_list.len())
         std.Vec.push_linear(mut rt.fulltext_list, FulltextEntry {
-            pid: partition_id.clone(),
             ft: move ft,
         })
         ret
@@ -1005,10 +1003,8 @@ pub fn PartitionEngine.vector_for(
     partition_id: str,
 ) -> zdb_core.partition.vector_index.VectorIndex {
     std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
-        for e in rt.vector_list.view_of() {
-            if e.pid == partition_id {
-                return e.vi.share()
-            }
+        if rt.vector_slots.get_view_str(partition_id) is .Some(slot) {
+            return rt.vector_list[slot].vi.share()
         }
         let vi = zdb_core.partition.vector_index.VectorIndex.new(
             partition_id,
@@ -1016,8 +1012,8 @@ pub fn PartitionEngine.vector_for(
             pe.index_mgr,
         )
         let ret = vi.share()
+        rt.vector_slots.insert(partition_id.clone(), rt.vector_list.len())
         std.Vec.push_linear(mut rt.vector_list, VectorEntry {
-            pid: partition_id.clone(),
             vi: move vi,
         })
         ret
@@ -1028,10 +1024,11 @@ pub fn PartitionEngine.reset_built_in_fulltext(
     pe: PartitionEngine,
 ) needs { zdb_core.io.storage_io.StorageIo } {
     let drained = std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
+        rt.fulltext_slots.clear()
         std.mem.replace(mut rt.fulltext_list, Vec.new_linear())
     }
     std.Vec.drain_with(move drained) { move e =>
-        let FulltextEntry { pid: _, ft } = move e
+        let FulltextEntry { ft } = move e
         ft.close()
     }
 }
@@ -1040,10 +1037,11 @@ pub fn PartitionEngine.reset_built_in_vector(
     pe: PartitionEngine,
 ) needs { zdb_core.io.storage_io.StorageIo } {
     let drained = std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
+        rt.vector_slots.clear()
         std.mem.replace(mut rt.vector_list, Vec.new_linear())
     }
     std.Vec.drain_with(move drained) { move e =>
-        let VectorEntry { pid: _, vi } = move e
+        let VectorEntry { vi } = move e
         vi.close()
     }
 }
@@ -1090,23 +1088,13 @@ pub fn PartitionEngine.on_drop_vector_index(
 }
 
 pub fn PartitionEngine.has_active_fulltext_def(pe: PartitionEngine) -> bool {
-    let defs = zdb_core.partition.index_manager.IndexManager.list_indexes(pe.index_mgr)
-    for d in defs.view_of() {
-        if d.kind == .Fulltext && d.state != .Dropping {
-            return true
-        }
-    }
-    false
+    let (enabled, _) = pe.index_mgr.active_search_kinds()
+    enabled
 }
 
 pub fn PartitionEngine.has_active_vector_def(pe: PartitionEngine) -> bool {
-    let defs = zdb_core.partition.index_manager.IndexManager.list_indexes(pe.index_mgr)
-    for d in defs.view_of() {
-        if d.kind == .Vector && d.state != .Dropping {
-            return true
-        }
-    }
-    false
+    let (_, enabled) = pe.index_mgr.active_search_kinds()
+    enabled
 }
 
 pub fn PartitionEngine.sync_built_in_fulltext_index(
@@ -3323,7 +3311,8 @@ priv fn on_post_commit_built_in_indexes(
     rev: u64,
     live_updates: Vec<(zdb_core.model.path.Path, Option<zdb_core.model.value.Value>)>,
 ) needs { zdb_core.io.storage_io.StorageIo } {
-    if !PartitionEngine.has_active_fulltext_def(pe) {
+    let (fulltext, vector) = pe.index_mgr.active_search_kinds()
+    if !fulltext {
         let has_cached_ft = std.sync.Shared.with_mutex(pe.runtime) { rt => rt.fulltext_list.len() > 0u64 }
         if has_cached_ft {
             PartitionEngine.reset_built_in_fulltext(pe)
@@ -3349,7 +3338,7 @@ priv fn on_post_commit_built_in_indexes(
         }
     }
 
-    if !PartitionEngine.has_active_vector_def(pe) {
+    if !vector {
         let has_cached_vi = std.sync.Shared.with_mutex(pe.runtime) { rt => rt.vector_list.len() > 0u64 }
         if has_cached_vi {
             PartitionEngine.reset_built_in_vector(pe)
@@ -3872,6 +3861,7 @@ pub fn PartitionEngine.mutate_with_schema_version(
         _ => fail PartitionError.StorageFailure
     }
 
+    if rev == 1u64 { pe.index_mgr.note_partition_created() }
     let (now_seq, now_epoch) = lsm_seq_and_epoch(pe)
     std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
         // A direct LSM write (GC, migration, Raft) may have changed
@@ -4178,6 +4168,7 @@ pub fn PartitionEngine.delete_subtree(
         _ => fail PartitionError.StorageFailure
     }
 
+    if rev == 1u64 { pe.index_mgr.note_partition_created() }
     let (now_seq, now_epoch) = lsm_seq_and_epoch(pe)
     std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
         // A direct LSM write (GC, migration, Raft) may have changed

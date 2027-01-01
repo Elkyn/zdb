@@ -163,6 +163,15 @@ pub fn HttpResponseData.write_bounded(
     }
 }
 
+priv fn admission_failed() -> HttpResponseData {
+    HttpResponseData.error_json(503u16, "unavailable", "write admission failed")
+}
+
+priv fn catalog_failure(rt: zdb_server.http_ws.ServerRuntime) -> HttpResponseData {
+    if rt.catalog_failure() == .OutcomeUnknown { return withheld_reply(true) }
+    HttpResponseData.error_json(500u16, "internal_error", "catalog update failed before commit")
+}
+
 pub fn withheld_reply(writes: bool) -> HttpResponseData {
     if writes {
         return HttpResponseData.error_json(504u16, "outcome_unknown", "check committed state before repeating this operation")
@@ -689,7 +698,7 @@ priv fn handle_admin_security(
             })
             return submit_security(ref_r, move cmd)
         } else if rt.partition_engine.membership is .Some(ms) {
-            rt.engine_lock.lock_exclusive_drained(rt.lsm)
+            if !rt.lock_exclusive_for_write() { return admission_failed() }
             let previous = ms.current_version()
             let new_sv = try {
                 zdb_core.partition.security_catalog.SecurityCatalog.persist_grant_membership(
@@ -741,7 +750,7 @@ priv fn handle_admin_security(
             })
             return submit_security(ref_r, move cmd)
         } else if rt.partition_engine.membership is .Some(ms) {
-            rt.engine_lock.lock_exclusive_drained(rt.lsm)
+            if !rt.lock_exclusive_for_write() { return admission_failed() }
             let previous = ms.current_version()
             let new_sv = try {
                 zdb_core.partition.security_catalog.SecurityCatalog.persist_revoke_membership(
@@ -826,7 +835,7 @@ priv fn handle_admin_security(
             return submit_security(ref_r, move cmd)
         }
 
-        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        if !rt.lock_exclusive_for_write() { return admission_failed() }
         let previous = rt.partition_engine.current_security_version()
         let persisted: Result<u64, zdb_core.partition.security_catalog.SecurityCatalogError> = match rt.partition_engine.security_tracker {
             .Some(tracker) => std.sync.Shared.with_mutex(rt.partition_engine.rls_shared) { mut rls =>
@@ -841,7 +850,7 @@ priv fn handle_admin_security(
         if rt.raft is .Some(group) {
             return submit_security(group, .BumpSecurityVersion)
         }
-        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        if !rt.lock_exclusive_for_write() { return admission_failed() }
         let previous = rt.partition_engine.current_security_version()
         let persisted: Result<u64, zdb_core.partition.security_catalog.SecurityCatalogError> = match rt.partition_engine.security_tracker {
             .Some(tracker) => try { zdb_core.partition.security_catalog.SecurityCatalog.persist_version_bump(rt.lsm, tracker)? },
@@ -2583,7 +2592,7 @@ priv fn drop_index_http(
         let cmd = zdb_core.consensus.raft.RaftCommand.DropIndex(zdb_core.consensus.raft.DropIndexCmd { index_id: index_id })
         if submit_admin(ref_r, move cmd) is .Some(error) { return move error }
     } else {
-        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        if !rt.lock_exclusive_for_write() { return admission_failed() }
         let res = try { rt.partition_engine.index_mgr.drop_catalog_index(rt.lsm, index_id)? }
         rt.engine_lock.unlock_exclusive()
         if res is .Err(_) {
@@ -2664,11 +2673,11 @@ priv fn handle_admin_index_http(
         return HttpResponseData { status: 200u16, content_type: "application/json; charset=utf-8", body: b.into_vec() }
     }
     if action == "drop" || action == "DROP" {
-        let drop_id = (j_u64(root, "id") ?? j_u64(root, "index_id") ?? 0u64).to_u32()
-        if drop_id == 0u32 {
+        let drop_id = j_u64(root, "id") ?? j_u64(root, "index_id") ?? 0u64
+        if drop_id == 0u64 || drop_id > std.u32.MAX.to_u64() {
             return HttpResponseData.error_json(400u16, "invalid_argument", "drop requires positive id")
         }
-        return drop_index_http(rt, drop_id)
+        return drop_index_http(rt, drop_id.to_u32())
     }
     if action != "create" && action != "CREATE" {
         return HttpResponseData.error_json(400u16, "invalid_argument", "action must be create or drop")
@@ -2687,8 +2696,11 @@ priv fn handle_admin_index_http(
             if !fv.is_array() {
                 return HttpResponseData.error_json(400u16, "invalid_argument", "fields must be an array")
             }
+            if fv.len() > zdb_server.wire_handlers.max_admin_index_fields.to_u64() {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "at most 64 index fields are allowed")
+            }
             let fi: u64 = 0u64
-            while fi < fv.len() && fi < 64u64 {
+            while fi < fv.len() {
                 if fv.at_view(fi) is .Some(el) {
                     if el.as_str_view() is .Some(fname) {
                         fields.push(zdb_core.model.schema.IndexField { name: fname.to_owned(), direction: .Asc })
@@ -2796,7 +2808,12 @@ priv fn handle_admin_index_http(
 
     let req_id: u32 = match j_u64(root, "id") {
         .Some(iv) => if iv <= std.u32.MAX.to_u64() { iv.to_u32() } else { return HttpResponseData.error_json(400u16, "invalid_argument", "id out of range") },
-        .None => 0u32,
+        .None => {
+            if root.get_view("id") is .Some(_) {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "invalid index id")
+            }
+            0u32
+        }
     }
     let is_online = rt.raft.is_some() || (j_bool(root, "online") ?? false)
     let state: zdb_core.model.schema.IndexState = if is_online {
@@ -2878,7 +2895,7 @@ priv fn handle_admin_index_http(
     }
 
     let should_wake_builder = false
-    rt.engine_lock.lock_exclusive_drained(rt.lsm)
+    if !rt.lock_exclusive_for_write() { return admission_failed() }
     let probe = zdb_core.model.schema.IndexDef {
         id: 0u32,
         name: req_name.clone(),
@@ -3070,7 +3087,7 @@ priv fn handle_admin_boundaries_http(
         })
         if submit_admin(ref_r, move cmd) is .Some(error) { return move error }
     } else {
-        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        if !rt.lock_exclusive_for_write() { return admission_failed() }
         if rt.partition_engine.boundary_registration(pat, psrc, is_lit, bvar, bcount) is .Conflict {
             rt.engine_lock.unlock_exclusive()
             return HttpResponseData.error_json(409u16, "boundary_conflict", "pattern already has a different partition assignment")
@@ -3145,13 +3162,14 @@ priv fn handle_admin_schema_rules_http(
             if submit_admin(ref_r, move cmd) is .Some(error) { return move error }
             removed = true
         } else {
-            rt.engine_lock.lock_exclusive_drained(rt.lsm)
+            if !rt.lock_exclusive_for_write() { return admission_failed() }
             removed = try {
                 rt.partition_engine.delete_schema_rule(target_col)?
             } catch {
                 _ => {
+                    let error = catalog_failure(rt)
                     rt.engine_lock.unlock_exclusive()
-                    return HttpResponseData.error_json(500u16, "internal_error", "failed to delete schema rule")
+                    return move error
                 }
             }
             rt.engine_lock.unlock_exclusive()
@@ -3181,13 +3199,14 @@ priv fn handle_admin_schema_rules_http(
             if submit_admin(ref_r, move cmd) is .Some(error) { return move error }
             removed = true
         } else {
-            rt.engine_lock.lock_exclusive_drained(rt.lsm)
+            if !rt.lock_exclusive_for_write() { return admission_failed() }
             removed = try {
                 rt.partition_engine.delete_schema_rule(pat)?
             } catch {
                 _ => {
+                    let error = catalog_failure(rt)
                     rt.engine_lock.unlock_exclusive()
-                    return HttpResponseData.error_json(500u16, "internal_error", "delete_schema failed")
+                    return move error
                 }
             }
             rt.engine_lock.unlock_exclusive()
@@ -3260,17 +3279,19 @@ priv fn handle_admin_schema_rules_http(
         let cmd = zdb_core.consensus.raft.RaftCommand.PutSchema(move rule)
         if submit_admin(ref_r, move cmd) is .Some(error) { return move error }
     } else {
-        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        if !rt.lock_exclusive_for_write() { return admission_failed() }
         let put_ok = try {
             rt.partition_engine.put_schema_rule(rule)?
             true
         } catch {
             _ => false
         }
-        rt.engine_lock.unlock_exclusive()
         if !put_ok {
-            return HttpResponseData.error_json(500u16, "internal_error", "failed to put schema rule")
+            let error = catalog_failure(rt)
+            rt.engine_lock.unlock_exclusive()
+            return move error
         }
+        rt.engine_lock.unlock_exclusive()
     }
 
     let b = std.bytes.Bytes.new()
@@ -3873,7 +3894,10 @@ priv fn run_manual_gc(
             }
         }
 
-        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        if !rt.lock_exclusive_for_write() {
+            if completed > 0u64 || replicated { return withheld_reply(true) }
+            return admission_failed()
+        }
         defer rt.engine_lock.unlock_exclusive()
         let committed = try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.lsm, pid, .None)? }
             catch { _ => return HttpResponseData.error_json(500u16, "gc_failed", "cannot read gc floor") }
@@ -4356,7 +4380,7 @@ test "manual GC retains completed floors and continuation after leadership moves
     }
 }
 
-test "server group waits for compaction before opening the WAL pipeline" {
+test "server group and admin write wait for compaction without blocking readers" {
     provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let sim = zdb_core.io.sim_io.SimStorageIo.new(4747u64, zdb_core.io.sim_io.StorageFaultConfig {})
         defer sim.close()
@@ -4385,15 +4409,25 @@ test "server group waits for compaction before opening the WAL pipeline" {
             let rejected = try { rt.lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("other", "v")], [], false)? }
             rt.lsm.abort_wal_pipeline_batch()
             assert rejected is .Err(.WriteStall)
-            let servers = std.sync.Channel.new<zdb_server.http_ws.ServerRuntime>(1u64)
+            let servers = std.sync.Channel.new<zdb_server.http_ws.ServerRuntime>(2u64)
             defer std.sync.Channel.close_drain(move servers) { move r => r.close() }
-            match move servers.send(rt.share()) {
-                .Ok(()) => {}
-                .Err(.Full { item }) | .Err(.Closed { item }) => { item.close(); assert false }
+            for _ in 0..2u64 {
+                match move servers.send(rt.share()) {
+                    .Ok(()) => {}
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { item.close(); assert false }
+                }
             }
-            let result = std.sync.Channel.new<u16>(1u64)
+            let result = std.sync.Channel.new<u16>(2u64)
             defer std.sync.Channel.close_drain(move result) { move _ => () }
             scope {
+                rt.engine_lock.lock_shared()
+                let admin = fork {
+                    if try { servers.recv()? } is .Ok(r) {
+                        defer r.close()
+                        let response = handle_admin_schema_rules_http(r, "POST", "", r#"{"collection_pattern":"/books"}"#)
+                        let _ = result.try_send(response.status)
+                    }
+                }
                 let t = fork {
                     if try { servers.recv()? } is .Ok(r) {
                         defer r.close()
@@ -4403,15 +4437,19 @@ test "server group waits for compaction before opening the WAL pipeline" {
                     }
                 }
                 let end = std.sys.Clock.now() + 2_000_000_000u64
-                while rt.lsm.pending_capacity_waiters() == 0u64 && std.sys.Clock.now() < end {
+                while rt.lsm.pending_capacity_waiters() < 2u64 && std.sys.Clock.now() < end {
                     std.sys.Clock.sleep(std.time.millis(1i64))
                 }
-                let queued = rt.lsm.pending_capacity_waiters() > 0u64
+                let queued = rt.lsm.pending_capacity_waiters() == 2u64
+                rt.engine_lock.unlock_shared()
                 let no_group = !rt.lsm.is_wal_pipeline_active() && rt.lsm.latest_seq() == before
                 let maintenance = try { rt.lsm.step_background_work()? }
                 let reply = result.recv_timeout(2_000_000_000u64)
+                let other = result.recv_timeout(2_000_000_000u64)
                 rt.lsm.stop_background_worker()
                 std.tasks.Task.join_ok(move t)
+                std.tasks.Task.join_ok(move admin)
+                assert other is .Ok(200u16)
                 assert queued && no_group && maintenance is .Ok(_)
                 assert reply is .Ok(200u16)
                 assert !rt.lsm.stats().write_stall_active && rt.lsm.latest_durable_seq() > before
@@ -4444,6 +4482,122 @@ test "JSON mutation IDs are independent of request timing and preserve explicit 
             if move parse_json_body(std.bytes.of_str(bytes).view_of()) is .Some(root) {
                 assert (json_mutation_id(root) ?? "") == "retry"
             } else { assert false }
+        }
+    }
+}
+
+test "standalone catalog writes distinguish pre-admission errors from uncertain WAL sync" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        for scenario in 0u8..6u8 {
+            let sim = zdb_core.io.sim_io.SimStorageIo.new(8913u64, zdb_core.io.sim_io.StorageFaultConfig {})
+            defer sim.close()
+            provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()), zdb_core_posix.real_clock.RealClock } {
+                let rt = zdb_server.http_ws.ServerRuntime.init(
+                    zdb_server.config.ServerConfig { data_dir: "", allow_anonymous_dev: true },
+                    zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new(),
+                )?
+                defer rt.close()
+                let payload: Vec<u8> = Vec.new()
+                payload.push(0u8)
+                zdb_core.codec.wire_codec.write_u32_le(mut payload, 7u32)
+                zdb_core.codec.wire_codec.write_bytes(mut payload, "score_idx")
+                zdb_core.codec.wire_codec.write_bytes(mut payload, r#"/items/$id"#)
+                payload.push(zdb_core.model.schema.IndexKind.Scalar.to_u8())
+                payload.push(zdb_core.model.schema.IndexState.Building.to_u8())
+                zdb_core.codec.wire_codec.write_u32_le(mut payload, 64u32)
+                zdb_core.codec.wire_codec.write_u32_le(mut payload, 1u32)
+                zdb_core.codec.wire_codec.write_bytes(mut payload, "score")
+                payload.push(zdb_core.model.schema.SortDirection.Desc.to_u8())
+                if scenario == 1u8 || scenario == 2u8 {
+                    let create = zdb_core.codec.wire_codec.encode_frame(.AdminIndexReq, 0u16, 8u32, payload.view_of())
+                    let added = zdb_server.wire_handlers.handle_wire_frame(rt, .None, .None, .None, true, create.view_of())
+                    assert zdb_core.codec.wire_codec.FrameHeader.decode(added.response_frame.view_of())?.msg_type == .AdminIndexResp
+                    payload[0] = scenario
+                }
+                let put = r#"{"collection_pattern":"/items"}"#
+                if scenario > 3u8 {
+                    assert handle_admin_schema_rules_http(rt, "POST", "", put).status == 200u16
+                }
+                let before = rt.lsm.durable_seq()
+                sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { sync_error: .Some(.InputOutput) })
+                assert handle_admin_schema_rules_http(rt, "POST", "", "{}").status == 400u16
+                assert !rt.lsm.is_poisoned()
+                if scenario < 3u8 {
+                    let frame = zdb_core.codec.wire_codec.encode_frame(.AdminIndexReq, 0u16, 7u32, payload.view_of())
+                    let failed = zdb_server.wire_handlers.handle_wire_frame(rt, .None, .None, .None, true, frame.view_of())
+                    let bytes = failed.response_frame.view_of()
+                    assert zdb_core.codec.wire_codec.FrameHeader.decode(bytes)?.msg_type == .ErrorResp
+                    assert std.bytes.load_u16_le(bytes, zdb_core.codec.wire_codec.header_size) ==
+                        zdb_core.model.record.ErrorCode.OutcomeUnknown.to_u16()
+                } else {
+                    let reply = if scenario == 3u8 {
+                        handle_admin_schema_rules_http(rt, "POST", "", put)
+                    } else if scenario == 4u8 {
+                        handle_admin_schema_rules_http(rt, "DELETE", "collection=/items", "")
+                    } else {
+                        handle_admin_schema_rules_http(rt, "POST", "", r#"{"action":"delete_schema","pattern":"/items"}"#)
+                    }
+                    assert reply.status == 504u16
+                    if parse_json_body(reply.body.view_of()) is .Some(body) {
+                        assert j_str(body, "error") == .Some("outcome_unknown")
+                    } else { assert false }
+                }
+                assert rt.lsm.is_poisoned() && rt.lsm.durable_seq() == before
+                assert handle_admin_schema_rules_http(rt, "POST", "", put).status == 503u16
+                sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
+            }
+        }
+    }
+}
+
+test "durable search catchup visits each changed partition once and skips receipt replay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let sim = zdb_core.io.sim_io.SimStorageIo.new(8977u64, zdb_core.io.sim_io.StorageFaultConfig {})
+        defer sim.close()
+        provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()), zdb_core_posix.real_clock.RealClock } {
+            let rt = zdb_server.http_ws.ServerRuntime.init(
+                zdb_server.config.ServerConfig { data_dir: "", allow_anonymous_dev: true },
+                zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new(),
+            )?
+            defer rt.close()
+            let oversized = std.bytes.Bytes.new()
+            oversized.push_str(r#"{"collection_pattern":"/p33","fields":["#)
+            for i in 0..65u64 {
+                if i > 0 { oversized.push_byte(',') }
+                oversized.push_str("\"field$i\"")
+            }
+            oversized.push_str("]}")
+            let before = rt.lsm.latest_seq()
+            assert handle_admin_index_http(rt, "POST", "", oversized.view_of()).status == 400u16
+            assert handle_admin_index_http(rt, "POST", "", r#"{"action":"drop","id":4294967297}"#).status == 400u16
+            assert rt.lsm.latest_seq() == before
+            for i in 0..66u64 {
+                let _ = rt.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "seed", mutation_id: "row$i", op: .Set,
+                    path: zdb_core.model.path.Path.parse("/p$i/k")?, payload: .Int64(0),
+                }, .None)?
+            }
+            rt.partition_engine.index_mgr.add_index(zdb_core.model.schema.IndexDef {
+                id: 420u32, name: "terms", kind: .Fulltext, state: .Ready,
+                collection_pattern: "/p33", fields: Vec.new(),
+            })?
+            rt.partition_engine.index_mgr.add_index(zdb_core.model.schema.IndexDef {
+                id: 421u32, name: "vectors", kind: .Vector, state: .Ready,
+                collection_pattern: "/p33", vector_dims: 2u32,
+                fields: [zdb_core.model.schema.IndexField { name: "v", direction: .Asc }].to_vec(),
+            })?
+            let request = r#"{"op":"set","path":"/p33/k","value":{"text":"copper","v":[1,2]},"client_id":"change","mutation_id":"one"}"#
+            for _ in 0..2u64 { assert handle_json_mutate(rt, request, .None).status == 200u16 }
+            let stats = rt.metrics.snapshot()
+            assert stats.search_partitions_total == 1u64
+            assert stats.vector_catchup_errors_total == 0 && stats.fulltext_catchup_errors_total == 0
+            rt.catchup_secondary_indexes_after_durable(["p33", "p66", "p33", "p66"])
+            assert rt.metrics.snapshot().search_partitions_total == 3u64
+            let ft = rt.partition_engine.fulltext_for("p33")
+            defer ft.close()
+            let vi = rt.partition_engine.vector_for("p33")
+            defer vi.close()
+            assert ft.indexed_revision() == 2u64 && vi.indexed_revision() == 2u64
         }
     }
 }

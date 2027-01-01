@@ -360,6 +360,7 @@ priv fn start_partition(
     }
 
     std.sync.Shared.with_mutex(b.inner) { mut st =>
+        b.pe.index_mgr.note_build_started(def.id)
         let replace_idx: Option<u64> = .None
         let i: u64 = 0u64
         while i < st.jobs.len() {
@@ -550,6 +551,7 @@ pub fn OnlineIndexBuilder.resume_from_disk(
     pins.clear()
     std.sync.Shared.with_mutex(b.inner) { mut st =>
         for rj in move resumed {
+            b.pe.index_mgr.note_build_started(rj.def.id)
             let replace_idx: Option<u64> = .None
             let i: u64 = 0u64
             while i < st.jobs.len() {
@@ -1383,13 +1385,21 @@ pub fn OnlineIndexBuilder.run_step(
     OnlineIndexBuilder.step(b)?
 }
 
-/// Called under the catalog mutation gate. Successful jobs alone do not
-/// prove coverage. Discovery can have stopped before the final page.
-pub fn OnlineIndexBuilder.ready_for_publication(
+/// Coverage is collected from a pinned snapshot without holding the engine
+/// mutation gate. Only the compare-and-publish step needs that gate.
+pub struct Coverage {
+    priv def: zdb_core.model.schema.IndexDef,
+    priv generation: u64,
+    priv database_epoch: u64,
+}
+
+pub fn OnlineIndexBuilder.inspect_coverage(
     b: OnlineIndexBuilder, index_id: u32,
-) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { OnlineBuildError } {
-    let .Some(def) = b.pe.index_mgr.get_index(index_id) else { return false }
-    if def.state != .Building { return false }
+) -> Option<Coverage> needs { zdb_core.io.storage_io.StorageIo } fails { OnlineBuildError } {
+    let generation = b.pe.index_mgr.coverage_generation()
+    let database_epoch = b.pe.lsm.database_epoch()
+    let .Some(def) = b.pe.index_mgr.get_index(index_id) else { return .None }
+    if def.state != .Building { return .None }
     let ready: Map<str, bool> = Map.new()
     let all_ready = std.sync.Shared.with_mutex(b.inner) { st =>
         for job in st.jobs.view_of() {
@@ -1399,7 +1409,7 @@ pub fn OnlineIndexBuilder.ready_for_publication(
         }
         true
     }
-    if !all_ready { return false }
+    if !all_ready { return .None }
     let snap = b.pe.lsm.open_snapshot()
     defer b.pe.lsm.release_snapshot(snap)
     let after: Vec<u8> = Vec.new()
@@ -1409,12 +1419,31 @@ pub fn OnlineIndexBuilder.ready_for_publication(
         } catch { _ => fail OnlineBuildError.StorageFailure }
         if page.malformed != 0u64 { fail OnlineBuildError.CorruptCheckpoint }
         for pid in page.ids.view_of() {
-            if !ready.contains_str(pid) { return false }
+            if !ready.contains_str(pid) { return .None }
         }
         if page.resume.len() == 0u64 { break }
         after = move page.resume
     }
-    b.pe.index_mgr.confirm_local_coverage(def)
+    .Some(Coverage { def: move def, generation, database_epoch })
+}
+
+/// The caller holds the same gate as partition creation and catalog writes.
+pub fn OnlineIndexBuilder.accept_coverage(
+    b: OnlineIndexBuilder, id: u32, coverage: Option<Coverage>,
+) -> bool {
+    if coverage is .Some(proof) {
+        if proof.def.id != id || b.pe.lsm.is_poisoned() ||
+           b.pe.lsm.database_epoch() != proof.database_epoch { return false }
+        return b.pe.index_mgr.confirm_local_coverage(proof.def, proof.generation)
+    }
+    false
+}
+
+pub fn OnlineIndexBuilder.ready_for_publication(
+    b: OnlineIndexBuilder, index_id: u32,
+) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { OnlineBuildError } {
+    let coverage = b.inspect_coverage(index_id)?
+    b.accept_coverage(index_id, coverage)
 }
 
 /// Standalone catalogs publish after local validation. A replicated member
@@ -1423,6 +1452,13 @@ pub fn OnlineIndexBuilder.publish_local_if_complete(
     b: OnlineIndexBuilder, index_id: u32,
 ) -> bool needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
     if !b.ready_for_publication(index_id)? { return false }
+    b.publish_prepared(index_id)?
+}
+
+pub fn OnlineIndexBuilder.publish_prepared(
+    b: OnlineIndexBuilder, index_id: u32,
+) -> bool needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
+    if !b.pe.index_mgr.locally_prepared(index_id) { return false }
     let .Some(promoted) = b.pe.index_mgr.get_index(index_id) else { return false }
     promoted.state = .Ready
     try {
@@ -1464,6 +1500,75 @@ priv fn make_scalar_def(id: u32, name: str, pat: str, field: str) -> zdb_core.mo
         collection_pattern: pat.clone(),
         kind: .Scalar,
         fields: move fs,
+    }
+}
+
+test "Online index coverage rejects a new partition, restarted job and replaced definition before publication" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(958u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("cover_check", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_auto()
+        let schemas = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        let mem_n: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_n: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move breg, move schemas, move rls, mem_n, trk_n, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_n { .Some(m) => m.close(), .None => {} }
+        match move trk_n { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let builder = OnlineIndexBuilder.new(pe, BuildConfig {})
+        defer builder.close()
+        let def = make_scalar_def(31u32, "users_age", "/users", "age")
+        let record = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "age", value: .Int64(21i64) },
+        ])?
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c", mutation_id: "original", op: .Set,
+            path: zdb_core.model.path.Path.parse("/users/a")?, payload: record.clone(),
+        }, .None)?
+        builder.start_build("users", def)?
+        for _ in 0..12u64 { if builder.step()? is .Completed(_) { break } }
+        let proof = builder.inspect_coverage(def.id)?
+        assert proof is .Some(_)
+        let .Some(live) = pe.index_mgr.get_index(def.id) else { assert false; return }
+        pe.index_mgr.upsert_index(live)?
+        assert !builder.accept_coverage(def.id, proof)
+
+        let previous = builder.inspect_coverage(def.id)?
+        assert previous is .Some(_)
+        builder.start_registered("users", def.id)?
+        assert !builder.accept_coverage(def.id, previous)
+        assert builder.inspect_coverage(def.id)? is .None
+        for _ in 0..12u64 { if builder.step()? is .Completed(_) { break } }
+        let before = builder.inspect_coverage(def.id)?
+        assert builder.accept_coverage(def.id, before)
+        assert pe.index_mgr.locally_prepared(def.id)
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c", mutation_id: "existing", op: .Set,
+            path: zdb_core.model.path.Path.parse("/users/b")?, payload: record.clone(),
+        }, .None)?
+        assert builder.accept_coverage(def.id, before)
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c", mutation_id: "new", op: .Set,
+            path: zdb_core.model.path.Path.parse("/posts/a")?, payload: move record,
+        }, .None)?
+        assert !builder.accept_coverage(def.id, before)
+        assert !pe.index_mgr.locally_prepared(def.id)
+        assert !builder.publish_prepared(def.id)?
+        assert builder.inspect_coverage(def.id)? is .None
+        builder.start_registered("posts", def.id)?
+        assert builder.run_to_completion(16u64)?.len() == 1u64
+        assert pe.index_mgr.get_index(def.id).get()?.state == .Ready
     }
 }
 

@@ -4,6 +4,7 @@ namespace zdb_server.wire_handlers
 pub const max_admin_index_fields: u32 = 64u32
 
 pub struct WireDispatchResult {
+    pub auth_reply: Option<zdb_server.http_ws.ReplyPermit> = .None,
     pub response_frame: Vec<u8>,
 }
 
@@ -499,12 +500,10 @@ priv fn execute_mutate_single_node_moved(
     let batch_len = batch.len()
     let batch_results: Vec<Result<zdb_core.partition.partition_engine.MutateOutcome, WireHandlerError>> = Vec.with_capacity(batch_len)
 
-    let (wal_ticket_opt, detach_failed, before_seq, committed_delta) = if
-        (try { rt.lsm.wait_for_write_capacity()? }) is .Err(_) {
+    let (wal_ticket_opt, detach_failed, before_seq, committed_delta) = if !rt.lock_exclusive_for_write() {
         for i in 0u64..batch_len { batch_results.push(.Err(.StorageFailed)) }
         (Option<zdb_core.storage.lsm.LsmFlushTicket>.None, false, 0u64, 0u64)
     } else {
-        rt.engine_lock.lock_exclusive_drained(rt.lsm)
         let prev_defer = rt.partition_engine.is_defer_wal_sync()
         let vis_guard = rt.lsm.begin_applied_visibility()
         rt.partition_engine.set_defer_wal_sync(true)
@@ -593,11 +592,16 @@ priv fn execute_mutate_single_node_moved(
     let my_res_opt: Option<Result<zdb_core.partition.partition_engine.MutateOutcome, WireHandlerError>> = .None
     let wi: u64 = 0u64
     let successful = false
+    let touched: Vec<str> = Vec.new()
+    let (has_ft, has_vec) = rt.partition_engine.index_mgr.active_search_kinds()
     let end_ns = std.sys.Clock.now()
     for entry in move batch {
         let (request, ch) = zdb_server.http_ws.GroupCommitEntry.into_parts(move entry)
         let result = std.mem.replace(mut batch_results[wi], .Err(.Timeout))
-        if result is .Ok(_) {
+        if result is .Ok(out) {
+            if (has_ft || has_vec) && committed_delta != 0u64 && !out.replayed && out.status == .Ok {
+                touched.push(out.partition_id.clone())
+            }
             successful = true
             rt.metrics.record_commit(end_ns.saturating_sub(request.start_ns) / 1000u64)
         }
@@ -631,7 +635,7 @@ priv fn execute_mutate_single_node_moved(
     }
 
     if successful && !sync_failed {
-        rt.catchup_secondary_indexes_after_durable()
+        rt.catchup_secondary_indexes_after_durable(touched.view_of())
         let has_active_subs = std.sync.Shared.with_mutex(rt.realtime) { r => r.active_count() > 0u64 }
         if has_active_subs { zdb_server.http_ws.broadcast_pending_deltas(rt) }
     }
@@ -704,7 +708,7 @@ pub fn execute_mutate(
         }
         let dur_us = (std.sys.Clock.now() - t0_ns) / 1000u64
         rt.metrics.record_commit(dur_us)
-        rt.catchup_secondary_indexes_after_durable()
+        if !out.replayed { rt.catchup_secondary_indexes_after_durable([out.partition_id.clone()]) }
         if (std.sync.Shared.with_mutex(rt.realtime) { r => r.active_count() > 0u64 }) {
             zdb_server.http_ws.broadcast_pending_deltas(rt)
         }
@@ -727,24 +731,26 @@ priv fn handle_auth_req(
     } catch {
         _ => return WireDispatchResult { response_frame: encode_error_frame(req_id, .InvalidArgument, "invalid AuthReq") }
     }
+    let installed: Option<zdb_server.http_ws.ReplyPermit> = .None
     if token.len() == 0u64 && rt.config.allow_anonymous_dev {
+        let sec_ver = rt.partition_engine.current_security_version()
         if ws_conn_opt is .Some(wc) {
             zdb_server.http_ws.revoke_ws_subscriptions(rt, wc, .None)
             wc.set_auth(.None, false)
+            installed = .Some(wc.auth_permit(sec_ver, req_id))
             let result: Result<(), zdb_core.realtime.engine.RealtimeError> = try {
                 zdb_server.http_ws.rebind_ws_conn_tenant_if_changed(rt, wc, "anon")?
             }
             if result is .Err(_) {
-                return WireDispatchResult { response_frame: encode_error_frame(req_id, .InternalError, "rebind tenant failed") }
+                return WireDispatchResult { auth_reply: installed, response_frame: encode_error_frame(req_id, .InternalError, "rebind tenant failed") }
             }
         }
-        let sec_ver = rt.partition_engine.current_security_version()
         let out: Vec<u8> = Vec.new()
         write_u8(mut out, 0u8)
         zdb_core.codec.wire_codec.write_bytes(mut out, "")
         zdb_core.codec.wire_codec.write_u64_le(mut out, sec_ver)
         let frame = zdb_core.codec.wire_codec.encode_frame(.AuthResp, 0u16, req_id, out.view_of())
-        return WireDispatchResult { response_frame: move frame }
+        return WireDispatchResult { auth_reply: installed, response_frame: move frame }
     }
 
     let ares = zdb_server.http_ws.authenticate_bearer(rt, .Some(token))
@@ -774,18 +780,22 @@ priv fn handle_auth_req(
                                 r.refresh_connection_auth(wc.conn_id, rt_auth)
                             }
                     }
-                    if refreshed { wc.set_auth(.Some(ctx.clone()), is_adm) }
+                    if refreshed {
+                        installed = .Some(wc.auth_permit(ctx.security_version, req_id))
+                        wc.set_auth(.Some(ctx.clone()), is_adm)
+                    }
                     rt.engine_lock.unlock_exclusive()
                 }
                 if !refreshed {
                     zdb_server.http_ws.revoke_ws_subscriptions(rt, wc, .None)
                     wc.set_auth(.None, false)
+                    installed = .Some(wc.auth_permit(ctx.security_version, req_id))
                     let rebound: Result<(), zdb_core.realtime.engine.RealtimeError> = try {
                         zdb_server.http_ws.rebind_ws_conn_tenant_if_changed(rt, wc, tenant)?
                     }
                     if rebound is .Err(err) {
                         let code = if err is .QuotaExceeded { zdb_core.model.record.ErrorCode.BatchLimitExceeded } else { zdb_core.model.record.ErrorCode.InternalError }
-                        return WireDispatchResult { response_frame: encode_error_frame(req_id, code, "rebind tenant failed") }
+                        return WireDispatchResult { auth_reply: installed, response_frame: encode_error_frame(req_id, code, "rebind tenant failed") }
                     }
                     wc.set_auth(.Some(ctx.clone()), is_adm)
                 }
@@ -796,6 +806,7 @@ priv fn handle_auth_req(
             zdb_core.codec.wire_codec.write_u64_le(mut out, ctx.security_version)
             let frame = zdb_core.codec.wire_codec.encode_frame(.AuthResp, 0u16, req_id, out.view_of())
             WireDispatchResult {
+                auth_reply: installed,
                 response_frame: move frame,
             }
         }
@@ -2112,7 +2123,14 @@ priv fn handle_admin_index_req(
         }
     } else if !already_exists_idempotent {
         let should_wake_builder = false
-        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        let coverage: Option<zdb_core.partition.online_index_builder.Coverage> = if action == 1u8 && state == .Ready {
+            try { rt.online_index_builder.inspect_coverage(resolved_id)? } catch {
+                _ => return encode_error_frame(req_id, .InternalError, "index validation failed")
+            }
+        } else { .None }
+        if !rt.lock_exclusive_for_write() {
+            return encode_error_frame(req_id, .InternalError, "write admission failed")
+        }
         if action == 0u8 {
             let final_id = resolved_id
             if id == 0u32 {
@@ -2182,8 +2200,9 @@ priv fn handle_admin_index_req(
             }
             if !persist_ok {
                 let _ = rt.partition_engine.index_mgr.remove_index(final_id)
+                let code = rt.catalog_failure()
                 rt.engine_lock.unlock_exclusive()
-                return encode_error_frame(req_id, .InternalError, "persist index failed")
+                return encode_error_frame(req_id, code, "verify index state before retrying")
             }
             should_wake_builder = state == .Building
         } else if action == 1u8 {
@@ -2199,7 +2218,7 @@ priv fn handle_admin_index_req(
                 return encode_error_frame(req_id, .InvalidArgument, "invalid index state change")
             }
             if state == .Ready && prev.state != .Ready {
-                if !((try { rt.online_index_builder.ready_for_publication(resolved_id)? }) is .Ok(true)) {
+                if !rt.online_index_builder.accept_coverage(resolved_id, coverage) {
                     rt.engine_lock.unlock_exclusive()
                     return encode_error_frame(req_id, .InvalidArgument, "index validation is incomplete")
                 }
@@ -2210,16 +2229,22 @@ priv fn handle_admin_index_req(
                     rt.lsm, zdb_core.partition.security_catalog.catalog_partition_id, prev,
                 )?
             }
-            if persisted is .Err(_) || !rt.partition_engine.index_mgr.set_index_state(resolved_id, state) {
+            if persisted is .Ok(_) && !rt.partition_engine.index_mgr.set_index_state(resolved_id, state) {
                 rt.engine_lock.unlock_exclusive()
-                return encode_error_frame(req_id, .InternalError, "persist index state failed")
+                return encode_error_frame(req_id, .OutcomeUnknown, "verify index state before retrying")
+            }
+            if persisted is .Err(_) {
+                let code = rt.catalog_failure()
+                rt.engine_lock.unlock_exclusive()
+                return encode_error_frame(req_id, code, "verify index state before retrying")
             }
             should_wake_builder = state == .Building
         } else if action == 2u8 {
             let res = try { rt.partition_engine.index_mgr.drop_catalog_index(rt.lsm, resolved_id)? }
             if res is .Err(_) {
+                let code = rt.catalog_failure()
                 rt.engine_lock.unlock_exclusive()
-                return encode_error_frame(req_id, .InternalError, "persist index drop failed")
+                return encode_error_frame(req_id, code, "verify index state before retrying")
             }
         }
         rt.engine_lock.unlock_exclusive()

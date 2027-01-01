@@ -1709,6 +1709,12 @@ test("resync retires before delivery and a stale unsubscribe cannot detach a rep
 
   const client = new ZdbClient({ url: "ws://fake/ws", WebSocket: WatchSocket, onError: e => errors.push(e) });
   await client.connect();
+  // Exercise the timeout sweep deterministically without scheduling a real delay.
+  const expire = () => {
+    const internal = client as unknown as { pending: Map<number, {deadlineMs: number}>; sweepTimeouts(): void };
+    for (const entry of internal.pending.values()) entry.deadlineMs = 0;
+    internal.sweepTimeouts();
+  };
   const events: string[] = [];
   const watch = await client.subscribe("/items", SubscriptionKind.DIRECT_COLLECTION, (e) => {
     events.push(e.type);
@@ -1746,5 +1752,21 @@ test("resync retires before delivery and a stale unsubscribe cannot detach a rep
   assert.equal(sockets[1].retired, 2);
   sockets[1].delta();
   assert.deepEqual(events, ["resync", "delta", "delta"]);
+  const abandoned = client.subscribe("/items", SubscriptionKind.DIRECT_COLLECTION, e => events.push(e.type));
+  expire();
+  await assert.rejects(abandoned, /RPC timeout/);
+  sockets[1].ack();
+  sockets[1].ack();
+  sockets[1].delta();
+  assert.equal(sockets[1].retired, 3);
+  assert.deepEqual(events, ["resync", "delta", "delta"]);
+
+  const isUncertain = (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.OUTCOME_UNKNOWN;
+  const slowWrite = client.at("/items/one").set({ x: 1 });
+  expire();
+  await assert.rejects(slowWrite, isUncertain);
+  const lost = client.at("/items/two").set({ x: 2 });
+  const check = assert.rejects(lost, isUncertain);
   await client.close();
+  await check;
 });

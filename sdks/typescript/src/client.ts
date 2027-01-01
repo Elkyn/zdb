@@ -249,6 +249,13 @@ interface PendingRpc {
   connGen: number;
 }
 
+function lostReply(entry: PendingRpc, err: Error): Error {
+  if (entry.expectedMsgType !== MsgType.MUTATE_RESP && entry.expectedMsgType !== MsgType.TX_RESP) return err;
+  return new ZdbError(ErrorCode.OUTCOME_UNKNOWN,
+    err.message + ". Check the receipt or retry with the same client ID and mutation ID.");
+}
+
+const MAX_ABANDONED_WATCHES = 4096;
 const ENTROPY_POOL_BYTES = 4096;
 const MUTATION_ENTROPY_BYTES = 8; // 64 bits of per-mutation CSPRNG entropy (16 hex chars)
 let entropyPool: Uint8Array | null = null;
@@ -331,6 +338,9 @@ export class ZdbClient implements ZdbTransport {
   private mutSeq = 0;
   private readonly frameWriter = new ByteWriter(512);
   private readonly pending = new Map<number, PendingRpc>();
+  // Retain only request numbers, never callbacks or token data. The socket
+  // owns each route until a late ACK lets us explicitly unsubscribe.
+  private readonly abandonedWatches = new Map<number, number>();
   private timeoutSweepTimer: ReturnType<typeof setInterval> | null = null;
   private readonly watchers = new Map<bigint, {
     deliver: WatchCallback<ZdbValue>;
@@ -425,7 +435,15 @@ export class ZdbClient implements ZdbTransport {
     for (const [reqId, entry] of this.pending) {
       if (now >= entry.deadlineMs) {
         this.pending.delete(reqId);
-        entry.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, `RPC timeout for request ${reqId}`));
+        entry.reject(lostReply(entry, new ZdbError(ErrorCode.INTERNAL_ERROR, "RPC timeout for request " + reqId)));
+        if (entry.expectedMsgType === MsgType.SUBSCRIBE_ACK && entry.connGen === this.connGen) {
+          if (this.abandonedWatches.size >= MAX_ABANDONED_WATCHES) {
+            // Retiring the entire session bounds outstanding cleanup state.
+            this.ws?.close(4000, "Too many unanswered subscriptions");
+            return;
+          }
+          this.abandonedWatches.set(reqId, entry.connGen);
+        }
       }
     }
     if (this.pending.size === 0) {
@@ -489,9 +507,9 @@ export class ZdbClient implements ZdbTransport {
   }
 
   private allocReqId(): number {
-    const maxAttempts = this.pending.size + 2;
+    const maxAttempts = this.pending.size + this.abandonedWatches.size + 2;
     let attempts = 0;
-    while (this.nextReqId === 0 || this.pending.has(this.nextReqId)) {
+    while (this.nextReqId === 0 || this.pending.has(this.nextReqId) || this.abandonedWatches.has(this.nextReqId)) {
       this.nextReqId = (this.nextReqId + 1) >>> 0;
       if (++attempts > maxAttempts) {
         throw new ZdbError(ErrorCode.INTERNAL_ERROR, "No free request IDs available");
@@ -697,6 +715,12 @@ export class ZdbClient implements ZdbTransport {
     }
   }
 
+  private forgetAbandoned(socketGen: number): void {
+    for (const [id, gen] of this.abandonedWatches) {
+      if (gen === socketGen) this.abandonedWatches.delete(id);
+    }
+  }
+
   private attachHandlers(ws: WebSocketLike, socketGen: number): void {
     ws.onmessage = (event) => {
       if (socketGen !== this.connGen || this.ws !== ws) return;
@@ -729,11 +753,12 @@ export class ZdbClient implements ZdbTransport {
     };
 
     ws.onclose = () => {
+      this.forgetAbandoned(socketGen);
       const closeErr = new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket connection closed");
       for (const [reqId, p] of this.pending) {
         if (p.connGen === socketGen) {
           this.pending.delete(reqId);
-          p.reject(closeErr);
+          p.reject(lostReply(p, closeErr));
         }
       }
       if (this.pending.size === 0) {
@@ -755,6 +780,7 @@ export class ZdbClient implements ZdbTransport {
   }
 
   private handleProtocolError(ws: WebSocketLike, socketGen: number, err: unknown): void {
+    this.forgetAbandoned(socketGen);
     const zdbErr =
       err instanceof ZdbError
         ? err
@@ -766,7 +792,7 @@ export class ZdbClient implements ZdbTransport {
     for (const [reqId, p] of this.pending) {
       if (p.connGen === socketGen) {
         this.pending.delete(reqId);
-        p.reject(zdbErr);
+        p.reject(lostReply(p, zdbErr));
       }
     }
     if (this.pending.size === 0) {
@@ -814,6 +840,16 @@ export class ZdbClient implements ZdbTransport {
 
     const entry = this.pending.get(header.requestId);
     if (!entry || entry.connGen !== socketGen) {
+      if (!entry && this.abandonedWatches.get(header.requestId) === socketGen) {
+        this.abandonedWatches.delete(header.requestId);
+        if (msgType === MsgType.SUBSCRIBE_ACK) {
+          const { subscriptionId } = decodeSubscribeAck(payload);
+          if (!this.watchers.has(subscriptionId)) {
+            this.retireWatcher({ retire: () => this.releaseSubscription(subscriptionId, socketGen) });
+          }
+        }
+        return;
+      }
       if (!entry && header.requestId === 0 && msgType === MsgType.SUBSCRIBE_RESYNC) {
         const resync = decodeSubscribeResync(payload);
         const watcher = this.watchers.get(resync.subscriptionId);
@@ -853,12 +889,12 @@ export class ZdbClient implements ZdbTransport {
       }
 
       if (entry.expectedMsgType !== 0 && msgType !== entry.expectedMsgType) {
-        entry.reject(
+        entry.reject(lostReply(entry,
           new ZdbError(
             ErrorCode.INTERNAL_ERROR,
             `Unexpected msgType ${msgType} (expected ${entry.expectedMsgType})`,
           ),
-        );
+        ));
         return;
       }
 
@@ -866,7 +902,7 @@ export class ZdbClient implements ZdbTransport {
       entry.onDecoded?.(decoded);
       entry.resolve(decoded);
     } catch (err) {
-      entry.reject(err instanceof Error ? err : new Error(String(err)));
+      entry.reject(lostReply(entry, err instanceof Error ? err : new Error(String(err))));
     }
   }
 
@@ -1082,6 +1118,13 @@ export class ZdbClient implements ZdbTransport {
     }
   }
 
+  private async releaseSubscription(id: bigint, generation: number): Promise<void> {
+    if (this.connGen !== generation || !this.ws || this.ws.readyState !== WS_OPEN) return;
+    const request = this.allocReqId();
+    const frame = encodeUnsubscribeReqInto(this.frameWriter, request, id);
+    await this.sendTypedRpc(request, frame, 0, noopDecoder);
+  }
+
   private retireWatcher(watcher: { retire: () => Promise<void> }): void {
     void watcher.retire().catch((err: unknown) => {
       // The server may already have retired the route when it sent resync.
@@ -1105,10 +1148,7 @@ export class ZdbClient implements ZdbTransport {
     const unsubscribe = async (): Promise<void> => {
       if (id === undefined || this.watchers.get(id) !== watcher) return;
       this.watchers.delete(id);
-      if (this.connGen !== generation || !this.ws || this.ws.readyState !== WS_OPEN) return;
-      const uReqId = this.allocReqId();
-      const uFrame = encodeUnsubscribeReqInto(this.frameWriter, uReqId, id);
-      await this.sendTypedRpc(uReqId, uFrame, 0, noopDecoder);
+      await this.releaseSubscription(id, generation);
     };
     const watcher = { deliver: cb, retire: unsubscribe };
     const reqId = this.allocReqId();

@@ -236,6 +236,7 @@ pub struct WsAuthState {
 
 @derive(Copy)
 pub struct ReplyPermit {
+    pub auth_reply: bool = false,
     pub request: Option<zdb_server.reply_guard.WireRequest> = .None,
     pub generation: u64,
     pub security_version: u64,
@@ -326,6 +327,16 @@ pub fn WsConnHandle.reply_permit(c: WsConnHandle, frame: [u8] = []) -> ReplyPerm
     ReplyPermit { request, generation: c.get_auth_generation(), security_version: c.security.current_version() }
 }
 
+// An identity change intentionally invalidates the pre-request permit.
+// Capture its replacement at installation, using the exact policy version
+// serialized in the reply. No identity data or credentials enter the permit.
+pub fn WsConnHandle.auth_permit(c: WsConnHandle, version: u64, id: u32) -> ReplyPermit {
+    ReplyPermit {
+        request: .Some(zdb_server.reply_guard.WireRequest { request_id: id, writes: false }),
+        generation: c.get_auth_generation(), security_version: version, auth_reply: true,
+    }
+}
+
 pub fn WsConnHandle.send_ws_frame_direct(
     c: WsConnHandle,
     fd: std.os.Fd,
@@ -344,7 +355,11 @@ pub fn WsConnHandle.send_ws_frame_direct(
             let hdr = try { zdb_core.codec.wire_codec.FrameHeader.decode(payload)? } catch { _ => return false }
             let expired = c.is_auth_expired(zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64)
             if hdr.msg_type == .AuthResp {
-                if expired { return false }
+                let installed = permit ?? { return false }
+                let request = installed.request ?? { return false }
+                if !installed.auth_reply || request.request_id != hdr.request_id || expired ||
+                   installed.generation != c.get_auth_generation() ||
+                   installed.security_version != c.security.current_version() { return false }
             } else if permit is .Some(expected) {
                 if expired || expected.generation != c.get_auth_generation() ||
                    expected.security_version != c.security.current_version() {
@@ -1299,7 +1314,6 @@ pub linear struct ServerRuntime {
     pub logger: zdb_server.logger.Logger,
     pub ws_conns: std.sync.Shared<std.sync.Mutex<Vec<WsConnHandle>>>,
     pub stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-    pub last_catchup_seq: std.sync.Shared<std.sync.Atomic<u64>>,
     pub next_conn_id: std.sync.Shared<std.sync.Atomic<u64>>,
     pub http_active_conns: std.sync.Shared<std.sync.Atomic<u64>>,
     pub ws_active_conns: std.sync.Shared<std.sync.Atomic<u64>>,
@@ -1542,7 +1556,6 @@ pub fn ServerRuntime.init(
         logger: move logger,
         ws_conns: std.sync.Shared.new_mutex(Vec.new()),
         stop_flag: move stop_flag,
-        last_catchup_seq: std.sync.Shared.new_atomic(0u64),
         next_conn_id: std.sync.Shared.new_atomic(1u64),
         http_active_conns: std.sync.Shared.new_atomic(0u64),
         ws_active_conns: worker_rt.active_socket_counter(),
@@ -1581,7 +1594,6 @@ pub fn ServerRuntime.share(rt: ServerRuntime) -> ServerRuntime {
         logger: rt.logger.share(),
         ws_conns: std.sync.Shared.share(rt.ws_conns),
         stop_flag: std.sync.Shared.share(rt.stop_flag),
-        last_catchup_seq: std.sync.Shared.share(rt.last_catchup_seq),
         next_conn_id: std.sync.Shared.share(rt.next_conn_id),
         http_active_conns: std.sync.Shared.share(rt.http_active_conns),
         ws_active_conns: std.sync.Shared.share(rt.ws_active_conns),
@@ -1615,7 +1627,6 @@ pub fn ServerRuntime.close(move rt: ServerRuntime) needs { std.sys.Poll, zdb_cor
         logger,
         ws_conns,
         stop_flag,
-        last_catchup_seq,
         next_conn_id,
         http_active_conns,
         ws_active_conns,
@@ -1650,7 +1661,6 @@ pub fn ServerRuntime.close(move rt: ServerRuntime) needs { std.sys.Poll, zdb_cor
     metrics.close()
     logger.close()
     std.sync.Shared.release_atomic(move stop_flag)
-    std.sync.Shared.release_atomic(move last_catchup_seq)
     std.sync.Shared.release_atomic(move next_conn_id)
     std.sync.Shared.release_atomic(move http_active_conns)
     std.sync.Shared.release_atomic(move ws_active_conns)
@@ -1689,7 +1699,7 @@ pub fn ServerRuntime.with_raft(
         config, opts, lsm, partition_engine, realtime, prh_state,
         online_index_builder, gc_manager, jwks_fetcher, backup_id_gen,
         raft: old_raft, engine_lock, metrics, logger, ws_conns, stop_flag,
-        last_catchup_seq, next_conn_id, http_active_conns, ws_active_conns,
+        next_conn_id, http_active_conns, ws_active_conns,
         bound_port, index_wake, worker_rt, delivery_mu, ev_lost, ev_ch, gc_state, gc_coalesce_sig,
         ready_atomic, cached_epoch_atomic, cached_seq_atomic,
     } = move rt
@@ -1701,7 +1711,7 @@ pub fn ServerRuntime.with_raft(
         jwks_fetcher: move jwks_fetcher, backup_id_gen: move backup_id_gen,
         raft: .Some(move r), engine_lock: move engine_lock, metrics: move metrics,
         logger: move logger, ws_conns: move ws_conns, stop_flag: move stop_flag,
-        last_catchup_seq: move last_catchup_seq, next_conn_id: move next_conn_id,
+        next_conn_id: move next_conn_id,
         http_active_conns: move http_active_conns, ws_active_conns: move ws_active_conns,
         bound_port: move bound_port, index_wake: move index_wake,
         worker_rt: move worker_rt, delivery_mu: move delivery_mu, ev_lost: move ev_lost, ev_ch: move ev_ch,
@@ -1845,6 +1855,38 @@ pub fn run_background_workers_until_stop(
     }
 }
 
+// A background compaction must be able to make progress while admin
+// writes and commit groups queue. Recheck after draining a racing writer.
+pub fn ServerRuntime.lock_exclusive_for_write(rt: ServerRuntime) -> bool {
+    loop {
+        if (try { rt.lsm.wait_for_write_capacity()? }) is .Err(_) { return false }
+        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        if rt.lsm.is_poisoned() {
+            rt.engine_lock.unlock_exclusive()
+            return false
+        }
+        if !rt.lsm.write_capacity_blocked() { return true }
+        rt.engine_lock.unlock_exclusive()
+    }
+}
+
+// A failed append that may have reached stable storage poisons the LSM.
+// Admission and validation failures happen before that point.
+pub fn ServerRuntime.catalog_failure(rt: ServerRuntime) -> zdb_core.model.record.ErrorCode {
+    if rt.lsm.is_poisoned() { .OutcomeUnknown } else { .InternalError }
+}
+
+// RPC probes and the direct HTTP endpoint must agree. The Raft
+// snapshot is sampled by the worker independently of the engine gate.
+pub fn ServerRuntime.traffic_ready(rt: ServerRuntime, sampled: Option<bool> = .None) -> bool {
+    let stopped = std.sync.Shared.with(rt.stop_flag) { a => a.load(.Acquire) }
+    let ready = std.sync.Shared.with(rt.ready_atomic) { a => a.load(.Acquire) }
+    if stopped || !ready || rt.lsm.is_poisoned() { return false }
+    if rt.raft is .None { return true }
+    if sampled is .Some(ready) { return ready }
+    std.sync.Shared.with_mutex(rt.worker_rt) { wr => wr.health_snapshot().ready }
+}
+
 pub fn ServerRuntime.request_stop(rt: ServerRuntime) {
     std.sync.Shared.with(rt.stop_flag) { a => a.store(true, .Release) }
     std.sync.Shared.with_mutex(rt.worker_rt) { wr => wr.request_stop() }
@@ -1864,45 +1906,32 @@ pub fn ServerRuntime.request_stop(rt: ServerRuntime) {
     }
 }
 
-pub fn ServerRuntime.catchup_secondary_indexes_after_durable(rt: ServerRuntime) needs { zdb_core.io.storage_io.StorageIo } {
-    let cur_seq = rt.lsm.latest_applied_seq()
-    std.sync.Shared.with(rt.last_catchup_seq) { a =>
-        let prev = a.load(.Acquire)
-        if cur_seq > prev {
-            let _ = a.compare_exchange(prev, cur_seq, .AcqRel, .Acquire)
-        }
-    }
-    let has_ft = zdb_core.partition.partition_engine.PartitionEngine.has_active_fulltext_def(rt.partition_engine)
-    let has_vec = zdb_core.partition.partition_engine.PartitionEngine.has_active_vector_def(rt.partition_engine)
-    if !has_ft && !has_vec {
-        return
-    }
-    rt.engine_lock.lock_exclusive_drained(rt.lsm)
-    let parts = try {
-        zdb_core.partition.partition_engine.PartitionEngine.discover_partitions(rt.partition_engine, .None)?
-    } catch {
-        _ => Vec.new()
-    }
-    for pid in move parts {
+// The index's own revision is the watermark. A faster commit on another
+// partition cannot advance it. Readers also reconcile to their snapshot.
+pub fn ServerRuntime.catchup_secondary_indexes_after_durable(
+    rt: ServerRuntime, partitions: [str],
+) needs { zdb_core.io.storage_io.StorageIo } {
+    if partitions.len == 0 { return }
+    let (has_ft, has_vec) = rt.partition_engine.index_mgr.active_search_kinds()
+    if !has_ft && !has_vec { return }
+    let seen: Map<str, bool> = Map.new()
+    for pid in partitions {
         if pid == zdb_core.partition.security_catalog.catalog_partition_id { continue }
-        if has_ft {
-            let ft_ok = try {
-                zdb_core.partition.partition_engine.PartitionEngine.catch_up_built_in_fulltext(rt.partition_engine, pid)?
-                true
-            } catch {
-                _ => false
-            }
-            if !ft_ok {
-                rt.metrics.record_fulltext_catchup_error()
-            }
+        if partitions.len > 1 {
+            if seen.get_view_str(pid) is .Some(_) { continue }
+            seen.insert(pid.clone(), true)
         }
-        if has_vec {
-            let _ = try {
-                zdb_core.partition.partition_engine.PartitionEngine.catch_up_built_in_vector(rt.partition_engine, pid)?
-            }
+        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        defer rt.engine_lock.unlock_exclusive()
+        if rt.lsm.is_poisoned() { return }
+        rt.metrics.record_search_partition()
+        if has_ft && (try { rt.partition_engine.catch_up_built_in_fulltext(pid)? }) is .Err(_) {
+            rt.metrics.record_fulltext_catchup_error()
+        }
+        if has_vec && (try { rt.partition_engine.catch_up_built_in_vector(pid)? }) is .Err(_) {
+            rt.metrics.record_vector_catchup_error()
         }
     }
-    rt.engine_lock.unlock_exclusive()
 }
 
 pub fn ServerRuntime.refresh_engine_metrics(rt: ServerRuntime) {
@@ -2967,7 +2996,7 @@ priv fn run_ws_session(
                         )
                         rx_head = rx_head + wf.total_len
                         let sent = disp.response_frame.len() == 0u64 ||
-                            conn.send_ws_frame_direct(fd, 2u8, disp.response_frame.view_of(), rt.opts.http_write_timeout_ms, .Some(permit))
+                            conn.send_ws_frame_direct(fd, 2u8, disp.response_frame.view_of(), rt.opts.http_write_timeout_ms, .Some(disp.auth_reply ?? permit))
                         conn.finish_reply(activating, sent)
                         if !sent { break }
                         continue
@@ -3028,7 +3057,7 @@ priv fn run_ws_session(
                             )
                             frag_buf.clear()
                             let sent = disp.response_frame.len() == 0u64 ||
-                                conn.send_ws_frame_direct(fd, 2u8, disp.response_frame.view_of(), rt.opts.http_write_timeout_ms, .Some(permit))
+                                conn.send_ws_frame_direct(fd, 2u8, disp.response_frame.view_of(), rt.opts.http_write_timeout_ms, .Some(disp.auth_reply ?? permit))
                             conn.finish_reply(activating, sent)
                             if !sent { break }
                         }
@@ -3196,16 +3225,13 @@ pub fn dispatch_http_route(
     }
     let request_version = rt.partition_engine.current_security_version()
     if p == "/readyz" {
-        // Lock-free /readyz: NEVER acquires engine_lock or lsm.stats().
-        let stopped = std.sync.Shared.with(rt.stop_flag) { a => a.load(.Acquire) }
-        let poisoned = rt.lsm.is_poisoned()
+        // Use the cached Raft snapshot without taking the engine lock.
         let has_raft = rt.raft is .Some(_)
         let (h_snap, raft_groups) = std.sync.Shared.with_mutex(rt.worker_rt) { wr =>
             let empty_rg: Vec<zdb_server.background_workers.RaftGroupStatusSnapshot> = Vec.new()
             (wr.health_snapshot(), if has_raft { wr.cached_raft_groups_snapshot() } else { move empty_rg })
         }
-        let rt_ready = std.sync.Shared.with(rt.ready_atomic) { a => a.load(.Acquire) }
-        let is_ready = !stopped && !poisoned && rt_ready && (!has_raft || h_snap.ready)
+        let is_ready = rt.traffic_ready(.Some(h_snap.ready))
 
         let auth_pair_opt: Option<(Option<zdb_core.security.jwt.AuthContext>, bool)> = match authenticate_bearer(rt, head.bearer_token) {
             .Ok(pair) => .Some(move pair),
@@ -3800,7 +3826,7 @@ test "http_ws deferred fulltext catchup, block cache clamp, and expired deadline
             let rt = open_test_runtime(cfg)?
             defer rt.close()
             assert rt.lsm.block_cache_capacity() <= max_block_cache_bytes
-            rt.catchup_secondary_indexes_after_durable()
+            rt.catchup_secondary_indexes_after_durable(["default"])
 
             // Expired deadline on write_ws_frame_bounded returns TimedOut cleanly.
             let sa = zdb_server.net_util.parse_listen_address("127.0.0.1:0")?
@@ -4030,12 +4056,20 @@ test "WS revocation rejects a late dispatch and a popped batch while keeping the
             zdb_server.net_util.read_exact_poll_timeout(client, .None, mut first, 2000u32)?
             assert std.bytes.eq(first, [130u8, 1u8, 42u8, 130u8, 1u8, 43u8])
 
+            let auth_reply = zdb_core.codec.wire_codec.encode_frame(.AuthResp, 0u16, 17u32, [0u8])
+            let replaced = conn.auth_permit(conn.security.current_version(), 17u32)
+            let _ = conn.bump_auth_generation()
+            assert !conn.send_ws_frame_direct(accepted, 2u8, auth_reply.view_of(), 2000u64, .Some(replaced))
             let permit = conn.reply_permit()
+            let installed = conn.auth_permit(permit.security_version, 17u32)
+            assert !conn.send_ws_frame_direct(accepted, 2u8, auth_reply.view_of(), 2000u64, .Some(permit))
+            assert !conn.send_ws_frame_direct(accepted, 2u8, auth_reply.view_of(), 2000u64, .Some(conn.auth_permit(permit.security_version, 18u32)))
             let ack = zdb_core.codec.wire_codec.encode_frame(.SubscribeAck, 0u16, 11u32, [7u8])
             let in_flight = OutboundWsItem { opcode: 2u8, generation: permit.generation, data: [8u8] }
             conn.security.observe(3u64)
             conn.security.observe(2u64)
             assert conn.security.current_version() == 3u64
+            assert !conn.send_ws_frame_direct(accepted, 2u8, auth_reply.view_of(), 2000u64, .Some(installed))
             assert !conn.send_ws_frame_direct(accepted, 2u8, ack.view_of(), 2000u64, .Some(permit))
             let current = OutboundWsItem { opcode: 2u8, generation: permit.generation, security_version: 3u64, data: [9u8] }
             assert !conn.send_queued(accepted, [move in_flight, move current], mut scratch, 2000u64)
@@ -4043,7 +4077,9 @@ test "WS revocation rejects a late dispatch and a popped batch while keeping the
                 uid: "reader", claims: .Object(Vec.new()), authenticated: true, exp_sec: .Some(2i64),
             }), false)
             let before_expiry = conn.reply_permit()
+            let refreshed = conn.auth_permit(3u64, 17u32)
             clk.advance_ns(1_000_000_000i64)
+            assert !conn.send_ws_frame_direct(accepted, 2u8, auth_reply.view_of(), 2000u64, .Some(refreshed))
             assert !conn.send_ws_frame_direct(accepted, 2u8, ack.view_of(), 2000u64, .Some(before_expiry))
             let request = zdb_core.codec.wire_codec.encode_frame(.MutateReq, 0u16, 22u32, [])
             let old_write = conn.reply_permit(request.view_of())
