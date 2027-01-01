@@ -80,10 +80,17 @@ pub fn Coalescer.register_sub(mut c: Coalescer, sub_id: u64, start_revision: u64
 }
 
 pub fn Coalescer.unregister_sub(mut c: Coalescer, sub_id: u64) {
-    let _ = c.buffered_subs.remove(sub_id)
+    if c.subs.is_empty() {
+        return
+    }
+    if c.total_buffered > 0 {
+        let _ = c.buffered_subs.remove(sub_id)
+    }
     if c.subs.remove(sub_id) is .Some(buf) {
         let count = buf.passthrough.len() + buf.by_path.len()
-        c.total_buffered = std.u64.saturating_sub(c.total_buffered, count)
+        if count > 0 {
+            c.total_buffered = std.u64.saturating_sub(c.total_buffered, count)
+        }
     }
 }
 
@@ -95,19 +102,20 @@ pub fn Coalescer.mark_seen_direct(
     revision: u64,
     ordinal: u32,
 ) -> bool {
-    if c.subs.index_of_opt(sub_id) is .None {
-        c.register_sub(sub_id, 0)
-    }
-    let accepted = false
     if c.subs.index_of_opt(sub_id) is .Some(i) {
+        let accepted = false
         c.subs.with_value_mut(i) { mut sub =>
             if sub.should_accept(revision, ordinal) {
                 sub.mark_seen(revision, ordinal)
                 accepted = true
             }
         }
+        return accepted
     }
-    accepted
+    let buf = SubBuffer.new(0)
+    buf.mark_seen(revision, ordinal)
+    c.subs.insert(sub_id, move buf)
+    true
 }
 
 /// Pushes `ev` into `sub_id`'s coalescer buffer.
@@ -117,12 +125,15 @@ pub fn Coalescer.push_event(
     sub_id: u64,
     ev: zdb_core.model.mutation.ChangeEvent,
 ) -> bool needs { zdb_core.io.clock.Clock } {
-    if c.subs.index_of_opt(sub_id) is .None {
-        c.register_sub(sub_id, 0)
-    }
     let idx = match c.subs.index_of_opt(sub_id) {
         .Some(i) => i,
-        .None => return false,
+        .None => {
+            c.register_sub(sub_id, 0)
+            match c.subs.index_of_opt(sub_id) {
+                .Some(i) => i,
+                .None => return false,
+            }
+        }
     }
 
     let accepted = false
@@ -190,6 +201,9 @@ pub fn Coalescer.filter_pending(
     sub_id: u64,
     keep: |zdb_core.model.mutation.ChangeEvent| -> bool,
 ) {
+    if c.total_buffered == 0 {
+        return
+    }
     let idx = match c.subs.index_of_opt(sub_id) {
         .Some(i) => i,
         .None => return,
@@ -228,6 +242,9 @@ pub fn Coalescer.purge_path(
     sub_id: u64,
     target_path: zdb_core.model.path.Path,
 ) -> (bool, bool) {
+    if c.total_buffered == 0 {
+        return (false, false)
+    }
     let idx = match c.subs.index_of_opt(sub_id) {
         .Some(i) => i,
         .None => return (false, false),
@@ -266,6 +283,9 @@ pub fn Coalescer.purge_path(
 }
 
 pub fn Coalescer.buffered_count(c: Coalescer, sub_id: u64) -> u64 {
+    if c.total_buffered == 0 {
+        return 0
+    }
     match c.subs.get_view(sub_id) {
         .Some(sub) => sub.passthrough.len() + sub.by_path.len(),
         .None => 0,
@@ -274,6 +294,9 @@ pub fn Coalescer.buffered_count(c: Coalescer, sub_id: u64) -> u64 {
 
 /// Returns subscription IDs that currently have buffered events (O(buffered subs)).
 pub fn Coalescer.buffered_sub_ids(c: Coalescer) -> Vec<u64> {
+    if c.total_buffered == 0 {
+        return Vec.new()
+    }
     let out: Vec<u64> = Vec.with_capacity(c.buffered_subs.len())
     for sid in c.buffered_subs.items_view() {
         out.push(sid)
@@ -286,6 +309,9 @@ priv fn Coalescer.flush_internal(
     sub_id: u64,
     force: bool,
 ) -> Vec<zdb_core.model.mutation.ChangeEvent> needs { zdb_core.io.clock.Clock } {
+    if c.total_buffered == 0 {
+        return Vec.new()
+    }
     let idx = match c.subs.index_of_opt(sub_id) {
         .Some(i) => i,
         .None => return Vec.new(),
@@ -299,9 +325,13 @@ priv fn Coalescer.flush_internal(
     c.subs.with_value_mut(idx) { mut sub =>
         if !sub.passthrough.is_empty() {
             drained_count = drained_count + sub.passthrough.len()
-            let pt = std.mem.take(mut sub.passthrough)
-            for ev in move pt {
-                out.push(move ev)
+            if sub.by_path.is_empty() {
+                out = std.mem.take(mut sub.passthrough)
+            } else {
+                let pt = std.mem.take(mut sub.passthrough)
+                for ev in move pt {
+                    out.push(move ev)
+                }
             }
         }
 

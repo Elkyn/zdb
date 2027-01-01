@@ -107,6 +107,9 @@ priv struct CacheShard {
     probationary: LruList = LruList {},
     protected: LruList = LruList {},
     free_head: u32 = null_idx,
+    hits: u64 = 0u64,
+    misses: u64 = 0u64,
+    evictions: u64 = 0u64,
     used_bytes: u64 = 0u64,
     max_bytes: u64 = 0u64,
     protected_max_bytes: u64 = 0u64,
@@ -434,8 +437,7 @@ priv fn evict_over_budget_locked(
         let _ = shard.map.remove(v_slot.key)
         let vlen = v_slot.buf_len
         shard.used_bytes = shard.used_bytes - vlen
-        atomic_sub_u64(bc.current_bytes, vlen)
-        atomic_add_u64(bc.evictions, 1u64)
+        shard.evictions = shard.evictions + 1u64
         shard_free_slot(mut shard, victim, mut evicted)
     }
 }
@@ -462,22 +464,20 @@ pub fn BlockCache.get_pinned(bc: BlockCache, file_id: u64, block_offset: u64) ->
     let key = BlockKey { file_id: file_id, block_offset: block_offset }
     let sidx = shard_index(bc, key)
     let shards_view = std.Vec.view_linear(bc.shards)
-    let res: Option<PinnedBlock> = std.sync.Shared.with_mutex(shards_view[sidx]) { mut shard =>
+    std.sync.Shared.with_mutex(shards_view[sidx]) { mut shard =>
         match shard.map.lookup(key) {
-            .None => .None,
+            .None => {
+                shard.misses = shard.misses + 1u64
+                .None
+            }
             .Some(idx) => {
+                shard.hits = shard.hits + 1u64
                 let shared_buf = shard_share_buf(shard, idx)
                 shard_promote_to_protected(mut shard, idx)
                 .Some(PinnedBlock { buf: move shared_buf })
             }
         }
     }
-    if res is .Some(_) {
-        atomic_add_u64(bc.hits, 1u64)
-    } else {
-        atomic_add_u64(bc.misses, 1u64)
-    }
-    res
 }
 
 /// Looks up `(file_id, block_offset)` and returns an owned copy `Vec<u8>`.
@@ -540,7 +540,6 @@ pub fn BlockCache.put_owned_slice_and_pin(
                         shard.map.insert(key, idx)
                         lru_push_front(mut shard.slots, mut shard.probationary, idx)
                         shard.used_bytes = shard.used_bytes + buf_len
-                        atomic_add_u64(bc.current_bytes, buf_len)
                         evict_over_budget_locked(bc, mut shard, mut evicted)
                         .Some(PinnedBlock { buf: move ret_buf })
                     }
@@ -624,11 +623,6 @@ pub fn BlockCache.put(bc: BlockCache, file_id: u64, block_offset: u64, data: [u8
                     }
 
                     shard.used_bytes = shard.used_bytes - old_len + len
-                    if len >= old_len {
-                        atomic_add_u64(bc.current_bytes, len - old_len)
-                    } else {
-                        atomic_sub_u64(bc.current_bytes, old_len - len)
-                    }
                     if seg == .Protected {
                         while shard.protected.bytes > shard.protected_max_bytes {
                             let demoted = lru_pop_back(mut shard.slots, mut shard.protected)
@@ -646,7 +640,6 @@ pub fn BlockCache.put(bc: BlockCache, file_id: u64, block_offset: u64, data: [u8
                     shard.map.insert(key, idx)
                     lru_push_front(mut shard.slots, mut shard.probationary, idx)
                     shard.used_bytes = shard.used_bytes + len
-                    atomic_add_u64(bc.current_bytes, len)
                     evict_over_budget_locked(bc, mut shard, mut evicted)
                 }
             }
@@ -694,7 +687,6 @@ pub fn BlockCache.invalidate_files(bc: BlockCache, file_ids: [u64]) {
                     let nlen = slot.buf_len
                     shard_remove_from_seg(mut shard, slot.segment, idx)
                     shard.used_bytes = shard.used_bytes - nlen
-                    atomic_sub_u64(bc.current_bytes, nlen)
                     shard_free_slot(mut shard, idx, mut evicted)
                 }
             }
@@ -710,11 +702,27 @@ pub fn BlockCache.invalidate_file(bc: BlockCache, file_id: u64) {
 }
 
 pub fn BlockCache.stats(bc: BlockCache) -> BlockCacheStats {
+    let hits: u64 = atomic_load_u64(bc.hits)
+    let misses: u64 = atomic_load_u64(bc.misses)
+    let evictions: u64 = atomic_load_u64(bc.evictions)
+    let cur_bytes: u64 = 0u64
+    let shards_view = std.Vec.view_linear(bc.shards)
+    let i: u64 = 0u64
+    while i < bc.active_shards {
+        let (sh, sm, se, sb) = std.sync.Shared.with_mutex(shards_view[i]) { mut shard =>
+            (shard.hits, shard.misses, shard.evictions, shard.used_bytes)
+        }
+        hits = hits + sh
+        misses = misses + sm
+        evictions = evictions + se
+        cur_bytes = cur_bytes + sb
+        i = i + 1u64
+    }
     BlockCacheStats {
-        hits: atomic_load_u64(bc.hits),
-        misses: atomic_load_u64(bc.misses),
-        evictions: atomic_load_u64(bc.evictions),
-        current_bytes: atomic_load_u64(bc.current_bytes),
+        hits: hits,
+        misses: misses,
+        evictions: evictions,
+        current_bytes: cur_bytes,
         max_bytes: bc.max_bytes,
     }
 }

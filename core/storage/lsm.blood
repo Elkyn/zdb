@@ -4,6 +4,9 @@ priv const default_target_file_bytes: u64 = 4 * 1024 * 1024
 priv const default_l1_max_bytes: u64 = 16 * 1024 * 1024
 priv const default_pending_compaction_limit: u64 = 64 * 1024 * 1024
 priv const default_rng_seed: u64 = 0x5A44425F4C534Du64
+priv const read_snap_shard_count: u64 = 16u64
+priv const read_snap_publish_threshold: u64 = 4u64
+priv const read_snap_max_mem_bytes: u64 = 16u64 * 1024u64 * 1024u64
 
 @derive(Copy, Eq, Show)
 pub enum LsmError {
@@ -294,6 +297,105 @@ pub fn AppliedVisibilityGuard.close(move g: AppliedVisibilityGuard) {
     std.sync.Shared.release_mutex(move jobs)
 }
 
+priv struct ReadSstMeta {
+    id: u64,
+    min_key: Vec<u8>,
+    max_key: Vec<u8>,
+    has_unbounded_range_del: bool,
+}
+
+priv linear struct ReadSstHolder {
+    id: u64,
+    reader: zdb_core.storage.sstable.SstableReader,
+}
+
+priv struct LsmReadSnapshot {
+    gen: u64,
+    applied_seq: u64,
+    active_mem: zdb_core.storage.memtable.MemTable,
+    imm_mems: Vec<zdb_core.storage.memtable.MemTable>,
+    levels: Vec<Vec<ReadSstMeta>>,
+}
+
+priv fn release_sst_holders(move holders: Vec<ReadSstHolder>) needs { zdb_core.io.storage_io.StorageIo } {
+    std.Vec.drain_with(move holders) { move h =>
+        let ReadSstHolder { id: _, reader } = move h
+        reader.release()
+    }
+}
+
+priv fn read_sst_overlaps_key(ent: ReadSstMeta, key: [u8]) -> bool {
+    if ent.min_key.len() == 0u64 && ent.max_key.len() == 0u64 && !ent.has_unbounded_range_del {
+        return false
+    }
+    if !ent.has_unbounded_range_del && ent.max_key.len() > 0u64 &&
+        std.bytes.cmp(ent.max_key.view_of(), key) == .Less
+    {
+        return false
+    }
+    if ent.min_key.len() > 0u64 && std.bytes.cmp(ent.min_key.view_of(), key) == .Greater {
+        return false
+    }
+    true
+}
+
+priv fn read_sst_max_less_than(ent: ReadSstMeta, key: [u8]) -> bool {
+    if ent.has_unbounded_range_del {
+        return false
+    }
+    if ent.max_key.len() == 0u64 {
+        return true
+    }
+    std.bytes.cmp(ent.max_key.view_of(), key) == .Less
+}
+
+priv fn lower_bound_read_level(items: [ReadSstMeta], target_key: [u8]) -> u64 {
+    if target_key.len() == 0u64 {
+        return 0u64
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if read_sst_max_less_than(items[mid], target_key) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn push_retained_reader(
+    mut first: Option<zdb_core.storage.sstable.SstableReader>,
+    mut rest: Vec<zdb_core.storage.sstable.SstableReader>,
+    move r: zdb_core.storage.sstable.SstableReader,
+) {
+    let old = std.mem.replace(mut first, .None)
+    match move old {
+        .None => {
+            if rest.len() == 0u64 {
+                let extra = std.mem.replace(mut first, .Some(move r))
+                if move extra is .Some(x) {
+                    std.Vec.push_linear(mut rest, move x)
+                }
+            } else {
+                std.Vec.push_linear(mut rest, move r)
+            }
+        }
+        .Some(prev) => {
+            std.Vec.push_linear(mut rest, move prev)
+            std.Vec.push_linear(mut rest, move r)
+        }
+    }
+}
+
+priv linear struct ReadSnapSlot {
+    gen: u64,
+    snap: Option<std.sync.Shared<LsmReadSnapshot>>,
+    readers: Vec<ReadSstHolder>,
+}
+
 /// Unified LSM-Tree + WAL + MVCC storage engine over injected `StorageIo` and `Clock`.
 pub linear struct LsmEngine {
     priv dir: str,
@@ -326,6 +428,9 @@ pub linear struct LsmEngine {
     priv group_commit_max_group_size: std.sync.Shared<std.sync.Mutex<u64>>,
     priv bg_flushes_completed: std.sync.Shared<std.sync.Atomic<u64>>,
     priv bg_compactions_completed: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv read_snap_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv reads_since_write: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv read_snap_shards: Vec<std.sync.Shared<std.sync.Mutex<ReadSnapSlot>>>,
 }
 
 priv fn atomic_load_u64(a: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
@@ -362,6 +467,292 @@ priv fn atomic_fetch_add_u64(a: std.sync.Shared<std.sync.Atomic<u64>>, d: u64) -
 
 priv fn atomic_fetch_sub_u64(a: std.sync.Shared<std.sync.Atomic<u64>>, d: u64) -> u64 {
     std.sync.Shared.with(a) { x => x.fetch_sub(d, .AcqRel) }
+}
+
+@overflow(wrap)
+priv fn key_shard_idx(key: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let i: u64 = 0u64
+    while i < key.len() {
+        h = (h ^ key[i].to_u64()) * 0x100000001b3u64
+        i = i + 1u64
+    }
+    h & 15u64
+}
+
+priv fn invalidate_read_snapshot(eng: LsmEngine) {
+    let _ = atomic_fetch_add_u64(eng.read_snap_gen, 1u64)
+    atomic_store_u64(eng.reads_since_write, 0u64)
+}
+
+priv fn clear_read_snap_shards_up_to(eng: LsmEngine, max_gen: u64) needs { zdb_core.io.storage_io.StorageIo } {
+    let shards_view = std.Vec.view_linear(eng.read_snap_shards)
+    let si: u64 = 0u64
+    while si < shards_view.len() {
+        let (evicted, old_readers): (Option<std.sync.Shared<LsmReadSnapshot>>, Vec<ReadSstHolder>) =
+            std.sync.Shared.with_mutex(shards_view[si]) { mut slot =>
+                if slot.gen <= max_gen {
+                    let ev = std.mem.replace(mut slot.snap, .None)
+                    let rs = std.mem.replace(mut slot.readers, Vec.new_linear())
+                    (move ev, move rs)
+                } else {
+                    (.None, Vec.new_linear())
+                }
+            }
+        if move evicted is .Some(old) {
+            std.sync.Shared.release(move old)
+        }
+        release_sst_holders(move old_readers)
+        si = si + 1u64
+    }
+}
+
+priv linear enum RetainedSstLookup {
+    Stale,
+    Empty,
+    One(zdb_core.storage.sstable.SstableReader),
+    Many(Vec<zdb_core.storage.sstable.SstableReader>),
+}
+
+priv fn find_reader_in_holders(
+    rv: [ReadSstHolder],
+    want: u64,
+) -> Option<zdb_core.storage.sstable.SstableReader> {
+    let ri: u64 = 0u64
+    while ri < rv.len() {
+        if rv[ri].id == want {
+            return .Some(rv[ri].reader.retain_without_cache())
+        }
+        ri = ri + 1u64
+    }
+    .None
+}
+
+priv fn try_retain_matching_readers_in_shard(
+    eng: LsmEngine,
+    key: [u8],
+    cur_gen: u64,
+    levels: [Vec<ReadSstMeta>],
+) -> RetainedSstLookup needs { zdb_core.io.storage_io.StorageIo } {
+    let idx = key_shard_idx(key)
+    let shards_view = std.Vec.view_linear(eng.read_snap_shards)
+    let (ok, one_opt, many): (
+        bool,
+        Option<zdb_core.storage.sstable.SstableReader>,
+        Vec<zdb_core.storage.sstable.SstableReader>,
+    ) = std.sync.Shared.with_mutex(shards_view[idx]) { mut slot =>
+        if slot.gen != cur_gen {
+            (false, .None, Vec.new_linear())
+        } else {
+            let rv = std.Vec.view_linear(slot.readers)
+            let first: Option<zdb_core.storage.sstable.SstableReader> = .None
+            let rest: Vec<zdb_core.storage.sstable.SstableReader> = Vec.new_linear()
+            let all_found = true
+
+            if levels.len() > 0u64 {
+                let l0_i = levels[0u64].len()
+                while l0_i > 0u64 {
+                    l0_i = l0_i - 1u64
+                    if read_sst_overlaps_key(levels[0u64][l0_i], key) {
+                        match find_reader_in_holders(rv, levels[0u64][l0_i].id) {
+                            .Some(r) => push_retained_reader(mut first, mut rest, move r),
+                            .None => {
+                                all_found = false
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+
+            let li: u64 = 1u64
+            while all_found && li < levels.len() {
+                let lv = levels[li].view_of()
+                let pos = lower_bound_read_level(lv, key)
+                while pos < lv.len() {
+                    if lv[pos].min_key.len() > 0u64 && std.bytes.cmp(lv[pos].min_key.view_of(), key) == .Greater {
+                        break
+                    }
+                    if read_sst_overlaps_key(lv[pos], key) {
+                        match find_reader_in_holders(rv, lv[pos].id) {
+                            .Some(r) => push_retained_reader(mut first, mut rest, move r),
+                            .None => {
+                                all_found = false
+                                break
+                            }
+                        }
+                    }
+                    pos = pos + 1u64
+                }
+                li = li + 1u64
+            }
+
+            (all_found, move first, move rest)
+        }
+    }
+    if !ok {
+        if move one_opt is .Some(r) {
+            r.release()
+        }
+        std.Vec.drain_with(move many) { move r => r.release() }
+        return .Stale
+    }
+    if move one_opt is .Some(r) {
+        std.Vec.drain_with(move many) { move m => m.release() }
+        return .One(move r)
+    }
+    if many.len() == 0u64 {
+        std.Vec.drain_with(move many) { move m => m.release() }
+        return .Empty
+    }
+    .Many(move many)
+}
+
+priv fn try_load_read_snapshot(
+    eng: LsmEngine,
+    key: [u8],
+    cur_gen: u64,
+) -> Option<std.sync.Shared<LsmReadSnapshot>> {
+    let idx = key_shard_idx(key)
+    let shards_view = std.Vec.view_linear(eng.read_snap_shards)
+    std.sync.Shared.with_mutex(shards_view[idx]) { mut slot =>
+        if slot.gen != cur_gen {
+            .None
+        } else {
+            match slot.snap {
+                .Some(s) => .Some(s.share()),
+                .None => .None,
+            }
+        }
+    }
+}
+
+priv fn maybe_build_and_publish_read_snapshot(eng: LsmEngine) needs { zdb_core.io.storage_io.StorageIo } {
+    if eng.is_poisoned() || eng.is_wal_pipeline_active() {
+        return
+    }
+    let built_opt: Option<(u64, LsmReadSnapshot, Vec<ReadSstHolder>)> = std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
+        if eng.is_poisoned() || eng.is_wal_pipeline_active() {
+            .None
+        } else if st.imm_mems.len() > 4u64 {
+            .None
+        } else {
+            let act_bytes = std.sync.Shared.with_mutex(st.active_mem.mem.inner) { mut m => m.approx_bytes() }
+            if act_bytes > read_snap_max_mem_bytes {
+                .None
+            } else {
+                let total_bytes = act_bytes
+                let im_chk: u64 = 0u64
+                while im_chk < st.imm_mems.len() {
+                    let ib = std.sync.Shared.with_mutex(st.imm_mems[im_chk].mem.inner) { mut m => m.approx_bytes() }
+                    total_bytes = total_bytes + ib
+                    im_chk = im_chk + 1u64
+                }
+                if total_bytes > read_snap_max_mem_bytes {
+                    .None
+                } else {
+                    let act_copy = std.sync.Shared.with_mutex(st.active_mem.mem.inner) { mut m =>
+                        m.clone_for_snapshot()
+                    }
+                    let imm_copies: Vec<zdb_core.storage.memtable.MemTable> = Vec.with_capacity(st.imm_mems.len())
+                    let im_i: u64 = 0u64
+                    while im_i < st.imm_mems.len() {
+                        let ic = std.sync.Shared.with_mutex(st.imm_mems[im_i].mem.inner) { mut m =>
+                            m.clone_for_snapshot()
+                        }
+                        imm_copies.push(move ic)
+                        im_i = im_i + 1u64
+                    }
+                    let levels_out: Vec<Vec<ReadSstMeta>> = Vec.with_capacity(zdb_core.storage.manifest.max_levels)
+                    let base_readers: Vec<ReadSstHolder> = Vec.new_linear()
+                    let corrupt_snap = false
+                    let li: u64 = 0u64
+                    while li < zdb_core.storage.manifest.max_levels {
+                        let lvl_entries: Vec<ReadSstMeta> = Vec.with_capacity(st.manifest.levels[li].len())
+                        let mi: u64 = 0u64
+                        while mi < st.manifest.levels[li].len() {
+                            let meta = st.manifest.levels[li][mi]
+                            if st.readers.get_retained(meta.id) is .Some(r) {
+                                lvl_entries.push(ReadSstMeta {
+                                    id: meta.id,
+                                    min_key: clone_bytes(meta.min_key.view_of()),
+                                    max_key: clone_bytes(meta.max_key.view_of()),
+                                    has_unbounded_range_del: meta.has_unbounded_range_del,
+                                })
+                                std.Vec.push_linear(mut base_readers, ReadSstHolder {
+                                    id: meta.id,
+                                    reader: move r,
+                                })
+                            } else {
+                                corrupt_snap = true
+                                break
+                            }
+                            mi = mi + 1u64
+                        }
+                        levels_out.push(move lvl_entries)
+                        if corrupt_snap {
+                            break
+                        }
+                        li = li + 1u64
+                    }
+                    if corrupt_snap {
+                        release_sst_holders(move base_readers)
+                        .None
+                    } else {
+                        let cur_gen = atomic_load_u64(eng.read_snap_gen)
+                        let app_seq: u64 = if st.next_seq > 0u64 { st.next_seq - 1u64 } else { 0u64 }
+                        .Some((
+                            cur_gen,
+                            LsmReadSnapshot {
+                                gen: cur_gen,
+                                applied_seq: app_seq,
+                                active_mem: move act_copy,
+                                imm_mems: move imm_copies,
+                                levels: move levels_out,
+                            },
+                            move base_readers,
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    if move built_opt is .Some((gen, snap_val, base_readers)) {
+        let shared_snap = std.sync.Shared.new(move snap_val)
+        let shards_view = std.Vec.view_linear(eng.read_snap_shards)
+        let br_view = std.Vec.view_linear(base_readers)
+        let si: u64 = 0u64
+        while si < shards_view.len() {
+            let sh_copy = shared_snap.share()
+            let shard_readers: Vec<ReadSstHolder> = Vec.new_linear()
+            let ri: u64 = 0u64
+            while ri < br_view.len() {
+                std.Vec.push_linear(mut shard_readers, ReadSstHolder {
+                    id: br_view[ri].id,
+                    reader: br_view[ri].reader.retain_without_cache(),
+                })
+                ri = ri + 1u64
+            }
+            let (evicted, old_readers): (Option<std.sync.Shared<LsmReadSnapshot>>, Vec<ReadSstHolder>) =
+                std.sync.Shared.with_mutex(shards_view[si]) { mut slot =>
+                    if slot.gen < gen {
+                        slot.gen = gen
+                        let ev = std.mem.replace(mut slot.snap, .Some(move sh_copy))
+                        let old_r = std.mem.replace(mut slot.readers, move shard_readers)
+                        (move ev, move old_r)
+                    } else {
+                        (.Some(move sh_copy), move shard_readers)
+                    }
+                }
+            if move evicted is .Some(old) {
+                std.sync.Shared.release(move old)
+            }
+            release_sst_holders(move old_readers)
+            si = si + 1u64
+        }
+        std.sync.Shared.release(move shared_snap)
+        release_sst_holders(move base_readers)
+    }
 }
 
 priv fn wake_all_sinks(move waiters: Vec<std.sync.Sink<()>>) {
@@ -641,6 +1032,16 @@ pub fn LsmEngine.open(
         sst_bytes_written: 0u64,
     }
 
+    let read_snap_shards: Vec<std.sync.Shared<std.sync.Mutex<ReadSnapSlot>>> = Vec.new_linear()
+    let rs_i: u64 = 0u64
+    while rs_i < read_snap_shard_count {
+        std.Vec.push_linear(
+            mut read_snap_shards,
+            std.sync.Shared.new_mutex(ReadSnapSlot { gen: 0u64, snap: .None, readers: Vec.new_linear() }),
+        )
+        rs_i = rs_i + 1u64
+    }
+
     LsmEngine {
         dir: dir.clone(),
         config: clone_lsm_config(config),
@@ -692,6 +1093,9 @@ pub fn LsmEngine.open(
         group_commit_max_group_size: std.sync.Shared.new_mutex(0u64),
         bg_flushes_completed: std.sync.Shared.new_atomic(0u64),
         bg_compactions_completed: std.sync.Shared.new_atomic(0u64),
+        read_snap_gen: std.sync.Shared.new_atomic(1u64),
+        reads_since_write: std.sync.Shared.new_atomic(0u64),
+        read_snap_shards: move read_snap_shards,
     }
 }
 
@@ -721,6 +1125,13 @@ priv fn clone_lsm_config(c: LsmConfig) -> LsmConfig {
 
 pub fn LsmEngine.share(eng: LsmEngine) -> LsmEngine {
     let _ = atomic_fetch_add_u64(eng.refcount, 1u64)
+    let shards_copy: Vec<std.sync.Shared<std.sync.Mutex<ReadSnapSlot>>> = Vec.new_linear()
+    let shards_view = std.Vec.view_linear(eng.read_snap_shards)
+    let si: u64 = 0u64
+    while si < shards_view.len() {
+        std.Vec.push_linear(mut shards_copy, shards_view[si].share())
+        si = si + 1u64
+    }
     LsmEngine {
         dir: eng.dir.clone(),
         config: clone_lsm_config(eng.config),
@@ -752,6 +1163,9 @@ pub fn LsmEngine.share(eng: LsmEngine) -> LsmEngine {
         group_commit_max_group_size: eng.group_commit_max_group_size.share(),
         bg_flushes_completed: eng.bg_flushes_completed.share(),
         bg_compactions_completed: eng.bg_compactions_completed.share(),
+        read_snap_gen: eng.read_snap_gen.share(),
+        reads_since_write: eng.reads_since_write.share(),
+        read_snap_shards: move shards_copy,
     }
 }
 
@@ -764,6 +1178,7 @@ pub fn LsmEngine.close(move eng: LsmEngine) needs { zdb_core.io.storage_io.Stora
         }
         eng.wait_for_wal_pipeline_quiesce()
         eng.stop_background_worker()
+        invalidate_read_snapshot(eng)
     }
 
     let LsmEngine {
@@ -797,6 +1212,9 @@ pub fn LsmEngine.close(move eng: LsmEngine) needs { zdb_core.io.storage_io.Stora
         group_commit_max_group_size,
         bg_flushes_completed,
         bg_compactions_completed,
+        read_snap_gen,
+        reads_since_write,
+        read_snap_shards,
     } = move eng
 
     if prev == 1u64 {
@@ -888,6 +1306,17 @@ pub fn LsmEngine.close(move eng: LsmEngine) needs { zdb_core.io.storage_io.Stora
     std.sync.Shared.release_mutex(move group_commit_max_group_size)
     std.sync.Shared.release(move bg_flushes_completed)
     std.sync.Shared.release(move bg_compactions_completed)
+    std.sync.Shared.release(move read_snap_gen)
+    std.sync.Shared.release(move reads_since_write)
+    std.Vec.drain_with(move read_snap_shards) { move sh =>
+        std.sync.Shared.release_mutex_with(move sh) { move slot =>
+            let ReadSnapSlot { gen: _, snap, readers } = move slot
+            if move snap is .Some(s) {
+                std.sync.Shared.release(move s)
+            }
+            release_sst_holders(move readers)
+        }
+    }
 }
 
 pub fn LsmEngine.block_cache(eng: LsmEngine) -> zdb_core.storage.block_cache.BlockCache {
@@ -946,6 +1375,7 @@ priv fn notify_backpressure_waiters(eng: LsmEngine) {
 
 pub fn LsmEngine.set_poisoned(eng: LsmEngine) {
     atomic_store_bool(eng.poisoned, true)
+    invalidate_read_snapshot(eng)
     notify_wal_pipeline_waiters(eng)
     notify_backpressure_waiters(eng)
 }
@@ -1186,6 +1616,7 @@ pub fn LsmEngine.sync_detached_wal(
             std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
                 if st.next_seq <= max_s {
                     st.next_seq = max_s + 1
+                    invalidate_read_snapshot(eng)
                     atomic_store_u64(eng.applied_seq, max_s)
                 }
             }
@@ -1528,6 +1959,7 @@ priv fn rotate_active_mem_locked(eng: LsmEngine, mut st: DbState) {
     let old_slot = std.mem.replace(mut st.active_mem, move new_slot)
     std.Vec.push_linear(mut st.imm_mems, move old_slot)
     atomic_store_u64(eng.imm_mem_count, st.imm_mems.len())
+    invalidate_read_snapshot(eng)
 }
 
 priv linear enum FlushPrep {
@@ -1559,6 +1991,7 @@ priv fn flush_one_imm_step(
                     ms.close()
                 }
                 atomic_store_u64(eng.imm_mem_count, st.imm_mems.len())
+                invalidate_read_snapshot(eng)
                 .DroppedEmpty
             } else {
                 let retained_slot = MemSlot {
@@ -1797,7 +2230,7 @@ priv fn flush_one_imm_step(
     }
     rollback_next_id = false
 
-    let evicted_r = std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
+    let (evicted_r, clear_gen) = std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
         st.sst_bytes_written = st.sst_bytes_written + meta.file_size
         let prev_r = st.readers.replace(sst_id, move reader)
         st.manifest.add_sstable(move meta)
@@ -1813,11 +2246,14 @@ priv fn flush_one_imm_step(
             zdb_core.storage.compaction.is_write_stalled(st.manifest, eng.config.compaction_config()),
         )
         atomic_store_u64(eng.total_sstable_bytes_cached, st.manifest.total_storage_bytes())
-        prev_r
+        let prev_gen = atomic_load_u64(eng.read_snap_gen)
+        invalidate_read_snapshot(eng)
+        (move prev_r, prev_gen)
     }
     if move evicted_r is .Some(er) {
         er.release()
     }
+    clear_read_snap_shards_up_to(eng, clear_gen)
     slot.close()
     eng.prune_obsolete_wal_segments()
     if is_bg_worker {
@@ -1969,7 +2405,7 @@ priv fn compact_step_internal(
         },
     }
 
-    let (old_readers, obsolete_ids, outcome) = std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
+    let (old_readers, obsolete_ids, outcome, comp_clear_gen) = std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
         let (old_r, obs_ids, out) = zdb_core.storage.compaction.commit_compaction_swap(
             mut st.manifest,
             mut st.readers,
@@ -1979,8 +2415,11 @@ priv fn compact_step_internal(
         st.throttler.record_bytes(out.bytes_written)
         atomic_store_bool(eng.l0_stalled, zdb_core.storage.compaction.is_write_stalled(st.manifest, comp_cfg))
         atomic_store_u64(eng.total_sstable_bytes_cached, st.manifest.total_storage_bytes())
-        (move old_r, move obs_ids, out)
+        let prev_gen = atomic_load_u64(eng.read_snap_gen)
+        invalidate_read_snapshot(eng)
+        (move old_r, move obs_ids, out, prev_gen)
     }
+    clear_read_snap_shards_up_to(eng, comp_clear_gen)
 
     zdb_core.storage.compaction.cleanup_obsolete_after_compaction(
         move old_readers,
@@ -2212,6 +2651,7 @@ priv fn apply_batch_internal(
             std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
                 if st.next_seq <= seq {
                     st.next_seq = seq + 1
+                    invalidate_read_snapshot(eng)
                     atomic_store_u64(eng.applied_seq, seq)
                 }
             }
@@ -2253,6 +2693,7 @@ priv fn apply_batch_internal(
         if durable_flag && seq > st.active_mem.required_durable_seq {
             st.active_mem.required_durable_seq = seq
         }
+        invalidate_read_snapshot(eng)
         atomic_store_u64(eng.applied_seq, seq)
         if fsync_now {
             advance_durable_seq(eng, seq)
@@ -2387,6 +2828,7 @@ priv fn execute_group_commit_leader(
             std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
                 if st.next_seq < assigned {
                     st.next_seq = assigned
+                    invalidate_read_snapshot(eng)
                     if assigned > 0 {
                         atomic_store_u64(eng.applied_seq, assigned - 1)
                     }
@@ -2458,6 +2900,7 @@ priv fn execute_group_commit_leader(
                 bi = bi + 1
             }
         }
+        invalidate_read_snapshot(eng)
         if assigned > 0 {
             atomic_store_u64(eng.applied_seq, assigned - 1)
         }
@@ -2679,6 +3122,7 @@ priv fn apply_write_batch_internal(
             std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
                 if st.next_seq <= seq {
                     st.next_seq = seq + 1
+                    invalidate_read_snapshot(eng)
                     atomic_store_u64(eng.applied_seq, seq)
                 }
             }
@@ -2720,6 +3164,7 @@ priv fn apply_write_batch_internal(
         if durable_flag && seq > st.active_mem.required_durable_seq {
             st.active_mem.required_durable_seq = seq
         }
+        invalidate_read_snapshot(eng)
         atomic_store_u64(eng.applied_seq, seq)
         if fsync_now {
             advance_durable_seq(eng, seq)
@@ -2757,6 +3202,7 @@ pub fn LsmEngine.sync_wal(
         std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
             if st.next_seq <= wal_high {
                 st.next_seq = wal_high + 1
+                invalidate_read_snapshot(eng)
                 atomic_store_u64(eng.applied_seq, wal_high)
             }
         }
@@ -2873,6 +3319,115 @@ pub fn LsmEngine.get(
         fail LsmError.EnginePoisoned
     }
 
+    if !eng.is_wal_pipeline_active() {
+        let cur_gen = atomic_load_u64(eng.read_snap_gen)
+        let snap_opt = try_load_read_snapshot(eng, key, cur_gen)
+        if move snap_opt is .Some(snap) {
+            if eng.is_poisoned() {
+                std.sync.Shared.release(move snap)
+                fail LsmError.EnginePoisoned
+            }
+            let (decided_val, eff_snap_out, sst_lookup): (Option<Option<Vec<u8>>>, u64, RetainedSstLookup) = std.sync.Shared.with(snap) { rs =>
+                let effective_snap = match snapshot_seq {
+                    .Some(s) => std.num.min(s, rs.applied_seq),
+                    .None => rs.applied_seq,
+                }
+                if effective_snap == 0u64 {
+                    (.Some(.None), 0u64, .Empty)
+                } else {
+                    match rs.active_mem.get(key, effective_snap) {
+                        .Found { value, seq: _ } => (.Some(.Some(move value)), effective_snap, .Empty),
+                        .Deleted(_) => (.Some(.None), effective_snap, .Empty),
+                        .NotFound => {
+                            let imm_done: Option<Option<Vec<u8>>> = .None
+                            let mi = rs.imm_mems.len()
+                            while mi > 0u64 {
+                                mi = mi - 1u64
+                                match rs.imm_mems[mi].get(key, effective_snap) {
+                                    .Found { value, seq: _ } => {
+                                        imm_done = .Some(.Some(move value))
+                                        break
+                                    },
+                                    .Deleted(_) => {
+                                        imm_done = .Some(.None)
+                                        break
+                                    },
+                                    .NotFound => {},
+                                }
+                            }
+                            match move imm_done {
+                                .Some(v) => (.Some(move v), effective_snap, .Empty),
+                                .None => {
+                                    let ret = try_retain_matching_readers_in_shard(eng, key, cur_gen, rs.levels.view_of())
+                                    (.None, effective_snap, move ret)
+                                },
+                            }
+                        },
+                    }
+                }
+            }
+            std.sync.Shared.release(move snap)
+            if move decided_val is .Some(result) {
+                match move sst_lookup {
+                    .Stale | .Empty => {},
+                    .One(r) => r.release(),
+                    .Many(cands) => std.Vec.drain_with(move cands) { move r => r.release() },
+                }
+                return move result
+            }
+            match move sst_lookup {
+                .Stale => {},
+                .Empty => return .None,
+                .One(r) => {
+                    let g_res: Result<zdb_core.storage.sstable.SstableLookupResult, zdb_core.storage.sstable.SstableError> = try {
+                        Result.Ok(r.get_with_cache(key, eff_snap_out, eng.block_cache)?)
+                    } catch {
+                        se => Result.Err(se)
+                    }
+                    r.release()
+                    return match move g_res {
+                        .Ok(.Found { value, seq: _ }) => .Some(move value),
+                        .Ok(.Deleted(_)) | .Ok(.NotFound) => .None,
+                        .Err(se) => fail wrap_sst(se),
+                    }
+                }
+                .Many(candidates) => {
+                    let out: Option<Vec<u8>> = .None
+                    let decided = false
+                    let search_err: Option<LsmError> = .None
+                    std.Vec.drain_with(move candidates) { move r =>
+                        if !decided && search_err is .None {
+                            let g_res: Result<zdb_core.storage.sstable.SstableLookupResult, zdb_core.storage.sstable.SstableError> = try {
+                                Result.Ok(r.get_with_cache(key, eff_snap_out, eng.block_cache)?)
+                            } catch {
+                                se => Result.Err(se)
+                            }
+                            match move g_res {
+                                .Ok(.Found { value, seq: _ }) => {
+                                    out = .Some(move value)
+                                    decided = true
+                                },
+                                .Ok(.Deleted(_)) => decided = true,
+                                .Ok(.NotFound) => {},
+                                .Err(se) => search_err = .Some(wrap_sst(se)),
+                            }
+                        }
+                        r.release()
+                    }
+                    if search_err is .Some(e) {
+                        fail e
+                    }
+                    return move out
+                }
+            }
+        } else {
+            let r = atomic_fetch_add_u64(eng.reads_since_write, 1u64) + 1u64
+            if (r & 63u64) == read_snap_publish_threshold {
+                maybe_build_and_publish_read_snapshot(eng)
+            }
+        }
+    }
+
     let prep: PointLookupPrep = std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
         if eng.is_poisoned() {
             .Poisoned
@@ -2981,6 +3536,123 @@ pub fn LsmEngine.get(
     }
 }
 
+priv fn try_get_pinned_fast(
+    eng: LsmEngine,
+    key: [u8],
+    snapshot_seq: Option<u64>,
+    on_found: ([u8]) -> () from { on_found },
+) -> Option<bool> needs { zdb_core.io.storage_io.StorageIo } fails { LsmError } {
+    if eng.is_wal_pipeline_active() {
+        return .None
+    }
+    let cur_gen = atomic_load_u64(eng.read_snap_gen)
+    let snap_opt = try_load_read_snapshot(eng, key, cur_gen)
+    if move snap_opt is .Some(snap) {
+        if eng.is_poisoned() {
+            std.sync.Shared.release(move snap)
+            fail LsmError.EnginePoisoned
+        }
+        let (decided_hit, eff_snap_out, sst_lookup): (Option<bool>, u64, RetainedSstLookup) = std.sync.Shared.with(snap) { rs =>
+            let effective_snap = match snapshot_seq {
+                .Some(s) => std.num.min(s, rs.applied_seq),
+                .None => rs.applied_seq,
+            }
+            if effective_snap == 0u64 {
+                (.Some(false), 0u64, .Empty)
+            } else {
+                match rs.active_mem.get_with_callback(key, effective_snap, { b => on_found(b) }) {
+                    .Found => (.Some(true), effective_snap, .Empty),
+                    .Deleted => (.Some(false), effective_snap, .Empty),
+                    .NotFound => {
+                        let imm_done: Option<bool> = .None
+                        let mi = rs.imm_mems.len()
+                        while mi > 0u64 {
+                            mi = mi - 1u64
+                            match rs.imm_mems[mi].get_with_callback(key, effective_snap, { b => on_found(b) }) {
+                                .Found => {
+                                    imm_done = .Some(true)
+                                    break
+                                },
+                                .Deleted => {
+                                    imm_done = .Some(false)
+                                    break
+                                },
+                                .NotFound => {},
+                            }
+                        }
+                        match imm_done {
+                            .Some(hit) => (.Some(hit), effective_snap, .Empty),
+                            .None => {
+                                let ret = try_retain_matching_readers_in_shard(eng, key, cur_gen, rs.levels.view_of())
+                                (.None, effective_snap, move ret)
+                            },
+                        }
+                    },
+                }
+            }
+        }
+        std.sync.Shared.release(move snap)
+        if decided_hit is .Some(hit) {
+            match move sst_lookup {
+                .Stale | .Empty => {},
+                .One(r) => r.release(),
+                .Many(cands) => std.Vec.drain_with(move cands) { move r => r.release() },
+            }
+            return .Some(hit)
+        }
+        return match move sst_lookup {
+            .Stale => .None,
+            .Empty => .Some(false),
+            .One(r) => {
+                let g_res: Result<zdb_core.storage.sstable.SstGetCallbackOutcome, zdb_core.storage.sstable.SstableError> = try {
+                    Result.Ok(r.get_with_callback_and_cache(key, eff_snap_out, eng.block_cache) { b => on_found(b) }?)
+                } catch {
+                    se => Result.Err(se)
+                }
+                r.release()
+                match g_res {
+                    .Ok(.Found) => .Some(true),
+                    .Ok(.Tombstone) | .Ok(.NotFound) => .Some(false),
+                    .Err(se) => fail wrap_sst(se),
+                }
+            }
+            .Many(candidates) => {
+                let hit = false
+                let decided = false
+                let search_err: Option<LsmError> = .None
+                std.Vec.drain_with(move candidates) { move r =>
+                    if !decided && search_err is .None {
+                        let g_res: Result<zdb_core.storage.sstable.SstGetCallbackOutcome, zdb_core.storage.sstable.SstableError> = try {
+                            Result.Ok(r.get_with_callback_and_cache(key, eff_snap_out, eng.block_cache) { b => on_found(b) }?)
+                        } catch {
+                            se => Result.Err(se)
+                        }
+                        match g_res {
+                            .Ok(.Found) => {
+                                hit = true
+                                decided = true
+                            },
+                            .Ok(.Tombstone) => decided = true,
+                            .Ok(.NotFound) => {},
+                            .Err(se) => search_err = .Some(wrap_sst(se)),
+                        }
+                    }
+                    r.release()
+                }
+                if search_err is .Some(e) {
+                    fail e
+                }
+                .Some(hit)
+            }
+        }
+    }
+    let r = atomic_fetch_add_u64(eng.reads_since_write, 1u64) + 1u64
+    if (r & 63u64) == read_snap_publish_threshold {
+        maybe_build_and_publish_read_snapshot(eng)
+    }
+    .None
+}
+
 pub fn LsmEngine.get_pinned_with_callback(
     eng: LsmEngine,
     key: [u8],
@@ -2989,6 +3661,10 @@ pub fn LsmEngine.get_pinned_with_callback(
 ) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { LsmError } {
     if eng.is_poisoned() {
         fail LsmError.EnginePoisoned
+    }
+
+    if try_get_pinned_fast(eng, key, snapshot_seq, on_found)? is .Some(hit) {
+        return hit
     }
 
     let prep: PinnedLookupPrep = std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
@@ -3536,6 +4212,7 @@ pub fn LsmEngine.flush(
         std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
             if st.next_seq <= wal_high {
                 st.next_seq = wal_high + 1
+                invalidate_read_snapshot(eng)
                 atomic_store_u64(eng.applied_seq, wal_high)
             }
         }
@@ -4735,6 +5412,67 @@ test "GroupCommit active leader drains multiple >64 waves cleanly without handof
         assert std.bytes.eq(db.get("wk79", .None)?.unwrap_or(Vec.new()).view_of(), "wv79")
         assert std.bytes.eq(db.get("leader_key", .None)?.unwrap_or(Vec.new()).view_of(), "leader_val")
         assert std.bytes.eq(db.get("after_k", .None)?.unwrap_or(Vec.new()).view_of(), "after_v")
+    }
+}
+
+test "LsmEngine 16-shard LsmReadSnapshot publishes lazily, preserves MVCC, and invalidates on write/delete/flush" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(579u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+    defer clk.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let db = LsmEngine.open("zdb_read_snap", LsmConfig {
+            max_memtable_bytes: 1024 * 1024,
+        })?
+        defer db.close()
+
+        let s1 = db.apply_batch([
+            zdb_core.storage.wal.BatchEntry.put("k1", "v1"),
+            zdb_core.storage.wal.BatchEntry.put("k2", "v2"),
+        ], [], true)?
+        let s2 = db.apply_batch([
+            zdb_core.storage.wal.BatchEntry.put("k1", "v1-new"),
+        ], [], true)?
+
+        // First 4 reads trigger lazy snapshot publication; reads 5..8 hit published LsmReadSnapshot
+        let i: u64 = 0u64
+        while i < 8u64 {
+            assert std.bytes.eq(db.get("k1", .None)?.unwrap_or(Vec.new()).view_of(), "v1-new")
+            assert std.bytes.eq(db.get("k1", .Some(s1))?.unwrap_or(Vec.new()).view_of(), "v1")
+            assert db.get("missing", .None)? is .None
+            let cb_buf: Vec<u8> = Vec.new()
+            assert db.get_pinned_with_callback("k2", .Some(s2)) { v => cb_buf.push_bytes(v) }?
+            assert std.bytes.eq(cb_buf.view_of(), "v2")
+            i = i + 1u64
+        }
+
+        // Write invalidates snapshot immediately (strict linearizability)
+        let _ = db.apply_batch([
+            zdb_core.storage.wal.BatchEntry.put("k1", "v1-v3"),
+            zdb_core.storage.wal.BatchEntry.delete("k2"),
+        ], [], true)?
+        assert std.bytes.eq(db.get("k1", .None)?.unwrap_or(Vec.new()).view_of(), "v1-v3")
+        assert db.get("k2", .None)? is .None
+        assert std.bytes.eq(db.get("k2", .Some(s2))?.unwrap_or(Vec.new()).view_of(), "v2")
+
+        // Flush to SSTable and verify snapshot fallback to SSTable works after re-publishing
+        db.flush()?
+        let _ = db.apply_batch([
+            zdb_core.storage.wal.BatchEntry.put("k3", "v3-mem"),
+        ], [], true)?
+        let j: u64 = 0u64
+        while j < 8u64 {
+            assert std.bytes.eq(db.get("k3", .None)?.unwrap_or(Vec.new()).view_of(), "v3-mem")
+            assert std.bytes.eq(db.get("k1", .None)?.unwrap_or(Vec.new()).view_of(), "v1-v3")
+            let cb2: Vec<u8> = Vec.new()
+            assert db.get_pinned_with_callback("k1", .None) { v => cb2.push_bytes(v) }?
+            assert std.bytes.eq(cb2.view_of(), "v1-v3")
+            j = j + 1u64
+        }
     }
 }
 

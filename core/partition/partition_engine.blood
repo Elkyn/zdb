@@ -148,6 +148,14 @@ pub struct GetWithMetadataResult {
     pub projected: zdb_core.model.value.Value,
 }
 
+@derive(Show)
+pub struct GetExactWireResult {
+    pub found: bool,
+    pub revision: u64,
+    pub generation: u64,
+    pub payload: zdb_core.model.value.Value,
+}
+
 @derive(Eq, Show)
 pub struct PartitionStats {
     pub mutations_total: u64,
@@ -209,9 +217,11 @@ pub linear struct PartitionEngine {
     pub rls_shared: std.sync.Shared<std.sync.Mutex<zdb_core.security.rls_compiler.RlsEngine>>,
     pub membership: Option<zdb_core.security.revocation.MembershipStore>,
     pub security_tracker: Option<zdb_core.security.revocation.SecurityVersionTracker>,
+    sync_wal_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     defer_wal_sync_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     defer_fulltext_catchup_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     defer_vector_catchup_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    auto_only_boundaries: std.sync.Shared<std.sync.Atomic<bool>>,
     gets_total_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
     rls_denials_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
     gate: std.sync.Shared<std.sync.Mutex<WriteGateState>>,
@@ -271,6 +281,7 @@ pub fn PartitionEngine.new(
         .Some(st) => .Some(st.share()),
         .None => .None,
     }
+    let init_auto_only = boundaries.auto_boundary && boundaries.rules.len() == 0u64
 
     PartitionEngine {
         lsm: lsm.share(),
@@ -279,9 +290,11 @@ pub fn PartitionEngine.new(
         rls_shared: std.sync.Shared.new_mutex(move rls),
         membership: move shared_mem,
         security_tracker: move shared_trk,
+        sync_wal_flag: std.sync.Shared.new_atomic(true),
         defer_wal_sync_flag: std.sync.Shared.new_atomic(false),
         defer_fulltext_catchup_flag: std.sync.Shared.new_atomic(false),
         defer_vector_catchup_flag: std.sync.Shared.new_atomic(false),
+        auto_only_boundaries: std.sync.Shared.new_atomic(init_auto_only),
         gets_total_atomic: std.sync.Shared.new_atomic(0u64),
         rls_denials_atomic: std.sync.Shared.new_atomic(0u64),
         gate: std.sync.Shared.new_mutex(WriteGateState {
@@ -360,9 +373,11 @@ pub fn PartitionEngine.share(pe: PartitionEngine) -> PartitionEngine {
         rls_shared: std.sync.Shared.share(pe.rls_shared),
         membership: move shared_mem,
         security_tracker: move shared_trk,
+        sync_wal_flag: std.sync.Shared.share(pe.sync_wal_flag),
         defer_wal_sync_flag: std.sync.Shared.share(pe.defer_wal_sync_flag),
         defer_fulltext_catchup_flag: std.sync.Shared.share(pe.defer_fulltext_catchup_flag),
         defer_vector_catchup_flag: std.sync.Shared.share(pe.defer_vector_catchup_flag),
+        auto_only_boundaries: std.sync.Shared.share(pe.auto_only_boundaries),
         gets_total_atomic: std.sync.Shared.share(pe.gets_total_atomic),
         rls_denials_atomic: std.sync.Shared.share(pe.rls_denials_atomic),
         gate: std.sync.Shared.share(pe.gate),
@@ -378,9 +393,11 @@ pub fn PartitionEngine.close(move pe: PartitionEngine) needs { zdb_core.io.stora
         rls_shared,
         membership,
         security_tracker,
+        sync_wal_flag,
         defer_wal_sync_flag,
         defer_fulltext_catchup_flag,
         defer_vector_catchup_flag,
+        auto_only_boundaries,
         gets_total_atomic,
         rls_denials_atomic,
         gate,
@@ -388,9 +405,11 @@ pub fn PartitionEngine.close(move pe: PartitionEngine) needs { zdb_core.io.stora
     } = move pe
 
     std.sync.Shared.release_mutex(move rls_shared)
+    std.sync.Shared.release_atomic(move sync_wal_flag)
     std.sync.Shared.release_atomic(move defer_wal_sync_flag)
     std.sync.Shared.release_atomic(move defer_fulltext_catchup_flag)
     std.sync.Shared.release_atomic(move defer_vector_catchup_flag)
+    std.sync.Shared.release_atomic(move auto_only_boundaries)
     std.sync.Shared.release_atomic(move gets_total_atomic)
     std.sync.Shared.release_atomic(move rls_denials_atomic)
     std.sync.Shared.release_mutex_with(move gate) { move g =>
@@ -593,6 +612,18 @@ pub fn PartitionEngine.membership_share(
     }
 }
 
+pub fn PartitionEngine.set_sync_wal(pe: PartitionEngine, sync: bool) {
+    std.sync.Shared.with(pe.sync_wal_flag) { a =>
+        a.store(sync, .Release)
+    }
+}
+
+pub fn PartitionEngine.is_sync_wal(pe: PartitionEngine) -> bool {
+    std.sync.Shared.with(pe.sync_wal_flag) { a =>
+        a.load(.Acquire)
+    }
+}
+
 pub fn PartitionEngine.set_defer_wal_sync(pe: PartitionEngine, defer_sync: bool) {
     std.sync.Shared.with(pe.defer_wal_sync_flag) { a =>
         a.store(defer_sync, .Release)
@@ -609,7 +640,9 @@ priv fn apply_batch_for_engine(
     pe: PartitionEngine,
     batch: zdb_core.storage.wal.WriteBatch,
 ) -> u64 needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { zdb_core.storage.lsm.LsmError } {
-    if PartitionEngine.is_defer_wal_sync(pe) {
+    if !PartitionEngine.is_sync_wal(pe) {
+        pe.lsm.apply_write_batch(batch, false)?
+    } else if PartitionEngine.is_defer_wal_sync(pe) {
         pe.lsm.apply_write_batch_deferred_sync(batch)?
     } else {
         pe.lsm.apply_write_batch(batch, true)?
@@ -667,6 +700,40 @@ pub fn PartitionEngine.rls_can_list(
                 rls.can_list(path, auth, record, mem)
             }
             .None => rls.can_list(path, auth, record, .None),
+        }
+    }
+}
+
+pub fn PartitionEngine.rls_can_get_doc(
+    pe: PartitionEngine,
+    path: zdb_core.model.path.Path,
+    auth: zdb_core.security.jwt.AuthContext,
+    record: zdb_core.model.value.Value,
+) -> bool {
+    std.sync.Shared.with_mutex(pe.rls_shared) { mut rls =>
+        match pe.membership {
+            .Some(ms) => {
+                let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = .Some(ms.lookup())
+                rls.can_get_doc(path, auth, record, mem)
+            }
+            .None => rls.can_get_doc(path, auth, record, .None),
+        }
+    }
+}
+
+pub fn PartitionEngine.rls_can_list_doc(
+    pe: PartitionEngine,
+    path: zdb_core.model.path.Path,
+    auth: zdb_core.security.jwt.AuthContext,
+    record: zdb_core.model.value.Value,
+) -> bool {
+    std.sync.Shared.with_mutex(pe.rls_shared) { mut rls =>
+        match pe.membership {
+            .Some(ms) => {
+                let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = .Some(ms.lookup())
+                rls.can_list_doc(path, auth, record, mem)
+            }
+            .None => rls.can_list_doc(path, auth, record, .None),
         }
     }
 }
@@ -769,6 +836,10 @@ pub fn PartitionEngine.boundaries_snapshot(pe: PartitionEngine) -> zdb_core.mode
 pub fn PartitionEngine.clear_boundaries(pe: PartitionEngine) {
     std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
         rt.boundaries.rules.clear()
+        let auto_only = rt.boundaries.auto_boundary
+        std.sync.Shared.with(pe.auto_only_boundaries) { a =>
+            a.store(auto_only, .Release)
+        }
     }
 }
 
@@ -800,6 +871,9 @@ pub fn PartitionEngine.add_boundary_rule(
     }
     if !ok {
         fail PartitionError.InvalidArgument
+    }
+    std.sync.Shared.with(pe.auto_only_boundaries) { a =>
+        a.store(false, .Release)
     }
 }
 
@@ -1688,25 +1762,35 @@ priv fn read_meta_u64(
     snapshot_seq: Option<u64>,
 ) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { PartitionError } {
     let key = zdb_core.codec.storage_codec.encode_meta_key(partition_id, meta_key)
-    let opt = try {
-        lsm.get(key.view_of(), snapshot_seq)?
+    let decoded: u64 = default_val
+    let corrupt = false
+    let found = try {
+        lsm.get_pinned_with_callback(key.view_of(), snapshot_seq) { raw =>
+            if raw.len() != 8u64 {
+                corrupt = true
+            } else {
+                let off: u64 = 0u64
+                let r_u64: Result<u64, zdb_core.codec.storage_codec.StorageCodecError> = try {
+                    .Ok(zdb_core.codec.storage_codec.read_u64_be(raw, mut off)?)
+                } catch {
+                    e => .Err(e)
+                }
+                match r_u64 {
+                    .Ok(v) => decoded = v,
+                    .Err(_) => corrupt = true,
+                }
+            }
+        }?
     } catch {
         _ => fail PartitionError.StorageFailure
     }
-    match opt {
-        .None => default_val,
-        .Some(raw) => {
-            if raw.len() != 8u64 {
-                fail PartitionError.CorruptData
-            }
-            let off: u64 = 0u64
-            try {
-                zdb_core.codec.storage_codec.read_u64_be(raw.view_of(), mut off)?
-            } catch {
-                _ => fail PartitionError.CorruptData
-            }
-        }
+    if corrupt {
+        fail PartitionError.CorruptData
     }
+    if !found {
+        return default_val
+    }
+    decoded
 }
 
 priv fn stage_meta_u64(
@@ -1738,12 +1822,8 @@ pub fn PartitionEngine.read_partition_meta(
     partition_id: str,
     snapshot_seq: Option<u64>,
 ) -> PartitionMetaEntry needs { zdb_core.io.storage_io.StorageIo } fails { PartitionError } {
-    let (cur_seq, cur_epoch) = lsm_seq_and_epoch(pe)
-    let is_latest = match snapshot_seq {
-        .None => true,
-        .Some(s) => s == cur_seq,
-    }
-    if is_latest {
+    if snapshot_seq is .None {
+        let (cur_seq, cur_epoch) = lsm_seq_and_epoch(pe)
         let cached = std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
             PartitionMetaCache.get_if_fresh(rt.meta_cache, cur_seq, cur_epoch, partition_id)
         }
@@ -1802,16 +1882,102 @@ pub fn PartitionEngine.current_revision(
     partition_id: str,
     snapshot_seq: Option<u64>,
 ) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { PartitionError } {
+    if snapshot_seq is .Some(_) {
+        let next_rev = read_meta_u64(
+            pe.lsm,
+            partition_id,
+            zdb_core.partition.change_journal.meta_next_revision,
+            1u64,
+            snapshot_seq,
+        )?
+        return if next_rev > 0u64 { next_rev - 1u64 } else { 0u64 }
+    }
     let meta = PartitionEngine.read_partition_meta(pe, partition_id, snapshot_seq)?
     if meta.next_revision > 0u64 { meta.next_revision - 1u64 } else { 0u64 }
 }
 
 // --- Reads ---
 
+priv fn resolve_auto_only(
+    path: zdb_core.model.path.Path,
+) -> zdb_core.model.path.ResolvedBoundary fails { PartitionError } {
+    let b = path.bytes
+    let n = b.len()
+    if n < 2u64 || b.byte(0u64) != 47u8 {
+        fail PartitionError.InvalidPath
+    }
+    let seg_count: u64 = 1u64
+    let first_slash: u64 = 0u64
+    let last_slash: u64 = 0u64
+    let i: u64 = 1u64
+    while i < n {
+        if b.byte(i) == 47u8 {
+            if first_slash == 0u64 {
+                first_slash = i
+            }
+            last_slash = i
+            seg_count = seg_count + 1u64
+        }
+        i = i + 1u64
+    }
+    if seg_count < 2u64 || first_slash <= 1u64 {
+        fail PartitionError.InvalidPath
+    }
+    let pid = b[1u64..first_slash].clone()
+    if (seg_count & 1u64) == 0u64 {
+        zdb_core.model.path.ResolvedBoundary {
+            partition_id: move pid,
+            boundary_path: path.clone(),
+            subpath: "",
+            rule_pattern: "/auto",
+        }
+    } else {
+        zdb_core.model.path.ResolvedBoundary {
+            partition_id: move pid,
+            boundary_path: zdb_core.model.path.Path { bytes: b[0u64..last_slash].clone() },
+            subpath: b[(last_slash + 1u64)..n].clone(),
+            rule_pattern: "/auto",
+        }
+    }
+}
+
+pub fn PartitionEngine.resolve_collection_partition_fast(
+    pe: PartitionEngine,
+    target_path: zdb_core.model.path.Path,
+) -> str fails { PartitionError } {
+    let auto_only = std.sync.Shared.with(pe.auto_only_boundaries) { a => a.load(.Acquire) }
+    if auto_only {
+        let b = target_path.bytes
+        let n = b.len()
+        if n < 2u64 || b.byte(0u64) != 47u8 {
+            fail PartitionError.InvalidPath
+        }
+        let i: u64 = 1u64
+        while i < n {
+            if b.byte(i) == 47u8 {
+                return b[1u64..i].clone()
+            }
+            i = i + 1u64
+        }
+        return b[1u64..n].clone()
+    }
+    std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
+        try {
+            rt.boundaries.resolve_collection_partition(target_path)?
+        } catch {
+            _ => fail PartitionError.InvalidPath
+        }
+    }
+}
+
 priv fn resolve_path(
     pe: PartitionEngine,
     path: zdb_core.model.path.Path,
 ) -> zdb_core.model.path.ResolvedBoundary fails { PartitionError } {
+    let auto_only = std.sync.Shared.with(pe.auto_only_boundaries) { a => a.load(.Acquire) }
+    if auto_only {
+        return resolve_auto_only(path)?
+    }
     std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
         try {
             rt.boundaries.resolve(path)?
@@ -1831,26 +1997,34 @@ pub fn PartitionEngine.get_envelope_in_partition(
     fails { PartitionError }
 {
     let key = zdb_core.codec.storage_codec.encode_record_key(partition_id, record_path)
-    let opt = try {
-        pe.lsm.get(key.view_of(), snapshot_seq)?
+    let env_out: Option<zdb_core.model.record.RecordEnvelope> = .None
+    let corrupt = false
+    let found = try {
+        pe.lsm.get_pinned_with_callback(key.view_of(), snapshot_seq) { raw =>
+            let r_dec: Result<zdb_core.model.record.RecordEnvelope, zdb_core.codec.storage_codec.StorageCodecError> = try {
+                .Ok(zdb_core.codec.storage_codec.decode_record_value_trusted(
+                    partition_id,
+                    record_path,
+                    raw,
+                )?)
+            } catch {
+                e => .Err(e)
+            }
+            match move r_dec {
+                .Ok(env) => env_out = .Some(move env),
+                .Err(_) => corrupt = true,
+            }
+        }?
     } catch {
         _ => fail PartitionError.StorageFailure
     }
-    match opt {
-        .None => .None,
-        .Some(raw) => {
-            let env = try {
-                zdb_core.codec.storage_codec.decode_record_value_trusted(
-                    partition_id,
-                    record_path,
-                    raw.view_of(),
-                )?
-            } catch {
-                _ => fail PartitionError.CorruptData
-            }
-            .Some(move env)
-        }
+    if corrupt {
+        fail PartitionError.CorruptData
     }
+    if !found {
+        return .None
+    }
+    env_out
 }
 
 pub fn PartitionEngine.get_envelope(
@@ -1891,6 +2065,24 @@ priv fn is_rls_get_allowed(
     }
 }
 
+priv fn is_rls_get_doc_allowed(
+    pe: PartitionEngine,
+    path: zdb_core.model.path.Path,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    record: zdb_core.model.value.Value,
+) -> bool {
+    match auth_opt {
+        .None => true,
+        .Some(auth) => {
+            let allowed = PartitionEngine.rls_can_get_doc(pe, path, auth, record)
+            if !allowed {
+                inc_rls_denials(pe)
+            }
+            allowed
+        }
+    }
+}
+
 priv fn not_found_metadata() -> GetWithMetadataResult {
     GetWithMetadataResult {
         found: false,
@@ -1902,23 +2094,65 @@ priv fn not_found_metadata() -> GetWithMetadataResult {
     }
 }
 
-priv fn check_rls_can_list(
+priv fn not_found_exact_wire() -> GetExactWireResult {
+    GetExactWireResult {
+        found: false,
+        revision: 0u64,
+        generation: 0u64,
+        payload: .Absent,
+    }
+}
+
+priv fn check_rls_can_list_doc(
     pe: PartitionEngine,
     path: zdb_core.model.path.Path,
     auth_opt: Option<zdb_core.security.jwt.AuthContext>,
-    rec_opt: Option<zdb_core.model.value.Value>,
+    record: zdb_core.model.value.Value,
 ) -> bool {
     match auth_opt {
         .None => true,
-        .Some(auth) => {
-            std.sync.Shared.with_mutex(pe.rls_shared) { mut rls =>
-                match pe.membership {
-                    .Some(ms) => {
-                        let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = .Some(ms.lookup())
-                        rls.can_list(path, auth, rec_opt, mem)
-                    }
-                    .None => rls.can_list(path, auth, rec_opt, .None),
+        .Some(auth) => PartitionEngine.rls_can_list_doc(pe, path, auth, record),
+    }
+}
+
+/// Fast zero-clone point-get for wire exact_get when the caller already knows
+/// `partition_id` and direct `record_path` (no subpath projection).
+pub fn PartitionEngine.get_exact_for_wire(
+    pe: PartitionEngine,
+    partition_id: str,
+    record_path: zdb_core.model.path.Path,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    snapshot_seq: Option<u64>,
+) -> GetExactWireResult
+    needs { zdb_core.io.storage_io.StorageIo }
+    fails { PartitionError }
+{
+    inc_gets_total(pe)
+    let env_opt = PartitionEngine.get_envelope_in_partition(
+        pe,
+        partition_id,
+        record_path,
+        snapshot_seq,
+    )?
+    match move env_opt {
+        .None => not_found_exact_wire(),
+        .Some(env) => {
+            if env.deleted {
+                return not_found_exact_wire()
+            }
+            if auth_opt is .Some(_) {
+                if !is_rls_get_doc_allowed(pe, record_path, auth_opt, env.payload) {
+                    return not_found_exact_wire()
                 }
+            }
+            if env.payload is .Absent {
+                return not_found_exact_wire()
+            }
+            GetExactWireResult {
+                found: true,
+                revision: env.revision,
+                generation: env.generation,
+                payload: move env.payload,
             }
         }
     }
@@ -1948,7 +2182,7 @@ pub fn PartitionEngine.get_with_metadata(
                 return not_found_metadata()
             }
             if auth_opt is .Some(_) {
-                if !is_rls_get_allowed(pe, res.boundary_path, auth_opt, .Some(env.payload.clone())) {
+                if !is_rls_get_doc_allowed(pe, res.boundary_path, auth_opt, env.payload) {
                     return not_found_metadata()
                 }
             }
@@ -1995,7 +2229,7 @@ pub fn PartitionEngine.get(
                 return .None
             }
             if auth_opt is .Some(_) {
-                if !is_rls_get_allowed(pe, res.boundary_path, auth_opt, .Some(env.payload.clone())) {
+                if !is_rls_get_doc_allowed(pe, res.boundary_path, auth_opt, env.payload) {
                     return .None
                 }
             }
@@ -2071,14 +2305,7 @@ pub fn PartitionEngine.read_tree_filtered(
     if prefix_path.is_root() {
         fail PartitionError.InvalidPath
     }
-    let pid = std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
-        try {
-            rt.boundaries.resolve_collection_partition(prefix_path)?
-        } catch {
-            zdb_core.model.path.BoundaryError.InvalidPattern |
-            zdb_core.model.path.BoundaryError.NoMatchingBoundary => fail PartitionError.InvalidPath
-        }
-    }
+    let pid = PartitionEngine.resolve_collection_partition_fast(pe, prefix_path)?
 
     let eff_depth: Option<u64> = if shallow {
         .Some(1u64)
@@ -2098,7 +2325,7 @@ pub fn PartitionEngine.read_tree_filtered(
         match PartitionEngine.get_envelope_in_partition(pe, pid, prefix_path, snapshot_seq)? {
             .Some(root_env) => {
                 if !root_env.deleted {
-                    if check_rls_can_list(pe, prefix_path, auth_opt, .Some(root_env.payload.clone())) {
+                    if check_rls_can_list_doc(pe, prefix_path, auth_opt, root_env.payload) {
                         out.push(move root_env)
                     }
                 }
@@ -2155,7 +2382,7 @@ pub fn PartitionEngine.read_tree_filtered(
                     }
                 }
                 if !env.deleted {
-                    if check_rls_can_list(pe, p, auth_opt, .Some(env.payload.clone())) {
+                    if check_rls_can_list_doc(pe, p, auth_opt, env.payload) {
                         out.push(move env)
                     }
                 }
@@ -3627,14 +3854,7 @@ pub fn PartitionEngine.delete_subtree(
     } else {
         max_sync_delete_records_in
     }
-    let pid = std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
-        try {
-            rt.boundaries.resolve_collection_partition(prefix_path)?
-        } catch {
-            zdb_core.model.path.BoundaryError.InvalidPattern |
-            zdb_core.model.path.BoundaryError.NoMatchingBoundary => fail PartitionError.InvalidPath
-        }
-    }
+    let pid = PartitionEngine.resolve_collection_partition_fast(pe, prefix_path)?
 
     let req_hash = zdb_core.partition.receipts.Receipts.compute_delete_subtree_hash(
         prefix_path,

@@ -194,6 +194,7 @@ priv struct ActiveSub {
     last_revision: u64 = 0,
     last_ordinal: u32 = std.u32.MAX,
     has_last_event: bool = false,
+    dirty: bool = false,
     delivered_paths: Set<str>,
 }
 
@@ -279,6 +280,20 @@ pub fn RealtimeEngine.new_with_security_version(
         coalescer: zdb_core.realtime.coalescer.Coalescer.new(coal_win),
         backpressure: zdb_core.realtime.backpressure.BackpressureManager.new(bp_cfg),
     }
+}
+
+/// O(1) direct-hint lookup into `rt.subs` (avoids hash probe when `sub_id`s are
+/// dense `1..N`, falling back to exact hash lookup otherwise).
+priv fn RealtimeEngine.sub_index_of(rt: RealtimeEngine, sub_id: u64) -> Option<u64> {
+    let keys = rt.subs.keys_view()
+    let n = keys.len()
+    if sub_id > 0 && sub_id <= n {
+        let h = sub_id - 1
+        if keys[h] == sub_id {
+            return .Some(h)
+        }
+    }
+    rt.subs.index_of_opt(sub_id)
 }
 
 // --- Connection & Quota Management ---
@@ -547,49 +562,54 @@ pub fn RealtimeEngine.subscribe_class_a(
             empty_filters.view_of(),
         )?
 
-        let deltas: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+        let deltas: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.with_capacity(raw_events.len())
         let latest_rev = std.num.max(cur.revision, cur_rev)
+        let now_sec: i64 = if auth is .Some(_) {
+            zdb_core.io.clock.Clock.now_ns() / zdb_core.realtime.types.ns_per_s
+        } else {
+            0i64
+        }
 
-        for ev in raw_events {
-            let sub_snap = match rt.subs.get_view(sub_id) {
-                .Some(s) => (
-                    matches_class_a_target(s.target_path, s.class_a_kind, ev.record_path),
-                    s.should_accept_event(ev.revision, ev.ordinal),
-                ),
-                .None => (false, false),
-            }
-            if !sub_snap.0 || !sub_snap.1 {
-                continue
-            }
-            if rt.subs.index_of_opt(sub_id) is .Some(si) {
-                rt.subs.with_value_mut(si) { mut s =>
-                    s.mark_event_seen(ev.revision, ev.ordinal)
-                }
-            }
-            let sanitized_opt: Option<zdb_core.model.mutation.ChangeEvent> = match rt.subs.get_view(sub_id) {
-                .Some(s) => rt.sanitize_event_for_class_a_sub(s, ev, cur_sec_ver),
-                .None => .None,
-            }
-            if sanitized_opt is .Some(sanitized) {
-                if ev.revision > latest_rev {
-                    latest_rev = ev.revision
-                }
-                deltas.push(move sanitized)
-            } else {
-                let del_opt: Option<zdb_core.model.mutation.ChangeEvent> = match rt.subs.get_view(sub_id) {
-                    .Some(s) => rt.build_visibility_revoked_delete_if_needed(s, ev, cur_sec_ver),
-                    .None => .None,
-                }
-                if del_opt is .Some(del_ev) {
-                    if ev.revision > latest_rev {
-                        latest_rev = ev.revision
+        if rt.sub_index_of(sub_id) is .Some(si) {
+            rt.subs.with_value_mut(si) { mut s =>
+                let local_events = std.mem.take(mut raw_events)
+                for ev in move local_events {
+                    if !matches_class_a_target(s.target_path, s.class_a_kind, ev.record_path) {
+                        continue
                     }
-                    deltas.push(move del_ev)
+                    if !s.should_accept_event(ev.revision, ev.ordinal) {
+                        continue
+                    }
+                    s.mark_event_seen(ev.revision, ev.ordinal)
+                    if s.auth is .None {
+                        if ev.revision > latest_rev {
+                            latest_rev = ev.revision
+                        }
+                        deltas.push(move ev)
+                    } else if sanitize_event_for_class_a_sub_at(s, ev, cur_sec_ver, now_sec) is .Some(sanitized) {
+                        if ev.revision > latest_rev {
+                            latest_rev = ev.revision
+                        }
+                        deltas.push(move sanitized)
+                    } else if build_visibility_revoked_delete_for_sub_at(s, ev, cur_sec_ver, now_sec) is .Some(del_ev) {
+                        if ev.revision > latest_rev {
+                            latest_rev = ev.revision
+                        }
+                        deltas.push(move del_ev)
+                    }
+                }
+                // Match coalescer.register_sub(sub_id, latest_rev) watermark semantics
+                if latest_rev > 0 && (!s.has_last_event || latest_rev >= s.last_revision) {
+                    s.last_revision = latest_rev
+                    s.last_ordinal = std.u32.MAX
+                    s.has_last_event = true
                 }
             }
         }
 
-        rt.coalescer.register_sub(sub_id, latest_rev)
+        if rt.coalescer.window_ns > 0 {
+            rt.coalescer.register_sub(sub_id, latest_rev)
+        }
         let ack_rev: u64 = if (auth is .Some(_)) && deltas.is_empty() {
             cur.revision
         } else {
@@ -776,49 +796,59 @@ pub fn RealtimeEngine.subscribe_class_a(
         })
     }
 
-    let deltas: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+    let deltas: Vec<zdb_core.model.mutation.ChangeEvent> = if replay_raw.is_empty() {
+        Vec.new()
+    } else {
+        Vec.with_capacity(replay_raw.len())
+    }
     let cursor_rev = snap_rev
 
-    for ev in replay_raw {
-        let sub_snap = match rt.subs.get_view(sub_id) {
-            .Some(s) => (
-                matches_class_a_target(s.target_path, s.class_a_kind, ev.record_path),
-                s.should_accept_event(ev.revision, ev.ordinal),
-            ),
-            .None => (false, false),
-        }
-        if !sub_snap.0 || !sub_snap.1 {
-            continue
-        }
-        if rt.subs.index_of_opt(sub_id) is .Some(si) {
-            rt.subs.with_value_mut(si) { mut s =>
-                s.mark_event_seen(ev.revision, ev.ordinal)
-            }
-        }
-        let sanitized_opt: Option<zdb_core.model.mutation.ChangeEvent> = match rt.subs.get_view(sub_id) {
-            .Some(s) => rt.sanitize_event_for_class_a_sub(s, ev, cur_sec_ver),
-            .None => .None,
-        }
-        if sanitized_opt is .Some(sanitized) {
-            if ev.revision > cursor_rev {
-                cursor_rev = ev.revision
-            }
-            deltas.push(move sanitized)
+    if !replay_raw.is_empty() {
+        let now_sec: i64 = if auth is .Some(_) {
+            zdb_core.io.clock.Clock.now_ns() / zdb_core.realtime.types.ns_per_s
         } else {
-            let del_opt: Option<zdb_core.model.mutation.ChangeEvent> = match rt.subs.get_view(sub_id) {
-                .Some(s) => rt.build_visibility_revoked_delete_if_needed(s, ev, cur_sec_ver),
-                .None => .None,
-            }
-            if del_opt is .Some(del_ev) {
-                if ev.revision > cursor_rev {
-                    cursor_rev = ev.revision
+            0i64
+        }
+        if rt.sub_index_of(sub_id) is .Some(si) {
+            rt.subs.with_value_mut(si) { mut s =>
+                let local_replay = std.mem.take(mut replay_raw)
+                for ev in move local_replay {
+                    if !matches_class_a_target(s.target_path, s.class_a_kind, ev.record_path) {
+                        continue
+                    }
+                    if !s.should_accept_event(ev.revision, ev.ordinal) {
+                        continue
+                    }
+                    s.mark_event_seen(ev.revision, ev.ordinal)
+                    if s.auth is .None {
+                        if ev.revision > cursor_rev {
+                            cursor_rev = ev.revision
+                        }
+                        deltas.push(move ev)
+                    } else if sanitize_event_for_class_a_sub_at(s, ev, cur_sec_ver, now_sec) is .Some(sanitized) {
+                        if ev.revision > cursor_rev {
+                            cursor_rev = ev.revision
+                        }
+                        deltas.push(move sanitized)
+                    } else if build_visibility_revoked_delete_for_sub_at(s, ev, cur_sec_ver, now_sec) is .Some(del_ev) {
+                        if ev.revision > cursor_rev {
+                            cursor_rev = ev.revision
+                        }
+                        deltas.push(move del_ev)
+                    }
                 }
-                deltas.push(move del_ev)
+                if cursor_rev > 0 && (!s.has_last_event || cursor_rev >= s.last_revision) {
+                    s.last_revision = cursor_rev
+                    s.last_ordinal = std.u32.MAX
+                    s.has_last_event = true
+                }
             }
         }
     }
 
-    rt.coalescer.register_sub(sub_id, cursor_rev)
+    if rt.coalescer.window_ns > 0 {
+        rt.coalescer.register_sub(sub_id, cursor_rev)
+    }
     let has_authorized_data = !snapshot_items.is_empty() || !deltas.is_empty()
     let ack_rev: u64 = if (auth is .Some(_)) && !has_authorized_data { 0 } else { cursor_rev }
 
@@ -868,7 +898,9 @@ priv fn RealtimeEngine.register_redacted_empty_class_a(
         false,
         empty_filters.view_of(),
     )?
-    rt.coalescer.register_sub(sub_id, cur_rev)
+    if rt.coalescer.window_ns > 0 {
+        rt.coalescer.register_sub(sub_id, cur_rev)
+    }
     UnifiedSubscribeAck {
         subscription_id: sub_id,
         class: .ClassA,
@@ -1557,6 +1589,8 @@ pub fn RealtimeEngine.ingest_events(
     rt.sync_security_version_if_needed()?
     let cur_sec_ver = rt.last_seen_security_version
     let now_ns = zdb_core.io.clock.Clock.now_ns()
+    let now_sec = now_ns / zdb_core.realtime.types.ns_per_s
+    let coal_win_zero = rt.coalescer.window_ns == 0
 
     for ev in events {
         let cands = rt.sub_index.lookup_candidates(ev)
@@ -1567,239 +1601,329 @@ pub fn RealtimeEngine.ingest_events(
         let evaluated_views: Set<u64> = Set.new()
         let shared_ev_id: Option<u64> = .None
         let shared_ev_bytes: u64 = 0
+        let enqueued_count: u64 = 0
+
+        // Lazily extracted once per event only if an authenticated subscriber evaluates RLS.
+        let ev_rls_doc_ready = false
+        let ev_rls_doc: Option<zdb_core.model.value.Value> = .None
+        let ev_before_doc_ready = false
+        let ev_before_doc: Option<zdb_core.model.value.Value> = .None
+        let ev_has_before_obj = ev.op == .Update && (ev.before_indexed_fields is .Object(_))
 
         for sid in cands {
-            let sub_info = match rt.subs.get_view(sid) {
-                .Some(s) => (
-                    s.partition_id == ev.partition_id,
-                    s.class,
-                    s.target_path.clone(),
-                    s.class_a_kind,
-                    s.should_accept_event(ev.revision, ev.ordinal),
-                    s.auth.is_some(),
-                ),
+            let si = match rt.sub_index_of(sid) {
+                .Some(i) => i,
                 .None => continue,
             }
-            if !sub_info.0 {
+
+            // Single lookup & borrow of ActiveSub: zero Path.clone(), checks partition,
+            // target match, monotonicity, marks seen, and evaluates outbound RLS in one pass.
+            // action: 0=skip, 1=ClassA_deliver, 2=ClassA_denied, 3=ClassB, 4=ClassC_deliver
+            let action: u8 = 0u8
+            let sub_conn_id: u64 = 0u64
+            let was_dirty = false
+            let need_before_scrub = false
+
+            rt.subs.with_value_mut(si) { mut s =>
+                if s.partition_id == ev.partition_id {
+                    match s.class {
+                        .ClassA => {
+                            if matches_class_a_target(s.target_path, s.class_a_kind, ev.record_path) &&
+                                s.should_accept_event(ev.revision, ev.ordinal)
+                            {
+                                s.mark_event_seen(ev.revision, ev.ordinal)
+                                let passes: bool = if s.auth is .None {
+                                    true
+                                } else {
+                                    if !ev_rls_doc_ready {
+                                        ev_rls_doc = match ev.op {
+                                            .Delete => if ev.before_indexed_fields is .Object(_) {
+                                                .Some(ev.before_indexed_fields.clone())
+                                            } else {
+                                                .None
+                                            },
+                                            .Insert | .Update => if ev.after_or_delta is .Object(_) {
+                                                .Some(ev.after_or_delta.clone())
+                                            } else {
+                                                .None
+                                            },
+                                            .ViewExit | .ViewInvalidate => .None,
+                                        }
+                                        ev_rls_doc_ready = true
+                                    }
+                                    passes_outbound_rls_with_doc_at(
+                                        s,
+                                        ev.record_path,
+                                        ev_rls_doc,
+                                        cur_sec_ver,
+                                        now_sec,
+                                    )
+                                }
+                                if !passes {
+                                    action = 2u8
+                                } else {
+                                    if ev_has_before_obj && s.auth.is_some() {
+                                        if !ev_before_doc_ready {
+                                            ev_before_doc = .Some(ev.before_indexed_fields.clone())
+                                            ev_before_doc_ready = true
+                                        }
+                                        need_before_scrub = !passes_outbound_rls_with_doc_at(
+                                            s,
+                                            ev.record_path,
+                                            ev_before_doc,
+                                            cur_sec_ver,
+                                            now_sec,
+                                        )
+                                    }
+                                    sub_conn_id = s.conn_id
+                                    was_dirty = s.dirty
+                                    action = 1u8
+                                }
+                            }
+                        }
+                        .ClassB => {
+                            action = 3u8
+                        }
+                        .ClassC => {
+                            if matches_class_c_target(s, ev.record_path) &&
+                                s.should_accept_event(ev.revision, ev.ordinal)
+                            {
+                                s.mark_event_seen(ev.revision, ev.ordinal)
+                                let c_rls: bool = if s.auth is .None {
+                                    true
+                                } else {
+                                    if !ev_rls_doc_ready {
+                                        ev_rls_doc = match ev.op {
+                                            .Delete => if ev.before_indexed_fields is .Object(_) {
+                                                .Some(ev.before_indexed_fields.clone())
+                                            } else {
+                                                .None
+                                            },
+                                            .Insert | .Update => if ev.after_or_delta is .Object(_) {
+                                                .Some(ev.after_or_delta.clone())
+                                            } else {
+                                                .None
+                                            },
+                                            .ViewExit | .ViewInvalidate => .None,
+                                        }
+                                        ev_rls_doc_ready = true
+                                    }
+                                    passes_class_c_rls_with_doc_at(
+                                        s,
+                                        ev.record_path,
+                                        ev_rls_doc,
+                                        cur_sec_ver,
+                                        now_sec,
+                                    )
+                                }
+                                if c_rls {
+                                    action = 4u8
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if action == 0u8 {
                 continue
             }
 
-            match sub_info.1 {
-                .ClassA => {
-                    if !matches_class_a_target(sub_info.2, sub_info.3, ev.record_path) {
-                        continue
-                    }
-                    if !sub_info.4 {
-                        continue
-                    }
-                    if rt.subs.index_of_opt(sid) is .Some(si) {
-                        rt.subs.with_value_mut(si) { mut s =>
-                            s.mark_event_seen(ev.revision, ev.ordinal)
-                        }
-                    }
-
-                    let passes = match rt.subs.get_view(sid) {
-                        .Some(s) => passes_outbound_rls_for_sub(s, ev, cur_sec_ver),
-                        .None => false,
-                    }
-                    if !passes {
-                        let (found, was_insert) = rt.coalescer.purge_path(sid, ev.record_path)
-                        if !(found && was_insert) {
-                            let del_opt: Option<zdb_core.model.mutation.ChangeEvent> = match rt.subs.get_view(sid) {
-                                .Some(s) => rt.build_visibility_revoked_delete_if_needed(s, ev, cur_sec_ver),
-                                .None => .None,
-                            }
-                            if del_opt is .Some(del_ev) {
-                                let _ = rt.coalescer.push_event(sid, del_ev)
-                                rt.flush_sub_coalescer_to_backpressure(sid)
-                            }
-                        }
-                        continue
-                    }
-
-                    let need_before_scrub = ev.op == .Update &&
-                        (ev.before_indexed_fields is .Object(_)) &&
-                        sub_info.5 &&
-                        match rt.subs.get_view(sid) {
-                            .Some(s) => !passes_outbound_rls_doc_for_sub(
-                                s,
-                                ev.record_path,
-                                ev.before_indexed_fields,
-                                cur_sec_ver,
-                            ),
-                            .None => false,
-                        }
-
-                    if rt.coalescer.window_ns == 0 && rt.coalescer.buffered_count(sid) == 0 {
-                        if rt.coalescer.mark_seen_direct(sid, ev.revision, ev.ordinal) {
-                            if need_before_scrub {
-                                let scrubbed = zdb_core.model.mutation.ChangeEvent {
-                                    before_indexed_fields: .Absent,
-                                    ..ev.clone()
-                                }
-                                let sbytes = zdb_core.realtime.backpressure.estimate_event_bytes(scrubbed)
-                                let sp_id = rt.backpressure.alloc_shared_payload(.ChangeEvent(move scrubbed))
-                                let status = rt.backpressure.enqueue_shared_payload(sid, sbytes, sp_id)
-                                rt.backpressure.release_shared_payload(sp_id)
-                                rt.mark_sub_dirty(sid, status)
-                                if status == .Enqueued {
-                                    rt.sub_index.record_fanout(1)
-                                }
-                            } else {
-                                let sp_id = match shared_ev_id {
-                                    .Some(existing_id) => existing_id,
-                                    .None => {
-                                        shared_ev_bytes = zdb_core.realtime.backpressure.estimate_event_bytes(ev)
-                                        let id = rt.backpressure.alloc_shared_payload(.ChangeEvent(ev.clone()))
-                                        shared_ev_id = .Some(id)
-                                        id
-                                    }
-                                }
-                                let status = rt.backpressure.enqueue_shared_payload(sid, shared_ev_bytes, sp_id)
-                                rt.mark_sub_dirty(sid, status)
-                                if status == .Enqueued {
-                                    rt.sub_index.record_fanout(1)
-                                }
-                            }
-                        }
+            if action == 1u8 {
+                // Class A delivery hot path
+                let bypass_coalescer = coal_win_zero && rt.coalescer.total_buffered == 0
+                if bypass_coalescer || (coal_win_zero && rt.coalescer.buffered_count(sid) == 0) {
+                    // When `total_buffered == 0` and `window_ns == 0`, ActiveSub already enforced
+                    // strict `(revision, ordinal)` monotonicity and watermark tracking.
+                    let coal_ok = if bypass_coalescer {
+                        true
                     } else {
-                        if need_before_scrub {
-                            let scrubbed_ev = zdb_core.model.mutation.ChangeEvent {
+                        rt.coalescer.mark_seen_direct(sid, ev.revision, ev.ordinal)
+                    }
+                    if coal_ok {
+                        let status: zdb_core.realtime.backpressure.EnqueueStatus = if need_before_scrub {
+                            let scrubbed = zdb_core.model.mutation.ChangeEvent {
                                 before_indexed_fields: .Absent,
                                 ..ev.clone()
                             }
-                            let _ = rt.coalescer.push_event(sid, scrubbed_ev)
+                            let sbytes = zdb_core.realtime.backpressure.estimate_event_bytes(scrubbed)
+                            let sp_id = rt.backpressure.alloc_shared_payload(.ChangeEvent(move scrubbed))
+                            let st = rt.backpressure.enqueue_shared_payload_for_conn(sub_conn_id, sid, sbytes, sp_id)
+                            rt.backpressure.release_shared_payload(sp_id)
+                            st
                         } else {
-                            let _ = rt.coalescer.push_event(sid, ev)
-                        }
-                        rt.flush_sub_coalescer_to_backpressure(sid)
-                    }
-                }
-                .ClassB => {
-                    if rt.view_maintainer.get_view_id_for_sub(sid) is .Some(vid) {
-                        if evaluated_views.contains(vid) {
-                            continue
-                        }
-                        evaluated_views.insert(vid)
-                    }
-
-                    let eval_opt: Option<zdb_core.realtime.view_maintainer.ViewEvalOutput> = try {
-                        rt.view_maintainer.apply_event_to_view_for_sub(sid, ev)?
-                    } catch {
-                        zdb_core.realtime.view_maintainer.ViewError.ViewMemoryBudgetExceeded => {
-                            rt.force_resync_view_subscribers(
-                                sid,
-                                .Backpressure,
-                                "live query view memory budget exceeded; resync required",
-                            )
-                            continue
-                        }
-                        zdb_core.realtime.view_maintainer.ViewError.ViewAccessRevoked => {
-                            rt.force_resync_view_subscribers(
-                                sid,
-                                .SecurityRevoked,
-                                "live query access revoked; resync required",
-                            )
-                            continue
-                        }
-                        e => {
-                            if shared_ev_id is .Some(id) {
-                                rt.backpressure.release_shared_payload(id)
-                            }
-                            fail map_view_err(e)
-                        }
-                    }
-
-                    let eval_out = match eval_opt {
-                        .Some(eo) => eo,
-                        .None => continue,
-                    }
-
-                    for vd in eval_out.deltas {
-                        let shared_vd_id: Option<u64> = .None
-                        let vd_bytes: u64 = 0
-
-                        for target_sid in eval_out.subscriber_ids {
-                            let allow = match rt.subs.get_view(target_sid) {
-                                .Some(target_sub) => {
-                                    if vd.kind == .Exit {
-                                        rt.can_enqueue_view_exit_for_sub(target_sub, vd.record_path.bytes)
-                                    } else {
-                                        rt.passes_view_delta_rls(target_sub, vd, cur_sec_ver)
-                                    }
-                                }
-                                .None => false,
-                            }
-                            if !allow {
-                                continue
-                            }
-
-                            let svd_id = match shared_vd_id {
-                                .Some(id) => id,
+                            let sp_id = match shared_ev_id {
+                                .Some(existing_id) => existing_id,
                                 .None => {
-                                    vd_bytes = zdb_core.realtime.backpressure.estimate_view_delta_bytes(vd)
-                                    let id = rt.backpressure.alloc_shared_payload(.ViewDelta(vd.clone()))
-                                    shared_vd_id = .Some(id)
+                                    shared_ev_bytes = zdb_core.realtime.backpressure.estimate_event_bytes(ev)
+                                    let id = rt.backpressure.alloc_shared_payload(.ChangeEvent(ev.clone()))
+                                    shared_ev_id = .Some(id)
                                     id
                                 }
                             }
-                            let status = rt.backpressure.enqueue_shared_payload(target_sid, vd_bytes, svd_id)
-                            rt.mark_sub_dirty(target_sid, status)
-                            if status == .Enqueued {
-                                rt.sub_index.record_fanout(1)
+                            rt.backpressure.enqueue_shared_payload_for_conn(sub_conn_id, sid, shared_ev_bytes, sp_id)
+                        }
+                        match status {
+                            .Enqueued => {
+                                enqueued_count = enqueued_count + 1
+                                if !was_dirty {
+                                    let _ = rt.dirty_subs.insert(sid)
+                                    rt.subs.with_value_mut(si) { mut s =>
+                                        s.dirty = true
+                                    }
+                                }
+                            }
+                            .DroppedForceResync => {
+                                rt.mark_sub_dirty_for_conn(sid, sub_conn_id, status)
+                            }
+                            .ConnectionNotFound => {}
+                        }
+                    }
+                } else {
+                    if need_before_scrub {
+                        let scrubbed_ev = zdb_core.model.mutation.ChangeEvent {
+                            before_indexed_fields: .Absent,
+                            ..ev.clone()
+                        }
+                        let _ = rt.coalescer.push_event(sid, scrubbed_ev)
+                    } else {
+                        let _ = rt.coalescer.push_event(sid, ev)
+                    }
+                    rt.flush_sub_coalescer_to_backpressure(sid)
+                }
+            } else if action == 2u8 {
+                // Class A RLS denied: purge coalesced insert or emit visibility-revoked delete
+                let (found, was_insert) = if rt.coalescer.total_buffered > 0 {
+                    rt.coalescer.purge_path(sid, ev.record_path)
+                } else {
+                    (false, false)
+                }
+                if !(found && was_insert) && ev_has_before_obj {
+                    let del_opt: Option<zdb_core.model.mutation.ChangeEvent> =
+                        build_visibility_revoked_delete_for_sub_at(
+                            rt.subs.values_view()[si],
+                            ev,
+                            cur_sec_ver,
+                            now_sec,
+                        )
+                    if del_opt is .Some(del_ev) {
+                        let _ = rt.coalescer.push_event(sid, del_ev)
+                        rt.flush_sub_coalescer_to_backpressure(sid)
+                    }
+                }
+            } else if action == 3u8 {
+                // Class B shared view evaluation
+                if rt.view_maintainer.get_view_id_for_sub(sid) is .Some(vid) {
+                    if evaluated_views.contains(vid) {
+                        continue
+                    }
+                    evaluated_views.insert(vid)
+                }
+
+                let eval_opt: Option<zdb_core.realtime.view_maintainer.ViewEvalOutput> = try {
+                    rt.view_maintainer.apply_event_to_view_for_sub(sid, ev)?
+                } catch {
+                    zdb_core.realtime.view_maintainer.ViewError.ViewMemoryBudgetExceeded => {
+                        rt.force_resync_view_subscribers(
+                            sid,
+                            .Backpressure,
+                            "live query view memory budget exceeded; resync required",
+                        )
+                        continue
+                    }
+                    zdb_core.realtime.view_maintainer.ViewError.ViewAccessRevoked => {
+                        rt.force_resync_view_subscribers(
+                            sid,
+                            .SecurityRevoked,
+                            "live query access revoked; resync required",
+                        )
+                        continue
+                    }
+                    e => {
+                        if shared_ev_id is .Some(id) {
+                            rt.backpressure.release_shared_payload(id)
+                        }
+                        if enqueued_count > 0 {
+                            rt.sub_index.record_fanout(enqueued_count)
+                        }
+                        fail map_view_err(e)
+                    }
+                }
+
+                let eval_out = match eval_opt {
+                    .Some(eo) => eo,
+                    .None => continue,
+                }
+
+                for vd in eval_out.deltas {
+                    let shared_vd_id: Option<u64> = .None
+                    let vd_bytes: u64 = 0
+
+                    for target_sid in eval_out.subscriber_ids {
+                        let tsi = match rt.sub_index_of(target_sid) {
+                            .Some(i) => i,
+                            .None => continue,
+                        }
+                        let target_sub = rt.subs.values_view()[tsi]
+                        let allow = if vd.kind == .Exit {
+                            rt.can_enqueue_view_exit_for_sub(target_sub, vd.record_path.bytes)
+                        } else {
+                            rt.passes_view_delta_rls(target_sub, vd, cur_sec_ver)
+                        }
+                        if !allow {
+                            continue
+                        }
+                        let target_conn_id = target_sub.conn_id
+
+                        let svd_id = match shared_vd_id {
+                            .Some(id) => id,
+                            .None => {
+                                vd_bytes = zdb_core.realtime.backpressure.estimate_view_delta_bytes(vd)
+                                let id = rt.backpressure.alloc_shared_payload(.ViewDelta(vd.clone()))
+                                shared_vd_id = .Some(id)
+                                id
                             }
                         }
-
-                        if shared_vd_id is .Some(id) {
-                            rt.backpressure.release_shared_payload(id)
+                        let status = rt.backpressure.enqueue_shared_payload_for_conn(target_conn_id, target_sid, vd_bytes, svd_id)
+                        rt.mark_sub_dirty_for_conn(target_sid, target_conn_id, status)
+                        if status == .Enqueued {
+                            enqueued_count = enqueued_count + 1
                         }
                     }
 
-                    for target_sid in eval_out.subscriber_ids {
-                        if rt.subs.index_of_opt(target_sid) is .Some(tsi) {
-                            rt.subs.with_value_mut(tsi) { mut ts =>
-                                ts.mark_event_seen(ev.revision, ev.ordinal)
-                            }
+                    if shared_vd_id is .Some(id) {
+                        rt.backpressure.release_shared_payload(id)
+                    }
+                }
+
+                for target_sid in eval_out.subscriber_ids {
+                    if rt.sub_index_of(target_sid) is .Some(tsi) {
+                        rt.subs.with_value_mut(tsi) { mut ts =>
+                            ts.mark_event_seen(ev.revision, ev.ordinal)
                         }
                     }
                 }
-                .ClassC => {
-                    let c_ok = match rt.subs.get_view(sid) {
-                        .Some(s) => matches_class_c_target(s, ev.record_path) && s.should_accept_event(ev.revision, ev.ordinal),
-                        .None => false,
-                    }
-                    if !c_ok {
-                        continue
-                    }
-                    if rt.subs.index_of_opt(sid) is .Some(si) {
-                        rt.subs.with_value_mut(si) { mut s =>
-                            s.mark_event_seen(ev.revision, ev.ordinal)
-                        }
-                    }
-                    let c_rls = match rt.subs.get_view(sid) {
-                        .Some(s) => passes_class_c_rls(s, ev, cur_sec_ver),
-                        .None => false,
-                    }
-                    if !c_rls {
-                        continue
-                    }
-                    if rt.view_maintainer.record_class_c_invalidation_for_event(
-                        sid,
-                        ev.revision,
-                        .Some(ev.record_path.clone()),
-                        .None,
-                        now_ns,
-                    ) is .Some(sig) {
-                        let status = rt.backpressure.enqueue_invalidate(sig)
-                        rt.mark_sub_dirty(sid, status)
-                        if status == .Enqueued {
-                            rt.sub_index.record_fanout(1)
-                        }
+            } else {
+                // Class C throttled invalidation (action == 4)
+                if rt.view_maintainer.record_class_c_invalidation_for_event(
+                    sid,
+                    ev.revision,
+                    .Some(ev.record_path.clone()),
+                    .None,
+                    now_ns,
+                ) is .Some(sig) {
+                    let status = rt.backpressure.enqueue_invalidate(sig)
+                    rt.mark_sub_dirty(sid, status)
+                    if status == .Enqueued {
+                        enqueued_count = enqueued_count + 1
                     }
                 }
             }
         }
 
+        if enqueued_count > 0 {
+            rt.sub_index.record_fanout(enqueued_count)
+        }
         if shared_ev_id is .Some(id) {
             rt.backpressure.release_shared_payload(id)
         }
@@ -1851,6 +1975,11 @@ pub fn RealtimeEngine.take_dirty_subscription_ids(
     let out: Vec<u64> = Vec.with_capacity(rt.dirty_subs.len())
     for sid in rt.dirty_subs.items_view() {
         out.push(sid)
+        if rt.sub_index_of(sid) is .Some(si) {
+            rt.subs.with_value_mut(si) { mut s =>
+                s.dirty = false
+            }
+        }
     }
     rt.dirty_subs.clear()
     out
@@ -1870,10 +1999,15 @@ pub fn RealtimeEngine.drain_dirty_connections(
     let seen: Set<u64> = Set.new()
     let out: Vec<u64> = Vec.new()
     for sid in rt.dirty_subs.items_view() {
-        if rt.subs.get_view(sid) is .Some(sub) {
-            if !seen.contains(sub.conn_id) {
-                seen.insert(sub.conn_id)
-                out.push(sub.conn_id)
+        if rt.sub_index_of(sid) is .Some(si) {
+            let cid: u64 = 0
+            rt.subs.with_value_mut(si) { mut sub =>
+                sub.dirty = false
+                cid = sub.conn_id
+            }
+            if !seen.contains(cid) {
+                seen.insert(cid)
+                out.push(cid)
             }
         }
     }
@@ -1917,7 +2051,13 @@ pub fn RealtimeEngine.drain_connection_events(
         return Vec.new()
     }
     for sid in rt.backpressure.connection_sub_ids(conn_id) {
-        let _ = rt.dirty_subs.remove(sid)
+        if rt.dirty_subs.remove(sid) {
+            if rt.sub_index_of(sid) is .Some(si) {
+                rt.subs.with_value_mut(si) { mut s =>
+                    s.dirty = false
+                }
+            }
+        }
     }
 
     let out: Vec<DrainedSubBatch> = Vec.new()
@@ -2036,7 +2176,13 @@ pub fn RealtimeEngine.drain_subscription_events(
 ) -> DrainedSubBatch needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { RealtimeError } {
     rt.sync_security_version_if_needed()?
     rt.tick()?
-    let _ = rt.dirty_subs.remove(sub_id)
+    if rt.dirty_subs.remove(sub_id) {
+        if rt.sub_index_of(sub_id) is .Some(si) {
+            rt.subs.with_value_mut(si) { mut s =>
+                s.dirty = false
+            }
+        }
+    }
 
     let (conn_id, sub_class, target_path_copy) = match rt.subs.get_view(sub_id) {
         .Some(s) => (s.conn_id, s.class, s.target_path.clone()),
@@ -2179,7 +2325,13 @@ pub fn RealtimeEngine.drain_connection(
     let drained_raw = rt.backpressure.drain_connection(conn_id)
 
     for sid in rt.backpressure.connection_sub_ids(conn_id) {
-        let _ = rt.dirty_subs.remove(sid)
+        if rt.dirty_subs.remove(sid) {
+            if rt.sub_index_of(sid) is .Some(si) {
+                rt.subs.with_value_mut(si) { mut s =>
+                    s.dirty = false
+                }
+            }
+        }
     }
 
     if drained_raw.force_resync is .Some(_) {
@@ -2441,6 +2593,26 @@ priv fn RealtimeEngine.flush_sub_coalescer_to_backpressure(
     }
 }
 
+priv fn RealtimeEngine.mark_sub_dirty_for_conn(
+    mut rt: RealtimeEngine,
+    sub_id: u64,
+    conn_id: u64,
+    status: zdb_core.realtime.backpressure.EnqueueStatus,
+) {
+    match status {
+        .Enqueued => {
+            let _ = rt.dirty_subs.insert(sub_id)
+        }
+        .DroppedForceResync => {
+            let _ = rt.dirty_subs.insert(sub_id)
+            for rsid in rt.backpressure.connection_resync_sub_ids(conn_id) {
+                let _ = rt.dirty_subs.insert(rsid)
+            }
+        }
+        .ConnectionNotFound => {}
+    }
+}
+
 priv fn RealtimeEngine.mark_sub_dirty(
     mut rt: RealtimeEngine,
     sub_id: u64,
@@ -2452,8 +2624,9 @@ priv fn RealtimeEngine.mark_sub_dirty(
         }
         .DroppedForceResync => {
             let _ = rt.dirty_subs.insert(sub_id)
-            if rt.subs.get_view(sub_id) is .Some(sub) {
-                for rsid in rt.backpressure.connection_resync_sub_ids(sub.conn_id) {
+            if rt.sub_index_of(sub_id) is .Some(si) {
+                let cid = rt.subs.values_view()[si].conn_id
+                for rsid in rt.backpressure.connection_resync_sub_ids(cid) {
                     let _ = rt.dirty_subs.insert(rsid)
                 }
             }
@@ -2600,6 +2773,31 @@ priv fn sanitize_view_delta_for_sub(
     })
 }
 
+priv fn sanitize_event_for_class_a_sub_at(
+    sub: ActiveSub,
+    ev: zdb_core.model.mutation.ChangeEvent,
+    cur_sec_ver: u64,
+    now_sec: i64,
+) -> Option<zdb_core.model.mutation.ChangeEvent> needs { zdb_core.realtime.types.RealtimeHost } {
+    let auth = match sub.auth {
+        .Some(a) => a,
+        .None => return .Some(ev.clone()),
+    }
+    let op: zdb_core.realtime.types.RlsOp = match sub.class_a_kind {
+        .ExactPath => .Get,
+        .DirectCollection => .List,
+    }
+    zdb_core.realtime.types.RealtimeHost.rls_sanitize_outbound_event(
+        op,
+        ev,
+        auth,
+        sub.sub_security_version,
+        cur_sec_ver,
+        auth.effective_exp_sec(),
+        .Some(now_sec),
+    )
+}
+
 priv fn RealtimeEngine.sanitize_event_for_class_a_sub(
     _rt: RealtimeEngine,
     sub: ActiveSub,
@@ -2626,6 +2824,15 @@ priv fn RealtimeEngine.sanitize_event_for_class_a_sub(
     )
 }
 
+priv fn is_auth_expired_at(auth: zdb_core.realtime.types.RealtimeAuth, now_sec: i64) -> bool {
+    if auth.effective_exp_sec() is .Some(exp) {
+        if now_sec >= exp {
+            return true
+        }
+    }
+    false
+}
+
 priv fn is_auth_expired(auth: zdb_core.realtime.types.RealtimeAuth) -> bool needs { zdb_core.io.clock.Clock } {
     if auth.effective_exp_sec() is .Some(exp) {
         let now_sec = zdb_core.io.clock.Clock.now_ns() / zdb_core.realtime.types.ns_per_s
@@ -2634,6 +2841,90 @@ priv fn is_auth_expired(auth: zdb_core.realtime.types.RealtimeAuth) -> bool need
         }
     }
     false
+}
+
+priv fn passes_outbound_rls_with_doc_at(
+    sub: ActiveSub,
+    record_path: zdb_core.model.path.Path,
+    doc_opt: Option<zdb_core.model.value.Value>,
+    cur_sec_ver: u64,
+    now_sec: i64,
+) -> bool needs { zdb_core.realtime.types.RealtimeHost } {
+    let auth = match sub.auth {
+        .Some(a) => a,
+        .None => return true,
+    }
+    if is_auth_expired_at(auth, now_sec) {
+        return false
+    }
+    let op: zdb_core.realtime.types.RlsOp = match sub.class_a_kind {
+        .ExactPath => .Get,
+        .DirectCollection => .List,
+    }
+    zdb_core.realtime.types.RealtimeHost.rls_filter_outbound_event(
+        op,
+        record_path,
+        doc_opt,
+        auth,
+        sub.sub_security_version,
+        cur_sec_ver,
+    )
+}
+
+priv fn passes_class_c_rls_with_doc_at(
+    sub: ActiveSub,
+    record_path: zdb_core.model.path.Path,
+    doc_opt: Option<zdb_core.model.value.Value>,
+    cur_sec_ver: u64,
+    now_sec: i64,
+) -> bool needs { zdb_core.realtime.types.RealtimeHost } {
+    let auth = match sub.auth {
+        .Some(a) => a,
+        .None => return true,
+    }
+    if is_auth_expired_at(auth, now_sec) {
+        return false
+    }
+    zdb_core.realtime.types.RealtimeHost.rls_filter_outbound_event(
+        .List,
+        record_path,
+        doc_opt,
+        auth,
+        sub.sub_security_version,
+        cur_sec_ver,
+    )
+}
+
+priv fn build_visibility_revoked_delete_for_sub_at(
+    sub: ActiveSub,
+    ev: zdb_core.model.mutation.ChangeEvent,
+    cur_sec_ver: u64,
+    now_sec: i64,
+) -> Option<zdb_core.model.mutation.ChangeEvent> needs { zdb_core.realtime.types.RealtimeHost } {
+    if ev.op != .Update || !(ev.before_indexed_fields is .Object(_)) {
+        return .None
+    }
+    if !passes_outbound_rls_with_doc_at(
+        sub,
+        ev.record_path,
+        .Some(ev.before_indexed_fields.clone()),
+        cur_sec_ver,
+        now_sec,
+    ) {
+        return .None
+    }
+    .Some(zdb_core.model.mutation.ChangeEvent {
+        partition_id: ev.partition_id.clone(),
+        revision: ev.revision,
+        ordinal: ev.ordinal,
+        tx_id: ev.tx_id,
+        mutation_id: ev.mutation_id.clone(),
+        record_path: ev.record_path.clone(),
+        op: .Delete,
+        changed_fields: ev.changed_fields.clone(),
+        before_indexed_fields: ev.before_indexed_fields.clone(),
+        after_or_delta: .Absent,
+    })
 }
 
 priv fn passes_outbound_rls_for_sub(

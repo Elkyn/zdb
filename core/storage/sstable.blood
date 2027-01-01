@@ -976,6 +976,22 @@ pub fn SstableReader.open_with_cache(
     }
 }
 
+/// Lightweight retain omitting `BlockCache.share()` (zero heap allocations, 3 atomics)
+/// for callers like `LsmEngine` that already own the shared `BlockCache` and pass it into
+/// `get_with_cache` / `get_with_callback_and_cache`.
+pub fn SstableReader.retain_without_cache(r: SstableReader) -> SstableReader {
+    std.sync.Shared.with(r.refcount) { rc =>
+        let _ = rc.fetch_add(1u32, .Relaxed)
+    }
+    SstableReader {
+        inner: r.inner.share(),
+        refcount: r.refcount.share(),
+        delete_on_close: r.delete_on_close.share(),
+        shared_block_cache: .None,
+        local_block_cache: .None,
+    }
+}
+
 pub fn SstableReader.retain(r: SstableReader) -> SstableReader {
     std.sync.Shared.with(r.refcount) { rc =>
         let _ = rc.fetch_add(1u32, .Relaxed)
@@ -1254,15 +1270,34 @@ priv fn BlockSlice.with_bytes<R: ?Discard>(
     }
 }
 
-priv fn get_data_block_slice(
+priv fn get_data_block_slice_ext(
     r: SstableReader,
     bidx: u64,
     fill_cache: bool,
+    ext_cache: Option<view zdb_core.storage.block_cache.BlockCache>,
 ) -> BlockSlice needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
     let (h, file_id, file_size, has_restarts, blk_offset, blk_size): (u64, u64, u64, bool, u64, u32) =
         std.sync.Shared.with(r.inner) { s =>
             (s.handle, s.file_id, s.file_size, s.has_restarts, s.blocks[bidx].offset, s.blocks[bidx].size)
         }
+
+    if ext_cache is .Some(cache) {
+        if cache.get_pinned(file_id, blk_offset) is .Some(pinned) {
+            return BlockSlice.Pinned(move pinned)
+        }
+        let decoded = read_data_block_decoded(h, file_size, has_restarts, blk_offset, blk_size)?
+        if !fill_cache {
+            return BlockSlice.Owned(move decoded.buf, decoded.slice_start, decoded.slice_end)
+        }
+        let pinned = cache.put_owned_slice_and_pin(
+            file_id,
+            blk_offset,
+            move decoded.buf,
+            decoded.slice_start,
+            decoded.slice_end,
+        )
+        return BlockSlice.Pinned(move pinned)
+    }
 
     if r.shared_block_cache is .Some(cache) {
         if cache.get_pinned(file_id, blk_offset) is .Some(pinned) {
@@ -1312,10 +1347,36 @@ priv fn get_data_block_slice(
     BlockSlice.Owned(move decoded.buf, decoded.slice_start, decoded.slice_end)
 }
 
+priv fn get_data_block_slice(
+    r: SstableReader,
+    bidx: u64,
+    fill_cache: bool,
+) -> BlockSlice needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    get_data_block_slice_ext(r, bidx, fill_cache, .None)?
+}
+
 pub fn SstableReader.get(
     r: SstableReader,
     user_key: [u8],
     snapshot_seq: u64,
+) -> SstableLookupResult needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    get_inner_ext(r, user_key, snapshot_seq, .None)?
+}
+
+pub fn SstableReader.get_with_cache(
+    r: SstableReader,
+    user_key: [u8],
+    snapshot_seq: u64,
+    cache: zdb_core.storage.block_cache.BlockCache,
+) -> SstableLookupResult needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    get_inner_ext(r, user_key, snapshot_seq, .Some(cache))?
+}
+
+priv fn get_inner_ext(
+    r: SstableReader,
+    user_key: [u8],
+    snapshot_seq: u64,
+    ext_cache: Option<view zdb_core.storage.block_cache.BlockCache>,
 ) -> SstableLookupResult needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
     let rt_seq = r.max_covering_range_tombstone(user_key, snapshot_seq)
     let (should_skip, start_blk, num_blocks, has_restarts): (bool, u64, u64, bool) =
@@ -1335,7 +1396,7 @@ pub fn SstableReader.get(
 
     let bidx = start_blk
     while bidx < num_blocks {
-        let bs = get_data_block_slice(r, bidx, true)?
+        let bs = get_data_block_slice_ext(r, bidx, true, ext_cache)?
         let block_out: Result<Option<SstableLookupResult>, SstableError> = BlockSlice.with_bytes(bs) { decomp =>
             try {
                 let bounds = find_restart_offset(decomp, has_restarts, user_key)?
@@ -1398,6 +1459,26 @@ pub fn SstableReader.get_with_callback(
     snap_seq: u64,
     on_found: ([u8]) -> () from { on_found },
 ) -> SstGetCallbackOutcome needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    get_with_callback_ext(r, user_key, snap_seq, .None, on_found)?
+}
+
+pub fn SstableReader.get_with_callback_and_cache(
+    r: SstableReader,
+    user_key: [u8],
+    snap_seq: u64,
+    cache: zdb_core.storage.block_cache.BlockCache,
+    on_found: ([u8]) -> () from { on_found },
+) -> SstGetCallbackOutcome needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
+    get_with_callback_ext(r, user_key, snap_seq, .Some(cache), on_found)?
+}
+
+priv fn get_with_callback_ext(
+    r: SstableReader,
+    user_key: [u8],
+    snap_seq: u64,
+    ext_cache: Option<view zdb_core.storage.block_cache.BlockCache>,
+    on_found: ([u8]) -> () from { on_found },
+) -> SstGetCallbackOutcome needs { zdb_core.io.storage_io.StorageIo } fails { SstableError } {
     let rt_seq = r.max_covering_range_tombstone(user_key, snap_seq)
     let (should_skip, start_blk, num_blocks, has_restarts): (bool, u64, u64, bool) =
         std.sync.Shared.with(r.inner) { s =>
@@ -1416,7 +1497,7 @@ pub fn SstableReader.get_with_callback(
 
     let bidx = start_blk
     while bidx < num_blocks {
-        let bs = get_data_block_slice(r, bidx, true)?
+        let bs = get_data_block_slice_ext(r, bidx, true, ext_cache)?
         let block_out: Result<Option<SstGetCallbackOutcome>, SstableError> = BlockSlice.with_bytes(bs) { decomp =>
             try {
                 let bounds = find_restart_offset(decomp, has_restarts, user_key)?

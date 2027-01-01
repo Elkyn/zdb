@@ -216,6 +216,58 @@ pub fn MemTable.reserve_range_tombstones(mut m: MemTable, extra: u64) {
     m.range_tombstones.reserve(extra)
 }
 
+/// Deep-copies this MemTable as an immutable frozen snapshot suitable for
+/// publishing into `std.sync.Shared<...>` for lock-free concurrent reads.
+pub fn MemTable.clone_for_snapshot(m: MemTable) -> MemTable {
+    let nodes_copy: Vec<SkipNode> = Vec.with_capacity(m.nodes.len())
+    let ni: u64 = 0u64
+    while ni < m.nodes.len() {
+        nodes_copy.push(m.nodes[ni])
+        ni = ni + 1u64
+    }
+    let nexts_copy: Vec<u32> = Vec.with_capacity(m.nexts.len())
+    let xi: u64 = 0u64
+    while xi < m.nexts.len() {
+        nexts_copy.push(m.nexts[xi])
+        xi = xi + 1u64
+    }
+    let arena_copy: Vec<u8> = Vec.with_capacity(m.arena.len())
+    if m.arena.len() > 0u64 {
+        arena_copy.push_bytes(m.arena.view_of())
+    }
+    let rts_copy: Vec<RangeTombstone> = Vec.with_capacity(m.range_tombstones.len())
+    let ri: u64 = 0u64
+    while ri < m.range_tombstones.len() {
+        let rt = m.range_tombstones[ri]
+        let sk: Vec<u8> = Vec.with_capacity(rt.start_key.len())
+        if rt.start_key.len() > 0u64 {
+            sk.push_bytes(rt.start_key.view_of())
+        }
+        let ek: Vec<u8> = Vec.with_capacity(rt.end_key.len())
+        if rt.end_key.len() > 0u64 {
+            ek.push_bytes(rt.end_key.view_of())
+        }
+        rts_copy.push(RangeTombstone {
+            start_key: move sk,
+            end_key: move ek,
+            seq: rt.seq,
+        })
+        ri = ri + 1u64
+    }
+    MemTable {
+        nodes: move nodes_copy,
+        nexts: move nexts_copy,
+        arena: move arena_copy,
+        current_height: m.current_height,
+        max_bytes: m.max_bytes,
+        approx_bytes: m.approx_bytes,
+        entry_count: m.entry_count,
+        frozen: true,
+        prng_state: m.prng_state,
+        range_tombstones: move rts_copy,
+    }
+}
+
 /// Inserts or updates a point entry `(key, seq, kind, value)`.
 /// If an entry with exact `(key, seq)` already exists (within the same atomic batch), updates it in place.
 pub fn MemTable.put(mut m: MemTable, key: [u8], seq: u64, kind: ValueKind, value: [u8]) {

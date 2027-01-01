@@ -417,6 +417,23 @@ priv fn resolve_auto_boundary_pid_fast(path: zdb_core.model.path.Path) -> Option
     }
 }
 
+priv fn is_direct_auto_record_path(path: zdb_core.model.path.Path) -> bool {
+    let b = path.bytes
+    let n = b.len()
+    if n < 4u64 || b.byte(0u64) != 47u8 {
+        return false
+    }
+    let slash_count: u64 = 1u64
+    let i: u64 = 1u64
+    while i < n {
+        if b.byte(i) == 47u8 {
+            slash_count = slash_count + 1u64
+        }
+        i = i + 1u64
+    }
+    slash_count >= 2u64 && (slash_count & 1u64) == 0u64
+}
+
 /// Pipelined 2-phase Leader-Follower Group Commit mutation execution on a single node:
 /// Multiple concurrent writers coalesce into a single batch (up to 64 writes),
 /// Phase 1 applies under exclusive `engine_lock` with zero `fsync`, detaches WAL ticket,
@@ -1040,7 +1057,8 @@ priv fn handle_query_req(
 
     if decoded.exact_get {
         let read_snap_seq = rt.lsm.latest_applied_seq()
-        let pid_opt: Option<str> = if !(std.sync.Shared.with(rt.has_custom_boundaries) { a => a.load(.Acquire) }) {
+        let has_custom = std.sync.Shared.with(rt.has_custom_boundaries) { a => a.load(.Acquire) }
+        let pid_opt: Option<str> = if !has_custom {
             resolve_auto_boundary_pid_fast(decoded.ast.collection_path)
         } else {
             let breg = rt.partition_engine.boundaries_snapshot()
@@ -1053,116 +1071,136 @@ priv fn handle_query_req(
                 return encode_error_frame(req_id, .InvalidPath, "no matching boundary")
             }
         }
-        let got_res: Result<zdb_core.partition.partition_engine.GetWithMetadataResult, zdb_core.partition.partition_engine.PartitionError> = try {
-            .Ok(rt.partition_engine.get_with_metadata(decoded.ast.collection_path, auth_opt, .Some(read_snap_seq))?)
+        let got = try {
+            if !has_custom && is_direct_auto_record_path(decoded.ast.collection_path) {
+                rt.partition_engine.get_exact_for_wire(
+                    pid,
+                    decoded.ast.collection_path,
+                    auth_opt,
+                    .Some(read_snap_seq),
+                )?
+            } else {
+                let meta_got = rt.partition_engine.get_with_metadata(
+                    decoded.ast.collection_path,
+                    auth_opt,
+                    .Some(read_snap_seq),
+                )?
+                zdb_core.partition.partition_engine.GetExactWireResult {
+                    found: meta_got.found,
+                    revision: meta_got.revision,
+                    generation: meta_got.generation,
+                    payload: move meta_got.projected,
+                }
+            }
         } catch {
-            e => .Err(e)
-        }
-        match move got_res {
-            .Err(.PermissionDenied) => {
+            zdb_core.partition.partition_engine.PartitionError.PermissionDenied => {
                 rt.engine_lock.unlock_shared()
                 return encode_error_frame(req_id, .PermissionDenied, "permission denied")
             }
-            .Err(.InvalidPath) => {
+            zdb_core.partition.partition_engine.PartitionError.InvalidPath => {
                 rt.engine_lock.unlock_shared()
                 return encode_error_frame(req_id, .InvalidPath, "no matching boundary")
             }
-            .Err(_) => {
+            _ => {
                 rt.engine_lock.unlock_shared()
                 return encode_error_frame(req_id, .InternalError, "exact get failed")
             }
-            .Ok(got) => {
-                let snap_rev: u64 = if (got.found || auth_opt is .None) && pid.len() > 0u64 {
-                    try {
-                        zdb_core.partition.partition_engine.PartitionEngine.current_revision(
-                            rt.partition_engine,
-                            pid,
-                            .Some(read_snap_seq),
-                        )?
-                    } catch {
-                        _ => 0u64
+        }
+        let zdb_core.partition.partition_engine.GetExactWireResult {
+            found: got_found,
+            revision: got_rev,
+            generation: got_gen,
+            payload: got_payload,
+        } = move got
+        let snap_rev: u64 = if (got_found || auth_opt is .None) && pid.len() > 0u64 {
+            try {
+                zdb_core.partition.partition_engine.PartitionEngine.current_revision(
+                    rt.partition_engine,
+                    pid,
+                    .Some(read_snap_seq),
+                )?
+            } catch {
+                _ => 0u64
+            }
+        } else {
+            0u64
+        }
+
+        let items: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new()
+        if got_found {
+            items.push(zdb_core.model.record.RecordEnvelope {
+                partition_id: pid,
+                path: decoded.ast.collection_path.clone(),
+                revision: got_rev,
+                generation: got_gen,
+                deleted: false,
+                payload: move got_payload,
+            })
+        }
+
+        let ref_results: Vec<zdb_core.codec.wire_payloads.RefResult> = Vec.new()
+        if items.len() == 1u64 && decoded.ast.include_refs.len() > 0u64 {
+            if items[0u64].payload is .Object(_) {
+                let ref_res: Result<Vec<zdb_core.query.ref_resolver.RefResult>, zdb_core.query.ref_resolver.RefError> = try {
+                    .Ok(zdb_core.query.ref_resolver.RefResolver.resolve_included_refs_checked(
+                        rt.partition_engine,
+                        items.view_of(),
+                        decoded.ast.include_refs.view_of(),
+                        auth_opt,
+                        .Some(read_snap_seq),
+                        zdb_core.query.ref_resolver.max_included_targets,
+                        zdb_core.query.ref_resolver.max_included_bytes,
+                    )?)
+                } catch {
+                    e => .Err(e)
+                }
+                match move ref_res {
+                    .Err(.QueryTooExpensive) => {
+                        rt.engine_lock.unlock_shared()
+                        return encode_error_frame(req_id, .QueryTooExpensive, "included references budget exceeded")
                     }
-                } else {
-                    0u64
-                }
-
-                let items: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new()
-                if got.found {
-                    items.push(zdb_core.model.record.RecordEnvelope {
-                        partition_id: pid,
-                        path: decoded.ast.collection_path.clone(),
-                        revision: got.revision,
-                        generation: got.generation,
-                        deleted: false,
-                        payload: got.projected.clone(),
-                    })
-                }
-
-                let ref_results: Vec<zdb_core.codec.wire_payloads.RefResult> = Vec.new()
-                if items.len() == 1u64 && decoded.ast.include_refs.len() > 0u64 {
-                    if items[0u64].payload is .Object(_) {
-                        let ref_res: Result<Vec<zdb_core.query.ref_resolver.RefResult>, zdb_core.query.ref_resolver.RefError> = try {
-                            .Ok(zdb_core.query.ref_resolver.RefResolver.resolve_included_refs_checked(
-                                rt.partition_engine,
-                                items.view_of(),
-                                decoded.ast.include_refs.view_of(),
-                                auth_opt,
-                                .Some(read_snap_seq),
-                                zdb_core.query.ref_resolver.max_included_targets,
-                                zdb_core.query.ref_resolver.max_included_bytes,
-                            )?)
-                        } catch {
-                            e => .Err(e)
-                        }
-                        match move ref_res {
-                            .Err(.QueryTooExpensive) => {
-                                rt.engine_lock.unlock_shared()
-                                return encode_error_frame(req_id, .QueryTooExpensive, "included references budget exceeded")
+                    .Ok(raw_refs) => {
+                        for rr in raw_refs.view_of() {
+                            let rec_opt: Option<zdb_core.model.record.RecordEnvelope> = match rr.record {
+                                .Some(env) => .Some(env.clone()),
+                                .None => .None,
                             }
-                            .Ok(raw_refs) => {
-                                for rr in raw_refs.view_of() {
-                                    let rec_opt: Option<zdb_core.model.record.RecordEnvelope> = match rr.record {
-                                        .Some(env) => .Some(env.clone()),
-                                        .None => .None,
-                                    }
-                                    ref_results.push(zdb_core.codec.wire_payloads.RefResult {
-                                        path: rr.path.clone(),
-                                        status: rr.status.to_wire(),
-                                        record: move rec_opt,
-                                    })
-                                }
-                            }
+                            ref_results.push(zdb_core.codec.wire_payloads.RefResult {
+                                path: rr.path.clone(),
+                                status: rr.status.to_wire(),
+                                record: move rec_opt,
+                            })
                         }
                     }
                 }
-                let epoch = rt.partition_engine.database_epoch()
-                rt.engine_lock.unlock_shared()
-
-                let dur_us = (std.sys.Clock.now() - t0_ns) / 1000u64
-                rt.metrics.record_query_with_latency(dur_us, 1u64, items.len())
-
-                let out: Vec<u8> = Vec.new()
-                let ext = zdb_core.codec.wire_payloads.QueryRespExt {
-                    distances: Vec.new(),
-                    scores: Vec.new(),
-                    has_bm25_scores: false,
-                    bm25_scores: Vec.new(),
-                    aggregate_result: .None,
-                    geo_distances: Vec.new(),
-                }
-                zdb_core.codec.wire_payloads.encode_query_resp_payload_with_ext(
-                    mut out,
-                    snap_rev,
-                    epoch,
-                    items.len(),
-                    items.view_of(),
-                    .None,
-                    ref_results.view_of(),
-                    ext,
-                )
-                return zdb_core.codec.wire_codec.encode_frame(.QueryResp, 0u16, req_id, out.view_of())
             }
         }
+        let epoch = rt.partition_engine.database_epoch()
+        rt.engine_lock.unlock_shared()
+
+        let dur_us = (std.sys.Clock.now() - t0_ns) / 1000u64
+        rt.metrics.record_query_with_latency(dur_us, 1u64, items.len())
+
+        let out: Vec<u8> = Vec.new()
+        let ext = zdb_core.codec.wire_payloads.QueryRespExt {
+            distances: Vec.new(),
+            scores: Vec.new(),
+            has_bm25_scores: false,
+            bm25_scores: Vec.new(),
+            aggregate_result: .None,
+            geo_distances: Vec.new(),
+        }
+        zdb_core.codec.wire_payloads.encode_query_resp_payload_with_ext(
+            mut out,
+            snap_rev,
+            epoch,
+            items.len(),
+            items.view_of(),
+            .None,
+            ref_results.view_of(),
+            ext,
+        )
+        return zdb_core.codec.wire_codec.encode_frame(.QueryResp, 0u16, req_id, out.view_of())
     }
 
     let qres: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {

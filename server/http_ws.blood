@@ -2324,6 +2324,49 @@ priv enum RecvMoreStatus {
     EofOrErr,
 }
 
+priv fn recv_more_status_with_poller(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut buf: std.bytes.Bytes,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    timeout_ms: u64,
+) -> RecvMoreStatus needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    while true {
+        let stopped = std.sync.Shared.with(stop) { a => a.load(.Acquire) }
+        if stopped { return .EofOrErr }
+        let r: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv(fd, mut buf)?)
+        } catch {
+            e => .Err(e)
+        }
+        match r {
+            .Ok(n) => return if n > 0u64 { .ReadData } else { .EofOrErr },
+            .Err(ioe) => {
+                if ioe.kind != .WouldBlock { return .EofOrErr }
+                let now = std.sys.Clock.now()
+                if now >= deadline { return .TimedOut }
+                let wait_ns = std.num.min(deadline - now, 25_000_000u64)
+                let w_res: Result<u64, std.sys.IoError> = try {
+                    std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
+                }
+                match w_res {
+                    .Err(_) => return .EofOrErr,
+                    .Ok(ready) => {
+                        if ready == 0u64 {
+                            if std.sys.Clock.now() >= deadline { return .TimedOut }
+                            continue
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+    }
+    .EofOrErr
+}
+
 priv fn recv_more_status_with_timeout(
     fd: std.os.Fd,
     mut buf: std.bytes.Bytes,
@@ -2564,6 +2607,29 @@ priv fn run_ws_session(
         }
 
         // Read loop for incoming WS frames (RPC replies written directly under write_mu).
+        // Reuse a single persistent Poll fd across all frames on this connection (zero per-frame kqueue/epoll syscalls).
+        let read_poller_opt: Option<std.sys.Poller> = try {
+            let p = std.sys.Poll.open()?
+            let reg: Result<(), std.sys.IoError> = try {
+                std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+            }
+            if reg is .Ok(()) {
+                .Some(move p)
+            } else {
+                let _ = try { std.sys.Poll.close(mut p)? }
+                .None
+            }
+        } catch {
+            _ => .None
+        }
+        defer {
+            if move read_poller_opt is .Some(p) {
+                let pm = move p
+                let _ = try { std.sys.Poll.deregister_fd(mut pm, fd.borrow())? }
+                let _ = try { std.sys.Poll.close(mut pm)? }
+            }
+        }
+        let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
         let frag_active = false
         let frag_buf: Vec<u8> = Vec.new()
         let last_activity_ns = std.sys.Clock.now()
@@ -2623,7 +2689,15 @@ priv fn run_ws_session(
                         let rem_idle_ms = (idle_timeout_ns - elapsed_ns) / 1_000_000u64 + 1u64
                         wait_ms = std.num.min(wait_ms, rem_idle_ms)
                     }
-                    match recv_more_status_with_timeout(fd, mut buf, rt.stop_flag, wait_ms) {
+                    let recv_st = match std.mem.replace(mut read_poller_opt, .None) {
+                        .Some(rp) => {
+                            let st_r = recv_more_status_with_poller(fd, mut rp, mut poll_events, mut buf, rt.stop_flag, wait_ms)
+                            read_poller_opt = .Some(move rp)
+                            st_r
+                        }
+                        .None => recv_more_status_with_timeout(fd, mut buf, rt.stop_flag, wait_ms),
+                    }
+                    match recv_st {
                         .ReadData => {
                             last_activity_ns = std.sys.Clock.now()
                             if pre_auth && buf.len() > max_pre_auth_ws_frame_bytes + 16u64 {
@@ -2673,8 +2747,50 @@ priv fn run_ws_session(
                     }
                     let sl = buf.slice_mut(wf.payload_offset, wf.payload_offset + wf.payload_len)
                     zdb_server.http_codec.unmask_ws_payload_in_place(mut sl, wf.mask_key)
+
+                    // Fast path for single-frame binary/text RPCs (opcode 1 or 2, fin, not fragmented):
+                    // borrow payload slice directly from `buf` without allocating a `Vec<u8>`.
+                    if (wf.opcode == 2u8 || wf.opcode == 1u8) && wf.fin && !frag_active {
+                        let frame_auth = cur_auth_check
+                        if frame_auth.auth is .Some(_) {
+                            if conn.get_exp_sec() is .Some(exp_s) {
+                                let p_now_sec = zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64
+                                if exp_s <= 0i64 || p_now_sec >= exp_s {
+                                    revoke_ws_conn_subscriptions_session(rt, conn, conn_id)
+                                    frame_auth = conn.get_auth()
+                                }
+                            }
+                        }
+                        let disp = zdb_server.wire_handlers.handle_wire_frame(
+                            rt,
+                            .Some(conn_id),
+                            .Some(conn.share()),
+                            frame_auth.auth,
+                            frame_auth.is_admin,
+                            buf.view_range(wf.payload_offset, wf.payload_offset + wf.payload_len),
+                        )
+                        if wf.total_len >= buf.len() {
+                            buf.clear()
+                        } else {
+                            zdb_server.http_codec.consume_prefix(mut buf, wf.total_len)
+                        }
+                        if disp.updated_auth is .Some((na, na_adm)) {
+                            conn.set_auth(.Some(move na), na_adm)
+                        }
+                        if disp.response_frame.len() > 0u64 {
+                            if !conn.send_ws_frame_direct(fd, 2u8, disp.response_frame.view_of(), rt.opts.http_write_timeout_ms) {
+                                break
+                            }
+                        }
+                        continue
+                    }
+
                     let payload = buf.view_range(wf.payload_offset, wf.payload_offset + wf.payload_len).to_vec()
-                    zdb_server.http_codec.consume_prefix(mut buf, wf.total_len)
+                    if wf.total_len >= buf.len() {
+                        buf.clear()
+                    } else {
+                        zdb_server.http_codec.consume_prefix(mut buf, wf.total_len)
+                    }
 
                     let p_now_ns = std.sys.Clock.now()
                     let p_now_sec = zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64

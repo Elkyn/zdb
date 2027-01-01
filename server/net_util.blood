@@ -310,6 +310,23 @@ priv fn write_bytes_bounded_with_stop(
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
     defer release_stop(move stop)
     if tx.len() == 0u64 { return }
+
+    // Fast path: non-blocking direct send without creating/closing a Poll (kqueue/epoll) fd.
+    if is_stop_requested(stop) { fail .ConnectionClosed }
+    if std.sys.Clock.now() >= deadline_ns { fail .WriteTimeout }
+    let sent: u64 = 0u64
+    let first_res: Result<u64, std.sys.IoError> = try { std.sys.Net.send_from(fd, tx, 0u64)? }
+    match first_res {
+        .Ok(n) => {
+            if n == 0u64 { fail .ConnectionClosed }
+            if n >= tx.len() { return }
+            sent = n
+        }
+        .Err(e) => {
+            if e.kind != .WouldBlock { fail .ConnectionClosed }
+        }
+    }
+
     let poller = try { std.sys.Poll.open()? } catch { _ => fail .ConnectionClosed }
     let tok = std.sys.Token { raw: 1u64 }
     let reg_res: Result<(), std.sys.IoError> = try {
@@ -321,8 +338,7 @@ priv fn write_bytes_bounded_with_stop(
     }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
 
-    let sent: u64 = 0u64
-    let need_poll = false
+    let need_poll = true
     while sent < tx.len() {
         if is_stop_requested(stop) {
             let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())? }

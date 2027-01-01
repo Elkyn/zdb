@@ -761,8 +761,9 @@ priv fn sweep_step_internal(
     }
 
     if batch.entries.len() > 0u64 {
+        let sync = g.pe.is_sync_wal() && !g.pe.is_defer_wal_sync()
         try {
-            let _ = g.pe.lsm.apply_write_batch(batch, true)?
+            let _ = g.pe.lsm.apply_write_batch(batch, sync)?
         } catch {
             _ => fail GcError.StorageFailure
         }
@@ -926,8 +927,9 @@ pub fn GcManager.collect_dropped_indexes(
             }
         }
         if batch.entries.len() > 0u64 {
+            let sync = g.pe.is_sync_wal() && !g.pe.is_defer_wal_sync()
             try {
-                let _ = g.pe.lsm.apply_write_batch(batch, true)?
+                let _ = g.pe.lsm.apply_write_batch(batch, sync)?
             } catch {
                 _ => fail GcError.StorageFailure
             }

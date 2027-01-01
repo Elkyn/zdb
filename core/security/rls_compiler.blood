@@ -91,6 +91,14 @@ pub fn CompiledRule.compile(src: str) -> CompiledRule fails { zdb_core.security.
     }
 }
 
+@derive(Copy)
+priv struct PathVarSpan {
+    name_start: u64 = 0,
+    name_end: u64 = 0,
+    val_start: u64 = 0,
+    val_end: u64 = 0,
+}
+
 pub fn CompiledRule.evaluate(
     rule: CompiledRule,
     auth: zdb_core.security.jwt.AuthContext,
@@ -99,15 +107,29 @@ pub fn CompiledRule.evaluate(
     new_record: Option<zdb_core.model.value.Value>,
     membership: Option<MembershipLookup>,
 ) -> bool {
-    eval_bool(
-        rule.parsed.nodes.view_of(),
-        rule.parsed.root,
-        auth,
-        path_vars,
-        old_record,
-        new_record,
-        membership,
-    )
+    let empty_spans: [PathVarSpan; 0] = []
+    match (old_record, new_record) {
+        (.Some(o), .Some(n)) => eval_bool_fast(
+            rule.parsed.nodes.view_of(), rule.parsed.root, auth,
+            path_vars, "", "", empty_spans, "", 0u64, 0u64,
+            true, o, true, n, membership,
+        ),
+        (.Some(o), .None) => eval_bool_fast(
+            rule.parsed.nodes.view_of(), rule.parsed.root, auth,
+            path_vars, "", "", empty_spans, "", 0u64, 0u64,
+            true, o, false, .Absent, membership,
+        ),
+        (.None, .Some(n)) => eval_bool_fast(
+            rule.parsed.nodes.view_of(), rule.parsed.root, auth,
+            path_vars, "", "", empty_spans, "", 0u64, 0u64,
+            false, .Absent, true, n, membership,
+        ),
+        (.None, .None) => eval_bool_fast(
+            rule.parsed.nodes.view_of(), rule.parsed.root, auth,
+            path_vars, "", "", empty_spans, "", 0u64, 0u64,
+            false, .Absent, false, .Absent, membership,
+        ),
+    }
 }
 
 /// Extracts planner-injectable conjunctive predicates for `canList` queries so RLS
@@ -143,14 +165,26 @@ pub fn CompiledRule.extract_list_constraints(
     }
 }
 
+priv const uncomputed_literal_count: u64 = 0xFFFFFFFF_FFFFFFFFu64
+
 @derive(Eq, Show)
 pub struct CompiledPolicy {
     pattern: str,
+    literal_count: u64 = uncomputed_literal_count,
+    has_vars: bool = true,
     can_get: Option<CompiledRule> = .None,
     can_list: Option<CompiledRule> = .None,
     can_create: Option<CompiledRule> = .None,
     can_update: Option<CompiledRule> = .None,
     can_delete: Option<CompiledRule> = .None,
+}
+
+priv fn policy_literal_count(pol: CompiledPolicy) -> u64 {
+    if pol.literal_count != uncomputed_literal_count {
+        pol.literal_count
+    } else {
+        count_pattern_literals(pol.pattern)
+    }
 }
 
 pub fn CompiledPolicy.compile(raw: zdb_core.security.rls_parser.RawPolicy) -> CompiledPolicy fails { zdb_core.security.rls_parser.ParseError } {
@@ -174,8 +208,12 @@ pub fn CompiledPolicy.compile(raw: zdb_core.security.rls_parser.RawPolicy) -> Co
         .Some(s) => .Some(CompiledRule.compile(s)?),
         .None => .None,
     }
+    let lits = count_pattern_literals(raw.pattern)
+    let hvars = pattern_has_vars(raw.pattern)
     CompiledPolicy {
         pattern: raw.pattern.clone(),
+        literal_count: lits,
+        has_vars: hvars,
         can_get: move cg,
         can_list: move cl,
         can_create: move cc,
@@ -206,7 +244,8 @@ pub fn CompiledPolicy.rule_for(pol: CompiledPolicy, op: zdb_core.security.rls_pa
 
 /// Pre-resolved `list` policy for all direct children of `collection_path`.
 /// Eliminates per-row `find_policy_for_list` linear policy scans and prefix path-var parsing,
-/// and pre-evaluates record-independent / role-only / short-circuiting policies once per query.
+/// pre-evaluates record-independent / role-only / short-circuiting policies once per query,
+/// and caches the simplified compiled rule for lock-free, zero-clone per-record evaluation.
 @derive(Eq, Show)
 pub struct PreparedListPolicy {
     collection_path: zdb_core.model.path.Path,
@@ -215,6 +254,127 @@ pub struct PreparedListPolicy {
     prefix_vars: Vec<PathVar> = Vec.new(),
     last_var_name: Option<str> = .None,
     static_decision: Option<bool> = .None,
+    compiled_rule: Option<CompiledRule> = .None,
+    effective_root: u32 = 0u32,
+}
+
+/// Zero-allocation direct-child check: returns `Some(basename_start_offset)` iff
+/// `record_path` is a direct child of `collection_path`.
+priv fn direct_child_basename_offset(
+    record_path: zdb_core.model.path.Path,
+    collection_path: zdb_core.model.path.Path,
+) -> Option<u64> {
+    let rbytes = record_path.bytes
+    let rlen = rbytes.len()
+    if collection_path.is_root() {
+        if rlen < 2 || rbytes.byte(0) != '/' {
+            return .None
+        }
+        let i: u64 = 1
+        while i < rlen {
+            if rbytes.byte(i) == '/' {
+                return .None
+            }
+            i = i + 1
+        }
+        return .Some(1u64)
+    }
+    let cbytes = collection_path.bytes
+    let clen = cbytes.len()
+    if rlen <= clen + 1 || rbytes.byte(clen) != '/' {
+        return .None
+    }
+    if !std.bytes.eq(rbytes[0..clen], cbytes) {
+        return .None
+    }
+    let start = clen + 1
+    let i = start
+    while i < rlen {
+        if rbytes.byte(i) == '/' {
+            return .None
+        }
+        i = i + 1
+    }
+    .Some(start)
+}
+
+/// Lock-free, zero-clone evaluation of a `PreparedListPolicy` for a direct child record.
+/// Returns `.Some(allowed)` when evaluated directly without touching `RlsEngine`, or `.None`
+/// if `record_path` is not a direct child of `prep.collection_path` (or no cached rule is present),
+/// signaling the caller to fall back to `RlsEngine.can_list_doc`.
+pub fn PreparedListPolicy.try_eval_doc(
+    prep: PreparedListPolicy,
+    auth: zdb_core.security.jwt.AuthContext,
+    record_path: zdb_core.model.path.Path,
+    record: zdb_core.model.value.Value,
+    membership: Option<MembershipLookup>,
+) -> Option<bool> {
+    let base_start = match direct_child_basename_offset(record_path, prep.collection_path) {
+        .Some(off) => off,
+        .None => return .None,
+    }
+    if prep.static_decision is .Some(decision) {
+        return .Some(decision)
+    }
+    if !prep.has_rule {
+        return .Some(false)
+    }
+    let rule = match prep.compiled_rule {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let empty_spans: [PathVarSpan; 0] = []
+    if prep.last_var_name is .Some(vname) {
+        return .Some(eval_bool_fast(
+            rule.parsed.nodes.view_of(),
+            prep.effective_root,
+            auth,
+            prep.prefix_vars.view_of(),
+            "",
+            record_path.bytes,
+            empty_spans,
+            vname,
+            base_start,
+            record_path.bytes.len(),
+            true,
+            record,
+            false,
+            .Absent,
+            membership,
+        ))
+    }
+    .Some(eval_bool_fast(
+        rule.parsed.nodes.view_of(),
+        prep.effective_root,
+        auth,
+        prep.prefix_vars.view_of(),
+        "",
+        "",
+        empty_spans,
+        "",
+        0u64,
+        0u64,
+        true,
+        record,
+        false,
+        .Absent,
+        membership,
+    ))
+}
+
+/// Convenience lock-free, zero-clone check returning `false` (fail-closed) when `path`
+/// is not covered by `prep` or no compiled rule is cached.
+pub fn PreparedListPolicy.matches_record_doc(
+    prep: PreparedListPolicy,
+    auth: zdb_core.security.jwt.AuthContext,
+    path: zdb_core.model.path.Path,
+    record: zdb_core.model.value.Value,
+    membership: Option<MembershipLookup>,
+) -> bool {
+    match prep.try_eval_doc(auth, path, record, membership) {
+        .Some(allowed) => allowed,
+        .None => false,
+    }
 }
 
 /// Compiled RLS policy engine. Default-deny when no matching policy or operation rule exists.
@@ -254,11 +414,13 @@ priv fn find_policy_index_for_path(engine: RlsEngine, path: zdb_core.model.path.
     let best_literals: u64 = 0
     let i: u64 = 0
     while i < engine.policies.len() {
-        if zdb_core.model.path.BoundaryRegistry.match_pattern_exact(engine.policies[i].pattern, path) {
-            let lits = count_pattern_literals(engine.policies[i].pattern)
-            if best is .None || lits > best_literals {
-                best = .Some(i)
-                best_literals = lits
+        if engine.policies.get_view(i) is .Some(pol) {
+            if match_pattern_exact_fast(pol.pattern, path) {
+                let lits = policy_literal_count(pol)
+                if best is .None || lits > best_literals {
+                    best = .Some(i)
+                    best_literals = lits
+                }
             }
         }
         i = i + 1
@@ -274,11 +436,13 @@ priv fn find_policy_index_for_list(engine: RlsEngine, target_path: zdb_core.mode
     let best_literals: u64 = 0
     let i: u64 = 0
     while i < engine.policies.len() {
-        if match_collection_prefix(engine.policies[i].pattern, target_path) {
-            let lits = count_pattern_literals(engine.policies[i].pattern)
-            if best is .None || lits > best_literals {
-                best = .Some(i)
-                best_literals = lits
+        if engine.policies.get_view(i) is .Some(pol) {
+            if match_collection_prefix(pol.pattern, target_path) {
+                let lits = policy_literal_count(pol)
+                if best is .None || lits > best_literals {
+                    best = .Some(i)
+                    best_literals = lits
+                }
             }
         }
         i = i + 1
@@ -304,13 +468,15 @@ pub fn RlsEngine.find_policy_for_list(engine: RlsEngine, target_path: zdb_core.m
     }
 }
 
-pub fn RlsEngine.evaluate(
+priv fn evaluate_borrowed(
     engine: RlsEngine,
     op: zdb_core.security.rls_parser.Operation,
     path: zdb_core.model.path.Path,
     auth: zdb_core.security.jwt.AuthContext,
-    old_record: Option<zdb_core.model.value.Value>,
-    new_record: Option<zdb_core.model.value.Value>,
+    has_old: bool,
+    old_record: zdb_core.model.value.Value,
+    has_new: bool,
+    new_record: zdb_core.model.value.Value,
     membership: Option<MembershipLookup>,
 ) -> bool {
     let idx_opt = if op == .List {
@@ -322,13 +488,112 @@ pub fn RlsEngine.evaluate(
         .Some(i) => i,
         .None => return false,
     }
-    let pol = engine.policies[idx]
+    let pol = match engine.policies.get_view(idx) {
+        .Some(p) => p,
+        .None => return false,
+    }
     let rule = match pol.rule_for(op) {
         .Some(r) => r,
         .None => return false,
     }
+    let empty_slice: [PathVar; 0] = []
+    if !pol.has_vars {
+        let empty_spans: [PathVarSpan; 0] = []
+        return eval_bool_fast(
+            rule.parsed.nodes.view_of(),
+            rule.parsed.root,
+            auth,
+            empty_slice,
+            "",
+            "",
+            empty_spans,
+            "",
+            0u64,
+            0u64,
+            has_old,
+            old_record,
+            has_new,
+            new_record,
+            membership,
+        )
+    }
+    let spans: [PathVarSpan; 8] = [PathVarSpan {}; 8]
+    if extract_path_var_spans(pol.pattern, path, mut spans) is .Some(n_spans) {
+        return eval_bool_fast(
+            rule.parsed.nodes.view_of(),
+            rule.parsed.root,
+            auth,
+            empty_slice,
+            pol.pattern,
+            path.bytes,
+            spans[0..n_spans],
+            "",
+            0u64,
+            0u64,
+            has_old,
+            old_record,
+            has_new,
+            new_record,
+            membership,
+        )
+    }
+    // Deep path with > 8 variables: fall back to heap Vec<PathVar>
     let path_vars = extract_path_vars(pol.pattern, path)
-    rule.evaluate(auth, path_vars.view_of(), old_record, new_record, membership)
+    let empty_spans: [PathVarSpan; 0] = []
+    eval_bool_fast(
+        rule.parsed.nodes.view_of(),
+        rule.parsed.root,
+        auth,
+        path_vars.view_of(),
+        "",
+        "",
+        empty_spans,
+        "",
+        0u64,
+        0u64,
+        has_old,
+        old_record,
+        has_new,
+        new_record,
+        membership,
+    )
+}
+
+pub fn RlsEngine.evaluate(
+    engine: RlsEngine,
+    op: zdb_core.security.rls_parser.Operation,
+    path: zdb_core.model.path.Path,
+    auth: zdb_core.security.jwt.AuthContext,
+    old_record: Option<zdb_core.model.value.Value>,
+    new_record: Option<zdb_core.model.value.Value>,
+    membership: Option<MembershipLookup>,
+) -> bool {
+    match (old_record, new_record) {
+        (.Some(o), .Some(n)) => evaluate_borrowed(engine, op, path, auth, true, o, true, n, membership),
+        (.Some(o), .None) => evaluate_borrowed(engine, op, path, auth, true, o, false, .Absent, membership),
+        (.None, .Some(n)) => evaluate_borrowed(engine, op, path, auth, false, .Absent, true, n, membership),
+        (.None, .None) => evaluate_borrowed(engine, op, path, auth, false, .Absent, false, .Absent, membership),
+    }
+}
+
+pub fn RlsEngine.can_get_doc(
+    engine: RlsEngine,
+    path: zdb_core.model.path.Path,
+    auth: zdb_core.security.jwt.AuthContext,
+    record: zdb_core.model.value.Value,
+    membership: Option<MembershipLookup>,
+) -> bool {
+    evaluate_borrowed(engine, .Get, path, auth, true, record, false, .Absent, membership)
+}
+
+pub fn RlsEngine.can_list_doc(
+    engine: RlsEngine,
+    path: zdb_core.model.path.Path,
+    auth: zdb_core.security.jwt.AuthContext,
+    record: zdb_core.model.value.Value,
+    membership: Option<MembershipLookup>,
+) -> bool {
+    evaluate_borrowed(engine, .List, path, auth, true, record, false, .Absent, membership)
 }
 
 pub fn RlsEngine.can_get(
@@ -409,7 +674,10 @@ pub fn RlsEngine.is_collection_group_list_feasible(
 
     let p_idx: u64 = 0
     while p_idx < engine.policies.len() {
-        let p = engine.policies[p_idx]
+        let p = match engine.policies.get_view(p_idx) {
+            .Some(v) => v,
+            .None => break,
+        }
         let rule = match p.rule_for(.List) {
             .Some(r) => r,
             .None => {
@@ -490,7 +758,7 @@ pub fn RlsEngine.is_collection_group_list_feasible(
         }
 
         // Check whether a strictly more-specific or earlier equal-specificity policy shadows `p`
-        let p_lits = count_pattern_literals(p.pattern)
+        let p_lits = policy_literal_count(p)
         let shadowed = false
         let q_idx: u64 = 0
         while q_idx < engine.policies.len() {
@@ -498,12 +766,15 @@ pub fn RlsEngine.is_collection_group_list_feasible(
                 q_idx = q_idx + 1
                 continue
             }
-            let q = engine.policies[q_idx]
+            let q = match engine.policies.get_view(q_idx) {
+                .Some(v) => v,
+                .None => break,
+            }
             if q.pattern.len() < 2 || q.pattern.byte(0) != '/' {
                 q_idx = q_idx + 1
                 continue
             }
-            let q_lits = count_pattern_literals(q.pattern)
+            let q_lits = policy_literal_count(q)
             if q_lits < p_lits || (q_lits == p_lits && q_idx > p_idx) {
                 q_idx = q_idx + 1
                 continue
@@ -590,7 +861,10 @@ pub fn RlsEngine.prepare_list_policy(
 
     let p_idx: u64 = 0
     while p_idx < engine.policies.len() {
-        let p = engine.policies[p_idx]
+        let p = match engine.policies.get_view(p_idx) {
+            .Some(v) => v,
+            .None => break,
+        }
         let pat_segs = match split_pattern_segments(p.pattern) {
             .Some(s) => s,
             .None => {
@@ -615,7 +889,7 @@ pub fn RlsEngine.prepare_list_policy(
                 // More-specific literal child policy exists; fall back to exact per-row can_list
                 return .None
             }
-            let lits = count_pattern_literals(p.pattern)
+            let lits = policy_literal_count(p)
             if best_idx is .None || lits > best_literals {
                 best_idx = .Some(p_idx)
                 best_literals = lits
@@ -647,7 +921,10 @@ pub fn RlsEngine.prepare_list_policy(
         }
     }
 
-    let pol = engine.policies[pol_idx]
+    let pol = match engine.policies.get_view(pol_idx) {
+        .Some(v) => v,
+        .None => return .None,
+    }
     let rule = match pol.rule_for(.List) {
         .Some(r) => r,
         .None => {
@@ -672,25 +949,113 @@ pub fn RlsEngine.prepare_list_policy(
         .Some(vname) => uses_path_var(rule.parsed.nodes.view_of(), rule.parsed.root, vname),
         .None => false,
     }
-    let last_var_name: Option<str> = if uses_last { raw_last_var } else { .None }
+    let initial_last_var: Option<str> = if uses_last { raw_last_var } else { .None }
 
-    let static_dec = eval_static_decision(
+    let simp = simplify_static_decision(
         rule.parsed.nodes.view_of(),
         rule.parsed.root,
         auth,
         prefix_vars.view_of(),
-        last_var_name,
+        initial_last_var,
         membership,
     )
+    let (static_dec, eff_root, cached_rule): (Option<bool>, u32, Option<CompiledRule>) = match simp {
+        .Const(b) => (.Some(b), rule.parsed.root, .None),
+        .Residual(node_id) => (.None, node_id, .Some(rule.to_owned())),
+    }
+    let final_last_var: Option<str> = match initial_last_var {
+        .Some(vname) => if static_dec is .None && uses_path_var(rule.parsed.nodes.view_of(), eff_root, vname) {
+            .Some(vname.clone())
+        } else {
+            .None
+        },
+        .None => .None,
+    }
 
     .Some(PreparedListPolicy {
         collection_path: collection_path.clone(),
         policy_idx: .Some(pol_idx),
         has_rule: true,
         prefix_vars: move prefix_vars,
-        last_var_name: move last_var_name,
+        last_var_name: move final_last_var,
         static_decision: static_dec,
+        compiled_rule: move cached_rule,
+        effective_root: eff_root,
     })
+}
+
+/// Evaluates a pre-resolved `PreparedListPolicy` for `record_path` with a borrowed `Value` (zero-clone).
+/// Seamlessly falls back to `can_list_doc` if `record_path` is not a direct child of `prepared.collection_path`.
+pub fn RlsEngine.eval_prepared_list_doc(
+    engine: RlsEngine,
+    prepared: PreparedListPolicy,
+    auth: zdb_core.security.jwt.AuthContext,
+    record_path: zdb_core.model.path.Path,
+    record: zdb_core.model.value.Value,
+    membership: Option<MembershipLookup>,
+) -> bool {
+    if prepared.try_eval_doc(auth, record_path, record, membership) is .Some(allowed) {
+        return allowed
+    }
+    let base_start = match direct_child_basename_offset(record_path, prepared.collection_path) {
+        .Some(off) => off,
+        .None => return engine.can_list_doc(record_path, auth, record, membership),
+    }
+    if prepared.static_decision is .Some(decision) {
+        return decision
+    }
+    if !prepared.has_rule {
+        return false
+    }
+    let pol_idx = match prepared.policy_idx {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let pol = match engine.policies.get_view(pol_idx) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let rule = match pol.rule_for(.List) {
+        .Some(r) => r,
+        .None => return false,
+    }
+    let empty_spans: [PathVarSpan; 0] = []
+    if prepared.last_var_name is .Some(vname) {
+        return eval_bool_fast(
+            rule.parsed.nodes.view_of(),
+            rule.parsed.root,
+            auth,
+            prepared.prefix_vars.view_of(),
+            "",
+            record_path.bytes,
+            empty_spans,
+            vname,
+            base_start,
+            record_path.bytes.len(),
+            true,
+            record,
+            false,
+            .Absent,
+            membership,
+        )
+    }
+    eval_bool_fast(
+        rule.parsed.nodes.view_of(),
+        rule.parsed.root,
+        auth,
+        prepared.prefix_vars.view_of(),
+        "",
+        "",
+        empty_spans,
+        "",
+        0u64,
+        0u64,
+        true,
+        record,
+        false,
+        .Absent,
+        membership,
+    )
 }
 
 /// Evaluates a pre-resolved `PreparedListPolicy` for `record_path`.
@@ -703,8 +1068,12 @@ pub fn RlsEngine.eval_prepared_list(
     record: Option<zdb_core.model.value.Value>,
     membership: Option<MembershipLookup>,
 ) -> bool {
-    if !record_path.is_direct_child_of(prepared.collection_path) {
-        return engine.can_list(record_path, auth, record, membership)
+    if record is .Some(doc) {
+        return engine.eval_prepared_list_doc(prepared, auth, record_path, doc, membership)
+    }
+    let base_start = match direct_child_basename_offset(record_path, prepared.collection_path) {
+        .Some(off) => off,
+        .None => return engine.can_list(record_path, auth, .None, membership),
     }
     if prepared.static_decision is .Some(decision) {
         return decision
@@ -712,26 +1081,93 @@ pub fn RlsEngine.eval_prepared_list(
     if !prepared.has_rule {
         return false
     }
+    let empty_spans: [PathVarSpan; 0] = []
+    if prepared.compiled_rule is .Some(rule) {
+        if prepared.last_var_name is .Some(vname) {
+            return eval_bool_fast(
+                rule.parsed.nodes.view_of(),
+                prepared.effective_root,
+                auth,
+                prepared.prefix_vars.view_of(),
+                "",
+                record_path.bytes,
+                empty_spans,
+                vname,
+                base_start,
+                record_path.bytes.len(),
+                false,
+                .Absent,
+                false,
+                .Absent,
+                membership,
+            )
+        }
+        return eval_bool_fast(
+            rule.parsed.nodes.view_of(),
+            prepared.effective_root,
+            auth,
+            prepared.prefix_vars.view_of(),
+            "",
+            "",
+            empty_spans,
+            "",
+            0u64,
+            0u64,
+            false,
+            .Absent,
+            false,
+            .Absent,
+            membership,
+        )
+    }
     let pol_idx = match prepared.policy_idx {
         .Some(i) => i,
         .None => return false,
     }
-    if pol_idx >= engine.policies.len() {
-        return false
+    let pol = match engine.policies.get_view(pol_idx) {
+        .Some(p) => p,
+        .None => return false,
     }
-    let rule = match engine.policies[pol_idx].rule_for(.List) {
+    let rule = match pol.rule_for(.List) {
         .Some(r) => r,
         .None => return false,
     }
     if prepared.last_var_name is .Some(vname) {
-        let vars = prepared.prefix_vars.clone()
-        vars.push(PathVar {
-            name: vname.clone(),
-            value: record_path.basename(),
-        })
-        return rule.evaluate(auth, vars.view_of(), record, .None, membership)
+        return eval_bool_fast(
+            rule.parsed.nodes.view_of(),
+            rule.parsed.root,
+            auth,
+            prepared.prefix_vars.view_of(),
+            "",
+            record_path.bytes,
+            empty_spans,
+            vname,
+            base_start,
+            record_path.bytes.len(),
+            false,
+            .Absent,
+            false,
+            .Absent,
+            membership,
+        )
     }
-    rule.evaluate(auth, prepared.prefix_vars.view_of(), record, .None, membership)
+    eval_bool_fast(
+        rule.parsed.nodes.view_of(),
+        rule.parsed.root,
+        auth,
+        prepared.prefix_vars.view_of(),
+        "",
+        "",
+        empty_spans,
+        "",
+        0u64,
+        0u64,
+        false,
+        .Absent,
+        false,
+        .Absent,
+        membership,
+    )
 }
 
 /// Fast static feasibility check for `op` at `path`.
@@ -748,7 +1184,10 @@ pub fn RlsEngine.is_operation_feasible(
         .Some(i) => i,
         .None => return false,
     }
-    let pol = engine.policies[idx]
+    let pol = match engine.policies.get_view(idx) {
+        .Some(p) => p,
+        .None => return false,
+    }
     let rule = match pol.rule_for(op) {
         .Some(r) => r,
         .None => return false,
@@ -788,7 +1227,10 @@ pub fn RlsEngine.is_collection_pattern_list_feasible(
 
     let p_idx: u64 = 0
     while p_idx < engine.policies.len() {
-        let p = engine.policies[p_idx]
+        let p = match engine.policies.get_view(p_idx) {
+            .Some(v) => v,
+            .None => break,
+        }
         let pat_segs = match split_pattern_segments(p.pattern) {
             .Some(s) => s,
             .None => {
@@ -848,7 +1290,7 @@ pub fn RlsEngine.is_collection_pattern_list_feasible(
         }
 
         if covers_all {
-            let lits = count_pattern_literals(p.pattern)
+            let lits = policy_literal_count(p)
             if best_covering_idx is .None || lits > best_covering_lits {
                 best_covering_idx = .Some(p_idx)
                 best_covering_lits = lits
@@ -859,16 +1301,18 @@ pub fn RlsEngine.is_collection_pattern_list_feasible(
     }
 
     if best_covering_idx is .Some(bidx) {
-        if engine.policies[bidx].rule_for(.List) is .Some(rule) {
-            let dec = eval_static_decision_for_pattern(
-                rule.parsed.nodes.view_of(),
-                rule.parsed.root,
-                auth,
-                best_covering_vars.view_of(),
-                membership,
-            )
-            if !(dec is .Some(false)) {
-                return true
+        if engine.policies.get_view(bidx) is .Some(bpol) {
+            if bpol.rule_for(.List) is .Some(rule) {
+                let dec = eval_static_decision_for_pattern(
+                    rule.parsed.nodes.view_of(),
+                    rule.parsed.root,
+                    auth,
+                    best_covering_vars.view_of(),
+                    membership,
+                )
+                if !(dec is .Some(false)) {
+                    return true
+                }
             }
         }
     }
@@ -876,12 +1320,15 @@ pub fn RlsEngine.is_collection_pattern_list_feasible(
     // Check whether any strictly more-specific overlapping literal sub-policy can allow listing.
     p_idx = 0
     while p_idx < engine.policies.len() {
-        let p = engine.policies[p_idx]
+        let p = match engine.policies.get_view(p_idx) {
+            .Some(v) => v,
+            .None => break,
+        }
         if p.pattern.len() < 2 || p.pattern.byte(0) != '/' {
             p_idx = p_idx + 1
             continue
         }
-        let lits = count_pattern_literals(p.pattern)
+        let lits = policy_literal_count(p)
         if best_covering_idx is .Some(_) && lits <= best_covering_lits {
             p_idx = p_idx + 1
             continue
@@ -971,7 +1418,14 @@ pub fn RlsEngine.extract_list_predicates(
             has_residual: false,
         },
     }
-    let pol = engine.policies[idx]
+    let pol = match engine.policies.get_view(idx) {
+        .Some(p) => p,
+        .None => return ListPlanConstraint {
+            allowed: false,
+            predicates: Vec.new(),
+            has_residual: false,
+        },
+    }
     let rule = match pol.rule_for(.List) {
         .Some(r) => r,
         .None => return ListPlanConstraint {
@@ -1078,6 +1532,55 @@ priv fn pattern_could_match_under(pattern: str, target_path: zdb_core.model.path
     true
 }
 
+/// Extracts bound `$var` segments into a fixed stack buffer `[PathVarSpan; 8]` with zero heap allocation.
+/// Returns `.None` if the pattern contains more than 8 variables (caller falls back to `extract_path_vars`).
+priv fn extract_path_var_spans(
+    pattern: str,
+    path: zdb_core.model.path.Path,
+    mut spans: [PathVarSpan; 8],
+) -> Option<u64> {
+    let plen = pattern.len()
+    if plen < 2 || pattern.byte(0) != '/' {
+        return .Some(0u64)
+    }
+    let pbytes = path.bytes
+    let rlen = pbytes.len()
+    let pat_pos: u64 = 1
+    let path_pos: u64 = if path.is_root() { rlen } else { 1 }
+    let count: u64 = 0
+    while pat_pos <= plen && path_pos < rlen {
+        let p_start = pat_pos
+        while pat_pos < plen && pattern.byte(pat_pos) != '/' {
+            pat_pos = pat_pos + 1
+        }
+        let p_end = pat_pos
+        pat_pos = pat_pos + 1
+
+        let v_start = path_pos
+        while path_pos < rlen && pbytes.byte(path_pos) != '/' {
+            path_pos = path_pos + 1
+        }
+        let v_end = path_pos
+        if path_pos < rlen && pbytes.byte(path_pos) == '/' {
+            path_pos = path_pos + 1
+        }
+
+        if (p_end - p_start) > 1 && pattern.byte(p_start) == '$' {
+            if count >= 8 {
+                return .None
+            }
+            spans[count] = PathVarSpan {
+                name_start: p_start + 1,
+                name_end: p_end,
+                val_start: v_start,
+                val_end: v_end,
+            }
+            count = count + 1
+        }
+    }
+    .Some(count)
+}
+
 /// Extracts bound `$var` segments from `path` matching `pattern` (exact or collection-prefix).
 pub fn extract_path_vars(pattern: str, path: zdb_core.model.path.Path) -> Vec<PathVar> {
     let out: Vec<PathVar> = Vec.new()
@@ -1085,27 +1588,89 @@ pub fn extract_path_vars(pattern: str, path: zdb_core.model.path.Path) -> Vec<Pa
     if plen < 2 || pattern.byte(0) != '/' {
         return out
     }
+    let pbytes = path.bytes
+    let rlen = pbytes.len()
     let pat_pos: u64 = 1
-    let path_it = path.segments()
-    while pat_pos <= plen {
-        let start = pat_pos
+    let path_pos: u64 = if path.is_root() { rlen } else { 1 }
+    while pat_pos <= plen && path_pos < rlen {
+        let p_start = pat_pos
         while pat_pos < plen && pattern.byte(pat_pos) != '/' {
             pat_pos = pat_pos + 1
         }
-        let p_seg = pattern[start..pat_pos]
+        let p_end = pat_pos
         pat_pos = pat_pos + 1
-        let v_seg = match path_it.next() {
-            .Some(v) => v,
-            .None => break,
+
+        let v_start = path_pos
+        while path_pos < rlen && pbytes.byte(path_pos) != '/' {
+            path_pos = path_pos + 1
         }
-        if p_seg.len() > 1 && p_seg.byte(0) == '$' {
+        let v_end = path_pos
+        if path_pos < rlen && pbytes.byte(path_pos) == '/' {
+            path_pos = path_pos + 1
+        }
+
+        if (p_end - p_start) > 1 && pattern.byte(p_start) == '$' {
             out.push(PathVar {
-                name: p_seg[1..p_seg.len()].clone(),
-                value: move v_seg,
+                name: pattern[(p_start + 1)..p_end].clone(),
+                value: pbytes[v_start..v_end].clone(),
             })
         }
     }
     out
+}
+
+priv fn match_pattern_exact_fast(pattern: str, path: zdb_core.model.path.Path) -> bool {
+    let plen = pattern.len()
+    if plen == 0 || pattern.byte(0) != '/' {
+        return false
+    }
+    if plen == 1 {
+        return path.is_root()
+    }
+    let pbytes = path.bytes
+    let rlen = pbytes.len()
+    let pat_pos: u64 = 1
+    let path_pos: u64 = if path.is_root() { rlen } else { 1 }
+    while true {
+        let has_p = pat_pos <= plen
+        let has_v = path_pos < rlen
+        if !has_p && !has_v {
+            return true
+        }
+        if !has_p || !has_v {
+            return false
+        }
+        let p_start = pat_pos
+        while pat_pos < plen && pattern.byte(pat_pos) != '/' {
+            pat_pos = pat_pos + 1
+        }
+        let p_end = pat_pos
+        pat_pos = pat_pos + 1
+
+        let v_start = path_pos
+        while path_pos < rlen && pbytes.byte(path_pos) != '/' {
+            path_pos = path_pos + 1
+        }
+        let v_end = path_pos
+        if path_pos < rlen && pbytes.byte(path_pos) == '/' {
+            path_pos = path_pos + 1
+        }
+
+        let p_len = p_end - p_start
+        if p_len > 0 && pattern.byte(p_start) == '$' {
+            continue
+        }
+        if p_len == 1 && pattern.byte(p_start) == '*' {
+            continue
+        }
+        if p_len != (v_end - v_start) {
+            return false
+        }
+        if !std.bytes.eq(pattern[p_start..p_end], pbytes[v_start..v_end]) {
+            return false
+        }
+    }
+    false
 }
 
 priv fn split_pattern_segments(pattern: str) -> Option<Vec<str>> {
@@ -1131,49 +1696,70 @@ priv fn split_pattern_segments(pattern: str) -> Option<Vec<str>> {
 }
 
 priv fn match_collection_prefix(pattern: str, collection_path: zdb_core.model.path.Path) -> bool {
-    let pat_segs = match split_pattern_segments(pattern) {
-        .Some(s) => s,
-        .None => return false,
-    }
-    let pat_len = pat_segs.len()
-    if pat_len < 2 {
+    let plen = pattern.len()
+    if plen < 2 || pattern.byte(0) != '/' {
         return false
     }
-    let last_seg = pat_segs[pat_len - 1]
-    if last_seg.len() == 0 || last_seg.byte(0) != '$' {
-        return false
-    }
-
-    let col_segs: Vec<str> = Vec.new()
-    let col_it = collection_path.segments()
-    while col_it.next() is .Some(s) {
-        if col_segs.len() >= zdb_core.model.path.max_depth {
+    let cbytes = collection_path.bytes
+    let clen = cbytes.len()
+    let pat_pos: u64 = 1
+    let col_pos: u64 = if collection_path.is_root() { clen } else { 1 }
+    let seg_count: u64 = 0
+    while col_pos < clen {
+        if pat_pos > plen {
             return false
         }
-        col_segs.push(move s)
-    }
-    let col_len = col_segs.len()
-    if col_len != pat_len - 1 {
-        return false
-    }
-
-    let i: u64 = 0
-    while i < col_len {
-        let ps = pat_segs[i]
-        if ps.len() > 0 && ps.byte(0) == '$' {
-            i = i + 1
-            continue
+        let p_start = pat_pos
+        while pat_pos < plen && pattern.byte(pat_pos) != '/' {
+            pat_pos = pat_pos + 1
         }
-        if ps == "*" {
-            i = i + 1
-            continue
-        }
-        if ps != col_segs[i] {
+        let p_end = pat_pos
+        pat_pos = pat_pos + 1
+        let p_len = p_end - p_start
+        if p_len == 0 {
             return false
         }
-        i = i + 1
+
+        let c_start = col_pos
+        while col_pos < clen && cbytes.byte(col_pos) != '/' {
+            col_pos = col_pos + 1
+        }
+        let c_end = col_pos
+        if col_pos < clen && cbytes.byte(col_pos) == '/' {
+            col_pos = col_pos + 1
+        }
+
+        seg_count = seg_count + 1
+        if seg_count >= zdb_core.model.path.max_depth {
+            return false
+        }
+
+        if pattern.byte(p_start) == '$' {
+            continue
+        }
+        if p_len == 1 && pattern.byte(p_start) == '*' {
+            continue
+        }
+        if p_len != (c_end - c_start) {
+            return false
+        }
+        if !std.bytes.eq(pattern[p_start..p_end], cbytes[c_start..c_end]) {
+            return false
+        }
     }
-    true
+    // Must have at least 1 matched prefix segment (`pat_len >= 2`) and exactly one remaining `$var` segment.
+    if seg_count == 0 || pat_pos > plen {
+        return false
+    }
+    let last_start = pat_pos
+    while pat_pos < plen && pattern.byte(pat_pos) != '/' {
+        pat_pos = pat_pos + 1
+    }
+    let last_end = pat_pos
+    if pat_pos != plen || last_end <= last_start {
+        return false
+    }
+    pattern.byte(last_start) == '$'
 }
 
 priv fn prefix_segments_match(pat_prefix: [str], col_segs: [str]) -> bool {
@@ -1332,6 +1918,77 @@ priv fn eval_static_decision_for_pattern(
     }
 }
 
+@derive(Copy)
+priv enum StaticSimplify {
+    Const(bool),
+    Residual(u32),
+}
+
+priv fn simplify_static_decision(
+    nodes: [zdb_core.security.rls_parser.ExprNode],
+    node_id: u32,
+    auth: zdb_core.security.jwt.AuthContext,
+    prefix_vars: [PathVar],
+    last_var_name: Option<str>,
+    membership: Option<MembershipLookup>,
+) -> StaticSimplify {
+    let uses_last = match last_var_name {
+        .Some(vname) => uses_path_var(nodes, node_id, vname),
+        .None => false,
+    }
+    if !uses_record(nodes, node_id) && !uses_last {
+        return .Const(eval_bool(nodes, node_id, auth, prefix_vars, .None, .None, membership))
+    }
+    match nodes[node_id.to_u64()] {
+        .Not(inner) => {
+            match simplify_static_decision(nodes, inner, auth, prefix_vars, last_var_name, membership) {
+                .Const(v) => .Const(!v),
+                .Residual(_) => .Residual(node_id),
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            match op {
+                .AndOp => {
+                    let l = simplify_static_decision(nodes, lhs, auth, prefix_vars, last_var_name, membership)
+                    if l is .Const(false) {
+                        return .Const(false)
+                    }
+                    let r = simplify_static_decision(nodes, rhs, auth, prefix_vars, last_var_name, membership)
+                    if r is .Const(false) {
+                        return .Const(false)
+                    }
+                    if l is .Const(true) {
+                        return r
+                    }
+                    if r is .Const(true) {
+                        return l
+                    }
+                    .Residual(node_id)
+                }
+                .OrOp => {
+                    let l = simplify_static_decision(nodes, lhs, auth, prefix_vars, last_var_name, membership)
+                    if l is .Const(true) {
+                        return .Const(true)
+                    }
+                    let r = simplify_static_decision(nodes, rhs, auth, prefix_vars, last_var_name, membership)
+                    if r is .Const(true) {
+                        return .Const(true)
+                    }
+                    if l is .Const(false) {
+                        return r
+                    }
+                    if r is .Const(false) {
+                        return l
+                    }
+                    .Residual(node_id)
+                }
+                _ => .Residual(node_id),
+            }
+        }
+        _ => .Residual(node_id),
+    }
+}
+
 priv fn eval_static_decision(
     nodes: [zdb_core.security.rls_parser.ExprNode],
     node_id: u32,
@@ -1340,55 +1997,29 @@ priv fn eval_static_decision(
     last_var_name: Option<str>,
     membership: Option<MembershipLookup>,
 ) -> Option<bool> {
-    let uses_last = match last_var_name {
-        .Some(vname) => uses_path_var(nodes, node_id, vname),
-        .None => false,
+    match simplify_static_decision(nodes, node_id, auth, prefix_vars, last_var_name, membership) {
+        .Const(v) => .Some(v),
+        .Residual(_) => .None,
     }
-    if !uses_record(nodes, node_id) && !uses_last {
-        return .Some(eval_bool(nodes, node_id, auth, prefix_vars, .None, .None, membership))
+}
+
+priv fn pattern_has_vars(pattern: str) -> bool {
+    let plen = pattern.len()
+    if plen < 2 || pattern.byte(0) != '/' {
+        return false
     }
-    match nodes[node_id.to_u64()] {
-        .Not(inner) => {
-            match eval_static_decision(nodes, inner, auth, prefix_vars, last_var_name, membership) {
-                .Some(v) => .Some(!v),
-                .None => .None,
-            }
+    let pos: u64 = 1
+    while pos <= plen {
+        let start = pos
+        while pos < plen && pattern.byte(pos) != '/' {
+            pos = pos + 1
         }
-        .Binary { op, lhs, rhs } => {
-            match op {
-                .AndOp => {
-                    let l = eval_static_decision(nodes, lhs, auth, prefix_vars, last_var_name, membership)
-                    if l is .Some(false) {
-                        return .Some(false)
-                    }
-                    let r = eval_static_decision(nodes, rhs, auth, prefix_vars, last_var_name, membership)
-                    if r is .Some(false) {
-                        return .Some(false)
-                    }
-                    if l is .Some(true) && r is .Some(true) {
-                        return .Some(true)
-                    }
-                    .None
-                }
-                .OrOp => {
-                    let l = eval_static_decision(nodes, lhs, auth, prefix_vars, last_var_name, membership)
-                    if l is .Some(true) {
-                        return .Some(true)
-                    }
-                    let r = eval_static_decision(nodes, rhs, auth, prefix_vars, last_var_name, membership)
-                    if r is .Some(true) {
-                        return .Some(true)
-                    }
-                    if l is .Some(false) && r is .Some(false) {
-                        return .Some(false)
-                    }
-                    .None
-                }
-                _ => .None,
-            }
+        if (pos - start) > 1 && pattern.byte(start) == '$' {
+            return true
         }
-        _ => .None,
+        pos = pos + 1
     }
+    false
 }
 
 priv fn count_pattern_literals(pattern: str) -> u64 {
@@ -1688,10 +2319,71 @@ priv fn eval_bool(
     new_record: Option<zdb_core.model.value.Value>,
     membership: Option<MembershipLookup>,
 ) -> bool {
+    let empty_spans: [PathVarSpan; 0] = []
+    match (old_record, new_record) {
+        (.Some(o), .Some(n)) => eval_bool_fast(
+            nodes, node_id, auth, path_vars, "", "", empty_spans, "", 0u64, 0u64,
+            true, o, true, n, membership,
+        ),
+        (.Some(o), .None) => eval_bool_fast(
+            nodes, node_id, auth, path_vars, "", "", empty_spans, "", 0u64, 0u64,
+            true, o, false, .Absent, membership,
+        ),
+        (.None, .Some(n)) => eval_bool_fast(
+            nodes, node_id, auth, path_vars, "", "", empty_spans, "", 0u64, 0u64,
+            false, .Absent, true, n, membership,
+        ),
+        (.None, .None) => eval_bool_fast(
+            nodes, node_id, auth, path_vars, "", "", empty_spans, "", 0u64, 0u64,
+            false, .Absent, false, .Absent, membership,
+        ),
+    }
+}
+
+priv fn check_is_member_with_org(
+    lookup: MembershipLookup,
+    org_str: str,
+    uid: str,
+    roles: [str],
+) -> bool {
+    if org_str.len() == 0 {
+        return false
+    }
+    if roles.len() == 0 {
+        return lookup.is_member(org_str, uid, .None)
+    }
+    for role in roles {
+        if lookup.is_member(org_str, uid, .Some(role.clone())) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn eval_bool_fast(
+    nodes: [zdb_core.security.rls_parser.ExprNode],
+    node_id: u32,
+    auth: zdb_core.security.jwt.AuthContext,
+    slice_vars: [PathVar],
+    pv_pat: str,
+    pv_path: str,
+    pv_spans: [PathVarSpan],
+    extra_var_name: str,
+    extra_val_start: u64,
+    extra_val_end: u64,
+    has_old: bool,
+    old_record: zdb_core.model.value.Value,
+    has_new: bool,
+    new_record: zdb_core.model.value.Value,
+    membership: Option<MembershipLookup>,
+) -> bool {
     match nodes[node_id.to_u64()] {
         .Literal(v) => v is .Boolean(true),
         .AuthAuthenticated => auth.authenticated,
-        .Not(inner) => !eval_bool(nodes, inner, auth, path_vars, old_record, new_record, membership),
+        .Not(inner) => !eval_bool_fast(
+            nodes, inner, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+            has_old, old_record, has_new, new_record, membership,
+        ),
         .IsMember { org_node, roles } => {
             if !auth.authenticated || auth.uid.len() == 0 {
                 return false
@@ -1700,39 +2392,98 @@ priv fn eval_bool(
                 .Some(m) => m,
                 .None => return false,
             }
-            let org_val = eval_value(nodes, org_node, auth, path_vars, old_record, new_record)
-            let org_str = match org_val {
-                .String(s) => s,
-                _ => return false,
-            }
-            if org_str.len() == 0 {
-                return false
-            }
-            if roles.len() == 0 {
-                return lookup.is_member(org_str, auth.uid, .None)
-            }
-            for role in roles {
-                if lookup.is_member(org_str, auth.uid, .Some(role.clone())) {
-                    return true
+            match nodes[org_node.to_u64()] {
+                .PathVar(vname) => {
+                    if extra_var_name.len() > 0 && extra_var_name == vname {
+                        return check_is_member_with_org(lookup, pv_path[extra_val_start..extra_val_end].clone(), auth.uid, roles.view_of())
+                    }
+                    for sp in pv_spans {
+                        if std.bytes.eq(pv_pat[sp.name_start..sp.name_end], vname) {
+                            return check_is_member_with_org(lookup, pv_path[sp.val_start..sp.val_end].clone(), auth.uid, roles.view_of())
+                        }
+                    }
+                    for pv in slice_vars {
+                        if pv.name == vname {
+                            return check_is_member_with_org(lookup, pv.value, auth.uid, roles.view_of())
+                        }
+                    }
+                    false
                 }
+                .Literal(v) => match v {
+                    .String(s) => check_is_member_with_org(lookup, s, auth.uid, roles.view_of()),
+                    _ => false,
+                },
+                .RecordField(segs) => {
+                    if !has_old {
+                        return false
+                    }
+                    match lookup_nested_view(old_record, segs.view_of()) {
+                        .Some(.String(s)) => {
+                            let org_s = s.clone()
+                            check_is_member_with_org(lookup, org_s, auth.uid, roles.view_of())
+                        }
+                        _ => false,
+                    }
+                }
+                .NewRecordField(segs) => {
+                    if !has_new {
+                        return false
+                    }
+                    match lookup_nested_view(new_record, segs.view_of()) {
+                        .Some(.String(s)) => {
+                            let org_s = s.clone()
+                            check_is_member_with_org(lookup, org_s, auth.uid, roles.view_of())
+                        }
+                        _ => false,
+                    }
+                }
+                .AuthClaim(segs) => {
+                    if !auth.authenticated {
+                        return false
+                    }
+                    match lookup_nested_view(auth.claims, segs.view_of()) {
+                        .Some(.String(s)) => {
+                            let org_s = s.clone()
+                            check_is_member_with_org(lookup, org_s, auth.uid, roles.view_of())
+                        }
+                        _ => false,
+                    }
+                }
+                .AuthUid => check_is_member_with_org(lookup, auth.uid, auth.uid, roles.view_of()),
+                _ => false,
             }
-            false
         }
         .Binary { op, lhs, rhs } => {
             match op {
                 .AndOp => {
-                    eval_bool(nodes, lhs, auth, path_vars, old_record, new_record, membership) &&
-                    eval_bool(nodes, rhs, auth, path_vars, old_record, new_record, membership)
+                    eval_bool_fast(
+                        nodes, lhs, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                        has_old, old_record, has_new, new_record, membership,
+                    ) && eval_bool_fast(
+                        nodes, rhs, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                        has_old, old_record, has_new, new_record, membership,
+                    )
                 }
                 .OrOp => {
-                    eval_bool(nodes, lhs, auth, path_vars, old_record, new_record, membership) ||
-                    eval_bool(nodes, rhs, auth, path_vars, old_record, new_record, membership)
+                    eval_bool_fast(
+                        nodes, lhs, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                        has_old, old_record, has_new, new_record, membership,
+                    ) || eval_bool_fast(
+                        nodes, rhs, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                        has_old, old_record, has_new, new_record, membership,
+                    )
                 }
                 .Eq | .Neq | .Lt | .Lte | .Gt | .Gte => {
-                    eval_comparison(nodes, op, lhs, rhs, auth, path_vars, old_record, new_record)
+                    eval_comparison_fast(
+                        nodes, op, lhs, rhs, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                        has_old, old_record, has_new, new_record,
+                    )
                 }
                 .InOp => {
-                    eval_in(nodes, lhs, rhs, auth, path_vars, old_record, new_record)
+                    eval_in_fast(
+                        nodes, lhs, rhs, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                        has_old, old_record, has_new, new_record,
+                    )
                 }
             }
         }
@@ -1740,58 +2491,32 @@ priv fn eval_bool(
             if !auth.authenticated {
                 return false
             }
-            lookup_nested(auth.claims, segs.view_of()) is .Boolean(true)
+            lookup_nested_view(auth.claims, segs.view_of()) is .Some(.Boolean(true))
         }
         .RecordField(segs) => {
-            match old_record {
-                .Some(rec) => lookup_nested(rec, segs.view_of()) is .Boolean(true),
-                .None => false,
+            if !has_old {
+                return false
             }
+            lookup_nested_view(old_record, segs.view_of()) is .Some(.Boolean(true))
         }
         .NewRecordField(segs) => {
-            match new_record {
-                .Some(rec) => lookup_nested(rec, segs.view_of()) is .Boolean(true),
-                .None => false,
+            if !has_new {
+                return false
             }
+            lookup_nested_view(new_record, segs.view_of()) is .Some(.Boolean(true))
         }
         _ => false,
     }
 }
 
-priv fn eval_comparison(
-    nodes: [zdb_core.security.rls_parser.ExprNode],
+priv fn compare_values_with_op(
     op: zdb_core.security.rls_parser.BinaryOp,
-    lhs: u32,
-    rhs: u32,
-    auth: zdb_core.security.jwt.AuthContext,
-    path_vars: [PathVar],
-    old_record: Option<zdb_core.model.value.Value>,
-    new_record: Option<zdb_core.model.value.Value>,
+    lv: zdb_core.model.value.Value,
+    rv: zdb_core.model.value.Value,
 ) -> bool {
-    // Explicit nullity checks on `auth`, `auth.uid`, `record`, `newRecord`
-    if op == .Eq || op == .Neq {
-        let want_null = op == .Eq
-        if is_null_literal(nodes[rhs.to_u64()]) {
-            if check_nullability(nodes[lhs.to_u64()], auth, old_record, new_record) is .Some(is_null) {
-                return if want_null { is_null } else { !is_null }
-            }
-        }
-        if is_null_literal(nodes[lhs.to_u64()]) {
-            if check_nullability(nodes[rhs.to_u64()], auth, old_record, new_record) is .Some(is_null) {
-                return if want_null { is_null } else { !is_null }
-            }
-        }
-    }
-
-    let lv = eval_value(nodes, lhs, auth, path_vars, old_record, new_record)
-    let rv = eval_value(nodes, rhs, auth, path_vars, old_record, new_record)
-
-    // Any comparison involving an `Absent` field evaluates to `false`.
     if (lv is .Absent) || (rv is .Absent) {
         return false
     }
-
-    // Ordering comparisons (<, <=, >, >=) across incomparable types evaluate to `false`.
     if op == .Lt || op == .Lte || op == .Gt || op == .Gte {
         if lv.type_rank() != rv.type_rank() {
             return false
@@ -1800,7 +2525,6 @@ priv fn eval_comparison(
             return false
         }
     }
-
     let ord = zdb_core.model.value.Value.compare(lv, rv)
     match op {
         .Eq => ord == .Equal,
@@ -1813,127 +2537,533 @@ priv fn eval_comparison(
     }
 }
 
-priv fn is_null_literal(node: zdb_core.security.rls_parser.ExprNode) -> bool {
-    node is .Literal(.Null)
-}
-
-priv fn check_nullability(
-    node: zdb_core.security.rls_parser.ExprNode,
-    auth: zdb_core.security.jwt.AuthContext,
-    old_record: Option<zdb_core.model.value.Value>,
-    new_record: Option<zdb_core.model.value.Value>,
-) -> Option<bool> {
-    match node {
-        .AuthObj => .Some(!auth.authenticated),
-        .AuthUid => .Some(!auth.authenticated || auth.uid.len() == 0),
-        .RecordSelf => .Some(old_record is .None),
-        .NewRecordSelf => .Some(new_record is .None),
-        _ => .None,
+priv fn compare_val_with_str(
+    op: zdb_core.security.rls_parser.BinaryOp,
+    lv: zdb_core.model.value.Value,
+    rs: str,
+) -> bool {
+    if lv is .Absent {
+        return false
+    }
+    match lv {
+        .String(ls) => {
+            let ord = std.bytes.cmp(ls, rs)
+            match op {
+                .Eq => ord == .Equal,
+                .Neq => ord != .Equal,
+                .Lt => ord == .Less,
+                .Lte => ord == .Less || ord == .Equal,
+                .Gt => ord == .Greater,
+                .Gte => ord == .Greater || ord == .Equal,
+                _ => false,
+            }
+        }
+        _ => {
+            // Type mismatch against String: ordering ops are false, Eq is false, Neq is true.
+            op == .Neq
+        }
     }
 }
 
-priv fn eval_in(
-    nodes: [zdb_core.security.rls_parser.ExprNode],
-    lhs: u32,
-    rhs: u32,
-    auth: zdb_core.security.jwt.AuthContext,
-    path_vars: [PathVar],
-    old_record: Option<zdb_core.model.value.Value>,
-    new_record: Option<zdb_core.model.value.Value>,
+priv fn compare_str_with_val(
+    op: zdb_core.security.rls_parser.BinaryOp,
+    ls: str,
+    rv: zdb_core.model.value.Value,
 ) -> bool {
-    let lv = eval_value(nodes, lhs, auth, path_vars, old_record, new_record)
+    if rv is .Absent {
+        return false
+    }
+    match rv {
+        .String(rs) => {
+            let ord = std.bytes.cmp(ls, rs)
+            match op {
+                .Eq => ord == .Equal,
+                .Neq => ord != .Equal,
+                .Lt => ord == .Less,
+                .Lte => ord == .Less || ord == .Equal,
+                .Gt => ord == .Greater,
+                .Gte => ord == .Greater || ord == .Equal,
+                _ => false,
+            }
+        }
+        _ => {
+            op == .Neq
+        }
+    }
+}
+
+priv fn compare_strs_with_op(
+    op: zdb_core.security.rls_parser.BinaryOp,
+    ls: str,
+    rs: str,
+) -> bool {
+    let ord = std.bytes.cmp(ls, rs)
+    match op {
+        .Eq => ord == .Equal,
+        .Neq => ord != .Equal,
+        .Lt => ord == .Less,
+        .Lte => ord == .Less || ord == .Equal,
+        .Gt => ord == .Greater,
+        .Gte => ord == .Greater || ord == .Equal,
+        _ => false,
+    }
+}
+
+priv fn compare_val_with_node(
+    op: zdb_core.security.rls_parser.BinaryOp,
+    lv: zdb_core.model.value.Value,
+    rhs: u32,
+    nodes: [zdb_core.security.rls_parser.ExprNode],
+    auth: zdb_core.security.jwt.AuthContext,
+    slice_vars: [PathVar],
+    pv_pat: str,
+    pv_path: str,
+    pv_spans: [PathVarSpan],
+    extra_var_name: str,
+    extra_val_start: u64,
+    extra_val_end: u64,
+    has_old: bool,
+    old_record: zdb_core.model.value.Value,
+    has_new: bool,
+    new_record: zdb_core.model.value.Value,
+) -> bool {
     if lv is .Absent {
         return false
     }
     match nodes[rhs.to_u64()] {
+        .Literal(rv) => compare_values_with_op(op, lv, rv),
+        .AuthUid => {
+            if !auth.authenticated || auth.uid.len() == 0 {
+                return false
+            }
+            compare_val_with_str(op, lv, auth.uid)
+        }
+        .AuthAuthenticated => compare_values_with_op(op, lv, .Boolean(auth.authenticated)),
+        .AuthClaim(segs) => {
+            if !auth.authenticated {
+                return false
+            }
+            match lookup_nested_view(auth.claims, segs.view_of()) {
+                .Some(rv) => compare_values_with_op(op, lv, rv),
+                .None => false,
+            }
+        }
+        .PathVar(vname) => {
+            if extra_var_name.len() > 0 && extra_var_name == vname {
+                return compare_val_with_str(op, lv, pv_path[extra_val_start..extra_val_end])
+            }
+            for sp in pv_spans {
+                if std.bytes.eq(pv_pat[sp.name_start..sp.name_end], vname) {
+                    return compare_val_with_str(op, lv, pv_path[sp.val_start..sp.val_end])
+                }
+            }
+            for pv in slice_vars {
+                if pv.name == vname {
+                    return compare_val_with_str(op, lv, pv.value)
+                }
+            }
+            false
+        }
+        .RecordSelf => if has_old { compare_values_with_op(op, lv, old_record) } else { false },
+        .RecordField(segs) => {
+            if !has_old {
+                return false
+            }
+            match lookup_nested_view(old_record, segs.view_of()) {
+                .Some(rv) => compare_values_with_op(op, lv, rv),
+                .None => false,
+            }
+        }
+        .NewRecordSelf => if has_new { compare_values_with_op(op, lv, new_record) } else { false },
+        .NewRecordField(segs) => {
+            if !has_new {
+                return false
+            }
+            match lookup_nested_view(new_record, segs.view_of()) {
+                .Some(rv) => compare_values_with_op(op, lv, rv),
+                .None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+priv fn compare_str_with_node(
+    op: zdb_core.security.rls_parser.BinaryOp,
+    ls: str,
+    rhs: u32,
+    nodes: [zdb_core.security.rls_parser.ExprNode],
+    auth: zdb_core.security.jwt.AuthContext,
+    slice_vars: [PathVar],
+    pv_pat: str,
+    pv_path: str,
+    pv_spans: [PathVarSpan],
+    extra_var_name: str,
+    extra_val_start: u64,
+    extra_val_end: u64,
+    has_old: bool,
+    old_record: zdb_core.model.value.Value,
+    has_new: bool,
+    new_record: zdb_core.model.value.Value,
+) -> bool {
+    match nodes[rhs.to_u64()] {
+        .Literal(rv) => compare_str_with_val(op, ls, rv),
+        .AuthUid => {
+            if !auth.authenticated || auth.uid.len() == 0 {
+                return false
+            }
+            compare_strs_with_op(op, ls, auth.uid)
+        }
+        .AuthAuthenticated => compare_str_with_val(op, ls, .Boolean(auth.authenticated)),
+        .AuthClaim(segs) => {
+            if !auth.authenticated {
+                return false
+            }
+            match lookup_nested_view(auth.claims, segs.view_of()) {
+                .Some(rv) => compare_str_with_val(op, ls, rv),
+                .None => false,
+            }
+        }
+        .PathVar(vname) => {
+            if extra_var_name.len() > 0 && extra_var_name == vname {
+                return compare_strs_with_op(op, ls, pv_path[extra_val_start..extra_val_end])
+            }
+            for sp in pv_spans {
+                if std.bytes.eq(pv_pat[sp.name_start..sp.name_end], vname) {
+                    return compare_strs_with_op(op, ls, pv_path[sp.val_start..sp.val_end])
+                }
+            }
+            for pv in slice_vars {
+                if pv.name == vname {
+                    return compare_strs_with_op(op, ls, pv.value)
+                }
+            }
+            false
+        }
+        .RecordSelf => if has_old { compare_str_with_val(op, ls, old_record) } else { false },
+        .RecordField(segs) => {
+            if !has_old {
+                return false
+            }
+            match lookup_nested_view(old_record, segs.view_of()) {
+                .Some(rv) => compare_str_with_val(op, ls, rv),
+                .None => false,
+            }
+        }
+        .NewRecordSelf => if has_new { compare_str_with_val(op, ls, new_record) } else { false },
+        .NewRecordField(segs) => {
+            if !has_new {
+                return false
+            }
+            match lookup_nested_view(new_record, segs.view_of()) {
+                .Some(rv) => compare_str_with_val(op, ls, rv),
+                .None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+priv fn eval_comparison_no_nullability(
+    nodes: [zdb_core.security.rls_parser.ExprNode],
+    op: zdb_core.security.rls_parser.BinaryOp,
+    lhs: u32,
+    rhs: u32,
+    auth: zdb_core.security.jwt.AuthContext,
+    slice_vars: [PathVar],
+    pv_pat: str,
+    pv_path: str,
+    pv_spans: [PathVarSpan],
+    extra_var_name: str,
+    extra_val_start: u64,
+    extra_val_end: u64,
+    has_old: bool,
+    old_record: zdb_core.model.value.Value,
+    has_new: bool,
+    new_record: zdb_core.model.value.Value,
+) -> bool {
+    match nodes[lhs.to_u64()] {
+        .RecordField(segs) => {
+            if !has_old {
+                return false
+            }
+            match lookup_nested_view(old_record, segs.view_of()) {
+                .Some(lv) => compare_val_with_node(
+                    op, lv, rhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                    has_old, old_record, has_new, new_record,
+                ),
+                .None => false,
+            }
+        }
+        .Literal(lv) => compare_val_with_node(
+            op, lv, rhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+            has_old, old_record, has_new, new_record,
+        ),
+        .AuthUid => {
+            if !auth.authenticated || auth.uid.len() == 0 {
+                return false
+            }
+            compare_str_with_node(
+                op, auth.uid, rhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                has_old, old_record, has_new, new_record,
+            )
+        }
+        .PathVar(vname) => {
+            if extra_var_name.len() > 0 && extra_var_name == vname {
+                return compare_str_with_node(
+                    op, pv_path[extra_val_start..extra_val_end], rhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                    has_old, old_record, has_new, new_record,
+                )
+            }
+            for sp in pv_spans {
+                if std.bytes.eq(pv_pat[sp.name_start..sp.name_end], vname) {
+                    return compare_str_with_node(
+                        op, pv_path[sp.val_start..sp.val_end], rhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                        has_old, old_record, has_new, new_record,
+                    )
+                }
+            }
+            for pv in slice_vars {
+                if pv.name == vname {
+                    return compare_str_with_node(
+                        op, pv.value, rhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                        has_old, old_record, has_new, new_record,
+                    )
+                }
+            }
+            false
+        }
+        .AuthClaim(segs) => {
+            if !auth.authenticated {
+                return false
+            }
+            match lookup_nested_view(auth.claims, segs.view_of()) {
+                .Some(lv) => compare_val_with_node(
+                    op, lv, rhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                    has_old, old_record, has_new, new_record,
+                ),
+                .None => false,
+            }
+        }
+        .NewRecordField(segs) => {
+            if !has_new {
+                return false
+            }
+            match lookup_nested_view(new_record, segs.view_of()) {
+                .Some(lv) => compare_val_with_node(
+                    op, lv, rhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                    has_old, old_record, has_new, new_record,
+                ),
+                .None => false,
+            }
+        }
+        .AuthAuthenticated => compare_val_with_node(
+            op, .Boolean(auth.authenticated), rhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+            has_old, old_record, has_new, new_record,
+        ),
+        .RecordSelf => if has_old {
+            compare_val_with_node(
+                op, old_record, rhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                has_old, old_record, has_new, new_record,
+            )
+        } else {
+            false
+        },
+        .NewRecordSelf => if has_new {
+            compare_val_with_node(
+                op, new_record, rhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                has_old, old_record, has_new, new_record,
+            )
+        } else {
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn eval_comparison_fast(
+    nodes: [zdb_core.security.rls_parser.ExprNode],
+    op: zdb_core.security.rls_parser.BinaryOp,
+    lhs: u32,
+    rhs: u32,
+    auth: zdb_core.security.jwt.AuthContext,
+    slice_vars: [PathVar],
+    pv_pat: str,
+    pv_path: str,
+    pv_spans: [PathVarSpan],
+    extra_var_name: str,
+    extra_val_start: u64,
+    extra_val_end: u64,
+    has_old: bool,
+    old_record: zdb_core.model.value.Value,
+    has_new: bool,
+    new_record: zdb_core.model.value.Value,
+) -> bool {
+    // Explicit nullity checks on `auth`, `auth.uid`, `record`, `newRecord`
+    if op == .Eq || op == .Neq {
+        let want_null = op == .Eq
+        if is_null_literal(nodes[rhs.to_u64()]) {
+            if check_nullability_flags(nodes[lhs.to_u64()], auth, has_old, has_new) is .Some(is_null) {
+                return if want_null { is_null } else { !is_null }
+            }
+        }
+        if is_null_literal(nodes[lhs.to_u64()]) {
+            if check_nullability_flags(nodes[rhs.to_u64()], auth, has_old, has_new) is .Some(is_null) {
+                return if want_null { is_null } else { !is_null }
+            }
+        }
+    }
+    eval_comparison_no_nullability(
+        nodes, op, lhs, rhs, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+        has_old, old_record, has_new, new_record,
+    )
+}
+
+priv fn is_null_literal(node: zdb_core.security.rls_parser.ExprNode) -> bool {
+    node is .Literal(.Null)
+}
+
+priv fn check_nullability_flags(
+    node: zdb_core.security.rls_parser.ExprNode,
+    auth: zdb_core.security.jwt.AuthContext,
+    has_old: bool,
+    has_new: bool,
+) -> Option<bool> {
+    match node {
+        .AuthObj => .Some(!auth.authenticated),
+        .AuthUid => .Some(!auth.authenticated || auth.uid.len() == 0),
+        .RecordSelf => .Some(!has_old),
+        .NewRecordSelf => .Some(!has_new),
+        _ => .None,
+    }
+}
+
+priv fn check_in_array_view(
+    arr: [zdb_core.model.value.Value],
+    lhs: u32,
+    nodes: [zdb_core.security.rls_parser.ExprNode],
+    auth: zdb_core.security.jwt.AuthContext,
+    slice_vars: [PathVar],
+    pv_pat: str,
+    pv_path: str,
+    pv_spans: [PathVarSpan],
+    extra_var_name: str,
+    extra_val_start: u64,
+    extra_val_end: u64,
+    has_old: bool,
+    old_record: zdb_core.model.value.Value,
+    has_new: bool,
+    new_record: zdb_core.model.value.Value,
+) -> bool {
+    for elem in arr {
+        if elem is .Absent {
+            continue
+        }
+        if compare_val_with_node(
+            .Eq, elem, lhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+            has_old, old_record, has_new, new_record,
+        ) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn eval_in_fast(
+    nodes: [zdb_core.security.rls_parser.ExprNode],
+    lhs: u32,
+    rhs: u32,
+    auth: zdb_core.security.jwt.AuthContext,
+    slice_vars: [PathVar],
+    pv_pat: str,
+    pv_path: str,
+    pv_spans: [PathVarSpan],
+    extra_var_name: str,
+    extra_val_start: u64,
+    extra_val_end: u64,
+    has_old: bool,
+    old_record: zdb_core.model.value.Value,
+    has_new: bool,
+    new_record: zdb_core.model.value.Value,
+) -> bool {
+    match nodes[rhs.to_u64()] {
         .List(items) => {
             for item_id in items {
-                let iv = eval_value(nodes, item_id, auth, path_vars, old_record, new_record)
-                if iv is .Absent {
-                    continue
-                }
-                if zdb_core.model.value.Value.compare(lv, iv) == .Equal {
+                if eval_comparison_no_nullability(
+                    nodes, .Eq, lhs, item_id, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                    has_old, old_record, has_new, new_record,
+                ) {
                     return true
                 }
             }
             false
         }
-        _ => {
-            let rv = eval_value(nodes, rhs, auth, path_vars, old_record, new_record)
-            match rv {
-                .Array(arr) => {
-                    for elem in arr {
-                        if elem is .Absent {
-                            continue
-                        }
-                        if zdb_core.model.value.Value.compare(lv, elem) == .Equal {
-                            return true
-                        }
-                    }
-                    false
-                }
+        .RecordField(segs) => {
+            if !has_old {
+                return false
+            }
+            match lookup_nested_view(old_record, segs.view_of()) {
+                .Some(.Array(arr)) => check_in_array_view(
+                    arr.view_of(), lhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                    has_old, old_record, has_new, new_record,
+                ),
                 _ => false,
             }
         }
-    }
-}
-
-priv fn eval_value(
-    nodes: [zdb_core.security.rls_parser.ExprNode],
-    node_id: u32,
-    auth: zdb_core.security.jwt.AuthContext,
-    path_vars: [PathVar],
-    old_record: Option<zdb_core.model.value.Value>,
-    new_record: Option<zdb_core.model.value.Value>,
-) -> zdb_core.model.value.Value {
-    match nodes[node_id.to_u64()] {
-        .Literal(v) => v.clone(),
-        .AuthUid => {
-            if auth.authenticated && auth.uid.len() > 0 {
-                .String(auth.uid.clone())
-            } else {
-                .Absent
+        .NewRecordField(segs) => {
+            if !has_new {
+                return false
+            }
+            match lookup_nested_view(new_record, segs.view_of()) {
+                .Some(.Array(arr)) => check_in_array_view(
+                    arr.view_of(), lhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                    has_old, old_record, has_new, new_record,
+                ),
+                _ => false,
             }
         }
-        .AuthAuthenticated => .Boolean(auth.authenticated),
         .AuthClaim(segs) => {
             if !auth.authenticated {
-                .Absent
-            } else {
-                lookup_nested(auth.claims, segs.view_of())
+                return false
+            }
+            match lookup_nested_view(auth.claims, segs.view_of()) {
+                .Some(.Array(arr)) => check_in_array_view(
+                    arr.view_of(), lhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                    has_old, old_record, has_new, new_record,
+                ),
+                _ => false,
             }
         }
-        .PathVar(name) => {
-            match find_path_var(path_vars, name) {
-                .Some(val) => .String(move val),
-                .None => .Absent,
-            }
-        }
-        .RecordSelf => {
+        .Literal(rv) => match rv {
+            .Array(arr) => check_in_array_view(
+                arr.view_of(), lhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                has_old, old_record, has_new, new_record,
+            ),
+            _ => false,
+        },
+        .RecordSelf => if has_old {
             match old_record {
-                .Some(r) => r.clone(),
-                .None => .Absent,
+                .Array(arr) => check_in_array_view(
+                    arr.view_of(), lhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                    has_old, old_record, has_new, new_record,
+                ),
+                _ => false,
             }
-        }
-        .RecordField(segs) => {
-            match old_record {
-                .Some(r) => lookup_nested(r, segs.view_of()),
-                .None => .Absent,
-            }
-        }
-        .NewRecordSelf => {
+        } else {
+            false
+        },
+        .NewRecordSelf => if has_new {
             match new_record {
-                .Some(r) => r.clone(),
-                .None => .Absent,
+                .Array(arr) => check_in_array_view(
+                    arr.view_of(), lhs, nodes, auth, slice_vars, pv_pat, pv_path, pv_spans, extra_var_name, extra_val_start, extra_val_end,
+                    has_old, old_record, has_new, new_record,
+                ),
+                _ => false,
             }
-        }
-        .NewRecordField(segs) => {
-            match new_record {
-                .Some(r) => lookup_nested(r, segs.view_of()),
-                .None => .Absent,
-            }
-        }
-        _ => .Absent,
+        } else {
+            false
+        },
+        _ => false,
     }
 }
 
@@ -1946,18 +3076,42 @@ priv fn find_path_var(path_vars: [PathVar], name: str) -> Option<str> {
     .None
 }
 
-priv fn lookup_nested(root: zdb_core.model.value.Value, segs: [str]) -> zdb_core.model.value.Value {
-    let cur = root.clone()
-    for seg in segs {
-        if !(cur is .Object(_)) {
-            return .Absent
-        }
-        cur = cur.get_field(seg)
-        if cur is .Absent {
-            return .Absent
-        }
+priv fn lookup_nested_view(
+    root: zdb_core.model.value.Value,
+    segs: [str],
+) -> Option<view zdb_core.model.value.Value> {
+    if segs.len() == 0 {
+        return .Some(root)
     }
-    cur
+    match root {
+        .Object(fields) => {
+            let lo: u64 = 0
+            let hi: u64 = fields.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let c = std.bytes.cmp(segs[0], fields[mid].key)
+                match c {
+                    .Less => hi = mid,
+                    .Greater => lo = mid + 1,
+                    .Equal => {
+                        if segs.len() == 1 {
+                            return .Some(fields[mid].value)
+                        }
+                        return lookup_nested_view(fields[mid].value, segs[1..segs.len()])
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn lookup_nested(root: zdb_core.model.value.Value, segs: [str]) -> zdb_core.model.value.Value {
+    match lookup_nested_view(root, segs) {
+        .Some(v) => v.to_owned(),
+        .None => .Absent,
+    }
 }
 
 priv fn mock_is_member(org_id: str, uid: str, required_role: Option<str>) -> bool {
@@ -2168,4 +3322,81 @@ test "security_rls_collection_group_feasibility_and_tie_breaking" {
     })?
     assert rls_tie2.can_list(sample, auth, .None, .None)
     assert rls_tie2.is_collection_group_list_feasible("comments", .None, auth, .None)
+}
+
+test "security_rls_zero_clone_doc_and_simplified_prepared_equivalence" {
+    let mem = MembershipLookup.from_fn(mock_is_member)
+    let member_auth = zdb_core.security.jwt.AuthContext {
+        authenticated: true,
+        uid: "member1",
+        claims: .Object(Vec.new()),
+    }
+    let outsider_auth = zdb_core.security.jwt.AuthContext {
+        authenticated: true,
+        uid: "outsider",
+        claims: .Object(Vec.new()),
+    }
+    let doc_pub = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "owner", value: .String("someone") },
+        zdb_core.model.value.Field { key: "visibility", value: .String("public") },
+    ])?
+    let doc_priv_own = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "owner", value: .String("member1") },
+        zdb_core.model.value.Field { key: "visibility", value: .String("private") },
+    ])?
+    let doc_priv_other = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "owner", value: .String("bob") },
+        zdb_core.model.value.Field { key: "visibility", value: .String("private") },
+    ])?
+
+    let rls = RlsEngine.new()
+    rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+        pattern: r#"/orgs/$orgId/posts/$postId"#,
+        can_get: .Some(r#"isMember($orgId) && (record.visibility == 'public' || record.owner == auth.uid)"#),
+        can_list: .Some(r#"isMember($orgId) && (record.visibility == 'public' || record.owner == auth.uid)"#),
+    })?
+    // Deep >8-variable pattern to verify heap fallback path
+    rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+        pattern: r#"/$a/$b/$c/$d/$e/$f/$g/$h/$i/$j"#,
+        can_list: .Some(r#"$a == "acme" && $j == "leaf" && record.visibility == "public""#),
+    })?
+
+    let p = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?
+    let col = zdb_core.model.path.Path.parse("/orgs/acme/posts")?
+
+    // can_get_doc and can_list_doc match can_get and can_list
+    assert rls.can_get_doc(p, member_auth, doc_pub, .Some(mem))
+    assert rls.can_get_doc(p, member_auth, doc_priv_own, .Some(mem))
+    assert !rls.can_get_doc(p, member_auth, doc_priv_other, .Some(mem))
+    assert !rls.can_get_doc(p, outsider_auth, doc_pub, .Some(mem))
+
+    assert rls.can_list_doc(p, member_auth, doc_pub, .Some(mem))
+    assert rls.can_list_doc(p, member_auth, doc_priv_own, .Some(mem))
+    assert !rls.can_list_doc(p, member_auth, doc_priv_other, .Some(mem))
+    assert !rls.can_list_doc(p, outsider_auth, doc_pub, .Some(mem))
+
+    // PreparedListPolicy static simplification + lock-free try_eval_doc
+    let prep_member = rls.prepare_list_policy(col, member_auth, .Some(mem)) ?? { assert false; return }
+    assert prep_member.static_decision is .None
+    assert prep_member.try_eval_doc(member_auth, p, doc_pub, .Some(mem)) == .Some(true)
+    assert prep_member.try_eval_doc(member_auth, p, doc_priv_own, .Some(mem)) == .Some(true)
+    assert prep_member.try_eval_doc(member_auth, p, doc_priv_other, .Some(mem)) == .Some(false)
+    assert rls.eval_prepared_list_doc(prep_member, member_auth, p, doc_pub, .Some(mem))
+    assert !rls.eval_prepared_list_doc(prep_member, member_auth, p, doc_priv_other, .Some(mem))
+
+    let prep_outsider = rls.prepare_list_policy(col, outsider_auth, .Some(mem)) ?? { assert false; return }
+    assert prep_outsider.static_decision == .Some(false)
+    assert prep_outsider.try_eval_doc(outsider_auth, p, doc_pub, .Some(mem)) == .Some(false)
+
+    // Non-direct-child path returns .None from try_eval_doc and falls back in eval_prepared_list_doc
+    let nested = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/comments/c1")?
+    assert prep_member.try_eval_doc(member_auth, nested, doc_pub, .Some(mem)) is .None
+    assert !rls.eval_prepared_list_doc(prep_member, member_auth, nested, doc_pub, .Some(mem))
+
+    // Deep >8-var path fallback
+    let deep_ok = zdb_core.model.path.Path.parse("/acme/2/3/4/5/6/7/8/9/leaf")?
+    let deep_bad = zdb_core.model.path.Path.parse("/acme/2/3/4/5/6/7/8/9/nope")?
+    assert rls.can_list_doc(deep_ok, member_auth, doc_pub, .Some(mem))
+    assert !rls.can_list_doc(deep_bad, member_auth, doc_pub, .Some(mem))
+    assert !rls.can_list_doc(deep_ok, member_auth, doc_priv_other, .Some(mem))
 }

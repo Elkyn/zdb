@@ -283,6 +283,22 @@ pub fn matches_all_filters(
     matches_all_filters_for_path(doc, zdb_core.model.path.Path.root(), filters, filter_tree, or_groups)
 }
 
+priv fn fast_path_depth(p: zdb_core.model.path.Path) -> u64 {
+    if p.is_root() {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let n = p.bytes.len()
+    while i < n {
+        if p.bytes.byte(i) == '/' {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
 pub fn matches_shallow_and_depth(
     col_prefix: zdb_core.model.path.Path,
     rec_path: zdb_core.model.path.Path,
@@ -294,8 +310,8 @@ pub fn matches_shallow_and_depth(
             return false
         }
     }
-    let col_d = col_prefix.depth()
-    let rec_d = rec_path.depth()
+    let col_d = fast_path_depth(col_prefix)
+    let rec_d = fast_path_depth(rec_path)
     if rec_d <= col_d {
         return false
     }
@@ -805,9 +821,44 @@ priv fn make_base_explain(
     }
 }
 
+priv struct ScanRlsCache {
+    single_prep: Option<zdb_core.security.rls_compiler.PreparedListPolicy> = .None,
+    is_cg: bool = false,
+    cg_cache: Map<str, Option<zdb_core.security.rls_compiler.PreparedListPolicy>> = Map.new(),
+}
+
+priv fn find_last_slash_pos(s: str) -> u64 {
+    let i = s.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if s.byte(i) == '/' {
+            return i
+        }
+    }
+    0u64
+}
+
+priv fn init_scan_rls_cache(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    plan: zdb_core.query.planner.PhysicalPlan,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+) -> ScanRlsCache {
+    if plan.collection_group is .Some(_) {
+        return ScanRlsCache { is_cg: true }
+    }
+    let single_prep: Option<zdb_core.security.rls_compiler.PreparedListPolicy> = match auth_opt {
+        .Some(ctx) => pe.rls_prepare_list_policy(plan.collection_path, ctx),
+        .None => .None,
+    }
+    ScanRlsCache {
+        single_prep: move single_prep,
+        is_cg: false,
+    }
+}
+
 priv fn eval_record_rls(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
-    prep_opt: Option<zdb_core.security.rls_compiler.PreparedListPolicy>,
+    mut rls_cache: ScanRlsCache,
     auth_opt: Option<zdb_core.security.jwt.AuthContext>,
     env: zdb_core.model.record.RecordEnvelope,
 ) -> bool {
@@ -815,10 +866,92 @@ priv fn eval_record_rls(
         .Some(c) => c,
         .None => return true,
     }
-    match prep_opt {
-        .Some(prep) => pe.rls_eval_prepared_list(prep, ctx, env.path, .Some(env.payload.clone())),
-        .None => pe.rls_can_list(env.path, ctx, .Some(env.payload.clone())),
+    let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match pe.membership {
+        .Some(ms) => .Some(ms.lookup()),
+        .None => .None,
     }
+    if !rls_cache.is_cg {
+        if rls_cache.single_prep is .Some(prep) {
+            if prep.try_eval_doc(ctx, env.path, env.payload, mem) is .Some(allowed) {
+                return allowed
+            }
+        }
+        return std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
+            rls.can_list_doc(env.path, ctx, env.payload, mem)
+        }
+    }
+    // Fail-closed per-parent PreparedListPolicy cache for CollectionGroup scans (bounded to 64 parents).
+    // Every cache hit verifies `env.path` is a direct child of `prep.collection_path` via `try_eval_doc`;
+    // non-preparable parents (e.g. literal child overrides) and cache misses > 64 fall back to `can_list_doc`.
+    let last_slash = find_last_slash_pos(env.path.bytes)
+    if last_slash > 0u64 {
+        let parent_slice = env.path.bytes[0..last_slash]
+        if rls_cache.cg_cache.get_view_str(parent_slice) is .Some(cached_opt) {
+            if cached_opt is .Some(prep) {
+                if prep.try_eval_doc(ctx, env.path, env.payload, mem) is .Some(allowed) {
+                    return allowed
+                }
+            }
+            return std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
+                rls.can_list_doc(env.path, ctx, env.payload, mem)
+            }
+        }
+        if rls_cache.cg_cache.len() < 64u64 {
+            if env.path.parent() is .Some(par) {
+                let prep_opt = pe.rls_prepare_list_policy(par, ctx)
+                let eval_res: Option<bool> = match prep_opt {
+                    .Some(prep) => prep.try_eval_doc(ctx, env.path, env.payload, mem),
+                    .None => .None,
+                }
+                rls_cache.cg_cache.insert(par.bytes.clone(), move prep_opt)
+                if eval_res is .Some(allowed) {
+                    return allowed
+                }
+            }
+        }
+    }
+    std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
+        rls.can_list_doc(env.path, ctx, env.payload, mem)
+    }
+}
+
+/// Moves `recs[ord[start..start+take]]` into `recs[0..take]` in exact order using O(take)
+/// in-place swaps with zero `RecordEnvelope` clones, then truncates to `take`.
+priv fn take_records_by_order(
+    move recs: Vec<zdb_core.model.record.RecordEnvelope>,
+    ord: [u64],
+    start: u64,
+    take: u64,
+) -> Vec<zdb_core.model.record.RecordEnvelope> {
+    let n = recs.len()
+    if take == 0u64 || n == 0u64 {
+        recs.clear()
+        return recs
+    }
+    let inv: Vec<u64> = Vec.with_capacity(n)
+    let at_pos: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        inv.push(i)
+        at_pos.push(i)
+        i = i + 1u64
+    }
+    let k: u64 = 0u64
+    while k < take {
+        let want_orig = ord[start + k]
+        let cur_slot = inv[want_orig]
+        if cur_slot != k {
+            let displaced_orig = at_pos[k]
+            std.Vec.swap(mut recs, k, cur_slot)
+            at_pos[cur_slot] = displaced_orig
+            inv[displaced_orig] = cur_slot
+            at_pos[k] = want_orig
+            inv[want_orig] = k
+        }
+        k = k + 1u64
+    }
+    recs.truncate(take)
+    recs
 }
 
 priv fn map_budget_err(e: zdb_core.query.budgets.BudgetError) -> QueryError {
@@ -960,15 +1093,15 @@ priv fn build_result_page_cursor(
     if !has_more || records.len() == 0u64 {
         return .None
     }
-    let last_rec = records[records.len() - 1u64]
-    let tuple = extract_sort_tuple(last_rec, plan.order_by.view_of())
+    let last_idx = records.len() - 1u64
+    let tuple = extract_sort_tuple(records[last_idx], plan.order_by.view_of())
     .Some(zdb_core.codec.wire_codec.PageCursor {
         database_epoch: pe.database_epoch(),
         query_hash: plan.query_hash,
         security_version: pe.current_security_version(),
         snapshot_revision: rev,
         last_sort_tuple: move tuple,
-        last_path: last_rec.path.clone(),
+        last_path: records[last_idx].path.clone(),
     })
 }
 
@@ -1065,27 +1198,28 @@ priv fn compute_live_bm25_scores(
 
     let di: u64 = 0u64
     while di < n {
-        let st = doc_stats[di]
         let total_score = 0.0
-        let ti: u64 = 0u64
-        while ti < query_terms.len() {
-            let qt = query_terms[ti]
-            let tf_val: u64 = 0u64
-            for t in st.terms.view_of() {
-                if t.term == qt { tf_val = t.tf.to_u64(); break }
+        if doc_stats.get_view(di) is .Some(st) {
+            let ti: u64 = 0u64
+            while ti < query_terms.len() {
+                let qt = query_terms[ti]
+                let tf_val: u64 = 0u64
+                for t in st.terms.view_of() {
+                    if t.term == qt { tf_val = t.tf.to_u64(); break }
+                }
+                if tf_val > 0u64 {
+                    total_score = total_score + zdb_core.partition.fulltext.compute_okapi_bm25(
+                        tf_val,
+                        dfs[ti],
+                        n,
+                        st.doc_len.to_u64(),
+                        avgdl,
+                        k1,
+                        b,
+                    )
+                }
+                ti = ti + 1u64
             }
-            if tf_val > 0u64 {
-                total_score = total_score + zdb_core.partition.fulltext.compute_okapi_bm25(
-                    tf_val,
-                    dfs[ti],
-                    n,
-                    st.doc_len.to_u64(),
-                    avgdl,
-                    k1,
-                    b,
-                )
-            }
-            ti = ti + 1u64
         }
         scores.push(total_score)
         di = di + 1u64
@@ -1127,18 +1261,35 @@ priv fn matches_collection_group_path(
     boundaries: zdb_core.model.path.BoundaryRegistry,
     rec_path: zdb_core.model.path.Path,
 ) -> bool {
-    let parent = match rec_path.parent() {
-        .Some(p) => p,
-        .None => return false,
-    }
-    if parent.is_root() {
+    if rec_path.is_root() {
         return false
     }
-    if parent.basename() != cg.collection_id {
+    let bytes = rec_path.bytes
+    let n = bytes.len()
+    let d: u64 = 0u64
+    let prev_slash: u64 = 0u64
+    let last_slash: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if bytes.byte(i) == '/' {
+            prev_slash = last_slash
+            last_slash = i
+            d = d + 1u64
+        }
+        i = i + 1u64
+    }
+    if d < 2u64 || last_slash == 0u64 {
         return false
     }
-    if !boundaries.is_record_boundary(rec_path) {
+    if !std.bytes.eq(bytes[(prev_slash + 1u64)..last_slash], cg.collection_id) {
         return false
+    }
+    // BoundaryRegistry.is_record_boundary always returns true for depth >= 2 with even depth;
+    // only check explicit rules when depth is odd.
+    if (d % 2u64) != 0u64 {
+        if !boundaries.is_record_boundary(rec_path) {
+            return false
+        }
     }
     if cg.scope_prefix is .Some(sp) {
         if !sp.is_root() {
@@ -1147,7 +1298,6 @@ priv fn matches_collection_group_path(
             }
         }
     }
-    let d = rec_path.depth()
     if cg.min_depth is .Some(min_d) {
         if d < min_d.to_u64() {
             return false
@@ -1424,13 +1574,13 @@ priv fn execute_cg_on_pe(
             return QueryOutcome.Ok(move qres)
         }
         if qres.has_more { any_more = true }
+        let geo_len = qres.geo_distances_f64.len()
         let ri: u64 = 0u64
-        while ri < qres.records.len() {
-            let r = qres.records[ri]
+        for r in move qres.records {
             if !(seen_paths.get_view_str(r.path.bytes) is .Some(_)) {
                 seen_paths.insert(r.path.bytes.clone(), true)
-                all_recs.push(r.clone())
-                all_geo_dists.push(if ri < qres.geo_distances_f64.len() { qres.geo_distances_f64[ri] } else { 0.0 })
+                all_recs.push(move r)
+                all_geo_dists.push(if ri < geo_len { qres.geo_distances_f64[ri] } else { 0.0 })
             }
             ri = ri + 1u64
         }
@@ -1485,22 +1635,22 @@ priv fn execute_cg_on_pe(
     let eff_lim_u64 = eff_lim.to_u64()
     let has_more = ord.len() > eff_lim_u64 || any_more
     let take = std.num.min(ord.len(), eff_lim_u64)
-    let page_recs: Vec<zdb_core.model.record.RecordEnvelope> = Vec.with_capacity(take)
-    let page_geo: Vec<f64> = Vec.new()
-    let ti2: u64 = 0u64
-    while ti2 < take {
-        let idx = ord[ti2]
-        page_recs.push(all_recs[idx].clone())
-        if sort_geo_dist { page_geo.push(all_geo_dists[idx]) }
-        ti2 = ti2 + 1u64
+    let page_geo: Vec<f64> = if sort_geo_dist { Vec.with_capacity(take) } else { Vec.new() }
+    if sort_geo_dist {
+        let ti2: u64 = 0u64
+        while ti2 < take {
+            page_geo.push(all_geo_dists[ord[ti2]])
+            ti2 = ti2 + 1u64
+        }
     }
+    let page_recs = take_records_by_order(move all_recs, ord.view_of(), 0u64, take)
 
     let pc_out: Option<zdb_core.codec.wire_codec.PageCursor> = if has_more && page_recs.len() > 0u64 {
-        let last = page_recs[page_recs.len() - 1u64]
+        let last_idx = page_recs.len() - 1u64
         let tup = if sort_geo_dist {
             [zdb_core.model.value.Value.Float64(page_geo[page_geo.len() - 1u64])].to_vec()
         } else {
-            extract_sort_tuple(last, ast.order_by.view_of())
+            extract_sort_tuple(page_recs[last_idx], ast.order_by.view_of())
         }
         .Some(zdb_core.codec.wire_codec.PageCursor {
             database_epoch: pe.database_epoch(),
@@ -1508,7 +1658,7 @@ priv fn execute_cg_on_pe(
             security_version: pe.current_security_version(),
             snapshot_revision: max_rev,
             last_sort_tuple: move tup,
-            last_path: last.path.clone(),
+            last_path: page_recs[last_idx].path.clone(),
         })
     } else {
         .None
@@ -1732,15 +1882,7 @@ pub fn Executor.execute_plan(
     }
 
     let boundaries = pe.boundaries_snapshot()
-    // NEVER reuse single-parent PreparedListPolicy across parents in CollectionGroup queries!
-    let prep_opt: Option<zdb_core.security.rls_compiler.PreparedListPolicy> = if plan.collection_group is .Some(_) {
-        .None
-    } else {
-        match auth {
-            .Some(ctx) => pe.rls_prepare_list_policy(plan.collection_path, ctx),
-            .None => .None,
-        }
-    }
+    let rls_cache = init_scan_rls_cache(pe, plan, auth)
 
     // 1. Aggregate Path
     if plan.aggregate is .Some(agg_spec) {
@@ -1793,7 +1935,7 @@ pub fn Executor.execute_plan(
                     if !matches_all_filters_for_path(rec.payload, rec.path, bp.filters.view_of(), plan.filter_tree, []) {
                         continue
                     }
-                    if !eval_record_rls(pe, prep_opt, auth, rec) {
+                    if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                         branch_rls = branch_rls + 1u64
                         try { cb.record_rls_filtered(branch_rls)? } catch { e => fail map_budget_err(e) }
                         continue
@@ -1873,7 +2015,7 @@ pub fn Executor.execute_plan(
                     }
                     if !geo_ok { continue }
                     if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                    if !eval_record_rls(pe, prep_opt, auth, rec) {
+                    if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                         branch_rls = branch_rls + 1u64
                         try { cb.record_rls_filtered(branch_rls)? } catch { e => fail map_budget_err(e) }
                         continue
@@ -1924,7 +2066,7 @@ pub fn Executor.execute_plan(
                     let (ft_ok, _) = doc_matches_fulltext_fallback(rec.payload, flds.view_of(), q_terms.view_of(), ftq.match_mode)
                     if !ft_ok { continue }
                     if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                    if !eval_record_rls(pe, prep_opt, auth, rec) {
+                    if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                         rls_filtered_branch = rls_filtered_branch + 1u64
                         try { cb.record_rls_filtered(rls_filtered_branch)? } catch { e => fail map_budget_err(e) }
                         continue
@@ -1967,7 +2109,7 @@ pub fn Executor.execute_plan(
                     let (ft_ok, _) = doc_matches_fulltext_fallback(rec.payload, flds.view_of(), q_terms.view_of(), ftq.match_mode)
                     if !ft_ok { continue }
                     if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                    if !eval_record_rls(pe, prep_opt, auth, rec) {
+                    if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                         rls_filtered_branch = rls_filtered_branch + 1u64
                         try { cb.record_rls_filtered(rls_filtered_branch)? } catch { e => fail map_budget_err(e) }
                         continue
@@ -2037,7 +2179,7 @@ pub fn Executor.execute_plan(
                     if is_idx { cb.index_entries_scanned = cb.index_entries_scanned + 1u64 }
                     cb.record_raw_doc(rbytes)
                     if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                    if !eval_record_rls(pe, prep_opt, auth, rec) {
+                    if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                         rls_filtered_branch = rls_filtered_branch + 1u64
                         try { cb.record_rls_filtered(rls_filtered_branch)? } catch { e => fail map_budget_err(e) }
                         continue
@@ -2189,7 +2331,7 @@ pub fn Executor.execute_plan(
                 if is_idx { cb.index_entries_scanned = cb.index_entries_scanned + 1u64 }
                 cb.record_raw_doc(rbytes)
                 if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                if !eval_record_rls(pe, prep_opt, auth, rec) {
+                if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                     rls_filtered_branch = rls_filtered_branch + 1u64
                     try { cb.record_rls_filtered(rls_filtered_branch)? } catch { e => fail map_budget_err(e) }
                     continue
@@ -2301,7 +2443,7 @@ pub fn Executor.execute_plan(
                     let (ft_ok, _) = doc_matches_fulltext_fallback(rec.payload, flds.view_of(), q_terms.view_of(), ftq.match_mode)
                     if !ft_ok { continue }
                     if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                    if !eval_record_rls(pe, prep_opt, auth, rec) {
+                    if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                         rls_branch = rls_branch + 1u64
                         try { cb.record_rls_filtered(rls_branch)? } catch { e => fail map_budget_err(e) }
                         continue
@@ -2344,7 +2486,7 @@ pub fn Executor.execute_plan(
                     let (ft_ok, _) = doc_matches_fulltext_fallback(rec.payload, flds.view_of(), q_terms.view_of(), ftq.match_mode)
                     if !ft_ok { continue }
                     if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                    if !eval_record_rls(pe, prep_opt, auth, rec) {
+                    if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                         rls_branch = rls_branch + 1u64
                         try { cb.record_rls_filtered(rls_branch)? } catch { e => fail map_budget_err(e) }
                         continue
@@ -2404,7 +2546,7 @@ pub fn Executor.execute_plan(
                         if vq.max_distance is .Some(md) { if dist > md { continue } }
                         if !path_matches_plan(plan, boundaries, rec.path) { continue }
                         if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                        if !eval_record_rls(pe, prep_opt, auth, rec) {
+                        if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                             rls_branch = rls_branch + 1u64
                             try { cb.record_rls_filtered(rls_branch)? } catch { e => fail map_budget_err(e) }
                             continue
@@ -2451,7 +2593,7 @@ pub fn Executor.execute_plan(
                         let dist = zdb_core.partition.vector_index.compute_raw_distance(vq.metric, vq.values.view_of(), rv.view_of())
                         if vq.max_distance is .Some(md) { if dist > md { continue } }
                         if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                        if !eval_record_rls(pe, prep_opt, auth, rec) {
+                        if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                             rls_branch = rls_branch + 1u64
                             try { cb.record_rls_filtered(rls_branch)? } catch { e => fail map_budget_err(e) }
                             continue
@@ -2508,22 +2650,27 @@ pub fn Executor.execute_plan(
         let rrf_k_f = hyb.rrf_k.to_f64()
 
         let bm25_used = std.num.min(bm25_ord.len(), bm25_k)
+        let bm25_top_scores: Vec<f64> = Vec.with_capacity(bm25_used)
+        let bsi: u64 = 0u64
+        while bsi < bm25_used {
+            bm25_top_scores.push(bm25_raw_scores[bm25_ord[bsi]])
+            bsi = bsi + 1u64
+        }
+        let bm25_top_docs = take_records_by_order(move bm25_docs, bm25_ord.view_of(), 0u64, bm25_used)
         let r_i: u64 = 0u64
-        while r_i < bm25_used {
-            let idx = bm25_ord[r_i]
-            let rec = bm25_docs[idx]
+        for rec in move bm25_top_docs {
             let contrib = hyb.bm25_weight.to_f64() / (rrf_k_f + (r_i + 1u64).to_f64())
             match fused_map.get_view_str(rec.path.bytes) {
                 .Some(fi) => {
                     fused_scores[fi] = fused_scores[fi] + contrib
-                    fused_bm25[fi] = bm25_raw_scores[idx]
+                    fused_bm25[fi] = bm25_top_scores[r_i]
                 }
                 .None => {
                     let ni = fused_recs.len()
                     fused_map.insert(rec.path.bytes.clone(), ni)
-                    fused_recs.push(rec.clone())
+                    fused_recs.push(move rec)
                     fused_scores.push(contrib)
-                    fused_bm25.push(bm25_raw_scores[idx])
+                    fused_bm25.push(bm25_top_scores[r_i])
                     fused_vdist.push(0.0f32 / 0.0f32)
                 }
             }
@@ -2531,23 +2678,28 @@ pub fn Executor.execute_plan(
         }
 
         let vec_used = std.num.min(vec_ord.len(), vec_k)
+        let vec_top_dists: Vec<f32> = Vec.with_capacity(vec_used)
+        let vsi2: u64 = 0u64
+        while vsi2 < vec_used {
+            vec_top_dists.push(vec_dists[vec_ord[vsi2]])
+            vsi2 = vsi2 + 1u64
+        }
+        let vec_top_docs = take_records_by_order(move vec_docs, vec_ord.view_of(), 0u64, vec_used)
         let vr_i: u64 = 0u64
-        while vr_i < vec_used {
-            let idx = vec_ord[vr_i]
-            let rec = vec_docs[idx]
+        for rec in move vec_top_docs {
             let contrib = hyb.vector_weight.to_f64() / (rrf_k_f + (vr_i + 1u64).to_f64())
             match fused_map.get_view_str(rec.path.bytes) {
                 .Some(fi) => {
                     fused_scores[fi] = fused_scores[fi] + contrib
-                    fused_vdist[fi] = vec_dists[idx]
+                    fused_vdist[fi] = vec_top_dists[vr_i]
                 }
                 .None => {
                     let ni = fused_recs.len()
                     fused_map.insert(rec.path.bytes.clone(), ni)
-                    fused_recs.push(rec.clone())
+                    fused_recs.push(move rec)
                     fused_scores.push(contrib)
                     fused_bm25.push(0.0)
-                    fused_vdist.push(vec_dists[idx])
+                    fused_vdist.push(vec_top_dists[vr_i])
                 }
             }
             vr_i = vr_i + 1u64
@@ -2608,19 +2760,18 @@ pub fn Executor.execute_plan(
         let has_more = avail > eff_lim
         let take = std.num.min(avail, eff_lim)
 
-        let out_recs: Vec<zdb_core.model.record.RecordEnvelope> = Vec.with_capacity(take)
         let out_hyb: Vec<f64> = Vec.with_capacity(take)
         let out_bm25: Vec<f64> = Vec.with_capacity(take)
         let out_vdist: Vec<f32> = Vec.with_capacity(take)
         let ti: u64 = 0u64
         while ti < take {
             let idx = f_ord[start_after + ti]
-            out_recs.push(fused_recs[idx].clone())
             out_hyb.push(fused_scores[idx])
             if !strict_rls_bm25_idf { out_bm25.push(fused_bm25[idx]) }
             if !hyb.bm25_only { out_vdist.push(fused_vdist[idx]) }
             ti = ti + 1u64
         }
+        let out_recs = take_records_by_order(move fused_recs, f_ord.view_of(), start_after, take)
 
         if plan.count_only {
             let rep = make_base_explain(pe, plan, mask_rls_empty_revision(rev, auth, cb.rls_filtered, plan.rls_pushed_predicates.len(), cb.records_scanned, avail))
@@ -2733,7 +2884,7 @@ pub fn Executor.execute_plan(
                 }
                 if !geo_ok { continue }
                 if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                if !eval_record_rls(pe, prep_opt, auth, rec) {
+                if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                     branch_rls = branch_rls + 1u64
                     try { cb.record_rls_filtered(branch_rls)? } catch { e => fail map_budget_err(e) }
                     continue
@@ -2787,22 +2938,21 @@ pub fn Executor.execute_plan(
         if plan.page_cursor is .Some(pc) {
             while start_after < ord.len() {
                 let idx = ord[start_after]
-                let rec = geo_recs[idx]
                 if plan.order_by.len() > 0u64 {
-                    if record_after_cursor(rec, pc, plan.order_by.view_of()) { break }
+                    if record_after_cursor(geo_recs[idx], pc, plan.order_by.view_of()) { break }
                     start_after = start_after + 1u64
                 } else if gq.kind == .Near && pc.last_sort_tuple.len() == 1u64 {
                     match pc.last_sort_tuple[0] {
                         .Float64(c_dist) => {
                             if geo_dists[idx] > c_dist ||
                                (geo_dists[idx] == c_dist &&
-                                zdb_core.model.path.Path.order(rec.path, pc.last_path) is .Greater) {
+                                zdb_core.model.path.Path.order(geo_recs[idx].path, pc.last_path) is .Greater) {
                                 break
                             }
                             start_after = start_after + 1u64
                         }
                         _ => {
-                            if rec.path.eql(pc.last_path) {
+                            if geo_recs[idx].path.eql(pc.last_path) {
                                 start_after = start_after + 1u64
                                 break
                             }
@@ -2810,7 +2960,7 @@ pub fn Executor.execute_plan(
                         }
                     }
                 } else {
-                    if rec.path.eql(pc.last_path) {
+                    if geo_recs[idx].path.eql(pc.last_path) {
                         start_after = start_after + 1u64
                         break
                     }
@@ -2822,15 +2972,15 @@ pub fn Executor.execute_plan(
         let eff_lim = plan.effective_limit.to_u64()
         let has_more = avail > eff_lim
         let take = std.num.min(avail, eff_lim)
-        let out_recs: Vec<zdb_core.model.record.RecordEnvelope> = Vec.with_capacity(take)
-        let out_dists: Vec<f64> = Vec.with_capacity(take)
-        let ti: u64 = 0u64
-        while ti < take {
-            let idx = ord[start_after + ti]
-            out_recs.push(geo_recs[idx].clone())
-            if gq.kind == .Near { out_dists.push(geo_dists[idx]) }
-            ti = ti + 1u64
+        let out_dists: Vec<f64> = if gq.kind == .Near { Vec.with_capacity(take) } else { Vec.new() }
+        if gq.kind == .Near {
+            let ti: u64 = 0u64
+            while ti < take {
+                out_dists.push(geo_dists[ord[start_after + ti]])
+                ti = ti + 1u64
+            }
         }
+        let out_recs = take_records_by_order(move geo_recs, ord.view_of(), start_after, take)
         let pc_out = if plan.order_by.len() == 0u64 && gq.kind == .Near && has_more && out_recs.len() > 0u64 {
             build_score_page_cursor(pe, plan, rev, has_more, out_dists[out_dists.len() - 1u64], out_recs[out_recs.len() - 1u64].path)
         } else {
@@ -2933,7 +3083,7 @@ pub fn Executor.execute_plan(
                         let (ft_ok, _) = doc_matches_fulltext_fallback(rec.payload, vec_ft_flds.view_of(), vec_ft_terms.view_of(), vec_ft_mode)
                         if !ft_ok { continue }
                     }
-                    if !eval_record_rls(pe, prep_opt, auth, rec) {
+                    if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                         rls_branch = rls_branch + 1u64
                         try { cb.record_rls_filtered(rls_branch)? } catch { e => fail map_budget_err(e) }
                         continue
@@ -3008,7 +3158,7 @@ pub fn Executor.execute_plan(
                     let (ft_ok, _) = doc_matches_fulltext_fallback(rec.payload, vec_ft_flds.view_of(), vec_ft_terms.view_of(), vec_ft_mode)
                     if !ft_ok { continue }
                 }
-                if !eval_record_rls(pe, prep_opt, auth, rec) {
+                if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                     rls_branch = rls_branch + 1u64
                     try { cb.record_rls_filtered(rls_branch)? } catch { e => fail map_budget_err(e) }
                     continue
@@ -3060,26 +3210,25 @@ pub fn Executor.execute_plan(
         if plan.page_cursor is .Some(pc) {
             while start_after < ord.len() {
                 let idx = ord[start_after]
-                let rec = vec_recs[idx]
                 if plan.order_by.len() > 0u64 {
-                    if record_after_cursor(rec, pc, plan.order_by.view_of()) { break }
+                    if record_after_cursor(vec_recs[idx], pc, plan.order_by.view_of()) { break }
                 } else if pc.last_sort_tuple.len() == 1u64 {
                     match pc.last_sort_tuple[0] {
                         .Float64(c_dist) => {
                             let df = vec_dists[idx].to_f64()
                             if df > c_dist ||
-                               (df == c_dist && zdb_core.model.path.Path.order(rec.path, pc.last_path) is .Greater) {
+                               (df == c_dist && zdb_core.model.path.Path.order(vec_recs[idx].path, pc.last_path) is .Greater) {
                                 break
                             }
                         }
                         _ => {
-                            if rec.path.eql(pc.last_path) {
+                            if vec_recs[idx].path.eql(pc.last_path) {
                                 start_after = start_after + 1u64
                                 break
                             }
                         }
                     }
-                } else if rec.path.eql(pc.last_path) {
+                } else if vec_recs[idx].path.eql(pc.last_path) {
                     start_after = start_after + 1u64
                     break
                 }
@@ -3090,15 +3239,13 @@ pub fn Executor.execute_plan(
         let eff_lim = plan.effective_limit.to_u64()
         let has_more = avail > eff_lim
         let take = std.num.min(avail, eff_lim)
-        let out_recs: Vec<zdb_core.model.record.RecordEnvelope> = Vec.with_capacity(take)
         let out_dists: Vec<f32> = Vec.with_capacity(take)
         let ti: u64 = 0u64
         while ti < take {
-            let idx = ord[start_after + ti]
-            out_recs.push(vec_recs[idx].clone())
-            out_dists.push(vec_dists[idx])
+            out_dists.push(vec_dists[ord[start_after + ti]])
             ti = ti + 1u64
         }
+        let out_recs = take_records_by_order(move vec_recs, ord.view_of(), start_after, take)
         let pc_out = if plan.order_by.len() == 0u64 && has_more && out_recs.len() > 0u64 {
             build_score_page_cursor(pe, plan, rev, has_more, out_dists[out_dists.len() - 1u64].to_f64(), out_recs[out_recs.len() - 1u64].path)
         } else {
@@ -3172,7 +3319,7 @@ pub fn Executor.execute_plan(
                 let (ft_ok, _) = doc_matches_fulltext_fallback(rec.payload, flds.view_of(), q_terms.view_of(), ftq.match_mode)
                 if !ft_ok { continue }
                 if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                if !eval_record_rls(pe, prep_opt, auth, rec) {
+                if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                     rls_branch = rls_branch + 1u64
                     try { cb.record_rls_filtered(rls_branch)? } catch { e => fail map_budget_err(e) }
                     continue
@@ -3215,7 +3362,7 @@ pub fn Executor.execute_plan(
                 let (ft_ok, _) = doc_matches_fulltext_fallback(rec.payload, flds.view_of(), q_terms.view_of(), ftq.match_mode)
                 if !ft_ok { continue }
                 if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                if !eval_record_rls(pe, prep_opt, auth, rec) {
+                if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                     rls_branch = rls_branch + 1u64
                     try { cb.record_rls_filtered(rls_branch)? } catch { e => fail map_budget_err(e) }
                     continue
@@ -3301,19 +3448,18 @@ pub fn Executor.execute_plan(
         let eff_lim = plan.effective_limit.to_u64()
         let has_more = avail > eff_lim
         let take = std.num.min(avail, eff_lim)
-        let out_recs: Vec<zdb_core.model.record.RecordEnvelope> = Vec.with_capacity(take)
         let out_scores: Vec<f64> = Vec.with_capacity(take)
         let out_sort_scores: Vec<f64> = Vec.with_capacity(take)
         let last_ft_score: f64 = 0.0
         let ti: u64 = 0u64
         while ti < take {
             let idx = ord[start_after + ti]
-            out_recs.push(ft_recs[idx].clone())
             last_ft_score = ft_scores[idx]
             out_sort_scores.push(ft_scores[idx])
             if plan.fulltext_score { out_scores.push(ft_scores[idx]) }
             ti = ti + 1u64
         }
+        let out_recs = take_records_by_order(move ft_recs, ord.view_of(), start_after, take)
         let pc_out = if plan.order_by.len() == 0u64 && has_more && out_recs.len() > 0u64 {
             build_score_page_cursor(pe, plan, rev, has_more, last_ft_score, out_recs[out_recs.len() - 1u64].path)
         } else {
@@ -3382,7 +3528,7 @@ pub fn Executor.execute_plan(
                 cb.index_entries_scanned = cb.index_entries_scanned + 1u64
                 cb.record_raw_doc(rbytes)
                 if !matches_all_filters_for_path(rec.payload, rec.path, bp.filters.view_of(), plan.filter_tree, []) { continue }
-                if !eval_record_rls(pe, prep_opt, auth, rec) {
+                if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                     branch_rls = branch_rls + 1u64
                     try { cb.record_rls_filtered(branch_rls)? } catch { e => fail map_budget_err(e) }
                     continue
@@ -3402,9 +3548,7 @@ pub fn Executor.execute_plan(
                 top_k.push(move rec)
                 let j = top_k.len() - 1u64
                 while j > 0u64 && compare_records_by_order(top_k[j], top_k[j - 1u64], plan.order_by.view_of()) is .Less {
-                    let tmp = top_k[j - 1u64].clone()
-                    top_k[j - 1u64] = top_k[j].clone()
-                    top_k[j] = move tmp
+                    std.Vec.swap(mut top_k, j, j - 1u64)
                     j = j - 1u64
                 }
                 if top_k.len() > keep_cap {
@@ -3502,7 +3646,7 @@ pub fn Executor.execute_plan(
             if is_idx { cb.index_entries_scanned = cb.index_entries_scanned + 1u64 }
             cb.record_raw_doc(rec_bytes)
             if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-            if !eval_record_rls(pe, prep_opt, auth, rec) {
+            if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                 rls_branch = rls_branch + 1u64
                 try { cb.record_rls_filtered(rls_branch)? } catch { e => fail map_budget_err(e) }
                 continue
@@ -3528,9 +3672,7 @@ pub fn Executor.execute_plan(
                 out_recs.push(move rec)
                 let j = out_recs.len() - 1u64
                 while j > 0u64 && compare_records_by_order(out_recs[j], out_recs[j - 1u64], plan.order_by.view_of()) is .Less {
-                    let tmp = out_recs[j - 1u64].clone()
-                    out_recs[j - 1u64] = out_recs[j].clone()
-                    out_recs[j] = move tmp
+                    std.Vec.swap(mut out_recs, j, j - 1u64)
                     j = j - 1u64
                 }
                 if out_recs.len() > keep_cap {
@@ -3597,14 +3739,7 @@ pub fn Executor.execute_plan_aggregate_partials(
     }
 
     let boundaries = pe.boundaries_snapshot()
-    let prep_opt: Option<zdb_core.security.rls_compiler.PreparedListPolicy> = if plan.collection_group is .Some(_) {
-        .None
-    } else {
-        match auth {
-            .Some(ctx) => pe.rls_prepare_list_policy(plan.collection_path, ctx),
-            .None => .None,
-        }
-    }
+    let rls_cache = init_scan_rls_cache(pe, plan, auth)
     let cb = zdb_core.query.budgets.CostBudget.for_query(plan.budget, .Aggregate, false)
     let tbl = zdb_core.query.aggregate.AggTable.init(
         agg_spec,
@@ -3650,7 +3785,7 @@ pub fn Executor.execute_plan_aggregate_partials(
                 cb.index_entries_scanned = cb.index_entries_scanned + 1u64
                 cb.record_raw_doc(rbytes)
                 if !matches_all_filters_for_path(rec.payload, rec.path, bp.filters.view_of(), plan.filter_tree, []) { continue }
-                if !eval_record_rls(pe, prep_opt, auth, rec) {
+                if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                     branch_rls = branch_rls + 1u64
                     try { cb.record_rls_filtered(branch_rls)? } catch { e => fail map_budget_err(e) }
                     continue
@@ -3729,7 +3864,7 @@ pub fn Executor.execute_plan_aggregate_partials(
                 }
                 if !geo_ok { continue }
                 if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-                if !eval_record_rls(pe, prep_opt, auth, rec) {
+                if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                     branch_rls = branch_rls + 1u64
                     try { cb.record_rls_filtered(branch_rls)? } catch { e => fail map_budget_err(e) }
                     continue
@@ -3782,7 +3917,7 @@ pub fn Executor.execute_plan_aggregate_partials(
             if is_idx { cb.index_entries_scanned = cb.index_entries_scanned + 1u64 }
             cb.record_raw_doc(rbytes)
             if !matches_all_filters_for_path(rec.payload, rec.path, plan.filters.view_of(), plan.filter_tree, plan.or_groups.view_of()) { continue }
-            if !eval_record_rls(pe, prep_opt, auth, rec) {
+            if !eval_record_rls(pe, mut rls_cache, auth, rec) {
                 rls_branch = rls_branch + 1u64
                 try { cb.record_rls_filtered(rls_branch)? } catch { e => fail map_budget_err(e) }
                 continue
@@ -4719,5 +4854,109 @@ test "executor_r4_path_filter_cursor_expiry_rls_budget_and_hybrid_scores" {
         let rr = match move ro { .Ok(r) => r, .Rejected(_) => { assert false; return } }
         assert rr.records.len() == 1u64
         assert rr.records[0].path.bytes == "/notes/z_ok"
+    }
+}
+
+test "executor_collection_group_rls_cache_literal_override_fail_closed" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1010u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("exec_cg_override", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let boundaries = zdb_core.model.path.BoundaryRegistry.init_auto()
+        boundaries.add_rule(r#"/orgs/$orgId/tasks/$taskId"#, "orgId", false, .None, 0u32)?
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/tasks/$taskId"#,
+            can_list: .Some(r#"isMember($orgId) && record.visibility == 'public'"#),
+        })?
+        // Literal child deny override must NOT be bypassed by per-parent PreparedListPolicy caching
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: "/orgs/org0/tasks/secret",
+            can_list: .Some("false"),
+        })?
+
+        let trk = zdb_core.security.revocation.SecurityVersionTracker.init(1u64)
+        let mem = zdb_core.security.revocation.MembershipStore.new(trk)
+        let _ = mem.grant_membership("org0", "alice", "member")
+        let _ = mem.grant_membership("org1", "alice", "member")
+        let mem_opt: Option<zdb_core.security.revocation.MembershipStore> = .Some(mem.share())
+        let trk_opt: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(trk.share())
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm,
+            move boundaries,
+            zdb_core.model.schema.SchemaRegistry.new(),
+            move rls,
+            mem_opt,
+            trk_opt,
+            zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_opt { .Some(m) => m.close(), .None => {} }
+        match move trk_opt { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+        defer mem.close()
+        defer trk.close()
+
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m1", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/org0/tasks/ok1")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "pri", value: .Int64(10) },
+                zdb_core.model.value.Field { key: "visibility", value: .String("public") },
+            ])?,
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m2", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/org0/tasks/secret")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "pri", value: .Int64(99) },
+                zdb_core.model.value.Field { key: "visibility", value: .String("public") },
+            ])?,
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m3", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/org1/tasks/ok2")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "pri", value: .Int64(50) },
+                zdb_core.model.value.Field { key: "visibility", value: .String("public") },
+            ])?,
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m4", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/org1/tasks/priv")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "pri", value: .Int64(60) },
+                zdb_core.model.value.Field { key: "visibility", value: .String("private") },
+            ])?,
+        }, .None)?
+        let _ = zdb_core.partition.partition_engine.PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "m5", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/org2/tasks/denied_org")?,
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "pri", value: .Int64(80) },
+                zdb_core.model.value.Field { key: "visibility", value: .String("public") },
+            ])?,
+        }, .None)?
+
+        let alice = zdb_core.security.jwt.AuthContext { uid: "alice", claims: .Object(Vec.new()), authenticated: true }
+        let ast = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.root(),
+            collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec { collection_id: "tasks" }),
+            order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "pri", direction: .Desc }],
+            limit: .Some(10u32),
+        }
+        let out = Executor.execute(pe, ast, .Some(alice), zdb_core.query.budgets.QueryBudget {
+            max_partitions: 8u32,
+            allow_fallback_scan: true,
+        })?
+        let r = match move out { .Ok(v) => v, .Rejected(_) => { assert false; return } }
+        assert r.records.len() == 2u64
+        assert r.records[0].path.bytes == "/orgs/org1/tasks/ok2"
+        assert r.records[1].path.bytes == "/orgs/org0/tasks/ok1"
     }
 }

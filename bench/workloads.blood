@@ -78,10 +78,6 @@ pub fn BenchConfig.base_records(cfg: BenchConfig) -> u64 {
 // RealtimeHost Layer (Genuine Host Backed by PartitionEngine)
 // ============================================================================
 
-priv fn close_bench_pe_state(move state: std.sync.Shared<std.sync.Mutex<zdb_core.partition.partition_engine.PartitionEngine>>) needs { zdb_core.io.storage_io.StorageIo } {
-    std.sync.Shared.release_mutex_with(move state) { move pe => pe.close() }
-}
-
 priv fn auth_from_rt(ra: zdb_core.realtime.types.RealtimeAuth) -> zdb_core.security.jwt.AuthContext {
     zdb_core.security.jwt.AuthContext {
         uid: ra.uid.clone(),
@@ -269,40 +265,43 @@ priv fn map_query_err_to_rt_failure(qe: zdb_core.query.executor.QueryError) -> z
     }
 }
 
+priv fn close_bench_pe(move state: std.sync.Shared<std.sync.Mutex<zdb_core.partition.partition_engine.PartitionEngine>>) needs { zdb_core.io.storage_io.StorageIo } {
+    std.sync.Shared.release_mutex_with(move state) { move pe => pe.close() }
+}
+
 pub layer BenchRealtimeHostLayer(
     move state: std.sync.Shared<std.sync.Mutex<zdb_core.partition.partition_engine.PartitionEngine>>,
 ) : zdb_core.realtime.types.RealtimeHost needs { zdb_core.io.storage_io.StorageIo } {
-    defer close_bench_pe_state(move state)
+    defer close_bench_pe(move state)
 
     fn resolve_collection_partition(target_path: zdb_core.model.path.Path) -> str fails { zdb_core.realtime.types.RealtimeHostError } {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        let breg = pe.boundaries_snapshot()
-        try {
-            breg.resolve_collection_partition(target_path)?
-        } catch {
-            _ => fail .InvalidPath
+        std.sync.Shared.with_mutex(state) { pe =>
+            try {
+                pe.resolve_collection_partition_fast(target_path)?
+            } catch {
+                _ => fail .InvalidPath
+            }
         }
     }
 
     fn database_epoch() -> u64 {
-        std.sync.Shared.with_mutex(state) { p => p.database_epoch() }
+        std.sync.Shared.with_mutex(state) { pe => pe.database_epoch() }
     }
 
     fn current_security_version() -> u64 {
-        std.sync.Shared.with_mutex(state) { p => p.current_security_version() }
+        std.sync.Shared.with_mutex(state) { pe => pe.current_security_version() }
     }
 
     fn current_revision(partition_id: str) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        try { pe.current_revision(partition_id, .None)? } catch { _ => fail .StorageError }
+        std.sync.Shared.with_mutex(state) { pe =>
+            try { pe.current_revision(partition_id, .None)? } catch { _ => fail .StorageError }
+        }
     }
 
     fn gc_floor_revision(partition_id: str) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, .None)? } catch { _ => fail .StorageError }
+        std.sync.Shared.with_mutex(state) { pe =>
+            try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, .None)? } catch { _ => fail .StorageError }
+        }
     }
 
     fn open_snapshot() -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
@@ -312,15 +311,15 @@ pub layer BenchRealtimeHostLayer(
     fn release_snapshot(_snap_id: u64) {}
 
     fn current_revision_at(partition_id: str, _snap_id: u64) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        try { pe.current_revision(partition_id, .None)? } catch { _ => fail .StorageError }
+        std.sync.Shared.with_mutex(state) { pe =>
+            try { pe.current_revision(partition_id, .None)? } catch { _ => fail .StorageError }
+        }
     }
 
     fn gc_floor_revision_at(partition_id: str, _snap_id: u64) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, .None)? } catch { _ => fail .StorageError }
+        std.sync.Shared.with_mutex(state) { pe =>
+            try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, .None)? } catch { _ => fail .StorageError }
+        }
     }
 
     fn get_record_direct(
@@ -328,12 +327,12 @@ pub layer BenchRealtimeHostLayer(
         path: zdb_core.model.path.Path,
         _snap_id: Option<u64>,
     ) -> Option<zdb_core.model.record.RecordEnvelope> fails { zdb_core.realtime.types.RealtimeHostError } {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        try {
-            pe.get_envelope_in_partition(partition_id, path, .None)?
-        } catch {
-            _ => fail .StorageError
+        std.sync.Shared.with_mutex(state) { pe =>
+            try {
+                pe.get_envelope_in_partition(partition_id, path, .None)?
+            } catch {
+                _ => fail .StorageError
+            }
         }
     }
 
@@ -343,12 +342,12 @@ pub layer BenchRealtimeHostLayer(
         _snap_id: Option<u64>,
         max_keys: u64,
     ) -> Vec<zdb_core.realtime.types.SnapshotRecord> fails { zdb_core.realtime.types.RealtimeHostError } {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        let recs = try {
-            pe.read_tree(prefix, .None, max_keys, .None)?
-        } catch {
-            _ => fail .StorageError
+        let recs = std.sync.Shared.with_mutex(state) { pe =>
+            try {
+                pe.read_tree(prefix, .None, max_keys, .None)?
+            } catch {
+                _ => fail .StorageError
+            }
         }
         let out: Vec<zdb_core.realtime.types.SnapshotRecord> = Vec.with_capacity(recs.len())
         for rec in move recs {
@@ -369,54 +368,54 @@ pub layer BenchRealtimeHostLayer(
         max_bytes: u64,
         max_scanned_keys: u64,
     ) -> zdb_core.realtime.types.ScanEventsOutcome fails { zdb_core.realtime.types.RealtimeHostError } {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        let floor = try {
-            zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, .None)?
-        } catch {
-            _ => fail .StorageError
-        }
-        if after_revision < floor {
-            return .CursorExpired
-        }
-        let budget = zdb_core.partition.change_journal.ScanBudget {
-            max_events: max_events,
-            max_bytes: max_bytes,
-            max_scanned_keys: max_scanned_keys,
-        }
-        let (scan_rev, scan_ord) = match after_ordinal {
-            .Some(ao) => {
-                if ao < std.u32.MAX {
-                    (after_revision, ao + 1u32)
-                } else if after_revision == std.u64.MAX {
-                    return .Ok { events: Vec.new(), truncated: false }
-                } else {
+        std.sync.Shared.with_mutex(state) { pe =>
+            let floor = try {
+                zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, .None)?
+            } catch {
+                _ => fail .StorageError
+            }
+            if after_revision < floor {
+                return .CursorExpired
+            }
+            let budget = zdb_core.partition.change_journal.ScanBudget {
+                max_events: max_events,
+                max_bytes: max_bytes,
+                max_scanned_keys: max_scanned_keys,
+            }
+            let (scan_rev, scan_ord) = match after_ordinal {
+                .Some(ao) => {
+                    if ao < std.u32.MAX {
+                        (after_revision, ao + 1u32)
+                    } else if after_revision == std.u64.MAX {
+                        return .Ok { events: Vec.new(), truncated: false }
+                    } else {
+                        (after_revision + 1u64, 0u32)
+                    }
+                }
+                .None => {
+                    if after_revision == std.u64.MAX {
+                        return .Ok { events: Vec.new(), truncated: false }
+                    }
                     (after_revision + 1u64, 0u32)
                 }
             }
-            .None => {
-                if after_revision == std.u64.MAX {
-                    return .Ok { events: Vec.new(), truncated: false }
-                }
-                (after_revision + 1u64, 0u32)
+            let res = try {
+                zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_cursor(
+                    pe.lsm,
+                    partition_id,
+                    scan_rev,
+                    scan_ord,
+                    .None,
+                    budget,
+                )?
+            } catch {
+                zdb_core.partition.change_journal.JournalError.JournalRetentionExpired => return .CursorExpired,
+                _ => fail .StorageError,
             }
-        }
-        let res = try {
-            zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_cursor(
-                pe.lsm,
-                partition_id,
-                scan_rev,
-                scan_ord,
-                .None,
-                budget,
-            )?
-        } catch {
-            zdb_core.partition.change_journal.JournalError.JournalRetentionExpired => return .CursorExpired,
-            _ => fail .StorageError,
-        }
-        .Ok {
-            events: move res.events,
-            truncated: res.reached_limit || res.has_more,
+            .Ok {
+                events: move res.events,
+                truncated: res.reached_limit || res.has_more,
+            }
         }
     }
 
@@ -428,124 +427,124 @@ pub layer BenchRealtimeHostLayer(
         budget: zdb_core.realtime.types.RealtimeBudget,
         limit_override: Option<u32>,
     ) -> zdb_core.realtime.types.RealtimeQueryOutcome fails { zdb_core.realtime.types.RealtimeHostError } {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        let spec = zdb_core.realtime.view_maintainer.OwnedQuerySpec.from_ast(ast)
-        let pc_copy: Option<zdb_core.codec.wire_codec.PageCursor> = match page_cursor {
-            .Some(pc) => .Some(pc.clone()),
-            .None => .None,
-        }
-        let eff_ast = spec.as_full_query_ast(limit_override, pc_copy)
-        eff_ast.projection = ast.projection.clone()
-        eff_ast.count_only = ast.count_only
-        eff_ast.include_refs = ast.include_refs.clone()
-        let auth_ctx: Option<zdb_core.security.jwt.AuthContext> = match auth {
-            .Some(ra) => .Some(auth_from_rt(ra)),
-            .None => .None,
-        }
-        let allow_fb = budget.unindexed_scan_threshold > 0u64
-        let qbudget = zdb_core.query.budgets.QueryBudget {
-            max_results: budget.max_results.to_u32(),
-            max_scan_records: if allow_fb { budget.unindexed_scan_threshold } else { budget.max_scan_records },
-            allow_fallback_scan: allow_fb,
-        }
-        if eff_ast.collection_group is .Some(_) {
-            let eff_ob_copy1 = eff_ast.order_by.clone()
-            let eff_ob_copy2 = eff_ast.order_by.clone()
-            let qres: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {
-                .Ok(zdb_core.query.executor.Executor.execute(pe, eff_ast, auth_ctx, qbudget)?)
-            } catch {
-                e => .Err(e)
+        std.sync.Shared.with_mutex(state) { pe =>
+            let spec = zdb_core.realtime.view_maintainer.OwnedQuerySpec.from_ast(ast)
+            let pc_copy: Option<zdb_core.codec.wire_codec.PageCursor> = match page_cursor {
+                .Some(pc) => .Some(pc.clone()),
+                .None => .None,
             }
-            return match move qres {
-                .Ok(.Ok(res)) => {
-                    .Ok(zdb_core.realtime.types.RealtimeQueryResult {
-                        items: move res.records,
-                        count: res.count,
-                        snapshot_revision: res.explain.snapshot_revision,
-                        plan_kind: map_plan_kind_to_rt(res.explain.kind),
-                        eff_order_by: eff_ob_copy1,
-                        cursor_sort_fields: eff_ob_copy2,
-                        needs_in_memory_sort: false,
-                    })
-                }
-                .Ok(.Rejected(pf)) => {
-                    .Err(zdb_core.realtime.types.RealtimeQueryFailure {
-                        code: pf.code,
-                        message: pf.message,
-                    })
-                }
-                .Err(qe) => .Err(map_query_err_to_rt_failure(qe)),
+            let eff_ast = spec.as_full_query_ast(limit_override, pc_copy)
+            eff_ast.projection = ast.projection.clone()
+            eff_ast.count_only = ast.count_only
+            eff_ast.include_refs = ast.include_refs.clone()
+            let auth_ctx: Option<zdb_core.security.jwt.AuthContext> = match auth {
+                .Some(ra) => .Some(auth_from_rt(ra)),
+                .None => .None,
             }
-        }
-
-        let boundaries = pe.boundaries_snapshot()
-        let has_ft = false
-        let defs = zdb_core.partition.index_manager.IndexManager.list_indexes(pe.index_mgr)
-        for d in defs.view_of() {
-            if d.kind == .Fulltext && d.state == .Ready {
-                has_ft = true
-                break
+            let allow_fb = budget.unindexed_scan_threshold > 0u64
+            let qbudget = zdb_core.query.budgets.QueryBudget {
+                max_results: budget.max_results.to_u32(),
+                max_scan_records: if allow_fb { budget.unindexed_scan_threshold } else { budget.max_scan_records },
+                allow_fallback_scan: allow_fb,
             }
-        }
-        let plan_res: Result<zdb_core.query.planner.PlanOutcome, zdb_core.query.planner.PlanError> = std.sync.Shared.with_mutex(pe.rls_shared) { mut rls =>
-            match pe.membership {
-                .Some(ms) => {
-                    let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = .Some(ms.lookup())
-                    try {
-                        Result.Ok(zdb_core.query.planner.Planner.plan_with_fulltext(
-                            eff_ast, boundaries, pe.index_mgr, rls, auth_ctx, mem, qbudget, has_ft,
-                        )?)
-                    } catch {
-                        pe_err => Result.Err(pe_err)
-                    }
-                }
-                .None => {
-                    try {
-                        Result.Ok(zdb_core.query.planner.Planner.plan_with_fulltext(
-                            eff_ast, boundaries, pe.index_mgr, rls, auth_ctx, .None, qbudget, has_ft,
-                        )?)
-                    } catch {
-                        pe_err => Result.Err(pe_err)
-                    }
-                }
-            }
-        }
-        match move plan_res {
-            .Err(.BudgetExceeded) => .Err(zdb_core.realtime.types.RealtimeQueryFailure {
-                code: .QueryTooExpensive,
-                message: "query plan budget exceeded",
-            }),
-            .Err(.UnsupportedQuery) | .Err(.InvalidQueryAst) | .Err(.CorruptIndexDef) => .Err(zdb_core.realtime.types.RealtimeQueryFailure {
-                code: .InvalidArgument,
-                message: "invalid realtime query",
-            }),
-            .Ok(.Rejected(pf)) => .Err(zdb_core.realtime.types.RealtimeQueryFailure {
-                code: pf.code,
-                message: pf.message,
-            }),
-            .Ok(.Ok(plan)) => {
-                let needs_sort = bench_plan_needs_in_memory_sort(plan)
-                let eff_ob = bench_extract_effective_order_by(plan, needs_sort)
-                let cursor_ob = bench_extract_cursor_sort_fields(plan)
-                let exec_res: Result<zdb_core.query.executor.QueryResult, zdb_core.query.executor.QueryError> = try {
-                    .Ok(zdb_core.query.executor.Executor.execute_plan(pe, plan, auth_ctx)?)
+            if eff_ast.collection_group is .Some(_) {
+                let eff_ob_copy1 = eff_ast.order_by.clone()
+                let eff_ob_copy2 = eff_ast.order_by.clone()
+                let qres: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {
+                    .Ok(zdb_core.query.executor.Executor.execute(pe, eff_ast, auth_ctx, qbudget)?)
                 } catch {
                     e => .Err(e)
                 }
-                match move exec_res {
-                    .Ok(res) => {
+                return match move qres {
+                    .Ok(.Ok(res)) => {
                         .Ok(zdb_core.realtime.types.RealtimeQueryResult {
                             items: move res.records,
                             count: res.count,
                             snapshot_revision: res.explain.snapshot_revision,
                             plan_kind: map_plan_kind_to_rt(res.explain.kind),
-                            eff_order_by: move eff_ob,
-                            cursor_sort_fields: move cursor_ob,
-                            needs_in_memory_sort: needs_sort,
+                            eff_order_by: eff_ob_copy1,
+                            cursor_sort_fields: eff_ob_copy2,
+                            needs_in_memory_sort: false,
+                        })
+                    }
+                    .Ok(.Rejected(pf)) => {
+                        .Err(zdb_core.realtime.types.RealtimeQueryFailure {
+                            code: pf.code,
+                            message: pf.message,
                         })
                     }
                     .Err(qe) => .Err(map_query_err_to_rt_failure(qe)),
+                }
+            }
+
+            let boundaries = pe.boundaries_snapshot()
+            let has_ft = false
+            let defs = zdb_core.partition.index_manager.IndexManager.list_indexes(pe.index_mgr)
+            for d in defs.view_of() {
+                if d.kind == .Fulltext && d.state == .Ready {
+                    has_ft = true
+                    break
+                }
+            }
+            let plan_res: Result<zdb_core.query.planner.PlanOutcome, zdb_core.query.planner.PlanError> = std.sync.Shared.with_mutex(pe.rls_shared) { mut rls =>
+                match pe.membership {
+                    .Some(ms) => {
+                        let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = .Some(ms.lookup())
+                        try {
+                            Result.Ok(zdb_core.query.planner.Planner.plan_with_fulltext(
+                                eff_ast, boundaries, pe.index_mgr, rls, auth_ctx, mem, qbudget, has_ft,
+                            )?)
+                        } catch {
+                            pe_err => Result.Err(pe_err)
+                        }
+                    }
+                    .None => {
+                        try {
+                            Result.Ok(zdb_core.query.planner.Planner.plan_with_fulltext(
+                                eff_ast, boundaries, pe.index_mgr, rls, auth_ctx, .None, qbudget, has_ft,
+                            )?)
+                        } catch {
+                            pe_err => Result.Err(pe_err)
+                        }
+                    }
+                }
+            }
+            match move plan_res {
+                .Err(.BudgetExceeded) => .Err(zdb_core.realtime.types.RealtimeQueryFailure {
+                    code: .QueryTooExpensive,
+                    message: "query plan budget exceeded",
+                }),
+                .Err(.UnsupportedQuery) | .Err(.InvalidQueryAst) | .Err(.CorruptIndexDef) => .Err(zdb_core.realtime.types.RealtimeQueryFailure {
+                    code: .InvalidArgument,
+                    message: "invalid realtime query",
+                }),
+                .Ok(.Rejected(pf)) => .Err(zdb_core.realtime.types.RealtimeQueryFailure {
+                    code: pf.code,
+                    message: pf.message,
+                }),
+                .Ok(.Ok(plan)) => {
+                    let needs_sort = bench_plan_needs_in_memory_sort(plan)
+                    let eff_ob = bench_extract_effective_order_by(plan, needs_sort)
+                    let cursor_ob = bench_extract_cursor_sort_fields(plan)
+                    let exec_res: Result<zdb_core.query.executor.QueryResult, zdb_core.query.executor.QueryError> = try {
+                        .Ok(zdb_core.query.executor.Executor.execute_plan(pe, plan, auth_ctx)?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    match move exec_res {
+                        .Ok(res) => {
+                            .Ok(zdb_core.realtime.types.RealtimeQueryResult {
+                                items: move res.records,
+                                count: res.count,
+                                snapshot_revision: res.explain.snapshot_revision,
+                                plan_kind: map_plan_kind_to_rt(res.explain.kind),
+                                eff_order_by: move eff_ob,
+                                cursor_sort_fields: move cursor_ob,
+                                needs_in_memory_sort: needs_sort,
+                            })
+                        }
+                        .Err(qe) => .Err(map_query_err_to_rt_failure(qe)),
+                    }
                 }
             }
         }
@@ -557,9 +556,9 @@ pub layer BenchRealtimeHostLayer(
         doc: zdb_core.model.value.Value,
         _sec_ver: u64,
     ) -> bool {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        pe.rls_can_get(record_path, auth_from_rt(auth), .Some(doc.clone()))
+        std.sync.Shared.with_mutex(state) { pe =>
+            pe.rls_can_get_doc(record_path, auth_from_rt(auth), doc)
+        }
     }
 
     fn rls_can_list(
@@ -568,9 +567,9 @@ pub layer BenchRealtimeHostLayer(
         doc: zdb_core.model.value.Value,
         _sec_ver: u64,
     ) -> bool {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        pe.rls_can_list(record_path, auth_from_rt(auth), .Some(doc.clone()))
+        std.sync.Shared.with_mutex(state) { pe =>
+            pe.rls_can_list_doc(record_path, auth_from_rt(auth), doc)
+        }
     }
 
     fn rls_sanitize_outbound_event(
@@ -582,24 +581,24 @@ pub layer BenchRealtimeHostLayer(
         exp_sec: Option<i64>,
         now_sec: Option<i64>,
     ) -> Option<zdb_core.model.mutation.ChangeEvent> {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match pe.membership {
-            .Some(ms) => .Some(ms.lookup()),
-            .None => .None,
-        }
-        std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
-            zdb_core.security.revocation.sanitize_outbound_change_event(
-                rls,
-                map_rls_op(op),
-                ev,
-                auth_from_rt(auth),
-                sub_sec_ver,
-                cur_sec_ver,
-                mem,
-                exp_sec,
-                now_sec,
-            )
+        std.sync.Shared.with_mutex(state) { pe =>
+            let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match pe.membership {
+                .Some(ms) => .Some(ms.lookup()),
+                .None => .None,
+            }
+            std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
+                zdb_core.security.revocation.sanitize_outbound_change_event(
+                    rls,
+                    map_rls_op(op),
+                    ev,
+                    auth_from_rt(auth),
+                    sub_sec_ver,
+                    cur_sec_ver,
+                    mem,
+                    exp_sec,
+                    now_sec,
+                )
+            }
         }
     }
 
@@ -611,47 +610,47 @@ pub layer BenchRealtimeHostLayer(
         sub_sec_ver: u64,
         cur_sec_ver: u64,
     ) -> bool {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match pe.membership {
-            .Some(ms) => .Some(ms.lookup()),
-            .None => .None,
+        std.sync.Shared.with_mutex(state) { pe =>
+            let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match pe.membership {
+                .Some(ms) => .Some(ms.lookup()),
+                .None => .None,
+            }
+            let res = std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
+                zdb_core.security.revocation.filter_outbound_event_for_op(
+                    rls,
+                    map_rls_op(op),
+                    record_path,
+                    doc,
+                    auth_from_rt(auth),
+                    sub_sec_ver,
+                    cur_sec_ver,
+                    mem,
+                )
+            }
+            res == .Allow
         }
-        let res = std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
-            zdb_core.security.revocation.filter_outbound_event_for_op(
-                rls,
-                map_rls_op(op),
-                record_path,
-                doc,
-                auth_from_rt(auth),
-                sub_sec_ver,
-                cur_sec_ver,
-                mem,
-            )
-        }
-        res == .Allow
     }
 
     fn rls_has_list_policy(target_path: zdb_core.model.path.Path) -> bool {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
-            rls.find_policy_for_list(target_path) is .Some(_)
+        std.sync.Shared.with_mutex(state) { pe =>
+            std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
+                rls.find_policy_for_list(target_path) is .Some(_)
+            }
         }
     }
 
     fn rls_list_constraint_allowed(target_path: zdb_core.model.path.Path, auth: zdb_core.realtime.types.RealtimeAuth) -> bool {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        let c = pe.rls_extract_list_predicates(target_path, auth_from_rt(auth))
-        c.allowed
+        std.sync.Shared.with_mutex(state) { pe =>
+            let c = pe.rls_extract_list_predicates(target_path, auth_from_rt(auth))
+            c.allowed
+        }
     }
 
     fn rls_read_policies_reference_claim(target_path: zdb_core.model.path.Path, claim_name: str) -> bool {
-        let pe = std.sync.Shared.with_mutex(state) { p => p.share() }
-        defer pe.close()
-        std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
-            rls.read_policies_reference_claim(target_path, claim_name)
+        std.sync.Shared.with_mutex(state) { pe =>
+            std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
+                rls.read_policies_reference_claim(target_path, claim_name)
+            }
         }
     }
 }
@@ -983,7 +982,7 @@ fn run_w1(cfg: BenchConfig) -> W1Outcome needs { zdb_core.io.storage_io.StorageI
         wal_sync_durable_meta_per_commit: false,
     }
     let db = open_bench_db("w1", is_posix, lsm_cfg, [])
-    db.pe.set_defer_wal_sync(true)
+    db.pe.set_sync_wal(false)
 
     let n_recs = if cfg.records > 0u64 { cfg.records } else { 1u64 }
     let read_ops = if cfg.smoke {
@@ -1135,7 +1134,7 @@ fn run_w2_sweep(cfg: BenchConfig) -> W2Outcome needs { zdb_core.io.storage_io.St
             wal_sync_durable_meta_per_commit: false,
         }
         let db = open_bench_db("w2", is_posix, lsm_cfg, [])
-        db.pe.set_defer_wal_sync(false)
+        db.pe.set_sync_wal(true)
 
         let k: u32 = 0u32
         while k < idx_cnt {
@@ -1313,7 +1312,7 @@ fn run_w3(cfg: BenchConfig) -> W3Outcome needs { zdb_core.io.storage_io.StorageI
     }
     let blob_str = w_bytes_to_str(move blob_b)
 
-    db.pe.set_defer_wal_sync(true)
+    db.pe.set_sync_wal(false)
     let s: u64 = 0u64
     while s < n_docs {
         let p = make_item_path("/orgs/acme/docs/d", s)
@@ -1326,7 +1325,7 @@ fn run_w3(cfg: BenchConfig) -> W3Outcome needs { zdb_core.io.storage_io.StorageI
         s = s + 1u64
     }
 
-    db.pe.set_defer_wal_sync(false)
+    db.pe.set_sync_wal(true)
     let rec = zdb_bench.stats.LatencyRecorder.init()
     let t0 = zdb_bench.stats.now_ns()
     let i: u64 = 0u64
@@ -1397,7 +1396,7 @@ fn run_w4(cfg: BenchConfig) -> W4Outcome needs { zdb_core.io.storage_io.StorageI
         state: .Ready,
     }) catch { _ => assert false }
 
-    db.pe.set_defer_wal_sync(true)
+    db.pe.set_sync_wal(false)
     let n_recs = cfg.records
     let s: u64 = 0u64
     while s < n_recs {
@@ -1519,7 +1518,7 @@ fn run_w5(cfg: BenchConfig) -> W5Outcome needs { zdb_core.io.storage_io.StorageI
         authenticated: true,
     }
 
-    db.pe.set_defer_wal_sync(true)
+    db.pe.set_sync_wal(false)
     let n_recs = if cfg.records > 250u64 { cfg.records } else { 250u64 }
     let s: u64 = 0u64
     while s < n_recs {
@@ -1694,7 +1693,7 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
     defer std.sync.Channel.release(move ev_ch)
     db.pe.add_listener(std.sync.Channel.sink(ev_ch))
 
-    db.pe.set_defer_wal_sync(true)
+    db.pe.set_sync_wal(false)
     let s0: u64 = 0u64
     while s0 < 30u64 {
         let p = make_item_path("/orgs/acme/posts/p", s0)
@@ -1832,7 +1831,7 @@ fn run_w8(cfg: BenchConfig) -> W8Outcome needs { zdb_core.io.storage_io.StorageI
         wal_sync_durable_meta_per_commit: false,
     }
     let db = open_bench_db("w8", is_posix, lsm_cfg, [])
-    db.pe.set_defer_wal_sync(true)
+    db.pe.set_sync_wal(false)
 
     let ev_ch = std.sync.Channel.new<zdb_core.model.mutation.ChangeEvent>(4096u64)
     defer std.sync.Channel.release(move ev_ch)
@@ -1937,7 +1936,7 @@ fn run_w9(cfg: BenchConfig) -> zdb_bench.stats.WorkloadReport needs { zdb_core.i
             wal_sync_durable_meta_per_commit: false,
         }
         let db = open_bench_db("w9", is_posix, lsm_cfg, [])
-        db.pe.set_defer_wal_sync(true)
+        db.pe.set_sync_wal(false)
 
         let posts_col = w_parse_path("/orgs/acme/posts")
         let s: u64 = 0u64
@@ -2069,7 +2068,7 @@ fn run_w10(cfg: BenchConfig) -> W10Outcome needs { zdb_core.io.storage_io.Storag
         wal_sync_durable_meta_per_commit: false,
     }
     let db = open_bench_db("w10", is_posix, lsm_cfg, [])
-    db.pe.set_defer_wal_sync(true)
+    db.pe.set_sync_wal(false)
 
     let n_tasks: u64 = 50u64
     let s: u64 = 0u64
@@ -2221,7 +2220,7 @@ fn run_w11(cfg: BenchConfig) -> W11Outcome needs { zdb_core.io.storage_io.Storag
         wal_sync_durable_meta_per_commit: false,
     }
     let db = open_bench_db("w11", is_posix, lsm_cfg, [])
-    db.pe.set_defer_wal_sync(true)
+    db.pe.set_sync_wal(false)
 
     let n_sub = cfg.iter_count(if cfg.records > 1000u64 { cfg.records } else { 1000u64 }, 400u64)
     let n_sibling: u64 = 50u64
@@ -2412,7 +2411,7 @@ fn run_w12(cfg: BenchConfig) -> W12Outcome needs { zdb_core.io.storage_io.Storag
 
     let working_set: u64 = if cfg.records > 2000u64 { cfg.records } else { 100u64 }
     let body_bytes: Vec<u8> = Vec.with_capacity(192u64)
-    db.pe.set_defer_wal_sync(true)
+    db.pe.set_sync_wal(false)
     let si: u64 = 0u64
     while si < working_set {
         fill_pseudo_random_ascii(mut body_bytes, 192u64, cfg.seed + si + 1u64)
@@ -2447,7 +2446,7 @@ fn run_w12(cfg: BenchConfig) -> W12Outcome needs { zdb_core.io.storage_io.Storag
             break
         }
     }
-    db.pe.set_defer_wal_sync(false)
+    db.pe.set_sync_wal(true)
 
     let duration_ns = (if cfg.duration_sec > 0u64 { cfg.duration_sec } else { 1u64 }) * 1000000000u64
     let half_ns = duration_ns / 2u64
@@ -2759,7 +2758,7 @@ fn run_w14(cfg: BenchConfig) -> W14Outcome needs { zdb_core.io.storage_io.Storag
         state: .Ready,
     }) catch { _ => assert false }
 
-    db.pe.set_defer_wal_sync(true)
+    db.pe.set_sync_wal(false)
     let n_recs = if cfg.records > 200u64 { cfg.records } else { 200u64 }
     let prefixes: [str; 3] = ["prod-", "dev-", "ops-"]
     let tag_a: [str; 4] = ["zig", "rust", "go", "ts"]
@@ -2904,7 +2903,7 @@ fn run_w15(cfg: BenchConfig) -> W15Outcome needs { zdb_core.io.storage_io.Storag
         authenticated: true,
     }
 
-    db.pe.set_defer_wal_sync(true)
+    db.pe.set_sync_wal(false)
     let n_recs = if cfg.records > 200u64 { cfg.records } else { 200u64 }
     let statuses: [str; 4] = ["open", "paid", "shipped", "refunded"]
     let s: u64 = 0u64
@@ -3060,7 +3059,7 @@ fn run_w16(cfg: BenchConfig) -> W16Outcome needs { zdb_core.io.storage_io.Storag
     ]
 
     let rng = zdb_core.io.rng.Rng.init(cfg.seed ^ 0x485942524944u64)
-    db.pe.set_defer_wal_sync(true)
+    db.pe.set_sync_wal(false)
     let n_recs = cfg.iter_count(if cfg.records < 800u64 { cfg.records } else { 800u64 }, 120u64)
 
     let s: u64 = 0u64
@@ -3206,7 +3205,7 @@ fn run_w17(cfg: BenchConfig) -> W17Outcome needs { zdb_core.io.storage_io.Storag
     }
 
     let rng = zdb_core.io.rng.Rng.init(cfg.seed ^ 0x47454F3634u64)
-    db.pe.set_defer_wal_sync(true)
+    db.pe.set_sync_wal(false)
     let n_recs = if cfg.records > 200u64 { cfg.records } else { 200u64 }
 
     let s: u64 = 0u64
@@ -3339,7 +3338,7 @@ fn run_w18(cfg: BenchConfig) -> W18Outcome needs { zdb_core.io.storage_io.Storag
     }
 
     let orgs: [str; 4] = ["org0", "org1", "org2", "org3"]
-    db.pe.set_defer_wal_sync(true)
+    db.pe.set_sync_wal(false)
     let n_recs = if cfg.records > 200u64 { cfg.records } else { 200u64 }
 
     let s: u64 = 0u64
