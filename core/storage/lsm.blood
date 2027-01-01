@@ -224,10 +224,8 @@ priv linear struct BgSignalState {
     last_prune_error: Option<zdb_core.storage.wal.WalError> = .None,
     stopping: bool = false,
     work_pending: bool = false,
-    last_err: Option<LsmError> = .None,
-    last_err_compaction: bool = false,
     bg_waiters: Vec<std.sync.Sink<()>>,
-    bp_waiters: Vec<std.sync.Sink<()>>,
+    bp_waiters: Vec<std.sync.Sink<Option<LsmError>>>,
 }
 
 priv linear struct BgWorkToken {
@@ -447,6 +445,25 @@ priv fn wake_all_sinks(move waiters: Vec<std.sync.Sink<()>>) {
         s.close()
         std.sync.Sink.release(move s)
     }
+}
+
+// Each blocked writer owns a single-slot mailbox. A later retry or
+// successful compaction cannot consume or erase an earlier wake result.
+priv fn finish_capacity_waiters(
+    move waiters: Vec<std.sync.Sink<Option<LsmError>>>, failure: Option<LsmError>,
+) {
+    std.Vec.drain_with(move waiters) { move sink =>
+        let _ = sink.try_send(failure)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+priv fn fail_capacity_waiters(eng: LsmEngine, failure: LsmError) {
+    let pending = std.sync.Shared.with_mutex(eng.bg_signal) { mut bs =>
+        note_maintenance_error(mut bs, failure)
+        std.mem.replace(mut bs.bp_waiters, Vec.new_linear())
+    }
+    finish_capacity_waiters(move pending, .Some(failure))
 }
 
 priv fn pad_u64_8(v: u64) -> str {
@@ -749,7 +766,6 @@ pub fn LsmEngine.open(
         bg_signal: std.sync.Shared.new_mutex(BgSignalState {
             stopping: false,
             work_pending: false,
-            last_err: .None,
             bg_waiters: Vec.new_linear(),
             bp_waiters: Vec.new_linear(),
         }),
@@ -949,12 +965,11 @@ pub fn LsmEngine.close(move eng: LsmEngine) needs { zdb_core.io.storage_io.Stora
         let BgSignalState {
             stopping: _,
             work_pending: _,
-            last_err: _,
             bg_waiters,
             bp_waiters,
         } = move bs
         wake_all_sinks(move bg_waiters)
-        wake_all_sinks(move bp_waiters)
+        finish_capacity_waiters(move bp_waiters, .Some(.WriteStall))
     }
     std.sync.Shared.release_mutex_with(move gc_state) { move gc =>
         let GroupCommitState { queue, leader_active: _, next_id: _ } = move gc
@@ -1048,7 +1063,7 @@ priv fn notify_wal_pipeline_waiters(eng: LsmEngine) {
 priv fn notify_backpressure_waiters(eng: LsmEngine) {
     std.sync.Shared.with_mutex(eng.bg_signal) { mut bs =>
         let ws = std.mem.replace(mut bs.bp_waiters, Vec.new_linear())
-        wake_all_sinks(move ws)
+        finish_capacity_waiters(move ws, if eng.is_poisoned() { .Some(.EnginePoisoned) } else { .None })
     }
 }
 
@@ -1519,7 +1534,7 @@ pub fn LsmEngine.stop_background_worker(eng: LsmEngine) {
         let ws1 = std.mem.replace(mut bs.bg_waiters, Vec.new_linear())
         wake_all_sinks(move ws1)
         let ws2 = std.mem.replace(mut bs.bp_waiters, Vec.new_linear())
-        wake_all_sinks(move ws2)
+        finish_capacity_waiters(move ws2, .Some(.WriteStall))
     }
     notify_wal_pipeline_waiters(eng)
 }
@@ -1535,6 +1550,14 @@ pub fn LsmEngine.step_background_work(
     acquire_bg_lock(eng)
     defer release_bg_lock(eng)
 
+    try { run_background_step(eng)? } catch {
+        e => { fail_capacity_waiters(eng, e); fail e }
+    }
+}
+
+priv fn run_background_step(
+    eng: LsmEngine,
+) -> (u64, u64) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { LsmError } {
     let flushes: u64 = 0
     let compactions: u64 = 0
     while !atomic_load_bool(eng.bg_stopping_atomic) && atomic_load_u64(eng.imm_mem_count) > 0 {
@@ -1614,11 +1637,6 @@ pub fn LsmEngine.run_background_worker_loop(
                 let r: Result<bool, LsmError> = try { Result.Ok(flush_one_imm_step(eng, true)?) } catch { e => Result.Err(e) }
                 match r {
                     .Ok(did) => {
-                        if did {
-                            std.sync.Shared.with_mutex(eng.bg_signal) { mut bs =>
-                                if !bs.last_err_compaction { bs.last_err = .None }
-                            }
-                        }
                         if !did {
                             if atomic_load_u64(eng.imm_mem_count) > 0 {
                                 wait_for_signal = true
@@ -1630,13 +1648,7 @@ pub fn LsmEngine.run_background_worker_loop(
                         if eng.config.auto_compact_on_flush { break }
                     },
                     .Err(e) => {
-                        std.sync.Shared.with_mutex(eng.bg_signal) { mut bs =>
-                            note_maintenance_error(mut bs, e)
-                            bs.last_err = .Some(e)
-                            bs.last_err_compaction = false
-                            let ws = std.mem.replace(mut bs.bp_waiters, Vec.new_linear())
-                            wake_all_sinks(move ws)
-                        }
+                        fail_capacity_waiters(eng, e)
                         wait_for_signal = true
                         break
                     },
@@ -1651,11 +1663,6 @@ pub fn LsmEngine.run_background_worker_loop(
                     }
                     match cr {
                         .Ok(out) => {
-                            if out.status == .Compacted {
-                                std.sync.Shared.with_mutex(eng.bg_signal) { mut bs =>
-                                    if bs.last_err_compaction { bs.last_err = .None }
-                                }
-                            }
                             if out.status == .Throttled {
                                 retry_ns = std.sync.Shared.with_mutex(eng.state_lock) { st =>
                                     if zdb_core.storage.compaction.estimate_pending_compaction_bytes(
@@ -1670,13 +1677,7 @@ pub fn LsmEngine.run_background_worker_loop(
                                 !atomic_load_bool(eng.l0_stalled) { break }
                         },
                         .Err(e) => {
-                            std.sync.Shared.with_mutex(eng.bg_signal) { mut bs =>
-                                note_maintenance_error(mut bs, e)
-                                bs.last_err = .Some(e)
-                                bs.last_err_compaction = true
-                                let ws = std.mem.replace(mut bs.bp_waiters, Vec.new_linear())
-                                wake_all_sinks(move ws)
-                            }
+                            fail_capacity_waiters(eng, e)
                             break
                         },
                     }
@@ -2179,42 +2180,67 @@ pub fn LsmEngine.pending_capacity_waiters(eng: LsmEngine) -> u64 {
     std.sync.Shared.with_mutex(eng.bg_signal) { bs => bs.bp_waiters.len() }
 }
 
+/// Admission is sampled again after draining the preceding writer.
+pub fn LsmEngine.write_capacity_blocked(eng: LsmEngine) -> bool {
+    if !eng.config.background_compaction { return false }
+    if atomic_load_bool(eng.l0_stalled) { return true }
+    if atomic_load_u64(eng.imm_mem_count) < std.num.max(1u64, eng.config.max_immutable_memtables) {
+        return false
+    }
+    std.sync.Shared.with_mutex(eng.state_lock) { st =>
+        std.sync.Shared.with_mutex(st.active_mem.mem.inner) { m => m.is_full() }
+    }
+}
+
 /// Server groups wait here before acquiring the engine gate. Every
 /// write still checks the live limit under the write coordinator.
 pub fn LsmEngine.wait_for_write_capacity(eng: LsmEngine) fails { LsmError } {
     if eng.is_poisoned() { fail .EnginePoisoned }
-    if !eng.config.background_compaction || !atomic_load_bool(eng.l0_stalled) { return }
+    while eng.write_capacity_blocked() {
+        if atomic_load_bool(eng.l0_stalled) {
+            wait_for_l0(eng)?
+        } else {
+            if oldest_needs_sync(eng) { fail .WriteStall }
+            wait_on_pressure(eng, .Some(std.num.max(1u64, eng.config.max_immutable_memtables)))?
+        }
+    }
+}
+
+priv fn wait_for_l0(eng: LsmEngine) fails { LsmError } {
     if !eng.config.auto_compact_on_flush || eng.config.l0_stall_count == 0u64 ||
         eng.config.pending_compaction_bytes_limit == 0u64 ||
         eng.config.l0_stall_count < eng.config.l0_compaction_trigger { fail .WriteStall }
-    while atomic_load_bool(eng.l0_stalled) {
-        let wait_ch: Option<std.sync.Channel<()>> = std.sync.Shared.with_mutex(eng.bg_signal) { mut bs =>
-            if bs.last_err is .Some(err) {
-                bs.last_err = .None
-                fail err
-            }
-            if bs.stopping || eng.is_poisoned() {
-                fail LsmError.WriteStall
-            }
-            if !atomic_load_bool(eng.l0_stalled) {
-                .None
-            } else {
+    wait_on_pressure(eng, .None)?
+}
+
+priv fn pressure_active(eng: LsmEngine, immutable_limit: Option<u64>) -> bool {
+    match immutable_limit {
+        .None => atomic_load_bool(eng.l0_stalled),
+        .Some(limit) => atomic_load_u64(eng.imm_mem_count) >= limit,
+    }
+}
+
+priv fn wait_on_pressure(eng: LsmEngine, immutable_limit: Option<u64>) fails { LsmError } {
+    while pressure_active(eng, immutable_limit) {
+        let receiver: Option<std.sync.Channel<Option<LsmError>>> = std.sync.Shared.with_mutex(eng.bg_signal) { mut bs =>
+            if eng.is_poisoned() { fail LsmError.EnginePoisoned }
+            if bs.stopping { fail LsmError.WriteStall }
+            if !pressure_active(eng, immutable_limit) { .None } else {
                 bs.work_pending = true
                 let ws = std.mem.replace(mut bs.bg_waiters, Vec.new_linear())
                 wake_all_sinks(move ws)
-                let ch = std.sync.Channel.new<()>(1)
+                let ch = std.sync.Channel.new<Option<LsmError>>(1u64)
                 std.Vec.push_linear(mut bs.bp_waiters, ch.sink())
                 .Some(move ch)
             }
         }
-        if move wait_ch is .Some(ch) {
-            let rx: bool = try { ch.recv()?; true } catch { std.sync.ChannelClosed => false }
-            if !rx {}
+        if move receiver is .Some(ch) {
+            let result = try { ch.recv()? } catch { std.sync.ChannelClosed => .Some(LsmError.WriteStall) }
             std.sync.Channel.release(move ch)
-        } else {
-            break
-        }
+            if result is .Some(err) { fail err }
+        } else { break }
     }
+    if eng.is_poisoned() { fail .EnginePoisoned }
 }
 
 priv fn prepare_space_for_write_locked(
@@ -2233,7 +2259,7 @@ priv fn prepare_space_for_write_locked(
             // A pending ticket may be needed by the worker. An open
             // group cannot block here or append past the pressure cap.
             if pipe_open || eng.is_wal_pipeline_active() { fail .WriteStall }
-            eng.wait_for_write_capacity()?
+            wait_for_l0(eng)?
         }
 
         let active_full = std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
@@ -2245,34 +2271,7 @@ priv fn prepare_space_for_write_locked(
                 // A detached ticket can still be held by this same job.
                 // Only the completed durability barrier permits waiting.
                 if oldest_needs_sync(eng) { fail LsmError.WriteStall }
-                while atomic_load_u64(eng.imm_mem_count) >= max_imm {
-                    let wait_ch: Option<std.sync.Channel<()>> = std.sync.Shared.with_mutex(eng.bg_signal) { mut bs =>
-                        if bs.last_err is .Some(err) {
-                            bs.last_err = .None
-                            fail err
-                        }
-                        if bs.stopping || eng.is_poisoned() {
-                            fail LsmError.WriteStall
-                        }
-                        if atomic_load_u64(eng.imm_mem_count) < max_imm {
-                            .None
-                        } else {
-                            bs.work_pending = true
-                            let ws = std.mem.replace(mut bs.bg_waiters, Vec.new_linear())
-                            wake_all_sinks(move ws)
-                            let ch = std.sync.Channel.new<()>(1)
-                            std.Vec.push_linear(mut bs.bp_waiters, ch.sink())
-                            .Some(move ch)
-                        }
-                    }
-                    if move wait_ch is .Some(ch) {
-                        let rx: bool = try { ch.recv()?; true } catch { std.sync.ChannelClosed => false }
-                        if !rx {}
-                        std.sync.Channel.release(move ch)
-                    } else {
-                        break
-                    }
-                }
+                wait_on_pressure(eng, .Some(max_imm))?
             }
             sync_async_before_rotation(eng)?
             std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
@@ -5598,6 +5597,81 @@ test "Storage applied-only iterators and points require the same job and guard u
                 assert std.bytes.eq(it.next()?.get()?.value.view_of(), "pending")
                 assert points.get_pinned_with_callback("a") { v => assert std.bytes.eq(v, "pending") }?
             }
+        }
+    }
+}
+
+test "Storage background compaction reports one failed step to every waiting writer" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(8307u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(5_000_000_000i64)
+    defer clk.close()
+    provide {
+        std.tasks.PoolTasks,
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let db = LsmEngine.open("pressure-error", LsmConfig {
+            background_compaction: true, compaction_bytes_per_sec: 100u64,
+            l0_stall_count: 2u64, l0_compaction_trigger: 2u64, wal_segment_bytes: 32768u64,
+        })?
+        defer db.close()
+        std.sync.Shared.with_mutex(db.state_lock) { mut st =>
+            st.throttler.last_ns = .Some(clk.now_ns())
+            st.throttler.budget_bytes = 0i64
+        }
+        for key in ["a", "b"] {
+            let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put(key, "input")], [], true)?
+            db.flush()?
+        }
+        assert db.stats().write_stall_active
+        let completed = std.sync.Channel.new<Option<LsmError>>(2u64)
+        defer std.sync.Channel.release(move completed)
+        let input = std.sync.Channel.new<LsmEngine>(2u64)
+        defer std.sync.Channel.close_drain(move input) { move engine => engine.close() }
+        for _ in 0..2u64 {
+            match move input.try_send(db.share()) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => { item.close(); assert false; return }
+            }
+        }
+        scope {
+            let first = fork {
+                if move try { input.recv()? } is .Ok(engine) {
+                    defer engine.close()
+                    let result: Option<LsmError> = try { engine.wait_for_write_capacity()?; .None } catch { e => .Some(e) }
+                    let _ = completed.try_send(result)
+                }
+            }
+            let second = fork {
+                if move try { input.recv()? } is .Ok(engine) {
+                    defer engine.close()
+                    let result: Option<LsmError> = try { engine.wait_for_write_capacity()?; .None } catch { e => .Some(e) }
+                    let _ = completed.try_send(result)
+                }
+            }
+            let attempts = 0u64
+            while db.pending_capacity_waiters() < 2u64 && attempts < 3_000_000u64 {
+                attempts = attempts + 1u64
+            }
+            let both_waiting = db.pending_capacity_waiters() == 2u64
+            clk.advance_ms(1000i64)
+            sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { fail_file_sync_after: .Some(0u64) })
+            let failed = try { db.step_background_work()? }
+            sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
+            clk.advance_ms(1000i64)
+            let recovered = try { db.step_background_work()? }
+            let a = completed.recv_timeout(2_000_000_000u64)
+            let b = completed.recv_timeout(2_000_000_000u64)
+            db.stop_background_worker()
+            std.tasks.Task.join_ok(move first)
+            std.tasks.Task.join_ok(move second)
+            assert both_waiting && recovered is .Ok(_)
+            if failed is .Err(err) {
+                if a is .Ok(.Some(x)) { assert x == err } else { assert false }
+                if b is .Ok(.Some(y)) { assert y == err } else { assert false }
+            } else { assert false }
+            assert db.pending_capacity_waiters() == 0 && !db.stats().write_stall_active
         }
     }
 }

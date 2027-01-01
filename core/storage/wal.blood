@@ -2815,6 +2815,8 @@ pub fn Wal.recover_and_replay_with_flushed_seq(
         fail recovery_error(.IncompletePrefix, active_seg_id, w.active_offset(), last_valid_seq, durable_watermark)
     }
 
+    let verified_end = w.active_offset()
+    let replay_floor = std.num.max(flushed_seq, std.num.max(active_header.required_seq, durable_watermark))
     // A complete frame can outlive the process in the OS page cache.
     // Finish the durability barrier before exposing receipts or the fence.
     std.sync.Shared.with_mutex(w.wal_io) { mut st =>
@@ -2824,9 +2826,13 @@ pub fn Wal.recover_and_replay_with_flushed_seq(
             // Do not rewrite an existing segment to change its format.
             // Rotation synchronizes the validated prefix and initializes
             // the new segment with a lower bound on all prior sequences.
-            rotate_segment_locked(w, mut st)?
+            try { rotate_segment_locked(w, mut st)? } catch {
+                e => fail segment_io(e, active_seg_id, verified_end, last_valid_seq, replay_floor)
+            }
         } else if st.active_offset > active_header.start || st.inline_seq < last_valid_seq {
-            sync_segment_locked(w, mut st, h, last_valid_seq)?
+            try { sync_segment_locked(w, mut st, h, last_valid_seq)? } catch {
+                e => fail segment_io(e, active_seg_id, verified_end, last_valid_seq, replay_floor)
+            }
         }
     }
     if w.config.sync_durable_meta_per_commit {
@@ -2834,10 +2840,12 @@ pub fn Wal.recover_and_replay_with_flushed_seq(
         // receipts. The watermark must protect it on subsequent opens.
         std.sync.Shared.with_mutex(w.wal_io) { mut st =>
             if !st.has_durable_meta || last_valid_seq > durable_watermark {
-                persist_durable_watermark_locked(w, mut st, last_valid_seq)?
+                try { persist_durable_watermark_locked(w, mut st, last_valid_seq)? } catch {
+                    e => fail segment_io(e, active_seg_id, verified_end, last_valid_seq, replay_floor)
+                }
             } else if st.durable_meta_handle is .Some(mh) {
                 // A just-written slot may itself have survived in page cache.
-                try { zdb_core.io.storage_io.StorageIo.fsync(mh)? } catch { e => fail wrap_io(e) }
+                try { zdb_core.io.storage_io.StorageIo.fsync(mh)? } catch { e => fail segment_io(wrap_io(e), active_seg_id, verified_end, last_valid_seq, replay_floor) }
             }
         }
     } else if has_meta {
@@ -2850,7 +2858,7 @@ pub fn Wal.recover_and_replay_with_flushed_seq(
             zdb_core.io.storage_io.StorageIo.remove(w.durable_meta_path())?
             zdb_core.io.storage_io.StorageIo.sync_dir(w.dir)?
         } catch {
-            e => fail wrap_io(e)
+            e => fail segment_io(wrap_io(e), active_seg_id, verified_end, last_valid_seq, replay_floor)
         }
         std.sync.Shared.with_mutex(w.wal_io) { mut st =>
             st.has_durable_meta = false
@@ -2864,7 +2872,9 @@ pub fn Wal.recover_and_replay_with_flushed_seq(
     // before acquiring a marker. The same open remains retryable if
     // publication is interrupted.
     if segs[segs.len() - 1u64].base_seq is .None {
-        ensure_head(w.dir, active_seg_id, active_base)?
+        try { ensure_head(w.dir, active_seg_id, active_base)? } catch {
+            e => fail segment_io(e, active_seg_id, verified_end, last_valid_seq, replay_floor)
+        }
         if published_head == active_seg_id {
             let dir = w.dir
             let _ = try { zdb_core.io.storage_io.StorageIo.remove("$dir/active_$active_seg_id.head")? }
@@ -5211,5 +5221,47 @@ test "WAL segment read errors preserve the verified prefix and byte coordinates"
         let wal = Wal.open("io_wal", cfg)?
         defer wal.close()
         assert wal.recover_and_replay(1u64) { _, _ => .Ok(()) }? == 2u64
+    }
+}
+
+test "WAL replay final segment and sidecar barriers retain coordinates on I/O failure" {
+    for separate in [false, true] {
+        for pending in [false, true] {
+            for barrier in 0u64..(if separate { 2u64 } else { 1u64 }) {
+                let sim = zdb_core.io.sim_io.SimStorageIo.new(991u64, zdb_core.io.sim_io.StorageFaultConfig {})
+                defer sim.close()
+                provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+                    let cfg = WalConfig { max_segment_bytes: 1024u64, sync_durable_meta_per_commit: separate }
+                    let end = 0u64
+                    {
+                        let w = Wal.open("replay_sync", cfg)?
+                        defer w.close()
+                        let data = encode_batch_payload([BatchEntry.put("doc", "value")], [])
+                        w.append_frame(1u64, data.view_of(), true)?
+                        w.append_frame(2u64, data.view_of(), !pending)?
+                        end = w.active_offset()
+                    }
+                    sim.process_exit()
+                    {
+                        let w = Wal.open("replay_sync", cfg)?
+                        defer w.close()
+                        sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {
+                            fail_file_sync_after: .Some(barrier),
+                        })
+                        let result: Result<u64, WalError> = try { w.recover_and_replay(1u64, |_, _| Result.Ok(()))? }
+                        assert result is .Err(.Io(.InputOutput))
+                        let issue = zdb_core.io.storage_io.StorageIo.recovery_issue().get()?
+                        assert issue.reason == .SegmentIo && issue.segment_id == 1u64
+                        assert issue.byte_offset == end && issue.verified_seq == 2u64
+                        assert issue.required_seq == (if pending { 1u64 } else { 2u64 })
+                        assert w.durable_archive_fence().seq == 0u64
+                    }
+                    sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
+                    let retry = Wal.open("replay_sync", cfg)?
+                    defer retry.close()
+                    assert retry.recover_and_replay(1u64, |_, _| Result.Ok(()))? == 2u64
+                }
+            }
+        }
     }
 }
