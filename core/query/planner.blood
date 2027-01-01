@@ -12,6 +12,7 @@ pub struct ScanRange {
     pub start_key: Vec<u8>,
     pub end_key: Vec<u8>,
     pub reverse: bool = false,
+    pub logical_branch: u64 = 0u64,
 }
 
 pub fn ScanRange.duplicate(r: ScanRange) -> ScanRange {
@@ -23,6 +24,7 @@ pub fn ScanRange.duplicate(r: ScanRange) -> ScanRange {
         start_key: move s,
         end_key: move e,
         reverse: r.reverse,
+        logical_branch: r.logical_branch,
     }
 }
 
@@ -34,6 +36,8 @@ pub struct OwnedIndexMeta {
     pub fields: Vec<zdb_core.model.schema.IndexField>,
     pub vector_dims: u32 = 0u32,
     pub vector_metric: zdb_core.model.schema.VectorMetric = .Cosine,
+    pub geo_min_level: u8 = zdb_core.model.schema.default_geo_min_level,
+    pub geo_max_level: u8 = zdb_core.model.schema.default_geo_max_level,
     pub collection_group: bool = false,
     pub state: zdb_core.model.schema.IndexState = .Ready,
 }
@@ -54,6 +58,8 @@ pub fn OwnedIndexMeta.from_def(d: zdb_core.model.schema.IndexDef) -> OwnedIndexM
         fields: move flds,
         vector_dims: d.vector_dims,
         vector_metric: d.vector_metric,
+        geo_min_level: d.geo_min_level,
+        geo_max_level: d.geo_max_level,
         collection_group: d.collection_group,
         state: d.state,
     }
@@ -75,6 +81,8 @@ pub fn OwnedIndexMeta.duplicate(d: OwnedIndexMeta) -> OwnedIndexMeta {
         fields: move flds,
         vector_dims: d.vector_dims,
         vector_metric: d.vector_metric,
+        geo_min_level: d.geo_min_level,
+        geo_max_level: d.geo_max_level,
         collection_group: d.collection_group,
         state: d.state,
     }
@@ -2452,9 +2460,17 @@ pub fn Planner.plan_with_indexes_in_partition(
                 out_b
             }
         }
-        let h_ranges = zdb_core.partition.geo.cover_boxes_hilbert(geo_boxes.view_of(), 64u64)
+        if geo_branches.len() == 0u64 || geo_branches.len() > zdb_core.partition.geo.max_total_ranges {
+            fail PlanError.BudgetExceeded
+        }
+        let h_ranges = zdb_core.partition.geo.cover_boxes_hilbert(
+            geo_boxes.view_of(), zdb_core.partition.geo.max_total_ranges / geo_branches.len(),
+            geo_idx.geo_min_level, geo_idx.geo_max_level,
+        )
+        if h_ranges.len() == 0u64 { fail PlanError.InvalidQueryAst }
         let idx_ranges: Vec<ScanRange> = Vec.with_capacity(h_ranges.len() * geo_branches.len())
-        for br in geo_branches.view_of() {
+        for br_idx in 0..geo_branches.len() {
+            let br = geo_branches[br_idx]
             let prefix_comps: Vec<zdb_core.codec.storage_codec.IndexKeyComponent> = Vec.new()
             let pi: u64 = 0u64
             while pi + 1u64 < geo_idx.fields.len() {
@@ -2469,15 +2485,17 @@ pub fn Planner.plan_with_indexes_in_partition(
                 }
                 pi = pi + 1u64
             }
+            let base = encode_index_prefix_bytes(partition_id, geo_idx.id, prefix_comps.view_of())?
+            base.push(zdb_core.codec.storage_codec.kv_tag_geo_cell)
             for hr in h_ranges.view_of() {
-                let s_buf = encode_index_prefix_bytes(partition_id, geo_idx.id, prefix_comps.view_of())?
-                s_buf.push(zdb_core.codec.storage_codec.kv_tag_geo_cell)
+                let s_buf: Vec<u8> = Vec.with_capacity(base.len() + 8u64)
+                s_buf.push_bytes(base.view_of())
                 zdb_core.codec.storage_codec.encode_u64_be(mut s_buf, hr.start)
-                let e_buf = encode_index_prefix_bytes(partition_id, geo_idx.id, prefix_comps.view_of())?
-                e_buf.push(zdb_core.codec.storage_codec.kv_tag_geo_cell)
+                let e_buf: Vec<u8> = Vec.with_capacity(base.len() + 8u64)
+                e_buf.push_bytes(base.view_of())
                 zdb_core.codec.storage_codec.encode_u64_be(mut e_buf, hr.end)
                 let e_succ = prefix_successor(e_buf.view_of())
-                idx_ranges.push(ScanRange { start_key: move s_buf, end_key: move e_succ, reverse: false })
+                idx_ranges.push(ScanRange { start_key: move s_buf, end_key: move e_succ, logical_branch: br_idx })
             }
         }
 

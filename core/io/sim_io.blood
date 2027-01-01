@@ -1,14 +1,36 @@
 namespace zdb_core.io.sim_io
 
 @derive(Copy, Eq, Show)
+pub enum PendingNames { Revert, Publish, Mixed }
+
+@derive(Copy, Eq, Show)
+pub enum DiskEvent { Create, Write, Truncate, Sync, Rename, Unlink, Mkdir, SyncDir }
+
+@derive(Copy, Eq, Show)
 pub struct StorageFaultConfig {
+    // Number of successful file syncs allowed after installing the fault.
+    fail_file_sync_after: Option<u64> = .None,
+    fail_dir_sync_after: Option<u64> = .None,
+    fail_remove_after: Option<u64> = .None,
+    sync_error: Option<zdb_core.io.storage_io.StorageError> = .None,
+    list_error: Option<zdb_core.io.storage_io.StorageError> = .None,
+    fail_read_after: Option<u64> = .None,
+    read_error: Option<zdb_core.io.storage_io.StorageError> = .None,
     torn_write_prob_ppm: u32 = 0u32,
     reorder_before_fsync: bool = false,
+    reorder_unlinks: bool = false,
+    pending_names: PendingNames = .Revert,
+    // Zero makes each write one unit. A page size lets a single pwrite
+    // persist a later page while losing or tearing an earlier one.
+    reorder_page_bytes: u64 = 0u64,
     bit_flip_prob_ppm: u32 = 0u32,
     enospc_after_bytes: Option<u64> = .None,
 }
 
+// A truncate is a separate metadata operation. Until fsync it may
+// survive a crash even if a neighboring write did not.
 priv struct DirtyWrite {
+    truncate_to: Option<u64> = .None,
     offset: u64,
     data: Vec<u8>,
 }
@@ -17,7 +39,7 @@ priv struct SimFile {
     durable: Vec<u8> = Vec.new(),
     working: Vec<u8> = Vec.new(),
     dirty_writes: Vec<DirtyWrite> = Vec.new(),
-    exists_durable: bool = false,
+    durable_path: Option<str> = .None,
 }
 
 priv struct OpenHandle {
@@ -26,11 +48,22 @@ priv struct OpenHandle {
     write: bool,
 }
 
+priv struct PowerCut {
+    event: DiskEvent,
+    files: Map<str, SimFile> = Map.new(),
+    dirs: Map<str, bool> = Map.new(),
+    unlinked: Map<str, Vec<u8>> = Map.new(),
+}
+
 pub struct SimStorageState {
+    priv trace_limit: u64 = 0u64,
+    priv cuts: Vec<PowerCut> = Vec.new(),
+    recovery: Option<zdb_core.io.storage_io.RecoveryIssue> = .None,
     rng: zdb_core.io.rng.Rng,
     faults: StorageFaultConfig,
     files: Map<str, SimFile>,
-    dirs: Set<str>,
+    dirs: Map<str, bool>,
+    unlinked: Map<str, Vec<u8>>,
     handles: Map<u64, OpenHandle>,
     next_handle: u64 = 1,
     dir_sync_count: u64 = 0,
@@ -48,7 +81,8 @@ pub fn SimStorageIo.new(seed: u64, faults: StorageFaultConfig) -> SimStorageIo {
             rng: zdb_core.io.rng.Rng.init(seed),
             faults: faults,
             files: Map.new(),
-            dirs: Set.new(),
+            dirs: Map.new(),
+            unlinked: Map.new(),
             handles: Map.new(),
         }),
     }
@@ -73,6 +107,60 @@ priv fn close_sim_storage_state(move state: std.sync.Shared<std.sync.Mutex<SimSt
     std.sync.Shared.release_mutex(move state)
 }
 
+// A trace saves the durable image plus pending operations immediately
+// after each successful operation that could change recovery. Reads and
+// closes cannot change that image. Recording is opt-in for small fixtures.
+pub fn SimStorageIo.trace_power_cuts(sim: SimStorageIo, limit: u64) {
+    std.sync.Shared.with_mutex(sim.state) { mut st =>
+        st.cuts.clear()
+        st.trace_limit = limit
+    }
+}
+
+pub fn SimStorageIo.power_cut_count(sim: SimStorageIo) -> u64 {
+    std.sync.Shared.with_mutex(sim.state) { st => st.cuts.len() }
+}
+
+priv fn record_cut(mut st: SimStorageState, event: DiskEvent) {
+    if st.trace_limit == 0u64 { return }
+    assert st.cuts.len() < st.trace_limit
+    let image = PowerCut { event }
+    st.files.for_each { name, file =>
+        let dup = SimFile { durable: file.durable.clone() }
+        if file.durable_path is .Some(path) { dup.durable_path = .Some(path.clone()) }
+        for op in file.dirty_writes.view_of() {
+            dup.dirty_writes.push(DirtyWrite {
+                offset: op.offset, truncate_to: op.truncate_to, data: op.data.clone(),
+            })
+        }
+        image.files.insert(name.clone(), move dup)
+    }
+    st.dirs.for_each { name, durable => image.dirs.insert(name.clone(), durable) }
+    st.unlinked.for_each { name, bytes => image.unlinked.insert(name.clone(), bytes.clone()) }
+    st.cuts.push(move image)
+}
+
+/// Consume the last snapshot, drop later process state and apply the
+/// requested power-loss model only to this image.
+pub fn SimStorageIo.pop_power_cut(sim: SimStorageIo, seed: u64, faults: StorageFaultConfig) -> Option<DiskEvent> {
+    let event: Option<DiskEvent> = std.sync.Shared.with_mutex(sim.state) { mut st =>
+        st.trace_limit = 0u64
+        if (try { st.cuts.pop()? }) is .Ok(image) {
+            st.dirs = move image.dirs
+            st.files = move image.files
+            st.unlinked = move image.unlinked
+            st.rng = zdb_core.io.rng.Rng.init(seed)
+            st.faults = faults
+            .Some(image.event)
+        } else { .None }
+    }
+    if event is .Some(_) {
+        sim.crash()
+        sim.set_fault_config(StorageFaultConfig {})
+    }
+    event
+}
+
 priv fn total_bytes_used_locked(st: SimStorageState) -> u64 {
     let total: u64 = 0
     for f in st.files.values_view() {
@@ -85,6 +173,10 @@ pub fn SimStorageIo.total_bytes_used(sim: SimStorageIo) -> u64 {
     std.sync.Shared.with_mutex(sim.state) { mut st =>
         total_bytes_used_locked(st)
     }
+}
+
+pub fn SimStorageIo.open_handle_count(sim: SimStorageIo) -> u64 {
+    std.sync.Shared.with_mutex(sim.state) { mut st => st.handles.len() }
 }
 
 pub fn SimStorageIo.dir_sync_count(sim: SimStorageIo) -> u64 {
@@ -107,49 +199,106 @@ priv fn write_into_vec(mut buf: Vec<u8>, data: [u8], offset: u64) {
     buf.copy_from_slice(offset, data, 0, data.len())
 }
 
+/// Lose process state but preserve the filesystem's unsynced page cache.
+pub fn SimStorageIo.process_exit(sim: SimStorageIo) {
+    std.sync.Shared.with_mutex(sim.state) { mut st => st.handles.clear() }
+}
+
 /// Simulates an abrupt power-loss crash:
 /// - Closes all open file descriptors
 /// - Reverts un-fsynced writes (or applies a random subset / torn prefixes if `reorder_before_fsync` is set)
-/// - Removes files that were never fsynced
+/// - Reverts unpublished creates, same-directory renames and unlinks
+/// - Discards contents of directories whose parents were never synced
 pub fn SimStorageIo.crash(sim: SimStorageIo) {
     std.sync.Shared.with_mutex(sim.state) { mut st =>
         st.handles.clear()
-        let to_remove: Vec<str> = Vec.new()
-        for k in st.files.keys_view() {
-            if st.files.get_view_str(k) is .Some(f) {
-                if !f.exists_durable {
-                    to_remove.push(k.clone())
-                }
-            }
-        }
-        for k in to_remove {
-            let _ = st.files.remove(k)
-        }
         let rng = st.rng
         let faults = st.faults
         let fvals = st.files.values_view_mut()
         for f in mut fvals {
             if faults.reorder_before_fsync && f.dirty_writes.len() > 0 {
-                let dlen = f.dirty_writes.len()
+                let dirty = std.mem.replace(mut f.dirty_writes, Vec.new())
+                let dlen = dirty.len()
                 let di: u64 = 0
                 while di < dlen {
-                    if rng.next_bool() {
-                        let dw_len = f.dirty_writes[di].data.len()
-                        let dw_off = f.dirty_writes[di].offset
-                        let apply_len: u64 = if faults.torn_write_prob_ppm > 0u32 && dw_len > 1 && rng.chance_ppm(faults.torn_write_prob_ppm) {
-                            rng.u64_range(1, dw_len - 1)
-                        } else {
-                            dw_len
+                    if dirty[di].truncate_to is .Some(len) {
+                        if rng.next_bool() { f.durable.resize_u8(len, 0u8) }
+                        di = di + 1u64
+                        continue
+                    }
+                    let data = dirty[di].data.view_of()
+                    let start = dirty[di].offset
+                    let at = 0u64
+                    while at < data.len {
+                        let off = start + at
+                        let page = faults.reorder_page_bytes
+                        let width = if page == 0u64 { data.len - at } else {
+                            std.num.min(data.len - at, page - off % page)
                         }
-                        let tmp = f.dirty_writes[di].data.slice(0, apply_len)
-                        write_into_vec(mut f.durable, tmp.view_of(), dw_off)
+                        if rng.next_bool() {
+                            let n = if faults.torn_write_prob_ppm != 0u32 && width > 1u64 &&
+                                rng.chance_ppm(faults.torn_write_prob_ppm) {
+                                rng.u64_range(1u64, width - 1u64)
+                            } else { width }
+                            write_into_vec(mut f.durable, data[at..at + n], off)
+                        }
+                        at = at + width
                     }
                     di = di + 1
                 }
             }
             f.dirty_writes.clear()
-            f.working = f.durable.clone()
         }
+        // Atomic rename chooses the old or new binding as a unit. Never
+        // lose the overwritten inode separately from an uncommitted rename.
+        if faults.pending_names != .Revert {
+            let dirs: Vec<str> = Vec.new()
+            for path in st.dirs.keys_view() {
+                if faults.pending_names == .Publish || rng.next_bool() { dirs.push(path.clone()) }
+            }
+            for name in dirs { st.dirs.insert(name.clone(), true) }
+            let publish: Vec<str> = Vec.new()
+            st.files.for_each { path, file =>
+                if file.durable_path != .Some(path.clone()) &&
+                    (faults.pending_names == .Publish || rng.next_bool()) { publish.push(path.clone()) }
+            }
+            for path in publish {
+                let _ = st.files.modify(path.clone()) { mut f => f.durable_path = .Some(path.clone()) }
+                let _ = st.unlinked.remove(path)
+            }
+        }
+        // File data and names have independent persistence barriers.
+        let restored: Map<str, SimFile> = Map.new()
+        let files = std.mem.replace(mut st.files, Map.new())
+        for f in files.values_view() {
+            if f.durable_path is .Some(path) && parents_persisted(st.dirs, path) {
+                restored.insert(path.clone(), SimFile {
+                    durable_path: .Some(path.clone()),
+                    durable: f.durable.clone(), working: f.durable.clone(),
+                })
+            }
+        }
+        for path in st.unlinked.keys_view() {
+            if !files.contains_str(path) && (faults.pending_names == .Publish ||
+                (faults.reorder_unlinks && rng.next_bool())) { continue }
+            if parents_persisted(st.dirs, path) {
+                if st.unlinked.get_view_str(path) is .Some(bytes) {
+                    restored.insert(path.clone(), SimFile {
+                        durable_path: .Some(path.clone()),
+                        durable: bytes.to_owned(), working: bytes.to_owned(),
+                    })
+                }
+            }
+        }
+        let dirs: Map<str, bool> = Map.new()
+        for path in st.dirs.keys_view() {
+            if (st.dirs.get_view_str(path) is .Some(true)) && parents_persisted(st.dirs, path) {
+                dirs.insert(path.clone(), true)
+            }
+        }
+        st.dirs = move dirs
+        st.unlinked.clear()
+        st.files = move restored
         st.rng = rng
     }
 }
@@ -166,7 +315,7 @@ priv fn sim_open(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, path: 
             if flags.truncate && flags.write {
                 let _ = st.files.modify(path.clone()) { mut f =>
                     f.working.clear()
-                    f.dirty_writes.clear()
+                    f.dirty_writes.push(DirtyWrite { offset: 0u64, data: Vec.new(), truncate_to: .Some(0u64) })
                 }
             }
         } else {
@@ -183,6 +332,7 @@ priv fn sim_open(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, path: 
             read: flags.read,
             write: flags.write,
         })
+        if flags.create || flags.truncate { record_cut(mut st, .Create) }
         handle
     }
 }
@@ -195,6 +345,10 @@ priv fn sim_close(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, handl
 
 priv fn sim_pread(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, handle: u64, mut buf: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
     std.sync.Shared.with_mutex(state) { mut st =>
+        if st.faults.fail_read_after is .Some(n) {
+            if n == 0u64 { fail st.faults.read_error ?? zdb_core.io.storage_io.StorageError.InputOutput }
+            st.faults.fail_read_after = .Some(n - 1u64)
+        } else if st.faults.read_error is .Some(err) { fail err }
         let h = match st.handles.get_view(handle) {
             .Some(v) => v,
             .None => fail zdb_core.io.storage_io.StorageError.InvalidHandle,
@@ -270,12 +424,18 @@ priv fn sim_pwrite(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, hand
             write_into_vec(mut vals[fidx].working, slice, offset)
             vals[fidx].dirty_writes.push(DirtyWrite { offset: offset, data: move dup })
         }
+        record_cut(mut st, .Write)
         write_len
     }
 }
 
 priv fn sim_fsync(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, handle: u64) fails { zdb_core.io.storage_io.StorageError } {
     std.sync.Shared.with_mutex(state) { mut st =>
+        if st.faults.sync_error is .Some(e) { fail e }
+        if st.faults.fail_file_sync_after is .Some(remaining) {
+            if remaining == 0u64 { fail .InputOutput }
+            st.faults.fail_file_sync_after = .Some(remaining - 1u64)
+        }
         let hpath = match st.handles.get_view(handle) {
             .Some(v) => v.path.clone(),
             .None => fail zdb_core.io.storage_io.StorageError.InvalidHandle,
@@ -286,9 +446,9 @@ priv fn sim_fsync(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, handl
         let _ = st.files.modify(hpath) { mut f =>
             f.durable.clear()
             f.durable.push_bytes(f.working.view_of())
-            f.exists_durable = true
             f.dirty_writes.clear()
         }
+        record_cut(mut st, .Sync)
     }
 }
 
@@ -307,7 +467,9 @@ priv fn sim_truncate(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, ha
         }
         let _ = st.files.modify(hpath) { mut f =>
             f.working.resize_u8(new_len, 0u8)
+            f.dirty_writes.push(DirtyWrite { offset: 0u64, data: Vec.new(), truncate_to: .Some(new_len) })
         }
+        record_cut(mut st, .Truncate)
     }
 }
 
@@ -334,6 +496,9 @@ priv fn sim_rename(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, old_
             st.files.insert(old_path.clone(), move f)
             return
         }
+        if st.files.remove(new_path) is .Some(old) {
+            remember_unlink(mut st, move old)
+        }
         st.files.insert(new_path.clone(), move f)
         let hvals = st.handles.values_view_mut()
         for h in mut hvals {
@@ -341,14 +506,21 @@ priv fn sim_rename(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, old_
                 h.path = new_path.clone()
             }
         }
+        record_cut(mut st, .Rename)
     }
 }
 
 priv fn sim_remove(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, path: str) fails { zdb_core.io.storage_io.StorageError } {
     std.sync.Shared.with_mutex(state) { mut st =>
-        if st.files.remove(path) is .None {
-            fail zdb_core.io.storage_io.StorageError.FileNotFound
+        if st.faults.fail_remove_after is .Some(left) {
+            if left == 0u64 { fail zdb_core.io.storage_io.StorageError.AccessDenied }
+            st.faults.fail_remove_after = .Some(left - 1u64)
         }
+        match st.files.remove(path) {
+            .Some(f) => remember_unlink(mut st, move f),
+            .None => fail zdb_core.io.storage_io.StorageError.FileNotFound,
+        }
+        record_cut(mut st, .Unlink)
     }
 }
 
@@ -389,17 +561,70 @@ priv fn sim_list_dir(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, pa
     }
 }
 
+priv fn remember_unlink(mut st: SimStorageState, move file: SimFile) {
+    if file.durable_path is .Some(path) { st.unlinked.insert(path.clone(), file.durable.clone()) }
+}
+
+priv fn parents_persisted(dirs: Map<str, bool>, path: str) -> bool {
+    let parent = zdb_core.io.storage_io.directory_parent(path)
+    while parent != "." && parent != "/" {
+        if dirs.get_view_str(parent) is .Some(false) { return false }
+        parent = zdb_core.io.storage_io.directory_parent(parent)
+    }
+    true
+}
+
 priv fn sim_mkdir_all(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, path: str) {
     std.sync.Shared.with_mutex(state) { mut st =>
-        if path.len() > 0 {
-            let _ = st.dirs.insert(path.clone())
+        let dir = trim_end_slashes(path)
+        while dir.len() > 0 && dir != "." && dir != "/" {
+            if st.dirs.contains_str(dir) { break }
+            st.dirs.insert(dir.clone(), false)
+            dir = zdb_core.io.storage_io.directory_parent(dir)
         }
+        record_cut(mut st, .Mkdir)
     }
 }
 
-priv fn sim_sync_dir(state: std.sync.Shared<std.sync.Mutex<SimStorageState>>, _path: str) {
+priv fn sim_sync_dir(
+    state: std.sync.Shared<std.sync.Mutex<SimStorageState>>,
+    path: str,
+) fails { zdb_core.io.storage_io.StorageError } {
     std.sync.Shared.with_mutex(state) { mut st =>
+        if st.faults.fail_dir_sync_after is .Some(n) && st.dir_sync_count >= n {
+            fail zdb_core.io.storage_io.StorageError.InputOutput
+        }
         st.dir_sync_count = st.dir_sync_count + 1
+        let parent = if path == "/" { "/" } else { trim_end_slashes(path) }
+        let publish: Vec<u64> = Vec.new()
+        let names: Vec<str> = Vec.new()
+        let i = 0u64
+        for name in st.files.keys_view() {
+            if zdb_core.io.storage_io.directory_parent(name) == parent {
+                publish.push(i)
+                names.push(name.clone())
+            }
+            i = i + 1
+        }
+        let vals = st.files.values_view_mut()
+        let j = 0u64
+        while j < publish.len() {
+            vals[publish[j]].durable_path = .Some(names[j].clone())
+            j = j + 1
+        }
+        let retired: Vec<str> = Vec.new()
+        for name in st.unlinked.keys_view() {
+            if zdb_core.io.storage_io.directory_parent(name) == parent {
+                retired.push(name.clone())
+            }
+        }
+        for name in retired { let _ = st.unlinked.remove(name) }
+        let linked: Vec<str> = Vec.new()
+        for name in st.dirs.keys_view() {
+            if zdb_core.io.storage_io.directory_parent(name) == parent { linked.push(name.clone()) }
+        }
+        for name in linked { st.dirs.insert(name.clone(), true) }
+        record_cut(mut st, .SyncDir)
     }
 }
 
@@ -433,13 +658,21 @@ pub layer SimStorageLayer(move state: std.sync.Shared<std.sync.Mutex<SimStorageS
         sim_remove(state, path)?
     }
     fn list_dir(path: str) -> Vec<str> fails { zdb_core.io.storage_io.StorageError } {
+        let err = std.sync.Shared.with_mutex(state) { st => st.faults.list_error }
+        if err is .Some(e) { fail e }
         sim_list_dir(state, path)
     }
     fn mkdir_all(path: str) fails { zdb_core.io.storage_io.StorageError } {
         sim_mkdir_all(state, path)
     }
+    fn set_recovery_issue(issue: Option<zdb_core.io.storage_io.RecoveryIssue>) {
+        std.sync.Shared.with_mutex(state) { mut st => st.recovery = issue }
+    }
+    fn recovery_issue() -> Option<zdb_core.io.storage_io.RecoveryIssue> {
+        std.sync.Shared.with_mutex(state) { st => st.recovery }
+    }
     fn sync_dir(path: str) fails { zdb_core.io.storage_io.StorageError } {
-        sim_sync_dir(state, path)
+        sim_sync_dir(state, path)?
     }
     fn advise(_handle: u64, _offset: u64, _len: u64, _advice: zdb_core.io.storage_io.FileAdvice) {}
 }
@@ -663,6 +896,7 @@ test "SimStorageIo crash durability and ENOSPC" {
         let h = zdb_core.io.storage_io.StorageIo.open("wal.log", zdb_core.io.storage_io.OpenFlags { read: true, write: true, create: true })?
         zdb_core.io.storage_io.pwrite_all(h, "durable-1", 0)?
         zdb_core.io.storage_io.StorageIo.fsync(h)?
+        zdb_core.io.storage_io.StorageIo.sync_dir(".")?
         zdb_core.io.storage_io.pwrite_all(h, "unflushed", 9)?
 
         let r_enospc: Result<(), zdb_core.io.storage_io.StorageError> = try {
@@ -732,5 +966,38 @@ test "SimNetworkIo latency, asymmetric partition, and healing" {
             .None => { assert false; return },
         }
         assert std.bytes.eq(msg3.payload.view_of(), "delivered-after-clear")
+    }
+}
+
+test "SimStorageIo models both outcomes of a truncate before its fsync" {
+    for via_open in [false, true] {
+        let dropped = 0u64
+        let persisted = 0u64
+        for seed in 1u64..65u64 {
+            let sim = SimStorageIo.new(seed, StorageFaultConfig { reorder_before_fsync: true })
+            defer sim.close()
+            provide { SimStorageLayer(sim.handle()) } {
+                let fd = zdb_core.io.storage_io.StorageIo.open("data", zdb_core.io.storage_io.OpenFlags { write: true, create: true })?
+                zdb_core.io.storage_io.pwrite_all(fd, "prior", 0u64)?
+                zdb_core.io.storage_io.StorageIo.fsync(fd)?
+                zdb_core.io.storage_io.StorageIo.sync_dir(".")?
+                if via_open {
+                    zdb_core.io.storage_io.StorageIo.close(fd)
+                    let _ = zdb_core.io.storage_io.StorageIo.open("data", zdb_core.io.storage_io.OpenFlags { write: true, truncate: true })?
+                } else {
+                    zdb_core.io.storage_io.StorageIo.truncate(fd, 2u64)?
+                }
+                sim.crash()
+                let read = zdb_core.io.storage_io.StorageIo.open("data", zdb_core.io.storage_io.OpenFlags {})?
+                defer zdb_core.io.storage_io.StorageIo.close(read)
+                let len = zdb_core.io.storage_io.StorageIo.file_size(read)?
+                if len == 5u64 { dropped = dropped + 1u64 }
+                else {
+                    assert len == (if via_open { 0u64 } else { 2u64 })
+                    persisted = persisted + 1u64
+                }
+            }
+        }
+        assert dropped > 0u64 && persisted > 0u64
     }
 }

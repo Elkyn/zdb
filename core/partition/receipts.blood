@@ -287,21 +287,38 @@ pub fn Receipts.check_idempotency_or_expired_scoped(
     needs { zdb_core.io.storage_io.StorageIo }
     fails { ReceiptError }
 {
+    let at = snapshot_seq ?? lsm.latest_seq()
     let floor = try {
-        zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(
-            lsm,
-            partition_id,
-            snapshot_seq,
-        )?
+        zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(lsm, partition_id, .Some(at))?
     } catch {
         _ => fail ReceiptError.StorageFailure
     }
+    Receipts.check_at_floor(
+        lsm, partition_id, clients, mutation_id, base_revision, expected_request_hash, at, floor,
+    )?
+}
+
+/// The partition writer obtains the floor and receipt at the same
+/// visible sequence. A floor from another snapshot must never be reused.
+pub fn Receipts.check_at_floor(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+    clients: ClientIds,
+    mutation_id: str,
+    base_revision: u64,
+    expected_request_hash: Option<[u8; 32]>,
+    at: u64,
+    floor: u64,
+) -> IdempotencyCheck
+    needs { zdb_core.io.storage_io.StorageIo }
+    fails { ReceiptError }
+{
     let existing = Receipts.lookup_with_legacy_fallback(
         lsm,
         partition_id,
         clients,
         mutation_id,
-        snapshot_seq,
+        .Some(at),
     )?
     match move existing {
         .Some(rec) => {
@@ -359,7 +376,7 @@ pub fn Receipts.put_to_batch(
 ) {
     let key = zdb_core.codec.storage_codec.encode_receipt_key(partition_id, client_id, mutation_id)
     let val = zdb_core.codec.storage_codec.encode_receipt_value(receipt)
-    batch.put(key.view_of(), val.view_of())
+    batch.put_owned(move key, move val)
 }
 
 priv fn receipt_partition_range(partition_id: str) -> zdb_core.codec.storage_codec.KeyRange {
@@ -376,6 +393,18 @@ priv fn receipt_partition_range(partition_id: str) -> zdb_core.codec.storage_cod
     zdb_core.codec.storage_codec.KeyRange { start: move start, end: move end }
 }
 
+/// Only a complete first-unexamined receipt key from this partition can
+/// resume a sweep. The row itself may have been removed in the meantime.
+pub fn valid_sweep_key(partition_id: str, key: [u8]) -> bool {
+    if key.len == 0u64 || key[0] != zdb_core.codec.storage_codec.KeyFamily.Receipt.to_u8() { return false }
+    let pos = 1u64
+    let pid = try { zdb_core.codec.storage_codec.decode_bytes(key, mut pos)? } catch { _ => return false }
+    if std.bytes.cmp(pid.view_of(), partition_id) != .Equal { return false }
+    let _client = try { zdb_core.codec.storage_codec.decode_bytes(key, mut pos)? } catch { _ => return false }
+    let _mutation = try { zdb_core.codec.storage_codec.decode_bytes(key, mut pos)? } catch { _ => return false }
+    pos == key.len
+}
+
 pub fn Receipts.stage_sweep_up_to_floor_bounded_bytes(
     lsm: zdb_core.storage.lsm.LsmEngine,
     mut batch: zdb_core.storage.wal.WriteBatch,
@@ -388,9 +417,36 @@ pub fn Receipts.stage_sweep_up_to_floor_bounded_bytes(
     needs { zdb_core.io.storage_io.StorageIo }
     fails { ReceiptError }
 {
+    let (stats, _) = Receipts.stage_sweep_page(
+        lsm, mut batch, partition_id, floor_revision, max_deletes, max_bytes, snapshot_seq, [], std.u64.MAX,
+    )?
+    stats
+}
+
+/// Returns the first unprocessed key. Publish that cursor only after the
+/// batch is durable. The replicated sweep retains its deterministic limit.
+pub fn Receipts.stage_sweep_page(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    mut batch: zdb_core.storage.wal.WriteBatch,
+    partition_id: str,
+    floor_revision: u64,
+    max_deletes: u64,
+    max_bytes: u64,
+    snapshot_seq: Option<u64>,
+    resume: [u8],
+    scan_limit: u64,
+) -> (ReceiptSweepStats, Vec<u8>)
+    needs { zdb_core.io.storage_io.StorageIo }
+    fails { ReceiptError }
+{
     let range = receipt_partition_range(partition_id)
+    if resume.len > 0u64 && (!valid_sweep_key(partition_id, resume) ||
+        std.bytes.cmp(resume, range.start.view_of()) == .Less ||
+        std.bytes.cmp(resume, range.end.view_of()) != .Less) {
+        fail ReceiptError.CorruptReceipt
+    }
     let iter = try {
-        lsm.iterator(range.start.view_of(), range.end.view_of(), snapshot_seq)?
+        lsm.iterator(if resume.len > 0u64 { resume } else { range.start.view_of() }, range.end.view_of(), snapshot_seq)?
     } catch {
         _ => fail ReceiptError.StorageFailure
     }
@@ -398,7 +454,7 @@ pub fn Receipts.stage_sweep_up_to_floor_bounded_bytes(
     let scanned: u64 = 0u64
     let deleted: u64 = 0u64
     let staged_bytes: u64 = 0u64
-    let has_more = false
+    let next_key: Vec<u8> = Vec.new()
 
     while true {
         let opt_entry = try {
@@ -412,6 +468,10 @@ pub fn Receipts.stage_sweep_up_to_floor_bounded_bytes(
         match move opt_entry {
             .None => break,
             .Some(entry) => {
+                if scanned >= scan_limit {
+                    next_key = move entry.key
+                    break
+                }
                 scanned = scanned + 1u64
                 let rec = try {
                     zdb_core.codec.storage_codec.decode_receipt_value(entry.value.view_of())?
@@ -424,7 +484,7 @@ pub fn Receipts.stage_sweep_up_to_floor_bounded_bytes(
                 if rec.revision <= floor_revision {
                     let entry_bytes = 9u64 + entry.key.len()
                     if max_deletes > 0u64 && deleted >= max_deletes {
-                        has_more = true
+                        next_key = move entry.key
                         break
                     }
                     if max_bytes > 0u64 && (entry_bytes > max_bytes || staged_bytes > max_bytes - entry_bytes) {
@@ -432,7 +492,7 @@ pub fn Receipts.stage_sweep_up_to_floor_bounded_bytes(
                             iter.close()
                             fail ReceiptError.RecordTooLarge
                         }
-                        has_more = true
+                        next_key = move entry.key
                         break
                     }
                     batch.delete(entry.key.view_of())
@@ -444,11 +504,11 @@ pub fn Receipts.stage_sweep_up_to_floor_bounded_bytes(
     }
 
     iter.close()
-    ReceiptSweepStats {
+    (ReceiptSweepStats {
         scanned: scanned,
         deleted: deleted,
-        has_more: has_more,
-    }
+        has_more: next_key.len() > 0u64,
+    }, move next_key)
 }
 
 pub fn Receipts.stage_sweep_up_to_floor_bounded(

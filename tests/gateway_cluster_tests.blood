@@ -265,6 +265,11 @@ test "gateway: live 2-Core + 1-Gateway isolates overlapping sub_id=1 and enforce
             let ar = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx, ws)?
             assert zdb_core.codec.wire_codec.FrameHeader.decode(ar.view_of())?.msg_type == .AuthResp
 
+            let auth_pos = zdb_core.codec.wire_codec.header_size + 1u64
+            let _ = zdb_core.codec.wire_codec.read_bytes_slice(ar.view_of(), mut auth_pos)?
+            let first_version = read_u64_le_at(ar.view_of(), auth_pos)
+            assert first_version > 0u64
+
             // 3. Subscribe twice (round-robin Core 1 -> sub_id 1, Core 2 -> sub_id 1)
             let p1: Vec<u8> = Vec.new()
             zdb_core.codec.wire_codec.write_bytes(mut p1, "/orgs/alpha/posts")
@@ -283,6 +288,13 @@ test "gateway: live 2-Core + 1-Gateway isolates overlapping sub_id=1 and enforce
             let gw_sub_2 = read_u64_le_at(r2.view_of(), zdb_core.codec.wire_codec.header_size)
 
             assert gw_sub_1 > 0u64 && gw_sub_2 > 0u64 && gw_sub_1 != gw_sub_2
+
+            // Renew a token without changing its claims. Both existing core
+            // subscriptions must continue delivering on their original IDs.
+            zdb_tests.support.http_helpers.send_masked_ws_binary(ws, af.view_of())?
+            let renewed = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx, ws)?
+            assert zdb_core.codec.wire_codec.FrameHeader.decode(renewed.view_of())?.msg_type == .AuthResp
+            assert read_u64_le_at(renewed.view_of(), auth_pos) == first_version
 
             // 4. Write directly to Core 1 and Core 2; CoreRpcServer flush loop pushes deltas to Gateway!
             let doc_a = zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "v", value: .String("from-core-1") }])?
@@ -456,7 +468,7 @@ test "gateway: role-bound SecureChannel, Core JWT verification, Raft snapshot ca
                 "--mode=gateway", "--listen=127.0.0.1:0", "--core-endpoints", rpc_ep.clone(),
                 "--jwt-hs256-secret", jwt_sec.clone(), "--unsafe-gateway-hs256", "--metrics-require-auth",
             ], .None)?
-            let gw = zdb_server.gateway_main.GatewayServer.start(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {
+            let gw = zdb_server.gateway_main.GatewayServer.start_with_quotas(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {
                 ws_auth_deadline_ms: 120u64,
                 max_unauth_ws_connections: 4u64,
             })?
@@ -605,7 +617,7 @@ test "gateway: blocks HTTP unsubscribe_req cross-user DoS and bounds pre-auth WS
                 "--mode=gateway", "--listen=127.0.0.1:0", "--core-endpoints", rpc_ep,
                 "--jwt-hs256-secret", jwt_sec.clone(), "--unsafe-gateway-hs256",
             ], .None)?
-            let gw = zdb_server.gateway_main.GatewayServer.start(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {
+            let gw = zdb_server.gateway_main.GatewayServer.start_with_quotas(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {
                 ws_auth_deadline_ms: 120u64,
                 max_unauth_ws_connections: 2u64,
             })?

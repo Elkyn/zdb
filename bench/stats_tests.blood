@@ -208,6 +208,9 @@ test "Empty histogram, throughput, RSS helpers, and JSON summary rendering" {
     let summary = zdb_bench.stats.BenchSummary {
         smoke: true,
         io_mode: "posix",
+        file_sync: "fdatasync (fsync fallback)",
+        crc: "sse4.2",
+        durable_watermark: true,
         total_elapsed_ms: 1234.5,
         reports: move reports,
         index_sweep: Vec.new(),
@@ -218,6 +221,9 @@ test "Empty histogram, throughput, RSS helpers, and JSON summary rendering" {
     zdb_bench.stats.render_embedded_json_block(mut out, zdb_bench.stats.BenchConfigMeta {}, summary)
     let json_txt = out.to_str()?
     assert json_txt.contains("=== JSON SUMMARY ===")
+    assert json_txt.contains("\"wal_sync_durable_meta_per_commit\": true")
+    assert json_txt.contains("\"crc32c\": \"sse4.2\"")
+    assert json_txt.contains("fdatasync (fsync fallback)")
     assert json_txt.contains("\"recorder_mem_bytes\": 101520")
     assert json_txt.contains("\\\"quoted\\\"\\\\slash")
     assert json_txt.contains("=== END JSON SUMMARY ===")
@@ -296,6 +302,8 @@ test "HdrHistogram single-sample, merge-empty, TrackingAllocator manual accounti
         smoke: true,
         target_url: "ws://127.0.0.1:7654/ws",
         auto_spawned: true,
+        managed_server_bin: "./build/bin/hemefox",
+        watermark_requested: false,
         total_elapsed_ms: 150.0,
         reports: move ereports,
     }
@@ -308,4 +316,5 @@ test "HdrHistogram single-sample, merge-empty, TrackingAllocator manual accounti
     let ee = etxt.find(e_end)?
     let eparsed = std.json.Value.parse(etxt[es..ee])?
     assert eparsed.is_object()
+    assert etxt.contains("\"managed_watermark_requested\": false")
 }

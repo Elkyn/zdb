@@ -773,7 +773,6 @@ test "realtime: rapid burst into Coalescer and BackpressureManager with mid-burs
                 if move mem_opt is .Some(m) { m.close() }
                 if move trk_opt is .Some(t) { t.close() }
                 defer pe.close()
-                pe.set_defer_wal_sync(true)
 
                 zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
                     id: 1u32,
@@ -932,7 +931,6 @@ test "realtime: slow client overload triggers FORCE_RESYNC with bounded memory w
         if move no_mem is .Some(m) { m.close() }
         if move no_trk is .Some(t) { t.close() }
         defer pe.close()
-        pe.set_defer_wal_sync(true)
 
         let ev_ch = std.sync.Channel.new<zdb_core.model.mutation.ChangeEvent>(512u64)
         defer std.sync.Channel.release(move ev_ch)

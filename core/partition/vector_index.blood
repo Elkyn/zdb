@@ -1,6 +1,9 @@
 namespace zdb_core.partition.vector_index
 
-pub const default_ef_search: u64 = 64u64
+pub const default_ef_search: u64 = 96u64
+pub const max_vector_ef_search: u64 = 1024u64
+pub const max_vector_k: u64 = 1000u64
+pub const exact_scan_threshold: u64 = 256u64
 pub const max_hnsw_layers: u8 = 16u8
 
 @derive(Copy, Eq, Show)
@@ -33,8 +36,19 @@ pub struct VectorGraphStats {
 
 pub fn dot_simd(a: [f32], b: [f32]) -> f32 {
     let n = if a.len < b.len { a.len } else { b.len }
-    let acc = std.simd.f32x8.splat(0.0f32)
+    let acc0 = std.simd.f32x8.splat(0.0f32)
+    let acc1 = std.simd.f32x8.splat(0.0f32)
+    let acc2 = std.simd.f32x8.splat(0.0f32)
+    let acc3 = std.simd.f32x8.splat(0.0f32)
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), acc0)
+        acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8u64), std.simd.f32x8.load_slice(b, i + 8u64), acc1)
+        acc2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 16u64), std.simd.f32x8.load_slice(b, i + 16u64), acc2)
+        acc3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 24u64), std.simd.f32x8.load_slice(b, i + 24u64), acc3)
+        i = i + 32u64
+    }
+    let acc = std.simd.f32x8.add(std.simd.f32x8.add(acc0, acc1), std.simd.f32x8.add(acc2, acc3))
     while i + 8u64 <= n {
         let va = std.simd.f32x8.load_slice(a, i)
         let vb = std.simd.f32x8.load_slice(b, i)
@@ -51,8 +65,23 @@ pub fn dot_simd(a: [f32], b: [f32]) -> f32 {
 
 pub fn l2_squared_simd(a: [f32], b: [f32]) -> f32 {
     let n = if a.len < b.len { a.len } else { b.len }
-    let acc = std.simd.f32x8.splat(0.0f32)
+    let acc0 = std.simd.f32x8.splat(0.0f32)
+    let acc1 = std.simd.f32x8.splat(0.0f32)
+    let acc2 = std.simd.f32x8.splat(0.0f32)
+    let acc3 = std.simd.f32x8.splat(0.0f32)
     let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let d0 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i))
+        acc0 = std.simd.f32x8.fma(d0, d0, acc0)
+        let d1 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, i + 8u64), std.simd.f32x8.load_slice(b, i + 8u64))
+        acc1 = std.simd.f32x8.fma(d1, d1, acc1)
+        let d2 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, i + 16u64), std.simd.f32x8.load_slice(b, i + 16u64))
+        acc2 = std.simd.f32x8.fma(d2, d2, acc2)
+        let d3 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, i + 24u64), std.simd.f32x8.load_slice(b, i + 24u64))
+        acc3 = std.simd.f32x8.fma(d3, d3, acc3)
+        i = i + 32u64
+    }
+    let acc = std.simd.f32x8.add(std.simd.f32x8.add(acc0, acc1), std.simd.f32x8.add(acc2, acc3))
     while i + 8u64 <= n {
         let va = std.simd.f32x8.load_slice(a, i)
         let vb = std.simd.f32x8.load_slice(b, i)
@@ -154,7 +183,7 @@ pub fn extract_vector_from_value(
     field_name: str,
     expected_dims: u32,
 ) -> Option<Vec<f32>> {
-    let fv = zdb_core.model.schema.get_field_by_path(val, field_name)
+    let .Some(fv) = zdb_core.model.schema.get_field_by_path_view(val, field_name) else { return .None }
     match fv {
         .Array(items) => {
             if items.len() == 0u64 || items.len() > zdb_core.model.schema.max_vector_dimensions {
@@ -257,14 +286,35 @@ impl std.Ord for MaxCand {
     }
 }
 
-// --- HNSW Graph (Arena-Based) ---
+// Pruning may leave an edge with no reciprocal link. A slot can be
+// recycled without redirecting an old incoming edge to a new document.
+@derive(Copy)
+priv struct Link {
+    id: u32,
+    generation: u32,
+}
 
 priv struct HnswNode {
     path: zdb_core.model.path.Path,
-    vec: Vec<f32>,
-    deleted: bool,
     level: u8,
-    neighbors: Vec<Vec<u32>>,
+    neighbors: Vec<Vec<Link>>,
+}
+
+// One active traversal per graph. The graph's mutable borrow (or the
+// VectorIndex mutex) gives the search exclusive use of this scratch list.
+priv struct VisitedList {
+    marks: Vec<u32> = Vec.new(),
+    epoch: u32 = 0u32,
+}
+
+priv fn VisitedList.begin(mut visits: VisitedList, size: u64) -> u32 {
+    if visits.epoch == std.u32.MAX {
+        for i in 0u64..visits.marks.len() { visits.marks[i] = 0u32 }
+        visits.epoch = 0u32
+    }
+    while visits.marks.len() < size { visits.marks.push(0u32) }
+    visits.epoch = visits.epoch + 1u32
+    visits.epoch
 }
 
 pub struct HnswGraph {
@@ -275,11 +325,15 @@ pub struct HnswGraph {
     ef_construction: u16,
     level_mult: f64,
     nodes: Vec<HnswNode>,
+    vectors: Vec<f32> = Vec.new(),
+    generations: Vec<u32> = Vec.new(),
+    free_slots: Vec<Link> = Vec.new(),
+    visited: VisitedList = VisitedList {},
     path_to_id: std.Map<str, u32>,
     active_count: u64,
     entry_point: Option<u32>,
     max_level: u8,
-    rng_state: u64,
+    index_id: u32,
 }
 
 pub fn HnswGraph.new(
@@ -287,6 +341,7 @@ pub fn HnswGraph.new(
     metric: zdb_core.model.schema.VectorMetric,
     m_in: u16,
     ef_construction_in: u16,
+    index_id: u32 = 1u32,
 ) -> HnswGraph {
     let m = if m_in < 2u16 { 2u16 } else { m_in }
     let ef_c = if ef_construction_in < 4u16 { 4u16 } else { ef_construction_in }
@@ -303,24 +358,14 @@ pub fn HnswGraph.new(
         active_count: 0u64,
         entry_point: .None,
         max_level: 0u8,
-        rng_state: 0x9E3779B97F4A7C15u64,
+        index_id,
     }
 }
 
-priv fn next_random_u64(mut g: HnswGraph) -> u64 {
-    let x = g.rng_state
-    x = x ^ (x << 13)
-    x = x ^ (x >> 7)
-    x = x ^ (x << 17)
-    if x == 0u64 {
-        x = 0x9E3779B97F4A7C15u64
-    }
-    g.rng_state = x
-    x
-}
-
-priv fn sample_level(mut g: HnswGraph) -> u8 {
-    let r = next_random_u64(mut g)
+// Assign a stable level independent of the insertion order and of
+// whether this graph was built online or replayed after a restart.
+priv fn sample_level(g: HnswGraph, path: zdb_core.model.path.Path) -> u8 {
+    let r = zdb_core.io.rng.Rng.wyhash(0x5A44425F564543u64 ^ g.index_id.to_u64(), path.bytes)
     // Uniform (0, 1] in f64
     let mant = (r >> 11) | 1u64
     let u = mant.to_f64() / 9007199254740992.0
@@ -360,6 +405,13 @@ priv fn prepare_vector(
     out
 }
 
+@inline(always)
+priv fn node_vector(g: HnswGraph, slot: u64) -> [f32] from { g } {
+    let width = g.dims.to_u64()
+    let base = slot * width
+    g.vectors.view_of()[base..(base + width)]
+}
+
 priv fn greedy_search_layer_single(
     g: HnswGraph,
     query: [f32],
@@ -367,13 +419,15 @@ priv fn greedy_search_layer_single(
     layer: u8,
 ) -> (u32, f32) {
     let cur_id = start_id
-    let cur_dist = compute_prepared_distance(g.metric, query, g.nodes[cur_id.to_u64()].vec.view_of())
+    let cur_dist = compute_prepared_distance(g.metric, query, node_vector(g, cur_id.to_u64()))
     while true {
         let improved = false
         let node_idx = cur_id.to_u64()
         if layer.to_u64() < g.nodes[node_idx].neighbors.len() {
-            for nb in g.nodes[node_idx].neighbors[layer.to_u64()].view_of() {
-                let d = compute_prepared_distance(g.metric, query, g.nodes[nb.to_u64()].vec.view_of())
+            for edge in g.nodes[node_idx].neighbors[layer.to_u64()].view_of() {
+                let nb = edge.id
+                if g.generations[nb.to_u64()] != edge.generation { continue }
+                let d = compute_prepared_distance(g.metric, query, node_vector(g, nb.to_u64()))
                 if d < cur_dist {
                     cur_dist = d
                     cur_id = nb
@@ -389,25 +443,19 @@ priv fn greedy_search_layer_single(
 }
 
 priv fn search_layer(
-    g: HnswGraph,
+    mut g: HnswGraph,
     query: [f32],
     ep: u32,
     ef: u64,
     layer: u8,
 ) -> Vec<MaxCand> {
     let total_nodes = g.nodes.len()
-    let visited: Vec<bool> = Vec.with_capacity(total_nodes)
-    let vi: u64 = 0u64
-    while vi < total_nodes {
-        visited.push(false)
-        vi = vi + 1u64
-    }
-
+    let epoch = g.visited.begin(total_nodes)
     let cands: std.BinaryHeap<MinCand> = std.BinaryHeap.new()
     let results: std.BinaryHeap<MaxCand> = std.BinaryHeap.new()
 
-    let ep_dist = compute_prepared_distance(g.metric, query, g.nodes[ep.to_u64()].vec.view_of())
-    visited[ep.to_u64()] = true
+    let ep_dist = compute_prepared_distance(g.metric, query, node_vector(g, ep.to_u64()))
+    g.visited.marks[ep.to_u64()] = epoch
     cands.push(MinCand { dist: ep_dist, id: ep })
     results.push(MaxCand { dist: ep_dist, id: ep })
 
@@ -426,13 +474,14 @@ priv fn search_layer(
 
         let cur_idx = cur.id.to_u64()
         if layer.to_u64() < g.nodes[cur_idx].neighbors.len() {
-            for nb in g.nodes[cur_idx].neighbors[layer.to_u64()].view_of() {
+            for edge in g.nodes[cur_idx].neighbors[layer.to_u64()].view_of() {
+                let nb = edge.id
                 let nb_idx = nb.to_u64()
-                if nb_idx >= total_nodes || visited[nb_idx] {
+                if g.visited.marks[nb_idx] == epoch || g.generations[nb_idx] != edge.generation {
                     continue
                 }
-                visited[nb_idx] = true
-                let d = compute_prepared_distance(g.metric, query, g.nodes[nb_idx].vec.view_of())
+                g.visited.marks[nb_idx] = epoch
+                let d = compute_prepared_distance(g.metric, query, node_vector(g, nb_idx))
                 let cur_worst = match results.peek_view() {
                     .Some(w) => w.dist,
                     .None => std.f32.INFINITY,
@@ -478,9 +527,9 @@ priv fn select_neighbors_heuristic(
         if selected.len() >= max_conn {
             break
         }
-        let c_vec = g.nodes[c.id.to_u64()].vec.view_of()
+        let c_vec = node_vector(g, c.id.to_u64())
         let closer_to_base = for r_id in selected.view_of() {
-            let r_vec = g.nodes[r_id.to_u64()].vec.view_of()
+            let r_vec = node_vector(g, r_id.to_u64())
             let d_rc = compute_prepared_distance(g.metric, r_vec, c_vec)
             if d_rc < c.dist {
                 break false
@@ -510,25 +559,33 @@ priv fn max_conns_for_layer(g: HnswGraph, layer: u8) -> u64 {
 }
 
 pub fn HnswGraph.delete(mut g: HnswGraph, path: zdb_core.model.path.Path) -> bool {
-    match g.path_to_id.remove(path.bytes) {
-        .None => false,
-        .Some(nid) => {
-            let idx = nid.to_u64()
-            if idx < g.nodes.len() && !g.nodes[idx].deleted {
-                g.nodes[idx].deleted = true
-                if g.active_count > 0u64 {
-                    g.active_count = g.active_count - 1u64
-                }
-                if g.active_count == 0u64 {
-                    g.entry_point = .None
-                    g.max_level = 0u8
-                }
-                true
-            } else {
-                false
+    let .Some(id) = g.path_to_id.remove(path.bytes) else { return false }
+    let idx = id.to_u64()
+    let generation = g.generations[idx]
+    g.generations[idx] = 0u32
+    if generation < std.u32.MAX {
+        g.free_slots.push(Link { id, generation: generation + 1u32 })
+    }
+    g.nodes[idx] = HnswNode { path: zdb_core.model.path.Path.root(), level: 0u8, neighbors: Vec.new() }
+    g.active_count = g.active_count - 1u64
+    if g.entry_point == .Some(id) {
+        g.entry_point = .None
+        g.max_level = 0u8
+        for i in 0u64..g.nodes.len() {
+            if g.generations[i] == 0u32 { continue }
+            if g.entry_point is .None || g.nodes[i].level > g.max_level {
+                g.entry_point = .Some(i.to_u32())
+                g.max_level = g.nodes[i].level
             }
         }
     }
+    true
+}
+
+priv fn links(g: HnswGraph, ids: [u32]) -> Vec<Link> {
+    let result: Vec<Link> = Vec.with_capacity(ids.len)
+    for id in ids { result.push(Link { id, generation: g.generations[id.to_u64()] }) }
+    result
 }
 
 pub fn HnswGraph.upsert(
@@ -541,22 +598,34 @@ pub fn HnswGraph.upsert(
     // Tombstone any prior node at this path
     let _ = HnswGraph.delete(mut g, path)
 
-    let new_level = sample_level(mut g)
-    let neighbors_layers: Vec<Vec<u32>> = Vec.with_capacity(new_level.to_u64() + 1u64)
+    let new_level = sample_level(g, path)
+    let neighbors_layers: Vec<Vec<Link>> = Vec.with_capacity(new_level.to_u64() + 1u64)
     let li: u8 = 0u8
     while li <= new_level {
         neighbors_layers.push(Vec.new())
         li = li + 1u8
     }
 
-    let new_id = g.nodes.len().to_u32()
-    g.nodes.push(HnswNode {
-        path: path.clone(),
-        vec: move prep,
-        deleted: false,
-        level: new_level,
-        neighbors: move neighbors_layers,
-    })
+    let node = HnswNode { path: path.clone(), level: new_level, neighbors: move neighbors_layers }
+    let slot: Option<Link> = try { Option.Some(g.free_slots.pop()?) } catch { std.NotFound => Option.None }
+    let self_link = match slot {
+        .Some(free) => {
+            let idx = free.id.to_u64()
+            g.nodes[idx] = move node
+            g.generations[idx] = free.generation
+            let start = idx * g.dims.to_u64()
+            for i in 0u64..prep.len() { g.vectors[start + i] = prep[i] }
+            free
+        }
+        .None => {
+            let id = g.nodes.len().to_u32()
+            g.nodes.push(move node)
+            g.generations.push(1u32)
+            for x in prep.view_of() { g.vectors.push(x) }
+            Link { id, generation: 1u32 }
+        }
+    }
+    let new_id = self_link.id
     g.path_to_id.insert(path.bytes.clone(), new_id)
     g.active_count = g.active_count + 1u64
 
@@ -569,8 +638,7 @@ pub fn HnswGraph.upsert(
         .Some(ep) => ep,
     }
 
-    let q_vec = g.nodes[new_id.to_u64()].vec.clone()
-    let q_slice = q_vec.view_of()
+    let q_slice = prep.view_of()
 
     let cur_obj = cur_ep
     let top_l = g.max_level
@@ -589,27 +657,30 @@ pub fn HnswGraph.upsert(
     let start_l = if new_level < top_l { new_level } else { top_l }
     let l = start_l
     while true {
-        let cands = search_layer(g, q_slice, cur_obj, g.ef_construction.to_u64(), l)
+        let cands = search_layer(mut g, q_slice, cur_obj, g.ef_construction.to_u64(), l)
         let max_c = max_conns_for_layer(g, l)
         let selected = select_neighbors_heuristic(g, new_id, cands.view_of(), max_c)
 
         // Set forward neighbors on new_id
-        g.nodes[new_id.to_u64()].neighbors[l.to_u64()] = selected.clone()
+        let forward = links(g, selected.view_of())
+        g.nodes[new_id.to_u64()].neighbors[l.to_u64()] = move forward
 
         // Add reverse edges and shrink if neighbor exceeds max_c
         for nb_id in selected.view_of() {
             let nb_idx = nb_id.to_u64()
             if l.to_u64() < g.nodes[nb_idx].neighbors.len() {
-                g.nodes[nb_idx].neighbors[l.to_u64()].push(new_id)
+                g.nodes[nb_idx].neighbors[l.to_u64()].push(self_link)
                 let nb_len = g.nodes[nb_idx].neighbors[l.to_u64()].len()
                 if nb_len > max_c {
-                    let nb_vec = g.nodes[nb_idx].vec.clone()
+                    let nb_vec = node_vector(g, nb_idx)
                     let nb_cands: Vec<MaxCand> = Vec.with_capacity(nb_len)
-                    for e_id in g.nodes[nb_idx].neighbors[l.to_u64()].view_of() {
+                    for edge in g.nodes[nb_idx].neighbors[l.to_u64()].view_of() {
+                        let e_id = edge.id
+                        if g.generations[e_id.to_u64()] != edge.generation { continue }
                         let d = compute_prepared_distance(
                             g.metric,
-                            nb_vec.view_of(),
-                            g.nodes[e_id.to_u64()].vec.view_of(),
+                            nb_vec,
+                            node_vector(g, e_id.to_u64()),
                         )
                         nb_cands.push(MaxCand { dist: d, id: e_id })
                     }
@@ -617,7 +688,8 @@ pub fn HnswGraph.upsert(
                         if a.dist < b.dist { .Less } else if a.dist > b.dist { .Greater } else { a.id.cmp(b.id) }
                     }
                     let pruned = select_neighbors_heuristic(g, nb_id, nb_cands.view_of(), max_c)
-                    g.nodes[nb_idx].neighbors[l.to_u64()] = move pruned
+                    let kept = links(g, pruned.view_of())
+                    g.nodes[nb_idx].neighbors[l.to_u64()] = move kept
                 }
             }
         }
@@ -637,8 +709,49 @@ pub fn HnswGraph.upsert(
     }
 }
 
+priv fn compare_hits(g: HnswGraph, a: MaxCand, b: MaxCand) -> Ordering {
+    if a.dist < b.dist { return .Less }
+    if a.dist > b.dist { return .Greater }
+    zdb_core.model.path.Path.order(g.nodes[a.id.to_u64()].path, g.nodes[b.id.to_u64()].path)
+}
+
+priv fn offer_exact(g: HnswGraph, mut heap: Vec<MaxCand>, row: MaxCand, k: u64) {
+    let slot = heap.len()
+    if slot < k {
+        heap.push(row)
+        while slot > 0u64 {
+            let parent = (slot - 1u64) / 2u64
+            if compare_hits(g, heap[parent], heap[slot]) != .Less { break }
+            std.Vec.swap(mut heap, parent, slot)
+            slot = parent
+        }
+    } else if compare_hits(g, row, heap[0]) == .Less {
+        heap[0] = row
+        slot = 0u64
+        while 2u64 * slot + 1u64 < k {
+            let child = 2u64 * slot + 1u64
+            if child + 1u64 < k && compare_hits(g, heap[child], heap[child + 1u64]) == .Less {
+                child = child + 1u64
+            }
+            if compare_hits(g, heap[slot], heap[child]) != .Less { break }
+            std.Vec.swap(mut heap, slot, child)
+            slot = child
+        }
+    }
+}
+
+priv fn exact_search(g: HnswGraph, query: [f32], k: u64) -> Vec<MaxCand> {
+    let best: Vec<MaxCand> = Vec.with_capacity(std.num.min(k, g.active_count))
+    g.path_to_id.for_each { _, id =>
+        let d = compute_prepared_distance(g.metric, query, node_vector(g, id.to_u64()))
+        offer_exact(g, mut best, MaxCand { id, dist: d }, k)
+    }
+    best.sort_by { (a: MaxCand, b: MaxCand) -> Ordering => compare_hits(g, a, b) }
+    best
+}
+
 pub fn HnswGraph.search(
-    g: HnswGraph,
+    mut g: HnswGraph,
     raw_query: [f32],
     k: u64,
     ef_search_in: u64,
@@ -654,28 +767,41 @@ pub fn HnswGraph.search(
     let prep = prepare_vector(g.metric, g.dims, raw_query)?
     let q_slice = prep.view_of()
 
-    let cur_obj = ep
-    let lc = g.max_level
-    while lc > 0u8 {
-        let (next_obj, _) = greedy_search_layer_single(g, q_slice, cur_obj, lc)
-        cur_obj = next_obj
-        lc = lc - 1u8
+    let capped_k = std.num.min(k, max_vector_k)
+    let cands = if g.active_count <= exact_scan_threshold {
+        exact_search(g, q_slice, capped_k)
+    } else {
+        let cur_obj = ep
+        let lc = g.max_level
+        while lc > 0u8 {
+            let (next_obj, _) = greedy_search_layer_single(g, q_slice, cur_obj, lc)
+            cur_obj = next_obj
+            lc = lc - 1u8
+        }
+        let requested = if ef_search_in > 0u64 { ef_search_in } else { std.num.max(capped_k * 8u64, default_ef_search) }
+        let ef = std.num.max(capped_k, std.num.min(requested, max_vector_ef_search))
+        let ranked = search_layer(mut g, q_slice, cur_obj, ef, 0u8)
+        // The beam orders ties by slot. Resolve them by path before
+        // truncating the result, including a tie straddling the page.
+        let tied = false
+        for i in 1u64..ranked.len() {
+            if ranked[i].dist == ranked[i - 1u64].dist { tied = true; break }
+        }
+        if tied {
+            ranked.sort_by { (a: MaxCand, b: MaxCand) -> Ordering => compare_hits(g, a, b) }
+        }
+        ranked
     }
 
-    let tombstones = g.nodes.len() - g.active_count
-    let min_ef = k + tombstones
-    let ef = if ef_search_in > min_ef { ef_search_in } else { min_ef }
-    let cands = search_layer(g, q_slice, cur_obj, ef, 0u8)
-
-    let hits: Vec<VectorHit> = Vec.with_capacity(k)
+    let hits: Vec<VectorHit> = Vec.with_capacity(std.num.min(capped_k, g.active_count))
     for c in cands.view_of() {
         let node_idx = c.id.to_u64()
-        if node_idx < g.nodes.len() && !g.nodes[node_idx].deleted {
+        if node_idx < g.nodes.len() && g.generations[node_idx] != 0u32 {
             hits.push(VectorHit {
                 path: g.nodes[node_idx].path.clone(),
                 distance: c.dist,
             })
-            if hits.len() >= k {
+            if hits.len() >= capped_k {
                 break
             }
         }
@@ -709,19 +835,23 @@ pub linear struct VectorIndex {
     index_mgr: zdb_core.partition.index_manager.IndexManager,
 }
 
+priv fn VectorState.empty(partition_id: str) -> VectorState {
+    VectorState {
+        partition_id: partition_id.clone(),
+        indexed_revision: 0u64,
+        initialized: false,
+        synced_def_ids: Vec.new(),
+        graphs: std.Map.new(),
+    }
+}
+
 pub fn VectorIndex.new(
     partition_id: str,
     lsm: zdb_core.storage.lsm.LsmEngine,
     index_mgr: zdb_core.partition.index_manager.IndexManager,
 ) -> VectorIndex {
     VectorIndex {
-        inner: std.sync.Shared.new_mutex(VectorState {
-            partition_id: partition_id.clone(),
-            indexed_revision: 0u64,
-            initialized: false,
-            synced_def_ids: Vec.new(),
-            graphs: std.Map.new(),
-        }),
+        inner: std.sync.Shared.new_mutex(VectorState.empty(partition_id)),
         catchup_lock: std.sync.Shared.new_mutex(()),
         lsm: lsm.share(),
         index_mgr: index_mgr.share(),
@@ -751,15 +881,28 @@ pub fn VectorIndex.indexed_revision(vi: VectorIndex) -> u64 {
     }
 }
 
-priv fn list_active_vector_defs(im: zdb_core.partition.index_manager.IndexManager) -> Vec<zdb_core.model.schema.IndexDef> {
-    let all = zdb_core.partition.index_manager.IndexManager.list_indexes(im)
+// A building definition receives mutations only after this partition
+// has installed its complete image. Other partitions may still be busy.
+priv fn list_active_vector_defs(vi: VectorIndex) -> Vec<zdb_core.model.schema.IndexDef> {
+    let all = vi.index_mgr.list_indexes()
     let out: Vec<zdb_core.model.schema.IndexDef> = Vec.new()
     for d in move all {
-        if d.kind == .Vector && d.state != .Dropping {
-            out.push(move d)
+        if d.kind != .Vector || d.state == .Dropping { continue }
+        if d.state == .Building {
+            let installed = std.sync.Shared.with_mutex(vi.inner) { st =>
+                for id in st.synced_def_ids.view_of() {
+                    if id == d.id { break true }
+                } else { false }
+            }
+            if !installed { continue }
         }
+        out.push(move d)
     }
     out
+}
+
+pub fn VectorIndex.has_live_definition(vi: VectorIndex) -> bool {
+    list_active_vector_defs(vi).len() != 0u64
 }
 
 priv fn defs_need_rebuild_vec(synced: [u32], active: [zdb_core.model.schema.IndexDef]) -> bool {
@@ -786,7 +929,7 @@ priv fn set_synced_vec_ids(mut st: VectorState, active: [zdb_core.model.schema.I
 }
 
 pub fn VectorIndex.has_removed_def(vi: VectorIndex) -> bool {
-    let active = list_active_vector_defs(vi.index_mgr)
+    let active = list_active_vector_defs(vi)
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
         for sid in st.synced_def_ids.view_of() {
             let still_exists = for d in active.view_of() {
@@ -835,7 +978,7 @@ priv fn apply_vec_doc_to_state(
                 let vec_opt = extract_vector_from_value(val, field_name, def.vector_dims)
                 let g = match st.graphs.remove(def.id) {
                     .Some(existing) => existing,
-                    .None => HnswGraph.new(def.vector_dims, def.vector_metric, def.vector_m, def.vector_ef_construction),
+                    .None => HnswGraph.new(def.vector_dims, def.vector_metric, def.vector_m, def.vector_ef_construction, def.id),
                 }
                 match vec_opt {
                     .None => {
@@ -902,6 +1045,46 @@ priv fn decode_record_key_path(partition_id: str, key: [u8]) -> Option<zdb_core.
     .Some(move p)
 }
 
+/// A private image for one online build. Its contents are never exposed
+/// by a read handle or retained by a durable checkpoint.
+pub struct VectorBuild {
+    priv image: VectorState,
+    priv defs: Vec<zdb_core.model.schema.IndexDef>,
+}
+
+pub fn VectorIndex.begin_build(vi: VectorIndex, def: zdb_core.model.schema.IndexDef) -> VectorBuild {
+    let pid = std.sync.Shared.with_mutex(vi.inner) { st => st.partition_id.clone() }
+    let image = VectorState.empty(pid)
+    let defs: Vec<zdb_core.model.schema.IndexDef> = Vec.with_capacity(1u64)
+    defs.push(def.clone())
+    VectorBuild { image: move image, defs: move defs }
+}
+
+pub fn VectorBuild.apply(
+    mut build: VectorBuild, path: zdb_core.model.path.Path, value: Option<zdb_core.model.value.Value>,
+) {
+    apply_vec_doc_to_state(mut build.image, build.defs.view_of(), path, value)
+}
+
+/// The caller owns the partition write gate through the final journal page.
+/// A preexisting index may lag. Do not advance its shared revision here.
+pub fn VectorIndex.install_build(vi: VectorIndex, move build: VectorBuild, revision: u64) {
+    let VectorBuild { image, defs } = move build
+    let id = defs[0].id
+    std.sync.Shared.with_mutex(vi.catchup_lock) { mut _guard =>
+        std.sync.Shared.with_mutex(vi.inner) { mut st =>
+            let _ = st.graphs.remove(id)
+            if image.graphs.remove(id) is .Some(value) { st.graphs.insert(id, move value) }
+            let known = for k in st.synced_def_ids.view_of() { if k == id { break true } } else { false }
+            if !known { st.synced_def_ids.push(id) }
+            if !st.initialized {
+                st.indexed_revision = revision
+                st.initialized = true
+            }
+        }
+    }
+}
+
 pub fn VectorIndex.rebuild_from_storage(
     vi: VectorIndex,
     current_revision: u64,
@@ -910,7 +1093,7 @@ pub fn VectorIndex.rebuild_from_storage(
     let pid = std.sync.Shared.with_mutex(vi.inner) { mut st =>
         st.partition_id.clone()
     }
-    let vec_defs = list_active_vector_defs(vi.index_mgr)
+    let vec_defs = list_active_vector_defs(vi)
     let range = zdb_core.codec.storage_codec.encode_record_prefix_range(
         pid,
         zdb_core.model.path.Path.root(),
@@ -921,7 +1104,7 @@ pub fn VectorIndex.rebuild_from_storage(
         _ => fail VectorError.StorageFailure
     }
 
-    let records: Vec<(zdb_core.model.path.Path, zdb_core.model.value.Value)> = Vec.new()
+    let image = VectorState.empty(pid)
     while true {
         let opt_entry = try {
             iter.next()?
@@ -951,22 +1134,19 @@ pub fn VectorIndex.rebuild_from_storage(
                     }
                 }
                 if !env.deleted {
-                    records.push((move path, move env.payload))
+                    apply_vec_doc_to_state(mut image, vec_defs.view_of(), path, .Some(move env.payload))
                 }
             }
         }
     }
     iter.close()
 
+    // Publish only after every record has been decoded successfully.
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
-        st.graphs.clear()
-        for (p, v) in move records {
-            apply_vec_doc_to_state(mut st, vec_defs.view_of(), p, .Some(v))
-        }
+        if st.initialized && st.indexed_revision > current_revision { return }
+        st.graphs = move image.graphs
         set_synced_vec_ids(mut st, vec_defs.view_of())
-        if current_revision > st.indexed_revision {
-            st.indexed_revision = current_revision
-        }
+        st.indexed_revision = current_revision
         st.initialized = true
     }
 }
@@ -976,7 +1156,7 @@ pub fn VectorIndex.ensure_indexed_initial(
     current_revision: u64,
     snapshot_seq: Option<u64>,
 ) needs { zdb_core.io.storage_io.StorageIo } fails { VectorError } {
-    let active = list_active_vector_defs(vi.index_mgr)
+    let active = list_active_vector_defs(vi)
     let already = std.sync.Shared.with_mutex(vi.inner) { mut st =>
         st.initialized && !defs_need_rebuild_vec(st.synced_def_ids.view_of(), active.view_of())
     }
@@ -984,7 +1164,7 @@ pub fn VectorIndex.ensure_indexed_initial(
         return
     }
     std.sync.Shared.with_mutex(vi.catchup_lock) { mut _guard =>
-        let active2 = list_active_vector_defs(vi.index_mgr)
+        let active2 = list_active_vector_defs(vi)
         let already2 = std.sync.Shared.with_mutex(vi.inner) { mut st =>
             st.initialized && !defs_need_rebuild_vec(st.synced_def_ids.view_of(), active2.view_of())
         }
@@ -1005,7 +1185,7 @@ pub fn VectorIndex.catch_up_to_revision(
     snapshot_seq: Option<u64>,
 ) needs { zdb_core.io.storage_io.StorageIo } fails { VectorError } {
     std.sync.Shared.with_mutex(vi.catchup_lock) { mut _guard =>
-        let vec_defs = list_active_vector_defs(vi.index_mgr)
+        let vec_defs = list_active_vector_defs(vi)
         let (pid, need_rebuild, cur_rev) = std.sync.Shared.with_mutex(vi.inner) { mut st =>
             let need_rb = !st.initialized || defs_need_rebuild_vec(st.synced_def_ids.view_of(), vec_defs.view_of())
             (st.partition_id.clone(), need_rb, st.indexed_revision)
@@ -1046,6 +1226,7 @@ pub fn VectorIndex.catch_up_to_revision(
             .Ok(events) => {
                 std.sync.Shared.with_mutex(vi.inner) { mut st =>
                     for ev in move events {
+                        if ev.revision <= st.indexed_revision { continue }
                         if ev.op == .Delete {
                             apply_vec_doc_to_state(mut st, vec_defs.view_of(), ev.record_path, .None)
                         } else if !(ev.after_or_delta is .Absent) {
@@ -1061,34 +1242,54 @@ pub fn VectorIndex.catch_up_to_revision(
     }
 }
 
+// Journal catch-up and a writer may race to install the same commit.
+// Never move the image backwards or advance over a deferred revision.
+priv fn prepare_revision(
+    mut st: VectorState, defs: [zdb_core.model.schema.IndexDef], revision: u64,
+) -> bool {
+    if st.initialized {
+        if revision <= st.indexed_revision || revision > st.indexed_revision.saturating_add(1u64) { return false }
+        if defs_need_rebuild_vec(st.synced_def_ids.view_of(), defs) {
+            st.initialized = false
+            return false
+        }
+    } else {
+        if revision > 1u64 || st.indexed_revision != 0u64 { return false }
+        set_synced_vec_ids(mut st, defs)
+        st.initialized = true
+    }
+    true
+}
+
+/// Install every row of one revision under the same lock as search.
+pub fn VectorIndex.on_commit(
+    vi: VectorIndex,
+    updates: [(zdb_core.model.path.Path, Option<zdb_core.model.value.Value>)],
+    revision: u64,
+) {
+    let defs = list_active_vector_defs(vi)
+    if defs.len() == 0u64 { return }
+    std.sync.Shared.with_mutex(vi.inner) { mut st =>
+        if !prepare_revision(mut st, defs.view_of(), revision) { return }
+        for (path, value) in updates {
+            apply_vec_doc_to_state(mut st, defs.view_of(), path, value)
+        }
+        st.indexed_revision = revision
+    }
+}
+
 pub fn VectorIndex.on_mutation(
     vi: VectorIndex,
     path: zdb_core.model.path.Path,
     new_val: Option<zdb_core.model.value.Value>,
     revision: u64,
 ) {
-    let vec_defs = list_active_vector_defs(vi.index_mgr)
-    if vec_defs.len() == 0u64 {
-        return
-    }
+    let defs = list_active_vector_defs(vi)
+    if defs.len() == 0u64 { return }
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
-        if !st.initialized {
-            if revision <= 1u64 && st.indexed_revision == 0u64 {
-                apply_vec_doc_to_state(mut st, vec_defs.view_of(), path, new_val)
-                set_synced_vec_ids(mut st, vec_defs.view_of())
-                st.indexed_revision = revision
-                st.initialized = true
-            }
-            return
-        }
-        if defs_need_rebuild_vec(st.synced_def_ids.view_of(), vec_defs.view_of()) {
-            st.initialized = false
-            return
-        }
-        apply_vec_doc_to_state(mut st, vec_defs.view_of(), path, new_val)
-        if revision > st.indexed_revision {
-            st.indexed_revision = revision
-        }
+        if !prepare_revision(mut st, defs.view_of(), revision) { return }
+        apply_vec_doc_to_state(mut st, defs.view_of(), path, new_val)
+        st.indexed_revision = revision
     }
 }
 
@@ -1103,6 +1304,12 @@ pub fn VectorIndex.on_delete(
 pub fn VectorIndex.on_drop_index(vi: VectorIndex, index_id: u32) {
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
         let _ = st.graphs.remove(index_id)
+        for i in 0..st.synced_def_ids.len() {
+            if st.synced_def_ids[i] == index_id {
+                let _ = st.synced_def_ids.swap_remove(i) catch { std.NotFound => break }
+                break
+            }
+        }
     }
 }
 
@@ -1121,11 +1328,13 @@ pub fn VectorIndex.search(
     query: [f32],
     k: u64,
     ef_search_opt: Option<u64>,
+    expected_revision: Option<u64> = .None,
 ) -> Vec<VectorHit> fails { VectorError } {
     let def = match zdb_core.partition.index_manager.IndexManager.get_index(vi.index_mgr, index_id) {
         .None => fail VectorError.IndexNotFound,
         .Some(d) => d,
     }
+    if def.state != .Ready { fail VectorError.IndexNotFound }
     if def.kind != .Vector {
         fail VectorError.NotVectorIndex
     }
@@ -1134,15 +1343,26 @@ pub fn VectorIndex.search(
     }
     let ef = match ef_search_opt {
         .Some(v) => v,
-        .None => default_ef_search,
+        .None => 0u64,
     }
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
-        match st.graphs.get_view(index_id) {
-            .None => {
+        if expected_revision is .Some(rev) {
+            // A newer image cannot answer a historical read.
+            if !st.initialized || st.indexed_revision != rev { fail VectorError.IndexNotFound }
+        }
+        let slot = try { st.graphs.index_of(index_id)? } catch {
+            std.NotFound => {
                 let _ = prepare_vector(def.vector_metric, def.vector_dims, query)?
-                Vec.new()
+                return Vec.new()
             }
-            .Some(g) => HnswGraph.search(g, query, k, ef)?,
+        }
+        let outcome: Result<Vec<VectorHit>, VectorError> = .Err(.IndexNotFound)
+        st.graphs.with_value_mut(slot) { mut graph =>
+            outcome = try { HnswGraph.search(mut graph, query, k, ef)? }
+        }
+        match move outcome {
+            .Ok(hits) => move hits,
+            .Err(e) => fail e,
         }
     }
 }
@@ -1223,7 +1443,7 @@ test "partition_vector_hnsw_multilayer_recall_and_tombstones" {
         q.push(val)
         qd = qd + 1u64
     }
-    let hits = HnswGraph.search(g, q.view_of(), 3u64, 32u64)?
+    let hits = HnswGraph.search(mut g, q.view_of(), 3u64, 32u64)?
     assert hits.len() == 3u64
     let p5 = zdb_core.model.path.Path.parse("/vecs/v5")?
     assert hits[0].path.eql(p5)
@@ -1233,7 +1453,7 @@ test "partition_vector_hnsw_multilayer_recall_and_tombstones" {
     assert HnswGraph.stats(g).active_nodes == 39u64
     assert HnswGraph.stats(g).tombstones == 1u64
 
-    let hits_after = HnswGraph.search(g, q.view_of(), 3u64, 32u64)?
+    let hits_after = HnswGraph.search(mut g, q.view_of(), 3u64, 32u64)?
     assert hits_after.len() == 3u64
     for h in hits_after.view_of() {
         assert !h.path.eql(p5)
@@ -1246,7 +1466,7 @@ test "partition_vector_hnsw_l2_and_dot_metrics" {
     let pb = zdb_core.model.path.Path.parse("/pts/b")?
     HnswGraph.upsert(mut g_l2, pa, [0.0f32, 0.0f32, 0.0f32, 0.0f32])?
     HnswGraph.upsert(mut g_l2, pb, [10.0f32, 0.0f32, 0.0f32, 0.0f32])?
-    let l2_hits = HnswGraph.search(g_l2, [1.0f32, 0.0f32, 0.0f32, 0.0f32], 2u64, 16u64)?
+    let l2_hits = HnswGraph.search(mut g_l2, [1.0f32, 0.0f32, 0.0f32, 0.0f32], 2u64, 16u64)?
     assert l2_hits.len() == 2u64
     assert l2_hits[0].path.eql(pa)
     assert approx_eq(l2_hits[0].distance, 1.0f32, 0.001f32)
@@ -1254,7 +1474,7 @@ test "partition_vector_hnsw_l2_and_dot_metrics" {
     let g_dot = HnswGraph.new(4u32, .Dot, 6u16, 16u16)
     HnswGraph.upsert(mut g_dot, pa, [1.0f32, 0.0f32, 0.0f32, 0.0f32])?
     HnswGraph.upsert(mut g_dot, pb, [5.0f32, 0.0f32, 0.0f32, 0.0f32])?
-    let dot_hits = HnswGraph.search(g_dot, [2.0f32, 0.0f32, 0.0f32, 0.0f32], 2u64, 16u64)?
+    let dot_hits = HnswGraph.search(mut g_dot, [2.0f32, 0.0f32, 0.0f32, 0.0f32], 2u64, 16u64)?
     assert dot_hits[0].path.eql(pb)
     assert approx_eq(dot_hits[0].distance, -10.0f32, 0.001f32)
 }
@@ -1377,4 +1597,58 @@ test "partition_vector_dimension_and_error_checks" {
         }
         assert zn_err is .Err(.ZeroNormVector)
     }
+}
+
+test "vector visit generations survive graph growth, deletion and epoch wrap" {
+    let visits = VisitedList {}
+    let first = visits.begin(16u64)
+    visits.marks[3] = first
+    assert visits.begin(24u64) != first
+    assert visits.marks[3] == first && visits.marks[23] == 0u32
+    visits.epoch = std.u32.MAX
+    assert visits.begin(8u64) == 1u32
+    for mark in visits.marks.view_of() { assert mark == 0u32 }
+    let g = HnswGraph.new(2u32, .L2, 8u16, 16u16)
+    for i in 0u64..300u64 {
+        let path = zdb_core.model.path.Path.parse("/p/x${i}")?
+        g.upsert(path, [i.to_f32(), 0.0f32])?
+    }
+    assert g.delete(zdb_core.model.path.Path.parse("/p/x18")?)
+    let before = g.search([18.1f32, 0.0f32], 8u64, 40u64)?
+    g.visited.epoch = std.u32.MAX
+    let after = g.search([18.1f32, 0.0f32], 8u64, 40u64)?
+    assert g.visited.epoch == 1u32
+    assert before.len() == 8u64 && after.len() == 8u64
+    for i in 0u64..8u64 {
+        assert before[i].path.eql(after[i].path)
+        assert before[i].distance == after[i].distance
+        assert after[i].path.bytes != "/p/x18"
+    }
+}
+
+test "vector slots stay bounded across replacement and exact ties use paths" {
+    let graph = HnswGraph.new(2u32, .Cosine, 4u16, 16u16)
+    for i in 0u64..512u64 {
+        let index = 15u64 - (i % 16u64)
+        let path = zdb_core.model.path.Path.parse("/items/p${index}")?
+        graph.upsert(path, [1.0f32, 0.0f32])?
+        assert graph.stats().total_slots <= 16u64
+    }
+    assert graph.vectors.len() == 32u64 && graph.stats().active_nodes == 16u64
+    let nearest = graph.search([1.0f32, 0.0f32], 3u64, 1u64)?
+    assert nearest.len() == 3u64
+    assert nearest[0].path.bytes == "/items/p0"
+    assert nearest[1].path.bytes == "/items/p1"
+    assert nearest[2].path.bytes == "/items/p10"
+    let prev_entry = graph.entry_point.get()?
+    let prev_path = graph.nodes[prev_entry.to_u64()].path.clone()
+    let old_gen = graph.generations[prev_entry.to_u64()]
+    assert graph.delete(prev_path)
+    assert graph.entry_point != .Some(prev_entry)
+    let other = zdb_core.model.path.Path.parse("/items/other")?
+    graph.upsert(other, [0.0f32, 1.0f32])?
+    assert graph.generations[prev_entry.to_u64()] == old_gen + 1u32
+    assert graph.stats().total_slots == 16u64
+    let replacement = graph.search([0.0f32, 1.0f32], 1u64, 1u64)?
+    assert replacement[0].path.eql(other)
 }

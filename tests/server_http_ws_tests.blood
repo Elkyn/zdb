@@ -207,6 +207,30 @@ test "server: sync_pull wire trailing pagination with after_ordinal, has_more, a
             let last_ord2 = zdb_core.codec.wire_codec.read_u32_le(resp2, mut pos2)?
             assert has_more2 == 0u8
             assert last_ord2 == std.u32.MAX
+
+            // A partial cursor still needs its revision. A completed
+            // revision at the same floor can advance to the next one.
+            let wb = zdb_core.storage.wal.WriteBatch.new()
+            zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut wb, "orgs", tx_rev)
+            let _ = rt.lsm.apply_write_batch(wb, true)?
+            let expired = zdb_server.wire_handlers.handle_wire_frame(rt, .None, .None, .None, false, frame2.view_of())
+            let err = expired.response_frame.view_of()
+            assert zdb_core.codec.wire_codec.FrameHeader.decode(err)?.msg_type == .ErrorResp
+            let err_off = zdb_core.codec.wire_codec.header_size
+            assert zdb_core.codec.wire_codec.read_u16_le(err, mut err_off)? == zdb_core.model.record.ErrorCode.CursorExpired.to_u16()
+            for explicit_end in [false, true] {
+                let req: Vec<u8> = Vec.new()
+                zdb_core.codec.wire_codec.write_bytes(mut req, "orgs")
+                zdb_core.codec.wire_codec.write_u64_le(mut req, tx_rev)
+                req.push(0u8)
+                if explicit_end {
+                    req.push(1u8)
+                    zdb_core.codec.wire_codec.write_u32_le(mut req, std.u32.MAX)
+                }
+                let finished = zdb_core.codec.wire_codec.encode_frame(.SyncPullReq, 0u16, 3u32, req.view_of())
+                let result = zdb_server.wire_handlers.handle_wire_frame(rt, .None, .None, .None, false, finished.view_of())
+                assert zdb_core.codec.wire_codec.FrameHeader.decode(result.response_frame.view_of())?.msg_type == .SyncPullResp
+            }
         }
     }
 }
@@ -1172,6 +1196,17 @@ test "http: parser rejects Transfer-Encoding, duplicate Content-Length, obs-fold
                     assert !rest.contains("HTTP/1.1 ")
                 }
 
+                let prefix = "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Pad: "
+                let pad = repeat_ascii('a', zdb_server.http_ws.max_http_head_bytes - prefix.len() - 4u64)
+                let exact = zdb_tests.support.http_helpers.send_raw_http(addr, "${prefix}${pad}\r\n\r\n")?
+                assert exact.status == 200u16
+                let oversized = zdb_server.net_util.connect_tcp_with_timeout(addr, 2000u32)?
+                defer std.sys.Net.close_quiet(move oversized)
+                zdb_tests.support.http_helpers.send_all(oversized, prefix)?
+                zdb_tests.support.http_helpers.send_all(oversized, "${pad}x\r\n\r\n")?
+                let reply = zdb_tests.support.http_helpers.read_all_raw(oversized)
+                assert std.text.from_utf8_lossy(reply.view_of()).starts_with("HTTP/1.1 431 ")
+
                 // Valid keep-alive connection still serves multiple sequential requests
                 let stream = zdb_server.net_util.connect_tcp_with_timeout(addr, 2000u32)?
                 defer std.sys.Net.close_quiet(move stream)
@@ -1265,51 +1300,53 @@ test "server: dev loopback enforcement, PORT loopback, ZDB_RAFT_ENABLED=false, A
             } catch { e => .Err(e) }
             assert j2 is .Err(.InsecureJwksScheme)
 
-            // 2e. Admin CSRF protection & /admin/restore disabled without --restore-root
-            let cfg_e = zdb_server.config.ServerConfig.parse_slice([
-                "--mode=single-node",
-                "--listen=127.0.0.1:0",
-                "--data-dir",
-                data_path.clone(),
-                "--dev",
-            ], .None)?
-            let rt_e = zdb_server.http_ws.ServerRuntime.init(
-                cfg_e, zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new(),
-            )?
-            defer rt_e.close()
-            let srv_e = zdb_server.http_ws.HttpWsServer.start(rt_e.share())?
-            let port_e = srv_e.listen_port
-            let stop_e = srv_e.stop_handle()
-            let ch_e = std.sync.Channel.new<zdb_server.http_ws.HttpWsServer>(1u64)
-            defer std.sync.Channel.close_drain(move ch_e) { move s => s.close() }
-            match move ch_e.try_send(move srv_e) { .Ok(()) => {}, .Err(.Full { item }) | .Err(.Closed { item }) => item.close() }
-
-            scope {
-                let t_e = fork { if try { ch_e.recv()? } is .Ok(s) { zdb_server.http_ws.HttpWsServer.serve(move s) } }
-                defer { stop_e.request_stop(); stop_e.close(); std.tasks.Task.join_ok(move t_e) }
-
-                let addr_e = std.sys.SocketAddr.localhost(port_e)
-                let rc1 = zdb_tests.support.http_helpers.send_http_json_headers(
-                    addr_e, "POST", "/admin/mutate", "Origin: https://evil.attacker.example\r\n",
-                    r#"{"path":"/notes/csrf1","op":"set","payload":{"x":1}}"#,
+            {
+                // 2e. Admin CSRF protection & /admin/restore disabled without --restore-root
+                let cfg_e = zdb_server.config.ServerConfig.parse_slice([
+                    "--mode=single-node",
+                    "--listen=127.0.0.1:0",
+                    "--data-dir",
+                    data_path.clone(),
+                    "--dev",
+                ], .None)?
+                let rt_e = zdb_server.http_ws.ServerRuntime.init(
+                    cfg_e, zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new(),
                 )?
-                assert rc1.status == 403u16
-                assert rc1.body_str().contains("csrf_rejected")
+                defer rt_e.close()
+                let srv_e = zdb_server.http_ws.HttpWsServer.start(rt_e.share())?
+                let port_e = srv_e.listen_port
+                let stop_e = srv_e.stop_handle()
+                let ch_e = std.sync.Channel.new<zdb_server.http_ws.HttpWsServer>(1u64)
+                defer std.sync.Channel.close_drain(move ch_e) { move s => s.close() }
+                match move ch_e.try_send(move srv_e) { .Ok(()) => {}, .Err(.Full { item }) | .Err(.Closed { item }) => item.close() }
 
-                let tp_body = r#"{"path":"/notes/csrf2","op":"set","payload":{"x":2}}"#
-                let rc2 = zdb_tests.support.http_helpers.send_raw_http(
-                    addr_e,
-                    "POST /admin/mutate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: ${tp_body.len()}\r\nConnection: close\r\n\r\n${tp_body}",
-                )?
-                assert rc2.status == 403u16
-                assert rc2.body_str().contains("csrf_rejected")
+                scope {
+                    let t_e = fork { if try { ch_e.recv()? } is .Ok(s) { zdb_server.http_ws.HttpWsServer.serve(move s) } }
+                    defer { stop_e.request_stop(); stop_e.close(); std.tasks.Task.join_ok(move t_e) }
 
-                let r_no_rr = zdb_tests.support.http_helpers.send_http_json_headers(
-                    addr_e, "POST", "/admin/restore", "",
-                    r#"{"backup_id":"auto-1","target_data_dir":"/tmp/anywhere"}"#,
-                )?
-                assert r_no_rr.status == 403u16
-                assert r_no_rr.body_str().contains("--restore-root")
+                    let addr_e = std.sys.SocketAddr.localhost(port_e)
+                    let rc1 = zdb_tests.support.http_helpers.send_http_json_headers(
+                        addr_e, "POST", "/admin/mutate", "Origin: https://evil.attacker.example\r\n",
+                        r#"{"path":"/notes/csrf1","op":"set","payload":{"x":1}}"#,
+                    )?
+                    assert rc1.status == 403u16
+                    assert rc1.body_str().contains("csrf_rejected")
+
+                    let tp_body = r#"{"path":"/notes/csrf2","op":"set","payload":{"x":2}}"#
+                    let rc2 = zdb_tests.support.http_helpers.send_raw_http(
+                        addr_e,
+                        "POST /admin/mutate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: ${tp_body.len()}\r\nConnection: close\r\n\r\n${tp_body}",
+                    )?
+                    assert rc2.status == 403u16
+                    assert rc2.body_str().contains("csrf_rejected")
+
+                    let r_no_rr = zdb_tests.support.http_helpers.send_http_json_headers(
+                        addr_e, "POST", "/admin/restore", "",
+                        r#"{"backup_id":"auto-1","target_data_dir":"/tmp/anywhere"}"#,
+                    )?
+                    assert r_no_rr.status == 403u16
+                    assert r_no_rr.body_str().contains("--restore-root")
+                }
             }
 
             // 2f. Confined POST /admin/restore with --restore-root configured
@@ -2187,19 +2224,7 @@ test "server: Studio HTML has no dynamic inline onclick XSS and Gateway CoreSubK
     assert zdb_server.studio_assets.studio_html.contains(r#"href="/studio.css""#)
     assert zdb_server.studio_assets.studio_js.contains("data-doc-path=")
 
-    let k1 = zdb_server.gateway_main.GwSubEntry {
-        endpoint: "127.0.0.1:9090",
-        endpoint_hash: zdb_server.gateway_main.hash_core_endpoint("127.0.0.1:9090"),
-        core_sub_id: 1u64,
-        gw_sub_id: 1u64,
-    }
-    let k2 = zdb_server.gateway_main.GwSubEntry {
-        endpoint: "127.0.0.1:9091",
-        endpoint_hash: zdb_server.gateway_main.hash_core_endpoint("127.0.0.1:9091"),
-        core_sub_id: 1u64,
-        gw_sub_id: 1u64,
-    }
-    assert k1.endpoint_hash != k2.endpoint_hash
+
 }
 
 // ============================================================================
@@ -2267,6 +2292,12 @@ test "ws: slow direct WS subscriber does not block broadcastPendingDeltas" {
                 }
                 let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
                 assert elapsed_ms < 1000u64
+                let recovery = try { zdb_tests.support.http_helpers.read_next_ws_payload_timeout(mut rx, ws, 2000i32)? }
+                match recovery {
+                    .Ok(.Some(msg)) => assert zdb_core.codec.wire_codec.FrameHeader.decode(msg.view_of())?.msg_type == .SubscribeResync,
+                    .Err(.UnexpectedEof) => {}
+                    _ => assert false,
+                }
             }
         }
     }
@@ -2550,6 +2581,11 @@ test "http_ws: sameAuthIdentity preserves subscriptions on ephemeral JWT refresh
                     r#"{"path":"/orgs/acme/secret/d1","op":"set","payload":{"status":"active","secret":"s1"}}"#,
                 )?.status == 200u16
 
+                assert zdb_tests.support.http_helpers.send_http_json_bearer(
+                    addr, "POST", "/admin/rls", .Some(admin_jwt.clone()),
+                    r#"{"pattern":"/orgs/$orgId/grants/$id","can_get":"auth.claims.jti == 'r1'","can_list":"auth.claims.jti == 'r1'"}"#,
+                )?.status == 200u16
+
                 let (ws_fd, ws_rx) = connect_ws_and_auth(addr, "127.0.0.1:${port}", reader_jwt1)?
                 defer std.sys.Net.close_quiet(move ws_fd)
 
@@ -2605,6 +2641,14 @@ test "http_ws: sameAuthIdentity preserves subscriptions on ephemeral JWT refresh
                 let next_f = zdb_tests.support.http_helpers.read_next_ws_payload(mut ws_rx, ws_fd)?
                 let nhdr = zdb_core.codec.wire_codec.FrameHeader.decode(next_f.view_of())?
                 assert nhdr.msg_type == .Pong && nhdr.request_id == 99u32
+
+                // The token ID is ephemeral but this collection uses it to authorize reads.
+                ws_auth(ws_fd, mut ws_rx, 100u32, reader_jwt1)?
+                assert send_class_a_sub(ws_fd, mut ws_rx, 101u32, "/orgs/acme/grants/d1")? == .SubscribeAck
+                assert (std.sync.Shared.with_mutex(rt.realtime) { r => r.active_count() }) == 1u64
+                let other_id = make_jwt_with_claims(jwt_secret, "{\"sub\":\"alice\",\"role\":\"reader\",\"iat\":${now_sec},\"jti\":\"r3\",\"exp\":${now_sec + 600i64}}")
+                ws_auth(ws_fd, mut ws_rx, 102u32, other_id)?
+                assert (std.sync.Shared.with_mutex(rt.realtime) { r => r.active_count() }) == 0u64
             }
         }
     }

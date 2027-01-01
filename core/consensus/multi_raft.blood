@@ -1229,16 +1229,7 @@ pub fn MultiRaftCluster.propose_and_commit_on_group(
         let poll = c.nodes[ni].groups[gi].raft.poll_proposal(pidx, pterm)
         match move poll {
             .Committed(out) => return .Some(move out),
-            .NotLeader { .. } => {
-                if c.nodes[ni].groups[gi].raft.is_leader() &&
-                   c.nodes[ni].groups[gi].raft.log.current_term() == pterm &&
-                   c.nodes[ni].groups[gi].raft.applied_index >= pidx &&
-                   c.nodes[ni].groups[gi].raft.commit_index >= pidx
-                {
-                    return .None
-                }
-                fail MultiRaftError.NotLeader
-            }
+            .OutcomeUnknown => fail MultiRaftError.Timeout,
             .Pending => {
                 if c.nodes[ni].groups[gi].raft.applied_index >= pidx &&
                    c.nodes[ni].groups[gi].raft.commit_index >= pidx

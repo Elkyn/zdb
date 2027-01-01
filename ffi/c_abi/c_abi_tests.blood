@@ -719,20 +719,20 @@ test "C-ABI default >32-char UUID clientId, allow_anonymous, sync_wal, in-place 
         let gen2 = zdb_core.codec.wire_codec.read_u64_le(r2.view_of(), mut rp2)?
         assert rev2 == rev1 && gen2 == gen1
 
-        // Verify register_policy updates RLS in-place without wiping PartitionStats (commit_count stays 1, defer_wal_sync stays true)
+        // Verify register_policy updates RLS in-place without wiping PartitionStats (commit_count stays 1, sync_wal stays false)
         let pat_c = std.ffi.CStr.from_str("/orgs/$$orgId/items/$$itemId")?
         let rules_c = std.ffi.CStr.from_str("{\"can_get\":\"auth.authenticated\",\"can_list\":\"auth.authenticated\"}")?
         assert zdb_register_policy(.Some(h), .Some(pat_c), .Some(rules_c)) == status_int(.Ok)
 
         // Verify sync_wal=false propagated to PartitionEngine and was preserved by register_policy
         let sh = acquire_engine(h.raw())?
-        let (psh_chk, defer_sync_flag, pe_commit_count) = std.sync.Shared.with_mutex(sh) { mut eng =>
-            (eng.posix.handle(), eng.pe.is_defer_wal_sync(), eng.pe.stats().mutations_total)
+        let (psh_chk, sync_flag, defer_sync_flag, pe_commit_count) = std.sync.Shared.with_mutex(sh) { mut eng =>
+            (eng.posix.handle(), eng.pe.is_sync_wal(), eng.pe.is_defer_wal_sync(), eng.pe.stats().mutations_total)
         }
         provide { zdb_core_posix.posix_io.PosixStorageLayer(move psh_chk) } {
             release_engine(move sh)
         }
-        assert defer_sync_flag == true
+        assert !sync_flag && !defer_sync_flag
         assert pe_commit_count == 1u64
 
         // Verify stats_json reports real commit_count & non-zero index_entries_per_write

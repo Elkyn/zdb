@@ -1,3 +1,3 @@
 Workspace {
-    members: ["core", "core_posix", "sim", "server", "ffi/c_abi", "ffi/napi", "ffi/wasm", "bench", "tests"]
+    members: ["core", "core_posix", "sim", "server", "cmd", "ffi/c_abi", "ffi/napi", "ffi/wasm", "bench", "tests"]
 }

@@ -1,0 +1,7 @@
+namespace hemefox.sse42
+
+pub fn main() -> u8 needs { std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, zdb_core_posix.checksum.Intrinsics, zdb_core_posix.checksum.Sse42 } {
+        hemefox.run()
+    }
+}

@@ -35,17 +35,6 @@ pub fn Mode.from_u8(b: u8) -> Option<Mode> {
     }
 }
 
-priv fn read_u16_le(src: [u8], pos: u64) -> u16 {
-    src[pos].to_u16() | (src[pos + 1].to_u16() << 8)
-}
-
-priv fn read_u32_le(src: [u8], pos: u64) -> u32 {
-    src[pos].to_u32() |
-        (src[pos + 1].to_u32() << 8) |
-        (src[pos + 2].to_u32() << 16) |
-        (src[pos + 3].to_u32() << 24)
-}
-
 priv fn write_u16_le(mut dst: [u8], pos: u64, v: u16) {
     dst[pos] = (v & 0xFFu16).to_u8()
     dst[pos + 1] = (v >> 8).to_u8()
@@ -124,7 +113,7 @@ pub fn decompress(src: [u8], max_out_len: u64) -> Vec<u8> fails { CompressError 
         fail CompressError.CorruptInput
     }
     let mode_raw = src[0]
-    let uncomp_len = read_u32_le(src, 1).to_u64()
+    let uncomp_len = std.bytes.load_u32_le(src, 1).to_u64()
     if uncomp_len > max_out_len {
         fail CompressError.OutputTooLarge
     }
@@ -182,7 +171,7 @@ priv fn compress_lz4_block(src: [u8], mut dst: [u8]) -> Option<u64> {
     let match_limit = src.len() - last_literals_guard
 
     // Seed first position
-    table[hash4(read_u32_le(src, 0))] = 0u32
+    table[hash4(std.bytes.load_u32_le(src, 0))] = 0u32
     ip = 1
 
     while ip <= mflimit_pos {
@@ -202,12 +191,12 @@ priv fn compress_lz4_block(src: [u8], mut dst: [u8]) -> Option<u64> {
                 break
             }
 
-            let h = hash4(read_u32_le(src, ip))
+            let h = hash4(std.bytes.load_u32_le(src, ip))
             let cand = table[h].to_u64()
             table[h] = ip.to_u32()
 
             if cand < ip && ip - cand <= 65535 {
-                if read_u32_le(src, cand) == read_u32_le(src, ip) {
+                if std.bytes.load_u32_le(src, cand) == std.bytes.load_u32_le(src, ip) {
                     match_pos = cand
                     found = true
                     break
@@ -277,11 +266,11 @@ priv fn compress_lz4_block(src: [u8], mut dst: [u8]) -> Option<u64> {
         anchor = ip
 
         if ip <= mflimit_pos {
-            table[hash4(read_u32_le(src, ip - 2))] = (ip - 2).to_u32()
-            let h2 = hash4(read_u32_le(src, ip))
+            table[hash4(std.bytes.load_u32_le(src, ip - 2))] = (ip - 2).to_u32()
+            let h2 = hash4(std.bytes.load_u32_le(src, ip))
             let cand2 = table[h2].to_u64()
             table[h2] = ip.to_u32()
-            if cand2 < ip && ip - cand2 <= 65535 && read_u32_le(src, cand2) == read_u32_le(src, ip) {
+            if cand2 < ip && ip - cand2 <= 65535 && std.bytes.load_u32_le(src, cand2) == std.bytes.load_u32_le(src, ip) {
                 if op >= dst.len() {
                     return .None
                 }
@@ -376,7 +365,7 @@ priv fn decompress_lz4_block(src: [u8], mut dst: [u8]) fails { CompressError } {
         if src.len() - ip < 2 {
             fail CompressError.CorruptInput
         }
-        let offset = read_u16_le(src, ip).to_u64()
+        let offset = std.bytes.load_u16_le(src, ip).to_u64()
         ip = ip + 2
         if offset == 0 || offset > op {
             fail CompressError.CorruptInput

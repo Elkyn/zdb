@@ -322,7 +322,7 @@ priv fn validate_depth(v: Value, depth: u64) fails { ValueError } {
 }
 
 /// Looks up a field inside an `.Object` using binary search (keys are canonically sorted).
-pub fn Value.get_field(v: Value, key: str) -> Value {
+pub fn Value.get_field_view(v: Value, key: str) -> Option<view Value> {
     match v {
         .Object(fields) => {
             let lo: u64 = 0
@@ -333,12 +333,19 @@ pub fn Value.get_field(v: Value, key: str) -> Value {
                 match c {
                     .Less => hi = mid,
                     .Greater => lo = mid + 1,
-                    .Equal => return fields[mid].value.clone(),
+                    .Equal => return .Some(fields[mid].value),
                 }
             }
-            .Absent
+            .None
         }
-        _ => .Absent,
+        _ => .None,
+    }
+}
+
+pub fn Value.get_field(v: Value, key: str) -> Value {
+    match v.get_field_view(key) {
+        .Some(field) => field.to_owned(),
+        .None => .Absent,
     }
 }
 

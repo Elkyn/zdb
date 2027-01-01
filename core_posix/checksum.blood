@@ -1,0 +1,221 @@
+namespace zdb_core_posix.checksum
+
+/// LLVM integer intrinsics. No pointers, external libraries or machine
+/// state cross this interface. The native targets are Apple silicon and
+/// Linux x86-64-v3. Other targets can use PosixStorageLayer on its own.
+pub shareable extern service Intrinsics {
+    fn arm64(crc: u32, v: u64) -> u32 = "llvm.aarch64.crc32cx"
+    fn arm32(crc: u32, v: u32) -> u32 = "llvm.aarch64.crc32cw"
+    fn arm8(crc: u32, v: u32) -> u32 = "llvm.aarch64.crc32cb"
+    fn intel64(crc: u64, v: u64) -> u64 = "llvm.x86.sse42.crc32.64.64"
+    fn intel32(crc: u32, v: u32) -> u32 = "llvm.x86.sse42.crc32.32.32"
+    fn intel8(crc: u32, v: u8) -> u32 = "llvm.x86.sse42.crc32.32.8"
+}
+
+pub shareable service CrcInstructions {
+    fn provider() -> str;
+    fn compute(crc: u32, bytes: [u8]) -> u32;
+}
+
+priv shareable service CrcWords {
+    fn word(crc: u32, v: u64) -> u32;
+    fn half(crc: u32, v: u32) -> u32;
+    fn byte(crc: u32, v: u8) -> u32;
+}
+
+priv layer ArmWords: CrcWords needs { Intrinsics } {
+    fn word(crc: u32, v: u64) -> u32 { Intrinsics.arm64(crc, v) }
+    fn half(crc: u32, v: u32) -> u32 { Intrinsics.arm32(crc, v) }
+    fn byte(crc: u32, v: u8) -> u32 { Intrinsics.arm8(crc, v.to_u32()) }
+}
+
+priv layer IntelWords: CrcWords needs { Intrinsics } {
+    fn word(crc: u32, v: u64) -> u32 { (Intrinsics.intel64(crc.to_u64(), v) & 0xffffffffu64).to_u32() }
+    fn half(crc: u32, v: u32) -> u32 { Intrinsics.intel32(crc, v) }
+    fn byte(crc: u32, v: u8) -> u32 { Intrinsics.intel8(crc, v) }
+}
+
+pub layer Portable: CrcInstructions {
+    fn provider() -> str { "portable" }
+    fn compute(crc: u32, bytes: [u8]) -> u32 { std.hash.crc32c_from(crc, bytes) }
+}
+
+pub layer ArmCrc: CrcInstructions needs { Intrinsics } {
+    fn provider() -> str { "arm_crc32c" }
+    fn compute(crc: u32, bytes: [u8]) -> u32 {
+        provide { ArmWords } { hardware_crc(crc, bytes) }
+    }
+}
+
+pub layer Sse42: CrcInstructions needs { Intrinsics } {
+    fn provider() -> str { "sse4.2" }
+    fn compute(crc: u32, bytes: [u8]) -> u32 {
+        provide { IntelWords } { hardware_crc(crc, bytes) }
+    }
+}
+
+priv fn hardware_crc(crc: u32, bytes: [u8]) -> u32 needs { CrcWords } {
+    let state = crc ^ 0xffffffffu32
+    let i = 0u64
+    while bytes.len - i >= 32u64 {
+        state = CrcWords.word(state, std.bytes.load_u64_le(bytes, i))
+        state = CrcWords.word(state, std.bytes.load_u64_le(bytes, i + 8u64))
+        state = CrcWords.word(state, std.bytes.load_u64_le(bytes, i + 16u64))
+        state = CrcWords.word(state, std.bytes.load_u64_le(bytes, i + 24u64))
+        i = i + 32u64
+    }
+    while bytes.len - i >= 8u64 {
+        state = CrcWords.word(state, std.bytes.load_u64_le(bytes, i))
+        i = i + 8u64
+    }
+    if bytes.len - i >= 4u64 {
+        let v = std.bytes.load_u32_le(bytes, i)
+        state = CrcWords.half(state, v)
+        i = i + 4u64
+    }
+    while i < bytes.len {
+        state = CrcWords.byte(state, bytes[i])
+        i = i + 1u64
+    }
+    state ^ 0xffffffffu32
+}
+
+/// Change only the checksum operation of the underlying filesystem.
+/// All data, error and durability operations go through unchanged.
+pub layer NativeChecksums: zdb_core.io.storage_io.StorageIo needs {
+    zdb_core.io.storage_io.StorageIo, CrcInstructions,
+} {
+    fn crc32c_from(crc: u32, bytes: [u8]) -> u32 { CrcInstructions.compute(crc, bytes) }
+    fn acquire_directory(dir: str) -> Option<u64> fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.acquire_directory(dir)?
+    }
+    fn open(path: str, flags: zdb_core.io.storage_io.OpenFlags) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.open(path, flags)?
+    }
+    fn close(handle: u64) {
+        zdb_core.io.storage_io.StorageIo.close(handle)
+    }
+    fn pread(handle: u64, mut buf: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.pread(handle, mut buf, offset)?
+    }
+    fn pread_owned(handle: u64, offset: u64, len: u64) -> Vec<u8> fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.pread_owned(handle, offset, len)?
+    }
+    fn pwrite(handle: u64, data: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.pwrite(handle, data, offset)?
+    }
+    fn fsync(handle: u64) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.fsync(handle)?
+    }
+    fn truncate(handle: u64, new_len: u64) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.truncate(handle, new_len)?
+    }
+    fn file_size(handle: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.file_size(handle)?
+    }
+    fn rename(old_path: str, new_path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.rename(old_path, new_path)?
+    }
+    fn remove(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.remove(path)?
+    }
+    fn list_dir(path: str) -> Vec<str> fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.list_dir(path)?
+    }
+    fn mkdir_all(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all(path)?
+    }
+    fn set_recovery_issue(issue: Option<zdb_core.io.storage_io.RecoveryIssue>) {
+        zdb_core.io.storage_io.StorageIo.set_recovery_issue(issue)
+    }
+    fn recovery_issue() -> Option<zdb_core.io.storage_io.RecoveryIssue> {
+        zdb_core.io.storage_io.StorageIo.recovery_issue()
+    }
+    fn sync_on_open(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.sync_on_open(path)?
+    }
+    fn sync_dir(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.sync_dir(path)?
+    }
+    fn advise(handle: u64, offset: u64, len: u64, advice: zdb_core.io.storage_io.FileAdvice) {
+        zdb_core.io.storage_io.StorageIo.advise(handle, offset, len, advice)
+    }
+}
+
+/// Exercise the exact provider wired into this executable.
+pub fn verify() -> bool needs { CrcInstructions } {
+    if !(CrcInstructions.compute(0u32, "123456789") == 0xe3069283u32) { return false }
+    let data: Vec<u8> = Vec.with_capacity(8192u64 + 16u64)
+    for i in 0..8208u64 { data.push(((i * 97u64 + i / 251u64) & 255u64).to_u8()) }
+    for offset in 0..16u64 {
+        for len in 0..258u64 {
+            let bytes = data.view_of()[offset..offset + len]
+            if !(CrcInstructions.compute(0u32, bytes) == std.hash.crc32c(bytes)) { return false }
+            if !(CrcInstructions.compute(0x13f5ac6du32, bytes) == std.hash.crc32c_from(0x13f5ac6du32, bytes)) { return false }
+        }
+        let large = data.view_of()[offset..offset + 8192u64]
+        let expected = std.hash.crc32c(large)
+        for cut in 0..129u64 {
+            if !(CrcInstructions.compute(CrcInstructions.compute(0u32, large[0..cut]), large[cut..large.len]) == expected) { return false }
+        }
+    }
+    true
+}
+
+test "CRC-32C provider comparison covers every offset and split" {
+    provide { Portable } { assert verify() }
+}
+
+test "Checksum provider and portable format round trip WAL and SST data" {
+    provide { Portable } { assert verify_storage() }
+}
+
+/// Exercise the selected CPU provider across both directions of the
+/// persistent format, including unflushed records recovered from a log.
+pub fn verify_storage() -> bool needs { CrcInstructions } {
+    try { verify_storage_format()? } catch { _ => false }
+}
+
+priv fn verify_storage_format() -> bool needs { CrcInstructions } fails { zdb_core.storage.lsm.LsmError } {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(23017u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        for strict in [false, true] {
+            let dir = if strict { "sidecar" } else { "inline" }
+            let cfg = zdb_core.storage.lsm.LsmConfig { wal_sync_durable_meta_per_commit: strict }
+            provide { NativeChecksums } {
+                let db = zdb_core.storage.lsm.LsmEngine.open(dir, cfg)?
+                defer db.close()
+                let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("sst", "native")], [], true)?
+                db.flush()?
+                let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("wal", "native")], [], true)?
+            }
+            sim.crash()
+            {
+                let db = zdb_core.storage.lsm.LsmEngine.open(dir, cfg)?
+                defer db.close()
+                for key in ["sst", "wal"] {
+                    if !std.bytes.eq(db.get(key, .None)?.unwrap_or(Vec.new()).view_of(), "native") { return false }
+                }
+                let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("other-table", "portable")], [], true)?
+                db.flush()?
+                let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("wal", "portable")], [], true)?
+            }
+            sim.crash()
+            provide { NativeChecksums } {
+                let db = zdb_core.storage.lsm.LsmEngine.open(dir, cfg)?
+                defer db.close()
+                for key in ["other-table", "wal"] {
+                    if !std.bytes.eq(db.get(key, .None)?.unwrap_or(Vec.new()).view_of(), "portable") { return false }
+                }
+                if !std.bytes.eq(db.get("sst", .None)?.unwrap_or(Vec.new()).view_of(), "native") { return false }
+            }
+        }
+    }
+    true
+}

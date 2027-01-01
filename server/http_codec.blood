@@ -450,6 +450,8 @@ pub fn parse_http_head(head_bytes: [u8]) -> ParsedHttpHead fails { HttpError } {
     }
     let is_websocket = has_upgrade_ws && has_conn_upgrade && is_ws_ver_13 && method == "GET"
 
+    if has_upgrade_ws && content_length != 0u64 { fail .InvalidHttp }
+
     ParsedHttpHead {
         method,
         path_no_query,
@@ -516,6 +518,13 @@ pub fn write_http_response_bounded(
     move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
     timeout_ms: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpError } {
+    let hdr = response_header(status_code, content_type, body.len, keep_alive)
+    write_http_parts(fd, hdr.view_of(), body, move stop, timeout_ms)?
+}
+
+pub fn response_header(
+    status_code: u16, content_type: str, content_length: u64, keep_alive: bool,
+) -> std.bytes.Bytes {
     let reason = status_reason(status_code)
     let is_html = content_type.starts_with("text/html")
     let conn_hdr = if keep_alive { "keep-alive" } else { "close" }
@@ -528,7 +537,7 @@ pub fn write_http_response_bounded(
     hdr.push_str("\r\nContent-Type: ")
     hdr.push_str(content_type)
     hdr.push_str("\r\nContent-Length: ")
-    hdr.push_u64(body.len)
+    hdr.push_u64(content_length)
     hdr.push_str("\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n")
     if is_html {
         hdr.push_str("Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\n")
@@ -537,11 +546,18 @@ pub fn write_http_response_bounded(
     hdr.push_str(conn_hdr)
     hdr.push_str("\r\n\r\n")
 
+    move hdr
+}
+
+pub fn write_http_parts(
+    fd: std.os.Fd, header: [u8], body: [u8],
+    move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>, timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpError } {
     let eff_ms = if timeout_ms > 0u64 { timeout_ms } else { default_http_write_timeout_ms }
     let deadline_ns = std.sys.Clock.now().saturating_add(eff_ms.saturating_mul(1_000_000u64))
 
     try {
-        zdb_server.net_util.write_two_bounded_with_stop(fd, hdr.view_of(), body, deadline_ns, move stop)?
+        zdb_server.net_util.write_two_bounded_with_stop(fd, header, body, deadline_ns, move stop)?
     } catch {
         e => match e {
             .WriteTimeout => fail .WriteTimeout,
@@ -633,7 +649,14 @@ pub fn unmask_ws_payload_in_place(mut buf: [u8], mask_key: [u8; 4]) {
     }
 }
 
-pub fn parse_ws_frame(buf: [u8]) -> ParsedWsFrame fails { HttpError } {
+/// Apply the budget as soon as the length is known, before buffering the
+/// remainder of a frame. Control frames can interleave fragmented messages.
+pub fn parse_ws_frame(
+    buf: [u8],
+    limit: u64 = max_ws_frame_bytes,
+    fragment_bytes: u64 = 0u64,
+    client_fragment_active: Option<bool> = .None,
+) -> ParsedWsFrame fails { HttpError } {
     if buf.len < 2u64 { fail .NeedMoreData }
     let b0 = buf[0]
     let b1 = buf[1]
@@ -642,6 +665,10 @@ pub fn parse_ws_frame(buf: [u8]) -> ParsedWsFrame fails { HttpError } {
     let fin = (b0 & 0x80u8) != 0u8
     let opcode = b0 & 0x0fu8
     let masked = (b1 & 0x80u8) != 0u8
+    if (opcode > 2u8 && opcode < 8u8) || opcode > 10u8 { fail .InvalidFrame }
+    if client_fragment_active is .Some(active) {
+        if !masked || (opcode < 8u8 && (opcode == 0u8) != active) { fail .InvalidFrame }
+    }
     let len: u64 = (b1 & 0x7fu8).to_u64()
     let pos: u64 = 2u64
 
@@ -654,7 +681,9 @@ pub fn parse_ws_frame(buf: [u8]) -> ParsedWsFrame fails { HttpError } {
         len = std.bytes.load_u64_be(buf, pos)
         pos = pos + 8u64
     }
-    if len > max_ws_frame_bytes { fail .FrameTooLarge }
+    let cap = std.num.min(max_ws_frame_bytes, limit)
+    if len > cap { fail .FrameTooLarge }
+    if opcode == 0u8 && fragment_bytes > cap - len { fail .FrameTooLarge }
     // RFC 6455 §5.5: Control frames (opcodes 0x8..0xF) MUST NOT be fragmented and MUST have payload <= 125 bytes.
     if opcode >= 0x8u8 && (!fin || len > 125u64) { fail .InvalidFrame }
 
@@ -679,25 +708,32 @@ pub fn parse_ws_frame(buf: [u8]) -> ParsedWsFrame fails { HttpError } {
     }
 }
 
+/// The first two bytes encode FIN, opcode and the length discriminator.
+pub fn ws_header(mut hdr: [u8], opcode: u8, n: u64) -> u64 {
+    hdr[0] = 0x80u8 | (opcode & 0x0fu8)
+    if n < 126u64 {
+        hdr[1] = n.to_u8()
+        return 2u64
+    }
+    let width: u64 = if n <= 65535u64 { 2u64 } else { 8u64 }
+    hdr[1] = if width == 2u64 { 126u8 } else { 127u8 }
+    for i in 0..width {
+        hdr[1u64 + width - i] = ((n >> (8u64 * i)) & 255u64).to_u8()
+    }
+    2u64 + width
+}
+
 pub fn write_ws_frame_bounded(
     fd: std.os.Fd,
     opcode: u8,
     payload: [u8],
     deadline_ns: u64,
+    move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpError } {
-    let hdr = std.bytes.Bytes.with_capacity(10u64)
-    hdr.push_byte(0x80u8 | (opcode & 0x0fu8))
-    if payload.len < 126u64 {
-        hdr.push_byte(payload.len.to_u8())
-    } else if payload.len <= std.u16.MAX.to_u64() {
-        hdr.push_byte(126u8)
-        hdr.push_u16_be(payload.len.to_u16())
-    } else {
-        hdr.push_byte(127u8)
-        hdr.push_u64_be(payload.len)
-    }
+    let hdr: [u8; 10] = [0u8; 10]
+    let hlen = ws_header(mut hdr, opcode, payload.len)
     try {
-        zdb_server.net_util.write_two_bounded_with_stop(fd, hdr.view_of(), payload, deadline_ns, .None)?
+        zdb_server.net_util.write_two_bounded_with_stop(fd, hdr[0..hlen], payload, deadline_ns, move stop)?
     } catch {
         e => match e {
             .WriteTimeout => fail .WriteTimeout,
@@ -810,4 +846,31 @@ test "http_codec is_origin_allowed supports https same-host behind TLS proxies, 
     let mb_auth_head = "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: \u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\r\n\r\n"
     let parsed_mb = try { parse_http_head(mb_auth_head)? }
     assert parsed_mb is .Ok(_)
+}
+
+test "WS length and continuation budgets apply to headers before buffering the body" {
+    let header: [u8; 10] = [0u8; 10]
+    for n in [125u64, 126u64, 65535u64, 65536u64, 65537u64] {
+        let h = ws_header(mut header, 2u8, n)
+        let result: Result<ParsedWsFrame, HttpError> = try { parse_ws_frame(header[0..h], 65536u64)? }
+        if n > 65536u64 {
+            assert result is .Err(.FrameTooLarge)
+        } else {
+            assert result is .Err(.NeedMoreData)
+        }
+    }
+    let continuation: Result<ParsedWsFrame, HttpError> = try { parse_ws_frame([128u8, 130u8], 65536u64, 65535u64)? }
+    assert continuation is .Err(.FrameTooLarge)
+    let ping = parse_ws_frame([137u8, 1u8, 42u8], 65536u64, 65536u64)?
+    assert ping.opcode == 9u8 && ping.payload_len == 1u64
+}
+
+test "Reject upgrade bodies and invalid client framing before reading a payload" {
+    let http = std.bytes.of_str("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nContent-Length: 1\r\n\r\n")
+    assert try { parse_http_head(http.view_of())? } is .Err(.InvalidHttp)
+    assert try { parse_ws_frame([0x82u8, 0x7eu8], 65536u64, 0u64, .Some(false))? } is .Err(.InvalidFrame)
+    assert try { parse_ws_frame([0x83u8, 0xfeu8], 65536u64, 0u64, .Some(false))? } is .Err(.InvalidFrame)
+    assert try { parse_ws_frame([0x82u8, 0xfeu8], 65536u64, 0u64, .Some(true))? } is .Err(.InvalidFrame)
+    assert try { parse_ws_frame([0x80u8, 0xfeu8], 65536u64, 0u64, .Some(false))? } is .Err(.InvalidFrame)
+    assert try { parse_ws_frame([0x80u8, 0x81u8], std.u64.MAX, max_ws_frame_bytes, .Some(true))? } is .Err(.FrameTooLarge)
 }

@@ -47,56 +47,44 @@ pub fn Path.root() -> Path {
     Path { bytes: "/" }
 }
 
-pub fn Path.parse(raw: str) -> Path fails { PathError } {
-    let n = raw.len()
-    if n == 0 || raw.byte(0) != '/' {
-        fail PathError.InvalidPath
-    }
-    if n == 1 {
-        return Path { bytes: raw.clone() }
-    }
-    if raw.byte(n - 1) == '/' {
-        fail PathError.InvalidPath
-    }
-    try {
-        std.bytes.validate_utf8(raw)?
-    } catch {
-        std.Malformed { .. } => fail PathError.InvalidPath
-    }
-
-    let seg_count: u64 = 0
-    let start: u64 = 1
-    let i: u64 = 1
+// All key and API paths pass through the same validation. Path segments
+// cannot contain NUL, so the suffix of a valid encoded path needs no
+// unescaping. Validate the borrowed bytes before allocating the result.
+priv fn check_path_segments(raw: [u8]) fails { PathError } {
+    let n = raw.len
+    if n == 0u64 || raw[0] != '/' { fail PathError.InvalidPath }
+    if n == 1u64 { return }
+    let depth = 0u64
+    let start = 1u64
+    let i = 1u64
     while i <= n {
-        if i == n || raw.byte(i) == '/' {
-            let seg_len = i - start
-            if seg_len == 0 || seg_len > max_segment_bytes {
+        if i == n || raw[i] == '/' {
+            let size = i - start
+            if size == 0u64 || size > max_segment_bytes ||
+               (size == 1u64 && raw[start] == '.') ||
+               (size == 2u64 && raw[start] == '.' && raw[start + 1u64] == '.') {
                 fail PathError.InvalidPath
             }
-            let seg = raw[start..i]
-            if seg == "." || seg == ".." {
-                fail PathError.InvalidPath
-            }
-            seg_count = seg_count + 1
-            if seg_count > max_depth {
-                fail PathError.InvalidPath
-            }
-            start = i + 1
-        } else if raw.byte(i) == 0u8 {
+            depth = depth + 1u64
+            if depth > max_depth { fail PathError.InvalidPath }
+            start = i + 1u64
+        } else if raw[i] == 0u8 {
             fail PathError.InvalidPath
         }
-        i = i + 1
+        i = i + 1u64
     }
+}
+
+pub fn Path.parse(raw: str) -> Path fails { PathError } {
+    check_path_segments(raw)?
+    try { std.bytes.validate_utf8(raw)? } catch { std.Malformed { .. } => fail PathError.InvalidPath }
     Path { bytes: raw.clone() }
 }
 
 pub fn Path.parse_bytes(raw: [u8]) -> Path fails { PathError } {
-    let s = try {
-        std.bytes.to_str(raw)?
-    } catch {
-        std.Malformed { .. } => fail PathError.InvalidPath
-    }
-    Path.parse(s)?
+    check_path_segments(raw)?
+    let bytes = try { std.bytes.to_str(raw)? } catch { std.Malformed { .. } => fail PathError.InvalidPath }
+    Path { bytes: move bytes }
 }
 
 pub fn Path.is_root(p: Path) -> bool {
@@ -115,10 +103,9 @@ pub fn Path.depth(p: Path) -> u64 {
     if p.is_root() {
         return 0
     }
-    let count: u64 = 0
-    let it = p.segments()
-    while it.next() is .Some(_) {
-        count = count + 1
+    let count = 0u64
+    for i in 0..p.bytes.len() {
+        if p.bytes.byte(i) == '/' { count = count + 1u64 }
     }
     count
 }

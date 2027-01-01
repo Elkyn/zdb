@@ -1,6 +1,9 @@
 namespace zdb_core.storage.manifest
 
 pub const max_levels: u64 = 7
+// Version two records that at least one WAL segment has been published.
+// Its absence after that point is a recovery failure, even on an empty LSM.
+priv const initialized_magic: [u8; 8] = ['H', 'F', 'X', 'M', 'A', 'N', '0', '2']
 pub const manifest_magic: [u8; 8] = ['Z', 'D', 'B', 'M', 'A', 'N', '0', '1']
 
 @derive(Copy, Eq, Show)
@@ -11,24 +14,6 @@ pub enum ManifestError {
 
 priv fn wrap_io(e: zdb_core.io.storage_io.StorageError) -> ManifestError {
     .Io(e)
-}
-
-priv fn read_u32_le(src: [u8], pos: u64) -> u32 {
-    src[pos].to_u32() |
-        (src[pos + 1].to_u32() << 8) |
-        (src[pos + 2].to_u32() << 16) |
-        (src[pos + 3].to_u32() << 24)
-}
-
-priv fn read_u64_le(src: [u8], pos: u64) -> u64 {
-    src[pos].to_u64() |
-        (src[pos + 1].to_u64() << 8) |
-        (src[pos + 2].to_u64() << 16) |
-        (src[pos + 3].to_u64() << 24) |
-        (src[pos + 4].to_u64() << 32) |
-        (src[pos + 5].to_u64() << 40) |
-        (src[pos + 6].to_u64() << 48) |
-        (src[pos + 7].to_u64() << 56)
 }
 
 @derive(Eq, Show)
@@ -50,15 +35,15 @@ pub fn SstableMeta.overlaps_range(
     end_key: [u8],
     unbounded_end: bool,
 ) -> bool {
-    if m.min_key.len() == 0 && m.max_key.len() == 0 && !m.has_unbounded_range_del {
+    if m.entry_count == 0 && m.min_key.len() == 0 && m.max_key.len() == 0 && !m.has_unbounded_range_del {
         return false
     }
-    if !unbounded_end && end_key.len() > 0 && m.min_key.len() > 0 {
+    if !unbounded_end {
         if std.bytes.cmp(m.min_key.view_of(), end_key) == .Greater {
             return false
         }
     }
-    if !m.has_unbounded_range_del && m.max_key.len() > 0 && start_key.len() > 0 {
+    if !m.has_unbounded_range_del && start_key.len() > 0 {
         if std.bytes.cmp(m.max_key.view_of(), start_key) == .Less {
             return false
         }
@@ -73,6 +58,7 @@ pub struct Manifest {
     database_epoch: u64 = 1,
     next_seq: u64 = 1,
     wal_min_segment: u64 = 1,
+    wal_initialized: bool = false,
     next_sst_id: u64 = 1,
     levels: Vec<Vec<SstableMeta>>,
 }
@@ -90,6 +76,23 @@ pub fn Manifest.new(base_dir: str) -> Manifest {
     }
 }
 
+/// A private publication candidate. Compaction fills its own filtered
+/// levels. Flush and epoch changes begin with the same immutable tables.
+pub fn Manifest.staged(m: Manifest, copy_levels: bool = true) -> Manifest {
+    let next = Manifest.new(m.base_dir)
+    next.wal_initialized = m.wal_initialized
+    next.database_epoch = m.database_epoch
+    next.next_seq = m.next_seq
+    next.wal_min_segment = m.wal_min_segment
+    next.next_sst_id = m.next_sst_id
+    if copy_levels {
+        for i in 0..max_levels {
+            next.levels[i] = m.levels[i].clone()
+        }
+    }
+    move next
+}
+
 pub fn Manifest.manifest_path(m: Manifest) -> str {
     "${m.base_dir}/MANIFEST"
 }
@@ -103,6 +106,7 @@ pub fn Manifest.load_or_create(
 ) -> Manifest needs { zdb_core.io.storage_io.StorageIo } fails { ManifestError } {
     try {
         zdb_core.io.storage_io.StorageIo.mkdir_all(base_dir)?
+        zdb_core.io.storage_io.StorageIo.sync_on_open(base_dir)?
     } catch {
         e => fail wrap_io(e)
     }
@@ -118,14 +122,21 @@ pub fn Manifest.load_or_create(
         .Err(zdb_core.io.storage_io.StorageError.FileNotFound) => {
             // Fail-closed if MANIFEST is missing while existing SSTable files are present on disk.
             let sst_dir = "$base_dir/sst"
-            let list_res: Result<Vec<str>, zdb_core.io.storage_io.StorageError> = try {
+            let entries = try {
+                zdb_core.io.storage_io.StorageIo.mkdir_all(sst_dir)?
                 zdb_core.io.storage_io.StorageIo.list_dir(sst_dir)?
+            } catch { e => fail wrap_io(e) }
+            for name in entries {
+                if name.ends_with(".sst") { fail ManifestError.CorruptManifest }
             }
-            if list_res is .Ok(entries) {
-                for name in entries {
-                    if name.ends_with(".sst") {
-                        fail ManifestError.CorruptManifest
-                    }
+            let wal_dir = "$base_dir/wal"
+            let logs = try {
+                zdb_core.io.storage_io.StorageIo.mkdir_all(wal_dir)?
+                zdb_core.io.storage_io.StorageIo.list_dir(wal_dir)?
+            } catch { e => fail wrap_io(e) }
+            for name in logs {
+                if name.ends_with(".log") || name.ends_with(".head") || name == "wal_durable.meta" {
+                    fail ManifestError.CorruptManifest
                 }
             }
             m.save()?
@@ -143,13 +154,12 @@ pub fn Manifest.load_or_create(
     if sz < 12 {
         fail ManifestError.CorruptManifest
     }
-    let buf: Vec<u8> = Vec.filled(sz, 0u8)
-    let nr = try {
-        zdb_core.io.storage_io.pread_all(h, mut buf.view_of_mut(), 0)?
+    let buf = try {
+        zdb_core.io.storage_io.StorageIo.pread_owned(h, 0u64, sz)?
     } catch {
         e => fail wrap_io(e)
     }
-    if nr != sz {
+    if buf.len() != sz {
         fail ManifestError.CorruptManifest
     }
     m.decode_bytes(buf.view_of())?
@@ -158,7 +168,7 @@ pub fn Manifest.load_or_create(
 
 pub fn Manifest.encode_bytes(m: Manifest) -> Vec<u8> {
     let buf: Vec<u8> = Vec.with_capacity(128)
-    buf.push_bytes(manifest_magic)
+    if m.wal_initialized { buf.push_bytes(initialized_magic) } else { buf.push_bytes(manifest_magic) }
     buf.push_u64_le(m.database_epoch)
     buf.push_u64_le(m.next_seq)
     buf.push_u64_le(m.wal_min_segment)
@@ -197,19 +207,20 @@ pub fn Manifest.decode_bytes(mut m: Manifest, buf: [u8]) fails { ManifestError }
     }
     let body_len = buf.len() - 4
     let body = buf[0..body_len]
-    let expected_crc = read_u32_le(buf, body_len)
+    let expected_crc = std.bytes.load_u32_le(buf, body_len)
     if std.hash.crc32c(body) != expected_crc {
         fail ManifestError.CorruptManifest
     }
-    if !std.bytes.eq(body[0..8], manifest_magic) {
+    m.wal_initialized = std.bytes.eq(body[0..8], initialized_magic)
+    if !m.wal_initialized && !std.bytes.eq(body[0..8], manifest_magic) {
         fail ManifestError.CorruptManifest
     }
 
-    m.database_epoch = read_u64_le(body, 8)
-    m.next_seq = read_u64_le(body, 16)
-    m.wal_min_segment = read_u64_le(body, 24)
-    m.next_sst_id = read_u64_le(body, 32)
-    let total_ssts = read_u32_le(body, 40).to_u64()
+    m.database_epoch = std.bytes.load_u64_le(body, 8)
+    m.next_seq = std.bytes.load_u64_le(body, 16)
+    m.wal_min_segment = std.bytes.load_u64_le(body, 24)
+    m.next_sst_id = std.bytes.load_u64_le(body, 32)
+    let total_ssts = std.bytes.load_u32_le(body, 40).to_u64()
 
     for lvl in mut m.levels {
         lvl.clear()
@@ -221,15 +232,16 @@ pub fn Manifest.decode_bytes(mut m: Manifest, buf: [u8]) fails { ManifestError }
         if pos + 50 > body.len() {
             fail ManifestError.CorruptManifest
         }
-        let id = read_u64_le(body, pos)
+        let id = std.bytes.load_u64_le(body, pos)
         let level = body[pos + 8]
+        if body[pos + 9] > 1u8 { fail ManifestError.CorruptManifest }
         let unbounded = body[pos + 9] == 1u8
-        let file_size = read_u64_le(body, pos + 10)
-        let entry_count = read_u64_le(body, pos + 18)
-        let min_seq = read_u64_le(body, pos + 26)
-        let max_seq = read_u64_le(body, pos + 34)
-        let mk_len = read_u32_le(body, pos + 42).to_u64()
-        let xk_len = read_u32_le(body, pos + 46).to_u64()
+        let file_size = std.bytes.load_u64_le(body, pos + 10)
+        let entry_count = std.bytes.load_u64_le(body, pos + 18)
+        let min_seq = std.bytes.load_u64_le(body, pos + 26)
+        let max_seq = std.bytes.load_u64_le(body, pos + 34)
+        let mk_len = std.bytes.load_u32_le(body, pos + 42).to_u64()
+        let xk_len = std.bytes.load_u32_le(body, pos + 46).to_u64()
         pos = pos + 50
 
         if level.to_u64() >= max_levels || mk_len + xk_len > body.len() - pos {
@@ -242,6 +254,17 @@ pub fn Manifest.decode_bytes(mut m: Manifest, buf: [u8]) fails { ManifestError }
         xk.push_bytes(body[pos..(pos + xk_len)])
         pos = pos + xk_len
 
+        // Higher levels binary-search upper bounds and stop scanning at
+        // the first lower bound beyond the requested range.
+        let n = m.levels[level.to_u64()].len()
+        if level > 0u8 && n > 0u64 {
+            let prev = m.levels[level.to_u64()][n - 1u64]
+            if std.bytes.cmp(prev.min_key.view_of(), mk.view_of()) == .Greater ||
+               (!unbounded && (prev.has_unbounded_range_del ||
+                std.bytes.cmp(prev.max_key.view_of(), xk.view_of()) == .Greater)) {
+                fail ManifestError.CorruptManifest
+            }
+        }
         m.levels[level.to_u64()].push(SstableMeta {
             id: id,
             level: level,
@@ -489,5 +512,53 @@ test "Manifest.save_with_rename_flag reports renamed=true when sync_dir fails po
         std.sync.Shared.with_mutex(fail_state) { mut s => s.fail_sync_dir = false }
         let reloaded = Manifest.load_or_create("db_k4")?
         assert reloaded.next_seq == 99u64
+    }
+}
+
+test "Manifest publication isolates level edits and preserves recovery and sequence bounds" {
+    let m = Manifest.new("stage")
+    m.wal_initialized = true
+    m.database_epoch = 3u64
+    m.next_seq = 9u64
+    m.wal_min_segment = 7u64
+    m.next_sst_id = 6u64
+    m.levels[1].push(SstableMeta {
+        id: 5u64, level: 1u8, file_size: 256u64, entry_count: 1u64,
+        min_seq: 8u64, max_seq: 8u64, min_key: [1u8], max_key: [1u8],
+    })
+    for levels in [false, true] {
+        let staged = m.staged(levels)
+        assert staged.wal_initialized && staged.database_epoch == 3u64 && staged.next_seq == 9u64
+        assert staged.wal_min_segment == 7u64 && staged.next_sst_id == 6u64
+        assert staged.levels[1].len() == (if levels { 1u64 } else { 0u64 })
+        if levels {
+            staged.levels[1][0].min_key[0] = 2u8
+            staged.levels[1].clear()
+            assert m.levels[1][0].min_key[0] == 1u8
+        }
+    }
+}
+
+test "Manifest higher levels preserve both binary search orders including infinite upper bounds" {
+    for kind in 0..4u64 {
+        for level in [0u8, 1u8] {
+            let m = Manifest.new("bounds")
+            m.next_sst_id = 3u64
+            m.next_seq = 2u64
+            m.levels[level.to_u64()].push(SstableMeta {
+                id: 1u64, level, file_size: 128u64, entry_count: 1u64, min_seq: 1u64, max_seq: 1u64,
+                min_key: [2u8], max_key: [4u8], has_unbounded_range_del: kind == 3u64,
+            })
+            let lo = if kind == 1u64 { 1u8 } else { 3u8 }
+            let hi = if kind == 2u64 { 3u8 } else { 5u8 }
+            m.levels[level.to_u64()].push(SstableMeta {
+                id: 2u64, level, file_size: 128u64, entry_count: 1u64, min_seq: 1u64, max_seq: 1u64,
+                min_key: [lo], max_key: [hi],
+            })
+            let decoded = Manifest.new("bounds")
+            let result = try { decoded.decode_bytes(m.encode_bytes().view_of())? }
+            if kind == 0u64 || level == 0u8 { assert result is .Ok(_) }
+            else { assert result is .Err(.CorruptManifest) }
+        }
     }
 }

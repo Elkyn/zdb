@@ -470,8 +470,22 @@ test "WalArchiver continuous incremental WAL archiving and true PITR restore to 
                     .None,
                 )?
 
+                // Seal more than one page and replay across it. Each padded
+                // record occupies a separate segment at this rotation size.
+                for i in 0u64..68u64 {
+                    let _ = pe.mutate(
+                        zdb_core.model.mutation.MutationEnvelope {
+                            client_id: "pitr",
+                            mutation_id: "history-${i}",
+                            op: .Set,
+                            path: zdb_core.model.path.Path.parse("/orgs/acme/items/extra")?,
+                            payload: doc_p4.clone(),
+                        },
+                        .None,
+                    )?
+                }
                 let a2 = archiver.archive_once()?
-                assert a2.segments_uploaded >= 1u64
+                assert a2.segments_uploaded >= 65u64
 
                 // T3: accidental destructive delete of p1 + unwanted p5 (excluded by PITR to T1/T2!)
                 sim_clock.advance_ns(10_000_000_000i64)
@@ -495,11 +509,15 @@ test "WalArchiver continuous incremental WAL archiving and true PITR restore to 
                     .None,
                 )?
 
-                let a3 = archiver.archive_once()?
+                // Reload the paged manifest before extending it.
+                let restarted = init_wal_archiver(src_dir, client, base_epoch)
+                defer restarted.close()
+                restarted.attach_lsm(lsm.share())
+                let a3 = restarted.archive_once()?
                 assert a3.segments_uploaded >= 1u64
 
                 // Idempotent repeat call uploads 0 segments when nothing changed
-                let a4 = archiver.archive_once()?
+                let a4 = restarted.archive_once()?
                 assert a4.segments_uploaded == 0u64
             }
         }
@@ -508,6 +526,7 @@ test "WalArchiver continuous incremental WAL archiving and true PITR restore to 
         {
             let man = zdb_server.archive.wal_archiver.WalArchiver.load_manifest(client, base_epoch)?
             assert man.database_epoch == base_epoch
+            assert man.history.len() >= 1u64
             assert man.segments.len() >= 2u64
             for i in 0u64..man.segments.len() {
                 let seg = man.segments[i]
@@ -572,7 +591,7 @@ test "WalArchiver continuous incremental WAL archiving and true PITR restore to 
             }
             assert rsum.new_epoch == base_epoch + 1u64
             assert rsum.wal_segments_replayed >= 2u64
-            assert rsum.wal_frames_replayed >= 4u64
+            assert rsum.wal_frames_replayed >= 72u64
 
             let dh = zdb_core_posix.posix_io.PosixStorageIo.new(dst_time_dir)
             defer dh.close()
@@ -665,6 +684,7 @@ test "Immutable versioned segment objects stay intact when manifest PUT fails, a
             zdb_core.io.clock.SimClockLayer(sim_clock.handle()),
         } {
             let lsm = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {
+                wal_sync_durable_meta_per_commit: false,
                 wal_segment_bytes: 64u64 * 1024u64,
                 max_memtable_bytes: 64u64 * 1024u64,
                 auto_compact_on_flush: false,
@@ -702,9 +722,15 @@ test "Immutable versioned segment objects stay intact when manifest PUT fails, a
             old_obj_key = man_before.segments[0u64].object_key.clone()
             assert old_obj_key.contains("_v")
 
-            // T2: grow active segment 1 with k2, then inject manifest PUT failure!
+            // The physical file can grow without advancing the durable boundary.
             sim_clock.advance_ns(5_000_000_000i64)
-            let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k2", "v2-unmanifested")], [], true)?
+            let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k2", "v2-unmanifested")], [], false)?
+            let unchanged = arch.archive_once()?
+            assert unchanged.segments_uploaded == 0u64
+            let frozen = zdb_server.archive.wal_archiver.WalArchiver.load_manifest_for_node(client, epoch, node_id)?
+            assert frozen.segments[0u64].object_key == old_obj_key
+            assert frozen.segments[0u64].max_seq == seq_t1
+            lsm.sync_wal(1u64)?
 
             let blocker_dir = "${arch_dir}/zdb-g4/wal/${epoch}/${node_id}/wal_manifest.json.tmp"
             std.sys.Fs.make_dir_all(blocker_dir)?
@@ -958,6 +984,79 @@ test "WalArchiver HMAC-SHA256 manifest + segment SHA-256 verification refuses ta
                 }
             }
             assert res is .Err(.BackupIntegrityMismatch)
+        }
+    }
+}
+
+test "Archive refuses a missing flushed frame and restores through a complete sealed segment after verified restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        for strict in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("archive-restart-")?
+            defer { let _ = try { tmp.close()? } }
+            let root = tmp.path()
+            let src = "${root}/src"
+            let dst = "${root}/dst"
+            let archive_dir = "${root}/archive"
+            let client = init_local_object_store_client(archive_dir, "restore")
+            let cfg = zdb_core.storage.lsm.LsmConfig {
+                wal_segment_bytes: 256u64, wal_sync_durable_meta_per_commit: strict,
+            }
+            std.sys.Fs.make_dir_all(src)?
+            let sh = zdb_core_posix.posix_io.PosixStorageIo.new(src)
+            defer sh.close()
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(sh.handle()), zdb_core_posix.real_clock.RealClock } {
+                let cut = 0u64
+                {
+                    let db = zdb_core.storage.lsm.LsmEngine.open(".", cfg)?
+                    defer db.close()
+                    let arch = init_wal_archiver(src, client, db.database_epoch())
+                    defer arch.close()
+                    arch.attach_lsm(db.share())
+                    assert db.apply_batch([zdb_core.storage.wal.BatchEntry.put("x", "first")], [], true)? == 1u64
+                    assert backup_to_store(db, client, "base")?.checkpoint_seq == 1u64
+                    cut = db.durable_archive_fence().byte_offset
+                    assert arch.archive_once()?.max_archived_seq == 1u64
+                    assert db.apply_batch([zdb_core.storage.wal.BatchEntry.put("x", "second")], [], true)? == 2u64
+                    db.flush()?
+                }
+                let filename = "${src}/wal/wal_00000001.log"
+                let intact = std.sys.Fs.read(filename)?
+                let shorter: Vec<u8> = Vec.new()
+                shorter.push_bytes(intact.view_range(0u64, cut))
+                std.sys.Fs.write(filename, shorter)?
+                let bad: Result<(), zdb_core.storage.lsm.LsmError> = try {
+                    let db = zdb_core.storage.lsm.LsmEngine.open(".", cfg)?
+                    db.close()
+                }
+                assert bad is .Err(.Wal(.CorruptWal))
+                let issue = zdb_core.io.storage_io.StorageIo.recovery_issue().get()?
+                assert issue.verified_seq == 1u64 && issue.required_seq == 2u64
+
+                // Use the intact fixture to exercise the rest of the recovery path.
+                std.sys.Fs.write(filename, intact)?
+                {
+                    let db = zdb_core.storage.lsm.LsmEngine.open(".", cfg)?
+                    defer db.close()
+                    let arch = init_wal_archiver(src, client, db.database_epoch())
+                    defer arch.close()
+                    arch.attach_lsm(db.share())
+                    let pad = Vec.filled(300u64, 88u8)
+                    assert db.apply_batch([zdb_core.storage.wal.BatchEntry.put("y", pad.view_of())], [], true)? == 3u64
+                    assert db.durable_archive_fence().segment_id == 2u64
+                    assert arch.archive_once()?.max_archived_seq == 3u64
+                    assert db.archived_wal_segment_id() == 1u64
+                }
+                let restored = restore_from_archive(zdb_server.archive.backup_restore.RestoreFromArchiveOptions {
+                    backup_id_or_path: "base", target_data_dir: dst.clone(),
+                    archive_endpoint: archive_dir.clone(), archive_bucket: "restore",
+                    target_seq: .Some(2u64),
+                })?
+                assert restored.recovered_max_seq == 2u64 && restored.wal_frames_replayed == 1u64
+                let result = zdb_core.storage.lsm.LsmEngine.open(dst, cfg)?
+                defer result.close()
+                assert std.bytes.eq(result.get("x", .None)?.get()?.view_of(), "second")
+                assert result.get("y", .None)? is .None
+            }
         }
     }
 }

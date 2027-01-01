@@ -2,7 +2,8 @@ namespace zdb_core.storage.memtable
 
 pub const default_max_memtable_bytes: u64 = 4 * 1024 * 1024
 priv const max_height: u64 = 12
-priv const null_node: u32 = 0xFFFFFFFFu32
+priv const null_node: u64 = 0u64
+priv const header_bytes: u64 = 24u64
 
 @derive(Copy, Eq, Show)
 pub enum ValueKind {
@@ -81,6 +82,13 @@ pub fn compare_internal_keys(
     }
 }
 
+// Every link is an offset in the append-only byte arena. Offset 0 is
+// the sentinel (also the end marker on a link). The node layout is
+//   sequence | key descriptor | value length | links | key | value
+// with three little-endian u64s and one u64 per level. The descriptor
+// stores the key length in its upper 56 bits. Its low byte contains
+// the even key displacement (32..120) and the Put bit. Node boundaries
+// need no alignment, so even a one-byte key has no trailing padding.
 @derive(Copy)
 priv struct SkipNode {
     key_off: u64,
@@ -89,8 +97,6 @@ priv struct SkipNode {
     val_len: u64,
     seq: u64,
     kind: ValueKind,
-    height: u8,
-    next_base: u32,
 }
 
 @derive(Eq, Show)
@@ -113,8 +119,6 @@ pub enum MemCallbackOutcome {
 /// Arena-indexed ordered SkipList MemTable supporting point puts, tombstones,
 /// range tombstones, MVCC snapshot reads, and zero-stall immutable handoff.
 pub struct MemTable {
-    priv nodes: Vec<SkipNode>,
-    priv nexts: Vec<u32>,
     priv arena: Vec<u8>,
     priv current_height: u64 = 1,
     max_bytes: u64,
@@ -126,22 +130,8 @@ pub struct MemTable {
 }
 
 pub fn MemTable.new(max_bytes: u64, rng_seed: u64) -> MemTable {
-    let nodes: Vec<SkipNode> = Vec.new()
-    let nexts: Vec<u32> = Vec.filled(max_height, null_node)
-    nodes.push(SkipNode {
-        key_off: 0,
-        key_len: 0,
-        val_off: 0,
-        val_len: 0,
-        seq: 0,
-        kind: .Tombstone,
-        height: max_height.to_u8(),
-        next_base: 0u32,
-    })
     MemTable {
-        nodes: move nodes,
-        nexts: move nexts,
-        arena: Vec.new(),
+        arena: Vec.filled(header_bytes + 8u64 * max_height, 0u8),
         current_height: 1,
         max_bytes: max_bytes,
         approx_bytes: 0,
@@ -168,24 +158,51 @@ priv fn random_height(mut m: MemTable) -> u64 {
     h
 }
 
-priv fn node_next(m: MemTable, node_idx: u32, level: u64) -> u32 {
-    let base = m.nodes[node_idx.to_u64()].next_base.to_u64()
-    m.nexts[base + level]
+@inline(always)
+priv fn node_next(m: MemTable, idx: u64, level: u64) -> u64 {
+    std.bytes.load_u64_le(m.arena.view_of(), idx + header_bytes + level * 8u64)
 }
 
-priv fn set_node_next(mut m: MemTable, node_idx: u32, level: u64, target: u32) {
-    let base = m.nodes[node_idx.to_u64()].next_base.to_u64()
-    m.nexts[base + level] = target
+@inline(always)
+priv fn set_node_next(mut m: MemTable, idx: u64, level: u64, target: u64) {
+    std.bytes.store_u64_le(mut m.arena.items, idx + header_bytes + level * 8u64, target)
 }
 
-priv fn node_key(m: MemTable, node_idx: u32) -> [u8] from { m } {
-    let n = m.nodes[node_idx.to_u64()]
-    m.arena.view_of()[n.key_off..(n.key_off + n.key_len)]
+@inline(always)
+priv fn read_node(m: MemTable, idx: u64) -> SkipNode {
+    let bytes = m.arena.view_of()
+    let desc = std.bytes.load_u64_le(bytes, idx + 8u64)
+    let key_off = idx + (desc & 254u64)
+    let key_len = desc >> 8
+    SkipNode {
+        key_off, key_len, val_off: key_off + key_len,
+        val_len: std.bytes.load_u64_le(bytes, idx + 16u64),
+        seq: std.bytes.load_u64_le(bytes, idx),
+        kind: if (desc & 1u64) == 1u64 { .Put } else { .Tombstone },
+    }
 }
 
-priv fn node_value(m: MemTable, node_idx: u32) -> [u8] from { m } {
-    let n = m.nodes[node_idx.to_u64()]
+@inline(always)
+priv fn node_key(m: MemTable, idx: u64) -> [u8] from { m } {
+    let bytes = m.arena.view_of()
+    let desc = std.bytes.load_u64_le(bytes, idx + 8u64)
+    let start = idx + (desc & 254u64)
+    bytes[start..(start + (desc >> 8))]
+}
+
+@inline(always)
+priv fn node_value(m: MemTable, idx: u64) -> [u8] from { m } {
+    let n = read_node(m, idx)
     m.arena.view_of()[n.val_off..(n.val_off + n.val_len)]
+}
+
+@inline(always)
+priv fn before(m: MemTable, idx: u64, key: [u8], seq: u64) -> bool {
+    match std.bytes.cmp(node_key(m, idx), key) {
+        .Less => true,
+        .Greater => false,
+        .Equal => std.bytes.load_u64_le(m.arena.view_of(), idx) > seq,
+    }
 }
 
 pub fn MemTable.is_full(m: MemTable) -> bool {
@@ -194,6 +211,10 @@ pub fn MemTable.is_full(m: MemTable) -> bool {
 
 pub fn MemTable.freeze(mut m: MemTable) {
     m.frozen = true
+}
+
+pub fn MemTable.is_frozen(m: MemTable) -> bool {
+    m.frozen
 }
 
 pub fn MemTable.is_empty(m: MemTable) -> bool {
@@ -216,167 +237,61 @@ pub fn MemTable.reserve_range_tombstones(mut m: MemTable, extra: u64) {
     m.range_tombstones.reserve(extra)
 }
 
-/// Deep-copies this MemTable as an immutable frozen snapshot suitable for
-/// publishing into `std.sync.Shared<...>` for lock-free concurrent reads.
-pub fn MemTable.clone_for_snapshot(m: MemTable) -> MemTable {
-    let nodes_copy: Vec<SkipNode> = Vec.with_capacity(m.nodes.len())
-    let ni: u64 = 0u64
-    while ni < m.nodes.len() {
-        nodes_copy.push(m.nodes[ni])
-        ni = ni + 1u64
-    }
-    let nexts_copy: Vec<u32> = Vec.with_capacity(m.nexts.len())
-    let xi: u64 = 0u64
-    while xi < m.nexts.len() {
-        nexts_copy.push(m.nexts[xi])
-        xi = xi + 1u64
-    }
-    let arena_copy: Vec<u8> = Vec.with_capacity(m.arena.len())
-    if m.arena.len() > 0u64 {
-        arena_copy.push_bytes(m.arena.view_of())
-    }
-    let rts_copy: Vec<RangeTombstone> = Vec.with_capacity(m.range_tombstones.len())
-    let ri: u64 = 0u64
-    while ri < m.range_tombstones.len() {
-        let rt = m.range_tombstones[ri]
-        let sk: Vec<u8> = Vec.with_capacity(rt.start_key.len())
-        if rt.start_key.len() > 0u64 {
-            sk.push_bytes(rt.start_key.view_of())
-        }
-        let ek: Vec<u8> = Vec.with_capacity(rt.end_key.len())
-        if rt.end_key.len() > 0u64 {
-            ek.push_bytes(rt.end_key.view_of())
-        }
-        rts_copy.push(RangeTombstone {
-            start_key: move sk,
-            end_key: move ek,
-            seq: rt.seq,
-        })
-        ri = ri + 1u64
-    }
-    MemTable {
-        nodes: move nodes_copy,
-        nexts: move nexts_copy,
-        arena: move arena_copy,
-        current_height: m.current_height,
-        max_bytes: m.max_bytes,
-        approx_bytes: m.approx_bytes,
-        entry_count: m.entry_count,
-        frozen: true,
-        prng_state: m.prng_state,
-        range_tombstones: move rts_copy,
-    }
-}
-
-/// Inserts or updates a point entry `(key, seq, kind, value)`.
-/// If an entry with exact `(key, seq)` already exists (within the same atomic batch), updates it in place.
+/// Publish one version per (key, sequence). Multiple updates to a key
+/// in a single batch replace its links, leaving existing offsets valid.
 pub fn MemTable.put(mut m: MemTable, key: [u8], seq: u64, kind: ValueKind, value: [u8]) {
     assert !m.frozen
-
-    let prev: [u32; 12] = [0u32; 12]
-    let cur: u32 = 0u32
-    let lvl: u64 = m.current_height
+    // The WAL frame and storage key limits are smaller than this field.
+    assert key.len <= (std.u64.MAX >> 8)
+    let prev: [u64; 12] = [0u64; 12]
+    let cur: u64 = 0
+    let lvl = m.current_height
     while lvl > 0 {
         lvl = lvl - 1
         while true {
             let nxt = node_next(m, cur, lvl)
-            if nxt == null_node {
-                break
-            }
-            let n = m.nodes[nxt.to_u64()]
-            let nk = m.arena.view_of()[n.key_off..(n.key_off + n.key_len)]
-            let ord = compare_internal_keys(nk, n.seq, n.kind, key, seq, kind)
-            if ord == .Less {
-                cur = nxt
-            } else {
-                break
-            }
+            if nxt == null_node || !before(m, nxt, key, seq) { break }
+            cur = nxt
         }
         prev[lvl] = cur
     }
 
-    // Check if exact (key, seq) already exists at prev[0].next(0)
-    let cand = node_next(m, prev[0], 0)
-    if cand != null_node {
-        let cn = m.nodes[cand.to_u64()]
-        if cn.seq == seq && std.bytes.eq(m.arena.view_of()[cn.key_off..(cn.key_off + cn.key_len)], key) {
-            let v_off = m.arena.len()
-            let v_len: u64 = if kind == .Put { value.len() } else { 0 }
-            if v_len > 0 {
-                m.arena.push_bytes(value)
-            }
-            m.nodes[cand.to_u64()].kind = kind
-            m.nodes[cand.to_u64()].val_off = v_off
-            m.nodes[cand.to_u64()].val_len = v_len
-            m.approx_bytes = m.approx_bytes + v_len
+    let cand = node_next(m, cur, 0)
+    let replace = cand != null_node && std.bytes.load_u64_le(m.arena.view_of(), cand) == seq &&
+        std.bytes.eq(node_key(m, cand), key)
+    let height: u64 = 0
+    if replace {
+        let desc = std.bytes.load_u64_le(m.arena.view_of(), cand + 8u64)
+        if kind == .Tombstone {
+            std.bytes.store_u64_le(mut m.arena.items, cand + 8u64, desc & (std.u64.MAX - 1u64))
+            std.bytes.store_u64_le(mut m.arena.items, cand + 16u64, 0u64)
             return
         }
-    }
-    // Also check prev[0] itself due to kind ordering
-    if prev[0] != 0u32 {
-        let pn = m.nodes[prev[0].to_u64()]
-        if pn.seq == seq && std.bytes.eq(m.arena.view_of()[pn.key_off..(pn.key_off + pn.key_len)], key) {
-            let v_off = m.arena.len()
-            let v_len: u64 = if kind == .Put { value.len() } else { 0 }
-            if v_len > 0 {
-                m.arena.push_bytes(value)
-            }
-            m.nodes[prev[0].to_u64()].kind = kind
-            m.nodes[prev[0].to_u64()].val_off = v_off
-            m.nodes[prev[0].to_u64()].val_len = v_len
-            m.approx_bytes = m.approx_bytes + v_len
-            return
-        }
+        height = ((desc & 254u64) - header_bytes) / 8u64
+    } else {
+        height = random_height(mut m)
+        if height > m.current_height { m.current_height = height }
     }
 
-    let k_off = m.arena.len()
-    let k_len = key.len()
+    let idx = m.arena.len()
+    let key_delta = header_bytes + height * 8u64
+    let desc = (key.len << 8) | key_delta | kind.to_u8().to_u64()
+    let value_len = if kind == .Put { value.len } else { 0u64 }
+    let size = key_delta + key.len + value_len
+    m.arena.reserve(size)
+    m.arena.resize_u8(idx + key_delta, 0u8)
+    std.bytes.store_u64_le(mut m.arena.items, idx, seq)
+    std.bytes.store_u64_le(mut m.arena.items, idx + 8u64, desc)
+    std.bytes.store_u64_le(mut m.arena.items, idx + 16u64, value_len)
     m.arena.push_bytes(key)
-    let v_off = m.arena.len()
-    let v_len: u64 = if kind == .Put { value.len() } else { 0 }
-    if v_len > 0 {
-        m.arena.push_bytes(value)
+    if value_len > 0u64 { m.arena.push_bytes(value) }
+    for l in 0u64..height {
+        let old_next = node_next(m, if replace { cand } else { prev[l] }, l)
+        set_node_next(mut m, idx, l, old_next)
+        set_node_next(mut m, prev[l], l, idx)
     }
-
-    let h = random_height(mut m)
-    if h > m.current_height {
-        let i = m.current_height
-        while i < h {
-            prev[i] = 0u32
-            i = i + 1
-        }
-        m.current_height = h
-    }
-
-    let next_base = m.nexts.len().to_u32()
-    let j: u64 = 0
-    while j < h {
-        m.nexts.push(null_node)
-        j = j + 1
-    }
-
-    let new_idx = m.nodes.len().to_u32()
-    m.nodes.push(SkipNode {
-        key_off: k_off,
-        key_len: k_len,
-        val_off: v_off,
-        val_len: v_len,
-        seq: seq,
-        kind: kind,
-        height: h.to_u8(),
-        next_base: next_base,
-    })
-
-    let l: u64 = 0
-    while l < h {
-        let old_nxt = node_next(m, prev[l], l)
-        set_node_next(mut m, new_idx, l, old_nxt)
-        set_node_next(mut m, prev[l], l, new_idx)
-        l = l + 1
-    }
-
-    m.entry_count = m.entry_count + 1
-    m.approx_bytes = m.approx_bytes + 48 + h * 4 + k_len + v_len
+    if !replace { m.entry_count = m.entry_count + 1u64 }
+    m.approx_bytes = m.approx_bytes + size
 }
 
 pub fn MemTable.add_range_tombstone(mut m: MemTable, start_key: [u8], end_key: [u8], seq: u64) {
@@ -417,8 +332,8 @@ pub fn MemTable.max_covering_range_tombstone(m: MemTable, user_key: [u8], snapsh
     best
 }
 
-priv fn find_first_visible_node(m: MemTable, user_key: [u8], snapshot_seq: u64) -> u32 {
-    let cur: u32 = 0u32
+priv fn find_first_visible_node(m: MemTable, user_key: [u8], snapshot_seq: u64) -> u64 {
+    let cur: u64 = 0u64
     let lvl: u64 = m.current_height
     while lvl > 0 {
         lvl = lvl - 1
@@ -427,10 +342,7 @@ priv fn find_first_visible_node(m: MemTable, user_key: [u8], snapshot_seq: u64) 
             if nxt == null_node {
                 break
             }
-            let n = m.nodes[nxt.to_u64()]
-            let nk = m.arena.view_of()[n.key_off..(n.key_off + n.key_len)]
-            let ord = compare_internal_keys(nk, n.seq, n.kind, user_key, snapshot_seq, .Put)
-            if ord == .Less {
+            if before(m, nxt, user_key, snapshot_seq) {
                 cur = nxt
             } else {
                 break
@@ -445,7 +357,7 @@ pub fn MemTable.get(m: MemTable, user_key: [u8], snapshot_seq: u64) -> MemLookup
     let rt_seq = m.max_covering_range_tombstone(user_key, snapshot_seq)
     let cand = find_first_visible_node(m, user_key, snapshot_seq)
     if cand != null_node {
-        let cn = m.nodes[cand.to_u64()]
+        let cn = read_node(m, cand)
         if std.bytes.eq(m.arena.view_of()[cn.key_off..(cn.key_off + cn.key_len)], user_key) && cn.seq <= snapshot_seq {
             if rt_seq is .Some(rseq) {
                 if rseq > cn.seq {
@@ -478,7 +390,7 @@ pub fn MemTable.get_with_callback(
     let rt_seq = m.max_covering_range_tombstone(user_key, snapshot_seq)
     let cand = find_first_visible_node(m, user_key, snapshot_seq)
     if cand != null_node {
-        let cn = m.nodes[cand.to_u64()]
+        let cn = read_node(m, cand)
         if std.bytes.eq(m.arena.view_of()[cn.key_off..(cn.key_off + cn.key_len)], user_key) && cn.seq <= snapshot_seq {
             if rt_seq is .Some(rseq) {
                 if rseq > cn.seq {
@@ -500,12 +412,13 @@ pub fn MemTable.get_with_callback(
 
 @derive(Copy, Eq, Show)
 pub struct MemTableIterator {
-    priv current: u32,
+    priv current: u64,
+    priv visible_head: u64 = null_node,
 }
 
 pub fn MemTable.iterator(m: MemTable) -> MemTableIterator {
     MemTableIterator {
-        current: node_next(m, 0u32, 0),
+        current: node_next(m, 0u64, 0),
     }
 }
 
@@ -513,27 +426,7 @@ pub fn MemTable.seek_iterator(m: MemTable, start_key: [u8]) -> MemTableIterator 
     if start_key.len() == 0 {
         return m.iterator()
     }
-    let cur: u32 = 0u32
-    let lvl: u64 = m.current_height
-    while lvl > 0 {
-        lvl = lvl - 1
-        while true {
-            let nxt = node_next(m, cur, lvl)
-            if nxt == null_node {
-                break
-            }
-            let n = m.nodes[nxt.to_u64()]
-            let nk = m.arena.view_of()[n.key_off..(n.key_off + n.key_len)]
-            if std.bytes.cmp(nk, start_key) == .Less {
-                cur = nxt
-            } else {
-                break
-            }
-        }
-    }
-    MemTableIterator {
-        current: node_next(m, cur, 0),
-    }
+    MemTableIterator { current: find_first_visible_node(m, start_key, std.u64.MAX) }
 }
 
 pub fn MemTableIterator.has_next(it: MemTableIterator) -> bool {
@@ -544,7 +437,7 @@ pub fn MemTableIterator.next(mut it: MemTableIterator, m: MemTable) -> Option<In
     if it.current == null_node {
         return .None
     }
-    let n = m.nodes[it.current.to_u64()]
+    let n = read_node(m, it.current)
     it.current = node_next(m, it.current, 0)
     let k: Vec<u8> = Vec.with_capacity(n.key_len)
     k.push_bytes(m.arena.view_of()[n.key_off..(n.key_off + n.key_len)])
@@ -560,11 +453,38 @@ pub fn MemTableIterator.next(mut it: MemTableIterator, m: MemTable) -> Option<In
     })
 }
 
+/// Visit at most the caller's remaining node allowance. Node indices
+/// survive arena growth. No borrowed slice survives the read lock.
+/// A boundary entry is retained verbatim so the caller can widen its
+/// range without walking a chain of out-of-range versions.
+pub fn MemTableIterator.next_visible(
+    mut it: MemTableIterator, m: MemTable, snapshot_seq: u64, end_key: [u8], mut remaining: u64,
+) -> Option<InternalEntry> {
+    while it.current != null_node && remaining > 0u64 {
+        remaining = remaining - 1u64
+        let idx = it.current
+        let key = node_key(m, idx)
+        if end_key.len > 0u64 && std.bytes.cmp(key, end_key) != .Less {
+            return it.next(m)
+        }
+        let n = read_node(m, idx)
+        it.current = node_next(m, idx, 0)
+        if n.seq > snapshot_seq { continue }
+        if it.visible_head != null_node && std.bytes.eq(node_key(m, it.visible_head), key) { continue }
+        it.visible_head = idx
+        return .Some(InternalEntry {
+            key: key.to_vec(), seq: n.seq, kind: n.kind,
+            value: node_value(m, idx).to_vec(),
+        })
+    }
+    .None
+}
+
 pub fn MemTableIterator.peek(it: MemTableIterator, m: MemTable) -> Option<InternalEntry> {
     if it.current == null_node {
         return .None
     }
-    let n = m.nodes[it.current.to_u64()]
+    let n = read_node(m, it.current)
     let k: Vec<u8> = Vec.with_capacity(n.key_len)
     k.push_bytes(m.arena.view_of()[n.key_off..(n.key_off + n.key_len)])
     let v: Vec<u8> = Vec.with_capacity(n.val_len)
@@ -588,7 +508,7 @@ pub fn MemTableIterator.next_with<R: ?Discard>(
     if it.current == null_node {
         return .None
     }
-    let n = m.nodes[it.current.to_u64()]
+    let n = read_node(m, it.current)
     it.current = node_next(m, it.current, 0)
     let k = m.arena.view_of()[n.key_off..(n.key_off + n.key_len)]
     let v = m.arena.view_of()[n.val_off..(n.val_off + n.val_len)]
@@ -679,4 +599,40 @@ test "MemTable per-memtable atomic refcounting retains and frees independently" 
         _ => assert false,
     }
     std.sync.Shared.release(move reader_ref)
+}
+
+test "MemTable contiguous arena keeps unaligned offsets, same-sequence replacements and old cursors valid" {
+    let mem = MemTable.new(1024 * 1024, 1747u64)
+    mem.put("", 1u64, .Put, "x")
+    mem.put("a", 1u64, .Put, "yz")
+    mem.put("z", 1u64, .Put, "end")
+    let cursor = mem.iterator()
+    let sizes = mem.arena.len()
+    for i in 1u64..1025u64 {
+        let key: [u8; 3] = [98u8, (i >> 8).to_u8(), (i & 255u64).to_u8()]
+        mem.put(key, i, .Put, "before")
+        mem.put(key, i, .Tombstone, "unused")
+        assert mem.get(key, i) == .Deleted(i)
+        mem.put(key, i, .Put, "after")
+        mem.put(key, i, .Put, "new")
+        assert mem.get(key, i - 1u64) == .NotFound
+        match mem.get(key, i) {
+            .Found { value, seq } => { assert seq == i && std.bytes.eq(value.view_of(), "new") },
+            _ => assert false,
+        }
+    }
+    assert mem.arena.len() > sizes && mem.entry_count == 1027u64
+    assert mem.approx_bytes() == mem.arena.len() - header_bytes - 8u64 * max_height
+    let count: u64 = 0
+    while cursor.has_next() {
+        let _ = cursor.next_with(mem) { k, seq, kind, v =>
+            assert kind == .Put
+            if count == 0u64 { assert k.len == 0u64 && std.bytes.eq(v, "x") }
+            else if count == 1u64 { assert std.bytes.eq(k, "a") && std.bytes.eq(v, "yz") }
+            else if count == 1026u64 { assert std.bytes.eq(k, "z") && std.bytes.eq(v, "end") }
+            else { assert k.len == 3u64 && seq == count - 1u64 && std.bytes.eq(v, "new") }
+        }
+        count = count + 1u64
+    }
+    assert count == 1027u64
 }

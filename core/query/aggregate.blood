@@ -721,23 +721,9 @@ pub fn sort_and_truncate_groups_with_order(
         order.push(i)
         i = i + 1u64
     }
-    let si: u64 = 1u64
-    while si < order.len() {
-        let cur = order[si]
-        let j = si
-        while j > 0u64 && compare_agg_groups(
-            res,
-            group_order_by,
-            res.groups[order[j - 1u64]],
-            encoded_keys[order[j - 1u64]].view_of(),
-            res.groups[cur],
-            encoded_keys[cur].view_of(),
-        ) is .Greater {
-            order[j] = order[j - 1u64]
-            j = j - 1u64
-        }
-        order[j] = cur
-        si = si + 1u64
+    order.sort_by { (a: u64, b: u64) -> Ordering =>
+        compare_agg_groups(res, group_order_by, res.groups[a], encoded_keys[a].view_of(),
+            res.groups[b], encoded_keys[b].view_of())
     }
     let keep = match limit_opt {
         .Some(lim) => std.num.min(order.len(), lim.to_u64()),

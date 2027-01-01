@@ -45,6 +45,7 @@ priv linear struct ZdbEngineInner {
 }
 
 priv linear struct ZdbEngineState {
+    io: std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>,
     inner: std.sync.Shared<std.sync.Mutex<ZdbEngineInner>>,
 }
 
@@ -132,36 +133,38 @@ priv fn payload_err_to_code(e: zdb_core.codec.wire_payloads.PayloadError) -> zdb
     }
 }
 
+// The slot is held only for an atomic retain or retirement. Never
+// acquire the engine mutex or call user code while the slot is leased.
+// A racing close can distinguish that brief contention from a stale ID.
+priv fn claim_handle(raw: u64) -> Option<(std.hot.BoxLease<ZdbEngineState>, ZdbEngineState)> {
+    if raw == 0u64 { return .None }
+    let key = std.hot.box_key<ZdbEngineState>()
+    while true {
+        match std.hot.try_box_lease<ZdbEngineState>(raw, key) {
+            .Claimed(value) => return .Some(move value),
+            .Busy => continue,
+            .Invalid => return .None,
+        }
+    }
+    .None
+}
+
 priv fn acquire_engine(
     raw: u64,
 ) -> std.sync.Shared<std.sync.Mutex<ZdbEngineInner>> fails { zdb_core.model.record.ErrorCode } {
-    if raw == 0u64 {
-        fail zdb_core.model.record.ErrorCode.InvalidArgument
-    }
-    let opt = std.hot.try_with_box_mut<ZdbEngineState, std.sync.Shared<std.sync.Mutex<ZdbEngineInner>>>(raw) { mut st =>
-        st.inner.share()
-    }
-    match move opt {
-        .Some(sh) => sh,
-        .None => fail zdb_core.model.record.ErrorCode.InvalidArgument,
-    }
+    let (lease, st) = claim_handle(raw) ?? { fail zdb_core.model.record.ErrorCode.InvalidArgument }
+    let result = st.inner.share()
+    std.hot.box_restore(move lease, move st)
+    result
 }
 
 pub fn acquire_posix_handle(
     handle_raw: u64,
 ) -> Option<std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>> {
-    if handle_raw == 0u64 {
-        return .None
-    }
-    let out_opt = std.hot.try_with_box_mut<ZdbEngineState, Option<std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>>>(handle_raw) { mut st =>
-        std.sync.Shared.try_with_mutex(st.inner) { mut eng =>
-            eng.posix.handle()
-        }
-    }
-    match move out_opt {
-        .Some(inner_opt) => inner_opt,
-        .None => .None,
-    }
+    let (lease, st) = claim_handle(handle_raw) ?? { return .None }
+    let io = st.io.share()
+    std.hot.box_restore(move lease, move st)
+    .Some(move io)
 }
 
 priv fn release_engine(move sh: std.sync.Shared<std.sync.Mutex<ZdbEngineInner>>) needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo } {
@@ -349,39 +352,10 @@ priv fn parse_opt_index_id(id_str: Option<str>) -> Option<u32> {
 
 priv fn backfill_all_partitions(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
-    lsm: zdb_core.storage.lsm.LsmEngine,
     def: zdb_core.model.schema.IndexDef,
     sync_wal: bool,
 ) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { zdb_core.model.record.ErrorCode } {
-    if def.kind == .Fulltext || def.kind == .Vector {
-        return
-    }
-    let pids = try {
-        zdb_core.partition.partition_engine.PartitionEngine.discover_partitions(pe, .None)?
-    } catch {
-        _ => fail zdb_core.model.record.ErrorCode.InternalError
-    }
-    for pid in pids.view_of() {
-        let batch = zdb_core.storage.wal.WriteBatch.new()
-        let count = try {
-            zdb_core.partition.partition_engine.PartitionEngine.stage_backfill_index(
-                pe,
-                pid,
-                def,
-                mut batch,
-                .None,
-            )?
-        } catch {
-            e => fail e.to_error_code()
-        }
-        if count > 0u64 {
-            try {
-                let _ = lsm.apply_write_batch(batch, sync_wal)?
-            } catch {
-                _ => fail zdb_core.model.record.ErrorCode.InternalError
-            }
-        }
-    }
+    try { let _ = pe.backfill_catalog(def, sync_wal)? } catch { e => fail e.to_error_code() }
 }
 
 priv fn hex_nibble(v: u8) -> u8 {
@@ -626,15 +600,6 @@ pub fn open_handle_with_posix(
         }
     }
 
-    try {
-        std.sys.Fs.make_dir_all(data_dir)?
-    } catch {
-        _ => {
-            posix.close()
-            fail zdb_core.model.record.ErrorCode.InternalError
-        }
-    }
-
     let lsm_res: Result<zdb_core.storage.lsm.LsmEngine, zdb_core.storage.lsm.LsmError> = try {
         zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {})?
     }
@@ -701,7 +666,7 @@ pub fn open_handle_with_posix(
                     if move opt_mem is .Some(m) { m.close() }
                     if move opt_trk is .Some(t) { t.close() }
 
-                    pe.set_defer_wal_sync(!sync_wal)
+                    pe.set_sync_wal(sync_wal)
 
                     let idx_res: Result<u64, zdb_core.partition.index_manager.IndexManagerError> = try {
                         zdb_core.partition.index_manager.IndexManager.load_persisted_indexes(
@@ -757,6 +722,7 @@ pub fn open_handle_with_posix(
         jwt_secret,
     } = move parts
 
+    let io = posix.handle()
     let inner = ZdbEngineInner {
         data_dir: data_dir.clone(),
         posix: move posix,
@@ -778,12 +744,14 @@ pub fn open_handle_with_posix(
         index_writes_counted: 0u64,
     }
     let st = ZdbEngineState {
+        io: move io,
         inner: std.sync.Shared.new_mutex(move inner),
     }
     match std.hot.try_box_new_shared(move st) {
         .Ok(tok) => tok,
         .Err(moved_st) => {
-            let ZdbEngineState { inner: boxed_inner } = move moved_st
+            let ZdbEngineState { io: held, inner: boxed_inner } = move moved_st
+            std.sync.Shared.release_mutex(move held)
             std.sync.Shared.release_mutex_with(move boxed_inner) { move eng =>
                 close_inner(move eng)
             }
@@ -792,16 +760,17 @@ pub fn open_handle_with_posix(
     }
 }
 
+priv fn retire_handle(raw: u64) -> Option<ZdbEngineState> {
+    let (lease, st) = claim_handle(raw) ?? { return .None }
+    std.hot.box_retire(move lease)
+    .Some(move st)
+}
+
 pub fn close_handle(handle_raw: u64) needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo } {
-    if handle_raw == 0u64 {
-        return
-    }
-    if std.hot.try_box_into_inner<ZdbEngineState>(handle_raw) is .Some(st) {
-        let ZdbEngineState { inner } = move st
-        std.sync.Shared.release_mutex_with(move inner) { move eng =>
-            close_inner(move eng)
-        }
-    }
+    let st = retire_handle(handle_raw) ?? { return }
+    let ZdbEngineState { io, inner } = move st
+    std.sync.Shared.release_mutex(move io)
+    release_engine(move inner)
 }
 
 pub fn execute_mutate_with_auth(
@@ -1698,7 +1667,7 @@ pub fn register_index(
                 }
                 if new_def.state == .Ready {
                     let bf_r: Result<(), zdb_core.model.record.ErrorCode> = try {
-                        backfill_all_partitions(eng.pe, eng.lsm, new_def, eng.sync_wal)?
+                        backfill_all_partitions(eng.pe, new_def, eng.sync_wal)?
                     }
                     if bf_r is .Err(_) {
                         let _ = eng.pe.index_mgr.remove_index(new_def.id)
@@ -1888,7 +1857,7 @@ pub fn register_index(
                     }
                     if new_def.state == .Ready {
                         let bf_r: Result<(), zdb_core.model.record.ErrorCode> = try {
-                            backfill_all_partitions(eng.pe, eng.lsm, new_def, eng.sync_wal)?
+                            backfill_all_partitions(eng.pe, new_def, eng.sync_wal)?
                         }
                         if bf_r is .Err(_) {
                             let _ = eng.pe.index_mgr.remove_index(id)
@@ -1918,7 +1887,7 @@ pub fn register_index(
                         let ready_def = zdb_core.partition.index_manager.clone_index_def(prev)
                         ready_def.state = .Ready
                         let bf_r: Result<(), zdb_core.model.record.ErrorCode> = try {
-                            backfill_all_partitions(eng.pe, eng.lsm, ready_def, eng.sync_wal)?
+                            backfill_all_partitions(eng.pe, ready_def, eng.sync_wal)?
                         }
                         if bf_r is .Err(_) {
                             return .InternalError
@@ -2339,16 +2308,12 @@ pub fn zdb_close(handle: Option<std.ffi.MutPtr<u8>>) {
         .Some(p) => p,
         .None => return,
     }
-    let psh = match acquire_posix_handle(h.raw()) {
-        .Some(s) => s,
-        .None => return,
-    }
-    provide { std.sys.SystemFs } {
-        provide {
-            zdb_core_posix.posix_io.PosixStorageLayer(move psh),
-        } {
-            close_handle(h.raw())
-        }
+    let st = retire_handle(h.raw()) ?? { return }
+    let ZdbEngineState { io, inner } = move st
+    // In-flight requests hold their own engine and I/O references. The
+    // final release closes the LSM and relinquishes the directory lease.
+    provide { std.sys.SystemFs, zdb_core_posix.posix_io.PosixStorageLayer(move io) } {
+        release_engine(move inner)
     }
 }
 
@@ -2817,5 +2782,36 @@ pub fn zdb_bucket_fnv1a(
     provide { std.Unsafe } {
         let id_vec = read_ptr_bytes(ptr, id_len.to_u64())
         bucket_fnv1a(id_vec.view_of(), n)
+    }
+}
+
+test "C ABI close retires a busy engine and the final request releases its directory" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hemefox_cabi_close_")?
+        defer tmp.close_quiet()
+        for _ in 0u64..3u64 {
+            let io = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+            let raw = provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(io.handle()), zdb_core_posix.real_clock.RealClock,
+            } {
+                open_handle_with_posix(tmp.path(), .None, move io)?
+            }
+            let files = acquire_posix_handle(raw).get()?
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(move files) } {
+                let request = acquire_engine(raw)?
+                let h = std.ffi.MutPtr.from_raw<u8>(raw)
+                std.sync.Shared.with_mutex(request) { engine =>
+                    zdb_close(.Some(h))
+                    assert engine.data_dir == tmp.path()
+                    assert !engine.lsm.is_poisoned()
+                }
+                zdb_close(.Some(h))
+                if acquire_posix_handle(raw) is .Some(unexpected) {
+                    std.sync.Shared.release_mutex(move unexpected)
+                    assert false
+                }
+                release_engine(move request)
+            }
+        }
     }
 }

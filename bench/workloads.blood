@@ -17,6 +17,7 @@ pub fn IoBackend.to_str(b: IoBackend) -> str {
 pub struct BenchConfig {
     pub smoke: bool,
     pub io_backend: IoBackend,
+    pub durable_watermark: bool = false,
     pub duration_sec: u64,
     pub connections: u64,
     pub subscribers: u64,
@@ -75,587 +76,6 @@ pub fn BenchConfig.base_records(cfg: BenchConfig) -> u64 {
 }
 
 // ============================================================================
-// RealtimeHost Layer (Genuine Host Backed by PartitionEngine)
-// ============================================================================
-
-priv fn auth_from_rt(ra: zdb_core.realtime.types.RealtimeAuth) -> zdb_core.security.jwt.AuthContext {
-    zdb_core.security.jwt.AuthContext {
-        uid: ra.uid.clone(),
-        claims: ra.claims.clone(),
-        security_version: ra.security_version,
-        authenticated: ra.authenticated,
-        exp_sec: ra.exp_sec,
-    }
-}
-
-priv fn map_rls_op(op: zdb_core.realtime.types.RlsOp) -> zdb_core.security.rls_parser.Operation {
-    match op {
-        .Get => .Get,
-        .List => .List,
-    }
-}
-
-priv fn map_plan_kind_to_rt(pk: zdb_core.query.explain.PlanKind) -> zdb_core.realtime.types.RealtimePlanKind {
-    match pk {
-        .PrimaryScan => .DirectPrefixScan,
-        .IndexEq | .IndexRange | .CompositeScan | .OrUnion => .IndexScan,
-        .IndexGeo => .GeoIndexScan,
-        .IndexFulltext | .IndexVector => .FulltextIndexScan,
-        .CollectionGroupScan => .CollectionGroupScan,
-        .ShortCircuitDenied => .ShortCircuitDenied,
-        .FallbackScan => .DirectPrefixScan,
-    }
-}
-
-priv fn bench_plan_scan_order_matches(plan: zdb_core.query.planner.PhysicalPlan) -> bool {
-    if plan.kind == .PrimaryScan {
-        return plan.order_by.len() == 0u64 ||
-               (plan.order_by.len() == 1u64 && plan.order_by[0u64].field == "__path__")
-    }
-    let is_idx = (plan.kind == .IndexEq || plan.kind == .IndexRange || plan.kind == .CompositeScan || plan.kind == .CollectionGroupScan) &&
-                 plan.index_ranges.len() > 0u64 && plan.selected_index is .Some(_)
-    if !is_idx {
-        return plan.kind == .CollectionGroupScan && plan.index_ranges.len() == 0u64 && !plan.used_fallback &&
-               (plan.order_by.len() == 0u64 || (plan.order_by.len() == 1u64 && plan.order_by[0u64].field == "__path__"))
-    }
-    let idx = match plan.selected_index {
-        .Some(d) => d,
-        .None => return false,
-    }
-    if idx.kind == .ArrayContains {
-        return plan.order_by.len() == 0u64
-    }
-    if idx.fields.len() == 0u64 {
-        return plan.order_by.len() == 0u64 ||
-               (plan.order_by.len() == 1u64 && plan.order_by[0u64].field == "__path__" && plan.order_by[0u64].direction == .Asc)
-    }
-    let eq_len: u64 = 0u64
-    while eq_len < idx.fields.len() {
-        let is_eq = for f in plan.filters.view_of() {
-            if f.field == idx.fields[eq_len].name && f.op == .Eq {
-                break true
-            }
-        } else {
-            false
-        }
-        if !is_eq {
-            break
-        }
-        eq_len = eq_len + 1u64
-    }
-    if plan.order_by.len() == 0u64 {
-        if plan.collection_group is .Some(_) {
-            return eq_len == idx.fields.len()
-        }
-        return true
-    }
-    let reverse = if plan.index_ranges.len() > 0u64 { plan.index_ranges[0u64].reverse } else { false }
-    let obi: u64 = 0u64
-    let fi = eq_len
-    while obi < plan.order_by.len() {
-        let ob = plan.order_by[obi]
-        if ob.field == "__path__" {
-            return obi + 1u64 == plan.order_by.len() && fi == idx.fields.len() &&
-                   ((ob.direction == .Asc && !reverse) || (ob.direction == .Desc && reverse))
-        }
-        let is_eq_pinned = false
-        let eqi: u64 = 0u64
-        while eqi < eq_len {
-            if idx.fields[eqi].name == ob.field {
-                is_eq_pinned = true
-                break
-            }
-            eqi = eqi + 1u64
-        }
-        if is_eq_pinned {
-            obi = obi + 1u64
-            continue
-        }
-        if fi >= idx.fields.len() || idx.fields[fi].name != ob.field {
-            return false
-        }
-        let eff_dir = if reverse {
-            if idx.fields[fi].direction == .Asc { zdb_core.model.schema.SortDirection.Desc } else { zdb_core.model.schema.SortDirection.Asc }
-        } else {
-            idx.fields[fi].direction
-        }
-        if eff_dir != ob.direction {
-            return false
-        }
-        obi = obi + 1u64
-        fi = fi + 1u64
-    }
-    fi == idx.fields.len() && !reverse
-}
-
-priv fn bench_plan_needs_in_memory_sort(plan: zdb_core.query.planner.PhysicalPlan) -> bool {
-    if plan.kind == .ShortCircuitDenied {
-        return false
-    }
-    if plan.kind == .OrUnion || plan.or_branch_plans.len() > 0u64 ||
-       plan.fulltext is .Some(_) || plan.vector is .Some(_) ||
-       plan.hybrid is .Some(_) || plan.geo is .Some(_) || plan.used_fallback
-    {
-        return true
-    }
-    !bench_plan_scan_order_matches(plan)
-}
-
-priv fn bench_clone_order_by_slice(ob: [zdb_core.codec.wire_codec.QueryOrderBy]) -> Vec<zdb_core.codec.wire_codec.QueryOrderBy> {
-    let out: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.with_capacity(ob.len())
-    for o in ob {
-        out.push(o.clone())
-    }
-    out
-}
-
-priv fn bench_clone_index_fields_as_order_by(fields: [zdb_core.model.schema.IndexField], reverse: bool) -> Vec<zdb_core.codec.wire_codec.QueryOrderBy> {
-    let out: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.with_capacity(fields.len())
-    for f in fields {
-        let dir = if reverse {
-            if f.direction == .Asc { zdb_core.model.schema.SortDirection.Desc } else { zdb_core.model.schema.SortDirection.Asc }
-        } else {
-            f.direction
-        }
-        out.push(zdb_core.codec.wire_codec.QueryOrderBy {
-            field: f.name.clone(),
-            direction: dir,
-        })
-    }
-    out
-}
-
-priv fn bench_extract_effective_order_by(plan: zdb_core.query.planner.PhysicalPlan, needs_sort: bool) -> Vec<zdb_core.codec.wire_codec.QueryOrderBy> {
-    if plan.order_by.len() > 0u64 {
-        return bench_clone_order_by_slice(plan.order_by.view_of())
-    }
-    let is_idx = plan.kind == .IndexEq || plan.kind == .IndexRange || plan.kind == .CompositeScan
-    if !needs_sort && is_idx && plan.index_ranges.len() == 1u64 {
-        if plan.selected_index is .Some(idx_meta) {
-            return bench_clone_index_fields_as_order_by(idx_meta.fields.view_of(), plan.index_ranges[0u64].reverse)
-        }
-    }
-    Vec.new()
-}
-
-priv fn bench_extract_cursor_sort_fields(plan: zdb_core.query.planner.PhysicalPlan) -> Vec<zdb_core.codec.wire_codec.QueryOrderBy> {
-    if plan.order_by.len() > 0u64 {
-        return bench_clone_order_by_slice(plan.order_by.view_of())
-    }
-    let is_idx = plan.kind == .IndexEq || plan.kind == .IndexRange || plan.kind == .CompositeScan
-    if is_idx && plan.index_ranges.len() == 1u64 {
-        if plan.selected_index is .Some(idx_meta) {
-            return bench_clone_index_fields_as_order_by(idx_meta.fields.view_of(), plan.index_ranges[0u64].reverse)
-        }
-    }
-    Vec.new()
-}
-
-priv fn map_query_err_to_rt_failure(qe: zdb_core.query.executor.QueryError) -> zdb_core.realtime.types.RealtimeQueryFailure {
-    let code: zdb_core.model.record.ErrorCode = match qe {
-        .BudgetExceeded => .QueryTooExpensive,
-        .QueryTooExpensive => .QueryTooExpensive,
-        .StaleCursorEpoch | .StaleCursorSecurity | .CursorQueryMismatch => .CursorExpired,
-        .InvalidQueryAst | .UnsupportedQuery => .InvalidArgument,
-        _ => .InternalError,
-    }
-    zdb_core.realtime.types.RealtimeQueryFailure {
-        code: code,
-        message: "realtime query failed",
-    }
-}
-
-priv fn close_bench_pe(move state: std.sync.Shared<std.sync.Mutex<zdb_core.partition.partition_engine.PartitionEngine>>) needs { zdb_core.io.storage_io.StorageIo } {
-    std.sync.Shared.release_mutex_with(move state) { move pe => pe.close() }
-}
-
-pub layer BenchRealtimeHostLayer(
-    move state: std.sync.Shared<std.sync.Mutex<zdb_core.partition.partition_engine.PartitionEngine>>,
-) : zdb_core.realtime.types.RealtimeHost needs { zdb_core.io.storage_io.StorageIo } {
-    defer close_bench_pe(move state)
-
-    fn resolve_collection_partition(target_path: zdb_core.model.path.Path) -> str fails { zdb_core.realtime.types.RealtimeHostError } {
-        std.sync.Shared.with_mutex(state) { pe =>
-            try {
-                pe.resolve_collection_partition_fast(target_path)?
-            } catch {
-                _ => fail .InvalidPath
-            }
-        }
-    }
-
-    fn database_epoch() -> u64 {
-        std.sync.Shared.with_mutex(state) { pe => pe.database_epoch() }
-    }
-
-    fn current_security_version() -> u64 {
-        std.sync.Shared.with_mutex(state) { pe => pe.current_security_version() }
-    }
-
-    fn current_revision(partition_id: str) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
-        std.sync.Shared.with_mutex(state) { pe =>
-            try { pe.current_revision(partition_id, .None)? } catch { _ => fail .StorageError }
-        }
-    }
-
-    fn gc_floor_revision(partition_id: str) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
-        std.sync.Shared.with_mutex(state) { pe =>
-            try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, .None)? } catch { _ => fail .StorageError }
-        }
-    }
-
-    fn open_snapshot() -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
-        1u64
-    }
-
-    fn release_snapshot(_snap_id: u64) {}
-
-    fn current_revision_at(partition_id: str, _snap_id: u64) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
-        std.sync.Shared.with_mutex(state) { pe =>
-            try { pe.current_revision(partition_id, .None)? } catch { _ => fail .StorageError }
-        }
-    }
-
-    fn gc_floor_revision_at(partition_id: str, _snap_id: u64) -> u64 fails { zdb_core.realtime.types.RealtimeHostError } {
-        std.sync.Shared.with_mutex(state) { pe =>
-            try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, .None)? } catch { _ => fail .StorageError }
-        }
-    }
-
-    fn get_record_direct(
-        partition_id: str,
-        path: zdb_core.model.path.Path,
-        _snap_id: Option<u64>,
-    ) -> Option<zdb_core.model.record.RecordEnvelope> fails { zdb_core.realtime.types.RealtimeHostError } {
-        std.sync.Shared.with_mutex(state) { pe =>
-            try {
-                pe.get_envelope_in_partition(partition_id, path, .None)?
-            } catch {
-                _ => fail .StorageError
-            }
-        }
-    }
-
-    fn scan_records_prefix(
-        _partition_id: str,
-        prefix: zdb_core.model.path.Path,
-        _snap_id: Option<u64>,
-        max_keys: u64,
-    ) -> Vec<zdb_core.realtime.types.SnapshotRecord> fails { zdb_core.realtime.types.RealtimeHostError } {
-        let recs = std.sync.Shared.with_mutex(state) { pe =>
-            try {
-                pe.read_tree(prefix, .None, max_keys, .None)?
-            } catch {
-                _ => fail .StorageError
-            }
-        }
-        let out: Vec<zdb_core.realtime.types.SnapshotRecord> = Vec.with_capacity(recs.len())
-        for rec in move recs {
-            let est = zdb_core.realtime.types.estimate_record_bytes(rec)
-            out.push(zdb_core.realtime.types.SnapshotRecord {
-                record: move rec,
-                encoded_bytes: est,
-            })
-        }
-        out
-    }
-
-    fn scan_change_journal_bounded(
-        partition_id: str,
-        after_revision: u64,
-        after_ordinal: Option<u32>,
-        max_events: u64,
-        max_bytes: u64,
-        max_scanned_keys: u64,
-    ) -> zdb_core.realtime.types.ScanEventsOutcome fails { zdb_core.realtime.types.RealtimeHostError } {
-        std.sync.Shared.with_mutex(state) { pe =>
-            let floor = try {
-                zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, .None)?
-            } catch {
-                _ => fail .StorageError
-            }
-            if after_revision < floor {
-                return .CursorExpired
-            }
-            let budget = zdb_core.partition.change_journal.ScanBudget {
-                max_events: max_events,
-                max_bytes: max_bytes,
-                max_scanned_keys: max_scanned_keys,
-            }
-            let (scan_rev, scan_ord) = match after_ordinal {
-                .Some(ao) => {
-                    if ao < std.u32.MAX {
-                        (after_revision, ao + 1u32)
-                    } else if after_revision == std.u64.MAX {
-                        return .Ok { events: Vec.new(), truncated: false }
-                    } else {
-                        (after_revision + 1u64, 0u32)
-                    }
-                }
-                .None => {
-                    if after_revision == std.u64.MAX {
-                        return .Ok { events: Vec.new(), truncated: false }
-                    }
-                    (after_revision + 1u64, 0u32)
-                }
-            }
-            let res = try {
-                zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_cursor(
-                    pe.lsm,
-                    partition_id,
-                    scan_rev,
-                    scan_ord,
-                    .None,
-                    budget,
-                )?
-            } catch {
-                zdb_core.partition.change_journal.JournalError.JournalRetentionExpired => return .CursorExpired,
-                _ => fail .StorageError,
-            }
-            .Ok {
-                events: move res.events,
-                truncated: res.reached_limit || res.has_more,
-            }
-        }
-    }
-
-    fn execute_query(
-        _partition_id: str,
-        ast: zdb_core.codec.wire_payloads.QueryAst,
-        page_cursor: Option<zdb_core.codec.wire_codec.PageCursor>,
-        auth: Option<zdb_core.realtime.types.RealtimeAuth>,
-        budget: zdb_core.realtime.types.RealtimeBudget,
-        limit_override: Option<u32>,
-    ) -> zdb_core.realtime.types.RealtimeQueryOutcome fails { zdb_core.realtime.types.RealtimeHostError } {
-        std.sync.Shared.with_mutex(state) { pe =>
-            let spec = zdb_core.realtime.view_maintainer.OwnedQuerySpec.from_ast(ast)
-            let pc_copy: Option<zdb_core.codec.wire_codec.PageCursor> = match page_cursor {
-                .Some(pc) => .Some(pc.clone()),
-                .None => .None,
-            }
-            let eff_ast = spec.as_full_query_ast(limit_override, pc_copy)
-            eff_ast.projection = ast.projection.clone()
-            eff_ast.count_only = ast.count_only
-            eff_ast.include_refs = ast.include_refs.clone()
-            let auth_ctx: Option<zdb_core.security.jwt.AuthContext> = match auth {
-                .Some(ra) => .Some(auth_from_rt(ra)),
-                .None => .None,
-            }
-            let allow_fb = budget.unindexed_scan_threshold > 0u64
-            let qbudget = zdb_core.query.budgets.QueryBudget {
-                max_results: budget.max_results.to_u32(),
-                max_scan_records: if allow_fb { budget.unindexed_scan_threshold } else { budget.max_scan_records },
-                allow_fallback_scan: allow_fb,
-            }
-            if eff_ast.collection_group is .Some(_) {
-                let eff_ob_copy1 = eff_ast.order_by.clone()
-                let eff_ob_copy2 = eff_ast.order_by.clone()
-                let qres: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {
-                    .Ok(zdb_core.query.executor.Executor.execute(pe, eff_ast, auth_ctx, qbudget)?)
-                } catch {
-                    e => .Err(e)
-                }
-                return match move qres {
-                    .Ok(.Ok(res)) => {
-                        .Ok(zdb_core.realtime.types.RealtimeQueryResult {
-                            items: move res.records,
-                            count: res.count,
-                            snapshot_revision: res.explain.snapshot_revision,
-                            plan_kind: map_plan_kind_to_rt(res.explain.kind),
-                            eff_order_by: eff_ob_copy1,
-                            cursor_sort_fields: eff_ob_copy2,
-                            needs_in_memory_sort: false,
-                        })
-                    }
-                    .Ok(.Rejected(pf)) => {
-                        .Err(zdb_core.realtime.types.RealtimeQueryFailure {
-                            code: pf.code,
-                            message: pf.message,
-                        })
-                    }
-                    .Err(qe) => .Err(map_query_err_to_rt_failure(qe)),
-                }
-            }
-
-            let boundaries = pe.boundaries_snapshot()
-            let has_ft = false
-            let defs = zdb_core.partition.index_manager.IndexManager.list_indexes(pe.index_mgr)
-            for d in defs.view_of() {
-                if d.kind == .Fulltext && d.state == .Ready {
-                    has_ft = true
-                    break
-                }
-            }
-            let plan_res: Result<zdb_core.query.planner.PlanOutcome, zdb_core.query.planner.PlanError> = std.sync.Shared.with_mutex(pe.rls_shared) { mut rls =>
-                match pe.membership {
-                    .Some(ms) => {
-                        let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = .Some(ms.lookup())
-                        try {
-                            Result.Ok(zdb_core.query.planner.Planner.plan_with_fulltext(
-                                eff_ast, boundaries, pe.index_mgr, rls, auth_ctx, mem, qbudget, has_ft,
-                            )?)
-                        } catch {
-                            pe_err => Result.Err(pe_err)
-                        }
-                    }
-                    .None => {
-                        try {
-                            Result.Ok(zdb_core.query.planner.Planner.plan_with_fulltext(
-                                eff_ast, boundaries, pe.index_mgr, rls, auth_ctx, .None, qbudget, has_ft,
-                            )?)
-                        } catch {
-                            pe_err => Result.Err(pe_err)
-                        }
-                    }
-                }
-            }
-            match move plan_res {
-                .Err(.BudgetExceeded) => .Err(zdb_core.realtime.types.RealtimeQueryFailure {
-                    code: .QueryTooExpensive,
-                    message: "query plan budget exceeded",
-                }),
-                .Err(.UnsupportedQuery) | .Err(.InvalidQueryAst) | .Err(.CorruptIndexDef) => .Err(zdb_core.realtime.types.RealtimeQueryFailure {
-                    code: .InvalidArgument,
-                    message: "invalid realtime query",
-                }),
-                .Ok(.Rejected(pf)) => .Err(zdb_core.realtime.types.RealtimeQueryFailure {
-                    code: pf.code,
-                    message: pf.message,
-                }),
-                .Ok(.Ok(plan)) => {
-                    let needs_sort = bench_plan_needs_in_memory_sort(plan)
-                    let eff_ob = bench_extract_effective_order_by(plan, needs_sort)
-                    let cursor_ob = bench_extract_cursor_sort_fields(plan)
-                    let exec_res: Result<zdb_core.query.executor.QueryResult, zdb_core.query.executor.QueryError> = try {
-                        .Ok(zdb_core.query.executor.Executor.execute_plan(pe, plan, auth_ctx)?)
-                    } catch {
-                        e => .Err(e)
-                    }
-                    match move exec_res {
-                        .Ok(res) => {
-                            .Ok(zdb_core.realtime.types.RealtimeQueryResult {
-                                items: move res.records,
-                                count: res.count,
-                                snapshot_revision: res.explain.snapshot_revision,
-                                plan_kind: map_plan_kind_to_rt(res.explain.kind),
-                                eff_order_by: move eff_ob,
-                                cursor_sort_fields: move cursor_ob,
-                                needs_in_memory_sort: needs_sort,
-                            })
-                        }
-                        .Err(qe) => .Err(map_query_err_to_rt_failure(qe)),
-                    }
-                }
-            }
-        }
-    }
-
-    fn rls_can_get(
-        record_path: zdb_core.model.path.Path,
-        auth: zdb_core.realtime.types.RealtimeAuth,
-        doc: zdb_core.model.value.Value,
-        _sec_ver: u64,
-    ) -> bool {
-        std.sync.Shared.with_mutex(state) { pe =>
-            pe.rls_can_get_doc(record_path, auth_from_rt(auth), doc)
-        }
-    }
-
-    fn rls_can_list(
-        record_path: zdb_core.model.path.Path,
-        auth: zdb_core.realtime.types.RealtimeAuth,
-        doc: zdb_core.model.value.Value,
-        _sec_ver: u64,
-    ) -> bool {
-        std.sync.Shared.with_mutex(state) { pe =>
-            pe.rls_can_list_doc(record_path, auth_from_rt(auth), doc)
-        }
-    }
-
-    fn rls_sanitize_outbound_event(
-        op: zdb_core.realtime.types.RlsOp,
-        ev: zdb_core.model.mutation.ChangeEvent,
-        auth: zdb_core.realtime.types.RealtimeAuth,
-        sub_sec_ver: u64,
-        cur_sec_ver: u64,
-        exp_sec: Option<i64>,
-        now_sec: Option<i64>,
-    ) -> Option<zdb_core.model.mutation.ChangeEvent> {
-        std.sync.Shared.with_mutex(state) { pe =>
-            let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match pe.membership {
-                .Some(ms) => .Some(ms.lookup()),
-                .None => .None,
-            }
-            std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
-                zdb_core.security.revocation.sanitize_outbound_change_event(
-                    rls,
-                    map_rls_op(op),
-                    ev,
-                    auth_from_rt(auth),
-                    sub_sec_ver,
-                    cur_sec_ver,
-                    mem,
-                    exp_sec,
-                    now_sec,
-                )
-            }
-        }
-    }
-
-    fn rls_filter_outbound_event(
-        op: zdb_core.realtime.types.RlsOp,
-        record_path: zdb_core.model.path.Path,
-        doc: Option<zdb_core.model.value.Value>,
-        auth: zdb_core.realtime.types.RealtimeAuth,
-        sub_sec_ver: u64,
-        cur_sec_ver: u64,
-    ) -> bool {
-        std.sync.Shared.with_mutex(state) { pe =>
-            let mem: Option<zdb_core.security.rls_compiler.MembershipLookup> = match pe.membership {
-                .Some(ms) => .Some(ms.lookup()),
-                .None => .None,
-            }
-            let res = std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
-                zdb_core.security.revocation.filter_outbound_event_for_op(
-                    rls,
-                    map_rls_op(op),
-                    record_path,
-                    doc,
-                    auth_from_rt(auth),
-                    sub_sec_ver,
-                    cur_sec_ver,
-                    mem,
-                )
-            }
-            res == .Allow
-        }
-    }
-
-    fn rls_has_list_policy(target_path: zdb_core.model.path.Path) -> bool {
-        std.sync.Shared.with_mutex(state) { pe =>
-            std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
-                rls.find_policy_for_list(target_path) is .Some(_)
-            }
-        }
-    }
-
-    fn rls_list_constraint_allowed(target_path: zdb_core.model.path.Path, auth: zdb_core.realtime.types.RealtimeAuth) -> bool {
-        std.sync.Shared.with_mutex(state) { pe =>
-            let c = pe.rls_extract_list_predicates(target_path, auth_from_rt(auth))
-            c.allowed
-        }
-    }
-
-    fn rls_read_policies_reference_claim(target_path: zdb_core.model.path.Path, claim_name: str) -> bool {
-        std.sync.Shared.with_mutex(state) { pe =>
-            std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
-                rls.read_policies_reference_claim(target_path, claim_name)
-            }
-        }
-    }
-}
-
-// ============================================================================
 // Benchmark Database Fixture
 // ============================================================================
 
@@ -696,24 +116,14 @@ fn w_flush(lsm: zdb_core.storage.lsm.LsmEngine) needs { zdb_core.io.storage_io.S
     lsm.flush() catch { _ => assert false }
 }
 
-fn w_compact(lsm: zdb_core.storage.lsm.LsmEngine) -> Option<zdb_core.storage.compaction.CompactionStepOutcome> needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
-    let out = lsm.compact_step() catch {
-        zdb_core.storage.lsm.LsmError.Io(_) |
-        zdb_core.storage.lsm.LsmError.Wal(_) |
-        zdb_core.storage.lsm.LsmError.Sstable(_) |
-        zdb_core.storage.lsm.LsmError.Manifest(_) |
-        zdb_core.storage.lsm.LsmError.Compaction(_) |
-        zdb_core.storage.lsm.LsmError.WriteStall |
-        zdb_core.storage.lsm.LsmError.EnginePoisoned => return .None,
-    }
-    .Some(out)
+fn w_compact(lsm: zdb_core.storage.lsm.LsmEngine) -> zdb_core.storage.compaction.CompactionStepOutcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    lsm.compact_step() catch { _ => assert false }
 }
 
 fn w_get_opt(pe: zdb_core.partition.partition_engine.PartitionEngine, p: zdb_core.model.path.Path) -> Option<zdb_core.model.record.RecordEnvelope> needs { zdb_core.io.storage_io.StorageIo } {
     pe.get(p, .None, .None) catch {
         zdb_core.partition.partition_engine.PartitionError.NotFound |
-        zdb_core.partition.partition_engine.PartitionError.RecordDeleted |
-        zdb_core.partition.partition_engine.PartitionError.StorageFailure => .None,
+        zdb_core.partition.partition_engine.PartitionError.RecordDeleted => .None,
         _ => assert false,
     }
 }
@@ -721,7 +131,7 @@ fn w_get_opt(pe: zdb_core.partition.partition_engine.PartitionEngine, p: zdb_cor
 fn make_bench_dir(tag: str) -> str {
     let ts = zdb_bench.stats.now_ns()
     let b = std.bytes.Bytes.new()
-    b.push_str("/tmp/zdb_bench_")
+    b.push_str(".hemefox-bench/engine-")
     b.push_str(tag)
     b.push_byte(95u8)
     b.push_str("${ts}")
@@ -736,14 +146,11 @@ fn open_bench_db(
 ) -> BenchDb needs { zdb_core.io.storage_io.StorageIo, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
     let dir = make_bench_dir(tag)
     if is_posix {
-        std.sys.Fs.make_dir_all(dir) catch { _ => assert false }
+        std.sys.Fs.create_dir(dir) catch { _ => assert false }
     }
     zdb_core.io.storage_io.StorageIo.mkdir_all(dir) catch { _ => assert false }
 
-    let eff_cfg = lsm_cfg
-    eff_cfg.wal_sync_durable_meta_per_commit = false
-
-    let lsm = zdb_core.storage.lsm.LsmEngine.open(dir, eff_cfg) catch {
+    let lsm = zdb_core.storage.lsm.LsmEngine.open(dir, lsm_cfg) catch {
         _ => {
             std.sys.Stdio.eprintln("Failed to open LsmEngine")
             assert false
@@ -808,6 +215,16 @@ fn close_bench_db(move db: BenchDb) needs { zdb_core.io.storage_io.StorageIo, st
         std.os.remove_all(dir) catch {
             e => std.sys.Stdio.eprintln("close_bench_db remove_all failed: ${e}"),
         }
+    } else {
+        // Simulated files retain both their current and durable versions.
+        // Retire each fixture before allocating the next workload's WAL.
+        for directory in ["$dir/sst", "$dir/wal", dir] {
+            let names = zdb_core.io.storage_io.StorageIo.list_dir(directory) catch { _ => assert false }
+            for name in names {
+                zdb_core.io.storage_io.StorageIo.remove("$directory/$name") catch { _ => assert false }
+            }
+            zdb_core.io.storage_io.StorageIo.sync_dir(directory) catch { _ => assert false }
+        }
     }
 }
 
@@ -861,7 +278,8 @@ fn put_doc(pe: zdb_core.partition.partition_engine.PartitionEngine, path: zdb_co
         cas_expected_revision: 0u64,
         cas_expected_generation: 0u64,
     }
-    let _ = pe.mutate(env, auth) catch { _ => assert false }
+    let out = pe.mutate(env, auth) catch { _ => assert false }
+    assert out.status == .Ok && !out.replayed
 }
 
 fn patch_doc(pe: zdb_core.partition.partition_engine.PartitionEngine, path: zdb_core.model.path.Path, val: zdb_core.model.value.Value, client: str, mut_id: str, auth: Option<zdb_core.security.jwt.AuthContext>) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
@@ -876,7 +294,8 @@ fn patch_doc(pe: zdb_core.partition.partition_engine.PartitionEngine, path: zdb_
         cas_expected_revision: 0u64,
         cas_expected_generation: 0u64,
     }
-    let _ = pe.mutate(env, auth) catch { _ => assert false }
+    let out = pe.mutate(env, auth) catch { _ => assert false }
+    assert out.status == .Ok && !out.replayed
 }
 
 fn empty_query(collection_path: zdb_core.model.path.Path) -> zdb_core.codec.wire_payloads.QueryAst {
@@ -969,7 +388,8 @@ fn fill_pseudo_random_ascii(mut buf: Vec<u8>, len: u64, seed: u64) {
 
 struct W1Outcome {
     report: zdb_bench.stats.WorkloadReport,
-    cache_hit_ratio: f64,
+    hits: u64,
+    misses: u64,
     storage_bytes: u64,
     records: u64,
 }
@@ -979,7 +399,7 @@ fn run_w1(cfg: BenchConfig) -> W1Outcome needs { zdb_core.io.storage_io.StorageI
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         max_memtable_bytes: 32u64 * 1024u64,
         auto_compact_on_flush: true,
-        wal_sync_durable_meta_per_commit: false,
+        wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
     let db = open_bench_db("w1", is_posix, lsm_cfg, [])
     db.pe.set_sync_wal(false)
@@ -992,7 +412,6 @@ fn run_w1(cfg: BenchConfig) -> W1Outcome needs { zdb_core.io.storage_io.StorageI
     }
 
     let ram_mirror: Map<str, i64> = Map.with_capacity(n_recs)
-    let paths: Vec<zdb_core.model.path.Path> = Vec.with_capacity(n_recs)
 
     let i: u64 = 0u64
     while i < n_recs {
@@ -1006,7 +425,6 @@ fn run_w1(cfg: BenchConfig) -> W1Outcome needs { zdb_core.io.storage_io.StorageI
         if i % 20u64 != 0u64 {
             ram_mirror.insert(pstr, (i * 7u64).to_i64())
         }
-        paths.push(move p)
         i = i + 1u64
     }
     w_flush(db.lsm)
@@ -1022,15 +440,14 @@ fn run_w1(cfg: BenchConfig) -> W1Outcome needs { zdb_core.io.storage_io.StorageI
     let r_i: u64 = 0u64
     while r_i < read_ops {
         let idx = rng.u64_less_than(n_recs)
+        let pstr = make_str_with_u64("/orgs/acme/posts/p", idx)
         let op_t0 = zdb_bench.stats.now_ns()
-        if ram_mirror.get_view(paths[idx].bytes) is .Some(_) {
+        if ram_mirror.get_view(pstr) is .Some(_) {
             cache_hits = cache_hits + 1u64
         } else {
             cache_misses = cache_misses + 1u64
-            let _ = db.pe.get(paths[idx], .None, .None) catch {
-                zdb_core.partition.partition_engine.PartitionError.NotFound => .None,
-                _ => assert false,
-            }
+            let fallback = db.pe.get(w_parse_path(pstr), .None, .None) catch { _ => assert false }
+            assert fallback is .Some(_)
         }
         ram_rec.record_ns(zdb_bench.stats.elapsed_ns_since(op_t0))
         r_i = r_i + 1u64
@@ -1041,13 +458,15 @@ fn run_w1(cfg: BenchConfig) -> W1Outcome needs { zdb_core.io.storage_io.StorageI
     ram_rec.deinit()
 
     // Phase B: Direct Local LSM/PartitionEngine exact key reads
+    let cache_before = db.lsm.stats()
     let lsm_rec = zdb_bench.stats.LatencyRecorder.init()
     let lsm_t0 = zdb_bench.stats.now_ns()
     let l_i: u64 = 0u64
     while l_i < read_ops {
         let idx = rng.u64_less_than(n_recs)
+        let pstr = make_str_with_u64("/orgs/acme/posts/p", idx)
         let op_t0 = zdb_bench.stats.now_ns()
-        let got = db.pe.get(paths[idx], .None, .None) catch { _ => assert false }
+        let got = db.pe.get(w_parse_path(pstr), .None, .None) catch { _ => assert false }
         let dt = zdb_bench.stats.elapsed_ns_since(op_t0)
         lsm_rec.record_ns(dt)
         if got is .None {
@@ -1059,6 +478,9 @@ fn run_w1(cfg: BenchConfig) -> W1Outcome needs { zdb_core.io.storage_io.StorageI
     let lsm_sum = lsm_rec.summarize()
     let lsm_ops_sec = zdb_bench.stats.calc_throughput(read_ops, lsm_elapsed)
     lsm_rec.deinit()
+    let cache_after = db.lsm.stats()
+    let hits = cache_after.block_cache_hits - cache_before.block_cache_hits
+    let misses = cache_after.block_cache_misses - cache_before.block_cache_misses
     close_bench_db(move db)
 
     let total_c = cache_hits + cache_misses
@@ -1073,12 +495,12 @@ fn run_w1(cfg: BenchConfig) -> W1Outcome needs { zdb_core.io.storage_io.StorageI
     b.push_str(fmt_f64_2(lsm_sum.p50_us))
     b.push_str("us (")
     b.push_str(fmt_f64_1(lsm_ops_sec))
-    b.push_str(" ops/s), cache_hit_ratio=")
+    b.push_str(" ops/s), block_hits=${hits}, block_misses=${misses}, synthetic_mirror_fraction=")
     b.push_str(fmt_f64_3(cache_ratio))
 
     W1Outcome {
-        report: build_report(1u8, "Exact key read (RAM mirror vs Local LSM)", "ram_mirror_vs_local_lsm", "none", read_ops, lsm_elapsed, lsm_sum, w_bytes_to_str(move b)),
-        cache_hit_ratio: cache_ratio,
+        report: build_report(1u8, "Warm exact key read after RAM mirror workload", "warm_local_lsm", "none", read_ops, lsm_elapsed, lsm_sum, w_bytes_to_str(move b)),
+        hits, misses,
         storage_bytes: st_bytes,
         records: n_recs,
     }
@@ -1091,18 +513,13 @@ fn run_w1(cfg: BenchConfig) -> W1Outcome needs { zdb_core.io.storage_io.StorageI
 struct W2Outcome {
     report: zdb_bench.stats.WorkloadReport,
     sweep: Vec<zdb_bench.stats.IndexSweepPoint>,
-    p50_ns: u64,
-    p95_ns: u64,
-    p99_ns: u64,
-    p999_ns: u64,
-    write_amp_sum: f64,
-    write_amp_samples: u64,
+    volume: zdb_bench.stats.WriteVolume,
     idx_entries_per_write: f64,
     storage_bytes_sum: u64,
     records_sum: u64,
 }
 
-fn run_w2_sweep(cfg: BenchConfig) -> W2Outcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+fn run_w2_sweep(cfg: BenchConfig, mut commits: zdb_bench.stats.LatencyRecorder) -> W2Outcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
     let counts: [u32; 4] = [0u32, 5u32, 20u32, 30u32]
     let fnames: [str; 30] = [
         "f00", "f01", "f02", "f03", "f04", "f05", "f06", "f07", "f08", "f09",
@@ -1117,8 +534,7 @@ fn run_w2_sweep(cfg: BenchConfig) -> W2Outcome needs { zdb_core.io.storage_io.St
 
     let total_ops: u64 = 0u64
     let total_elapsed_ns: u64 = 0u64
-    let wa_sum: f64 = 0.0
-    let wa_samples: u64 = 0u64
+    let volume = zdb_bench.stats.WriteVolume {}
     let rep_iep: f64 = 0.0
     let st_bytes_sum: u64 = 0u64
     let rec_sum: u64 = 0u64
@@ -1131,7 +547,7 @@ fn run_w2_sweep(cfg: BenchConfig) -> W2Outcome needs { zdb_core.io.storage_io.St
             max_memtable_bytes: 64u64 * 1024u64,
             l0_compaction_trigger: 3u64,
             auto_compact_on_flush: true,
-            wal_sync_durable_meta_per_commit: false,
+            wal_sync_durable_meta_per_commit: cfg.durable_watermark,
         }
         let db = open_bench_db("w2", is_posix, lsm_cfg, [])
         db.pe.set_sync_wal(true)
@@ -1153,6 +569,7 @@ fn run_w2_sweep(cfg: BenchConfig) -> W2Outcome needs { zdb_core.io.storage_io.St
         }
 
         let local_lat = zdb_bench.stats.LatencyRecorder.init()
+        let before = db.lsm.stats()
         let phase_t0 = zdb_bench.stats.now_ns()
 
         // Inserts
@@ -1169,13 +586,14 @@ fn run_w2_sweep(cfg: BenchConfig) -> W2Outcome needs { zdb_core.io.storage_io.St
             }
             fields.push(zdb_core.model.value.Field { key: "note", value: .String("index-sweep-record") })
             let doc = w_canon_obj(fields.view_of())
-            let p = make_item_path("/orgs/acme/items/it", i)
+            let pstr = make_str_with_u64("/orgs/acme/items/it", i)
             let mstr = make_str_with_u64("ins-${idx_cnt}-", i)
             let op_t0 = zdb_bench.stats.now_ns()
-            put_doc(db.pe, p, doc, "bench", mstr, .None)
+            put_doc(db.pe, w_parse_path(pstr), doc, "bench", mstr, .None)
             let dt = zdb_bench.stats.elapsed_ns_since(op_t0)
             local_lat.record_ns(dt)
             agg_lat.record_ns(dt)
+            commits.record_ns(dt)
             i = i + 1u64
         }
 
@@ -1187,13 +605,14 @@ fn run_w2_sweep(cfg: BenchConfig) -> W2Outcome needs { zdb_core.io.storage_io.St
                 zdb_core.model.value.Field { key: "f01", value: .Int64((j + 2000u64).to_i64()) },
                 zdb_core.model.value.Field { key: "f02", value: .Int64((j + 3000u64).to_i64()) },
             ])
-            let p = make_item_path("/orgs/acme/items/it", j)
+            let pstr = make_str_with_u64("/orgs/acme/items/it", j)
             let mstr = make_str_with_u64("pat-${idx_cnt}-", j)
             let op_t0 = zdb_bench.stats.now_ns()
-            patch_doc(db.pe, p, patch_val, "bench", mstr, .None)
+            patch_doc(db.pe, w_parse_path(pstr), patch_val, "bench", mstr, .None)
             let dt = zdb_bench.stats.elapsed_ns_since(op_t0)
             local_lat.record_ns(dt)
             agg_lat.record_ns(dt)
+            commits.record_ns(dt)
             j = j + 1u64
         }
 
@@ -1207,16 +626,10 @@ fn run_w2_sweep(cfg: BenchConfig) -> W2Outcome needs { zdb_core.io.storage_io.St
         let lsum = local_lat.summarize()
         local_lat.deinit()
         let tp = zdb_bench.stats.calc_throughput(ops_here, phase_ns)
-        let iep: f64 = if idx_cnt == 0u32 {
-            0.0
-        } else {
-            let min_c = if idx_cnt < 3u32 { idx_cnt.to_u64() } else { 3u64 }
-            let total_entries = (n_per_sweep * idx_cnt.to_u64()) + (n_per_sweep * min_c * 2u64)
-            total_entries.to_f64() / ops_here.to_f64()
-        }
+        let iep = db.pe.stats().index_entries_per_write
 
-        wa_sum = wa_sum + lst.write_amplification
-        wa_samples = wa_samples + 1u64
+        let delta = zdb_bench.stats.WriteVolume.measured(before, lst)
+        volume.add(delta)
         if idx_cnt == 20u32 {
             rep_iep = iep
         }
@@ -1231,13 +644,13 @@ fn run_w2_sweep(cfg: BenchConfig) -> W2Outcome needs { zdb_core.io.storage_io.St
             p95_us: lsum.p95_us,
             p99_us: lsum.p99_us,
             p999_us: lsum.p999_us,
-            write_amplification: lst.write_amplification,
+            volume: delta,
             index_entries_per_write: iep,
         })
 
         if s_idx > 0u64 { dbuf.push_str("; ") }
         dbuf.push_str("${idx_cnt}idx(wa=")
-        dbuf.push_str(fmt_f64_2(lst.write_amplification))
+        dbuf.push_str(fmt_f64_2(delta.ratio()))
         dbuf.push_str(",idx/w=")
         dbuf.push_str(fmt_f64_1(iep))
         dbuf.push_str(",p50=")
@@ -1254,12 +667,7 @@ fn run_w2_sweep(cfg: BenchConfig) -> W2Outcome needs { zdb_core.io.storage_io.St
     W2Outcome {
         report: build_report(2u8, "Insert/patch sweep (0, 5, 20, 30 indexes)", "local_durable_wal_lsm", "none", total_ops, total_elapsed_ns, agg_sum, w_bytes_to_str(move dbuf)),
         sweep: move sweep,
-        p50_ns: agg_sum.p50_ns,
-        p95_ns: agg_sum.p95_ns,
-        p99_ns: agg_sum.p99_ns,
-        p999_ns: agg_sum.p999_ns,
-        write_amp_sum: wa_sum,
-        write_amp_samples: wa_samples,
+        volume,
         idx_entries_per_write: rep_iep,
         storage_bytes_sum: st_bytes_sum,
         records_sum: rec_sum,
@@ -1272,21 +680,17 @@ fn run_w2_sweep(cfg: BenchConfig) -> W2Outcome needs { zdb_core.io.storage_io.St
 
 struct W3Outcome {
     report: zdb_bench.stats.WorkloadReport,
-    write_amp: f64,
+    volume: zdb_bench.stats.WriteVolume,
     storage_bytes: u64,
     records: u64,
-    p50_ns: u64,
-    p95_ns: u64,
-    p99_ns: u64,
-    p999_ns: u64,
 }
 
-fn run_w3(cfg: BenchConfig) -> W3Outcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+fn run_w3(cfg: BenchConfig, mut commits: zdb_bench.stats.LatencyRecorder) -> W3Outcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
     let is_posix = cfg.io_backend == .Posix
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         max_memtable_bytes: 512u64 * 1024u64,
         auto_compact_on_flush: true,
-        wal_sync_durable_meta_per_commit: false,
+        wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
     let db = open_bench_db("w3", is_posix, lsm_cfg, [])
 
@@ -1326,17 +730,21 @@ fn run_w3(cfg: BenchConfig) -> W3Outcome needs { zdb_core.io.storage_io.StorageI
     }
 
     db.pe.set_sync_wal(true)
+    let before = db.lsm.stats()
     let rec = zdb_bench.stats.LatencyRecorder.init()
     let t0 = zdb_bench.stats.now_ns()
     let i: u64 = 0u64
     while i < n_patches {
-        let p = make_item_path("/orgs/acme/docs/d", i % n_docs)
+        let pstr = make_str_with_u64("/orgs/acme/docs/d", i % n_docs)
+        let mstr = make_str_with_u64("p32k-", i)
         let patch_val = w_canon_obj([
             zdb_core.model.value.Field { key: "likes", value: .Int64((1000u64 + i).to_i64()) },
         ])
         let op_t0 = zdb_bench.stats.now_ns()
-        patch_doc(db.pe, p, patch_val, "bench", make_str_with_u64("p32k-", i), .None)
-        rec.record_ns(zdb_bench.stats.elapsed_ns_since(op_t0))
+        patch_doc(db.pe, w_parse_path(pstr), patch_val, "bench", mstr, .None)
+        let dt = zdb_bench.stats.elapsed_ns_since(op_t0)
+        rec.record_ns(dt)
+        commits.record_ns(dt)
         i = i + 1u64
     }
     w_flush(db.lsm)
@@ -1346,22 +754,19 @@ fn run_w3(cfg: BenchConfig) -> W3Outcome needs { zdb_core.io.storage_io.StorageI
     let lst = db.lsm.stats()
     close_bench_db(move db)
 
+    let volume = zdb_bench.stats.WriteVolume.measured(before, lst)
     let bpr = (lst.storage_bytes.to_f64()) / (n_docs.to_f64())
     let dbuf = std.bytes.Bytes.new()
-    dbuf.push_str("32KiB single-field patch: write_amp=")
-    dbuf.push_str(fmt_f64_2(lst.write_amplification))
+    dbuf.push_str("32 KiB patch including seed flush, write_amp=")
+    dbuf.push_str(fmt_f64_2(volume.ratio()))
     dbuf.push_str(", storage_bytes_per_record=")
     dbuf.push_str(fmt_f64_1(bpr))
 
     W3Outcome {
         report: build_report(3u8, "Single-field patch in 32 KiB record", "local_durable_wal_lsm", "none", n_patches, elapsed, sum, w_bytes_to_str(move dbuf)),
-        write_amp: lst.write_amplification,
+        volume,
         storage_bytes: lst.storage_bytes,
         records: n_docs,
-        p50_ns: sum.p50_ns,
-        p95_ns: sum.p95_ns,
-        p99_ns: sum.p99_ns,
-        p999_ns: sum.p999_ns,
     }
 }
 
@@ -1380,7 +785,7 @@ fn run_w4(cfg: BenchConfig) -> W4Outcome needs { zdb_core.io.storage_io.StorageI
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         max_memtable_bytes: 32u64 * 1024u64,
         auto_compact_on_flush: true,
-        wal_sync_durable_meta_per_commit: false,
+        wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
     let db = open_bench_db("w4", is_posix, lsm_cfg, [])
 
@@ -1475,7 +880,7 @@ fn run_w5(cfg: BenchConfig) -> W5Outcome needs { zdb_core.io.storage_io.StorageI
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         max_memtable_bytes: 32u64 * 1024u64,
         auto_compact_on_flush: true,
-        wal_sync_durable_meta_per_commit: false,
+        wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
     let policies = [
         zdb_core.security.rls_parser.RawPolicy {
@@ -1593,38 +998,32 @@ fn run_w5(cfg: BenchConfig) -> W5Outcome needs { zdb_core.io.storage_io.StorageI
 fn run_w6(cfg: BenchConfig) -> zdb_bench.stats.WorkloadReport needs { zdb_core.io.storage_io.StorageIo, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
     let n_conns = cfg.connections
     let is_posix = cfg.io_backend == .Posix
-    let db = open_bench_db("w6", is_posix, zdb_core.storage.lsm.LsmConfig {}, [])
+    let db = open_bench_db("w6", is_posix, zdb_core.storage.lsm.LsmConfig { wal_sync_durable_meta_per_commit: cfg.durable_watermark }, [])
 
     let tracker = zdb_bench.stats.TrackingAllocator.new()
-    let host_pe = std.sync.Shared.new_mutex(db.pe.share())
+    let host_pe = zdb_server.http_ws.make_prh_state(db.pe)
     let rec = zdb_bench.stats.LatencyRecorder.init()
     let elapsed: u64 = 0u64
     let delta_bytes: u64 = 0u64
 
-    let tenant_names: Vec<str> = Vec.with_capacity(100u64)
-    let ti: u64 = 0u64
-    while ti < 100u64 {
-        tenant_names.push(make_str_with_u64("tenant-", ti))
-        ti = ti + 1u64
-    }
-
-    let leaked_bytes: u64 = 0u64
-    let teardown_start_bytes: u64 = 0u64
-    provide { BenchRealtimeHostLayer(move host_pe) } {
+    let rss_start = std.perf.rss_bytes()
+    let rss_end: Option<u64> = .None
+    provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move host_pe) } {
         let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
         tracker.reset()
         let t0 = zdb_bench.stats.now_ns()
 
         let c: u64 = 0u64
         while c < n_conns {
+            let tenant = make_str_with_u64("tenant-", c % 100u64)
             let op_t0 = zdb_bench.stats.now_ns()
-            rt.register_connection(c + 1u64, tenant_names[c % 100u64])
+            rt.register_connection(c + 1u64, tenant)
             rec.record_ns(zdb_bench.stats.elapsed_ns_since(op_t0))
             c = c + 1u64
         }
         elapsed = zdb_bench.stats.elapsed_ns_since(t0)
         delta_bytes = tracker.bytes_delta()
-        teardown_start_bytes = std.perf.heap_bytes()
+        rss_end = std.perf.rss_bytes()
 
         let d: u64 = 0u64
         while d < n_conns {
@@ -1638,8 +1037,6 @@ fn run_w6(cfg: BenchConfig) -> zdb_bench.stats.WorkloadReport needs { zdb_core.i
             assert !rt.backpressure.connection_exists(n_conns)
         }
     }
-    leaked_bytes = std.perf.heap_bytes().saturating_sub(teardown_start_bytes)
-    assert leaked_bytes == 0u64
 
     let sum = rec.summarize()
     rec.deinit()
@@ -1647,20 +1044,22 @@ fn run_w6(cfg: BenchConfig) -> zdb_bench.stats.WorkloadReport needs { zdb_core.i
 
     let denom = if n_conns > 0u64 { n_conns } else { 1u64 }
     let bytes_per_conn = delta_bytes.to_f64() / denom.to_f64()
-    let projected_mib = (bytes_per_conn * 100000.0) / (1024.0 * 1024.0)
-
     let dbuf = std.bytes.Bytes.new()
-    dbuf.push_str("conns=${n_conns}, bytes_per_connection=")
+    dbuf.push_str("contexts=${n_conns}, cumulative_allocated_bytes_per_context=")
     dbuf.push_str(fmt_f64_1(bytes_per_conn))
-    dbuf.push_str(" B, projected_100k=")
-    dbuf.push_str(fmt_f64_2(projected_mib))
-    dbuf.push_str(" MiB (${leaked_bytes} B leaked)")
+    if rss_start is .Some(before) {
+        if rss_end is .Some(after) {
+            let rss_change = after.to_i64() - before.to_i64()
+            dbuf.push_str(", process_rss_change_bytes=${rss_change}")
+        }
+    }
+    dbuf.push_str(", tenants_after_unregister=0, pending_bytes_after_unregister=0")
 
-    build_report(6u8, "100k idle WebSocket/connection contexts", "in_memory_gateway_conn", "tenant_quota_isolated", n_conns, elapsed, sum, w_bytes_to_str(move dbuf))
+    build_report(6u8, "Idle connection contexts", "in_memory_gateway_conn", "tenant_quota_isolated", n_conns, elapsed, sum, w_bytes_to_str(move dbuf))
 }
 
 // ============================================================================
-// W7: 10k Active Class A & B Subscriptions
+// W7: Active Class A & B Subscriptions
 // ============================================================================
 
 struct W7Outcome {
@@ -1674,7 +1073,7 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
     let is_posix = cfg.io_backend == .Posix
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         max_memtable_bytes: 64u64 * 1024u64,
-        wal_sync_durable_meta_per_commit: false,
+        wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
     let db = open_bench_db("w7", is_posix, lsm_cfg, [])
 
@@ -1722,7 +1121,7 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
     let n_conns = if n_subs < 500u64 { n_subs } else { 500u64 }
     let n_writes = cfg.iter_count(150u64, 40u64)
 
-    let host_pe = std.sync.Shared.new_mutex(db.pe.share())
+    let host_pe = zdb_server.http_ws.make_prh_state(db.pe)
     let rec = zdb_bench.stats.LatencyRecorder.init()
     let cands_per_w: f64 = 0.0
     let fanout_per_w: f64 = 0.0
@@ -1732,7 +1131,7 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
     let t0: u64 = 0u64
     let elapsed: u64 = 0u64
 
-    provide { BenchRealtimeHostLayer(move host_pe) } {
+    provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move host_pe) } {
         let rt = zdb_core.realtime.engine.RealtimeEngine.new(rt_cfg)
         let c: u64 = 0u64
         while c < n_conns {
@@ -1806,7 +1205,7 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
     dbuf.push_str(", peak_pending=${peak_pending}B")
 
     W7Outcome {
-        report: build_report(7u8, "10k active Class A & B subscriptions", "realtime_engine_local", "rls_outbound_filtered", n_writes, elapsed, sum, w_bytes_to_str(move dbuf)),
+        report: build_report(7u8, "${active_cnt} active Class A & B subscriptions", "realtime_engine_local", "rls_outbound_filtered", n_writes, elapsed, sum, w_bytes_to_str(move dbuf)),
         candidates_per_write: cands_per_w,
         fanout: fanout_per_w,
         peak_pending_bytes: peak_pending,
@@ -1828,7 +1227,7 @@ fn run_w8(cfg: BenchConfig) -> W8Outcome needs { zdb_core.io.storage_io.StorageI
     let is_posix = cfg.io_backend == .Posix
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         max_memtable_bytes: 64u64 * 1024u64,
-        wal_sync_durable_meta_per_commit: false,
+        wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
     let db = open_bench_db("w8", is_posix, lsm_cfg, [])
     db.pe.set_sync_wal(false)
@@ -1852,14 +1251,14 @@ fn run_w8(cfg: BenchConfig) -> W8Outcome needs { zdb_core.io.storage_io.StorageI
     let hot_path = w_parse_path("/orgs/acme/posts/hot")
     let cold_path = w_parse_path("/orgs/acme/posts/cold")
 
-    let host_pe = std.sync.Shared.new_mutex(db.pe.share())
+    let host_pe = zdb_server.http_ws.make_prh_state(db.pe)
     let rec = zdb_bench.stats.LatencyRecorder.init()
     let cands_per_w: f64 = 0.0
     let fanout_per_w: f64 = 0.0
     let peak_pending: u64 = 0u64
     let elapsed: u64 = 0u64
 
-    provide { BenchRealtimeHostLayer(move host_pe) } {
+    provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move host_pe) } {
         let rt = zdb_core.realtime.engine.RealtimeEngine.new(rt_cfg)
         let s: u64 = 0u64
         while s < n_subs {
@@ -1933,7 +1332,7 @@ fn run_w9(cfg: BenchConfig) -> zdb_bench.stats.WorkloadReport needs { zdb_core.i
         let is_posix = cfg.io_backend == .Posix
         let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
             max_memtable_bytes: 64u64 * 1024u64,
-            wal_sync_durable_meta_per_commit: false,
+            wal_sync_durable_meta_per_commit: cfg.durable_watermark,
         }
         let db = open_bench_db("w9", is_posix, lsm_cfg, [])
         db.pe.set_sync_wal(false)
@@ -1949,14 +1348,14 @@ fn run_w9(cfg: BenchConfig) -> zdb_bench.stats.WorkloadReport needs { zdb_core.i
             s = s + 1u64
         }
 
-        let host_pe = std.sync.Shared.new_mutex(db.pe.share())
+        let host_pe = zdb_server.http_ws.make_prh_state(db.pe)
         let n_trials = cfg.iter_count(100u64, 20u64)
         let rec = zdb_bench.stats.LatencyRecorder.init()
         let delta_resyncs: u64 = 0u64
         let snapshot_fallbacks: u64 = 0u64
         let elapsed: u64 = 0u64
 
-        provide { BenchRealtimeHostLayer(move host_pe) } {
+        provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move host_pe) } {
             let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {})
             rt.register_connection(1u64, "acme")
             let init_out = rt.subscribe_class_a(1u64, posts_col, .DirectCollection, .None, .None) catch { _ => assert false }
@@ -2058,6 +1457,9 @@ struct W10Outcome {
     tx_conflicts: u64,
     conflict_rate: f64,
     offline_replay_p95_us: u64,
+    automatic_syncs: u64,
+    explicit_syncs: u64,
+    watermark_syncs: u64,
 }
 
 fn run_w10(cfg: BenchConfig) -> W10Outcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
@@ -2065,7 +1467,7 @@ fn run_w10(cfg: BenchConfig) -> W10Outcome needs { zdb_core.io.storage_io.Storag
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         max_memtable_bytes: 64u64 * 1024u64,
         auto_compact_on_flush: true,
-        wal_sync_durable_meta_per_commit: false,
+        wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
     let db = open_bench_db("w10", is_posix, lsm_cfg, [])
     db.pe.set_sync_wal(false)
@@ -2090,36 +1492,35 @@ fn run_w10(cfg: BenchConfig) -> W10Outcome needs { zdb_core.io.storage_io.Storag
     let last_unique_mut_idx: Option<u64> = .None
     let root_p = zdb_core.model.path.Path.root()
 
+    let baseline = db.lsm.wal_sync_counts()
     let t0 = zdb_bench.stats.now_ns()
     let i: u64 = 0u64
     while i < n_offline {
         let slot = i % n_tasks
-        let p = make_item_path("/orgs/acme/tasks/t${slot}/count", 0u64)
-        let p_inc = w_parse_path("/orgs/acme/tasks/t${slot}/count")
-        let rec_p = w_parse_path("/orgs/acme/tasks/t${slot}")
-        let _ = p
+        let pstr = "/orgs/acme/tasks/t${slot}/count"
+        let rec_path_str = "/orgs/acme/tasks/t${slot}"
 
         let op_t0 = zdb_bench.stats.now_ns()
         if i % 10u64 == 9u64 {
             let expected_rev: u64 = if i % 20u64 == 9u64 {
                 1u64
             } else {
-                let env_opt = db.pe.get_envelope(rec_p, .None) catch { _ => assert false }
+                let env_opt = db.pe.get_envelope(w_parse_path(rec_path_str), .None) catch { _ => assert false }
                 match env_opt {
                     .Some(ev) => ev.revision,
-                    .None => 1u64,
+                    .None => assert false,
                 }
             }
             let rset: Vec<zdb_core.model.mutation.ReadSetEntry> = Vec.with_capacity(1u64)
             rset.push(zdb_core.model.mutation.ReadSetEntry {
-                path: rec_p,
+                path: w_parse_path(rec_path_str),
                 expected_revision: expected_rev,
                 expected_generation: 1u64,
             })
             let ops: Vec<zdb_core.model.mutation.TxSubOp> = Vec.with_capacity(1u64)
             ops.push(zdb_core.model.mutation.TxSubOp {
                 op: .Increment,
-                path: p_inc,
+                path: w_parse_path(pstr),
                 payload: .Int64(1i64),
             })
             let env = zdb_core.model.mutation.MutationEnvelope {
@@ -2135,13 +1536,13 @@ fn run_w10(cfg: BenchConfig) -> W10Outcome needs { zdb_core.io.storage_io.Storag
             }
             let tx_ok = try {
                 let out = db.pe.mutate(env, .None)?
+                assert out.status == .Ok || out.status == .TxConflict
                 out.status == .Ok
             } catch {
-                zdb_core.partition.partition_engine.PartitionError.TxConflict |
-                zdb_core.partition.partition_engine.PartitionError.CasConflict |
-                zdb_core.partition.partition_engine.PartitionError.GenerationMismatch => false,
+                zdb_core.partition.partition_engine.PartitionError.TxConflict => false,
                 _ => assert false,
             }
+            assert tx_ok == (i % 20u64 != 9u64)
             if !tx_ok {
                 conflicts = conflicts + 1u64
             } else {
@@ -2160,7 +1561,7 @@ fn run_w10(cfg: BenchConfig) -> W10Outcome needs { zdb_core.io.storage_io.Storag
             }
             let out = db.pe.mutate(env, .None) catch { _ => assert false }
             let rev_after = db.pe.current_revision("acme", .None) catch { _ => assert false }
-            if out.status != .Ok || rev_after != rev_before {
+            if out.status != .Ok || !out.replayed || rev_after != rev_before {
                 assert false
             }
             idempotent_hits = idempotent_hits + 1u64
@@ -2169,18 +1570,24 @@ fn run_w10(cfg: BenchConfig) -> W10Outcome needs { zdb_core.io.storage_io.Storag
                 client_id: "offline-c1",
                 mutation_id: make_str_with_u64("off-mut-", i),
                 op: .Increment,
-                path: p_inc,
+                path: w_parse_path(pstr),
                 payload: .Int64(1i64),
             }
-            let _ = db.pe.mutate(env, .None) catch { _ => assert false }
+            let written = db.pe.mutate(env, .None) catch { _ => assert false }
+            assert written.status == .Ok && !written.replayed
             last_unique_mut_idx = .Some(i)
             committed = committed + 1u64
         }
-        rec.record_ns(zdb_bench.stats.elapsed_ns_since(op_t0))
+        let dt = zdb_bench.stats.elapsed_ns_since(op_t0)
+        rec.record_ns(dt)
         i = i + 1u64
     }
+    assert committed + idempotent_hits + conflicts == n_offline
+    let before_final = db.lsm.wal_sync_counts()
     db.lsm.sync_wal(1u64) catch { _ => assert false }
     let elapsed = zdb_bench.stats.elapsed_ns_since(t0)
+    let final = db.lsm.wal_sync_counts()
+    assert final.segments == before_final.segments + 1u64
     let sum = rec.summarize()
     rec.deinit()
 
@@ -2193,11 +1600,14 @@ fn run_w10(cfg: BenchConfig) -> W10Outcome needs { zdb_core.io.storage_io.Storag
     dbuf.push_str(fmt_f64_3(crate))
 
     W10Outcome {
-        report: build_report(10u8, "Replay of 1,000 offline mutations", "group_commit_idempotent_occ", "none", n_offline, elapsed, sum, w_bytes_to_str(move dbuf)),
+        report: build_report(10u8, "Offline replay, automatic WAL barriers and final explicit sync", "async_apply_with_barriers", "none", n_offline, elapsed, sum, w_bytes_to_str(move dbuf)),
         tx_total: pstats.tx_total,
         tx_conflicts: pstats.tx_conflicts,
         conflict_rate: crate,
         offline_replay_p95_us: sum.p95_ns / 1000u64,
+        automatic_syncs: before_final.segments - baseline.segments,
+        explicit_syncs: final.segments - before_final.segments,
+        watermark_syncs: final.watermarks - baseline.watermarks,
     }
 }
 
@@ -2207,7 +1617,7 @@ fn run_w10(cfg: BenchConfig) -> W10Outcome needs { zdb_core.io.storage_io.Storag
 
 struct W11Outcome {
     report: zdb_bench.stats.WorkloadReport,
-    write_amp: f64,
+    volume: zdb_bench.stats.WriteVolume,
 }
 
 fn run_w11(cfg: BenchConfig) -> W11Outcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
@@ -2217,7 +1627,7 @@ fn run_w11(cfg: BenchConfig) -> W11Outcome needs { zdb_core.io.storage_io.Storag
         l0_compaction_trigger: 2u64,
         l0_stall_count: 64u64,
         auto_compact_on_flush: false,
-        wal_sync_durable_meta_per_commit: false,
+        wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
     let db = open_bench_db("w11", is_posix, lsm_cfg, [])
     db.pe.set_sync_wal(false)
@@ -2236,17 +1646,8 @@ fn run_w11(cfg: BenchConfig) -> W11Outcome needs { zdb_core.io.storage_io.Storag
             zdb_core.model.value.Field { key: "seq", value: .Int64(i.to_i64()) },
         ])
         put_doc(db.pe, p, doc, "bench", make_str_with_u64("w11-p1-", i), .None)
-        if db.lsm.stats().imm_memtable_count >= 4u64 {
-            w_flush(db.lsm)
-        }
-        while db.lsm.stats().l0_count >= 32u64 {
-            let cs = match w_compact(db.lsm) {
-                .Some(o) => o,
-                .None => break,
-            }
-            if cs.status != .Compacted {
-                break
-            }
+        if db.lsm.stats().l0_count >= 4u64 {
+            let _ = w_compact(db.lsm)
         }
         i = i + 1u64
     }
@@ -2262,22 +1663,13 @@ fn run_w11(cfg: BenchConfig) -> W11Outcome needs { zdb_core.io.storage_io.Storag
     }
 
     w_flush(db.lsm)
-    while db.lsm.stats().l0_count >= 32u64 {
-        let cs = match w_compact(db.lsm) {
-            .Some(o) => o,
-            .None => break,
-        }
-        if cs.status != .Compacted {
-            break
-        }
-    }
     let bytes_before = db.lsm.stats().storage_bytes
 
     // 1. Verify synchronous delete_subtree rejects > 256 records
     let p1_prefix = w_parse_path("/orgs/acme/projects/p1")
     let sync_rejected = try {
         let out = db.pe.delete_subtree(p1_prefix, .None, "bench", "sync-del-check", 0u64, .None, 256u64)?
-        out.status != .Ok
+        out.status == .BatchLimitExceeded
     } catch {
         zdb_core.partition.partition_engine.PartitionError.BatchLimitExceeded => true,
         _ => assert false,
@@ -2287,6 +1679,7 @@ fn run_w11(cfg: BenchConfig) -> W11Outcome needs { zdb_core.io.storage_io.Storag
     }
 
     // 2. Bounded logical delete (RangeDelete tombstone) + physical compaction cleanup
+    let before = db.lsm.stats()
     let rec = zdb_bench.stats.LatencyRecorder.init()
     let t0 = zdb_bench.stats.now_ns()
     let range = zdb_core.codec.storage_codec.encode_record_prefix_range("acme", p1_prefix)
@@ -2306,10 +1699,7 @@ fn run_w11(cfg: BenchConfig) -> W11Outcome needs { zdb_core.io.storage_io.Storag
     let step_i: u64 = 0u64
     while step_i < 32u64 {
         let c_t0 = zdb_bench.stats.now_ns()
-        let cres = match w_compact(db.lsm) {
-            .Some(o) => o,
-            .None => break,
-        }
+        let cres = w_compact(db.lsm)
         let dt_c = zdb_bench.stats.elapsed_ns_since(c_t0)
         if cres.status == .Idle {
             break
@@ -2367,7 +1757,7 @@ fn run_w11(cfg: BenchConfig) -> W11Outcome needs { zdb_core.io.storage_io.Storag
 
     W11Outcome {
         report: move rep,
-        write_amp: after_stats.write_amplification,
+        volume: zdb_bench.stats.WriteVolume.measured(before, after_stats),
     }
 }
 
@@ -2377,19 +1767,19 @@ fn run_w11(cfg: BenchConfig) -> W11Outcome needs { zdb_core.io.storage_io.Storag
 
 struct W12Outcome {
     report: zdb_bench.stats.WorkloadReport,
-    write_amp: f64,
+    volume: zdb_bench.stats.WriteVolume,
     storage_bytes: u64,
     working_set: u64,
 }
 
-fn run_w12(cfg: BenchConfig) -> W12Outcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+fn run_w12(cfg: BenchConfig, mut commits: zdb_bench.stats.LatencyRecorder) -> W12Outcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
     let is_posix = cfg.io_backend == .Posix
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         max_memtable_bytes: 8u64 * 1024u64,
         l0_compaction_trigger: 2u64,
         l0_stall_count: 14u64,
         auto_compact_on_flush: false,
-        wal_sync_durable_meta_per_commit: false,
+        wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
     let db = open_bench_db("w12", is_posix, lsm_cfg, [])
 
@@ -2409,6 +1799,8 @@ fn run_w12(cfg: BenchConfig) -> W12Outcome needs { zdb_core.io.storage_io.Storag
         max_deletes_per_step: 64u64,
     })
 
+    // W12 uses a fixed 100-key hot set for the baseline configuration.
+    // Larger explicit record counts exercise a correspondingly wider set.
     let working_set: u64 = if cfg.records > 2000u64 { cfg.records } else { 100u64 }
     let body_bytes: Vec<u8> = Vec.with_capacity(192u64)
     db.pe.set_sync_wal(false)
@@ -2422,32 +1814,15 @@ fn run_w12(cfg: BenchConfig) -> W12Outcome needs { zdb_core.io.storage_io.Storag
             zdb_core.model.value.Field { key: "body", value: .String(move body_str) },
         ])
         put_doc(db.pe, p, doc, "bench", make_str_with_u64("w12-s-", si), .None)
-        if db.lsm.stats().imm_memtable_count >= 4u64 {
-            w_flush(db.lsm)
-        }
-        while db.lsm.stats().l0_count >= 4u64 {
-            let cs = match w_compact(db.lsm) {
-                .Some(o) => o,
-                .None => break,
-            }
-            if cs.status != .Compacted {
-                break
-            }
+        if db.lsm.stats().l0_count >= 4u64 {
+            let _ = w_compact(db.lsm)
         }
         si = si + 1u64
     }
     w_flush(db.lsm)
-    while db.lsm.stats().l0_count >= 4u64 {
-        let cs = match w_compact(db.lsm) {
-            .Some(o) => o,
-            .None => break,
-        }
-        if cs.status != .Compacted {
-            break
-        }
-    }
     db.pe.set_sync_wal(true)
 
+    let before = db.lsm.stats()
     let duration_ns = (if cfg.duration_sec > 0u64 { cfg.duration_sec } else { 1u64 }) * 1000000000u64
     let half_ns = duration_ns / 2u64
 
@@ -2473,9 +1848,10 @@ fn run_w12(cfg: BenchConfig) -> W12Outcome needs { zdb_core.io.storage_io.Storag
             break
         }
         let slot = ops % working_set
-        let p = make_item_path("/orgs/acme/posts/p", slot)
-        let mod10 = ops % 10u64
+        let pstr = make_str_with_u64("/orgs/acme/posts/p", slot)
+        let mstr = make_str_with_u64("w12-op-", ops)
         let op_t0 = zdb_bench.stats.now_ns()
+        let mod10 = ops % 10u64
 
         if mod10 < 6u64 {
             fill_pseudo_random_ascii(mut body_bytes, 192u64, cfg.seed ^ (ops + 1000u64))
@@ -2484,17 +1860,17 @@ fn run_w12(cfg: BenchConfig) -> W12Outcome needs { zdb_core.io.storage_io.Storag
                 zdb_core.model.value.Field { key: "score", value: .Int64(((ops * 17u64) % 10000u64).to_i64()) },
                 zdb_core.model.value.Field { key: "body", value: .String(move body_str) },
             ])
-            let mstr = make_str_with_u64("w12-op-", ops)
             while true {
                 let env = zdb_core.model.mutation.MutationEnvelope {
                     client_id: "bench",
                     mutation_id: mstr.clone(),
                     op: .Set,
-                    path: p.clone(),
+                    path: w_parse_path(pstr),
                     payload: doc.clone(),
                 }
                 let ok = try {
-                    let _ = db.pe.mutate(env, .None)?
+                    let out = db.pe.mutate(env, .None)?
+                    assert out.status == .Ok && !out.replayed
                     true
                 } catch {
                     zdb_core.partition.partition_engine.PartitionError.StorageFailure => {
@@ -2509,49 +1885,36 @@ fn run_w12(cfg: BenchConfig) -> W12Outcome needs { zdb_core.io.storage_io.Storag
                     break
                 }
                 stalls = stalls + 1u64
-                let cres = match w_compact(db.lsm) {
-                    .Some(o) => o,
-                    .None => break,
-                }
+                let cres = w_compact(db.lsm)
                 if cres.status == .Compacted {
                     compactions = compactions + 1u64
                 }
             }
         } else if mod10 < 9u64 {
-            let _ = w_get_opt(db.pe, p)
+            assert w_get_opt(db.pe, w_parse_path(pstr)) is .Some(_)
         } else {
             let _ = zdb_core.query.executor.Executor.execute(db.pe, q, .None, qb) catch { _ => assert false }
         }
 
         if ops % 10u64 == 9u64 {
             if ops % 20u64 == 19u64 {
-                let tf = gc.compute_safe_target_floor("acme", .None) catch {
-                    zdb_core.partition.gc.GcError.LeaseNotFound |
-                    zdb_core.partition.gc.GcError.InvalidConfig |
-                    zdb_core.partition.gc.GcError.StorageFailure |
-                    zdb_core.partition.gc.GcError.CorruptData => 0u64,
-                }
-                let gres = gc.sweep_step("acme", tf, 0u64) catch {
-                    zdb_core.partition.gc.GcError.LeaseNotFound |
-                    zdb_core.partition.gc.GcError.InvalidConfig |
-                    zdb_core.partition.gc.GcError.StorageFailure |
-                    zdb_core.partition.gc.GcError.CorruptData => zdb_core.partition.gc.GcSweepStats { journal_deleted: 0u64, receipts_deleted: 0u64, tombstones_deleted: 0u64, has_more: false },
-                }
+                let tf = gc.compute_safe_target_floor("acme", .None) catch { _ => assert false }
+                let gres = gc.sweep_step("acme", tf, 0u64) catch { _ => assert false }
+                assert gres.journal_deleted + gres.receipts_deleted + gres.tombstones_deleted <= 64u64
                 if gres.journal_deleted > 0u64 || gres.receipts_deleted > 0u64 || gres.tombstones_deleted > 0u64 {
                     gc_sweeps = gc_sweeps + 1u64
                 }
             }
             if db.lsm.stats().l0_count >= 2u64 {
-                if w_compact(db.lsm) is .Some(cs) {
-                    if cs.status == .Compacted {
-                        compactions = compactions + 1u64
-                    }
+                if w_compact(db.lsm).status == .Compacted {
+                    compactions = compactions + 1u64
                 }
             }
         }
 
         let dt = zdb_bench.stats.elapsed_ns_since(op_t0)
         all_lat.record_ns(dt)
+        if mod10 < 6u64 { commits.record_ns(dt) }
         if cur_elapsed < half_ns {
             half1_lat.record_ns(dt)
         } else {
@@ -2566,6 +1929,7 @@ fn run_w12(cfg: BenchConfig) -> W12Outcome needs { zdb_core.io.storage_io.Storag
     let h2 = half2_lat.summarize()
     let p99_ratio = if h1.p99_us <= 0.0 { 1.0 } else { h2.p99_us / h1.p99_us }
     let lst = db.lsm.stats()
+    let volume = zdb_bench.stats.WriteVolume.measured(before, lst)
     let per_rec_bytes = all_lat.allocated_bytes()
     let recorder_mem_bytes = per_rec_bytes + half1_lat.allocated_bytes() + half2_lat.allocated_bytes()
 
@@ -2583,7 +1947,7 @@ fn run_w12(cfg: BenchConfig) -> W12Outcome needs { zdb_core.io.storage_io.Storag
     dbuf.push_str("us (ratio=")
     dbuf.push_str(fmt_f64_2(p99_ratio))
     dbuf.push_str("x), compactions=${compactions}, stalls=${stalls}, gc_sweeps=${gc_sweeps}, ssts=${lst.total_sst_count}, storage_bytes=${lst.storage_bytes}, recorder_mem_bytes=${recorder_mem_bytes} (3x${per_rec_bytes}), wa=")
-    dbuf.push_str(fmt_f64_2(lst.write_amplification))
+    dbuf.push_str(fmt_f64_2(volume.ratio()))
 
     let rep = build_report(12u8, "Continuous load under compaction + GC", "local_durable_compaction_gc", "none", ops, elapsed, sum, w_bytes_to_str(move dbuf))
     rep.compactions = .Some(compactions)
@@ -2596,22 +1960,21 @@ fn run_w12(cfg: BenchConfig) -> W12Outcome needs { zdb_core.io.storage_io.Storag
 
     W12Outcome {
         report: move rep,
-        write_amp: lst.write_amplification,
+        volume,
         storage_bytes: lst.storage_bytes,
         working_set: working_set,
     }
 }
 
 // ============================================================================
-// W13: Vector Search HNSW SIMD (128D Cosine Top-10 + Recall@10)
+// W13: HNSW vector search (128D Cosine Top-10 + Recall@10)
 // ============================================================================
 
-fn gen_vec_raw(mut rng: zdb_core.io.rng.Rng, dims: u64) -> Vec<f32> {
+fn gen_vec_raw(mut rng: zdb_bench.fixture_rng.FixtureRng, dims: u64) -> Vec<f32> {
     let v: Vec<f32> = Vec.with_capacity(dims)
     let j: u64 = 0u64
     while j < dims {
-        let u = (rng.next_u64() >> 11u64).to_f64() / 9007199254740992.0
-        v.push((u * 2.0 - 1.0).to_f32())
+        v.push(rng.vector_component())
         j = j + 1u64
     }
     v
@@ -2630,7 +1993,7 @@ fn run_w13(cfg: BenchConfig) -> zdb_bench.stats.WorkloadReport {
     let k: u64 = 10u64
 
     let graph = zdb_core.partition.vector_index.HnswGraph.new(dims.to_u32(), .Cosine, 16u16, 100u16)
-    let rng = zdb_core.io.rng.Rng.init(cfg.seed ^ 0x564543544F52u64)
+    let rng = zdb_bench.fixture_rng.FixtureRng.init(cfg.seed ^ 0x564543544F52u64)
     let vecs: Vec<Vec<f32>> = Vec.with_capacity(n_vecs)
 
     let build_t0 = zdb_bench.stats.now_ns()
@@ -2703,7 +2066,7 @@ fn run_w13(cfg: BenchConfig) -> zdb_bench.stats.WorkloadReport {
     dbuf.push_str(fmt_f64_1(recall_pct))
     dbuf.push_str("%")
 
-    build_report(13u8, "Vector Search HNSW SIMD (128D cosine top-10)", "in_memory_hnsw_simd", "none", n_queries, q_elapsed, sum, w_bytes_to_str(move dbuf))
+    build_report(13u8, "HNSW vector search (128D cosine top-10)", "in_memory_hnsw", "none", n_queries, q_elapsed, sum, w_bytes_to_str(move dbuf))
 }
 
 // ============================================================================
@@ -2721,7 +2084,7 @@ fn run_w14(cfg: BenchConfig) -> W14Outcome needs { zdb_core.io.storage_io.Storag
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         max_memtable_bytes: 32u64 * 1024u64,
         auto_compact_on_flush: true,
-        wal_sync_durable_meta_per_commit: false,
+        wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
     let db = open_bench_db("w14", is_posix, lsm_cfg, [])
 
@@ -2869,7 +2232,7 @@ fn run_w15(cfg: BenchConfig) -> W15Outcome needs { zdb_core.io.storage_io.Storag
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         max_memtable_bytes: 32u64 * 1024u64,
         auto_compact_on_flush: true,
-        wal_sync_durable_meta_per_commit: false,
+        wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
     let policies = [
         zdb_core.security.rls_parser.RawPolicy {
@@ -3001,7 +2364,7 @@ fn run_w16(cfg: BenchConfig) -> W16Outcome needs { zdb_core.io.storage_io.Storag
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         max_memtable_bytes: 64u64 * 1024u64,
         auto_compact_on_flush: true,
-        wal_sync_durable_meta_per_commit: false,
+        wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
     let policies = [
         zdb_core.security.rls_parser.RawPolicy {
@@ -3058,7 +2421,7 @@ fn run_w16(cfg: BenchConfig) -> W16Outcome needs { zdb_core.io.storage_io.Storag
         "realtime websocket delta sync offline replay security rls",
     ]
 
-    let rng = zdb_core.io.rng.Rng.init(cfg.seed ^ 0x485942524944u64)
+    let rng = zdb_bench.fixture_rng.FixtureRng.init(cfg.seed ^ 0x485942524944u64)
     db.pe.set_sync_wal(false)
     let n_recs = cfg.iter_count(if cfg.records < 800u64 { cfg.records } else { 800u64 }, 120u64)
 
@@ -3069,7 +2432,7 @@ fn run_w16(cfg: BenchConfig) -> W16Outcome needs { zdb_core.io.storage_io.Storag
         let d: u64 = 0u64
         while d < dims {
             let base = if (d % 4u64) == (s % 4u64) { 0.7 } else { 0.1 }
-            let u = (rng.next_u64() >> 11u64).to_f64() / 9007199254740992.0
+            let u = rng.unit64()
             emb_vals.push(.Float64(base + u * 0.25))
             d = d + 1u64
         }
@@ -3168,7 +2531,7 @@ fn run_w17(cfg: BenchConfig) -> W17Outcome needs { zdb_core.io.storage_io.Storag
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         max_memtable_bytes: 32u64 * 1024u64,
         auto_compact_on_flush: true,
-        wal_sync_durable_meta_per_commit: false,
+        wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
     let policies = [
         zdb_core.security.rls_parser.RawPolicy {
@@ -3204,7 +2567,7 @@ fn run_w17(cfg: BenchConfig) -> W17Outcome needs { zdb_core.io.storage_io.Storag
         authenticated: true,
     }
 
-    let rng = zdb_core.io.rng.Rng.init(cfg.seed ^ 0x47454F3634u64)
+    let rng = zdb_bench.fixture_rng.FixtureRng.init(cfg.seed ^ 0x47454F3634u64)
     db.pe.set_sync_wal(false)
     let n_recs = if cfg.records > 200u64 { cfg.records } else { 200u64 }
 
@@ -3212,8 +2575,8 @@ fn run_w17(cfg: BenchConfig) -> W17Outcome needs { zdb_core.io.storage_io.Storag
     while s < n_recs {
         let p = make_item_path("/orgs/acme/places/pl", s)
         let spread = if s % 4u64 == 0u64 { 0.015 } else { 0.15 }
-        let u_lat = (rng.next_u64() >> 11u64).to_f64() / 9007199254740992.0
-        let u_lng = (rng.next_u64() >> 11u64).to_f64() / 9007199254740992.0
+        let u_lat = rng.unit64()
+        let u_lng = rng.unit64()
         let lat = 48.8566 + (u_lat * 2.0 - 1.0) * spread
         let lng = 2.3522 + (u_lng * 2.0 - 1.0) * spread
         let vis = if s % 5u64 == 0u64 { "private" } else { "public" }
@@ -3299,7 +2662,7 @@ fn run_w18(cfg: BenchConfig) -> W18Outcome needs { zdb_core.io.storage_io.Storag
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         max_memtable_bytes: 32u64 * 1024u64,
         auto_compact_on_flush: true,
-        wal_sync_durable_meta_per_commit: false,
+        wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
     let policies = [
         zdb_core.security.rls_parser.RawPolicy {
@@ -3419,14 +2782,14 @@ fn should_run(filter: Option<u8>, id: u8) -> bool {
     }
 }
 
-fn run_all_inner(cfg: BenchConfig) -> zdb_bench.stats.BenchSummary needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+fn run_all_inner(cfg: BenchConfig) -> zdb_bench.stats.BenchSummary needs { zdb_core_posix.checksum.CrcInstructions, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
     let suite_t0 = zdb_bench.stats.now_ns()
+    let commits = zdb_bench.stats.LatencyRecorder.init()
     let reports: Vec<zdb_bench.stats.WorkloadReport> = Vec.with_capacity(18u64)
     let sweep: Vec<zdb_bench.stats.IndexSweepPoint> = Vec.new()
     let metrics = zdb_bench.stats.MandatoryMetrics.default()
 
-    let wa_sum: f64 = 0.0
-    let wa_samples: u64 = 0u64
+    let volume = zdb_bench.stats.WriteVolume {}
     let scanned_total: u64 = 0u64
     let results_total: u64 = 0u64
     let st_bytes_sum: u64 = 0u64
@@ -3435,37 +2798,30 @@ fn run_all_inner(cfg: BenchConfig) -> zdb_bench.stats.BenchSummary needs { zdb_c
     if should_run(cfg.workload_filter, 1u8) {
         let w1 = run_w1(cfg)
         reports.push(move w1.report)
-        metrics.cache_hit_ratio = w1.cache_hit_ratio
+        metrics.block_cache_hits = w1.hits
+        metrics.block_cache_misses = w1.misses
+        let lookups = w1.hits + w1.misses
+        if lookups > 0u64 { metrics.cache_hit_ratio = w1.hits.to_f64() / lookups.to_f64() }
         st_bytes_sum = st_bytes_sum + w1.storage_bytes
         rec_sum = rec_sum + w1.records
     }
     if should_run(cfg.workload_filter, 2u8) {
-        let w2 = run_w2_sweep(cfg)
+        let w2 = run_w2_sweep(cfg, mut commits)
+        w2.report.volume = .Some(w2.volume)
         reports.push(move w2.report)
         for pt in move w2.sweep { sweep.push(move pt) }
-        metrics.commit_latency_p50 = w2.p50_ns / 1000u64
-        metrics.commit_latency_p95 = w2.p95_ns / 1000u64
-        metrics.commit_latency_p99 = w2.p99_ns / 1000u64
-        metrics.commit_latency_p999 = w2.p999_ns / 1000u64
         metrics.index_entries_per_write = w2.idx_entries_per_write
-        wa_sum = wa_sum + w2.write_amp_sum
-        wa_samples = wa_samples + w2.write_amp_samples
+        volume.add(w2.volume)
         st_bytes_sum = st_bytes_sum + w2.storage_bytes_sum
         rec_sum = rec_sum + w2.records_sum
     }
     if should_run(cfg.workload_filter, 3u8) {
-        let w3 = run_w3(cfg)
+        let w3 = run_w3(cfg, mut commits)
+        w3.report.volume = .Some(w3.volume)
         reports.push(move w3.report)
-        wa_sum = wa_sum + w3.write_amp
-        wa_samples = wa_samples + 1u64
+        volume.add(w3.volume)
         st_bytes_sum = st_bytes_sum + w3.storage_bytes
         rec_sum = rec_sum + w3.records
-        if !should_run(cfg.workload_filter, 2u8) {
-            metrics.commit_latency_p50 = w3.p50_ns / 1000u64
-            metrics.commit_latency_p95 = w3.p95_ns / 1000u64
-            metrics.commit_latency_p99 = w3.p99_ns / 1000u64
-            metrics.commit_latency_p999 = w3.p999_ns / 1000u64
-        }
     }
     if should_run(cfg.workload_filter, 4u8) {
         let w4 = run_w4(cfg)
@@ -3508,20 +2864,24 @@ fn run_all_inner(cfg: BenchConfig) -> zdb_bench.stats.BenchSummary needs { zdb_c
         reports.push(move w10.report)
         metrics.transaction_conflict_rate = w10.conflict_rate
         metrics.offline_replay_latency = w10.offline_replay_p95_us
+        metrics.w10_automatic_wal_syncs = w10.automatic_syncs
+        metrics.w10_explicit_wal_syncs = w10.explicit_syncs
+        metrics.w10_watermark_syncs = w10.watermark_syncs
     }
     if should_run(cfg.workload_filter, 11u8) {
         let w11 = run_w11(cfg)
+        w11.report.volume = .Some(w11.volume)
         reports.push(move w11.report)
-        wa_sum = wa_sum + w11.write_amp
-        wa_samples = wa_samples + 1u64
+        volume.add(w11.volume)
     }
     if should_run(cfg.workload_filter, 12u8) {
-        let w12 = run_w12(cfg)
+        let w12 = run_w12(cfg, mut commits)
+        w12.report.volume = .Some(w12.volume)
         reports.push(move w12.report)
-        wa_sum = wa_sum + w12.write_amp
-        wa_samples = wa_samples + 1u64
+        volume.add(w12.volume)
         st_bytes_sum = st_bytes_sum + w12.storage_bytes
         rec_sum = rec_sum + w12.working_set
+        metrics.w12_working_set = w12.working_set
     }
     if should_run(cfg.workload_filter, 13u8) {
         reports.push(run_w13(cfg))
@@ -3557,7 +2917,17 @@ fn run_all_inner(cfg: BenchConfig) -> zdb_bench.stats.BenchSummary needs { zdb_c
         results_total = results_total + w18.returned_total
     }
 
-    metrics.write_amplification = if wa_samples == 0u64 { 1.0 } else { wa_sum / wa_samples.to_f64() }
+    let latency = commits.summarize()
+    commits.deinit()
+    metrics.commit_latency_samples = latency.count
+    metrics.commit_latency_p50 = latency.p50_ns / 1000u64
+    metrics.commit_latency_p95 = latency.p95_ns / 1000u64
+    metrics.commit_latency_p99 = latency.p99_ns / 1000u64
+    metrics.commit_latency_p999 = latency.p999_ns / 1000u64
+    metrics.write_amplification = volume.ratio()
+    metrics.setup_physical_bytes = volume.setup
+    metrics.measured_physical_bytes = volume.physical
+    metrics.measured_logical_bytes = volume.logical
     metrics.records_scanned_per_result = if results_total == 0u64 { 0.0 } else { scanned_total.to_f64() / results_total.to_f64() }
     metrics.storage_bytes_per_record = if rec_sum == 0u64 { 0.0 } else { st_bytes_sum.to_f64() / rec_sum.to_f64() }
 
@@ -3565,6 +2935,9 @@ fn run_all_inner(cfg: BenchConfig) -> zdb_bench.stats.BenchSummary needs { zdb_c
     zdb_bench.stats.BenchSummary {
         smoke: cfg.smoke,
         io_mode: cfg.io_backend.to_str(),
+        file_sync: if cfg.io_backend == .Sim { "simulated" } else { zdb_bench.stats.host_sync() },
+        crc: zdb_core_posix.checksum.CrcInstructions.provider(),
+        durable_watermark: cfg.durable_watermark,
         total_elapsed_ms: (total_ns.to_f64()) / 1000000.0,
         reports: move reports,
         index_sweep: move sweep,
@@ -3572,22 +2945,26 @@ fn run_all_inner(cfg: BenchConfig) -> zdb_bench.stats.BenchSummary needs { zdb_c
     }
 }
 
-pub fn run_all(cfg: BenchConfig) -> zdb_bench.stats.BenchSummary needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+pub fn run_all(cfg: BenchConfig) -> zdb_bench.stats.BenchSummary needs { zdb_core_posix.checksum.CrcInstructions, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
     if cfg.io_backend == .Posix {
-        let root = "/tmp/zdb_bench_root"
-        std.sys.Fs.make_dir_all(root) catch { _ => assert false }
-        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(root)
+        std.sys.Fs.make_dir_all(".hemefox-bench") catch { _ => assert false }
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(".")
         let st = posix.handle()
         let out: Option<zdb_bench.stats.BenchSummary> = .None
         provide {
             zdb_core_posix.real_clock.RealClock,
             zdb_core_posix.posix_io.PosixStorageLayer(move st),
+            zdb_core_posix.checksum.NativeChecksums,
         } {
             out = .Some(run_all_inner(cfg))
         }
+        let syncs = posix.sync_stats()
         posix.close()
         match move out {
-            .Some(s) => return s,
+            .Some(s) => {
+                s.syncs = syncs
+                return s
+            }
             .None => assert false,
         }
     } else {
@@ -3599,6 +2976,7 @@ pub fn run_all(cfg: BenchConfig) -> zdb_bench.stats.BenchSummary needs { std.sys
         provide {
             zdb_core.io.clock.SimClockLayer(move clk_st),
             zdb_core.io.sim_io.SimStorageLayer(move st),
+            zdb_core_posix.checksum.NativeChecksums,
         } {
             out = .Some(run_all_inner(cfg))
         }
@@ -3612,6 +2990,9 @@ pub fn run_all(cfg: BenchConfig) -> zdb_bench.stats.BenchSummary needs { std.sys
     zdb_bench.stats.BenchSummary {
         smoke: cfg.smoke,
         io_mode: cfg.io_backend.to_str(),
+        file_sync: if cfg.io_backend == .Sim { "simulated" } else { zdb_bench.stats.host_sync() },
+        crc: zdb_core_posix.checksum.CrcInstructions.provider(),
+        durable_watermark: cfg.durable_watermark,
         total_elapsed_ms: 0.0,
         reports: Vec.new(),
         index_sweep: Vec.new(),

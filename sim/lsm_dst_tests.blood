@@ -192,12 +192,19 @@ priv fn two_digit(i: u64) -> str {
 }
 
 pub fn run_lsm_seed(seed: u64) fails { zdb_core.storage.lsm.LsmError } {
+    run_lsm_configuration(seed, true)?
+    run_lsm_configuration(seed, false)?
+}
+
+priv fn run_lsm_configuration(seed: u64, separate: bool) fails { zdb_core.storage.lsm.LsmError } {
     let rng = zdb_core.io.rng.Rng.init(seed)
     let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
     defer clk.close()
     let base_faults = zdb_core.io.sim_io.StorageFaultConfig {
         torn_write_prob_ppm: 50_000u32,
         reorder_before_fsync: true,
+        reorder_page_bytes: if seed % 4u64 < 2u64 { 128u64 } else { 0u64 },
+        reorder_unlinks: seed % 3u64 == 0u64,
     }
     let sim_storage = zdb_core.io.sim_io.SimStorageIo.new(seed, base_faults)
     defer sim_storage.close()
@@ -219,6 +226,7 @@ pub fn run_lsm_seed(seed: u64) fails { zdb_core.storage.lsm.LsmError } {
 
             let cfg = zdb_core.storage.lsm.LsmConfig {
                 max_memtable_bytes: 384u64,
+                wal_sync_durable_meta_per_commit: separate,
                 wal_segment_bytes: 768u64,
                 sstable_block_bytes: 256u64,
                 sstable_target_file_bytes: 512u64,
@@ -252,6 +260,8 @@ pub fn run_lsm_seed(seed: u64) fails { zdb_core.storage.lsm.LsmError } {
                     let enospc_faults = zdb_core.io.sim_io.StorageFaultConfig {
                         torn_write_prob_ppm: base_faults.torn_write_prob_ppm,
                         reorder_before_fsync: base_faults.reorder_before_fsync,
+                        reorder_page_bytes: base_faults.reorder_page_bytes,
+                        reorder_unlinks: base_faults.reorder_unlinks,
                         enospc_after_bytes: .Some(cur_used + 4u64),
                     }
                     sim_storage.set_fault_config(enospc_faults)
@@ -291,6 +301,8 @@ pub fn run_lsm_seed(seed: u64) fails { zdb_core.storage.lsm.LsmError } {
                     let recovery_faults = zdb_core.io.sim_io.StorageFaultConfig {
                         torn_write_prob_ppm: 0u32,
                         reorder_before_fsync: base_faults.reorder_before_fsync,
+                        reorder_page_bytes: base_faults.reorder_page_bytes,
+                        reorder_unlinks: base_faults.reorder_unlinks,
                     }
                     sim_storage.set_fault_config(recovery_faults)
                     let reopened = try {
@@ -497,7 +509,7 @@ pub fn run_lsm_seed(seed: u64) fails { zdb_core.storage.lsm.LsmError } {
     }
 }
 
-test "LSM DST runs 256 deterministic seeds with crashes, torn writes, ENOSPC, write-stalls, MVCC, and compaction" {
+test "LSM DST runs 256 deterministic seeds per WAL mode with crashes, torn writes, ENOSPC, write-stalls, MVCC, and compaction" {
     let num_seeds: u64 = 256u64
     let s: u64 = 1u64
     while s <= num_seeds {
@@ -640,15 +652,120 @@ test "LSM detects SSTable bit-flip corruption via CRC32C without panicking" {
         zdb_core.io.storage_io.StorageIo.fsync(h)?
         zdb_core.io.storage_io.StorageIo.close(h)
 
-        let lsm2 = zdb_core.storage.lsm.LsmEngine.open("bitflip_db", zdb_core.storage.lsm.LsmConfig {})?
-        defer lsm2.close()
+        // Reading the first key to verify routing bounds must catch the
+        // corrupt data block before a live reader can be published.
         let got_corrupt = try {
-            let _ = lsm2.get(k1.view_of(), .None)?
+            let lsm2 = zdb_core.storage.lsm.LsmEngine.open("bitflip_db", zdb_core.storage.lsm.LsmConfig {})?
+            lsm2.close()
             false
         } catch {
             zdb_core.storage.lsm.LsmError.Sstable(.CorruptSstable) => true,
             e => fail e,
         }
         assert got_corrupt
+    }
+}
+
+priv fn exercise_storage_cuts(separate: bool, variant: u64) fails { zdb_core.storage.lsm.LsmError } {
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000i64)
+    defer clk.close()
+    let io = zdb_core.io.sim_io.SimStorageIo.new(601u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer io.close()
+    let cfg = zdb_core.storage.lsm.LsmConfig {
+        wal_sync_durable_meta_per_commit: separate, wal_segment_bytes: 240u64,
+        auto_compact_on_flush: false, l0_compaction_trigger: 2u64, l0_stall_count: 8u64,
+        sstable_block_bytes: 256u64, sstable_target_file_bytes: 1024u64,
+    }
+    let model = zdb_core.io.sim_io.StorageFaultConfig {
+        pending_names: if variant == 0u64 { .Revert } else if variant == 1u64 { .Publish } else { .Mixed },
+        reorder_unlinks: variant >= 2u64, reorder_before_fsync: variant >= 4u64,
+        reorder_page_bytes: if variant % 2u64 == 0u64 { 32u64 } else { 4096u64 },
+        torn_write_prob_ppm: if variant >= 6u64 { 500_000u32 } else { 0u32 },
+    }
+    let payload = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz"
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.io.sim_io.SimStorageLayer(io.handle()),
+    } {
+        let before: Vec<u64> = Vec.new()
+        let after: Vec<u64> = Vec.new()
+        io.trace_power_cuts(512u64)
+        {
+            let db = zdb_core.storage.lsm.LsmEngine.open("cut", cfg)?
+            defer db.close()
+            for n in 0u64..6u64 {
+                before.push(io.power_cut_count())
+                let seq = db.apply_batch([
+                    zdb_core.storage.wal.BatchEntry.put("primary${n}", payload),
+                    zdb_core.storage.wal.BatchEntry.put("mirror${n}", payload),
+                ], [], true)?
+                assert seq == n + 1u64
+                after.push(io.power_cut_count())
+                if n == 1u64 || n == 3u64 { db.flush()? }
+                if n == 3u64 {
+                    let compact = db.compact_step()?
+                    assert compact.input_files >= 2u64 && compact.output_files > 0u64
+                }
+            }
+        }
+        assert io.open_handle_count() == 0u64
+        let total = io.power_cut_count()
+        assert total > 80u64 && before[0] > 0u64
+        let unlinks = 0u64
+        let renames = 0u64
+        let recovered = 0u64
+        while io.power_cut_count() > 0u64 {
+            let cut = io.power_cut_count()
+            let .Some(event) = io.pop_power_cut(variant * 500u64 + cut, model) else { fail .EnginePoisoned }
+            if event == .Unlink { unlinks = unlinks + 1u64 }
+            if event == .Rename { renames = renames + 1u64 }
+            let durable = 0u64
+            let possible = 0u64
+            for n in 0u64..before.len() {
+                if cut >= after[n] { durable = durable + 1u64 }
+                if cut > before[n] { possible = possible + 1u64 }
+            }
+            let reopened = try { zdb_core.storage.lsm.LsmEngine.open("cut", cfg)? } catch {
+                zdb_core.storage.lsm.LsmError.Wal(.CorruptWal) => {
+                    // Only a partially persisted write may leave ambiguous
+                    // evidence. Never accept refusal on first open or during
+                    // compaction, publication or cleanup of acknowledged data.
+                    assert variant >= 4u64 && durable < possible
+                    let .Some(issue) = zdb_core.io.storage_io.StorageIo.recovery_issue() else { fail .EnginePoisoned }
+                    match issue.reason {
+                        .InvalidHeader | .InvalidLength | .IncompletePrefix | .AmbiguousTail |
+                        .ChecksumMismatch | .SequenceGap | .InvalidWatermark => {},
+                        _ => assert false,
+                    }
+                    assert io.open_handle_count() == 0u64
+                    continue
+                },
+                e => fail e,
+            }
+            {
+                defer reopened.close()
+                let seq = reopened.stats().current_seq
+                assert seq >= durable && seq <= possible
+                for n in 0u64..before.len() {
+                    for key in ["primary${n}", "mirror${n}"] {
+                        let got = reopened.get(key, .None)?
+                        if n >= seq { assert got is .None } else {
+                            let .Some(v) = got else { fail .EnginePoisoned }
+                            assert std.bytes.eq(v.view_of(), payload)
+                        }
+                    }
+                }
+                assert reopened.apply_batch([zdb_core.storage.wal.BatchEntry.put("after", "retry")], [], true)? == seq + 1u64
+                recovered = recovered + 1u64
+            }
+            assert io.open_handle_count() == 0u64
+        }
+        assert renames >= 6u64 && unlinks > 0u64 && recovered >= total / 2u64
+    }
+}
+
+test "LSM power cut after each write sync and namespace change through first open rotation flush and compaction" {
+    for separate in [false, true] {
+        for variant in 0u64..12u64 { exercise_storage_cuts(separate, variant)? }
     }
 }

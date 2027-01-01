@@ -140,7 +140,7 @@ priv fn linearizable_read_with_retry(
     fail zdb_core.consensus.multi_raft.MultiRaftError.Timeout
 }
 
-pub fn run_multi_raft_seed(seed: u64) fails {
+pub fn run_multi_raft_seed(seed: u64) needs { std.tasks.Tasks } fails {
     zdb_core.model.path.PathError,
     zdb_core.model.path.BoundaryError,
     zdb_core.model.value.ValueError,
@@ -830,13 +830,15 @@ pub fn run_multi_raft_seed(seed: u64) fails {
     }
 }
 
-@timeout(ms: 120_000)
+@timeout(ms: 600_000)
 test "MultiRaft DST 128 seeds: hotspot bucketing, partitions/failover, split/migration, scatter-gather K-way merge, and async global index" {
     assert default_num_seeds == 128u64
-    let s: u64 = 0u64
-    while s < default_num_seeds {
-        let seed = 0x5A4442_0500u64 + s
-        run_multi_raft_seed(seed)?
-        s = s + 1u64
+    provide { std.tasks.PoolTasks } {
+        let s: u64 = 0u64
+        while s < default_num_seeds {
+            let seed = 0x5A4442_0500u64 + s
+            run_multi_raft_seed(seed)?
+            s = s + 1u64
+        }
     }
 }

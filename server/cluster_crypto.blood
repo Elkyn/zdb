@@ -72,6 +72,8 @@ pub struct SecureChannel {
     pub enabled: bool = false,
     pub peer_role: ClusterRole = .Any,
     pub peer_node_id: u32 = 0u32,
+    priv can_send: bool = true,
+    priv can_receive: bool = true,
     priv tx_key: [u8; 32] = [0u8; 32],
     priv rx_key: [u8; 32] = [0u8; 32],
     pub tx_nonce: u64 = 0u64,
@@ -82,9 +84,29 @@ pub fn SecureChannel.plaintext() -> SecureChannel {
     SecureChannel {}
 }
 
+/// Separate the two existing streams after the handshake. The sender has
+/// exclusive use of its write state, even during a partial incoming frame.
+pub fn SecureChannel.split(move sc: SecureChannel) -> (SecureChannel, SecureChannel) {
+    let tx = move sc
+    let rx = SecureChannel {
+        enabled: tx.enabled,
+        peer_role: tx.peer_role,
+        peer_node_id: tx.peer_node_id,
+        can_send: false,
+        can_receive: tx.can_receive,
+        rx_key: std.mem.replace(mut tx.rx_key, [0u8; 32]),
+        rx_nonce: tx.rx_nonce,
+    }
+    tx.can_receive = false
+    tx.rx_nonce = 0u64
+    (move tx, move rx)
+}
+
 pub fn SecureChannel.wipe(mut sc: SecureChannel) {
     std.mem.volatile_zero(mut sc.tx_key)
     std.mem.volatile_zero(mut sc.rx_key)
+    sc.can_send = false
+    sc.can_receive = false
     sc.enabled = false
     sc.peer_role = .Any
     sc.peer_node_id = 0u32
@@ -120,7 +142,7 @@ priv fn map_net_err(e: zdb_server.net_util.NetError) -> ClusterCryptoError {
     match e {
         .UnexpectedEof => .UnexpectedEof,
         .WriteTimeout => .WriteTimeout,
-        .ConnectionClosed => .ConnectionClosed,
+        .ConnectionClosed | .RequestTimedOut => .ConnectionClosed,
         _ => .InputOutput,
     }
 }
@@ -140,6 +162,7 @@ pub fn SecureChannel.handshake_initiator_for_role(
 ) -> SecureChannel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClusterCryptoError } {
     if secret.len() == 0u64 { return SecureChannel.plaintext() }
 
+    let end = std.sys.Clock.now().saturating_add(5_000_000_000u64)
     let sk_i = random_32()?
     defer std.mem.volatile_zero(mut sk_i)
     let pk_i = std.crypto.x25519_public(sk_i)
@@ -165,10 +188,10 @@ pub fn SecureChannel.handshake_initiator_for_role(
     for k in 0..16u64 { hello_i[41u64 + k] = nonce_i[k] }
     for k in 0..32u64 { hello_i[57u64 + k] = mac_i[k] }
 
-    try { zdb_server.net_util.write_stream_all(fd, hello_i)? } catch { e => fail map_net_err(e) }
+    try { zdb_server.net_util.write_all_bounded_with_stop(fd, hello_i, end, .None)? } catch { e => fail map_net_err(e) }
 
     let hello_r: [u8; 89] = [0u8; 89]
-    try { zdb_server.net_util.read_exact_poll_timeout(fd, .None, mut hello_r, 5000u32)? } catch {
+    try { zdb_server.net_util.read_exact_poll_timeout(fd, .None, mut hello_r, 5000u32, .Some(end))? } catch {
         e => fail map_net_err(e)
     }
 
@@ -247,8 +270,12 @@ pub fn SecureChannel.handshake_responder_for_role(
         return SecureChannel.plaintext()
     }
 
+    defer zdb_server.net_util.release_stop(move stop)
+    let end = std.sys.Clock.now().saturating_add(5_000_000_000u64)
     let hello_i: [u8; 89] = [0u8; 89]
-    try { zdb_server.net_util.read_exact_poll_timeout(fd, move stop, mut hello_i, 5000u32)? } catch {
+    try {
+        zdb_server.net_util.read_exact_poll_timeout(fd, zdb_server.net_util.clone_stop(stop), mut hello_i, 5000u32, .Some(end))?
+    } catch {
         e => fail map_net_err(e)
     }
 
@@ -322,7 +349,7 @@ pub fn SecureChannel.handshake_responder_for_role(
     for k in 0..16u64 { hello_r[41u64 + k] = nonce_r[k] }
     for k in 0..32u64 { hello_r[57u64 + k] = mac_r[k] }
 
-    try { zdb_server.net_util.write_stream_all(fd, hello_r)? } catch { e => fail map_net_err(e) }
+    try { zdb_server.net_util.write_all_bounded_with_stop(fd, hello_r, end, zdb_server.net_util.clone_stop(stop))? } catch { e => fail map_net_err(e) }
 
     let shared = std.crypto.x25519(sk_r, pub_i)
     defer std.mem.volatile_zero(mut shared)
@@ -349,6 +376,7 @@ pub fn SecureChannel.send_record_in_place(
     fd: std.os.Fd,
     mut buf: [u8],
 ) needs { std.sys.Net } fails { ClusterCryptoError } {
+    if !sc.can_send { fail .ConnectionClosed }
     if !sc.enabled {
         try { zdb_server.net_util.write_stream_all(fd, buf)? } catch { e => fail map_net_err(e) }
         return
@@ -385,9 +413,13 @@ pub fn SecureChannel.send_record_in_place_bounded(
     mut buf: [u8],
     timeout_ms: u32,
     move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    absolute_deadline: Option<u64> = .None,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClusterCryptoError } {
     defer zdb_server.net_util.release_stop(move stop)
-    let deadline = std.sys.Clock.now().saturating_add(timeout_ms.to_u64().saturating_mul(1_000_000u64))
+    let now = std.sys.Clock.now()
+    let deadline = absolute_deadline ?? now.saturating_add(timeout_ms.to_u64().saturating_mul(1_000_000u64))
+    if now >= deadline { fail .WriteTimeout }
+    if !sc.can_send { fail .ConnectionClosed }
     if !sc.enabled {
         try { zdb_server.net_util.write_all_bounded_with_stop(fd, buf, deadline, zdb_server.net_util.clone_stop(stop))? } catch { e => fail map_net_err(e) }
         return
@@ -421,6 +453,7 @@ pub fn SecureChannel.send_record(
     fd: std.os.Fd,
     plaintext_bytes: [u8],
 ) needs { std.sys.Net } fails { ClusterCryptoError } {
+    if !sc.can_send { fail .ConnectionClosed }
     if !sc.enabled {
         try { zdb_server.net_util.write_stream_all(fd, plaintext_bytes)? } catch { e => fail map_net_err(e) }
         return
@@ -450,25 +483,28 @@ pub fn SecureChannel.recv_record(
     fd: std.os.Fd,
     move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
     max_bytes: u64,
-) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { ClusterCryptoError } {
+    move peer_closed: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
+    nonblocking: bool = false,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClusterCryptoError } {
     defer zdb_server.net_util.release_stop(move stop)
-    if !sc.enabled { fail .DecryptionFailed }
+    defer zdb_server.net_util.release_stop(move peer_closed)
+    if !sc.enabled || !sc.can_receive { fail .DecryptionFailed }
     if sc.rx_nonce == std.u64.MAX { fail .NonceOverflow }
 
-    let len_le: [u8; 4] = [0u8; 4]
-    try { zdb_server.net_util.read_exact_poll(fd, zdb_server.net_util.clone_stop(stop), mut len_le)? } catch { e => fail map_net_err(e) }
-    let plen = std.bytes.load_u32_le(len_le, 0u64).to_u64()
+    let len_le = try {
+        zdb_server.net_util.read_exact_owned(fd, 4u64, stop, peer_closed, nonblocking)?
+    } catch { e => fail map_net_err(e) }
+    let plen = std.bytes.load_u32_le(len_le.view_of(), 0u64).to_u64()
     if plen > max_bytes { fail .FrameTooLarge }
-
-    let sealed = Vec.filled(plen + tag_len, 0u8)
-    let sealed_slice = sealed.slice_mut(0u64, sealed.len())
-    try { zdb_server.net_util.read_exact_poll(fd, zdb_server.net_util.clone_stop(stop), mut sealed_slice)? } catch { e => fail map_net_err(e) }
+    let sealed = try {
+        zdb_server.net_util.read_exact_owned(fd, plen + tag_len, stop, peer_closed, nonblocking)?
+    } catch { e => fail map_net_err(e) }
 
     let out = Vec.filled(plen, 0u8)
     let out_slice = out.slice_mut(0u64, out.len())
     let nonce = make_nonce(sc.rx_nonce)
     try {
-        std.crypto.chacha20_poly1305_open_into(sc.rx_key, nonce, len_le, sealed.view_of(), mut out_slice)?
+        std.crypto.chacha20_poly1305_open_into(sc.rx_key, nonce, len_le.view_of(), sealed.view_of(), mut out_slice)?
     } catch { _ => fail .DecryptionFailed }
     sc.rx_nonce = sc.rx_nonce + 1u64
     out

@@ -362,7 +362,7 @@ priv fn propose_and_commit(
         match move poll {
             .Committed(o) => return move o,
             .Pending => {}
-            .NotLeader { .. } => {
+            .OutcomeUnknown => {
                 assert false
                 fail zdb_core.consensus.raft.RaftError.StorageFailure
             }
@@ -1558,6 +1558,42 @@ test "raft: pre-vote, command validation, chunked InstallSnapshot, and index bac
             }
             .None => { assert false; zdb_core.consensus.raft.ProposalSubmitResult.NotLeader { leader_hint: .None } }
         }
+        step_nodes(mut nodes, clk, 50u64, 15i64)?
+
+        // Each replica must finish its own bounded pages before publication.
+        for rid in 0..nodes.len() {
+            provide { zdb_core.io.sim_io.SimStorageLayer(nodes[rid].sim_io.handle()) } {
+                if nodes[rid].pe is .Some(pe) {
+                    if pe.index_mgr.get_index(5u32) is .Some(created) {
+                        assert created.state == .Building
+                    } else { assert false }
+                    let builder = zdb_core.partition.online_index_builder.OnlineIndexBuilder.new(
+                        pe, zdb_core.partition.online_index_builder.BuildConfig { batch_records: 2u64 },
+                    )
+                    defer builder.close()
+                    let snapshot = pe.lsm.open_snapshot()
+                    let page = zdb_core.partition.partition_engine.partition_page(pe.lsm, [], snapshot.seq)?
+                    pe.lsm.release_snapshot(snapshot)
+                    assert page.resume.len() == 0u64 && page.malformed == 0u64
+                    for pid in page.ids.view_of() { builder.start_registered(pid, 5u32)? }
+                    while builder.has_active_jobs() { let _ = builder.run_step()? }
+                    assert builder.ready_for_publication(5u32)?
+                    assert pe.index_mgr.locally_prepared(5u32)
+                } else { assert false }
+            }
+        }
+        let publish_leader = find_leader_idx(nodes) ?? li
+        let publish_node = std.mem.replace(mut nodes[publish_leader].raft, .None)
+        if move publish_node is .Some(rn) {
+            provide { zdb_core.io.sim_io.SimStorageLayer(nodes[publish_leader].sim_io.handle()) } {
+                let result = try { rn.propose_command(.SetIndexState(zdb_core.consensus.raft.SetIndexStateCmd {
+                    partition_id: "__catalog__", index_id: 5u32, state: .Ready,
+                }))? }
+                let prev = std.mem.replace(mut nodes[publish_leader].raft, .Some(move rn))
+                if move prev is .Some(x) { x.close() }
+                assert result is .Ok(.Proposed { .. })
+            }
+        } else { assert false }
         step_nodes(mut nodes, clk, 50u64, 15i64)?
 
         // Verify historical records were backfilled on ALL replicas and boundary replicated

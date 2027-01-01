@@ -65,6 +65,9 @@ pub fn PartitionError.to_error_code(e: PartitionError) -> zdb_core.model.record.
 
 @derive(Copy, Eq, Show)
 pub struct PartitionMetaEntry {
+    pub visible_seq: u64,
+    pub epoch: u64,
+    pub gc_floor: u64,
     pub next_revision: u64,
     pub next_tx_id: u64,
 }
@@ -110,14 +113,6 @@ pub fn PartitionMetaCache.put_at(
     c.entries.insert(partition_id.clone(), entry)
 }
 
-pub fn PartitionMetaCache.get(c: PartitionMetaCache, partition_id: str) -> Option<PartitionMetaEntry> {
-    c.entries.get_cloned_str(partition_id)
-}
-
-pub fn PartitionMetaCache.put(mut c: PartitionMetaCache, partition_id: str, entry: PartitionMetaEntry) {
-    c.entries.insert(partition_id.clone(), entry)
-}
-
 pub fn PartitionMetaCache.invalidate(mut c: PartitionMetaCache, partition_id: str) {
     let _ = c.entries.remove(partition_id)
 }
@@ -128,8 +123,17 @@ pub fn PartitionMetaCache.invalidate_all(mut c: PartitionMetaCache) {
     c.epoch = 0u64
 }
 
+/// Security versions observed while applying this command under the writer.
+/// A no-op records equal versions even if another command commits before poll.
+@derive(Copy, Eq, Show)
+pub struct SecurityChange {
+    pub previous: u64,
+    pub applied: u64,
+}
+
 @derive(Show)
 pub struct MutateOutcome {
+    pub security_change: Option<SecurityChange> = .None,
     pub partition_id: str,
     pub revision: u64,
     pub generation: u64,
@@ -194,6 +198,11 @@ priv linear struct VectorEntry {
     vi: zdb_core.partition.vector_index.VectorIndex,
 }
 
+priv linear struct ChangeListener {
+    sink: std.sync.Sink<zdb_core.model.mutation.ChangeEvent>,
+    lost: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
 priv struct PartitionRuntimeState {
     meta_cache: PartitionMetaCache,
     stats: PartitionStats,
@@ -207,7 +216,7 @@ priv struct PartitionRuntimeState {
     boundaries: zdb_core.model.path.BoundaryRegistry,
     fulltext_list: Vec<FulltextEntry>,
     vector_list: Vec<VectorEntry>,
-    listener_sinks: Vec<std.sync.Sink<zdb_core.model.mutation.ChangeEvent>>,
+    listener_sinks: Vec<ChangeListener>,
 }
 
 pub linear struct PartitionEngine {
@@ -235,16 +244,12 @@ priv fn wake_all_gate_sinks(move waiters: Vec<std.sync.Sink<()>>) {
     }
 }
 
-priv fn release_change_sinks(move sinks: Vec<std.sync.Sink<zdb_core.model.mutation.ChangeEvent>>) {
-    std.Vec.drain_with(move sinks) { move s =>
-        s.close()
-        std.sync.Sink.release(move s)
-    }
-}
-
-priv fn release_temp_change_sinks(move sinks: Vec<std.sync.Sink<zdb_core.model.mutation.ChangeEvent>>) {
-    std.Vec.drain_with(move sinks) { move s =>
-        std.sync.Sink.release(move s)
+priv fn release_change_sinks(move sinks: Vec<ChangeListener>) {
+    std.Vec.drain_with(move sinks) { move listener =>
+        let ChangeListener { sink, lost } = move listener
+        sink.close()
+        std.sync.Sink.release(move sink)
+        std.sync.Shared.release_atomic(move lost)
     }
 }
 
@@ -484,6 +489,24 @@ priv fn release_write_gate(pe: PartitionEngine) {
         let ws = std.mem.replace(mut g.waiters, Vec.new_linear())
         wake_all_gate_sinks(move ws)
     }
+}
+
+// A builder step reads the current record and may repair its secondary
+// keys. Serialize it with mutations even for an embedded caller that
+// does not use the server's engine lock.
+pub linear struct IndexWriteGuard {
+    pe: PartitionEngine,
+}
+
+pub fn PartitionEngine.begin_index_step(pe: PartitionEngine) -> IndexWriteGuard {
+    acquire_write_gate(pe)
+    IndexWriteGuard { pe: pe.share() }
+}
+
+pub fn IndexWriteGuard.release(move g: IndexWriteGuard) needs { zdb_core.io.storage_io.StorageIo } {
+    let IndexWriteGuard { pe } = move g
+    release_write_gate(pe)
+    pe.close()
 }
 
 pub fn PartitionEngine.database_epoch(pe: PartitionEngine) -> u64 {
@@ -805,6 +828,10 @@ pub fn PartitionEngine.rls_is_collection_group_list_feasible(
     }
 }
 
+pub fn PartitionEngine.schema_rules_snapshot(pe: PartitionEngine) -> Vec<zdb_core.model.schema.SchemaRule> {
+    std.sync.Shared.with_mutex(pe.runtime) { rt => clone_schema_rules(rt.schemas.rules.view_of()) }
+}
+
 pub fn PartitionEngine.boundaries_snapshot(pe: PartitionEngine) -> zdb_core.model.path.BoundaryRegistry {
     std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
         let rules_copy: Vec<zdb_core.model.path.BoundaryRule> = Vec.with_capacity(rt.boundaries.rules.len())
@@ -852,6 +879,35 @@ pub fn PartitionEngine.reset_schemas(pe: PartitionEngine) {
     }
 }
 
+// A pattern identifies a durable partition assignment. Rebinding it
+// requires migrating the existing records and their journal first.
+pub enum BoundaryRegistration {
+    New,
+    Identical,
+    Conflict,
+}
+
+priv fn check_registration(
+    reg: zdb_core.model.path.BoundaryRegistry, pat: str, source: str,
+    literal: bool, bucket: Option<str>, count: u32,
+) -> BoundaryRegistration {
+    for rule in reg.rules.view_of() {
+        if rule.pattern != pat { continue }
+        if rule.partition_source == source && rule.partition_is_literal == literal &&
+            rule.bucket_var == bucket && rule.bucket_count == count { return .Identical }
+        return .Conflict
+    }
+    .New
+}
+
+pub fn PartitionEngine.boundary_registration(
+    pe: PartitionEngine, pat: str, source: str, literal: bool, bucket: Option<str>, count: u32,
+) -> BoundaryRegistration {
+    std.sync.Shared.with_mutex(pe.runtime) { rt =>
+        check_registration(rt.boundaries, pat, source, literal, bucket, count)
+    }
+}
+
 pub fn PartitionEngine.add_boundary_rule(
     pe: PartitionEngine,
     pat: str,
@@ -861,8 +917,14 @@ pub fn PartitionEngine.add_boundary_rule(
     bucket_count: u32,
 ) fails { PartitionError } {
     let ok = std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
+        match check_registration(rt.boundaries, pat, partition_source, is_literal, bucket_var, bucket_count) {
+            .Conflict => return false,
+            .Identical => return true,
+            .New => {},
+        }
         try {
             rt.boundaries.add_rule(pat, partition_source, is_literal, bucket_var, bucket_count)?
+            std.sync.Shared.with(pe.auto_only_boundaries) { flag => flag.store(false, .Release) }
             true
         } catch {
             zdb_core.model.path.BoundaryError.InvalidPattern |
@@ -872,52 +934,46 @@ pub fn PartitionEngine.add_boundary_rule(
     if !ok {
         fail PartitionError.InvalidArgument
     }
-    std.sync.Shared.with(pe.auto_only_boundaries) { a =>
-        a.store(false, .Release)
-    }
 }
 
 pub fn PartitionEngine.add_listener(pe: PartitionEngine, move sink: std.sync.Sink<zdb_core.model.mutation.ChangeEvent>) {
+    let flag = pe.add_monitored_listener(move sink)
+    std.sync.Shared.release_atomic(move flag)
+}
+
+/// A full sink cannot delay a commit. Its consumer must invalidate its own
+/// stream on the next ordered drain, without affecting independent listeners.
+pub fn PartitionEngine.add_monitored_listener(
+    pe: PartitionEngine,
+    move sink: std.sync.Sink<zdb_core.model.mutation.ChangeEvent>,
+) -> std.sync.Shared<std.sync.Atomic<bool>> {
+    let lost = std.sync.Shared.new_atomic(false)
     std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
-        std.Vec.push_linear(mut rt.listener_sinks, move sink)
+        std.Vec.push_linear(mut rt.listener_sinks, ChangeListener { sink: move sink, lost: lost.share() })
     }
+    move lost
 }
 
 priv fn notify_listeners(pe: PartitionEngine, events: [zdb_core.model.mutation.ChangeEvent]) {
-    if events.len == 0u64 {
-        return
-    }
-    let sinks: Vec<std.sync.Sink<zdb_core.model.mutation.ChangeEvent>> = std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
-        let out: Vec<std.sync.Sink<zdb_core.model.mutation.ChangeEvent>> = Vec.new_linear()
-        for s in rt.listener_sinks.view_of() {
-            std.Vec.push_linear(mut out, std.sync.Sink.share(s))
+    if events.len == 0u64 { return }
+    let listeners: Vec<ChangeListener> = std.sync.Shared.with_mutex(pe.runtime) { rt =>
+        let out: Vec<ChangeListener> = Vec.new_linear()
+        for l in rt.listener_sinks.view_of() {
+            std.Vec.push_linear(mut out, ChangeListener { sink: l.sink.share(), lost: l.lost.share() })
         }
         out
     }
-    if sinks.len() > 0u64 {
+    std.Vec.drain_with(move listeners) { move listener =>
+        let ChangeListener { sink, lost } = move listener
         for ev in events {
-            for s in sinks.view_of() {
-                let copy_cf: Vec<str> = Vec.with_capacity(ev.changed_fields.len())
-                for cf in ev.changed_fields.view_of() {
-                    copy_cf.push(cf.clone())
-                }
-                let ev_copy = zdb_core.model.mutation.ChangeEvent {
-                    partition_id: ev.partition_id.clone(),
-                    revision: ev.revision,
-                    ordinal: ev.ordinal,
-                    tx_id: ev.tx_id,
-                    mutation_id: ev.mutation_id.clone(),
-                    record_path: ev.record_path.clone(),
-                    op: ev.op,
-                    changed_fields: move copy_cf,
-                    before_indexed_fields: ev.before_indexed_fields.clone(),
-                    after_or_delta: ev.after_or_delta.clone(),
-                }
-                let _ = s.try_send(move ev_copy)
+            if sink.try_send(ev.clone()) is .Err(_) {
+                std.sync.Shared.with(lost) { a => a.store(true, .Release) }
+                break
             }
         }
+        std.sync.Sink.release(move sink)
+        std.sync.Shared.release_atomic(move lost)
     }
-    release_temp_change_sinks(move sinks)
 }
 
 pub fn PartitionEngine.fulltext_for(
@@ -1067,6 +1123,10 @@ pub fn PartitionEngine.sync_built_in_fulltext_index(
         PartitionEngine.reset_built_in_fulltext(pe)
         return .Some(PartitionEngine.fulltext_for(pe, partition_id))
     }
+    if !ft.has_live_definition() {
+        ft.close()
+        return .None
+    }
     .Some(move ft)
 }
 
@@ -1101,6 +1161,10 @@ pub fn PartitionEngine.sync_built_in_vector_index(
         vi.close()
         PartitionEngine.reset_built_in_vector(pe)
         return .Some(PartitionEngine.vector_for(pe, partition_id))
+    }
+    if !vi.has_live_definition() {
+        vi.close()
+        return .None
     }
     .Some(move vi)
 }
@@ -1151,7 +1215,7 @@ pub fn write_rev_ts_to_batch(
     let key = encode_rev_ts_meta_key(partition_id, rev)
     let val: Vec<u8> = Vec.with_capacity(8u64)
     zdb_core.codec.storage_codec.encode_u64_be(mut val, std.i64.cast_unsigned(ts_ns))
-    batch.put(key.view_of(), val.view_of())
+    batch.put_owned(move key, move val)
 }
 
 // --- Schema Versioning (max 64) ---
@@ -1199,15 +1263,7 @@ priv fn record_schema_snapshot_in_rt(
     }
     if !replaced {
         if rt.schema_history.len() >= max_schema_history {
-            let k: u64 = 0u64
-            while k + 1u64 < rt.schema_history.len() {
-                rt.schema_history[k] = SchemaHistoryEntry {
-                    version: rt.schema_history[k + 1u64].version,
-                    rules: clone_schema_rules(rt.schema_history[k + 1u64].rules.view_of()),
-                }
-                k = k + 1u64
-            }
-            rt.schema_history.truncate(rt.schema_history.len() - 1u64)
+            let _ = try { rt.schema_history.remove(0u64)? } catch { std.NotFound { .. } => return }
         }
         rt.schema_history.push(SchemaHistoryEntry {
             version: version,
@@ -1246,7 +1302,7 @@ priv fn stage_schema_history_snapshot_and_prune(
 ) {
     let hist_key = encode_schema_history_meta_key(new_ver)
     let hist_val = zdb_core.model.schema.encode_schema_rule_set(rules)
-    batch.put(hist_key.view_of(), hist_val.view_of())
+    batch.put_owned(move hist_key, move hist_val)
 
     if new_ver > max_schema_history {
         let cutoff = new_ver - max_schema_history
@@ -1345,7 +1401,7 @@ priv fn decode_schema_history_key_version(key: [u8]) -> Option<u64> {
 }
 
 pub fn PartitionEngine.load_persisted_schema_catalog(
-    pe: PartitionEngine,
+    pe: PartitionEngine, reset_empty: bool = false,
 ) needs { zdb_core.io.storage_io.StorageIo } fails { PartitionError } {
     // 1. Read schema:* rules from __catalog__
     let s_start = encode_catalog_meta_prefix_bound(schema_meta_prefix)
@@ -1388,7 +1444,7 @@ pub fn PartitionEngine.load_persisted_schema_catalog(
     // 3. Read schema_hist:* snapshots from __catalog__
     let h_start = encode_catalog_meta_prefix_bound(schema_hist_meta_prefix)
     let h_end = encode_catalog_meta_prefix_bound(schema_hist_meta_end)
-    let loaded_hist: Vec<(u64, Vec<zdb_core.model.schema.SchemaRule>)> = Vec.new()
+    let loaded_hist: Vec<SchemaHistoryEntry> = Vec.new()
     let h_iter = try {
         pe.lsm.iterator(h_start.view_of(), h_end.view_of(), .None)?
     } catch {
@@ -1421,7 +1477,19 @@ pub fn PartitionEngine.load_persisted_schema_catalog(
                         fail PartitionError.CorruptData
                     }
                 }
-                loaded_hist.push((ver, move rules_set))
+                if ver == 0u64 || ver > persisted_ver {
+                    h_iter.close()
+                    fail PartitionError.CorruptData
+                }
+                // Replicas retain snapshots on disk for delayed data groups.
+                // Keep only a bounded window in memory while reopening.
+                if loaded_hist.len() >= max_schema_history {
+                    let _ = try { loaded_hist.remove(0u64)? } catch { std.NotFound { .. } => {
+                        h_iter.close()
+                        fail PartitionError.CorruptData
+                    } }
+                }
+                loaded_hist.push(SchemaHistoryEntry { version: ver, rules: move rules_set })
             }
         }
     }
@@ -1429,16 +1497,13 @@ pub fn PartitionEngine.load_persisted_schema_catalog(
 
     std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
         let has_persisted = persisted_ver > 0u64 || loaded_rules.len() > 0u64 || loaded_hist.len() > 0u64
-        if has_persisted {
+        if has_persisted || reset_empty {
             rt.schemas.clear_rules()
             for r in move loaded_rules {
                 rt.schemas.put_rule(move r)
             }
             rt.active_schema_version = persisted_ver
-            rt.schema_history.clear()
-            for (hv, hrs) in move loaded_hist {
-                record_schema_snapshot_in_rt(mut rt, hv, hrs.view_of())
-            }
+            rt.schema_history = move loaded_hist
             if persisted_ver > 0u64 {
                 let has_cur = for entry in rt.schema_history.view_of() {
                     if entry.version == persisted_ver {
@@ -1473,7 +1538,7 @@ pub fn PartitionEngine.put_schema_rule(
         let wb = zdb_core.storage.wal.WriteBatch.new()
         let rkey = encode_schema_rule_meta_key(rule.collection_pattern)
         let rval = zdb_core.model.schema.encode_schema_rule(rule)
-        wb.put(rkey.view_of(), rval.view_of())
+        wb.put_owned(move rkey, move rval)
         stage_meta_u64(mut wb, schema_catalog_partition_id, schema_version_meta_key, nv)
 
         let rules_list: Vec<zdb_core.model.schema.SchemaRule> = Vec.with_capacity(rt.schemas.rules.len() + 1u64)
@@ -1508,6 +1573,7 @@ pub fn PartitionEngine.put_schema_rule(
         zdb_core.storage.lsm.LsmError.Manifest(_) |
         zdb_core.storage.lsm.LsmError.Compaction(_) |
         zdb_core.storage.lsm.LsmError.WriteStall |
+        zdb_core.storage.lsm.LsmError.OutsideSnapshot => false
         zdb_core.storage.lsm.LsmError.EnginePoisoned => false
     }
     if !ok {
@@ -1567,6 +1633,7 @@ pub fn PartitionEngine.delete_schema_rule(
         zdb_core.storage.lsm.LsmError.Manifest(_) |
         zdb_core.storage.lsm.LsmError.Compaction(_) |
         zdb_core.storage.lsm.LsmError.WriteStall |
+        zdb_core.storage.lsm.LsmError.OutsideSnapshot => false
         zdb_core.storage.lsm.LsmError.EnginePoisoned => false
     }
     if !ok {
@@ -1588,6 +1655,31 @@ pub fn PartitionEngine.active_schema_version(pe: PartitionEngine) -> u64 {
     std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
         rt.active_schema_version
     }
+}
+
+/// The history belongs to the catalog shared by all local Raft groups.
+/// Called under the engine writer when a delayed mutation names older rules.
+/// Cache eviction is independent of retention in the durable catalog.
+pub fn PartitionEngine.ensure_schema_version(
+    pe: PartitionEngine, version: u64,
+) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { PartitionError } {
+    let cached = std.sync.Shared.with_mutex(pe.runtime) { rt =>
+        for entry in rt.schema_history.view_of() {
+            if entry.version == version { break true }
+        } else { false }
+    }
+    if cached { return true }
+    if version == 0u64 || version >= pe.active_schema_version() { return false }
+    let key = encode_schema_history_meta_key(version)
+    let raw = try { pe.lsm.get(key.view_of(), .None)? } catch { _ => fail PartitionError.StorageFailure }
+    let bytes = raw ?? { return false }
+    let rules = try {
+        zdb_core.model.schema.decode_schema_rule_set(bytes.view_of())?
+    } catch { _ => fail PartitionError.CorruptData }
+    std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
+        record_schema_snapshot_in_rt(mut rt, version, rules.view_of())
+    }
+    true
 }
 
 priv fn validate_against_schema(
@@ -1664,57 +1756,123 @@ priv fn scan_partition_ids_in_family(
     mut out: Vec<str>,
     max_partitions: u64,
     snapshot_seq: Option<u64>,
+    after: str = "",
 ) needs { zdb_core.io.storage_io.StorageIo } fails { PartitionError } {
-    let start = [family.to_u8()]
+    let start: Vec<u8> = [family.to_u8()]
     let end = [family.to_u8() + 1u8]
-    let iter = try {
-        lsm.iterator(start, end, snapshot_seq)?
-    } catch {
-        _ => fail PartitionError.StorageFailure
+    if after.len() != 0u64 {
+        zdb_core.codec.storage_codec.encode_bytes_no_term(mut start, after)
+        start.push(0u8)
+        start.push(1u8)
     }
-    while true {
-        if max_partitions > 0u64 && out.len() >= max_partitions {
+    let iter = try { lsm.iterator(start.view_of(), end, snapshot_seq)? }
+        catch { _ => fail PartitionError.StorageFailure }
+    defer iter.close()
+    while max_partitions == 0u64 || out.len() < max_partitions {
+        let entry = match try { iter.next()? } {
+            .Ok(.Some(e)) => move e,
+            .Ok(.None) => break,
+            .Err(_) => fail PartitionError.StorageFailure,
+        }
+        let off = 1u64
+        let pid_bytes = try { zdb_core.codec.storage_codec.decode_bytes(entry.key.view_of(), mut off)? }
+            catch { _ => fail PartitionError.StorageFailure }
+        let pid = try { std.text.from_utf8(pid_bytes)? } catch { _ => fail PartitionError.StorageFailure }
+        if pid.len() > 0u64 && pid != zdb_core.partition.security_catalog.catalog_partition_id && !seen.contains(pid) {
+            seen.insert(pid.clone())
+            out.push(move pid)
+        }
+        if max_partitions > 0u64 && out.len() >= max_partitions { break }
+        // An encoded id ends in 00 00. Seeking to 00 01 skips all of this
+        // partition without skipping ids that share its textual prefix.
+        entry.key.truncate(off)
+        entry.key[off - 1u64] = 1u8
+        try { iter.reseek(entry.key.view_of(), end)? } catch { _ => fail PartitionError.StorageFailure }
+    }
+}
+
+/// One shared resume position in the sorted union of metadata and
+/// record prefixes. This also discovers imported record-only partitions.
+pub struct PartitionPage {
+    pub ids: Vec<str> = Vec.new(),
+    pub resume: Vec<u8> = Vec.new(),
+    pub malformed: u64 = 0u64,
+}
+
+priv struct PartitionPrefix {
+    next: Vec<u8>,
+    id: Option<str>,
+}
+
+priv fn read_prefixes(
+    lsm: zdb_core.storage.lsm.LsmEngine, family: zdb_core.codec.storage_codec.KeyFamily,
+    start_suffix: [u8], cap: u64, seq: u64, mut out: Vec<PartitionPrefix>,
+) needs { zdb_core.io.storage_io.StorageIo } fails { PartitionError } {
+    let start: Vec<u8> = [family.to_u8()]
+    start.push_bytes(start_suffix)
+    let end = [family.to_u8() + 1u8]
+    let it = try { lsm.iterator(start.view_of(), end, .Some(seq))? }
+        catch { _ => fail PartitionError.StorageFailure }
+    defer it.close()
+    let count = 0u64
+    while count < cap {
+        let ent = match try { it.next()? } {
+            .Ok(.Some(e)) => move e,
+            .Ok(.None) => break,
+            .Err(_) => fail PartitionError.StorageFailure,
+        }
+        let pos = 1u64
+        let id: Option<str> = try {
+            let bytes = zdb_core.codec.storage_codec.decode_bytes(ent.key.view_of(), mut pos)?
+            .Some(std.text.from_utf8(bytes)?)
+        } catch { _ => .None }
+        if id is .Some(_) {
+            ent.key.truncate(pos)
+            ent.key[pos - 1u64] = 1u8
+        } else {
+            // Skip exactly one undecodable key. Never infer a deletion
+            // prefix or a partition ID from damaged metadata.
+            ent.key.push(0u8)
+        }
+        if !(id is .Some(pid) && (pid.len() == 0u64 || pid == zdb_core.partition.security_catalog.catalog_partition_id)) {
+            out.push(PartitionPrefix { next: ent.key.view_of()[1u64..ent.key.len()].to_vec(), id: move id })
+            count = count + 1u64
+        }
+        if count < cap {
+            try { it.reseek(ent.key.view_of(), end)? } catch { _ => fail PartitionError.StorageFailure }
+        }
+    }
+}
+
+pub const worker_partition_limit: u64 = 32u64
+
+pub fn partition_page(
+    lsm: zdb_core.storage.lsm.LsmEngine, resume: [u8], seq: u64, limit: u64 = worker_partition_limit,
+) -> PartitionPage needs { zdb_core.io.storage_io.StorageIo } fails { PartitionError } {
+    if limit == 0u64 || limit > worker_partition_limit { fail PartitionError.InvalidArgument }
+    let page = PartitionPage {}
+    let prefixes: Vec<PartitionPrefix> = Vec.with_capacity(2u64 * (limit + 1u64))
+    read_prefixes(lsm, .Meta, resume, limit + 1u64, seq, mut prefixes)?
+    read_prefixes(lsm, .Record, resume, limit + 1u64, seq, mut prefixes)?
+    prefixes.sort_by { (a: PartitionPrefix, b: PartitionPrefix) -> Ordering =>
+        std.bytes.cmp(a.next.view_of(), b.next.view_of())
+    }
+    let last: Vec<u8> = Vec.new()
+    let visited = 0u64
+    for p in move prefixes {
+        if std.bytes.eq(last.view_of(), p.next.view_of()) { continue }
+        if visited == limit {
+            page.resume = move last
             break
         }
-        let opt = try {
-            iter.next()?
-        } catch {
-            _ => {
-                iter.close()
-                fail PartitionError.StorageFailure
-            }
-        }
-        match move opt {
-            .None => break,
-            .Some(entry) => {
-                let k = entry.key.view_of()
-                if k.len <= 1u64 {
-                    continue
-                }
-                let off: u64 = 1u64
-                let pid_bytes = try {
-                    zdb_core.codec.storage_codec.decode_bytes(k, mut off)?
-                } catch {
-                    zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
-                    zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
-                    zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
-                    zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
-                    zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
-                    zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => continue
-                }
-                let pid = try {
-                    std.text.from_utf8(pid_bytes)?
-                } catch {
-                    std.Malformed { .. } => continue
-                }
-                if pid.len() > 0u64 && !seen.contains(pid) {
-                    seen.insert(pid.clone())
-                    out.push(move pid)
-                }
-            }
+        last = move p.next
+        visited = visited + 1u64
+        match move p.id {
+            .Some(id) => page.ids.push(move id),
+            .None => page.malformed = page.malformed + 1u64,
         }
     }
-    iter.close()
+    page
 }
 
 pub fn PartitionEngine.discover_partitions_bounded(
@@ -1802,7 +1960,7 @@ priv fn stage_meta_u64(
     let key = zdb_core.codec.storage_codec.encode_meta_key(partition_id, meta_key)
     let buf: Vec<u8> = Vec.with_capacity(8u64)
     zdb_core.codec.storage_codec.encode_u64_be(mut buf, val)
-    batch.put(key.view_of(), buf.view_of())
+    batch.put_owned(move key, move buf)
 }
 
 pub fn PartitionEngine.invalidate_meta_cache(pe: PartitionEngine) {
@@ -1812,7 +1970,7 @@ pub fn PartitionEngine.invalidate_meta_cache(pe: PartitionEngine) {
 }
 
 priv fn lsm_seq_and_epoch(pe: PartitionEngine) -> (u64, u64) {
-    let seq = pe.lsm.latest_applied_seq()
+    let seq = pe.lsm.latest_seq()
     let epoch = pe.lsm.database_epoch()
     (seq, epoch)
 }
@@ -1822,59 +1980,31 @@ pub fn PartitionEngine.read_partition_meta(
     partition_id: str,
     snapshot_seq: Option<u64>,
 ) -> PartitionMetaEntry needs { zdb_core.io.storage_io.StorageIo } fails { PartitionError } {
-    if snapshot_seq is .None {
-        let (cur_seq, cur_epoch) = lsm_seq_and_epoch(pe)
-        let cached = std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
-            PartitionMetaCache.get_if_fresh(rt.meta_cache, cur_seq, cur_epoch, partition_id)
+    if pe.lsm.is_poisoned() { fail PartitionError.StorageFailure }
+    let (visible, epoch) = lsm_seq_and_epoch(pe)
+    let at = std.num.min(snapshot_seq ?? visible, visible)
+    if at == visible {
+        let cached = std.sync.Shared.with_mutex(pe.runtime) { rt =>
+            PartitionMetaCache.get_if_fresh(rt.meta_cache, at, epoch, partition_id)
         }
-        if cached is .Some(entry) {
-            return entry
-        }
-        let read_seq: Option<u64> = .Some(cur_seq)
-        let next_rev = read_meta_u64(
-            pe.lsm,
-            partition_id,
-            zdb_core.partition.change_journal.meta_next_revision,
-            1u64,
-            read_seq,
-        )?
-        let next_tx = read_meta_u64(
-            pe.lsm,
-            partition_id,
-            zdb_core.partition.change_journal.meta_next_tx_id,
-            1u64,
-            read_seq,
-        )?
-        let entry = PartitionMetaEntry {
-            next_revision: next_rev,
-            next_tx_id: next_tx,
-        }
-        let (after_seq, after_epoch) = lsm_seq_and_epoch(pe)
-        if after_seq == cur_seq && after_epoch == cur_epoch {
-            std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
-                PartitionMetaCache.put_at(mut rt.meta_cache, cur_seq, cur_epoch, partition_id, entry)
-            }
-        }
-        return entry
+        if cached is .Some(entry) { return entry }
     }
-    let next_rev = read_meta_u64(
-        pe.lsm,
-        partition_id,
-        zdb_core.partition.change_journal.meta_next_revision,
-        1u64,
-        snapshot_seq,
-    )?
-    let next_tx = read_meta_u64(
-        pe.lsm,
-        partition_id,
-        zdb_core.partition.change_journal.meta_next_tx_id,
-        1u64,
-        snapshot_seq,
-    )?
-    PartitionMetaEntry {
-        next_revision: next_rev,
-        next_tx_id: next_tx,
+    let entry = PartitionMetaEntry {
+        visible_seq: at,
+        epoch,
+        next_revision: read_meta_u64(pe.lsm, partition_id,
+            zdb_core.partition.change_journal.meta_next_revision, 1u64, .Some(at))?,
+        next_tx_id: read_meta_u64(pe.lsm, partition_id,
+            zdb_core.partition.change_journal.meta_next_tx_id, 1u64, .Some(at))?,
+        gc_floor: read_meta_u64(pe.lsm, partition_id,
+            zdb_core.partition.change_journal.meta_gc_floor_revision, 0u64, .Some(at))?,
     }
+    if at == visible && lsm_seq_and_epoch(pe) == (at, epoch) {
+        std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
+            PartitionMetaCache.put_at(mut rt.meta_cache, at, epoch, partition_id, entry)
+        }
+    }
+    entry
 }
 
 pub fn PartitionEngine.current_revision(
@@ -1898,9 +2028,7 @@ pub fn PartitionEngine.current_revision(
 
 // --- Reads ---
 
-priv fn resolve_auto_only(
-    path: zdb_core.model.path.Path,
-) -> zdb_core.model.path.ResolvedBoundary fails { PartitionError } {
+priv fn auto_segments(path: zdb_core.model.path.Path) -> (u64, u64, u64) fails { PartitionError } {
     let b = path.bytes
     let n = b.len()
     if n < 2u64 || b.byte(0u64) != 47u8 {
@@ -1923,6 +2051,28 @@ priv fn resolve_auto_only(
     if seg_count < 2u64 || first_slash <= 1u64 {
         fail PartitionError.InvalidPath
     }
+    (first_slash, last_slash, seg_count)
+}
+
+/// Resolve a wire read against the same registry used by mutations. The
+/// automatic case only copies the partition ID, even for deep paths.
+pub fn PartitionEngine.resolve_wire_target(
+    pe: PartitionEngine, path: zdb_core.model.path.Path,
+) -> (str, bool) fails { PartitionError } {
+    if (std.sync.Shared.with(pe.auto_only_boundaries) { flag => flag.load(.Acquire) }) {
+        let (first_slash, _, depth) = auto_segments(path)?
+        return (path.bytes[1u64..first_slash].clone(), (depth & 1u64) == 0u64)
+    }
+    let r = resolve_path(pe, path)?
+    (move r.partition_id, r.subpath.len() == 0u64)
+}
+
+priv fn resolve_auto_only(
+    path: zdb_core.model.path.Path,
+) -> zdb_core.model.path.ResolvedBoundary fails { PartitionError } {
+    let b = path.bytes
+    let n = b.len()
+    let (first_slash, last_slash, seg_count) = auto_segments(path)?
     let pid = b[1u64..first_slash].clone()
     if (seg_count & 1u64) == 0u64 {
         zdb_core.model.path.ResolvedBoundary {
@@ -3181,15 +3331,14 @@ priv fn on_post_commit_built_in_indexes(
     } else if !PartitionEngine.is_defer_fulltext_catchup(pe) {
         if PartitionEngine.sync_built_in_fulltext_index(pe, partition_id) is .Some(ft) {
             defer ft.close()
-            for (lp, lv_opt) in live_updates.view_of() {
-                zdb_core.partition.fulltext.FulltextIndex.on_mutation(ft, lp, lv_opt, rev)
-            }
+            ft.on_commit(live_updates.view_of(), rev)
             if zdb_core.partition.fulltext.FulltextIndex.indexed_revision(ft) < rev {
                 let _ = try {
                     let _ = zdb_core.partition.fulltext.FulltextIndex.catch_up_to_revision(ft, rev, .None)?
                     true
                 } catch {
                     zdb_core.partition.fulltext.FulltextError.IndexNotFound |
+                    zdb_core.partition.fulltext.FulltextError.BudgetExceeded |
                     zdb_core.partition.fulltext.FulltextError.NotFulltextIndex |
                     zdb_core.partition.fulltext.FulltextError.TooManyQueryTerms |
                     zdb_core.partition.fulltext.FulltextError.StorageFailure |
@@ -3208,72 +3357,7 @@ priv fn on_post_commit_built_in_indexes(
     } else if !PartitionEngine.is_defer_vector_catchup(pe) && !PartitionEngine.is_defer_fulltext_catchup(pe) {
         if PartitionEngine.sync_built_in_vector_index(pe, partition_id) is .Some(vi) {
             defer vi.close()
-            for (lp, lv_opt) in live_updates.view_of() {
-                zdb_core.partition.vector_index.VectorIndex.on_mutation(vi, lp, lv_opt, rev)
-            }
-            if zdb_core.partition.vector_index.VectorIndex.indexed_revision(vi) < rev {
-                let _ = try {
-                    let _ = zdb_core.partition.vector_index.VectorIndex.catch_up_to_revision(vi, rev, .None)?
-                    true
-                } catch {
-                    zdb_core.partition.vector_index.VectorError.IndexNotFound |
-                    zdb_core.partition.vector_index.VectorError.NotVectorIndex |
-                    zdb_core.partition.vector_index.VectorError.DimensionMismatch |
-                    zdb_core.partition.vector_index.VectorError.InvalidVector |
-                    zdb_core.partition.vector_index.VectorError.ZeroNormVector |
-                    zdb_core.partition.vector_index.VectorError.StorageFailure |
-                    zdb_core.partition.vector_index.VectorError.CorruptRecord |
-                    zdb_core.partition.vector_index.VectorError.CorruptJournalEntry => false
-                }
-            }
-        }
-    }
-}
-
-priv fn on_post_commit_built_in_deletes(
-    pe: PartitionEngine,
-    partition_id: str,
-    rev: u64,
-    deleted_paths: Vec<zdb_core.model.path.Path>,
-) needs { zdb_core.io.storage_io.StorageIo } {
-    if !PartitionEngine.has_active_fulltext_def(pe) {
-        let has_cached_ft = std.sync.Shared.with_mutex(pe.runtime) { rt => rt.fulltext_list.len() > 0u64 }
-        if has_cached_ft {
-            PartitionEngine.reset_built_in_fulltext(pe)
-        }
-    } else if !PartitionEngine.is_defer_fulltext_catchup(pe) {
-        if PartitionEngine.sync_built_in_fulltext_index(pe, partition_id) is .Some(ft) {
-            defer ft.close()
-            for dp in deleted_paths.view_of() {
-                zdb_core.partition.fulltext.FulltextIndex.on_delete(ft, dp, rev)
-            }
-            if zdb_core.partition.fulltext.FulltextIndex.indexed_revision(ft) < rev {
-                let _ = try {
-                    let _ = zdb_core.partition.fulltext.FulltextIndex.catch_up_to_revision(ft, rev, .None)?
-                    true
-                } catch {
-                    zdb_core.partition.fulltext.FulltextError.IndexNotFound |
-                    zdb_core.partition.fulltext.FulltextError.NotFulltextIndex |
-                    zdb_core.partition.fulltext.FulltextError.TooManyQueryTerms |
-                    zdb_core.partition.fulltext.FulltextError.StorageFailure |
-                    zdb_core.partition.fulltext.FulltextError.CorruptRecord |
-                    zdb_core.partition.fulltext.FulltextError.CorruptJournalEntry => false
-                }
-            }
-        }
-    }
-
-    if !PartitionEngine.has_active_vector_def(pe) {
-        let has_cached_vi = std.sync.Shared.with_mutex(pe.runtime) { rt => rt.vector_list.len() > 0u64 }
-        if has_cached_vi {
-            PartitionEngine.reset_built_in_vector(pe)
-        }
-    } else if !PartitionEngine.is_defer_vector_catchup(pe) && !PartitionEngine.is_defer_fulltext_catchup(pe) {
-        if PartitionEngine.sync_built_in_vector_index(pe, partition_id) is .Some(vi) {
-            defer vi.close()
-            for dp in deleted_paths.view_of() {
-                zdb_core.partition.vector_index.VectorIndex.on_delete(vi, dp, rev)
-            }
+            vi.on_commit(live_updates.view_of(), rev)
             if zdb_core.partition.vector_index.VectorIndex.indexed_revision(vi) < rev {
                 let _ = try {
                     let _ = zdb_core.partition.vector_index.VectorIndex.catch_up_to_revision(vi, rev, .None)?
@@ -3353,15 +3437,17 @@ pub fn PartitionEngine.mutate_with_schema_version(
     defer release_write_gate(pe)
 
     // Idempotency check
+    let meta = PartitionEngine.read_partition_meta(pe, target_pid, .None)?
     let idem = try {
-        zdb_core.partition.receipts.Receipts.check_idempotency_or_expired_scoped(
+        zdb_core.partition.receipts.Receipts.check_at_floor(
             pe.lsm,
             target_pid,
             zdb_core.partition.receipts.ClientIds { scoped: scoped_cid.clone(), raw: env.client_id.clone() },
             env.mutation_id,
             env.base_revision,
             .Some(req_hash),
-            .None,
+            meta.visible_seq,
+            meta.gc_floor,
         )?
     } catch {
         zdb_core.partition.receipts.ReceiptError.CorruptReceipt => fail PartitionError.CorruptData,
@@ -3392,7 +3478,6 @@ pub fn PartitionEngine.mutate_with_schema_version(
         .Fresh => {}
     }
 
-    let meta = PartitionEngine.read_partition_meta(pe, target_pid, .None)?
     let rev = meta.next_revision
     let tx_id = meta.next_tx_id
     let cur_rev = if rev > 0u64 { rev - 1u64 } else { 0u64 }
@@ -3463,10 +3548,10 @@ pub fn PartitionEngine.mutate_with_schema_version(
         } catch {
             _ => fail PartitionError.InvalidArgument
         }
-        batch.put(rk.view_of(), rv.view_of())
+        batch.put_owned(move rk, move rv)
         if had_tomb_wm && !staged.deleted {
             let wm_key = encode_tomb_gen_meta_key(target_pid, staged.boundary_path)
-            batch.delete(wm_key.view_of())
+            batch.delete_owned(move wm_key)
         }
 
         try {
@@ -3732,10 +3817,10 @@ pub fn PartitionEngine.mutate_with_schema_version(
             } catch {
                 _ => fail PartitionError.InvalidArgument
             }
-            batch.put(rk.view_of(), rv.view_of())
+            batch.put_owned(move rk, move rv)
             if !final_env.deleted && tomb_wm_paths.contains(bp.bytes) {
                 let wm_key = encode_tomb_gen_meta_key(target_pid, bp)
-                batch.delete(wm_key.view_of())
+                batch.delete_owned(move wm_key)
             }
             try {
                 zdb_core.partition.index_manager.IndexManager.stage_record_index_updates(
@@ -3789,8 +3874,11 @@ pub fn PartitionEngine.mutate_with_schema_version(
 
     let (now_seq, now_epoch) = lsm_seq_and_epoch(pe)
     std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
-        if now_seq == applied_seq {
+        // A direct LSM write (GC, migration, Raft) may have changed
+        // metadata. Only carry the floor across our own adjacent batch.
+        if now_seq == applied_seq && now_epoch == meta.epoch && applied_seq == meta.visible_seq + 1u64 {
             PartitionMetaCache.put_at(mut rt.meta_cache, now_seq, now_epoch, target_pid, PartitionMetaEntry {
+                visible_seq: now_seq, epoch: now_epoch, gc_floor: meta.gc_floor,
                 next_revision: rev + 1u64,
                 next_tx_id: tx_id + 1u64,
             })
@@ -3866,15 +3954,17 @@ pub fn PartitionEngine.delete_subtree(
     acquire_write_gate(pe)
     defer release_write_gate(pe)
 
+    let meta = PartitionEngine.read_partition_meta(pe, pid, .None)?
     let idem = try {
-        zdb_core.partition.receipts.Receipts.check_idempotency_or_expired_scoped(
+        zdb_core.partition.receipts.Receipts.check_at_floor(
             pe.lsm,
             pid,
             zdb_core.partition.receipts.ClientIds { scoped: scoped_cid.clone(), raw: client_id.clone() },
             mutation_id,
             base_revision,
             .Some(req_hash),
-            .None,
+            meta.visible_seq,
+            meta.gc_floor,
         )?
     } catch {
         zdb_core.partition.receipts.ReceiptError.CorruptReceipt => fail PartitionError.CorruptData,
@@ -4006,13 +4096,12 @@ pub fn PartitionEngine.delete_subtree(
         }
     }
 
-    let meta = PartitionEngine.read_partition_meta(pe, pid, .None)?
     let rev = meta.next_revision
     let tx_id = meta.next_tx_id
 
     let batch = zdb_core.storage.wal.WriteBatch.new()
     let events: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
-    let deleted_paths: Vec<zdb_core.model.path.Path> = Vec.new()
+    let deleted_paths: Vec<(zdb_core.model.path.Path, Option<zdb_core.model.value.Value>)> = Vec.new()
     let ord: u32 = 0u32
     let deleted_count: u64 = 0u64
 
@@ -4032,7 +4121,7 @@ pub fn PartitionEngine.delete_subtree(
         } catch {
             _ => fail PartitionError.InvalidArgument
         }
-        batch.put(rk.view_of(), rv.view_of())
+        batch.put_owned(move rk, move rv)
 
         try {
             zdb_core.partition.index_manager.IndexManager.stage_record_index_updates(
@@ -4065,7 +4154,7 @@ pub fn PartitionEngine.delete_subtree(
             _ => fail PartitionError.InvalidArgument
         }
         events.push(move ce)
-        deleted_paths.push(move t.path)
+        deleted_paths.push((move t.path, .None))
         ord = ord + 1u32
         deleted_count = deleted_count + 1u64
     }
@@ -4091,8 +4180,11 @@ pub fn PartitionEngine.delete_subtree(
 
     let (now_seq, now_epoch) = lsm_seq_and_epoch(pe)
     std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
-        if now_seq == applied_seq {
+        // A direct LSM write (GC, migration, Raft) may have changed
+        // metadata. Only carry the floor across our own adjacent batch.
+        if now_seq == applied_seq && now_epoch == meta.epoch && applied_seq == meta.visible_seq + 1u64 {
             PartitionMetaCache.put_at(mut rt.meta_cache, now_seq, now_epoch, pid, PartitionMetaEntry {
+                visible_seq: now_seq, epoch: now_epoch, gc_floor: meta.gc_floor,
                 next_revision: rev + 1u64,
                 next_tx_id: tx_id + 1u64,
             })
@@ -4104,7 +4196,7 @@ pub fn PartitionEngine.delete_subtree(
     }
 
     if deleted_paths.len() > 0u64 {
-        on_post_commit_built_in_deletes(pe, pid, rev, deleted_paths)
+        on_post_commit_built_in_indexes(pe, pid, rev, deleted_paths)
     }
 
     record_commit_metrics(pe, start_ns)
@@ -4129,6 +4221,7 @@ pub fn PartitionEngine.stage_backfill_index(
     mut batch: zdb_core.storage.wal.WriteBatch,
     snapshot_seq: Option<u64>,
 ) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { PartitionError } {
+    if def.state == .Dropping { fail PartitionError.NotFound }
     if def.kind == .Fulltext || def.kind == .Vector {
         return 0u64
     }
@@ -4142,63 +4235,80 @@ pub fn PartitionEngine.stage_backfill_index(
         _ => fail PartitionError.StorageFailure
     }
 
-    let staged_keys: u64 = 0u64
-    while true {
-        let opt = try {
-            iter.next()?
-        } catch {
-            _ => {
-                iter.close()
-                fail PartitionError.StorageFailure
-            }
-        }
-        match move opt {
-            .None => break,
-            .Some(entry) => {
-                let p = match decode_record_key_path_only(partition_id, entry.key.view_of()) {
-                    .Some(path) => path,
-                    .None => continue,
-                }
-                if !zdb_core.partition.index_manager.IndexManager.matches_path(def, p) {
-                    continue
-                }
-                let env = try {
-                    zdb_core.codec.storage_codec.decode_record_value_trusted(
-                        partition_id,
-                        p,
-                        entry.value.view_of(),
-                    )?
-                } catch {
-                    _ => {
-                        iter.close()
-                        fail PartitionError.CorruptData
-                    }
-                }
-                if !env.deleted {
-                    let keys = try {
-                        zdb_core.partition.index_manager.IndexManager.build_record_index_keys(
-                            partition_id,
-                            def,
-                            p,
-                            env.payload,
-                        )?
-                    } catch {
-                        ie => {
-                            iter.close()
-                            fail map_idx_error(ie)
-                        }
-                    }
-                    let empty_v: [u8] = []
-                    for k in keys.view_of() {
-                        batch.put(k.view_of(), empty_v)
-                        staged_keys = staged_keys + 1u64
-                    }
-                }
-            }
+    defer iter.close()
+    let (count, _) = fill_backfill_chunk(mut iter, partition_id, def, mut batch, false)?
+    count
+}
+
+// The staged API lets its caller include all keys in a larger atomic
+// operation. Catalog builds instead emit bounded groups of complete
+// records. No catalog state is published by the record walker.
+priv fn fill_backfill_chunk(
+    mut iter: zdb_core.storage.mvcc.SnapshotIterator, partition_id: str,
+    def: zdb_core.model.schema.IndexDef, mut batch: zdb_core.storage.wal.WriteBatch, bounded: bool,
+) -> (u64, bool) needs { zdb_core.io.storage_io.StorageIo } fails { PartitionError } {
+    let count = 0u64
+    let bytes = 0u64
+    let visited = 0u64
+    while !bounded || (visited < 256u64 && count < 1024u64 && bytes < 4194304u64) {
+        let next = try { iter.next_borrowed()? } catch { _ => fail PartitionError.StorageFailure }
+        let .Some(entry) = next else { return (count, true) }
+        visited = visited + 1u64
+        let .Some(path) = decode_record_key_path_only(partition_id, entry.key.view_of())
+            else { fail PartitionError.CorruptData }
+        if !zdb_core.partition.index_manager.IndexManager.matches_path(def, path) { continue }
+        let env = try {
+            zdb_core.codec.storage_codec.decode_record_value_trusted(partition_id, path, entry.value.view_of())?
+        } catch { _ => fail PartitionError.CorruptData }
+        if env.deleted { continue }
+        let keys = try {
+            zdb_core.partition.index_manager.IndexManager.build_record_index_keys(
+                partition_id, def, path, env.payload,
+            )?
+        } catch { e => fail map_idx_error(e) }
+        for key in move keys {
+            count = count + 1u64
+            bytes = bytes + key.len() + 9u64
+            batch.put_owned(move key, Vec.new())
         }
     }
-    iter.close()
-    staged_keys
+    (count, false)
+}
+
+/// Caller owns the engine mutation gate. All partitions and record
+/// batches are read at one snapshot, even across intervening flushes.
+pub fn PartitionEngine.backfill_catalog(
+    pe: PartitionEngine, def: zdb_core.model.schema.IndexDef, sync_wal: bool,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { PartitionError } {
+    if def.state == .Dropping { fail PartitionError.NotFound }
+    if def.kind == .Fulltext || def.kind == .Vector { return 0u64 }
+    let snap = pe.lsm.open_snapshot()
+    defer pe.lsm.release_snapshot(snap)
+    let after: Vec<u8> = Vec.new()
+    let count = 0u64
+    while true {
+        let page = partition_page(pe.lsm, after.view_of(), snap.seq)?
+        if page.malformed != 0u64 { fail PartitionError.CorruptData }
+        for pid in page.ids.view_of() {
+            let range = zdb_core.codec.storage_codec.encode_record_prefix_range(pid, zdb_core.model.path.Path.root())
+            let it = try { pe.lsm.iterator(range.start.view_of(), range.end.view_of(), .Some(snap.seq))? }
+                catch { _ => fail PartitionError.StorageFailure }
+            defer it.close()
+            while true {
+                let batch = zdb_core.storage.wal.WriteBatch.new()
+                let (n, done) = fill_backfill_chunk(mut it, pid, def, mut batch, true)?
+                if n > 0u64 {
+                    try { let _ = pe.lsm.apply_write_batch(batch, sync_wal)? }
+                        catch { _ => fail PartitionError.StorageFailure }
+                    count = count + n
+                }
+                if done { break }
+            }
+        }
+        if page.resume.len() == 0u64 { break }
+        after = move page.resume
+    }
+    count
 }
 
 pub fn PartitionEngine.is_index_online_build_complete(
@@ -4223,19 +4333,23 @@ pub fn PartitionEngine.backfill_index(
     acquire_write_gate(pe)
     defer release_write_gate(pe)
 
+    if def.state == .Building {
+        // State is catalog-wide. Even an embedded request starting with
+        // one partition must establish coverage before making it visible.
+        let n = pe.backfill_catalog(def, pe.is_sync_wal())?
+        def.state = .Ready
+        try {
+            zdb_core.partition.index_manager.IndexManager.persist_index_def(
+                pe.lsm, zdb_core.partition.security_catalog.catalog_partition_id, def,
+            )?
+        } catch { _ => fail PartitionError.StorageFailure }
+        if !pe.index_mgr.set_index_state(index_id, .Ready) { fail PartitionError.NotFound }
+        return n
+    }
     let batch = zdb_core.storage.wal.WriteBatch.new()
-    let n = PartitionEngine.stage_backfill_index(pe, partition_id, def, mut batch, .None)?
-    try {
-        let _ = apply_batch_for_engine(pe, batch)?
-        let _ = zdb_core.partition.index_manager.IndexManager.set_index_state(pe.index_mgr, index_id, .Ready)
-        zdb_core.partition.index_manager.IndexManager.persist_index_state(
-            pe.lsm,
-            partition_id,
-            index_id,
-            .Ready,
-        )?
-    } catch {
-        _ => fail PartitionError.StorageFailure
+    let n = pe.stage_backfill_index(partition_id, def, mut batch, .None)?
+    if n > 0u64 {
+        try { let _ = apply_batch_for_engine(pe, batch)? } catch { _ => fail PartitionError.StorageFailure }
     }
     n
 }
@@ -5011,9 +5125,29 @@ test "partition_engine_meta_cache_invalidates_on_direct_lsm_and_epoch_change" {
             zdb_core.model.value.Field { key: "k", value: .Int64(1) },
         ])?
         let _ = PartitionEngine.mutate(pe, zdb_core.model.mutation.MutationEnvelope {
-            client_id: "c1", mutation_id: "m1", op: .Set, path: p, payload: v,
+            client_id: "c1", mutation_id: "m1", op: .Set, path: p.clone(), payload: v.clone(),
         }, .None)?
         assert PartitionEngine.current_revision(pe, "items", .None)? == 1u64
+
+        let before_gc = pe.read_partition_meta("items", .None)?
+        assert before_gc.gc_floor == 0u64
+        let floor_batch = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut floor_batch, "items", 1u64)
+        let floor_seq = pe.lsm.apply_write_batch(floor_batch, true)?
+        let current = pe.read_partition_meta("items", .None)?
+        assert current.gc_floor == 1u64 && current.visible_seq == floor_seq
+        assert pe.read_partition_meta("items", .Some(before_gc.visible_seq))?.gc_floor == 0u64
+        let expired = try {
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c1", mutation_id: "m1", op: .Set, path: p, payload: v,
+            }, .None)?
+            false
+        } catch {
+            PartitionError.ReceiptExpired => true,
+            e => fail e,
+        }
+        assert expired
+        assert pe.current_revision("items", .None)? == 1u64
 
         // Simulate Raft snapshot install writing __meta__:items:next_revision directly into LSM + bumping epoch
         let snap_batch = zdb_core.storage.wal.WriteBatch.new()
@@ -5112,7 +5246,7 @@ test "partition_engine_defer_wal_sync_group_commit" {
         assert pe.lsm.latest_durable_seq() < pe.lsm.latest_applied_seq()
 
         let ticket = pe.lsm.detach_pending_wal(1u64)?
-        pe.lsm.sync_detached_wal(mut ticket)?
+        ticket.sync()?
         assert pe.lsm.latest_durable_seq() == pe.lsm.latest_applied_seq()
         assert pe.lsm.stats().group_commit_fsyncs >= 1u64
     }
@@ -5448,5 +5582,46 @@ test "partition_engine_patch_missing_or_non_object_subpath" {
             .Some(env) => assert env.payload == zdb_core.model.value.Value.Int64(2i64),
             .None => assert false,
         }
+    }
+}
+
+test "partition discovery paginates whole prefixes across metadata and record-only partitions" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1953u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let db = zdb_core.storage.lsm.LsmEngine.open("meta-prefix", zdb_core.storage.lsm.LsmConfig {})?
+        defer db.close()
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        for pid in ["a", "a1", "a1b", "b", "é", "__catalog__"] {
+            for i in 0..91u64 {
+                let k = zdb_core.codec.storage_codec.encode_meta_key(pid, "sample$i")
+                batch.put(k.view_of(), [75u8])
+            }
+        }
+        let _ = db.apply_write_batch(batch, true)?
+        for i in 0..2u64 {
+            if i == 1u64 { db.flush()? }
+            let p1 = partition_page(db, [], db.stats().current_seq, 2u64)?
+            assert p1.ids.len() == 2u64 && p1.ids[0] == "a" && p1.ids[1] == "a1"
+            let p2 = partition_page(db, p1.resume.view_of(), db.stats().current_seq, 2u64)?
+            assert p2.ids.len() == 2u64 && p2.ids[0] == "a1b" && p2.ids[1] == "b"
+            let p3 = partition_page(db, p2.resume.view_of(), db.stats().current_seq, 2u64)?
+            assert p3.ids.len() == 1u64 && p3.ids[0] == "é"
+            assert p3.resume.len() == 0u64
+        }
+        let record = zdb_core.codec.storage_codec.encode_record_key("other", zdb_core.model.path.Path.parse("/other/n")?)
+        let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put(record.view_of(), "v")], [], true)?
+        let seen: std.Set<str> = std.Set.new()
+        let ids: Vec<str> = Vec.new()
+        scan_partition_ids_in_family(db, .Record, mut seen, mut ids, 10u64, .None)?
+        assert ids.len() == 1u64 && ids[0] == "other"
+        let mixed = partition_page(db, [], db.stats().current_seq)?
+        assert mixed.ids.len() == 6u64 && mixed.ids[4] == "other"
+        assert mixed.malformed == 0u64 && mixed.resume.len() == 0u64
     }
 }

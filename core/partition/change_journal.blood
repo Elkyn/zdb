@@ -138,7 +138,7 @@ pub fn ChangeJournal.append_to_batch(
     } catch {
         _ => fail JournalError.CorruptJournalEntry
     }
-    batch.put(key.view_of(), val.view_of())
+    batch.put_owned(move key, move val)
 }
 
 pub fn ChangeJournal.read_gc_floor(
@@ -176,7 +176,7 @@ pub fn ChangeJournal.write_gc_floor_to_batch(
     let meta_key = zdb_core.codec.storage_codec.encode_meta_key(partition_id, meta_gc_floor_revision)
     let buf: Vec<u8> = Vec.with_capacity(8u64)
     zdb_core.codec.storage_codec.encode_u64_be(mut buf, floor_revision)
-    batch.put(meta_key.view_of(), buf.view_of())
+    batch.put_owned(move meta_key, move buf)
 }
 
 pub fn ChangeJournal.check_retention(

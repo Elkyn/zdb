@@ -997,6 +997,18 @@ pub layer MultiNodeSimStorageLayer(
     }
 
     fn sync_dir(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        // The virtual parent holds the per-node mount names. Only a
+        // root sync publishes those links, never a node's data files.
+        if path == "." {
+            std.sync.Shared.with_mutex(state) { mut st =>
+                for node in st.nodes.view_of() {
+                    provide { zdb_core.io.sim_io.SimStorageLayer(node.sim.handle()) } {
+                        zdb_core.io.storage_io.StorageIo.sync_dir(".")?
+                    }
+                }
+            }
+            return
+        }
         let (_, sim_sh) = match move match_node_for_path(state, path) {
             .Some((ni, ss)) => (ni, move ss),
             .None => fail zdb_core.io.storage_io.StorageError.InvalidPath,

@@ -324,7 +324,7 @@ priv fn propose_cmd_and_commit(
         match move poll {
             .Committed(o) => return move o,
             .Pending => {}
-            .NotLeader { .. } => {
+            .OutcomeUnknown => {
                 assert false
                 fail zdb_core.consensus.raft.RaftError.StorageFailure
             }

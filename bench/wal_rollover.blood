@@ -1,0 +1,150 @@
+namespace zdb_bench.wal_rollover
+
+priv fn push_samples(mut out: std.bytes.Bytes, samples: [u64]) {
+    out.push_byte(91u8)
+    for i in 0..samples.len {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_u64(samples[i])
+    }
+    out.push_byte(93u8)
+}
+
+priv fn verified_count(posix: zdb_core_posix.posix_io.PosixStorageIo) -> u64 fails { zdb_core.storage.wal.WalError } {
+    let stats = posix.sync_stats()
+    if stats.failed != 0u64 { fail .DurableMetaFailed }
+    stats.primary + stats.fallback
+}
+
+priv fn measure(
+    dir: str, strict: bool, segment_bytes: u64, value_bytes: u64, count: u64,
+    posix: zdb_core_posix.posix_io.PosixStorageIo,
+) -> Vec<u8> needs {
+    zdb_core.io.storage_io.StorageIo, zdb_core_posix.checksum.CrcInstructions,
+} fails { zdb_core.storage.wal.WalError } {
+    let config = zdb_core.storage.wal.WalConfig {
+        max_segment_bytes: segment_bytes,
+        sync_durable_meta_per_commit: strict,
+    }
+    let value = Vec.filled(value_bytes, 85u8)
+    let batch = [zdb_core.storage.wal.BatchEntry.put("probe", value.view_of())]
+    let frame_size = zdb_core.storage.wal.encoded_batch_size(batch, []) + zdb_core.storage.wal.frame_header_bytes
+    let expected = zdb_core.storage.wal.encode_batch_payload(batch, [])
+    let commits: Vec<u64> = Vec.with_capacity(count)
+    let rotations: Vec<u64> = Vec.with_capacity(count)
+    let setup_bytes = 0u64
+    let emitted = 0u64
+    let header = 0u64
+    let group = if strict { 2u64 } else { 1u64 }
+    let setup_syncs = 0u64
+    let ordinary_syncs = 0u64
+    let rotation_syncs = 0u64
+    {
+        let wal = zdb_core.storage.wal.Wal.open(dir, config)?
+        defer wal.close()
+        setup_bytes = wal.bytes_written()
+        header = wal.active_offset()
+        setup_syncs = verified_count(posix)?
+        if setup_syncs != group { fail .DurableMetaFailed }
+        let previous = setup_syncs
+        for i in 0..count {
+            let seq = i + 1u64
+            let before = wal.active_segment_id()
+            let start = zdb_bench.stats.now_ns()
+            wal.append_batch_entries_direct(seq, batch, [], zdb_core.storage.wal.WalWriteOptions {
+                durable_flag: true, fsync_now: true,
+            })?
+            let elapsed = zdb_bench.stats.elapsed_ns_since(start)
+            // Keep counter reads outside the timer. A surplus elsewhere
+            // must never be able to hide a missing barrier on this append.
+            let now = verified_count(posix)?
+            if before == wal.active_segment_id() {
+                if now != previous + group { fail .DurableMetaFailed }
+                ordinary_syncs = ordinary_syncs + now - previous
+                commits.push(elapsed)
+            } else {
+                // Seal, truncate preallocation, initialize next segment.
+                if now != previous + group + 3u64 { fail .DurableMetaFailed }
+                rotation_syncs = rotation_syncs + now - previous
+                rotations.push(elapsed)
+            }
+            previous = now
+            let fence = wal.durable_archive_fence()
+            if fence.seq != seq || fence.segment_id != wal.active_segment_id() {
+                fail zdb_core.storage.wal.WalError.CorruptWal
+            }
+        }
+        emitted = wal.bytes_written() - setup_bytes
+    }
+    let verify_start = zdb_bench.stats.now_ns()
+    let recovered = 0u64
+    {
+        let reopened = zdb_core.storage.wal.Wal.open(dir, config)?
+        defer reopened.close()
+        let high = reopened.recover_and_replay(1u64) { seq, data =>
+            if seq != recovered + 1u64 || !std.bytes.eq(data, expected.view_of()) {
+                return .Err(.CorruptWal)
+            }
+            recovered = seq
+            .Ok(())
+        }?
+        if recovered != count || high != count { fail zdb_core.storage.wal.WalError.CorruptWal }
+    }
+    let verify_ns = zdb_bench.stats.elapsed_ns_since(verify_start)
+    let total = verified_count(posix)?
+    let replay_syncs = total - setup_syncs - ordinary_syncs - rotation_syncs
+    if replay_syncs != group { fail .DurableMetaFailed }
+    let syncs = posix.sync_stats()
+    let crc = zdb_core_posix.checksum.CrcInstructions.provider()
+    let sync = zdb_bench.stats.host_sync()
+    let mode = if strict { "sidecar" } else { "inline" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"mode\":\"${mode}\",\"file_sync\":\"${sync}\",\"crc\":\"${crc}\",")
+    b.push_str("\"file_barriers\":{\"primary\":${syncs.primary},\"fallback\":${syncs.fallback},\"failed\":${syncs.failed}},")
+    b.push_str("\"phase_barriers\":{\"setup\":${setup_syncs},\"ordinary\":${ordinary_syncs},\"rollover\":${rotation_syncs},\"replay\":${replay_syncs}},")
+    b.push_str("\"segment_bytes\":${segment_bytes},\"value_bytes\":${value_bytes},\"frame_bytes\":${frame_size},")
+    b.push_str("\"header_bytes\":${header},\"setup_bytes\":${setup_bytes},\"wal_bytes\":${emitted},")
+    b.push_str("\"replayed\":${recovered},\"verify_ns\":${verify_ns},\"ordinary_ns\":")
+    push_samples(mut b, commits.view_of())
+    b.push_str(",\"rollover_ns\":")
+    push_samples(mut b, rotations.view_of())
+    b.push_str("}\n")
+    b.into_vec()
+}
+
+priv fn run_one(
+    strict: bool, segment_bytes: u64, value_bytes: u64, count: u64,
+) needs {
+    std.sys.Fs, std.sys.Stdio, std.os.Libc, zdb_core_posix.checksum.CrcInstructions,
+} fails { std.sys.IoError, zdb_core.storage.wal.WalError } {
+    let dir = ".hemefox-bench/rollover-${zdb_bench.stats.now_ns()}"
+    std.sys.Fs.create_dir(dir)?
+    errdefer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+    let posix = zdb_core_posix.posix_io.PosixStorageIo.new(".")
+    defer posix.close()
+    let out = provide {
+        zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+        zdb_core_posix.checksum.NativeChecksums,
+    } {
+        measure(dir, strict, segment_bytes, value_bytes, count, posix)?
+    }
+    std.sys.Fs.remove_tree(dir)?
+    std.sys.Stdio.write_out_no_sigpipe(out.view_of())?
+}
+
+pub fn run() -> u8 needs {
+    std.sys.Fs, std.sys.Stdio, std.os.Libc, zdb_core_posix.checksum.CrcInstructions,
+} {
+    std.sys.Fs.make_dir_all(".hemefox-bench") catch { e => { std.sys.Stdio.eprintln("${e}"); return 1u8 } }
+    // Each mode runs first in half the adjacent pairs. Every run gets
+    // its own directory and mandatory close, reopen and full replay.
+    for strict in [false, true, true, false, false, true, true, false] {
+        try {
+            run_one(strict, 65536u64, 16384u64, 154u64)?
+            run_one(strict, zdb_core.storage.wal.default_max_segment_bytes, 262144u64, 1639u64)?
+        } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("WAL measurement I/O failed: ${kind}"); return 1u8 }
+            e => { std.sys.Stdio.eprintln("WAL measurement failed: ${e}"); return 1u8 }
+        }
+    }
+    0u8
+}

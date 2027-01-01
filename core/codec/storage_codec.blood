@@ -45,13 +45,14 @@ pub enum StorageCodecError {
 
 /// Escapes `0x00` as `0x00, 0xFF` without appending a terminator (for prefix bounds).
 pub fn encode_bytes_no_term(mut buf: Vec<u8>, bytes: [u8]) {
-    for b in bytes {
-        if b == 0x00u8 {
-            buf.push(0x00u8)
-            buf.push(0xFFu8)
-        } else {
-            buf.push(b)
-        }
+    let start = 0u64
+    while start < bytes.len {
+        let end = std.bytes.find_byte(bytes, start, bytes.len, 0u8)
+        buf.push_bytes(bytes[start..end])
+        if end == bytes.len { break }
+        buf.push(0u8)
+        buf.push(255u8)
+        start = end + 1u64
     }
 }
 
@@ -62,29 +63,42 @@ pub fn encode_bytes(mut buf: Vec<u8>, bytes: [u8]) {
     buf.push(0x00u8)
 }
 
-pub fn decode_bytes(input: [u8], mut pos: u64) -> Vec<u8> fails { StorageCodecError } {
-    let out: Vec<u8> = Vec.new()
-    while pos < input.len() {
-        let b = input[pos]
-        pos = pos + 1
-        if b == 0x00u8 {
-            if pos >= input.len() {
-                fail StorageCodecError.UnexpectedEof
-            }
-            let next = input[pos]
-            pos = pos + 1
-            if next == 0x00u8 {
-                return out
-            } else if next == 0xFFu8 {
-                out.push(0x00u8)
-            } else {
-                fail StorageCodecError.InvalidEncoding
-            }
-        } else {
-            out.push(b)
-        }
+/// Skip one escaped, terminated component without creating an owned buffer.
+pub fn skip_bytes(input: [u8], mut pos: u64) fails { StorageCodecError } {
+    while pos < input.len {
+        let zero = std.bytes.find_byte(input, pos, input.len, 0u8)
+        if zero + 1u64 >= input.len { fail StorageCodecError.UnexpectedEof }
+        let tag = input[zero + 1u64]
+        pos = zero + 2u64
+        if tag == 0u8 { return }
+        if tag != 255u8 { fail StorageCodecError.InvalidEncoding }
     }
     fail StorageCodecError.UnexpectedEof
+}
+
+pub fn decode_bytes(input: [u8], mut pos: u64) -> Vec<u8> fails { StorageCodecError } {
+    let out: Vec<u8> = Vec.new()
+    while pos < input.len {
+        let zero = std.bytes.find_byte(input, pos, input.len, 0u8)
+        if zero + 1u64 >= input.len { fail StorageCodecError.UnexpectedEof }
+        out.push_bytes(input[pos..zero])
+        let tag = input[zero + 1u64]
+        pos = zero + 2u64
+        if tag == 0u8 { return move out }
+        if tag != 255u8 { fail StorageCodecError.InvalidEncoding }
+        out.push(0u8)
+    }
+    fail StorageCodecError.UnexpectedEof
+}
+
+/// A path is the last component of a record or index key. Its terminator
+/// must be exact, and escaped NULs are invalid path bytes.
+pub fn decode_key_path(key: [u8], offset: u64) -> zdb_core.model.path.Path fails { StorageCodecError } {
+    if key.len < 3u64 || offset >= key.len - 2u64 || key[key.len - 1u64] != 0u8 || key[key.len - 2u64] != 0u8 {
+        fail StorageCodecError.InvalidEncoding
+    }
+    try { zdb_core.model.path.Path.parse_bytes(key[offset..key.len - 2u64])? }
+        catch { _ => fail StorageCodecError.InvalidPath }
 }
 
 pub fn encode_u16_be(mut buf: Vec<u8>, v: u16) {
@@ -100,38 +114,28 @@ pub fn encode_u64_be(mut buf: Vec<u8>, v: u64) {
 }
 
 pub fn read_u16_be(input: [u8], mut pos: u64) -> u16 fails { StorageCodecError } {
-    if pos + 2 > input.len() {
+    if pos > input.len || input.len - pos < 2u64 {
         fail StorageCodecError.UnexpectedEof
     }
-    let v = (input[pos].to_u16() << 8) | input[pos + 1].to_u16()
+    let v = std.bytes.load_u16_be(input, pos)
     pos = pos + 2
     v
 }
 
 pub fn read_u32_be(input: [u8], mut pos: u64) -> u32 fails { StorageCodecError } {
-    if pos + 4 > input.len() {
+    if pos > input.len || input.len - pos < 4u64 {
         fail StorageCodecError.UnexpectedEof
     }
-    let v = (input[pos].to_u32() << 24) |
-            (input[pos + 1].to_u32() << 16) |
-            (input[pos + 2].to_u32() << 8) |
-            input[pos + 3].to_u32()
+    let v = std.bytes.load_u32_be(input, pos)
     pos = pos + 4
     v
 }
 
 pub fn read_u64_be(input: [u8], mut pos: u64) -> u64 fails { StorageCodecError } {
-    if pos + 8 > input.len() {
+    if pos > input.len || input.len - pos < 8u64 {
         fail StorageCodecError.UnexpectedEof
     }
-    let v = (input[pos].to_u64() << 56) |
-            (input[pos + 1].to_u64() << 48) |
-            (input[pos + 2].to_u64() << 40) |
-            (input[pos + 3].to_u64() << 32) |
-            (input[pos + 4].to_u64() << 24) |
-            (input[pos + 5].to_u64() << 16) |
-            (input[pos + 6].to_u64() << 8) |
-            input[pos + 7].to_u64()
+    let v = std.bytes.load_u64_be(input, pos)
     pos = pos + 8
     v
 }
@@ -150,7 +154,7 @@ priv fn check_decode_count(input: [u8], pos: u64, count: u32, min_bytes_per_elem
 // --- Key Builders ---
 
 pub fn encode_record_key(partition_id: str, path: zdb_core.model.path.Path) -> Vec<u8> {
-    let buf: Vec<u8> = Vec.new()
+    let buf: Vec<u8> = Vec.with_capacity(5u64 + partition_id.len() + path.bytes.len())
     buf.push(KeyFamily.Record.to_u8())
     encode_bytes(mut buf, partition_id)
     encode_bytes(mut buf, path.bytes)

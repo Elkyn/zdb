@@ -1,0 +1,13 @@
+Package {
+    name: "hemefox"
+    entry: "hemefox.main"
+    caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Process, .Env, .Stdio]
+    deps: [
+        Dep { name: "zdb_server", caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Process, .Env, .Stdio], allow_ffi: true }
+        Dep { name: "zdb_core", caps: [] }
+        Dep { name: "zdb_core_posix", caps: [.Fs, .Clock], allow_ffi: true }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {}
+}

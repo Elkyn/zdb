@@ -68,7 +68,6 @@ priv const index_def_meta_prefix: str = "raft_index_def:"
 priv const index_state_meta_prefix: str = "raft_index_state:"
 priv const schema_meta_prefix: str = "schema:"
 priv const schema_version_meta_key: str = "schema_version"
-priv const schema_hist_meta_prefix: str = "schema_hist:"
 pub const receipt_sweep_pending_meta_key: str = "receipt_sweep_pending"
 pub const default_replicated_receipt_sweep_max_count: u32 = 4096u32
 pub const default_replicated_receipt_sweep_max_bytes: u32 = 4u32 * 1024u32 * 1024u32
@@ -96,20 +95,64 @@ pub enum RaftError {
     InvalidPolicy,
 }
 
+pub fn RaftError.label(e: RaftError) -> str {
+    match e {
+        .UnexpectedEof => "UnexpectedEof",
+        .InvalidEncoding => "InvalidEncoding",
+        .InvalidPath => "InvalidPath",
+        .InvalidIndexDef => "InvalidIndexDef",
+        .InvalidPattern => "InvalidPattern",
+        .InvalidArgument => "InvalidArgument",
+        .DuplicateIndexId => "DuplicateIndexId",
+        .IndexNotFound => "IndexNotFound",
+        .IndexIdConflict => "IndexIdConflict",
+        .PermissionDenied => "PermissionDenied",
+        .FrameTooLarge => "FrameTooLarge",
+        .SchemaVersionLagging => "SchemaVersionLagging",
+        .SchemaVersionEvicted => "SchemaVersionEvicted",
+        .CorruptRaftState => "CorruptRaftState",
+        .StorageFailure => "StorageFailure",
+        .NetworkFailure => "NetworkFailure",
+        .SnapshotFailure => "SnapshotFailure",
+        .InvalidPolicy => "InvalidPolicy",
+    }
+}
+
+// The pending marker, cursor and cutoff are committed with the deletions
+// and applied log index. A legacy one-byte marker restarts at the prefix.
+priv struct ReceiptSweepPosition {
+    floor: u64,
+    key: Vec<u8>,
+}
+
+priv fn receipt_sweep_position(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+    partition_id: str,
+) -> Option<ReceiptSweepPosition> needs { zdb_core.io.storage_io.StorageIo } fails { RaftError } {
+    let key = zdb_core.codec.storage_codec.encode_meta_key(partition_id, receipt_sweep_pending_meta_key)
+    let raw = try { lsm.get(key.view_of(), .None)? } catch { _ => fail RaftError.StorageFailure }
+    let bytes = match move raw {
+        .None => return .None,
+        .Some(v) => move v,
+    }
+    if bytes.len() == 0u64 || bytes[0] == '0' || bytes[0] == 0u8 { return .None }
+    if bytes[0] != '1' && bytes[0] != 1u8 { fail RaftError.CorruptRaftState }
+    if bytes.len() == 1u64 { return .Some(ReceiptSweepPosition { floor: 0u64, key: Vec.new() }) }
+    if bytes.len() <= 9u64 { fail RaftError.CorruptRaftState }
+    let pos = 1u64
+    let floor = try { zdb_core.codec.storage_codec.read_u64_be(bytes.view_of(), mut pos)? }
+        catch { _ => fail RaftError.CorruptRaftState }
+    if floor == 0u64 || !zdb_core.partition.receipts.valid_sweep_key(partition_id, bytes.view_range(9u64, bytes.len())) {
+        fail RaftError.CorruptRaftState
+    }
+    .Some(ReceiptSweepPosition { floor, key: bytes.view_range(9u64, bytes.len()).to_vec() })
+}
+
 pub fn has_receipt_sweep_pending(
     lsm: zdb_core.storage.lsm.LsmEngine,
     partition_id: str,
 ) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { RaftError } {
-    let key = zdb_core.codec.storage_codec.encode_meta_key(partition_id, receipt_sweep_pending_meta_key)
-    let raw = try {
-        lsm.get(key.view_of(), .None)?
-    } catch {
-        _ => fail RaftError.StorageFailure
-    }
-    match move raw {
-        .None => false,
-        .Some(bytes) => bytes.len() > 0u64 && bytes[0] != 0u8 && bytes[0] != '0',
-    }
+    receipt_sweep_position(lsm, partition_id)? is .Some(_)
 }
 
 // --- Commands & Deterministic Codec ---
@@ -128,6 +171,7 @@ pub enum RaftCommandTag {
     PutSchema,
     DeleteSchema,
     AdvanceGcFloor,
+    BumpSecurityVersion,
 }
 
 pub fn RaftCommandTag.to_u8(t: RaftCommandTag) -> u8 {
@@ -144,6 +188,7 @@ pub fn RaftCommandTag.to_u8(t: RaftCommandTag) -> u8 {
         .PutSchema => 10u8,
         .DeleteSchema => 11u8,
         .AdvanceGcFloor => 12u8,
+        .BumpSecurityVersion => 13u8,
     }
 }
 
@@ -161,6 +206,7 @@ pub fn RaftCommandTag.from_u8(v: u8) -> Option<RaftCommandTag> {
         10u8 => .Some(.PutSchema),
         11u8 => .Some(.DeleteSchema),
         12u8 => .Some(.AdvanceGcFloor),
+        13u8 => .Some(.BumpSecurityVersion),
         _ => .None,
     }
 }
@@ -252,6 +298,7 @@ pub enum RaftCommand {
     PutSchema(zdb_core.model.schema.SchemaRule),
     DeleteSchema(DeleteSchemaCmd),
     AdvanceGcFloor(AdvanceGcFloorCmd),
+    BumpSecurityVersion,
 }
 
 priv fn clone_bytes(b: [u8]) -> Vec<u8> {
@@ -699,6 +746,7 @@ pub fn encode_command(cmd: RaftCommand) -> Vec<u8> {
             zdb_core.codec.wire_codec.write_bytes(mut buf, r.org_id)
             zdb_core.codec.wire_codec.write_bytes(mut buf, r.uid)
         }
+        .BumpSecurityVersion => buf.push(RaftCommandTag.BumpSecurityVersion.to_u8()),
         .RegisterPolicy(rp) => {
             buf.push(RaftCommandTag.RegisterPolicy.to_u8())
             zdb_core.codec.wire_codec.write_bytes(mut buf, rp.partition_id)
@@ -828,6 +876,7 @@ pub fn decode_command(bytes: [u8]) -> RaftCommand fails { RaftError } {
                 uid: move uid,
             })
         }
+        .BumpSecurityVersion => .BumpSecurityVersion,
         .RegisterPolicy => {
             let pid = read_str_r(bytes, mut pos)?
             let pat = read_str_r(bytes, mut pos)?
@@ -939,7 +988,8 @@ pub enum BatchProposalOutcome {
 pub enum ProposalPollResult {
     Pending,
     Committed(zdb_core.partition.partition_engine.MutateOutcome),
-    NotLeader { leader_hint: Option<u32> },
+    // The append was accepted. Only its eventual commit is uncertain.
+    OutcomeUnknown,
 }
 
 @derive(Copy, Eq, Show)
@@ -1044,11 +1094,6 @@ priv struct RemoteReadEntry {
     resp: zdb_core.consensus.raft_transport.ReadIndexResp,
 }
 
-priv struct SchemaHistoryMeta {
-    version: u64,
-    rules: Vec<zdb_core.model.schema.SchemaRule>,
-}
-
 /// Single-Group Raft consensus node driving a deterministic `PartitionEngine` state machine.
 pub linear struct RaftNode {
     pub node_id: u32,
@@ -1068,6 +1113,7 @@ pub linear struct RaftNode {
     pub leader_id: Option<u32>,
     pub commit_index: u64,
     pub applied_index: u64,
+    apply_fault: Option<RaftError> = .None,
     pub term_start_index: u64,
 
     // Election & pre-vote tracking
@@ -1099,10 +1145,7 @@ pub linear struct RaftNode {
     next_read_id: u64,
     remote_read_responses: Vec<RemoteReadEntry>,
 
-    // Local catalog & revocation mirrors
-    schema_rules: Vec<zdb_core.model.schema.SchemaRule>,
-    schema_version: u64,
-    schema_history_versions: Vec<u64>,
+    // Revocations awaiting delivery
     pending_revocations: Vec<zdb_core.security.revocation.RevocationEvent>,
 
     // Stats for DST assertions
@@ -1201,9 +1244,6 @@ pub fn RaftNode.init(
         pending_reads: Vec.new(),
         next_read_id: 1u64,
         remote_read_responses: Vec.new(),
-        schema_rules: Vec.new(),
-        schema_version: 0u64,
-        schema_history_versions: Vec.new(),
         pending_revocations: Vec.new(),
         elections_started: 0u64,
         snapshots_sent: 0u64,
@@ -1244,6 +1284,7 @@ pub fn RaftNode.close(move rn: RaftNode) needs { zdb_core.io.storage_io.StorageI
         leader_id: _,
         commit_index: _,
         applied_index: _,
+        apply_fault: _,
         term_start_index: _,
         in_pre_vote: _,
         votes_received: _,
@@ -1266,9 +1307,6 @@ pub fn RaftNode.close(move rn: RaftNode) needs { zdb_core.io.storage_io.StorageI
         pending_reads: _,
         next_read_id: _,
         remote_read_responses: _,
-        schema_rules: _,
-        schema_version: _,
-        schema_history_versions: _,
         pending_revocations: _,
         elections_started: _,
         snapshots_sent: _,
@@ -1327,6 +1365,12 @@ pub fn RaftNode.step(
     mut rn: RaftNode,
 ) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { RaftError } {
     let now = zdb_core.io.clock.Clock.now_ns()
+
+    if rn.apply_fault is .Some(e) { fail e }
+    if rn.pe.lsm.is_poisoned() {
+        rn.step_down()
+        fail RaftError.StorageFailure
+    }
 
     // 1. Drain inbound RPCs with per-frame decode resilience
     while true {
@@ -1395,6 +1439,7 @@ pub fn RaftNode.step_down(mut rn: RaftNode) needs { zdb_core.io.clock.Clock } {
 }
 
 pub fn RaftNode.is_catalog_caught_up(rn: RaftNode) -> bool {
+    rn.apply_fault is .None && !rn.pe.lsm.is_poisoned() &&
     rn.applied_index >= rn.leader_commit_observed &&
     rn.pe.current_security_version() >= rn.leader_security_version_observed
 }
@@ -1419,7 +1464,7 @@ pub fn RaftNode.propose_mutation(
 pub fn RaftNode.validate_command(rn: RaftNode, cmd: RaftCommand) fails { RaftError } {
     match cmd {
         .AddIndex(def) => {
-            if def.id != 0u32 && def.name.len() == 0u64 {
+            if def.state == .Dropping || (def.id != 0u32 && def.name.len() == 0u64) {
                 fail RaftError.InvalidIndexDef
             }
             let check_def = zdb_core.partition.index_manager.clone_index_def(def)
@@ -1459,6 +1504,8 @@ pub fn RaftNode.validate_command(rn: RaftNode, cmd: RaftCommand) fails { RaftErr
         }
         .RegisterBoundary(rb) => {
             if rb.partition_source.len() == 0u64 { fail RaftError.InvalidPattern }
+            if rn.pe.boundary_registration(rb.pattern, rb.partition_source, rb.partition_is_literal,
+                rb.bucket_var, rb.bucket_count) is .Conflict { fail RaftError.InvalidPattern }
             let check_reg = zdb_core.model.path.BoundaryRegistry.new()
             try {
                 check_reg.add_rule(
@@ -1472,13 +1519,13 @@ pub fn RaftNode.validate_command(rn: RaftNode, cmd: RaftCommand) fails { RaftErr
                 _ => fail RaftError.InvalidPattern
             }
         }
-        .Mutate(_) | .DeleteSubtree(_) | .GrantMembership(_) | .RevokeMembership(_) => {}
+        .Mutate(_) | .DeleteSubtree(_) | .GrantMembership(_) | .RevokeMembership(_) | .BumpSecurityVersion => {}
     }
 }
 
 priv fn command_entry_kind(cmd: RaftCommand) -> zdb_core.consensus.raft_log.EntryKind {
     match cmd {
-        .GrantMembership(_) | .RevokeMembership(_) | .RegisterPolicy(_) => .SecurityMutation,
+        .GrantMembership(_) | .RevokeMembership(_) | .RegisterPolicy(_) | .BumpSecurityVersion => .SecurityMutation,
         .AddIndex(_) | .SetIndexState(_) | .RegisterBoundary(_) | .DropIndex(_) | .PutSchema(_) | .DeleteSchema(_) | .AdvanceGcFloor(_) => .IndexAdmin,
         .Mutate(_) | .DeleteSubtree(_) => .Command,
     }
@@ -1683,25 +1730,23 @@ pub fn RaftNode.poll_proposal(
     index: u64,
     expected_term: u64,
 ) -> ProposalPollResult needs { zdb_core.io.storage_io.StorageIo } {
+    // Neither cached results nor receipt lookups may bypass a failed barrier.
+    if rn.apply_fault is .Some(_) || rn.pe.lsm.is_poisoned() { return .OutcomeUnknown }
     let i: u64 = 0u64
     while i < rn.applied_results.len() {
-        if rn.applied_results[i].index == index {
+        if rn.applied_results[i].index == index && rn.applied_results[i].term == expected_term {
             let slot = try {
                 rn.applied_results.remove(i)?
             } catch {
                 std.NotFound { .. } => break
             }
-            if slot.term == expected_term {
-                return .Committed(move slot.outcome)
-            } else {
-                return .NotLeader { leader_hint: rn.leader_id }
-            }
+            return .Committed(move slot.outcome)
         }
         i = i + 1u64
     }
 
     if rn.role != .Leader || rn.log.current_term() != expected_term {
-        return .NotLeader { leader_hint: rn.leader_id }
+        return .OutcomeUnknown
     }
     if index <= rn.applied_index {
         let term_ok = match rn.log.term_at(index) {
@@ -1713,11 +1758,11 @@ pub fn RaftNode.poll_proposal(
                 return .Committed(move out)
             }
         }
-        return .NotLeader { leader_hint: rn.leader_id }
+        return .OutcomeUnknown
     }
     if rn.log.term_at(index) is .Some(t) {
         if t != expected_term {
-            return .NotLeader { leader_hint: rn.leader_id }
+            return .OutcomeUnknown
         }
     }
     .Pending
@@ -1734,6 +1779,14 @@ priv fn admin_ok_outcome(entry_idx: u64) -> zdb_core.partition.partition_engine.
     }
 }
 
+priv fn security_outcome(
+    entry_idx: u64, previous: u64, applied: u64,
+) -> zdb_core.partition.partition_engine.MutateOutcome {
+    let outcome = admin_ok_outcome(entry_idx)
+    outcome.security_change = .Some(zdb_core.partition.partition_engine.SecurityChange { previous, applied })
+    move outcome
+}
+
 priv fn RaftNode.lookup_applied_receipt(
     rn: RaftNode,
     index: u64,
@@ -1742,9 +1795,9 @@ priv fn RaftNode.lookup_applied_receipt(
         .Some(e) => move e,
         .None => return .None,
     }
-    if entry.kind == .SecurityMutation || entry.kind == .IndexAdmin {
-        return .Some(admin_ok_outcome(index))
-    }
+    // Applying an admin entry records the log position even when the
+    // state machine rejected the command. After eviction we cannot infer
+    // success from the log kind alone. Only a durable receipt can recover it.
     if entry.kind != .Command {
         return .None
     }
@@ -3574,6 +3627,13 @@ priv fn err_outcome(code: zdb_core.model.record.ErrorCode) -> zdb_core.partition
     }
 }
 
+priv fn RaftNode.advance_applied(
+    mut rn: RaftNode, index: u64,
+) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { RaftError } {
+    try { rn.log.set_applied_index(index)? } catch { _ => fail RaftError.StorageFailure }
+    rn.applied_index = index
+}
+
 priv fn RaftNode.apply_committed_loop(
     mut rn: RaftNode,
 ) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { RaftError } {
@@ -3581,73 +3641,33 @@ priv fn RaftNode.apply_committed_loop(
         let next_idx = rn.applied_index + 1u64
         let entry = match rn.log.get_entry(next_idx) {
             .Some(e) => move e,
-            .None => break,
+            .None => fail RaftError.CorruptRaftState,
         }
-
         match entry.kind {
-            .Noop => {
-                rn.applied_index = next_idx
-                try {
-                    rn.log.set_applied_index(next_idx)?
-                } catch {
-                    _ => fail RaftError.StorageFailure
-                }
-            }
+            .Noop => rn.advance_applied(next_idx)?,
             .Command | .SecurityMutation | .IndexAdmin => {
-                let dec_res: Result<RaftCommand, RaftError> = try {
-                    .Ok(decode_command(entry.data.view_of())?)
-                } catch {
-                    e => .Err(e)
-                }
-                let cmd = match move dec_res {
-                    .Ok(c) => move c,
-                    .Err(_) => {
-                        rn.applied_index = next_idx
-                        try { rn.log.set_applied_index(next_idx)? } catch { _ => fail RaftError.StorageFailure }
-                        rn.record_applied_result(next_idx, entry.term, err_outcome(.InvalidArgument))
-                        continue
+                // A malformed committed entry cannot be interpreted as an
+                // application rejection. Leave the applied prefix intact.
+                let cmd = try { decode_command(entry.data.view_of())? }
+                    catch { _ => fail RaftError.CorruptRaftState }
+                let result = try { rn.apply_decoded_command(cmd, next_idx)? } catch {
+                    e => {
+                        let code: zdb_core.model.record.ErrorCode = match e {
+                            .SchemaVersionEvicted => zdb_core.model.record.ErrorCode.SchemaValidationFailed,
+                            .IndexNotFound => .NotFound,
+                            .FrameTooLarge => .RecordTooLarge,
+                            .IndexIdConflict => .CasConflict,
+                            .InvalidIndexDef | .InvalidPattern | .DuplicateIndexId |
+                            .InvalidPath | .InvalidArgument | .InvalidPolicy => .InvalidArgument,
+                            .PermissionDenied => .PermissionDenied,
+                            other => fail other,
+                        }
+                        rn.advance_applied(next_idx)?
+                        .Some(err_outcome(code))
                     }
                 }
-
-                let app_res: Result<Option<zdb_core.partition.partition_engine.MutateOutcome>, RaftError> = try {
-                    .Ok(rn.apply_decoded_command(cmd, next_idx)?)
-                } catch {
-                    e => .Err(e)
-                }
-                match move app_res {
-                    .Ok(outcome_opt) => {
-                        if move outcome_opt is .Some(outcome) {
-                            rn.record_applied_result(next_idx, entry.term, move outcome)
-                        }
-                    }
-                    .Err(e) => match e {
-                        .IndexNotFound => {
-                            rn.applied_index = next_idx
-                            try { rn.log.set_applied_index(next_idx)? } catch { _ => fail RaftError.StorageFailure }
-                            rn.record_applied_result(next_idx, entry.term, err_outcome(.NotFound))
-                        }
-                        .FrameTooLarge => {
-                            rn.applied_index = next_idx
-                            try { rn.log.set_applied_index(next_idx)? } catch { _ => fail RaftError.StorageFailure }
-                            rn.record_applied_result(next_idx, entry.term, err_outcome(.RecordTooLarge))
-                        }
-                        .IndexIdConflict => {
-                            rn.applied_index = next_idx
-                            try { rn.log.set_applied_index(next_idx)? } catch { _ => fail RaftError.StorageFailure }
-                            rn.record_applied_result(next_idx, entry.term, err_outcome(.CasConflict))
-                        }
-                        .InvalidIndexDef | .InvalidPattern | .DuplicateIndexId | .InvalidPath | .InvalidArgument | .InvalidPolicy => {
-                            rn.applied_index = next_idx
-                            try { rn.log.set_applied_index(next_idx)? } catch { _ => fail RaftError.StorageFailure }
-                            rn.record_applied_result(next_idx, entry.term, err_outcome(.InvalidArgument))
-                        }
-                        .PermissionDenied => {
-                            rn.applied_index = next_idx
-                            try { rn.log.set_applied_index(next_idx)? } catch { _ => fail RaftError.StorageFailure }
-                            rn.record_applied_result(next_idx, entry.term, err_outcome(.PermissionDenied))
-                        }
-                        other => fail other,
-                    },
+                if move result is .Some(outcome) {
+                    rn.record_applied_result(next_idx, entry.term, move outcome)
                 }
             }
         }
@@ -3657,65 +3677,37 @@ priv fn RaftNode.apply_committed_loop(
 priv fn RaftNode.apply_committed(
     mut rn: RaftNode,
 ) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.network_io.NetworkIo } fails { RaftError } {
-    if rn.applied_index >= rn.commit_index {
-        return
-    }
+    if rn.applied_index >= rn.commit_index { return }
 
-    let start_applied = rn.applied_index
-    let orig_log_sync = rn.log.sync_writes
+    // The exclusive node borrow prevents polling while a batch is open.
+    // Even a partial batch (for example, a lagging schema on the next
+    // entry) must sync its completed prefix before exposing any results.
+    let start = rn.applied_index
+    let sync = rn.log.sync_writes
     rn.log.sync_writes = false
-
-    try {
-        rn.apply_committed_loop()?
-    } catch {
-        e => {
-            rn.log.sync_writes = orig_log_sync
-            if rn.applied_index > start_applied && orig_log_sync {
-                let count = rn.applied_index - start_applied
-                let _synced: Result<(), zdb_core.storage.lsm.LsmError> = try {
-                    rn.pe.lsm.sync_wal(count)?
-                    .Ok(())
-                } catch {
-                    err => .Err(err)
-                }
-            }
-            fail e
-        }
-    }
-
-    rn.log.sync_writes = orig_log_sync
-    if rn.applied_index > start_applied && orig_log_sync {
-        let count = rn.applied_index - start_applied
-        try {
-            rn.pe.lsm.sync_wal(count)?
-        } catch {
-            _ => fail RaftError.StorageFailure
-        }
-    }
-
-    if rn.role == .Leader {
-        rn.update_pending_reads()
-    }
-}
-
-priv fn contains_u64(list: [u64], v: u64) -> bool {
-    for item in list {
-        if item == v { return true }
-    }
-    false
-}
-
-priv fn RaftNode.record_schema_version_in_history(mut rn: RaftNode, ver: u64) {
-    if !contains_u64(rn.schema_history_versions.view_of(), ver) {
-        if rn.schema_history_versions.len() >= zdb_core.partition.partition_engine.max_schema_history {
-            let _rm: Result<u64, std.NotFound> = try {
-                .Ok(rn.schema_history_versions.remove(0u64)?)
-            } catch {
-                e => .Err(e)
+    let result: Result<(), RaftError> = try { rn.apply_committed_loop()? }
+    rn.log.sync_writes = sync
+    if sync && rn.applied_index > start {
+        try { rn.pe.lsm.sync_wal(rn.applied_index - start)? } catch {
+            _ => {
+                rn.applied_results.clear()
+                rn.applied_index = start
+                rn.log.hard_state.raft_applied_index = start
+                rn.pe.lsm.set_poisoned()
+                rn.apply_fault = .Some(.StorageFailure)
+                rn.step_down()
+                fail RaftError.StorageFailure
             }
         }
-        rn.schema_history_versions.push(ver)
     }
+    if result is .Err(e) {
+        if e == .CorruptRaftState || rn.pe.lsm.is_poisoned() {
+            rn.apply_fault = .Some(e)
+            rn.step_down()
+        }
+        fail e
+    }
+    if rn.role == .Leader { rn.update_pending_reads() }
 }
 
 priv fn clone_schema_rule(r: zdb_core.model.schema.SchemaRule) -> zdb_core.model.schema.SchemaRule {
@@ -3737,18 +3729,11 @@ priv fn clone_schema_rule(r: zdb_core.model.schema.SchemaRule) -> zdb_core.model
     }
 }
 
-priv fn clone_schema_rules(rules: [zdb_core.model.schema.SchemaRule]) -> Vec<zdb_core.model.schema.SchemaRule> {
-    let out: Vec<zdb_core.model.schema.SchemaRule> = Vec.with_capacity(rules.len())
-    for r in rules {
-        out.push(clone_schema_rule(r))
-    }
-    out
-}
-
 priv fn index_defs_canonical_equal(
     a: zdb_core.model.schema.IndexDef,
     b: zdb_core.model.schema.IndexDef,
 ) -> bool {
+    if a.state == .Dropping || b.state == .Dropping { return false }
     if a.kind != b.kind || a.collection_group != b.collection_group {
         return false
     }
@@ -3785,42 +3770,6 @@ priv fn index_defs_canonical_equal(
     true
 }
 
-priv fn RaftNode.backfill_index_all_partitions(
-    rn: RaftNode,
-    def: zdb_core.model.schema.IndexDef,
-) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftError } {
-    if def.kind == .Fulltext || def.kind == .Vector {
-        return
-    }
-    let pids = try {
-        zdb_core.partition.partition_engine.PartitionEngine.discover_partitions(rn.pe, .None)?
-    } catch {
-        _ => fail RaftError.StorageFailure
-    }
-    for pid in pids.view_of() {
-        let batch = zdb_core.storage.wal.WriteBatch.new()
-        let count = try {
-            zdb_core.partition.partition_engine.PartitionEngine.stage_backfill_index(
-                rn.pe,
-                pid,
-                def,
-                mut batch,
-                .None,
-            )?
-        } catch {
-            zdb_core.partition.partition_engine.PartitionError.ArrayIndexLimitExceeded => fail RaftError.InvalidIndexDef,
-            _ => fail RaftError.StorageFailure,
-        }
-        if count > 0u64 {
-            try {
-                let _ = rn.pe.lsm.apply_write_batch(batch, rn.config.sync_writes)?
-            } catch {
-                _ => fail RaftError.StorageFailure
-            }
-        }
-    }
-}
-
 priv fn RaftNode.apply_decoded_command(
     mut rn: RaftNode,
     cmd: RaftCommand,
@@ -3838,8 +3787,12 @@ priv fn RaftNode.apply_decoded_command(
                 if v > 0u64 && cur_ver < v {
                     fail RaftError.SchemaVersionLagging
                 }
-                if v > 0u64 && v < cur_ver && !contains_u64(rn.schema_history_versions.view_of(), v) {
-                    fail RaftError.SchemaVersionEvicted
+                if v > 0u64 && v < cur_ver {
+                    let present = try { rn.pe.ensure_schema_version(v)? } catch {
+                        zdb_core.partition.partition_engine.PartitionError.CorruptData => fail RaftError.CorruptRaftState,
+                        _ => fail RaftError.StorageFailure,
+                    }
+                    if !present { fail RaftError.SchemaVersionEvicted }
                 }
             }
             let out = try {
@@ -3855,8 +3808,7 @@ priv fn RaftNode.apply_decoded_command(
                     other => err_outcome(other.to_error_code()),
                 },
             }
-            rn.applied_index = entry_idx
-            try { rn.log.set_applied_index(entry_idx)? } catch { _ => fail RaftError.StorageFailure }
+            rn.advance_applied(entry_idx)?
             .Some(move out)
         }
         .DeleteSubtree(d) => {
@@ -3877,8 +3829,7 @@ priv fn RaftNode.apply_decoded_command(
                     other => err_outcome(other.to_error_code()),
                 },
             }
-            rn.applied_index = entry_idx
-            try { rn.log.set_applied_index(entry_idx)? } catch { _ => fail RaftError.StorageFailure }
+            rn.advance_applied(entry_idx)?
             .Some(move out)
         }
         .GrantMembership(g) => {
@@ -3889,6 +3840,7 @@ priv fn RaftNode.apply_decoded_command(
                     .None => 1u64,
                 },
             }
+            if cur_ver == std.u64.MAX { fail RaftError.InvalidArgument }
             let new_ver = cur_ver + 1u64
 
             let wb = zdb_core.storage.wal.WriteBatch.new()
@@ -3921,7 +3873,9 @@ priv fn RaftNode.apply_decoded_command(
             } else if rn.security_tracker is .Some(st) {
                 st.set_version(new_ver)
             }
-            .Some(admin_ok_outcome(entry_idx))
+            if rn.membership_store.is_some() || rn.security_tracker.is_some() {
+                .Some(security_outcome(entry_idx, cur_ver, new_ver))
+            } else { .Some(admin_ok_outcome(entry_idx)) }
         }
         .RevokeMembership(r) => {
             let will_bump = match rn.membership_store {
@@ -3935,6 +3889,7 @@ priv fn RaftNode.apply_decoded_command(
                     .None => 1u64,
                 },
             }
+            if will_bump && cur_ver == std.u64.MAX { fail RaftError.InvalidArgument }
             let new_ver = if will_bump { cur_ver + 1u64 } else { cur_ver }
 
             let wb = zdb_core.storage.wal.WriteBatch.new()
@@ -3963,7 +3918,32 @@ priv fn RaftNode.apply_decoded_command(
             } else if rn.security_tracker is .Some(st) {
                 st.set_version(new_ver)
             }
-            .Some(admin_ok_outcome(entry_idx))
+            if rn.membership_store.is_some() || rn.security_tracker.is_some() {
+                .Some(security_outcome(entry_idx, cur_ver, new_ver))
+            } else { .Some(admin_ok_outcome(entry_idx)) }
+        }
+        .BumpSecurityVersion => {
+            let tracker = match rn.security_tracker {
+                .Some(t) => t.share(),
+                .None => fail RaftError.InvalidArgument,
+            }
+            defer tracker.close()
+            let prev = tracker.current_version()
+            if prev == std.u64.MAX { fail RaftError.InvalidArgument }
+            let next = prev + 1u64
+            let wb = zdb_core.storage.wal.WriteBatch.new()
+            rn.stage_security_version(mut wb, zdb_core.partition.security_catalog.catalog_partition_id, next)
+            let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
+            try { let _ = rn.pe.lsm.apply_write_batch(wb, rn.config.sync_writes)? }
+                catch { _ => fail RaftError.StorageFailure }
+            rn.log.commit_staged_hard_state(next_hs)
+            rn.applied_index = entry_idx
+            if rn.membership_store is .Some(ms) {
+                let event = ms.record_rule_update("*")
+                rn.pending_revocations.push(move event)
+            }
+            tracker.observe(next)
+            .Some(security_outcome(entry_idx, prev, next))
         }
         .RegisterPolicy(rp) => {
             try {
@@ -3979,6 +3959,7 @@ priv fn RaftNode.apply_decoded_command(
                     .None => 1u64,
                 },
             }
+            if cur_ver == std.u64.MAX { fail RaftError.InvalidArgument }
             let new_ver = cur_ver + 1u64
 
             let wb = zdb_core.storage.wal.WriteBatch.new()
@@ -4029,9 +4010,12 @@ priv fn RaftNode.apply_decoded_command(
             } else if rn.security_tracker is .Some(st) {
                 st.set_version(new_ver)
             }
-            .Some(admin_ok_outcome(entry_idx))
+            if rn.membership_store.is_some() || rn.security_tracker.is_some() {
+                .Some(security_outcome(entry_idx, cur_ver, new_ver))
+            } else { .Some(admin_ok_outcome(entry_idx)) }
         }
         .AddIndex(raw_def) => {
+            if raw_def.state == .Dropping { fail RaftError.InvalidIndexDef }
             if raw_def.id != 0u32 && raw_def.name.len() == 0u64 {
                 fail RaftError.InvalidIndexDef
             }
@@ -4063,7 +4047,10 @@ priv fn RaftNode.apply_decoded_command(
                         already_exists = true
                     }
                     .None => {
-                        def.id = rn.pe.index_mgr.next_auto_index_id()
+                        def.id = try { rn.pe.index_mgr.next_catalog_id(rn.pe.lsm)? } catch {
+                            zdb_core.partition.index_manager.IndexManagerError.InvalidIndexDef => fail RaftError.InvalidIndexDef,
+                            _ => fail RaftError.StorageFailure,
+                        }
                         if def.name.len() == 0u64 {
                             def.name = "idx_${def.id}"
                         }
@@ -4078,6 +4065,9 @@ priv fn RaftNode.apply_decoded_command(
             }
 
             if !already_exists {
+                let retired = try { zdb_core.partition.index_manager.IndexManager.is_retired(rn.pe.lsm, def.id)? }
+                    catch { _ => fail RaftError.StorageFailure }
+                if retired || rn.pe.index_mgr.find_index_by_name(def.name) is .Some(_) { fail RaftError.IndexIdConflict }
                 try {
                     zdb_core.partition.index_manager.IndexManager.validate_def(def)?
                 } catch {
@@ -4085,9 +4075,9 @@ priv fn RaftNode.apply_decoded_command(
                 }
             }
 
-            if !already_exists && def.state == .Ready && def.kind != .Fulltext && def.kind != .Vector {
-                rn.backfill_index_all_partitions(def)?
-            }
+            // A replicated create installs metadata only. Each replica builds
+            // its local keys before the replicated Ready intent takes effect.
+            if !already_exists { def.state = .Building }
 
             let wb = zdb_core.storage.wal.WriteBatch.new()
             if !already_exists {
@@ -4121,33 +4111,41 @@ priv fn RaftNode.apply_decoded_command(
                     .Err(_) => fail RaftError.InvalidIndexDef,
                 }
             }
-            .Some(admin_ok_outcome(entry_idx))
+            let outcome = admin_ok_outcome(entry_idx)
+            outcome.replayed = already_exists
+            outcome.result = .Int64(def.id.to_i64())
+            .Some(move outcome)
         }
         .SetIndexState(s) => {
+            if s.state == .Dropping { return rn.apply_drop_index(s.index_id, entry_idx)? }
             let existing_def = match rn.pe.index_mgr.get_index(s.index_id) {
                 .Some(d) => move d,
                 .None => fail RaftError.IndexNotFound,
             }
+            if existing_def.state == .Dropping { fail RaftError.IndexNotFound }
             let updated_def = zdb_core.partition.index_manager.clone_index_def(existing_def)
             updated_def.state = s.state
 
-            if s.state == .Ready && existing_def.state != .Ready {
-                if !rn.pe.is_index_online_build_complete(s.index_id) {
-                    rn.backfill_index_all_partitions(updated_def)?
-                }
-            }
-
+            // Apply only the replicated intent here. A lagging replica has
+            // its own build cursor, snapshot and retention floor. Never scan
+            // user data or expose partially built keys in the apply path.
+            let pending = s.state == .Ready && existing_def.state == .Building &&
+                !rn.pe.index_mgr.locally_prepared(s.index_id)
+            if pending { updated_def.state = .Building }
             let wb = zdb_core.storage.wal.WriteBatch.new()
-            let part_state_key = zdb_core.codec.storage_codec.encode_meta_key(
-                s.partition_id,
-                "${zdb_core.partition.index_manager.index_state_prefix}${s.index_id}",
-            )
+            let marker = zdb_core.partition.index_manager.publication_pending_key(s.index_id)
+            if pending { wb.put(marker.view_of(), [1u8]) } else { wb.delete_owned(move marker) }
+            let catalog = zdb_core.partition.security_catalog.catalog_partition_id
+            let state_name = "${zdb_core.partition.index_manager.index_state_prefix}${s.index_id}"
+            wb.delete_owned(zdb_core.codec.storage_codec.encode_meta_key(catalog, state_name))
+            if s.partition_id != catalog {
+                let part_state_key = zdb_core.codec.storage_codec.encode_meta_key(s.partition_id, state_name)
+                wb.put(part_state_key.view_of(), [s.state.to_u8()])
+            }
             let raft_state_key = encode_index_state_storage_key(rn.config.group_id, s.index_id)
-            let state_val: [u8; 1] = [s.state.to_u8()]
-            wb.put(part_state_key.view_of(), state_val)
-            wb.put(raft_state_key.view_of(), state_val)
+            wb.put(raft_state_key.view_of(), [s.state.to_u8()])
             try {
-                zdb_core.partition.index_manager.IndexManager.stage_index_def(mut wb, "__catalog__", updated_def)?
+                zdb_core.partition.index_manager.IndexManager.stage_index_def(mut wb, catalog, updated_def)?
             } catch {
                 _ => fail RaftError.InvalidIndexDef
             }
@@ -4161,10 +4159,12 @@ priv fn RaftNode.apply_decoded_command(
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
-            let _ = rn.pe.index_mgr.set_index_state(s.index_id, s.state)
+            let _ = rn.pe.index_mgr.set_index_state(s.index_id, updated_def.state)
             .Some(admin_ok_outcome(entry_idx))
         }
         .RegisterBoundary(rb) => {
+            if rn.pe.boundary_registration(rb.pattern, rb.partition_source, rb.partition_is_literal,
+                rb.bucket_var, rb.bucket_count) is .Conflict { fail RaftError.InvalidPattern }
             let check_reg = zdb_core.model.path.BoundaryRegistry.new()
             try {
                 check_reg.add_rule(
@@ -4227,43 +4227,15 @@ priv fn RaftNode.apply_decoded_command(
             if pe_b_res is .Err(_) { fail RaftError.InvalidPattern }
             .Some(admin_ok_outcome(entry_idx))
         }
-        .DropIndex(di) => {
-            let wb = zdb_core.storage.wal.WriteBatch.new()
-            let idx_key = encode_index_def_storage_key(rn.config.group_id, di.index_id)
-            wb.delete(idx_key.view_of())
-            zdb_core.partition.index_manager.IndexManager.stage_delete_index_def(mut wb, "__catalog__", di.index_id)
-
-            let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            try {
-                let _ = rn.pe.lsm.apply_write_batch(wb, rn.config.sync_writes)?
-            } catch {
-                _ => fail RaftError.StorageFailure
-            }
-            rn.log.commit_staged_hard_state(next_hs)
-            rn.applied_index = entry_idx
-
-            let dropped_kind: Option<zdb_core.model.schema.IndexKind> = match rn.pe.index_mgr.get_index(di.index_id) {
-                .Some(def) => .Some(def.kind),
-                .None => .None,
-            }
-            let _ = rn.pe.index_mgr.remove_index(di.index_id)
-            match dropped_kind {
-                .Some(.Fulltext) => zdb_core.partition.partition_engine.PartitionEngine.on_drop_fulltext_index(rn.pe, di.index_id),
-                .Some(.Vector) => zdb_core.partition.partition_engine.PartitionEngine.on_drop_vector_index(rn.pe, di.index_id),
-                .None => {
-                    zdb_core.partition.partition_engine.PartitionEngine.on_drop_fulltext_index(rn.pe, di.index_id)
-                    zdb_core.partition.partition_engine.PartitionEngine.on_drop_vector_index(rn.pe, di.index_id)
-                }
-                _ => {}
-            }
-            .Some(admin_ok_outcome(entry_idx))
-        }
+        .DropIndex(di) => rn.apply_drop_index(di.index_id, entry_idx)?,
         .PutSchema(rule) => {
             if rule.collection_pattern.len() == 0u64 {
                 fail RaftError.InvalidPattern
             }
-            let next_ver = rn.pe.active_schema_version() + 1u64
-            let updated_rules = clone_schema_rules(rn.schema_rules.view_of())
+            let active = rn.pe.active_schema_version()
+            if active == std.u64.MAX { fail RaftError.InvalidArgument }
+            let next_ver = active + 1u64
+            let updated_rules = rn.pe.schema_rules_snapshot()
             let replaced = false
             let i: u64 = 0u64
             while i < updated_rules.len() {
@@ -4286,7 +4258,7 @@ priv fn RaftNode.apply_decoded_command(
             let rule_val = zdb_core.model.schema.encode_schema_rule(rule)
             wb.put(rule_key.view_of(), rule_val.view_of())
             stage_meta_u64(mut wb, zdb_core.partition.security_catalog.catalog_partition_id, schema_version_meta_key, next_ver)
-            let hist_key = encode_schema_hist_key(next_ver)
+            let hist_key = zdb_core.partition.partition_engine.encode_schema_history_meta_key(next_ver)
             let hist_val = zdb_core.model.schema.encode_schema_rule_set(updated_rules.view_of())
             wb.put(hist_key.view_of(), hist_val.view_of())
 
@@ -4299,25 +4271,21 @@ priv fn RaftNode.apply_decoded_command(
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
-            rn.schema_rules = clone_schema_rules(updated_rules.view_of())
-            rn.schema_version = next_ver
-            rn.record_schema_version_in_history(next_ver)
-            zdb_core.partition.partition_engine.PartitionEngine.register_schema_version(
-                rn.pe,
-                next_ver,
-                rn.schema_rules.view_of(),
-            )
+            rn.pe.register_schema_version(next_ver, updated_rules.view_of())
             .Some(admin_ok_outcome(entry_idx))
         }
         .DeleteSchema(ds) => {
             if ds.collection_pattern.len() == 0u64 {
                 fail RaftError.InvalidPattern
             }
-            let next_ver = rn.pe.active_schema_version() + 1u64
+            let active = rn.pe.active_schema_version()
+            if active == std.u64.MAX { fail RaftError.InvalidArgument }
+            let next_ver = active + 1u64
             let updated_rules: Vec<zdb_core.model.schema.SchemaRule> = Vec.new()
-            for r in rn.schema_rules.view_of() {
+            let current = rn.pe.schema_rules_snapshot()
+            for r in move current {
                 if r.collection_pattern != ds.collection_pattern {
-                    updated_rules.push(clone_schema_rule(r))
+                    updated_rules.push(move r)
                 }
             }
 
@@ -4328,7 +4296,7 @@ priv fn RaftNode.apply_decoded_command(
             )
             wb.delete(rule_key.view_of())
             stage_meta_u64(mut wb, zdb_core.partition.security_catalog.catalog_partition_id, schema_version_meta_key, next_ver)
-            let hist_key = encode_schema_hist_key(next_ver)
+            let hist_key = zdb_core.partition.partition_engine.encode_schema_history_meta_key(next_ver)
             let hist_val = zdb_core.model.schema.encode_schema_rule_set(updated_rules.view_of())
             wb.put(hist_key.view_of(), hist_val.view_of())
 
@@ -4341,14 +4309,7 @@ priv fn RaftNode.apply_decoded_command(
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
-            rn.schema_rules = clone_schema_rules(updated_rules.view_of())
-            rn.schema_version = next_ver
-            rn.record_schema_version_in_history(next_ver)
-            zdb_core.partition.partition_engine.PartitionEngine.register_schema_version(
-                rn.pe,
-                next_ver,
-                rn.schema_rules.view_of(),
-            )
+            rn.pe.register_schema_version(next_ver, updated_rules.view_of())
             .Some(admin_ok_outcome(entry_idx))
         }
         .AdvanceGcFloor(ag) => {
@@ -4374,22 +4335,36 @@ priv fn RaftNode.apply_decoded_command(
                 default_replicated_receipt_sweep_max_count.to_u64()
             }
 
+            let bytes_limit = if ag.max_sweep_bytes == 0u32 { default_replicated_receipt_sweep_max_bytes }
+                else { std.num.min(ag.max_sweep_bytes, default_replicated_receipt_sweep_max_bytes) }
             let wb = zdb_core.storage.wal.WriteBatch.new()
-            let has_more = false
-            if eff_floor > 0u64 {
-                let sweep_res = try {
-                    zdb_core.partition.receipts.Receipts.stage_sweep_up_to_floor_bounded(
-                        rn.pe.lsm,
-                        mut wb,
-                        ag.partition_id,
-                        eff_floor,
-                        eff_max_count,
-                        .None,
+            let pending = receipt_sweep_position(rn.pe.lsm, ag.partition_id)?
+            let resume = match move pending {
+                .Some(p) => move p,
+                .None => ReceiptSweepPosition { floor: 0u64, key: Vec.new() },
+            }
+            if resume.floor > cur_floor { fail RaftError.CorruptRaftState }
+            let sweep_floor = if resume.floor > 0u64 { resume.floor } else { eff_floor }
+            let next: Vec<u8> = Vec.new()
+            let restart = false
+            if sweep_floor > 0u64 {
+                let limit = default_replicated_receipt_sweep_max_count.to_u64()
+                let sweep = try {
+                    zdb_core.partition.receipts.Receipts.stage_sweep_page(
+                        rn.pe.lsm, mut wb, ag.partition_id, sweep_floor, eff_max_count, bytes_limit.to_u64(),
+                        .None, resume.key.view_of(), limit,
                     )?
-                } catch {
-                    _ => fail RaftError.StorageFailure
                 }
-                has_more = sweep_res.has_more
+                match move sweep {
+                    .Ok((_, key)) => next = move key,
+                    .Err(.RecordTooLarge) => {
+                        // A smaller per-command budget can be retried under
+                        // the default bound. Do not strand the applied index.
+                        if bytes_limit >= default_replicated_receipt_sweep_max_bytes { fail RaftError.StorageFailure }
+                        restart = true
+                    }
+                    .Err(_) => fail RaftError.StorageFailure,
+                }
             }
             if eff_floor > cur_floor {
                 zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(
@@ -4402,7 +4377,15 @@ priv fn RaftNode.apply_decoded_command(
                 ag.partition_id,
                 receipt_sweep_pending_meta_key,
             )
-            if has_more {
+            if next.len() > 0u64 {
+                let value: Vec<u8> = Vec.with_capacity(9u64 + next.len())
+                value.push('1')
+                zdb_core.codec.storage_codec.encode_u64_be(mut value, sweep_floor)
+                value.push_bytes(next.view_of())
+                wb.put(pending_key.view_of(), value.view_of())
+            } else if restart || sweep_floor < eff_floor {
+                // Complete the previous prefix before rescanning for any
+                // receipts newly covered by a later committed cutoff.
                 wb.put(pending_key.view_of(), "1")
             } else {
                 wb.delete(pending_key.view_of())
@@ -4418,6 +4401,29 @@ priv fn RaftNode.apply_decoded_command(
             .Some(admin_ok_outcome(entry_idx))
         }
     }
+}
+
+priv fn RaftNode.apply_drop_index(
+    mut rn: RaftNode, id: u32, entry_idx: u64,
+) -> Option<zdb_core.partition.partition_engine.MutateOutcome>
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftError }
+{
+    let wb = zdb_core.storage.wal.WriteBatch.new()
+    if rn.pe.index_mgr.get_index(id) is .Some(def) && def.state != .Dropping {
+        try { zdb_core.partition.index_manager.IndexManager.stage_drop(rn.pe.lsm, mut wb, def)? }
+            catch { _ => fail RaftError.StorageFailure }
+    }
+    // Group metadata must not resurrect a retired definition on reopen.
+    // The catalog holds the cleanup work until the final local page.
+    wb.delete_owned(encode_index_def_storage_key(rn.config.group_id, id))
+    wb.delete_owned(encode_index_state_storage_key(rn.config.group_id, id))
+    let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
+    try { let _ = rn.pe.lsm.apply_write_batch(wb, rn.config.sync_writes)? }
+        catch { _ => fail RaftError.StorageFailure }
+    rn.log.commit_staged_hard_state(next_hs)
+    rn.applied_index = entry_idx
+    let _ = rn.pe.index_mgr.set_index_state(id, .Dropping)
+    .Some(admin_ok_outcome(entry_idx))
 }
 
 priv fn RaftNode.stage_security_version(
@@ -4450,6 +4456,15 @@ priv fn RaftNode.stage_security_version(
 priv fn RaftNode.reload_durable_state_machine_meta(
     mut rn: RaftNode,
 ) needs { zdb_core.io.storage_io.StorageIo } fails { RaftError } {
+    // In-process Raft nodes may start with a fresh partition engine.
+    // Recover pending drops even when their old group entries are gone.
+    if rn.config.shard_group_index == 0u32 {
+        try {
+            let _ = zdb_core.partition.index_manager.IndexManager.load_persisted_indexes(
+                rn.pe.index_mgr, rn.pe.lsm, zdb_core.partition.security_catalog.catalog_partition_id, .None,
+            )?
+        } catch { _ => fail RaftError.StorageFailure }
+    }
     // 1. Reload persisted IndexDefs
     let idx_start = encode_meta_range_start(rn.config.group_id, index_def_meta_prefix)
     let idx_end = encode_meta_range_end(idx_start.view_of())
@@ -4504,6 +4519,15 @@ priv fn RaftNode.reload_durable_state_machine_meta(
                 }
                 if id_res is .Ok(idx_id) {
                     if zdb_core.model.schema.IndexState.from_u8(kv.value[0]) is .Some(st) {
+                        if st == .Ready {
+                            let pending = try {
+                                zdb_core.partition.index_manager.IndexManager.publication_pending(rn.pe.lsm, idx_id)?
+                            } catch { _ => { it_st.close(); fail RaftError.StorageFailure } }
+                            if pending {
+                                let _ = rn.pe.index_mgr.set_index_state(idx_id, .Building)
+                                continue
+                            }
+                        }
                         let _ = rn.pe.index_mgr.set_index_state(idx_id, st)
                     }
                 }
@@ -4698,73 +4722,9 @@ priv fn RaftNode.sync_acl_members_from_lsm(
 priv fn RaftNode.reload_persisted_schemas(
     mut rn: RaftNode,
 ) needs { zdb_core.io.storage_io.StorageIo } fails { RaftError } {
-    rn.schema_rules.clear()
-    rn.schema_history_versions.clear()
-    rn.schema_version = 0u64
-
-    let hist_start = encode_meta_range_start(zdb_core.partition.security_catalog.catalog_partition_id, schema_hist_meta_prefix)
-    let hist_end = encode_meta_range_end(hist_start.view_of())
-    let it_h = try { rn.pe.lsm.iterator(hist_start.view_of(), hist_end.view_of(), .None)? } catch { _ => fail RaftError.StorageFailure }
-    let hist_entries: Vec<SchemaHistoryMeta> = Vec.new()
-    while true {
-        let opt = try { it_h.next()? } catch { _ => { it_h.close(); fail RaftError.StorageFailure } }
-        match move opt {
-            .None => break,
-            .Some(kv) => {
-                let hv_res: Result<u64, RaftError> = try {
-                    .Ok(decode_schema_hist_key_ver(kv.key.view_of())?)
-                } catch {
-                    e => .Err(e)
-                }
-                let hv = match hv_res {
-                    .Ok(v) => v,
-                    .Err(_) => continue,
-                }
-                let rules_res: Result<Vec<zdb_core.model.schema.SchemaRule>, RaftError> = try {
-                    .Ok(zdb_core.model.schema.decode_schema_rule_set(kv.value.view_of())?)
-                } catch {
-                    _ => .Err(RaftError.CorruptRaftState)
-                }
-                let rules = match move rules_res {
-                    .Ok(rs) => move rs,
-                    .Err(_) => continue,
-                }
-                hist_entries.push(SchemaHistoryMeta { version: hv, rules: move rules })
-            }
-        }
-    }
-    it_h.close()
-
-    if hist_entries.len() > 0u64 {
-        let start_hi: u64 = if hist_entries.len() > zdb_core.partition.partition_engine.max_schema_history {
-            hist_entries.len() - zdb_core.partition.partition_engine.max_schema_history
-        } else {
-            0u64
-        }
-        let hi = start_hi
-        while hi < hist_entries.len() {
-            let v = hist_entries[hi].version
-            rn.record_schema_version_in_history(v)
-            zdb_core.partition.partition_engine.PartitionEngine.register_schema_version(
-                rn.pe,
-                v,
-                hist_entries[hi].rules.view_of(),
-            )
-            rn.schema_version = v
-            rn.schema_rules = clone_schema_rules(hist_entries[hi].rules.view_of())
-            hi = hi + 1u64
-        }
-    } else {
-        try {
-            zdb_core.consensus.raft_snapshot.reload_persisted_schemas_into_pe(rn.pe)?
-        } catch {
-            _ => fail RaftError.StorageFailure
-        }
-        let active_v = rn.pe.active_schema_version()
-        if active_v > 0u64 {
-            rn.schema_version = active_v
-            rn.record_schema_version_in_history(active_v)
-        }
+    try { rn.pe.load_persisted_schema_catalog(true)? } catch {
+        zdb_core.partition.partition_engine.PartitionError.CorruptData => fail RaftError.CorruptRaftState,
+        _ => fail RaftError.StorageFailure,
     }
 }
 
@@ -4785,27 +4745,8 @@ priv fn RaftNode.record_applied_result(
         }
         i = i + 1u64
     }
-    if rn.applied_results.len() >= rn.config.max_cached_results {
-        let drop_n = rn.applied_results.len() - rn.config.max_cached_results + 1u64
-        let kept: Vec<AppliedResultSlot> = Vec.with_capacity(rn.config.max_cached_results)
-        let ki = drop_n
-        while ki < rn.applied_results.len() {
-            let cur = rn.applied_results[ki]
-            kept.push(AppliedResultSlot {
-                index: cur.index,
-                term: cur.term,
-                outcome: zdb_core.partition.partition_engine.MutateOutcome {
-                    partition_id: cur.outcome.partition_id.clone(),
-                    revision: cur.outcome.revision,
-                    generation: cur.outcome.generation,
-                    status: cur.outcome.status,
-                    result: cur.outcome.result.clone(),
-                    replayed: cur.outcome.replayed,
-                },
-            })
-            ki = ki + 1u64
-        }
-        rn.applied_results = move kept
+    while rn.applied_results.len() >= rn.config.max_cached_results {
+        let _ = try { rn.applied_results.remove(0u64)? } catch { std.NotFound { .. } => return }
     }
     rn.applied_results.push(AppliedResultSlot { index: index, term: term, outcome: move outcome })
 }
@@ -4965,37 +4906,6 @@ priv fn decode_index_state_key_id(key: [u8]) -> u32 fails { RaftError } {
     let off = index_state_meta_prefix.len()
     try {
         zdb_core.codec.storage_codec.read_u32_be(meta.view_of(), mut off)?
-    } catch {
-        _ => fail RaftError.CorruptRaftState
-    }
-}
-
-priv fn encode_schema_hist_key(ver: u64) -> Vec<u8> {
-    let meta: Vec<u8> = Vec.with_capacity(schema_hist_meta_prefix.len() + 8u64)
-    meta.push_bytes(schema_hist_meta_prefix)
-    meta.push_u64_be(ver)
-    let buf: Vec<u8> = Vec.new()
-    buf.push(zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8())
-    zdb_core.codec.storage_codec.encode_bytes(mut buf, zdb_core.partition.security_catalog.catalog_partition_id)
-    zdb_core.codec.storage_codec.encode_bytes(mut buf, meta.view_of())
-    buf
-}
-
-priv fn decode_schema_hist_key_ver(key: [u8]) -> u64 fails { RaftError } {
-    if key.len() == 0u64 || key[0] != zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8() {
-        fail RaftError.CorruptRaftState
-    }
-    let pos: u64 = 1u64
-    let _gid = try { zdb_core.codec.storage_codec.decode_bytes(key, mut pos)? } catch { _ => fail RaftError.CorruptRaftState }
-    let meta = try { zdb_core.codec.storage_codec.decode_bytes(key, mut pos)? } catch { _ => fail RaftError.CorruptRaftState }
-    if meta.len() != schema_hist_meta_prefix.len() + 8u64 ||
-       !std.bytes.eq(meta.view_of()[0u64..schema_hist_meta_prefix.len()], schema_hist_meta_prefix)
-    {
-        fail RaftError.CorruptRaftState
-    }
-    let off = schema_hist_meta_prefix.len()
-    try {
-        zdb_core.codec.storage_codec.read_u64_be(meta.view_of(), mut off)?
     } catch {
         _ => fail RaftError.CorruptRaftState
     }
@@ -5304,6 +5214,27 @@ test "RaftNode 3-node election, deterministic apply, ReadIndex, follower_read fa
             .NotLeader { .. } => { assert false; return },
         }
 
+        // Simulate the leader losing authority at the observation point.
+        // Even if the entry later commits, this poll cannot redirect it.
+        if rn1.is_leader() {
+            rn1.role = .Follower
+            let lost = provide { zdb_core.io.sim_io.SimStorageLayer(sim1.handle()) } { rn1.poll_proposal(pidx, pterm) }
+            assert lost is .OutcomeUnknown
+            rn1.role = .Leader
+        }
+        if rn2.is_leader() {
+            rn2.role = .Follower
+            let lost = provide { zdb_core.io.sim_io.SimStorageLayer(sim2.handle()) } { rn2.poll_proposal(pidx, pterm) }
+            assert lost is .OutcomeUnknown
+            rn2.role = .Leader
+        }
+        if rn3.is_leader() {
+            rn3.role = .Follower
+            let lost = provide { zdb_core.io.sim_io.SimStorageLayer(sim3.handle()) } { rn3.poll_proposal(pidx, pterm) }
+            assert lost is .OutcomeUnknown
+            rn3.role = .Leader
+        }
+
         let s: u64 = 0u64
         while s < 25u64 {
             clk.advance_ms(5i64)
@@ -5312,6 +5243,17 @@ test "RaftNode 3-node election, deterministic apply, ReadIndex, follower_read fa
             provide { zdb_core.io.sim_io.SimStorageLayer(sim3.handle()) } { rn3.step()? }
             s = s + 1u64
         }
+
+        // A stale poll cannot consume the matching result or suggest a
+        // retry on a different leader after the append was accepted.
+        let old = if rn1.is_leader() {
+            provide { zdb_core.io.sim_io.SimStorageLayer(sim1.handle()) } { rn1.poll_proposal(pidx, pterm + 1u64) }
+        } else if rn2.is_leader() {
+            provide { zdb_core.io.sim_io.SimStorageLayer(sim2.handle()) } { rn2.poll_proposal(pidx, pterm + 1u64) }
+        } else {
+            provide { zdb_core.io.sim_io.SimStorageLayer(sim3.handle()) } { rn3.poll_proposal(pidx, pterm + 1u64) }
+        }
+        assert old is .OutcomeUnknown
 
         // Poll committed outcome on leader
         let polled = if rn1.is_leader() {
@@ -5456,6 +5398,19 @@ test "RaftNode crash recovery persists ACLs, RLS policies, IndexDefs, IndexState
                 fields: [zdb_core.model.schema.IndexField { name: "priority", direction: .Desc }].to_vec(),
                 state: .Building,
             }))?
+            node.step()?
+            let builder = zdb_core.partition.online_index_builder.OnlineIndexBuilder.new(
+                pe, zdb_core.partition.online_index_builder.BuildConfig {},
+            )
+            defer builder.close()
+            let snapshot = lsm.open_snapshot()
+            let page = zdb_core.partition.partition_engine.partition_page(lsm, [], snapshot.seq)?
+            lsm.release_snapshot(snapshot)
+            assert page.resume.len() == 0u64 && page.malformed == 0u64
+            for pid in page.ids.view_of() { builder.start_registered(pid, 42u32)? }
+            while builder.has_active_jobs() { let _ = builder.run_step()? }
+            assert builder.ready_for_publication(42u32)?
+            assert pe.index_mgr.locally_prepared(42u32)
             let _ = node.propose_command(.SetIndexState(SetIndexStateCmd {
                 partition_id: "acme",
                 index_id: 42u32,
@@ -5473,8 +5428,30 @@ test "RaftNode crash recovery persists ACLs, RLS policies, IndexDefs, IndexState
                 .Some(idx) => assert idx.state == .Ready,
                 .None => assert false,
             }
+            assert t.current_version() == 5u64
+            let noop = node.propose_command(.RevokeMembership(RevokeMembershipCmd {
+                partition_id: "__catalog__", org_id: "acme", uid: "bob",
+            }))?
+            node.step()?
+            assert t.current_version() == 5u64
+            let bump = node.propose_command(.BumpSecurityVersion)?
+            node.step()?
+            if noop is .Proposed { index, term } {
+                if node.poll_proposal(index, term) is .Committed(out) {
+                    assert out.security_change == .Some(zdb_core.partition.partition_engine.SecurityChange {
+                        previous: 5u64, applied: 5u64,
+                    })
+                } else { assert false }
+            } else { assert false }
+            if bump is .Proposed { index, term } {
+                if node.poll_proposal(index, term) is .Committed(out) {
+                    assert out.security_change == .Some(zdb_core.partition.partition_engine.SecurityChange {
+                        previous: 5u64, applied: 6u64,
+                    })
+                } else { assert false }
+            } else { assert false }
             expected_sec_ver = t.current_version()
-            assert expected_sec_ver == 5u64
+            assert expected_sec_ver == 6u64
         }
 
         sim.crash()
@@ -5520,6 +5497,110 @@ test "RaftNode crash recovery persists ACLs, RLS policies, IndexDefs, IndexState
                 }
                 .None => assert false,
             }
+        }
+    }
+}
+
+test "Raft data groups apply delayed mutations with the exact shared schema across cache eviction" {
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    let ch = zdb_core.consensus.raft_transport.ChannelNetworkIo.new()
+    defer ch.close()
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1101u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let single: [u32; 1] = [1u32]
+
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.consensus.raft_transport.ChannelNetworkLayer(ch.handle()),
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("schema_groups", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let breg = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        let mem_none: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let trk_none: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move breg,
+            zdb_core.model.schema.SchemaRegistry.new(), zdb_core.security.rls_compiler.RlsEngine.new(),
+            mem_none, trk_none, zdb_core.model.record.RecordConfig {},
+        )
+        match move mem_none { .Some(m) => m.close(), .None => {} }
+        match move trk_none { .Some(t) => t.close(), .None => {} }
+        defer pe.close()
+
+        let catalog = RaftNode.init(
+            1u32, single, RaftConfig {
+                group_id: "__catalog_raft__", shard_group_index: 0u32, shard_group_count: 2u32,
+                auto_compact_threshold: 0u64,
+            }, 1101u64, pe, .None, .None, .None,
+        )?
+        defer catalog.close()
+        let data = RaftNode.init(
+            1u32, single, RaftConfig {
+                group_id: "__data_raft__", shard_group_index: 1u32, shard_group_count: 2u32,
+                auto_compact_threshold: 0u64,
+            }, 1102u64, pe, .None, .None, .None,
+        )?
+        defer data.close()
+        clk.advance_ms(500i64)
+        catalog.step()?
+        data.step()?
+        assert catalog.is_leader() && data.is_leader()
+        let rule = zdb_core.model.schema.SchemaRule {
+            collection_pattern: r#"/orgs/$orgId/posts/$postId"#, mode: .Strict,
+            fields: [zdb_core.model.schema.FieldRule {
+                name: "title", field_type: .String, required: true,
+            }].to_vec(),
+        }
+        let _ = catalog.propose_command(.PutSchema(clone_schema_rule(rule)))?
+        catalog.step()?
+        assert pe.active_schema_version() == 1u64
+        let round = 0u64
+        while round < 5u64 {
+            let required = if round == 4u64 { "author" } else { "title" }
+            let doc = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: required, value: .String("ok") },
+            ])?
+            let proposal = data.propose_command(.Mutate(MutateCmd {
+                env: zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "delayed", mutation_id: "m-${round}", op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/b/posts/p${round}")?, payload: move doc,
+                },
+                has_exact_schema_version: round == 1u64 || round == 3u64,
+                min_schema_version: if round == 3u64 { 2u64 } else if round == 1u64 { 1u64 } else { 0u64 },
+            }))?
+            if round == 0u64 || round == 1u64 {
+                // Leave the accepted write unapplied while the other group advances.
+                rule.fields[0u64].name = "author"
+                let advance = if round == 0u64 { 1u64 } else { zdb_core.partition.partition_engine.max_schema_history + 1u64 }
+                while advance > 0u64 {
+                    let _ = catalog.propose_command(.PutSchema(clone_schema_rule(rule)))?
+                    catalog.step()?
+                    advance = advance - 1u64
+                }
+                if round == 1u64 {
+                    // Reopening bounds the memory cache and preserves older durable versions.
+                    catalog.reload_persisted_schemas()?
+                }
+            }
+            if round == 3u64 {
+                let retired = zdb_core.partition.partition_engine.encode_schema_history_meta_key(2u64)
+                let wb = zdb_core.storage.wal.WriteBatch.new()
+                wb.delete(retired.view_of())
+                let _ = lsm.apply_write_batch(wb, true)?
+                catalog.reload_persisted_schemas()?
+            }
+            let current = pe.active_schema_version()
+            data.step()?
+            assert pe.active_schema_version() == current
+            if proposal is .Proposed { index, term } {
+                if data.poll_proposal(index, term) is .Committed(out) {
+                    if round == 2u64 || round == 3u64 { assert out.status == .SchemaValidationFailed }
+                    else { assert out.status == .Ok }
+                } else { assert false }
+            } else { assert false }
+            round = round + 1u64
         }
     }
 }
@@ -5615,6 +5696,10 @@ test "RaftNode propose_command_batch, schemas, advance_gc_floor, and malformed R
         node.step()?
         assert zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(lsm, "b", .None)? == 2u64
         assert has_receipt_sweep_pending(lsm, "b")?
+        if receipt_sweep_position(lsm, "b")? is .Some(cursor) {
+            assert cursor.floor == 2u64 && cursor.key.len() > 0u64
+        } else { assert false }
+
 
         let _ = node.propose_command(.AdvanceGcFloor(AdvanceGcFloorCmd {
             partition_id: "b",
@@ -5624,6 +5709,20 @@ test "RaftNode propose_command_batch, schemas, advance_gc_floor, and malformed R
         }))?
         node.step()?
         assert !has_receipt_sweep_pending(lsm, "b")?
+
+        // A valid but tiny byte budget must not wedge Raft on this entry.
+        let _ = node.propose_command(.AdvanceGcFloor(AdvanceGcFloorCmd {
+            partition_id: "b", new_gc_floor: 4u64, max_sweep_bytes: 1u32,
+        }))?
+        node.step()?
+        assert has_receipt_sweep_pending(lsm, "b")?
+        assert zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(lsm, "b", .None)? == 4u64
+        let _ = node.propose_command(.AdvanceGcFloor(AdvanceGcFloorCmd {
+            partition_id: "b", new_gc_floor: 4u64,
+        }))?
+        node.step()?
+        assert !has_receipt_sweep_pending(lsm, "b")?
+
     }
 }
 
@@ -6134,6 +6233,31 @@ test "RaftNode RegisterBoundary updates PartitionEngine boundaries and survives 
                 _ => assert false,
             }
 
+            let record = zdb_core.model.path.Path.parse("/orgs/org_42/items/i1")?
+            let (wire_pid, whole) = pe.resolve_wire_target(record)?
+            assert whole && wire_pid == "org_42"
+            let (sub_pid, direct) = pe.resolve_wire_target(zdb_core.model.path.Path.parse("/orgs/org_42/items/i1/title")?)?
+            assert !direct && sub_pid == wire_pid
+
+            // A repeated registration has no effect on routing or rule
+            // order. Rebinding an existing pattern must not reach the log.
+            let count = pe.boundaries_snapshot().rules.len()
+            let repeated = node.propose_command(.RegisterBoundary(RegisterBoundaryCmd {
+                pattern: r#"/orgs/$orgId/items/$itemId"#, partition_source: "orgId",
+                partition_is_literal: false, bucket_var: .None, bucket_count: 0u32,
+            }))?
+            node.step()?
+            assert repeated is .Proposed { .. }
+            assert pe.boundaries_snapshot().rules.len() == count
+            let prev = node.log.last_index()
+            let changed: Result<ProposalSubmitResult, RaftError> = try {
+                node.propose_command(.RegisterBoundary(RegisterBoundaryCmd {
+                    pattern: r#"/orgs/$orgId/items/$itemId"#, partition_source: "other",
+                    partition_is_literal: true, bucket_var: .None, bucket_count: 0u32,
+                }))?
+            }
+            assert changed is .Err(.InvalidPattern)
+            assert node.log.last_index() == prev
             let snap_breg = pe.boundaries_snapshot()
             let res = snap_breg.resolve(zdb_core.model.path.Path.parse("/orgs/org_42/items/i1")?)?
             assert res.partition_id == "org_42"
@@ -6161,6 +6285,265 @@ test "RaftNode RegisterBoundary updates PartitionEngine boundaries and survives 
             let snap_breg2 = pe2.boundaries_snapshot()
             let res2 = snap_breg2.resolve(zdb_core.model.path.Path.parse("/orgs/org_99/items/i2")?)?
             assert res2.partition_id == "org_99"
+        }
+    }
+}
+
+test "RaftNode index retirement and receipt progress survive independent cleanup and repeated restart" {
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    let ch = zdb_core.consensus.raft_transport.ChannelNetworkIo.new()
+    defer ch.close()
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1088u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let single: [u32; 1] = [1u32]
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.consensus.raft_transport.ChannelNetworkLayer(ch.handle()),
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+    } {
+        let removed = 0u64
+        let retired = false
+        let last_applied = 0u64
+        for round in 0..18u64 {
+            if round > 0u64 { sim.crash() }
+            let lsm = zdb_core.storage.lsm.LsmEngine.open("retired", zdb_core.storage.lsm.LsmConfig {})?
+            defer lsm.close()
+            let mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+            let ver: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+            let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+                lsm, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+                zdb_core.security.rls_compiler.RlsEngine.new(), mem, ver, zdb_core.model.record.RecordConfig {},
+            )
+            if move mem is .Some(m) { m.close() }
+            if move ver is .Some(t) { t.close() }
+            defer pe.close()
+            let node = RaftNode.init(1u32, single, RaftConfig { auto_compact_threshold: 0u64 }, 1201u64, pe, .None, .None, .None)?
+            defer node.close()
+            assert node.applied_index >= last_applied
+            clk.advance_ms(400i64)
+            node.step()?
+            assert node.is_leader()
+            let def = zdb_core.model.schema.IndexDef {
+                id: 41u32, name: "by_value", collection_pattern: "/items", kind: .Scalar, state: .Ready,
+                fields: [zdb_core.model.schema.IndexField { name: "value", direction: .Asc }],
+            }
+            if round == 0u64 {
+                let _ = node.propose_command(.AddIndex(def.clone()))?
+                node.step()?
+                let _ = node.propose_command(.SetIndexState(SetIndexStateCmd {
+                    partition_id: "__catalog__", index_id: 41u32, state: .Ready,
+                }))?
+                node.step()?
+                for i in 0..5u64 {
+                    let value = zdb_core.model.value.build_canonical_object([
+                        zdb_core.model.value.Field { key: "value", value: .Int64(i.to_i64()) },
+                    ])?
+                    let _ = node.propose_command(.Mutate(MutateCmd {
+                        env: zdb_core.model.mutation.MutationEnvelope {
+                            client_id: "writer", mutation_id: "m$i", op: .Set,
+                            path: zdb_core.model.path.Path.parse("/items/d$i")?, payload: move value,
+                        },
+                    }))?
+                    node.step()?
+                }
+                let _ = node.propose_command(.AdvanceGcFloor(AdvanceGcFloorCmd {
+                    partition_id: "items", new_gc_floor: 4u64, max_sweep_receipts: 1u32,
+                }))?
+                node.step()?
+                let _ = node.propose_command(.DropIndex(DropIndexCmd { index_id: 41u32 }))?
+                node.step()?
+                assert has_receipt_sweep_pending(lsm, "items")?
+            }
+            if round > 0u64 && round < 4u64 {
+                if receipt_sweep_position(lsm, "items")? is .Some(cursor) {
+                    let expected = zdb_core.codec.storage_codec.encode_receipt_key("items", "writer", "m$round")
+                    assert cursor.floor == 4u64 && std.bytes.eq(cursor.key.view_of(), expected.view_of())
+                } else { assert false }
+                let _ = node.propose_command(.AdvanceGcFloor(AdvanceGcFloorCmd {
+                    partition_id: "items", new_gc_floor: 4u64, max_sweep_receipts: 1u32,
+                }))?
+                node.step()?
+            }
+            if round >= 3u64 { assert !has_receipt_sweep_pending(lsm, "items")? }
+            if retired {
+                assert pe.index_mgr.get_index(41u32) is .None
+                assert removed == 5u64
+                let result = node.propose_command(.AddIndex(def))?
+                node.step()?
+                if result is .Proposed { index, term } {
+                    if node.poll_proposal(index, term) is .Committed(out) {
+                        assert out.status == .CasConflict
+                    } else { assert false }
+                    assert node.poll_proposal(index, term) is .OutcomeUnknown
+                } else { assert false }
+                assert pe.index_mgr.get_index(41u32) is .None
+                assert pe.index_mgr.get_index(42u32) is .Some(_)
+                let rows = lsm.iterator([2u8], [3u8], .None)?
+                defer rows.close()
+                let count = 0u64
+                while true {
+                    let item = rows.next()?
+                    if item is .Some(row) {
+                        let off = 1u64
+                        let _ = zdb_core.codec.storage_codec.decode_bytes(row.key.view_of(), mut off)?
+                        assert zdb_core.codec.storage_codec.read_u32_be(row.key.view_of(), mut off)? == 42u32
+                        count = count + 1u64
+                    } else { break }
+                }
+                assert count == 5u64
+                break
+            }
+            if pe.index_mgr.get_index(41u32) is .Some(d) {
+                assert d.state == .Dropping
+            } else { assert false }
+            if round == 1u64 {
+                let promotion = node.propose_command(.SetIndexState(SetIndexStateCmd {
+                    partition_id: "__catalog__", index_id: 41u32, state: .Ready,
+                }))?
+                node.step()?
+                if promotion is .Proposed { index, term } {
+                    if node.poll_proposal(index, term) is .Committed(out) {
+                        assert out.status == .NotFound
+                    } else { assert false }
+                } else { assert false }
+                let new_def = zdb_core.partition.index_manager.clone_index_def(def)
+                new_def.id = 0u32
+                let _ = node.propose_command(.AddIndex(move new_def))?
+                node.step()?
+                assert pe.index_mgr.get_index(42u32) is .Some(_)
+                let builder = zdb_core.partition.online_index_builder.OnlineIndexBuilder.new(
+                    pe, zdb_core.partition.online_index_builder.BuildConfig {},
+                )
+                defer builder.close()
+                let snapshot = lsm.open_snapshot()
+                let page = zdb_core.partition.partition_engine.partition_page(lsm, [], snapshot.seq)?
+                lsm.release_snapshot(snapshot)
+                assert page.resume.len() == 0u64 && page.malformed == 0u64
+                for pid in page.ids.view_of() { builder.start_registered(pid, 42u32)? }
+                while builder.has_active_jobs() { let _ = builder.run_step()? }
+                assert builder.ready_for_publication(42u32)?
+                assert pe.index_mgr.locally_prepared(42u32)
+                let _ = node.propose_command(.SetIndexState(SetIndexStateCmd {
+                    partition_id: "__catalog__", index_id: 42u32, state: .Ready,
+                }))?
+                node.step()?
+                assert pe.is_index_online_build_complete(42u32)
+            }
+            let gc = zdb_core.partition.gc.GcManager.new(pe, zdb_core.partition.gc.GcConfig {
+                max_deletes_per_step: 1u64, max_scanned_per_step: 1u64,
+            })
+            defer gc.close()
+            let stats = gc.collect_dropped_indexes("items", 1u64)?
+            assert stats.len() == 1u64 && stats[0].scanned <= 1u64 && stats[0].keys_deleted <= 1u64
+            removed = removed + stats[0].keys_deleted
+            retired = stats[0].def_removed
+            last_applied = node.applied_index
+        }
+        assert retired && removed == 5u64
+    }
+}
+
+test "RaftNode Ready commits intent without a local scan, survives restart and waits for validated keys" {
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    let ch = zdb_core.consensus.raft_transport.ChannelNetworkIo.new()
+    defer ch.close()
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1089u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let single: [u32; 1] = [1u32]
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.consensus.raft_transport.ChannelNetworkLayer(ch.handle()),
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+    } {
+        let last_applied = 0u64
+        for round in 0..3u64 {
+            if round > 0u64 { sim.crash() }
+            let lsm = zdb_core.storage.lsm.LsmEngine.open("pending", zdb_core.storage.lsm.LsmConfig {})?
+            defer lsm.close()
+            let mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+            let ver: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+            let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+                lsm, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+                zdb_core.security.rls_compiler.RlsEngine.new(), mem, ver, zdb_core.model.record.RecordConfig {},
+            )
+            if move mem is .Some(m) { m.close() }
+            if move ver is .Some(t) { t.close() }
+            defer pe.close()
+            let node = RaftNode.init(1u32, single, RaftConfig { auto_compact_threshold: 0u64 }, 1201u64, pe, .None, .None, .None)?
+            defer node.close()
+            assert node.applied_index >= last_applied
+            clk.advance_ms(400i64)
+            node.step()?
+            assert node.is_leader()
+            let def = zdb_core.model.schema.IndexDef {
+                id: 41u32, name: "by_value", collection_pattern: "/items", kind: .Scalar, state: .Building,
+                fields: [zdb_core.model.schema.IndexField { name: "value", direction: .Asc }],
+            }
+            let value = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "value", value: .Int64(12i64) },
+            ])?
+            let path = zdb_core.model.path.Path.parse("/items/shoe")?
+            let keys = zdb_core.partition.index_manager.IndexManager.build_record_index_keys("items", def, path, value)?
+            assert keys.len() == 1u64
+            if round == 0u64 {
+                let _ = node.propose_command(.Mutate(MutateCmd {
+                    env: zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "store", mutation_id: "m1", op: .Set,
+                        path, payload: move value,
+                    },
+                }))?
+                node.step()?
+                let eager = def.clone()
+                eager.state = .Ready
+                let _ = node.propose_command(.AddIndex(move eager))?
+                node.step()?
+                if pe.index_mgr.get_index(41u32) is .Some(created) {
+                    assert created.state == .Building
+                } else { assert false }
+                assert lsm.get(keys[0].view_of(), .None)? is .None
+                assert !pe.index_mgr.locally_prepared(41u32)
+                let _ = node.propose_command(.SetIndexState(SetIndexStateCmd {
+                    partition_id: "__catalog__", index_id: 41u32, state: .Ready,
+                }))?
+                node.step()?
+                last_applied = node.applied_index
+            }
+            if round < 2u64 {
+                assert zdb_core.partition.index_manager.IndexManager.publication_pending(lsm, 41u32)?
+                assert !pe.is_index_online_build_complete(41u32)
+                assert lsm.get(keys[0].view_of(), .None)? is .None
+            }
+            if round == 1u64 {
+                let builder = zdb_core.partition.online_index_builder.OnlineIndexBuilder.new(
+                    pe, zdb_core.partition.online_index_builder.BuildConfig { batch_records: 1u64 },
+                )
+                defer builder.close()
+                assert !builder.publish_local_if_complete(41u32)?
+                let snapshot = lsm.open_snapshot()
+                let page = zdb_core.partition.partition_engine.partition_page(lsm, [], snapshot.seq)?
+                lsm.release_snapshot(snapshot)
+                assert page.resume.len() == 0u64 && page.malformed == 0u64
+                for pid in page.ids.view_of() { builder.start_registered(pid, 41u32)? }
+                for step in 0..16u64 {
+                    if !builder.has_active_jobs() { break }
+                    let _ = builder.run_step()?
+                }
+                assert builder.ready_for_publication(41u32)?
+                sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { enospc_after_bytes: .Some(0u64) })
+                assert (try { builder.publish_local_if_complete(41u32)? }) is .Err(.StorageFailure)
+                sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
+                assert !pe.is_index_online_build_complete(41u32)
+                assert zdb_core.partition.index_manager.IndexManager.publication_pending(lsm, 41u32)?
+                assert builder.publish_local_if_complete(41u32)?
+            }
+            if round > 0u64 {
+                assert !zdb_core.partition.index_manager.IndexManager.publication_pending(lsm, 41u32)?
+                assert !pe.index_mgr.locally_prepared(41u32)
+                assert pe.is_index_online_build_complete(41u32)
+                assert lsm.get(keys[0].view_of(), .None)? is .Some(_)
+            }
         }
     }
 }

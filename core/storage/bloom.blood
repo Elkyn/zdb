@@ -76,7 +76,7 @@ pub fn BloomFilter.init_with_version(
     }
 }
 
-priv fn hash_pair_v2(key: [u8]) -> (u32, u32) {
+pub fn hash_pair_v2(key: [u8]) -> (u32, u32) {
     let h = zdb_core.io.rng.Rng.wyhash(wyhash_seed_1, key)
     let h1 = (h & 0xFFFFFFFFu64).to_u32()
     let h2 = ((h >> 32) & 0xFFFFFFFFu64).to_u32() | 1u32
@@ -105,19 +105,23 @@ pub fn BloomFilter.add(mut bf: BloomFilter, key: [u8]) {
                 i = i + 1u8
             }
         }
-        .V2SplitWyhashFastrange => {
-            let (h1, h2) = hash_pair_v2(key)
-            let m = bf.bit_count
-            let acc = h1
-            let i: u8 = 0u8
-            while i < bf.num_hashes {
-                let bit_pos = fast_range32(acc, m)
-                let word_idx = bit_pos >> 6
-                bf.bits[word_idx] = bf.bits[word_idx] | (1u64 << (bit_pos & 63))
-                acc = acc + h2
-                i = i + 1u8
-            }
-        }
+        .V2SplitWyhashFastrange => bf.add_v2_hash(hash_pair_v2(key)),
+    }
+}
+
+/// SST construction stores one hash pair per key while learning the
+/// final key count. The V2 on-disk bit layout is independent of staging.
+@overflow(wrap)
+pub fn BloomFilter.add_v2_hash(mut bf: BloomFilter, pair: (u32, u32)) {
+    assert bf.hash_version == .V2SplitWyhashFastrange
+    let (acc, step) = pair
+    let i = 0u8
+    while i < bf.num_hashes {
+        let pos = fast_range32(acc, bf.bit_count)
+        let word = pos >> 6
+        bf.bits[word] = bf.bits[word] | (1u64 << (pos & 63u64))
+        acc = acc + step
+        i = i + 1u8
     }
 }
 
@@ -183,31 +187,13 @@ pub fn BloomFilter.to_bytes(bf: BloomFilter) -> Vec<u8> {
     buf
 }
 
-priv fn read_u32_le(src: [u8], pos: u64) -> u32 {
-    src[pos].to_u32() |
-        (src[pos + 1].to_u32() << 8) |
-        (src[pos + 2].to_u32() << 16) |
-        (src[pos + 3].to_u32() << 24)
-}
-
-priv fn read_u64_le(src: [u8], pos: u64) -> u64 {
-    src[pos].to_u64() |
-        (src[pos + 1].to_u64() << 8) |
-        (src[pos + 2].to_u64() << 16) |
-        (src[pos + 3].to_u64() << 24) |
-        (src[pos + 4].to_u64() << 32) |
-        (src[pos + 5].to_u64() << 40) |
-        (src[pos + 6].to_u64() << 48) |
-        (src[pos + 7].to_u64() << 56)
-}
-
 pub fn BloomFilter.deserialize(raw: [u8]) -> BloomFilter fails { BloomError } {
     if raw.len() < 9 {
         fail BloomError.CorruptBloom
     }
-    let bit_count = read_u32_le(raw, 0)
+    let bit_count = std.bytes.load_u32_le(raw, 0)
     let raw_num_hashes = raw[4]
-    let word_count = read_u32_le(raw, 5).to_u64()
+    let word_count = std.bytes.load_u32_le(raw, 5).to_u64()
     if raw.len() != 9 + word_count * 8 {
         fail BloomError.CorruptBloom
     }
@@ -231,7 +217,7 @@ pub fn BloomFilter.deserialize(raw: [u8]) -> BloomFilter fails { BloomError } {
     let words: Vec<u64> = Vec.with_capacity(word_count)
     let i: u64 = 0
     while i < word_count {
-        words.push(read_u64_le(raw, 9 + i * 8))
+        words.push(std.bytes.load_u64_le(raw, 9 + i * 8))
         i = i + 1
     }
     BloomFilter {
@@ -495,4 +481,16 @@ test "BloomFilter wyhash compatibility with Zig std.hash.Wyhash" {
     assert zdb_core.io.rng.Rng.wyhash(wyhash_seed_1, "0123456789abcdef") == 0x4486a83c185bb5d4u64
     assert zdb_core.io.rng.Rng.wyhash(wyhash_seed_1, "0123456789abcdefg") == 0x4cf5835de1caf35au64
     assert zdb_core.io.rng.Rng.wyhash(wyhash_seed_1, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == 0x8b0a37e0f2b4a2d6u64
+}
+
+test "Bloom staged 64-bit hash pairs match direct insertion and preserve every key" {
+    let direct = BloomFilter.init(1024u64, 14u8)
+    let staged = BloomFilter.init(1024u64, 14u8)
+    for i in 0..1024u64 {
+        let key = "org/$i/books"
+        direct.add(key)
+        staged.add_v2_hash(hash_pair_v2(key))
+    }
+    assert direct == staged
+    for i in 0..1024u64 { assert staged.may_contain("org/$i/books") }
 }

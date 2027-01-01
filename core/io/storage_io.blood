@@ -22,6 +22,8 @@ pub enum FileAdvice {
 
 @derive(Copy, Eq, Show)
 pub enum StorageError {
+    DirectoryBusy,
+    InterruptedRestore,
     FileNotFound,
     PathAlreadyExists,
     AccessDenied,
@@ -32,11 +34,58 @@ pub enum StorageError {
     OutOfMemory,
 }
 
+@derive(Copy, Eq, Show)
+pub enum RecoveryReason {
+    MissingSegment,
+    InvalidHeader,
+    InvalidHead,
+    ChecksumBudgetExceeded,
+    MissingWatermark,
+    InvalidWatermark,
+    ShortRead,
+    SegmentIo,
+    InvalidLength,
+    SegmentTooLarge,
+    ChecksumMismatch,
+    SequenceGap,
+    IncompletePrefix,
+    AmbiguousTail,
+    InvalidBatch,
+}
+
+/// Coordinates only. No document keys or values are sent to the logger.
+@derive(Copy, Eq, Show)
+pub struct RecoveryIssue {
+    reason: RecoveryReason,
+    segment_id: u64,
+    byte_offset: u64,
+    verified_seq: u64,
+    required_seq: u64,
+    required_known: bool = true,
+    manifest_floor: Option<u64> = .None,
+}
+
 /// Virtualized file/directory I/O interface enabling deterministic DST and real OS disk backends.
 pub shareable service StorageIo {
+    /// A real filesystem locks before any recovery or directory creation.
+    /// Private virtual filesystems need no cross-process locking.
+    fn acquire_directory(_dir: str) -> Option<u64> fails { StorageError } { .None }
+    fn set_recovery_issue(_issue: Option<RecoveryIssue>) {}
+    fn recovery_issue() -> Option<RecoveryIssue> { .None }
+    /// CRC-32C continuation. A backend may accelerate this operation but
+    /// must preserve the checksum of every byte, including short tails.
+    fn crc32c_from(crc: u32, bytes: [u8]) -> u32 { std.hash.crc32c_from(crc, bytes) }
     fn open(path: str, flags: OpenFlags) -> u64 fails { StorageError };
     fn close(handle: u64);
     fn pread(handle: u64, mut buf: [u8], offset: u64) -> u64 fails { StorageError };
+    /// Read up to len bytes, stopping only at EOF or an error. Transfer the
+    /// resulting buffer to consumers that would otherwise allocate a copy.
+    fn pread_owned(handle: u64, offset: u64, len: u64) -> Vec<u8> fails { StorageError } {
+        let buf: Vec<u8> = Vec.filled(len, 0u8)
+        let n = pread_all(handle, mut buf.view_of_mut(), offset)?
+        buf.truncate(n)
+        move buf
+    }
     fn pwrite(handle: u64, data: [u8], offset: u64) -> u64 fails { StorageError };
     fn fsync(handle: u64) fails { StorageError };
     fn truncate(handle: u64, new_len: u64) fails { StorageError };
@@ -46,6 +95,17 @@ pub shareable service StorageIo {
     fn list_dir(path: str) -> Vec<str> fails { StorageError };
     fn mkdir_all(path: str) fails { StorageError };
     fn sync_dir(path: str) fails { StorageError };
+    /// Publish an opened directory and finish any interrupted rename.
+    /// Include pre-existing ancestors so the next durable write also
+    /// publishes directories created by an interrupted process.
+    fn sync_on_open(path: str) fails { StorageError } {
+        StorageIo.sync_dir(path)?
+        let dir = path.clone()
+        while dir != "." && dir != "/" && dir.len() > 0 {
+            dir = directory_parent(dir)
+            StorageIo.sync_dir(dir)?
+        }
+    }
     fn advise(_handle: u64, _offset: u64, _len: u64, _advice: FileAdvice) {}
 }
 
@@ -70,5 +130,36 @@ pub fn pwrite_all(handle: u64, data: [u8], offset: u64) needs { StorageIo } fail
             fail StorageError.InputOutput
         }
         written = written + n
+    }
+}
+
+/// Parent of a relative or absolute path, without its trailing separators.
+pub fn directory_parent(path: str) -> str {
+    let i = path.len()
+    while i > 1 && path.byte(i - 1) == '/' { i = i - 1 }
+    while i > 0 && path.byte(i - 1) != '/' { i = i - 1 }
+    if i == 0 { return "." }
+    while i > 1 && path.byte(i - 1) == '/' { i = i - 1 }
+    path[0..i].clone()
+}
+
+/// Share the directory lock with files whose final reader can unlink
+/// a retired pathname. The last release closes the provider handle.
+pub linear struct DirectoryLease {
+    priv handle: std.sync.Shared<std.sync.Mutex<Option<u64>>>,
+}
+
+pub fn DirectoryLease.acquire(dir: str) -> DirectoryLease needs { StorageIo } fails { StorageError } {
+    DirectoryLease { handle: std.sync.Shared.new_mutex(StorageIo.acquire_directory(dir)?) }
+}
+
+pub fn DirectoryLease.share(lease: DirectoryLease) -> DirectoryLease {
+    DirectoryLease { handle: lease.handle.share() }
+}
+
+pub fn DirectoryLease.close(move lease: DirectoryLease) needs { StorageIo } {
+    let DirectoryLease { handle } = move lease
+    std.sync.Shared.release_mutex_with(move handle) { move h =>
+        if h is .Some(fd) { StorageIo.close(fd) }
     }
 }

@@ -1,0 +1,69 @@
+/// Authorization metadata retained through serialization. It contains no
+/// credential, token, payload, or other user-controlled variable-length data.
+namespace zdb_server.reply_guard
+
+@derive(Copy, Eq, Show)
+pub struct WireRequest {
+    request_id: u32,
+    writes: bool,
+}
+
+pub fn WireRequest.decode(frame: [u8]) -> WireRequest {
+    match try { zdb_core.codec.wire_codec.FrameHeader.decode(frame)? } {
+        .Ok(h) => WireRequest { request_id: h.request_id, writes: zdb_server.admin_http.changes_state(h.msg_type) },
+        .Err(_) => WireRequest { request_id: 0u32, writes: false },
+    }
+}
+
+/// Remove any data from the old authorization context. Preserve explicit
+/// refusals on the matching request. A potentially committed write must be
+/// checked by its mutation ID before it can be retried.
+pub fn WireRequest.withhold(req: WireRequest, response: [u8]) -> Vec<u8> {
+    let off = zdb_core.codec.wire_codec.header_size
+    if response.len >= off + 2u64 {
+        if try { zdb_core.codec.wire_codec.FrameHeader.decode(response)? } is .Ok(reply) {
+            if reply.request_id == req.request_id && reply.msg_type == .ErrorResp {
+                let code = std.bytes.load_u16_le(response, off)
+                if code == zdb_core.model.record.ErrorCode.NotLeader.to_u16() {
+                    return zdb_server.wire_handlers.encode_error_frame(req.request_id, .NotLeader, "not leader")
+                }
+                if code == zdb_core.model.record.ErrorCode.PermissionDenied.to_u16() {
+                    return zdb_server.wire_handlers.encode_error_frame(req.request_id, .PermissionDenied, "permission denied")
+                }
+            }
+        }
+    }
+    if req.writes {
+        return zdb_server.wire_handlers.encode_error_frame(req.request_id, .OutcomeUnknown, "verify committed state before retrying")
+    }
+    zdb_server.wire_handlers.encode_error_frame(req.request_id, .PermissionDenied, "authorization changed during request")
+}
+
+@derive(Copy, Eq, Show)
+pub struct Authorization {
+    version: u64,
+    expires: Option<i64>,
+    writes: bool = false,
+    wire: Option<WireRequest> = .None,
+}
+
+pub fn Authorization.create(
+    version: u64, auth: Option<zdb_core.security.jwt.AuthContext>, writes: bool = false,
+) -> Authorization {
+    let expires: Option<i64> = match auth { .Some(a) => a.effective_exp_sec(), .None => .None }
+    Authorization { version, expires, writes }
+}
+
+pub fn Authorization.for_wire(
+    version: u64, auth: Option<zdb_core.security.jwt.AuthContext>, request: [u8],
+) -> Authorization {
+    let req = WireRequest.decode(request)
+    let stamp = Authorization.create(version, auth, req.writes)
+    stamp.wire = .Some(req)
+    stamp
+}
+
+pub fn Authorization.valid(a: Authorization, current: u64, now_sec: i64) -> bool {
+    if current != a.version { return false }
+    match a.expires { .Some(t) => now_sec < t, .None => true }
+}

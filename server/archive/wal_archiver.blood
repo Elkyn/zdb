@@ -1,7 +1,11 @@
 namespace zdb_server.archive.wal_archiver
 
+priv const spans_per_page: u64 = 4096u64
+priv const segments_per_page: u64 = 64u64
+priv const max_page_refs: u64 = 4096u64
+priv const span_bytes: u64 = 24u64
 pub const max_wal_manifest_bytes: u64 = 8u64 * 1024u64 * 1024u64
-pub const max_wal_archive_segment_bytes: u64 = 64u64 * 1024u64 * 1024u64
+pub const max_wal_archive_segment_bytes: u64 = zdb_core.storage.wal.max_segment_file_bytes
 pub const default_node_id: str = "node-1"
 pub const wal_lineage_filename: str = "wal_lineage.id"
 pub const wal_lineage_hex_len: u64 = 32u64
@@ -11,7 +15,9 @@ pub const default_superseded_grace_ns: i64 = 60_000_000_000
 pub enum WalArchiveError {
     CorruptWalArchive,
     CorruptWalSegment,
+    MissingDurabilityFence,
     InvalidWalManifest,
+    ArchiveBudgetExceeded,
     InvalidWalSignature,
     InvalidNodeId,
     LineageMismatch,
@@ -36,6 +42,71 @@ pub struct SeqTimestampSpan {
     pub ts_ns: i64,
 }
 
+/// The manifest authenticates the sequence range and SHA-256 of each
+/// immutable page. A timeline page belongs to one segment. A history
+/// page contains only complete, sealed segments.
+@derive(Copy, Eq)
+pub struct PageRef {
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub last_segment: u64,
+    pub byte_len: u64,
+    pub digest: [u8; 32],
+}
+
+priv fn encode_page_refs(refs: [PageRef]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0u64..refs.len {
+        let page = refs[i]
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"first_seq\":")
+        out.push_u64(page.first_seq)
+        out.push_str(",\"last_seq\":")
+        out.push_u64(page.last_seq)
+        out.push_str(",\"last_segment\":")
+        out.push_u64(page.last_segment)
+        out.push_str(",\"bytes\":")
+        out.push_u64(page.byte_len)
+        out.push_str(",\"sha256\":\"")
+        out.push_str(std.enc.hex_str(page.digest))
+        out.push_str("\"}")
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn decode_page_refs(
+    root: view std.json.Value, field: str, version: u64, owner: Option<u64>,
+) -> Vec<PageRef> fails { WalArchiveError } {
+    let .Some(value) = root.get_view(field) else { return Vec.new() }
+    if version != 2u64 { fail WalArchiveError.InvalidWalManifest }
+    let .List { items } = value else { fail WalArchiveError.InvalidWalManifest }
+    if items.len() > max_page_refs { fail WalArchiveError.InvalidWalManifest }
+    let refs: Vec<PageRef> = Vec.with_capacity(items.len())
+    let last = 0u64
+    let prev_segment = 0u64
+    for item in items.view_of() {
+        let first_seq = json_as_u64(item.get_view("first_seq") ?? { fail .InvalidWalManifest }) ?? { fail .InvalidWalManifest }
+        let last_seq = json_as_u64(item.get_view("last_seq") ?? { fail .InvalidWalManifest }) ?? { fail .InvalidWalManifest }
+        let last_segment = json_as_u64(item.get_view("last_segment") ?? { fail .InvalidWalManifest }) ?? { fail .InvalidWalManifest }
+        let byte_len = json_as_u64(item.get_view("bytes") ?? { fail .InvalidWalManifest }) ?? { fail .InvalidWalManifest }
+        let hash = item.get_view("sha256") ?? { fail .InvalidWalManifest }
+        let digest = parse_hex32(hash.as_str() ?? { fail .InvalidWalManifest }) ?? { fail .InvalidWalManifest }
+        if first_seq == 0u64 || first_seq > last_seq || last_segment == 0u64 ||
+            byte_len == 0u64 || byte_len > max_wal_manifest_bytes ||
+            (last > 0u64 && (last == std.u64.MAX || first_seq != last + 1u64)) { fail .InvalidWalManifest }
+        if owner is .Some(segment) {
+            if last_segment != segment || byte_len > spans_per_page * span_bytes ||
+                byte_len % span_bytes != 0u64 { fail .InvalidWalManifest }
+        } else if last_segment <= prev_segment { fail .InvalidWalManifest }
+        refs.push(PageRef { first_seq, last_seq, last_segment, byte_len, digest })
+        last = last_seq
+        prev_segment = last_segment
+    }
+    refs
+}
+
 /// Metadata recorded in `wal/<epoch>/<node_id>/wal_manifest.json` for each archived WAL segment.
 @derive(Eq)
 pub struct WalSegmentMeta {
@@ -49,6 +120,7 @@ pub struct WalSegmentMeta {
     pub byte_len: u64,
     pub sealed: bool = false,
     pub spans: Vec<SeqTimestampSpan> = Vec.new(),
+    pub timeline: Vec<PageRef> = Vec.new(),
     pub object_key: str = "",
 }
 
@@ -68,12 +140,13 @@ pub fn WalSegmentMeta.duplicate(m: WalSegmentMeta) -> WalSegmentMeta {
         byte_len: m.byte_len,
         sealed: m.sealed,
         spans: move spans_copy,
+        timeline: m.timeline.clone(),
         object_key: m.object_key.clone(),
     }
 }
 
 /// Resolves the observed archive timestamp (ns) for a WAL frame `seq` within this segment.
-pub fn WalSegmentMeta.timestamp_for_seq(m: WalSegmentMeta, seq: u64) -> i64 {
+priv fn WalSegmentMeta.timestamp_for_seq(m: WalSegmentMeta, seq: u64) -> i64 {
     if m.spans.len() == 0u64 {
         return m.max_ts_ns
     }
@@ -94,6 +167,7 @@ pub struct WalArchiveManifest {
     pub database_epoch: u64,
     pub manifest_crc32c: u32 = 0u32,
     pub segments: Vec<WalSegmentMeta> = Vec.new(),
+    pub history: Vec<PageRef> = Vec.new(),
     pub used_legacy_layout: bool = false,
     pub node_id: str = "",
     pub lineage_id: str = "",
@@ -109,6 +183,7 @@ pub fn WalArchiveManifest.duplicate(m: WalArchiveManifest) -> WalArchiveManifest
         database_epoch: m.database_epoch,
         manifest_crc32c: m.manifest_crc32c,
         segments: move segs,
+        history: m.history.clone(),
         used_legacy_layout: m.used_legacy_layout,
         node_id: m.node_id.clone(),
         lineage_id: m.lineage_id.clone(),
@@ -231,6 +306,10 @@ priv fn encode_segments_array_json(segments: [WalSegmentMeta]) -> str {
             si = si + 1u64
         }
         out.push_byte(']')
+        if seg.timeline.len() > 0u64 {
+            out.push_str(",\"timeline\":")
+            out.push_str(encode_page_refs(seg.timeline.view_of()))
+        }
         if seg.object_key.len() > 0u64 {
             out.push_str(",\"object_key\":")
             zdb_server.json_codec.write_json_string(mut out, seg.object_key)
@@ -292,7 +371,11 @@ pub fn WalArchiveManifest.encode_json_signed(
     signing_key: Option<str>,
 ) -> str {
     let segments_json = encode_segments_array_json(m.segments.view_of())
-    let crc = std.hash.crc32c(segments_json)
+    let paged = m.history.len() != 0u64
+    for seg in m.segments.view_of() { if seg.timeline.len() > 0u64 { paged = true; break } }
+    let history_json = if paged { encode_page_refs(m.history.view_of()) } else { "" }
+    let authenticated = if paged { "wal-pages-v2\n${history_json}\n${segments_json}" } else { segments_json.clone() }
+    let crc = std.hash.crc32c(authenticated)
 
     let eff_max_ts = m.max_ts_ns
     for seg in m.segments {
@@ -302,7 +385,7 @@ pub fn WalArchiveManifest.encode_json_signed(
     }
 
     let out = std.bytes.Bytes.with_capacity(segments_json.len() + 256u64)
-    out.push_str("{\"version\":1,\"database_epoch\":")
+    out.push_str(if paged { "{\"version\":2,\"database_epoch\":" } else { "{\"version\":1,\"database_epoch\":" })
     out.push_u64(m.database_epoch)
     out.push_str(",\"node_id\":")
     zdb_server.json_codec.write_json_string(mut out, m.node_id)
@@ -314,6 +397,10 @@ pub fn WalArchiveManifest.encode_json_signed(
     out.push_u64(crc.to_u64())
     out.push_str(",\"segments\":")
     out.push_str(segments_json)
+    if paged {
+        out.push_str(",\"history\":")
+        out.push_str(history_json)
+    }
 
     if signing_key is .Some(key) {
         if key.len() > 0u64 {
@@ -323,7 +410,7 @@ pub fn WalArchiveManifest.encode_json_signed(
                 m.node_id,
                 m.lineage_id,
                 eff_max_ts,
-                segments_json,
+                authenticated,
             )
             out.push_str(",\"manifest_hmac_sha256\":\"")
             out.push_str(std.enc.hex_str(mac))
@@ -371,7 +458,8 @@ pub fn WalArchiveManifest.decode_json_verified(
 
     let version_v = root.get_view("version") ?? { fail .InvalidWalManifest }
     let version = json_as_u64(version_v) ?? { fail .InvalidWalManifest }
-    if version != 1u64 { fail .InvalidWalManifest }
+    if version != 1u64 && version != 2u64 { fail .InvalidWalManifest }
+    let history = decode_page_refs(root, "history", version, .None)?
 
     let epoch_v = root.get_view("database_epoch") ?? { fail .InvalidWalManifest }
     let database_epoch = json_as_u64(epoch_v) ?? { fail .InvalidWalManifest }
@@ -453,6 +541,12 @@ pub fn WalArchiveManifest.decode_json_verified(
                     }
                 }
 
+                let timeline = decode_page_refs(item, "timeline", version, .Some(seg_id))?
+                if timeline.len() > 0u64 {
+                    if timeline[0].first_seq != min_seq || spans.len() == 0u64 ||
+                        timeline[timeline.len() - 1u64].last_seq >= max_seq ||
+                        spans[0].min_seq != timeline[timeline.len() - 1u64].last_seq + 1u64 { fail .InvalidWalManifest }
+                }
                 let obj_key: str = match item.get_view("object_key") {
                     .Some(ov) => match ov {
                         .Null => "",
@@ -501,6 +595,7 @@ pub fn WalArchiveManifest.decode_json_verified(
                     byte_len: byte_len,
                     sealed: sealed,
                     spans: move spans,
+                    timeline: move timeline,
                     object_key: move obj_key,
                 })
             }
@@ -510,7 +605,11 @@ pub fn WalArchiveManifest.decode_json_verified(
     }
 
     // Verify manifest CRC32C over canonical segments encoding
-    let canonical_segs = encode_segments_array_json(segs.view_of())
+    let segment_bytes = encode_segments_array_json(segs.view_of())
+    let canonical_segs = if version == 2u64 {
+        let refs = encode_page_refs(history.view_of())
+        "wal-pages-v2\n${refs}\n${segment_bytes}"
+    } else { move segment_bytes }
     if std.hash.crc32c(canonical_segs) != manifest_crc32c {
         fail .CorruptWalArchive
     }
@@ -539,10 +638,12 @@ pub fn WalArchiveManifest.decode_json_verified(
         }
     }
 
+    check_history_boundary(history.view_of(), segs.view_of())?
     WalArchiveManifest {
         database_epoch: database_epoch,
         manifest_crc32c: manifest_crc32c,
         segments: move segs,
+        history: move history,
         used_legacy_layout: false,
         node_id: move node_id_slice,
         lineage_id: move lineage_id_slice,
@@ -776,7 +877,7 @@ pub fn scan_valid_wal_prefix(
     raw: [u8],
     expected_seg_id: Option<u64>,
     allow_torn_tail: bool,
-) -> ScannedWalInfo fails { WalArchiveError } {
+) -> ScannedWalInfo needs { zdb_core.io.storage_io.StorageIo } fails { WalArchiveError } {
     scan_valid_wal_prefix_bounded(raw, expected_seg_id, allow_torn_tail, .None)?
 }
 
@@ -787,7 +888,7 @@ pub fn scan_valid_wal_prefix_bounded(
     expected_seg_id: Option<u64>,
     allow_torn_tail: bool,
     max_seq_limit: Option<u64>,
-) -> ScannedWalInfo fails { WalArchiveError } {
+) -> ScannedWalInfo needs { zdb_core.io.storage_io.StorageIo } fails { WalArchiveError } {
     if raw.len < zdb_core.storage.wal.wal_header_bytes {
         if allow_torn_tail {
             return ScannedWalInfo {
@@ -834,14 +935,17 @@ pub fn scan_valid_wal_prefix_bounded(
 
         let payload_start = offset + zdb_core.storage.wal.frame_header_bytes
         let payload_end = payload_start + payload_len
-        let h1 = std.hash.crc32c(raw[offset..(offset + 4u64)])
-        let h2 = std.hash.crc32c_from(h1, raw[(offset + 8u64)..(offset + 16u64)])
-        let actual_crc = std.hash.crc32c_from(h2, raw[payload_start..payload_end])
+        let h1 = zdb_core.io.storage_io.StorageIo.crc32c_from(0u32, raw[offset..(offset + 4u64)])
+        let h2 = zdb_core.io.storage_io.StorageIo.crc32c_from(h1, raw[(offset + 8u64)..(offset + 16u64)])
+        let actual_crc = zdb_core.io.storage_io.StorageIo.crc32c_from(h2, raw[payload_start..payload_end])
         if actual_crc != expected_crc {
             if allow_torn_tail { break }
             fail .CorruptWalSegment
         }
 
+        if seq == 0u64 || (frame_count > 0u64 && (seq <= max_seq || seq - max_seq != 1u64)) {
+            fail .CorruptWalSegment
+        }
         if max_seq_limit is .Some(limit) {
             if seq > limit {
                 if allow_torn_tail { break }
@@ -886,6 +990,7 @@ priv struct ArchivedSegmentState {
     pub byte_len: u64,
     pub sealed: bool,
     pub spans: Vec<SeqTimestampSpan>,
+    pub timeline: Vec<PageRef> = Vec.new(),
     pub object_key: str,
 }
 
@@ -905,6 +1010,7 @@ priv fn ArchivedSegmentState.duplicate(s: ArchivedSegmentState) -> ArchivedSegme
         byte_len: s.byte_len,
         sealed: s.sealed,
         spans: move sp,
+        timeline: s.timeline.clone(),
         object_key: s.object_key.clone(),
     }
 }
@@ -925,6 +1031,7 @@ priv fn ArchivedSegmentState.to_meta(s: ArchivedSegmentState) -> WalSegmentMeta 
         byte_len: s.byte_len,
         sealed: s.sealed,
         spans: move sp,
+        timeline: s.timeline.clone(),
         object_key: s.object_key.clone(),
     }
 }
@@ -987,8 +1094,13 @@ priv struct WalArchiverState {
     pub allow_legacy_lineage_adopt: bool,
     pub superseded_grace_ns: i64,
     pub archived: std.Map<u64, ArchivedSegmentState>,
+    pub history: Vec<PageRef> = Vec.new(),
+    pub last_observed_ns: i64 = 0,
     pub pending_deletes: Vec<PendingDelete>,
     pub manifest_loaded: bool,
+    pub verified_fence: Option<zdb_core.storage.wal.DurableArchiveFence> = .None,
+    pub verified_ns: i64 = 0,
+    pub delete_errors: u64 = 0u64,
     pub manifest_dirty: bool,
 }
 
@@ -1179,6 +1291,10 @@ pub fn WalArchiver.superseded_grace_ns(a: WalArchiver) -> i64 {
     std.sync.Shared.with_mutex(a.state) { mut st => st.superseded_grace_ns }
 }
 
+pub fn WalArchiver.delete_errors_total(a: WalArchiver) -> u64 {
+    std.sync.Shared.with_mutex(a.state) { st => st.delete_errors }
+}
+
 pub fn WalArchiver.archive_errors_total(a: WalArchiver) -> u64 {
     std.sync.Shared.with(a.archive_errors_total) { at => at.load(.Acquire) }
 }
@@ -1189,8 +1305,11 @@ pub fn WalArchiver.set_node_id(a: WalArchiver, node_id: str) fails { WalArchiveE
         if st.node_id == node_id { return }
         st.node_id = node_id.clone()
         st.archived.clear()
+        st.history.clear()
+        st.last_observed_ns = 0
         st.pending_deletes.clear()
         st.manifest_loaded = false
+        st.verified_fence = .None
         st.manifest_dirty = false
         st.generation = st.generation + 1u64
         std.sync.Shared.with(a.manifest_dirty_atomic) { at => at.store(false, .Release) }
@@ -1205,6 +1324,10 @@ pub fn WalArchiver.attach_lsm(
     let old: Option<zdb_core.storage.lsm.LsmEngine> = std.sync.Shared.with_mutex(a.lsm_holder) { mut slot =>
         std.mem.replace(mut slot, .Some(move lsm))
     }
+    std.sync.Shared.with_mutex(a.state) { mut st =>
+        st.verified_fence = .None
+        st.generation = st.generation + 1u64
+    }
     if move old is .Some(prev) {
         prev.close()
     }
@@ -1217,6 +1340,10 @@ pub fn WalArchiver.attach_wal(
     let old: Option<zdb_core.storage.wal.Wal> = std.sync.Shared.with_mutex(a.wal_holder) { mut slot =>
         std.mem.replace(mut slot, .Some(move wal))
     }
+    std.sync.Shared.with_mutex(a.state) { mut st =>
+        st.verified_fence = .None
+        st.generation = st.generation + 1u64
+    }
     if move old is .Some(prev) {
         prev.close()
     }
@@ -1226,9 +1353,12 @@ pub fn WalArchiver.set_database_epoch(a: WalArchiver, new_epoch: u64) {
     std.sync.Shared.with_mutex(a.state) { mut st =>
         if st.database_epoch == new_epoch { return }
         st.archived.clear()
+        st.history.clear()
+        st.last_observed_ns = 0
         st.pending_deletes.clear()
         st.database_epoch = new_epoch
         st.manifest_loaded = false
+        st.verified_fence = .None
         st.manifest_dirty = false
         st.generation = st.generation + 1u64
         std.sync.Shared.with(a.manifest_dirty_atomic) { at => at.store(false, .Release) }
@@ -1237,22 +1367,22 @@ pub fn WalArchiver.set_database_epoch(a: WalArchiver, new_epoch: u64) {
 
 priv fn current_durable_fence(
     wal_holder: std.sync.Shared<std.sync.Mutex<Option<zdb_core.storage.wal.Wal>>>,
-) -> Option<zdb_core.storage.wal.DurableArchiveFence> {
+) -> Option<zdb_core.storage.wal.WalArchivePin> {
     std.sync.Shared.with_mutex(wal_holder) { mut slot =>
         match slot {
-            .Some(ref_w) => .Some(ref_w.durable_archive_fence()),
-            .None => Option<zdb_core.storage.wal.DurableArchiveFence>.None,
+            .Some(ref_w) => .Some(ref_w.pin_archive()),
+            .None => Option<zdb_core.storage.wal.WalArchivePin>.None,
         }
     }
 }
 
-priv fn current_lsm_durable_seq(
+priv fn current_lsm_fence(
     lsm_holder: std.sync.Shared<std.sync.Mutex<Option<zdb_core.storage.lsm.LsmEngine>>>,
-) -> Option<u64> {
+) -> Option<zdb_core.storage.wal.WalArchivePin> {
     std.sync.Shared.with_mutex(lsm_holder) { mut slot =>
         match slot {
-            .Some(ref_l) => .Some(ref_l.latest_durable_seq()),
-            .None => Option<u64>.None,
+            .Some(ref_l) => .Some(ref_l.pin_archive()),
+            .None => Option<zdb_core.storage.wal.WalArchivePin>.None,
         }
     }
 }
@@ -1267,6 +1397,279 @@ priv fn parse_wal_segment_filename(name: str) -> Option<u64> {
     if name.len() <= 8u64 { return .None }
     let inner = name[4u64..(name.len() - 4u64)]
     try { .Some(std.num.parse_u64(inner)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv struct StagedUpload {
+    path: str,
+    key: str,
+    length: u64,
+    digest: [u8; 32],
+    active: bool,
+}
+
+priv fn archive_digest(bytes: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    h.finish()
+}
+
+// The physical active offset includes inline watermark slots. Archive
+// only the immutable identity and complete frames below that offset.
+priv fn read_archive_segment(path: str, limit: Option<u64>) -> Vec<u8>
+    needs { std.sys.Fs } fails { WalArchiveError } {
+    let raw = read_wal_file_readonly_bounded(path, limit)? ?? { fail WalArchiveError.CorruptWalSegment }
+    if limit is .Some(end) && raw.len() != end { fail WalArchiveError.CorruptWalSegment }
+    if raw.len() >= 8u64 && std.bytes.eq(raw.view_range(0u64, 8u64), zdb_core.storage.wal.inline_magic) {
+        let start = zdb_core.storage.wal.inline_header_bytes
+        let header = zdb_core.storage.wal.wal_header_bytes
+        if raw.len() < start { fail WalArchiveError.CorruptWalSegment }
+        let frames = raw.len() - start
+        raw.copy_within(header, start, frames)
+        raw.truncate(header + frames)
+        raw.copy_from_slice(0u64, zdb_core.storage.wal.wal_magic, 0u64, 8u64)
+    }
+    move raw
+}
+
+priv fn archive_page_key(epoch: u64, node: str, digest: [u8; 32]) -> str {
+    let hex = std.enc.hex_str(digest)
+    "wal/${epoch}/${node}/pages/${hex}"
+}
+
+priv fn check_manifest_length(client: zdb_server.archive.local_object_store.ObjectStoreClient, length: u64)
+    fails { WalArchiveError }
+{
+    if length == 0u64 || length > max_wal_manifest_bytes || length > client.max_body_bytes {
+        fail WalArchiveError.InvalidWalManifest
+    }
+}
+
+priv fn store_page(
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    epoch: u64, node: str, bytes: [u8], first: u64, last: u64, segment: u64,
+) -> PageRef needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
+    check_manifest_length(client, bytes.len)?
+    if first == 0u64 || first > last || segment == 0u64 { fail .InvalidWalManifest }
+    let digest = archive_digest(bytes)
+    let key = archive_page_key(epoch, node, digest)
+    try { client.put_object(key, bytes)? } catch { e => fail wrap_obj(e) }
+    PageRef { first_seq: first, last_seq: last, last_segment: segment, byte_len: bytes.len, digest }
+}
+
+priv fn read_page(
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    epoch: u64, node: str, page: PageRef,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
+    check_manifest_length(client, page.byte_len)?
+    if !is_safe_node_id(node) { fail .InvalidNodeId }
+    let key = archive_page_key(epoch, node, page.digest)
+    let bytes = try { client.get_object_with_limit(key, page.byte_len)? } catch {
+        zdb_server.archive.local_object_store.ObjectStoreError.NotFound |
+        zdb_server.archive.local_object_store.ObjectStoreError.ResponseTooLarge => fail WalArchiveError.CorruptWalArchive,
+        e => fail wrap_obj(e),
+    }
+    if bytes.len() != page.byte_len || !std.bytes.eq(archive_digest(bytes.view_of()), page.digest) {
+        fail WalArchiveError.CorruptWalArchive
+    }
+    bytes
+}
+
+priv fn spill_timeline(
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    epoch: u64, node: str, mut seg: WalSegmentMeta,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
+    if seg.spans.len() <= spans_per_page { return }
+    let first = 0u64
+    let previous = if seg.timeline.len() == 0u64 { seg.min_seq - 1u64 }
+        else { seg.timeline[seg.timeline.len() - 1u64].last_seq }
+    while seg.spans.len() - first > spans_per_page {
+        if seg.timeline.len() >= max_page_refs { fail .InvalidWalManifest }
+        let bytes = std.bytes.Bytes.with_capacity(spans_per_page * span_bytes)
+        let buf: [u8; 8] = [0u8; 8]
+        for i in first..(first + spans_per_page) {
+            let span = seg.spans[i]
+            if previous == std.u64.MAX || span.min_seq != previous + 1u64 || span.max_seq < span.min_seq ||
+                span.max_seq >= seg.max_seq || span.ts_ns < 0 { fail .InvalidWalManifest }
+            put_u64_le(mut buf, span.min_seq)
+            bytes.push_bytes(buf)
+            put_u64_le(mut buf, span.max_seq)
+            bytes.push_bytes(buf)
+            put_u64_le(mut buf, span.ts_ns.to_u64())
+            bytes.push_bytes(buf)
+            previous = span.max_seq
+        }
+        let page = store_page(client, epoch, node, bytes.view_of(), seg.spans[first].min_seq, previous, seg.segment_id)?
+        seg.timeline.push(page)
+        first = first + spans_per_page
+    }
+    if seg.spans[first].min_seq != previous + 1u64 { fail .InvalidWalManifest }
+    let tail: Vec<SeqTimestampSpan> = Vec.with_capacity(seg.spans.len() - first)
+    for i in first..seg.spans.len() { tail.push(seg.spans[i]) }
+    seg.spans = move tail
+}
+
+/// Sequential PITR reads hold one timestamp page. An older observation
+/// cannot fall through to the last timestamp of the segment.
+pub struct TimelineReader {
+    priv page: u64 = 0u64,
+    priv offset: u64 = 0u64,
+    priv data: Vec<u8> = Vec.new(),
+    priv tail: u64 = 0u64,
+}
+
+pub fn TimelineReader.new() -> TimelineReader { TimelineReader {} }
+
+pub fn TimelineReader.timestamp(
+    mut reader: TimelineReader, client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    epoch: u64, node: str, seg: WalSegmentMeta, seq: u64, mut budget: u64,
+) -> i64 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
+    while reader.page < seg.timeline.len() {
+        let ref = seg.timeline[reader.page]
+        if seq > ref.last_seq {
+            reader.page = reader.page + 1u64
+            reader.offset = 0u64
+            reader.data.clear()
+            continue
+        }
+        if seq < ref.first_seq { fail .CorruptWalArchive }
+        if reader.data.len() == 0u64 {
+            if ref.byte_len > budget { fail .ArchiveBudgetExceeded }
+            if ref.byte_len == 0u64 || ref.byte_len % span_bytes != 0u64 ||
+                ref.byte_len > spans_per_page * span_bytes { fail .InvalidWalManifest }
+            budget = budget - ref.byte_len
+            reader.data = read_page(client, epoch, node, ref)?
+            let n = 0u64
+            let prev = ref.first_seq - 1u64
+            while n < reader.data.len() {
+                let bytes = reader.data.view_of()
+                let low = std.bytes.load_u64_le(bytes, n)
+                let high = std.bytes.load_u64_le(bytes, n + 8u64)
+                let ts = std.bytes.load_u64_le(bytes, n + 16u64)
+                if prev == std.u64.MAX || low != prev + 1u64 || high < low || high > ref.last_seq ||
+                    ts > std.i64.MAX.to_u64() { fail .CorruptWalArchive }
+                prev = high
+                n = n + span_bytes
+            }
+            if prev != ref.last_seq { fail .CorruptWalArchive }
+        }
+        let bytes = reader.data.view_of()
+        while reader.offset < bytes.len {
+            if seq <= std.bytes.load_u64_le(bytes, reader.offset + 8u64) {
+                if seq < std.bytes.load_u64_le(bytes, reader.offset) { fail .CorruptWalArchive }
+                return std.bytes.load_u64_le(bytes, reader.offset + 16u64).to_i64()
+            }
+            reader.offset = reader.offset + span_bytes
+        }
+        fail .CorruptWalArchive
+    }
+    while reader.tail < seg.spans.len() {
+        let span = seg.spans[reader.tail]
+        if seq >= span.min_seq && seq <= span.max_seq { return span.ts_ns }
+        if seq < span.min_seq { break }
+        reader.tail = reader.tail + 1u64
+    }
+    if seg.timeline.len() > 0u64 { fail .CorruptWalArchive }
+    seg.timestamp_for_seq(seq)
+}
+
+priv fn from_segment(seg: WalSegmentMeta) -> ArchivedSegmentState {
+    ArchivedSegmentState {
+        segment_id: seg.segment_id, min_seq: seg.min_seq, max_seq: seg.max_seq,
+        min_ts_ns: seg.min_ts_ns, max_ts_ns: seg.max_ts_ns,
+        crc32c: seg.crc32c, sha256: seg.sha256, byte_len: seg.byte_len, sealed: seg.sealed,
+        spans: seg.spans.clone(), timeline: seg.timeline.clone(), object_key: seg.object_key.clone(),
+    }
+}
+
+priv fn last_archived_id(history: [PageRef]) -> u64 {
+    if history.len == 0u64 { 0u64 } else { history[history.len - 1u64].last_segment }
+}
+
+priv fn check_history_boundary(history: [PageRef], tail: [WalSegmentMeta]) fails { WalArchiveError } {
+    if history.len == 0u64 { return }
+    let last = history[history.len - 1u64]
+    if tail.len == 0u64 || tail[0].segment_id <= last.last_segment ||
+        last.last_seq == std.u64.MAX || tail[0].min_seq != last.last_seq + 1u64 {
+        fail .CorruptWalArchive
+    }
+}
+
+// Publish immutable pages first. The root remains the only commit point.
+// A retry uses the same content-addressed key for an unchanged page.
+priv fn roll_history(
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    mut manifest: WalArchiveManifest,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
+    let active: Vec<WalSegmentMeta> = Vec.new()
+    let weight = 0u64
+    let previous = last_archived_id(manifest.history.view_of())
+    let through = if manifest.history.len() == 0u64 { 0u64 }
+        else { manifest.history[manifest.history.len() - 1u64].last_seq }
+    let sealed = true
+    let segments = std.mem.replace(mut manifest.segments, Vec.new())
+    for seg in move segments {
+        if !sealed || seg.segment_id <= previous || seg.min_seq == 0u64 || seg.max_seq < seg.min_seq ||
+            (through > 0u64 && (through == std.u64.MAX || seg.min_seq != through + 1u64)) { fail .CorruptWalArchive }
+        spill_timeline(client, manifest.database_epoch, manifest.node_id, mut seg)?
+        let cost = seg.spans.len() + seg.timeline.len()
+        if active.len() > 0u64 && (active.len() >= segments_per_page || weight + cost > 8192u64) {
+            if manifest.history.len() >= max_page_refs { fail .InvalidWalManifest }
+            let page = WalArchiveManifest {
+                database_epoch: manifest.database_epoch, node_id: manifest.node_id.clone(),
+                lineage_id: manifest.lineage_id.clone(), segments: move active,
+            }
+            let bytes = page.encode_json_signed(client.signing_key)
+            let ref = store_page(client, manifest.database_epoch, manifest.node_id,
+                bytes, page.segments[0].min_seq, through, previous)?
+            manifest.history.push(ref)
+            active = Vec.new()
+            weight = 0u64
+        }
+        previous = seg.segment_id
+        through = seg.max_seq
+        sealed = seg.sealed
+        weight = weight + cost
+        active.push(move seg)
+    }
+    manifest.segments = move active
+    check_history_boundary(manifest.history.view_of(), manifest.segments.view_of())?
+}
+
+pub fn read_history(
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    epoch: u64, node: str, lineage: str, page: PageRef,
+) -> Vec<WalSegmentMeta> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { WalArchiveError } {
+    let bytes = read_page(client, epoch, node, page)?
+    let part = WalArchiveManifest.decode_json_verified(bytes.view_of(), client.signing_key)?
+    if part.database_epoch != epoch || part.node_id != node || part.lineage_id != lineage ||
+        part.history.len() != 0u64 || part.segments.len() == 0u64 || part.segments.len() > segments_per_page ||
+        part.segments[0].min_seq != page.first_seq { fail .CorruptWalArchive }
+    let last_seq = 0u64
+    let last_id = 0u64
+    for s in part.segments.view_of() {
+        if !s.sealed || s.segment_id <= last_id || s.min_seq == 0u64 || s.max_seq < s.min_seq ||
+            (last_seq > 0u64 && (last_seq == std.u64.MAX || s.min_seq != last_seq + 1u64)) { fail .CorruptWalArchive }
+        last_id = s.segment_id
+        last_seq = s.max_seq
+    }
+    if last_id != page.last_segment || last_seq != page.last_seq { fail .CorruptWalArchive }
+    move part.segments
+}
+
+priv fn check_archived_prefix(
+    prev: ArchivedSegmentState, raw: [u8], scan: ScannedWalInfo, sealed: bool,
+) needs { zdb_core.io.storage_io.StorageIo } fails { WalArchiveError } {
+    if prev.byte_len > raw.len || prev.byte_len <= zdb_core.storage.wal.wal_header_bytes ||
+        prev.min_seq != scan.min_seq || prev.max_seq > scan.max_seq ||
+        (prev.sealed && (!sealed || prev.byte_len != raw.len)) ||
+        ((prev.max_seq == scan.max_seq) != (prev.byte_len == raw.len)) {
+        fail WalArchiveError.CorruptWalSegment
+    }
+    let prefix = raw[0u64..prev.byte_len]
+    if prev.crc32c != zdb_core.io.storage_io.StorageIo.crc32c_from(0u32, prefix) { fail WalArchiveError.CorruptWalSegment }
+    if prev.sha256 is .Some(digest) && !std.bytes.eq(digest, archive_digest(prefix)) {
+        fail WalArchiveError.CorruptWalSegment
+    }
 }
 
 priv fn read_wal_file_readonly_bounded(
@@ -1298,7 +1701,7 @@ priv fn read_wal_file_readonly_bounded(
         let want = std.num.min(16u64 * 1024u64, read_sz - offset)
         chunk.clear()
         let n = try { std.sys.Fs.read_at(fd, offset, want, mut chunk)? } catch { e => fail wrap_sys_io(e) }
-        if n == 0u64 { break }
+        if n == 0u64 { fail WalArchiveError.CorruptWalSegment }
         out.push_bytes(chunk.view_of()[0u64..n])
         offset = offset + n
     }
@@ -1339,6 +1742,7 @@ priv fn archive_once_shared(
     match res {
         .Ok(stats) => stats,
         .Err(err) => {
+            std.sync.Shared.with_mutex(state) { mut st => st.verified_fence = .None }
             let _ = std.sync.Shared.with(archive_errors_total) { at => at.fetch_add(1u64, .Relaxed) }
             fail err
         },
@@ -1376,6 +1780,8 @@ priv fn archive_once_inner(
         manifest_loaded,
         manifest_dirty,
         archived_snap,
+        history,
+        last_observed_ns,
     ) = std.sync.Shared.with_mutex(state) { mut st =>
         (
             st.data_dir.clone(),
@@ -1389,6 +1795,8 @@ priv fn archive_once_inner(
             st.manifest_loaded,
             st.manifest_dirty,
             clone_archived_map(st.archived),
+            st.history.clone(),
+            st.last_observed_ns,
         )
     }
 
@@ -1405,8 +1813,7 @@ priv fn archive_once_inner(
     }
 
     // 2. Load remote manifest on first run
-    let seeded_from_remote: std.Map<u64, ArchivedSegmentState> = std.Map.new()
-    let remote_manifest_now_loaded = manifest_loaded
+    let published: Map<u64, ArchivedSegmentState> = Map.new()
     if !manifest_loaded {
         let man_key = manifest_object_key_for_node(epoch, node_id)
         let get_res: Result<Vec<u8>, zdb_server.archive.local_object_store.ObjectStoreError> = try {
@@ -1427,50 +1834,53 @@ priv fn archive_once_inner(
                 } else if lineage_id.len() > 0u64 && !allow_legacy {
                     fail .LineageMismatch
                 }
+                if existing.node_id.len() > 0u64 && existing.node_id != node_id { fail .InvalidWalManifest }
+                last_observed_ns = existing.max_ts_ns
+                history = move existing.history
+                let prev_id = last_archived_id(history.view_of())
+                let prev_seq = if history.len() == 0u64 { 0u64 } else { history[history.len() - 1u64].last_seq }
+                let prev_sealed = true
                 for seg in existing.segments {
-                    if !map_has(archived_snap, seg.segment_id) && !map_has(seeded_from_remote, seg.segment_id) {
-                        let sp_copy: Vec<SeqTimestampSpan> = Vec.with_capacity(seg.spans.len())
-                        for sp in seg.spans {
-                            sp_copy.push(sp)
-                        }
-                        let st_entry = ArchivedSegmentState {
-                            segment_id: seg.segment_id,
-                            min_seq: seg.min_seq,
-                            max_seq: seg.max_seq,
-                            min_ts_ns: seg.min_ts_ns,
-                            max_ts_ns: seg.max_ts_ns,
-                            crc32c: seg.crc32c,
-                            sha256: seg.sha256,
-                            byte_len: seg.byte_len,
-                            sealed: seg.sealed,
-                            spans: move sp_copy,
-                            object_key: seg.object_key.clone(),
-                        }
-                        archived_snap.insert(seg.segment_id, st_entry.duplicate())
-                        seeded_from_remote.insert(seg.segment_id, move st_entry)
+                    if seg.segment_id <= prev_id || seg.min_seq == 0u64 || seg.max_seq < seg.min_seq ||
+                        !prev_sealed || (prev_seq > 0u64 && seg.min_seq != prev_seq.saturating_add(1u64)) {
+                        fail WalArchiveError.CorruptWalArchive
                     }
+                    prev_id = seg.segment_id
+                    prev_seq = seg.max_seq
+                    prev_sealed = seg.sealed
+                    let entry = from_segment(seg)
+                    archived_snap.insert(seg.segment_id, entry.duplicate())
+                    published.insert(seg.segment_id, move entry)
                 }
-                remote_manifest_now_loaded = true
             },
-            .Err(.NotFound) => {
-                remote_manifest_now_loaded = true
-            },
+            .Err(.NotFound) => {},
             .Err(e) => fail wrap_obj(e),
         }
     }
 
     // 3. Sample atomic durable archive fence before reading WAL files
-    let fence_opt = current_durable_fence(wal_holder)
-    let lsm_durable_opt = current_lsm_durable_seq(lsm_holder)
+    // Sequence, segment and offset must come from a single completed
+    // barrier. Rotation can sync data ahead of the LSM's published seq.
+    let pin = match move current_lsm_fence(lsm_holder) {
+        .Some(f) => move f,
+        .None => match move current_durable_fence(wal_holder) {
+            .Some(f) => move f,
+            .None => fail WalArchiveError.MissingDurabilityFence,
+        },
+    }
+    defer pin.close()
+    let fence = pin.fence
 
     let wal_dir = "${data_dir}/wal"
     let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(wal_dir)? }
     let local_segs: Vec<LocalSeg> = Vec.new()
+    let found_active = false
     match move list_res {
         .Ok(entries) => {
             for entry in entries {
                 if entry.kind != .Dir {
                     if parse_wal_segment_filename(entry.name) is .Some(seg_id) {
+                        if seg_id == fence.segment_id { found_active = true }
                         local_segs.push(LocalSeg { id: seg_id, name: entry.name.clone() })
                     }
                 }
@@ -1489,63 +1899,78 @@ priv fn archive_once_inner(
     let bucket_ensured = false
     let next_dirty = manifest_dirty
 
+    if !found_active || fence.first_segment_id == 0u64 || fence.first_segment_id > fence.segment_id {
+        fail WalArchiveError.CorruptWalSegment
+    }
+    let prior_seq = 0u64
+    let history_end = last_archived_id(history.view_of())
+    // A retained local file can overlap a sealed history page, for
+    // example between publication and pruning. Verify that prefix too.
+    for page in history.view_of() {
+        if page.last_segment >= fence.segment_id || page.last_seq > fence.seq { fail .CorruptWalArchive }
+        if page.last_segment < fence.first_segment_id {
+            prior_seq = page.last_seq
+        } else {
+            let prior = read_history(client, epoch, node_id, lineage_id, page)?
+            for seg in prior.view_of() { archived_snap.insert(seg.segment_id, from_segment(seg)) }
+        }
+    }
+    let inconsistent = false
+    archived_snap.for_each { id, prev =>
+        if id > fence.segment_id || prev.max_seq > fence.seq { inconsistent = true }
+        if id < fence.first_segment_id {
+            if !prev.sealed { inconsistent = true }
+            prior_seq = std.num.max(prior_seq, prev.max_seq)
+        }
+    }
+    let covered = fence.first_base_seq ?? prior_seq
+    if inconsistent || (prior_seq != 0u64 && prior_seq != covered) || covered > fence.active_base_seq {
+        fail WalArchiveError.CorruptWalSegment
+    }
+    let anchored = fence.first_base_seq is .Some(_) || prior_seq != 0u64
+    let expected_id = fence.first_segment_id
+    let uploads: Vec<StagedUpload> = Vec.new()
+    let active_bytes: Vec<u8> = Vec.new()
     if local_segs.len() > 0u64 {
         local_segs.sort_by { (a: LocalSeg, b: LocalSeg) -> Ordering => a.id.cmp(b.id) }
-        let highest_seg_id = local_segs[local_segs.len() - 1u64].id
-        let now_ns = zdb_core.io.clock.Clock.now_ns()
+        let now_ns = std.num.max(last_observed_ns, zdb_core.io.clock.Clock.now_ns())
 
         for seg in local_segs {
-            if fence_opt is .Some(fence) {
-                if seg.id > fence.segment_id { continue }
-            }
+            if seg.id > fence.segment_id || seg.id < fence.first_segment_id { continue }
+            if seg.id != expected_id { fail WalArchiveError.CorruptWalSegment }
+            expected_id = expected_id.saturating_add(1u64)
             stats.segments_scanned = stats.segments_scanned + 1u64
-            let is_active = match fence_opt {
-                .Some(fence) => seg.id == fence.segment_id,
-                .None => seg.id == highest_seg_id,
-            }
-            let max_read_bytes: Option<u64> = match fence_opt {
-                .Some(fence) => if is_active { .Some(fence.byte_offset) } else { .None },
-                .None => .None,
-            }
+            let is_active = seg.id == fence.segment_id
+            let max_read_bytes: Option<u64> = if is_active { .Some(fence.byte_offset) } else { .None }
 
             let full_seg_path = "${wal_dir}/${seg.name}"
-            let raw_opt = read_wal_file_readonly_bounded(full_seg_path, max_read_bytes)?
-            let raw = match move raw_opt {
-                .Some(r) => r,
-                .None => continue,
-            }
-
-            let cap_len = match fence_opt {
-                .Some(fence) => if is_active { std.num.min(raw.len(), fence.byte_offset) } else { raw.len() },
-                .None => raw.len(),
-            }
-            let capped_raw = raw.view_of()[0u64..cap_len]
-            let max_seq_limit: Option<u64> = match fence_opt {
-                .Some(fence) => .Some(fence.seq),
-                .None => lsm_durable_opt,
-            }
-
-            let scan = scan_valid_wal_prefix_bounded(capped_raw, .Some(seg.id), is_active, max_seq_limit)?
-            let is_sealed = if is_active {
-                false
-            } else if max_seq_limit is .Some(lim) {
-                // If scanning sealed tail stopped early before end of file (e.g. un-synced tail on segment), not durably sealed yet
-                scan.valid_end_offset == capped_raw.len && scan.max_seq <= lim
-            } else {
-                true
-            }
-            if scan.frame_count == 0u64 || scan.valid_end_offset <= zdb_core.storage.wal.wal_header_bytes {
+            let raw = read_archive_segment(full_seg_path, max_read_bytes)?
+            let scan = scan_valid_wal_prefix_bounded(raw.view_of(), .Some(seg.id), false, .Some(fence.seq))?
+            if is_active && covered != fence.active_base_seq { fail WalArchiveError.CorruptWalSegment }
+            let is_sealed = !is_active
+            let prev_opt = map_get_opt(archived_snap, seg.id)
+            if scan.frame_count == 0u64 {
+                if prev_opt is .Some(_) { fail WalArchiveError.CorruptWalSegment }
                 continue
             }
+            if anchored && scan.min_seq != covered.saturating_add(1u64) {
+                fail WalArchiveError.CorruptWalSegment
+            }
+            covered = scan.max_seq
+            anchored = true
 
-            let valid_slice = capped_raw[0u64..scan.valid_end_offset]
-            let seg_crc = std.hash.crc32c(valid_slice)
-            let hasher = std.crypto.Sha256.new()
-            hasher.update(valid_slice)
-            let seg_sha256 = hasher.finish()
-
-            let prev_opt = map_get_opt(archived_snap, seg.id)
+            let valid_slice = raw.view_of()
+            let seg_crc = zdb_core.io.storage_io.StorageIo.crc32c_from(0u32, valid_slice)
+            let seg_sha256 = archive_digest(valid_slice)
             if prev_opt is .Some(prev) {
+                if prev.byte_len == valid_slice.len && prev.sha256 is .Some(digest) {
+                    if prev.min_seq != scan.min_seq || prev.max_seq != scan.max_seq ||
+                       prev.crc32c != seg_crc || !std.bytes.eq(digest, seg_sha256) || (prev.sealed && !is_sealed) {
+                        fail WalArchiveError.CorruptWalSegment
+                    }
+                } else {
+                    check_archived_prefix(prev, valid_slice, scan, is_sealed)?
+                }
                 let sha_matches = match prev.sha256 {
                     .Some(psha) => std.bytes.eq(psha, seg_sha256),
                     .None => false,
@@ -1571,11 +1996,6 @@ priv fn archive_once_inner(
                 }
             }
 
-            if !bucket_ensured {
-                try { client.ensure_bucket()? } catch { e => fail wrap_obj(e) }
-                bucket_ensured = true
-            }
-
             let obj_key = versioned_segment_object_key_for_node(
                 epoch,
                 node_id,
@@ -1583,12 +2003,18 @@ priv fn archive_once_inner(
                 valid_slice.len,
                 seg_crc,
             )
-            try { client.put_object(obj_key, valid_slice)? } catch { e => fail wrap_obj(e) }
+            uploads.push(StagedUpload {
+                path: full_seg_path, key: obj_key.clone(), length: valid_slice.len,
+                digest: seg_sha256, active: is_active,
+            })
 
             let staged: ArchivedSegmentState = match prev_opt {
                 .Some(prev) => {
                     let copy = prev.duplicate()
                     if scan.max_seq > copy.max_seq {
+                        if copy.spans.len() == 0u64 && copy.timeline.len() == 0u64 {
+                            copy.spans.push(SeqTimestampSpan { min_seq: copy.min_seq, max_seq: copy.max_seq, ts_ns: copy.max_ts_ns })
+                        }
                         let span_min = std.num.max(scan.min_seq, copy.max_seq + 1u64)
                         copy.spans.push(SeqTimestampSpan {
                             min_seq: span_min,
@@ -1647,9 +2073,32 @@ priv fn archive_once_inner(
             stats.bytes_uploaded = stats.bytes_uploaded + valid_slice.len
             if scan.max_seq > stats.max_archived_seq { stats.max_archived_seq = scan.max_seq }
             next_dirty = true
+            if is_active { active_bytes = move raw }
+        }
+    }
+    // Even a header-only active file has a required predecessor. Publish
+    // nothing until every retained segment has proved contiguous coverage.
+    if covered != fence.seq { fail WalArchiveError.CorruptWalSegment }
+    if uploads.len() > 0u64 {
+        try { client.ensure_bucket()? } catch { e => fail wrap_obj(e) }
+        bucket_ensured = true
+        for upload in uploads {
+            if upload.length > client.max_body_bytes { fail .CorruptWalSegment }
+            if upload.active {
+                try { client.put_object(upload.key, active_bytes.view_of())? } catch { e => fail wrap_obj(e) }
+            } else {
+                // Keep memory bounded on large backlogs. Read one sealed
+                // file at a time and verify it still matches the scan.
+                let sealed = read_archive_segment(upload.path, .None)?
+                if sealed.len() != upload.length || !std.bytes.eq(archive_digest(sealed.view_of()), upload.digest) {
+                    fail WalArchiveError.CorruptWalSegment
+                }
+                try { client.put_object(upload.key, sealed.view_of())? } catch { e => fail wrap_obj(e) }
+            }
         }
     }
 
+    pin.release()
     // 4. Upload manifest if dirty or pending updates exist (BEFORE updating published state!)
     let uploaded_manifest = false
     if next_dirty || pending_updates.len() > 0u64 {
@@ -1660,23 +2109,15 @@ priv fn archive_once_inner(
                 if st.lineage_id.len() == 0u64 {
                     st.lineage_id = lineage_id.clone()
                 }
-                if remote_manifest_now_loaded && !st.manifest_loaded {
-                    seeded_from_remote.for_each { sk, sv =>
-                        if !map_has(st.archived, sk) {
-                            st.archived.insert(sk, sv.duplicate())
-                        }
-                    }
-                    st.manifest_loaded = true
-                }
             }
         }
         if !bucket_ensured {
             try { client.ensure_bucket()? } catch { e => fail wrap_obj(e) }
         }
         let metas: Vec<WalSegmentMeta> = Vec.new()
-        let max_ts_ns: i64 = 0
+        let max_ts_ns = last_observed_ns
         archived_snap.for_each { sid, ast =>
-            if !map_has(pending_updates, sid) {
+            if sid > history_end && !map_has(pending_updates, sid) {
                 let m = ast.to_meta()
                 if m.max_ts_ns > max_ts_ns { max_ts_ns = m.max_ts_ns }
                 metas.push(move m)
@@ -1693,21 +2134,28 @@ priv fn archive_once_inner(
             database_epoch: epoch,
             manifest_crc32c: 0u32,
             segments: move metas,
+            history: history.clone(),
             used_legacy_layout: false,
             node_id: node_id.clone(),
             lineage_id: lineage_id.clone(),
             max_ts_ns: max_ts_ns,
         }
+        roll_history(client, mut manifest)?
         let json_bytes = manifest.encode_json_signed(client.signing_key)
+        check_manifest_length(client, json_bytes.len())?
         let man_key = manifest_object_key_for_node(epoch, node_id)
         try { client.put_object(man_key, json_bytes)? } catch { e => fail wrap_obj(e) }
+        history = move manifest.history
+        last_observed_ns = manifest.max_ts_ns
+        published.clear()
+        for seg in manifest.segments.view_of() { published.insert(seg.segment_id, from_segment(seg)) }
         uploaded_manifest = true
     }
 
     // 5. Commit published state & collect due deletes under brief mutex
     let now_commit_ns = zdb_core.io.clock.Clock.now_ns()
-    let max_archived_sealed_seg_id: u64 = 0u64
-    let due_deletes: Vec<str> = Vec.new()
+    let max_archived_sealed_seg_id = last_archived_id(history.view_of())
+    let due_deletes: Vec<PendingDelete> = Vec.new()
     let (committed, last_sealed_opt) = std.sync.Shared.with_mutex(state) { mut st =>
         if st.generation != generation {
             (false, Option<std.sync.Shared<std.sync.Atomic<u64>>>.None)
@@ -1715,18 +2163,13 @@ priv fn archive_once_inner(
             if st.lineage_id.len() == 0u64 {
                 st.lineage_id = lineage_id.clone()
             }
-            if remote_manifest_now_loaded && !st.manifest_loaded {
-                seeded_from_remote.for_each { sk, sv =>
-                    if !map_has(st.archived, sk) {
-                        st.archived.insert(sk, sv.duplicate())
-                    }
-                }
+            if !st.manifest_loaded || uploaded_manifest {
                 st.manifest_loaded = true
+                st.history = move history
+                st.last_observed_ns = last_observed_ns
+                st.archived = move published
             }
             if uploaded_manifest {
-                pending_updates.for_each { pk, pv =>
-                    st.archived.insert(pk, pv.duplicate())
-                }
                 st.manifest_dirty = false
                 std.sync.Shared.with(manifest_dirty_atomic) { at => at.store(false, .Release) }
 
@@ -1744,12 +2187,14 @@ priv fn archive_once_inner(
                 }
             }
 
+            st.verified_fence = .Some(fence)
+            st.verified_ns = now_commit_ns
             if st.pending_deletes.len() > 0u64 {
                 let kept: Vec<PendingDelete> = Vec.new()
                 for pd in st.pending_deletes {
                     let elapsed = now_commit_ns - pd.superseded_at_ns
                     if superseded_grace_ns <= 0 || elapsed >= superseded_grace_ns {
-                        due_deletes.push(pd.object_key.clone())
+                        due_deletes.push(PendingDelete { object_key: pd.object_key.clone(), superseded_at_ns: pd.superseded_at_ns })
                     } else {
                         kept.push(PendingDelete {
                             object_key: pd.object_key.clone(),
@@ -1774,8 +2219,20 @@ priv fn archive_once_inner(
     }
 
     // 6. Best-effort cleanup of grace-expired superseded versioned objects OUTSIDE mutex
-    for old_key in due_deletes {
-        let _ = try { client.delete_object(old_key)? }
+    for old in move due_deletes {
+        let outcome = try { client.delete_object(old.object_key)? }
+        match outcome {
+            .Ok(_) | .Err(.NotFound) => {},
+            .Err(_) => {
+                std.sync.Shared.with_mutex(state) { mut st =>
+                    st.delete_errors = st.delete_errors.saturating_add(1u64)
+                    if st.generation == generation {
+                        st.pending_deletes.push(move old)
+                        st.verified_fence = .None
+                    }
+                }
+            },
+        }
     }
 
     // 7. Advance LSM WAL archival pin & callbacks OUTSIDE mutex (ONLY after manifest upload succeeded)
@@ -1831,6 +2288,60 @@ pub fn WalArchiver.archive_once(
     )?
 }
 
+// Steady-state polling compares the entire durable interval. An explicit
+// archive request always rereads the files. Idle background checks do so at
+// least every 30 seconds, and earlier if cleanup or a failed pass is due.
+priv fn idle_at(st: WalArchiverState, fence: zdb_core.storage.wal.DurableArchiveFence, now: i64) -> bool {
+    if !st.manifest_loaded || st.manifest_dirty || st.verified_fence != .Some(fence) ||
+       now < st.verified_ns || now >= st.verified_ns.saturating_add(30_000_000_000i64) {
+        return false
+    }
+    // A failed deletion returns to the tail of the queue. Its deadline
+    // may precede the first item, so inspect all pending deadlines.
+    for item in st.pending_deletes.view_of() {
+        if st.superseded_grace_ns <= 0i64 ||
+            now >= item.superseded_at_ns.saturating_add(st.superseded_grace_ns) { return false }
+    }
+    true
+}
+
+pub fn WalArchiver.archive_if_changed(
+    a: WalArchiver,
+) -> bool needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    tls.Tls,
+    zdb_core.io.storage_io.StorageIo,
+    zdb_core.io.clock.Clock,
+} fails { WalArchiveError } {
+
+    let current: Option<zdb_core.storage.wal.DurableArchiveFence> = .None
+    let engine: Option<zdb_core.storage.lsm.LsmEngine> = std.sync.Shared.with_mutex(a.lsm_holder) { slot =>
+        match slot { .Some(l) => .Some(l.share()), .None => .None }
+    }
+    if move engine is .Some(lsm) {
+        lsm.retry_pending_prune()
+        current = .Some(lsm.durable_archive_fence())
+        lsm.close()
+    }
+    if current is .None {
+        current = std.sync.Shared.with_mutex(a.wal_holder) { slot =>
+            match slot { .Some(w) => .Some(w.durable_archive_fence()), .None => .None }
+        }
+    }
+    if current is .Some(fence) {
+        let now = zdb_core.io.clock.Clock.now_ns()
+        if (std.sync.Shared.with_mutex(a.state) { st => idle_at(st, fence, now) }) { return false }
+    }
+    let _ = a.archive_once()?
+    true
+}
+
 /// Blocking cooperative background archival loop intended to run inside a structured `scope { fork { ... } }`.
 /// Exits promptly when `stop_background()` is called.
 pub fn WalArchiver.run_background_loop(
@@ -1852,7 +2363,7 @@ pub fn WalArchiver.run_background_loop(
     std.sync.Shared.with(a.stop_requested) { at => at.store(false, .Release) }
 
     while !(std.sync.Shared.with(a.stop_requested) { at => at.load(.Acquire) }) {
-        let _ = try { a.archive_once()? }
+        let _ = try { a.archive_if_changed()? }
         let remaining = eff_interval_ms
         while remaining > 0u64 && !(std.sync.Shared.with(a.stop_requested) { at => at.load(.Acquire) }) {
             let step = if remaining < 50u64 { remaining } else { 50u64 }
@@ -1891,6 +2402,7 @@ pub fn WalArchiver.load_manifest_for_node(
         match move res {
             .Ok(raw) => {
                 let man = WalArchiveManifest.decode_json_verified(raw.view_of(), client.signing_key)?
+                if man.database_epoch != database_epoch || man.node_id != node_id { fail .InvalidWalManifest }
                 man.used_legacy_layout = false
                 return man
             },
@@ -1906,6 +2418,9 @@ pub fn WalArchiver.load_manifest_for_node(
         e => fail wrap_obj(e)
     }
     let man = WalArchiveManifest.decode_json_verified(raw.view_of(), client.signing_key)?
+    if man.database_epoch != database_epoch || (man.node_id.len() > 0u64 && node_id.len() > 0u64 && man.node_id != node_id) {
+        fail .InvalidWalManifest
+    }
     man.used_legacy_layout = true
     man
 }
@@ -2014,6 +2529,23 @@ test "WalArchiver reloads manifest on restart, namespaces by node_id, skips unch
 
                 let st2 = arch1.archive_once()?
                 assert st2.segments_uploaded == 0u64
+                assert !arch1.archive_if_changed()?
+                std.sync.Shared.with_mutex(arch1.state) { mut st =>
+                    let f = st.verified_fence.unwrap_or(zdb_core.storage.wal.DurableArchiveFence {})
+                    assert !idle_at(st, f, st.verified_ns + 30_000_000_000i64)
+                    let prior = std.mem.take(mut st.pending_deletes)
+                    let grace = st.superseded_grace_ns
+                    st.superseded_grace_ns = 10i64
+                    st.pending_deletes.push(PendingDelete { object_key: "later", superseded_at_ns: st.verified_ns })
+                    assert idle_at(st, f, st.verified_ns)
+                    st.pending_deletes.push(PendingDelete { object_key: "retry", superseded_at_ns: st.verified_ns - 10i64 })
+                    assert !idle_at(st, f, st.verified_ns)
+                    st.pending_deletes = move prior
+                    st.superseded_grace_ns = grace
+                    st.verified_fence = .None
+                }
+                assert arch1.archive_if_changed()?
+                assert arch1.archive_once()?.segments_scanned >= 1u64
             }
 
             // Phase 2: restart after local segment 1 pruned
@@ -2144,6 +2676,19 @@ test "WalArchiver manifest upload failure keeps WAL archival pin unchanged and r
 
             std.sys.Fs.remove_tree(blocker_dir)?
 
+            // Each segment fits this cap but the published manifest would
+            // be unreadable. Keep every local segment until a successful retry.
+            std.sync.Shared.with_mutex(arch.state) { mut st => st.client.max_body_bytes = 512u64 }
+            let small: Result<WalArchiveStats, WalArchiveError> = try { arch.archive_once()? }
+            assert small is .Err(.InvalidWalManifest)
+            assert arch.is_manifest_dirty()
+            assert lsm.archived_wal_segment_id() == 0u64
+            let absent: Result<WalArchiveManifest, WalArchiveError> = try {
+                WalArchiver.load_manifest_for_node(client, epoch, node_id)?
+            }
+            assert absent is .Err(.ObjectStore(.NotFound))
+            std.sync.Shared.with_mutex(arch.state) { mut st => st.client.max_body_bytes = client.max_body_bytes }
+
             let st2 = arch.archive_once()?
             assert st2.segments_uploaded >= 2u64
             assert !arch.is_manifest_dirty()
@@ -2228,6 +2773,7 @@ test "strict legacy lineage seeding fails closed by default and superseded _v*.w
             let arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
                 node_id: node_id.clone(),
                 allow_legacy_lineage_adopt: true,
+                lsm: .Some(lsm.share()),
                 superseded_grace_ns: 0,
             })
             defer arch.close()
@@ -2306,10 +2852,12 @@ test "WalArchiver enforces ownership validation and 60s restore grace window bef
             let epoch = lsm.stats().database_epoch
             let node_id = "node-i3"
 
+            let prior: Vec<u8> = Vec.new()
             // Grace window test
             {
                 let arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
                     node_id: node_id.clone(),
+                    lsm: .Some(lsm.share()),
                 })
                 defer arch.close()
                 assert arch.superseded_grace_ns() == 60_000_000_000
@@ -2319,6 +2867,7 @@ test "WalArchiver enforces ownership validation and 60s restore grace window bef
 
                 let man1 = WalArchiver.load_manifest_for_node(client, epoch, node_id)?
                 let v1_key = man1.segments[0u64].object_key
+                prior = client.get_object_with_limit(v1_key, max_wal_archive_segment_bytes)?
                 assert client.head_object(v1_key)? is .Some(_)
 
                 clk.advance_ns(5_000_000_000i64)
@@ -2337,8 +2886,19 @@ test "WalArchiver enforces ownership validation and 60s restore grace window bef
                 assert client.head_object(v1_key)? is .Some(_)
 
                 clk.advance_ns(1_000_000_000i64)
+                // Local deletion must fail on a directory, retain the
+                // obsolete key for retry, and never remove the current key.
+                let v1_path = "${arch_dir}/zdb-i3/${v1_key}"
+                std.sys.Fs.remove(v1_path)?
+                std.sys.Fs.create_dir(v1_path)?
                 let st_done = arch.archive_once()?
                 assert st_done.segments_uploaded == 0u64
+                assert arch.delete_errors_total() == 1u64
+                assert client.head_object(v2_key)? is .Some(_)
+                std.sys.Fs.remove_tree(v1_path)?
+                client.put_object(v1_key, prior.view_of())?
+                assert arch.archive_if_changed()?
+                assert arch.delete_errors_total() == 1u64
                 assert client.head_object(v1_key)? is .None
                 assert client.head_object(v2_key)? is .Some(_)
             }
@@ -2351,7 +2911,7 @@ test "WalArchiver enforces ownership validation and 60s restore grace window bef
             // Case 3a: unversioned key
             {
                 let unversioned_key = segment_object_key_for_node(epoch, node_id, 1u64)
-                client.put_object(unversioned_key, "legacy-unversioned-bytes")?
+                client.put_object(unversioned_key, prior.view_of())?
 
                 let segs: Vec<WalSegmentMeta> = Vec.new()
                 segs.push(WalSegmentMeta {
@@ -2360,8 +2920,8 @@ test "WalArchiver enforces ownership validation and 60s restore grace window bef
                     max_seq: 1u64,
                     min_ts_ns: clk.now_ns(),
                     max_ts_ns: clk.now_ns(),
-                    crc32c: 0x11111111u32,
-                    byte_len: 24u64,
+                    crc32c: std.hash.crc32c(prior.view_of()),
+                    byte_len: prior.len(),
                     sealed: false,
                     object_key: unversioned_key.clone(),
                 })
@@ -2377,6 +2937,7 @@ test "WalArchiver enforces ownership validation and 60s restore grace window bef
                 let arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
                     node_id: node_id.clone(),
                     superseded_grace_ns: 0,
+                    lsm: .Some(lsm.share()),
                 })
                 defer arch.close()
                 let st = arch.archive_once()?
@@ -2386,8 +2947,8 @@ test "WalArchiver enforces ownership validation and 60s restore grace window bef
 
             // Case 3b: foreign-node versioned key
             {
-                let foreign_key = versioned_segment_object_key_for_node(epoch, "foreign-node", 1u64, 24u64, 0x22222222u32)
-                client.put_object(foreign_key, "foreign-node-wal-bytes!!")?
+                let foreign_key = versioned_segment_object_key_for_node(epoch, "foreign-node", 1u64, prior.len(), std.hash.crc32c(prior.view_of()))
+                client.put_object(foreign_key, prior.view_of())?
 
                 let segs: Vec<WalSegmentMeta> = Vec.new()
                 segs.push(WalSegmentMeta {
@@ -2396,8 +2957,8 @@ test "WalArchiver enforces ownership validation and 60s restore grace window bef
                     max_seq: 1u64,
                     min_ts_ns: clk.now_ns(),
                     max_ts_ns: clk.now_ns(),
-                    crc32c: 0x22222222u32,
-                    byte_len: 24u64,
+                    crc32c: std.hash.crc32c(prior.view_of()),
+                    byte_len: prior.len(),
                     sealed: false,
                     object_key: foreign_key.clone(),
                 })
@@ -2413,6 +2974,7 @@ test "WalArchiver enforces ownership validation and 60s restore grace window bef
                 let arch = WalArchiver.init_with_options(src_dir, client, epoch, WalArchiverOptions {
                     node_id: node_id.clone(),
                     superseded_grace_ns: 0,
+                    lsm: .Some(lsm.share()),
                 })
                 defer arch.close()
                 let st = arch.archive_once()?
@@ -2470,8 +3032,14 @@ test "WalArchiver enforces durableArchiveFence and never uploads un-synced OS pa
             })
             defer arch.close()
 
-            // 1. Durable write seq 1
             let seq1 = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k1", "durable-v1")], [], true)?
+            {
+                let unattached = WalArchiver.init(src_dir, client, epoch)
+                defer unattached.close()
+                let rejected: Result<WalArchiveStats, WalArchiveError> = try { unattached.archive_once()? }
+                assert rejected is .Err(.MissingDurabilityFence)
+                assert !std.sys.Fs.exists(arch_dir)?
+            }
             let st1 = arch.archive_once()?
             assert st1.segments_uploaded == 1u64
             assert st1.max_archived_seq == seq1
@@ -2496,6 +3064,255 @@ test "WalArchiver enforces durableArchiveFence and never uploads un-synced OS pa
             let st3 = arch.archive_once()?
             assert st3.segments_uploaded == 1u64
             assert st3.max_archived_seq == seq2
+
+            // A rotation may sync the previous segment while leaving
+            // the new segment completely outside the durable prefix.
+            let seq3 = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k3", "next")], [], false)?
+            let payload = Vec.filled(65_536u64, 65u8)
+            let seq4 = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("large", payload.view_of())], [], false)?
+            assert lsm.durable_archive_fence().seq == seq3
+            assert lsm.durable_archive_fence().segment_id == 2u64
+            let rotated = arch.archive_once()?
+            assert rotated.max_archived_seq == seq3
+            lsm.sync_wal(1u64)?
+            assert lsm.durable_archive_fence().seq == seq4
+
+            let h = zdb_core.io.storage_io.StorageIo.open("wal/wal_00000002.log", zdb_core.io.storage_io.OpenFlags { write: true })?
+            defer zdb_core.io.storage_io.StorageIo.close(h)
+            zdb_core.io.storage_io.StorageIo.truncate(h, lsm.durable_archive_fence().byte_offset - 1u64)?
+            let damaged: Result<WalArchiveStats, WalArchiveError> = try { arch.archive_once()? }
+            assert damaged is .Err(.CorruptWalSegment)
+            let before = WalArchiver.load_manifest_for_node(client, epoch, node_id)?
+            assert before.segments.len() == 1u64
+            assert before.segments[0u64].max_seq == seq3
         }
+    }
+}
+
+test "WalArchiver verifies sealed coverage through empty active fence and never replaces a longer archive" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        for strict in [false, true] {
+            for prepublished in [false, true] {
+                let tmp = std.r#test.TempDir.with_prefix("archive-interval-")?
+                defer { let _ = try { tmp.close()? } }
+                let base = tmp.path()
+                let src = "${base}/src"
+                std.sys.Fs.make_dir_all(src)?
+                let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src)
+                defer posix.close()
+                let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir("${base}/out", "archive")
+                provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()), zdb_core_posix.real_clock.RealClock } {
+                    let db = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {
+                        wal_segment_bytes: 256u64, wal_sync_durable_meta_per_commit: strict,
+                    })?
+                    defer db.close()
+                    let epoch = db.stats().database_epoch
+                    let node = "member"
+                    let arch = WalArchiver.init_with_options(src, client, epoch, WalArchiverOptions {
+                        node_id: node.clone(), lsm: .Some(db.share()), superseded_grace_ns: 0i64,
+                    })
+                    defer arch.close()
+                    assert db.apply_batch([zdb_core.storage.wal.BatchEntry.put("one", "first")], [], true)? == 1u64
+                    let short = db.durable_archive_fence().byte_offset
+                    assert arch.archive_once()?.max_archived_seq == 1u64
+                    assert db.apply_batch([zdb_core.storage.wal.BatchEntry.put("two", "second")], [], prepublished)? == 2u64
+                    if prepublished { assert arch.archive_once()?.max_archived_seq == 2u64 }
+                    let original = WalArchiver.load_manifest_for_node(client, epoch, node)?
+                    let prev = original.segments[0u64]
+                    assert prev.max_seq == (if prepublished { 2u64 } else { 1u64 })
+                    let big = Vec.filled(300u64, 90u8)
+                    assert db.apply_batch([zdb_core.storage.wal.BatchEntry.put("three", big.view_of())], [], false)? == 3u64
+                    let fence = db.durable_archive_fence()
+                    assert fence.segment_id == 2u64 && fence.active_base_seq == 2u64 && fence.seq == 2u64
+                    assert fence.first_segment_id == 1u64 && fence.first_base_seq == .Some(0u64)
+                    let sealed_path = "${src}/wal/wal_00000001.log"
+                    let good_bytes = std.sys.Fs.read(sealed_path)?
+                    for missing in [false, true] {
+                        if missing {
+                            std.sys.Fs.remove(sealed_path)?
+                        } else {
+                            let fd = zdb_core.io.storage_io.StorageIo.open("wal/wal_00000001.log", zdb_core.io.storage_io.OpenFlags { write: true })?
+                            defer zdb_core.io.storage_io.StorageIo.close(fd)
+                            zdb_core.io.storage_io.StorageIo.truncate(fd, short)?
+                        }
+                        assert (try { arch.archive_once()? }) is .Err(.CorruptWalSegment)
+                        let after = WalArchiver.load_manifest_for_node(client, epoch, node)?
+                        assert after.manifest_crc32c == original.manifest_crc32c
+                        assert after.segments.len() == 1u64 && after.segments[0u64].max_seq == prev.max_seq
+                        assert !after.segments[0u64].sealed && after.segments[0u64].object_key == prev.object_key
+                        assert client.head_object(prev.object_key)? is .Some(_)
+                        assert db.archived_wal_segment_id() == 0u64 && db.durable_archive_fence() == fence
+                        std.sys.Fs.write(sealed_path, good_bytes)?
+                    }
+                    assert arch.archive_once()?.max_archived_seq == 2u64
+                    assert db.archived_wal_segment_id() == 1u64
+                    db.sync_wal(1u64)?
+                    assert arch.archive_once()?.max_archived_seq == 3u64
+                    let final_manifest = WalArchiver.load_manifest_for_node(client, epoch, node)?
+                    assert final_manifest.segments.len() == 2u64
+                    assert final_manifest.segments[0u64].sealed && final_manifest.segments[0u64].max_seq == 2u64
+                    assert final_manifest.segments[1u64].min_seq == 3u64
+                }
+            }
+        }
+    }
+}
+
+test "WalArchiver resumes the contiguous live suffix after independently persisted prune unlinks" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+        tls.Unaudited,
+        std.tasks.PoolTasks,
+    } {
+        let base = "/tmp/hemefox_retention_${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(base)?
+        defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
+        let arch_dir = "${base}/c3_arch"
+        let src_dir = "${base}/c3_src"
+        std.sys.Fs.make_dir_all(src_dir)?
+
+        let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-c3")
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
+        defer posix.close()
+        let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+        defer clk.close()
+
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+        } {
+            let cfg = zdb_core.storage.lsm.LsmConfig {
+                wal_segment_bytes: 128u64, auto_compact_on_flush: false, max_memtable_bytes: 65536u64,
+            }
+            let path = "${src_dir}/wal/wal_00000001.log"
+            let pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            let original = {
+                let lsm = zdb_core.storage.lsm.LsmEngine.open(".", cfg)?
+                defer lsm.close()
+                let arch = WalArchiver.init_with_options(src_dir, client, lsm.stats().database_epoch, WalArchiverOptions {
+                    node_id: "node-a", lsm: .Some(lsm.share()),
+                })
+                defer arch.close()
+                for i in 1u64..5u64 {
+                    let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k$i", pad)], [], true)?
+                }
+                lsm.flush()?
+                let bytes = std.sys.Fs.read(path)?
+                {
+                    // An independent reader defers cleanup. An idle poll
+                    // retries without waiting for the verification interval.
+                    let other = lsm.pin_archive()
+                    defer other.close()
+                    let _ = arch.archive_once()?
+                    assert lsm.durable_archive_fence().first_segment_id == 1u64
+                }
+                assert arch.archive_if_changed()?
+                assert lsm.durable_archive_fence().first_segment_id == 4u64
+                bytes
+            }
+            // A crash restores only the first unlinked log. Its marker
+            // and the two following logs are still absent.
+            std.sys.Fs.write(path, original)?
+            let recovered = zdb_core.storage.lsm.LsmEngine.open(".", cfg)?
+            defer recovered.close()
+            assert recovered.durable_archive_fence().first_segment_id == 4u64
+            let arch = WalArchiver.init_with_options(src_dir, client, recovered.stats().database_epoch, WalArchiverOptions {
+                node_id: "node-a", lsm: .Some(recovered.share()),
+            })
+            defer arch.close()
+            let _ = recovered.apply_batch([zdb_core.storage.wal.BatchEntry.put("k5", pad)], [], true)?
+            let pass = arch.archive_once()?
+            assert pass.max_archived_seq == 5u64
+            let ids = list_sorted_wal_seg_ids(src_dir)
+            assert ids.len() > 0u64 && ids[0] >= 4u64
+            assert recovered.stats().wal_prune_errors == 0u64
+            assert arch.archive_errors_total() == 0u64
+        }
+    }
+}
+
+test "WalArchiver signs a paged timeline larger than the manifest limit and reads exact timestamps" {
+    provide {
+        std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, tls.Unaudited,
+    } {
+        let base = "/tmp/hemefox_timeline_${std.sys.Clock.now()}"
+        defer { let _ = try { std.sys.Fs.remove_tree(base)? } }
+        let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(base, "timeline")
+        client.set_signing_key("archive-test-key")
+        client.ensure_bucket()?
+        let epoch = 17u64
+        let node = "node-2"
+        let lineage = "00112233445566778899aabbccddeeff"
+        let count = 150000u64
+        let origin = 1_700_000_000_000_000_000i64
+        let man = WalArchiveManifest { database_epoch: epoch, node_id: node.clone(), lineage_id: lineage.clone() }
+        let first = WalSegmentMeta {
+            segment_id: 1u64, min_seq: 1u64, max_seq: count, min_ts_ns: origin + 1i64,
+            max_ts_ns: origin + count.to_i64(), crc32c: 0u32, sha256: .Some([0u8; 32]),
+            byte_len: 9600000u64, sealed: true, spans: Vec.with_capacity(count),
+        }
+        for i in 0u64..count {
+            let seq = i + 1u64
+            first.spans.push(SeqTimestampSpan { min_seq: seq, max_seq: seq, ts_ns: origin + seq.to_i64() })
+        }
+        man.segments.push(move first)
+        for i in 1u64..66u64 {
+            let seq = count + i
+            let ts = origin + seq.to_i64()
+            man.segments.push(WalSegmentMeta {
+                segment_id: i + 1u64, min_seq: seq, max_seq: seq, min_ts_ns: ts, max_ts_ns: ts,
+                crc32c: 0u32, sha256: .Some([0u8; 32]), byte_len: 100u64, sealed: i != 65u64,
+            })
+        }
+        assert man.encode_json().len() > max_wal_manifest_bytes
+        roll_history(client, mut man)?
+        let root = man.encode_json_signed(client.signing_key)
+        assert root.len() < 4096u64
+        client.put_object(manifest_object_key_for_node(epoch, node), root)?
+        let loaded = WalArchiver.load_manifest_for_node(client, epoch, node)?
+        assert loaded.history.len() == 1u64 && loaded.segments.len() == 2u64
+        let page = loaded.history[0]
+        let wrong: Result<Vec<WalSegmentMeta>, WalArchiveError> = try {
+            read_history(client, epoch, node, "different", page)?
+        }
+        assert wrong is .Err(.CorruptWalArchive)
+        let old = read_history(client, epoch, node, lineage, page)?
+        let seg = old[0]
+        assert seg.timeline.len() == count / spans_per_page
+        let reader = TimelineReader.new()
+        let budget = 1u64
+        let short: Result<i64, WalArchiveError> = try {
+            reader.timestamp(client, epoch, node, seg, 1u64, mut budget)?
+        }
+        assert short is .Err(.ArchiveBudgetExceeded)
+        budget = seg.timeline.len() * span_bytes * spans_per_page
+        for i in 0u64..count {
+            let seq = i + 1u64
+            assert reader.timestamp(client, epoch, node, seg, seq, mut budget)? == origin + seq.to_i64()
+        }
+        assert budget == 0u64
+        let broken = archive_page_key(epoch, node, seg.timeline[0].digest)
+        let data = client.get_object(broken)?
+        data[2] = data[2] ^ 1u8
+        client.put_object(broken, data.view_of())?
+        budget = std.u64.MAX
+        let reread = TimelineReader.new()
+        let corrupted: Result<i64, WalArchiveError> = try {
+            reread.timestamp(client, epoch, node, seg, 1u64, mut budget)?
+        }
+        assert corrupted is .Err(.CorruptWalArchive)
+        client.put_object(manifest_object_key_for_node(epoch, "other"), root)?
+        let mismatch: Result<WalArchiveManifest, WalArchiveError> = try {
+            WalArchiver.load_manifest_for_node(client, epoch, "other")?
+        }
+        assert mismatch is .Err(.InvalidWalManifest)
     }
 }

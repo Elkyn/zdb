@@ -44,6 +44,19 @@ pub fn SecurityVersionTracker.current_version(t: SecurityVersionTracker) -> u64 
     std.sync.Shared.with(t.version) { a => a.load(std.sync.Ordering.Acquire) }
 }
 
+/// Gateways can hear about committed versions from several core readers in
+/// different orders. A late reply must never move the observed policy back.
+pub fn SecurityVersionTracker.observe(t: SecurityVersionTracker, observed: u64) {
+    std.sync.Shared.with(t.version) { a =>
+        let current = a.load(.Acquire)
+        while current < observed {
+            let (prior, won) = a.compare_exchange(current, observed, .AcqRel, .Acquire)
+            if won { break }
+            current = prior
+        }
+    }
+}
+
 pub fn SecurityVersionTracker.bump(t: SecurityVersionTracker) -> u64 {
     std.sync.Shared.with(t.version) { a =>
         a.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
@@ -105,6 +118,11 @@ pub fn MembershipStore.close(move s: MembershipStore) {
     let MembershipStore { tracker, state } = move s
     std.sync.Shared.release_mutex(move state)
     tracker.close()
+}
+
+/// Align with the version persisted by the serialized catalog writer.
+pub fn MembershipStore.observe_version(s: MembershipStore, version: u64) {
+    s.tracker.observe(version)
 }
 
 pub fn MembershipStore.current_version(s: MembershipStore) -> u64 {

@@ -5,5 +5,10 @@ Package {
     deps: [
         Dep { name: "zdb_core", caps: [] }
     ]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: [
+            "llvm.aarch64.crc32cx", "llvm.aarch64.crc32cw", "llvm.aarch64.crc32cb",
+            "llvm.x86.sse42.crc32.64.64", "llvm.x86.sse42.crc32.32.32", "llvm.x86.sse42.crc32.32.8"
+        ]
+    }
 }

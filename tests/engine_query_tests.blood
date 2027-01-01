@@ -90,7 +90,7 @@ priv fn exec_cg(
     auth: Option<zdb_core.security.jwt.AuthContext>,
     budget: zdb_core.query.budgets.QueryBudget,
 ) -> zdb_core.query.scatter_gather.ScatterGatherOutcome
-    needs { zdb_core.io.storage_io.StorageIo }
+    needs { std.tasks.Tasks, zdb_core.io.storage_io.StorageIo }
     fails { zdb_core.query.executor.QueryError }
 {
     try {
@@ -137,7 +137,7 @@ priv fn exec_cg(
         }
     }
     if pids.is_empty() {
-        let all_p = try { pe.discover_partitions(.None)? } catch { _ => fail zdb_core.query.executor.QueryError.StorageFailure }
+        let all_p = try { pe.discover_partitions_bounded(budget.max_partitions.to_u64() + 1u64, .None)? } catch { _ => fail zdb_core.query.executor.QueryError.StorageFailure }
         for p in move all_p {
             pids.push(move p)
         }
@@ -153,7 +153,7 @@ priv fn exec_cg(
         ast,
         auth,
         budget,
-        .Sequential,
+        .Parallel,
     )?
 }
 
@@ -1020,7 +1020,6 @@ test "index: backfillIndex propagates errors, chunks >2500 records, and Raft rej
         if move no_mem is .Some(m) { m.close() }
         if move no_trk is .Some(t) { t.close() }
         defer pe.close()
-        pe.set_defer_wal_sync(true)
 
         // 1. Seed record with 70 tags BEFORE adding bounded array_contains index (limit = 64)
         let big_tags: Vec<zdb_core.model.value.Value> = Vec.with_capacity(70u64)
@@ -1140,7 +1139,6 @@ test "index: backfillIndex propagates errors, chunks >2500 records, and Raft rej
                 lsm_r, move b_r, move s_r, rls_r, no_mem_r, no_trk_r, zdb_core.model.record.RecordConfig {},
             )
             defer pe_r.close()
-            pe_r.set_defer_wal_sync(true)
 
             let rls_none: Option<std.sync.Shared<std.sync.Mutex<zdb_core.security.rls_compiler.RlsEngine>>> = .None
             let node = zdb_core.consensus.raft.RaftNode.init(
@@ -1445,7 +1443,6 @@ test "query: PageCursor physical seek paginates >2,000 docs in O(page_size) with
         if move no_mem is .Some(m) { m.close() }
         if move no_trk is .Some(t) { t.close() }
         defer pe.close()
-        pe.set_defer_wal_sync(true)
 
         zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
             id: 1u32,
@@ -2675,6 +2672,7 @@ test "query.mode2: server aggregations (count/sum/avg/min/max/groupBy), streamin
     defer clk.close()
 
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -2823,6 +2821,43 @@ test "query.mode2: server aggregations (count/sum/avg/min/max/groupBy), streamin
         assert ar_s.groups[0].agg_values[1] == .Int64(300)
         assert ar_s.groups[2].key_values[0] == .Null
         assert ar_s.groups[2].agg_values[1] == .Int64(10)
+
+        // Null is the first index key, while the EUR group ranks first
+        // by total. A group limit cannot stop the scan after that null.
+        let best = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: col.clone(),
+            filters: [
+                zdb_core.codec.wire_codec.QueryFilter { field: "org", op: .Eq, value: .String("acme") },
+                zdb_core.codec.wire_codec.QueryFilter { field: "currency", op: .Exists, value: .Boolean(true) },
+            ].to_vec(),
+            aggregate: .Some(zdb_core.codec.wire_payloads.AggregateSpec {
+                group_by: ["currency"].to_vec(),
+                aggs: [zdb_core.codec.wire_payloads.AggExpr { alias: "total", op: .Sum, field: .Some("amount") }].to_vec(),
+                group_order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "total", direction: .Desc }].to_vec(),
+                group_limit: .Some(1u32),
+            }),
+        }
+        let top = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, best, .Some(user.clone()), zdb_core.query.budgets.QueryBudget {})?)
+        assert top.explain.index_name == .Some("idx_org_currency")
+        assert top.count == 4u64
+        let one = top.aggregate.get()?
+        assert one.groups.len() == 1u64
+        assert one.groups[0].key_values[0] == .String("EUR")
+        assert one.groups[0].agg_values[0] == .Int64(300)
+        let targets: Vec<zdb_core.query.scatter_gather.PartitionTarget> = Vec.new_linear()
+        defer close_targets(move targets)
+        std.Vec.push_linear(mut targets, zdb_core.query.scatter_gather.PartitionTarget.new("acme", pe.share()))
+        let merged = unwrap_sg_ok(zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_targets(
+            targets.view_of(), best, .Some(user.clone()), zdb_core.query.budgets.QueryBudget {}, .Parallel)?)
+        let winner = merged.aggregate.get()?
+        assert winner.groups.len() == 1u64
+        assert winner.groups[0].key_values[0] == one.groups[0].key_values[0]
+        assert winner.groups[0].agg_values[0] == one.groups[0].agg_values[0]
+        let too_many: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {
+            zdb_core.query.executor.Executor.execute(pe, best, .Some(user.clone()),
+                zdb_core.query.budgets.QueryBudget { max_agg_groups: 2u32 })?
+        }
+        assert too_many is .Err(.AggregateFailed(.TooManyGroups))
 
         // 3. Zero-revision & empty-group redaction when 0 authorized rows match
         let out_zero = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, zdb_core.codec.wire_payloads.QueryAst {
@@ -3161,6 +3196,7 @@ test "query.mode5: Collection Group cross-parent/cross-partition RLS isolation, 
     defer clk.close()
 
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -3264,6 +3300,55 @@ test "query.mode5: Collection Group cross-parent/cross-partition RLS isolation, 
         assert out_a.records[0].path.bytes == "/orgs/acme/posts/p1/comments/c1"
         assert out_a.records[1].path.bytes == "/users/alice/comments/c3"
 
+        assert out_a.explain.rls_filtered == 3u64
+        assert out_a.explain.index_entries_scanned == 5u64
+
+        // No individual partition exhausts either limit. The same
+        // allowance must be shared by every target in the request.
+        for cap_denials in [true, false] {
+            let limited: Result<zdb_core.query.scatter_gather.ScatterGatherOutcome, zdb_core.query.executor.QueryError> = try {
+                exec_cg(pe, zdb_core.codec.wire_payloads.QueryAst {
+                    collection_path: zdb_core.model.path.Path.root(),
+                    collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec { collection_id: "comments" }),
+                    order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }].to_vec(),
+                }, .Some(alice.clone()), zdb_core.query.budgets.QueryBudget {
+                    max_partitions: 32u32,
+                    max_total_scan_records: if cap_denials { 2u64 } else { 1u64 },
+                    max_total_rls_filtered: if cap_denials { 2u64 } else { 3u64 },
+                })?
+            }
+            assert limited is .Err(.QueryTooExpensive)
+        }
+
+        for mode in 0..3u64 {
+            let ast_limited = zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: zdb_core.model.path.Path.root(),
+                collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec { collection_id: "comments" }),
+                filters: [zdb_core.codec.wire_codec.QueryFilter { field: "score", op: .Gt, value: .Int64(0) }],
+                count_only: mode == 1u64,
+                aggregate: if mode == 2u64 {
+                    .Some(zdb_core.codec.wire_payloads.AggregateSpec {
+                        aggs: [zdb_core.codec.wire_payloads.AggExpr { alias: "cnt", op: .Count }],
+                    })
+                } else { .None },
+            }
+            for cap_denials in [true, false] {
+                let limits = zdb_core.query.budgets.QueryBudget {
+                    max_partitions: 32u32,
+                    max_total_scan_records: if cap_denials { 2u64 } else { 1u64 },
+                    max_total_rls_filtered: if cap_denials { 2u64 } else { 3u64 },
+                }
+                let direct: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {
+                    zdb_core.query.executor.Executor.execute(pe, ast_limited, .Some(alice.clone()), limits)?
+                }
+                let routed: Result<zdb_core.query.scatter_gather.ScatterGatherOutcome, zdb_core.query.executor.QueryError> = try {
+                    exec_cg(pe, ast_limited, .Some(alice.clone()), limits)?
+                }
+                assert direct is .Err(.QueryTooExpensive)
+                assert routed is .Err(.QueryTooExpensive)
+            }
+        }
+
         // 2. Scoped collectionGroup
         let out_sc = unwrap_sg_ok(exec_cg(pe, zdb_core.codec.wire_payloads.QueryAst {
             collection_path: zdb_core.model.path.Path.root(),
@@ -3284,6 +3369,9 @@ test "query.mode5: Collection Group cross-parent/cross-partition RLS isolation, 
             order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }].to_vec(),
         }, .Some(nobody), zdb_core.query.budgets.QueryBudget { max_partitions: 32u32 })?)
         assert out_z.records.len() == 0u64
+
+        for pr in out_z.explain.partition_revisions.view_of() { assert pr.revision == 0u64 }
+        for pr in out_z.sync_cursor.view_of() { assert pr.revision == 0u64 }
 
         // 4. CollectionGroup + Mode 2 Server Aggregation across partitions
         let out_agg = unwrap_sg_ok(exec_cg(pe, zdb_core.codec.wire_payloads.QueryAst {
@@ -3317,8 +3405,59 @@ test "query.mode5: Collection Group cross-parent/cross-partition RLS isolation, 
             collection_path: zdb_core.model.path.Path.root(),
             collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec { collection_id: "comments" }),
             order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }].to_vec(),
-        }, .Some(alice), zdb_core.query.budgets.QueryBudget { max_partitions: 1u32 })?)
+        }, .Some(alice.clone()), zdb_core.query.budgets.QueryBudget { max_partitions: 1u32 })?)
         assert out_mp.code == .TooManyPartitions
+
+        // Stale entries can point at a missing row or a soft delete.
+        // Neither case is a policy denial, even in a statically denied parent.
+        let stale = zdb_core.storage.wal.WriteBatch.new()
+        let stale_value = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "score", value: .Int64(1050i64) },
+        ])?
+        let boundaries = pe.boundaries_snapshot()
+        for parent in ["alice", "bob"] {
+            for child in ["gone", "absent"] {
+                let path = zdb_core.model.path.Path.parse("/users/${parent}/comments/${child}")?
+                let pid = boundaries.resolve(path)?.partition_id
+                let keys = zdb_core.partition.index_manager.IndexManager.build_record_index_keys(pid, cg_idx, path, stale_value)?
+                assert keys.len() == 1u64
+                stale.put(keys[0].view_of(), [])
+                if child == "gone" {
+                    let key = zdb_core.codec.storage_codec.encode_record_key(pid, path)
+                    let value = zdb_core.codec.storage_codec.encode_record_value(zdb_core.model.record.RecordEnvelope {
+                        partition_id: pid, path: move path, revision: 1u64, generation: 1u64,
+                        deleted: true, payload: .Absent,
+                    })?
+                    stale.put_owned(move key, move value)
+                }
+            }
+        }
+        let _ = lsm.apply_write_batch(stale, true)?
+        let query = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.root(),
+            collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec { collection_id: "comments" }),
+            order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }].to_vec(),
+        }
+        for on_disk in [false, true] {
+            if on_disk { lsm.flush()? }
+            let budget = zdb_core.query.budgets.QueryBudget {
+                max_partitions: 32u32, max_rls_filtered_per_branch: 2u64,
+            }
+            let direct = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, .Some(alice.clone()), budget)?)
+            let routed = unwrap_sg_ok(exec_cg(pe, query, .Some(alice.clone()), budget)?)
+            assert direct.records.len() == 2u64 && routed.records.len() == 2u64
+            assert direct.explain.rls_filtered == 3u64 && routed.explain.rls_filtered == 3u64
+            assert direct.explain.skipped_hidden == 4u64 && routed.explain.skipped_hidden == 4u64
+            // Exactly three denials are allowed. The fourth hidden row
+            // overruns its separate allowance, including across workers.
+            budget.max_total_rls_filtered = 3u64
+            assert (try { exec_cg(pe, query, .Some(alice.clone()), budget)? }) is .Err(.QueryTooExpensive)
+            assert (try { zdb_core.query.executor.Executor.execute(pe, query, .Some(alice.clone()), budget)? }) is .Err(.QueryTooExpensive)
+            budget.max_total_rls_filtered = 4u64
+            budget.max_total_scan_records = 0u64
+            assert (try { exec_cg(pe, query, .Some(alice.clone()), budget)? }) is .Err(.QueryTooExpensive)
+            assert (try { zdb_core.query.executor.Executor.execute(pe, query, .Some(alice.clone()), budget)? }) is .Err(.QueryTooExpensive)
+        }
     }
 }
 
@@ -3329,6 +3468,7 @@ test "query.audit: collection_group count_only, max_depth, scope_prefix collapse
     defer clk.close()
 
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -3568,6 +3708,7 @@ test "query.audit: unfiltered groupBy in prod, collection_group groupBy preservi
     defer clk.close()
 
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -3700,6 +3841,7 @@ test "query.audit: streaming agg memory overflow & scatter-gather agg budget ove
     defer clk.close()
 
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -3850,6 +3992,7 @@ test "query.audit: collection_group RLS denial zero-leak (no partition count ora
     defer clk.close()
 
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -3938,9 +4081,50 @@ test "query.audit: collection_group RLS denial zero-leak (no partition count ora
             collection_path: zdb_core.model.path.Path.root(),
             collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec { collection_id: "comments" }),
             order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }].to_vec(),
-        }, .Some(alice), zdb_core.query.budgets.QueryBudget { max_partitions: 16u32 })?)
+        }, .Some(alice.clone()), zdb_core.query.budgets.QueryBudget { max_partitions: 16u32 })?)
         assert out_a.records.len() == 1u64
         assert out_a.records[0].path.bytes == "/orgs/acme/posts/p1/comments/c1"
+
+        // The four invisible partitions have a higher revision and GC
+        // floor than the cursor owner. Their public revisions stay zero.
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "admin", mutation_id: "a2", op: .Set,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/comments/c2")?,
+            payload: zdb_core.model.value.build_canonical_object([zdb_core.model.value.Field { key: "score", value: .Int64(90) }])?,
+        }, .None)?
+        let gc = zdb_core.storage.wal.WriteBatch.new()
+        for shard in 0u64..4u64 {
+            zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut gc, "evil${shard}", 4u64)
+        }
+        let _ = pe.lsm.apply_write_batch(gc, true)?
+        let page = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.root(),
+            collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec { collection_id: "comments" }),
+            order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc }].to_vec(),
+            limit: .Some(1u32),
+        }
+        let budget = zdb_core.query.budgets.QueryBudget { max_partitions: 16u32 }
+        let routed = unwrap_sg_ok(exec_cg(pe, page, .Some(alice.clone()), budget)?)
+        let direct = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, page, .Some(alice.clone()), budget)?)
+        for shard in routed.explain.partition_revisions.view_of() {
+            if shard.partition_id != "acme" { assert shard.revision == 0u64 }
+        }
+        assert direct.records.len() == 1u64 && direct.has_more && routed.has_more
+        assert direct.page_cursor.clone().get()?.snapshot_revision == 2u64
+        assert routed.page_cursor.clone().get()?.snapshot_revision == 2u64
+        page.page_cursor = move direct.page_cursor
+        let direct_two = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, page, .Some(alice.clone()), budget)?)
+        page.page_cursor = move routed.page_cursor
+        let routed_two = unwrap_sg_ok(exec_cg(pe, page, .Some(alice.clone()), budget)?)
+        assert direct_two.records.len() == 1u64 && routed_two.records.len() == 1u64
+        assert direct_two.records[0].path.bytes == "/orgs/acme/posts/p1/comments/c2"
+        assert direct_two.records[0].path.eql(routed_two.records[0].path)
+        assert !direct_two.has_more && !routed_two.has_more
+        let owner_gc = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut owner_gc, "acme", 3u64)
+        let _ = pe.lsm.apply_write_batch(owner_gc, true)?
+        assert (try { exec_cg(pe, page, .Some(alice.clone()), budget)? }) is .Err(.CursorExpired)
+        assert (try { zdb_core.query.executor.Executor.execute(pe, page, .Some(alice), budget)? }) is .Err(.CursorExpired)
     }
 }
 
@@ -3951,6 +4135,7 @@ test "query.audit: collection_group geo & aggregate enforce max_total_scan_recor
     defer clk.close()
 
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -3984,6 +4169,17 @@ test "query.audit: collection_group geo & aggregate enforce max_total_scan_recor
             kind: .Geo, fields: [zdb_core.model.schema.IndexField { name: "loc", direction: .Asc }].to_vec(), state: .Ready,
         })?
 
+        pe.index_mgr.add_index(zdb_core.model.schema.IndexDef {
+            id: 504u32, name: "shops_score", collection_pattern: r#"/orgs/$orgId/shops/$shopId"#,
+            kind: .Scalar, fields: [zdb_core.model.schema.IndexField { name: "score", direction: .Asc }].to_vec(), state: .Ready,
+        })?
+
+        pe.index_mgr.add_index(zdb_core.model.schema.IndexDef {
+            id: 505u32, name: "cg_shops_score", collection_pattern: r#"**/shops/$shopId"#,
+            kind: .Scalar, fields: [zdb_core.model.schema.IndexField { name: "score", direction: .Asc }].to_vec(),
+            state: .Ready, collection_group: true,
+        })?
+
         let orgs = ["orgA", "orgB", "orgC"]
         let oi: u64 = 0u64
         while oi < 3u64 {
@@ -3996,6 +4192,7 @@ test "query.audit: collection_group geo & aggregate enforce max_total_scan_recor
                 ])?
                 let doc = zdb_core.model.value.build_canonical_object([
                     zdb_core.model.value.Field { key: "loc", value: move loc },
+                    zdb_core.model.value.Field { key: "score", value: .Int64(6i64 - si.to_i64()) },
                     zdb_core.model.value.Field { key: "rev", value: .Int64(10) },
                 ])?
                 let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
@@ -4005,6 +4202,102 @@ test "query.audit: collection_group geo & aggregate enforce max_total_scan_recor
                 si = si + 1u64
             }
             oi = oi + 1u64
+        }
+
+        // The index sorts in the opposite order from document paths.
+        let scalar = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/orgA/shops")?,
+            filters: [zdb_core.codec.wire_codec.QueryFilter { field: "score", op: .Gt, value: .Int64(0) }],
+        }
+        assert_complete_pages(pe, mut scalar, 6u64, false)?
+        let limits = zdb_core.query.budgets.QueryBudget { max_scan_records: 10u64, max_total_scan_records: 5u64 }
+        let direct: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {
+            zdb_core.query.executor.Executor.execute(pe, scalar, .None, limits)?
+        }
+        assert direct is .Err(.QueryTooExpensive)
+
+        for routed in [true, false] {
+            let box_ast = zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: zdb_core.model.path.Path.root(),
+                collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec { collection_id: "shops" }),
+                geo: .Some(zdb_core.codec.wire_payloads.GeoQuery {
+                    field: "loc", kind: .WithinBox,
+                    geo_box: .Some(zdb_core.codec.wire_payloads.GeoBox {
+                        min_lat: 37.0, max_lat: 38.0, min_lng: -123.0, max_lng: -122.0,
+                    }),
+                }),
+            }
+            assert_complete_pages(pe, mut box_ast, 18u64, routed)?
+        }
+
+        let regional = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.root(),
+            collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec { collection_id: "shops" }),
+            geo: .Some(zdb_core.codec.wire_payloads.GeoQuery {
+                field: "loc", kind: .Near,
+                near: .Some(zdb_core.codec.wire_payloads.GeoNear { lat: 37.7749, lng: -122.4194, radius_meters: 50_000.0 }),
+            }),
+            aggregate: .Some(zdb_core.codec.wire_payloads.AggregateSpec {
+                aggs: [zdb_core.codec.wire_payloads.AggExpr { alias: "stores", op: .Count }].to_vec(),
+            }),
+        }
+        let wide = zdb_core.query.budgets.QueryBudget { max_partitions: 16u32 }
+        let combined = unwrap_sg_ok(exec_cg(pe, regional, .None, wide)?)
+        let inline = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, regional, .None, wide)?)
+        assert inline.count == 18u64 && combined.count == inline.count
+        assert combined.aggregate.get()?.groups[0].agg_values[0] == .Int64(18)
+        assert inline.aggregate.get()?.groups[0].agg_values[0] == .Int64(18)
+        regional.aggregate = .None
+        regional.count_only = true
+        let count = unwrap_sg_ok(exec_cg(pe, regional, .None, wide)?)
+        assert count.count == 18u64 && count.records.len() == 0u64
+
+        regional.count_only = false
+        regional.limit = .Some(2u32)
+        let near = unwrap_sg_ok(exec_cg(pe, regional, .None, wide)?)
+        let malformed = near.page_cursor.clone().get()?
+        malformed.last_sort_tuple = [zdb_core.model.value.Value.Int64(0)].to_vec()
+        regional.page_cursor = .Some(move malformed)
+        assert (try { exec_cg(pe, regional, .None, wide)? }) is .Err(.InvalidQueryAst)
+        assert (try { zdb_core.query.executor.Executor.execute(pe, regional, .None, wide)? }) is .Err(.InvalidQueryAst)
+        regional.page_cursor = .None
+        for op in [zdb_core.codec.wire_codec.FilterOp.In, zdb_core.codec.wire_codec.FilterOp.ArrayContainsAny] {
+            regional.filters = [zdb_core.codec.wire_codec.QueryFilter { field: "score", op, value: .Array(Vec.new()) }].to_vec()
+            let no_rows = unwrap_sg_ok(exec_cg(pe, regional, .None, wide)?)
+            let none_here = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, regional, .None, wide)?)
+            assert no_rows.records.len() == 0u64 && none_here.records.len() == 0u64
+        }
+        regional.filters = Vec.new()
+        regional.order_by = [zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Asc }].to_vec()
+        let sorted = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, regional, .None, wide)?)
+        let merged = unwrap_sg_ok(exec_cg(pe, regional, .None, wide)?)
+        assert sorted.records.len() == 2u64 && sorted.geo_distances_f64.len() == 2u64
+        assert sorted.records[0].path.bytes == "/orgs/orgA/shops/s5"
+        assert sorted.records[1].path.bytes == "/orgs/orgB/shops/s5"
+        assert sorted.geo_distances_f64[1] > sorted.geo_distances_f64[0]
+        assert sorted.geo_distances_f64[1] == merged.geo_distances_f64[1]
+        assert sorted.page_cursor.get()?.last_sort_tuple[0] == .Int64(1)
+        regional.page_cursor = move merged.page_cursor
+        let third = unwrap_sg_ok(exec_cg(pe, regional, .None, wide)?)
+        assert third.records[0].path.bytes == "/orgs/orgC/shops/s5"
+
+        // Every branch visits the same six paths. Two branches exactly
+        // spend the six duplicate credits. A third must fail, even for COUNT.
+        let overlap = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.root(),
+            collection_group: .Some(zdb_core.codec.wire_payloads.CollectionGroupSpec { collection_id: "shops" }),
+        }
+        let capped = zdb_core.query.budgets.QueryBudget { max_partitions: 16u32, max_total_scan_records: 18u64 }
+        for threshold in [-1i64, 0i64] {
+            overlap.or_groups.push([zdb_core.codec.wire_codec.QueryFilter { field: "score", op: .Gt, value: .Int64(threshold) }].to_vec())
+        }
+        let exact_page = unwrap_sg_ok(exec_cg(pe, overlap, .None, capped)?)
+        assert exact_page.records.len() == 18u64 && exact_page.explain.duplicates == 18u64
+        overlap.or_groups.push([zdb_core.codec.wire_codec.QueryFilter { field: "score", op: .Gt, value: .Int64(-2) }].to_vec())
+        for only_count in [false, true] {
+            overlap.count_only = only_count
+            assert (try { exec_cg(pe, overlap, .None, capped)? }) is .Err(.QueryTooExpensive)
+            assert (try { zdb_core.query.executor.Executor.execute(pe, overlap, .None, capped)? }) is .Err(.QueryTooExpensive)
         }
 
         // 1. collection_group + geo enforces max_total_scan_records = 8
@@ -4084,6 +4377,7 @@ test "query.audit: field-scoped BM25 on all-fields fulltext index, dev bm25_only
     defer clk.close()
 
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -4223,6 +4517,128 @@ test "query.audit: field-scoped BM25 on all-fields fulltext index, dev bm25_only
         assert seen.len() == 8u64
         assert saw_nan
         assert saw_fin
+
+        // The first twelve index hits match only the body. Neither
+        // post-filtering nor a one-row page may hide the two title hits.
+        for j in 0u64..14u64 {
+            let title = if j < 12u64 { "irrelevant" } else { "pollen" }
+            let body = if j < 12u64 { "pollen pollen pollen pollen" } else { "longer words to reduce the score" }
+            let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c", mutation_id: "field-${j}", op: .Set,
+                path: zdb_core.model.path.Path.parse("/orgs/acme/posts/r${j}")?,
+                payload: zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "body", value: .String(body) },
+                    zdb_core.model.value.Field { key: "title", value: .String(title) },
+                ])?,
+            }, .None)?
+        }
+        for auth in auths {
+            let query = zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+                fulltext: .Some(zdb_core.codec.wire_payloads.FulltextQuery { field: .Some("title"), text: "pollen" }),
+                limit: .Some(1u32),
+            }
+            let exact = zdb_core.query.budgets.QueryBudget { max_bm25_rls_candidates: 14u64 }
+            let small = zdb_core.query.budgets.QueryBudget { max_bm25_rls_candidates: 13u64 }
+            let first = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, auth, exact)?)
+            assert first.records.len() == 1u64 && first.has_more
+            assert first.records[0].path.bytes == "/orgs/acme/posts/r12"
+            query.page_cursor = move first.page_cursor
+            let last_page = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, auth, exact)?)
+            assert last_page.records.len() == 1u64 && !last_page.has_more
+            assert last_page.records[0].path.bytes == "/orgs/acme/posts/r13"
+            query.page_cursor = .None
+            assert (try { zdb_core.query.executor.Executor.execute(pe, query, auth, small)? }) is .Err(.QueryTooExpensive)
+            query.limit = .None
+            query.count_only = true
+            let total = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, auth, exact)?)
+            assert total.count == 2u64 && total.records.len() == 0u64
+            assert (try { zdb_core.query.executor.Executor.execute(pe, query, auth, small)? }) is .Err(.QueryTooExpensive)
+            query.count_only = false
+            query.aggregate = .Some(zdb_core.codec.wire_payloads.AggregateSpec {
+                aggs: [zdb_core.codec.wire_payloads.AggExpr { alias: "counted", op: .Count }].to_vec(),
+            })
+            let totals = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, query, auth, exact)?)
+            assert totals.count == 2u64
+            assert (try { zdb_core.query.executor.Executor.execute(pe, query, auth, small)? }) is .Err(.QueryTooExpensive)
+        }
+
+        // Ranking favors acme, but the requested order favors west.
+        for org in ["acme", "west"] {
+            for rank in 0u64..2u64 {
+                let vx = if org == "acme" { 1.0 } else { 0.0 }
+                let key = if org == "acme" { rank } else { rank + 2u64 }
+                let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c", mutation_id: "ordered${key}", op: .Set,
+                    path: zdb_core.model.path.Path.parse("/orgs/${org}/posts/ordered${key}")?,
+                    payload: zdb_core.model.value.build_canonical_object([
+                        zdb_core.model.value.Field { key: "body", value: .String("alpine") },
+                        zdb_core.model.value.Field { key: "rank", value: .Int64(key.to_i64()) },
+                        zdb_core.model.value.Field { key: "emb", value: .Array([zdb_core.model.value.Value.Float64(vx), zdb_core.model.value.Value.Float64(1.0 - vx)].to_vec()) },
+                    ])?,
+                }, .None)?
+            }
+        }
+        for use_rrf in [false, true] {
+            let ordered = zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: zdb_core.model.path.Path.parse("/orgs/*/posts")?,
+                order_by: [zdb_core.codec.wire_codec.QueryOrderBy { field: "rank", direction: .Desc }].to_vec(),
+                vector: .Some(zdb_core.codec.wire_payloads.VectorQuery { field: "emb", values: [1.0f32, 0.0f32].to_vec(), metric: .Cosine }),
+                filters: [zdb_core.codec.wire_codec.QueryFilter { field: "rank", op: .Ge, value: .Int64(0) }].to_vec(),
+                limit: .Some(1u32),
+            }
+            if use_rrf {
+                ordered.hybrid = .Some(zdb_core.codec.wire_payloads.HybridRrfSpec { rrf_k: 60u32, bm25_weight: 1.0f32, vector_weight: 1.0f32 })
+                ordered.fulltext = .Some(zdb_core.codec.wire_payloads.FulltextQuery { text: "alpine" })
+            }
+            for n in 0u64..4u64 {
+                let order_page = unwrap_sg_ok(exec_cg(pe, ordered, .None, zdb_core.query.budgets.QueryBudget { max_partitions: 2u32 })?)
+                let org = if n < 2u64 { "west" } else { "acme" }
+                let rank = 3u64 - n
+                assert order_page.records.len() == 1u64
+                assert order_page.records[0].path.bytes == "/orgs/${org}/posts/ordered${rank}"
+                assert order_page.vector_distances.len() == 1u64
+                assert order_page.has_more == (n < 3u64)
+                if n < 3u64 { assert order_page.page_cursor.clone().get()?.last_sort_tuple[0] == .Int64(rank.to_i64()) }
+                ordered.page_cursor = move order_page.page_cursor
+            }
+        }
+
+        // Search structures contain only the latest image. Even if the
+        // primary record is still pinned, a later deletion cannot be
+        // mistaken for an empty result at the old snapshot.
+        let before_delete = lsm.open_snapshot()
+        defer lsm.release_snapshot(before_delete)
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c", mutation_id: "drop-ranked", op: .Delete,
+            path: zdb_core.model.path.Path.parse("/orgs/acme/posts/ordered0")?,
+        }, .None)?
+        for by_vector in [false, true] {
+            let pinned_ast = zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+            }
+            if by_vector {
+                pinned_ast.vector = .Some(zdb_core.codec.wire_payloads.VectorQuery {
+                    field: "emb", values: [1.0f32, 0.0f32].to_vec(), metric: .Cosine,
+                })
+            } else {
+                pinned_ast.fulltext = .Some(zdb_core.codec.wire_payloads.FulltextQuery { text: "alpine" })
+            }
+            let registry = pe.boundaries_snapshot()
+            let planning = std.sync.Shared.with_mutex(pe.rls_shared) { mut policy =>
+                zdb_core.query.planner.Planner.plan_with_fulltext(
+                    pinned_ast, registry, pe.index_mgr, policy,
+                    .None, .None, zdb_core.query.budgets.QueryBudget {}, true,
+                )?
+            }
+            let .Ok(rank_plan) = move planning else { assert false; return }
+            let fresh = zdb_core.query.executor.Executor.execute_plan(pe, rank_plan, .None)?
+            assert fresh.records.len() > 0u64
+            for row in fresh.records.view_of() { assert row.path.bytes != "/orgs/acme/posts/ordered0" }
+            assert (try { zdb_core.query.executor.Executor.execute_plan(
+                pe, rank_plan, .None, .None, .None, false, .Some(before_delete),
+            )? }) is .Err(.IndexError)
+        }
     }
 }
 
@@ -4233,6 +4649,7 @@ test "query.tour2: cross-partition collectionGroup nearGeo f64 pagination (limit
     defer clk.close()
 
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -4421,6 +4838,7 @@ test "query.tour2: contradictory fulltext_score+hybrid rejected, hybrid queryHas
     defer clk.close()
 
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -4489,6 +4907,22 @@ test "query.tour2: contradictory fulltext_score+hybrid rejected, hybrid queryHas
         assert grp.agg_values[0] == .Int64(25)
         assert grp.agg_values[1] == .Int64(250)
 
+        let routed_agg = unwrap_sg_ok(exec_cg(pe, zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: col.clone(),
+            fulltext: .Some(zdb_core.codec.wire_payloads.FulltextQuery { field: .Some("title"), text: "antigravity" }),
+            aggregate: .Some(zdb_core.codec.wire_payloads.AggregateSpec {
+                aggs: [
+                    zdb_core.codec.wire_payloads.AggExpr { alias: "cnt", op: .Count },
+                    zdb_core.codec.wire_payloads.AggExpr { alias: "total", op: .Sum, field: .Some("amount") },
+                ].to_vec(),
+            }),
+        }, .None, zdb_core.query.budgets.QueryBudget {})?)
+        assert routed_agg.count == 25u64
+        assert routed_agg.explain.records_scanned == 25u64
+        let routed_grp = routed_agg.aggregate.get()?.groups[0]
+        assert routed_grp.agg_values[0] == .Int64(25)
+        assert routed_grp.agg_values[1] == .Int64(250)
+
         // 4. Hybrid/BM25 queryHash folds effective candidate window
         let p1 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, zdb_core.codec.wire_payloads.QueryAst {
             collection_path: col.clone(),
@@ -4519,6 +4953,7 @@ test "query.tour2: cg exists(false) presence index + cursor seek, cg range empty
     defer clk.close()
 
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -4775,6 +5210,7 @@ test "query.tour3: collection_group equality query keeps O(limit) early_stop ove
     defer clk.close()
 
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -4793,7 +5229,6 @@ test "query.tour3: collection_group equality query keeps O(limit) early_stop ove
         if move no_mem is .Some(m) { m.close() }
         if move no_trk is .Some(t) { t.close() }
         defer pe.close()
-        pe.set_defer_wal_sync(true)
 
         zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
             id: 810u32, name: "idx_cg_comments_status", collection_pattern: r#"**/comments/$commentId"#,
@@ -4847,6 +5282,7 @@ test "query.tour3: collection_group order_by __path__ ASC + exists(false) prefer
     defer clk.close()
 
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -5016,5 +5452,95 @@ test "query.tour3: unrestricted fulltext (field == null) rejects declared-field-
         assert res_all.records.len() == 2u64
         assert res_all.records[0].path.bytes == "/orgs/acme/articles/a1"
         assert res_all.records[1].path.bytes == "/orgs/acme/articles/a2"
+    }
+}
+
+test "soft-deleted rows consume a separate work allowance and empty authenticated revisions stay masked" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(5547u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("masked_tombstones", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let rules = zdb_core.security.rls_compiler.RlsEngine.new()
+        rules.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/posts/$postId"#,
+            can_list: .Some("record.visible == true"),
+        })?
+        let br = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        let no_mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let no_trk: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move br,
+            zdb_core.model.schema.SchemaRegistry.new(), move rules, no_mem, no_trk,
+            zdb_core.model.record.RecordConfig {},
+        )
+        if move no_mem is .Some(m) { m.close() }
+        if move no_trk is .Some(t) { t.close() }
+        defer pe.close()
+        let alice = make_auth("alice", 1u64)
+        let ast = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+        }
+        for i in 0..3u64 {
+            let path = zdb_core.model.path.Path.parse("/orgs/acme/posts/post${i}")?
+            let inserted = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                op: .Set, client_id: "owner", mutation_id: "add${i}", path: path.clone(),
+                payload: zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "visible", value: .Boolean(false) },
+                ])?,
+            }, .None)?
+            assert inserted.status == .Ok
+            if i < 2u64 {
+                let deleted = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    op: .Delete, client_id: "owner", mutation_id: "remove${i}", path,
+                }, .None)?
+                assert deleted.status == .Ok
+            }
+            let page = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, ast, .Some(alice.clone()),
+                zdb_core.query.budgets.QueryBudget { allow_fallback_scan: true, max_rls_filtered_per_branch: 2u64 })?)
+            assert page.records.len() == 0u64 && page.explain.snapshot_revision == 0u64
+            assert page.explain.rls_filtered == (if i < 2u64 { 0u64 } else { 1u64 })
+            assert page.explain.authorized_scanned == 0u64
+        }
+        let over: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {
+            zdb_core.query.executor.Executor.execute(pe, ast, .Some(alice.clone()),
+                zdb_core.query.budgets.QueryBudget { allow_fallback_scan: true, max_rls_filtered_per_branch: 1u64 })?
+        }
+        assert over is .Err(.QueryTooExpensive)
+        let plan = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, ast, .Some(alice),
+            zdb_core.query.budgets.QueryBudget { allow_fallback_scan: true, explain_only: true })?)
+        assert plan.explain.snapshot_revision == 0u64 && plan.explain.rls_filtered == 0u64
+    }
+}
+
+priv fn assert_complete_pages(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    mut ast: zdb_core.codec.wire_payloads.QueryAst,
+    expected: u64, routed: bool,
+) needs { std.tasks.Tasks, zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
+    let limits = zdb_core.query.budgets.QueryBudget { max_partitions: 16u32 }
+    let all = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, ast, .None, limits)?)
+    assert all.records.len() == expected
+    ast.limit = .Some(1u32)
+    for i in 0..expected {
+        let (records, cursor) = if routed {
+            let page = unwrap_sg_ok(exec_cg(pe, ast, .None, limits)?)
+            (move page.records, move page.page_cursor)
+        } else {
+            let page = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, ast, .None, limits)?)
+            (move page.records, move page.page_cursor)
+        }
+        assert records.len() == 1u64
+        assert records[0].path.eql(all.records[i].path)
+        if i > 0u64 {
+            assert zdb_core.model.path.Path.order(all.records[i - 1u64].path, all.records[i].path) == .Less
+        }
+        if i + 1u64 == expected { assert cursor is .None } else { assert cursor is .Some(_) }
+        ast.page_cursor = move cursor
     }
 }

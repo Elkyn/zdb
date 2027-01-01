@@ -51,6 +51,22 @@ pub fn SstReaderTable.len(t: SstReaderTable) -> u64 {
     t.ids.len()
 }
 
+/// Slots are stable until the next manifest swap. Validate the file ID
+/// even for a precomputed slot so a mismatch fails closed.
+pub fn SstReaderTable.positions(t: SstReaderTable) -> Map<u64, u64> {
+    let slots: Map<u64, u64> = Map.new()
+    for i in 0..t.ids.len() { slots.insert(t.ids[i], i) }
+    slots
+}
+
+pub fn SstReaderTable.retain_at(
+    t: SstReaderTable, slot: u64, file_id: u64, with_cache: bool,
+) -> Option<zdb_core.storage.sstable.SstableReader> {
+    if slot >= t.ids.len() || t.ids[slot] != file_id { return .None }
+    if with_cache { .Some(t.readers[slot].retain()) }
+    else { .Some(t.readers[slot].retain_without_cache()) }
+}
+
 pub fn SstReaderTable.get_retained(
     t: SstReaderTable,
     sst_id: u64,
@@ -65,19 +81,14 @@ pub fn SstReaderTable.get_retained(
     .None
 }
 
-pub fn SstReaderTable.with_reader<R: ?Discard>(
+pub fn SstReaderTable.with_slot<R: ?Discard>(
     t: SstReaderTable,
+    slot: u64,
     sst_id: u64,
     f: (zdb_core.storage.sstable.SstableReader) -> R from { f },
 ) -> Option<R> {
-    let i: u64 = 0
-    while i < t.ids.len() {
-        if t.ids[i] == sst_id {
-            return .Some(f(t.readers[i]))
-        }
-        i = i + 1
-    }
-    .None
+    if slot >= t.ids.len() || t.ids[slot] != sst_id { return .None }
+    .Some(f(t.readers[slot]))
 }
 
 pub fn SstReaderTable.replace(
@@ -167,6 +178,7 @@ pub struct CompactionStepOutcome {
 pub struct CompactionThrottler {
     last_ns: Option<i64> = .None,
     budget_bytes: i64 = 0i64,
+    fractional: u64 = 0u64,
 }
 
 pub fn CompactionThrottler.new() -> CompactionThrottler {
@@ -178,75 +190,46 @@ pub fn CompactionThrottler.allow_step(
     bytes_per_sec: u64,
     target_file_bytes: u64,
 ) -> bool needs { zdb_core.io.clock.Clock } {
-    if bytes_per_sec == 0u64 {
-        return true
-    }
+    if bytes_per_sec == 0u64 { return true }
     let now = zdb_core.io.clock.Clock.now_ns()
+    let burst = std.num.min(std.num.max(bytes_per_sec, target_file_bytes), 0x7FFF_FFFF_FFFF_FFFFu64).to_i64()
     if t.last_ns is .Some(prev) {
-        let el_u64: u64 = if now > prev { (now - prev).to_u64() } else { 0u64 }
-        let sec = el_u64 / 1_000_000_000u64
-        let rem = el_u64 % 1_000_000_000u64
-        let sec_bytes: u64 = if bytes_per_sec > 0 && sec > 0xFFFFFFFFFFFFFFFFu64 / bytes_per_sec {
-            0xFFFFFFFFFFFFFFFFu64
-        } else {
-            sec * bytes_per_sec
-        }
-        let rem_bytes: u64 = if bytes_per_sec <= 0xFFFFFFFFFFFFFFFFu64 / 1_000_000_000u64 {
-            (rem * bytes_per_sec) / 1_000_000_000u64
-        } else {
-            (rem / 1_000_000u64) * (bytes_per_sec / 1_000u64)
-        }
-        let added_u64: u64 = if rem_bytes > 0xFFFFFFFFFFFFFFFFu64 - sec_bytes {
-            0xFFFFFFFFFFFFFFFFu64
-        } else {
-            sec_bytes + rem_bytes
-        }
-        let added: i64 = if added_u64 > 0x7FFFFFFFFFFFFFFFu64 {
-            0x7FFFFFFFFFFFFFFFi64
-        } else {
-            added_u64.to_i64()
-        }
-        let burst_u64 = std.num.max(bytes_per_sec, target_file_bytes)
-        let max_burst: i64 = if burst_u64 > 0x7FFFFFFFFFFFFFFFu64 {
-            0x7FFFFFFFFFFFFFFFi64
-        } else {
-            burst_u64.to_i64()
-        }
-        let sum = saturating_add_i64(t.budget_bytes, added)
-        t.budget_bytes = if sum < max_burst { sum } else { max_burst }
+        if now <= prev { return t.budget_bytes > 0i64 }
+        let elapsed = std.i64.saturating_sub(now, prev).to_u64()
+        // Carry sub-byte credit across short polling intervals. Split
+        // whole seconds and the fractional rate to avoid u64 overflow.
+        let second = 1_000_000_000u64
+        let rem = elapsed % second
+        let units = rem * (bytes_per_sec % second) + t.fractional
+        t.fractional = units % second
+        let partial = rem * (bytes_per_sec / second) + units / second
+        let credit = (elapsed / second).saturating_mul(bytes_per_sec).saturating_add(partial)
+        let available = std.num.min(credit, 0x7FFF_FFFF_FFFF_FFFFu64).to_i64()
+        t.budget_bytes = std.num.min(burst, std.i64.saturating_add(t.budget_bytes, available))
+        if t.budget_bytes == burst { t.fractional = 0u64 }
     } else {
-        let burst_u64 = std.num.max(bytes_per_sec, target_file_bytes)
-        t.budget_bytes = if burst_u64 > 0x7FFFFFFFFFFFFFFFu64 {
-            0x7FFFFFFFFFFFFFFFi64
-        } else {
-            burst_u64.to_i64()
-        }
+        t.budget_bytes = burst
     }
     t.last_ns = .Some(now)
     t.budget_bytes > 0i64
 }
 
-priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
-    if b > 0 && a > 0x7FFFFFFFFFFFFFFFi64 - b {
-        0x7FFFFFFFFFFFFFFFi64
-    } else {
-        a + b
-    }
+/// A step can exceed one target file. Charge its whole output before
+/// admitting another step, including any amount above the burst.
+pub fn CompactionThrottler.record_bytes(mut t: CompactionThrottler, bytes_written: u64) {
+    if t.last_ns is .None { return }
+    let sub = std.num.min(bytes_written, 0x7FFF_FFFF_FFFF_FFFFu64).to_i64()
+    t.budget_bytes = std.i64.saturating_sub(t.budget_bytes, sub)
 }
 
-pub fn CompactionThrottler.record_bytes(mut t: CompactionThrottler, bytes_written: u64) {
-    let sub: i64 = if bytes_written > 0x7FFFFFFFFFFFFFFFu64 {
-        0x7FFFFFFFFFFFFFFFi64
-    } else {
-        bytes_written.to_i64()
-    }
-    if t.budget_bytes - sub < -0x7FFFFFFFFFFFFFFFi64 {
-        t.budget_bytes = 0i64
-    } else if t.budget_bytes > sub {
-        t.budget_bytes = t.budget_bytes - sub
-    } else {
-        t.budget_bytes = 0i64
-    }
+pub fn CompactionThrottler.retry_delay_ns(t: CompactionThrottler, rate: u64) -> u64 {
+    if rate == 0u64 || t.budget_bytes > 0i64 { return 0u64 }
+    let debt = std.i64.saturating_sub(1i64, t.budget_bytes).to_u64()
+    let second = 1_000_000_000u64
+    if debt > std.u64.MAX / second { return second }
+    let units = debt * second - t.fractional
+    let ns = (units - 1u64) / rate + 1u64
+    std.num.max(1_000_000u64, std.num.min(second, ns))
 }
 
 pub fn estimate_pending_compaction_bytes(
@@ -299,15 +282,17 @@ priv fn contains_id(ids: [u64], target: u64) -> bool {
 }
 
 priv struct RangeBounds {
+    has_bounds: bool = false,
     min_k: Vec<u8>,
     max_k: Vec<u8>,
     unbounded: bool,
 }
 
 priv fn update_combined_range(m: zdb_core.storage.manifest.SstableMeta, mut r: RangeBounds) {
-    if m.min_key.len() > 0 && (r.min_k.len() == 0 || std.bytes.cmp(m.min_key.view_of(), r.min_k.view_of()) == .Less) {
+    if !r.has_bounds || std.bytes.cmp(m.min_key.view_of(), r.min_k.view_of()) == .Less {
         r.min_k = clone_bytes(m.min_key.view_of())
     }
+    r.has_bounds = true
     if m.has_unbounded_range_del {
         r.unbounded = true
     } else if m.max_key.len() > 0 && (r.max_k.len() == 0 || std.bytes.cmp(m.max_key.view_of(), r.max_k.view_of()) == .Greater) {
@@ -583,6 +568,7 @@ pub fn plan_compaction(
     }
 
     let full = RangeBounds {
+        has_bounds: range.has_bounds,
         min_k: clone_bytes(range.min_k.view_of()),
         max_k: clone_bytes(range.max_k.view_of()),
         unbounded: range.unbounded,
@@ -650,32 +636,13 @@ pub fn plan_compaction(
     })
 }
 
-priv fn clone_meta(m: zdb_core.storage.manifest.SstableMeta) -> zdb_core.storage.manifest.SstableMeta {
-    zdb_core.storage.manifest.SstableMeta {
-        id: m.id,
-        level: m.level,
-        file_size: m.file_size,
-        entry_count: m.entry_count,
-        min_seq: m.min_seq,
-        max_seq: m.max_seq,
-        min_key: clone_bytes(m.min_key.view_of()),
-        max_key: clone_bytes(m.max_key.view_of()),
-        has_unbounded_range_del: m.has_unbounded_range_del,
-    }
-}
-
 priv fn sort_level_by_min_key(mut level: Vec<zdb_core.storage.manifest.SstableMeta>) {
-    let n = level.len()
-    let i: u64 = 1
-    while i < n {
-        let cur = clone_meta(level[i])
+    for i in 1..level.len() {
         let j = i
-        while j > 0 && std.bytes.cmp(cur.min_key.view_of(), level[j - 1].min_key.view_of()) == .Less {
-            level[j] = clone_meta(level[j - 1])
-            j = j - 1
+        while j > 0u64 && std.bytes.cmp(level[j].min_key.view_of(), level[j - 1u64].min_key.view_of()) == .Less {
+            std.Vec.swap(mut level, j, j - 1u64)
+            j = j - 1u64
         }
-        level[j] = move cur
-        i = i + 1
     }
 }
 
@@ -690,6 +657,7 @@ priv fn finalize_stream_builder(
     next_chunk_first_key: Option<[u8]>,
     mut new_metas: Vec<zdb_core.storage.manifest.SstableMeta>,
     mut new_readers: Vec<zdb_core.storage.sstable.SstableReader>,
+    owner: Option<view zdb_core.io.storage_io.DirectoryLease>,
 ) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { CompactionError } {
     let is_first_chunk = new_metas.len() == 0
     let rti: u64 = 0
@@ -732,6 +700,7 @@ priv fn finalize_stream_builder(
             sst_path,
             sst_id,
             move block_cache,
+            owner,
         )?
     } catch {
         e => fail wrap_sst(e)
@@ -766,6 +735,7 @@ pub fn build_compaction_outputs(
     config: CompactionConfig,
     move block_cache: Option<zdb_core.storage.block_cache.BlockCache>,
     alloc_id: () -> u64,
+    owner: Option<view zdb_core.io.storage_io.DirectoryLease> = .None,
 ) -> CompactionBuiltOutputs needs { zdb_core.io.storage_io.StorageIo } fails { CompactionError } {
     let CompactionPlan {
         src_level,
@@ -943,6 +913,7 @@ pub fn build_compaction_outputs(
                             .Some(entry.key.view_of()),
                             mut new_metas,
                             mut new_readers,
+                            owner,
                         )?)
                     } catch {
                         e => Result.Err(e)
@@ -1077,6 +1048,7 @@ pub fn build_compaction_outputs(
                     .None,
                     mut new_metas,
                     mut new_readers,
+                    owner,
                 )?)
             } catch {
                 e => Result.Err(e)
@@ -1136,6 +1108,7 @@ pub fn build_compaction_outputs(
                         .None,
                         mut new_metas,
                         mut new_readers,
+                        owner,
                     )?)
                 } catch {
                     e => Result.Err(e)
@@ -1183,12 +1156,7 @@ pub fn build_staged_manifest(
     dst_ids: [u64],
     new_metas: [zdb_core.storage.manifest.SstableMeta],
 ) -> zdb_core.storage.manifest.Manifest {
-    let staged = zdb_core.storage.manifest.Manifest.new(manifest.base_dir)
-    staged.database_epoch = manifest.database_epoch
-    staged.next_seq = manifest.next_seq
-    staged.wal_min_segment = manifest.wal_min_segment
-    staged.next_sst_id = manifest.next_sst_id
-
+    let staged = manifest.staged(false)
     let dst_u64 = dst_level.to_u64()
     let li: u64 = 0
     while li < zdb_core.storage.manifest.max_levels {
@@ -1203,14 +1171,14 @@ pub fn build_staged_manifest(
                 j = j + 1
                 continue
             }
-            staged.levels[li].push(clone_meta(m))
+            staged.levels[li].push(m.clone())
             j = j + 1
         }
         li = li + 1
     }
     let k: u64 = 0
     while k < new_metas.len() {
-        staged.levels[dst_u64].push(clone_meta(new_metas[k]))
+        staged.levels[dst_u64].push(new_metas[k].clone())
         k = k + 1
     }
     sort_level_by_min_key(mut staged.levels[dst_u64])
@@ -1264,7 +1232,7 @@ pub fn commit_compaction_swap(
     let output_count = new_metas.len()
     let mi: u64 = 0
     while mi < output_count {
-        manifest.levels[dst_u64].push(clone_meta(new_metas[mi]))
+        manifest.levels[dst_u64].push(new_metas[mi].clone())
         mi = mi + 1
     }
     let ri: u64 = 0
@@ -1485,7 +1453,8 @@ test "Compaction L0 -> L1 merges, deduplicates, drops bottommost tombstones, and
         let out2 = run_compaction_step(store, mut manifest, mut readers, mvcc, 4u64, cfg, mut throttler, move .None)?
         assert out2.status == .Throttled
 
-        clk.advance_ms(2000i64)
+        let replenish_ms = ((out1.bytes_written + 1u64) * 10u64).to_i64()
+        clk.advance_ms(replenish_ms)
         let out3 = run_compaction_step(store, mut manifest, mut readers, mvcc, 4u64, cfg, mut throttler, move .None)?
         assert out3.status == .Idle
     }
@@ -1765,5 +1734,22 @@ test "Compaction high-fan-in (> 4 L0 inputs) binary min-heap merges identically 
             }
             j = j + 1
         }
+    }
+}
+
+test "Compaction rate retains fractional tokens across short polls and charges oversized steps" {
+    let clk = zdb_core.io.clock.SimClock.new(0i64)
+    defer clk.close()
+    provide { zdb_core.io.clock.SimClockLayer(clk.handle()) } {
+        let meter = CompactionThrottler.new()
+        assert meter.allow_step(1u64, 1u64)
+        meter.record_bytes(2u64)
+        for _ in 0..199u64 {
+            clk.advance_ms(10i64)
+            assert !meter.allow_step(1u64, 1u64)
+        }
+        assert meter.retry_delay_ns(1u64) == 10_000_000u64
+        clk.advance_ms(10i64)
+        assert meter.allow_step(1u64, 1u64)
     }
 }

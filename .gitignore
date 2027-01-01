@@ -21,3 +21,12 @@ sdks/react/dist/
 .DS_Store
 
 examples/**/.zdb_*_data/
+
+# Local build and verification artifacts
+.work/
+.blood/
+
+.hemefox-bench/
+
+/build/
+hemefox_data/

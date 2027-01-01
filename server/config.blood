@@ -77,12 +77,12 @@ pub fn ParseDiagnostic.format_message(d: ParseDiagnostic) -> str {
 
 pub struct ServerConfig {
     pub mode: ServerMode = .SingleNode,
-    pub data_dir: str = "./zdb_data",
+    pub data_dir: str = "./hemefox_data",
     pub listen: str = "127.0.0.1:7654",
     pub core_rpc_listen: str = "127.0.0.1:7655",
     pub raft_listen: str = "127.0.0.1:7656",
     pub archive_endpoint: str = "",
-    pub archive_bucket: str = "zdb-backups",
+    pub archive_bucket: str = "hemefox-backups",
     pub archive_signing_key: str = "",
     pub archive_bearer_token: str = "",
     pub archive_access_key_id: str = "",
@@ -114,6 +114,7 @@ pub struct ServerConfig {
     pub unsafe_dev_bind: bool = false,
     pub unsafe_gateway_hs256: bool = false,
     pub metrics_require_auth: bool = false,
+    pub durable_watermark: bool = false,
     pub dev_mode: bool = false,
     pub unindexed_scan_threshold: u32 = 0u32,
     pub log_format: zdb_server.logger.Format = .Json,
@@ -237,7 +238,15 @@ priv fn parse_slice_internal(
     }
 
     if env_map is .Some(env) {
-        apply_env(mut cfg, env, mut state, mut diag)?
+        try { apply_env(mut cfg, env, mut state, mut diag)? } catch {
+            err => {
+                if diag.source == .Env && diag.name.starts_with("HEMEFOX_") && !env.contains_str(diag.name) {
+                    let alias = "ZDB_${diag.name[8u64..diag.name.len()]}"
+                    if env.contains_str(alias) { diag.name = move alias }
+                }
+                fail err
+            }
+        }
     }
     apply_args(mut cfg, argv, mut state, mut diag)?
 
@@ -271,13 +280,15 @@ priv fn record_diag(mut diag: ParseDiagnostic, source: DiagSource, name: str, va
 }
 
 priv fn env_get(env: Map<str, str>, key: str) -> Option<str> {
-    env.lookup(key)
+    if env.lookup(key) is .Some(value) { return .Some(value.clone()) }
+    if key.starts_with("HEMEFOX_") { return env.lookup("ZDB_${key[8u64..key.len()]}") }
+    .None
 }
 
 priv fn env_get2(env: Map<str, str>, k1: str, k2: str) -> Option<str> {
-    match env.lookup(k1) {
+    match env_get(env, k1) {
         .Some(v) => .Some(v),
-        .None => env.lookup(k2),
+        .None => env_get(env, k2),
     }
 }
 
@@ -287,18 +298,18 @@ priv fn apply_env(
     mut state: ParseState,
     mut diag: ParseDiagnostic,
 ) needs { std.sys.Fs } fails { ConfigError } {
-    if env_get(env, "ZDB_MODE") is .Some(v) {
+    if env_get(env, "HEMEFOX_MODE") is .Some(v) {
         cfg.mode = try { ServerMode.from_str(v)? } catch {
             _ => {
-                record_diag(mut diag, .Env, "ZDB_MODE", v, "expected single-node, core, or gateway")
+                record_diag(mut diag, .Env, "HEMEFOX_MODE", v, "expected single-node, core, or gateway")
                 fail .InvalidMode
             }
         }
     }
-    if env_get(env, "ZDB_DATA_DIR") is .Some(v) {
+    if env_get(env, "HEMEFOX_DATA_DIR") is .Some(v) {
         cfg.data_dir = v.clone()
     }
-    if env_get(env, "ZDB_HTTP_ADDR") is .Some(v) {
+    if env_get(env, "HEMEFOX_HTTP_ADDR") is .Some(v) {
         cfg.listen = v.clone()
         state.explicit_listen = true
     }
@@ -313,18 +324,18 @@ priv fn apply_env(
             state.port_from_env = .Some(port)
         }
     }
-    if env_get(env, "ZDB_CORE_RPC_ADDR") is .Some(v) {
+    if env_get(env, "HEMEFOX_CORE_RPC_ADDR") is .Some(v) {
         cfg.core_rpc_listen = v.clone()
     }
-    if env_get(env, "ZDB_RAFT_ADDR") is .Some(v) {
+    if env_get(env, "HEMEFOX_RAFT_ADDR") is .Some(v) {
         cfg.raft_listen = v.clone()
     }
-    if env_get(env, "ZDB_NODE_ID") is .Some(v) {
+    if env_get(env, "HEMEFOX_NODE_ID") is .Some(v) {
         if v.len() > 0u64 {
             cfg.node_id = v.clone()
             state.node_id_explicit = true
         }
-    } else if env_get(env, "ZDB_RAFT_NODE_ID") is .Some(v) {
+    } else if env_get(env, "HEMEFOX_RAFT_NODE_ID") is .Some(v) {
         if v.len() > 0u64 {
             cfg.node_id = v.clone()
             state.node_id_explicit = true
@@ -335,159 +346,162 @@ priv fn apply_env(
             state.node_id_from_pod_name = true
         }
     }
-    if env_get(env, "ZDB_PEERS") is .Some(v) {
+    if env_get(env, "HEMEFOX_PEERS") is .Some(v) {
         cfg.peers = split_csv_list(v)
     }
-    if env_get(env, "ZDB_RAFT_PEERS") is .Some(v) {
+    if env_get(env, "HEMEFOX_RAFT_PEERS") is .Some(v) {
         cfg.peers = split_csv_list(v)
     }
-    if env_get(env, "ZDB_RAFT_ENABLED") is .Some(v) {
-        cfg.raft_enabled = parse_bool_checked(v, .Env, "ZDB_RAFT_ENABLED", mut diag)?
+    if env_get(env, "HEMEFOX_RAFT_ENABLED") is .Some(v) {
+        cfg.raft_enabled = parse_bool_checked(v, .Env, "HEMEFOX_RAFT_ENABLED", mut diag)?
         cfg.raft_enabled_explicit = true
     }
-    if env_get(env, "ZDB_CORE_ENDPOINTS") is .Some(v) {
+    if env_get(env, "HEMEFOX_CORE_ENDPOINTS") is .Some(v) {
         cfg.core_endpoints = split_csv_list(v)
     }
-    if env_get(env, "ZDB_ARCHIVE_ENDPOINT") is .Some(v) {
+    if env_get(env, "HEMEFOX_ARCHIVE_ENDPOINT") is .Some(v) {
         cfg.archive_endpoint = v.clone()
     }
-    if env_get(env, "ZDB_ARCHIVE_BUCKET") is .Some(v) {
+    if env_get(env, "HEMEFOX_ARCHIVE_BUCKET") is .Some(v) {
         if v.len() > 0u64 { cfg.archive_bucket = v.clone() }
     }
-    if env_get(env, "ZDB_ARCHIVE_SIGNING_KEY") is .Some(v) {
+    if env_get(env, "HEMEFOX_ARCHIVE_SIGNING_KEY") is .Some(v) {
         cfg.archive_signing_key = v.clone()
     }
-    if env_get(env, "ZDB_ARCHIVE_SIGNING_KEY_FILE") is .Some(v) {
-        cfg.archive_signing_key = read_secret_file(v, .Env, "ZDB_ARCHIVE_SIGNING_KEY_FILE", mut diag)?
+    if env_get(env, "HEMEFOX_ARCHIVE_SIGNING_KEY_FILE") is .Some(v) {
+        cfg.archive_signing_key = read_secret_file(v, .Env, "HEMEFOX_ARCHIVE_SIGNING_KEY_FILE", mut diag)?
     }
-    if env_get(env, "ZDB_ARCHIVE_BEARER_TOKEN") is .Some(v) {
+    if env_get(env, "HEMEFOX_ARCHIVE_BEARER_TOKEN") is .Some(v) {
         cfg.archive_bearer_token = v.clone()
     }
-    if env_get2(env, "ZDB_ARCHIVE_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID") is .Some(v) {
+    if env_get2(env, "HEMEFOX_ARCHIVE_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID") is .Some(v) {
         cfg.archive_access_key_id = v.clone()
     }
-    if env_get2(env, "ZDB_ARCHIVE_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY") is .Some(v) {
+    if env_get2(env, "HEMEFOX_ARCHIVE_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY") is .Some(v) {
         cfg.archive_secret_access_key = v.clone()
     }
-    if env_get2(env, "ZDB_ARCHIVE_REGION", "AWS_REGION") is .Some(v) {
+    if env_get2(env, "HEMEFOX_ARCHIVE_REGION", "AWS_REGION") is .Some(v) {
         if v.len() > 0u64 { cfg.archive_region = v.clone() }
     }
-    if env_get2(env, "ZDB_ARCHIVE_SESSION_TOKEN", "AWS_SESSION_TOKEN") is .Some(v) {
+    if env_get2(env, "HEMEFOX_ARCHIVE_SESSION_TOKEN", "AWS_SESSION_TOKEN") is .Some(v) {
         cfg.archive_session_token = v.clone()
     }
-    if env_get(env, "ZDB_RESTORE_ROOT") is .Some(v) {
+    if env_get(env, "HEMEFOX_RESTORE_ROOT") is .Some(v) {
         cfg.restore_root = v.clone()
     }
-    if env_get(env, "ZDB_ALLOWED_ORIGINS") is .Some(v) {
+    if env_get(env, "HEMEFOX_ALLOWED_ORIGINS") is .Some(v) {
         cfg.allowed_origins = v.clone()
     }
-    if env_get(env, "ZDB_JWKS_URL") is .Some(v) {
+    if env_get(env, "HEMEFOX_JWKS_URL") is .Some(v) {
         cfg.jwks_url = v.clone()
     }
-    if env_get(env, "ZDB_JWT_ISSUER") is .Some(v) {
+    if env_get(env, "HEMEFOX_JWT_ISSUER") is .Some(v) {
         cfg.jwt_issuer = v.clone()
     }
-    if env_get(env, "ZDB_JWT_AUDIENCE") is .Some(v) {
+    if env_get(env, "HEMEFOX_JWT_AUDIENCE") is .Some(v) {
         cfg.jwt_audience = v.clone()
     }
-    if env_get(env, "ZDB_JWT_HS256_SECRET") is .Some(v) {
+    if env_get(env, "HEMEFOX_JWT_HS256_SECRET") is .Some(v) {
         cfg.jwt_hs256_secret = v.clone()
     }
-    if env_get(env, "ZDB_JWT_HS256_SECRET_FILE") is .Some(v) {
-        cfg.jwt_hs256_secret = read_secret_file(v, .Env, "ZDB_JWT_HS256_SECRET_FILE", mut diag)?
+    if env_get(env, "HEMEFOX_JWT_HS256_SECRET_FILE") is .Some(v) {
+        cfg.jwt_hs256_secret = read_secret_file(v, .Env, "HEMEFOX_JWT_HS256_SECRET_FILE", mut diag)?
     }
-    if env_get(env, "ZDB_CLUSTER_SECRET") is .Some(v) {
+    if env_get(env, "HEMEFOX_CLUSTER_SECRET") is .Some(v) {
         cfg.cluster_secret = v.clone()
     }
-    if env_get(env, "ZDB_CLUSTER_SECRET_FILE") is .Some(v) {
-        cfg.cluster_secret = read_secret_file(v, .Env, "ZDB_CLUSTER_SECRET_FILE", mut diag)?
+    if env_get(env, "HEMEFOX_CLUSTER_SECRET_FILE") is .Some(v) {
+        cfg.cluster_secret = read_secret_file(v, .Env, "HEMEFOX_CLUSTER_SECRET_FILE", mut diag)?
     }
-    if env_get(env, "ZDB_CLUSTER_SECRET_PREV") is .Some(v) {
+    if env_get(env, "HEMEFOX_CLUSTER_SECRET_PREV") is .Some(v) {
         cfg.cluster_secret_prev = v.clone()
     }
-    if env_get(env, "ZDB_CLUSTER_SECRET_PREV_FILE") is .Some(v) {
-        cfg.cluster_secret_prev = read_secret_file(v, .Env, "ZDB_CLUSTER_SECRET_PREV_FILE", mut diag)?
+    if env_get(env, "HEMEFOX_CLUSTER_SECRET_PREV_FILE") is .Some(v) {
+        cfg.cluster_secret_prev = read_secret_file(v, .Env, "HEMEFOX_CLUSTER_SECRET_PREV_FILE", mut diag)?
     }
-    if env_get(env, "ZDB_GATEWAY_SECRET") is .Some(v) {
+    if env_get(env, "HEMEFOX_GATEWAY_SECRET") is .Some(v) {
         cfg.gateway_secret = v.clone()
     }
-    if env_get(env, "ZDB_GATEWAY_SECRET_FILE") is .Some(v) {
-        cfg.gateway_secret = read_secret_file(v, .Env, "ZDB_GATEWAY_SECRET_FILE", mut diag)?
+    if env_get(env, "HEMEFOX_GATEWAY_SECRET_FILE") is .Some(v) {
+        cfg.gateway_secret = read_secret_file(v, .Env, "HEMEFOX_GATEWAY_SECRET_FILE", mut diag)?
     }
-    if env_get(env, "ZDB_GATEWAY_SECRET_PREV") is .Some(v) {
+    if env_get(env, "HEMEFOX_GATEWAY_SECRET_PREV") is .Some(v) {
         cfg.gateway_secret_prev = v.clone()
     }
-    if env_get(env, "ZDB_GATEWAY_SECRET_PREV_FILE") is .Some(v) {
-        cfg.gateway_secret_prev = read_secret_file(v, .Env, "ZDB_GATEWAY_SECRET_PREV_FILE", mut diag)?
+    if env_get(env, "HEMEFOX_GATEWAY_SECRET_PREV_FILE") is .Some(v) {
+        cfg.gateway_secret_prev = read_secret_file(v, .Env, "HEMEFOX_GATEWAY_SECRET_PREV_FILE", mut diag)?
     }
-    if env_get(env, "ZDB_RAFT_SECRET") is .Some(v) {
+    if env_get(env, "HEMEFOX_RAFT_SECRET") is .Some(v) {
         cfg.raft_secret = v.clone()
     }
-    if env_get(env, "ZDB_RAFT_SECRET_FILE") is .Some(v) {
-        cfg.raft_secret = read_secret_file(v, .Env, "ZDB_RAFT_SECRET_FILE", mut diag)?
+    if env_get(env, "HEMEFOX_RAFT_SECRET_FILE") is .Some(v) {
+        cfg.raft_secret = read_secret_file(v, .Env, "HEMEFOX_RAFT_SECRET_FILE", mut diag)?
     }
-    if env_get(env, "ZDB_RAFT_SECRET_PREV") is .Some(v) {
+    if env_get(env, "HEMEFOX_RAFT_SECRET_PREV") is .Some(v) {
         cfg.raft_secret_prev = v.clone()
     }
-    if env_get(env, "ZDB_RAFT_SECRET_PREV_FILE") is .Some(v) {
-        cfg.raft_secret_prev = read_secret_file(v, .Env, "ZDB_RAFT_SECRET_PREV_FILE", mut diag)?
+    if env_get(env, "HEMEFOX_RAFT_SECRET_PREV_FILE") is .Some(v) {
+        cfg.raft_secret_prev = read_secret_file(v, .Env, "HEMEFOX_RAFT_SECRET_PREV_FILE", mut diag)?
     }
-    if env_get(env, "ZDB_WS_AUTH_DEADLINE_MS") is .Some(v) {
-        cfg.ws_auth_deadline_ms = parse_u32_checked(v, .Env, "ZDB_WS_AUTH_DEADLINE_MS", mut diag)?
+    if env_get(env, "HEMEFOX_WS_AUTH_DEADLINE_MS") is .Some(v) {
+        cfg.ws_auth_deadline_ms = parse_u32_checked(v, .Env, "HEMEFOX_WS_AUTH_DEADLINE_MS", mut diag)?
     }
-    if env_get(env, "ZDB_RAFT_GROUPS") is .Some(v) {
-        let g = parse_u32_checked(v, .Env, "ZDB_RAFT_GROUPS", mut diag)?
+    if env_get(env, "HEMEFOX_RAFT_GROUPS") is .Some(v) {
+        let g = parse_u32_checked(v, .Env, "HEMEFOX_RAFT_GROUPS", mut diag)?
         cfg.raft_groups = if g == 0u32 { 1u32 } else { g }
     }
-    if env_get(env, "ZDB_BACKUP_INTERVAL_SEC") is .Some(v) {
-        cfg.backup_interval_sec = parse_u64_checked(v, .Env, "ZDB_BACKUP_INTERVAL_SEC", mut diag)?
+    if env_get(env, "HEMEFOX_BACKUP_INTERVAL_SEC") is .Some(v) {
+        cfg.backup_interval_sec = parse_u64_checked(v, .Env, "HEMEFOX_BACKUP_INTERVAL_SEC", mut diag)?
     }
-    if env_get(env, "ZDB_GC_INTERVAL_SEC") is .Some(v) {
-        cfg.gc_interval_sec = parse_u64_checked(v, .Env, "ZDB_GC_INTERVAL_SEC", mut diag)?
+    if env_get(env, "HEMEFOX_GC_INTERVAL_SEC") is .Some(v) {
+        cfg.gc_interval_sec = parse_u64_checked(v, .Env, "HEMEFOX_GC_INTERVAL_SEC", mut diag)?
     }
-    if env_get(env, "ZDB_GC_RETENTION_SEC") is .Some(v) {
-        cfg.gc_retention_sec = parse_u64_checked(v, .Env, "ZDB_GC_RETENTION_SEC", mut diag)?
+    if env_get(env, "HEMEFOX_GC_RETENTION_SEC") is .Some(v) {
+        cfg.gc_retention_sec = parse_u64_checked(v, .Env, "HEMEFOX_GC_RETENTION_SEC", mut diag)?
     }
-    if env_get(env, "ZDB_DEV") is .Some(v) {
-        cfg.dev_mode = parse_bool_checked(v, .Env, "ZDB_DEV", mut diag)?
+    if env_get(env, "HEMEFOX_DEV") is .Some(v) {
+        cfg.dev_mode = parse_bool_checked(v, .Env, "HEMEFOX_DEV", mut diag)?
     }
-    if env_get(env, "ZDB_ALLOW_ANONYMOUS_DEV") is .Some(v) {
-        cfg.allow_anonymous_dev = parse_bool_checked(v, .Env, "ZDB_ALLOW_ANONYMOUS_DEV", mut diag)?
+    if env_get(env, "HEMEFOX_ALLOW_ANONYMOUS_DEV") is .Some(v) {
+        cfg.allow_anonymous_dev = parse_bool_checked(v, .Env, "HEMEFOX_ALLOW_ANONYMOUS_DEV", mut diag)?
         state.explicit_allow_anon = true
     }
-    if env_get(env, "ZDB_UNSAFE_DEV_BIND") is .Some(v) {
-        cfg.unsafe_dev_bind = parse_bool_checked(v, .Env, "ZDB_UNSAFE_DEV_BIND", mut diag)?
+    if env_get(env, "HEMEFOX_UNSAFE_DEV_BIND") is .Some(v) {
+        cfg.unsafe_dev_bind = parse_bool_checked(v, .Env, "HEMEFOX_UNSAFE_DEV_BIND", mut diag)?
     }
-    if env_get(env, "ZDB_UNSAFE_GATEWAY_HS256") is .Some(v) {
-        cfg.unsafe_gateway_hs256 = parse_bool_checked(v, .Env, "ZDB_UNSAFE_GATEWAY_HS256", mut diag)?
+    if env_get(env, "HEMEFOX_UNSAFE_GATEWAY_HS256") is .Some(v) {
+        cfg.unsafe_gateway_hs256 = parse_bool_checked(v, .Env, "HEMEFOX_UNSAFE_GATEWAY_HS256", mut diag)?
     }
-    if env_get(env, "ZDB_METRICS_REQUIRE_AUTH") is .Some(v) {
-        cfg.metrics_require_auth = parse_bool_checked(v, .Env, "ZDB_METRICS_REQUIRE_AUTH", mut diag)?
+    if env_get(env, "HEMEFOX_DURABLE_WATERMARK") is .Some(v) {
+        cfg.durable_watermark = parse_bool_checked(v, .Env, "HEMEFOX_DURABLE_WATERMARK", mut diag)?
     }
-    if env_get(env, "ZDB_UNINDEXED_SCAN_THRESHOLD") is .Some(v) {
-        cfg.unindexed_scan_threshold = parse_u32_checked(v, .Env, "ZDB_UNINDEXED_SCAN_THRESHOLD", mut diag)?
+    if env_get(env, "HEMEFOX_METRICS_REQUIRE_AUTH") is .Some(v) {
+        cfg.metrics_require_auth = parse_bool_checked(v, .Env, "HEMEFOX_METRICS_REQUIRE_AUTH", mut diag)?
+    }
+    if env_get(env, "HEMEFOX_UNINDEXED_SCAN_THRESHOLD") is .Some(v) {
+        cfg.unindexed_scan_threshold = parse_u32_checked(v, .Env, "HEMEFOX_UNINDEXED_SCAN_THRESHOLD", mut diag)?
         state.explicit_unindexed_threshold = true
     }
-    if env_get(env, "ZDB_LOG_FORMAT") is .Some(v) {
+    if env_get(env, "HEMEFOX_LOG_FORMAT") is .Some(v) {
         cfg.log_format = try { zdb_server.logger.Format.from_str(v)? } catch {
             _ => {
-                record_diag(mut diag, .Env, "ZDB_LOG_FORMAT", v, "expected json or pretty")
+                record_diag(mut diag, .Env, "HEMEFOX_LOG_FORMAT", v, "expected json or pretty")
                 fail .InvalidLogFormat
             }
         }
         state.explicit_log_format = true
     }
-    if env_get(env, "ZDB_WS_MAX_PENDING_BYTES") is .Some(v) {
-        cfg.ws_max_pending_bytes = parse_u64_checked(v, .Env, "ZDB_WS_MAX_PENDING_BYTES", mut diag)?
+    if env_get(env, "HEMEFOX_WS_MAX_PENDING_BYTES") is .Some(v) {
+        cfg.ws_max_pending_bytes = parse_u64_checked(v, .Env, "HEMEFOX_WS_MAX_PENDING_BYTES", mut diag)?
     }
-    if env_get(env, "ZDB_WS_MAX_SUBS_PER_CONN") is .Some(v) {
-        cfg.ws_max_subs_per_conn = parse_u64_checked(v, .Env, "ZDB_WS_MAX_SUBS_PER_CONN", mut diag)?
+    if env_get(env, "HEMEFOX_WS_MAX_SUBS_PER_CONN") is .Some(v) {
+        cfg.ws_max_subs_per_conn = parse_u64_checked(v, .Env, "HEMEFOX_WS_MAX_SUBS_PER_CONN", mut diag)?
     }
-    if env_get(env, "ZDB_WS_IDLE_TIMEOUT_SEC") is .Some(v) {
-        cfg.ws_idle_timeout_sec = parse_u64_checked(v, .Env, "ZDB_WS_IDLE_TIMEOUT_SEC", mut diag)?
+    if env_get(env, "HEMEFOX_WS_IDLE_TIMEOUT_SEC") is .Some(v) {
+        cfg.ws_idle_timeout_sec = parse_u64_checked(v, .Env, "HEMEFOX_WS_IDLE_TIMEOUT_SEC", mut diag)?
     }
-    if env_get(env, "ZDB_BLOCK_CACHE_MB") is .Some(v) {
-        cfg.block_cache_mb = parse_u32_checked(v, .Env, "ZDB_BLOCK_CACHE_MB", mut diag)?
+    if env_get(env, "HEMEFOX_BLOCK_CACHE_MB") is .Some(v) {
+        cfg.block_cache_mb = parse_u32_checked(v, .Env, "HEMEFOX_BLOCK_CACHE_MB", mut diag)?
     }
 }
 
@@ -535,6 +549,13 @@ priv fn apply_args(
         if key == "unsafe-gateway-hs256" {
             cfg.unsafe_gateway_hs256 = if val_opt is .Some(v) {
                 parse_bool_checked(v.to_owned(), .Flag, "--unsafe-gateway-hs256", mut diag)?
+            } else { true }
+            i = i + 1u64
+            continue
+        }
+        if key == "durable-watermark" {
+            cfg.durable_watermark = if val_opt is .Some(v) {
+                parse_bool_checked(v.to_owned(), .Flag, "--durable-watermark", mut diag)?
             } else { true }
             i = i + 1u64
             continue
@@ -1093,13 +1114,13 @@ test "ServerConfig parses S3 SigV4 credentials (ZDB_* with AWS_* fallback) and m
 
 test "ServerConfig ZDB_HTTP_ADDR overrides invalid PORT, fail-closed InvalidBool, and MetricsAuthRequiresJwtVerifier" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        // 1. ZDB_HTTP_ADDR takes precedence over PORT (even if PORT is invalid) and default archive_bucket is zdb-backups
+        // 1. ZDB_HTTP_ADDR takes precedence over PORT (even if PORT is invalid) and default archive_bucket is hemefox-backups
         let env1: Map<str, str> = Map.new()
         env1.insert("ZDB_HTTP_ADDR", "127.0.0.1:9999")
         env1.insert("PORT", "not-a-valid-port")
         let cfg1 = ServerConfig.parse_slice([], .Some(env1))?
         assert cfg1.listen == "127.0.0.1:9999"
-        assert cfg1.archive_bucket == "zdb-backups"
+        assert cfg1.archive_bucket == "hemefox-backups"
 
         // 2. Removed --message-buckets flag is rejected as InvalidFlag
         let r_rm: Result<ServerConfig, ConfigError> = try {
@@ -1205,5 +1226,41 @@ test "ServerConfig ZDB_HTTP_ADDR overrides invalid PORT, fail-closed InvalidBool
         assert !cfg_gw5.unsafe_gateway_hs256
         let vgw5: Result<(), ConfigError> = try { cfg_gw5.validate()? }
         assert vgw5 == .Err(.UnsafeGatewayHs256)
+    }
+}
+
+test "durable watermark defaults and CLI override" {
+    provide { std.sys.SystemFs } {
+        assert !ServerConfig.parse_slice([], .None)?.durable_watermark
+        assert ServerConfig.parse_slice(["--durable-watermark"], .None)?.durable_watermark
+        let env: Map<str, str> = Map.new()
+        env.insert("HEMEFOX_DURABLE_WATERMARK", "true")
+        assert ServerConfig.parse_slice([], .Some(env.clone()))?.durable_watermark
+        assert !ServerConfig.parse_slice(["--durable-watermark=false"], .Some(env))?.durable_watermark
+        assert (try { ServerConfig.parse_slice(["--durable-watermark=invalid"], .None)? }) is .Err(_)
+    }
+}
+
+test "ServerConfig uses Hemefox settings before aliases and flags before environment" {
+    provide { std.sys.SystemFs } {
+        let env: Map<str, str> = Map.new()
+        env.insert("HEMEFOX_DATA_DIR", "primary")
+        env.insert("ZDB_DATA_DIR", "fallback")
+        env.insert("HEMEFOX_HTTP_ADDR", "127.0.0.1:8300")
+        env.insert("ZDB_HTTP_ADDR", "127.0.0.1:8400")
+        env.insert("HEMEFOX_ARCHIVE_REGION", "eu-central-1")
+        env.insert("AWS_REGION", "other")
+        let cfg = ServerConfig.parse_slice(["--listen=127.0.0.1:8000"], .Some(env))?
+        assert cfg.data_dir == "primary" && cfg.listen == "127.0.0.1:8000"
+        assert cfg.archive_region == "eu-central-1"
+        let bad: Map<str, str> = Map.new()
+        bad.insert("HEMEFOX_DEV", "oops")
+        bad.insert("ZDB_DEV", "true")
+        let diagnostic = ParseDiagnostic.new()
+        let r: Result<ServerConfig, ConfigError> = try {
+            ServerConfig.parse_slice_with_diagnostics([], .Some(bad), mut diagnostic)?
+        }
+        assert r is .Err(.InvalidBool)
+        assert diagnostic.name == "HEMEFOX_DEV"
     }
 }

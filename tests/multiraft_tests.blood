@@ -456,6 +456,7 @@ test "multiraft: ScatterGatherExecutor budget, RLS before LIMIT, K-way merge tie
     defer net.close()
 
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
         zdb_core.io.sim_io.SimNetworkLayer(net.handle()),
@@ -826,6 +827,7 @@ test "multiraft: 16-seed asymmetric partition, live migration and split, idempot
         defer net.close()
 
         provide {
+            std.tasks.PoolTasks,
             zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
             zdb_core.io.clock.SimClockLayer(clk.handle()),
             zdb_core.io.sim_io.SimNetworkLayer(net.handle()),

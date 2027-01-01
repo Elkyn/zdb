@@ -161,12 +161,14 @@ test "Realtime Class A gap-free snapshot + replay, deduplication, cursor expiry,
 
         // Cursor validation: GC floor expiration -> CURSOR_EXPIRED
         host.set_gc_floor("acme", 5u64)
+        let current_cursor = sub_ack.cursor.clone()
+        current_cursor.security_version = host.current_security_version()
         let expired_res = rt.subscribe_class_a(
             1u64,
             zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
             .DirectCollection,
             .None,
-            .Some(sub_ack.cursor.clone()),
+            .Some(current_cursor),
         )?
         assert expired_res is .Resync(_)
         if expired_res is .Resync(sig) {

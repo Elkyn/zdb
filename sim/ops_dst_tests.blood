@@ -140,6 +140,7 @@ priv fn run_phases_resume_to_e(
                 }
                 .Completed(id) => {
                     assert id == 42u32
+                    assert builder2.publish_local_if_complete(id)?
                     assert zdb_core.partition.online_index_builder.OnlineIndexBuilder.active_job_phase(builder2, 42u32) == .Some(.Ready)
                     match zdb_core.partition.index_manager.IndexManager.get_index(pe.index_mgr, 42u32) {
                         .Some(d) => assert d.state == .Ready,
@@ -425,6 +426,8 @@ priv fn run_phases_resume_to_e(
             zdb_core.io.storage_io.StorageIo.mkdir_all("j3_restored/sst")?
             zdb_core.io.storage_io.StorageIo.mkdir_all("j3_restored/wal")?
 
+            let (wal_path, header) = zdb_core.storage.wal.checkpoint_segment(cp.wal_min_segment)
+            write_file_bytes("j3_restored/${wal_path}", header)?
             write_file_bytes("j3_restored/MANIFEST", cp.manifest_bytes.view_of())?
             for rel in cp.segment_paths.view_of() {
                 let bytes = read_file_bytes("j3_src/${rel}")?
@@ -730,6 +733,7 @@ pub fn run_ops_seed(seed: u64) fails {
     }
 }
 
+@timeout(ms: 240_000)
 test "Ops DST: 128 seeds verifying online indexing, GC anti-resurrection, async fulltext, and backup/restore epoch resync" {
     assert ops_default_seeds == 128u64
     let i: u64 = 0u64

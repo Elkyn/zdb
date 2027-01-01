@@ -39,6 +39,8 @@ pub struct RaftGroupStatusSnapshot {
     pub snapshot_index: u64 = 0u64,
     pub healthy: bool = true,
     pub consecutive_step_errors: u32 = 0u32,
+    pub last_step_error: Option<zdb_core.consensus.raft.RaftError> = .None,
+    pub warning_generation: u64 = 0u64,
 }
 
 @derive(Copy, Eq, Show)
@@ -267,6 +269,10 @@ pub fn WorkerRuntime.is_stopping(rt: WorkerRuntime) -> bool {
     std.sync.Shared.with(rt.stop_flag) { a => a.load(.Acquire) }
 }
 
+pub fn WorkerRuntime.active_socket_counter(rt: WorkerRuntime) -> std.sync.Shared<std.sync.Atomic<u64>> {
+    rt.active_ws_conns.share()
+}
+
 pub fn WorkerRuntime.set_active_ws_conns(rt: WorkerRuntime, count: u64) {
     std.sync.Shared.with(rt.active_ws_conns) { a => a.store(count, .Release) }
 }
@@ -328,7 +334,12 @@ priv fn wait_index_signal(
     mut poller: std.sys.Poller,
 ) needs { std.sys.Poll } {
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-    while !rt.is_stopping() {
+    // Catalog changes applied by Raft on a follower do not originate
+    // in a local request. Reconcile at least once a second, including
+    // after a leader change or a failed readiness proposal.
+    let waits = 0u64
+    while !rt.is_stopping() && waits < 20u64 {
+        waits = waits + 1u64
         let was_signaled = std.sync.Shared.with(rt.index_builder_signaled) { a =>
             a.swap(false, .AcqRel)
         }
@@ -481,12 +492,50 @@ pub fn start_wal_archiver(
     arch
 }
 
+priv fn archive_error_class(error: zdb_server.archive.wal_archiver.WalArchiveError) -> str {
+    match error {
+        .ArchiveBudgetExceeded => "archive_budget_exceeded",
+        .CorruptWalArchive => "corrupt_archive",
+        .CorruptWalSegment => "corrupt_segment",
+        .MissingDurabilityFence => "missing_durability_fence",
+        .InvalidWalManifest => "invalid_manifest",
+        .InvalidWalSignature => "invalid_signature",
+        .InvalidNodeId => "invalid_node_id",
+        .LineageMismatch => "lineage_mismatch",
+        .EpochChanged => "epoch_changed",
+        .ObjectStore(_) => "object_store",
+        .Io(_) => "local_io",
+    }
+}
+
+priv fn archive_tick(
+    rt: WorkerRuntime, arch: zdb_server.archive.wal_archiver.WalArchiver, mut next_report: u64,
+) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.Stdio, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock,
+} {
+    let status = try { arch.archive_if_changed()? }
+    rt.metrics.set_archive_errors_total(arch.archive_errors_total())
+    rt.metrics.set_archive_delete_errors_total(arch.delete_errors_total())
+    if status is .Err(error) {
+        let now = std.sys.Clock.now()
+        if now >= next_report {
+            next_report = now.saturating_add(30_000_000_000u64)
+            // Do not put object keys or provider response bodies in logs.
+            rt.logger.warn("archive", "WAL archive pass failed", [
+                zdb_server.logger.Field.str("reason", archive_error_class(error)),
+            ])
+        }
+    }
+}
+
 /// Runs the continuous WAL archival loop cooperatively with `rt.request_stop()`.
 pub fn wal_archiver_loop_for_runtime(
     rt: WorkerRuntime,
     arch: zdb_server.archive.wal_archiver.WalArchiver,
     interval_ms: u64,
 ) needs {
+    std.sys.Stdio,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -498,13 +547,13 @@ pub fn wal_archiver_loop_for_runtime(
     zdb_core.io.storage_io.StorageIo,
     zdb_core.io.clock.Clock,
 } {
+    let next_report = 0u64
     let poller = match (try { std.sys.Poll.open()? }) {
         .Ok(p) => p,
         .Err(_) => {
             let eff_ms = if interval_ms < 10u64 { 10u64 } else { interval_ms }
             while !rt.is_stopping() {
-                let _ = try { arch.archive_once()? }
-                rt.metrics.set_archive_errors_total(arch.archive_errors_total())
+                archive_tick(rt, arch, mut next_report)
                 let rem = eff_ms
                 while rem > 0u64 && !rt.is_stopping() {
                     let step = if rem < 50u64 { rem } else { 50u64 }
@@ -526,8 +575,7 @@ pub fn wal_archiver_loop_for_runtime(
 
     let eff_ms = if interval_ms < 10u64 { 10u64 } else { interval_ms }
     while !rt.is_stopping() {
-        let _ = try { arch.archive_once()? }
-        rt.metrics.set_archive_errors_total(arch.archive_errors_total())
+        archive_tick(rt, arch, mut next_report)
         sleep_poll_interruptible(rt, mut poller, eff_ms)
     }
 }
@@ -553,111 +601,100 @@ pub fn wal_archiver_loop(
 
 // --- Partition Discovery & Online Index Builder ---
 
-/// Discovers active user partition IDs from `KeyFamily.Meta` (`0x05`), excluding `catalog_partition_id`.
-pub fn discover_active_partitions(
-    lsm: zdb_core.storage.lsm.LsmEngine,
-) -> Vec<str> needs { zdb_core.io.storage_io.StorageIo } fails { WorkerError } {
-    let seen: std.Set<str> = std.Set.new()
-    let out: Vec<str> = Vec.new()
-
-    let meta_tag = zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8()
-    let meta_start: [u8; 1] = [meta_tag]
-    let meta_end: [u8; 1] = [meta_tag + 1u8]
-
-    let it = try {
-        lsm.iterator(meta_start, meta_end, .None)?
-    } catch {
-        _ => fail WorkerError.StorageFailure
-    }
-
-    while true {
-        let kv_opt = try {
-            it.next()?
-        } catch {
-            _ => {
-                it.close()
-                fail WorkerError.StorageFailure
-            }
-        }
-        match move kv_opt {
-            .None => break,
-            .Some(kv) => {
-                let kpos: u64 = 1u64
-                let pid_res: Result<str, zdb_core.codec.storage_codec.StorageCodecError> = try {
-                    let b = zdb_core.codec.storage_codec.decode_bytes(kv.key.view_of(), mut kpos)?
-                    try { std.bytes.to_str(b)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 }
-                }
-                if pid_res is .Ok(pid) {
-                    if pid.len() > 0u64 && pid != catalog_partition_id {
-                        if !seen.contains(pid) {
-                            seen.insert(pid.clone())
-                            out.push(pid)
-                        }
-                    }
-                }
-            }
-        }
-    }
-    it.close()
-    out
+/// Index work requires complete discovery. Do not publish a partial
+/// build if a partition prefix cannot be decoded.
+priv fn index_partition_page(
+    lsm: zdb_core.storage.lsm.LsmEngine, after: [u8], seq: u64,
+) -> zdb_core.partition.partition_engine.PartitionPage
+    needs { zdb_core.io.storage_io.StorageIo } fails { WorkerError }
+{
+    let page = try { zdb_core.partition.partition_engine.partition_page(lsm, after, seq)? }
+        catch { _ => fail WorkerError.StorageFailure }
+    if page.malformed > 0u64 { fail WorkerError.StorageFailure }
+    if after.len == 0u64 && page.ids.len() == 0u64 { page.ids.push("default") }
+    page
 }
 
-pub fn resume_persisted_building_indexes(
-    rt: WorkerRuntime,
-) needs { std.sys.Stdio, std.sys.Clock, zdb_core.io.storage_io.StorageIo } {
-    let pids = match (try { discover_active_partitions(rt.lsm)? }) {
-        .Ok(p) => p,
-        .Err(_) => {
-            rt.logger.err("index_builder", "failed to discover active partitions for index resume", [])
-            return
+// A definition can be durable before any partition checkpoint exists.
+// Every pass considers every partition, including those missed by an
+// interrupted enumeration. Only one job is registered per (partition, ID).
+priv fn ensure_partition_jobs(
+    rt: WorkerRuntime, pid: str, ids: [u32],
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, WorkerHost } fails { WorkerError } {
+    WorkerHost.lock_exclusive_drained()
+    defer WorkerHost.unlock_exclusive()
+    let resumed = false
+    for id in ids {
+        let .Some(def) = rt.partition_engine.index_mgr.get_index(id) else { continue }
+        if def.state != .Building { continue }
+        if rt.online_index_builder.active_job_phase_for_partition(pid, id) is .Some(_) { continue }
+        if !resumed {
+            try { let _ = rt.online_index_builder.resume_from_disk(pid)? }
+                catch { _ => fail WorkerError.OnlineBuildFailure }
+            resumed = true
         }
-    }
-
-    let defs = zdb_core.partition.index_manager.IndexManager.list_indexes(rt.partition_engine.index_mgr)
-    for d in defs.view_of() {
-        if d.state != .Building {
-            continue
-        }
-        if pids.len() == 0u64 {
-            let _ = try { rt.online_index_builder.resume_from_disk("default")? }
-        } else {
-            for pid in pids.view_of() {
-                let _ = try { rt.online_index_builder.resume_from_disk(pid)? }
-            }
+        if rt.online_index_builder.active_job_phase_for_partition(pid, id) is .None {
+            try { rt.online_index_builder.start_registered(pid, id)? }
+                catch { _ => fail WorkerError.OnlineBuildFailure }
         }
     }
 }
 
-pub fn enqueue_online_index_build(
-    rt: WorkerRuntime,
-    def: zdb_core.model.schema.IndexDef,
-    explicit_partition_id: Option<str>,
-) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { WorkerError } {
-    if explicit_partition_id is .Some(pid) {
-        if pid.len() > 0u64 {
-            try {
-                rt.online_index_builder.start_build(pid, def)?
-            } catch {
-                _ => fail WorkerError.OnlineBuildFailure
-            }
-            return
+priv fn reconcile_index_jobs(
+    rt: WorkerRuntime, ids: [u32],
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, WorkerHost } fails { WorkerError } {
+    if ids.len == 0u64 { return }
+    let snap = rt.lsm.open_snapshot()
+    defer rt.lsm.release_snapshot(snap)
+    let after: Vec<u8> = Vec.new()
+    while !rt.is_stopping() {
+        let page = index_partition_page(rt.lsm, after.view_of(), snap.seq)?
+        for pid in page.ids.view_of() {
+            if rt.is_stopping() { return }
+            ensure_partition_jobs(rt, pid, ids)?
         }
+        if page.resume.len() == 0u64 { break }
+        after = move page.resume
     }
-    let pids = discover_active_partitions(rt.lsm)?
-    if pids.len() == 0u64 {
-        try {
-            rt.online_index_builder.start_build("default", def)?
-        } catch {
-            _ => fail WorkerError.OnlineBuildFailure
-        }
+}
+
+priv fn publish_index(
+    rt: WorkerRuntime, id: u32,
+) needs { std.sys.Stdio, std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, WorkerHost } {
+    let raft = WorkerHost.has_raft()
+    WorkerHost.lock_exclusive_drained()
+    let pending = if raft {
+        try { zdb_core.partition.index_manager.IndexManager.publication_pending(rt.lsm, id)? }
+            catch { _ => {
+                WorkerHost.unlock_exclusive()
+                rt.logger.err("index_builder", "cannot read catalog publication marker", [])
+                return
+            } }
+    } else { false }
+    let local = !raft || pending
+    let result: Result<bool, zdb_core.partition.online_index_builder.OnlineBuildError> = try {
+        if local { rt.online_index_builder.publish_local_if_complete(id)? }
+        else { rt.online_index_builder.ready_for_publication(id)? }
+    }
+    if local && result is .Ok(true) { WorkerHost.refresh_health_snapshot() }
+    WorkerHost.unlock_exclusive()
+
+    let fields = [zdb_server.logger.Field.uint("index_id", id.to_u64())]
+    match result {
+        .Err(_) => { rt.logger.err("index_builder", "cannot validate or publish index", fields); return }
+        .Ok(false) => return,
+        .Ok(true) => {}
+    }
+    if local {
+        rt.logger.info("index_builder", "online index build completed", fields)
         return
     }
-    for pid in pids.view_of() {
-        try {
-            rt.online_index_builder.start_build(pid, def)?
-        } catch {
-            _ => fail WorkerError.OnlineBuildFailure
-        }
+    if !WorkerHost.raft_group_is_leader(0u32) { return }
+    // Never hold the engine gate across the catalog proposal.
+    match WorkerHost.raft_propose_set_index_ready(catalog_partition_id, id, 5000u64) {
+        .Applied => rt.logger.info("index_builder", "catalog committed index readiness", fields),
+        .NotLeader => {}
+        .Timeout | .Error => rt.logger.err("index_builder", "index readiness proposal needs reconciliation", fields),
     }
 }
 
@@ -696,130 +733,35 @@ pub fn index_builder_loop(
     while !rt.is_stopping() {
         wait_index_signal(rt, mut poller)
         if rt.is_stopping() { return }
-
-        while !rt.is_stopping() {
-            let raft_promote_index_id: Option<u32> = .None
-            let raft_promote_name = ""
-
+        let ids = rt.partition_engine.index_mgr.building_ids()
+        let enrolled = try { reconcile_index_jobs(rt, ids.view_of())? }
+        if enrolled is .Err(_) {
+            rt.logger.err("index_builder", "cannot enumerate partitions or resume checkpoints", [])
+        }
+        // Dropping an index can leave work to retire even when no
+        // Building definition remains. Run those jobs through cancellation.
+        while !rt.is_stopping() && rt.online_index_builder.has_active_jobs() {
             WorkerHost.lock_exclusive_drained()
-            let step_res: Result<zdb_core.partition.online_index_builder.StepOutcome, zdb_core.partition.online_index_builder.OnlineBuildError> = try {
-                rt.online_index_builder.run_step()?
-            }
-            match step_res {
-                .Ok(out) => {
-                    if out is .Completed(completed_id) {
-                        let jobs = rt.online_index_builder.all_job_progress()
-                        let any_other_active = false
-                        let any_failed = false
-                        for j in jobs.view_of() {
-                            if j.index_id == completed_id {
-                                if j.phase == .Failed {
-                                    any_failed = true
-                                } else if j.phase != .Ready {
-                                    any_other_active = true
-                                }
-                            }
-                        }
-                        if any_other_active || any_failed {
-                            let _ = zdb_core.partition.index_manager.IndexManager.set_index_state(
-                                rt.partition_engine.index_mgr,
-                                completed_id,
-                                .Building,
-                            )
-                        } else if zdb_core.partition.index_manager.IndexManager.get_index(
-                            rt.partition_engine.index_mgr,
-                            completed_id,
-                        ) is .Some(ready_def) {
-                            if WorkerHost.has_raft() {
-                                // Keep local catalog state `.Building` until Raft commits `.Ready` cluster-wide.
-                                let _ = zdb_core.partition.index_manager.IndexManager.set_index_state(
-                                    rt.partition_engine.index_mgr,
-                                    completed_id,
-                                    .Building,
-                                )
-                                raft_promote_index_id = .Some(completed_id)
-                                raft_promote_name = ready_def.name.clone()
-                            } else {
-                                let promoted = zdb_core.partition.index_manager.clone_index_def(ready_def)
-                                promoted.state = .Ready
-                                let persist_res: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
-                                    zdb_core.partition.index_manager.IndexManager.persist_index_def(
-                                        rt.lsm,
-                                        catalog_partition_id,
-                                        promoted,
-                                    )?
-                                }
-                                match persist_res {
-                                    .Ok(()) => {
-                                        let _ = zdb_core.partition.index_manager.IndexManager.set_index_state(
-                                            rt.partition_engine.index_mgr,
-                                            completed_id,
-                                            .Ready,
-                                        )
-                                        WorkerHost.refresh_health_snapshot()
-                                        rt.logger.info("index_builder", "online index build completed", [
-                                            zdb_server.logger.Field.uint("index_id", completed_id.to_u64()),
-                                            zdb_server.logger.Field.str("name", ready_def.name),
-                                        ])
-                                    }
-                                    .Err(_) => {
-                                        // Never report `.Ready` in memory if durable persistence failed!
-                                        let _ = zdb_core.partition.index_manager.IndexManager.set_index_state(
-                                            rt.partition_engine.index_mgr,
-                                            completed_id,
-                                            .Building,
-                                        )
-                                        rt.logger.err("index_builder", "failed to persist READY index state; keeping index in building state", [
-                                            zdb_server.logger.Field.uint("index_id", completed_id.to_u64()),
-                                            zdb_server.logger.Field.str("name", ready_def.name),
-                                        ])
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                .Err(_) => {
-                    rt.logger.err("index_builder", "online index build step failed", [])
-                }
-            }
-            let still_active = rt.online_index_builder.has_active_jobs()
+            let step = try { rt.online_index_builder.run_step()? }
             WorkerHost.unlock_exclusive()
-
-            // Raft proposal runs strictly OUTSIDE exclusive engine lock!
-            if raft_promote_index_id is .Some(promote_id) {
-                if WorkerHost.has_raft() {
-                    let r = WorkerHost.raft_propose_set_index_ready(catalog_partition_id, promote_id, 5000u64)
-                    match r {
-                        .Applied => {
-                            rt.logger.info("index_builder", "replicated online index build READY via Raft", [
-                                zdb_server.logger.Field.uint("index_id", promote_id.to_u64()),
-                                zdb_server.logger.Field.str("name", raft_promote_name),
-                            ])
-                        }
-                        .NotLeader => {
-                            rt.logger.info("index_builder", "local online index backfill completed on follower; awaiting leader READY commit", [
-                                zdb_server.logger.Field.uint("index_id", promote_id.to_u64()),
-                            ])
-                        }
-                        .Timeout => {
-                            rt.logger.err("index_builder", "Raft proposal timeout promoting online index to READY", [
-                                zdb_server.logger.Field.uint("index_id", promote_id.to_u64()),
-                            ])
-                        }
-                        .Error => {
-                            rt.logger.err("index_builder", "failed to propose Raft READY state for online index", [
-                                zdb_server.logger.Field.uint("index_id", promote_id.to_u64()),
-                            ])
-                        }
-                    }
+            match step {
+                .Err(_) => {
+                    rt.logger.err("index_builder", "retrying failed index step on next pass", [])
+                    break
                 }
+                .Ok(.Idle) => break,
+                .Ok(.Failed(id)) => rt.logger.err("index_builder", "validation failed, index remains unavailable",
+                    [zdb_server.logger.Field.uint("index_id", id.to_u64())]),
+                .Ok(_) => {}
             }
-
-            if !still_active {
-                break
-            }
-            std.sys.Clock.sleep(std.time.millis(0i64))
+            // Let queued readers and Raft apply acquire the gate before
+            // another page. A zero-length sleep can immediately reacquire it.
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+        if enrolled is .Err(_) { continue }
+        for id in ids.view_of() {
+            if rt.is_stopping() { return }
+            publish_index(rt, id)
         }
     }
 }
@@ -830,18 +772,91 @@ pub fn index_builder_loop(
 pub fn run_gc_pass_once(
     rt: WorkerRuntime,
 ) needs { std.sys.Stdio, std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, WorkerHost } {
-    if WorkerHost.has_raft() {
-        WorkerHost.lock_shared()
-        let pids = match (try { discover_active_partitions(rt.lsm)? }) {
-            .Ok(p) => p,
-            .Err(_) => {
-                WorkerHost.unlock_shared()
-                rt.logger.err("gc", "background GC partition discovery failed", [])
-                return
-            }
-        }
-        WorkerHost.unlock_shared()
+    let cursor = GcCursor {}
+    while true {
+        let _ = run_gc_page(rt, mut cursor)
+        if rt.is_stopping() || cursor.failures >= 3u64 { break }
+        if cursor.failures == 0u64 && cursor.after.len() == 0u64 { break }
+    }
+}
 
+priv struct GcCursor {
+    after: Vec<u8> = Vec.new(),
+    unfinished: bool = false,
+    failures: u64 = 0u64,
+    sweep_failed: bool = false,
+    failed_rounds: u64 = 0u64,
+}
+
+// A failed sweep schedules another traversal, without starving the
+// partitions on later pages. Back off once per failed round.
+priv fn GcCursor.finish_page(mut cursor: GcCursor, pending: bool) -> bool {
+    let more = cursor.after.len() > 0u64
+    let again = pending || cursor.unfinished || cursor.sweep_failed
+    cursor.unfinished = more && again
+    if !more {
+        cursor.failed_rounds = if cursor.sweep_failed {
+            std.num.min(cursor.failed_rounds + 1u64, 8u64)
+        } else { 0u64 }
+        cursor.sweep_failed = false
+    }
+    more || again
+}
+
+priv fn GcCursor.next_delay_ms(cursor: GcCursor, pending: bool, interval_ms: u64) -> u64 {
+    if !pending { return interval_ms }
+    let backoff = if cursor.after.len() == 0u64 { cursor.failed_rounds } else { 0u64 }
+    10u64 << std.num.max(cursor.failures, backoff)
+}
+
+/// Advance only after a successful read of both families. An I/O
+/// failure leaves the last completed prefix and pending work intact.
+priv fn gc_partition_page(
+    lsm: zdb_core.storage.lsm.LsmEngine, mut cursor: GcCursor,
+) -> zdb_core.partition.partition_engine.PartitionPage
+    needs { zdb_core.io.storage_io.StorageIo } fails { WorkerError }
+{
+    let snap = lsm.open_snapshot()
+    defer lsm.release_snapshot(snap)
+    let page = try {
+        zdb_core.partition.partition_engine.partition_page(lsm, cursor.after.view_of(), snap.seq)?
+    } catch {
+        _ => {
+            cursor.failures = std.num.min(cursor.failures + 1u64, 8u64)
+            fail WorkerError.StorageFailure
+        }
+    }
+    if cursor.after.len() == 0u64 && page.ids.len() == 0u64 && page.malformed == 0u64 {
+        page.ids.push("default")
+    }
+    cursor.after = std.mem.replace(mut page.resume, Vec.new())
+    cursor.failures = 0u64
+    page
+}
+
+/// Walk a bounded number of partition prefixes before yielding. If any
+/// page needs another pass, finish this round before restarting at the front.
+priv fn run_gc_page(rt: WorkerRuntime, mut cursor: GcCursor)
+    -> bool needs { std.sys.Stdio, std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, WorkerHost }
+{
+    WorkerHost.lock_shared()
+    let page_res = try { gc_partition_page(rt.lsm, mut cursor)? }
+    WorkerHost.unlock_shared()
+    let page = match move page_res {
+        .Ok(p) => move p,
+        .Err(_) => {
+            rt.logger.err("gc", "partition discovery failed, retaining the previous position", [])
+            return true
+        }
+    }
+    if page.malformed > 0u64 {
+        rt.logger.err("gc", "skipped undecodable partition keys", [
+            zdb_server.logger.Field.uint("count", page.malformed),
+        ])
+    }
+    let pids = move page.ids
+    let pending = false
+    if WorkerHost.has_raft() {
         let journal_deleted: u64 = 0u64
         let receipts_deleted: u64 = 0u64
         let tombstones_deleted: u64 = 0u64
@@ -854,15 +869,38 @@ pub fn run_gc_pass_once(
             let gid = if gcount > 1u32 { WorkerHost.raft_group_for_partition(pid) } else { 0u32 }
             if WorkerHost.raft_group_is_leader(gid) {
                 WorkerHost.lock_shared()
-                let cur_floor = (try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.lsm, pid, .None)? }).unwrap_or(0u64)
-                let safe_floor = (try { rt.gc_manager.compute_safe_target_floor(pid, .None)? }).unwrap_or(cur_floor)
-                let sweep_pending = (try { zdb_core.consensus.raft.has_receipt_sweep_pending(rt.lsm, pid)? }).unwrap_or(false)
+                let floor_result = try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.lsm, pid, .None)? }
+                let page_result = try { rt.gc_manager.safe_floor_page(pid, .None)? }
+                let receipt_result = try { zdb_core.consensus.raft.has_receipt_sweep_pending(rt.lsm, pid)? }
                 WorkerHost.unlock_shared()
-
+                if floor_result is .Err(_) || page_result is .Err(_) || receipt_result is .Err(_) {
+                    cursor.sweep_failed = true
+                    rt.logger.err("gc", "cannot read retention state, skipping partition", [
+                        zdb_server.logger.Field.str("partition_id", pid),
+                    ])
+                    continue
+                }
+                let cur_floor = floor_result.unwrap_or(0u64)
+                let page = page_result.unwrap_or(zdb_core.partition.gc.FloorPage { floor: cur_floor })
+                let safe_floor = page.floor
+                let sweep_pending = receipt_result.unwrap_or(false)
                 if safe_floor > cur_floor || sweep_pending {
                     let target = if safe_floor > cur_floor { safe_floor } else { cur_floor }
                     let ok = WorkerHost.raft_propose_advance_gc_floor(gid, pid, target, 5000u64)
-                    if !ok {
+                    if ok {
+                        WorkerHost.lock_shared()
+                        let more = try { zdb_core.consensus.raft.has_receipt_sweep_pending(rt.lsm, pid)? }
+                        WorkerHost.unlock_shared()
+                        if more is .Err(_) {
+                            cursor.sweep_failed = true
+                            rt.logger.err("gc", "cannot read receipt sweep after proposal", [
+                                zdb_server.logger.Field.str("partition_id", pid),
+                            ])
+                            continue
+                        }
+                        if more is .Ok(true) || page.has_more { pending = true }
+                    } else {
+                        cursor.sweep_failed = true
                         rt.logger.warn("gc", "failed to replicate advance_gc_floor via Raft", [
                             zdb_server.logger.Field.str("partition_id", pid),
                         ])
@@ -872,13 +910,23 @@ pub fn run_gc_pass_once(
 
             // Physically sweep ONLY up to the Raft-replicated `gc_floor_revision`.
             WorkerHost.lock_exclusive_drained()
-            let rep_floor = (try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.lsm, pid, .None)? }).unwrap_or(0u64)
+            let rep_floor = try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.lsm, pid, .None)? } catch {
+                _ => {
+                    WorkerHost.unlock_exclusive()
+                    cursor.sweep_failed = true
+                    rt.logger.err("gc", "cannot read committed floor, skipping sweep", [
+                        zdb_server.logger.Field.str("partition_id", pid),
+                    ])
+                    continue
+                }
+            }
             let s_res: Result<zdb_core.partition.gc.GcCycleStats, zdb_core.partition.gc.GcError> = try {
-                rt.gc_manager.sweep_up_to_replicated_floor(pid, rep_floor)?
+                rt.gc_manager.run_cycle_step(pid, .Some(rep_floor), true)?
             }
             WorkerHost.unlock_exclusive()
             match s_res {
                 .Ok(s) => {
+                    if s.has_more { pending = true }
                     journal_deleted = journal_deleted + s.journal_deleted
                     receipts_deleted = receipts_deleted + s.receipts_deleted
                     tombstones_deleted = tombstones_deleted + s.tombstones_deleted
@@ -886,26 +934,13 @@ pub fn run_gc_pass_once(
                     dropped_indexes_removed = dropped_indexes_removed + s.dropped_indexes_cleaned
                 }
                 .Err(_) => {
+                    cursor.sweep_failed = true
                     rt.logger.err("gc", "background Raft GC sweep failed", [
                         zdb_server.logger.Field.str("partition_id", pid),
                     ])
                 }
             }
         }
-
-        WorkerHost.lock_exclusive_drained()
-        if pids.len() == 0u64 {
-            if (try { rt.gc_manager.collect_dropped_indexes("default", 0u64)? }) is .Ok(drops) {
-                for d in drops.view_of() {
-                    dropped_keys_deleted = dropped_keys_deleted + d.keys_deleted
-                    if d.def_removed {
-                        dropped_indexes_removed = dropped_indexes_removed + 1u64
-                    }
-                }
-            }
-        }
-        WorkerHost.refresh_health_snapshot()
-        WorkerHost.unlock_exclusive()
 
         if journal_deleted > 0u64 || receipts_deleted > 0u64 || tombstones_deleted > 0u64 ||
             dropped_keys_deleted > 0u64 || dropped_indexes_removed > 0u64
@@ -918,44 +953,47 @@ pub fn run_gc_pass_once(
                 zdb_server.logger.Field.uint("dropped_indexes_removed", dropped_indexes_removed),
             ])
         }
-        return
+        return cursor.finish_page(pending)
     }
 
-    WorkerHost.lock_exclusive_drained()
-    let stats_res: Result<Vec<zdb_core.partition.gc.GcCycleStats>, zdb_core.partition.gc.GcError> = try {
-        rt.gc_manager.run_cycle_all_partitions(.None)?
-    }
-    WorkerHost.refresh_health_snapshot()
-    WorkerHost.unlock_exclusive()
-
-    match stats_res {
-        .Ok(list) => {
-            let jd: u64 = 0u64
-            let rd: u64 = 0u64
-            let td: u64 = 0u64
-            let dk: u64 = 0u64
-            let dr: u64 = 0u64
-            for st in list.view_of() {
+    let jd = 0u64
+    let rd = 0u64
+    let td = 0u64
+    let dk = 0u64
+    let dr = 0u64
+    for pid in pids.view_of() {
+        if rt.is_stopping() { break }
+        WorkerHost.lock_exclusive_drained()
+        let stats = try { rt.gc_manager.run_cycle_step(pid, .None, false)? }
+        WorkerHost.refresh_health_snapshot()
+        WorkerHost.unlock_exclusive()
+        match stats {
+            .Ok(st) => {
+                if st.has_more { pending = true }
                 jd = jd + st.journal_deleted
                 rd = rd + st.receipts_deleted
                 td = td + st.tombstones_deleted
                 dk = dk + st.dropped_index_keys_deleted
                 dr = dr + st.dropped_indexes_cleaned
             }
-            if jd > 0u64 || rd > 0u64 || td > 0u64 || dk > 0u64 || dr > 0u64 {
-                rt.logger.info("gc", "background GC cycle completed", [
-                    zdb_server.logger.Field.uint("journal_deleted", jd),
-                    zdb_server.logger.Field.uint("receipts_deleted", rd),
-                    zdb_server.logger.Field.uint("tombstones_deleted", td),
-                    zdb_server.logger.Field.uint("dropped_index_keys_deleted", dk),
-                    zdb_server.logger.Field.uint("dropped_indexes_removed", dr),
+            .Err(_) => {
+                cursor.sweep_failed = true
+                rt.logger.err("gc", "background GC sweep failed", [
+                    zdb_server.logger.Field.str("partition_id", pid),
                 ])
             }
         }
-        .Err(_) => {
-            rt.logger.err("gc", "background GC cycle failed", [])
-        }
     }
+    if jd > 0u64 || rd > 0u64 || td > 0u64 || dk > 0u64 || dr > 0u64 {
+        rt.logger.info("gc", "background GC page completed", [
+            zdb_server.logger.Field.uint("journal_deleted", jd),
+            zdb_server.logger.Field.uint("receipts_deleted", rd),
+            zdb_server.logger.Field.uint("tombstones_deleted", td),
+            zdb_server.logger.Field.uint("dropped_index_keys_deleted", dk),
+            zdb_server.logger.Field.uint("dropped_indexes_removed", dr),
+        ])
+    }
+    cursor.finish_page(pending)
 }
 
 pub fn scheduled_gc_loop(
@@ -985,10 +1023,12 @@ pub fn scheduled_gc_loop(
     }
 
     let interval_ms = rt.config.gc_interval_sec * 1000u64
+    let cursor = GcCursor {}
+    let pending = false
     while !rt.is_stopping() {
-        sleep_poll_interruptible(rt, mut poller, interval_ms)
+        sleep_poll_interruptible(rt, mut poller, cursor.next_delay_ms(pending, interval_ms))
         if rt.is_stopping() { break }
-        run_gc_pass_once(rt)
+        pending = run_gc_page(rt, mut cursor)
     }
 }
 
@@ -996,7 +1036,7 @@ pub fn scheduled_gc_loop(
 
 pub fn refresh_raft_status_snapshot(
     rt: WorkerRuntime,
-) needs { WorkerHost } {
+) needs { std.sys.Stdio, std.sys.Clock, WorkerHost } {
     if !WorkerHost.has_raft() {
         return
     }
@@ -1026,17 +1066,36 @@ pub fn refresh_raft_status_snapshot(
     std.sync.Shared.with(rt.cached_seq) { a => a.store(lstats.current_seq, .Release) }
     std.sync.Shared.with(rt.ready) { a => a.store(all_healthy, .Release) }
 
+    // Log from the status worker, outside the group and engine locks.
+    let warnings: Vec<RaftGroupStatusSnapshot> = Vec.new()
     std.sync.Shared.with_mutex(rt.cached_raft_groups) { mut dst =>
-        dst.clear()
+        let i = 0u64
         for g in groups.view_of() {
-            dst.push(g)
+            if g.warning_generation != 0u64 && (i >= dst.len() || dst[i].group_id != g.group_id ||
+                dst[i].warning_generation != g.warning_generation) {
+                warnings.push(g)
+            }
+            if i < dst.len() { dst[i] = g } else { dst.push(g) }
+            i = i + 1u64
+        }
+        dst.truncate(i)
+    }
+    for g in warnings.view_of() {
+        if g.last_step_error is .Some(error) {
+            rt.logger.warn("raft", "group step failed", [
+                zdb_server.logger.Field.uint("group", g.group_id.to_u64()),
+                zdb_server.logger.Field.str("error", error.label()),
+                zdb_server.logger.Field.uint("consecutive_step_errors", g.consecutive_step_errors.to_u64()),
+                zdb_server.logger.Field.uint("applied_index", g.applied_index),
+                zdb_server.logger.Field.uint("commit_index", g.commit_index),
+            ])
         }
     }
 }
 
 pub fn raft_status_refresh_loop(
     rt: WorkerRuntime,
-) needs { std.sys.Poll, WorkerHost } {
+) needs { std.sys.Poll, std.sys.Stdio, std.sys.Clock, WorkerHost } {
     let poller = match (try { std.sys.Poll.open()? }) {
         .Ok(p) => p,
         .Err(_) => return,
@@ -1145,8 +1204,10 @@ pub fn run_scheduled_backup_once(
         }
     }
 
-    // Capture pinned MVCC checkpoint under a brief shared lock, then release before streaming!
+    // Other tasks own all pending tickets. Keep out the next writer just
+    // until we have pinned a checkpoint and then release before streaming.
     WorkerHost.lock_shared()
+    rt.lsm.wait_for_wal_pipeline_drain()
     let cp_res: Result<zdb_core.storage.lsm.Checkpoint, zdb_core.storage.lsm.LsmError> = try {
         rt.lsm.create_checkpoint()?
     }
@@ -1278,6 +1339,7 @@ priv fn open_test_pe(
 }
 
 priv struct MockClusterHostState {
+    step_failure: bool = false,
     lock_held: bool = false,
     raft_proposals: u64 = 0u64,
     lock_was_held_during_raft: bool = false,
@@ -1314,6 +1376,7 @@ priv layer MockClusterHostLayer(st: std.sync.Shared<std.sync.Mutex<MockClusterHo
         std.sync.Shared.with_mutex(st) { s => s.is_leader }
     }
     fn raft_all_group_statuses() -> Vec<RaftGroupStatusSnapshot> {
+        let failed = std.sync.Shared.with_mutex(st) { s => s.step_failure }
         let out: Vec<RaftGroupStatusSnapshot> = Vec.with_capacity(1u64)
         out.push(RaftGroupStatusSnapshot {
             group_id: 0u32,
@@ -1324,8 +1387,10 @@ priv layer MockClusterHostLayer(st: std.sync.Shared<std.sync.Mutex<MockClusterHo
             commit_index: 42u64,
             applied_index: 41u64,
             snapshot_index: 10u64,
-            healthy: true,
-            consecutive_step_errors: 0u32,
+            healthy: !failed,
+            consecutive_step_errors: if failed { 3u32 } else { 0u32 },
+            last_step_error: if failed { .Some(.SchemaVersionLagging) } else { .None },
+            warning_generation: if failed { 1u64 } else { 0u64 },
         })
         out
     }
@@ -1452,7 +1517,7 @@ test "discover_active_partitions deduplicates meta keys and excludes catalog par
                 true,
             )?
 
-            let pids = discover_active_partitions(lsm)?
+            let pids = index_partition_page(lsm, [], lsm.stats().current_seq)?.ids
             assert pids.len() == 2u64
             let has_acme = false
             let has_beta = false
@@ -1534,7 +1599,7 @@ test "index_builder_loop cooperates with wake/stop, builds index to Ready in sta
                 )
                 defer rt.close()
 
-                enqueue_online_index_build(rt, def, .Some("acme"))?
+                rt.online_index_builder.start_build("acme", def)?
 
                 let ch = std.sync.Channel.new<WorkerRuntime>(1u64)
                 defer std.sync.Channel.close_drain(move ch) { move r_rem => r_rem.close() }
@@ -1624,7 +1689,7 @@ test "index_builder_loop cooperates with wake/stop, builds index to Ready in sta
                 )
                 defer rt.close()
 
-                enqueue_online_index_build(rt, def, .Some("acme"))?
+                rt.online_index_builder.start_build("acme", def)?
 
                 let ch = std.sync.Channel.new<WorkerRuntime>(1u64)
                 defer std.sync.Channel.close_drain(move ch) { move r_rem => r_rem.close() }
@@ -1747,6 +1812,13 @@ test "refresh_raft_status_snapshot, realtime_tick_step, and run_scheduled_backup
             assert hs.raft_snapshot_index == 10u64
             assert hs.ready
             assert rt.cached_raft_groups_snapshot().len() == 1u64
+            std.sync.Shared.with_mutex(host) { mut s => s.step_failure = true }
+            refresh_raft_status_snapshot(rt)
+            assert !rt.health_snapshot().ready
+            assert rt.cached_raft_groups_snapshot()[0u64].consecutive_step_errors == 3u32
+            std.sync.Shared.with_mutex(host) { mut s => s.step_failure = false }
+            refresh_raft_status_snapshot(rt)
+            assert rt.health_snapshot().ready
 
             // 2. Realtime tick only broadcasts when active_ws_conns > 0 && realtime_subs > 0
             realtime_tick_step(rt)
@@ -1781,5 +1853,66 @@ test "refresh_raft_status_snapshot, realtime_tick_step, and run_scheduled_backup
             scheduled_backup_loop(rt)
             assert metrics.snapshot().backup_success_total == 1u64
         }
+    }
+}
+
+test "worker discovery resumes after a failed second page and includes record-only partitions" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(514u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("workers-page", zdb_core.storage.lsm.LsmConfig {
+            block_cache_bytes: 0u64,
+        })?
+        defer lsm.close()
+        let cursor = GcCursor {}
+        assert gc_partition_page(lsm, mut cursor)?.ids[0] == "default"
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        let path = zdb_core.model.path.Path.parse("/items/1")?
+        for i in 0..68u64 {
+            let pid = "p${100u64 + i}"
+            if i % 3u64 != 2u64 {
+                let meta = zdb_core.codec.storage_codec.encode_meta_key(pid, "r")
+                batch.put(meta.view_of(), "m")
+            }
+            if i % 3u64 != 1u64 {
+                let row = zdb_core.codec.storage_codec.encode_record_key(pid, path)
+                batch.put(row.view_of(), "v")
+            }
+        }
+        let _ = lsm.apply_write_batch(batch, true)?
+        lsm.flush()?
+        let first = gc_partition_page(lsm, mut cursor)?
+        assert first.ids.len() == 32u64 && first.ids[31] == "p131"
+        cursor.sweep_failed = true
+        assert cursor.finish_page(false)
+        assert cursor.unfinished && cursor.next_delay_ms(true, 60000u64) == 10u64
+        let saved = cursor.after.view_of().to_vec()
+        sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { read_error: .Some(.InputOutput) })
+        assert (try { gc_partition_page(lsm, mut cursor)? }) is .Err(.StorageFailure)
+        assert cursor.failures == 1u64 && cursor.unfinished
+        assert cursor.next_delay_ms(true, 60000u64) == 20u64
+        assert std.bytes.eq(saved.view_of(), cursor.after.view_of())
+        sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
+        let second = gc_partition_page(lsm, mut cursor)?
+        assert cursor.failures == 0u64 && cursor.unfinished
+        assert second.ids.len() == 32u64 && second.ids[0] == "p132" && second.ids[31] == "p163"
+        let last = gc_partition_page(lsm, mut cursor)?
+        assert last.ids.len() == 4u64 && last.ids[0] == "p164" && last.ids[3] == "p167"
+        assert cursor.after.len() == 0u64
+        assert cursor.finish_page(false)
+        assert cursor.next_delay_ms(true, 60000u64) == 20u64
+        for round in 0u64..12u64 {
+            cursor.sweep_failed = true
+            assert cursor.finish_page(false)
+        }
+        assert cursor.next_delay_ms(true, 60000u64) == 2560u64
+        assert !cursor.finish_page(false)
+        assert cursor.next_delay_ms(false, 60000u64) == 60000u64
+        assert cursor.next_delay_ms(true, 60000u64) == 10u64
     }
 }

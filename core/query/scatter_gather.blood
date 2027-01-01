@@ -51,6 +51,9 @@ pub struct ScatterExplainReport {
     pub index_entries_scanned: u64 = 0u64,
     pub bytes_scanned: u64 = 0u64,
     pub rls_filtered: u64 = 0u64,
+    pub authorized_scanned: u64 = 0u64,
+    pub skipped_hidden: u64 = 0u64,
+    pub duplicates: u64 = 0u64,
     pub results_returned: u64 = 0u64,
     pub used_fallback: bool = false,
     pub suggested_indexes: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = Vec.new(),
@@ -276,6 +279,7 @@ pub fn retarget_plan_partition(
             start_key: replace_partition_prefix(pr.start_key.view_of(), old_enc.view_of(), new_enc.view_of()),
             end_key: replace_partition_prefix(pr.end_key.view_of(), old_enc.view_of(), new_enc.view_of()),
             reverse: pr.reverse,
+            logical_branch: pr.logical_branch,
         })
     }
     let idx_i: u64 = 0u64
@@ -285,6 +289,7 @@ pub fn retarget_plan_partition(
             start_key: replace_partition_prefix(sr.start_key.view_of(), old_enc.view_of(), new_enc.view_of()),
             end_key: replace_partition_prefix(sr.end_key.view_of(), old_enc.view_of(), new_enc.view_of()),
             reverse: sr.reverse,
+            logical_branch: sr.logical_branch,
         }
         idx_i = idx_i + 1u64
     }
@@ -296,6 +301,7 @@ pub fn retarget_plan_partition(
             start_key: replace_partition_prefix(bp.range.start_key.view_of(), old_enc.view_of(), new_enc.view_of()),
             end_key: replace_partition_prefix(bp.range.end_key.view_of(), old_enc.view_of(), new_enc.view_of()),
             reverse: bp.range.reverse,
+            logical_branch: bp.range.logical_branch,
         }
         out.or_branch_plans[bp_i] = move bcopy
         bp_i = bp_i + 1u64
@@ -385,6 +391,7 @@ priv fn build_concrete_plan_for_target(
 
 priv fn resolve_included_refs_across_targets(
     targets: [PartitionTarget],
+    snapshots: [zdb_core.storage.mvcc.Snapshot],
     base_records: [zdb_core.model.record.RecordEnvelope],
     include_refs: [str],
     auth: Option<zdb_core.security.jwt.AuthContext>,
@@ -403,7 +410,7 @@ priv fn resolve_included_refs_across_targets(
             base_records,
             include_refs,
             auth,
-            .None,
+            .Some(snapshots[0].seq),
             zdb_core.query.ref_resolver.max_included_targets,
             rem_bytes,
         )?
@@ -435,7 +442,7 @@ priv fn resolve_included_refs_across_targets(
                     targets[ti].engine,
                     missing_paths.view_of(),
                     auth,
-                    .None,
+                    .Some(snapshots[ti].seq),
                     zdb_core.query.ref_resolver.max_included_targets,
                     rem_bytes,
                 )?
@@ -488,7 +495,7 @@ pub fn ScatterGatherExecutor.execute_targets(
     auth: Option<zdb_core.security.jwt.AuthContext>,
     budget: zdb_core.query.budgets.QueryBudget,
     mode: ExecutionMode,
-) -> ScatterGatherOutcome needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
+) -> ScatterGatherOutcome needs { std.tasks.Tasks, zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
     let is_cg = ast.collection_group is .Some(_)
     if budget.max_partitions == 0u32 || targets.len() > budget.max_partitions.to_u64() {
         let msg = if is_cg {
@@ -590,64 +597,6 @@ pub fn ScatterGatherExecutor.execute_targets(
         ti = ti + 1u64
     }
 
-    // If collection_group matched 0 collections across all partitions -> empty success
-    if jobs.len() == 0u64 {
-        let sync_cursors: Vec<zdb_core.codec.wire_codec.PartitionRevision> = Vec.with_capacity(targets.len())
-        for t in targets {
-            let rev = try {
-                t.engine.current_revision(t.partition_id, .None)?
-            } catch {
-                zdb_core.partition.partition_engine.PartitionError.NotFound |
-                zdb_core.partition.partition_engine.PartitionError.InvalidPath |
-                zdb_core.partition.partition_engine.PartitionError.InvalidArgument |
-                zdb_core.partition.partition_engine.PartitionError.PermissionDenied |
-                zdb_core.partition.partition_engine.PartitionError.CorruptData |
-                zdb_core.partition.partition_engine.PartitionError.StorageFailure |
-                zdb_core.partition.partition_engine.PartitionError.RecordDeleted |
-                zdb_core.partition.partition_engine.PartitionError.GenerationMismatch |
-                zdb_core.partition.partition_engine.PartitionError.CasConflict |
-                zdb_core.partition.partition_engine.PartitionError.TxConflict |
-                zdb_core.partition.partition_engine.PartitionError.CrossPartitionTxNotSupported |
-                zdb_core.partition.partition_engine.PartitionError.TypeMismatch |
-                zdb_core.partition.partition_engine.PartitionError.NumericOverflow |
-                zdb_core.partition.partition_engine.PartitionError.ReceiptExpired |
-                zdb_core.partition.partition_engine.PartitionError.BatchLimitExceeded |
-                zdb_core.partition.partition_engine.PartitionError.RecordTooLarge |
-                zdb_core.partition.partition_engine.PartitionError.SchemaValidationFailed |
-                zdb_core.partition.partition_engine.PartitionError.ArrayIndexLimitExceeded |
-                zdb_core.partition.partition_engine.PartitionError.JournalRetentionExpired |
-                zdb_core.partition.partition_engine.PartitionError.IdempotencyConflict => 0u64
-            }
-            sync_cursors.push(zdb_core.codec.wire_codec.PartitionRevision {
-                partition_id: t.partition_id.clone(),
-                revision: rev,
-            })
-        }
-        let agg_res: Option<zdb_core.codec.wire_payloads.AggregateResult> = match ast.aggregate {
-            .Some(spec) => {
-                let em = try {
-                    zdb_core.query.aggregate.build_empty_aggregate_result(spec)?
-                } catch {
-                    e => fail zdb_core.query.executor.QueryError.AggregateFailed(e)
-                }
-                .Some(move em)
-            }
-            .None => .None,
-        }
-        return ScatterGatherOutcome.Ok(ScatterGatherResult {
-            sync_cursor: move sync_cursors,
-            explain: ScatterExplainReport {
-                kind: if is_cg { .CollectionGroupScan } else { .PrimaryScan },
-                partitions_targeted: targets.len().to_u32(),
-                partitions_scanned: targets.len().to_u32(),
-                database_epoch: targets[0].engine.database_epoch(),
-                explain_only: budget.explain_only,
-                partition_revisions: Vec.new(),
-            },
-            aggregate: move agg_res,
-        })
-    }
-
     // 1. Aggregate Scatter-Gather Path (partial group merging)
     if ast.aggregate is .Some(agg_spec) {
         let global_tbl = zdb_core.query.aggregate.AggTable.init(
@@ -655,10 +604,14 @@ pub fn ScatterGatherExecutor.execute_targets(
             budget.effective_max_agg_groups(),
             budget.max_agg_memory_bytes,
         )
+        let remaining = zdb_core.query.budgets.FanoutBudget.from_query(budget, ast.count_only, ast.aggregate is .Some(_), ast.collection_group is .Some(_))
         let total_rec_scan: u64 = 0u64
         let total_idx_scan: u64 = 0u64
         let total_bytes_scan: u64 = 0u64
         let total_rls_filt: u64 = 0u64
+        let total_authorized = 0u64
+        let total_skips = 0u64
+        let total_duplicates = 0u64
         let total_agg_count: u64 = 0u64
         let any_fallback = false
         let part_revs: Vec<zdb_core.codec.wire_codec.PartitionRevision> = Vec.new()
@@ -690,6 +643,7 @@ pub fn ScatterGatherExecutor.execute_targets(
                     targets[t_idx].engine,
                     plan,
                     auth,
+                    .Some(remaining),
                 )?
             } catch {
                 zdb_core.query.executor.QueryError.UnindexedScanExceeded => return ScatterGatherOutcome.Rejected(zdb_core.query.planner.PlanFailure {
@@ -698,15 +652,17 @@ pub fn ScatterGatherExecutor.execute_targets(
                 }),
                 other => fail other,
             }
+            try { remaining.consume(pres.explain)? }
+                catch { _ => fail zdb_core.query.executor.QueryError.QueryTooExpensive }
             total_rec_scan = total_rec_scan + pres.explain.records_scanned
             total_idx_scan = total_idx_scan + pres.explain.index_entries_scanned
             total_bytes_scan = total_bytes_scan + pres.explain.bytes_scanned
             total_rls_filt = total_rls_filt + pres.explain.rls_filtered
+            total_authorized = total_authorized + pres.explain.authorized_scanned
+            total_skips = total_skips + pres.explain.skipped_hidden
+            total_duplicates = total_duplicates + pres.explain.duplicates
             total_agg_count = total_agg_count + pres.count
             if pres.explain.used_fallback { any_fallback = true }
-            if total_rec_scan > budget.max_total_scan_records {
-                fail zdb_core.query.executor.QueryError.QueryTooExpensive
-            }
             part_revs.push(zdb_core.codec.wire_codec.PartitionRevision {
                 partition_id: targets[t_idx].partition_id.clone(),
                 revision: pres.explain.snapshot_revision,
@@ -742,6 +698,9 @@ pub fn ScatterGatherExecutor.execute_targets(
                 index_entries_scanned: total_idx_scan,
                 bytes_scanned: total_bytes_scan,
                 rls_filtered: total_rls_filt,
+                authorized_scanned: total_authorized,
+                skipped_hidden: total_skips,
+                duplicates: total_duplicates,
                 results_returned: agg_res.groups.len(),
                 used_fallback: any_fallback,
                 database_epoch: targets[0].engine.database_epoch(),
@@ -755,6 +714,7 @@ pub fn ScatterGatherExecutor.execute_targets(
     // 2. Non-Aggregate Scatter-Gather Path
     let seen_paths: Map<str, bool> = Map.new()
     let all_recs: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new()
+    let run_ends: Vec<u64> = Vec.new()
     let all_ft_scores: Vec<f64> = Vec.new()
     let all_geo_dists: Vec<f64> = Vec.new()
     let all_vec_dists: Vec<f32> = Vec.new()
@@ -762,107 +722,116 @@ pub fn ScatterGatherExecutor.execute_targets(
 
     let total_count: u64 = 0u64
     let any_shard_has_more = false
+    let remaining = zdb_core.query.budgets.FanoutBudget.from_query(budget, ast.count_only, ast.aggregate is .Some(_), ast.collection_group is .Some(_))
     let total_rec_scan: u64 = 0u64
     let total_idx_scan: u64 = 0u64
     let total_bytes_scan: u64 = 0u64
     let total_rls_filt: u64 = 0u64
+    let total_authorized = 0u64
+    let total_skips = 0u64
+    let total_duplicates = 0u64
     let any_fallback = false
     let first_kind = zdb_core.query.explain.PlanKind.PrimaryScan
     let has_first = false
-    let max_rev: u64 = 0u64
     let part_revs: Vec<zdb_core.codec.wire_codec.PartitionRevision> = Vec.new()
     let all_suggs: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = Vec.new()
 
     let multi_job = jobs.len() > 1u64
     let strip_on_shard = multi_job && !ast.count_only
 
-    let prepared_plans: Vec<(u64, zdb_core.query.planner.PhysicalPlan)> = Vec.new()
-    if mode == .Parallel && multi_job {
-        for job in jobs.view_of() {
-            let t_idx = job.0
-            let concrete_ast = clone_query_ast_for_collection(ast, job.1, false)
-            let po = build_concrete_plan_for_target(
-                targets[t_idx].engine,
-                targets[t_idx].partition_id,
-                concrete_ast,
-                auth,
-                budget,
-                orig_qhash,
-                strip_on_shard,
-            )?
-            let plan = match move po {
-                .Rejected(fi) => return ScatterGatherOutcome.Rejected(move fi),
-                .Ok(p) => p,
-            }
-            prepared_plans.push((t_idx, move plan))
-        }
+    // A reference can point at any target. Pin all participating readers
+    // until the merged page and its references have both been materialized.
+    let snapshots: Vec<zdb_core.storage.mvcc.Snapshot> = Vec.new()
+    if strip_on_shard && ast.include_refs.len() > 0u64 {
+        for t in targets { snapshots.push(t.engine.lsm.open_snapshot()) }
+    }
+    defer {
+        for i in 0u64..snapshots.len() { targets[i].engine.lsm.release_snapshot(snapshots[i]) }
     }
 
+    // Ordinary and geo scans share a request-wide allowance. Full-text
+    // and vector queries use the serial candidate path.
+    let parallel = mode == .Parallel && multi_job && ast.fulltext is .None &&
+        ast.vector is .None && ast.hybrid is .None
+    let pending: Vec<(u64, zdb_core.query.explain.PlanKind, zdb_core.query.executor.QueryResult)> = Vec.new()
     let j_idx: u64 = 0u64
     while j_idx < jobs.len() {
-        let t_idx: u64 = if mode == .Parallel && multi_job {
-            prepared_plans[j_idx].0
-        } else {
-            jobs[j_idx].0
-        }
-        let plan: zdb_core.query.planner.PhysicalPlan = if mode == .Parallel && multi_job {
-            prepared_plans[j_idx].1.duplicate()
-        } else {
-            let concrete_ast = clone_query_ast_for_collection(ast, jobs[j_idx].1, false)
-            let po = build_concrete_plan_for_target(
-                targets[t_idx].engine,
-                targets[t_idx].partition_id,
-                concrete_ast,
-                auth,
-                budget,
-                orig_qhash,
-                strip_on_shard,
-            )?
-            match move po {
-                .Rejected(fi) => return ScatterGatherOutcome.Rejected(move fi),
-                .Ok(p) => p,
+        if pending.len() == 0u64 {
+            let width = std.num.min(if parallel { 4u64 } else { 1u64 }, jobs.len() - j_idx)
+            let plans: Vec<(u64, zdb_core.query.planner.PhysicalPlan)> = Vec.with_capacity(width)
+            for i in j_idx..(j_idx + width) {
+                let t_idx = jobs[i].0
+                let concrete_ast = clone_query_ast_for_collection(ast, jobs[i].1, false)
+                let po = build_concrete_plan_for_target(
+                    targets[t_idx].engine, targets[t_idx].partition_id, concrete_ast, auth,
+                    budget, orig_qhash, strip_on_shard,
+                )?
+                match move po {
+                    .Rejected(fi) => return ScatterGatherOutcome.Rejected(move fi),
+                    .Ok(p) => plans.push((t_idx, move p)),
+                }
+            }
+            let results: Vec<Result<zdb_core.query.executor.QueryResult, zdb_core.query.executor.QueryError>> = if width > 1u64 {
+                let counter = std.sync.Shared.new_mutex(remaining)
+                defer std.sync.Shared.release_mutex(move counter)
+                {
+                    std.tasks.par_map(plans.view_of()) { (pair: (u64, zdb_core.query.planner.PhysicalPlan)) -> Result<zdb_core.query.executor.QueryResult, zdb_core.query.executor.QueryError> =>
+                        try { zdb_core.query.executor.Executor.execute_plan(
+                            targets[pair.0].engine, pair.1, auth, .Some(remaining), .Some(counter), multi_job,
+                            if snapshots.len() > 0u64 { .Some(snapshots[pair.0]) } else { .None },
+                        )? }
+                    }
+                }
+            } else {
+                let one: Result<zdb_core.query.executor.QueryResult, zdb_core.query.executor.QueryError> = try {
+                    zdb_core.query.executor.Executor.execute_plan(
+                        targets[plans[0].0].engine, plans[0].1, auth, .Some(remaining), .None, multi_job,
+                        if snapshots.len() > 0u64 { .Some(snapshots[plans[0].0]) } else { .None },
+                    )?
+                }
+                let single: Vec<Result<zdb_core.query.executor.QueryResult, zdb_core.query.executor.QueryError>> = Vec.with_capacity(1u64)
+                single.push(move one)
+                single
+            }
+            // Preserve partition order regardless of worker completion order.
+            for i in 0u64..width {
+                if results[i] is .Err(e) {
+                    if e is .UnindexedScanExceeded {
+                        return ScatterGatherOutcome.Rejected(zdb_core.query.planner.PlanFailure {
+                            code: .IndexRequired, message: "unindexed scan exceeded unindexed_scan_threshold",
+                            suggested_indexes: plans[i].1.suggested_indexes.clone(),
+                        })
+                    }
+                    fail e
+                }
+            }
+            let idx = width
+            while idx > 0u64 {
+                idx = idx - 1u64
+                let entry = results.pop() catch { _ => fail zdb_core.query.executor.QueryError.CorruptData }
+                let qr = entry?
+                pending.push((plans[idx].0, plans[idx].1.kind, move qr))
             }
         }
+        let (t_idx, kind, qres) = pending.pop() catch { _ => fail zdb_core.query.executor.QueryError.CorruptData }
         j_idx = j_idx + 1u64
         if !has_first {
-            first_kind = plan.kind
+            first_kind = kind
             has_first = true
         }
-        let sugg_copy: Vec<zdb_core.codec.wire_payloads.SuggestedIndex> = Vec.with_capacity(plan.suggested_indexes.len())
-        for sg in plan.suggested_indexes.view_of() {
-            sugg_copy.push(sg.clone())
-        }
-        let qres = try {
-            zdb_core.query.executor.Executor.execute_plan(
-                targets[t_idx].engine,
-                plan,
-                auth,
-            )?
-        } catch {
-            zdb_core.query.executor.QueryError.UnindexedScanExceeded => return ScatterGatherOutcome.Rejected(zdb_core.query.planner.PlanFailure {
-                code: .IndexRequired,
-                message: "unindexed scan exceeded unindexed_scan_threshold",
-                suggested_indexes: move sugg_copy,
-            }),
-            other => fail other,
-        }
 
+        try { remaining.consume(qres.explain)? }
+            catch { _ => fail zdb_core.query.executor.QueryError.QueryTooExpensive }
         total_rec_scan = total_rec_scan + qres.explain.records_scanned
         total_idx_scan = total_idx_scan + qres.explain.index_entries_scanned
         total_bytes_scan = total_bytes_scan + qres.explain.bytes_scanned
         total_rls_filt = total_rls_filt + qres.explain.rls_filtered
+        total_authorized = total_authorized + qres.explain.authorized_scanned
+        total_skips = total_skips + qres.explain.skipped_hidden
+        total_duplicates = total_duplicates + qres.explain.duplicates
         if qres.explain.used_fallback { any_fallback = true }
         for sg in qres.explain.suggested_indexes.view_of() {
             if all_suggs.len() < 4u64 { all_suggs.push(sg.clone()) }
-        }
-        if total_rec_scan > budget.max_total_scan_records && !ast.count_only {
-            fail zdb_core.query.executor.QueryError.QueryTooExpensive
-        }
-        if total_rls_filt > std.num.max(budget.max_total_rls_filtered, zdb_core.query.budgets.default_max_count_total_rls_filtered) {
-            fail zdb_core.query.executor.QueryError.QueryTooExpensive
-        }
-        if qres.explain.snapshot_revision > max_rev {
-            max_rev = qres.explain.snapshot_revision
         }
         part_revs.push(zdb_core.codec.wire_codec.PartitionRevision {
             partition_id: targets[t_idx].partition_id.clone(),
@@ -895,6 +864,9 @@ pub fn ScatterGatherExecutor.execute_targets(
                     index_entries_scanned: total_idx_scan,
                     bytes_scanned: total_bytes_scan,
                     rls_filtered: total_rls_filt,
+                    authorized_scanned: total_authorized,
+                    skipped_hidden: total_skips,
+                    duplicates: total_duplicates,
                     results_returned: qres.count,
                     used_fallback: any_fallback,
                     suggested_indexes: move all_suggs,
@@ -911,11 +883,10 @@ pub fn ScatterGatherExecutor.execute_targets(
         }
 
         let ri: u64 = 0u64
-        while ri < qres.records.len() {
-            let rec = qres.records[ri]
+        for rec in move qres.records {
             if !(seen_paths.get_view_str(rec.path.bytes) is .Some(_)) {
                 seen_paths.insert(rec.path.bytes.clone(), true)
-                all_recs.push(rec.clone())
+                all_recs.push(move rec)
                 let ft_s = if ri < qres.fulltext_scores.len() {
                     qres.fulltext_scores[ri]
                 } else if ri < qres.sort_fulltext_scores.len() {
@@ -930,6 +901,7 @@ pub fn ScatterGatherExecutor.execute_targets(
             }
             ri = ri + 1u64
         }
+        run_ends.push(all_recs.len())
     }
 
     if ast.count_only {
@@ -946,6 +918,9 @@ pub fn ScatterGatherExecutor.execute_targets(
                 index_entries_scanned: total_idx_scan,
                 bytes_scanned: total_bytes_scan,
                 rls_filtered: total_rls_filt,
+                authorized_scanned: total_authorized,
+                skipped_hidden: total_skips,
+                duplicates: total_duplicates,
                 used_fallback: any_fallback,
                 suggested_indexes: move all_suggs,
                 database_epoch: targets[0].engine.database_epoch(),
@@ -955,11 +930,6 @@ pub fn ScatterGatherExecutor.execute_targets(
         })
     }
 
-    // Global merge sort across shard results
-    let ord: Vec<u64> = Vec.with_capacity(all_recs.len())
-    let oi: u64 = 0u64
-    while oi < all_recs.len() { ord.push(oi); oi = oi + 1u64 }
-
     let use_hybrid = ast.hybrid is .Some(_)
     let use_vec = !use_hybrid && ast.vector is .Some(_)
     let use_ft = !use_hybrid && !use_vec && ast.fulltext is .Some(_) && ast.order_by.len() == 0u64
@@ -968,42 +938,21 @@ pub fn ScatterGatherExecutor.execute_targets(
         .None => false,
     }
 
-    let si: u64 = 1u64
-    while si < ord.len() {
-        let cur = ord[si]
-        let j = si
-        while j > 0u64 {
-            let prev = ord[j - 1u64]
-            let less = if use_hybrid {
-                all_hyb_scores[cur] > all_hyb_scores[prev] ||
-                (all_hyb_scores[cur] == all_hyb_scores[prev] &&
-                 zdb_core.model.path.Path.order(all_recs[cur].path, all_recs[prev].path) is .Less)
-            } else if use_vec {
-                all_vec_dists[cur] < all_vec_dists[prev] ||
-                (all_vec_dists[cur] == all_vec_dists[prev] &&
-                 zdb_core.model.path.Path.order(all_recs[cur].path, all_recs[prev].path) is .Less)
-            } else if use_ft {
-                all_ft_scores[cur] > all_ft_scores[prev] ||
-                (all_ft_scores[cur] == all_ft_scores[prev] &&
-                 zdb_core.model.path.Path.order(all_recs[cur].path, all_recs[prev].path) is .Less)
-            } else if use_geo_near {
-                all_geo_dists[cur] < all_geo_dists[prev] ||
-                (all_geo_dists[cur] == all_geo_dists[prev] &&
-                 zdb_core.model.path.Path.order(all_recs[cur].path, all_recs[prev].path) is .Less)
-            } else {
-                zdb_core.query.executor.compare_records_by_order(all_recs[cur], all_recs[prev], ast.order_by.view_of()) is .Less
-            }
-            if less {
-                ord[j] = prev
-                j = j - 1u64
-            } else {
-                break
-            }
+    let ord = zdb_core.query.executor.merge_runs(run_ends.view_of(), eff_lim.to_u64() + 1u64) { cur, prev =>
+        if ast.order_by.len() > 0u64 {
+            zdb_core.query.executor.compare_records_by_order(all_recs[cur], all_recs[prev], ast.order_by.view_of()) is .Less
+        } else if use_hybrid && all_hyb_scores[cur] != all_hyb_scores[prev] {
+            all_hyb_scores[cur] > all_hyb_scores[prev]
+        } else if use_vec && all_vec_dists[cur] != all_vec_dists[prev] {
+            all_vec_dists[cur] < all_vec_dists[prev]
+        } else if use_ft && all_ft_scores[cur] != all_ft_scores[prev] {
+            all_ft_scores[cur] > all_ft_scores[prev]
+        } else if use_geo_near && all_geo_dists[cur] != all_geo_dists[prev] {
+            all_geo_dists[cur] < all_geo_dists[prev]
+        } else {
+            zdb_core.query.executor.compare_records_by_order(all_recs[cur], all_recs[prev], ast.order_by.view_of()) is .Less
         }
-        ord[j] = cur
-        si = si + 1u64
     }
-
     let eff_lim_u64 = eff_lim.to_u64()
     let has_more = ord.len() > eff_lim_u64 || any_shard_has_more
     let take = std.num.min(ord.len(), eff_lim_u64)
@@ -1012,7 +961,7 @@ pub fn ScatterGatherExecutor.execute_targets(
         .Some(g) => g.kind == .Near,
         .None => false,
     }
-    let page_recs: Vec<zdb_core.model.record.RecordEnvelope> = Vec.with_capacity(take)
+    let page_recs = zdb_core.query.executor.take_records_by_order(move all_recs, ord.view_of(), 0u64, take)
     let page_ft: Vec<f64> = Vec.new()
     let page_geo: Vec<f64> = Vec.new()
     let page_vec: Vec<f32> = Vec.new()
@@ -1021,7 +970,6 @@ pub fn ScatterGatherExecutor.execute_targets(
     let ti2: u64 = 0u64
     while ti2 < take {
         let idx = ord[ti2]
-        page_recs.push(all_recs[idx].clone())
         if ast.fulltext_score { page_ft.push(all_ft_scores[idx]) }
         if use_ft { last_ft_score_val = all_ft_scores[idx] }
         if is_geo_near { page_geo.push(all_geo_dists[idx]) }
@@ -1047,7 +995,7 @@ pub fn ScatterGatherExecutor.execute_targets(
             database_epoch: targets[0].engine.database_epoch(),
             query_hash: orig_qhash,
             security_version: targets[0].engine.current_security_version(),
-            snapshot_revision: max_rev,
+            snapshot_revision: part_revs[zdb_core.query.executor.run_for_row(run_ends.view_of(), ord[take - 1u64])?].revision,
             last_sort_tuple: move tuple,
             last_path: last.path.clone(),
         })
@@ -1057,7 +1005,7 @@ pub fn ScatterGatherExecutor.execute_targets(
 
     // Cross-partition include_refs resolution BEFORE projection
     let refs = if ast.include_refs.len() > 0u64 && page_recs.len() > 0u64 {
-        resolve_included_refs_across_targets(targets, page_recs.view_of(), ast.include_refs.view_of(), auth)?
+        resolve_included_refs_across_targets(targets, snapshots.view_of(), page_recs.view_of(), ast.include_refs.view_of(), auth)?
     } else {
         Vec.new()
     }
@@ -1102,6 +1050,9 @@ pub fn ScatterGatherExecutor.execute_targets(
             index_entries_scanned: total_idx_scan,
             bytes_scanned: total_bytes_scan,
             rls_filtered: total_rls_filt,
+            authorized_scanned: total_authorized,
+            skipped_hidden: total_skips,
+            duplicates: total_duplicates,
             results_returned: take,
             used_fallback: any_fallback,
             suggested_indexes: move all_suggs,
@@ -1129,7 +1080,7 @@ pub fn ScatterGatherExecutor.execute_cluster(
     auth: Option<zdb_core.security.jwt.AuthContext>,
     budget: zdb_core.query.budgets.QueryBudget,
     mode: ExecutionMode,
-) -> ScatterGatherOutcome needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
+) -> ScatterGatherOutcome needs { std.tasks.Tasks, zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
     let route_path = match ast.collection_group {
         .Some(cg) => match cg.scope_prefix {
             .Some(sp) => sp.clone(),
@@ -1228,6 +1179,7 @@ test "scatter_gather_multi_partition_merge_sort_and_pagination" {
     let clk = zdb_core.io.clock.SimClock.new(1000i64)
     defer clk.close()
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -1311,6 +1263,7 @@ test "scatter_gather_collection_group_across_partitions" {
     let clk = zdb_core.io.clock.SimClock.new(1000i64)
     defer clk.close()
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -1380,6 +1333,7 @@ test "scatter_gather_cross_partition_aggregate_and_include_refs" {
     let clk = zdb_core.io.clock.SimClock.new(1000i64)
     defer clk.close()
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -1484,6 +1438,7 @@ test "scatter_gather_cluster_single_and_split_routing" {
     let net = zdb_core.io.sim_io.SimNetworkIo.new(clk.share(), 1104u64, zdb_core.io.sim_io.NetworkFaultConfig {})
     defer net.close()
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.sim_io.SimNetworkLayer(net.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
@@ -1534,6 +1489,7 @@ test "scatter_gather_too_many_partitions_returns_rejected_plan_failure" {
     let clk = zdb_core.io.clock.SimClock.new(1000i64)
     defer clk.close()
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -1659,6 +1615,7 @@ test "scatter_gather_retarget_wildcard_parallel_and_cross_shard_ref_budget" {
     let clk = zdb_core.io.clock.SimClock.new(1000i64)
     defer clk.close()
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {

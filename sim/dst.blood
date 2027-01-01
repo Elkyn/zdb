@@ -204,6 +204,7 @@ pub fn run_seed(seed: u64) fails {
         }
         zdb_core.io.storage_io.pwrite_all(wal_h, "hdr", 0u64)?
         zdb_core.io.storage_io.StorageIo.fsync(wal_h)?
+        zdb_core.io.storage_io.StorageIo.sync_dir(".")?
         zdb_core.io.storage_io.StorageIo.close(wal_h)
 
         let step: u64 = 0u64

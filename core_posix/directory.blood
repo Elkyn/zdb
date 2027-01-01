@@ -1,0 +1,273 @@
+namespace zdb_core_posix.directory
+
+/// The shared parent lock covers lookup, creation and the acquisition of the
+/// lifetime lock. Restore takes the parent exclusively during cutover so an
+/// opener cannot create an empty database between the two renames. Directory
+/// descriptors survive renames and leave no lock files to recover after exit.
+@derive(Eq, Show)
+pub enum OwnerError {
+    Busy,
+    IncompleteRestore,
+    InvalidDirectory,
+    Io(std.sys.IoError),
+}
+
+priv fn locked(path: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs } fails { OwnerError } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch { e => fail .Io(move e) }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let meta = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail .Io(move e) }
+    if meta.kind != .Dir { fail .InvalidDirectory }
+    try { std.sys.Fs.lock(fd, mode)? } catch {
+        e => {
+            if e.kind == .WouldBlock { fail .Busy }
+            fail .Io(move e)
+        }
+    }
+    move fd
+}
+
+priv fn leaf_name(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 && path.byte(i - 1u64) != '/' { i = i - 1u64 }
+    path[i..path.len()].clone()
+}
+
+priv fn check_names(parent: str, leaf: str, allow: str) needs { std.sys.Fs } fails { OwnerError } {
+    let prev = "${leaf}.restore_prev."
+    let stage = "${leaf}.restore_staging."
+    let names = try { std.sys.Fs.list(parent)? } catch { e => fail .Io(move e) }
+    for item in names.view_of() {
+        if item.name == allow { continue }
+        if item.name.starts_with(prev) || item.name.starts_with(stage) { fail .IncompleteRestore }
+    }
+}
+
+priv fn regular_path(path: str) -> str needs { std.sys.Fs } fails { OwnerError } {
+    let end = path.len()
+    while end > 1u64 {
+        if path.byte(end - 1u64) == '/' { end = end - 1u64; continue }
+        if path.byte(end - 1u64) == '.' && path.byte(end - 2u64) == '/' {
+            end = if end == 2u64 { 1u64 } else { end - 2u64 }
+            continue
+        }
+        break
+    }
+    if end == 0u64 { fail .InvalidDirectory }
+    let clean = path[0u64..end].clone()
+    let leaf = leaf_name(clean)
+    if leaf == "." || leaf == ".." {
+        return try { std.sys.Fs.resolve(clean)? } catch { e => fail .Io(move e) }
+    }
+    clean
+}
+
+pub fn acquire(path: str) -> std.os.Fd needs { std.sys.Fs } fails { OwnerError } {
+    let target = regular_path(path)?
+    if target == "/" { fail .InvalidDirectory }
+    let parent = zdb_core.io.storage_io.directory_parent(target)
+    try { zdb_core_posix.posix_io.create_db_directory(parent)? } catch { e => fail .Io(move e) }
+    let resolved_parent = try { std.sys.Fs.resolve(parent)? } catch { e => fail .Io(move e) }
+    let gate = locked(resolved_parent, .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move gate)
+    check_names(parent, leaf_name(target), "")?
+    try { zdb_core_posix.posix_io.create_db_directory(target)? } catch { e => fail .Io(move e) }
+    let fd = locked(target, .ExclusiveNonBlocking)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    check_names(target, "", "")?
+    move fd
+}
+
+pub linear struct Cutover {
+    gate: std.os.Fd,
+    previous: Option<std.os.Fd>,
+}
+
+pub fn Cutover.close(move owner: Cutover) needs { std.sys.Fs } {
+    let Cutover { gate, previous } = move owner
+    if move previous is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.close_quiet(move gate)
+}
+
+pub fn begin_cutover(target: str, stage: str) -> Cutover needs { std.sys.Fs } fails { OwnerError } {
+    let leaf = leaf_name(target)
+    if leaf.len() == 0u64 || leaf == "." || leaf == ".." { fail .InvalidDirectory }
+    let parent = zdb_core.io.storage_io.directory_parent(target)
+    let resolved = try { std.sys.Fs.resolve(parent)? } catch { e => fail .Io(move e) }
+    let gate = locked(resolved, .ExclusiveNonBlocking)?
+    errdefer std.sys.Fs.close_quiet(move gate)
+    check_names(parent, leaf, leaf_name(stage))?
+    let exists = try { std.sys.Fs.exists(target)? } catch { e => fail .Io(move e) }
+    if !exists { return Cutover { gate: move gate, previous: .None } }
+    let previous = locked(target, .ExclusiveNonBlocking)?
+    errdefer std.sys.Fs.close_quiet(move previous)
+    check_names(target, "", "")?
+    Cutover { gate: move gate, previous: .Some(move previous) }
+}
+
+test "directory lock survives aliases, excludes restore and releases on close" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hemefox_owner_")?
+        defer { let _ = try { tmp.close()? } }
+        let target = "${tmp.path()}/db"
+        let stage = "${target}.restore_staging.1"
+        let first = acquire(target)?
+        let other = try { acquire("${target}/.")? }
+        match move other {
+            .Ok(fd) => { std.sys.Fs.close_quiet(move fd); assert false }
+            .Err(e) => assert e == .Busy,
+        }
+        let race = try { begin_cutover(target, stage)? }
+        match move race {
+            .Ok(g) => { g.close(); assert false }
+            .Err(e) => assert e == .Busy,
+        }
+        std.sys.Fs.close_quiet(move first)
+        let restore = begin_cutover(target, stage)?
+        let concurrent = try { acquire(target)? }
+        match move concurrent {
+            .Ok(fd) => { std.sys.Fs.close_quiet(move fd); assert false }
+            .Err(e) => assert e == .Busy,
+        }
+        restore.close()
+        std.sys.Fs.close_quiet(acquire(target)?)
+    }
+}
+
+priv fn expect_refusal(dir: str, reason: zdb_core.io.storage_io.StorageError) needs {
+    zdb_core.io.storage_io.StorageIo,
+} {
+    match move try { zdb_core.storage.lsm.LsmEngine.open(dir, zdb_core.storage.lsm.LsmConfig {})? } {
+        .Ok(db) => { db.close(); assert false }
+        .Err(e) => assert e == .Io(reason),
+    }
+}
+
+test "LSM directory ownership ends only after the last shared handle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hemefox_lease_")?
+        defer { let _ = try { tmp.close()? } }
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+        defer posix.close()
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+                  zdb_core_posix.checksum.Portable, zdb_core_posix.checksum.NativeChecksums } {
+            let cfg = zdb_core.storage.lsm.LsmConfig {}
+            let one = zdb_core.storage.lsm.LsmEngine.open("db", cfg)?
+            let two = one.share()
+            expect_refusal("db", .DirectoryBusy)
+            one.close()
+            expect_refusal("./db/.", .DirectoryBusy)
+            let other = try { zdb_core.storage.lsm.LsmEngine.open("sibling", cfg)? }
+                catch { e => { two.close(); fail e } }
+            other.close()
+            two.close()
+            let reopened = zdb_core.storage.lsm.LsmEngine.open("db", cfg)?
+            reopened.close()
+        }
+    }
+}
+
+test "restore rename gaps and in-place fragments block startup before manifest creation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hemefox_rename_")?
+        defer { let _ = try { tmp.close()? } }
+        let root = tmp.path()
+        let target = "${root}/db"
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(root)
+        defer posix.close()
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()) } {
+            for suffix in [".restore_prev.1", ".restore_staging.1"] {
+                let marker = "${target}${suffix}"
+                std.sys.Fs.make_dir_all(marker)?
+                expect_refusal("db", .InterruptedRestore)
+                assert !std.sys.Fs.exists(target)?
+                std.sys.Fs.make_dir_all(target)?
+                expect_refusal("db", .InterruptedRestore)
+                assert std.sys.Fs.list(target)?.len() == 0u64
+                std.sys.Fs.remove_tree(marker)?
+                std.sys.Fs.make_dir_all("${target}/${suffix}")?
+                expect_refusal("db", .InterruptedRestore)
+                assert std.sys.Fs.list(target)?.len() == 1u64
+                std.sys.Fs.remove_tree(target)?
+            }
+            let reopened = zdb_core.storage.lsm.LsmEngine.open("db", zdb_core.storage.lsm.LsmConfig {})?
+            reopened.close()
+        }
+    }
+}
+
+priv fn retained_files(dir: str) -> (
+    zdb_core.storage.lsm.PointReadView,
+    zdb_core.storage.mvcc.SnapshotIterator,
+    zdb_core.storage.lsm.Checkpoint,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { zdb_core.storage.lsm.LsmError }
+{
+    let cfg = zdb_core.storage.lsm.LsmConfig {
+        auto_compact_on_flush: false, l0_compaction_trigger: 2u64,
+    }
+    let db = zdb_core.storage.lsm.LsmEngine.open(dir, cfg)?
+    defer db.close()
+    for value in ["first", "second"] {
+        let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("a", value)], [], true)?
+        db.flush()?
+    }
+    let .Some(points) = db.pin_points("a", "z", .None)? else { fail .OutsideSnapshot }
+    errdefer points.close()
+    let it = db.iterator("a", "z", .None)?
+    errdefer it.close()
+    let cp = db.create_checkpoint()?
+    errdefer cp.close()
+    assert cp.segment_paths.len() == 2u64
+    assert db.compact_step()?.status == .Compacted
+    (move points, move it, move cp)
+}
+
+priv fn expect_held(dir: str) needs { std.sys.Fs, zdb_core.io.storage_io.StorageIo } {
+    expect_refusal("db", .DirectoryBusy)
+    match move try { begin_cutover(dir, "${dir}.restore_staging.1")? } {
+        .Ok(owner) => { owner.close(); assert false }
+        .Err(e) => assert e == .Busy,
+    }
+}
+
+test "retired SSTs keep the directory leased through the final point, iterator or checkpoint release" {
+    provide { std.sys.Host } {
+        for last in 0u64..3u64 {
+            let tmp = std.r#test.TempDir.with_prefix("hemefox_sst_lease_")?
+            defer { let _ = try { tmp.close()? } }
+            let root = tmp.path()
+            let dir = "${root}/db"
+            let posix = zdb_core_posix.posix_io.PosixStorageIo.new(root)
+            defer posix.close()
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+                zdb_core_posix.real_clock.RealClock, zdb_core_posix.checksum.Portable,
+                zdb_core_posix.checksum.NativeChecksums } {
+                let (points, it, cp) = retained_files("db")?
+                let old = "${dir}/${cp.segment_paths[0]}"
+                if last == 0u64 {
+                    it.close()
+                    cp.close()
+                    expect_held(dir)
+                    points.close()
+                } else if last == 1u64 {
+                    points.close()
+                    cp.close()
+                    expect_held(dir)
+                    it.close()
+                } else {
+                    points.close()
+                    it.close()
+                    expect_held(dir)
+                    cp.close()
+                }
+                assert !std.sys.Fs.exists(old)?
+                let gate = begin_cutover(dir, "${dir}.restore_staging.1")?
+                gate.close()
+                let reopened = zdb_core.storage.lsm.LsmEngine.open("db", zdb_core.storage.lsm.LsmConfig {})?
+                defer reopened.close()
+                let restored = reopened.get("a", .None)?
+                assert restored is .Some(_)
+            }
+        }
+    }
+}

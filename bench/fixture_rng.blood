@@ -1,0 +1,86 @@
+namespace zdb_bench.fixture_rng
+
+/// Xoshiro256++ with SplitMix64 seeding. The benchmark streams use the
+/// integer-to-float mapping of Zig 0.17.1's Random.float. Keep these fixtures
+/// independent of the random source used for HNSW levels and simulations.
+@derive(Copy)
+pub struct FixtureRng {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+pub fn FixtureRng.init(seed: u64) -> FixtureRng {
+    let sm = zdb_core.io.rng.Rng.init(seed)
+    let a = sm.next_u64()
+    let b = sm.next_u64()
+    let c = sm.next_u64()
+    let d = sm.next_u64()
+    FixtureRng { a, b, c, d }
+}
+
+@overflow(wrap)
+priv fn FixtureRng.word(mut gen: FixtureRng) -> u64 {
+    let sum = gen.a + gen.d
+    let out = ((sum << 23u64) | (sum >> 41u64)) + gen.a
+    let ca = gen.c ^ gen.a
+    let db = gen.d ^ gen.b
+    gen.c = ca ^ (gen.b << 17u64)
+    gen.d = (db << 45u64) | (db >> 19u64)
+    gen.a = gen.a ^ db
+    gen.b = gen.b ^ ca
+    out
+}
+
+/// Use the high bits for a geometric exponent and the low bits for the
+/// significand. Extend the exponent with new words if the high bits are zero.
+priv fn FixtureRng.exponent(mut gen: FixtureRng, first: u64, mantissa: u64, limit: u64) -> u64 {
+    let head = 64u64 - mantissa
+    let zeros = std.u64.leading_zeros(first)
+    if zeros < head { return limit - zeros }
+    zeros = head
+    while zeros < limit {
+        let more = if mantissa == 23u64 && zeros == 105u64 {
+            std.u64.leading_zeros((gen.word() & 0xffffffffu64) | 0x7ffu64) - 32u64
+        } else {
+            std.u64.leading_zeros(gen.word())
+        }
+        zeros = zeros + more
+        if more != 64u64 { break }
+    }
+    limit.saturating_sub(zeros)
+}
+
+pub fn FixtureRng.vector_component(mut gen: FixtureRng) -> f32 {
+    let bits = gen.word()
+    let exp = gen.exponent(bits, 23u64, 126u64)
+    let sample = std.f32.from_bits(((exp << 23u64) | (bits & 0x7fffffu64)).to_u32())
+    sample * 2.0f32 - 1.0f32
+}
+
+pub fn FixtureRng.unit64(mut gen: FixtureRng) -> f64 {
+    let bits = gen.word()
+    let exp = gen.exponent(bits, 52u64, 1022u64)
+    std.f64.from_bits((exp << 52u64) | (bits & 0xfffffffffffffu64))
+}
+
+@overflow(wrap)
+priv fn stream_digest(salt: u64, n: u64, vectors: bool) -> u64 {
+    let gen = FixtureRng.init(zdb_bench.workloads.BenchConfig.default().seed ^ salt)
+    let h = 0xcbf29ce484222325u64
+    for _ in 0..n {
+        let x = if vectors { gen.vector_component().to_bits().to_u64() } else { gen.unit64().to_bits() }
+        h = (h ^ x) * 0x100000001b3u64
+    }
+    h
+}
+
+test "Full and smoke vector, hybrid and geographic fixture digests match every reference sample" {
+    assert stream_digest(0x564543544f52u64, 1410560u64, true) == 0x7d6fa49b17bc3c7du64
+    assert stream_digest(0x564543544f52u64, 143360u64, true) == 0x06fc24dfd6b2ce12u64
+    assert stream_digest(0x485942524944u64, 25600u64, false) == 0xb6b69a5f0585dfb7u64
+    assert stream_digest(0x485942524944u64, 3840u64, false) == 0x382c9b922595b1c3u64
+    assert stream_digest(0x47454f3634u64, 4000u64, false) == 0xad37d29315993495u64
+    assert stream_digest(0x47454f3634u64, 400u64, false) == 0x019bd295d02564f6u64
+}

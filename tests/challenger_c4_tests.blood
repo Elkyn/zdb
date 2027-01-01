@@ -1294,7 +1294,7 @@ test "c4.gateway_core_rpc: ws_per_source quota, unauth_ws_count release on auth/
                 max_subs_per_conn: 16u64,
                 max_pending_bytes_per_conn: 65536u64,
             }
-            let gw = zdb_server.gateway_main.GatewayServer.start(gw_cfg, quotas)?
+            let gw = zdb_server.gateway_main.GatewayServer.start_with_quotas(gw_cfg, quotas)?
             let gw_port = gw.listen_port
             let gw_stop = gw.stop_handle()
             defer gw_stop.close()
@@ -1421,6 +1421,92 @@ test "c4.restore_cli: >1e15 Unix ns boundary, replay_wal, env fallbacks, and Sig
 // ============================================================================
 // Probe 9: /admin/raft/compact under live CoreRaftHandle & Group 0 freshness
 // ============================================================================
+
+test "worker health polling cannot block an engine unlock behind a Raft group" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let tmp = std.r#test.TempDir.with_prefix("hemefox_gate_")?
+        defer { let _ = try { tmp.close()? } }
+        let dir = tmp.path()
+
+        let cfg = zdb_server.config.ServerConfig {
+            mode: .Core,
+            node_id: "node-1",
+            data_dir: dir.clone(),
+            listen: "127.0.0.1:0",
+            allow_anonymous_dev: true,
+        }
+        let posix = zdb_core_posix.posix_io.PosixStorageIo.new(dir)
+        defer posix.close()
+
+        provide { zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()), zdb_core_posix.real_clock.RealClock } {
+            let rt_raw = zdb_server.http_ws.ServerRuntime.init(
+                cfg,
+                zdb_server.logger.Logger.default(),
+                zdb_server.metrics.MetricsRegistry.new(),
+            )?
+            let eng_res: Result<zdb_server.raft_net.CoreRaftEngine, zdb_server.raft_net.RaftNetError> = try {
+                .Ok(zdb_server.raft_net.CoreRaftEngine.init(
+                    zdb_server.raft_net.RaftEngineConfig {
+                        node_id: 1u32,
+                        all_nodes: [1u32].to_vec(),
+                        num_groups: 1u32,
+                        storage_dir: .Some(dir),
+                    },
+                    rt_raw.partition_engine,
+                    .None,
+                    .None,
+                )?)
+            } catch { e => .Err(e) }
+            let eng = match move eng_res {
+                .Ok(e) => move e,
+                .Err(e) => { rt_raw.close(); fail e }
+            }
+            let rh = eng.handle()
+            let rt = rt_raw.with_raft(rh.share())
+            defer rt.close()
+            defer rh.close()
+
+            defer eng.close()
+            let group_locked = std.sync.Channel.new<u8>(1u64)
+            let started = std.sync.Channel.new<u8>(1u64)
+            let try_unlock = std.sync.Channel.new<u8>(1u64)
+            let unlocked = std.sync.Channel.new<u8>(1u64)
+            defer std.sync.Channel.close_drain(move group_locked) { move _ => () }
+            defer std.sync.Channel.close_drain(move started) { move _ => () }
+            defer std.sync.Channel.close_drain(move try_unlock) { move _ => () }
+            defer std.sync.Channel.close_drain(move unlocked) { move _ => () }
+            provide { zdb_server.http_ws.ServerWorkerHost(zdb_server.http_ws.make_worker_host_state(rt)) } {
+                zdb_server.background_workers.WorkerHost.lock_exclusive_drained()
+                scope {
+                    let poller = fork {
+                        if group_locked.recv_timeout(3_000_000_000u64) is .Ok(_) {
+                            let _ = started.try_send(1u8)
+                            let groups = zdb_server.background_workers.WorkerHost.raft_all_group_statuses()
+                            assert groups.len() == 1u64
+                        }
+                    }
+                    let writer = fork {
+                        let _ = try_unlock.recv_timeout(3_000_000_000u64) is .Ok(_)
+                        zdb_server.background_workers.WorkerHost.unlock_exclusive()
+                        let _ = unlocked.try_send(1u8)
+                    }
+                    let ok = rh.with_group_locked(0u32) { _g =>
+                        let _ = group_locked.try_send(1u8)
+                        let entered = started.recv_timeout(1_000_000_000u64) is .Ok(_)
+                        // Give the health read time to queue at the group mutex.
+                        let early = unlocked.recv_timeout(25_000_000u64) is .Ok(_)
+                        let _ = try_unlock.try_send(1u8)
+                        let released = unlocked.recv_timeout(1_000_000_000u64) is .Ok(_)
+                        entered && !early && released
+                    } ?? false
+                    std.tasks.Task.join_ok(move poller)
+                    std.tasks.Task.join_ok(move writer)
+                    assert ok
+                }
+            }
+        }
+    }
+}
 
 test "c4.raft.compact_and_gc_raft_floor: /admin/raft/compact advances snapshot_index and Raft /admin/gc respects snapshot lease" {
     provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {

@@ -190,75 +190,52 @@ pub fn LiveMemConfig.close(move c: LiveMemConfig) {
 pub const live_mem_chunk_capacity: u64 = 64u64
 
 /// Lazy chunked cursor over a live mutable `MemTable`.
-/// Acquires the MemTable mutex only to copy up to 64 entries (`seq <= snapshot_seq`,
-/// `key < end_key`), never holding the lock across user iteration or disk I/O.
+/// Prefetches up to 64 visible entries. Retain one boundary entry for
+/// widening. The snapshot iterator alone decides which keys to return.
 pub linear struct LiveMemSource {
     priv mem: SharedMemTable,
     priv snapshot_seq: u64,
-    priv end_key: Vec<u8>,
     priv entries: Vec<zdb_core.storage.memtable.InternalEntry>,
     priv idx: u64,
     priv exhausted: bool,
-    priv has_resume: bool,
-    priv resume_key: Vec<u8>,
+    priv cursor: Option<zdb_core.storage.memtable.MemTableIterator>,
 }
 
-priv fn live_mem_refill(mut lm: LiveMemSource, initial_start_key: Option<[u8]>) {
-    lm.entries.clear()
-    lm.idx = 0u64
-    if lm.exhausted {
-        return
-    }
-
-    let has_resume = lm.has_resume
-    let resume_key_copy = clone_bytes(lm.resume_key.view_of())
-    let end_key_copy = clone_bytes(lm.end_key.view_of())
-    let start_copy: Vec<u8> = match initial_start_key {
-        .Some(sk) => clone_bytes(sk),
-        .None => Vec.new(),
-    }
+/// Save a node index between refills. This memtable is pinned for the
+/// lifetime of the snapshot, and writes after the snapshot have newer
+/// sequence numbers. Seek-heavy scans only copy one row until next().
+priv fn live_mem_refill(mut lm: LiveMemSource, initial_start_key: Option<[u8]>, end_key: [u8]) {
+    let saved: Option<zdb_core.storage.memtable.MemTableIterator> =
+        if initial_start_key is .Some(_) { .None } else { lm.cursor }
     let snap_seq = lm.snapshot_seq
-    let out_entries: Vec<zdb_core.storage.memtable.InternalEntry> = Vec.with_capacity(live_mem_chunk_capacity)
-    let hit_eof = std.sync.Shared.with_mutex(lm.mem.inner) { mut mem =>
-        let it = if has_resume {
-            mem.seek_iterator(resume_key_copy.view_of())
-        } else if start_copy.len() > 0 {
-            mem.seek_iterator(start_copy.view_of())
-        } else {
-            mem.iterator()
+    let cap = if initial_start_key is .Some(_) { 1u64 } else { live_mem_chunk_capacity }
+    let out = std.mem.replace(mut lm.entries, Vec.new())
+    out.clear()
+    out.reserve(cap)
+    while true {
+        let cursor = std.sync.Shared.with_mutex(lm.mem.inner) { mem =>
+            let it = match saved {
+                .Some(prev) => prev,
+                .None => match initial_start_key { .Some(sk) => mem.seek_iterator(sk), .None => mem.iterator() },
+            }
+            let copied = 0u64
+            let remaining = 256u64
+            while out.len() < cap {
+                let .Some(entry) = it.next_visible(mem, snap_seq, end_key, mut remaining) else { break }
+                copied = copied + entry.key.len() + entry.value.len()
+                let past = end_key.len > 0u64 && std.bytes.cmp(entry.key.view_of(), end_key) != .Less
+                out.push(move entry)
+                if past || copied >= 131_072u64 { break }
+            }
+            it
         }
-        let stopped_early = false
-        while true {
-            let next_res: Option<zdb_core.storage.memtable.InternalEntry> = it.next(mem)
-            let .Some(entry) = next_res else { break }
-            if end_key_copy.len() > 0 && std.bytes.cmp(entry.key.view_of(), end_key_copy.view_of()) != .Less {
-                stopped_early = true
-                break
-            }
-            if has_resume && std.bytes.cmp(entry.key.view_of(), resume_key_copy.view_of()) != .Greater {
-                continue
-            }
-            if entry.seq > snap_seq {
-                continue
-            }
-            if out_entries.len() > 0 && std.bytes.eq(entry.key.view_of(), out_entries[out_entries.len() - 1].key.view_of()) {
-                continue
-            }
-            out_entries.push(move entry)
-            if out_entries.len() == live_mem_chunk_capacity {
-                break
-            }
-        }
-        stopped_early || out_entries.len() < live_mem_chunk_capacity
+        saved = .Some(cursor)
+        lm.exhausted = !cursor.has_next()
+        if lm.exhausted || out.len() > 0u64 { break }
     }
-
-    lm.entries = move out_entries
-    if hit_eof {
-        lm.exhausted = true
-    } else if lm.entries.len() > 0 {
-        lm.resume_key = clone_bytes(lm.entries[lm.entries.len() - 1].key.view_of())
-        lm.has_resume = true
-    }
+    lm.idx = 0u64
+    lm.cursor = saved
+    lm.entries = move out
 }
 
 pub fn LiveMemSource.create(
@@ -270,14 +247,12 @@ pub fn LiveMemSource.create(
     let lm = LiveMemSource {
         mem: move mem,
         snapshot_seq: snapshot_seq,
-        end_key: clone_bytes(end_key),
-        entries: Vec.with_capacity(live_mem_chunk_capacity),
+        entries: Vec.new(),
         idx: 0u64,
         exhausted: false,
-        has_resume: false,
-        resume_key: Vec.new(),
+        cursor: .None,
     }
-    live_mem_refill(mut lm, .Some(start_key))
+    live_mem_refill(mut lm, .Some(start_key), end_key)
     lm
 }
 
@@ -285,43 +260,29 @@ pub fn LiveMemSource.close(move lm: LiveMemSource) {
     let LiveMemSource {
         mem,
         snapshot_seq: _,
-        end_key: _,
         entries: _,
         idx: _,
         exhausted: _,
-        has_resume: _,
-        resume_key: _,
+        cursor: _,
     } = move lm
     mem.release()
 }
 
-pub fn LiveMemSource.next(mut lm: LiveMemSource) -> Option<zdb_core.storage.memtable.InternalEntry> {
-    if lm.idx < lm.entries.len() {
-        let cur = lm.idx
-        lm.idx = cur + 1
-        let e = lm.entries[cur]
-        return .Some(zdb_core.storage.memtable.InternalEntry {
-            key: clone_bytes(e.key.view_of()),
-            seq: e.seq,
-            kind: e.kind,
-            value: clone_bytes(e.value.view_of()),
-        })
+priv fn LiveMemSource.next(mut lm: LiveMemSource, end_key: [u8]) -> Option<zdb_core.storage.memtable.InternalEntry> {
+    if lm.idx == lm.entries.len() {
+        if lm.exhausted { return .None }
+        live_mem_refill(mut lm, .None, end_key)
+        if lm.entries.len() == 0u64 { return .None }
     }
-    if lm.exhausted {
-        return .None
-    }
-    live_mem_refill(mut lm, .None)
-    if lm.entries.len() == 0 {
-        return .None
-    }
-    lm.idx = 1u64
-    let e = lm.entries[0]
-    .Some(zdb_core.storage.memtable.InternalEntry {
-        key: clone_bytes(e.key.view_of()),
-        seq: e.seq,
-        kind: e.kind,
-        value: clone_bytes(e.value.view_of()),
-    })
+    let cur = lm.idx
+    lm.idx = cur + 1u64
+    .Some(std.mem.replace(mut lm.entries[cur], zdb_core.storage.memtable.InternalEntry {
+        key: Vec.new(), value: Vec.new(), seq: 0u64, kind: .Tombstone,
+    }))
+}
+
+priv fn LiveMemSource.reseek(mut lm: LiveMemSource, start_key: [u8], end_key: [u8]) {
+    live_mem_refill(mut lm, .Some(start_key), end_key)
 }
 
 /// Lazy concatenated iterator over a sorted, non-overlapping L1..Ln SSTable level.
@@ -441,13 +402,19 @@ pub fn LevelConcatSource.seek(
 pub fn LevelConcatSource.next(
     mut lc: LevelConcatSource,
 ) -> Option<zdb_core.storage.memtable.InternalEntry> needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.storage.sstable.SstableError } {
+    lc.next_reusing(.None)?
+}
+
+priv fn LevelConcatSource.next_reusing(
+    mut lc: LevelConcatSource, move previous: Option<zdb_core.storage.memtable.InternalEntry>,
+) -> Option<zdb_core.storage.memtable.InternalEntry> needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.storage.sstable.SstableError } {
     while lc.current_iter is .Some(_) {
         let entry_opt: Option<zdb_core.storage.memtable.InternalEntry> = {
             let tmp_it = std.mem.replace(mut lc.current_iter, .None)
             match move tmp_it {
                 .Some(it) => {
                     let res: Result<Option<zdb_core.storage.memtable.InternalEntry>, zdb_core.storage.sstable.SstableError> = try {
-                        Result.Ok(it.next()?)
+                        Result.Ok(it.next_reusing(std.mem.replace(mut previous, .None))?)
                     } catch {
                         e => Result.Err(e)
                     }
@@ -528,6 +495,12 @@ priv struct SourceMeta {
 /// Snapshot-aware merging iterator over active MemTable, immutable MemTables, L0 SSTables, and L1..Ln levels.
 /// Respects point tombstones, MVCC `snapshot_seq` visibility, and `RangeTombstone`s.
 pub linear struct SnapshotIterator {
+    priv read_scope: Option<zdb_core.storage.lsm.ReadScope>,
+    priv lower_bound: Vec<u8>,
+    priv upper_bound: Vec<u8>,
+    priv start_key: Vec<u8>,
+    priv failed: bool = false,
+    priv pending: Option<u64> = .None,
     priv snapshot_seq: u64,
     priv end_key: Vec<u8>,
     priv sources: Vec<SourceMeta>,
@@ -566,8 +539,13 @@ pub fn SnapshotIterator.init_extended(
     move memtables: Vec<SharedMemTable>,
     move sst_readers: Vec<zdb_core.storage.sstable.SstableReader>,
     move level_sst_slices: Vec<Vec<zdb_core.storage.sstable.SstableReader>>,
+    move read_scope: Option<zdb_core.storage.lsm.ReadScope> = .None,
 ) -> SnapshotIterator needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.storage.sstable.SstableError } {
     let it = SnapshotIterator {
+        read_scope: move read_scope,
+        lower_bound: clone_bytes(start_key),
+        upper_bound: clone_bytes(end_key),
+        start_key: clone_bytes(start_key),
         snapshot_seq: snapshot_seq,
         end_key: clone_bytes(end_key),
         sources: Vec.new(),
@@ -592,7 +570,7 @@ pub fn SnapshotIterator.init_extended(
             rti = rti + 1
         }
         let lm = LiveMemSource.create(move mem, lm_seq, start_key, it.end_key.view_of())
-        let first = lm.next()
+        let first = lm.next(end_key)
         std.Vec.push_linear(mut it.live_mems, move lm)
         it.sources.push(SourceMeta {
             tag: .LiveMem,
@@ -750,6 +728,8 @@ pub fn SnapshotIterator.init_extended(
 
 pub fn SnapshotIterator.close(move it: SnapshotIterator) needs { zdb_core.io.storage_io.StorageIo } {
     let SnapshotIterator {
+        read_scope,
+        lower_bound: _, upper_bound: _, start_key: _, failed: _, pending: _,
         snapshot_seq: _,
         end_key: _,
         sources: _,
@@ -761,6 +741,7 @@ pub fn SnapshotIterator.close(move it: SnapshotIterator) needs { zdb_core.io.sto
         last_user_key: _,
         has_last_key: _,
     } = move it
+    if move read_scope is .Some(permit) { permit.close() }
     std.Vec.drain_with(move live_mems) { move lm => lm.close() }
     std.Vec.drain_with(move mem_iters) { move mh => mh.close() }
     std.Vec.drain_with(move sst_iters) { move sit => sit.close() }
@@ -824,7 +805,7 @@ priv fn advance_source(
     let slot = it.sources[src_idx].slot_idx
     match tag {
         .LiveMem => {
-            it.sources[src_idx].current = it.live_mems[slot].next()
+            it.sources[src_idx].current = it.live_mems[slot].next(it.end_key.view_of())
         },
         .Mem => {
             let mit = it.mem_iters[slot].iter
@@ -836,62 +817,167 @@ priv fn advance_source(
             it.sources[src_idx].current = move next_opt
         },
         .Sst => {
-            it.sources[src_idx].current = it.sst_iters[slot].next()?
+            let prev = std.mem.replace(mut it.sources[src_idx].current, .None)
+            it.sources[src_idx].current = it.sst_iters[slot].next_reusing(move prev)?
         },
         .LevelConcat => {
-            it.sources[src_idx].current = it.level_concats[slot].next()?
+            let prev = std.mem.replace(mut it.sources[src_idx].current, .None)
+            it.sources[src_idx].current = it.level_concats[slot].next_reusing(move prev)?
         },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CursorRangeError {
+    OutsideSnapshot,
+    InsufficientCapacity,
+    VisibilityExpired,
+}
+
+priv fn check_upper_bound(it: SnapshotIterator, end_key: [u8]) fails { CursorRangeError } {
+    if it.read_scope is .Some(permit) && !permit.permitted() { fail CursorRangeError.VisibilityExpired }
+    if it.upper_bound.len() != 0u64 && (end_key.len == 0u64 ||
+        std.bytes.cmp(end_key, it.upper_bound.view_of()) == .Greater) {
+        fail CursorRangeError.OutsideSnapshot
+    }
+}
+
+/// Change the exclusive bound with an already-owned buffer. No allocations
+/// are needed and rejection leaves the previous boundary intact.
+pub fn SnapshotIterator.set_end_key_owned(
+    mut it: SnapshotIterator, move end_key: Vec<u8>,
+) fails { CursorRangeError } {
+    check_upper_bound(it, end_key.view_of())?
+    it.end_key = move end_key
+}
+
+/// For callers with a fixed memory allowance. Validate before clearing,
+/// so a rejected growth leaves the iterator and its old bound usable.
+pub fn SnapshotIterator.set_end_key_in_place(
+    mut it: SnapshotIterator, end_key: [u8],
+) fails { CursorRangeError } {
+    check_upper_bound(it, end_key)?
+    if end_key.len > it.end_key.cap() { fail CursorRangeError.InsufficientCapacity }
+    it.end_key.clear()
+    it.end_key.push_bytes(end_key)
+}
+
+pub fn SnapshotIterator.set_end_key(
+    mut it: SnapshotIterator, end_key: [u8],
+) fails { CursorRangeError } {
+    check_upper_bound(it, end_key)?
+    if end_key.len <= it.end_key.cap() {
+        it.set_end_key_in_place(end_key)?
+    } else {
+        let next = end_key.to_vec()
+        it.end_key = move next
+    }
+}
+
+/// Reuse the pinned files, memtables and tombstones of this snapshot.
+/// Open over the enclosing range first. A storage failure stops iteration
+/// until a complete reposition succeeds, so no partial merge can escape.
+pub fn SnapshotIterator.reseek(
+    mut it: SnapshotIterator,
+    start_key: [u8],
+    end_key: [u8],
+) needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.storage.sstable.SstableError, CursorRangeError } {
+    check_upper_bound(it, end_key)?
+    if std.bytes.cmp(start_key, it.lower_bound.view_of()) == .Less ||
+       (it.upper_bound.len() > 0u64 && std.bytes.cmp(start_key, it.upper_bound.view_of()) == .Greater) {
+        fail CursorRangeError.OutsideSnapshot
+    }
+    let start = start_key.to_vec()
+    let end = end_key.to_vec()
+    let forward = !it.failed && std.bytes.cmp(start_key, it.start_key.view_of()) != .Less &&
+        (!it.has_last_key || std.bytes.cmp(start_key, it.last_user_key.view_of()) == .Greater)
+    it.failed = true
+    let pending = it.pending
+    it.pending = .None
+    it.start_key = move start
+    it.end_key = move end
+    it.has_last_key = false
+    it.last_user_key.clear()
+    for idx in 0..it.sources.len() {
+        if forward && pending != .Some(idx) {
+            if it.sources[idx].current is .Some(cur) {
+                if std.bytes.cmp(cur.key.view_of(), start_key) != .Less { continue }
+            } else { continue }
+        }
+        let slot = it.sources[idx].slot_idx
+        it.sources[idx].current = .None
+        match it.sources[idx].tag {
+            .LiveMem => it.live_mems[slot].reseek(start_key, end_key),
+            .Mem => {
+                let mit = std.sync.Shared.with_mutex(it.mem_iters[slot].mem.inner) { m => m.seek_iterator(start_key) }
+                it.mem_iters[slot].iter = mit
+            }
+            .Sst => it.sst_iters[slot].seek(start_key)?,
+            .LevelConcat => it.level_concats[slot].seek(start_key)?,
+        }
+        advance_source(mut it, idx)?
+    }
+    it.failed = false
+}
+
+priv fn position_next(
+    mut it: SnapshotIterator,
+) -> Option<u64> needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.storage.sstable.SstableError } {
+    if it.read_scope is .Some(permit) && !permit.permitted() { fail zdb_core.storage.sstable.SstableError.VisibilityExpired }
+    if it.failed { fail zdb_core.storage.sstable.SstableError.RepositionRequired }
+    while true {
+        // Delay the read of the following key until it is needed. A
+        // caller that stops or reseeks here does no extra disk I/O.
+        if it.pending is .Some(i) {
+            it.failed = true
+            advance_source(mut it, i)?
+            it.pending = .None
+            it.failed = false
+        }
+        let .Some(idx) = pick_smallest_source(it) else { return .None }
+        let .Some(entry) = it.sources[idx].current else {
+            fail zdb_core.storage.sstable.SstableError.CorruptSstable
+        }
+        if it.end_key.len() > 0u64 && std.bytes.cmp(entry.key.view_of(), it.end_key.view_of()) != .Less { return .None }
+        it.pending = .Some(idx)
+        if entry.seq > it.snapshot_seq { continue }
+        if it.has_last_key && std.bytes.eq(entry.key.view_of(), it.last_user_key.view_of()) { continue }
+        it.last_user_key.clear()
+        it.last_user_key.push_bytes(entry.key.view_of())
+        it.has_last_key = true
+        if entry.kind == .Tombstone { continue }
+        if max_covering_rt(it, it.last_user_key.view_of()) is .Some(rseq) {
+            if rseq > entry.seq { continue }
+        }
+        return .Some(idx)
+    }
+    .None
+}
+
+/// The compiler bounds the lifetime of this entry to the borrow of
+/// the iterator. Its buffers can be reused on the next advance.
+pub fn SnapshotIterator.next_borrowed(
+    mut it: SnapshotIterator,
+) -> Option<view zdb_core.storage.memtable.InternalEntry> needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.storage.sstable.SstableError } {
+    let .Some(idx) = position_next(mut it)? else { return .None }
+    match it.sources[idx].current {
+        .Some(entry) => .Some(entry),
+        .None => fail zdb_core.storage.sstable.SstableError.CorruptSstable,
     }
 }
 
 pub fn SnapshotIterator.next(
     mut it: SnapshotIterator,
 ) -> Option<KvViewEntry> needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.storage.sstable.SstableError } {
-    while true {
-        let .Some(idx) = pick_smallest_source(it) else { return .None }
-        let .Some(entry) = it.sources[idx].current else { return .None }
-
-        if it.end_key.len() > 0 && std.bytes.cmp(entry.key.view_of(), it.end_key.view_of()) != .Less {
-            return .None
-        }
-
-        if entry.seq > it.snapshot_seq {
-            advance_source(mut it, idx)?
-            continue
-        }
-
-        if it.has_last_key && std.bytes.eq(entry.key.view_of(), it.last_user_key.view_of()) {
-            advance_source(mut it, idx)?
-            continue
-        }
-
-        it.last_user_key = clone_bytes(entry.key.view_of())
-        it.has_last_key = true
-
-        if max_covering_rt(it, it.last_user_key.view_of()) is .Some(rseq) {
-            if rseq > entry.seq {
-                advance_source(mut it, idx)?
-                continue
-            }
-        }
-
-        if entry.kind == .Tombstone {
-            advance_source(mut it, idx)?
-            continue
-        }
-
-        let entry_seq = entry.seq
-        let out_key = clone_bytes(it.last_user_key.view_of())
-        let out_val = clone_bytes(entry.value.view_of())
-        advance_source(mut it, idx)?
-
-        return .Some(KvViewEntry {
-            key: move out_key,
-            value: move out_val,
-            seq: entry_seq,
-        })
+    let .Some(idx) = position_next(mut it)? else { return .None }
+    let cur = std.mem.replace(mut it.sources[idx].current, .None)
+    match move cur {
+        .Some(entry) => {
+            let zdb_core.storage.memtable.InternalEntry { key, value, seq, .. } = move entry
+            .Some(KvViewEntry { key: move key, value: move value, seq })
+        },
+        .None => fail zdb_core.storage.sstable.SstableError.CorruptSstable,
     }
-    .None
 }
 
 test "SnapshotRegistry and SnapshotIterator merging across memtables and range tombstones" {

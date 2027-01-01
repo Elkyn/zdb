@@ -42,6 +42,10 @@ pub struct CostBudget {
     pub authorized_scanned: u64 = 0u64,
     pub index_entries_scanned: u64 = 0u64,
     pub bytes_scanned: u64 = 0u64,
+    pub skipped_hidden: u64 = 0u64,
+    pub duplicates: u64 = 0u64,
+    pub max_hidden: u64 = default_max_total_rls_filtered,
+    pub max_duplicates: u64 = default_max_total_scan_records,
     pub rls_filtered: u64 = 0u64,
     pub max_scan_records: u64 = default_max_scan_records,
     pub max_rls_filtered_per_branch: u64 = default_max_rls_filtered_per_branch,
@@ -70,47 +74,74 @@ pub enum QueryCostMode {
     Aggregate,
 }
 
+/// Select mode defaults before executing the first job. Explicit limits,
+/// including zero, apply unchanged to a direct call or a routed call.
+priv const automatic: u64 = std.u64.MAX
+
+@derive(Copy, Eq, Show)
+pub struct FanoutBudget {
+    pub scans: u64,
+    pub denials: u64,
+    pub hidden: u64,
+    pub duplicates: u64,
+}
+
+pub fn FanoutBudget.from_query(
+    limits: QueryBudget, count_only: bool, aggregate: bool, collection_group: bool,
+) -> FanoutBudget {
+    let scans = if limits.max_total_scan_records != automatic { limits.max_total_scan_records }
+        else if collection_group { default_max_total_scan_records }
+        else if aggregate { limits.max_agg_scan_records }
+        else if count_only { default_max_count_scan_records }
+        else { default_max_total_scan_records }
+    let denials = if limits.max_total_rls_filtered != automatic { limits.max_total_rls_filtered }
+        else if count_only || aggregate { default_max_count_total_rls_filtered }
+        else { default_max_total_rls_filtered }
+    FanoutBudget { scans, denials, hidden: denials, duplicates: scans }
+}
+
+pub fn FanoutBudget.consume(
+    mut remaining: FanoutBudget, work: zdb_core.query.explain.ExplainReport,
+) fails { BudgetError } {
+    if work.authorized_scanned > remaining.scans || work.rls_filtered > remaining.denials ||
+        work.skipped_hidden > remaining.hidden || work.duplicates > remaining.duplicates {
+        fail BudgetError.BudgetExceeded
+    }
+    remaining.scans = remaining.scans - work.authorized_scanned
+    remaining.denials = remaining.denials - work.rls_filtered
+    remaining.hidden = remaining.hidden - work.skipped_hidden
+    remaining.duplicates = remaining.duplicates - work.duplicates
+}
+
 pub fn CostBudget.for_query(
     budget: QueryBudget,
     mode: QueryCostMode,
     is_collection_group: bool,
+    remaining: Option<FanoutBudget> = .None,
 ) -> CostBudget {
-    let is_aggregate = mode == .Aggregate
-    let count_only = mode == .CountOnly
-    let max_scan = if is_aggregate {
-        budget.max_agg_scan_records
-    } else if count_only {
-        std.num.max(budget.max_scan_records, default_max_count_scan_records)
-    } else {
-        budget.max_scan_records
+    let max_scan = match mode {
+        .Standard => budget.max_scan_records,
+        .CountOnly => std.num.max(budget.max_scan_records, default_max_count_scan_records),
+        .Aggregate => budget.max_agg_scan_records,
     }
-    let max_rls_branch = if is_aggregate {
-        std.num.max(budget.max_rls_filtered_per_branch, default_max_agg_rls_filtered_per_branch)
-    } else if count_only {
-        std.num.max(budget.max_rls_filtered_per_branch, default_max_count_rls_filtered_per_branch)
-    } else {
+    let max_rls_branch = if budget.max_rls_filtered_per_branch != automatic {
         budget.max_rls_filtered_per_branch
-    }
-    let max_total_rls = if count_only || is_aggregate {
-        std.num.max(budget.max_total_rls_filtered, default_max_count_total_rls_filtered)
     } else {
-        std.num.max(budget.max_total_rls_filtered, max_rls_branch)
+        match mode {
+            .Standard => default_max_rls_filtered_per_branch,
+            .CountOnly => default_max_count_rls_filtered_per_branch,
+            .Aggregate => default_max_agg_rls_filtered_per_branch,
+        }
     }
-    let cg_scan = if is_collection_group {
-        std.num.max(budget.max_total_scan_records, max_scan)
-    } else {
-        std.num.max(budget.max_total_scan_records, max_scan)
-    }
+    let total = FanoutBudget.from_query(budget, mode == .CountOnly, mode == .Aggregate, is_collection_group)
+    let left = remaining.unwrap_or(total)
     CostBudget {
-        records_scanned: 0u64,
-        authorized_scanned: 0u64,
-        index_entries_scanned: 0u64,
-        bytes_scanned: 0u64,
-        rls_filtered: 0u64,
         max_scan_records: max_scan,
         max_rls_filtered_per_branch: max_rls_branch,
-        max_total_rls_filtered: max_total_rls,
-        max_total_scan_records: cg_scan,
+        max_total_rls_filtered: std.num.min(left.denials, total.denials),
+        max_total_scan_records: std.num.min(left.scans, total.scans),
+        max_hidden: std.num.min(left.hidden, total.hidden),
+        max_duplicates: std.num.min(left.duplicates, total.duplicates),
     }
 }
 
@@ -121,8 +152,8 @@ pub fn CostBudget.record_raw_doc(mut b: CostBudget, byte_count: u64) {
 
 pub fn CostBudget.record_authorized_doc(mut b: CostBudget, allow_lookahead: bool) fails { BudgetError } {
     b.authorized_scanned = b.authorized_scanned + 1u64
-    let eff_cap = if allow_lookahead { b.max_scan_records + 1u64 } else { b.max_scan_records }
-    if b.authorized_scanned > eff_cap {
+    let eff_cap = if allow_lookahead { b.max_scan_records.saturating_add(1u64) } else { b.max_scan_records }
+    if b.authorized_scanned > eff_cap || b.authorized_scanned > b.max_total_scan_records {
         fail BudgetError.BudgetExceeded
     }
 }
@@ -161,7 +192,7 @@ pub fn CostBudget.check_total_rls(b: CostBudget) fails { BudgetError } {
 }
 
 pub fn CostBudget.check_total_scan(b: CostBudget) fails { BudgetError } {
-    if b.records_scanned > b.max_total_scan_records {
+    if b.authorized_scanned > b.max_total_scan_records {
         fail BudgetError.BudgetExceeded
     }
 }
@@ -169,8 +200,8 @@ pub fn CostBudget.check_total_scan(b: CostBudget) fails { BudgetError } {
 @derive(Show)
 pub struct QueryBudget {
     pub max_scan_records: u64 = default_max_scan_records,
-    pub max_rls_filtered_per_branch: u64 = default_max_rls_filtered_per_branch,
-    pub max_total_rls_filtered: u64 = default_max_total_rls_filtered,
+    pub max_rls_filtered_per_branch: u64 = automatic,
+    pub max_total_rls_filtered: u64 = automatic,
     pub max_results: u32 = default_max_results,
     pub max_partitions: u32 = default_max_partitions,
     pub max_or_branches: u32 = default_max_or_branches,
@@ -180,7 +211,7 @@ pub struct QueryBudget {
     pub max_agg_memory_bytes: u64 = default_max_agg_memory_bytes,
     pub max_agg_scan_records: u64 = default_max_agg_scan_records,
     pub max_geo_radius_meters: f64 = default_max_geo_radius_meters,
-    pub max_total_scan_records: u64 = default_max_total_scan_records,
+    pub max_total_scan_records: u64 = automatic,
     pub max_bm25_rls_candidates: u64 = default_max_bm25_rls_candidates,
     pub strict_rls_bm25_idf: bool = false,
     pub unindexed_scan_threshold: u64 = 0u64,

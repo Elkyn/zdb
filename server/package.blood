@@ -1,6 +1,5 @@
 Package {
     name: "zdb_server"
-    entry: "zdb_server.main"
     caps: [.Fs, .Net, .Clock, .Random, .Scheduler, .Process, .Env, .Stdio]
     deps: [
         Dep { name: "zdb_core", caps: [] }

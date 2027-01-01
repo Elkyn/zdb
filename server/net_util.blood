@@ -195,7 +195,7 @@ pub fn connect_tcp_nonblocking_deadline(
 }
 
 /// Non-blocking TCP connect with a bounded wall-clock timeout (`timeout_ms`), returning a blocking
-/// stream socket with `TCP_NODELAY` applied (matching `net_util.zig:connectTcpWithTimeout`).
+/// stream socket with `TCP_NODELAY` applied.
 pub fn connect_tcp_with_timeout(
     addr: std.sys.SocketAddr,
     timeout_ms: u32,
@@ -254,15 +254,35 @@ pub fn write_two_bounded_with_stop(
     deadline_ns: u64,
     move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    defer release_stop(move stop)
     let total = a.len + b.len
-    if total == 0u64 {
-        release_stop(move stop)
-        return
+    if total == 0u64 { return }
+    if is_stop_requested(stop) { fail .ConnectionClosed }
+    if std.sys.Clock.now() >= deadline_ns { fail .WriteTimeout }
+    // writev on Darwin, sendmsg with MSG_NOSIGNAL on Linux. Only the
+    // unsent tail of a short write needs the poller's owned staging buffer.
+    let first: Result<u64, std.sys.IoError> = try { std.sys.Net.send_vectored2(fd, a, b)? }
+    let sent = match first {
+        .Ok(n) => {
+            if n == 0u64 { fail .ConnectionClosed }
+            if n >= total { return }
+            n
+        }
+        .Err(e) => {
+            if e.kind != .WouldBlock { fail .ConnectionClosed }
+            0u64
+        }
     }
-    let tx = std.bytes.Bytes.with_capacity(total)
-    if a.len > 0u64 { tx.push_bytes(a) }
-    if b.len > 0u64 { tx.push_bytes(b) }
-    write_bytes_bounded_with_stop(fd, tx, deadline_ns, move stop)?
+    let tx = remaining_pair(a, b, sent)
+    write_bytes_bounded_with_stop(fd, tx, deadline_ns, clone_stop(stop))?
+}
+
+priv fn remaining_pair(a: [u8], b: [u8], sent: u64) -> std.bytes.Bytes {
+    let tx = std.bytes.Bytes.with_capacity(a.len + b.len - sent)
+    if sent < a.len { tx.push_bytes(a[sent..a.len]) }
+    let b_start = sent.saturating_sub(a.len)
+    if b_start < b.len { tx.push_bytes(b[b_start..b.len]) }
+    tx
 }
 
 /// Non-blocking bounded write of three slices (`a`, `b`, `c`).
@@ -411,120 +431,86 @@ priv fn write_bytes_bounded_with_stop(
     let _ = try { std.sys.Poll.close(mut poller)? }
 }
 
-/// Reads exactly `buf.len` bytes from `fd`, polling periodically so `stop` can interrupt cleanly.
+/// Read an owned frame. Nonblocking sockets usually satisfy a small
+/// packet without creating a poller. Blocked readers observe both the
+/// process stop signal and the lifetime of their own connection.
+pub fn read_exact_owned(
+    fd: std.os.Fd,
+    len: u64,
+    stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    peer_closed: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    nonblocking: bool = false,
+    deadline_ns: Option<u64> = .None,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let bytes = std.bytes.Bytes.with_capacity(len)
+    if len == 0u64 { return bytes.into_vec() }
+    if is_stop_requested(stop) || is_stop_requested(peer_closed) { fail .ConnectionClosed }
+    if nonblocking {
+        let n = try { std.sys.Net.recv_upto(fd, mut bytes, len)? } catch {
+            e => if e.kind == .WouldBlock { std.u64.MAX } else { fail .ConnectionClosed },
+        }
+        if n == 0u64 { fail .UnexpectedEof }
+        if n == len { return bytes.into_vec() }
+    }
+    let poller = try { std.sys.Poll.open()? } catch { _ => fail .InputOutput }
+    defer { let _ = try { std.sys.Poll.close(mut poller)? } }
+    let tok = std.sys.Token { raw: 1u64 }
+    try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))?
+    } catch { _ => fail .InputOutput }
+    defer { let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())? } }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    while bytes.len() < len {
+        if is_stop_requested(stop) || is_stop_requested(peer_closed) { fail .ConnectionClosed }
+        let max_wait = 25_000_000u64
+        let wait_ns = if deadline_ns is .Some(end) {
+            let now = std.sys.Clock.now()
+            if now >= end { fail .RequestTimedOut }
+            std.num.min(max_wait, end - now)
+        } else { max_wait }
+        let ready = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
+        } catch { _ => fail .InputOutput }
+        if ready == 0u64 { continue }
+        if deadline_ns is .Some(end) && std.sys.Clock.now() >= end { fail .RequestTimedOut }
+        for ev in events {
+            if ev.token.raw == tok.raw && (ev.error || ev.hangup) && !ev.readable { fail .ConnectionClosed }
+        }
+        let want = len - bytes.len()
+        let n = try { std.sys.Net.recv_upto(fd, mut bytes, want)? } catch {
+            e => if e.kind == .WouldBlock { continue } else { fail .ConnectionClosed },
+        }
+        if n == 0u64 { fail .UnexpectedEof }
+    }
+    bytes.into_vec()
+}
+
 pub fn read_exact_poll(
     fd: std.os.Fd,
     move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
     mut buf: [u8],
-) needs { std.sys.Net, std.sys.Poll } fails { NetError } {
-    read_exact_poll_inner(fd, move stop, mut buf, .None)?
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    defer release_stop(move stop)
+    let no_peer: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    defer release_stop(move no_peer)
+    let bytes = read_exact_owned(fd, buf.len, stop, no_peer)?
+    for i in 0..buf.len { buf[i] = bytes[i] }
 }
 
-/// Reads exactly `buf.len` bytes from `fd` with both a stop flag and cumulative idle timeout (`timeout_ms`).
+/// Cumulative idle timeout for handshake and fixed-size reads.
 pub fn read_exact_poll_timeout(
     fd: std.os.Fd,
     move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
     mut buf: [u8],
     timeout_ms: u32,
-) needs { std.sys.Net, std.sys.Poll } fails { NetError } {
-    read_exact_poll_inner(fd, move stop, mut buf, .Some(timeout_ms))?
-}
-
-priv fn read_exact_poll_inner(
-    fd: std.os.Fd,
-    move stop: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
-    mut buf: [u8],
-    timeout_ms_opt: Option<u32>,
-) needs { std.sys.Net, std.sys.Poll } fails { NetError } {
+    absolute_deadline: Option<u64> = .None,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
     defer release_stop(move stop)
-    if buf.len == 0u64 { return }
-    let poller = try { std.sys.Poll.open()? } catch { _ => fail .InputOutput }
-    let tok = std.sys.Token { raw: 1u64 }
-    let reg_res: Result<(), std.sys.IoError> = try {
-        std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))?
-    }
-    if reg_res is .Err(_) {
-        let _ = try { std.sys.Poll.close(mut poller)? }
-        fail .InputOutput
-    }
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-    let tmp = std.bytes.Bytes.with_capacity(buf.len)
-    let filled: u64 = 0u64
-    let waited_ms: u64 = 0u64
-
-    while filled < buf.len {
-        if is_stop_requested(stop) {
-            let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())? }
-            let _ = try { std.sys.Poll.close(mut poller)? }
-            fail .ConnectionClosed
-        }
-        let w_res: Result<u64, std.sys.IoError> = try {
-            std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000u64))?
-        }
-        match w_res {
-            .Err(_) => {
-                let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())? }
-                let _ = try { std.sys.Poll.close(mut poller)? }
-                fail .InputOutput
-            }
-            .Ok(ready) => {
-                if ready == 0u64 {
-                    if timeout_ms_opt is .Some(tmo) {
-                        waited_ms = waited_ms + 25u64
-                        if waited_ms >= tmo.to_u64() {
-                            let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())? }
-                            let _ = try { std.sys.Poll.close(mut poller)? }
-                            fail .ConnectionClosed
-                        }
-                    }
-                    continue
-                }
-                let bad = false
-                for ev in events {
-                    if ev.token.raw == tok.raw && (ev.error || ev.hangup) && !ev.readable {
-                        bad = true
-                        break
-                    }
-                }
-                if bad {
-                    let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())? }
-                    let _ = try { std.sys.Poll.close(mut poller)? }
-                    fail .ConnectionClosed
-                }
-            }
-        }
-
-        let want = buf.len - filled
-        tmp.clear()
-        let r_res: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(fd, mut tmp, want)? }
-        match r_res {
-            .Ok(n) => {
-                if n == 0u64 {
-                    let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())? }
-                    let _ = try { std.sys.Poll.close(mut poller)? }
-                    fail .UnexpectedEof
-                }
-                let v = tmp.view_of()
-                let k: u64 = 0u64
-                while k < n && filled < buf.len {
-                    buf[filled] = v[k]
-                    filled = filled + 1u64
-                    k = k + 1u64
-                }
-            }
-            .Err(e) => {
-                if e.kind == .WouldBlock {
-                    continue
-                }
-                let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())? }
-                let _ = try { std.sys.Poll.close(mut poller)? }
-                fail .ConnectionClosed
-            }
-        }
-    }
-
-    let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())? }
-    let _ = try { std.sys.Poll.close(mut poller)? }
+    let no_peer: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    defer release_stop(move no_peer)
+    let end = absolute_deadline ?? std.sys.Clock.now().saturating_add(timeout_ms.to_u64() * 1_000_000u64)
+    let bytes = read_exact_owned(fd, buf.len, stop, no_peer, false, .Some(end))?
+    for i in 0..buf.len { buf[i] = bytes[i] }
 }
 
 /// Waits until `fd` becomes readable or `deadline_ns` (`std.sys.Clock.now()`) expires.
@@ -623,5 +609,56 @@ test "net_util address parsing and bounded connect/read/write" {
         let rbuf: [u8; 14] = [0u8; 14]
         read_exact_poll_timeout(acc, .Some(stop.share()), mut rbuf, 2000u32)?
         assert std.bytes.eq(rbuf, "hello-net-util")
+    }
+}
+
+test "Two-slice write resumption preserves every byte at all header and payload offsets" {
+    let expected: [u8] = "HEADpayload"
+    for offset in 0..12u64 {
+        let rest = remaining_pair("HEAD", "payload", offset)
+        assert std.bytes.eq(rest.view_of(), expected[offset..expected.len])
+    }
+    assert remaining_pair([], "payload", 2u64).len() == 5u64
+    assert remaining_pair("HEAD", [], 3u64).len() == 1u64
+}
+
+test "Nonblocking vectored send resumes a real short write without duplicating the header" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let srv = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move srv)
+        let client = connect_tcp_with_timeout(std.sys.SocketAddr.localhost(std.sys.Net.local_port(srv)?), 2000u32)?
+        defer std.sys.Net.close_quiet(move client)
+        let peer = std.sys.Net.accept(srv)?
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Net.set_nonblocking(peer, true)?
+        std.sys.Net.set_nonblocking(client, true)?
+        let header: [u8] = "HEADER"
+        let data = Vec.filled(8u64 * 1024u64 * 1024u64, 0x41u8)
+        let total = header.len + data.len()
+        let sent = std.sys.Net.send_vectored2(peer, header, data.view_of())?
+        assert sent > 0u64 && sent < total
+        let tail = remaining_pair(header, data.view_of(), sent)
+        scope {
+            let reader = fork {
+                let buf: [u8; 4096] = [0u8; 4096]
+                let n = 0u64
+                let valid = true
+                while valid && n < total {
+                    let size = std.num.min(total - n, 4096u64)
+                    if (try { read_exact_poll_timeout(client, .None, mut buf[0..size], 5000u32)? }) is .Err(_) { valid = false; break }
+                    for i in 0..size {
+                        let expected = if n + i < 6u64 { "HEADER".byte(n + i) } else { 0x41u8 }
+                        if buf[i] != expected { valid = false; break }
+                    }
+                    n = n + size
+                }
+                valid
+            }
+            let ok: Result<(), NetError> = try {
+                write_bytes_bounded_with_stop(peer, tail, std.sys.Clock.now() + 5_000_000_000u64, .None)?
+            }
+            assert std.tasks.Task.join_ok(move reader)
+            assert ok is .Ok(())
+        }
     }
 }

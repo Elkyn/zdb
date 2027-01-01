@@ -2515,70 +2515,11 @@ pub fn capture_snapshot_scoped_with_catalog(
 pub fn reload_persisted_schemas_into_pe(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
 ) needs { zdb_core.io.storage_io.StorageIo } fails { SnapshotError } {
-    let ver_key = zdb_core.codec.storage_codec.encode_meta_key(
-        zdb_core.partition.security_catalog.catalog_partition_id,
-        "schema_version",
-    )
-    let raw_ver = try {
-        pe.lsm.get(ver_key.view_of(), .None)?
+    try {
+        pe.load_persisted_schema_catalog(true)?
     } catch {
-        _ => fail SnapshotError.StorageFailure
-    }
-    let schema_ver: u64 = match move raw_ver {
-        .None => 0u64,
-        .Some(bytes) => {
-            let off: u64 = 0u64
-            try {
-                zdb_core.codec.storage_codec.read_u64_be(bytes.view_of(), mut off)?
-            } catch {
-                _ => fail SnapshotError.CorruptSnapshot
-            }
-        }
-    }
-
-    let start: Vec<u8> = Vec.new()
-    start.push(zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8())
-    zdb_core.codec.storage_codec.encode_bytes(mut start, zdb_core.partition.security_catalog.catalog_partition_id)
-    zdb_core.codec.storage_codec.encode_bytes_no_term(mut start, "schema:")
-    let end = clone_bytes(start.view_of())
-    end.push(0xFFu8)
-
-    let rules: Vec<zdb_core.model.schema.SchemaRule> = Vec.new()
-    let it = try {
-        pe.lsm.iterator(start.view_of(), end.view_of(), .None)?
-    } catch {
-        _ => fail SnapshotError.StorageFailure
-    }
-    while true {
-        let opt = try {
-            it.next()?
-        } catch {
-            _ => {
-                it.close()
-                fail SnapshotError.StorageFailure
-            }
-        }
-        match move opt {
-            .None => break,
-            .Some(kv) => {
-                let rule = try {
-                    zdb_core.model.schema.decode_schema_rule(kv.value.view_of())?
-                } catch {
-                    _ => {
-                        it.close()
-                        fail SnapshotError.CorruptSnapshot
-                    }
-                }
-                rules.push(move rule)
-            }
-        }
-    }
-    it.close()
-
-    if schema_ver > 0u64 || rules.len() > 0u64 {
-        pe.register_schema_version(schema_ver, rules.view_of())
-    } else {
-        zdb_core.partition.partition_engine.PartitionEngine.reset_schemas(pe)
+        zdb_core.partition.partition_engine.PartitionError.CorruptData => fail SnapshotError.CorruptSnapshot,
+        _ => fail SnapshotError.StorageFailure,
     }
 }
 

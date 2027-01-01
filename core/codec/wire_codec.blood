@@ -140,6 +140,12 @@ pub fn FrameHeader.encode(hdr: FrameHeader) -> [u8; 16] {
     buf
 }
 
+/// Only classifies a frame for delivery scheduling. Dispatch still validates
+/// the entire header and payload before creating a subscription.
+pub fn is_subscribe_frame(bytes: [u8]) -> bool {
+    bytes.len() >= header_size && bytes[3] == MsgType.SubscribeReq.to_u8()
+}
+
 pub fn FrameHeader.decode(bytes: [u8]) -> FrameHeader fails { WireError } {
     if bytes.len() < header_size {
         fail WireError.UnexpectedEof
@@ -353,38 +359,28 @@ pub fn write_bytes(mut buf: Vec<u8>, s: [u8]) {
 }
 
 pub fn read_u16_le(input: [u8], mut pos: u64) -> u16 fails { WireError } {
-    if pos + 2 > input.len() {
+    if pos > input.len || input.len - pos < 2u64 {
         fail WireError.UnexpectedEof
     }
-    let v = input[pos].to_u16() | (input[pos + 1].to_u16() << 8)
+    let v = std.bytes.load_u16_le(input, pos)
     pos = pos + 2
     v
 }
 
 pub fn read_u32_le(input: [u8], mut pos: u64) -> u32 fails { WireError } {
-    if pos + 4 > input.len() {
+    if pos > input.len || input.len - pos < 4u64 {
         fail WireError.UnexpectedEof
     }
-    let v = input[pos].to_u32() |
-            (input[pos + 1].to_u32() << 8) |
-            (input[pos + 2].to_u32() << 16) |
-            (input[pos + 3].to_u32() << 24)
+    let v = std.bytes.load_u32_le(input, pos)
     pos = pos + 4
     v
 }
 
 pub fn read_u64_le(input: [u8], mut pos: u64) -> u64 fails { WireError } {
-    if pos + 8 > input.len() {
+    if pos > input.len || input.len - pos < 8u64 {
         fail WireError.UnexpectedEof
     }
-    let v = input[pos].to_u64() |
-            (input[pos + 1].to_u64() << 8) |
-            (input[pos + 2].to_u64() << 16) |
-            (input[pos + 3].to_u64() << 24) |
-            (input[pos + 4].to_u64() << 32) |
-            (input[pos + 5].to_u64() << 40) |
-            (input[pos + 6].to_u64() << 48) |
-            (input[pos + 7].to_u64() << 56)
+    let v = std.bytes.load_u64_le(input, pos)
     pos = pos + 8
     v
 }

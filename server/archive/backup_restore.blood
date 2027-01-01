@@ -27,6 +27,8 @@ pub enum BackupError {
     InvalidNodeId,
     BackupBudgetExceeded,
     InvalidTargetDir,
+    DirectoryBusy,
+    InterruptedRestore,
     MissingWalArchive,
     WalArchiveGap,
     TargetSeqNotReached,
@@ -35,8 +37,10 @@ pub enum BackupError {
     LineageMismatch,
     DirSyncFailed,
     RestoreRollbackIncomplete,
+    RestoredCleanupRequired(str),
     RestoreFaultInjected,
     ObjectStore(zdb_server.archive.local_object_store.ObjectStoreError),
+    PublicationUnknown(zdb_server.archive.local_object_store.ObjectStoreError),
     WalArchive(zdb_server.archive.wal_archiver.WalArchiveError),
     Storage(zdb_core.storage.lsm.LsmError),
     Io(std.sys.IoError),
@@ -89,7 +93,7 @@ pub struct RestoreFromArchiveOptions {
     pub backup_id_or_path: str,
     pub target_data_dir: str,
     pub archive_endpoint: str = "",
-    pub archive_bucket: str = "zdb-backups",
+    pub archive_bucket: str = "hemefox-backups",
     pub signing_key: Option<str> = .None,
     pub bearer_token: Option<str> = .None,
     pub max_total_bytes: u64 = default_max_total_backup_bytes,
@@ -277,29 +281,6 @@ priv fn put_u64_be(mut out: [u8; 8], v: u64) {
     out[5] = ((v >> 16) & 0xFFu64).to_u8()
     out[6] = ((v >> 8) & 0xFFu64).to_u8()
     out[7] = (v & 0xFFu64).to_u8()
-}
-
-priv fn put_u64_le_slice(mut out: [u8], v: u64) {
-    out[0] = (v & 0xFFu64).to_u8()
-    out[1] = ((v >> 8) & 0xFFu64).to_u8()
-    out[2] = ((v >> 16) & 0xFFu64).to_u8()
-    out[3] = ((v >> 24) & 0xFFu64).to_u8()
-    out[4] = ((v >> 32) & 0xFFu64).to_u8()
-    out[5] = ((v >> 40) & 0xFFu64).to_u8()
-    out[6] = ((v >> 48) & 0xFFu64).to_u8()
-    out[7] = ((v >> 56) & 0xFFu64).to_u8()
-}
-
-priv fn pad_u64_8(v: u64) -> str {
-    let tmp = std.bytes.Bytes.new()
-    tmp.push_u64(v)
-    let out = std.bytes.Bytes.with_capacity(8u64)
-    let len = tmp.len()
-    while len + out.len() < 8u64 {
-        out.push_byte('0')
-    }
-    out.push_bytes(tmp.view_of())
-    out.into_str_lossy()
 }
 
 priv fn push_i64_str(mut out: std.bytes.Bytes, v: i64) {
@@ -795,6 +776,92 @@ priv fn load_wal_manifest_mapped(
     }
 }
 
+// Only used in the private staging directory. A barrier is mandatory at
+// each segment and target boundary. The staged engine must be fully
+// durable before updating its epoch or renaming it into service.
+priv struct ReplayGroup {
+    count: u64 = 0u64,
+    bytes: u64 = 0u64,
+    last_seq: u64 = 0u64,
+}
+
+priv fn ReplayGroup.commit(
+    mut group: ReplayGroup, lsm: zdb_core.storage.lsm.LsmEngine,
+) needs { zdb_core.io.storage_io.StorageIo } fails { BackupError } {
+    if group.count == 0u64 { return }
+    try { lsm.sync_wal(group.count)? } catch { e => fail wrap_lsm(e) }
+    if lsm.latest_durable_seq() != group.last_seq { fail BackupError.WalArchiveGap }
+    group.count = 0u64
+    group.bytes = 0u64
+}
+
+priv fn ReplayGroup.append(
+    mut group: ReplayGroup, lsm: zdb_core.storage.lsm.LsmEngine, seq: u64, payload: [u8],
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { BackupError } {
+    let byte_limit = 1048576u64
+    if group.bytes + payload.len > byte_limit { group.commit(lsm)? }
+    let dec = try { zdb_core.storage.wal.decode_batch_payload(payload)? }
+        catch { _ => fail BackupError.BackupIntegrityMismatch }
+    let applied = try { lsm.apply_batch_deferred_sync(dec.entries.view_of(), dec.range_deletes.view_of())? }
+        catch {
+            zdb_core.storage.lsm.LsmError.WriteStall => {
+                // Capacity checks precede append. Seal the preceding
+                // prefix before freeing memory, then admit this frame once.
+                group.commit(lsm)?
+                try {
+                    lsm.flush()?
+                    lsm.apply_batch_deferred_sync(dec.entries.view_of(), dec.range_deletes.view_of())?
+                } catch { e => fail wrap_lsm(e) }
+            }
+            e => fail wrap_lsm(e)
+        }
+    if applied != seq { fail BackupError.WalArchiveGap }
+    group.count = group.count + 1u64
+    group.bytes = group.bytes + payload.len
+    group.last_seq = seq
+    if group.count >= 64u64 || group.bytes >= byte_limit { group.commit(lsm)? }
+}
+
+priv fn map_page_error(move e: zdb_server.archive.wal_archiver.WalArchiveError) -> BackupError {
+    match move e {
+        .ArchiveBudgetExceeded => .BackupBudgetExceeded,
+        .InvalidWalSignature => .InvalidWalSignature,
+        .InvalidWalManifest | .CorruptWalArchive | .ObjectStore(.NotFound) |
+        .ObjectStore(.ResponseTooLarge) => .BackupIntegrityMismatch,
+        other => .WalArchive(move other),
+    }
+}
+
+// Start with the first sealed page that intersects the replay range.
+// Only the active tail and one historical page need to stay resident.
+priv fn segment_window(
+    client: zdb_server.archive.local_object_store.ObjectStoreClient,
+    manifest: zdb_server.archive.wal_archiver.WalArchiveManifest,
+    after: u64, mut budget: u64,
+) -> (Vec<zdb_server.archive.wal_archiver.WalSegmentMeta>, bool) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls,
+} fails { BackupError } {
+    let refs = manifest.history.view_of()
+    let lo = 0u64
+    let hi = refs.len
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if refs[mid].last_seq <= after { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < refs.len {
+        let page = refs[lo]
+        if page.byte_len > budget { fail .BackupBudgetExceeded }
+        budget = budget - page.byte_len
+        let old = try {
+            zdb_server.archive.wal_archiver.read_history(
+                client, manifest.database_epoch, manifest.node_id, manifest.lineage_id, page,
+            )?
+        } catch { e => fail map_page_error(move e) }
+        return (move old, true)
+    }
+    (sort_wal_segments(manifest.segments.view_of()), false)
+}
+
 priv fn replay_archived_wal_for_pitr(
     client: zdb_server.archive.local_object_store.ObjectStoreClient,
     lsm: zdb_core.storage.lsm.LsmEngine,
@@ -833,19 +900,29 @@ priv fn replay_archived_wal_for_pitr(
     let manifest = load_wal_manifest_mapped(client, base_epoch, node_id)?
     validate_pitr_manifest(manifest, base_epoch, expected_lineage_id, allow_legacy_lineage)?
 
-    let sorted_segs = sort_wal_segments(manifest.segments.view_of())
+    let (sorted_segs, has_history) = segment_window(client, manifest, base_seq, mut remaining_budget)?
     validate_pitr_target_time_horizon(manifest, sorted_segs.view_of(), target_time_ns)?
 
     let stop_replay = false
     let manifest_reloaded = false
     let seg_idx: u64 = 0u64
 
-    while seg_idx < sorted_segs.len() {
-        if stop_replay { break }
-        let seg = sorted_segs[seg_idx].duplicate()
+    while !stop_replay {
         if target_seq is .Some(tseq) {
             if res.max_replayed_seq >= tseq { break }
         }
+        if seg_idx >= sorted_segs.len() {
+            if !has_history { break }
+            if sorted_segs.len() == 0u64 || res.max_replayed_seq < sorted_segs[sorted_segs.len() - 1u64].max_seq {
+                fail .WalArchiveGap
+            }
+            let (next, remains) = segment_window(client, manifest, res.max_replayed_seq, mut remaining_budget)?
+            sorted_segs = move next
+            has_history = remains
+            seg_idx = 0u64
+            continue
+        }
+        let seg = sorted_segs[seg_idx].duplicate()
         if seg.max_seq <= res.max_replayed_seq {
             seg_idx = seg_idx + 1u64
             continue
@@ -894,7 +971,7 @@ priv fn replay_archived_wal_for_pitr(
 
                 let new_manifest = load_wal_manifest_mapped(client, base_epoch, node_id)?
                 validate_pitr_manifest(new_manifest, base_epoch, expected_lineage_id, allow_legacy_lineage)?
-                let new_sorted = sort_wal_segments(new_manifest.segments.view_of())
+                let (new_sorted, new_history) = segment_window(client, new_manifest, res.max_replayed_seq, mut remaining_budget)?
                 validate_pitr_target_time_horizon(new_manifest, new_sorted.view_of(), target_time_ns)?
 
                 let found_idx: Option<u64> = .None
@@ -907,13 +984,14 @@ priv fn replay_archived_wal_for_pitr(
                 let next_idx = found_idx ?? { fail .BackupIntegrityMismatch }
                 manifest = move new_manifest
                 sorted_segs = move new_sorted
+                has_history = new_history
                 seg_idx = next_idx
                 continue
             },
             .Err(e) => fail wrap_obj(e),
         }
 
-        if raw.len() != seg.byte_len || std.hash.crc32c(raw.view_of()) != seg.crc32c {
+        if raw.len() != seg.byte_len || zdb_core.io.storage_io.StorageIo.crc32c_from(0u32, raw.view_of()) != seg.crc32c {
             fail .BackupIntegrityMismatch
         }
         let signing_required = match client.signing_key {
@@ -947,6 +1025,8 @@ priv fn replay_archived_wal_for_pitr(
         let raw_view = raw.view_of()
         let offset = zdb_core.storage.wal.wal_header_bytes
         let seg_applied_any = false
+        let group = ReplayGroup {}
+        let timeline = zdb_server.archive.wal_archiver.TimelineReader.new()
 
         while offset + zdb_core.storage.wal.frame_header_bytes <= raw_view.len {
             let (raw_len, _) = read_u32_le(raw_view, offset)?
@@ -971,29 +1051,22 @@ priv fn replay_archived_wal_for_pitr(
                 }
             }
             if target_time_ns is .Some(tts) {
-                let frame_ts = seg.timestamp_for_seq(seq)
+                let frame_ts = try {
+                    timeline.timestamp(client, base_epoch, node_id, seg, seq, mut remaining_budget)?
+                } catch { e => fail map_page_error(move e) }
                 if frame_ts > tts {
                     stop_replay = true
                     break
                 }
             }
 
-            let dec = try {
-                zdb_core.storage.wal.decode_batch_payload(payload)?
-            } catch {
-                _ => fail BackupError.BackupIntegrityMismatch
-            }
-
-            let _applied = try {
-                lsm.apply_batch(dec.entries.view_of(), dec.range_deletes.view_of(), true)?
-            } catch {
-                e => fail wrap_lsm(e)
-            }
+            group.append(lsm, seq, payload)?
             res.max_replayed_seq = seq
             res.frames_replayed = res.frames_replayed + 1u64
             seg_applied_any = true
         }
 
+        group.commit(lsm)?
         if seg_applied_any {
             res.segments_replayed = res.segments_replayed + 1u64
         }
@@ -1146,6 +1219,21 @@ pub enum RestoreFaultPoint {
     SubdirFsyncFail,
     PartialRollbackFail,
     InPlacePromoteInterrupt,
+    CleanupRemoveFail,
+    CleanupSyncFail,
+}
+
+// Once the new directory is durable, cleanup failure has a different
+// outcome from a failed promotion. Preserve the path for the operator.
+priv fn cleanup_after_restore(
+    path: str, fault: Option<RestoreFaultPoint>,
+) needs { std.sys.Fs } fails { BackupError } {
+    if fault == .Some(.CleanupRemoveFail) { fail .RestoredCleanupRequired(path.clone()) }
+    try { std.sys.Fs.remove_tree(path)? } catch {
+        e => if e.kind != .NotFound { fail .RestoredCleanupRequired(path.clone()) }
+    }
+    if fault == .Some(.CleanupSyncFail) { fail .RestoredCleanupRequired(path.clone()) }
+    try { fsync_parent_dir_path(path)? } catch { _ => fail .RestoredCleanupRequired(path.clone()) }
 }
 
 priv fn fsync_dir_path(path: str) needs { std.sys.Fs } fails { BackupError } {
@@ -1409,7 +1497,9 @@ pub fn replace_dir_in_place_internal(
     let subdirs = ["sst", "wal"]
     for sub_name in subdirs {
         let sub_path = "${target_path}/${sub_name}"
-        let exists = try { std.sys.Fs.exists(sub_path)? } catch { std.sys.IoError { .. } => false }
+        let exists = try { std.sys.Fs.exists(sub_path)? } catch {
+            e => { preserve_stage = true; fail wrap_sys_io(move e) }
+        }
         if exists {
             let sub_sync_res: Result<(), BackupError> = if fault_point == .Some(.SubdirFsyncFail) {
                 .Err(.DirSyncFailed)
@@ -1425,11 +1515,10 @@ pub fn replace_dir_in_place_internal(
         }
     }
 
-    // 5. Cleanup scratch dirs ONLY AFTER new target is durably in place.
-    let _ = try { std.sys.Fs.remove_tree(local_prev_path)? }
-    let _ = try { std.sys.Fs.remove_tree(local_stage_path)? }
     preserve_stage = true
-    let _ = try { std.sys.Fs.remove_tree(staging_path)? }
+    cleanup_after_restore(local_prev_path, fault_point)?
+    cleanup_after_restore(local_stage_path, fault_point)?
+    cleanup_after_restore(staging_path, fault_point)?
 }
 
 pub fn commit_staged_directory_internal(
@@ -1510,7 +1599,7 @@ pub fn commit_staged_directory_internal(
         fail .DirSyncFailed
     }
     fsync_parent_dir_path(target_path)?
-    let _ = try { std.sys.Fs.remove_tree(prev_path)? }
+    cleanup_after_restore(prev_path, fault_point)?
 }
 
 // --- Public BackupManager API ---
@@ -1567,11 +1656,8 @@ pub fn BackupManager.prepare_backup_snapshot_with_options(
     }
 
     let checkpoint_ts_ns: i64 = if cp.ts_ns > 0 { cp.ts_ns } else { zdb_core.io.clock.Clock.now_ns() }
-    let empty_wal_seg_id = std.num.max(1u64, cp.wal_min_segment)
-    let empty_wal_rel = "wal/wal_${pad_u64_8(empty_wal_seg_id)}.log"
-    let empty_wal_bytes: Vec<u8> = Vec.with_capacity(zdb_core.storage.wal.wal_header_bytes)
-    empty_wal_bytes.push_bytes(zdb_core.storage.wal.wal_magic)
-    push_u64_le(mut empty_wal_bytes, empty_wal_seg_id)
+    let (empty_wal_rel, header) = zdb_core.storage.wal.checkpoint_segment(cp.wal_min_segment)
+    let empty_wal_bytes = header.to_vec()
 
     let wal_files: Vec<PreparedFile> = Vec.with_capacity(1u64)
     wal_files.push(PreparedFile {
@@ -1666,7 +1752,7 @@ pub fn BackupManager.upload_backup_snapshot(
         client.signing_key,
     )
     let meta_key = "backups/${prep.backup_name}/backup_meta.bin"
-    try { client.put_object(meta_key, desc_bytes.view_of())? } catch { e => fail wrap_obj(e) }
+    try { client.put_object(meta_key, desc_bytes.view_of())? } catch { e => fail BackupError.PublicationUnknown(e) }
     total_bytes = total_bytes + desc_bytes.len()
 
     let json_meta = encode_backup_meta_json(
@@ -1678,7 +1764,7 @@ pub fn BackupManager.upload_backup_snapshot(
         prep.lineage_id,
     )
     let json_key = "backups/${prep.backup_name}/backup_meta.json"
-    try { client.put_object(json_key, json_meta)? } catch { e => fail wrap_obj(e) }
+    try { client.put_object(json_key, json_meta)? } catch { e => fail BackupError.PublicationUnknown(e) }
     total_bytes = total_bytes + json_meta.len()
 
     BackupSummary {
@@ -1784,11 +1870,7 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
         })
     }
 
-    let empty_wal_seg_id = std.num.max(1u64, cp.wal_min_segment)
-    let empty_wal_rel = "wal/wal_${pad_u64_8(empty_wal_seg_id)}.log"
-    let empty_wal_hdr: [u8; 16] = [0u8; 16]
-    for i in 0..8u64 { empty_wal_hdr[i] = zdb_core.storage.wal.wal_magic[i] }
-    put_u64_le_slice(mut empty_wal_hdr[8u64..16u64], empty_wal_seg_id)
+    let (empty_wal_rel, empty_wal_hdr) = zdb_core.storage.wal.checkpoint_segment(cp.wal_min_segment)
     let wh = std.crypto.Sha256.new()
     wh.update(empty_wal_hdr)
     let empty_wal_sha256 = wh.finish()
@@ -1818,7 +1900,7 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
         client.signing_key,
     )
     let meta_key = "backups/${backup_name}/backup_meta.bin"
-    try { client.put_object(meta_key, desc_bytes.view_of())? } catch { e => fail wrap_obj(e) }
+    try { client.put_object(meta_key, desc_bytes.view_of())? } catch { e => fail BackupError.PublicationUnknown(e) }
     total_bytes = total_bytes + desc_bytes.len()
 
     let json_meta = encode_backup_meta_json(
@@ -1830,7 +1912,7 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
         effective_lineage,
     )
     let json_key = "backups/${backup_name}/backup_meta.json"
-    try { client.put_object(json_key, json_meta)? } catch { e => fail wrap_obj(e) }
+    try { client.put_object(json_key, json_meta)? } catch { e => fail BackupError.PublicationUnknown(e) }
     total_bytes = total_bytes + json_meta.len()
 
     BackupSummary {
@@ -2074,9 +2156,9 @@ priv fn restore_from_store_pitr_for_node_internal(
     let staging_path = "${clean_target}.restore_staging.${ts_ms}_${rand_hex}"
     try { std.sys.Fs.create_dir(staging_path)? } catch { e => fail wrap_sys_io(move e) }
 
-    let staging_committed = false
+    let remove_stage = true
     defer {
-        if !staging_committed {
+        if remove_stage {
             let _ = try { std.sys.Fs.remove_tree(staging_path)? }
         }
     }
@@ -2134,9 +2216,13 @@ priv fn restore_from_store_pitr_for_node_internal(
     let wal_frames_replayed: u64 = 0u64
     let recovered_max_seq: u64 = 0u64
 
+    // Downloads and the atomic rename use paths relative to the process.
+    // The caller can have its storage layer rooted at the live database.
+    // Resolve all staged LSM and sidecar operations in the same new tree.
+    let absolute_staging = try { std.sys.Fs.resolve(staging_path)? } catch { e => fail wrap_sys_io(move e) }
     {
         let lsm = try {
-            zdb_core.storage.lsm.LsmEngine.open(staging_path, zdb_core.storage.lsm.LsmConfig {
+            zdb_core.storage.lsm.LsmEngine.open(absolute_staging, zdb_core.storage.lsm.LsmConfig {
                 wal_sync_durable_meta_per_commit: false,
             })?
         } catch {
@@ -2189,7 +2275,7 @@ priv fn restore_from_store_pitr_for_node_internal(
         let _ = try { lsm.apply_write_batch(wb, true)? } catch { e => fail wrap_lsm(e) }
     }
 
-    let dmeta_path = "${staging_path}/wal/${zdb_core.storage.wal.wal_durable_meta_filename}"
+    let dmeta_path = "${absolute_staging}/wal/${zdb_core.storage.wal.wal_durable_meta_filename}"
     let rm_res: Result<(), zdb_core.io.storage_io.StorageError> = try {
         zdb_core.io.storage_io.StorageIo.remove(dmeta_path)?
     }
@@ -2202,8 +2288,22 @@ priv fn restore_from_store_pitr_for_node_internal(
     fsync_dir_path(staging_path)?
 
     // 4. Atomically replace `clean_target` with the verified staging directory
-    commit_staged_directory_internal(staging_path, clean_target, .None)?
-    staging_committed = true
+    let ownership = try { zdb_core_posix.directory.begin_cutover(clean_target, staging_path)? } catch {
+        zdb_core_posix.directory.OwnerError.Busy => fail .DirectoryBusy,
+        zdb_core_posix.directory.OwnerError.IncompleteRestore => fail .InterruptedRestore,
+        zdb_core_posix.directory.OwnerError.InvalidDirectory => fail .InvalidTargetDir,
+        zdb_core_posix.directory.OwnerError.Io(err) => fail wrap_sys_io(move err),
+    }
+    defer ownership.close()
+    try { commit_staged_directory_internal(staging_path, clean_target, .None)? } catch {
+        err => {
+            if err is .RestoredCleanupRequired(_) || err is .RestoreRollbackIncomplete || err is .DirSyncFailed {
+                remove_stage = false
+            }
+            fail err
+        }
+    }
+    remove_stage = false
 
     RestoreSummary {
         backup_name: backup_name.clone(),
@@ -2235,7 +2335,7 @@ pub fn BackupManager.restore_from_archive(
     let bucket_default = if opts.archive_bucket.len() > 0u64 {
         opts.archive_bucket
     } else {
-        "zdb-backups"
+        "hemefox-backups"
     }
 
     let (client, backup_name): (zdb_server.archive.local_object_store.ObjectStoreClient, str) =
@@ -2767,7 +2867,7 @@ test "generateImmutableBackupId produces collision-resistant safe IDs and restor
         let dst_dir = "${base}/dst_p05"
         std.sys.Fs.make_dir_all(src_dir)?
 
-        let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "zdb-backups")
+        let client = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_dir, "hemefox-backups")
         {
             let posix = zdb_core_posix.posix_io.PosixStorageIo.new(src_dir)
             defer posix.close()
@@ -2794,7 +2894,7 @@ test "generateImmutableBackupId produces collision-resistant safe IDs and restor
             }
         }
 
-        let direct_path = "${arch_dir}/zdb-backups/backups/${id1}"
+        let direct_path = "${arch_dir}/hemefox-backups/backups/${id1}"
         let root_posix = zdb_core_posix.posix_io.PosixStorageIo.new(".")
         defer root_posix.close()
         let rsum = provide {
@@ -2802,12 +2902,33 @@ test "generateImmutableBackupId produces collision-resistant safe IDs and restor
             zdb_core_posix.real_clock.RealClock,
         } {
             BackupManager.restore_from_archive(RestoreFromArchiveOptions {
-                backup_id_or_path: direct_path,
+                backup_id_or_path: direct_path.clone(),
                 target_data_dir: dst_dir,
             })?
         }
         assert rsum.backup_name == id1
         assert rsum.new_epoch == 2u64
+
+        let relative = "restore-relative-${std.sys.Clock.now()}"
+        defer { let _ = try { std.sys.Fs.remove_tree(relative)? } }
+        let target_io = zdb_core_posix.posix_io.PosixStorageIo.new(relative)
+        defer target_io.close()
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(target_io.handle()),
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            let restored = BackupManager.restore_from_archive(RestoreFromArchiveOptions {
+                backup_id_or_path: direct_path.clone(),
+                target_data_dir: relative.clone(),
+            })?
+            let reopened = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {})?
+            defer reopened.close()
+            assert restored.new_epoch == 2u64 && reopened.stats().database_epoch == 2u64
+            let pe = make_test_pe(reopened)
+            defer pe.close()
+            let path = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?
+            assert pe.get(path, .None, .None)? is .Some(_)
+        }
     }
 }
 
@@ -2859,6 +2980,7 @@ test "Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetSeqNo
                     zdb_server.archive.wal_archiver.WalArchiverOptions.for_node("node-fc"),
                 )
                 defer arch.close()
+                arch.attach_lsm(lsm.share())
 
                 let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k0", "base")], [], true)?
                 let _bsum = BackupManager.backup_to_store(lsm, client, "fc-base")?
@@ -2947,6 +3069,83 @@ test "Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetSeqNo
     }
 }
 
+// Test-only layer. Arm the error on the WAL write containing the
+// fixture's post-checkpoint value. All earlier barriers must succeed.
+priv struct BarrierFault {
+    armed_handle: Option<u64> = .None,
+    failed: bool = false,
+}
+
+priv fn release_fault(move st: std.sync.Shared<std.sync.Mutex<BarrierFault>>) {
+    std.sync.Shared.release_mutex(move st)
+}
+
+priv layer FailReplaySync(
+    move state: std.sync.Shared<std.sync.Mutex<BarrierFault>>,
+): zdb_core.io.storage_io.StorageIo needs { zdb_core.io.storage_io.StorageIo } {
+    defer release_fault(move state)
+
+    fn acquire_directory(path: str) -> Option<u64> fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.acquire_directory(path)?
+    }
+    fn open(path: str, flags: zdb_core.io.storage_io.OpenFlags) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.open(path, flags)?
+    }
+    fn close(handle: u64) { zdb_core.io.storage_io.StorageIo.close(handle) }
+    fn pread(handle: u64, mut buf: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.pread(handle, mut buf, offset)?
+    }
+    fn pwrite(handle: u64, data: [u8], offset: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        let n = zdb_core.io.storage_io.StorageIo.pwrite(handle, data, offset)?
+        let label = "from-core-2"
+        let i = 0u64
+        while i + label.len() <= n {
+            if std.bytes.eq(data[i..i + label.len()], label) {
+                std.sync.Shared.with_mutex(state) { mut st => st.armed_handle = .Some(handle) }
+                break
+            }
+            i = i + 1u64
+        }
+        n
+    }
+    fn fsync(handle: u64) fails { zdb_core.io.storage_io.StorageError } {
+        let reject = std.sync.Shared.with_mutex(state) { mut st =>
+            if st.armed_handle != .Some(handle) { return false }
+            st.failed = true
+            true
+        }
+        if reject { fail .InputOutput }
+        zdb_core.io.storage_io.StorageIo.fsync(handle)?
+    }
+    fn sync_on_open(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.sync_on_open(path)?
+    }
+    fn truncate(handle: u64, new_len: u64) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.truncate(handle, new_len)?
+    }
+    fn file_size(handle: u64) -> u64 fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.file_size(handle)?
+    }
+    fn rename(old_path: str, new_path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.rename(old_path, new_path)?
+    }
+    fn remove(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.remove(path)?
+    }
+    fn list_dir(path: str) -> Vec<str> fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.list_dir(path)?
+    }
+    fn mkdir_all(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.mkdir_all(path)?
+    }
+    fn sync_dir(path: str) fails { zdb_core.io.storage_io.StorageError } {
+        zdb_core.io.storage_io.StorageIo.sync_dir(path)?
+    }
+    fn advise(handle: u64, offset: u64, len: u64, advice: zdb_core.io.storage_io.FileAdvice) {
+        zdb_core.io.storage_io.StorageIo.advise(handle, offset, len, advice)
+    }
+}
+
 test "BackupDescriptor preserves source_node_id + lineage_id, auto-selects non-default node archive, and enforces LineageMismatch, TargetBeforeCheckpoint, TargetTimeNotReached" {
     provide {
         std.sys.SystemFs,
@@ -2998,6 +3197,7 @@ test "BackupDescriptor preserves source_node_id + lineage_id, auto-selects non-d
                     zdb_server.archive.wal_archiver.WalArchiverOptions.for_node("zdb-core-2"),
                 )
                 defer arch.close()
+                arch.attach_lsm(lsm.share())
                 expected_lineage = arch.lineage_id()
                 assert expected_lineage.len() == zdb_server.archive.wal_archiver.wal_lineage_hex_len
 
@@ -3028,6 +3228,38 @@ test "BackupDescriptor preserves source_node_id + lineage_id, auto-selects non-d
                 ts_after_write = clk.now_ns()
                 let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("post-pitr", "from-core-2")], [], true)?
                 let _ = arch.archive_once()?
+            }
+        }
+
+        // A failure at the final staged group barrier must leave the
+        // existing target byte-for-byte reachable and retire staging.
+        {
+            let root_posix = zdb_core_posix.posix_io.PosixStorageIo.new(".")
+            defer root_posix.close()
+            let target = "${base}/barrier-test"
+            provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(root_posix.handle()),
+                zdb_core_posix.real_clock.RealClock,
+            } {
+                create_populated_test_db(target, "before", "intact")?
+                let old = std.sys.Fs.stat(target)?
+                let fault = std.sync.Shared.new_mutex(BarrierFault {})
+                defer std.sync.Shared.release_mutex(move fault)
+                let failed = provide { FailReplaySync(fault.share()) } {
+                    try { BackupManager.restore_from_archive(RestoreFromArchiveOptions {
+                        backup_id_or_path: "core2-snap",
+                        target_data_dir: target.clone(),
+                        archive_endpoint: arch_dir.clone(),
+                        archive_bucket: "zdb-f5-pitr",
+                        target_seq: .Some(4u64),
+                    })? }
+                }
+                assert std.sync.Shared.with_mutex(fault) { s => s.failed }
+                assert failed is .Err(.Storage(.Io(.InputOutput)))
+                assert std.sys.Fs.stat(target)?.file_id() == old.file_id()
+                assert find_prefix_entry(base, "barrier-test.restore_")? is .None
+                assert std.bytes.eq(read_key_from_test_db(target, "before")?.unwrap_or(Vec.new()).view_of(), "intact")
+                assert read_key_from_test_db(target, "post-pitr")? is .None
             }
         }
 
@@ -3169,6 +3401,7 @@ test "Consistent-cut streamed backup has zero post-checkpoint WAL overshoot, rej
                     zdb_server.archive.wal_archiver.WalArchiverOptions.for_node("node-cut"),
                 )
                 defer arch.close()
+                arch.attach_lsm(lsm.share())
 
                 let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("pre-1", "ok-1")], [], true)?
                 let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("pre-2", "ok-2")], [], true)?
@@ -3346,6 +3579,7 @@ test "restoreFromArchive rejects mixed lineage-less/lineage-bearing states unles
                     zdb_server.archive.wal_archiver.WalArchiverOptions.for_node(node_id),
                 )
                 defer arch.close()
+                arch.attach_lsm(lsm.share())
 
                 let _lin_bsum = BackupManager.backup_to_store_with_options(
                     lsm,
@@ -3588,6 +3822,7 @@ test "replayArchivedWalForPitr reloads manifest ONCE on segment NotFound and fai
                     zdb_server.archive.wal_archiver.WalArchiverOptions.for_node_with_grace(node_id, 0),
                 )
                 defer arch.close()
+                arch.attach_lsm(lsm.share())
 
                 let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k0", "base")], [], true)?
                 let _bsum = BackupManager.backup_to_store_with_options(
@@ -3793,6 +4028,7 @@ test "pitr: replayArchivedWalForPitr re-validates target_time_ns horizon on refr
                     zdb_server.archive.wal_archiver.WalArchiverOptions.for_node_with_grace(node_id, 0),
                 )
                 defer arch.close()
+                arch.attach_lsm(lsm.share())
 
                 let _ = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("k0", "base")], [], true)?
                 let _bsum = BackupManager.backup_to_store_with_options(
@@ -4000,7 +4236,7 @@ priv fn find_prefix_entry(parent_path: str, prefix: str) -> Option<str> needs { 
     .None
 }
 
-test "restore durability fault injection exercises all 6 failure modes and preserves recoverability + .restore_prev" {
+test "restore durability faults preserve recovery files and report post-publication cleanup separately" {
     provide {
         std.sys.SystemFs,
         std.sys.Clock.Live,
@@ -4026,6 +4262,8 @@ test "restore durability fault injection exercises all 6 failure modes and prese
 
             let r: Result<(), BackupError> = try { commit_staged_directory_internal(stage, target, .Some(.ExistingDirRenameFail))? }
             assert r is .Err(.RestoreFaultInjected)
+            assert (try { read_key_from_test_db(target, "k")? }) is .Err(.Storage(.Io(.InterruptedRestore)))
+            std.sys.Fs.rename(stage, "${case_dir}/saved-stage")?
             assert std.bytes.eq(read_key_from_test_db(target, "k")?.unwrap_or(Vec.new()).view_of(), "orig-db")
             assert find_prefix_entry(case_dir, "target.restore_prev.")? is .None
         }
@@ -4040,6 +4278,8 @@ test "restore durability fault injection exercises all 6 failure modes and prese
 
             let r: Result<(), BackupError> = try { commit_staged_directory_internal(stage, target, .Some(.StagingPromoteFail))? }
             assert r is .Err(.RestoreFaultInjected)
+            assert (try { read_key_from_test_db(target, "k")? }) is .Err(.Storage(.Io(.InterruptedRestore)))
+            std.sys.Fs.rename(stage, "${case_dir}/saved-stage")?
             assert std.bytes.eq(read_key_from_test_db(target, "k")?.unwrap_or(Vec.new()).view_of(), "orig-db")
             assert find_prefix_entry(case_dir, "target.restore_prev.")? is .None
         }
@@ -4054,10 +4294,16 @@ test "restore durability fault injection exercises all 6 failure modes and prese
 
             let r: Result<(), BackupError> = try { commit_staged_directory_internal(stage, target, .Some(.ParentDirFsyncFail))? }
             assert r is .Err(.DirSyncFailed)
-            assert std.bytes.eq(read_key_from_test_db(target, "k")?.unwrap_or(Vec.new()).view_of(), "new-db")
+            assert (try { read_key_from_test_db(target, "k")? }) is .Err(.Storage(.Io(.InterruptedRestore)))
             let prev_path = find_prefix_entry(case_dir, "target.restore_prev.")? ?? ""
             assert prev_path.len() > 0u64
             assert std.bytes.eq(read_key_from_test_db(prev_path, "k")?.unwrap_or(Vec.new()).view_of(), "orig-db")
+            std.sys.Fs.rename(prev_path, "${case_dir}/saved-previous")?
+            if find_prefix_entry(target, ".restore_staging.")? is .Some(stg) {
+                std.sys.Fs.rename(stg, "${case_dir}/saved-inside")?
+            }
+            if std.sys.Fs.exists(stage)? { std.sys.Fs.rename(stage, "${case_dir}/saved-stage")? }
+            assert std.bytes.eq(read_key_from_test_db(target, "k")?.unwrap_or(Vec.new()).view_of(), "new-db")
         }
 
         // 4. SubdirFsyncFail
@@ -4070,10 +4316,16 @@ test "restore durability fault injection exercises all 6 failure modes and prese
 
             let r: Result<(), BackupError> = try { replace_dir_in_place_internal(stage, target, .Some(.SubdirFsyncFail))? }
             assert r is .Err(.DirSyncFailed)
-            assert std.bytes.eq(read_key_from_test_db(target, "k")?.unwrap_or(Vec.new()).view_of(), "new-db")
+            assert (try { read_key_from_test_db(target, "k")? }) is .Err(.Storage(.Io(.InterruptedRestore)))
             let prev_path = find_prefix_entry(target, ".restore_prev.")? ?? ""
             assert prev_path.len() > 0u64
             assert std.bytes.eq(read_key_from_test_db(prev_path, "k")?.unwrap_or(Vec.new()).view_of(), "orig-db")
+            std.sys.Fs.rename(prev_path, "${case_dir}/saved-previous")?
+            if find_prefix_entry(target, ".restore_staging.")? is .Some(stg) {
+                std.sys.Fs.rename(stg, "${case_dir}/saved-inside")?
+            }
+            if std.sys.Fs.exists(stage)? { std.sys.Fs.rename(stage, "${case_dir}/saved-stage")? }
+            assert std.bytes.eq(read_key_from_test_db(target, "k")?.unwrap_or(Vec.new()).view_of(), "new-db")
         }
 
         // 5. PartialRollbackFail (both paths)
@@ -4086,6 +4338,7 @@ test "restore durability fault injection exercises all 6 failure modes and prese
 
             let r: Result<(), BackupError> = try { commit_staged_directory_internal(stage, target, .Some(.PartialRollbackFail))? }
             assert r is .Err(.RestoreRollbackIncomplete)
+            assert (try { read_key_from_test_db(target, "k")? }) is .Err(.Storage(.Io(.InterruptedRestore)))
             let prev_path = find_prefix_entry(case_dir, "target.restore_prev.")? ?? ""
             assert prev_path.len() > 0u64
             assert std.bytes.eq(read_key_from_test_db(prev_path, "k")?.unwrap_or(Vec.new()).view_of(), "orig-db")
@@ -4100,6 +4353,7 @@ test "restore durability fault injection exercises all 6 failure modes and prese
 
             let r: Result<(), BackupError> = try { replace_dir_in_place_internal(stage, target, .Some(.PartialRollbackFail))? }
             assert r is .Err(.RestoreRollbackIncomplete)
+            assert (try { read_key_from_test_db(target, "k")? }) is .Err(.Storage(.Io(.InterruptedRestore)))
             let prev_path = find_prefix_entry(target, ".restore_prev.")? ?? ""
             assert prev_path.len() > 0u64
             assert std.bytes.eq(read_key_from_test_db(prev_path, "k")?.unwrap_or(Vec.new()).view_of(), "orig-db")
@@ -4115,10 +4369,90 @@ test "restore durability fault injection exercises all 6 failure modes and prese
 
             let r: Result<(), BackupError> = try { replace_dir_in_place_internal(stage, target, .Some(.InPlacePromoteInterrupt))? }
             assert r is .Err(.RestoreFaultInjected)
+            if std.sys.Fs.exists(stage)? {
+                assert (try { read_key_from_test_db(target, "k")? }) is .Err(.Storage(.Io(.InterruptedRestore)))
+                std.sys.Fs.rename(stage, "${case_dir}/saved-stage")?
+            }
             assert std.bytes.eq(read_key_from_test_db(target, "k")?.unwrap_or(Vec.new()).view_of(), "orig-db")
             assert find_prefix_entry(target, ".restore_prev.")? is .None
             assert find_prefix_entry(target, ".restore_staging.")? is .None
         }
+        for inplace in [false, true] {
+            for fault in [RestoreFaultPoint.CleanupRemoveFail, RestoreFaultPoint.CleanupSyncFail] {
+                let folder = "${base_dir}/cleanup-${inplace}-${fault}"
+                let target = "${folder}/target"
+                let stage = "${folder}/target.restore_staging.1"
+                create_populated_test_db(target, "k", "old")?
+                create_populated_test_db(stage, "k", "new")?
+                let result: Result<(), BackupError> = try {
+                    if inplace { replace_dir_in_place_internal(stage, target, .Some(fault))? }
+                    else { commit_staged_directory_internal(stage, target, .Some(fault))? }
+                }
+                let .Err(.RestoredCleanupRequired(path)) = result else { fail BackupError.BackupIntegrityMismatch }
+                let expected = if inplace { "${target}/.restore_prev." } else { "${target}.restore_prev." }
+                assert path.starts_with(expected)
+                assert std.sys.Fs.exists(path)? == (fault == .CleanupRemoveFail)
+                if fault == .CleanupRemoveFail {
+                    assert (try { read_key_from_test_db(target, "k")? }) is .Err(.Storage(.Io(.InterruptedRestore)))
+                }
+                cleanup_after_restore(path, .None)?
+                if inplace {
+                    let local_stage = find_prefix_entry(target, ".restore_staging.")? ?? { fail BackupError.BackupIntegrityMismatch }
+                    cleanup_after_restore(local_stage, .None)?
+                    cleanup_after_restore(stage, .None)?
+                }
+                assert std.bytes.eq(read_key_from_test_db(target, "k")?.unwrap_or(Vec.new()).view_of(), "new")
+            }
+        }
     }
+    }
+}
+
+test "PITR replay groups enforce byte, count and final barriers and reject failed sync before publication" {
+    for strict in [false, true] {
+        for broken in [false, true] {
+            let io = zdb_core.io.sim_io.SimStorageIo.new(977u64, zdb_core.io.sim_io.StorageFaultConfig {})
+            defer io.close()
+            let clk = zdb_core.io.clock.SimClock.new(0i64)
+            defer clk.close()
+            provide { zdb_core.io.sim_io.SimStorageLayer(io.handle()), zdb_core.io.clock.SimClockLayer(clk.handle()) } {
+                let cfg = zdb_core.storage.lsm.LsmConfig { wal_sync_durable_meta_per_commit: strict }
+                {
+                    let lsm = zdb_core.storage.lsm.LsmEngine.open("staging", cfg)?
+                    defer lsm.close()
+                    let start = lsm.wal_sync_counts()
+                    let group = ReplayGroup {}
+                    let tiny = zdb_core.storage.wal.encode_batch_payload([zdb_core.storage.wal.BatchEntry.put("key", "value")], [])
+                    for seq in 1u64..66u64 { group.append(lsm, seq, tiny.view_of())? }
+                    assert lsm.latest_durable_seq() == 64u64 && group.count == 1u64
+                    let big = Vec.filled(1048576u64, 'x')
+                    let large = zdb_core.storage.wal.encode_batch_payload([zdb_core.storage.wal.BatchEntry.put("large", big.view_of())], [])
+                    group.append(lsm, 66u64, large.view_of())?
+                    assert lsm.latest_durable_seq() == 66u64 && group.count == 0u64
+                    group.append(lsm, 67u64, tiny.view_of())?
+                    assert lsm.latest_durable_seq() == 66u64 && group.count == 1u64
+                    if broken {
+                        io.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { sync_error: .Some(.InputOutput) })
+                        assert (try { group.commit(lsm)? }) is .Err(.Storage(.Io(.InputOutput)))
+                        assert lsm.is_poisoned() && lsm.latest_durable_seq() == 66u64
+                        assert group.count == 1u64
+                    } else {
+                        group.commit(lsm)?
+                        assert lsm.latest_durable_seq() == 67u64 && group.count == 0u64
+                        let counts = lsm.wal_sync_counts()
+                        assert counts.segments - start.segments == 4u64
+                        assert counts.watermarks - start.watermarks == (if strict { 4u64 } else { 0u64 })
+                    }
+                }
+                if !broken {
+                    io.crash()
+                    let db = zdb_core.storage.lsm.LsmEngine.open("staging", cfg)?
+                    defer db.close()
+                    assert db.latest_durable_seq() == 67u64
+                    assert db.get("large", .None)?.get()?.len() == 1048576u64
+                    assert std.bytes.eq(db.get("key", .None)?.get()?.view_of(), "value")
+                }
+            }
+        }
     }
 }

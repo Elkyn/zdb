@@ -73,7 +73,7 @@ pub fn execute_targets(
     auth: Option<zdb_core.security.jwt.AuthContext>,
     budget: zdb_core.query.budgets.QueryBudget,
     mode: zdb_core.query.scatter_gather.ExecutionMode,
-) -> zdb_core.query.scatter_gather.ScatterGatherOutcome needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
+) -> zdb_core.query.scatter_gather.ScatterGatherOutcome needs { std.tasks.Tasks, zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
     zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_targets(targets, ast, auth, budget, mode)?
 }
 
@@ -83,7 +83,7 @@ pub fn execute_cluster(
     auth: Option<zdb_core.security.jwt.AuthContext>,
     budget: zdb_core.query.budgets.QueryBudget,
     mode: zdb_core.query.scatter_gather.ExecutionMode,
-) -> zdb_core.query.scatter_gather.ScatterGatherOutcome needs { zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
+) -> zdb_core.query.scatter_gather.ScatterGatherOutcome needs { std.tasks.Tasks, zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
     zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_cluster(mut cluster, ast, auth, budget, mode)?
 }
 

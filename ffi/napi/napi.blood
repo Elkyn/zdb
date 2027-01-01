@@ -109,6 +109,7 @@ priv fn error_code_cstr(c: zdb_core.model.record.ErrorCode) -> std.ffi.CStr {
         .NotLeader => c"NOT_LEADER",
         .PartitionMoved => c"PARTITION_MOVED",
         .PartitionSplit => c"PARTITION_SPLIT",
+        .OutcomeUnknown => c"OUTCOME_UNKNOWN",
         .InternalError => c"INTERNAL_ERROR",
     }
 }

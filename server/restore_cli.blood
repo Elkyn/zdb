@@ -1,4 +1,4 @@
-/// Offline point-in-time recovery (PITR) CLI subcommand (`zdb-server restore ...`).
+/// Offline point-in-time recovery (PITR) CLI subcommand (`hemefox restore ...`).
 ///
 /// Mirrors `server/restore_cli.zig` 1:1.
 namespace zdb_server.restore_cli
@@ -21,7 +21,7 @@ pub struct RestoreCliArgs {
     pub backup_id_or_path: str = "",
     pub target_data_dir: str = "",
     pub archive_endpoint: str = "",
-    pub archive_bucket: str = "zdb-backups",
+    pub archive_bucket: str = "hemefox-backups",
     pub signing_key: Option<str> = .None,
     pub signing_key_file: Option<str> = .None,
     pub bearer_token: Option<str> = .None,
@@ -229,6 +229,12 @@ priv fn split_flag_eq(arg: str) -> Option<(str, str)> {
     }
 }
 
+priv fn restore_env(key: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(key) is .Some(value) { return .Some(value.clone()) }
+    if key.starts_with("HEMEFOX_") { return std.sys.Env.var_non_empty("ZDB_${key[8u64..key.len()]}") }
+    .None
+}
+
 pub fn parse_restore_cli_args(args: [str]) -> RestoreCliArgs needs { std.sys.Env } fails { RestoreCliError } {
     let out = RestoreCliArgs {}
     let bucket_set = false
@@ -344,70 +350,70 @@ pub fn parse_restore_cli_args(args: [str]) -> RestoreCliArgs needs { std.sys.Env
 
     // Environment fallbacks when not explicitly specified on CLI.
     if out.target_data_dir.len() == 0u64 {
-        if std.sys.Env.var_non_empty("ZDB_DATA_DIR") is .Some(v) {
+        if restore_env("HEMEFOX_DATA_DIR") is .Some(v) {
             out.target_data_dir = v.clone()
         } else {
-            out.target_data_dir = "./zdb_data"
+            out.target_data_dir = "./hemefox_data"
         }
     }
     if out.archive_endpoint.len() == 0u64 {
-        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_ENDPOINT") is .Some(v) {
+        if restore_env("HEMEFOX_ARCHIVE_ENDPOINT") is .Some(v) {
             out.archive_endpoint = v.clone()
-        } else if std.sys.Env.var_non_empty("ZDB_BACKUP_ENDPOINT") is .Some(v) {
+        } else if restore_env("HEMEFOX_BACKUP_ENDPOINT") is .Some(v) {
             out.archive_endpoint = v.clone()
         }
     }
     if !bucket_set {
-        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_BUCKET") is .Some(v) {
+        if restore_env("HEMEFOX_ARCHIVE_BUCKET") is .Some(v) {
             out.archive_bucket = v.clone()
-        } else if std.sys.Env.var_non_empty("ZDB_BACKUP_BUCKET") is .Some(v) {
+        } else if restore_env("HEMEFOX_BACKUP_BUCKET") is .Some(v) {
             out.archive_bucket = v.clone()
         }
     }
     if out.signing_key_file is .None && out.signing_key is .None {
-        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_SIGNING_KEY_FILE") is .Some(v) {
+        if restore_env("HEMEFOX_ARCHIVE_SIGNING_KEY_FILE") is .Some(v) {
             out.signing_key_file = .Some(v.clone())
-        } else if std.sys.Env.var_non_empty("ZDB_BACKUP_SIGNING_KEY_FILE") is .Some(v) {
+        } else if restore_env("HEMEFOX_BACKUP_SIGNING_KEY_FILE") is .Some(v) {
             out.signing_key_file = .Some(v.clone())
         }
     }
     if out.signing_key is .None && out.signing_key_file is .None {
-        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_SIGNING_KEY") is .Some(v) {
+        if restore_env("HEMEFOX_ARCHIVE_SIGNING_KEY") is .Some(v) {
             out.signing_key = .Some(v.clone())
-        } else if std.sys.Env.var_non_empty("ZDB_BACKUP_SIGNING_KEY") is .Some(v) {
+        } else if restore_env("HEMEFOX_BACKUP_SIGNING_KEY") is .Some(v) {
             out.signing_key = .Some(v.clone())
         }
     }
     if out.bearer_token is .None {
-        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_BEARER_TOKEN") is .Some(v) {
+        if restore_env("HEMEFOX_ARCHIVE_BEARER_TOKEN") is .Some(v) {
             out.bearer_token = .Some(v.clone())
-        } else if std.sys.Env.var_non_empty("ZDB_BACKUP_BEARER_TOKEN") is .Some(v) {
+        } else if restore_env("HEMEFOX_BACKUP_BEARER_TOKEN") is .Some(v) {
             out.bearer_token = .Some(v.clone())
         }
     }
     if out.aws_access_key_id is .None {
-        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_ACCESS_KEY_ID") is .Some(v) {
+        if restore_env("HEMEFOX_ARCHIVE_ACCESS_KEY_ID") is .Some(v) {
             out.aws_access_key_id = .Some(v.clone())
         } else if std.sys.Env.var_non_empty("AWS_ACCESS_KEY_ID") is .Some(v) {
             out.aws_access_key_id = .Some(v.clone())
         }
     }
     if out.aws_secret_access_key is .None {
-        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_SECRET_ACCESS_KEY") is .Some(v) {
+        if restore_env("HEMEFOX_ARCHIVE_SECRET_ACCESS_KEY") is .Some(v) {
             out.aws_secret_access_key = .Some(v.clone())
         } else if std.sys.Env.var_non_empty("AWS_SECRET_ACCESS_KEY") is .Some(v) {
             out.aws_secret_access_key = .Some(v.clone())
         }
     }
     if out.aws_session_token is .None {
-        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_SESSION_TOKEN") is .Some(v) {
+        if restore_env("HEMEFOX_ARCHIVE_SESSION_TOKEN") is .Some(v) {
             out.aws_session_token = .Some(v.clone())
         } else if std.sys.Env.var_non_empty("AWS_SESSION_TOKEN") is .Some(v) {
             out.aws_session_token = .Some(v.clone())
         }
     }
     if !region_set {
-        if std.sys.Env.var_non_empty("ZDB_ARCHIVE_REGION") is .Some(v) {
+        if restore_env("HEMEFOX_ARCHIVE_REGION") is .Some(v) {
             out.aws_region = v.clone()
         } else if std.sys.Env.var_non_empty("AWS_REGION") is .Some(v) {
             out.aws_region = v.clone()
@@ -427,19 +433,19 @@ pub fn parse_restore_cli_args(args: [str]) -> RestoreCliArgs needs { std.sys.Env
 }
 
 pub fn print_restore_usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("ZDB Offline Backup & PITR Restore CLI")
+    std.sys.Stdio.eprintln("Hemefox offline restore")
     std.sys.Stdio.eprintln("")
     std.sys.Stdio.eprintln("USAGE:")
-    std.sys.Stdio.eprintln("  zdb-server restore --backup <backup-id-or-path> --target-dir <dir> [OPTIONS]")
+    std.sys.Stdio.eprintln("  hemefox restore --backup <backup-id-or-path> --target-dir <dir> [OPTIONS]")
     std.sys.Stdio.eprintln("")
     std.sys.Stdio.eprintln("OPTIONS:")
     std.sys.Stdio.eprintln("  --backup <id|path>           Backup ID in archive or local backup directory path (required)")
-    std.sys.Stdio.eprintln("  --target-dir <dir>           Target data directory to restore into (required)")
-    std.sys.Stdio.eprintln("  --endpoint <url|dir>         Archive endpoint (http(s)://... or directory) (env: ZDB_BACKUP_ENDPOINT)")
-    std.sys.Stdio.eprintln("  --bucket <name>              Archive bucket name (default: zdb-backups, env: ZDB_BACKUP_BUCKET)")
-    std.sys.Stdio.eprintln("  --signing-key <key>          Backup metadata HMAC signing key (env: ZDB_BACKUP_SIGNING_KEY)")
-    std.sys.Stdio.eprintln("  --signing-key-file <path>    Read HMAC signing key from file (env: ZDB_BACKUP_SIGNING_KEY_FILE)")
-    std.sys.Stdio.eprintln("  --bearer-token <token>       Archive HTTP Bearer token (env: ZDB_BACKUP_BEARER_TOKEN)")
+    std.sys.Stdio.eprintln("  --target-dir <dir>           Target directory (default ./hemefox_data)")
+    std.sys.Stdio.eprintln("  --endpoint <url|dir>         Archive endpoint (http(s)://... or directory) (env: HEMEFOX_BACKUP_ENDPOINT)")
+    std.sys.Stdio.eprintln("  --bucket <name>              Archive bucket name (default: hemefox-backups, env: HEMEFOX_BACKUP_BUCKET)")
+    std.sys.Stdio.eprintln("  --signing-key <key>          Backup metadata HMAC signing key (env: HEMEFOX_BACKUP_SIGNING_KEY)")
+    std.sys.Stdio.eprintln("  --signing-key-file <path>    Read HMAC signing key from file (env: HEMEFOX_BACKUP_SIGNING_KEY_FILE)")
+    std.sys.Stdio.eprintln("  --bearer-token <token>       Archive HTTP Bearer token (env: HEMEFOX_BACKUP_BEARER_TOKEN)")
     std.sys.Stdio.eprintln("  --aws-access-key-id <id>     AWS SigV4 access key ID (env: AWS_ACCESS_KEY_ID)")
     std.sys.Stdio.eprintln("  --aws-secret-access-key <k>  AWS SigV4 secret access key (env: AWS_SECRET_ACCESS_KEY)")
     std.sys.Stdio.eprintln("  --aws-session-token <tok>    AWS SigV4 session token (env: AWS_SESSION_TOKEN)")
@@ -654,30 +660,30 @@ test "restore_cli parse_target_time_ns unix iso and invalid" {
 
 test "restore_cli parse_restore_cli_args pitr flags" {
     provide { std.sys.Env.Test } {
-        std.sys.Env.Test.unset("ZDB_DATA_DIR")
-        std.sys.Env.Test.unset("ZDB_ARCHIVE_ENDPOINT")
-        std.sys.Env.Test.unset("ZDB_ARCHIVE_BUCKET")
-        std.sys.Env.Test.unset("ZDB_ARCHIVE_SIGNING_KEY")
-        std.sys.Env.Test.unset("ZDB_ARCHIVE_SIGNING_KEY_FILE")
-        std.sys.Env.Test.unset("ZDB_ARCHIVE_BEARER_TOKEN")
-        std.sys.Env.Test.unset("ZDB_ARCHIVE_ACCESS_KEY_ID")
-        std.sys.Env.Test.unset("ZDB_ARCHIVE_SECRET_ACCESS_KEY")
-        std.sys.Env.Test.unset("ZDB_ARCHIVE_SESSION_TOKEN")
-        std.sys.Env.Test.unset("ZDB_ARCHIVE_REGION")
-        std.sys.Env.Test.unset("ZDB_BACKUP_ENDPOINT")
-        std.sys.Env.Test.unset("ZDB_BACKUP_BUCKET")
-        std.sys.Env.Test.unset("ZDB_BACKUP_SIGNING_KEY")
-        std.sys.Env.Test.unset("ZDB_BACKUP_SIGNING_KEY_FILE")
-        std.sys.Env.Test.unset("ZDB_BACKUP_BEARER_TOKEN")
+        std.sys.Env.Test.unset("HEMEFOX_DATA_DIR")
+        std.sys.Env.Test.unset("HEMEFOX_ARCHIVE_ENDPOINT")
+        std.sys.Env.Test.unset("HEMEFOX_ARCHIVE_BUCKET")
+        std.sys.Env.Test.unset("HEMEFOX_ARCHIVE_SIGNING_KEY")
+        std.sys.Env.Test.unset("HEMEFOX_ARCHIVE_SIGNING_KEY_FILE")
+        std.sys.Env.Test.unset("HEMEFOX_ARCHIVE_BEARER_TOKEN")
+        std.sys.Env.Test.unset("HEMEFOX_ARCHIVE_ACCESS_KEY_ID")
+        std.sys.Env.Test.unset("HEMEFOX_ARCHIVE_SECRET_ACCESS_KEY")
+        std.sys.Env.Test.unset("HEMEFOX_ARCHIVE_SESSION_TOKEN")
+        std.sys.Env.Test.unset("HEMEFOX_ARCHIVE_REGION")
+        std.sys.Env.Test.unset("HEMEFOX_BACKUP_ENDPOINT")
+        std.sys.Env.Test.unset("HEMEFOX_BACKUP_BUCKET")
+        std.sys.Env.Test.unset("HEMEFOX_BACKUP_SIGNING_KEY")
+        std.sys.Env.Test.unset("HEMEFOX_BACKUP_SIGNING_KEY_FILE")
+        std.sys.Env.Test.unset("HEMEFOX_BACKUP_BEARER_TOKEN")
         std.sys.Env.Test.unset("AWS_ACCESS_KEY_ID")
         std.sys.Env.Test.unset("AWS_SECRET_ACCESS_KEY")
         std.sys.Env.Test.unset("AWS_SESSION_TOKEN")
         std.sys.Env.Test.unset("AWS_REGION")
         std.sys.Env.Test.unset("AWS_DEFAULT_REGION")
 
-        // --target-seq implies replay_wal and defaults target_data_dir to ./zdb_data
+        // --target-seq implies replay_wal and defaults target_data_dir to ./hemefox_data
         let seq_only = parse_restore_cli_args(["snap-01", "--target-seq=42"])?
-        assert seq_only.target_data_dir == "./zdb_data"
+        assert seq_only.target_data_dir == "./hemefox_data"
         assert seq_only.target_seq == .Some(42u64)
         assert seq_only.replay_wal
 
@@ -716,8 +722,8 @@ test "restore_cli parse_restore_cli_args pitr flags" {
 
 test "restore_cli parse_restore_cli_args sigv4 signing_key_file env" {
     provide { std.sys.Env.Test } {
-        std.sys.Env.Test.set("ZDB_BACKUP_ENDPOINT", "https://s3.us-west-2.amazonaws.com")
-        std.sys.Env.Test.set("ZDB_BACKUP_BUCKET", "env-bucket")
+        std.sys.Env.Test.set("HEMEFOX_BACKUP_ENDPOINT", "https://s3.us-west-2.amazonaws.com")
+        std.sys.Env.Test.set("HEMEFOX_BACKUP_BUCKET", "env-bucket")
         std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
         std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "secret-key-example")
         std.sys.Env.Test.set("AWS_SESSION_TOKEN", "session-tok")

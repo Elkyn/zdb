@@ -139,7 +139,7 @@ priv fn run_mr_tcp_reader(
     to_id: u32,
     move state: std.sync.Shared<std.sync.Mutex<MrTcpNetState>>,
     move stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     defer std.sys.Net.close_quiet(move cfd)
     defer close_mr_tcp_net_state(move state)
     defer std.sync.Shared.release_atomic(move stop)

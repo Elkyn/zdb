@@ -91,22 +91,14 @@ pub fn Rng.fill_bytes(mut r: Rng, mut out: [u8]) {
     }
 }
 
+@inline(always)
 priv fn wyhash_read4(b: [u8], at: u64) -> u64 {
-    b[at].to_u64() |
-        (b[at + 1].to_u64() << 8) |
-        (b[at + 2].to_u64() << 16) |
-        (b[at + 3].to_u64() << 24)
+    std.bytes.load_u32_le(b, at).to_u64()
 }
 
+@inline(always)
 priv fn wyhash_read8(b: [u8], at: u64) -> u64 {
-    b[at].to_u64() |
-        (b[at + 1].to_u64() << 8) |
-        (b[at + 2].to_u64() << 16) |
-        (b[at + 3].to_u64() << 24) |
-        (b[at + 4].to_u64() << 32) |
-        (b[at + 5].to_u64() << 40) |
-        (b[at + 6].to_u64() << 48) |
-        (b[at + 7].to_u64() << 56)
+    std.bytes.load_u64_le(b, at)
 }
 
 priv fn wyhash_mum(mut a: u64, mut b: u64) {

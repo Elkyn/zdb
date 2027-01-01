@@ -1,0 +1,5 @@
+namespace zdb_bench.sse42
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
+    provide { zdb_core_posix.checksum.Intrinsics, zdb_core_posix.checksum.Sse42 } { zdb_bench.run() }
+}

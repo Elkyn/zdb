@@ -439,7 +439,7 @@ test "archive: POST /admin/backup streams from pinned checkpoint with source_nod
                 assert oks > 0u64
                 assert backup_id_res.len() > 0u64
 
-                let meta_json_path = "${data_path}/archive/zdb-backups/backups/${backup_id_res}/backup_meta.json"
+                let meta_json_path = "${data_path}/archive/hemefox-backups/backups/${backup_id_res}/backup_meta.json"
                 let meta_bytes = std.sys.Fs.read(meta_json_path)?
                 let meta_str = std.text.from_utf8_lossy(meta_bytes.view_of())
                 let meta_parsed = std.json.Value.parse(meta_str)?
@@ -682,7 +682,7 @@ test "restore CLI: --archive-signing-key-file verifies HMAC-signed backup and re
                 let v_s: [u8] = "VERIFIED-BY-KEYFILE"
                 let _seq = lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put(k_s, v_s)], [], true)?
 
-                let obj = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_path, "zdb-backups")
+                let obj = zdb_server.archive.local_object_store.ObjectStoreClient.init_local_dir(arch_path, "hemefox-backups")
                 obj.set_signing_key(hmac_secret)
                 let _bsum = zdb_server.archive.backup_restore.BackupManager.backup_to_store(lsm, obj, "snap-signed-keyfile")?
             }

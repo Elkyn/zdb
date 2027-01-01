@@ -15,6 +15,7 @@ pub struct GcConfig {
     pub retention_ns: i64 = 0i64,
     pub min_retained_revisions: u64 = 100u64,
     pub max_deletes_per_step: u64 = 500u64,
+    pub max_scanned_per_step: u64 = 4096u64,
     pub snapshot_lease_ttl_ns: i64 = 300_000_000_000i64,
     pub auto_sweep_dropped_indexes: bool = true,
     pub sweep_tombstones: bool = true,
@@ -23,6 +24,7 @@ pub struct GcConfig {
 
 @derive(Copy, Eq, Show)
 pub struct GcSweepStats {
+    pub scanned: u64 = 0u64,
     pub journal_deleted: u64,
     pub receipts_deleted: u64,
     pub tombstones_deleted: u64,
@@ -31,6 +33,8 @@ pub struct GcSweepStats {
 
 @derive(Copy, Eq, Show)
 pub struct DroppedIndexSweepStats {
+    pub checkpoints_deleted: u64 = 0u64,
+    pub scanned: u64 = 0u64,
     pub index_id: u32,
     pub keys_deleted: u64,
     pub def_removed: bool,
@@ -41,11 +45,13 @@ pub struct DroppedIndexSweepStats {
 pub struct GcCycleStats {
     pub partition_id: str,
     pub floor_applied: u64,
+    pub scanned: u64 = 0u64,
     pub journal_deleted: u64,
     pub receipts_deleted: u64,
     pub tombstones_deleted: u64,
     pub dropped_indexes_cleaned: u64,
     pub dropped_index_keys_deleted: u64,
+    pub has_more: bool,
 }
 
 priv struct SnapshotLease {
@@ -60,6 +66,17 @@ priv struct SnapshotLease {
 priv struct RevTimeSample {
     revision: u64,
     ts_ns: i64,
+}
+
+/// The committed floor controls replay. Progress can only narrow the
+/// physical cleanup of an already approved prefix, never advance the floor.
+priv struct SweepPosition {
+    floor: u64,
+    replicated: bool,
+    time_more: bool = false,
+    records_done: bool = false,
+    receipts_done: bool = false,
+    next_key: Vec<u8>,
 }
 
 priv struct GcState {
@@ -345,106 +362,103 @@ priv fn decode_rev_ts_key_revision(key: [u8]) -> Option<u64> {
     }
 }
 
+@derive(Copy, Eq, Show)
+pub struct FloorPage {
+    pub floor: u64,
+    pub scanned: u64 = 0u64,
+    pub has_more: bool = false,
+}
+
+// Start after the durable cutoff. Never skip an unexpired or unreadable
+// timestamp. Each page advances only over the examined, eligible prefix.
+priv fn time_floor_page(
+    g: GcManager,
+    partition_id: str,
+    now_ns: i64,
+    committed: u64,
+    ceiling: u64,
+) -> FloorPage needs { zdb_core.io.storage_io.StorageIo } fails { GcError } {
+    let cfg = g.get_config()
+    if committed >= ceiling { return FloorPage { floor: committed } }
+    if cfg.retention_ns <= 0i64 { return FloorPage { floor: ceiling } }
+    let cutoff = now_ns.saturating_sub(cfg.retention_ns)
+    let start_key = zdb_core.partition.partition_engine.encode_rev_ts_meta_key(partition_id, committed + 1u64)
+    let end_key = encode_meta_prefix_bound(partition_id, zdb_core.partition.partition_engine.rev_ts_meta_end)
+    let iter = try {
+        g.pe.lsm.iterator(start_key.view_of(), end_key.view_of(), .None)?
+    } catch { _ => fail GcError.StorageFailure }
+    defer iter.close()
+    let limit = std.num.max(1u64, cfg.max_scanned_per_step)
+    let result = FloorPage { floor: committed }
+    while result.scanned < limit {
+        let entry = match try { iter.next()? } {
+            .Ok(.Some(e)) => move e,
+            .Ok(.None) => break,
+            .Err(_) => fail GcError.StorageFailure,
+        }
+        result.scanned = result.scanned + 1u64
+        let rev = match decode_rev_ts_key_revision(entry.key.view_of()) {
+            .Some(r) => r,
+            .None => fail GcError.CorruptData,
+        }
+        if rev > ceiling { return result }
+        if entry.value.len() != 8u64 { fail GcError.CorruptData }
+        let off = 0u64
+        let ts = try { zdb_core.codec.storage_codec.read_u64_be(entry.value.view_of(), mut off)? }
+            catch { _ => fail GcError.CorruptData }
+        if std.u64.cast_signed(ts) > cutoff { return result }
+        result.floor = rev
+        if rev == ceiling { return result }
+    }
+    if result.scanned != 0u64 {
+        result.has_more = result.scanned == limit && result.floor < ceiling
+        return result
+    }
+
+    // Older stores may have only the bounded in-memory sample window.
+    let fallback = std.sync.Shared.with_mutex(g.inner) { st =>
+        if st.rev_times.get_view_str(partition_id) is .Some(samples) {
+            let best = committed
+            for sample in samples.view_of() {
+                if sample.ts_ns > cutoff { break }
+                if sample.revision > best { best = sample.revision }
+            }
+            return std.num.min(ceiling, best)
+        }
+        committed
+    }
+    FloorPage { floor: fallback }
+}
+
 pub fn GcManager.compute_time_based_floor(
     g: GcManager,
     partition_id: str,
     now_ns: i64,
 ) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { GcError } {
-    let cur_rev = try {
-        zdb_core.partition.partition_engine.PartitionEngine.current_revision(
-            g.pe,
-            partition_id,
-            .None,
-        )?
-    } catch {
-        _ => fail GcError.StorageFailure
-    }
-    let retention_ns = std.sync.Shared.with_mutex(g.inner) { st =>
-        st.config.retention_ns
-    }
-    if retention_ns <= 0i64 {
-        return cur_rev
-    }
-    if cur_rev == 0u64 {
-        return 0u64
-    }
-    let cutoff = now_ns - retention_ns
+    let rev = try { g.pe.current_revision(partition_id, .None)? } catch { _ => fail GcError.StorageFailure }
+    let committed = try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(g.pe.lsm, partition_id, .None)? }
+        catch { _ => fail GcError.StorageFailure }
+    let page = time_floor_page(g, partition_id, now_ns, committed, rev)?
+    page.floor
+}
 
-    // Authoritative persisted rev_ts: lookup in KeyFamily.Meta (0x05)
-    let start_key = zdb_core.partition.partition_engine.encode_rev_ts_meta_key(partition_id, 0u64)
-    let end_key = encode_meta_prefix_bound(partition_id, zdb_core.partition.partition_engine.rev_ts_meta_end)
-    let iter = try {
-        g.pe.lsm.iterator(start_key.view_of(), end_key.view_of(), .None)?
-    } catch {
-        _ => fail GcError.StorageFailure
-    }
-    let max_eligible: u64 = 0u64
-    let found_persisted = false
-    while true {
-        let opt = try {
-            iter.next()?
-        } catch {
-            _ => {
-                iter.close()
-                fail GcError.StorageFailure
-            }
+pub fn GcManager.safe_floor_page(
+    g: GcManager,
+    partition_id: str,
+    replicated_floor_opt: Option<u64>,
+) -> FloorPage needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    let cur_rev = try { g.pe.current_revision(partition_id, .None)? } catch { _ => fail GcError.StorageFailure }
+    let cur_floor = try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(g.pe.lsm, partition_id, .None)? }
+        catch { _ => fail GcError.StorageFailure }
+    let ceiling = std.sync.Shared.with_mutex(g.inner) { st =>
+        let bound = cur_rev.saturating_sub(st.config.min_retained_revisions)
+        let target = std.num.min(bound, replicated_floor_opt ?? bound)
+        for lease in st.leases.view_of() {
+            if lease.partition_id == partition_id { target = std.num.min(target, lease.revision) }
         }
-        match move opt {
-            .None => break,
-            .Some(entry) => {
-                found_persisted = true
-                if entry.value.len() < 8u64 {
-                    continue
-                }
-                let rev = match decode_rev_ts_key_revision(entry.key.view_of()) {
-                    .Some(r) => r,
-                    .None => continue,
-                }
-                let v_off: u64 = 0u64
-                let ts_u = try {
-                    zdb_core.codec.storage_codec.read_u64_be(entry.value.view_of(), mut v_off)?
-                } catch {
-                    zdb_core.codec.storage_codec.StorageCodecError.UnexpectedEof |
-                    zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding |
-                    zdb_core.codec.storage_codec.StorageCodecError.MaxDepthExceeded |
-                    zdb_core.codec.storage_codec.StorageCodecError.AbsentNotEncodable |
-                    zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
-                    zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => continue
-                }
-                let ts_ns = std.u64.cast_signed(ts_u)
-                if ts_ns <= cutoff {
-                    if rev > max_eligible {
-                        max_eligible = rev
-                    }
-                } else {
-                    break
-                }
-            }
-        }
+        target
     }
-    iter.close()
-    if found_persisted {
-        return if max_eligible < cur_rev { max_eligible } else { cur_rev }
-    }
-
-    // Fallback to in-memory rev_times samples if no persisted rev_ts: entries exist
-    std.sync.Shared.with_mutex(g.inner) { mut st =>
-        match st.rev_times.get_view_str(partition_id) {
-            .None => cur_rev,
-            .Some(samples) => {
-                if samples.len() == 0u64 {
-                    return cur_rev
-                }
-                let best: u64 = 0u64
-                for s in samples.view_of() {
-                    if s.ts_ns <= cutoff && s.revision > best {
-                        best = s.revision
-                    }
-                }
-                if best < cur_rev { best } else { cur_rev }
-            }
-        }
-    }
+    time_floor_page(g, partition_id, zdb_core.io.clock.Clock.now_ns(), cur_floor, ceiling)?
 }
 
 pub fn GcManager.compute_safe_target_floor(
@@ -452,48 +466,8 @@ pub fn GcManager.compute_safe_target_floor(
     partition_id: str,
     replicated_floor_opt: Option<u64>,
 ) -> u64 needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
-    let now_ns = zdb_core.io.clock.Clock.now_ns()
-    let cur_rev = try {
-        zdb_core.partition.partition_engine.PartitionEngine.current_revision(
-            g.pe,
-            partition_id,
-            .None,
-        )?
-    } catch {
-        _ => fail GcError.StorageFailure
-    }
-    let cur_floor = try {
-        zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(
-            g.pe.lsm,
-            partition_id,
-            .None,
-        )?
-    } catch {
-        _ => fail GcError.StorageFailure
-    }
-
-    let time_floor = GcManager.compute_time_based_floor(g, partition_id, now_ns)?
-
-    let target = std.sync.Shared.with_mutex(g.inner) { mut st =>
-        let rev_bound = if cur_rev > st.config.min_retained_revisions {
-            cur_rev - st.config.min_retained_revisions
-        } else {
-            0u64
-        }
-        let t = if time_floor < rev_bound { time_floor } else { rev_bound }
-        for lease in st.leases.view_of() {
-            if lease.partition_id == partition_id && lease.revision < t {
-                t = lease.revision
-            }
-        }
-        if replicated_floor_opt is .Some(rf) {
-            if rf < t {
-                t = rf
-            }
-        }
-        if t < cur_floor { cur_floor } else { t }
-    }
-    target
+    let page = g.safe_floor_page(partition_id, replicated_floor_opt)?
+    page.floor
 }
 
 priv fn decode_journal_rev_and_ord(key: [u8], partition_id: str) -> Option<(u64, u32)> {
@@ -568,12 +542,65 @@ priv fn decode_record_path(key: [u8], partition_id: str) -> Option<zdb_core.mode
         zdb_core.codec.storage_codec.StorageCodecError.InvalidPath |
         zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 => return .None
     }
+    if off != key.len { return .None }
     let p = try {
         zdb_core.model.path.Path.parse_bytes(raw.view_of())?
     } catch {
         zdb_core.model.path.PathError.InvalidPath => return .None
     }
     .Some(move p)
+}
+
+priv const position_name: str = "gc_sweep_position"
+
+priv fn load_position(
+    g: GcManager, partition_id: str,
+) -> Option<SweepPosition> needs { zdb_core.io.storage_io.StorageIo } fails { GcError } {
+    let key = zdb_core.codec.storage_codec.encode_meta_key(partition_id, position_name)
+    let value = try { g.pe.lsm.get(key.view_of(), .None)? } catch { _ => fail GcError.StorageFailure }
+    let bytes = match move value {
+        .Some(raw) => move raw,
+        .None => return .None,
+    }
+    if bytes.len() < 10u64 || bytes[0] != 1u8 || bytes[1] >= 16u8 { fail GcError.CorruptData }
+    let flags = bytes[1]
+    let pos = SweepPosition {
+        replicated: (flags & 1u8) != 0u8, time_more: (flags & 2u8) != 0u8,
+        receipts_done: (flags & 4u8) != 0u8, records_done: (flags & 8u8) != 0u8,
+        floor: std.bytes.load_u64_be(bytes.view_of(), 2u64),
+        next_key: bytes.view_range(10u64, bytes.len()).to_vec(),
+    }
+    if (pos.replicated || pos.records_done) && !pos.receipts_done { fail GcError.CorruptData }
+    if pos.next_key.len() > 0u64 {
+        if pos.records_done || pos.floor == 0u64 { fail GcError.CorruptData }
+        if pos.receipts_done {
+            if decode_record_path(pos.next_key.view_of(), partition_id) is .None { fail GcError.CorruptData }
+        } else if !zdb_core.partition.receipts.valid_sweep_key(partition_id, pos.next_key.view_of()) {
+            fail GcError.CorruptData
+        }
+    }
+    .Some(move pos)
+}
+
+priv fn stage_position(
+    mut batch: zdb_core.storage.wal.WriteBatch, partition_id: str, pos: SweepPosition,
+) {
+    let key = zdb_core.codec.storage_codec.encode_meta_key(partition_id, position_name)
+    let bytes: Vec<u8> = Vec.with_capacity(10u64 + pos.next_key.len())
+    let flags = 0u8
+    if pos.replicated { flags = flags | 1u8 }
+    if pos.time_more { flags = flags | 2u8 }
+    if pos.receipts_done { flags = flags | 4u8 }
+    if pos.records_done { flags = flags | 8u8 }
+    bytes.push(1u8)
+    bytes.push(flags)
+    bytes.push_u64_be(pos.floor)
+    bytes.push_bytes(pos.next_key.view_of())
+    batch.put_owned(move key, move bytes)
+}
+
+priv fn stage_clear_position(mut batch: zdb_core.storage.wal.WriteBatch, partition_id: str) {
+    batch.delete_owned(zdb_core.codec.storage_codec.encode_meta_key(partition_id, position_name))
 }
 
 priv fn sweep_step_internal(
@@ -583,21 +610,32 @@ priv fn sweep_step_internal(
     max_deletes_in: u64,
     skip_receipts: bool,
     persist_floor: bool,
+    scanned_before: u64 = 0u64,
+    time_more: bool = false,
+    index_phase: bool = false,
 ) -> GcSweepStats needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
-    let (cfg_max, sweep_tombs, preserve_wm) = std.sync.Shared.with_mutex(g.inner) { mut st =>
-        (st.config.max_deletes_per_step, st.config.sweep_tombstones, st.config.preserve_tombstone_watermarks)
+    let cfg = g.get_config()
+    let sweep_tombs = cfg.sweep_tombstones
+    let preserve_wm = cfg.preserve_tombstone_watermarks
+    let budget = if max_deletes_in == 0u64 { cfg.max_deletes_per_step } else { max_deletes_in }
+    let remaining = std.num.max(1u64, budget)
+    let scan_limit = std.num.max(1u64, cfg.max_scanned_per_step)
+    let scanned = scanned_before
+    let saved = load_position(g, partition_id)?
+    let had_position = saved is .Some(_)
+    let pos = match move saved {
+        .Some(p) if p.floor == target_floor && p.replicated == skip_receipts && !p.records_done => move p,
+        _ => SweepPosition { floor: target_floor, replicated: skip_receipts, time_more, receipts_done: skip_receipts, next_key: Vec.new() },
     }
-    let budget = if max_deletes_in == 0u64 { cfg_max } else { max_deletes_in }
-    let remaining = budget
 
     let batch = zdb_core.storage.wal.WriteBatch.new()
     let j_del: u64 = 0u64
     let r_del: u64 = 0u64
     let t_del: u64 = 0u64
-    let has_more = false
+    let has_more = scanned >= scan_limit && target_floor > 0u64
 
     // 1. Sweep ChangeJournal entries <= target_floor (rev <= target_floor)
-    if target_floor > 0u64 && remaining > 0u64 {
+    if !has_more && target_floor > 0u64 && remaining > 0u64 {
         let j_start = zdb_core.codec.storage_codec.encode_change_journal_key(partition_id, 0u64, 0u32)
         let j_end = if target_floor == std.u64.MAX {
             let ebuf: Vec<u8> = Vec.new()
@@ -625,6 +663,11 @@ priv fn sweep_step_internal(
             match move opt {
                 .None => break,
                 .Some(entry) => {
+                    if j_del >= remaining || scanned >= scan_limit {
+                        has_more = true
+                        break
+                    }
+                    scanned = scanned + 1u64
                     if decode_journal_rev_and_ord(entry.key.view_of(), partition_id) is .Some((rev, ord)) {
                         if rev > target_floor {
                             break
@@ -633,10 +676,9 @@ priv fn sweep_step_internal(
                             let ts_key = zdb_core.partition.partition_engine.encode_rev_ts_meta_key(partition_id, rev)
                             batch.delete(ts_key.view_of())
                         }
-                    }
-                    if j_del >= remaining {
-                        has_more = true
-                        break
+                    } else {
+                        iter.close()
+                        fail GcError.CorruptData
                     }
                     batch.delete(entry.key.view_of())
                     j_del = j_del + 1u64
@@ -647,39 +689,39 @@ priv fn sweep_step_internal(
         remaining = if remaining > j_del { remaining - j_del } else { 0u64 }
     }
 
-    // 2. Sweep Receipts <= target_floor (rev <= target_floor) unless Raft replica skip_receipts is set
-    if !skip_receipts {
-        if target_floor > 0u64 && remaining > 0u64 {
-            let rcpt_stats = try {
-                zdb_core.partition.receipts.Receipts.stage_sweep_up_to_floor_bounded(
-                    g.pe.lsm,
-                    mut batch,
-                    partition_id,
-                    target_floor,
-                    remaining,
-                    .None,
-                )?
-            } catch {
-                _ => fail GcError.StorageFailure
-            }
-            r_del = rcpt_stats.deleted
-            if rcpt_stats.has_more {
-                has_more = true
-            }
-            remaining = if remaining > r_del { remaining - r_del } else { 0u64 }
-        } else if target_floor > 0u64 && remaining == 0u64 {
+    // Receipts are ordered by client and mutation, not by revision. Resume
+    // after the examined prefix even if no receipt in the page was eligible.
+    if !has_more && !pos.receipts_done && target_floor > 0u64 {
+        if remaining == 0u64 || scanned >= scan_limit {
             has_more = true
+        } else {
+            let (stats, resume) = try {
+                zdb_core.partition.receipts.Receipts.stage_sweep_page(
+                    g.pe.lsm, mut batch, partition_id, target_floor, remaining,
+                    zdb_core.partition.receipts.default_sweep_max_bytes, .None,
+                    pos.next_key.view_of(), scan_limit - scanned,
+                )?
+            } catch { _ => fail GcError.StorageFailure }
+            scanned = scanned + stats.scanned
+            r_del = stats.deleted
+            remaining = remaining - r_del
+            pos.receipts_done = !stats.has_more
+            pos.next_key = move resume
+            has_more = stats.has_more
         }
     }
 
-    // 3. Sweep tombstoned primary records below target_floor (deleted && revision < target_floor)
-    if sweep_tombs && target_floor > 0u64 && remaining > 0u64 {
+    if !has_more && sweep_tombs && target_floor > 0u64 && (remaining == 0u64 || scanned >= scan_limit) {
+        has_more = true
+    }
+    if !has_more && sweep_tombs && target_floor > 0u64 {
         let rec_range = zdb_core.codec.storage_codec.encode_record_prefix_range(
             partition_id,
             zdb_core.model.path.Path.root(),
         )
         let r_iter = try {
-            g.pe.lsm.iterator(rec_range.start.view_of(), rec_range.end.view_of(), .None)?
+            let start = if pos.next_key.len() == 0u64 { rec_range.start.view_of() } else { pos.next_key.view_of() }
+            g.pe.lsm.iterator(start, rec_range.end.view_of(), .None)?
         } catch {
             _ => fail GcError.StorageFailure
         }
@@ -695,9 +737,15 @@ priv fn sweep_step_internal(
             match move opt {
                 .None => break,
                 .Some(entry) => {
+                    if scanned >= scan_limit {
+                        pos.next_key = move entry.key
+                        has_more = true
+                        break
+                    }
+                    scanned = scanned + 1u64
                     let p = match decode_record_path(entry.key.view_of(), partition_id) {
                         .Some(path) => path,
-                        .None => continue,
+                        .None => { r_iter.close(); fail GcError.CorruptData }
                     }
                     let env = try {
                         zdb_core.codec.storage_codec.decode_record_value_trusted(
@@ -713,6 +761,7 @@ priv fn sweep_step_internal(
                     }
                     if env.deleted && env.revision < target_floor {
                         if t_del >= remaining {
+                            pos.next_key = move entry.key
                             has_more = true
                             break
                         }
@@ -729,7 +778,7 @@ priv fn sweep_step_internal(
                             let wm_key = tomb_gen_meta_key(partition_id, p)
                             let wm_val: Vec<u8> = Vec.with_capacity(8u64)
                             zdb_core.codec.storage_codec.encode_u64_be(mut wm_val, max_gen)
-                            batch.put(wm_key.view_of(), wm_val.view_of())
+                            batch.put_owned(move wm_key, move wm_val)
                         }
                         batch.delete(entry.key.view_of())
                         t_del = t_del + 1u64
@@ -740,7 +789,9 @@ priv fn sweep_step_internal(
         r_iter.close()
     }
 
-    // Advance GC floor atomically only when requested (`persist_floor = true`) and all entries are swept
+    // A partially removed revision cannot be replayed. Publish the approved
+    // cutoff in the same WAL batch as the first deletion, even when more
+    // physical work remains. A replica uses only its committed Raft floor.
     if persist_floor {
         let cur_floor = try {
             zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(
@@ -751,7 +802,7 @@ priv fn sweep_step_internal(
         } catch {
             _ => fail GcError.StorageFailure
         }
-        if !has_more && target_floor > cur_floor {
+        if target_floor > cur_floor {
             zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(
                 mut batch,
                 partition_id,
@@ -760,8 +811,20 @@ priv fn sweep_step_internal(
         }
     }
 
+    // A page of retained keys must make progress across process restarts.
+    // The index phase also survives an empty remaining scan budget.
+    if has_more {
+        stage_position(mut batch, partition_id, pos)
+    } else if index_phase {
+        pos.records_done = true
+        pos.receipts_done = true
+        pos.next_key.clear()
+        stage_position(mut batch, partition_id, pos)
+    } else if had_position {
+        stage_clear_position(mut batch, partition_id)
+    }
     if batch.entries.len() > 0u64 {
-        let sync = g.pe.is_sync_wal() && !g.pe.is_defer_wal_sync()
+        let sync = g.pe.is_sync_wal()
         try {
             let _ = g.pe.lsm.apply_write_batch(batch, sync)?
         } catch {
@@ -770,6 +833,7 @@ priv fn sweep_step_internal(
     }
 
     GcSweepStats {
+        scanned,
         journal_deleted: j_del,
         receipts_deleted: r_del,
         tombstones_deleted: t_del,
@@ -793,25 +857,30 @@ priv fn sweep_all_internal(
     skip_receipts: bool,
     persist_floor: bool,
 ) -> GcSweepStats needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    let scanned: u64 = 0u64
     let total_j: u64 = 0u64
     let total_r: u64 = 0u64
     let total_t: u64 = 0u64
     let rounds: u64 = 0u64
+    let pending = true
     while rounds < 10000u64 {
         let step = sweep_step_internal(g, partition_id, target_floor, 0u64, skip_receipts, persist_floor)?
+        scanned = scanned + step.scanned
         total_j = total_j + step.journal_deleted
         total_r = total_r + step.receipts_deleted
         total_t = total_t + step.tombstones_deleted
-        if !step.has_more {
+        pending = step.has_more
+        if !pending {
             break
         }
         rounds = rounds + 1u64
     }
     GcSweepStats {
+        scanned,
         journal_deleted: total_j,
         receipts_deleted: total_r,
         tombstones_deleted: total_t,
-        has_more: false,
+        has_more: pending,
     }
 }
 
@@ -850,15 +919,84 @@ priv fn extract_index_id_from_key(key: [u8]) -> Option<u32> {
     }
 }
 
+priv fn index_position_key(id: u32) -> Vec<u8> {
+    zdb_core.codec.storage_codec.encode_meta_key(
+        zdb_core.partition.security_catalog.catalog_partition_id, "gc_index_position:$id",
+    )
+}
+
+priv fn load_index_position(
+    g: GcManager, def: zdb_core.model.schema.IndexDef,
+) -> Vec<u8> needs { zdb_core.io.storage_io.StorageIo } fails { GcError } {
+    let key = index_position_key(def.id)
+    let raw = try { g.pe.lsm.get(key.view_of(), .None)? } catch { _ => fail GcError.StorageFailure }
+    let bytes = match move raw {
+        .Some(value) => move value,
+        .None => return Vec.new(),
+    }
+    if bytes.len() < 6u64 || bytes[0] != 1u8 { fail GcError.CorruptData }
+    let n = std.bytes.load_u32_be(bytes.view_of(), 1u64).to_u64()
+    if n >= bytes.len() - 5u64 { fail GcError.CorruptData }
+    let expected = zdb_core.partition.index_manager.IndexManager.encode_index_def(def)
+    if std.bytes.cmp(expected.view_of(), bytes.view_range(5u64, 5u64 + n)) != .Equal { fail GcError.CorruptData }
+    let next = bytes.view_range(5u64 + n, bytes.len())
+    if extract_index_id_from_key(next) is .None { fail GcError.CorruptData }
+    next.to_vec()
+}
+
+priv fn stage_index_position(
+    mut batch: zdb_core.storage.wal.WriteBatch, def: zdb_core.model.schema.IndexDef, next: [u8],
+) {
+    let encoded = zdb_core.partition.index_manager.IndexManager.encode_index_def(def)
+    let bytes: Vec<u8> = Vec.with_capacity(5u64 + encoded.len() + next.len)
+    bytes.push(1u8)
+    bytes.push_u32_be(encoded.len().to_u32())
+    bytes.push_bytes(encoded.view_of())
+    bytes.push_bytes(next)
+    batch.put_owned(index_position_key(def.id), move bytes)
+}
+
 pub fn GcManager.collect_dropped_indexes(
     g: GcManager,
     partition_id: str,
     max_deletes_in: u64,
 ) -> Vec<DroppedIndexSweepStats> needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
-    let cfg_max = std.sync.Shared.with_mutex(g.inner) { mut st =>
-        st.config.max_deletes_per_step
+    let cfg = g.get_config()
+    let limit = if max_deletes_in == 0u64 { cfg.max_deletes_per_step } else { max_deletes_in }
+    collect_index_page(g, partition_id, std.num.max(1u64, limit), std.num.max(1u64, cfg.max_scanned_per_step))?
+}
+
+priv fn stage_retired_builds(
+    g: GcManager, mut batch: zdb_core.storage.wal.WriteBatch, id: u32, limit: u64,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo } fails { GcError } {
+    let prefix = zdb_core.partition.online_index_builder.checkpoint_refs_prefix(id)
+    let start = encode_meta_prefix_bound(zdb_core.partition.security_catalog.catalog_partition_id, prefix)
+    let end = start.clone()
+    end.push(0xffu8)
+    let it = try { g.pe.lsm.iterator(start.view_of(), end.view_of(), .None)? }
+        catch { _ => fail GcError.StorageFailure }
+    defer it.close()
+    let n = 0u64
+    while n < limit {
+        let item = try { it.next()? } catch { _ => fail GcError.StorageFailure }
+        let row = match move item { .None => break, .Some(e) => move e }
+        let pid = try { std.text.from_utf8(row.value)? } catch { _ => fail GcError.CorruptData }
+        let expected = zdb_core.partition.online_index_builder.checkpoint_ref_key(pid, id)
+        if !std.bytes.eq(row.key.view_of(), expected.view_of()) { fail GcError.CorruptData }
+        zdb_core.partition.online_index_builder.stage_delete_checkpoint(mut batch, pid, id)
+        n = n + 1u64
     }
-    let budget = if max_deletes_in == 0u64 { cfg_max } else { max_deletes_in }
+    n
+}
+
+priv fn collect_index_page(
+    g: GcManager,
+    partition_id: str,
+    max_deletes: u64,
+    max_scans: u64,
+) -> Vec<DroppedIndexSweepStats> needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    let deletes_left = max_deletes
+    let scans_left = max_scans
     let defs = zdb_core.partition.index_manager.IndexManager.list_indexes(g.pe.index_mgr)
     let out: Vec<DroppedIndexSweepStats> = Vec.new()
 
@@ -869,50 +1007,65 @@ pub fn GcManager.collect_dropped_indexes(
         if def.state != .Dropping {
             continue
         }
-        let iter = try {
-            g.pe.lsm.iterator(idx_start, idx_end, .None)?
-        } catch {
-            _ => fail GcError.StorageFailure
+        if scans_left == 0u64 || deletes_left == 0u64 {
+            out.push(DroppedIndexSweepStats { index_id: def.id, keys_deleted: 0u64, def_removed: false, has_more: true })
+            break
         }
-
+        let resume = load_index_position(g, def)?
         let batch = zdb_core.storage.wal.WriteBatch.new()
-        let del: u64 = 0u64
-        let more = false
+        let builds = if resume.len() == 0u64 {
+            stage_retired_builds(g, mut batch, def.id, std.num.min(deletes_left, scans_left))?
+        } else { 0u64 }
+        scans_left = scans_left - builds
+        deletes_left = deletes_left - builds
+        if scans_left == 0u64 || deletes_left == 0u64 {
+            try { let _ = g.pe.lsm.apply_write_batch(batch, g.pe.is_sync_wal())? }
+                catch { _ => fail GcError.StorageFailure }
+            out.push(DroppedIndexSweepStats {
+                index_id: def.id, keys_deleted: 0u64, checkpoints_deleted: builds,
+                scanned: builds, def_removed: false, has_more: true,
+            })
+            break
+        }
+        let iter = try {
+            let start = if resume.len() == 0u64 { idx_start } else { resume.view_of() }
+            g.pe.lsm.iterator(start, idx_end, .None)?
+        } catch { _ => fail GcError.StorageFailure }
 
+        let scanned = 0u64
+        let del = 0u64
+        let next: Vec<u8> = Vec.new()
         while true {
-            let opt = try {
-                iter.next()?
-            } catch {
-                _ => {
-                    iter.close()
-                    fail GcError.StorageFailure
-                }
+            let entry = match try { iter.next()? } {
+                .Ok(.Some(e)) => move e,
+                .Ok(.None) => break,
+                .Err(_) => { iter.close(); fail GcError.StorageFailure }
             }
-            match move opt {
-                .None => break,
-                .Some(entry) => {
-                    match extract_index_id_from_key(entry.key.view_of()) {
-                        .Some(kid) => {
-                            if kid != def.id {
-                                continue
-                            }
-                        }
-                        .None => continue,
-                    }
-                    if budget > 0u64 && del >= budget {
-                        more = true
-                        break
-                    }
-                    batch.delete(entry.key.view_of())
-                    del = del + 1u64
-                }
+            if scanned >= scans_left || del >= deletes_left {
+                next = move entry.key
+                break
+            }
+            scanned = scanned + 1u64
+            let kid = match extract_index_id_from_key(entry.key.view_of()) {
+                .Some(k) => k,
+                .None => { iter.close(); fail GcError.CorruptData }
+            }
+            if kid == def.id {
+                batch.delete(entry.key.view_of())
+                del = del + 1u64
             }
         }
         iter.close()
+        let more = next.len() > 0u64
+        scans_left = scans_left - scanned
+        deletes_left = deletes_left - del
 
         // Only remove shared metadata once ALL partitions' 0x02 entries for `def.id` are swept
         let def_removed = !more
-        if def_removed {
+        if more {
+            stage_index_position(mut batch, def, next.view_of())
+        } else {
+            if resume.len() != 0u64 { batch.delete_owned(index_position_key(def.id)) }
             zdb_core.partition.index_manager.IndexManager.stage_delete_index_def(
                 mut batch,
                 zdb_core.partition.security_catalog.catalog_partition_id,
@@ -927,7 +1080,7 @@ pub fn GcManager.collect_dropped_indexes(
             }
         }
         if batch.entries.len() > 0u64 {
-            let sync = g.pe.is_sync_wal() && !g.pe.is_defer_wal_sync()
+            let sync = g.pe.is_sync_wal()
             try {
                 let _ = g.pe.lsm.apply_write_batch(batch, sync)?
             } catch {
@@ -944,11 +1097,13 @@ pub fn GcManager.collect_dropped_indexes(
         }
 
         out.push(DroppedIndexSweepStats {
+            scanned: scanned + builds, checkpoints_deleted: builds,
             index_id: def.id,
             keys_deleted: del,
             def_removed: def_removed,
             has_more: more,
         })
+        if more { break }
     }
     out
 }
@@ -959,35 +1114,86 @@ priv fn run_cycle_internal(
     replicated_floor_opt: Option<u64>,
     skip_receipts: bool,
     persist_floor: bool,
+    one_step: bool = false,
 ) -> GcCycleStats needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
     let _ = GcManager.sweep_expired_snapshots(g)
-    let floor = GcManager.compute_safe_target_floor(g, partition_id, replicated_floor_opt)?
-    let sweep = sweep_all_internal(g, partition_id, floor, skip_receipts, persist_floor)?
-
-    let auto_drop = std.sync.Shared.with_mutex(g.inner) { mut st =>
-        st.config.auto_sweep_dropped_indexes
+    let committed = try {
+        zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(g.pe.lsm, partition_id, .None)?
+    } catch { _ => fail GcError.StorageFailure }
+    let cfg = g.get_config()
+    let pending: Option<SweepPosition> = if one_step { load_position(g, partition_id)? } else { .None }
+    let index_phase = one_step && cfg.auto_sweep_dropped_indexes && g.pe.index_mgr.has_dropping_index()
+    let records_done = false
+    let page = if pending is .Some(p) && p.replicated == skip_receipts && p.floor <= committed &&
+        (persist_floor || p.floor <= (replicated_floor_opt ?? 0u64)) {
+        records_done = p.records_done
+        FloorPage { floor: p.floor, has_more: p.time_more }
+    } else if !persist_floor {
+        FloorPage { floor: std.num.min(committed, replicated_floor_opt ?? 0u64) }
+    } else {
+        g.safe_floor_page(partition_id, replicated_floor_opt)?
     }
-    let dropped_cleaned: u64 = 0u64
-    let dropped_keys: u64 = 0u64
-    if auto_drop {
-        let drop_stats = GcManager.collect_dropped_indexes(g, partition_id, 0u64)?
-        for ds in drop_stats.view_of() {
-            dropped_keys = dropped_keys + ds.keys_deleted
-            if ds.def_removed {
-                dropped_cleaned = dropped_cleaned + 1u64
-            }
+    let floor = page.floor
+    let sweep = if records_done {
+        GcSweepStats { journal_deleted: 0u64, receipts_deleted: 0u64, tombstones_deleted: 0u64, has_more: false }
+    } else if one_step {
+        sweep_step_internal(g, partition_id, floor, 0u64, skip_receipts, persist_floor, page.scanned, page.has_more, index_phase)?
+    } else {
+        sweep_all_internal(g, partition_id, floor, skip_receipts, persist_floor)?
+    }
+
+    let scanned = sweep.scanned
+    let dropped_cleaned = 0u64
+    let dropped_keys = 0u64
+    let index_pending = false
+    if cfg.auto_sweep_dropped_indexes && !sweep.has_more {
+        let deletes = sweep.journal_deleted + sweep.receipts_deleted + sweep.tombstones_deleted
+        let del_cap = std.num.max(1u64, cfg.max_deletes_per_step)
+        let scan_cap = std.num.max(1u64, cfg.max_scanned_per_step)
+        let ds = collect_index_page(
+            g, partition_id,
+            if one_step { del_cap.saturating_sub(deletes) } else { del_cap },
+            if one_step { scan_cap.saturating_sub(scanned) } else { scan_cap },
+        )?
+        for stat in ds.view_of() {
+            if stat.has_more { index_pending = true }
+            scanned = scanned + stat.scanned
+            dropped_keys = dropped_keys + stat.keys_deleted
+            if stat.def_removed { dropped_cleaned = dropped_cleaned + 1u64 }
         }
     }
+    // Completion of all index cursors may be shared between partitions.
+    // A crash before this last unlink only repeats the empty final check.
+    if (index_phase || records_done) && !sweep.has_more && !index_pending {
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        stage_clear_position(mut batch, partition_id)
+        try { let _ = g.pe.lsm.apply_write_batch(batch, g.pe.is_sync_wal())? }
+            catch { _ => fail GcError.StorageFailure }
+    }
+    let has_more = sweep.has_more || page.has_more || index_pending ||
+        (!persist_floor && floor < committed && (replicated_floor_opt ?? 0u64) > floor)
 
     GcCycleStats {
         partition_id: partition_id.clone(),
         floor_applied: floor,
+        scanned,
+        has_more,
         journal_deleted: sweep.journal_deleted,
         receipts_deleted: sweep.receipts_deleted,
         tombstones_deleted: sweep.tombstones_deleted,
         dropped_indexes_cleaned: dropped_cleaned,
         dropped_index_keys_deleted: dropped_keys,
     }
+}
+
+/// Background and HTTP maintenance hold the engine lock for one step at a time.
+pub fn GcManager.run_cycle_step(
+    g: GcManager,
+    partition_id: str,
+    floor_limit: Option<u64>,
+    replicated: bool,
+) -> GcCycleStats needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { GcError } {
+    run_cycle_internal(g, partition_id, floor_limit, replicated, !replicated, true)?
 }
 
 pub fn GcManager.sweep_up_to_replicated_floor(
@@ -1279,7 +1485,12 @@ test "partition_gc_replicated_floor_and_all_partitions" {
             client_id: "c1", mutation_id: "m2", op: .Set, path: p, payload: v,
         }, .None)?
 
-        // Replicated floor caps GC floor at 1 even with min_retained_revisions = 0
+        let uncommitted = GcManager.sweep_up_to_replicated_floor(gc, "alpha", 1u64)?
+        assert uncommitted.floor_applied == 0u64 && uncommitted.journal_deleted == 0u64
+        let floor_batch = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut floor_batch, "alpha", 1u64)
+        let _ = lsm.apply_write_batch(floor_batch, true)?
+        // Only a floor applied by the state machine permits physical removal.
         let res = GcManager.sweep_up_to_replicated_floor(gc, "alpha", 1u64)?
         assert res.floor_applied == 1u64
 
@@ -1332,11 +1543,396 @@ test "partition_gc_replicated_floor_preserves_receipts_and_time_retention" {
         assert time_floor == 1u64
 
         // Replicated floor sweep must NEVER sweep 0x04 receipts locally and must NOT advance local gc_floor_revision
-        let rep = GcManager.sweep_up_to_replicated_floor(gc, "alpha", 1u64)?
+        let floor_batch = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut floor_batch, "alpha", 1u64)
+        let _ = lsm.apply_write_batch(floor_batch, true)?
+        let rep = GcManager.sweep_up_to_replicated_floor(gc, "alpha", 2u64)?
         assert rep.floor_applied == 1u64
         assert rep.receipts_deleted == 0u64
-        assert zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(lsm, "alpha", .None)? == 0u64
+        assert zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(lsm, "alpha", .None)? == 1u64
         let sc = zdb_core.partition.receipts.Receipts.scoped_client_id_for_auth("c1", .None)
         assert zdb_core.partition.receipts.Receipts.lookup(lsm, "alpha", sc, "m1", .None)? is .Some(_)
+    }
+}
+
+test "GC budget preserves unswept timestamps and crash recovery keeps the floor and tombstone watermark together" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1002u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("gc_exact", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let ver: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem, ver, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem is .Some(m) { m.close() }
+        if move ver is .Some(t) { t.close() }
+        defer pe.close()
+        let gc = GcManager.new(pe, GcConfig { max_deletes_per_step: 1u64 })
+        defer gc.close()
+        let p = zdb_core.model.path.Path.parse("/items/doc")?
+        let v = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "x", value: .Int64(8) },
+        ])?
+        for n in 0..3u64 {
+            let out = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c", mutation_id: "m${n}", op: if n == 1u64 { .Delete } else { .Set },
+                path: if n < 2u64 { p.clone() } else { zdb_core.model.path.Path.parse("/items/other")? },
+                payload: if n == 1u64 { .Absent } else { v.clone() },
+            }, .None)?
+            assert out.status == .Ok
+        }
+        pe.set_defer_wal_sync(true)
+        let ts = zdb_core.partition.partition_engine.encode_rev_ts_meta_key("items", 2u64)
+        assert lsm.get(ts.view_of(), .None)? is .Some(_)
+        let first = gc.sweep_step("items", 3u64, 1u64)?
+        assert first.journal_deleted == 1u64 && first.has_more
+        assert lsm.get(ts.view_of(), .None)? is .Some(_)
+        let second = gc.sweep_step("items", 3u64, 5u64)?
+        assert second.journal_deleted == 2u64 && second.receipts_deleted == 3u64
+        assert second.has_more && second.tombstones_deleted == 0u64
+        assert zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(lsm, "items", .None)? == 3u64
+        let final_step = gc.sweep_step("items", 3u64, 1u64)?
+        assert final_step.tombstones_deleted == 1u64 && !final_step.has_more
+        sim.crash()
+        let recovered = zdb_core.storage.lsm.LsmEngine.open("gc_exact", zdb_core.storage.lsm.LsmConfig {})?
+        defer recovered.close()
+        assert zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(recovered, "items", .None)? == 3u64
+        let wm = tomb_gen_meta_key("items", p)
+        assert recovered.get(wm.view_of(), .None)? is .Some(_)
+        assert recovered.get(ts.view_of(), .None)? is .None
+    }
+}
+
+test "A durable GC page closes both earlier cursors and partial-revision replay after a crash" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1002u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("gc_partial", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let ver: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem, ver, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem is .Some(m) { m.close() }
+        if move ver is .Some(t) { t.close() }
+        defer pe.close()
+        let gc = GcManager.new(pe, GcConfig { max_deletes_per_step: 1u64 })
+        defer gc.close()
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        for ord in 0..3u64 {
+            let event = zdb_core.model.mutation.ChangeEvent {
+                partition_id: "items", revision: 1u64, ordinal: ord.to_u32(), tx_id: 9u64,
+                mutation_id: "m", record_path: zdb_core.model.path.Path.parse("/items/d${ord}")?,
+                op: .Insert, changed_fields: Vec.new(), before_indexed_fields: .Absent, after_or_delta: .Int64(1),
+            }
+            zdb_core.partition.change_journal.ChangeJournal.append_to_batch(mut batch, "items", event)?
+        }
+        let _ = lsm.apply_write_batch(batch, true)?
+        pe.set_defer_wal_sync(true)
+        let first = gc.sweep_step("items", 1u64, 1u64)?
+        assert first.journal_deleted == 1u64 && first.has_more
+        assert zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(lsm, "items", .None)? == 1u64
+        sim.crash()
+        let recovered = zdb_core.storage.lsm.LsmEngine.open("gc_partial", zdb_core.storage.lsm.LsmConfig {})?
+        defer recovered.close()
+        let budget = zdb_core.partition.change_journal.ScanBudget.default_()
+        let removed = zdb_core.codec.storage_codec.encode_change_journal_key("items", 1u64, 0u32)
+        let suffix = zdb_core.codec.storage_codec.encode_change_journal_key("items", 1u64, 1u32)
+        assert recovered.get(removed.view_of(), .None)? is .None
+        assert recovered.get(suffix.view_of(), .None)? is .Some(_)
+        let before = try { zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_after(
+            recovered, "items", 0u64, .None, .None, budget,
+        )? }
+        assert before is .Err(.JournalRetentionExpired)
+        let partial = try { zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_after(
+            recovered, "items", 1u64, .Some(0u32), .None, budget,
+        )? }
+        assert partial is .Err(.JournalRetentionExpired)
+        let after = zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_after(
+            recovered, "items", 1u64, .None, .None, budget,
+        )?
+        assert after.events.len() == 0u64
+    }
+}
+
+test "GC scan budgets resume through retained receipts and live records to the last tombstone" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1002u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("gc_resume", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let ver: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem, ver, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem is .Some(m) { m.close() }
+        if move ver is .Some(t) { t.close() }
+        defer pe.close()
+        let gc = GcManager.new(pe, GcConfig {
+            min_retained_revisions: 0u64, max_deletes_per_step: 2u64, max_scanned_per_step: 3u64,
+        })
+        defer gc.close()
+        let p = zdb_core.model.path.Path.parse("/items/zz")?
+        let v = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "x", value: .Int64(8) },
+        ])?
+        for n in 0..19u64 {
+            let out = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c", mutation_id: "m${n}", op: if n == 1u64 { .Delete } else { .Set },
+                path: if n < 2u64 { p.clone() } else { zdb_core.model.path.Path.parse("/items/a${n}")? },
+                payload: if n == 1u64 { .Absent } else { v.clone() },
+            }, .None)?
+            assert out.status == .Ok
+        }
+        let more = true
+        let tombs = 0u64
+        let receipts = 0u64
+        let rounds = 0u64
+        while more && rounds < 20u64 {
+            let page = gc.run_cycle_step("items", .Some(3u64), false)?
+            assert page.scanned <= 3u64
+            assert page.journal_deleted + page.receipts_deleted + page.tombstones_deleted <= 2u64
+            tombs = tombs + page.tombstones_deleted
+            receipts = receipts + page.receipts_deleted
+            more = page.has_more
+            rounds = rounds + 1u64
+        }
+        assert !more && rounds > 8u64
+        assert tombs == 1u64 && receipts == 3u64
+        assert gc.read_tombstone_max_generation("items", p)? > 0u64
+    }
+}
+
+test "GC shares one scan budget for timestamps, journal, receipts, records and sparse dropped indexes" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1002u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("gc_index_pages", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let ver: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem, ver, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem is .Some(m) { m.close() }
+        if move ver is .Some(t) { t.close() }
+        defer pe.close()
+        let gc = GcManager.new(pe, GcConfig {
+            min_retained_revisions: 0u64, retention_ns: 100i64,
+            max_deletes_per_step: 1u64, max_scanned_per_step: 2u64,
+        })
+        defer gc.close()
+        for id in [1u32, 2u32, 3u32] {
+            let def = zdb_core.model.schema.IndexDef {
+                id, name: "i$id", collection_pattern: "/items", kind: .Scalar,
+                fields: [zdb_core.model.schema.IndexField { name: "f$id", direction: .Asc }],
+            }
+            pe.index_mgr.add_index(def)?
+            zdb_core.partition.index_manager.IndexManager.persist_index_def(lsm, "items", def)?
+        }
+        for n in 0..7u64 {
+            let v = zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "f1", value: .Int64(n.to_i64()) },
+                zdb_core.model.value.Field { key: "f2", value: .Int64(n.to_i64()) },
+                zdb_core.model.value.Field { key: "f3", value: .Int64(n.to_i64()) },
+            ])?
+            let out = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "reader", mutation_id: "m$n", op: .Set,
+                path: zdb_core.model.path.Path.parse("/items/p$n")?, payload: move v,
+            }, .None)?
+            assert out.status == .Ok
+        }
+        assert pe.index_mgr.set_index_state(2u32, .Dropping)
+        assert pe.index_mgr.set_index_state(3u32, .Dropping)
+        let fresh = gc.safe_floor_page("items", .None)?
+        assert fresh.floor == 0u64 && !fresh.has_more
+        clk.advance_ns(200i64)
+        let eligible = gc.safe_floor_page("items", .None)?
+        assert eligible.floor == 2u64 && eligible.has_more && eligible.scanned == 2u64
+        let deleted = 0u64
+        let cleaned = 0u64
+        let pages = 0u64
+        let done = false
+        while pages < 120u64 {
+            let page = gc.run_cycle_step("items", .None, false)?
+            assert page.scanned <= 2u64
+            assert page.journal_deleted + page.receipts_deleted + page.tombstones_deleted + page.dropped_index_keys_deleted <= 1u64
+            deleted = deleted + page.dropped_index_keys_deleted
+            cleaned = cleaned + page.dropped_indexes_cleaned
+            pages = pages + 1u64
+            if !page.has_more {
+                assert page.floor_applied == 7u64
+                done = true
+                break
+            }
+        }
+        assert done && deleted == 14u64 && cleaned == 2u64
+        assert pe.index_mgr.get_index(1u32) is .Some(_)
+        assert pe.index_mgr.get_index(2u32) is .None
+        assert pe.index_mgr.get_index(3u32) is .None
+        assert load_position(gc, "items")? is .None
+        for id in [2u32, 3u32] {
+            let key = index_position_key(id)
+            assert lsm.get(key.view_of(), .None)? is .None
+        }
+    }
+}
+
+test "GC resumes pages of retained receipts live rows and unrelated index keys on every crash" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1021u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(3000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let receipts = 0u64
+        let tombs = 0u64
+        let index_keys = 0u64
+        let sparse_pages = 0u64
+        let done = false
+        let catalog = zdb_core.partition.security_catalog.catalog_partition_id
+        for round in 0..55u64 {
+            if round > 0u64 { sim.crash() }
+            let lsm = zdb_core.storage.lsm.LsmEngine.open("gc_restart", zdb_core.storage.lsm.LsmConfig {})?
+            defer lsm.close()
+            let mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+            let ver: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+            let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+                lsm, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+                zdb_core.security.rls_compiler.RlsEngine.new(), mem, ver, zdb_core.model.record.RecordConfig {},
+            )
+            if move mem is .Some(m) { m.close() }
+            if move ver is .Some(t) { t.close() }
+            defer pe.close()
+            let gc = GcManager.new(pe, GcConfig {
+                min_retained_revisions: 0u64, max_deletes_per_step: 1u64, max_scanned_per_step: 1u64,
+            })
+            defer gc.close()
+            let _ = zdb_core.partition.index_manager.IndexManager.load_persisted_indexes(pe.index_mgr, lsm, catalog, .None)?
+            if round == 0u64 {
+                for id in [1u32, 2u32] {
+                    let def = zdb_core.model.schema.IndexDef {
+                        id, name: "ix$id", collection_pattern: "/items", kind: .Scalar,
+                        fields: [zdb_core.model.schema.IndexField { name: "value", direction: .Asc }],
+                    }
+                    pe.index_mgr.add_index(def)?
+                    zdb_core.partition.index_manager.IndexManager.persist_index_def(lsm, catalog, def)?
+                }
+                for n in 0..9u64 {
+                    let v = zdb_core.model.value.build_canonical_object([
+                        zdb_core.model.value.Field { key: "value", value: .Int64(n.to_i64()) },
+                    ])?
+                    let out = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "client", mutation_id: "m${8u64 - n}", op: if n == 1u64 { .Delete } else { .Set },
+                        path: zdb_core.model.path.Path.parse(if n < 2u64 { "/items/z" } else { "/items/a$n" })?,
+                        payload: if n == 1u64 { .Absent } else { move v },
+                    }, .None)?
+                    assert out.status == .Ok
+                }
+                assert pe.index_mgr.set_index_state(2u32, .Dropping)
+                if pe.index_mgr.get_index(2u32) is .Some(def) {
+                    zdb_core.partition.index_manager.IndexManager.persist_index_def(lsm, catalog, def)?
+                } else { assert false }
+            }
+            if done {
+                assert pe.index_mgr.get_index(2u32) is .None
+                assert pe.index_mgr.get_index(1u32) is .Some(_)
+                assert load_position(gc, "items")? is .None
+                assert gc.read_tombstone_max_generation("items", zdb_core.model.path.Path.parse("/items/z")?)? > 0u64
+                let ik = index_position_key(2u32)
+                assert lsm.get(ik.view_of(), .None)? is .None
+                break
+            }
+            let page = gc.run_cycle_step("items", .Some(3u64), false)?
+            assert page.scanned <= 1u64 && page.floor_applied == 3u64
+            let removed = page.journal_deleted + page.receipts_deleted + page.tombstones_deleted + page.dropped_index_keys_deleted
+            assert removed <= 1u64
+            if removed == 0u64 && page.scanned > 0u64 { sparse_pages = sparse_pages + 1u64 }
+            receipts = receipts + page.receipts_deleted
+            tombs = tombs + page.tombstones_deleted
+            index_keys = index_keys + page.dropped_index_keys_deleted
+            done = !page.has_more
+        }
+        assert done && receipts == 3u64 && tombs == 1u64 && index_keys == 7u64 && sparse_pages >= 18u64
+    }
+}
+
+test "GC refuses mismatched progress metadata before staging any work" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1030u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(3000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("gc_bounds", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let ver: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), mem, ver, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem is .Some(m) { m.close() }
+        if move ver is .Some(t) { t.close() }
+        defer pe.close()
+        let gc = GcManager.new(pe, GcConfig {})
+        defer gc.close()
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        stage_position(mut batch, "a", SweepPosition {
+            floor: 7u64, replicated: false, next_key: zdb_core.codec.storage_codec.encode_receipt_key("b", "x", "1"),
+        })
+        stage_position(mut batch, "b", SweepPosition {
+            floor: 7u64, replicated: true, receipts_done: true, next_key: zdb_core.codec.storage_codec.encode_receipt_key("b", "x", "1"),
+        })
+        let def = zdb_core.model.schema.IndexDef {
+            id: 3u32, name: "old", state: .Dropping, collection_pattern: "/items", kind: .Scalar,
+            fields: [zdb_core.model.schema.IndexField { name: "v", direction: .Asc }],
+        }
+        stage_index_position(mut batch, def, "invalid")
+        let _ = lsm.apply_write_batch(batch, true)?
+        let before = lsm.durable_seq()
+        assert (try { gc.run_cycle_step("a", .None, false)? }) is .Err(.CorruptData)
+        assert (try { gc.run_cycle_step("b", .Some(7u64), true)? }) is .Err(.CorruptData)
+        assert (try { load_index_position(gc, def)? }) is .Err(.CorruptData)
+        assert before == lsm.durable_seq()
+        let batch2 = zdb_core.storage.wal.WriteBatch.new()
+        let k = zdb_core.codec.storage_codec.encode_index_key("items", 7u32, [], zdb_core.model.path.Path.parse("/items/x")?)?
+        stage_index_position(mut batch2, def, k.view_of())
+        let _ = lsm.apply_write_batch(batch2, true)?
+        assert load_index_position(gc, def)?.len() == k.len()
+        def.name = "unrelated"
+        assert (try { load_index_position(gc, def)? }) is .Err(.CorruptData)
     }
 }

@@ -1,13 +1,11 @@
 /// TCP multi-group Raft transport (`ZDB-ENC2` + `ZMRF` mux) and multi-group `CoreRaftEngine`.
-///
-/// Mirrors `server/raft_net.zig` 1:1 with strict lock independence per shard group,
 /// bounded non-blocking socket I/O with cooperative shutdown, and zero mutex holds across I/O.
 namespace zdb_server.raft_net
 
 pub const max_raft_wire_frame_bytes: u64 = 32u64 * 1024u64 * 1024u64
 pub const default_raft_io_timeout_ms: u32 = 1500u32
 pub const max_peer_outbound_queue_bytes: u64 = 16u64 * 1024u64 * 1024u64
-pub const schema_lag_log_throttle_ns: i64 = 5_000_000_000i64
+priv const step_log_throttle_ns: i64 = 5_000_000_000i64
 
 @derive(Copy, Eq, Show)
 pub enum RaftNetError {
@@ -320,7 +318,7 @@ priv fn read_plaintext_frame(
     fd: std.os.Fd,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     max_bytes: u64,
-) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { RaftNetError } {
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RaftNetError } {
     let len_le: [u8; 4] = [0u8; 4]
     try {
         zdb_server.net_util.read_exact_poll(fd, .Some(std.sync.Shared.share(stop)), mut len_le)?
@@ -480,11 +478,10 @@ priv fn try_connect_peer(
         _ => return .None
     }
     let fd = try {
-        zdb_server.net_util.connect_tcp_with_timeout(sa, default_raft_io_timeout_ms)?
+        zdb_server.net_util.connect_tcp_nonblocking_deadline(sa, std.sys.Clock.now().saturating_add(default_raft_io_timeout_ms.to_u64() * 1_000_000u64))?
     } catch {
         _ => return .None
     }
-    let _ = try { std.sys.Net.set_nonblocking(fd, true)? }
     if cluster_secret.len() > 0u64 {
         let ch_res: Result<zdb_server.cluster_crypto.SecureChannel, zdb_server.cluster_crypto.ClusterCryptoError> = try {
             .Ok(zdb_server.cluster_crypto.SecureChannel.handshake_initiator_for_role(
@@ -669,7 +666,10 @@ pub fn PeerTcpRaftNetwork.start(
             fail .BindFailed
         }
     }
-    let _ = try { std.sys.Net.set_nonblocking(listener, true)? }
+    if (try { std.sys.Net.set_nonblocking(listener, true)? }) is .Err(_) {
+        std.sys.Net.close_quiet(move listener)
+        fail .BindFailed
+    }
 
     let poller = try {
         std.sys.Poll.open()?
@@ -929,7 +929,10 @@ pub fn PeerTcpRaftNetwork.serve(
                     }
                     match move conn_res {
                         .Ok(conn_fd) => {
-                            let _ = try { std.sys.Net.set_nonblocking(conn_fd, true)? }
+                            if (try { std.sys.Net.set_nonblocking(conn_fd, true)? }) is .Err(_) {
+                                std.sys.Net.close_quiet(move conn_fd)
+                                continue
+                            }
                             let aids_copy: Vec<u32> = Vec.with_capacity(allowed_ids.len())
                             for id in allowed_ids.view_of() { aids_copy.push(id) }
                             let ia = InboundConnArgs {
@@ -1224,8 +1227,11 @@ pub struct RaftGroupState {
     pub group_index: u32,
     pub raft: zdb_core.consensus.raft.RaftNode,
     pub active_reads: u64,
-    pub last_schema_lag_log_ns: i64,
-    pub suppressed_schema_lag_logs: u64,
+    consecutive_step_errors: u32 = 0u32,
+    step_unhealthy: bool = false,
+    last_step_error: Option<zdb_core.consensus.raft.RaftError> = .None,
+    last_warning_ns: Option<i64> = .None,
+    warning_generation: u64 = 0u64,
     inbound_pending: std.sync.Shared<std.sync.Atomic<u64>>,
     last_inbound_activity_ns: i64,
     pending_batch: Vec<PendingBatchSlot>,
@@ -1268,6 +1274,7 @@ priv fn release_raft_group_state(move st: RaftGroupState) needs { zdb_core.io.st
 pub fn RaftGroupState.has_pending_work_locked(
     st: RaftGroupState,
 ) -> bool needs { zdb_core.io.clock.Clock } {
+    if st.consecutive_step_errors > 0u32 { return true }
     if st.pending_batch.len() > 0u64 { return true }
     if st.in_flight.len() > 0u64 { return true }
     if st.active_reads > 0u64 { return true }
@@ -1314,16 +1321,41 @@ priv fn is_catalog_fresh_locked(
     true
 }
 
-/// Checks and records whether a `SchemaVersionLagging` warning should be logged right now,
-/// throttling repetitive messages to at most once every 5 seconds.
-pub fn RaftGroupState.record_schema_lag_log_check(mut st: RaftGroupState, now_ns: i64) -> bool {
-    if st.last_schema_lag_log_ns == 0i64 || (now_ns - st.last_schema_lag_log_ns) >= schema_lag_log_throttle_ns {
-        st.last_schema_lag_log_ns = now_ns
-        st.suppressed_schema_lag_logs = 0u64
-        true
+/// A single failed disk operation or corrupt state stops readiness
+/// immediately. Allow two ticks for transient transport or catalog lag.
+priv fn RaftGroupState.healthy(st: RaftGroupState) -> bool {
+    !st.step_unhealthy
+}
+
+priv fn RaftGroupState.record_step(
+    mut st: RaftGroupState, result: Result<(), zdb_core.consensus.raft.RaftError>, now_ns: i64,
+) {
+    if result is .Err(error) {
+        st.consecutive_step_errors = st.consecutive_step_errors.saturating_add(1u32)
+        st.last_step_error = .Some(error)
+        if st.consecutive_step_errors >= 3u32 || error == .StorageFailure || error == .CorruptRaftState {
+            st.step_unhealthy = true
+        }
+        if st.last_warning_ns is .Some(t) && now_ns >= t && now_ns - t < step_log_throttle_ns { return }
+        st.last_warning_ns = .Some(now_ns)
+        st.warning_generation = st.warning_generation.saturating_add(1u64)
     } else {
-        st.suppressed_schema_lag_logs = st.suppressed_schema_lag_logs + 1u64
-        false
+        st.consecutive_step_errors = 0u32
+        st.step_unhealthy = false
+    }
+}
+
+priv fn RaftGroupState.status(st: RaftGroupState, id: u32) -> zdb_server.background_workers.RaftGroupStatusSnapshot {
+    let role: u8 = match st.raft.role {
+        .Follower => 0u8, .Candidate => 1u8, .Leader => 2u8,
+    }
+    zdb_server.background_workers.RaftGroupStatusSnapshot {
+        group_id: st.group_index, node_id: id, role,
+        term: st.raft.current_term(), leader_id: st.raft.leader_id,
+        commit_index: st.raft.commit_index, applied_index: st.raft.applied_index,
+        snapshot_index: st.raft.log.snapshot_index(),
+        healthy: st.healthy(), consecutive_step_errors: st.consecutive_step_errors,
+        last_step_error: st.last_step_error, warning_generation: st.warning_generation,
     }
 }
 
@@ -1333,6 +1365,11 @@ priv fn update_g0_atomics(
     g0_fresh_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { zdb_core.io.clock.Clock } {
     if st.group_index != 0u32 { return }
+    if !st.healthy() {
+        atomic_store_u64(g0_fresh_until_ns, 0u64)
+        atomic_store_u64(g0_role, 0u64)
+        return
+    }
     let r: u64 = match st.raft.role {
         .Follower => 0u64,
         .Candidate => 1u64,
@@ -1547,12 +1584,7 @@ priv fn step_group_inner(
         RaftEngineLockHost.unlock_exclusive()
         r
     }
-    if step_res is .Err(re) {
-        if re == .SchemaVersionLagging {
-            let now_ns = zdb_core.io.clock.Clock.now_ns()
-            let _should_log = st.record_schema_lag_log_check(now_ns)
-        }
-    }
+    st.record_step(step_res, zdb_core.io.clock.Clock.now_ns())
 
     let i: u64 = 0u64
     while i < st.in_flight.len() {
@@ -1572,11 +1604,11 @@ priv fn step_group_inner(
                 std.sync.Shared.release_with(move done_flag) { move wf => std.sync.WaitFlag.close(move wf) }
                 std.sync.Shared.release_mutex(move result)
             }
-            .NotLeader { leader_hint } => {
+            .OutcomeUnknown => {
                 let removed = try { st.in_flight.remove(i)? } catch { _ => break }
                 let InFlightProposal { done_flag, result, .. } = move removed
                 std.sync.Shared.with_mutex(result) { mut r =>
-                    r.val = .Some(.Err(.NotLeader(leader_hint)))
+                    r.val = .Some(.Err(.Timeout))
                 }
                 std.sync.Shared.with(done_flag) { wf => wf.notify_all() }
                 std.sync.Shared.release_with(move done_flag) { move wf => std.sync.WaitFlag.close(move wf) }
@@ -1794,8 +1826,6 @@ pub fn CoreRaftEngine.init(
             group_index: gid,
             raft: move raft,
             active_reads: 0u64,
-            last_schema_lag_log_ns: 0i64,
-            suppressed_schema_lag_logs: 0u64,
             inbound_pending: move inb_pending,
             last_inbound_activity_ns: 0i64,
             pending_batch: Vec.new(),
@@ -2017,23 +2047,7 @@ pub fn CoreRaftHandle.all_group_statuses(h: CoreRaftHandle) -> Vec<zdb_server.ba
     let out: Vec<zdb_server.background_workers.RaftGroupStatusSnapshot> = Vec.with_capacity(h.groups.len())
     for g in h.groups.view_of() {
         let snap = std.sync.Shared.with_mutex(g.state) { st =>
-            let role_u8: u8 = match st.raft.role {
-                .Follower => 0u8,
-                .Candidate => 1u8,
-                .Leader => 2u8,
-            }
-            zdb_server.background_workers.RaftGroupStatusSnapshot {
-                group_id: st.group_index,
-                node_id: h.node_id,
-                role: role_u8,
-                term: st.raft.current_term(),
-                leader_id: st.raft.leader_id,
-                commit_index: st.raft.commit_index,
-                applied_index: st.raft.applied_index,
-                snapshot_index: st.raft.log.snapshot_index(),
-                healthy: true,
-                consecutive_step_errors: 0u32,
-            }
+            st.status(h.node_id)
         }
         out.push(move snap)
     }
@@ -2124,7 +2138,7 @@ pub fn CoreRaftHandle.propose_set_index_ready(
         e => .Err(e)
     }
     match move res {
-        .Ok(_) => .Applied,
+        .Ok(out) => if out.status == .Ok { .Applied } else { .Error },
         .Err(.NotLeader(_)) => .NotLeader,
         .Err(.Timeout) => .Timeout,
         .Err(_) => .Error,
@@ -2282,8 +2296,8 @@ priv fn await_linearizable_read_shared(
 
             let (g0_is_leader, g0_fresh) = std.sync.Shared.with_mutex(groups[0u64].state) { st0 =>
                 update_g0_atomics(st0, g0_role, g0_fresh_until_ns)
-                let is_l = st0.raft.role == .Leader
-                let fresh = if is_l { true } else { is_catalog_fresh_locked(st0.raft) }
+                let is_l = st0.healthy() && st0.raft.role == .Leader
+                let fresh = st0.healthy() && is_catalog_fresh_locked(st0.raft)
                 (is_l, fresh)
             }
             if g0_is_leader {
@@ -2324,7 +2338,7 @@ priv fn await_linearizable_read_shared(
             let wf0 = std.sync.Shared.new(std.sync.WaitFlag.new())
             let wait_queued = std.sync.Shared.with_mutex(groups[0u64].state) { mut st0 =>
                 update_g0_atomics(st0, g0_role, g0_fresh_until_ns)
-                if st0.raft.role == .Leader || is_catalog_fresh_locked(st0.raft) {
+                if st0.healthy() && (st0.raft.role == .Leader || is_catalog_fresh_locked(st0.raft)) {
                     false
                 } else {
                     st0.waiters.push(std.sync.Shared.share(wf0))
@@ -2662,23 +2676,7 @@ pub fn CoreRaftEngine.all_group_statuses(eng: CoreRaftEngine) -> Vec<zdb_server.
     let out: Vec<zdb_server.background_workers.RaftGroupStatusSnapshot> = Vec.with_capacity(eng.groups.len())
     for g in eng.groups.view_of() {
         let snap = std.sync.Shared.with_mutex(g.state) { st =>
-            let role_u8: u8 = match st.raft.role {
-                .Follower => 0u8,
-                .Candidate => 1u8,
-                .Leader => 2u8,
-            }
-            zdb_server.background_workers.RaftGroupStatusSnapshot {
-                group_id: st.group_index,
-                node_id: eng.node_id,
-                role: role_u8,
-                term: st.raft.current_term(),
-                leader_id: st.raft.leader_id,
-                commit_index: st.raft.commit_index,
-                applied_index: st.raft.applied_index,
-                snapshot_index: st.raft.log.snapshot_index(),
-                healthy: true,
-                consecutive_step_errors: 0u32,
-            }
+            st.status(eng.node_id)
         }
         out.push(move snap)
     }
@@ -2771,7 +2769,7 @@ pub fn CoreRaftEngine.propose_set_index_ready(
         e => .Err(e)
     }
     match move res {
-        .Ok(_) => .Applied,
+        .Ok(out) => if out.status == .Ok { .Applied } else { .Error },
         .Err(.NotLeader(_)) => .NotLeader,
         .Err(.Timeout) => .Timeout,
         .Err(_) => .Error,
@@ -2841,7 +2839,7 @@ pub fn CoreRaftEngine.trigger_election_timeout(
 }
 
 // ============================================================================
-// Unit Tests (1:1 parity with server/raft_net.zig: 3 tests)
+// Unit tests
 // ============================================================================
 
 priv fn open_test_pe_inner() -> zdb_core.partition.partition_engine.PartitionEngine
@@ -3059,15 +3057,101 @@ test "raft_net idle follower with 15000 applied entries has_pending_work false a
                 st.raft.applied_index = orig_applied
 
                 let t0: i64 = 10_000_000_000i64
-                assert st.record_schema_lag_log_check(t0)
-                assert !st.record_schema_lag_log_check(t0 + 1_000_000_000i64)
-                assert !st.record_schema_lag_log_check(t0 + 4_999_999_999i64)
-                assert st.suppressed_schema_lag_logs == 2u64
-                assert st.record_schema_lag_log_check(t0 + schema_lag_log_throttle_ns)
-                assert st.suppressed_schema_lag_logs == 0u64
+                st.record_step(.Err(.SchemaVersionLagging), t0)
+                assert st.healthy()
+                assert st.has_pending_work_locked()
+                st.record_step(.Err(.SchemaVersionLagging), t0 + 1_000_000_000i64)
+                assert st.healthy()
+                st.record_step(.Err(.SchemaVersionLagging), t0 + 4_999_999_999i64)
+                let failed = st.status(1u32)
+                assert !failed.healthy && failed.consecutive_step_errors == 3u32
+                assert failed.last_step_error == .Some(.SchemaVersionLagging)
+                assert failed.warning_generation == 1u64
+                st.record_step(.Err(.SchemaVersionLagging), t0 + step_log_throttle_ns)
+                assert st.warning_generation == 2u64
+                st.record_step(.Ok(()), t0 + step_log_throttle_ns)
+                assert st.healthy() && st.consecutive_step_errors == 0u32
+                st.record_step(.Err(.StorageFailure), t0 + step_log_throttle_ns)
+                assert !st.healthy()
+                st.record_step(.Ok(()), t0 + step_log_throttle_ns)
+                assert st.healthy()
                 true
             } ?? false
             assert check_ok
+        }
+    }
+}
+
+test "raft_net apply barrier rejects success on a failed WAL sync or corrupt committed command" {
+    provide { std.sys.Host, std.tasks.PoolTasks, NoopRaftEngineLockHost } {
+        for mode in 0u64..3u64 {
+            let sim = zdb_core.io.sim_io.SimStorageIo.new(8801u64 + mode, zdb_core.io.sim_io.StorageFaultConfig {})
+            defer sim.close()
+            let clock = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+            defer clock.close()
+            provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()), zdb_core.io.clock.SimClockLayer(clock.handle()) } {
+                let pe = open_test_pe_inner()?
+                defer pe.close()
+                let eng = CoreRaftEngine.init(RaftEngineConfig { all_nodes: [1u32].to_vec(), sync_writes: true }, pe, .None)?
+                defer eng.close()
+                let key = zdb_core.model.path.Path.parse("/orgs/a/posts/p1")?
+                let payload = zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "v", value: .Int64(1i64) },
+                ])?
+                let cmd = zdb_core.consensus.raft.RaftCommand.Mutate(zdb_core.consensus.raft.MutateCmd {
+                    env: zdb_core.model.mutation.MutationEnvelope {
+                        path: move key, payload: move payload, client_id: "writer", mutation_id: "one", op: .Set,
+                    },
+                })
+                let data = if mode == 2u64 { [255u8].to_vec() } else { zdb_core.consensus.raft.encode_command(cmd) }
+                let result = std.sync.Shared.new_mutex(ProposalResultSlot {})
+                defer std.sync.Shared.release_mutex(move result)
+                let ran = eng.with_group_locked(0u32) { mut st =>
+                    let before = st.raft.applied_index
+                    let entry = try { st.raft.log.append_entry(1u64, .Command, data.view_of())? }
+                        catch { _ => return false }
+                    st.raft.commit_index = entry.index
+                    st.in_flight.push(InFlightProposal {
+                        index: entry.index, term: entry.term, result: result.share(),
+                        done_flag: std.sync.Shared.new(std.sync.WaitFlag.new()),
+                    })
+                    // Allow the mutation and its separate watermark to
+                    // sync, then fail the barrier for the applied index.
+                    let durable_before = pe.lsm.latest_durable_seq()
+                    if mode == 1u64 {
+                        sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { fail_file_sync_after: .Some(2u64) })
+                    }
+                    let advanced = step_group_locked(mut st, 1u32, eng.tcp_shared, eng.engine_mutex, eng.engine_lock_acquisitions, eng.g0_role, eng.g0_fresh_until_ns)
+                    sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
+                    assert st.in_flight.len() == 0u64
+                    if mode == 0u64 {
+                        assert st.last_step_error == .None
+                        assert st.raft.applied_index == entry.index
+                        assert advanced
+                        assert st.healthy()
+                        assert st.raft.log.applied_index() == entry.index
+                        assert std.sync.Shared.with_mutex(result) { r => r.val is .Some(.Ok(_)) }
+                    } else {
+                        assert !advanced && !st.healthy() && st.raft.applied_index == before
+                        assert st.raft.log.applied_index() == before
+                        assert std.sync.Shared.with_mutex(result) { r => r.val is .Some(.Err(.Timeout)) }
+                        if mode == 1u64 {
+                            assert st.last_step_error == .Some(.StorageFailure)
+                            assert st.raft.pe.lsm.is_poisoned()
+                            assert pe.lsm.latest_durable_seq() > durable_before
+                            assert pe.lsm.latest_applied_seq() > pe.lsm.latest_durable_seq()
+                        } else {
+                            assert st.last_step_error == .Some(.CorruptRaftState)
+                            assert !st.raft.pe.lsm.is_poisoned()
+                        }
+                        let _ = step_group_locked(mut st, 1u32, eng.tcp_shared, eng.engine_mutex, eng.engine_lock_acquisitions, eng.g0_role, eng.g0_fresh_until_ns)
+                        assert !st.healthy() && st.raft.applied_index == before
+                        assert st.raft.poll_proposal(entry.index, entry.term) is .OutcomeUnknown
+                    }
+                    true
+                } ?? false
+                assert ran
+            }
         }
     }
 }

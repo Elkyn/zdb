@@ -1,8 +1,6 @@
 /// Single-node / Core HTTP/1.1 + WebSocket server, `ServerRuntime`, `EngineRwLock`,
 /// bounded WS outbound queues, `PartitionRealtimeHostLayer`, `ServerWorkerHost`,
 /// Studio asset serving, `/healthz`, `/readyz`, `/metrics`, `/v1/rpc`, and `/ws`.
-///
-/// Mirrors `server/http_ws.zig` 1:1.
 namespace zdb_server.http_ws
 
 pub const max_http_head_bytes: u64 = 16u64 * 1024u64
@@ -13,12 +11,40 @@ pub const max_pre_auth_ws_frame_bytes: u64 = 64u64 * 1024u64
 pub const http_keep_alive_timeout_ms: u64 = 5_000u64
 pub const http_max_keep_alive_requests: u64 = 256u64
 
+/// A live socket parks a reader and a writer. Budget for both before the
+/// upgrade, while retaining capacity for short HTTP requests, background
+/// work, the accept loop and core RPC. Threads are created on demand.
+priv fn request_capacity(carriers: u64) -> u64 {
+    std.num.max(1u64, std.num.min(64u64, carriers / 3u64))
+}
+
+priv fn socket_capacity(carriers: u64, core: bool = false, readers: u64 = 0u64) -> u64 {
+    let rpc = if core { 2u64 * zdb_server.core_rpc.peer_limit(carriers) } else { 0u64 }
+    let reserve = request_capacity(carriers) + std.num.min(48u64, carriers / 4u64) + rpc + readers
+    std.num.min(128u64, carriers.saturating_sub(reserve) / 2u64)
+}
+
+pub fn ws_session_limit(core: bool = false, readers: u64 = 0u64) -> u64 needs { std.tasks.Tasks } {
+    socket_capacity(std.tasks.Tasks.carrier_limit(), core, readers)
+}
+
+pub fn connection_worker_limit(core: bool = false, readers: u64 = 0u64) -> u64 needs { std.tasks.Tasks } {
+    let carriers = std.tasks.Tasks.carrier_limit()
+    request_capacity(carriers) + socket_capacity(carriers, core, readers)
+}
+
 @derive(Copy, Eq, Show)
 pub enum HttpWsError {
     BindFailed,
     AuthFailed,
     Forbidden,
     StorageFailed,
+    StorageOpenFailed(zdb_core.storage.lsm.LsmError),
+    BoundaryCatalogFailed,
+    SecurityCatalogFailed,
+    SchemaCatalogFailed,
+    IndexCatalogFailed,
+    JwksInitFailed,
     InvalidConfig,
     InvalidEndpoint,
     ProtocolError,
@@ -205,28 +231,39 @@ pub fn EngineRwLock.unlock_exclusive(l: EngineRwLock) {
 pub struct WsAuthState {
     pub auth: Option<zdb_core.security.jwt.AuthContext> = .None,
     pub is_admin: bool = false,
+    bound_tenant: Option<str> = .None,
+}
+
+@derive(Copy)
+pub struct ReplyPermit {
+    pub request: Option<zdb_server.reply_guard.WireRequest> = .None,
+    pub generation: u64,
+    pub security_version: u64,
 }
 
 pub struct OutboundWsItem {
+    pub security_version: u64 = 0u64,
+    pub generation: u64,
     pub opcode: u8,
     pub data: Vec<u8>,
 }
 
 pub struct WsConnQueueState {
-    pub items: Vec<OutboundWsItem>,
+    pub items: std.VecDeque<OutboundWsItem>,
     pub queued_bytes: u64 = 0u64,
     pub inflight_bytes: u64 = 0u64,
     pub max_pending_bytes: u64,
     pub resync_sent: bool = false,
-    pub close_after_flush: bool = false,
-    pub closed: bool = false,
+    activating: bool = false,
 }
 
 pub linear struct WsConnHandle {
+    security: zdb_core.security.revocation.SecurityVersionTracker,
     pub conn_id: u64,
     queue: std.sync.Shared<std.sync.Mutex<WsConnQueueState>>,
     write_mu: std.sync.Shared<std.sync.Mutex<bool>>,
     writer_wake: zdb_server.raft_net.WakeSignal,
+    closed: std.sync.Shared<std.sync.Atomic<bool>>,
     auth_state: std.sync.Shared<std.sync.Mutex<WsAuthState>>,
     auth_generation: std.sync.Shared<std.sync.Atomic<u64>>,
     sub_ids: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
@@ -237,15 +274,18 @@ pub fn WsConnHandle.new(
     conn_id: u64,
     max_pending_bytes: u64,
     metrics: zdb_server.metrics.MetricsRegistry,
+    move security: zdb_core.security.revocation.SecurityVersionTracker = zdb_core.security.revocation.SecurityVersionTracker.new(0u64),
 ) -> WsConnHandle {
     WsConnHandle {
+        security: move security,
         conn_id: conn_id,
         queue: std.sync.Shared.new_mutex(WsConnQueueState {
-            items: Vec.new(),
-            max_pending_bytes: max_pending_bytes,
+            items: std.VecDeque.new(),
+            max_pending_bytes: if max_pending_bytes == 0u64 { 1_048_576u64 } else { max_pending_bytes },
         }),
         write_mu: std.sync.Shared.new_mutex(false),
         writer_wake: zdb_server.raft_net.WakeSignal.new(),
+        closed: std.sync.Shared.new_atomic(false),
         auth_state: std.sync.Shared.new_mutex(WsAuthState {}),
         auth_generation: std.sync.Shared.new_atomic(0u64),
         sub_ids: std.sync.Shared.new_mutex(Vec.new()),
@@ -255,10 +295,12 @@ pub fn WsConnHandle.new(
 
 pub fn WsConnHandle.share(c: WsConnHandle) -> WsConnHandle {
     WsConnHandle {
+        security: c.security.share(),
         conn_id: c.conn_id,
         queue: std.sync.Shared.share(c.queue),
         write_mu: std.sync.Shared.share(c.write_mu),
         writer_wake: c.writer_wake.share(),
+        closed: c.closed.share(),
         auth_state: std.sync.Shared.share(c.auth_state),
         auth_generation: std.sync.Shared.share(c.auth_generation),
         sub_ids: std.sync.Shared.share(c.sub_ids),
@@ -267,14 +309,21 @@ pub fn WsConnHandle.share(c: WsConnHandle) -> WsConnHandle {
 }
 
 pub fn WsConnHandle.close(move c: WsConnHandle) {
-    let WsConnHandle { queue, write_mu, writer_wake, auth_state, auth_generation, sub_ids, metrics, .. } = move c
+    let WsConnHandle { security, queue, write_mu, writer_wake, closed, auth_state, auth_generation, sub_ids, metrics, .. } = move c
+    security.close()
     std.sync.Shared.release_mutex(move queue)
     std.sync.Shared.release_mutex(move write_mu)
     writer_wake.release()
+    std.sync.Shared.release_atomic(move closed)
     std.sync.Shared.release_mutex(move auth_state)
     std.sync.Shared.release_atomic(move auth_generation)
     std.sync.Shared.release_mutex(move sub_ids)
     metrics.close()
+}
+
+pub fn WsConnHandle.reply_permit(c: WsConnHandle, frame: [u8] = []) -> ReplyPermit {
+    let request: Option<zdb_server.reply_guard.WireRequest> = if frame.len > 0u64 { .Some(zdb_server.reply_guard.WireRequest.decode(frame)) } else { .None }
+    ReplyPermit { request, generation: c.get_auth_generation(), security_version: c.security.current_version() }
 }
 
 pub fn WsConnHandle.send_ws_frame_direct(
@@ -283,18 +332,165 @@ pub fn WsConnHandle.send_ws_frame_direct(
     opcode: u8,
     payload: [u8],
     write_timeout_ms: u64,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    permit: Option<ReplyPermit> = .None,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, zdb_core.io.clock.Clock } {
     if c.is_closed() { return false }
     std.sync.Shared.with_mutex(c.write_mu) { _ =>
         if c.is_closed() { return false }
+        // The reader may have waited for an in-flight push. Validate
+        // again under the writer lock and suppress the original bytes.
+        let replacement: Vec<u8> = Vec.new()
+        if opcode == 2u8 {
+            let hdr = try { zdb_core.codec.wire_codec.FrameHeader.decode(payload)? } catch { _ => return false }
+            let expired = c.is_auth_expired(zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64)
+            if hdr.msg_type == .AuthResp {
+                if expired { return false }
+            } else if permit is .Some(expected) {
+                if expired || expected.generation != c.get_auth_generation() ||
+                   expected.security_version != c.security.current_version() {
+                    // A subscription whose acknowledgement cannot be sent
+                    // must be torn down with its connection.
+                    if hdr.msg_type == .SubscribeAck { return false }
+                    let req = expected.request ?? { return false }
+                    replacement = req.withhold(payload)
+                }
+            } else if hdr.msg_type != .ErrorResp {
+                return false
+            }
+        }
+        let bytes = if replacement.len() == 0u64 { payload } else { replacement.view_of() }
         let deadline = std.sys.Clock.now().saturating_add(write_timeout_ms.saturating_mul(1_000_000u64))
         try {
-            zdb_server.http_codec.write_ws_frame_bounded(fd, opcode, payload, deadline)?
+            zdb_server.http_codec.write_ws_frame_bounded(fd, opcode, bytes, deadline, .Some(c.closed.share()))?
             true
         } catch {
             _ => false
         }
     }
+}
+
+/// A socket has a single request reader. Pause its asynchronous writer
+/// before registering a subscription. Events still count against the same
+/// byte budget until the reader finishes writing the acknowledgement.
+pub fn WsConnHandle.begin_reply(c: WsConnHandle, request: [u8]) -> bool {
+    if !zdb_core.codec.wire_codec.is_subscribe_frame(request) { return false }
+    std.sync.Shared.with_mutex(c.queue) { mut q => q.activating = true }
+    true
+}
+
+pub fn WsConnHandle.finish_reply(c: WsConnHandle, activating: bool, sent: bool) {
+    if !sent { c.mark_closed(); return }
+    if !activating { return }
+    let pending = std.sync.Shared.with_mutex(c.queue) { mut q =>
+        q.activating = false
+        q.items.len() != 0u64
+    }
+    if pending { c.writer_wake.notify() }
+}
+
+/// Drain only a bounded group. Keeping the bytes charged until completion
+/// prevents the next dispatch from refilling a stalled socket's entire budget.
+priv fn WsConnHandle.take_batch(c: WsConnHandle, mut items: Vec<OutboundWsItem>) -> (u64, bool) {
+    std.sync.Shared.with_mutex(c.queue) { mut q =>
+        if q.activating { return (0u64, c.is_closed()) }
+        let bytes = 0u64
+        while items.len() < 32u64 {
+            let len = match q.items.front() {
+                .Some(item) => item.data.len(),
+                .None => break,
+            }
+            if items.len() > 0u64 && bytes + len > 65_536u64 { break }
+            if q.items.pop_front() is .Some(next) {
+                bytes = bytes + len
+                items.push(move next)
+            }
+        }
+        q.queued_bytes = q.queued_bytes - bytes
+        q.inflight_bytes = bytes
+        (bytes, c.is_closed())
+    }
+}
+
+priv fn WsConnHandle.finish_batch(c: WsConnHandle, written: bool) {
+    let bytes = std.sync.Shared.with_mutex(c.queue) { mut q =>
+        let n = q.inflight_bytes
+        q.inflight_bytes = 0u64
+        if written && q.items.len() == 0u64 { q.resync_sent = false }
+        n
+    }
+    c.metrics.add_pending_socket_bytes(-(bytes.to_i64()))
+}
+
+priv fn WsConnHandle.send_queued(
+    c: WsConnHandle,
+    fd: std.os.Fd,
+    items: [OutboundWsItem],
+    mut scratch: std.bytes.Bytes,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, zdb_core.io.clock.Clock } {
+    std.sync.Shared.with_mutex(c.write_mu) { _ =>
+        if c.is_closed() { return false }
+        if c.is_auth_expired(zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64) { return false }
+        let generation = c.get_auth_generation()
+        let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+        let last = items.len
+        while last > 0u64 && items[last - 1u64].generation != generation { last = last - 1u64 }
+        if last == 0u64 { return true }
+        let tail = items[last - 1u64]
+        if tail.security_version != c.security.current_version() { return false }
+        if last == 1u64 {
+            let result: Result<(), zdb_server.http_codec.HttpError> = try {
+                zdb_server.http_codec.write_ws_frame_bounded(fd, tail.opcode, tail.data.view_of(), deadline, .Some(c.closed.share()))?
+            }
+            return result is .Ok(())
+        }
+        // One writev for the group. Leave the final payload borrowed, so even
+        // a large single frame never needs a second owned payload buffer.
+        scratch.clear()
+        let header: [u8; 10] = [0u8; 10]
+        for i in 0..last {
+            let item = items[i]
+            if item.generation != generation { continue }
+            if item.security_version != tail.security_version { return false }
+            let h = zdb_server.http_codec.ws_header(mut header, item.opcode, item.data.len())
+            scratch.push_bytes(header[0..h])
+            if i + 1u64 != last { scratch.push_bytes(item.data.view_of()) }
+        }
+        if c.is_auth_expired(zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64) ||
+           c.security.current_version() != tail.security_version { return false }
+        let written: Result<(), zdb_server.net_util.NetError> = try {
+            zdb_server.net_util.write_two_bounded_with_stop(fd, scratch.view_of(), tail.data.view_of(), deadline, .Some(c.closed.share()))?
+        }
+        written is .Ok(())
+    }
+}
+
+pub fn WsConnHandle.pump_writer(
+    wc: WsConnHandle,
+    fd: std.os.Fd,
+    write_to_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, zdb_core.io.clock.Clock } {
+    let batch: Vec<OutboundWsItem> = Vec.new()
+    let scratch = std.bytes.Bytes.new()
+    while true {
+        let (_, done) = wc.take_batch(mut batch)
+        if batch.len() == 0u64 {
+            if done { break }
+            let _ = wc.writer_wake.wait_timeout(50_000_000u64)
+            continue
+        }
+        let write_ok = wc.send_queued(fd, batch.view_of(), mut scratch, write_to_ms)
+        batch.clear()
+        wc.finish_batch(write_ok)
+        if !write_ok || done {
+            wc.mark_closed()
+            break
+        }
+    }
+}
+
+pub fn WsConnHandle.write_barrier(c: WsConnHandle) {
+    std.sync.Shared.with_mutex(c.write_mu) { _ => () }
 }
 
 pub fn WsConnHandle.sub_count(c: WsConnHandle) -> u64 {
@@ -342,10 +538,11 @@ pub fn WsConnHandle.get_auth(c: WsConnHandle) -> WsAuthState {
     std.sync.Shared.with_mutex(c.auth_state) { st =>
         WsAuthState {
             auth: match st.auth {
-                .Some(a) => .Some(clone_auth_context(a)),
+                .Some(a) => .Some(a.clone()),
                 .None => .None,
             },
             is_admin: st.is_admin,
+            bound_tenant: .None,
         }
     }
 }
@@ -353,10 +550,23 @@ pub fn WsConnHandle.get_auth(c: WsConnHandle) -> WsAuthState {
 pub fn WsConnHandle.set_auth(c: WsConnHandle, auth_opt: Option<zdb_core.security.jwt.AuthContext>, is_admin: bool) {
     std.sync.Shared.with_mutex(c.auth_state) { mut st =>
         st.auth = match auth_opt {
-            .Some(a) => .Some(clone_auth_context(a)),
+            .Some(a) => .Some(a.clone()),
             .None => .None,
         }
         st.is_admin = is_admin
+    }
+}
+
+priv fn WsConnHandle.set_bound_tenant(c: WsConnHandle, tenant: str) {
+    std.sync.Shared.with_mutex(c.auth_state) { mut st => st.bound_tenant = .Some(tenant.clone()) }
+}
+
+pub fn WsConnHandle.tenant_matches(c: WsConnHandle, tenant: str) -> bool {
+    std.sync.Shared.with_mutex(c.auth_state) { st =>
+        match st.bound_tenant {
+            .Some(t) => t == tenant,
+            .None => false,
+        }
     }
 }
 
@@ -371,7 +581,7 @@ pub fn WsConnHandle.bump_auth_generation(c: WsConnHandle) -> u64 {
 pub fn WsConnHandle.is_auth_expired(c: WsConnHandle, now_sec: i64) -> bool {
     std.sync.Shared.with_mutex(c.auth_state) { st =>
         match st.auth {
-            .Some(a) => match a.exp_sec {
+            .Some(a) => match a.effective_exp_sec() {
                 .Some(exp) => now_sec >= exp,
                 .None => false,
             },
@@ -383,7 +593,7 @@ pub fn WsConnHandle.is_auth_expired(c: WsConnHandle, now_sec: i64) -> bool {
 pub fn WsConnHandle.get_exp_sec(c: WsConnHandle) -> Option<i64> {
     std.sync.Shared.with_mutex(c.auth_state) { st =>
         match st.auth {
-            .Some(a) => a.exp_sec,
+            .Some(a) => a.effective_exp_sec(),
             .None => .None,
         }
     }
@@ -404,7 +614,7 @@ pub fn WsConnHandle.clear_outbound(c: WsConnHandle) {
 
 pub fn WsConnHandle.mark_closed(c: WsConnHandle) {
     let dropped_bytes: u64 = std.sync.Shared.with_mutex(c.queue) { mut q =>
-        q.closed = true
+        std.sync.Shared.with(c.closed) { a => a.store(true, .Release) }
         let db = q.queued_bytes
         q.items.clear()
         q.queued_bytes = 0u64
@@ -417,28 +627,33 @@ pub fn WsConnHandle.mark_closed(c: WsConnHandle) {
 }
 
 pub fn WsConnHandle.is_closed(c: WsConnHandle) -> bool {
-    std.sync.Shared.with_mutex(c.queue) { q => q.closed }
+    std.sync.Shared.with(c.closed) { a => a.load(.Acquire) }
 }
 
-/// Enqueues an outbound WS frame (`opcode` 2 = Binary, 10 = Pong, 8 = Close).
-/// On first overflow (`queued_bytes + inflight_bytes + data.len > max_pending_bytes`) for binary
-/// delta frames, drops queued delta bytes and emits a `FORCE_RESYNC` frame (`resync_sent = true`).
-/// On a subsequent overflow while still stalled, closes the slow client.
+/// Charge queued and in-flight payloads to the same limit. Only replace a
+/// dropped batch with a resync if one subscription accounts for all loss.
+/// Otherwise close the connection so every subscription resumes together.
 pub fn WsConnHandle.enqueue_frame(
     c: WsConnHandle,
     opcode: u8,
-    data: Vec<u8>,
+    move data: Vec<u8>,
     is_delta: bool,
-    sub_id: u64 = 0u64,
+    sub_id: u64,
+    generation: u64,
+    security_version: Option<u64> = .None,
 ) -> bool {
+    let version = security_version ?? c.security.current_version()
     let frame_len = data.len()
-    let (accepted, byte_delta, second_overflow) = std.sync.Shared.with_mutex(c.queue) { mut q =>
-        if q.closed { return (false, 0i64, false) }
-        if is_delta && q.max_pending_bytes > 0u64 && q.queued_bytes + q.inflight_bytes + frame_len > q.max_pending_bytes {
+    let (accepted, terminate) = std.sync.Shared.with_mutex(c.queue) { mut q =>
+        if c.is_closed() || generation != c.get_auth_generation() { return (false, false) }
+        if frame_len > q.max_pending_bytes.saturating_sub(q.queued_bytes + q.inflight_bytes) {
             let old_qb = q.queued_bytes
             q.items.clear()
             q.queued_bytes = 0u64
-            if !q.resync_sent {
+            let only_sub = is_delta && !q.resync_sent && std.sync.Shared.with_mutex(c.sub_ids) { ids =>
+                ids.len() == 1u64 && ids[0u64] == sub_id
+            }
+            if only_sub {
                 let resync_payload: Vec<u8> = Vec.new()
                 zdb_core.codec.wire_codec.write_u64_le(mut resync_payload, sub_id)
                 zdb_core.codec.wire_codec.write_u16_le(mut resync_payload, zdb_core.model.record.ErrorCode.ForceResync.to_u16())
@@ -446,25 +661,24 @@ pub fn WsConnHandle.enqueue_frame(
                 zdb_core.codec.wire_codec.write_bytes(mut resync_payload, "ws max_pending_bytes exceeded")
                 let resync_frame = zdb_core.codec.wire_codec.encode_frame(.SubscribeResync, 0u16, 0u32, resync_payload.view_of())
                 let rlen = resync_frame.len()
-                q.items.push(OutboundWsItem { opcode: 2u8, data: move resync_frame })
-                q.queued_bytes = rlen
-                q.resync_sent = true
-                let delta = rlen.to_i64() - old_qb.to_i64()
-                return (false, delta, false)
-            } else {
-                q.closed = true
-                q.close_after_flush = true
-                return (false, -(old_qb.to_i64()), true)
+                if rlen <= q.max_pending_bytes.saturating_sub(q.inflight_bytes) {
+                    q.items.push_back(OutboundWsItem { security_version: version, generation, opcode: 2u8, data: move resync_frame })
+                    q.queued_bytes = rlen
+                    q.resync_sent = true
+                    c.metrics.add_pending_socket_bytes(rlen.to_i64() - old_qb.to_i64())
+                    return (false, false)
+                }
             }
+            std.sync.Shared.with(c.closed) { a => a.store(true, .Release) }
+            c.metrics.add_pending_socket_bytes(-(old_qb.to_i64()))
+            return (false, true)
         }
-        q.items.push(OutboundWsItem { opcode: opcode, data: data.clone() })
+        q.items.push_back(OutboundWsItem { security_version: version, generation, opcode, data: move data })
         q.queued_bytes = q.queued_bytes + frame_len
-        (true, frame_len.to_i64(), false)
+        c.metrics.add_pending_socket_bytes(frame_len.to_i64())
+        (true, false)
     }
-    if byte_delta != 0i64 {
-        c.metrics.add_pending_socket_bytes(byte_delta)
-    }
-    if second_overflow {
+    if terminate {
         c.writer_wake.close_signal()
     } else {
         c.writer_wake.notify()
@@ -499,56 +713,13 @@ priv fn map_rls_op(op: zdb_core.realtime.types.RlsOp) -> zdb_core.security.rls_p
     }
 }
 
-pub fn clone_auth_context(a: zdb_core.security.jwt.AuthContext) -> zdb_core.security.jwt.AuthContext {
-    zdb_core.security.jwt.AuthContext {
-        uid: a.uid.clone(),
-        claims: clone_model_value(a.claims),
-        security_version: a.security_version,
-        authenticated: a.authenticated,
-        exp_sec: a.exp_sec,
-    }
-}
-
-pub fn clone_model_value(v: zdb_core.model.value.Value) -> zdb_core.model.value.Value {
-    match v {
-        .Absent => .Absent,
-        .Null => .Null,
-        .Boolean(b) => .Boolean(b),
-        .Int64(n) => .Int64(n),
-        .Float64(f) => .Float64(f),
-        .Timestamp(t) => .Timestamp(t),
-        .String(s) => .String(s.clone()),
-        .Bytes(bs) => {
-            let out: Vec<u8> = Vec.with_capacity(bs.len())
-            out.push_bytes(bs.view_of())
-            .Bytes(move out)
-        }
-        .Reference(p) => .Reference(zdb_core.model.path.Path { bytes: p.bytes.clone() }),
-        .Array(items) => {
-            let out: Vec<zdb_core.model.value.Value> = Vec.with_capacity(items.len())
-            for it in items.view_of() { out.push(clone_model_value(it)) }
-            .Array(move out)
-        }
-        .Object(fields) => {
-            let out: Vec<zdb_core.model.value.Field> = Vec.with_capacity(fields.len())
-            for f in fields.view_of() {
-                out.push(zdb_core.model.value.Field {
-                    key: f.key.clone(),
-                    value: clone_model_value(f.value),
-                })
-            }
-            .Object(move out)
-        }
-    }
-}
-
 priv fn auth_from_rt(ra: zdb_core.realtime.types.RealtimeAuth) -> zdb_core.security.jwt.AuthContext {
     zdb_core.security.jwt.AuthContext {
         uid: ra.uid.clone(),
-        claims: clone_model_value(ra.claims),
+        claims: ra.claims.clone(),
         security_version: ra.security_version,
         authenticated: ra.authenticated,
-        exp_sec: ra.exp_sec,
+        exp_sec: ra.effective_exp_sec(),
     }
 }
 
@@ -578,17 +749,10 @@ pub fn derive_ws_quota_tenant(auth: Option<zdb_core.security.jwt.AuthContext>) -
 pub fn rt_from_auth(a: zdb_core.security.jwt.AuthContext) -> zdb_core.realtime.types.RealtimeAuth {
     zdb_core.realtime.types.RealtimeAuth {
         uid: a.uid.clone(),
-        claims: clone_model_value(a.claims),
+        claims: a.claims.clone(),
         security_version: a.security_version,
         authenticated: a.authenticated,
-        exp_sec: a.exp_sec,
-    }
-}
-
-priv fn map_rls_op_unused(op: zdb_core.realtime.types.RlsOp) -> zdb_core.security.rls_parser.Operation {
-    match op {
-        .Get => .Get,
-        .List => .List,
+        exp_sec: a.effective_exp_sec(),
     }
 }
 
@@ -752,31 +916,18 @@ pub layer PartitionRealtimeHostLayer(
     ) -> zdb_core.realtime.types.ScanEventsOutcome fails { zdb_core.realtime.types.RealtimeHostError } {
         let pe = std.sync.Shared.with_mutex(state) { st => st.pe.share() }
         defer pe.close()
-        let floor = try {
-            zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(pe.lsm, partition_id, .None)?
-        } catch {
-            _ => fail .StorageError
-        }
-        if after_revision < floor {
-            return .CursorExpired
-        }
         let budget = zdb_core.partition.change_journal.ScanBudget {
             max_events: max_events,
             max_bytes: max_bytes,
             max_scanned_keys: max_scanned_keys,
         }
-        let ord = after_ordinal ?? 0u32
         let res = try {
-            zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_cursor(
-                pe.lsm,
-                partition_id,
-                after_revision + 1u64,
-                ord,
-                .None,
-                budget,
+            zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_after(
+                pe.lsm, partition_id, after_revision, after_ordinal, .None, budget,
             )?
         } catch {
-            _ => fail .StorageError
+            zdb_core.partition.change_journal.JournalError.JournalRetentionExpired => return .CursorExpired,
+            _ => fail .StorageError,
         }
         .Ok {
             events: move res.events,
@@ -1033,6 +1184,7 @@ pub fn clone_server_config(c: zdb_server.config.ServerConfig) -> zdb_server.conf
         unsafe_dev_bind: c.unsafe_dev_bind,
         unsafe_gateway_hs256: c.unsafe_gateway_hs256,
         metrics_require_auth: c.metrics_require_auth,
+        durable_watermark: c.durable_watermark,
         dev_mode: c.dev_mode,
         unindexed_scan_threshold: c.unindexed_scan_threshold,
         log_format: c.log_format,
@@ -1046,7 +1198,7 @@ pub fn clone_server_config(c: zdb_server.config.ServerConfig) -> zdb_server.conf
 }
 
 pub enum GroupCommitReply {
-    Done(Result<zdb_core.partition.partition_engine.MutateOutcome, u8>),
+    Done(Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_server.wire_handlers.WireHandlerError>),
     BecomeLeader,
 }
 
@@ -1154,55 +1306,64 @@ pub linear struct ServerRuntime {
     pub bound_port: std.sync.Shared<std.sync.Atomic<u64>>,
     pub index_wake: zdb_server.raft_net.WakeSignal,
     pub worker_rt: std.sync.Shared<std.sync.Mutex<zdb_server.background_workers.WorkerRuntime>>,
+    delivery_mu: std.sync.Shared<std.sync.Mutex<bool>>,
+    ev_lost: std.sync.Shared<std.sync.Atomic<bool>>,
     pub ev_ch: std.sync.Shared<std.sync.Channel<zdb_core.model.mutation.ChangeEvent>>,
     pub gc_state: std.sync.Shared<std.sync.Mutex<GroupCommitQueueState>>,
     pub gc_coalesce_sig: std.sync.Shared<std.sync.Channel<u8>>,
     pub ready_atomic: std.sync.Shared<std.sync.Atomic<bool>>,
     pub cached_epoch_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
     pub cached_seq_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
-    pub has_custom_boundaries: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
-pub fn load_persisted_schema_rules(
+/// Publish no runtime until every persisted catalog has been validated.
+/// In particular, a partial rule set must never become the active policy.
+priv fn open_partition(
     lsm: zdb_core.storage.lsm.LsmEngine,
-) -> Vec<zdb_core.model.schema.SchemaRule> needs { zdb_core.io.storage_io.StorageIo } {
-    let out: Vec<zdb_core.model.schema.SchemaRule> = Vec.new()
-    let start_b: Vec<u8> = Vec.new()
-    start_b.push(zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8())
-    zdb_core.codec.storage_codec.encode_bytes(mut start_b, zdb_core.partition.security_catalog.catalog_partition_id)
-    let end_b = start_b.clone()
-    end_b.push(0xFFu8)
-    let iter = match (try { lsm.iterator(start_b.view_of(), end_b.view_of(), .None)? }) {
-        .Ok(it) => it,
-        .Err(_) => return out,
+) -> (zdb_core.partition.partition_engine.PartitionEngine, u64)
+    needs { zdb_core.io.storage_io.StorageIo } fails { HttpWsError }
+{
+    let boundaries = zdb_core.model.path.BoundaryRegistry.init_auto()
+    let count = try {
+        zdb_core.partition.security_catalog.SecurityCatalog.load_boundaries(lsm, mut boundaries, .None)?
+    } catch { _ => fail .BoundaryCatalogFailed }
+    let tracker = zdb_core.security.revocation.SecurityVersionTracker.init(1u64)
+    let membership = zdb_core.security.revocation.MembershipStore.new(tracker)
+    let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+    let policy: Result<u64, zdb_core.partition.security_catalog.SecurityCatalogError> = try {
+        zdb_core.partition.security_catalog.SecurityCatalog.load_security_catalog(
+            lsm, mut rls, membership, tracker, .None,
+        )?
     }
-    while true {
-        let opt_entry = match (try { iter.next()? }) {
-            .Ok(e) => move e,
-            .Err(_) => break,
-        }
-        match move opt_entry {
-            .None => break,
-            .Some(entry) => {
-                let off = start_b.len()
-                if off < entry.key.len() {
-                    let meta_res = try {
-                        zdb_core.codec.storage_codec.decode_bytes(entry.key.view_of(), mut off)?
-                    } catch {
-                        _ => Vec.new()
-                    }
-                    let meta_str = try { std.text.from_utf8_slice(meta_res.view_of())? } catch { _ => "" }
-                    if meta_str.starts_with("schema:") {
-                        if try { zdb_core.model.schema.decode_schema_rule(entry.value.view_of())? } is .Ok(rule) {
-                            out.push(move rule)
-                        }
-                    }
-                }
-            }
-        }
+    if policy is .Err(_) {
+        membership.close()
+        tracker.close()
+        fail .SecurityCatalogFailed
     }
-    iter.close()
-    out
+    let mem: Option<zdb_core.security.revocation.MembershipStore> = .Some(move membership)
+    let ver: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(move tracker)
+    let opened: Result<zdb_core.partition.partition_engine.PartitionEngine, zdb_core.partition.partition_engine.PartitionError> = try {
+        zdb_core.partition.partition_engine.PartitionEngine.open(
+            lsm, move boundaries, zdb_core.model.schema.SchemaRegistry.new(), move rls,
+            mem, ver, zdb_core.model.record.RecordConfig {},
+        )?
+    }
+    if move mem is .Some(m) { m.close() }
+    if move ver is .Some(t) { t.close() }
+    let pe = match move opened {
+        .Ok(engine) => move engine,
+        .Err(_) => fail .SchemaCatalogFailed,
+    }
+    let indexes: Result<u64, zdb_core.partition.index_manager.IndexManagerError> = try {
+        zdb_core.partition.index_manager.IndexManager.load_persisted_indexes(
+            pe.index_mgr, lsm, zdb_core.partition.security_catalog.catalog_partition_id, .None,
+        )?
+    }
+    if indexes is .Err(_) {
+        pe.close()
+        fail .IndexCatalogFailed
+    }
+    (move pe, count)
 }
 
 pub fn make_prh_state(pe: zdb_core.partition.partition_engine.PartitionEngine) -> std.sync.Shared<std.sync.Mutex<PartitionRealtimeHostState>> {
@@ -1232,7 +1393,7 @@ pub fn ServerRuntime.init(
 } fails { HttpWsError } {
     // Validate archive_endpoint synchronously before opening storage/workers.
     if cfg.archive_endpoint.len() > 0u64 {
-        let bkt = if cfg.archive_bucket.len() > 0u64 { cfg.archive_bucket } else { "zdb-backups" }
+        let bkt = if cfg.archive_bucket.len() > 0u64 { cfg.archive_bucket } else { "hemefox-backups" }
         let tc_res: Result<zdb_server.archive.local_object_store.ObjectStoreClient, zdb_server.background_workers.WorkerError> = try {
             .Ok(zdb_server.background_workers.open_archive_client(cfg, bkt)?)
         } catch {
@@ -1255,10 +1416,6 @@ pub fn ServerRuntime.init(
         }
     }
 
-    if cfg.data_dir.len() > 0u64 {
-        let _ = try { std.sys.Fs.make_dir_all(cfg.data_dir)? }
-    }
-
     // Clamp block cache capacity cleanly (min 1 MiB, max 4096 MiB).
     let cache_mb = std.num.min(std.num.max(cfg.block_cache_mb, 1u32), 4096u32).to_u64()
     let cache_bytes = cache_mb * 1024u64 * 1024u64
@@ -1269,73 +1426,32 @@ pub fn ServerRuntime.init(
         l1_max_bytes: 64u64 * 1024u64 * 1024u64,
         max_memtable_bytes: 16u64 * 1024u64 * 1024u64,
         background_compaction: true,
-        wal_sync_durable_meta_per_commit: false,
+        wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
     let lsm = try {
         zdb_core.storage.lsm.LsmEngine.open(".", lsm_cfg)?
     } catch {
-        _ => {
+        err => {
             logger.close()
             metrics.close()
             if move raft is .Some(r) { r.close() }
-            fail .StorageFailed
+            fail .StorageOpenFailed(err)
         }
     }
 
-    let boundaries = zdb_core.model.path.BoundaryRegistry.init_auto()
-    let loaded_bnd_cnt = match (try {
-        zdb_core.partition.security_catalog.SecurityCatalog.load_boundaries(
-            lsm,
-            mut boundaries,
-            .None,
-        )?
-    }) {
-        .Ok(n) => n,
-        .Err(_) => 0u64,
+    let (pe, _) = try { open_partition(lsm)? } catch {
+        err => {
+            lsm.close()
+            logger.close()
+            metrics.close()
+            if move raft is .Some(r) { r.close() }
+            fail err
+        }
     }
-
-    let schemas = zdb_core.model.schema.SchemaRegistry.new()
-    for sr in move load_persisted_schema_rules(lsm) {
-        schemas.put_rule(move sr)
-    }
-
-    let tracker = zdb_core.security.revocation.SecurityVersionTracker.init(1u64)
-    let membership = zdb_core.security.revocation.MembershipStore.new(tracker)
-    let rls = zdb_core.security.rls_compiler.RlsEngine.new()
-    let _ = try {
-        let _ = zdb_core.partition.security_catalog.SecurityCatalog.load_security_catalog(
-            lsm,
-            mut rls,
-            membership,
-            tracker,
-            .None,
-        )?
-    }
-    let mem_opt: Option<zdb_core.security.revocation.MembershipStore> = .Some(move membership)
-    let trk_opt: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(move tracker)
-
-    let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
-        lsm,
-        move boundaries,
-        move schemas,
-        move rls,
-        mem_opt,
-        trk_opt,
-        zdb_core.model.record.RecordConfig {},
-    )
-    if move mem_opt is .Some(m) { m.close() }
-    if move trk_opt is .Some(t) { t.close() }
-    pe.set_defer_wal_sync(true)
+    // WAL deferral is scoped to an active group commit under the exclusive
+    // engine lock. Background maintenance uses the normal durable write path.
     pe.set_defer_fulltext_catchup(true)
     pe.set_defer_vector_catchup(true)
-    let _ = try {
-        let _ = zdb_core.partition.index_manager.IndexManager.load_persisted_indexes(
-            pe.index_mgr,
-            lsm,
-            zdb_core.partition.security_catalog.catalog_partition_id,
-            .None,
-        )?
-    }
 
     let oib = zdb_core.partition.online_index_builder.OnlineIndexBuilder.new(
         pe,
@@ -1361,7 +1477,18 @@ pub fn ServerRuntime.init(
     }
     if cfg.jwks_url.len() > 0u64 {
         let now_ns = zdb_core.io.clock.Clock.now_ns()
-        let _ = try { jwks.load_from_url(cfg.jwks_url, now_ns, .Some(300_000_000_000i64))? }
+        let result = try { jwks.load_from_url(cfg.jwks_url, now_ns, .Some(300_000_000_000i64))? }
+        if result is .Err(_) || jwks.key_count() == 0u64 {
+            jwks.close()
+            gc.close()
+            oib.close()
+            pe.close()
+            lsm.close()
+            logger.close()
+            metrics.close()
+            if move raft is .Some(r) { r.close() }
+            fail .JwksInitFailed
+        }
     }
 
     let prh_state = make_prh_state(pe)
@@ -1386,7 +1513,7 @@ pub fn ServerRuntime.init(
 
     let stop_flag = std.sync.Shared.new_atomic(false)
     let ev_ch_raw = std.sync.Channel.new<zdb_core.model.mutation.ChangeEvent>(4096u64)
-    pe.add_listener(std.sync.Channel.sink(ev_ch_raw))
+    let ev_lost = pe.add_monitored_listener(std.sync.Channel.sink(ev_ch_raw))
     let ev_ch = std.sync.Shared.new(move ev_ch_raw)
     let worker_rt = zdb_server.background_workers.WorkerRuntime.new(
         cfg,
@@ -1418,17 +1545,18 @@ pub fn ServerRuntime.init(
         last_catchup_seq: std.sync.Shared.new_atomic(0u64),
         next_conn_id: std.sync.Shared.new_atomic(1u64),
         http_active_conns: std.sync.Shared.new_atomic(0u64),
-        ws_active_conns: std.sync.Shared.new_atomic(0u64),
+        ws_active_conns: worker_rt.active_socket_counter(),
         bound_port: std.sync.Shared.new_atomic(0u64),
         index_wake: zdb_server.raft_net.WakeSignal.new(),
         worker_rt: std.sync.Shared.new_mutex(move worker_rt),
+        delivery_mu: std.sync.Shared.new_mutex(false),
+        ev_lost: move ev_lost,
         ev_ch: move ev_ch,
         gc_state: std.sync.Shared.new_mutex(GroupCommitQueueState { queue: Vec.new() }),
         gc_coalesce_sig: std.sync.Shared.new(std.sync.Channel.new<u8>(1u64)),
         ready_atomic: std.sync.Shared.new_atomic(!lsm.is_poisoned()),
         cached_epoch_atomic: std.sync.Shared.new_atomic(pe.database_epoch()),
         cached_seq_atomic: std.sync.Shared.new_atomic(lsm.latest_durable_seq()),
-        has_custom_boundaries: std.sync.Shared.new_atomic(loaded_bnd_cnt > 0u64),
     }
 }
 
@@ -1460,13 +1588,14 @@ pub fn ServerRuntime.share(rt: ServerRuntime) -> ServerRuntime {
         bound_port: std.sync.Shared.share(rt.bound_port),
         index_wake: rt.index_wake.share(),
         worker_rt: std.sync.Shared.share(rt.worker_rt),
+        delivery_mu: rt.delivery_mu.share(),
+        ev_lost: rt.ev_lost.share(),
         ev_ch: std.sync.Shared.share(rt.ev_ch),
         gc_state: std.sync.Shared.share(rt.gc_state),
         gc_coalesce_sig: std.sync.Shared.share(rt.gc_coalesce_sig),
         ready_atomic: std.sync.Shared.share(rt.ready_atomic),
         cached_epoch_atomic: std.sync.Shared.share(rt.cached_epoch_atomic),
         cached_seq_atomic: std.sync.Shared.share(rt.cached_seq_atomic),
-        has_custom_boundaries: std.sync.Shared.share(rt.has_custom_boundaries),
     }
 }
 
@@ -1493,13 +1622,12 @@ pub fn ServerRuntime.close(move rt: ServerRuntime) needs { std.sys.Poll, zdb_cor
         bound_port,
         index_wake,
         worker_rt,
-        ev_ch,
+        delivery_mu, ev_lost, ev_ch,
         gc_state,
         gc_coalesce_sig,
         ready_atomic,
         cached_epoch_atomic,
         cached_seq_atomic,
-        has_custom_boundaries,
         ..
     } = move rt
 
@@ -1510,7 +1638,6 @@ pub fn ServerRuntime.close(move rt: ServerRuntime) needs { std.sys.Poll, zdb_cor
     std.sync.Shared.release_atomic(move ready_atomic)
     std.sync.Shared.release_atomic(move cached_epoch_atomic)
     std.sync.Shared.release_atomic(move cached_seq_atomic)
-    std.sync.Shared.release_atomic(move has_custom_boundaries)
     std.sync.Shared.release_mutex_with(move ws_conns) { move conns => ws_conn_table_release(move conns) }
     std.sync.Shared.release_mutex(move realtime)
     prh_close_state(move prh_state)
@@ -1529,12 +1656,21 @@ pub fn ServerRuntime.close(move rt: ServerRuntime) needs { std.sys.Poll, zdb_cor
     std.sync.Shared.release_atomic(move ws_active_conns)
     std.sync.Shared.release_atomic(move bound_port)
     index_wake.release()
+    std.sync.Shared.release_mutex(move delivery_mu)
+    std.sync.Shared.release_atomic(move ev_lost)
     std.sync.Shared.release_with(move ev_ch) { move ch =>
         std.sync.Channel.close_drain(move ch) { move _ => {} }
     }
     std.sync.Shared.release_mutex_with(move worker_rt) { move wr => wr.close() }
     partition_engine.close()
     lsm.close()
+}
+
+pub fn ServerRuntime.security_handle(rt: ServerRuntime) -> zdb_core.security.revocation.SecurityVersionTracker {
+    match rt.partition_engine.security_tracker {
+        .Some(t) => t.share(),
+        .None => zdb_core.security.revocation.SecurityVersionTracker.new(1u64),
+    }
 }
 
 pub fn ServerRuntime.worker_runtime(rt: ServerRuntime) -> zdb_server.background_workers.WorkerRuntime {
@@ -1554,8 +1690,8 @@ pub fn ServerRuntime.with_raft(
         online_index_builder, gc_manager, jwks_fetcher, backup_id_gen,
         raft: old_raft, engine_lock, metrics, logger, ws_conns, stop_flag,
         last_catchup_seq, next_conn_id, http_active_conns, ws_active_conns,
-        bound_port, index_wake, worker_rt, ev_ch, gc_state, gc_coalesce_sig,
-        ready_atomic, cached_epoch_atomic, cached_seq_atomic, has_custom_boundaries,
+        bound_port, index_wake, worker_rt, delivery_mu, ev_lost, ev_ch, gc_state, gc_coalesce_sig,
+        ready_atomic, cached_epoch_atomic, cached_seq_atomic,
     } = move rt
     if move old_raft is .Some(o) { o.close() }
     ServerRuntime {
@@ -1568,11 +1704,10 @@ pub fn ServerRuntime.with_raft(
         last_catchup_seq: move last_catchup_seq, next_conn_id: move next_conn_id,
         http_active_conns: move http_active_conns, ws_active_conns: move ws_active_conns,
         bound_port: move bound_port, index_wake: move index_wake,
-        worker_rt: move worker_rt, ev_ch: move ev_ch,
+        worker_rt: move worker_rt, delivery_mu: move delivery_mu, ev_lost: move ev_lost, ev_ch: move ev_ch,
         gc_state: move gc_state, gc_coalesce_sig: move gc_coalesce_sig,
         ready_atomic: move ready_atomic, cached_epoch_atomic: move cached_epoch_atomic,
         cached_seq_atomic: move cached_seq_atomic,
-        has_custom_boundaries: move has_custom_boundaries,
     }
 }
 
@@ -1593,7 +1728,7 @@ pub fn run_background_workers_until_stop(
     zdb_core.io.clock.Clock,
     zdb_server.background_workers.WorkerHost,
 } {
-    zdb_server.background_workers.resume_persisted_building_indexes(wr)
+    zdb_server.background_workers.wake_index_builder(wr)
     let need_gc = wr.config.gc_interval_sec > 0u64
     let need_bkp = wr.config.backup_interval_sec > 0u64
     let need_wal = wr.config.archive_endpoint.len() > 0u64 ||
@@ -1907,75 +2042,117 @@ pub fn authenticate_bearer(
     }
 }
 
+priv fn connection_index(conns: [WsConnHandle], cid: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = conns.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let id = conns[mid].conn_id
+        if id == cid { return .Some(mid) }
+        if id < cid { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+/// Call while holding the drained engine lock, before the first active
+/// subscription takes its snapshot. No queued event predates that snapshot
+/// and also belongs to an existing subscription.
+pub fn ServerRuntime.reset_idle_listener(rt: ServerRuntime) {
+    let stale: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+    std.sync.Shared.with(rt.ev_ch) { ch => let _ = std.sync.Channel.drain(ch, mut stale) }
+    std.sync.Shared.with(rt.ev_lost) { a => a.store(false, .Release) }
+}
+
 pub fn broadcast_pending_deltas(rt: ServerRuntime) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    // Commit handlers and the tick loop can arrive concurrently. Preserve
+    // order from channel drain through enqueue, with no network writes here.
+    std.sync.Shared.with_mutex(rt.delivery_mu) { _ => deliver_pending(rt) }
+}
+
+priv fn deliver_pending(rt: ServerRuntime) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
     let prh = std.sync.Shared.share(rt.prh_state)
-    provide {
-        PartitionRealtimeHostLayer(move prh),
-    } {
+    provide { PartitionRealtimeHostLayer(move prh) } {
+        // WAL tickets are detached under the engine lock and synced after
+        // releasing it. Wait for all tickets before taking any events.
+        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        if rt.lsm.is_poisoned() {
+            rt.engine_lock.unlock_exclusive()
+            return
+        }
         let ingested: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
         std.sync.Shared.with(rt.ev_ch) { ch =>
             let _ = std.sync.Channel.drain(ch, mut ingested)
         }
-        // Strict lock order: engine_lock -> realtime (subscriptions_map) -> ws_conns (conn_table) -> conn.queue
-        rt.engine_lock.lock_shared()
+        let lost = std.sync.Shared.with(rt.ev_lost) { a => a.swap(false, .AcqRel) }
         let epoch = rt.partition_engine.database_epoch()
         let sec_ver = rt.partition_engine.current_security_version()
+        let failed = lost
         let dirty_batches: Vec<(u64, Vec<(zdb_core.realtime.engine.DrainedSubBatch, str)>)> =
             std.sync.Shared.with_mutex(rt.realtime) { mut r =>
-                if ingested.len() > 0u64 {
-                    let _ = try { r.ingest_events(ingested.view_of())? }
-                }
-                let _ = try { r.flush_coalesced()? }
-                let dirty_cids = try { r.drain_dirty_connections()? } catch { _ => Vec.new() }
-                let out: Vec<(u64, Vec<(zdb_core.realtime.engine.DrainedSubBatch, str)>)> = Vec.with_capacity(dirty_cids.len())
-                for cid in move dirty_cids {
-                    let bs = try { r.drain_connection_events(cid)? } catch { _ => Vec.new() }
-                    if bs.len() > 0u64 {
-                        let tagged: Vec<(zdb_core.realtime.engine.DrainedSubBatch, str)> = Vec.with_capacity(bs.len())
-                        for b in move bs {
-                            let spid = r.get_subscription_partition_id(b.sub_id) ?? "default"
-                            tagged.push((move b, spid))
+                let out: Vec<(u64, Vec<(zdb_core.realtime.engine.DrainedSubBatch, str)>)> = Vec.new()
+                if r.active_count() == 0u64 { failed = false; return out }
+                if !failed {
+                    let res: Result<(), zdb_core.realtime.engine.RealtimeError> = try {
+                        if ingested.len() > 0u64 { r.ingest_events(ingested.view_of())? }
+                        let dirty_cids = r.drain_dirty_connections()?
+                        for cid in dirty_cids.view_of() {
+                            let bs = r.drain_connection_events(cid)?
+                            if bs.len() == 0u64 { continue }
+                            let tagged: Vec<(zdb_core.realtime.engine.DrainedSubBatch, str)> = Vec.with_capacity(bs.len())
+                            for b in move bs {
+                                let spid = r.get_subscription_partition_id(b.sub_id) ?? "default"
+                                tagged.push((move b, spid))
+                            }
+                            out.push((cid, move tagged))
                         }
-                        out.push((cid, move tagged))
                     }
+                    failed = res is .Err(_)
                 }
                 out
             }
-        rt.engine_lock.unlock_shared()
-
-        if dirty_batches.len() == 0u64 { return }
-
-        // Look up target WsConnHandles under conn_table (lock level 2), release before lock level 3.
-        let deliveries: Vec<(WsConnHandle, Vec<(zdb_core.realtime.engine.DrainedSubBatch, str)>)> =
+        if failed {
+            rt.metrics.record_realtime_delivery_error()
             std.sync.Shared.with_mutex(rt.ws_conns) { conns =>
-                let out: Vec<(WsConnHandle, Vec<(zdb_core.realtime.engine.DrainedSubBatch, str)>)> = Vec.new()
+                for c in conns.view_of() {
+                    if c.sub_count() != 0u64 { c.mark_closed() }
+                }
+            }
+            rt.engine_lock.unlock_exclusive()
+            return
+        }
+        if dirty_batches.len() == 0u64 {
+            rt.engine_lock.unlock_exclusive()
+            return
+        }
+
+        // Snapshot the generation under the same engine lock as the drain.
+        // Once released, a re-auth may invalidate this entire delivery at any time.
+        let deliveries: Vec<(WsConnHandle, u64, Vec<(zdb_core.realtime.engine.DrainedSubBatch, str)>)> =
+            std.sync.Shared.with_mutex(rt.ws_conns) { conns =>
+                let out: Vec<(WsConnHandle, u64, Vec<(zdb_core.realtime.engine.DrainedSubBatch, str)>)> = Vec.with_capacity(dirty_batches.len())
                 for pair in move dirty_batches {
                     let (cid, bs) = move pair
-                    for c in conns.view_of() {
-                        if c.conn_id == cid {
-                            out.push((c.share(), move bs))
-                            break
-                        }
+                    if connection_index(conns.view_of(), cid) is .Some(idx) {
+                        let c = conns[idx]
+                        out.push((c.share(), c.get_auth_generation(), move bs))
                     }
                 }
                 out
             }
 
+        rt.engine_lock.unlock_exclusive()
         let now_sec = zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64
-        let expired_cids: Vec<u64> = Vec.new()
 
         for d in move deliveries {
-            let (conn, bs) = move d
-            if conn.is_closed() {
+            let (conn, generation, bs) = move d
+            if conn.is_closed() || generation != conn.get_auth_generation() {
                 conn.close()
                 continue
             }
             if conn.is_auth_expired(now_sec) {
-                let _ = conn.bump_auth_generation()
-                let _ = conn.pop_all_sub_ids()
-                conn.clear_outbound()
-                conn.set_auth(.None, false)
-                expired_cids.push(conn.conn_id)
+                // Only the reader changes the identity. Recheck expiry after acquiring
+                // exclusive access in case a refresh completed during encoding.
+                revoke_ws_subscriptions(rt, conn, .Some((generation, now_sec)))
                 conn.close()
                 continue
             }
@@ -1990,7 +2167,10 @@ pub fn broadcast_pending_deltas(rt: ServerRuntime) needs { zdb_core.io.storage_i
                     p.push(rs.reason.to_u8())
                     zdb_core.codec.wire_codec.write_bytes(mut p, rs.message)
                     let frame = zdb_core.codec.wire_codec.encode_frame(.SubscribeResync, 0u16, 0u32, p.view_of())
-                    let _ = conn.enqueue_frame(2u8, frame, false, batch.sub_id)
+                    if !conn.enqueue_frame(2u8, move frame, false, batch.sub_id, generation, .Some(sec_ver)) {
+                        overflowed = true
+                        break
+                    }
                     continue
                 }
                 if batch.events.len() > 0u64 {
@@ -2003,7 +2183,7 @@ pub fn broadcast_pending_deltas(rt: ServerRuntime) needs { zdb_core.io.storage_i
                         zdb_core.codec.wire_payloads.encode_wire_change_event(mut p, ev)
                     }
                     let frame = zdb_core.codec.wire_codec.encode_frame(.SubscribeDelta, 0u16, 0u32, p.view_of())
-                    if !conn.enqueue_frame(2u8, frame, true, batch.sub_id) {
+                    if !conn.enqueue_frame(2u8, move frame, true, batch.sub_id, generation, .Some(sec_ver)) {
                         overflowed = true
                         break
                     }
@@ -2020,7 +2200,7 @@ pub fn broadcast_pending_deltas(rt: ServerRuntime) needs { zdb_core.io.storage_i
                         zdb_core.codec.wire_payloads.encode_wire_change_event(mut p, ev)
                     }
                     let frame = zdb_core.codec.wire_codec.encode_frame(.SubscribeDelta, 0u16, 0u32, p.view_of())
-                    if !conn.enqueue_frame(2u8, frame, true, batch.sub_id) {
+                    if !conn.enqueue_frame(2u8, move frame, true, batch.sub_id, generation, .Some(sec_ver)) {
                         overflowed = true
                         break
                     }
@@ -2038,7 +2218,7 @@ pub fn broadcast_pending_deltas(rt: ServerRuntime) needs { zdb_core.io.storage_i
                         zdb_core.codec.wire_payloads.encode_wire_change_event(mut p, ev)
                     }
                     let frame = zdb_core.codec.wire_codec.encode_frame(.SubscribeDelta, 0u16, 0u32, p.view_of())
-                    if !conn.enqueue_frame(2u8, frame, true, batch.sub_id) {
+                    if !conn.enqueue_frame(2u8, move frame, true, batch.sub_id, generation, .Some(sec_ver)) {
                         overflowed = true
                         break
                     }
@@ -2048,24 +2228,19 @@ pub fn broadcast_pending_deltas(rt: ServerRuntime) needs { zdb_core.io.storage_i
             if sub_count > 0u64 {
                 rt.metrics.record_subscription_dispatch(sub_count, sub_count)
             }
-            if overflowed {
+            if overflowed && generation == conn.get_auth_generation() {
                 rt.metrics.record_realtime_delivery_error()
             }
             conn.close()
         }
 
-        if expired_cids.len() > 0u64 {
-            rt.engine_lock.lock_exclusive_drained(rt.lsm)
-            std.sync.Shared.with_mutex(rt.realtime) { mut r =>
-                for cid in expired_cids.view_of() {
-                    r.unsubscribe_connection(cid)
-                }
-            }
-            rt.engine_lock.unlock_exclusive()
-        }
     }
 }
 
+// Background workers must never hold a host mutex while consulting a Raft
+// group. A ticker can hold that group while acquiring the engine write lock,
+// and an engine writer needs this handle to unlock. Only the handles are
+// shared here. Their engine and Raft state have their own synchronization.
 pub struct ServerWorkerHostBox {
     pub rt: ServerRuntime,
 }
@@ -2087,30 +2262,44 @@ priv fn swh_broadcast(st: std.sync.Shared<std.sync.Mutex<ServerWorkerHostBox>>) 
     broadcast_pending_deltas(rt)
 }
 
+priv fn worker_raft(
+    st: std.sync.Shared<std.sync.Mutex<ServerWorkerHostBox>>,
+) -> Option<zdb_server.raft_net.CoreRaftHandle> {
+    std.sync.Shared.with_mutex(st) { b =>
+        match b.rt.raft {
+            .Some(r) => .Some(r.share()),
+            .None => .None,
+        }
+    }
+}
+
 pub layer ServerWorkerHost(
     move st: std.sync.Shared<std.sync.Mutex<ServerWorkerHostBox>>,
 ) : zdb_server.background_workers.WorkerHost needs { std.sys.Poll, std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
     defer swh_close(move st)
 
     fn lock_shared() {
-        let rt = std.sync.Shared.with_mutex(st) { b => b.rt.share() }
-        defer rt.close()
-        rt.engine_lock.lock_shared()
+        let gate = std.sync.Shared.with_mutex(st) { b => b.rt.engine_lock.share() }
+        defer gate.close()
+        gate.lock_shared()
     }
     fn unlock_shared() {
-        let rt = std.sync.Shared.with_mutex(st) { b => b.rt.share() }
-        defer rt.close()
-        rt.engine_lock.unlock_shared()
+        let gate = std.sync.Shared.with_mutex(st) { b => b.rt.engine_lock.share() }
+        defer gate.close()
+        gate.unlock_shared()
     }
     fn lock_exclusive_drained() {
-        let rt = std.sync.Shared.with_mutex(st) { b => b.rt.share() }
-        defer rt.close()
-        rt.engine_lock.lock_exclusive_drained(rt.lsm)
+        let (gate, lsm) = std.sync.Shared.with_mutex(st) { b =>
+            (b.rt.engine_lock.share(), b.rt.lsm.share())
+        }
+        defer gate.close()
+        defer lsm.close()
+        gate.lock_exclusive_drained(lsm)
     }
     fn unlock_exclusive() {
-        let rt = std.sync.Shared.with_mutex(st) { b => b.rt.share() }
-        defer rt.close()
-        rt.engine_lock.unlock_exclusive()
+        let gate = std.sync.Shared.with_mutex(st) { b => b.rt.engine_lock.share() }
+        defer gate.close()
+        gate.unlock_exclusive()
     }
     fn refresh_health_snapshot() {
         let rt = std.sync.Shared.with_mutex(st) { b => b.rt.share() }
@@ -2153,20 +2342,14 @@ pub layer ServerWorkerHost(
         }
     }
     fn raft_group_is_leader(group_id: u32) -> bool {
-        std.sync.Shared.with_mutex(st) { b =>
-            match b.rt.raft {
-                .Some(ref_r) => ref_r.is_leader(group_id),
-                .None => true,
-            }
-        }
+        let .Some(r) = worker_raft(st) else { return true }
+        defer r.close()
+        r.is_leader(group_id)
     }
     fn raft_all_group_statuses() -> Vec<zdb_server.background_workers.RaftGroupStatusSnapshot> {
-        std.sync.Shared.with_mutex(st) { b =>
-            match b.rt.raft {
-                .Some(ref_r) => ref_r.all_group_statuses(),
-                .None => Vec.new(),
-            }
-        }
+        let .Some(r) = worker_raft(st) else { return Vec.new() }
+        defer r.close()
+        r.all_group_statuses()
     }
     fn raft_propose_set_index_ready(
         partition_id: str,
@@ -2251,7 +2434,11 @@ pub fn HttpWsServer.start(
             fail .BindFailed
         }
     }
-    let _ = try { std.sys.Net.set_nonblocking(listener, true)? }
+    if (try { std.sys.Net.set_nonblocking(listener, true)? }) is .Err(_) {
+        std.sys.Net.close_quiet(move listener)
+        rt.close()
+        fail .BindFailed
+    }
     std.sync.Shared.with(rt.bound_port) { a => a.store(actual_port.to_u64(), .Release) }
 
     let poller = try {
@@ -2331,13 +2518,14 @@ priv fn recv_more_status_with_poller(
     mut buf: std.bytes.Bytes,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     timeout_ms: u64,
+    read_cap: u64 = std.sys.READ_SPARE,
 ) -> RecvMoreStatus needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
     while true {
         let stopped = std.sync.Shared.with(stop) { a => a.load(.Acquire) }
         if stopped { return .EofOrErr }
         let r: Result<u64, std.sys.IoError> = try {
-            .Ok(std.sys.Net.recv(fd, mut buf)?)
+            .Ok(std.sys.Net.recv_upto(fd, mut buf, read_cap)?)
         } catch {
             e => .Err(e)
         }
@@ -2372,13 +2560,16 @@ priv fn recv_more_status_with_timeout(
     mut buf: std.bytes.Bytes,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     timeout_ms: u64,
+    read_cap: u64 = std.sys.READ_SPARE,
+    absolute_deadline: Option<u64> = .None,
 ) -> RecvMoreStatus needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    let deadline = absolute_deadline ?? std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
     while true {
+        if std.sys.Clock.now() >= deadline { return .TimedOut }
         let stopped = std.sync.Shared.with(stop) { a => a.load(.Acquire) }
         if stopped { return .EofOrErr }
         let r: Result<u64, std.sys.IoError> = try {
-            .Ok(std.sys.Net.recv(fd, mut buf)?)
+            .Ok(std.sys.Net.recv_upto(fd, mut buf, read_cap)?)
         } catch {
             e => .Err(e)
         }
@@ -2418,20 +2609,54 @@ priv fn recv_more_with_timeout(
     recv_more_status_with_timeout(fd, mut buf, stop, timeout_ms) == .ReadData
 }
 
+/// Revocation is serialized with the durable drain. A writer that has already
+/// popped a frame must finish before this barrier or discard it under write_mu.
+pub fn revoke_ws_subscriptions(
+    rt: ServerRuntime,
+    conn: WsConnHandle,
+    expired: Option<(u64, i64)>,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    rt.engine_lock.lock_exclusive_drained(rt.lsm)
+    if expired is .Some((generation, now_sec)) {
+        if generation != conn.get_auth_generation() || !conn.is_auth_expired(now_sec) {
+            rt.engine_lock.unlock_exclusive()
+            return
+        }
+    }
+    std.sync.Shared.with_mutex(rt.realtime) { mut r =>
+        r.clear_connection_subscriptions(conn.conn_id)
+    }
+    let _ = conn.pop_all_sub_ids()
+    let _ = conn.bump_auth_generation()
+    conn.clear_outbound()
+    rt.engine_lock.unlock_exclusive()
+    // The reader crosses the write barrier before installing an identity.
+    // When dispatch notices expiry it only invalidates work, with no I/O.
+    if expired is .None { conn.write_barrier() }
+}
+
 priv fn revoke_ws_conn_subscriptions_session(
     rt: ServerRuntime,
     conn: WsConnHandle,
-    conn_id: u64,
 ) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
-    let _ = conn.bump_auth_generation()
-    conn.clear_outbound()
-    let _ = conn.pop_all_sub_ids()
+    revoke_ws_subscriptions(rt, conn, .None)
     conn.set_auth(.None, false)
+}
+
+pub fn rebind_ws_conn_tenant_if_changed(
+    rt: ServerRuntime,
+    conn: WsConnHandle,
+    tenant: str,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { zdb_core.realtime.engine.RealtimeError } {
+    // Only the connection's reader changes its tenant. The cache is published
+    // after the quota transfer succeeds, never on a failed rebind.
+    if conn.tenant_matches(tenant) { return }
     rt.engine_lock.lock_exclusive_drained(rt.lsm)
+    defer rt.engine_lock.unlock_exclusive()
     std.sync.Shared.with_mutex(rt.realtime) { mut r =>
-        r.unsubscribe_connection(conn_id)
+        r.rebind_connection_tenant(conn.conn_id, tenant)?
     }
-    rt.engine_lock.unlock_exclusive()
+    conn.set_bound_tenant(tenant)
 }
 
 priv fn write_ws_upgrade_response(
@@ -2503,45 +2728,40 @@ priv fn run_ws_session(
         }
     }
 
+    let capacity = ws_session_limit(rt.config.mode == .Core)
+    let previous = std.sync.Shared.with(rt.ws_active_conns) { a => a.fetch_add(1u64, .AcqRel) }
+    defer { let _ = std.sync.Shared.with(rt.ws_active_conns) { a => a.fetch_sub(1u64, .AcqRel) } }
+    if previous >= capacity {
+        let _ = try { zdb_server.http_codec.write_http_response_with_keep_alive(fd, 503u16, "text/plain", "WebSocket capacity reached", false)? }
+        return
+    }
     if !write_ws_upgrade_response(fd, ws_key, rt.stop_flag, rt.opts.http_write_timeout_ms) {
         return
     }
 
-    let conn_id = std.sync.Shared.with(rt.next_conn_id) { a => a.fetch_add(1u64, .Relaxed) }
-    let conn = WsConnHandle.new(conn_id, rt.config.ws_max_pending_bytes, rt.metrics)
-    conn.set_auth(init_auth, init_admin)
+    // Assign IDs inside the append lock, keeping the live table sorted even
+    // when handshakes finish out of order.
+    let conn = std.sync.Shared.with_mutex(rt.ws_conns) { mut list =>
+        let id = std.sync.Shared.with(rt.next_conn_id) { a => a.fetch_add(1u64, .Relaxed) }
+        let c = WsConnHandle.new(id, rt.config.ws_max_pending_bytes, rt.metrics, rt.security_handle())
+        list.push(c.share())
+        move c
+    }
     defer conn.close()
-
-    std.sync.Shared.with_mutex(rt.ws_conns) { mut list =>
-        list.push(conn.share())
-    }
-    let _ = std.sync.Shared.with(rt.ws_active_conns) { a => a.fetch_add(1u64, .Relaxed) }
+    let conn_id = conn.conn_id
     let tenant_id = derive_ws_quota_tenant(init_auth)
-    rt.engine_lock.lock_exclusive_drained(rt.lsm)
-    std.sync.Shared.with_mutex(rt.realtime) { mut r =>
-        r.register_connection(conn_id, tenant_id)
-    }
-    rt.engine_lock.unlock_exclusive()
+    std.sync.Shared.with_mutex(rt.realtime) { mut r => r.register_connection(conn_id, tenant_id) }
+    conn.set_bound_tenant(tenant_id)
+    conn.set_auth(init_auth, init_admin)
 
     defer {
-        rt.engine_lock.lock_exclusive_drained(rt.lsm)
-        std.sync.Shared.with_mutex(rt.realtime) { mut r =>
-            r.unregister_connection(conn_id)
-        }
-        rt.engine_lock.unlock_exclusive()
+        conn.mark_closed()
+        std.sync.Shared.with_mutex(rt.realtime) { mut r => r.unregister_connection(conn_id) }
         std.sync.Shared.with_mutex(rt.ws_conns) { mut list =>
-            let i: u64 = 0u64
-            while i < list.len() {
-                if list[i].conn_id == conn_id {
-                    let removed = try { list.remove(i)? } catch { _ => break }
-                    removed.close()
-                    break
-                }
-                i = i + 1u64
+            if connection_index(list.view_of(), conn_id) is .Some(i) {
+                if try { list.remove(i)? } is .Ok(removed) { removed.close() }
             }
         }
-        let _ = std.sync.Shared.with(rt.ws_active_conns) { a => a.fetch_sub(1u64, .Relaxed) }
-        conn.mark_closed()
     }
 
     // Dedicated WS writer task draining conn's bounded outbound queue OUTSIDE any mutex!
@@ -2564,41 +2784,7 @@ priv fn run_ws_session(
         let writer_task = fork {
             if try { writer_ch.recv()? } is .Ok((wc, write_to_ms)) {
                 defer wc.close()
-                while true {
-                    let next_opt: Option<(OutboundWsItem, bool, bool)> = std.sync.Shared.with_mutex(wc.queue) { mut q =>
-                        if q.items.len() > 0u64 {
-                            let item = try { q.items.remove(0u64)? } catch { _ => return .None }
-                            let ilen = item.data.len()
-                            q.queued_bytes = if q.queued_bytes >= ilen { q.queued_bytes - ilen } else { 0u64 }
-                            q.inflight_bytes = ilen
-                            let caf = q.close_after_flush && q.items.len() == 0u64
-                            return .Some((move item, caf, false))
-                        }
-                        if q.closed || q.close_after_flush {
-                            return .Some((OutboundWsItem { opcode: 8u8, data: Vec.new() }, true, true))
-                        }
-                        .None
-                    }
-
-                    match move next_opt {
-                        .None => {
-                            let _ = wc.writer_wake.wait_timeout(50_000_000u64)
-                        }
-                        .Some((item, should_close_after, already_done)) => {
-                            if already_done { break }
-                            let ilen = item.data.len()
-                            let write_ok = wc.send_ws_frame_direct(fd, item.opcode, item.data.view_of(), write_to_ms)
-                            std.sync.Shared.with_mutex(wc.queue) { mut q =>
-                                q.inflight_bytes = 0u64
-                            }
-                            wc.metrics.add_pending_socket_bytes(-(ilen.to_i64()))
-                            if !write_ok || should_close_after {
-                                wc.mark_closed()
-                                break
-                            }
-                        }
-                    }
-                }
+                wc.pump_writer(fd, write_to_ms)
             }
         }
         defer {
@@ -2630,6 +2816,7 @@ priv fn run_ws_session(
             }
         }
         let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+        let rx_head = 0u64
         let frag_active = false
         let frag_buf: Vec<u8> = Vec.new()
         let last_activity_ns = std.sys.Clock.now()
@@ -2646,14 +2833,20 @@ priv fn run_ws_session(
                 break
             }
 
+            let frame_limit = if pre_auth { max_pre_auth_ws_frame_bytes } else { max_ws_frame_bytes }
             let parsed_res: Result<zdb_server.http_codec.ParsedWsFrame, zdb_server.http_codec.HttpError> = try {
-                .Ok(zdb_server.http_codec.parse_ws_frame(buf.view_of())?)
+                .Ok(zdb_server.http_codec.parse_ws_frame(buf.view_range(rx_head, buf.len()), frame_limit, frag_buf.len(), .Some(frag_active))?)
             } catch {
                 e => .Err(e)
             }
             match parsed_res {
                 .Err(.NeedMoreData) => {
-                    if pre_auth && buf.len() > max_pre_auth_ws_frame_bytes + 16u64 {
+                    // Compact once, only when we need another socket read.
+                    if rx_head > 0u64 {
+                        zdb_server.http_codec.consume_prefix(mut buf, rx_head)
+                        rx_head = 0u64
+                    }
+                    if buf.len() >= frame_limit + 16u64 {
                         let _ = conn.send_ws_frame_direct(fd, 8u8, [], 250u64)
                         break
                     }
@@ -2671,7 +2864,7 @@ priv fn run_ws_session(
                         let wall_now_ns = zdb_core.io.clock.Clock.now_ns()
                         let wall_now_sec = wall_now_ns / 1_000_000_000i64
                         if exp_s <= 0i64 || wall_now_sec >= exp_s {
-                            revoke_ws_conn_subscriptions_session(rt, conn, conn_id)
+                            revoke_ws_conn_subscriptions_session(rt, conn)
                             let _ = conn.send_ws_frame_direct(fd, 8u8, [], 250u64)
                             break
                         }
@@ -2689,13 +2882,14 @@ priv fn run_ws_session(
                         let rem_idle_ms = (idle_timeout_ns - elapsed_ns) / 1_000_000u64 + 1u64
                         wait_ms = std.num.min(wait_ms, rem_idle_ms)
                     }
+                    let read_cap = std.num.min(16_384u64, frame_limit + 16u64 - buf.len())
                     let recv_st = match std.mem.replace(mut read_poller_opt, .None) {
                         .Some(rp) => {
-                            let st_r = recv_more_status_with_poller(fd, mut rp, mut poll_events, mut buf, rt.stop_flag, wait_ms)
+                            let st_r = recv_more_status_with_poller(fd, mut rp, mut poll_events, mut buf, conn.closed, wait_ms, read_cap)
                             read_poller_opt = .Some(move rp)
                             st_r
                         }
-                        .None => recv_more_status_with_timeout(fd, mut buf, rt.stop_flag, wait_ms),
+                        .None => recv_more_status_with_timeout(fd, mut buf, conn.closed, wait_ms, read_cap),
                     }
                     match recv_st {
                         .ReadData => {
@@ -2714,7 +2908,7 @@ priv fn run_ws_session(
                                 break
                             }
                             if conn.is_auth_expired(t_sec) {
-                                revoke_ws_conn_subscriptions_session(rt, conn, conn_id)
+                                revoke_ws_conn_subscriptions_session(rt, conn)
                                 let _ = conn.send_ws_frame_direct(fd, 8u8, [], 250u64)
                                 break
                             }
@@ -2739,58 +2933,48 @@ priv fn run_ws_session(
                         conn.mark_closed()
                         break
                     }
-                    let frame_limit = if pre_auth { max_pre_auth_ws_frame_bytes } else { max_ws_frame_bytes }
                     if wf.payload_len > frame_limit {
                         let _ = conn.send_ws_frame_direct(fd, 8u8, [], 250u64)
                         conn.mark_closed()
                         break
                     }
-                    let sl = buf.slice_mut(wf.payload_offset, wf.payload_offset + wf.payload_len)
+                    let start = rx_head + wf.payload_offset
+                    let sl = buf.slice_mut(start, start + wf.payload_len)
                     zdb_server.http_codec.unmask_ws_payload_in_place(mut sl, wf.mask_key)
 
                     // Fast path for single-frame binary/text RPCs (opcode 1 or 2, fin, not fragmented):
                     // borrow payload slice directly from `buf` without allocating a `Vec<u8>`.
-                    if (wf.opcode == 2u8 || wf.opcode == 1u8) && wf.fin && !frag_active {
+                    if wf.opcode == 2u8 && wf.fin && !frag_active {
                         let frame_auth = cur_auth_check
                         if frame_auth.auth is .Some(_) {
                             if conn.get_exp_sec() is .Some(exp_s) {
                                 let p_now_sec = zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64
                                 if exp_s <= 0i64 || p_now_sec >= exp_s {
-                                    revoke_ws_conn_subscriptions_session(rt, conn, conn_id)
+                                    revoke_ws_conn_subscriptions_session(rt, conn)
                                     frame_auth = conn.get_auth()
                                 }
                             }
                         }
+                        let permit = conn.reply_permit(buf.view_range(start, start + wf.payload_len))
+                        let activating = conn.begin_reply(buf.view_range(start, start + wf.payload_len))
                         let disp = zdb_server.wire_handlers.handle_wire_frame(
                             rt,
                             .Some(conn_id),
                             .Some(conn.share()),
                             frame_auth.auth,
                             frame_auth.is_admin,
-                            buf.view_range(wf.payload_offset, wf.payload_offset + wf.payload_len),
+                            buf.view_range(start, start + wf.payload_len),
                         )
-                        if wf.total_len >= buf.len() {
-                            buf.clear()
-                        } else {
-                            zdb_server.http_codec.consume_prefix(mut buf, wf.total_len)
-                        }
-                        if disp.updated_auth is .Some((na, na_adm)) {
-                            conn.set_auth(.Some(move na), na_adm)
-                        }
-                        if disp.response_frame.len() > 0u64 {
-                            if !conn.send_ws_frame_direct(fd, 2u8, disp.response_frame.view_of(), rt.opts.http_write_timeout_ms) {
-                                break
-                            }
-                        }
+                        rx_head = rx_head + wf.total_len
+                        let sent = disp.response_frame.len() == 0u64 ||
+                            conn.send_ws_frame_direct(fd, 2u8, disp.response_frame.view_of(), rt.opts.http_write_timeout_ms, .Some(permit))
+                        conn.finish_reply(activating, sent)
+                        if !sent { break }
                         continue
                     }
 
-                    let payload = buf.view_range(wf.payload_offset, wf.payload_offset + wf.payload_len).to_vec()
-                    if wf.total_len >= buf.len() {
-                        buf.clear()
-                    } else {
-                        zdb_server.http_codec.consume_prefix(mut buf, wf.total_len)
-                    }
+                    let payload = buf.view_range(start, start + wf.payload_len).to_vec()
+                    rx_head = rx_head + wf.total_len
 
                     let p_now_ns = std.sys.Clock.now()
                     let p_now_sec = zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64
@@ -2806,7 +2990,7 @@ priv fn run_ws_session(
                             break
                         }
                         if conn.is_auth_expired(p_now_sec) {
-                            revoke_ws_conn_subscriptions_session(rt, conn, conn_id)
+                            revoke_ws_conn_subscriptions_session(rt, conn)
                             let _ = conn.send_ws_frame_direct(fd, 8u8, [], 250u64)
                             break
                         }
@@ -2829,9 +3013,11 @@ priv fn run_ws_session(
                         if wf.fin {
                             frag_active = false
                             if conn.is_auth_expired(p_now_sec) {
-                                revoke_ws_conn_subscriptions_session(rt, conn, conn_id)
+                                revoke_ws_conn_subscriptions_session(rt, conn)
                             }
                             let cur_auth = conn.get_auth()
+                            let permit = conn.reply_permit(frag_buf.view_of())
+                            let activating = conn.begin_reply(frag_buf.view_of())
                             let disp = zdb_server.wire_handlers.handle_wire_frame(
                                 rt,
                                 .Some(conn_id),
@@ -2841,47 +3027,15 @@ priv fn run_ws_session(
                                 frag_buf.view_of(),
                             )
                             frag_buf.clear()
-                            if disp.updated_auth is .Some((na, na_adm)) {
-                                conn.set_auth(.Some(move na), na_adm)
-                            }
-                            if disp.response_frame.len() > 0u64 {
-                                if !conn.send_ws_frame_direct(fd, 2u8, disp.response_frame.view_of(), rt.opts.http_write_timeout_ms) {
-                                    break
-                                }
-                            }
+                            let sent = disp.response_frame.len() == 0u64 ||
+                                conn.send_ws_frame_direct(fd, 2u8, disp.response_frame.view_of(), rt.opts.http_write_timeout_ms, .Some(permit))
+                            conn.finish_reply(activating, sent)
+                            if !sent { break }
                         }
-                    } else if wf.opcode == 1u8 || wf.opcode == 2u8 {
-                        if frag_active {
-                            let _ = conn.send_ws_frame_direct(fd, 8u8, [], 250u64)
-                            conn.mark_closed()
-                            break
-                        }
-                        if wf.fin {
-                            if conn.is_auth_expired(p_now_sec) {
-                                revoke_ws_conn_subscriptions_session(rt, conn, conn_id)
-                            }
-                            let cur_auth = conn.get_auth()
-                            let disp = zdb_server.wire_handlers.handle_wire_frame(
-                                rt,
-                                .Some(conn_id),
-                                .Some(conn.share()),
-                                cur_auth.auth,
-                                cur_auth.is_admin,
-                                payload.view_of(),
-                            )
-                            if disp.updated_auth is .Some((na, na_adm)) {
-                                conn.set_auth(.Some(move na), na_adm)
-                            }
-                            if disp.response_frame.len() > 0u64 {
-                                if !conn.send_ws_frame_direct(fd, 2u8, disp.response_frame.view_of(), rt.opts.http_write_timeout_ms) {
-                                    break
-                                }
-                            }
-                        } else {
-                            frag_active = true
-                            frag_buf.clear()
-                            frag_buf.push_bytes(payload.view_of())
-                        }
+                    } else if wf.opcode == 2u8 {
+                        // Complete frames were dispatched from the receive buffer.
+                        frag_active = true
+                        frag_buf = move payload
                     } else {
                         // RFC 6455: Unknown/unsupported opcode -> close connection.
                         let _ = conn.send_ws_frame_direct(fd, 8u8, [], 250u64)
@@ -2916,18 +3070,20 @@ priv fn handle_http_conn(
 
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let req_count: u64 = 0u64
+    let header_deadline = std.sys.Clock.now().saturating_add(rt.opts.http_read_timeout_ms.saturating_mul(1_000_000u64))
     while req_count < http_max_keep_alive_requests {
         let stopped = std.sync.Shared.with(rt.stop_flag) { a => a.load(.Acquire) }
         if stopped { break }
 
         let head_end_opt = find_header_end(buf.view_of())
         if head_end_opt is .None {
-            if buf.len() > max_http_head_bytes {
+            if buf.len() >= max_http_head_bytes {
                 let _ = try { zdb_server.http_codec.write_http_response_with_keep_alive(fd, 431u16, "text/plain", "headers too large", false)? }
                 break
             }
             let head_to_ms = if req_count == 0u64 { rt.opts.http_read_timeout_ms } else { http_keep_alive_timeout_ms }
-            match recv_more_status_with_timeout(fd, mut buf, rt.stop_flag, head_to_ms) {
+            let cap = std.num.min(std.sys.READ_SPARE, max_http_head_bytes - buf.len())
+            match recv_more_status_with_timeout(fd, mut buf, rt.stop_flag, head_to_ms, cap, .Some(header_deadline)) {
                 .ReadData => continue,
                 .TimedOut => {
                     if req_count == 0u64 || buf.len() > 0u64 {
@@ -2940,6 +3096,10 @@ priv fn handle_http_conn(
         }
 
         let head_end = head_end_opt ?? 0u64
+        if head_end + 4u64 > max_http_head_bytes {
+            let _ = try { zdb_server.http_codec.write_http_response_with_keep_alive(fd, 431u16, "text/plain", "headers too large", false)? }
+            break
+        }
         let head_slice = buf.view_range(0u64, head_end + 4u64)
         if zdb_server.http_codec.has_invalid_line_ending_in_header(head_slice) {
             let _ = try { zdb_server.http_codec.write_http_response_with_keep_alive(fd, 400u16, "text/plain", "bad request", false)? }
@@ -2960,8 +3120,19 @@ priv fn handle_http_conn(
             break
         }
 
+        // Only an authenticated principal may reserve a large request body.
+        // Revalidate at dispatch since the token may expire while reading.
+        if !rt.config.allow_anonymous_dev && parsed_head.content_length > max_pre_auth_ws_frame_bytes {
+            if !(authenticate_bearer(rt, parsed_head.bearer_token) is .Ok((.Some(_), _))) {
+                let _ = try { zdb_server.http_codec.write_http_response_with_keep_alive(fd, 401u16, "text/plain", "unauthorized", false)? }
+                break
+            }
+        }
+
+        let body_deadline = std.sys.Clock.now().saturating_add(rt.opts.http_read_timeout_ms.saturating_mul(1_000_000u64))
         while buf.len() < parsed_head.content_length {
-            match recv_more_status_with_timeout(fd, mut buf, rt.stop_flag, rt.opts.http_read_timeout_ms) {
+            let cap = std.num.min(std.sys.READ_SPARE, parsed_head.content_length - buf.len())
+            match recv_more_status_with_timeout(fd, mut buf, rt.stop_flag, rt.opts.http_read_timeout_ms, cap, .Some(body_deadline)) {
                 .ReadData => {}
                 .TimedOut => {
                     let _ = try { zdb_server.http_codec.write_http_response_with_keep_alive(fd, 408u16, "text/plain", "Request Timeout", false)? }
@@ -2987,21 +3158,16 @@ priv fn handle_http_conn(
         req_count = req_count + 1u64
         let keep_alive = parsed_head.keep_alive && req_count < http_max_keep_alive_requests
         let resp = dispatch_http_route(rt, parsed_head, body.view_of())
+        let security = rt.security_handle()
+        defer security.close()
         let wrote = try {
-            zdb_server.http_codec.write_http_response_bounded(
-                fd,
-                resp.status,
-                resp.content_type,
-                resp.body.view_of(),
-                keep_alive,
-                .Some(std.sync.Shared.share(rt.stop_flag)),
-                rt.opts.http_write_timeout_ms,
-            )?
+            resp.write_bounded(fd, keep_alive, security, rt.stop_flag.share(), rt.opts.http_write_timeout_ms)?
             true
         } catch {
             _ => false
         }
         if !wrote || !keep_alive { break }
+        header_deadline = std.sys.Clock.now().saturating_add(http_keep_alive_timeout_ms.saturating_mul(1_000_000u64))
     }
 }
 
@@ -3028,6 +3194,7 @@ pub fn dispatch_http_route(
         }
         return zdb_server.admin_http.HttpResponseData.json(200u16, "{\"status\":\"ok\"}")
     }
+    let request_version = rt.partition_engine.current_security_version()
     if p == "/readyz" {
         // Lock-free /readyz: NEVER acquires engine_lock or lsm.stats().
         let stopped = std.sync.Shared.with(rt.stop_flag) { a => a.load(.Acquire) }
@@ -3053,6 +3220,10 @@ pub fn dispatch_http_route(
             }
         }
         if include_details {
+            let stamp = match auth_pair_opt {
+                .Some((a, _)) => zdb_server.reply_guard.Authorization.create(request_version, a),
+                .None => zdb_server.reply_guard.Authorization.create(request_version, .None),
+            }
             let r_s = if is_ready { "true" } else { "false" }
             if has_raft {
                 let role_name = match h_snap.raft_role {
@@ -3102,16 +3273,22 @@ pub fn dispatch_http_route(
                     jbuf.push_u64(g.snapshot_index)
                     jbuf.push_str(",\"healthy\":")
                     jbuf.push_str(gh)
+                    jbuf.push_str(",\"consecutive_step_errors\":")
+                    jbuf.push_u64(g.consecutive_step_errors.to_u64())
+                    if g.last_step_error is .Some(error) {
+                        jbuf.push_str(",\"last_step_error\":")
+                        zdb_server.json_codec.write_json_string(mut jbuf, error.label())
+                    }
                     jbuf.push_str("}")
                     gi = gi + 1u64
                 }
                 jbuf.push_str("]}")
-                return zdb_server.admin_http.HttpResponseData.json(if is_ready { 200u16 } else { 503u16 }, jbuf.into_str_lossy())
+                return zdb_server.admin_http.HttpResponseData.json(if is_ready { 200u16 } else { 503u16 }, jbuf.into_str_lossy()).protect(stamp)
             }
             let c_ep = std.sync.Shared.with(rt.cached_epoch_atomic) { a => a.load(.Acquire) }
             let c_sq = std.sync.Shared.with(rt.cached_seq_atomic) { a => a.load(.Acquire) }
             let json_str = "{\"ready\":${r_s},\"database_epoch\":${c_ep},\"current_seq\":${c_sq}}"
-            return zdb_server.admin_http.HttpResponseData.json(if is_ready { 200u16 } else { 503u16 }, json_str)
+            return zdb_server.admin_http.HttpResponseData.json(if is_ready { 200u16 } else { 503u16 }, json_str).protect(stamp)
         }
         if !is_ready {
             return zdb_server.admin_http.HttpResponseData.json(503u16, "{\"ready\":false}")
@@ -3134,27 +3311,9 @@ pub fn dispatch_http_route(
     }
 
     if p == "/v1/rpc" && head.method == "POST" {
-        if zdb_server.cluster_crypto.is_loopback_listen(rt.config.listen) {
-            if !zdb_server.http_codec.is_allowed_loopback_host(head.host) {
-                return zdb_server.admin_http.HttpResponseData.error_json(403u16, "forbidden", "non-loopback Host rejected")
-            }
-        }
-        if head.origin is .Some(orig) {
-            let port = std.sync.Shared.with(rt.bound_port) { a => a.load(.Acquire) }.to_u16()
-            if !zdb_server.http_codec.is_origin_allowed(orig, head.host, rt.config.listen, port, rt.config.allowed_origins) {
-                return zdb_server.admin_http.HttpResponseData.error_json(403u16, "csrf_rejected", "cross-origin rpc rejected")
-            }
-        }
-        let ct_ok = match head.content_type {
-            .Some(ct) => zdb_server.http_codec.is_allowed_rpc_content_type(ct),
-            .None => {
-                if head.origin is .Some(_) { false }
-                else if try { zdb_core.codec.wire_codec.FrameHeader.decode(body)? } is .Ok(fh) { fh.msg_type == .Ping }
-                else { false }
-            }
-        }
-        if !ct_ok {
-            return zdb_server.admin_http.HttpResponseData.error_json(403u16, "csrf_rejected", "POST /v1/rpc requires allowed binary Content-Type")
+        let port = std.sync.Shared.with(rt.bound_port) { a => a.load(.Acquire) }.to_u16()
+        if zdb_server.admin_http.reject_rpc_request(rt.config, port, head, body) is .Some(rejection) {
+            return move rejection
         }
         let rpc_auth_res = authenticate_bearer(rt, head.bearer_token)
         let (rpc_auth_opt, rpc_adm_tok) = match move rpc_auth_res {
@@ -3172,11 +3331,9 @@ pub fn dispatch_http_route(
             rpc_adm_tok,
             body,
         )
-        return zdb_server.admin_http.HttpResponseData {
-            status: 200u16,
-            content_type: "application/octet-stream",
-            body: move disp.response_frame,
-        }
+        let stamp = zdb_server.reply_guard.Authorization.for_wire(request_version, rpc_auth_opt, body)
+        return zdb_server.admin_http.HttpResponseData.bytes(200u16, "application/octet-stream",
+            move disp.response_frame).protect(stamp)
     }
 
     let auth_res = authenticate_bearer(rt, head.bearer_token)
@@ -3202,18 +3359,24 @@ pub fn dispatch_http_route(
                 return zdb_server.admin_http.HttpResponseData.json(403u16, "{\"error\":\"permission_denied\",\"message\":\"monitoring or admin role required\"}")
             }
         }
+        let stamp = zdb_server.reply_guard.Authorization.create(request_version, auth_opt)
         rt.refresh_engine_metrics()
         let wants_json = head.query.contains("format=json") || match head.accept {
             .Some(a) => a.contains("application/json"),
             .None => false,
         }
         if wants_json {
-            return zdb_server.admin_http.HttpResponseData.json(200u16, rt.metrics.render_json())
+            return zdb_server.admin_http.HttpResponseData.json(200u16, rt.metrics.render_json()).protect(stamp)
         }
-        return zdb_server.admin_http.HttpResponseData.bytes(200u16, "text/plain; version=0.0.4; charset=utf-8", std.bytes.of_str(rt.metrics.render_prometheus()))
+        return zdb_server.admin_http.HttpResponseData.bytes(200u16, "text/plain; version=0.0.4; charset=utf-8", std.bytes.of_str(rt.metrics.render_prometheus())).protect(stamp)
     }
 
-    zdb_server.admin_http.handle_http_request(rt, head, body, auth_opt, has_adm_tok)
+    let response = zdb_server.admin_http.handle_http_request(rt, head, body, auth_opt, has_adm_tok)
+    let read = head.method == "GET" || p == "/v1/query" || p == "/admin/query" || p == "/admin/rls/simulate"
+    // Updating policy or membership advances the version by design.
+    let changes_policy = !read && (p == "/admin/rls" || p == "/admin/memberships" || p == "/admin/security")
+    let version = response.policy_reply_version(request_version, changes_policy)
+    response.protect(zdb_server.reply_guard.Authorization.create(version, auth_opt, !read))
 }
 
 pub fn HttpWsServer.serve(
@@ -3261,7 +3424,8 @@ pub fn HttpWsServer.serve(
     let busy_cnt = std.sync.Shared.new_atomic(0u64)
     defer std.sync.Shared.release_atomic(move busy_cnt)
 
-    let worker_ch = std.sync.Channel.new<(ServerRuntime, std.sync.Shared<std.sync.Atomic<u64>>)>(64u64)
+    let worker_limit = connection_worker_limit(rt.config.mode == .Core)
+    let worker_ch = std.sync.Channel.new<(ServerRuntime, std.sync.Shared<std.sync.Atomic<u64>>)>(worker_limit)
     defer std.sync.Channel.close_drain(move worker_ch) { move pair =>
         let (r, bc) = move pair
         r.close()
@@ -3300,11 +3464,14 @@ pub fn HttpWsServer.serve(
                     }
                     match move c_res {
                         .Ok(cfd) => {
-                            let _ = try { std.sys.Net.set_nonblocking(cfd, true)? }
+                            if (try { std.sys.Net.set_nonblocking(cfd, true)? }) is .Err(_) {
+                                std.sys.Net.close_quiet(move cfd)
+                                continue
+                            }
+                            let needed = std.sync.Shared.with(busy_cnt) { a => a.fetch_add(1u64, .AcqRel) } + 1u64
                             match move conn_ch.try_send(move cfd) {
                                 .Ok(()) => {
-                                    let needed = std.sync.Shared.with(busy_cnt) { a => a.fetch_add(1u64, .AcqRel) } + 1u64
-                                    if needed > workers.len() && workers.len() < 64u64 {
+                                    if needed > workers.len() && workers.len() < worker_limit {
                                         match move worker_ch.try_send((rt.share(), std.sync.Shared.share(busy_cnt))) {
                                             .Ok(()) => {
                                                 workers.push(fork {
@@ -3334,6 +3501,7 @@ pub fn HttpWsServer.serve(
                                     }
                                 }
                                 .Err(.Full { item }) | .Err(.Closed { item }) => {
+                                    let _ = std.sync.Shared.with(busy_cnt) { a => a.fetch_sub(1u64, .AcqRel) }
                                     std.sys.Net.close_quiet(move item)
                                 }
                             }
@@ -3354,7 +3522,7 @@ pub fn HttpWsServer.serve(
 }
 
 // ============================================================================
-// Unit Tests (1:1 parity with server/http_ws.zig: 6 tests)
+// Unit tests
 // ============================================================================
 
 priv fn open_test_runtime(
@@ -3447,16 +3615,16 @@ test "http_ws unmask_ws_payload_in_place, finish_wire_frame_in_place, and Subscr
     // Verify SubscribeResync header layout via WsConnHandle.enqueue_frame backpressure path
     let reg = zdb_server.metrics.MetricsRegistry.new()
     defer reg.close()
-    let wc = WsConnHandle.new(7u64, 16u64, reg)
+    let wc = WsConnHandle.new(7u64, 128u64, reg)
+    wc.add_sub_id(99u64)
     defer wc.close()
-    let big_delta: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8]
-    let accepted1 = wc.enqueue_frame(2u8, big_delta.clone(), true, 99u64)
+    let big_delta = Vec.filled(129u64, 1u8)
+    let accepted1 = wc.enqueue_frame(2u8, big_delta.clone(), true, 99u64, 0u64)
     assert !accepted1
     let rs_item = std.sync.Shared.with_mutex(wc.queue) { q =>
         assert q.resync_sent
-        assert !q.close_after_flush
         assert q.items.len() == 1u64
-        q.items[0].data.clone()
+        match q.items.front() { .Some(item) => item.data.clone(), .None => Vec.new() }
     }
     let rs_hdr = zdb_core.codec.wire_codec.FrameHeader.decode(rs_item.view_of())?
     assert rs_hdr.msg_type == .SubscribeResync
@@ -3472,7 +3640,7 @@ test "http_ws unmask_ws_payload_in_place, finish_wire_frame_in_place, and Subscr
     assert rs_msg.len() > 0u64
 
     // Second backpressure overflow while stalled disconnects slow client
-    let accepted2 = wc.enqueue_frame(2u8, big_delta, true, 99u64)
+    let accepted2 = wc.enqueue_frame(2u8, move big_delta, true, 99u64, 0u64)
     assert !accepted2
     assert wc.is_closed()
 }
@@ -3642,7 +3810,7 @@ test "http_ws deferred fulltext catchup, block cache clamp, and expired deadline
             let csa = zdb_server.net_util.parse_connect_address("127.0.0.1:${port}")?
             let cfd = zdb_server.net_util.connect_tcp_with_timeout(csa, 1000u32)?
             defer std.sys.Net.close_quiet(move cfd)
-            let _ = try { std.sys.Net.set_nonblocking(cfd, true)? }
+            std.sys.Net.set_nonblocking(cfd, true)?
             let past_deadline = std.sys.Clock.now() - 1_000_000_000u64
             let big = Vec.filled(4u64 * 1024u64 * 1024u64, 0x41u8)
             let wr: Result<(), zdb_server.http_codec.HttpError> = try {
@@ -3719,13 +3887,38 @@ test "http_ws is_admin_auth parity, /metrics JWT auth, and POST /admin/rls/simul
                 bearer_token: .Some("adm-secret-0123456789abcdef0123456789"),
             }
             let r_auth = dispatch_http_route(rt, h_auth, [])
-            assert r_auth.status == 200u16
+            assert r_auth.status == 200u16 && r_auth.authorization is .Some(_)
+            h_auth.path_no_query = "/readyz"
+            let detailed = dispatch_http_route(rt, h_auth, [])
+            assert detailed.authorization is .Some(_)
+            let next_version = rt.partition_engine.current_security_version() + 1u64
+            assert detailed.replacement(next_version, 0i64) is .Some(_)
+            assert r_auth.replacement(next_version, 0i64) is .Some(_)
+
+            for path in ["/v1/query", "/v1/mutate", "/v1/schema"] {
+                let api = zdb_server.http_codec.ParsedHttpHead {
+                    method: "POST", path_no_query: path.clone(), host: .Some("127.0.0.1"),
+                    content_length: 2u64, query: "", is_websocket: false, keep_alive: false,
+                    bearer_token: .Some("adm-secret-0123456789abcdef0123456789"),
+                }
+                assert dispatch_http_route(rt, api, "{}").status == 403u16
+                api.content_type = .Some("text/plain")
+                assert dispatch_http_route(rt, api, "{}").status == 403u16
+                api.content_type = .Some("application/json")
+                api.origin = .Some("https://other.example")
+                if path == "/v1/schema" { api.method = "GET" }
+                assert dispatch_http_route(rt, api, "{}").status == 403u16
+                api.origin = .None
+                api.host = .Some("other.example")
+                assert dispatch_http_route(rt, api, "{}").status == 403u16
+            }
 
             // POST /admin/rls/simulate
             let sim_body = "{\"operation\":\"get\",\"path\":\"/orgs/acme/users/u1\",\"auth\":{\"uid\":\"u1\",\"authenticated\":true},\"expression\":\"auth.authenticated && auth.uid == 'u1'\"}"
             let h_sim = zdb_server.http_codec.ParsedHttpHead {
                 method: "POST",
                 path_no_query: "/admin/rls/simulate",
+                host: .Some("127.0.0.1"),
                 query: "",
                 content_length: sim_body.len(),
                 is_websocket: false,
@@ -3743,6 +3936,7 @@ test "http_ws is_admin_auth parity, /metrics JWT auth, and POST /admin/rls/simul
             let h_sim_bad = zdb_server.http_codec.ParsedHttpHead {
                 method: "POST",
                 path_no_query: "/admin/rls/simulate",
+                host: .Some("127.0.0.1"),
                 query: "",
                 content_length: sim_bad_body.len(),
                 is_websocket: false,
@@ -3757,4 +3951,368 @@ test "http_ws is_admin_auth parity, /metrics JWT auth, and POST /admin/rls/simul
             assert sim_bad_txt.contains("\"error\"")
         }
     }
+}
+
+test "startup rejects corrupt policy, boundary, schema and index catalogs without publishing a partial engine" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(38u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let inputs: Vec<(str, HttpWsError)> = [
+            ("rls:/posts", .SecurityCatalogFailed), ("bnd:/posts", .BoundaryCatalogFailed),
+            ("schema:/posts", .SchemaCatalogFailed), ("idx_def:1", .IndexCatalogFailed),
+            ("security_version", .SecurityCatalogFailed), ("mem:example", .SecurityCatalogFailed),
+            ("schema_hist:1", .SchemaCatalogFailed),
+        ]
+        for pair in inputs.view_of() {
+            let (name, expected) = pair
+            let lsm = zdb_core.storage.lsm.LsmEngine.open("startup-${name}", zdb_core.storage.lsm.LsmConfig {})?
+            defer lsm.close()
+            let key = zdb_core.codec.storage_codec.encode_meta_key(zdb_core.partition.security_catalog.catalog_partition_id, name)
+            let batch = zdb_core.storage.wal.WriteBatch.new()
+            batch.put(key.view_of(), [255u8])
+            let _ = lsm.apply_write_batch(batch, true)?
+            let result: Result<(zdb_core.partition.partition_engine.PartitionEngine, u64), HttpWsError> = try { open_partition(lsm)? }
+            match move result {
+                .Ok((pe, _)) => { pe.close(); assert false }
+                .Err(e) => assert e == expected,
+            }
+        }
+    }
+}
+
+test "WS revocation rejects a late dispatch and a popped batch while keeping the registration for quota rebind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let sim = zdb_core.io.sim_io.SimStorageIo.new(39u64, zdb_core.io.sim_io.StorageFaultConfig {})
+        defer sim.close()
+        let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+        defer clk.close()
+        provide {
+            zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+        } {
+            let rt = open_test_runtime(zdb_server.config.ServerConfig { data_dir: "", listen: "127.0.0.1:0" })?
+            defer rt.close()
+            assert !rt.partition_engine.is_defer_wal_sync()
+            let conn = WsConnHandle.new(81u64, 4096u64, rt.metrics)
+            defer conn.close()
+            std.sync.Shared.with_mutex(rt.realtime) { mut r => r.register_connection(conn.conn_id, "u:a") }
+            conn.set_bound_tenant("u:a")
+            let old = conn.get_auth_generation()
+            let popped = OutboundWsItem { opcode: 2u8, generation: old, data: [7u8] }
+            assert conn.enqueue_frame(2u8, [1u8, 2u8], true, 55u64, old)
+            conn.add_sub_id(55u64)
+            revoke_ws_subscriptions(rt, conn, .None)
+            assert conn.get_auth_generation() == old + 1u64
+            assert conn.sub_count() == 0u64
+            assert !conn.enqueue_frame(2u8, [3u8], true, 55u64, old)
+            assert std.sync.Shared.with_mutex(conn.queue) { q => q.items.len() == 0u64 && q.queued_bytes == 0u64 }
+            rebind_ws_conn_tenant_if_changed(rt, conn, "u:b")?
+            assert conn.tenant_matches("u:b")
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let client = zdb_server.net_util.connect_tcp_with_timeout(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), 2000u32)?
+            defer std.sys.Net.close_quiet(move client)
+            let accepted = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move accepted)
+            std.sys.Net.set_nonblocking(accepted, true)?
+            let scratch = std.bytes.Bytes.new()
+            assert conn.send_queued(accepted, [move popped], mut scratch, 2000u64)
+            let fresh = OutboundWsItem { opcode: 2u8, generation: old + 1u64, data: [42u8] }
+            let fresh2 = OutboundWsItem { opcode: 2u8, generation: old + 1u64, data: [43u8] }
+            let stale = OutboundWsItem { opcode: 2u8, generation: old, data: [1u8] }
+            assert conn.send_queued(accepted, [move fresh, move stale, move fresh2], mut scratch, 2000u64)
+            let first: [u8; 6] = [0u8; 6]
+            zdb_server.net_util.read_exact_poll_timeout(client, .None, mut first, 2000u32)?
+            assert std.bytes.eq(first, [130u8, 1u8, 42u8, 130u8, 1u8, 43u8])
+
+            let permit = conn.reply_permit()
+            let ack = zdb_core.codec.wire_codec.encode_frame(.SubscribeAck, 0u16, 11u32, [7u8])
+            let in_flight = OutboundWsItem { opcode: 2u8, generation: permit.generation, data: [8u8] }
+            conn.security.observe(3u64)
+            conn.security.observe(2u64)
+            assert conn.security.current_version() == 3u64
+            assert !conn.send_ws_frame_direct(accepted, 2u8, ack.view_of(), 2000u64, .Some(permit))
+            let current = OutboundWsItem { opcode: 2u8, generation: permit.generation, security_version: 3u64, data: [9u8] }
+            assert !conn.send_queued(accepted, [move in_flight, move current], mut scratch, 2000u64)
+            conn.set_auth(.Some(zdb_core.security.jwt.AuthContext {
+                uid: "reader", claims: .Object(Vec.new()), authenticated: true, exp_sec: .Some(2i64),
+            }), false)
+            let before_expiry = conn.reply_permit()
+            clk.advance_ns(1_000_000_000i64)
+            assert !conn.send_ws_frame_direct(accepted, 2u8, ack.view_of(), 2000u64, .Some(before_expiry))
+            let request = zdb_core.codec.wire_codec.encode_frame(.MutateReq, 0u16, 22u32, [])
+            let old_write = conn.reply_permit(request.view_of())
+            let applied = zdb_core.codec.wire_codec.encode_frame(.MutateResp, 0u16, 22u32, "protected")
+            for code in [zdb_core.model.record.ErrorCode.OutcomeUnknown, .PermissionDenied, .NotLeader] {
+                let response = if code == .OutcomeUnknown { applied.view_of().to_vec() }
+                    else { zdb_server.wire_handlers.encode_error_frame(22u32, code, "protected") }
+                assert conn.send_ws_frame_direct(accepted, 2u8, response.view_of(), 2000u64, .Some(old_write))
+                let head: [u8; 2] = [0u8; 2]
+                zdb_server.net_util.read_exact_poll_timeout(client, .None, mut head, 2000u32)?
+                assert head[0] == 130u8 && head[1] < 126u8
+                let length = head[1].to_u64()
+                let incoming = Vec.filled(length, 0u8)
+                zdb_server.net_util.read_exact_poll_timeout(client, .None, mut incoming.slice_mut(0u64, length), 2000u32)?
+                let response_header = zdb_core.codec.wire_codec.FrameHeader.decode(incoming.view_of())?
+                assert response_header.msg_type == .ErrorResp && response_header.request_id == 22u32
+                assert std.bytes.load_u16_le(incoming.view_of(), zdb_core.codec.wire_codec.header_size) == code.to_u16()
+                let safe = old_write.request.get()?.withhold(response.view_of())
+                assert std.bytes.eq(incoming.view_of(), safe.view_of())
+            }
+            assert conn.send_ws_frame_direct(accepted, 10u8, [91u8], 2000u64)
+            let control: [u8; 3] = [0u8; 3]
+            zdb_server.net_util.read_exact_poll_timeout(client, .None, mut control, 2000u32)?
+            assert std.bytes.eq(control, [138u8, 1u8, 91u8])
+
+            let input = std.bytes.Bytes.new()
+            assert recv_more_status_with_timeout(accepted, mut input, rt.stop_flag, 5000u64, 80u64, .Some(0u64)) == .TimedOut
+            assert input.len() == 0u64
+        }
+    }
+}
+
+test "WS queue accounts for in-flight bytes, multiple subscriptions and recovery" {
+    let reg = zdb_server.metrics.MetricsRegistry.new()
+    defer reg.close()
+    let single = WsConnHandle.new(10u64, 128u64, reg)
+    defer single.close()
+    single.add_sub_id(1u64)
+    let batch: Vec<OutboundWsItem> = Vec.new()
+    for _ in 0..2u64 {
+        assert !single.enqueue_frame(2u8, Vec.filled(129u64, 1u8), true, 1u64, 0u64)
+        let (n, done) = single.take_batch(mut batch)
+        assert n > 0u64 && n <= 128u64 && !done
+        batch.clear()
+        single.finish_batch(true)
+    }
+    assert single.enqueue_frame(2u8, Vec.filled(120u64, 1u8), true, 1u64, 0u64)
+    let _ = single.take_batch(mut batch)
+    assert !single.enqueue_frame(2u8, Vec.filled(16u64, 2u8), true, 1u64, 0u64)
+    assert single.is_closed()
+    single.finish_batch(false)
+    let multi = WsConnHandle.new(11u64, 128u64, reg)
+    defer multi.close()
+    multi.add_sub_id(1u64)
+    multi.add_sub_id(2u64)
+    assert multi.enqueue_frame(2u8, Vec.filled(64u64, 1u8), true, 1u64, 0u64)
+    assert !multi.enqueue_frame(2u8, Vec.filled(65u64, 2u8), true, 2u64, 0u64)
+    assert multi.is_closed()
+    let small = WsConnHandle.new(12u64, 16u64, reg)
+    defer small.close()
+    assert !small.enqueue_frame(2u8, Vec.filled(17u64, 0u8), false, 1u64, 0u64)
+    assert small.is_closed()
+}
+
+test "WS revocation waits for an in-flight writer, expiry ignores a refreshed identity, and rejected rebind installs no auth" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let sim = zdb_core.io.sim_io.SimStorageIo.new(39u64, zdb_core.io.sim_io.StorageFaultConfig {})
+        defer sim.close()
+        let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+        defer clk.close()
+        provide {
+            zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+        } {
+            let rt = open_test_runtime(
+                zdb_server.config.ServerConfig { data_dir: "", listen: "127.0.0.1:0" },
+                RuntimeOptions { admin_token: "test-admin" },
+            )?
+            defer rt.close()
+            let wc = WsConnHandle.new(12u64, 4096u64, rt.metrics)
+            defer wc.close()
+            let work = std.sync.Channel.new<(ServerRuntime, WsConnHandle)>(1u64)
+            defer std.sync.Channel.close_drain(move work) { move pair =>
+                let (r, c) = move pair
+                r.close()
+                c.close()
+            }
+            let done = std.sync.Channel.new<()>(1u64)
+            defer std.sync.Channel.close_drain(move done) { move _ => {} }
+            scope {
+                let revoker = fork {
+                    if try { work.recv()? } is .Ok((r, c)) {
+                        defer r.close()
+                        defer c.close()
+                        revoke_ws_subscriptions(r, c, .None)
+                        let _ = done.try_send(())
+                    }
+                }
+                let blocked = std.sync.Shared.with_mutex(wc.write_mu) { _ =>
+                    match move work.try_send((rt.share(), wc.share())) {
+                        .Ok(()) => {}
+                        .Err(.Full { item }) | .Err(.Closed { item }) => {
+                            let (r, c) = move item
+                            r.close()
+                            c.close()
+                            work.close()
+                            return false
+                        }
+                    }
+                    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+                    while wc.get_auth_generation() == 0u64 && std.sys.Clock.now() < deadline {}
+                    wc.get_auth_generation() == 1u64 && done.len() == 0u64
+                }
+                std.tasks.Task.join_ok(move revoker)
+                assert blocked && done.len() == 1u64
+            }
+
+            let refreshed = zdb_core.security.jwt.AuthContext {
+                uid: "reader", claims: .Object(Vec.new()), security_version: 1u64, exp_sec: .Some(100i64),
+            }
+            wc.set_auth(.Some(refreshed.clone()), false)
+            wc.add_sub_id(9u64)
+            revoke_ws_subscriptions(rt, wc, .Some((1u64, 5i64)))
+            assert wc.get_auth_generation() == 1u64 && wc.sub_count() == 1u64
+            // Simulate loss of the quota registration. The valid token may
+            // not be published when the destination tenant cannot be bound.
+            let ap: Vec<u8> = Vec.new()
+            zdb_core.codec.wire_codec.write_bytes(mut ap, "test-admin")
+            let frame = zdb_core.codec.wire_codec.encode_frame(.AuthReq, 0u16, 31u32, ap.view_of())
+            let result = zdb_server.wire_handlers.handle_wire_frame(
+                rt, .Some(wc.conn_id), .Some(wc.share()), .Some(refreshed), false, frame.view_of(),
+            )
+            assert zdb_core.codec.wire_codec.FrameHeader.decode(result.response_frame.view_of())?.msg_type == .ErrorResp
+            assert wc.get_auth_generation() == 2u64 && wc.get_auth().auth is .None
+            assert wc.get_exp_sec() is .None && !wc.tenant_matches("u:__admin__")
+        }
+    }
+}
+
+test "Concurrent WS broadcasts wait for durable WAL and deliver a committed revision exactly once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let sim = zdb_core.io.sim_io.SimStorageIo.new(39u64, zdb_core.io.sim_io.StorageFaultConfig {})
+        defer sim.close()
+        let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+        defer clk.close()
+        provide {
+            zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+        } {
+            let rt = open_test_runtime(zdb_server.config.ServerConfig {
+                data_dir: "", listen: "127.0.0.1:0", dev_mode: true, allow_anonymous_dev: true,
+            })?
+            defer rt.close()
+            let wc = WsConnHandle.new(8u64, 4096u64, rt.metrics)
+            defer wc.close()
+            std.sync.Shared.with_mutex(rt.ws_conns) { mut list => list.push(wc.share()) }
+            let target = zdb_core.model.path.Path.parse("/books/a")?
+            let sid = provide { PartitionRealtimeHostLayer(rt.prh_state.share()) } {
+                std.sync.Shared.with_mutex(rt.realtime) { mut re =>
+                    re.register_connection(wc.conn_id, "anon")
+                    let outcome = re.subscribe_class_a(wc.conn_id, target, .ExactPath, .None, .None)?
+                    match outcome { .Ok(ack) => ack.subscription_id, .Resync(_) => 0u64 }
+                }
+            }
+            assert sid > 0u64
+            wc.add_sub_id(sid)
+            let slow = std.sync.Channel.new<zdb_core.model.mutation.ChangeEvent>(1u64)
+            defer std.sync.Channel.close_drain(move slow) { move _ => {} }
+            let loss = rt.partition_engine.add_monitored_listener(slow.sink())
+            defer std.sync.Shared.release_atomic(move loss)
+            let input = std.sync.Channel.new<ServerRuntime>(2u64)
+            defer std.sync.Channel.close_drain(move input) { move r => r.close() }
+            for _ in 0..2u64 {
+                match move input.try_send(rt.share()) {
+                    .Ok(()) => {}
+                    .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+                }
+            }
+            let ticket = {
+                rt.engine_lock.lock_exclusive_drained(rt.lsm)
+                defer rt.engine_lock.unlock_exclusive()
+                let guard = rt.lsm.begin_applied_visibility()
+                defer guard.close()
+                rt.lsm.begin_wal_pipeline_batch()
+                defer rt.lsm.abort_wal_pipeline_batch()
+                rt.partition_engine.set_defer_wal_sync(true)
+                defer rt.partition_engine.set_defer_wal_sync(false)
+                let doc = zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "name", value: .String("first") },
+                ])?
+                let out = rt.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "c", mutation_id: "first", op: .Set, path: target.clone(), payload: move doc,
+                }, .None)?
+                assert out.status == .Ok
+                rt.lsm.detach_pending_wal(1u64)?
+            }
+            scope {
+                let threads = Vec.new()
+                for _ in 0..2u64 {
+                    threads.push(fork {
+                        if try { input.recv()? } is .Ok(r) {
+                            defer r.close()
+                            broadcast_pending_deltas(r)
+                        }
+                    })
+                }
+                let deadline = std.sys.Clock.now() + 2_000_000_000u64
+                let waiting = false
+                while !waiting && std.sys.Clock.now() < deadline {
+                    waiting = std.sync.Shared.with(rt.engine_lock.counts) { a => (a.load(.Acquire) & rw_writer_active) != 0u64 }
+                }
+                let still_buffered = std.sync.Shared.with(rt.ev_ch) { ch => ch.len() == 1u64 }
+                let no_delivery = std.sync.Shared.with_mutex(wc.queue) { q => q.items.len() == 0u64 }
+                let sync: Result<(), zdb_core.storage.lsm.LsmError> = try { ticket.sync()? }
+                for t in move threads { std.tasks.Task.join_ok(move t) }
+                assert waiting && still_buffered && no_delivery && sync is .Ok(())
+            }
+            let got = std.sync.Shared.with_mutex(wc.queue) { q => q.items.len() }
+            assert got == 1u64
+            let del = rt.partition_engine.mutate(zdb_core.model.mutation.MutationEnvelope {
+                client_id: "c", mutation_id: "second", op: .Delete, path: target,
+            }, .None)?
+            assert del.status == .Ok
+            broadcast_pending_deltas(rt)
+            assert std.sync.Shared.with(loss) { a => a.load(.Acquire) }
+            assert !wc.is_closed()
+            assert std.sync.Shared.with_mutex(wc.queue) { q => q.items.len() == 2u64 }
+            std.sync.Shared.with(rt.ev_lost) { a => a.store(true, .Release) }
+            broadcast_pending_deltas(rt)
+            assert wc.is_closed()
+        }
+    }
+}
+
+test "WS capacity reserves request workers and background carriers" {
+    for carriers in [64u64, 128u64, 254u64, 510u64] {
+        let http = request_capacity(carriers)
+        let ws = socket_capacity(carriers)
+        let core_ws = socket_capacity(carriers, true)
+        let peers = zdb_server.core_rpc.peer_limit(carriers)
+        assert http + 2u64 * (peers + core_ws) + 16u64 <= carriers
+        assert ws > 0u64 && ws <= 128u64
+        assert http >= 16u64 && http + 2u64 * ws + 16u64 <= carriers
+    }
+}
+
+test "WS subscription activation holds the first bounded batch until the acknowledgement succeeds" {
+    let reg = zdb_server.metrics.MetricsRegistry.new()
+    defer reg.close()
+    let conn = WsConnHandle.new(1u64, 256u64, reg)
+    defer conn.close()
+    let sub = zdb_core.codec.wire_codec.encode_frame(.SubscribeReq, 0u16, 3u32, [])
+    let normal = zdb_core.codec.wire_codec.encode_frame(.MutateReq, 0u16, 1u32, [])
+    assert !conn.begin_reply(normal.view_of())
+    let activating = conn.begin_reply(sub.view_of())
+    assert activating
+    conn.add_sub_id(17u64)
+    assert conn.enqueue_frame(2u8, [12u8, 33u8], true, 17u64, 0u64)
+    let batch: Vec<OutboundWsItem> = Vec.new()
+    let (blocked_bytes, done) = conn.take_batch(mut batch)
+    assert !done && blocked_bytes == 0u64 && batch.len() == 0u64
+    conn.finish_reply(activating, true)
+    let (bytes, closed) = conn.take_batch(mut batch)
+    assert !closed && bytes == 2u64 && batch.len() == 1u64
+    conn.finish_batch(true)
+    batch.clear()
+    assert conn.begin_reply(sub.view_of())
+    assert conn.enqueue_frame(2u8, [41u8], true, 17u64, 0u64)
+    conn.finish_reply(true, false)
+    let (_, stopped) = conn.take_batch(mut batch)
+    assert stopped && batch.len() == 0u64
 }

@@ -283,36 +283,32 @@ pub struct FieldRule {
     nullable: bool = false,
 }
 
+priv fn nested_field(
+    doc: zdb_core.model.value.Value, name: str, start: u64,
+) -> Option<view zdb_core.model.value.Value> {
+    let pos = start
+    while pos < name.len() && name.byte(pos) != '.' { pos = pos + 1u64 }
+    let .Some(field) = doc.get_field_view(name[start..pos]) else { return .None }
+    if pos == name.len() { return .Some(field) }
+    nested_field(field, name, pos + 1u64)
+}
+
+/// Canonical objects prefer an exact property name before dotted traversal.
+pub fn get_field_by_path_view(
+    doc: zdb_core.model.value.Value, name: str,
+) -> Option<view zdb_core.model.value.Value> {
+    if doc.get_field_view(name) is .Some(direct) {
+        if !(direct is .Absent) { return .Some(direct) }
+    }
+    if std.bytes.find_byte_opt(name, '.') is .None { return .None }
+    nested_field(doc, name, 0u64)
+}
+
 pub fn get_field_by_path(doc: zdb_core.model.value.Value, name: str) -> zdb_core.model.value.Value {
-    if !(doc is .Object(_)) {
-        return .Absent
+    match get_field_by_path_view(doc, name) {
+        .Some(field) => field.to_owned(),
+        .None => .Absent,
     }
-    let direct = doc.get_field(name)
-    if !(direct is .Absent) {
-        return direct
-    }
-    if std.bytes.find_byte_opt(name, '.') is .None {
-        return .Absent
-    }
-    let cur = doc.clone()
-    let pos: u64 = 0
-    let n = name.len()
-    while pos <= n {
-        let start = pos
-        while pos < n && name.byte(pos) != '.' {
-            pos = pos + 1
-        }
-        let seg = name[start..pos]
-        pos = pos + 1
-        if !(cur is .Object(_)) {
-            return .Absent
-        }
-        cur = cur.get_field(seg)
-        if cur is .Absent {
-            return .Absent
-        }
-    }
-    cur
 }
 
 @derive(Copy, Eq, Show)

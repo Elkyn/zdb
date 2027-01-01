@@ -573,7 +573,7 @@ test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup
                         "--node-id=gw-1",
                     ], .None)?
 
-                    let gw = zdb_server.gateway_main.GatewayServer.start(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {
+                    let gw = zdb_server.gateway_main.GatewayServer.start_with_quotas(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {
                         max_ws_connections: 64u64,
                         max_subs_per_conn: 2u64,
                         max_pending_bytes_per_conn: 1024u64 * 1024u64,
@@ -881,7 +881,7 @@ test "Gateway & Core enforce admin privileges on admin_index_req and admin_backu
                     "--jwt-audience", "zdb-api",
                 ], .None)?
                 let gw = provide { zdb_core_posix.real_clock.RealClock } {
-            zdb_server.gateway_main.GatewayServer.start(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {})?
+            zdb_server.gateway_main.GatewayServer.start_with_quotas(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {})?
         }
                 let gw_port = gw.listen_port
                 let gw_stop = gw.stop_handle()
@@ -1048,7 +1048,7 @@ test "GatewayServer loads JWKS from file:// jwks_url and enforces backpressure F
                 "--jwt-audience", "zdb-api",
             ], .None)?
 
-            let gw = zdb_server.gateway_main.GatewayServer.start(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {
+            let gw = zdb_server.gateway_main.GatewayServer.start_with_quotas(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {
                 max_ws_connections: 32u64,
                 max_subs_per_conn: 8u64,
                 max_pending_bytes_per_conn: 64u64,
@@ -1215,7 +1215,7 @@ test "Gateway auto-reconnects after Core restart, notifies WS resync, and Core r
         ], .None)?
 
         let gw = provide { zdb_core_posix.real_clock.RealClock } {
-            zdb_server.gateway_main.GatewayServer.start(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {})?
+            zdb_server.gateway_main.GatewayServer.start_with_quotas(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {})?
         }
         let gw_port = gw.listen_port
         let gw_stop = gw.stop_handle()
@@ -1541,7 +1541,7 @@ test "3-node TCP Raft Core cluster + Gateway transparent leader failover with ze
             "--allow-anonymous-dev",
         ], .None)?
         let gw = provide { zdb_core_posix.real_clock.RealClock } {
-            zdb_server.gateway_main.GatewayServer.start(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {})?
+            zdb_server.gateway_main.GatewayServer.start_with_quotas(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {})?
         }
         let gw_port = gw.listen_port
         let gw_stop = gw.stop_handle()
@@ -1666,7 +1666,15 @@ test "3-node TCP Raft Core cluster + Gateway transparent leader failover with ze
                 pi = pi + 1u64
             }
 
-            // 5. KILL current Raft Leader CoreNode!
+            // Default cluster creates enqueue the build, even with existing data.
+            let build = zdb_tests.support.http_helpers.send_http_json_bearer(
+                gw_addr, "POST", "/admin/index", .None,
+                r#"{"id":10,"name":"posts_phase","collection_pattern":"/orgs/$orgId/posts/$postId","kind":"scalar","fields":[{"name":"phase","direction":"asc"}]}"#,
+            )?
+            assert build.status == 200u16
+            assert build.body_str().contains(r#""created":true"#)
+
+            // Stop the leader. The new leader must finish any outstanding backfill.
             let killed_idx = match initial_leader { .Some(v) => v, .None => 0u64 }
             let ki: u64 = 0u64
             while ki < 3u64 {
@@ -1708,6 +1716,24 @@ test "3-node TCP Raft Core cluster + Gateway transparent leader failover with ze
                 assert rr.body_str().contains(r#""ready":true"#)
             }
 
+            // Wait for both members to apply publication before asking the gateway to use the index.
+            let published = false
+            for _ in 0..250u64 {
+                let ready = 0u64
+                for idx in 0..3u64 {
+                    if alive[idx] {
+                        rts[idx].engine_lock.lock_shared()
+                        if rts[idx].partition_engine.is_index_online_build_complete(9u32) &&
+                           rts[idx].partition_engine.is_index_online_build_complete(10u32) {
+                            ready = ready + 1u64
+                        }
+                        rts[idx].engine_lock.unlock_shared()
+                    }
+                }
+                if ready == 2u64 { published = true; break }
+                sleep_ms(20u64)
+            }
+            assert published
             // 8. Query all 4 records via Gateway
             let all_ids: [str; 4] = ["o1", "o2", "o3", "o4"]
             {
@@ -1728,7 +1754,50 @@ test "3-node TCP Raft Core cluster + Gateway transparent leader failover with ze
                 }
             }
 
-            // 9. Verify BOTH surviving Core nodes converged
+            let repeated = zdb_tests.support.http_helpers.send_http_json_bearer(
+                gw_addr, "POST", "/admin/index", .None,
+                r#"{"id":10,"name":"posts_phase","collection_pattern":"/orgs/$orgId/posts/$postId","kind":"scalar","fields":[{"name":"phase","direction":"asc"}],"online":true}"#,
+            )?
+            assert repeated.status == 200u16 && repeated.body_str().contains(r#""created":false"#)
+            assert repeated.body_str().contains(r#""state":"ready","created""#)
+            let query = zdb_tests.support.http_helpers.send_http_json_bearer(
+                gw_addr, "POST", "/admin/query", .None,
+                r#"{"collection":"/orgs/acme/posts","order_by":[{"field":"phase","direction":"asc"}],"limit":10}"#,
+            )?
+            assert query.status == 200u16
+            let page = query.body_str()
+            assert page.contains(r#""index_name":"posts_phase""#)
+            for oid in all_ids { assert page.contains("/orgs/acme/posts/${oid}") }
+
+            let survivor = if alive[0u64] { 0u64 } else { 1u64 }
+            let pid = rts[survivor].partition_engine.resolve_collection_partition_fast(
+                zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+            )?
+            let checked_follower = false
+            for idx in 0..3u64 {
+                if !alive[idx] || rhs[idx].is_leader(0u32) { continue }
+                provide { zdb_core_posix.posix_io.PosixStorageLayer(pxs[idx].handle()), zdb_core_posix.real_clock.RealClock } {
+                    let rejected = zdb_server.admin_http.dispatch_admin_security_action(
+                        rts[idx], .None, true, 12u8, "{\"partition_id\":\"${pid}\",\"retain_revisions\":0}",
+                    )
+                    assert rejected.status == 503u16
+                    assert std.text.from_utf8(rejected.body)?.contains("not_leader")
+                    let unscoped = zdb_server.admin_http.dispatch_admin_security_action(rts[idx], .None, true, 12u8, "{}")
+                    assert unscoped.status == 503u16
+                    checked_follower = true
+                }
+            }
+            assert checked_follower
+            let gc = zdb_tests.support.http_helpers.send_http_json_bearer(
+                gw_addr, "POST", "/admin/gc", .None,
+                "{\"partition_id\":\"${pid}\",\"target_floor\":2,\"retention_sec\":0,\"retain_revisions\":0}",
+            )?
+            assert gc.status == 200u16
+            assert gc.body_str().contains(r#""gc_floor":2"#)
+            assert gc.body_str().contains(r#""skipped_partitions":[]"#)
+            assert gc.body_str().contains(r#""node_id":"core-"#)
+
+            // Verify both surviving Core nodes converged.
             let leader_applied: u64 = 0u64
             let si: u64 = 0u64
             while si < 3u64 {
@@ -1763,6 +1832,9 @@ test "3-node TCP Raft Core cluster + Gateway transparent leader failover with ze
                         rts[vi].engine_lock.lock_shared()
                         defer rts[vi].engine_lock.unlock_shared()
                         assert rts[vi].partition_engine.index_mgr.get_index(9u32) is .Some(_)
+                        assert zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rts[vi].lsm, pid, .None)? == 2u64
+                        assert zdb_core.partition.receipts.Receipts.lookup(rts[vi].lsm, pid, "cli-raft", "mut-o1", .None)? is .None
+                        assert zdb_core.partition.receipts.Receipts.lookup(rts[vi].lsm, pid, "cli-raft", "mut-o4", .None)? is .Some(_)
                         for oid in all_ids {
                             let got = rts[vi].partition_engine.get(zdb_core.model.path.Path.parse("/orgs/acme/posts/${oid}")?, .None, .None)?
                             match got {
@@ -1921,7 +1993,7 @@ test "Encrypted 3-node TCP Raft cluster (--cluster-secret) + dynamic Admin RLS/M
             "--unsafe-gateway-hs256",
         ], .None)?
         let gw = provide { zdb_core_posix.real_clock.RealClock } {
-            zdb_server.gateway_main.GatewayServer.start(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {})?
+            zdb_server.gateway_main.GatewayServer.start_with_quotas(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {})?
         }
         let gw_port = gw.listen_port
         let gw_stop = gw.stop_handle()
@@ -2124,8 +2196,7 @@ test "Hot Raft log compaction + InstallSnapshot over encrypted TCP with zero-dow
         }
 
         let pxs: Vec<zdb_core_posix.posix_io.PosixStorageIo> = Vec.with_capacity(3u64)
-        let rts: Vec<zdb_server.http_ws.ServerRuntime> = Vec.with_capacity(3u64)
-        let rhs: Vec<zdb_server.raft_net.CoreRaftHandle> = Vec.with_capacity(3u64)
+        let rts: Vec<Option<zdb_server.http_ws.ServerRuntime>> = Vec.with_capacity(3u64)
         let cfgs: Vec<zdb_server.config.ServerConfig> = Vec.with_capacity(3u64)
 
         let eng_ch0 = std.sync.Channel.new<(zdb_server.raft_net.CoreRaftEngine, std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>)>(1u64)
@@ -2142,9 +2213,12 @@ test "Hot Raft log compaction + InstallSnapshot over encrypted TCP with zero-dow
             provide { zdb_core_posix.posix_io.PosixStorageLayer(pxs[0u64].handle()) } { close_e2e_eng_io_ch(move eng_ch0) }
             provide { zdb_core_posix.posix_io.PosixStorageLayer(pxs[1u64].handle()) } { close_e2e_eng_io_ch(move eng_ch1) }
             provide { zdb_core_posix.posix_io.PosixStorageLayer(pxs[2u64].handle()) } { close_e2e_eng_io_ch(move eng_ch2) }
-            provide { zdb_core_posix.posix_io.PosixStorageLayer(pxs[0u64].handle()) } {
-                for rh_d in move rhs { rh_d.close() }
-                for rt_d in move rts { rt_d.close() }
+            let slot = 0u64
+            for opt in move rts {
+                if move opt is .Some(rt_d) {
+                    provide { zdb_core_posix.posix_io.PosixStorageLayer(pxs[slot].handle()) } { rt_d.close() }
+                }
+                slot = slot + 1u64
             }
             for px in move pxs { px.close() }
         }
@@ -2204,10 +2278,9 @@ test "Hot Raft log compaction + InstallSnapshot over encrypted TCP with zero-dow
                     .Err(e) => { rt_raw.close(); fail e },
                 }
                 let rh = eng.handle()
-                let rt = rt_raw.with_raft(rh.share())
+                let rt = rt_raw.with_raft(move rh)
                 cfgs.push(move cfg)
-                rhs.push(move rh)
-                rts.push(move rt)
+                rts.push(.Some(move rt))
 
                 if ni == 0u64 {
                     match move eng_ch0.try_send((move eng, pxs[0u64].handle())) { .Ok(()) => {}, .Err(.Full { item }) | .Err(.Closed { item }) => { let (e, h) = move item; e.close(); std.sync.Shared.release_mutex(move h) } }
@@ -2251,7 +2324,6 @@ test "Hot Raft log compaction + InstallSnapshot over encrypted TCP with zero-dow
             let revive_rt: Option<zdb_server.http_ws.ServerRuntime> = .None
             let victim_idx_saved: u64 = 0u64
 
-            let alive: [bool; 3] = [true, true, true]
             defer {
                 if move revive_h is .Some(h) {
                     h.request_stop()
@@ -2263,9 +2335,11 @@ test "Hot Raft log compaction + InstallSnapshot over encrypted TCP with zero-dow
                 if move revive_rt is .Some(r) {
                     provide { zdb_core_posix.posix_io.PosixStorageLayer(pxs[victim_idx_saved].handle()) } { r.close() }
                 }
-                if alive[0u64] { rhs[0u64].request_stop() }
-                if alive[1u64] { rhs[1u64].request_stop() }
-                if alive[2u64] { rhs[2u64].request_stop() }
+                let slot = 0u64
+                while slot < rts.len() {
+                    if rts[slot] is .Some(rt) { if rt.raft is .Some(rh) { rh.request_stop() } }
+                    slot = slot + 1u64
+                }
                 close_task_vec(move t_r0)
                 close_task_vec(move t_r1)
                 close_task_vec(move t_r2)
@@ -2277,7 +2351,11 @@ test "Hot Raft log compaction + InstallSnapshot over encrypted TCP with zero-dow
             while wi < 150u64 {
                 let idx: u64 = 0u64
                 while idx < 3u64 {
-                    if rhs[idx].is_leader(0u32) { leader_idx = .Some(idx); break }
+                    if rts[idx] is .Some(rt) {
+                        if rt.raft is .Some(rh) {
+                            if rh.is_leader(0u32) { leader_idx = .Some(idx); break }
+                        }
+                    }
                     idx = idx + 1u64
                 }
                 if leader_idx is .Some(_) { break }
@@ -2290,7 +2368,7 @@ test "Hot Raft log compaction + InstallSnapshot over encrypted TCP with zero-dow
             // 2. Stop one follower completely
             let vidx = (lidx + 1u64) % 3u64
             victim_idx_saved = vidx
-            rhs[vidx].request_stop()
+            if rts[vidx] is .Some(rt) { if rt.raft is .Some(rh) { rh.request_stop() } }
             if vidx == 0u64 {
                 join_task_vec(mut t_r0)
             } else if vidx == 1u64 {
@@ -2298,7 +2376,18 @@ test "Hot Raft log compaction + InstallSnapshot over encrypted TCP with zero-dow
             } else {
                 join_task_vec(mut t_r2)
             }
-            alive[vidx] = false
+            // Release the follower's handles and directory lease before reopening its files.
+            if move std.mem.replace(mut rts[vidx], .None) is .Some(old) {
+                provide { zdb_core_posix.posix_io.PosixStorageLayer(pxs[vidx].handle()) } { old.close() }
+            }
+            let leader = match rts[lidx] {
+                .Some(rt) => match rt.raft {
+                    .Some(rh) => rh.share(),
+                    .None => fail zdb_server.http_ws.HttpWsError.InvalidConfig,
+                },
+                .None => fail zdb_server.http_ws.HttpWsError.InvalidConfig,
+            }
+            defer provide { zdb_core_posix.posix_io.PosixStorageLayer(pxs[lidx].handle()) } { leader.close() }
 
             // 3. Commit 15 writes on leader, then compact leader's Raft log!
             let k: u64 = 0u64
@@ -2306,7 +2395,7 @@ test "Hot Raft log compaction + InstallSnapshot over encrypted TCP with zero-dow
                 let doc = zdb_core.model.value.build_canonical_object([
                     zdb_core.model.value.Field { key: "seq", value: .Int64(k.to_i64()) },
                 ])?
-                let out = rhs[lidx].propose_command(0u32, .Mutate(zdb_core.consensus.raft.MutateCmd {
+                let out = leader.propose_command(0u32, .Mutate(zdb_core.consensus.raft.MutateCmd {
                     env: zdb_core.model.mutation.MutationEnvelope {
                         client_id: "cli-snap",
                         mutation_id: "snap-mut-${k}",
@@ -2320,7 +2409,7 @@ test "Hot Raft log compaction + InstallSnapshot over encrypted TCP with zero-dow
             }
 
             let snap_idx = provide { zdb_core_posix.posix_io.PosixStorageLayer(pxs[lidx].handle()), zdb_core_posix.real_clock.RealClock } {
-                let res_opt = rhs[lidx].with_group_locked(0u32) { mut st =>
+                let res_opt = leader.with_group_locked(0u32) { mut st =>
                     try {
                         st.raft.compact_log(st.raft.applied_index)?
                         Result<u64, zdb_core.consensus.raft.RaftError>.Ok(st.raft.log.snapshot_index())
@@ -2573,7 +2662,7 @@ test "Live Multi-Raft 3-node Core cluster (--raft-groups=4) + Gateway per-partit
             "--allow-anonymous-dev",
         ], .None)?
         let gw = provide { zdb_core_posix.real_clock.RealClock } {
-            zdb_server.gateway_main.GatewayServer.start(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {})?
+            zdb_server.gateway_main.GatewayServer.start_with_quotas(gw_cfg, zdb_server.gateway_main.GatewayQuotaConfig {})?
         }
         let gw_port = gw.listen_port
         let gw_stop = gw.stop_handle()

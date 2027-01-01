@@ -22,9 +22,8 @@ pub struct AllocDelta {
     pub elapsed_ns: u64,
 }
 
-/// Heap & timing tracker backed by `std.perf.{heap_allocs, heap_bytes, now_ns}` with
-/// explicit byte-accounting parity fields (`live_bytes`, `peak_bytes`, `alloc_count`, `free_count`)
-/// for exact memory footprint measurement (e.g. Workload 6 & W12 `recorder_mem_bytes`).
+/// Thread allocation counters are cumulative. Only explicitly paired
+/// record_alloc, record_resize and record_free calls track live bytes.
 @derive(Copy, Eq, Show)
 pub struct TrackingAllocator {
     pub start_allocs: u64 = 0u64,
@@ -94,10 +93,6 @@ pub fn TrackingAllocator.sample(mut t: TrackingAllocator) -> AllocDelta {
     let elapsed = snap.now_ns.saturating_sub(t.start_ns)
     t.alloc_count = allocs
     t.total_allocated_bytes = bytes
-    t.live_bytes = bytes
-    if bytes > t.peak_bytes {
-        t.peak_bytes = bytes
-    }
     AllocDelta {
         allocs: allocs,
         heap_bytes: bytes,
@@ -486,6 +481,34 @@ pub fn LatencyRecorder.summarize(r: LatencyRecorder) -> PercentileSummary {
 // Benchmark Report & Metric Structures (1:1 with bench/stats.zig & e2e_server_bench.zig)
 // ============================================================================
 
+// Count bytes emitted during each timed interval, including any
+// compaction triggered by the workload. Setup includes segment
+// preparation and any writes needed to populate the fixture.
+@derive(Copy, Show)
+pub struct WriteVolume {
+    setup: u64 = 0u64,
+    physical: u64 = 0u64,
+    logical: u64 = 0u64,
+}
+
+pub fn WriteVolume.measured(before: zdb_core.storage.lsm.LsmStats, after: zdb_core.storage.lsm.LsmStats) -> WriteVolume {
+    WriteVolume {
+        setup: before.physical_bytes_written,
+        physical: after.physical_bytes_written - before.physical_bytes_written,
+        logical: after.logical_bytes_written - before.logical_bytes_written,
+    }
+}
+
+pub fn WriteVolume.add(mut total: WriteVolume, v: WriteVolume) {
+    total.setup = total.setup + v.setup
+    total.physical = total.physical + v.physical
+    total.logical = total.logical + v.logical
+}
+
+pub fn WriteVolume.ratio(v: WriteVolume) -> f64 {
+    if v.logical == 0u64 { 0.0 } else { v.physical.to_f64() / v.logical.to_f64() }
+}
+
 @derive(Show)
 pub struct IndexSweepPoint {
     pub index_count: u32,
@@ -495,12 +518,13 @@ pub struct IndexSweepPoint {
     pub p95_us: f64,
     pub p99_us: f64,
     pub p999_us: f64,
-    pub write_amplification: f64,
+    pub volume: WriteVolume,
     pub index_entries_per_write: f64,
 }
 
 @derive(Show)
 pub struct WorkloadReport {
+    pub volume: Option<WriteVolume> = .None,
     pub id: u8,
     pub name: str,
     pub durability_tier: str,
@@ -530,6 +554,16 @@ pub struct WorkloadReport {
 /// All 15 mandatory observability metrics from SPEC.md §4.2.
 @derive(Show)
 pub struct MandatoryMetrics {
+    pub commit_latency_samples: u64 = 0u64,
+    pub setup_physical_bytes: u64 = 0u64,
+    pub measured_physical_bytes: u64 = 0u64,
+    pub measured_logical_bytes: u64 = 0u64,
+    pub block_cache_hits: u64 = 0u64,
+    pub block_cache_misses: u64 = 0u64,
+    pub w10_automatic_wal_syncs: u64 = 0u64,
+    pub w10_explicit_wal_syncs: u64 = 0u64,
+    pub w10_watermark_syncs: u64 = 0u64,
+    pub w12_working_set: u64 = 0u64,
     pub commit_latency_p50: u64 = 0u64,
     pub commit_latency_p95: u64 = 0u64,
     pub commit_latency_p99: u64 = 0u64,
@@ -565,6 +599,10 @@ pub struct BenchConfigMeta {
 pub struct BenchSummary {
     pub smoke: bool,
     pub io_mode: str,
+    pub crc: str,
+    pub file_sync: str,
+    pub syncs: zdb_core_posix.posix_io.FileSyncStats = zdb_core_posix.posix_io.FileSyncStats {},
+    pub durable_watermark: bool,
     pub total_elapsed_ms: f64,
     pub reports: Vec<WorkloadReport>,
     pub index_sweep: Vec<IndexSweepPoint>,
@@ -591,8 +629,14 @@ pub struct E2eBenchSummary {
     pub smoke: bool,
     pub target_url: str,
     pub auto_spawned: bool,
+    pub managed_server_bin: str,
+    pub watermark_requested: bool,
     pub total_elapsed_ms: f64,
     pub reports: Vec<E2eBenchReport>,
+}
+
+pub fn host_sync() -> str {
+    if std.os.linux() { "fdatasync (fsync fallback)" } else { "F_FULLFSYNC (fsync fallback)" }
 }
 
 pub fn calc_throughput(ops: u64, elapsed_ns: u64) -> f64 {
@@ -673,6 +717,17 @@ pub fn push_pad_right(mut out: std.bytes.Bytes, s: str, width: u64) {
     out.push_str(s)
 }
 
+priv fn append_volume(mut out: std.bytes.Bytes, v: WriteVolume) {
+    out.push_str(", \"setup_physical_bytes\": ")
+    out.push_u64(v.setup)
+    out.push_str(", \"measured_physical_bytes\": ")
+    out.push_u64(v.physical)
+    out.push_str(", \"measured_logical_bytes\": ")
+    out.push_u64(v.logical)
+    out.push_str(", \"write_amplification\": ")
+    if v.logical > 0u64 { append_json_f64(mut out, v.ratio(), 4u64) } else { out.push_str("null") }
+}
+
 pub fn render_embedded_json_report(
     mut out: std.bytes.Bytes,
     cfg: BenchConfigMeta,
@@ -683,6 +738,13 @@ pub fn render_embedded_json_report(
     append_json_escaped(mut out, if s.smoke { "smoke" } else { "full" })
     out.push_str(",\n  \"io_backend\": ")
     append_json_escaped(mut out, s.io_mode)
+    out.push_str(",\n  \"file_sync\": ")
+    append_json_escaped(mut out, s.file_sync)
+    out.push_str(",\n  \"file_barriers\": {\"primary\": ${s.syncs.primary}, \"fallback\": ${s.syncs.fallback}, \"failed\": ${s.syncs.failed}}")
+    out.push_str(",\n  \"crc32c\": ")
+    append_json_escaped(mut out, s.crc)
+    out.push_str(",\n  \"wal_sync_durable_meta_per_commit\": ")
+    append_json_bool(mut out, s.durable_watermark)
     out.push_str(",\n  \"total_elapsed_ms\": ")
     append_json_f64(mut out, s.total_elapsed_ms, 3u64)
     out.push_str(",\n  \"config\": {\"duration_sec\": ")
@@ -729,6 +791,7 @@ pub fn render_embedded_json_report(
         append_json_f64(mut out, r.p999_us, 3u64)
         out.push_str(", \"detail\": ")
         append_json_escaped(mut out, r.detail)
+        if r.volume is .Some(v) { append_volume(mut out, v) }
         if r.compact_steps is .Some(v) {
             out.push_str(", \"compact_steps\": ")
             out.push_u64(v)
@@ -798,8 +861,7 @@ pub fn render_embedded_json_report(
         append_json_f64(mut out, sp.p99_us, 3u64)
         out.push_str(", \"p999_us\": ")
         append_json_f64(mut out, sp.p999_us, 3u64)
-        out.push_str(", \"write_amplification\": ")
-        append_json_f64(mut out, sp.write_amplification, 4u64)
+        append_volume(mut out, sp.volume)
         out.push_str(", \"index_entries_per_write\": ")
         append_json_f64(mut out, sp.index_entries_per_write, 4u64)
         out.push_byte('}')
@@ -807,16 +869,46 @@ pub fn render_embedded_json_report(
     }
 
     out.push_str("\n  ],\n  \"observability_metrics\": {\n")
+    out.push_str("    \"commit_latency_samples\": ")
+    out.push_u64(m.commit_latency_samples)
+    out.push_str(",\n")
+    out.push_str("    \"setup_physical_bytes\": ")
+    out.push_u64(m.setup_physical_bytes)
+    out.push_str(",\n")
+    out.push_str("    \"measured_physical_bytes\": ")
+    out.push_u64(m.measured_physical_bytes)
+    out.push_str(",\n")
+    out.push_str("    \"measured_logical_bytes\": ")
+    out.push_u64(m.measured_logical_bytes)
+    out.push_str(",\n")
+    out.push_str("    \"block_cache_hits\": ")
+    out.push_u64(m.block_cache_hits)
+    out.push_str(",\n")
+    out.push_str("    \"block_cache_misses\": ")
+    out.push_u64(m.block_cache_misses)
+    out.push_str(",\n")
+    out.push_str("    \"w10_automatic_wal_syncs\": ")
+    out.push_u64(m.w10_automatic_wal_syncs)
+    out.push_str(",\n")
+    out.push_str("    \"w10_explicit_wal_syncs\": ")
+    out.push_u64(m.w10_explicit_wal_syncs)
+    out.push_str(",\n")
+    out.push_str("    \"w10_watermark_syncs\": ")
+    out.push_u64(m.w10_watermark_syncs)
+    out.push_str(",\n")
+    out.push_str("    \"w12_working_set\": ")
+    out.push_u64(m.w12_working_set)
+    out.push_str(",\n")
     out.push_str("    \"commit_latency_p50\": ")
-    out.push_u64(m.commit_latency_p50)
+    if m.commit_latency_samples > 0u64 { out.push_u64(m.commit_latency_p50) } else { out.push_str("null") }
     out.push_str(",\n    \"commit_latency_p95\": ")
-    out.push_u64(m.commit_latency_p95)
+    if m.commit_latency_samples > 0u64 { out.push_u64(m.commit_latency_p95) } else { out.push_str("null") }
     out.push_str(",\n    \"commit_latency_p99\": ")
-    out.push_u64(m.commit_latency_p99)
+    if m.commit_latency_samples > 0u64 { out.push_u64(m.commit_latency_p99) } else { out.push_str("null") }
     out.push_str(",\n    \"commit_latency_p999\": ")
-    out.push_u64(m.commit_latency_p999)
+    if m.commit_latency_samples > 0u64 { out.push_u64(m.commit_latency_p999) } else { out.push_str("null") }
     out.push_str(",\n    \"write_amplification\": ")
-    append_json_f64(mut out, m.write_amplification, 4u64)
+    if m.measured_logical_bytes > 0u64 { append_json_f64(mut out, m.write_amplification, 4u64) } else { out.push_str("null") }
     out.push_str(",\n    \"index_entries_per_write\": ")
     append_json_f64(mut out, m.index_entries_per_write, 4u64)
     out.push_str(",\n    \"records_scanned_per_result\": ")
@@ -834,7 +926,7 @@ pub fn render_embedded_json_report(
     out.push_str(",\n    \"transaction_conflict_rate\": ")
     append_json_f64(mut out, m.transaction_conflict_rate, 6u64)
     out.push_str(",\n    \"cache_hit_ratio\": ")
-    append_json_f64(mut out, m.cache_hit_ratio, 4u64)
+    if m.block_cache_hits + m.block_cache_misses > 0u64 { append_json_f64(mut out, m.cache_hit_ratio, 4u64) } else { out.push_str("null") }
     out.push_str(",\n    \"storage_bytes_per_record\": ")
     append_json_f64(mut out, m.storage_bytes_per_record, 4u64)
     out.push_str("\n  }\n}")
@@ -857,6 +949,10 @@ pub fn render_e2e_json_report(mut out: std.bytes.Bytes, s: E2eBenchSummary) {
     append_json_escaped(mut out, s.target_url)
     out.push_str(",\n  \"auto_spawned\": ")
     append_json_bool(mut out, s.auto_spawned)
+    out.push_str(",\n  \"managed_server_bin\": ")
+    append_json_escaped(mut out, s.managed_server_bin)
+    out.push_str(",\n  \"managed_watermark_requested\": ")
+    append_json_bool(mut out, s.watermark_requested)
     out.push_str(",\n  \"total_elapsed_ms\": ")
     append_json_f64(mut out, s.total_elapsed_ms, 3u64)
     out.push_str(",\n  \"e2e_benchmarks\": [\n")

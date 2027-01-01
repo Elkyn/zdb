@@ -598,7 +598,7 @@ pub fn run_raft_seed(seed: u64) fails {
                         if nodes[cur_li].runtime.len() > 0u64 {
                             nodes[cur_li].runtime[0].raft.poll_proposal(pidx, pterm)
                         } else {
-                            zdb_core.consensus.raft.ProposalPollResult.NotLeader { leader_hint: .None }
+                            zdb_core.consensus.raft.ProposalPollResult.OutcomeUnknown
                         }
                     }
                     sio_p.close()
@@ -606,7 +606,7 @@ pub fn run_raft_seed(seed: u64) fails {
                         let _ = mo.revision
                         expected_model.insert(pstr.clone(), sc)
                         break
-                    } else if poll is .NotLeader {
+                    } else if poll is .OutcomeUnknown {
                         break
                     }
                     pi = pi + 1u64
@@ -721,14 +721,14 @@ pub fn run_raft_seed(seed: u64) fails {
                         if nodes[cur_li].runtime.len() > 0u64 {
                             nodes[cur_li].runtime[0].raft.poll_proposal(pidx, pterm)
                         } else {
-                            zdb_core.consensus.raft.ProposalPollResult.NotLeader { leader_hint: .None }
+                            zdb_core.consensus.raft.ProposalPollResult.OutcomeUnknown
                         }
                     }
                     sio_p.close()
                     if poll is .Committed(_) {
                         expected_model.insert(pstr.clone(), sc)
                         break
-                    } else if poll is .NotLeader {
+                    } else if poll is .OutcomeUnknown {
                         break
                     }
                     pi = pi + 1u64
@@ -965,7 +965,7 @@ pub fn run_raft_seed(seed: u64) fails {
                     if nodes[nl_idx].runtime.len() > 0u64 {
                         nodes[nl_idx].runtime[0].raft.poll_proposal(pidx, pterm)
                     } else {
-                        zdb_core.consensus.raft.ProposalPollResult.NotLeader { leader_hint: .None }
+                        zdb_core.consensus.raft.ProposalPollResult.OutcomeUnknown
                     }
                 }
                 sio_p.close()
@@ -1224,6 +1224,7 @@ pub fn run_raft_dst_suite(num_seeds: u64) fails {
     }
 }
 
+@timeout(ms: 240_000)
 test "Raft DST Jepsen-style 128-seed suite: elections, partitions, crashes, InstallSnapshot, RT failover, ReadIndex" {
     run_raft_dst_suite(default_num_seeds)?
 }

@@ -669,6 +669,44 @@ test "gc: GcManager via POST /admin/gc purges dropped index keys and expired jou
                 let sr = zdb_tests.support.http_helpers.send_http_json_bearer(addr, "GET", "/admin/schema", .None, "")?
                 assert sr.status == 200u16
                 assert !sr.body_str().contains("items_cat_gc")
+
+                let suffix = r#","name":"old_id","collection_pattern":"/orgs/$orgId/posts/$postId","kind":"scalar","fields":[{"name":"cat","direction":"asc"}]}"#
+                let conflicting = "{\"id\":${idx_id}$suffix"
+                let denied = zdb_tests.support.http_helpers.send_http_json_bearer(
+                    addr, "POST", "/admin/index", .None, conflicting,
+                )?
+                assert denied.status == 400u16
+                let replacement = zdb_tests.support.http_helpers.send_http_json_bearer(addr, "POST", "/admin/index", .None, idx_body)?
+                assert replacement.status == 200u16
+                let replacement_doc = std.json.Value.parse_bytes(replacement.body_slice())?
+                assert replacement_doc.get_view("id").get()?.as_u64().get()? > idx_id
+
+                let metadata = zdb_core.storage.wal.WriteBatch.new()
+                for n in 0..40u64 {
+                    let key = zdb_core.codec.storage_codec.encode_meta_key("page$n", "anchor")
+                    metadata.put(key.view_of(), "entry")
+                }
+                {
+                    rt.engine_lock.lock_exclusive_drained(rt.lsm)
+                    defer rt.engine_lock.unlock_exclusive()
+                    let _ = rt.lsm.apply_write_batch(metadata, true)?
+                }
+                let invalid = zdb_tests.support.http_helpers.send_http_json_bearer(
+                    addr, "POST", "/admin/gc", .None, r#"{"partition_id":false}"#,
+                )?
+                assert invalid.status == 400u16
+                let initial = zdb_tests.support.http_helpers.send_http_json_bearer(addr, "POST", "/admin/gc", .None, "{}")?
+                assert initial.status == 200u16
+                let parsed_gc = std.json.Value.parse_bytes(initial.body_slice())?
+                let last_pid = parsed_gc.get_view("next_after_partition").get()?.as_str().get()?
+                assert parsed_gc.get_view("has_more").get()?.as_bool().get()?
+                let following = zdb_tests.support.http_helpers.send_http_json_bearer(
+                    addr, "POST", "/admin/gc", .None, "{\"after_partition\":\"$last_pid\"}",
+                )?
+                assert following.status == 200u16
+                let parsed_next = std.json.Value.parse_bytes(following.body_slice())?
+                assert parsed_next.get_view("next_after_partition") is .None
+                assert !parsed_next.get_view("has_more").get()?.as_bool().get()?
             }
         }
     }
@@ -772,14 +810,26 @@ test "index: OnlineIndexBuilder async building-to-ready background build and ind
                 while poll < 100u64 {
                     let sr = zdb_tests.support.http_helpers.send_http_json_bearer(addr, "GET", "/admin/schema", .None, "")?
                     assert sr.status == 200u16
-                    let sb = sr.body_str()
-                    if sb.contains("\"index_jobs\":[") && sb.contains("\"scanned_records\":30") && sb.contains("\"indexed_entries\":30") {
-                        saw_index_job = true
+                    let schema = std.json.Value.parse_bytes(sr.body_slice())?
+                    let jobs = schema.get_view("index_jobs").get()?
+                    for ji in 0u64..jobs.len() {
+                        let job = jobs.at_view(ji).get()?
+                        if job.get_view("scanned_records").get()?.as_u64() == .Some(30u64) &&
+                           job.get_view("indexed_entries").get()?.as_u64() == .Some(30u64) {
+                            saw_index_job = true
+                        }
                     }
-                    if sb.contains("\"name\":\"articles_score_online\"") && sb.contains("\"state\":\"ready\"") && saw_index_job {
-                        became_ready = true
-                        break
+                    // The per-partition job may finish before publication.
+                    // Only the catalog state makes the index queryable.
+                    let indexes = schema.get_view("indexes").get()?
+                    for ii in 0u64..indexes.len() {
+                        let def = indexes.at_view(ii).get()?
+                        if def.get_view("name").get()?.as_str() == .Some("articles_score_online") &&
+                           def.get_view("state").get()?.as_str() == .Some("ready") {
+                            became_ready = true
+                        }
                     }
+                    if became_ready && saw_index_job { break }
                     std.tasks.sleep(std.time.millis(20))?
                     poll = poll + 1u64
                 }
@@ -957,6 +1007,8 @@ test "fulltext: online fulltext index scheduling and concurrent multi-threaded f
                                     if res.status == 200u16 {
                                         let _ = std.sync.Shared.with(wa) { a => a.fetch_add(1u64, .AcqRel) }
                                     } else {
+                                        let text = std.text.from_utf8_lossy(res.body.view_of())
+                                        wrt.logger.err("concurrent_mutation", text, [zdb_server.logger.Field.uint("http", res.status.to_u64())])
                                         let _ = std.sync.Shared.with(fa) { a => a.fetch_add(1u64, .AcqRel) }
                                     }
                                     k = k + 1u64
@@ -981,6 +1033,7 @@ test "fulltext: online fulltext index scheduling and concurrent multi-threaded f
                                     if res.status == 200u16 && rstr.contains("fulltext_index_scan") {
                                         let _ = std.sync.Shared.with(qa) { a => a.fetch_add(1u64, .AcqRel) }
                                     } else {
+                                        wrt.logger.err("concurrent_query", rstr, [zdb_server.logger.Field.uint("http", res.status.to_u64())])
                                         let _ = std.sync.Shared.with(fa) { a => a.fetch_add(1u64, .AcqRel) }
                                     }
                                     k = k + 1u64
@@ -1088,5 +1141,195 @@ test "journal: ChangeJournal.scanFromBounded enforces event and byte budgets cle
         }
         assert saw_truncated
         assert total_events == 10u64
+    }
+}
+
+test "Online index publication requires complete partition coverage after crash and after a failed job" {
+    for fail_second in [false, true] {
+        let sim = zdb_core.io.sim_io.SimStorageIo.new(3410u64, zdb_core.io.sim_io.StorageFaultConfig {})
+        defer sim.close()
+        let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+        defer clk.close()
+        provide {
+            zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+        } {
+            for pass in 0..3u64 {
+                if pass > 0u64 { sim.crash() }
+                let db = zdb_core.storage.lsm.LsmEngine.open("cover", zdb_core.storage.lsm.LsmConfig {
+                    wal_segment_bytes: 16384u64,
+                })?
+                defer db.close()
+                let reg = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+                let mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+                let tracker: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+                let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+                    db, move reg,
+                    zdb_core.model.schema.SchemaRegistry.new(), zdb_core.security.rls_compiler.RlsEngine.new(),
+                    mem, tracker, zdb_core.model.record.RecordConfig {},
+                )
+                if move mem is .Some(m) { m.close() }
+                if move tracker is .Some(t) { t.close() }
+                defer pe.close()
+                let builder = zdb_core.partition.online_index_builder.OnlineIndexBuilder.new(
+                    pe, zdb_core.partition.online_index_builder.BuildConfig { batch_records: 8u64 },
+                )
+                defer builder.close()
+                let catalog = zdb_core.partition.security_catalog.catalog_partition_id
+                let id = 99u32
+                if pass == 0u64 {
+                    for pid in ["acme", "beta"] {
+                        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                            client_id: "seed", mutation_id: pid.clone(), op: .Set,
+                            path: zdb_core.model.path.Path.parse("/orgs/$pid/posts/a")?,
+                            payload: make_post_doc("open", 51i64)?,
+                        }, .None)?
+                    }
+                    builder.start_build("acme", zdb_core.model.schema.IndexDef {
+                        id, name: "by_score", kind: .Scalar, state: .Building,
+                        collection_pattern: r#"/orgs/$orgId/posts/$postId"#,
+                        fields: [zdb_core.model.schema.IndexField { name: "score", direction: .Desc }].to_vec(),
+                    })?
+                    // A failed checkpoint write must not advance the job or release its pin.
+                    sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { enospc_after_bytes: .Some(0u64) })
+                    assert (try { builder.step_chunk_for_partition("acme", id)? }) is .Err(.StorageFailure)
+                    sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
+                    let progress = builder.job_progress(id).get()?
+                    assert progress.phase == .Backfilling && progress.scanned_records == 0u64
+                    assert db.stats().active_snapshots == 1u64
+                    assert builder.step_chunk_for_partition("acme", id)? == .Progressed
+                    assert builder.step_chunk_for_partition("acme", id)? == .Progressed
+                    assert builder.step_chunk_for_partition("acme", id)? == .Progressed
+                    assert builder.active_job_phase_for_partition("acme", id) == .Some(.CheckingKeys)
+                    assert builder.step_chunk_for_partition("acme", id)? == .Completed(id)
+                    // Discovery may have stopped before 'beta' was enqueued.
+                    assert !builder.publish_local_if_complete(id)?
+                    builder.start_registered("beta", id)?
+                    assert builder.step_chunk_for_partition("beta", id)? == .Progressed
+                    if fail_second {
+                        let wb = zdb_core.storage.wal.WriteBatch.new()
+                        zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut wb, "beta", 2u64)
+                        let _ = db.apply_write_batch(wb, true)?
+                        assert builder.step_chunk_for_partition("beta", id)? == .Failed(id)
+                    }
+                    assert !builder.publish_local_if_complete(id)?
+                    assert pe.index_mgr.get_index(id).get()?.state == .Building
+                } else {
+                    assert pe.index_mgr.load_persisted_indexes(db, catalog, .None)? == 1u64
+                    if pass == 2u64 {
+                        assert pe.is_index_online_build_complete(id) == !fail_second
+                        if !fail_second {
+                            for pid in ["acme", "beta"] {
+                                let (checked, repaired) = builder.validate_and_repair_index(pid, id, false)?
+                                assert checked == 1u64 && repaired == 0u64
+                            }
+                        }
+                        continue
+                    }
+                    assert !pe.is_index_online_build_complete(id)
+                    assert builder.resume_from_disk("acme")? == 0u64
+                    assert builder.resume_from_disk("beta")? == 1u64
+                    builder.start_registered("acme", id)?
+                    let completed = builder.run_to_completion(32u64)?
+                    assert completed.len() == (if fail_second { 0u64 } else { 1u64 })
+                    assert pe.is_index_online_build_complete(id) == !fail_second
+                }
+            }
+        }
+    }
+}
+
+test "Online index validates both directions across restart and journal expiration" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(3411u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        for pass in 0..2u64 {
+            if pass > 0u64 { sim.crash() }
+            let db = zdb_core.storage.lsm.LsmEngine.open("stale", zdb_core.storage.lsm.LsmConfig {
+                wal_segment_bytes: 16384u64,
+            })?
+            defer db.close()
+            let reg = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+            let mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+            let tracker: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+            let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+                db, move reg,
+                zdb_core.model.schema.SchemaRegistry.new(), zdb_core.security.rls_compiler.RlsEngine.new(),
+                mem, tracker, zdb_core.model.record.RecordConfig {},
+            )
+            if move mem is .Some(m) { m.close() }
+            if move tracker is .Some(t) { t.close() }
+            defer pe.close()
+            let builder = zdb_core.partition.online_index_builder.OnlineIndexBuilder.new(
+                pe, zdb_core.partition.online_index_builder.BuildConfig { batch_records: 1u64 },
+            )
+            defer builder.close()
+            let catalog = zdb_core.partition.security_catalog.catalog_partition_id
+            let id = 99u32
+            let def = zdb_core.model.schema.IndexDef {
+                id, name: "by_score", kind: .Scalar, state: .Building,
+                collection_pattern: r#"/orgs/$orgId/posts/$postId"#,
+                fields: [zdb_core.model.schema.IndexField { name: "score", direction: .Asc }].to_vec(),
+            }
+            let path = zdb_core.model.path.Path.parse("/orgs/acme/posts/a")?
+            let stale = zdb_core.partition.index_manager.IndexManager.build_record_index_keys(
+                "acme", def, path, make_post_doc("open", 5i64)?,
+            )?
+            assert stale.len() == 1u64
+            if pass == 0u64 {
+                for post in ["a", "b"] {
+                    let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "seed", mutation_id: post.clone(), op: .Set,
+                        path: zdb_core.model.path.Path.parse("/orgs/acme/posts/$post")?,
+                        payload: make_post_doc("open", if post == "a" { 5i64 } else { 20i64 })?,
+                    }, .None)?
+                }
+                builder.start_build("acme", def)?
+                let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    client_id: "seed", mutation_id: "replace", op: .Set,
+                    path, payload: make_post_doc("open", 50i64)?,
+                }, .None)?
+                // A retained old sort key and an expired catch-up event must
+                // be recoverable even after losing the original snapshot.
+                let wb = zdb_core.storage.wal.WriteBatch.new()
+                wb.put(stale[0].view_of(), [])
+                zdb_core.partition.change_journal.ChangeJournal.write_gc_floor_to_batch(mut wb, "acme", 3u64)
+                let _ = db.apply_write_batch(wb, true)?
+                for step in 0..16u64 {
+                    if builder.active_job_phase_for_partition("acme", id) == .Some(.CheckingKeys) { break }
+                    assert builder.step_chunk_for_partition("acme", id)? == .Progressed
+                }
+                assert builder.active_job_phase_for_partition("acme", id) == .Some(.CheckingKeys)
+                assert (try { builder.validate_and_repair_index("acme", id, false)? }) is .Err(.ValidationMismatch)
+                assert db.get(stale[0].view_of(), .None)? is .Some(_)
+            } else {
+                assert pe.index_mgr.load_persisted_indexes(db, catalog, .None)? == 1u64
+                assert builder.resume_from_disk("acme")? == 1u64
+                assert builder.run_to_completion(32u64)?.len() == 1u64
+                assert db.get(stale[0].view_of(), .None)? is .None
+                let (checked, repaired) = builder.validate_and_repair_index("acme", id, false)?
+                assert checked == 2u64 && repaired == 0u64
+                let q = zdb_core.codec.wire_payloads.QueryAst {
+                    collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+                    order_by: [zdb_core.codec.wire_codec.QueryOrderBy {
+                        field: "score", direction: .Asc,
+                    }].to_vec(),
+                    limit: .Some(1u32),
+                }
+                for expected in ["b", "a"] {
+                    let out = zdb_core.query.executor.Executor.execute(pe, q, .None, zdb_core.query.budgets.QueryBudget {})?
+                    let .Ok(result) = move out else { assert false; break }
+                    assert result.records.len() == 1u64
+                    assert result.records[0].path.bytes == "/orgs/acme/posts/$expected"
+                    assert result.has_more == (expected == "b")
+                    q.page_cursor = move result.page_cursor
+                }
+            }
+        }
     }
 }

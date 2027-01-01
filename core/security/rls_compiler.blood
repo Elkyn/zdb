@@ -298,6 +298,17 @@ priv fn direct_child_basename_offset(
     .Some(start)
 }
 
+/// A prepared decision is confined to the exact parent it was
+/// compiled for. Preparation declines literal child overrides.
+pub fn PreparedListPolicy.static_for_child(
+    prep: PreparedListPolicy,
+    child: zdb_core.model.path.Path,
+) -> Option<bool> {
+    if prep.static_decision is .None { return .None }
+    if direct_child_basename_offset(child, prep.collection_path) is .None { return .None }
+    prep.static_decision
+}
+
 /// Lock-free, zero-clone evaluation of a `PreparedListPolicy` for a direct child record.
 /// Returns `.Some(allowed)` when evaluated directly without touching `RlsEngine`, or `.None`
 /// if `record_path` is not a direct child of `prep.collection_path` (or no cached rule is present),
@@ -398,6 +409,12 @@ pub fn RlsEngine.register_policy(
     raw: zdb_core.security.rls_parser.RawPolicy,
 ) fails { zdb_core.security.rls_parser.ParseError } {
     let compiled = CompiledPolicy.compile(raw)?
+    engine.install_compiled(move compiled)
+}
+
+/// A catalog writer can validate a rule before committing and publish it
+/// after the durability barrier without a second, fallible parse.
+pub fn RlsEngine.install_compiled(mut engine: RlsEngine, move compiled: CompiledPolicy) {
     let i: u64 = 0
     while i < engine.policies.len() {
         if engine.policies[i].pattern == compiled.pattern {
@@ -897,7 +914,7 @@ pub fn RlsEngine.prepare_list_policy(
             }
         } else if pat_len == col_len + 2 {
             let last2 = pat_segs[col_len + 1]
-            if last2.len() > 0 && last2.byte(0) == '$' && prefix_segments_match(pat_segs.view_of()[0..col_len], col_segs.view_of()) {
+            if last2.len() > 0 && (last2.byte(0) == '$' || last2 == "*") && prefix_segments_match(pat_segs.view_of()[0..col_len], col_segs.view_of()) {
                 has_nested_collection_fallback = true
             }
         }
@@ -1747,7 +1764,7 @@ priv fn match_collection_prefix(pattern: str, collection_path: zdb_core.model.pa
             return false
         }
     }
-    // Must have at least 1 matched prefix segment (`pat_len >= 2`) and exactly one remaining `$var` segment.
+    // Must have at least 1 matched prefix segment (`pat_len >= 2`) and one wildcard child segment.
     if seg_count == 0 || pat_pos > plen {
         return false
     }
@@ -1759,7 +1776,7 @@ priv fn match_collection_prefix(pattern: str, collection_path: zdb_core.model.pa
     if pat_pos != plen || last_end <= last_start {
         return false
     }
-    pattern.byte(last_start) == '$'
+    pattern.byte(last_start) == '$' || (last_end == last_start + 1u64 && pattern.byte(last_start) == '*')
 }
 
 priv fn prefix_segments_match(pat_prefix: [str], col_segs: [str]) -> bool {

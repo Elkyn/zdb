@@ -21,7 +21,9 @@ fn parse_u64_arg(s: str) -> Option<u64> {
         if ch < 48u8 || ch > 57u8 {
             return .None
         }
-        val = val * 10u64 + (ch - 48u8).to_u64()
+        let digit = (ch - 48u8).to_u64()
+        if val > (std.u64.MAX - digit) / 10u64 { return .None }
+        val = val * 10u64 + digit
         i = i + 1u64
     }
     .Some(val)
@@ -43,11 +45,13 @@ fn parse_duration_arg(raw: str) -> Option<u64> {
         return parse_u64_arg(raw[0u64..(raw.len() - 1u64)])
     } else if last == 109u8 || last == 77u8 { // m / M
         if parse_u64_arg(raw[0u64..(raw.len() - 1u64)]) is .Some(m) {
+            if m > std.u64.MAX / 60u64 { return .None }
             return .Some(m * 60u64)
         }
         return .None
     } else if last == 104u8 || last == 72u8 { // h / H
         if parse_u64_arg(raw[0u64..(raw.len() - 1u64)]) is .Some(h) {
+            if h > std.u64.MAX / 3600u64 { return .None }
             return .Some(h * 3600u64)
         }
         return .None
@@ -81,6 +85,9 @@ fn parse_args(args: Vec<str>) -> CliOptions {
         } else if a == "--smoke" {
             smoke_set = true
             ecfg.smoke = true
+        } else if a == "--durable-watermark" {
+            bcfg.durable_watermark = true
+            ecfg.durable_watermark = true
         } else if a == "--json" {
             json_output = true
         } else if a == "--all" {
@@ -257,6 +264,9 @@ fn parse_args(args: Vec<str>) -> CliOptions {
         if !recs_set { bcfg.records = 200u64 }
     }
 
+    if run_e2e && ecfg.durable_watermark && (ecfg.target_url is .Some(_)) {
+        error_msg = .Some("A remote target selects its own watermark mode. Configure that server directly.")
+    }
     if explicit_e2e && !explicit_all {
         run_embedded = false
     }
@@ -273,15 +283,18 @@ fn parse_args(args: Vec<str>) -> CliOptions {
 
 fn print_help() needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.new()
-    b.push_str("ZDB Benchmark Suite (Embedded W1-W18 + E2E WebSocket E1-E8)\n\n")
+    b.push_str("Hemefox benchmarks (Embedded W1-W18 + E2E WebSocket E1-E8)\n\n")
     b.push_str("USAGE:\n")
-    b.push_str("  zdb-bench [OPTIONS]\n\n")
+    b.push_str("  hemefox-bench [OPTIONS]\n\n")
     b.push_str("OPTIONS:\n")
     b.push_str("  --all                     Run both embedded (W1-W18) and E2E (E1-E8) suites\n")
     b.push_str("  --e2e                     Run only E2E WebSocket suite (E1-E8)\n")
     b.push_str("  --smoke                   Fast smoke configuration\n")
     b.push_str("  --json                    Emit === JSON SUMMARY === / === E2E JSON SUMMARY === blocks\n")
+    b.push_str("  --wal-rollover            Measure ordinary and rotating WAL writes in both modes (standalone JSON lines)\n")
+    b.push_str("  --verify-crc              Verify hardware and portable CRC data compatibility\n")
     b.push_str("  --workload=N              Run only embedded workload W<N> (1..18)\n")
+    b.push_str("  --durable-watermark       Sync a second durable sequence file for embedded and managed servers\n")
     b.push_str("  --io=posix|sim            Storage/clock IO backend (default: posix)\n")
     b.push_str("  --duration=N              Mixed-load duration in seconds\n")
     b.push_str("  --conns=N                 Subscription churn connections\n")
@@ -290,7 +303,7 @@ fn print_help() needs { std.sys.Stdio } {
     b.push_str("  --recs=N                  Base record count\n")
     b.push_str("  --offline-mutations=N     Offline replay queue size\n")
     b.push_str("  --server-url=URL          Connect to existing server instead of auto-spawning (also --server-url URL, --url=URL)\n")
-    b.push_str("  --server-bin=PATH         Path to zdb-server binary (default: ./zig-out/bin/zdb-server)\n")
+    b.push_str("  --server-bin=PATH         Path to hemefox binary (default: ./build/bin/hemefox)\n")
     b.push_str("  --e2e-clients=N           Concurrent E2E read/write client count\n")
     b.push_str("  --e2e-subscribers=N       E2E fan-out subscriber count\n")
     b.push_str("  --seed=N                  Deterministic PRNG seed\n")
@@ -302,23 +315,29 @@ fn print_help() needs { std.sys.Stdio } {
 
 fn render_human_report(mut buf: std.bytes.Bytes, summary: zdb_bench.stats.BenchSummary) {
     buf.push_str("================================================================================\n")
-    buf.push_str("ZDB Embedded Benchmark Suite (")
+    buf.push_str("Hemefox embedded benchmarks (")
     buf.push_str(if summary.smoke { "SMOKE" } else { "FULL" })
     buf.push_str(", io=")
     buf.push_str(summary.io_mode)
+    buf.push_str(", sync=")
+    buf.push_str(summary.file_sync)
+    buf.push_str(", separate watermark=")
+    buf.push_str(if summary.durable_watermark { "yes" } else { "no" })
+    buf.push_str(", CRC32C=")
+    buf.push_str(summary.crc)
     buf.push_str(")\n")
     buf.push_str("================================================================================\n")
     for r in summary.reports.view_of() {
         buf.push_str("W")
         zdb_bench.stats.push_pad_right(mut buf, make_id_str(r.id), 3u64)
         buf.push_str(" ")
-        zdb_bench.stats.push_pad_right(mut buf, r.name, 30u64)
+        zdb_bench.stats.push_pad_left(mut buf, r.name, 40u64)
         buf.push_str(" ")
-        zdb_bench.stats.push_pad_right(mut buf, r.durability_tier, 8u64)
+        zdb_bench.stats.push_pad_left(mut buf, r.durability_tier, 22u64)
         buf.push_str(" ops=")
-        zdb_bench.stats.push_pad_left(mut buf, make_u64_str_main(r.ops), 7u64)
+        zdb_bench.stats.push_pad_right(mut buf, make_u64_str_main(r.ops), 7u64)
         buf.push_str("  ops/s=")
-        zdb_bench.stats.push_pad_left(mut buf, std.text.fmt_f64_fixed(r.ops_per_sec, 1u64), 10u64)
+        zdb_bench.stats.push_pad_right(mut buf, std.text.fmt_f64_fixed(r.ops_per_sec, 1u64), 10u64)
         buf.push_str("  p50=")
         buf.push_str(std.text.fmt_f64_fixed(r.p50_us, 2u64))
         buf.push_str("us  p99=")
@@ -337,7 +356,7 @@ fn render_human_report(mut buf: std.bytes.Bytes, summary: zdb_bench.stats.BenchS
             buf.push_str("  p99=")
             buf.push_str(std.text.fmt_f64_fixed(pt.p99_us, 2u64))
             buf.push_str("us  write_amp=")
-            buf.push_str(std.text.fmt_f64_fixed(pt.write_amplification, 2u64))
+            buf.push_str(std.text.fmt_f64_fixed(pt.volume.ratio(), 2u64))
             buf.push_str("  idx_entries/write=")
             buf.push_str(std.text.fmt_f64_fixed(pt.index_entries_per_write, 2u64))
             buf.push_str("\n")
@@ -356,12 +375,22 @@ fn make_u64_str_main(v: u64) -> str {
     "${v}"
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
+    provide { zdb_core_posix.checksum.Portable } { run() }
+}
+
+pub fn run() -> u8 needs { zdb_core_posix.checksum.CrcInstructions, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
     let args = std.os.args()
+    if args.len() == 1u64 && args[0u64] == "--wal-rollover" { return zdb_bench.wal_rollover.run() }
+    if args.len() == 1u64 && args[0u64] == "--verify-crc" {
+        if !zdb_core_posix.checksum.verify() || !zdb_core_posix.checksum.verify_storage() { return 1u8 }
+        std.sys.Stdio.eprintln("CRC-32C, WAL and SST format verification passed")
+        return 0u8
+    }
     let opts = parse_args(args)
 
     if opts.error_msg is .Some(err) {
-        std.sys.Stdio.eprintln("zdb-bench argument error: ${err}")
+        std.sys.Stdio.eprintln("hemefox-bench argument error: ${err}")
         print_help()
         return 1u8
     }
@@ -393,6 +422,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net,
     if opts.run_e2e {
         let e2e_sum = zdb_bench.e2e_server_bench.run_e2e_suite(opts.e2e_cfg)
         zdb_bench.e2e_server_bench.render_e2e_human_report(mut out, e2e_sum)
+        if e2e_sum.reports.len() != 8u64 {
+            std.sys.Stdio.eprintln("Incomplete live-server benchmark suite")
+            exit_code = 1u8
+        }
         for r in e2e_sum.reports.view_of() {
             if r.ops == 0u64 {
                 exit_code = 1u8

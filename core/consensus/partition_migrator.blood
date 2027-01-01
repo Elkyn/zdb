@@ -515,24 +515,6 @@ priv fn apply_entries_in_batches(
     }
 }
 
-priv fn refresh_partition_runtime_meta(
-    pe: zdb_core.partition.partition_engine.PartitionEngine,
-    partition_id: str,
-    next_revision: u64,
-    next_tx_id: u64,
-) {
-    std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
-        zdb_core.partition.partition_engine.PartitionMetaCache.put(
-            mut rt.meta_cache,
-            partition_id,
-            zdb_core.partition.partition_engine.PartitionMetaEntry {
-                next_revision: next_revision,
-                next_tx_id: next_tx_id,
-            },
-        )
-    }
-}
-
 priv fn invalidate_partition_runtime_meta(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
     partition_id: str,
@@ -683,7 +665,7 @@ pub fn PartitionMigrator.install_partition_snapshot(
     }
 
     zdb_core.partition.partition_engine.PartitionEngine.reset_built_in_indexes(dst_pe)
-    refresh_partition_runtime_meta(dst_pe, snap.partition_id, snap.next_revision, snap.next_tx_id)
+    invalidate_partition_runtime_meta(dst_pe, snap.partition_id)
     snap.entries.len()
 }
 
@@ -924,7 +906,7 @@ pub fn PartitionMigrator.apply_delta_tail(
         }
     }
 
-    refresh_partition_runtime_meta(dst_pe, tail.partition_id, tail.next_revision, tail.next_tx_id)
+    invalidate_partition_runtime_meta(dst_pe, tail.partition_id)
     tail.entries.len()
 }
 
@@ -1433,7 +1415,7 @@ pub fn PartitionMigrator.split_partition(
             }
         }
 
-        refresh_partition_runtime_meta(dst_pe, dst_pid, final_next_rev, final_next_tx)
+        invalidate_partition_runtime_meta(dst_pe, dst_pid)
         outcomes.push(SplitChildResult {
             group_id: child.group_id.clone(),
             partition_id: child.partition_id.clone(),

@@ -4,6 +4,7 @@ pub struct E2eConfig {
     pub smoke: bool,
     pub target_url: Option<str>,
     pub server_bin: str,
+    pub durable_watermark: bool = false,
     pub read_clients: u64,
     pub write_clients: u64,
     pub subscribers: u64,
@@ -15,7 +16,7 @@ pub fn E2eConfig.default() -> E2eConfig {
     E2eConfig {
         smoke: false,
         target_url: .None,
-        server_bin: "./zig-out/bin/zdb-server",
+        server_bin: "./build/bin/hemefox",
         read_clients: 8u64,
         write_clients: 16u64,
         subscribers: 16u64,
@@ -101,44 +102,46 @@ fn find_subbytes(haystack: [u8], needle: [u8]) -> Option<u64> {
     .None
 }
 
-fn send_all_fd(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { WsError } {
-    std.sys.Net.send(fd, data) catch {
+fn io_deadline() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_add(10_000_000_000u64)
+}
+
+// All I/O is nonblocking. A missing reply must fail the run, including a
+// subscriber whose coordinator is already trying to join it.
+fn send_all_fd(fd: std.os.Fd, data: [u8]) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WsError } {
+    zdb_server.net_util.write_two_bounded_with_stop(fd, data, [], io_deadline(), .None) catch {
         _ => fail WsError.IoFailed
     }
 }
 
-fn resolve_host_port(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { WsError } {
-    let ip_res: Result<std.sys.IpAddr, std.Malformed> = try { std.sys.IpAddr.parse(host)? }
-    if ip_res is .Ok(ip) {
-        return std.sys.SocketAddr.from_ip(ip, port)
-    }
-    if std.text.eq_ignore_ascii_case(host, "localhost") {
-        return std.sys.SocketAddr.localhost(port)
-    }
-    let ips = try { std.sys.Dns.resolve(host)? } catch { _ => fail WsError.ConnectFailed }
-    let addrs = try { std.sys.SocketAddr.from_dns(ips, port)? } catch { _ => fail WsError.ConnectFailed }
-    let fallback: Option<std.sys.SocketAddr> = .None
-    for a in addrs {
-        if a.is_v4() {
-            return a
-        }
-        if fallback is .None {
-            fallback = .Some(a)
-        }
-    }
-    match fallback {
-        .Some(a) => a,
-        .None => fail WsError.ConnectFailed,
-    }
+fn connect_fd(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { WsError } {
+    let addr = zdb_server.net_util.resolve_host_port(host, port) catch { _ => fail WsError.ConnectFailed }
+    zdb_server.net_util.connect_tcp_nonblocking_deadline(addr, io_deadline()) catch { _ => fail WsError.ConnectFailed }
 }
 
-pub fn WsClient.connect_path(host: str, port: u16, ws_path: str) -> WsClient needs { std.sys.Net, std.sys.Dns } fails { WsError } {
+fn receive_more(fd: std.os.Fd, mut buf: std.bytes.Bytes, max_bytes: u64, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WsError }
+{
+    while std.sys.Clock.now() < deadline {
+        let attempt: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(fd, mut buf, max_bytes)? }
+        match attempt {
+            .Ok(n) => {
+                if n == 0u64 { fail WsError.FrameClosed }
+                return n
+            }
+            .Err(e) => {
+                if e.kind != .WouldBlock { fail WsError.IoFailed }
+                zdb_server.net_util.wait_socket_readable(fd.borrow(), deadline) catch { _ => fail WsError.IoFailed }
+            }
+        }
+    }
+    fail WsError.IoFailed
+}
+
+pub fn WsClient.connect_path(host: str, port: u16, ws_path: str) -> WsClient needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } fails { WsError } {
     let eff_host = if host.len() == 0u64 { "127.0.0.1" } else { host }
     let eff_path = if ws_path.len() == 0u64 { "/ws" } else { ws_path }
-    let addr = resolve_host_port(eff_host, port)?
-    let fd = std.sys.Net.connect(addr, .None) catch {
-        _ => fail WsError.ConnectFailed
-    }
+    let fd = connect_fd(eff_host, port)?
 
     let req = std.bytes.Bytes.new()
     req.push_str("GET ")
@@ -156,8 +159,9 @@ pub fn WsClient.connect_path(host: str, port: u16, ws_path: str) -> WsClient nee
 
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let header_end: Option<u64> = .None
+    let deadline = io_deadline()
     while header_end is .None {
-        let n = std.sys.Net.recv_upto(fd, mut buf, 2048u64) catch {
+        let n = receive_more(fd, mut buf, 2048u64, deadline) catch {
             _ => {
                 std.sys.Net.close_quiet(move fd)
                 fail WsError.HandshakeFailed
@@ -182,7 +186,7 @@ pub fn WsClient.connect_path(host: str, port: u16, ws_path: str) -> WsClient nee
         }
     }
     let resp_hdr = buf.view_of()[0u64..end_idx]
-    if find_subbytes(resp_hdr, std.bytes.of_str("101").view_of()) is .None {
+    if resp_hdr.len < 13u64 || !std.bytes.eq(resp_hdr[0..13], "HTTP/1.1 101 ") {
         std.sys.Net.close_quiet(move fd)
         fail WsError.HandshakeFailed
     }
@@ -214,7 +218,7 @@ pub fn WsClient.close(move ws: WsClient) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move ws.fd)
 }
 
-fn WsClient.send_ws_frame(mut ws: WsClient, opcode: u8, payload: [u8]) needs { std.sys.Net } fails { WsError } {
+fn WsClient.send_ws_frame(mut ws: WsClient, opcode: u8, payload: [u8]) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WsError } {
     ws.mask_rng = ws.mask_rng ^ (ws.mask_rng << 13u32)
     ws.mask_rng = ws.mask_rng ^ (ws.mask_rng >> 17u32)
     ws.mask_rng = ws.mask_rng ^ (ws.mask_rng << 5u32)
@@ -250,35 +254,13 @@ fn WsClient.send_ws_frame(mut ws: WsClient, opcode: u8, payload: [u8]) needs { s
     send_all_fd(ws.fd, ws.send_buf.view_of())?
 }
 
-fn WsClient.ensure_bytes(mut ws: WsClient, needed: u64) needs { std.sys.Net } fails { WsError } {
-    while ws.recv_buf.len() < needed {
-        let n = std.sys.Net.recv_upto(ws.fd, mut ws.recv_buf, 8192u64) catch {
-            _ => fail WsError.IoFailed
-        }
-        if n == 0u64 {
-            fail WsError.FrameClosed
-        }
-    }
-}
-
-fn WsClient.consume_prefix(mut ws: WsClient, n: u64) {
-    if n >= ws.recv_buf.len() {
-        ws.recv_buf.clear()
-        return
-    }
-    let rest = std.bytes.Bytes.with_capacity(ws.recv_buf.len() - n)
-    rest.push_bytes(ws.recv_buf.view_of()[n..ws.recv_buf.len()])
-    ws.recv_buf = move rest
-}
-
-
 pub struct WireReply {
     pub msg_type: zdb_core.codec.wire_codec.MsgType,
     pub request_id: u32,
     pub payload: Vec<u8>,
 }
 
-pub fn WsClient.send_wire(mut ws: WsClient, msg_type: zdb_core.codec.wire_codec.MsgType, payload: [u8]) -> u32 needs { std.sys.Net } fails { WsError } {
+pub fn WsClient.send_wire(mut ws: WsClient, msg_type: zdb_core.codec.wire_codec.MsgType, payload: [u8]) -> u32 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WsError } {
     let req_id = ws.next_req_id
     ws.next_req_id = ws.next_req_id + 1u32
     let hdr_sz = zdb_core.codec.wire_codec.header_size
@@ -331,128 +313,65 @@ pub fn WsClient.send_wire(mut ws: WsClient, msg_type: zdb_core.codec.wire_codec.
     req_id
 }
 
-pub fn WsClient.recv_wire(mut ws: WsClient) -> WireReply needs { std.sys.Net } fails { WsError } {
-    while true {
-        ws.ensure_bytes(2u64)?
-        let b0 = ws.recv_buf.view_of()[0u64]
-        let b1 = ws.recv_buf.view_of()[1u64]
-        let opcode = b0 & 0x0Fu8
-        let masked = (b1 & 0x80u8) != 0u8
-        let len7 = (b1 & 0x7Fu8).to_u64()
-        let hdr_len: u64 = 2u64
-        let plen: u64 = len7
+fn decode_reply(data: [u8]) -> WireReply fails { WsError } {
+    let size = zdb_core.codec.wire_codec.header_size
+    if data.len < size { fail .DecodeFailed }
+    let hdr = zdb_core.codec.wire_codec.FrameHeader.decode(data[0..size]) catch { _ => fail .DecodeFailed }
+    if hdr.payload_len.to_u64() != data.len - size { fail .DecodeFailed }
+    WireReply { msg_type: hdr.msg_type, request_id: hdr.request_id, payload: data[size..data.len].to_vec() }
+}
 
-        if len7 == 126u64 {
-            ws.ensure_bytes(4u64)?
-            let v = ws.recv_buf.view_of()
-            plen = (v[2u64].to_u64() << 8u64) | v[3u64].to_u64()
-            hdr_len = 4u64
-        } else if len7 == 127u64 {
-            ws.ensure_bytes(10u64)?
-            let v = ws.recv_buf.view_of()
-            plen = 0u64
-            let k: u64 = 0u64
-            while k < 8u64 {
-                plen = (plen << 8u64) | v[2u64 + k].to_u64()
-                k = k + 1u64
+pub fn WsClient.recv_wire(mut ws: WsClient, deadline: u64) -> WireReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WsError } {
+    let fragments: Vec<u8> = Vec.new()
+    let fragmented = false
+    let limit = zdb_server.http_codec.max_ws_frame_bytes
+    while std.sys.Clock.now() < deadline {
+        let parsed: Result<zdb_server.http_codec.ParsedWsFrame, zdb_server.http_codec.HttpError> = try {
+            zdb_server.http_codec.parse_ws_frame(ws.recv_buf.view_of(), limit, fragments.len())?
+        }
+        let frame = match parsed {
+            .Ok(f) => f,
+            .Err(.NeedMoreData) => {
+                let _ = receive_more(ws.fd, mut ws.recv_buf, 8192u64, deadline)?
+                continue
             }
-            hdr_len = 10u64
+            .Err(_) => fail WsError.ProtocolError,
         }
-
-        let mask_off = hdr_len
-        if masked {
-            hdr_len = hdr_len + 4u64
-        }
-        ws.ensure_bytes(hdr_len + plen)?
-
-        if opcode == 0x8u8 {
-            ws.consume_prefix(hdr_len + plen)
-            fail WsError.FrameClosed
-        }
-        if opcode == 0x9u8 {
-            let ping_buf: Vec<u8> = Vec.with_capacity(plen)
-            let pv = ws.recv_buf.view_of()
-            if masked {
-                let pi: u64 = 0u64
-                while pi < plen {
-                    ping_buf.push(pv[hdr_len + pi] ^ pv[mask_off + (pi % 4u64)])
-                    pi = pi + 1u64
-                }
-            } else {
-                ping_buf.push_bytes(pv[hdr_len..(hdr_len + plen)])
+        if frame.masked { fail WsError.ProtocolError }
+        let data = ws.recv_buf.view_range(frame.payload_offset, frame.total_len)
+        if frame.opcode == 8u8 { fail .FrameClosed }
+        if frame.opcode == 9u8 {
+            let ping = data.to_vec()
+            ws.send_ws_frame(10u8, ping.view_of())?
+        } else if frame.opcode != 10u8 {
+            if frame.opcode != (if fragmented { 0u8 } else { 2u8 }) { fail WsError.ProtocolError }
+            if !fragmented && frame.fin {
+                let rep = decode_reply(data)?
+                zdb_server.http_codec.consume_prefix(mut ws.recv_buf, frame.total_len)
+                return rep
             }
-            ws.consume_prefix(hdr_len + plen)
-            ws.send_ws_frame(0xAu8, ping_buf.view_of())?
-            continue
-        }
-        if opcode == 0xAu8 {
-            ws.consume_prefix(hdr_len + plen)
-            continue
-        }
-
-        let wire_hdr_sz = zdb_core.codec.wire_codec.header_size
-        if plen < wire_hdr_sz {
-            ws.consume_prefix(hdr_len + plen)
-            fail WsError.DecodeFailed
-        }
-        let view = ws.recv_buf.view_of()[hdr_len..(hdr_len + plen)]
-        if masked {
-            let raw: Vec<u8> = Vec.with_capacity(plen)
-            let fv = ws.recv_buf.view_of()
-            let i: u64 = 0u64
-            while i < plen {
-                raw.push(fv[hdr_len + i] ^ fv[mask_off + (i % 4u64)])
-                i = i + 1u64
-            }
-            ws.consume_prefix(hdr_len + plen)
-            let hdr = zdb_core.codec.wire_codec.FrameHeader.decode(raw.view_of()[0u64..wire_hdr_sz]) catch {
-                _ => fail WsError.DecodeFailed
-            }
-            let end_off = wire_hdr_sz + hdr.payload_len.to_u64()
-            if raw.len() < end_off {
-                fail WsError.DecodeFailed
-            }
-            let out: Vec<u8> = Vec.with_capacity(hdr.payload_len.to_u64())
-            out.push_bytes(raw.view_of()[wire_hdr_sz..end_off])
-            return WireReply {
-                msg_type: hdr.msg_type,
-                request_id: hdr.request_id,
-                payload: move out,
+            fragments.push_bytes(data)
+            fragmented = true
+            if frame.fin {
+                zdb_server.http_codec.consume_prefix(mut ws.recv_buf, frame.total_len)
+                return decode_reply(fragments.view_of())?
             }
         }
-        let hdr = zdb_core.codec.wire_codec.FrameHeader.decode(view[0u64..wire_hdr_sz]) catch {
-            _ => {
-                ws.consume_prefix(hdr_len + plen)
-                fail WsError.DecodeFailed
-            }
-        }
-        let end_off = wire_hdr_sz + hdr.payload_len.to_u64()
-        if view.len() < end_off {
-            ws.consume_prefix(hdr_len + plen)
-            fail WsError.DecodeFailed
-        }
-        let out: Vec<u8> = Vec.with_capacity(hdr.payload_len.to_u64())
-        out.push_bytes(view[wire_hdr_sz..end_off])
-        ws.consume_prefix(hdr_len + plen)
-        return WireReply {
-            msg_type: hdr.msg_type,
-            request_id: hdr.request_id,
-            payload: move out,
-        }
+        zdb_server.http_codec.consume_prefix(mut ws.recv_buf, frame.total_len)
     }
-    fail WsError.ProtocolError
+    fail .IoFailed
 }
 
 fn is_push_event(mt: zdb_core.codec.wire_codec.MsgType) -> bool {
     mt == .SubscribeDelta || mt == .SubscribeResync
 }
 
-pub fn WsClient.recv_wire_skip_events(mut ws: WsClient) -> WireReply needs { std.sys.Net } fails { WsError } {
+pub fn WsClient.recv_wire_skip_events(mut ws: WsClient) -> WireReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WsError } {
+    let deadline = io_deadline()
     while true {
-        let rep = ws.recv_wire()?
-        if is_push_event(rep.msg_type) {
-            continue
-        }
+        let rep = ws.recv_wire(deadline)?
+        if is_push_event(rep.msg_type) { continue }
+        if rep.request_id != ws.next_req_id - 1u32 { fail WsError.ProtocolError }
         return rep
     }
     fail WsError.ProtocolError
@@ -573,7 +492,7 @@ struct DecodedQueryCursor {
     next_cursor: Option<zdb_core.codec.wire_codec.PageCursor>,
 }
 
-fn decode_query_resp_cursor(payload: [u8]) -> DecodedQueryCursor fails { WsError } {
+fn decode_query_resp_cursor(payload: [u8], expected_collection: str = "", expected_owner: str = "") -> DecodedQueryCursor fails { WsError } {
     let pos: u64 = 0u64
     let _snap_rev = zdb_core.codec.wire_codec.read_u64_le(payload, mut pos) catch { _ => fail WsError.DecodeFailed }
     let _epoch = zdb_core.codec.wire_codec.read_u64_le(payload, mut pos) catch { _ => fail WsError.DecodeFailed }
@@ -583,14 +502,21 @@ fn decode_query_resp_cursor(payload: [u8]) -> DecodedQueryCursor fails { WsError
     let i: u32 = 0u32
     while i < items_len {
         let _pid = zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos) catch { _ => fail WsError.DecodeFailed }
-        let _path = zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos) catch { _ => fail WsError.DecodeFailed }
+        let path = zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos) catch { _ => fail WsError.DecodeFailed }
         let _rev = zdb_core.codec.wire_codec.read_u64_le(payload, mut pos) catch { _ => fail WsError.DecodeFailed }
         let _gen = zdb_core.codec.wire_codec.read_u64_le(payload, mut pos) catch { _ => fail WsError.DecodeFailed }
         if pos >= payload.len() {
             fail WsError.DecodeFailed
         }
         pos = pos + 1u64 // deleted byte
-        let _val = zdb_core.codec.wire_codec.decode_value(payload, mut pos) catch { _ => fail WsError.DecodeFailed }
+        let val = zdb_core.codec.wire_codec.decode_value(payload, mut pos) catch { _ => fail WsError.DecodeFailed }
+        if expected_collection.len() != 0u64 {
+            let n = expected_collection.len()
+            if path.len <= n + 1u64 || path[n] != 47u8 || !std.bytes.eq(path[0..n], expected_collection) { fail WsError.ProtocolError }
+            for ch in path[n + 1u64..path.len] { if ch == 47u8 { fail WsError.ProtocolError } }
+            if !zdb_core.model.value.Value.eql(val.get_field("owner"), .String(expected_owner.clone())) ||
+                !zdb_core.model.value.Value.eql(val.get_field("status"), .String("open")) { fail WsError.ProtocolError }
+        }
         i = i + 1u32
     }
 
@@ -612,32 +538,45 @@ fn decode_query_resp_cursor(payload: [u8]) -> DecodedQueryCursor fails { WsError
     }
 }
 
-pub fn WsClient.auth_jwt(mut ws: WsClient, token: str) needs { std.sys.Net } fails { WsError } {
+fn authenticated_reply(rep: WireReply) -> bool {
+    if rep.msg_type != .AuthResp || rep.payload.len() < 13u64 || rep.payload[0] != 1u8 { return false }
+    let n = std.bytes.load_u32_le(rep.payload.view_of(), 1u64).to_u64()
+    n > 0u64 && n + 13u64 == rep.payload.len()
+}
+
+fn mutation_status(rep: WireReply) -> zdb_core.model.record.ErrorCode fails { WsError } {
+    let pos = 0u64
+    if rep.msg_type == .ErrorResp {
+        let err = zdb_core.codec.wire_codec.decode_error_resp(rep.payload.view_of(), mut pos) catch { _ => fail .DecodeFailed }
+        if err.code == .Ok { fail WsError.ProtocolError }
+        return err.code
+    }
+    if rep.msg_type != .MutateResp { fail WsError.ProtocolError }
+    let receipt = zdb_core.codec.wire_codec.decode_mutation_receipt(rep.payload.view_of(), mut pos) catch { _ => fail .DecodeFailed }
+    receipt.status
+}
+
+fn verify_single_read(rep: WireReply) fails { WsError } {
+    if rep.msg_type != .QueryResp || rep.payload.len() < 28u64 ||
+        std.bytes.load_u64_le(rep.payload.view_of(), 16u64) != 1u64 ||
+        std.bytes.load_u32_le(rep.payload.view_of(), 24u64) != 1u32 { fail WsError.ProtocolError }
+}
+
+pub fn WsClient.auth_jwt(mut ws: WsClient, token: str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WsError } {
     let enc = encode_auth_payload(token)
     let _ = ws.send_wire(.AuthReq, enc.view_of())?
     let rep = ws.recv_wire_skip_events()?
-    if rep.msg_type != .AuthResp {
-        fail WsError.ProtocolError
-    }
+    if !authenticated_reply(rep) { fail WsError.ProtocolError }
 }
 
-pub fn WsClient.mutate_set(mut ws: WsClient, client_id: str, mut_id: str, path_str: str, val: zdb_core.model.value.Value) needs { std.sys.Net } fails { WsError } {
+pub fn WsClient.mutate_set(mut ws: WsClient, client_id: str, mut_id: str, path_str: str, val: zdb_core.model.value.Value) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WsError } {
     let enc = encode_mutate_payload(client_id, mut_id, .Set, path_str, val)
     let _ = ws.send_wire(.MutateReq, enc.view_of())?
     let rep = ws.recv_wire_skip_events()?
-    if rep.msg_type != .MutateResp {
-        fail WsError.ProtocolError
-    }
-    let pos: u64 = 0u64
-    let rcpt = zdb_core.codec.wire_codec.decode_mutation_receipt(rep.payload.view_of(), mut pos) catch {
-        _ => fail WsError.DecodeFailed
-    }
-    if rcpt.status != .Ok {
-        fail WsError.ProtocolError
-    }
+    if mutation_status(rep)? != .Ok { fail WsError.ProtocolError }
 }
 
-pub fn WsClient.exact_get(mut ws: WsClient, path_str: str) -> WireReply needs { std.sys.Net } fails { WsError } {
+pub fn WsClient.exact_get(mut ws: WsClient, path_str: str) -> WireReply needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { WsError } {
     let enc = encode_exact_get_payload(path_str)
     let _ = ws.send_wire(.QueryReq, enc.view_of())?
     let rep = ws.recv_wire_skip_events()?
@@ -651,16 +590,13 @@ pub fn WsClient.exact_get(mut ws: WsClient, path_str: str) -> WireReply needs { 
 // HTTP Admin & Managed Server Lifecycle
 // ============================================================================
 
-pub fn WsClient.connect(host: str, port: u16) -> WsClient needs { std.sys.Net, std.sys.Dns } fails { WsError } {
+pub fn WsClient.connect(host: str, port: u16) -> WsClient needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } fails { WsError } {
     WsClient.connect_path(host, port, "/ws")?
 }
 
-fn http_post_json(host: str, port: u16, path: str, body: str, bearer: Option<str>) -> u16 needs { std.sys.Net, std.sys.Dns } fails { WsError } {
+fn http_post_json(host: str, port: u16, path: str, body: str, bearer: Option<str>) -> u16 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } fails { WsError } {
     let eff_host = if host.len() == 0u64 { "127.0.0.1" } else { host }
-    let addr = resolve_host_port(eff_host, port)?
-    let fd = std.sys.Net.connect(addr, .None) catch {
-        _ => fail WsError.ConnectFailed
-    }
+    let fd = connect_fd(eff_host, port)?
     let req = std.bytes.Bytes.new()
     req.push_str("POST ")
     req.push_str(path)
@@ -685,7 +621,7 @@ fn http_post_json(host: str, port: u16, path: str, body: str, bearer: Option<str
     }
 
     let buf = std.bytes.Bytes.with_capacity(1024u64)
-    let n = std.sys.Net.recv_upto(fd, mut buf, 1024u64) catch {
+    let n = receive_more(fd, mut buf, 1024u64, io_deadline()) catch {
         e => {
             std.sys.Net.close_quiet(move fd)
             let _ = e
@@ -710,14 +646,10 @@ fn http_post_json(host: str, port: u16, path: str, body: str, bearer: Option<str
     c0 * 100u16 + c1 * 10u16 + c2
 }
 
-fn http_health_ok(host: str, port: u16) -> bool needs { std.sys.Net, std.sys.Dns } {
+fn http_health_ok(host: str, port: u16) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } {
     let eff_host = if host.len() == 0u64 { "127.0.0.1" } else { host }
-    let addr = resolve_host_port(eff_host, port) catch {
-        _ => return false,
-    }
-    let fd = std.sys.Net.connect(addr, .None) catch {
-        std.sys.IoError { .. } => return false,
-    }
+    let fd_result: Result<std.os.Fd, WsError> = try { connect_fd(eff_host, port)? }
+    let fd = match move fd_result { .Ok(sock) => move sock, .Err(_) => return false }
     let req = std.bytes.Bytes.new()
     req.push_str("GET /healthz HTTP/1.1\r\nHost: ")
     req.push_str(eff_host)
@@ -726,11 +658,8 @@ fn http_health_ok(host: str, port: u16) -> bool needs { std.sys.Net, std.sys.Dns
     let ok = try {
         send_all_fd(fd, req.view_of())?
         let buf = std.bytes.Bytes.with_capacity(512u64)
-        let n = std.sys.Net.recv_upto(fd, mut buf, 512u64) catch {
-            std.sys.IoError { .. } => 0u64,
-        }
-        let _ = n
-        find_subbytes(buf.view_of(), std.bytes.of_str("200").view_of()) is .Some(_)
+        let _ = receive_more(fd, mut buf, 512u64, io_deadline())?
+        buf.len() >= 13u64 && std.bytes.eq(buf.view_range(0u64, 13u64), "HTTP/1.1 200 ")
     } catch {
         WsError.ConnectFailed |
         WsError.HandshakeFailed |
@@ -792,13 +721,14 @@ struct ManagedServer {
     child: Option<std.sys.IoChild>,
 }
 
-fn start_managed_server(server_bin: str, allow_anon: bool, jwt_secret: str, jwt_iss: str, jwt_aud: str) -> ManagedServer needs { std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+fn start_managed_server(server_bin: str, durable_watermark: bool, allow_anon: bool, jwt_secret: str, jwt_iss: str, jwt_aud: str) -> ManagedServer needs { std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Poll } {
     let port = allocate_ephemeral_port()
     let data_dir_b = std.bytes.Bytes.new()
-    data_dir_b.push_str("/tmp/zdb_e2e_bench_")
+    data_dir_b.push_str(".hemefox-bench/e2e-")
     data_dir_b.push_str("${zdb_bench.stats.now_ns()}")
     let data_dir = bytes_to_str(move data_dir_b)
-    std.sys.Fs.make_dir_all(data_dir) catch {
+    std.sys.Fs.make_dir_all(".hemefox-bench") catch { _ => assert false }
+    std.sys.Fs.create_dir(data_dir) catch {
         _ => assert false,
     }
 
@@ -807,6 +737,7 @@ fn start_managed_server(server_bin: str, allow_anon: bool, jwt_secret: str, jwt_
     listen_b.push_str("${port.to_u64()}")
 
     let cmd = std.sys.command(server_bin)
+    if durable_watermark { std.sys.arg(mut cmd, "--durable-watermark") }
     if allow_anon {
         std.sys.arg(mut cmd, "--allow-anonymous-dev")
     }
@@ -831,6 +762,7 @@ fn start_managed_server(server_bin: str, allow_anon: bool, jwt_secret: str, jwt_
         reset_sigpipe: false,
     }) catch {
         _ => {
+            let _ = try { std.os.remove_all(data_dir)? }
             assert false
             return ManagedServer { port: port, data_dir: move data_dir, child: .None }
         }
@@ -925,7 +857,7 @@ struct SeedWorkerArg {
     end_idx: u64,
 }
 
-fn seed_worker_fn(move arg: SeedWorkerArg) -> bool needs { std.sys.Net, std.sys.Dns } {
+fn seed_worker_fn(move arg: SeedWorkerArg) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } {
     let SeedWorkerArg { host, port, ws_path, start_idx, end_idx } = move arg
     try {
         let ws = WsClient.connect_path(host, port, ws_path)?
@@ -950,7 +882,7 @@ fn seed_worker_fn(move arg: SeedWorkerArg) -> bool needs { std.sys.Net, std.sys.
     }
 }
 
-fn setup_index_and_seed(target: ParsedServerTarget, seed_docs: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Threads } fails { WsError } {
+fn setup_index_and_seed(target: ParsedServerTarget, seed_docs: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Threads, std.sys.Clock, std.sys.Poll } fails { WsError } {
     {
         let ws = WsClient.connect_path(target.host, target.port, target.ws_path)?
         defer ws.close()
@@ -1025,7 +957,7 @@ struct ConcurrentWorkerRes {
     rec: zdb_bench.stats.LatencyRecorder,
 }
 
-fn concurrent_ws_worker(move arg: ConcurrentWorkerArg) -> ConcurrentWorkerRes needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+fn concurrent_ws_worker(move arg: ConcurrentWorkerArg) -> ConcurrentWorkerRes needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } {
     let ConcurrentWorkerArg {
         host,
         port,
@@ -1048,56 +980,37 @@ fn concurrent_ws_worker(move arg: ConcurrentWorkerArg) -> ConcurrentWorkerRes ne
         let c = WsClient.connect_path(host, port, ws_path)?
         defer c.close()
 
-        let payloads: Vec<Vec<u8>> = Vec.with_capacity(ops_per_client)
         let rng = zdb_core.io.rng.Rng.init(rng_seed)
-        let k: u64 = 0u64
-        while k < ops_per_client {
-            if mode == 0u8 {
-                let idx = rng.u64_less_than(seed_docs)
-                payloads.push(encode_exact_get_payload(make_u64_str("/orgs/acme/posts/p", idx)))
-            } else {
-                let p = make_u64_str("/orgs/wbench/users/c${worker_id}_", k)
-                let doc = must_canon_obj([
-                    zdb_core.model.value.Field { key: "counter", value: .Int64(k.to_i64()) },
-                    zdb_core.model.value.Field { key: "worker", value: .Int64(worker_id.to_i64()) },
-                ])
-                payloads.push(encode_mutate_payload(
-                    make_u64_str("e2e-w-", worker_id),
-                    make_u64_str("wc-${worker_id}-", k),
-                    .Set,
-                    p,
-                    doc,
-                ))
-            }
-            k = k + 1u64
-        }
-
+        let cid = make_u64_str("e2e-w-", worker_id)
         let _ = std.sync.Shared.with(ready_count) { a => a.fetch_add(1u64, .AcqRel) }
         while !(std.sync.Shared.with(go_flag) { a => a.load(.Acquire) }) {
             if (std.sync.Shared.with(failed_flag) { a => a.load(.Acquire) }) {
                 fail WsError.IoFailed
             }
-            std.sys.Clock.sleep(std.time.millis(1i64))
+            std.sys.Clock.sleep(std.time.millis(0i64))
         }
 
         let i: u64 = 0u64
         while i < ops_per_client {
             if mode == 0u8 {
+                let idx = rng.u64_less_than(seed_docs)
+                let payload = encode_exact_get_payload(make_u64_str("/orgs/acme/posts/p", idx))
                 let op_t0 = zdb_bench.stats.now_ns()
-                let _ = c.send_wire(.QueryReq, payloads[i].view_of())?
+                let _ = c.send_wire(.QueryReq, payload.view_of())?
                 let rep = c.recv_wire_skip_events()?
                 rec.record_ns(zdb_bench.stats.elapsed_ns_since(op_t0))
-                if rep.msg_type != .QueryResp {
-                    fail WsError.ProtocolError
-                }
+                verify_single_read(rep)?
             } else {
+                let doc = must_canon_obj([
+                    zdb_core.model.value.Field { key: "counter", value: .Int64(i.to_i64()) },
+                    zdb_core.model.value.Field { key: "worker", value: .Int64(worker_id.to_i64()) },
+                ])
+                let payload = encode_mutate_payload(cid, "wc-${worker_id}-${i}", .Set, "/orgs/wbench/users/c${worker_id}_${i}", doc)
                 let op_t0 = zdb_bench.stats.now_ns()
-                let _ = c.send_wire(.MutateReq, payloads[i].view_of())?
+                let _ = c.send_wire(.MutateReq, payload.view_of())?
                 let rep = c.recv_wire_skip_events()?
                 rec.record_ns(zdb_bench.stats.elapsed_ns_since(op_t0))
-                if rep.msg_type != .MutateResp {
-                    fail WsError.ProtocolError
-                }
+                if mutation_status(rep)? != .Ok { fail WsError.ProtocolError }
             }
             i = i + 1u64
         }
@@ -1130,7 +1043,7 @@ fn run_parallel_ws_workers(
     seed_docs: u64,
     seed_base: u64,
     detail: str,
-) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Clock, std.sys.Threads, std.sys.Net, std.sys.Dns } fails { WsError } {
+) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Clock, std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { WsError } {
     let ready_count = std.sync.Shared.new_atomic(0u64)
     let go_flag = std.sync.Shared.new_atomic(false)
     let failed_flag = std.sync.Shared.new_atomic(false)
@@ -1175,18 +1088,20 @@ fn run_parallel_ws_workers(
         if spawn_failed || (std.sync.Shared.with(failed_flag) { a => a.load(.Acquire) }) {
             break
         }
-        std.sys.Clock.sleep(std.time.millis(1i64))
+        std.sys.Clock.sleep(std.time.millis(0i64))
     }
 
+    let results: Vec<ConcurrentWorkerRes> = Vec.with_capacity(n_clients)
     let t0 = zdb_bench.stats.now_ns()
     std.sync.Shared.with(go_flag) { a => a.store(true, .Release) }
 
+    for th in move handles { results.push(std.sys.Thread.join(move th)) }
+    let elapsed = zdb_bench.stats.elapsed_ns_since(t0)
     let merged = zdb_bench.stats.LatencyRecorder.init()
     let total_ops: u64 = 0u64
     let any_failed = spawn_failed
-    for th in move handles {
-        let res = std.sys.Thread.join(move th)
-        if !res.ok {
+    for res in move results {
+        if !res.ok || res.rec.count() != res.ops {
             any_failed = true
         } else {
             total_ops = total_ops + res.ops
@@ -1194,7 +1109,6 @@ fn run_parallel_ws_workers(
         }
         res.rec.deinit()
     }
-    let elapsed = zdb_bench.stats.elapsed_ns_since(t0)
     if any_failed {
         merged.deinit()
         fail WsError.IoFailed
@@ -1209,39 +1123,23 @@ fn run_parallel_ws_workers(
 // E1: Point-Get (exact_get, 1 client)
 // ============================================================================
 
-fn run_e1(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net, std.sys.Dns } fails { WsError } {
+fn run_e1(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } fails { WsError } {
     let ops = iter_e2e(cfg.smoke, 1000u64, 200u64)
     let client = WsClient.connect_path(target.host, target.port, target.ws_path)?
     defer client.close()
 
-    let rng = zdb_core.io.rng.Rng.init(cfg.seed)
-    let payloads: Vec<Vec<u8>> = Vec.with_capacity(ops)
-    let k: u64 = 0u64
-    while k < ops {
-        let idx = rng.u64_less_than(cfg.seed_docs)
-        payloads.push(encode_exact_get_payload(make_u64_str("/orgs/acme/posts/p", idx)))
-        k = k + 1u64
-    }
-
+    let rng = zdb_core.io.rng.Rng.init(cfg.seed ^ 0x1001u64)
     let rec = zdb_bench.stats.LatencyRecorder.init()
     let t0 = zdb_bench.stats.now_ns()
     let i: u64 = 0u64
     while i < ops {
+        let idx = rng.u64_less_than(cfg.seed_docs)
+        let payload = encode_exact_get_payload(make_u64_str("/orgs/acme/posts/p", idx))
         let op_t0 = zdb_bench.stats.now_ns()
-        let _ = client.send_wire(.QueryReq, payloads[i].view_of())?
+        let _ = client.send_wire(.QueryReq, payload.view_of())?
         let rep = client.recv_wire_skip_events()?
         rec.record_ns(zdb_bench.stats.elapsed_ns_since(op_t0))
-        if rep.msg_type != .QueryResp {
-            fail WsError.ProtocolError
-        }
-        let pview = rep.payload.view_of()
-        let pos: u64 = 0u64
-        let _snap_rev = zdb_core.codec.wire_codec.read_u64_le(pview, mut pos) catch { _ => fail WsError.DecodeFailed }
-        let _epoch = zdb_core.codec.wire_codec.read_u64_le(pview, mut pos) catch { _ => fail WsError.DecodeFailed }
-        let cnt = zdb_core.codec.wire_codec.read_u64_le(pview, mut pos) catch { _ => fail WsError.DecodeFailed }
-        if cnt != 1u64 {
-            fail WsError.ProtocolError
-        }
+        verify_single_read(rep)?
         i = i + 1u64
     }
     let elapsed = zdb_bench.stats.elapsed_ns_since(t0)
@@ -1255,7 +1153,7 @@ fn run_e1(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenc
 // E2: Point-Get (exact_get, 8 concurrent clients)
 // ============================================================================
 
-fn run_e2(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Clock, std.sys.Threads, std.sys.Net, std.sys.Dns } fails { WsError } {
+fn run_e2(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Clock, std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { WsError } {
     let n_clients = if cfg.read_clients > 0u64 { cfg.read_clients } else { 1u64 }
     let ops_each = iter_e2e(cfg.smoke, 400u64, 80u64)
     run_parallel_ws_workers(
@@ -1275,7 +1173,7 @@ fn run_e2(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenc
 // E3: Durable Writes (mutate_req, 1 client)
 // ============================================================================
 
-fn run_e3(target: ParsedServerTarget, smoke: bool) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net, std.sys.Dns } fails { WsError } {
+fn run_e3(target: ParsedServerTarget, smoke: bool) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } fails { WsError } {
     let ops = iter_e2e(smoke, 200u64, 50u64)
     let client = WsClient.connect_path(target.host, target.port, target.ws_path)?
     defer client.close()
@@ -1306,7 +1204,7 @@ fn run_e3(target: ParsedServerTarget, smoke: bool) -> zdb_bench.stats.E2eBenchRe
 // E4: Concurrent Durable Writes (mutate_req, 16 clients)
 // ============================================================================
 
-fn run_e4(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Clock, std.sys.Threads, std.sys.Net, std.sys.Dns } fails { WsError } {
+fn run_e4(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Clock, std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { WsError } {
     let n_clients = if cfg.write_clients > 0u64 { cfg.write_clients } else { 1u64 }
     let ops_each = iter_e2e(cfg.smoke, 50u64, 25u64)
     run_parallel_ws_workers(
@@ -1326,7 +1224,7 @@ fn run_e4(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenc
 // E5: E2E Indexed Query (top-20)
 // ============================================================================
 
-fn run_e5(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net, std.sys.Dns } fails { WsError } {
+fn run_e5(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } fails { WsError } {
     let ops = iter_e2e(cfg.smoke, 300u64, 60u64)
     let client = WsClient.connect_path(target.host, target.port, target.ws_path)?
     defer client.close()
@@ -1361,7 +1259,7 @@ fn run_e5(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenc
 // E6: E2E Deep Cursor Pagination (PageCursor physical seek)
 // ============================================================================
 
-fn run_e6(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { WsError } {
+fn run_e6(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { WsError } {
     let client = WsClient.connect_path(target.host, target.port, target.ws_path)?
     defer client.close()
 
@@ -1402,7 +1300,9 @@ fn run_e6(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenc
         last_page_us = dt.to_f64() / 1000.0
         pages = pages + 1u64
         total_docs = total_docs + decoded.items_len
-        if cursor is .None || decoded.items_len == 0u64 {
+        if total_docs > expected_open || decoded.items_len == 0u64 || decoded.items_len > page_size.to_u64() { fail WsError.ProtocolError }
+        if cursor is .None {
+            if total_docs != expected_open { fail WsError.ProtocolError }
             break
         }
     }
@@ -1442,7 +1342,27 @@ struct FanoutSubRes {
     recv_timestamps: Vec<u64>,
 }
 
-fn fanout_sub_worker(move arg: FanoutSubArg) -> FanoutSubRes needs { std.sys.Net, std.sys.Dns } {
+// A delivery is identified by its subscription and mutation, not by the
+// arrival of an arbitrary frame. Do not let duplicates complete a later round.
+fn matches_round(rep: WireReply, sub_id: u64, round: u64) -> bool {
+    if rep.msg_type != .SubscribeDelta { return false }
+    let payload = rep.payload.view_of()
+    if payload.len < 28u64 || std.bytes.load_u64_le(payload, 0u64) != sub_id ||
+        std.bytes.load_u32_le(payload, 24u64) != 1u32 { return false }
+    let pos = 28u64
+    let parsed: Result<bool, zdb_core.codec.wire_codec.WireError> = try {
+        let _ = zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos)?
+        let _ = zdb_core.codec.wire_codec.read_u64_le(payload, mut pos)?
+        let _ = zdb_core.codec.wire_codec.read_u32_le(payload, mut pos)?
+        let _ = zdb_core.codec.wire_codec.read_u64_le(payload, mut pos)?
+        let mid = zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos)?
+        let path = zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos)?
+        std.bytes.eq(mid, "fanout-${round}") && std.bytes.eq(path, "/orgs/fanout/posts/f_${round}")
+    }
+    parsed is .Ok(true)
+}
+
+fn fanout_sub_worker(move arg: FanoutSubArg) -> FanoutSubRes needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } {
     let FanoutSubArg {
         host,
         port,
@@ -1471,18 +1391,15 @@ fn fanout_sub_worker(move arg: FanoutSubArg) -> FanoutSubRes needs { std.sys.Net
         let enc_s = encode_subscribe_collection_payload("/orgs/fanout/posts")
         let _ = ws.send_wire(.SubscribeReq, enc_s.view_of())?
         let srep = ws.recv_wire_skip_events()?
-        if srep.msg_type != .SubscribeAck {
-            fail WsError.ProtocolError
-        }
+        if srep.msg_type != .SubscribeAck || srep.payload.len() < 8u64 { fail WsError.ProtocolError }
+        let sub_id = std.bytes.load_u64_le(srep.payload.view_of(), 0u64)
         let _ = std.sync.Shared.with(ready_subs) { a => a.fetch_add(1u64, .AcqRel) }
 
         let received: u64 = 0u64
         while received < total_writes && !(std.sync.Shared.with(stop_flag) { a => a.load(.Acquire) }) {
-            let rep = ws.recv_wire()?
+            let rep = ws.recv_wire(io_deadline())?
             let recv_ns = zdb_bench.stats.now_ns()
-            if rep.msg_type != .SubscribeDelta {
-                continue
-            }
+            if !matches_round(rep, sub_id, received) { fail WsError.ProtocolError }
             if received >= warmup_writes {
                 let wt0 = std.sync.Shared.with(write_start_ns) { a => a.load(.Acquire) }
                 let dt = if recv_ns > wt0 { recv_ns - wt0 } else { 1u64 }
@@ -1492,7 +1409,7 @@ fn fanout_sub_worker(move arg: FanoutSubArg) -> FanoutSubRes needs { std.sys.Net
             received = received + 1u64
             let _ = std.sync.Shared.with(round_received) { a => a.fetch_add(1u64, .AcqRel) }
         }
-        true
+        received == total_writes
     } catch {
         WsError.ConnectFailed |
         WsError.HandshakeFailed |
@@ -1512,7 +1429,7 @@ fn fanout_sub_worker(move arg: FanoutSubArg) -> FanoutSubRes needs { std.sys.Net
     }
 }
 
-fn run_e7(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Threads } fails { WsError } {
+fn run_e7(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Threads, std.sys.Poll } fails { WsError } {
     let n_subs = if cfg.subscribers > 0u64 { cfg.subscribers } else { 1u64 }
     let warmup_writes: u64 = 5u64
     let n_writes = iter_e2e(cfg.smoke, 120u64, 20u64)
@@ -1570,16 +1487,16 @@ fn run_e7(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenc
         if spawn_failed || (std.sync.Shared.with(failed_flag) { a => a.load(.Acquire) }) {
             break
         }
-        std.sys.Clock.sleep(std.time.millis(1i64))
+        std.sys.Clock.sleep(std.time.millis(0i64))
     }
 
     let skew_rec = zdb_bench.stats.LatencyRecorder.init()
     let commit_dones: Vec<u64> = Vec.with_capacity(n_writes)
     let t0 = zdb_bench.stats.now_ns()
 
-    let write_failed = false
+    let write_failed = std.sync.Shared.with(failed_flag) { a => a.load(.Acquire) }
     let round: u64 = 0u64
-    while round < total_writes && !spawn_failed {
+    while round < total_writes && !spawn_failed && !write_failed {
         if round == warmup_writes {
             t0 = zdb_bench.stats.now_ns()
         }
@@ -1617,6 +1534,7 @@ fn run_e7(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenc
         let wait_deadline = zdb_bench.stats.now_ns() + 10000000000u64
         while (std.sync.Shared.with(round_received) { a => a.load(.Acquire) }) < n_subs {
             if (std.sync.Shared.with(failed_flag) { a => a.load(.Acquire) }) || zdb_bench.stats.now_ns() >= wait_deadline {
+                write_failed = true
                 std.sync.Shared.with(stop_flag) { a => a.store(true, .Release) }
                 break
             }
@@ -1630,11 +1548,11 @@ fn run_e7(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenc
     let elapsed = zdb_bench.stats.elapsed_ns_since(t0)
 
     let merged = zdb_bench.stats.LatencyRecorder.init()
-    let any_failed = spawn_failed || write_failed
+    let any_failed = spawn_failed || write_failed || round != total_writes || commit_dones.len() != n_writes
     for th in move handles {
         let res = std.sys.Thread.join(move th)
         let FanoutSubRes { ok, rec, recv_timestamps } = move res
-        if !ok {
+        if !ok || recv_timestamps.len() != n_writes || rec.count() != n_writes {
             any_failed = true
         } else {
             merged.merge(rec)
@@ -1655,7 +1573,8 @@ fn run_e7(target: ParsedServerTarget, cfg: E2eConfig) -> zdb_bench.stats.E2eBenc
         fail WsError.IoFailed
     }
 
-    let total_deliveries = n_writes * n_subs
+    let total_deliveries = merged.count()
+    if total_deliveries != n_writes * n_subs { fail WsError.ProtocolError }
     let sum = merged.summarize()
     let skew_sum = skew_rec.summarize()
     merged.deinit()
@@ -1689,7 +1608,7 @@ struct E8WorkerRes {
     rec: zdb_bench.stats.LatencyRecorder,
 }
 
-fn e8_worker(move arg: E8WorkerArg) -> E8WorkerRes needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+fn e8_worker(move arg: E8WorkerArg) -> E8WorkerRes needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } {
     let E8WorkerArg {
         port,
         worker_id,
@@ -1715,7 +1634,7 @@ fn e8_worker(move arg: E8WorkerArg) -> E8WorkerRes needs { std.sys.Net, std.sys.
             if (std.sync.Shared.with(failed_flag) { a => a.load(.Acquire) }) {
                 fail WsError.IoFailed
             }
-            std.sys.Clock.sleep(std.time.millis(1i64))
+            std.sys.Clock.sleep(std.time.millis(0i64))
         }
 
         let cid = make_u64_str("e8-w-", worker_id)
@@ -1748,8 +1667,8 @@ fn e8_worker(move arg: E8WorkerArg) -> E8WorkerRes needs { std.sys.Net, std.sys.
             if qrep.msg_type != .QueryResp {
                 fail WsError.ProtocolError
             }
-            let dec = decode_query_resp_cursor(qrep.payload.view_of())?
-            if dec.items_len == 0u64 {
+            let dec = decode_query_resp_cursor(qrep.payload.view_of(), col_path, owner)?
+            if dec.items_len != 10u64 {
                 fail WsError.ProtocolError
             }
             r = r + 1u64
@@ -1774,12 +1693,12 @@ fn e8_worker(move arg: E8WorkerArg) -> E8WorkerRes needs { std.sys.Net, std.sys.
     }
 }
 
-fn run_e8(cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Stdio, std.os.Libc } fails { WsError } {
+fn run_e8(cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Stdio, std.os.Libc, std.sys.Poll } fails { WsError } {
     let jwt_secret = "zdb-e2e-bench-hs256-secret-key-32b"
     let jwt_iss = "https://auth.zdb.bench"
     let jwt_aud = "zdb-api"
 
-    let srv = start_managed_server(cfg.server_bin, false, jwt_secret, jwt_iss, jwt_aud)
+    let srv = start_managed_server(cfg.server_bin, cfg.durable_watermark, false, jwt_secret, jwt_iss, jwt_aud)
     defer stop_managed_server(move srv)
     let port = srv.port
 
@@ -1823,10 +1742,10 @@ fn run_e8(cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net,
         while i < seed_per_org {
             let doc = must_canon_obj([
                 zdb_core.model.value.Field { key: "owner", value: .String("alice") },
-                zdb_core.model.value.Field { key: "score", value: .Int64((i * 100u64).to_i64()) },
-                zdb_core.model.value.Field { key: "status", value: .String("open") },
+                zdb_core.model.value.Field { key: "score", value: .Int64(((i * 7919u64 + 31u64) % 50_000u64).to_i64()) },
+                zdb_core.model.value.Field { key: "status", value: .String(if i % 2u64 == 0u64 { "open" } else { "closed" }) },
             ])
-            aws.mutate_set("e8-seed", "seed-alpha-${i}", "/orgs/alpha/posts/s_${i}", doc)?
+            aws.mutate_set("e8-seeder", "seed-alpha-${i}", "/orgs/alpha/posts/d${i}", doc)?
             i = i + 1u64
         }
     }
@@ -1838,10 +1757,10 @@ fn run_e8(cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net,
         while i < seed_per_org {
             let doc = must_canon_obj([
                 zdb_core.model.value.Field { key: "owner", value: .String("bob") },
-                zdb_core.model.value.Field { key: "score", value: .Int64((i * 100u64).to_i64()) },
-                zdb_core.model.value.Field { key: "status", value: .String("open") },
+                zdb_core.model.value.Field { key: "score", value: .Int64(((i * 7919u64 + 31u64) % 50_000u64).to_i64()) },
+                zdb_core.model.value.Field { key: "status", value: .String(if i % 2u64 == 0u64 { "open" } else { "closed" }) },
             ])
-            bws.mutate_set("e8-seed", "seed-beta-${i}", "/orgs/beta/posts/s_${i}", doc)?
+            bws.mutate_set("e8-seeder", "seed-beta-${i}", "/orgs/beta/posts/d${i}", doc)?
             i = i + 1u64
         }
     }
@@ -1859,18 +1778,13 @@ fn run_e8(cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net,
         let enc = encode_mutate_payload("e8-neg-check", "neg-beta-1", .Set, "/orgs/beta/posts/forbidden", doc)
         let _ = cws.send_wire(.MutateReq, enc.view_of())?
         let rep = cws.recv_wire_skip_events()?
-        let denied = if rep.msg_type == .ErrorResp {
-            true
-        } else if rep.msg_type == .MutateResp {
-            let pos: u64 = 0u64
-            let rcpt = zdb_core.codec.wire_codec.decode_mutation_receipt(rep.payload.view_of(), mut pos) catch { _ => fail WsError.DecodeFailed }
-            rcpt.status != .Ok
-        } else {
-            false
-        }
-        if !denied {
-            fail WsError.ProtocolError
-        }
+        if mutation_status(rep)? != .PermissionDenied { fail WsError.ProtocolError }
+
+        // Check the denied write from a principal that can read the target.
+        cws.auth_jwt(bob_jwt)?
+        let probe = cws.exact_get("/orgs/beta/posts/forbidden")?
+        if probe.payload.len() < 28u64 || std.bytes.load_u64_le(probe.payload.view_of(), 16u64) != 0u64 ||
+            std.bytes.load_u32_le(probe.payload.view_of(), 24u64) != 0u32 { fail WsError.ProtocolError }
     }
 
     let n_clients = if cfg.smoke {
@@ -1924,18 +1838,20 @@ fn run_e8(cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net,
         if spawn_failed || (std.sync.Shared.with(failed_flag) { a => a.load(.Acquire) }) {
             break
         }
-        std.sys.Clock.sleep(std.time.millis(1i64))
+        std.sys.Clock.sleep(std.time.millis(0i64))
     }
 
+    let results: Vec<E8WorkerRes> = Vec.with_capacity(n_clients)
     let t0 = zdb_bench.stats.now_ns()
     std.sync.Shared.with(go_flag) { a => a.store(true, .Release) }
 
+    for th in move handles { results.push(std.sys.Thread.join(move th)) }
+    let elapsed = zdb_bench.stats.elapsed_ns_since(t0)
     let merged = zdb_bench.stats.LatencyRecorder.init()
     let total_ops: u64 = 0u64
     let any_failed = spawn_failed
-    for th in move handles {
-        let res = std.sys.Thread.join(move th)
-        if !res.ok {
+    for res in move results {
+        if !res.ok || res.rec.count() != res.ops {
             any_failed = true
         } else {
             total_ops = total_ops + res.ops
@@ -1943,7 +1859,6 @@ fn run_e8(cfg: E2eConfig) -> zdb_bench.stats.E2eBenchReport needs { std.sys.Net,
         }
         res.rec.deinit()
     }
-    let elapsed = zdb_bench.stats.elapsed_ns_since(t0)
     if any_failed {
         merged.deinit()
         fail WsError.IoFailed
@@ -2050,7 +1965,7 @@ fn parse_server_url(url: str) -> ParsedServerTarget fails { WsError } {
     }
 }
 
-fn run_e2e_benchmarks(target: ParsedServerTarget, cfg: E2eConfig) -> Vec<zdb_bench.stats.E2eBenchReport> needs { std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Stdio, std.os.Libc } {
+fn run_e2e_benchmarks(target: ParsedServerTarget, cfg: E2eConfig) -> Vec<zdb_bench.stats.E2eBenchReport> needs { std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Stdio, std.os.Libc, std.sys.Poll } {
     let reports: Vec<zdb_bench.stats.E2eBenchReport> = Vec.with_capacity(8u64)
 
     let setup_ok = try {
@@ -2087,7 +2002,7 @@ fn run_e2e_benchmarks(target: ParsedServerTarget, cfg: E2eConfig) -> Vec<zdb_ben
     reports
 }
 
-pub fn run_e2e_suite(cfg_in: E2eConfig) -> zdb_bench.stats.E2eBenchSummary needs { std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Stdio, std.os.Libc } {
+pub fn run_e2e_suite(cfg_in: E2eConfig) -> zdb_bench.stats.E2eBenchSummary needs { std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Stdio, std.os.Libc, std.sys.Poll } {
     let cfg = cfg_in
     if cfg.smoke {
         if cfg.seed_docs > 500u64 { cfg.seed_docs = 500u64 }
@@ -2105,6 +2020,8 @@ pub fn run_e2e_suite(cfg_in: E2eConfig) -> zdb_bench.stats.E2eBenchSummary needs
                     smoke: cfg.smoke,
                     target_url: url.clone(),
                     auto_spawned: false,
+                    managed_server_bin: cfg.server_bin.clone(),
+                    watermark_requested: cfg.durable_watermark,
                     total_elapsed_ms: elapsed_err.to_f64() / 1000000.0,
                     reports: Vec.new(),
                 }
@@ -2130,12 +2047,14 @@ pub fn run_e2e_suite(cfg_in: E2eConfig) -> zdb_bench.stats.E2eBenchSummary needs
             smoke: cfg.smoke,
             target_url: url.clone(),
             auto_spawned: false,
+            managed_server_bin: cfg.server_bin.clone(),
+            watermark_requested: cfg.durable_watermark,
             total_elapsed_ms: elapsed.to_f64() / 1000000.0,
             reports: move reps,
         }
     }
 
-    let srv = start_managed_server(cfg.server_bin, true, "", "", "")
+    let srv = start_managed_server(cfg.server_bin, cfg.durable_watermark, true, "", "", "")
     let port = srv.port
     let url_b = std.bytes.Bytes.new()
     url_b.push_str("ws://127.0.0.1:")
@@ -2151,6 +2070,8 @@ pub fn run_e2e_suite(cfg_in: E2eConfig) -> zdb_bench.stats.E2eBenchSummary needs
         smoke: cfg.smoke,
         target_url: move target_url,
         auto_spawned: true,
+        managed_server_bin: cfg.server_bin.clone(),
+        watermark_requested: cfg.durable_watermark,
         total_elapsed_ms: elapsed.to_f64() / 1000000.0,
         reports: move reps,
     }
@@ -2162,6 +2083,9 @@ pub fn render_e2e_human_report(mut buf: std.bytes.Bytes, s: zdb_bench.stats.E2eB
     buf.push_str(if s.smoke { "SMOKE" } else { "FULL" })
     buf.push_str(", target=")
     buf.push_str(s.target_url)
+    buf.push_str(if s.auto_spawned { ", managed server=" } else { ", external target, E8 server=" })
+    buf.push_str(s.managed_server_bin)
+    buf.push_str(if s.watermark_requested { ", managed watermark requested" } else { ", managed server defaults" })
     buf.push_str(")\n")
     buf.push_str("================================================================================\n")
     for r in s.reports.view_of() {

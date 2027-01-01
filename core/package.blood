@@ -1,4 +1,5 @@
 Package {
     name: "zdb_core"
     caps: []
+    test_caps: [.Scheduler]
 }

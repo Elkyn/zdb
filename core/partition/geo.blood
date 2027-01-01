@@ -2,12 +2,12 @@ namespace zdb_core.partition.geo
 
 pub const hilbert_bits: u32 = 32
 pub const hilbert_max_coord: u64 = 0xFFFFFFFFu64
-pub const earth_radius_meters: f64 = 6371008.8
-pub const meters_per_deg_lat: f64 = 111320.0
-pub const min_meters_per_deg_lon: f64 = 1.0
-pub const max_near_radius_meters: f64 = 20015087.0
+pub const earth_radius_meters: f64 = 6371000.0
+pub const max_near_radius_meters: f64 = 20015086.0
 pub const default_max_covering_boxes: u64 = 32
-pub const max_covering_ranges: u64 = 64
+pub const max_covering_ranges: u64 = 32
+pub const max_total_ranges: u64 = 64
+priv const max_cover_nodes: u64 = 1024
 
 @derive(Copy, Eq, Show)
 pub enum GeoError {
@@ -158,7 +158,10 @@ pub fn hilbert64_encode(lat: f64, lng: f64) -> u64 fails { GeoError } {
 
 pub fn haversine_meters(a: GeoPoint, b: GeoPoint) -> f64 {
     let d_lat = deg_to_rad(b.lat - a.lat)
-    let d_lng = deg_to_rad(b.lng - a.lng)
+    let delta = b.lng - a.lng
+    if delta > 180.0 { delta = delta - 360.0 }
+    if delta < -180.0 { delta = delta + 360.0 }
+    let d_lng = deg_to_rad(delta)
     let lat1 = deg_to_rad(a.lat)
     let lat2 = deg_to_rad(b.lat)
     let sa = std.f64.sin(d_lat * 0.5)
@@ -217,42 +220,26 @@ pub fn bounding_boxes_for_near(center: GeoPoint, radius_meters: f64) -> Vec<GeoB
         fail GeoError.InvalidRadius
     }
 
-    let delta_lat = radius_meters / meters_per_deg_lat
+    // Use the same sphere as the distance predicate. The margin covers
+    // one quantized longitude step and includes both encodings of ±180°.
+    let angle = radius_meters / earth_radius_meters
+    let degrees = 180.0 / std.f64.PI
+    let margin: f64 = 1.0e-7
+    let delta_lat = angle * degrees + margin
     let min_lat = center.lat - delta_lat
     let max_lat = center.lat + delta_lat
     if min_lat < -90.0 { min_lat = -90.0 }
     if max_lat > 90.0 { max_lat = 90.0 }
-
     let out: Vec<GeoBox> = Vec.with_capacity(2u64)
-
-    // If circle touches or reaches near either pole, cover full longitude band
-    let abs_min = if min_lat < 0.0 { -min_lat } else { min_lat }
-    let abs_max = if max_lat < 0.0 { -max_lat } else { max_lat }
-    let max_abs_lat = if abs_min > abs_max { abs_min } else { abs_max }
-
-    let cos_lat = std.f64.cos(deg_to_rad(max_abs_lat))
-    let m_per_lon = cos_lat * meters_per_deg_lat
-    if min_lat <= -89.9999 || max_lat >= 89.9999 || m_per_lon <= min_meters_per_deg_lon {
-        out.push(GeoBox {
-            min_lat: min_lat,
-            max_lat: max_lat,
-            min_lng: -180.0,
-            max_lng: 180.0,
-        })
+    let cos_lat = std.f64.cos(deg_to_rad(center.lat))
+    let sin_dist = std.f64.sin(angle)
+    if min_lat <= -90.0 || max_lat >= 90.0 || cos_lat < 1.0e-6 ||
+        angle >= std.f64.PI * 0.5 || sin_dist >= cos_lat {
+        out.push(GeoBox { min_lat, max_lat, min_lng: -180.0, max_lng: 180.0 })
         return out
     }
-
-    let delta_lng = radius_meters / m_per_lon
-    if delta_lng >= 180.0 {
-        out.push(GeoBox {
-            min_lat: min_lat,
-            max_lat: max_lat,
-            min_lng: -180.0,
-            max_lng: 180.0,
-        })
-        return out
-    }
-
+    let ratio = sin_dist / cos_lat
+    let delta_lng = std.f64.atan2(ratio, std.f64.sqrt(1.0 - ratio * ratio)) * degrees + margin
     let raw_min_lng = center.lng - delta_lng
     let raw_max_lng = center.lng + delta_lng
 
@@ -308,6 +295,32 @@ priv struct QuadNode {
     size: u64,
     h_start: u64,
     h_end: u64,
+    orientation: u64 = 0u64,
+    depth: u8 = 0u8,
+    excess: u64 = 0u64,
+}
+
+/// An orientation is a swap bit and a reflection bit. A and D rotate
+/// the local axes, B and C preserve them. The child code is also the
+/// next base-four digit of its Hilbert interval.
+priv fn quad_child(parent: QuadNode, digit: u64) -> QuadNode {
+    let half = parent.size >> 1
+    let span = half * half
+    let start = parent.h_start + digit * span
+    let flip = parent.orientation >> 1
+    let x = (digit >> 1) ^ flip
+    let y = x ^ (digit & 1u64)
+    let swap = (parent.orientation & 1u64) != 0u64
+    let turn = if digit == 0u64 { 1u64 } else if digit == 3u64 { 3u64 } else { 0u64 }
+    QuadNode {
+        x0: parent.x0 + (if swap { y } else { x }) * half,
+        y0: parent.y0 + (if swap { x } else { y }) * half,
+        size: half,
+        h_start: start,
+        h_end: start + (span - 1u64),
+        orientation: parent.orientation ^ turn,
+        depth: parent.depth + 1u8,
+    }
 }
 
 priv fn quantize_box_to_rect(box_: GeoBox) -> Option<RectU32> {
@@ -349,22 +362,28 @@ priv fn quad_inside_rect(q: QuadNode, r: RectU32) -> bool {
     q.x0 >= r.x0 && qx1 <= r.x1 && q.y0 >= r.y0 && qy1 <= r.y1
 }
 
-priv fn quad_overlaps_any(q: QuadNode, rects: [RectU32]) -> bool {
-    for r in rects {
-        if quad_overlaps_rect(q, r) {
-            return true
+/// Area outside the requested boxes. A child is at most 2^31 on
+/// each side, so all areas fit in u64. Overlap only affects priority.
+priv fn add_intersecting_children(mut active: Vec<QuadNode>, parent: QuadNode, rects: [RectU32]) {
+    for digit in 0u64..4u64 {
+        let cell = quad_child(parent, digit)
+        let area = cell.size * cell.size
+        let excess = area
+        for r in rects {
+            if !quad_overlaps_rect(cell, r) { continue }
+            if quad_inside_rect(cell, r) {
+                excess = 0u64
+                break
+            }
+            let width = std.num.min(cell.x0 + cell.size - 1u64, r.x1) - std.num.max(cell.x0, r.x0) + 1u64
+            let height = std.num.min(cell.y0 + cell.size - 1u64, r.y1) - std.num.max(cell.y0, r.y0) + 1u64
+            excess = excess.saturating_sub(width * height)
+        }
+        if excess < area {
+            cell.excess = excess
+            active.push(cell)
         }
     }
-    false
-}
-
-priv fn quad_inside_any(q: QuadNode, rects: [RectU32]) -> bool {
-    for r in rects {
-        if quad_inside_rect(q, r) {
-            return true
-        }
-    }
-    false
 }
 
 priv fn merge_and_coalesce_ranges(mut ranges: Vec<HilbertRange>, max_ranges: u64) {
@@ -430,8 +449,14 @@ priv fn merge_and_coalesce_ranges(mut ranges: Vec<HilbertRange>, max_ranges: u64
     }
 }
 
-pub fn cover_boxes_hilbert(boxes: [GeoBox], max_ranges_in: u64) -> Vec<HilbertRange> {
-    let limit = if max_ranges_in == 0u64 { max_covering_ranges } else { max_ranges_in }
+pub fn cover_boxes_hilbert(
+    boxes: [GeoBox], max_ranges_in: u64,
+    min_level_in: u8 = zdb_core.model.schema.default_geo_min_level,
+    max_level_in: u8 = zdb_core.model.schema.default_geo_max_level,
+) -> Vec<HilbertRange> {
+    let limit = std.num.max(1u64, std.num.min(max_ranges_in, max_covering_ranges))
+    let max_level = std.num.max(1u8, std.num.min(max_level_in, 30u8))
+    let min_level = std.num.min(min_level_in, max_level)
     let rects: Vec<RectU32> = Vec.with_capacity(boxes.len)
     for b in boxes {
         let split = split_geo_box(b)
@@ -448,68 +473,34 @@ pub fn cover_boxes_hilbert(boxes: [GeoBox], max_ranges_in: u64) -> Vec<HilbertRa
         return Vec.new()
     }
 
-    let rect_slice = rects.view_of()
-    let root_size: u64 = 1u64 << 32
-    let partial: Vec<QuadNode> = Vec.with_capacity(limit * 4u64)
-    let covered: Vec<HilbertRange> = Vec.with_capacity(limit * 2u64)
+    let target = limit * 4u64
+    let active: Vec<QuadNode> = Vec.with_capacity(target + 4u64)
+    let root = QuadNode { x0: 0u64, y0: 0u64, size: 1u64 << 32, h_start: 0u64, h_end: std.u64.MAX }
+    add_intersecting_children(mut active, root, rects.view_of())
 
-    partial.push(QuadNode {
-        x0: 0u64,
-        y0: 0u64,
-        size: root_size,
-        h_start: 0u64,
-        h_end: std.u64.MAX,
-    })
-
-    // Maximum node budget keeps work bounded and merges cleanly to <= limit ranges
-    let max_nodes: u64 = if limit > 256u64 { limit * 2u64 } else { limit * 4u64 }
-    let round: u32 = 0u32
-    while partial.len() > 0u64 && round < 32u32 {
-        if covered.len() + partial.len() >= max_nodes {
-            break
-        }
-        let next_partial: Vec<QuadNode> = Vec.with_capacity(partial.len() * 4u64)
-        for node in partial.view_of() {
-            if node.size <= 1u64 {
-                covered.push(HilbertRange { start: node.h_start, end: node.h_end })
-                continue
-            }
-            let half = node.size >> 1
-            let sub_cells = half * half
-            // Subdivide into 4 geometric quadrants and derive exact Hilbert subintervals using hilbert64_from_xy on cell origin
-            let qx = [node.x0, node.x0 + half, node.x0, node.x0 + half]
-            let qy = [node.y0, node.y0, node.y0 + half, node.y0 + half]
-            let qi: u64 = 0u64
-            while qi < 4u64 {
-                let h_origin = hilbert64_from_xy(qx[qi].to_u32(), qy[qi].to_u32())
-                // Align to quadrant cell boundary
-                let q_start = (h_origin / sub_cells) * sub_cells
-                let q_end = q_start + (sub_cells - 1u64)
-                let child = QuadNode {
-                    x0: qx[qi],
-                    y0: qy[qi],
-                    size: half,
-                    h_start: q_start,
-                    h_end: q_end,
-                }
-                if quad_overlaps_any(child, rect_slice) {
-                    if quad_inside_any(child, rect_slice) || half == 1u64 {
-                        covered.push(HilbertRange { start: child.h_start, end: child.h_end })
-                    } else {
-                        next_partial.push(child)
-                    }
-                }
-                qi = qi + 1u64
+    // Refine the least selective cell first. Cells left at either
+    // budget limit stay in the cover, and exact filtering follows RLS.
+    for _ in 0..max_cover_nodes {
+        if active.len() >= target { break }
+        let best = active.len()
+        for i in 0..active.len() {
+            let node = active[i]
+            if node.depth >= max_level || (node.excess == 0u64 && node.depth >= min_level) { continue }
+            if best == active.len() || (node.depth < min_level && active[best].depth >= min_level) ||
+                ((node.depth < min_level) == (active[best].depth < min_level) && node.excess > active[best].excess) {
+                best = i
             }
         }
-        partial = next_partial
-        round = round + 1u32
+        if best == active.len() { break }
+        let parent = active[best]
+        active[best] = active[active.len() - 1u64]
+        active.truncate(active.len() - 1u64)
+        add_intersecting_children(mut active, parent, rects.view_of())
     }
-
-    for rem in partial.view_of() {
-        covered.push(HilbertRange { start: rem.h_start, end: rem.h_end })
+    let covered: Vec<HilbertRange> = Vec.with_capacity(active.len())
+    for cell in active.view_of() {
+        covered.push(HilbertRange { start: cell.h_start, end: cell.h_end })
     }
-
     merge_and_coalesce_ranges(mut covered, limit)
     covered
 }
@@ -593,4 +584,77 @@ test "partition_geo_hilbert_haversine_near_covering" {
     bad_fields.push(zdb_core.model.value.Field { key: "lat", value: .Float64(95.0) })
     bad_fields.push(zdb_core.model.value.Field { key: "lng", value: .Float64(0.0) })
     assert extract_geo_point(.Object(move bad_fields)) is .None
+}
+
+test "Hilbert quadrant orientation agrees with the independent point decoder at every depth" {
+    for seed in 0u64..256u64 {
+        let root = QuadNode { x0: 0u64, y0: 0u64, size: 1u64 << 32, h_start: 0u64, h_end: std.u64.MAX }
+        let parent = root
+        for depth in 0u64..32u64 {
+            for digit in 0u64..4u64 {
+                let c = quad_child(parent, digit)
+                let (x, y) = hilbert64_to_xy(c.h_start)
+                assert (x.to_u64() / c.size) * c.size == c.x0
+                assert (y.to_u64() / c.size) * c.size == c.y0
+                let (x_end, y_end) = hilbert64_to_xy(c.h_end)
+                assert (x_end.to_u64() / c.size) * c.size == c.x0
+                assert (y_end.to_u64() / c.size) * c.size == c.y0
+                assert c.h_end - c.h_start == c.size * c.size - 1u64
+            }
+            parent = quad_child(parent, (seed >> ((depth % 4u64) * 2u64)) & 3u64)
+        }
+    }
+}
+
+test "Hilbert cover retains both sides of a dateline crossing at every range budget" {
+    let boxes = [GeoBox { min_lat: -16.8, max_lat: -16.0, min_lng: 179.75, max_lng: -179.6 }]
+    for cap in [1u64, 2u64, 4u64, 16u64, 64u64, std.u64.MAX] {
+        let cover = cover_boxes_hilbert(boxes, cap)
+        assert cover.len() <= cap && cover.len() <= max_covering_ranges
+        for lat in [-16.8f64, -16.4, -16.0] {
+            for lng in [179.75f64, 179.9, 180.0, -180.0, -179.9, -179.6] {
+                let (x, y) = quantize_lat_lng(lat, lng)?
+                let h = hilbert64_from_xy(x, y)
+                let found = false
+                for r in cover.view_of() {
+                    if r.start <= h && h <= r.end { found = true }
+                }
+                assert found
+            }
+        }
+    }
+}
+
+test "near search covers the exact radius, both longitude encodings, and polar caps" {
+    let centers = [
+        GeoPoint { lat: 48.8566, lng: 2.3522 },
+        GeoPoint { lat: -89.5, lng: -12.0 },
+        GeoPoint { lat: 45.0, lng: 180.0 },
+        GeoPoint { lat: 89.5, lng: 93.0 },
+    ]
+    let edges = [
+        GeoPoint { lat: 49.8566, lng: 2.3522 },
+        GeoPoint { lat: -89.0, lng: 150.0 },
+        GeoPoint { lat: 45.0, lng: -180.0 },
+        GeoPoint { lat: 88.0, lng: -170.0 },
+    ]
+    for i in 0..4u64 {
+        let radius = haversine_meters(centers[i], edges[i])
+        if i == 2u64 { assert radius == 0.0 }
+        let boxes = bounding_boxes_for_near(centers[i], radius)?
+        let inside = false
+        for b in boxes.view_of() {
+            if point_in_geo_box(edges[i], b) { inside = true }
+        }
+        assert inside
+        for depth in [1u8, 4u8, 12u8, 20u8, 30u8] {
+            let cover = cover_boxes_hilbert(boxes.view_of(), 32u64, 4u8, depth)
+            let h = hilbert64_encode(edges[i].lat, edges[i].lng)?
+            let found = false
+            for r in cover.view_of() {
+                if r.start <= h && h <= r.end { found = true }
+            }
+            assert found
+        }
+    }
 }

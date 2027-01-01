@@ -326,7 +326,9 @@ pub fn RealtimeEngine.rebind_connection_tenant(
     rt.view_maintainer.rebind_subs_tenant(sub_ids.view_of(), new_tenant_id)
 }
 
-pub fn RealtimeEngine.unregister_connection(mut rt: RealtimeEngine, conn_id: u64) {
+/// Remove the previous principal's subscriptions but keep the socket registered.
+/// Re-authentication still needs this connection's quota slot for the subsequent rebind.
+pub fn RealtimeEngine.clear_connection_subscriptions(mut rt: RealtimeEngine, conn_id: u64) {
     if rt.backpressure.connection_exists(conn_id) {
         let sids = rt.backpressure.connection_sub_ids(conn_id)
         for sid in sids {
@@ -334,6 +336,7 @@ pub fn RealtimeEngine.unregister_connection(mut rt: RealtimeEngine, conn_id: u64
                 let _ = rt.dirty_subs.remove(sid)
             }
         }
+        rt.backpressure.clear_force_resync(conn_id)
     } else {
         let to_remove: Vec<u64> = Vec.new()
         rt.subs.for_each { sid, sub =>
@@ -345,6 +348,10 @@ pub fn RealtimeEngine.unregister_connection(mut rt: RealtimeEngine, conn_id: u64
             let _ = rt.unsubscribe(sid)
         }
     }
+}
+
+pub fn RealtimeEngine.unregister_connection(mut rt: RealtimeEngine, conn_id: u64) {
+    rt.clear_connection_subscriptions(conn_id)
     rt.backpressure.unregister_connection(conn_id)
 }
 
@@ -413,12 +420,12 @@ pub fn RealtimeEngine.subscribe_class_a(
         let val_res = try {
             rt.validate_resume_cursor(
                 cur,
+                qhash,
                 part_id,
                 target_path,
                 kind == .ExactPath,
                 cur_epoch,
                 cur_sec_ver,
-                false,
                 auth,
             )?
         } catch {
@@ -949,22 +956,15 @@ pub fn RealtimeEngine.subscribe_class_b(
     let qhash = zdb_core.realtime.types.query_hash(ast)
 
     if resume_cursor is .Some(cur) {
-        if cur.query_hash != qhash {
-            return .Resync(zdb_core.realtime.types.ResyncSignal {
-                code: .ForceResync,
-                reason: .EpochChanged,
-                message: "cursor query_hash mismatch",
-            })
-        }
         let val_res = try {
             rt.validate_resume_cursor(
                 cur,
+                qhash,
                 part_id,
                 ast.collection_path,
                 false,
                 cur_epoch,
                 cur_sec_ver,
-                true,
                 auth,
             )?
         } catch {
@@ -1220,12 +1220,12 @@ pub fn RealtimeEngine.subscribe_class_c(
         let val_res = try {
             rt.validate_resume_cursor(
                 cur,
+                qhash,
                 part_id,
                 ast.collection_path,
                 false,
                 cur_epoch,
                 cur_sec_ver,
-                true,
                 auth,
             )?
         } catch {
@@ -1459,6 +1459,76 @@ priv fn rls_referenced_ephemeral_claim_changed(
         }
     }
     false
+}
+
+priv fn RealtimeEngine.can_refresh_sub(
+    rt: RealtimeEngine,
+    sid: u64,
+    owner: Option<u64>,
+    new_auth: zdb_core.realtime.types.RealtimeAuth,
+    version: u64,
+    now_sec: i64,
+) -> bool needs { zdb_core.realtime.types.RealtimeHost } {
+    let sub = match rt.subs.get_view(sid) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    if owner is .Some(id) {
+        if sub.conn_id != id { return false }
+    }
+    if sub.auth is .Some(old) {
+        if is_auth_expired_at(old, now_sec) { return false }
+    }
+    !is_auth_expired_at(new_auth, now_sec) && sub.sub_security_version == version &&
+        RealtimeEngine.auth_claims_equivalent(sub.auth, .Some(new_auth.clone())) &&
+        !rls_referenced_ephemeral_claim_changed(sub.target_path, sub.auth, new_auth)
+}
+
+priv fn RealtimeEngine.install_refresh(
+    mut rt: RealtimeEngine,
+    sid: u64,
+    new_auth: zdb_core.realtime.types.RealtimeAuth,
+) {
+    if rt.subs.index_of_opt(sid) is .Some(i) {
+        let shared_view = false
+        rt.subs.with_value_mut(i) { mut sub =>
+            sub.auth = .Some(new_auth.clone())
+            shared_view = sub.class == .ClassB
+        }
+        if shared_view { rt.view_maintainer.refresh_view_auth_expiry(sid, new_auth) }
+    }
+}
+
+/// A gateway must retire its route if the policy or relevant claims changed.
+pub fn RealtimeEngine.refresh_subscription_auth(
+    mut rt: RealtimeEngine,
+    sid: u64,
+    new_auth: zdb_core.realtime.types.RealtimeAuth,
+) -> bool needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } {
+    let now_sec = zdb_core.io.clock.Clock.now_ns() / zdb_core.realtime.types.ns_per_s
+    let version = zdb_core.realtime.types.RealtimeHost.current_security_version()
+    if !rt.can_refresh_sub(sid, .None, new_auth, version, now_sec) { return false }
+    rt.install_refresh(sid, new_auth)
+    true
+}
+
+/// A transport can keep already encoded deliveries only when every active
+/// subscription is still authorized by the same policy and effective claims.
+pub fn RealtimeEngine.refresh_connection_auth(
+    mut rt: RealtimeEngine,
+    conn_id: u64,
+    new_auth: zdb_core.realtime.types.RealtimeAuth,
+) -> bool needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } {
+    let ids = rt.backpressure.connection_sub_ids(conn_id)
+    let now_sec = zdb_core.io.clock.Clock.now_ns() / zdb_core.realtime.types.ns_per_s
+    let version = zdb_core.realtime.types.RealtimeHost.current_security_version()
+    for sid in ids.view_of() {
+        if !rt.can_refresh_sub(sid, .Some(conn_id), new_auth, version, now_sec) { return false }
+    }
+    for sid in ids.view_of() {
+        rt.install_refresh(sid, new_auth)
+    }
+    true
 }
 
 /// Updates an active subscription's `RealtimeAuth` on explicit same-subject JWT refresh.
@@ -3207,12 +3277,12 @@ priv fn RealtimeEngine.has_authorized_visibility_for_resume(
 priv fn RealtimeEngine.validate_resume_cursor(
     rt: RealtimeEngine,
     cur: zdb_core.codec.wire_codec.Cursor,
+    expected_query_hash: u64,
     part_id: str,
     target_path: zdb_core.model.path.Path,
     exact_get_target: bool,
     cur_epoch: u64,
     cur_sec_ver: u64,
-    strict_sec_ver: bool,
     auth: Option<zdb_core.realtime.types.RealtimeAuth>,
 ) -> ResumeValidation needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } fails { zdb_core.realtime.types.RealtimeHostError } {
     if cur.database_epoch != cur_epoch {
@@ -3229,7 +3299,14 @@ priv fn RealtimeEngine.validate_resume_cursor(
             message: "partition_id mismatch",
         })
     }
-    if strict_sec_ver && cur.security_version < cur_sec_ver {
+    if cur.query_hash != expected_query_hash {
+        return .Resync(zdb_core.realtime.types.ResyncSignal {
+            code: .ForceResync,
+            reason: .EpochChanged,
+            message: "cursor query_hash mismatch",
+        })
+    }
+    if cur.security_version != cur_sec_ver {
         return .Resync(zdb_core.realtime.types.ResyncSignal {
             code: .ForceResync,
             reason: .SecurityRevoked,
@@ -4693,13 +4770,39 @@ test "RealtimeEngine redacts cursor.revision on empty authenticated Class A/B/C 
             let _ = rt.unsubscribe(ac.subscription_id)
         } else { assert false }
 
+        // Use the exact cursor returned by the server. A different path
+        // or count query requires a new snapshot, even in one partition.
+        let path = zdb_core.model.path.Path.parse("/orgs/victim/posts")?
+        let other = zdb_core.model.path.Path.parse("/orgs/victim/notes")?
+        let sub = rt.subscribe_class_a(1u64, path.clone(), .DirectCollection, .Some(alice.clone()), .None)?
+        if sub is .Ok(a) {
+            let _ = rt.unsubscribe(a.subscription_id)
+            let valid = rt.subscribe_class_a(1u64, path.clone(), .DirectCollection, .Some(alice.clone()), .Some(a.cursor.clone()))?
+            if valid is .Ok(v) { let _ = rt.unsubscribe(v.subscription_id) } else { assert false }
+            let wrong = rt.subscribe_class_a(1u64, other.clone(), .DirectCollection, .Some(alice.clone()), .Some(a.cursor.clone()))?
+            if wrong is .Resync(r) { assert r.code == .ForceResync } else { assert false }
+        } else { assert false }
+        let count_query = zdb_core.codec.wire_payloads.QueryAst { collection_path: path.clone(), count_only: true }
+        let counted = rt.subscribe_class_c(1u64, count_query.clone(), .Some(alice.clone()), .None)?
+        if counted is .Ok(a) {
+            let _ = rt.unsubscribe(a.subscription_id)
+            let valid = rt.subscribe_class_c(1u64, count_query.clone(), .Some(alice.clone()), .Some(a.cursor.clone()))?
+            if valid is .Ok(v) { let _ = rt.unsubscribe(v.subscription_id) } else { assert false }
+            let wrong = rt.subscribe_class_c(1u64, zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: other.clone(), count_only: true,
+            }, .Some(alice.clone()), .Some(a.cursor.clone()))?
+            if wrong is .Resync(r) { assert r.code == .ForceResync } else { assert false }
+        } else { assert false }
+        assert rt.active_count() == 0u64
+
         // 4. Resume probes do not leak gc_floor / cur_rev
         let epoch = zdb_core.realtime.types.RealtimeHost.database_epoch()
+        let target_hash = compute_class_a_hash(zdb_core.model.path.Path.parse("/orgs/victim/posts")?, .DirectCollection)
         let cur_in_win = zdb_core.codec.wire_codec.Cursor {
             database_epoch: epoch,
             partition_id: "victim",
             revision: 4u64,
-            query_hash: 0u64,
+            query_hash: target_hash,
             security_version: sv,
         }
         let r_win = rt.subscribe_class_a(2u64, zdb_core.model.path.Path.parse("/orgs/victim/posts")?, .DirectCollection, .Some(bob.clone()), .Some(cur_in_win))?
@@ -4713,7 +4816,7 @@ test "RealtimeEngine redacts cursor.revision on empty authenticated Class A/B/C 
             database_epoch: epoch,
             partition_id: "victim",
             revision: 0u64,
-            query_hash: 0u64,
+            query_hash: target_hash,
             security_version: sv,
         }
         let r_low = rt.subscribe_class_a(2u64, zdb_core.model.path.Path.parse("/orgs/victim/posts")?, .DirectCollection, .Some(bob.clone()), .Some(cur_below_gc))?
@@ -4726,7 +4829,7 @@ test "RealtimeEngine redacts cursor.revision on empty authenticated Class A/B/C 
             database_epoch: epoch,
             partition_id: "victim",
             revision: 999u64,
-            query_hash: 0u64,
+            query_hash: target_hash,
             security_version: sv,
         }
         let r_high = rt.subscribe_class_a(2u64, zdb_core.model.path.Path.parse("/orgs/victim/posts")?, .DirectCollection, .Some(bob.clone()), .Some(cur_ahead))?
@@ -4747,7 +4850,7 @@ test "RealtimeEngine redacts cursor.revision on empty authenticated Class A/B/C 
             database_epoch: epoch,
             partition_id: "victim",
             revision: 1u64,
-            query_hash: 0u64,
+            query_hash: target_hash,
             security_version: sv,
         }
         let ra_exp = rt.subscribe_class_a(1u64, zdb_core.model.path.Path.parse("/orgs/victim/posts")?, .DirectCollection, .Some(alice), .Some(cur_expired))?
@@ -4949,6 +5052,8 @@ test "JWT refresh with RLS-referenced jti detaches Class B view and delivered_pa
         let s2 = rt.subscribe_class_b(2u64, q_jti, .Some(tok_a.clone()), .None)?
         let sid2 = match s2 { .Ok(a) => a.subscription_id, .Resync(_) => { assert false; 0u64 } }
 
+        assert !rt.refresh_connection_auth(1u64, tok_b)
+        assert !rt.refresh_subscription_auth(sid1, tok_b)
         assert rt.rebind_subscription_auth(sid1, tok_b)
         assert rt.view_maintainer.get_view_for_sub(sid1) is .None
         assert rt.sub_needs_resync(sid1)
@@ -4986,11 +5091,19 @@ test "JWT refresh with RLS-referenced jti detaches Class B view and delivered_pa
         }
         let s3 = rt.subscribe_class_b(3u64, q_role, .Some(tok_a.clone()), .None)?
         let sid3 = match s3 { .Ok(a) => a.subscription_id, .Resync(_) => { assert false; 0u64 } }
-        let s4 = rt.subscribe_class_b(4u64, q_role, .Some(tok_a), .None)?
+        let s4 = rt.subscribe_class_b(4u64, q_role, .Some(tok_a.clone()), .None)?
         let sid4 = match s4 { .Ok(a) => a.subscription_id, .Resync(_) => { assert false; 0u64 } }
 
-        assert rt.rebind_subscription_auth(sid3, tok_b)
-        assert rt.view_maintainer.get_view_for_sub(sid3) is .Some(_)
+        assert rt.refresh_connection_auth(3u64, tok_b)
+        if rt.view_maintainer.get_view_for_sub(sid3) is .Some(v) {
+            if v.auth is .Some(a) { assert a.effective_exp_sec() is .Some(1_700_001_200i64) } else { assert false }
+        } else { assert false }
+        // Exercise the gateway's per-subscription refresh on its own view.
+        rt.register_connection(5u64, "acme")
+        let other = zdb_core.codec.wire_payloads.QueryAst { limit: .Some(3u32), ..q_role.clone() }
+        let s5 = rt.subscribe_class_b(5u64, other, .Some(tok_a.clone()), .None)?
+        let sid5 = match s5 { .Ok(a) => a.subscription_id, .Resync(_) => { assert false; 0u64 } }
+        assert rt.refresh_subscription_auth(sid5, tok_b)
         assert !rt.sub_needs_resync(sid3)
 
         let unseen_exit = zdb_core.realtime.view_maintainer.ViewDelta {
@@ -5025,6 +5138,11 @@ test "JWT refresh with RLS-referenced jti detaches Class B view and delivered_pa
 
         let b4 = rt.drain_subscription_events(sid4)?
         assert b4.view_deltas.len() == 0
+        assert !rt.refresh_subscription_auth(sid4, tok_b)
+        assert !rt.refresh_connection_auth(4u64, tok_b)
+        assert !rt.refresh_subscription_auth(sid3, tok_a)
+        let b5 = rt.drain_subscription_events(sid5)?
+        assert b5.view_deltas.len() == 2
 
         // Advance clock past tok_b exp (1200s) -> SharedView stops admitting records
         clk.advance_ns(600 * zdb_core.realtime.types.ns_per_s)
@@ -5448,3 +5566,55 @@ test "realtime.drainConnection: force_resync on connection drops queued items cl
 }
 
 
+
+test "Class A resumes require a fresh snapshot after either losing or gaining access" {
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000)
+    defer clk.close()
+    let host = zdb_core.realtime.types.MemRealtimeHost.new("victim")
+    defer host.close()
+    host.set_partition_route("/orgs/victim", "victim")
+    host.add_rls_policy(zdb_core.realtime.types.MemRlsPolicy {
+        pattern: "/orgs/$$orgId/posts/$$postId", rule: .MemberOfOrg,
+    })
+    provide {
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+        zdb_core.realtime.types.MemRealtimeHostLayer(host.handle()),
+    } {
+        let rt = RealtimeEngine.new(RealtimeConfig { coalesce_window_ns: 0 })
+        rt.register_connection(1u64, "u:alice")
+        let _ = host.put(zdb_core.model.path.Path.parse("/orgs/victim/posts/p1")?, .Int64(1), "m1")
+        for kind in [zdb_core.realtime.types.SubscriptionKind.ExactPath, zdb_core.realtime.types.SubscriptionKind.DirectCollection] {
+            let path = zdb_core.model.path.Path.parse(if kind == .ExactPath { "/orgs/victim/posts/p1" } else { "/orgs/victim/posts" })?
+            let auth = zdb_core.realtime.types.RealtimeAuth {
+                uid: "alice", claims: .Object(Vec.new()), authenticated: true,
+                security_version: host.grant_membership("victim", "alice", "member"),
+            }
+            let initial = rt.subscribe_class_a(1u64, path, kind, .Some(auth.clone()), .None)?
+            if initial is .Ok(a) {
+                assert a.snapshot.len() == 1u64
+                assert rt.unsubscribe(a.subscription_id)
+                auth.security_version = host.revoke_membership("victim", "alice")
+                let stale = rt.subscribe_class_a(1u64, path, kind, .Some(auth.clone()), .Some(a.cursor))?
+                if stale is .Resync(r) {
+                    assert r.code == .ForceResync && r.reason == .SecurityRevoked
+                } else { assert false }
+                assert rt.active_subscriptions_count() == 0u64
+            } else { assert false }
+            let hidden = rt.subscribe_class_a(1u64, path, kind, .Some(auth.clone()), .None)?
+            if hidden is .Ok(h) {
+                assert h.snapshot.len() == 0u64 && h.cursor.revision == 0u64
+                assert rt.unsubscribe(h.subscription_id)
+                auth.security_version = host.grant_membership("victim", "alice", "member")
+                let stale = rt.subscribe_class_a(1u64, path, kind, .Some(auth.clone()), .Some(h.cursor.clone()))?
+                if stale is .Resync(r) {
+                    assert r.code == .ForceResync && r.reason == .SecurityRevoked
+                } else { assert false }
+                let future = h.cursor.clone()
+                future.security_version = auth.security_version + 1u64
+                let mismatch = rt.subscribe_class_a(1u64, path, kind, .Some(auth.clone()), .Some(future))?
+                if mismatch is .Resync(r) { assert r.reason == .SecurityRevoked } else { assert false }
+                assert rt.active_subscriptions_count() == 0u64
+            } else { assert false }
+        }
+    }
+}

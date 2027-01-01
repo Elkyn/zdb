@@ -630,6 +630,7 @@ test "security: sync_pull requires canList, unsubscribe enforces auth/ownership,
                 let bh = zdb_server.http_codec.ParsedHttpHead {
                     method: "POST",
                     path_no_query: "/admin/boundaries",
+                    host: .Some("127.0.0.1"),
                     query: "",
                     content_length: bp.len(),
                     is_websocket: false,

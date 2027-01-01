@@ -99,6 +99,9 @@ priv struct LruList {
     bytes: u64 = 0u64,
 }
 
+// Keep the mutable SLRU counters on disjoint cache lines, including
+// on Apple silicon with 128-byte lines.
+@align(128)
 priv struct CacheShard {
     slots: Vec<CacheSlot>,
     bufs: Vec<std.sync.Shared<CachedBuffer>>,
@@ -194,12 +197,14 @@ priv fn shard_remove_from_seg(mut shard: CacheShard, seg: Segment, idx: u32) {
 priv fn shard_promote_to_protected(mut shard: CacheShard, idx: u32) {
     let i = idx.to_u64()
     if shard.slots[i].segment == .Protected {
+        if shard.protected.head == idx { return }
         lru_remove(mut shard.slots, mut shard.protected, idx)
         lru_push_front(mut shard.slots, mut shard.protected, idx)
         return
     }
     let blen = shard.slots[i].buf_len
     if shard.protected_max_bytes == 0u64 || blen > shard.protected_max_bytes {
+        if shard.probationary.head == idx { return }
         lru_remove(mut shard.slots, mut shard.probationary, idx)
         lru_push_front(mut shard.slots, mut shard.probationary, idx)
         return
@@ -313,16 +318,13 @@ priv fn hash_block_key(key: BlockKey) -> u64 {
 
 /// Thread-safe sharded SLRU (Segmented LRU: Probationary + Protected) global SSTable block cache.
 /// Keyed by `(file_id, block_offset)` using index arenas (`Vec<CacheSlot>` + `u32` free list)
-/// with atomic hit/miss/eviction/byte accounting and zero-copy `PinnedBlock` handles.
+/// with per-shard hit/miss/eviction/byte accounting and zero-copy `PinnedBlock` handles.
 pub linear struct BlockCache {
     priv max_bytes: u64,
     priv active_shards: u64,
-    priv shard_budgets: Vec<u64>,
+    priv base_budget: u64,
+    priv remainder: u64,
     priv shards: Vec<std.sync.Shared<std.sync.Mutex<CacheShard>>>,
-    priv hits: std.sync.Shared<std.sync.Atomic<u64>>,
-    priv misses: std.sync.Shared<std.sync.Atomic<u64>>,
-    priv evictions: std.sync.Shared<std.sync.Atomic<u64>>,
-    priv current_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
 }
 
 pub fn BlockCache.new(max_bytes: u64) -> BlockCache {
@@ -335,18 +337,12 @@ pub fn BlockCache.with_shards(max_bytes: u64, shard_count: u64) -> BlockCache {
     let base_budget: u64 = if max_bytes == 0 { 0 } else { max_bytes / clamped }
     let remainder: u64 = if max_bytes == 0 { 0 } else { max_bytes % clamped }
 
-    let budgets: Vec<u64> = Vec.with_capacity(num_shards)
     let shards: Vec<std.sync.Shared<std.sync.Mutex<CacheShard>>> = Vec.new_linear()
 
     let i: u64 = 0
-    while i < num_shards {
-        let budget = if i < clamped {
-            base_budget + (if i < remainder { 1u64 } else { 0u64 })
-        } else {
-            0u64
-        }
-        let prot_budget = (budget * 4) / 5
-        budgets.push(budget)
+    while i < clamped {
+        let budget = base_budget + (if i < remainder { 1u64 } else { 0u64 })
+        let prot_budget = (budget / 5) * 4 + (budget % 5) * 4 / 5
         let s = std.sync.Shared.new_mutex(CacheShard.new(budget, prot_budget))
         std.Vec.push_linear(mut shards, move s)
         i = i + 1
@@ -355,12 +351,9 @@ pub fn BlockCache.with_shards(max_bytes: u64, shard_count: u64) -> BlockCache {
     BlockCache {
         max_bytes: max_bytes,
         active_shards: clamped,
-        shard_budgets: move budgets,
+        base_budget,
+        remainder,
         shards: move shards,
-        hits: std.sync.Shared.new_atomic(0u64),
-        misses: std.sync.Shared.new_atomic(0u64),
-        evictions: std.sync.Shared.new_atomic(0u64),
-        current_bytes: std.sync.Shared.new_atomic(0u64),
     }
 }
 
@@ -375,26 +368,19 @@ pub fn BlockCache.share(bc: BlockCache) -> BlockCache {
     BlockCache {
         max_bytes: bc.max_bytes,
         active_shards: bc.active_shards,
-        shard_budgets: bc.shard_budgets.clone(),
+        base_budget: bc.base_budget,
+        remainder: bc.remainder,
         shards: move shards_copy,
-        hits: bc.hits.share(),
-        misses: bc.misses.share(),
-        evictions: bc.evictions.share(),
-        current_bytes: bc.current_bytes.share(),
     }
 }
 
 pub fn BlockCache.close(move bc: BlockCache) {
-    let BlockCache { shards, hits, misses, evictions, current_bytes, .. } = move bc
+    let BlockCache { shards, .. } = move bc
     std.Vec.drain_with(move shards) { move sm =>
         std.sync.Shared.release_mutex_with(move sm) { move shard =>
             close_shard_state(move shard)
         }
     }
-    std.sync.Shared.release_atomic(move hits)
-    std.sync.Shared.release_atomic(move misses)
-    std.sync.Shared.release_atomic(move evictions)
-    std.sync.Shared.release_atomic(move current_bytes)
 }
 
 pub fn BlockCache.max_bytes(bc: BlockCache) -> u64 {
@@ -405,19 +391,13 @@ priv fn shard_index(bc: BlockCache, key: BlockKey) -> u64 {
     if bc.active_shards == 1 {
         return 0
     }
-    hash_block_key(key) % bc.active_shards
+    // Select by high bits, leaving the low bits independent of the
+    // bucket index in the per-shard map. Counts up to 16 fit in 36 bits.
+    ((hash_block_key(key) >> 32) * bc.active_shards) >> 32
 }
 
-priv fn atomic_add_u64(a: std.sync.Shared<std.sync.Atomic<u64>>, delta: u64) {
-    let _ = std.sync.Shared.with(a) { at => at.fetch_add(delta, std.sync.Ordering.Relaxed) }
-}
-
-priv fn atomic_sub_u64(a: std.sync.Shared<std.sync.Atomic<u64>>, delta: u64) {
-    let _ = std.sync.Shared.with(a) { at => at.fetch_sub(delta, std.sync.Ordering.Relaxed) }
-}
-
-priv fn atomic_load_u64(a: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
-    std.sync.Shared.with(a) { at => at.load(std.sync.Ordering.Relaxed) }
+priv fn shard_budget(bc: BlockCache, sidx: u64) -> u64 {
+    bc.base_budget + (if sidx < bc.remainder { 1u64 } else { 0u64 })
 }
 
 priv fn evict_over_budget_locked(
@@ -457,10 +437,6 @@ pub fn BlockCache.has_block(bc: BlockCache, file_id: u64, block_offset: u64) -> 
 
 /// Zero-copy refcounted lookup returning a pinned handle to the cached block bytes.
 pub fn BlockCache.get_pinned(bc: BlockCache, file_id: u64, block_offset: u64) -> Option<PinnedBlock> {
-    if bc.max_bytes == 0 {
-        atomic_add_u64(bc.misses, 1u64)
-        return .None
-    }
     let key = BlockKey { file_id: file_id, block_offset: block_offset }
     let sidx = shard_index(bc, key)
     let shards_view = std.Vec.view_linear(bc.shards)
@@ -510,7 +486,7 @@ pub fn BlockCache.put_owned_slice_and_pin(
         return PinnedBlock.from_owned(move owned_buf, slice_start, slice_end)
     }
     let sidx = shard_index(bc, key)
-    let budget = bc.shard_budgets[sidx]
+    let budget = shard_budget(bc, sidx)
     if budget == 0 || buf_len > budget {
         return PinnedBlock.from_owned(move owned_buf, slice_start, slice_end)
     }
@@ -574,7 +550,7 @@ pub fn BlockCache.put_owned_and_pin(
     }
     let key = BlockKey { file_id: file_id, block_offset: block_offset }
     let sidx = shard_index(bc, key)
-    let budget = bc.shard_budgets[sidx]
+    let budget = shard_budget(bc, sidx)
     if budget == 0 || len > budget {
         return .None
     }
@@ -590,7 +566,7 @@ pub fn BlockCache.put(bc: BlockCache, file_id: u64, block_offset: u64, data: [u8
     }
     let key = BlockKey { file_id: file_id, block_offset: block_offset }
     let sidx = shard_index(bc, key)
-    let budget = bc.shard_budgets[sidx]
+    let budget = shard_budget(bc, sidx)
     if budget == 0 || len > budget {
         return
     }
@@ -702,9 +678,9 @@ pub fn BlockCache.invalidate_file(bc: BlockCache, file_id: u64) {
 }
 
 pub fn BlockCache.stats(bc: BlockCache) -> BlockCacheStats {
-    let hits: u64 = atomic_load_u64(bc.hits)
-    let misses: u64 = atomic_load_u64(bc.misses)
-    let evictions: u64 = atomic_load_u64(bc.evictions)
+    let hits: u64 = 0u64
+    let misses: u64 = 0u64
+    let evictions: u64 = 0u64
     let cur_bytes: u64 = 0u64
     let shards_view = std.Vec.view_linear(bc.shards)
     let i: u64 = 0u64
@@ -799,48 +775,27 @@ test "BlockCache multi-worker sharded concurrent-handle get/put/invalidate stres
     let cache = BlockCache.with_shards(64 * 1024, num_shards)
     defer cache.close()
 
-    let handles: Vec<BlockCache> = Vec.new_linear()
-    let t: u64 = 0
-    while t < 4 {
-        std.Vec.push_linear(mut handles, cache.share())
-        t = t + 1
-    }
-
-    let buf: [u8; 256] = [0u8; 256]
-    let i: u64 = 0
-    while i < 200 {
-        let tid: u64 = 0
-        let hview = std.Vec.view_linear(handles)
-        while tid < 4 {
-            let c_ref = hview[tid]
-            let file_id = (tid % 4) + 1
-            let off = (i % 32) * 256
-            let fill = ((file_id * 31 + (i % 32)) & 0xFF).to_u8()
-            let bi: u64 = 0
-            while bi < 256 {
-                buf[bi] = fill
-                bi = bi + 1
-            }
-            c_ref.put(file_id, off, buf)
-
-            if c_ref.get(file_id, off) is .Some(got) {
-                assert got.len() == 256
-                let first = got[0]
-                for b in got {
-                    assert b == first
+    let failed = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move failed)
+    provide { std.tasks.PoolTasks } {
+        std.tasks.parallel_for(6u64, { worker =>
+            let c = cache.share()
+            defer c.close()
+            let buf: [u8; 256] = [0u8; 256]
+            for i in 0..640u64 {
+                let id = 1u64 + (i + worker) % 4u64
+                let off = (i % 32u64) * 256u64
+                let fill = ((id * 31u64 + i % 32u64) & 255u64).to_u8()
+                for j in 0..256u64 { buf[j] = fill }
+                c.put(id, off, buf)
+                if c.get(id, off) is .Some(got) {
+                    if !std.bytes.eq(got.view_of(), buf) { std.sync.Shared.with(failed) { a => a.store(true, .Release) } }
                 }
+                if i % 41u64 == worker { c.invalidate_file(id) }
             }
-            if (i % 50) == 49 {
-                c_ref.invalidate_file(file_id)
-            }
-            tid = tid + 1
-        }
-        i = i + 1
+        })
     }
-
-    std.Vec.drain_with(move handles) { move c_ref =>
-        c_ref.close()
-    }
+    assert !std.sync.Shared.with(failed) { a => a.load(.Acquire) }
 
     let st = cache.stats()
     assert st.hits > 0
@@ -892,4 +847,33 @@ test "BlockCache has_block, invalidate_files, and put_owned_slice_and_pin zero-c
     assert cache.has_block(11u64, 0u64)
     assert !cache.has_block(12u64, 0u64)
     assert cache.has_block(13u64, 0u64)
+}
+
+test "BlockCache shard mapping uses high bits, preserves all bytes and keeps MRU stable" {
+    assert std.mem.align_of<CacheShard>() >= 128
+    for count in 1u64..17u64 {
+        let cache = BlockCache.with_shards(102403, count)
+        defer cache.close()
+        let sizes: u64 = 0
+        let seen: [bool; 16] = [false; 16]
+        for i in 0u64..1024u64 {
+            let key = BlockKey { file_id: 42u64, block_offset: 4096u64 * i }
+            let slot = shard_index(cache, key)
+            if count == 16 { assert slot == hash_block_key(key) >> 60 }
+            seen[slot] = true
+        }
+        for i in 0u64..count {
+            assert seen[i]
+            sizes = sizes + shard_budget(cache, i)
+        }
+        assert sizes == cache.max_bytes()
+        cache.put(17u64, 0u64, "abc")
+        for _i in 0u64..16u64 { assert cache.get(17u64, 0u64) is .Some(_) }
+        let slot = shard_index(cache, BlockKey { file_id: 17u64, block_offset: 0u64 })
+        std.sync.Shared.with_mutex(std.Vec.view_linear(cache.shards)[slot]) { shard =>
+            assert shard.protected.head == shard.protected.tail
+            assert shard.protected.bytes == 3 && shard.probationary.bytes == 0
+        }
+        assert cache.stats().hits == 16
+    }
 }

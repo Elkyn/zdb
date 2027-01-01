@@ -127,7 +127,7 @@ priv fn run_tcp_reader(
     to_id: u32,
     move state: std.sync.Shared<std.sync.Mutex<TcpNetState>>,
     move stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     defer std.sys.Net.close_quiet(move cfd)
     defer close_tcp_net_state(move state)
     defer std.sync.Shared.release_atomic(move stop)
@@ -557,7 +557,7 @@ priv fn ClusterNode.mutate(
         let poll = std.sync.Shared.with_mutex(n.stack) { mut opt =>
             let cur = std.mem.replace(mut opt, .None)
             match move cur {
-                .None => zdb_core.consensus.raft.ProposalPollResult.NotLeader { leader_hint: .None },
+                .None => zdb_core.consensus.raft.ProposalPollResult.OutcomeUnknown,
                 .Some(s) => {
                     let r = s.raft.poll_proposal(idx, term)
                     let prev = std.mem.replace(mut opt, .Some(move s))
@@ -568,7 +568,7 @@ priv fn ClusterNode.mutate(
         }
         match move poll {
             .Committed(o) => return .Ok(move o),
-            .NotLeader { leader_hint } => return .NotLeader(leader_hint),
+            .OutcomeUnknown => return .TimedOut,
             .Pending => {}
         }
         let _ = try { std.tasks.sleep(std.time.millis(5))? }

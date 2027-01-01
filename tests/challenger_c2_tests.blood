@@ -1400,6 +1400,7 @@ test "c2.query: RefResolver 256-target and 4 MiB byte cap across shards" {
     let clk = zdb_core.io.clock.SimClock.new(1000i64)
     defer clk.close()
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -1505,6 +1506,7 @@ test "c2.query: ScatterGatherExecutor parallel wildcard retarget and cursor pagi
     let clk = zdb_core.io.clock.SimClock.new(1000i64)
     defer clk.close()
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {
@@ -1595,6 +1597,7 @@ test "c2.query: ScatterGatherExecutor multi-shard fulltext ranking with fulltext
     let clk = zdb_core.io.clock.SimClock.new(1000i64)
     defer clk.close()
     provide {
+        std.tasks.PoolTasks,
         zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
         zdb_core.io.clock.SimClockLayer(clk.handle()),
     } {

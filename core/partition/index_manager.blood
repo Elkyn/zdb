@@ -20,6 +20,8 @@ pub enum IndexManagerError {
 }
 
 priv struct IndexManagerState {
+    // Local proof, invalidated by catalog replacement or a state transition.
+    prepared: Map<u32, bool> = Map.new(),
     defs: Vec<zdb_core.model.schema.IndexDef>,
     total_writes: u64,
     total_entries_put: u64,
@@ -181,7 +183,7 @@ pub fn IndexManager.add_index(
             if existing.id == def.id {
                 fail IndexManagerError.DuplicateIndexId
             }
-            if existing.name == def.name {
+            if existing.name == def.name && existing.state != .Dropping && def.state != .Dropping {
                 fail IndexManagerError.DuplicateIndexName
             }
         }
@@ -198,13 +200,15 @@ pub fn IndexManager.upsert_index(
         let i: u64 = 0u64
         while i < st.defs.len() {
             if st.defs[i].id == def.id {
+                if st.defs[i].state == .Dropping && def.state != .Dropping { fail IndexManagerError.DuplicateIndexId }
+                let _ = st.prepared.remove(def.id)
                 st.defs[i] = clone_index_def(def)
                 return
             }
             i = i + 1u64
         }
         for existing in st.defs.view_of() {
-            if existing.name == def.name {
+            if existing.name == def.name && existing.state != .Dropping && def.state != .Dropping {
                 fail IndexManagerError.DuplicateIndexName
             }
         }
@@ -237,6 +241,44 @@ pub fn IndexManager.sync_from_schema_registry(
     }
 }
 
+/// The caller holds the engine mutation gate and has checked every partition
+/// against this exact definition. Foreground mutations maintain Building keys.
+pub fn IndexManager.confirm_local_coverage(
+    im: IndexManager, def: zdb_core.model.schema.IndexDef,
+) -> bool {
+    std.sync.Shared.with_mutex(im.inner) { mut st =>
+        for current in st.defs.view_of() {
+            if current.id == def.id && current.state == .Building && current == def {
+                st.prepared.insert(def.id, true)
+                return true
+            }
+        }
+        false
+    }
+}
+
+pub fn IndexManager.locally_prepared(im: IndexManager, index_id: u32) -> bool {
+    std.sync.Shared.with_mutex(im.inner) { st => st.prepared.get(index_id) ?? false }
+}
+
+// A Raft Ready entry conveys catalog intent. This member may still need to
+// complete its own validation. The marker and applied index share a WAL batch.
+pub fn publication_pending_key(index_id: u32) -> Vec<u8> {
+    zdb_core.codec.storage_codec.encode_meta_key(
+        zdb_core.partition.security_catalog.catalog_partition_id, "idx_publish:$index_id",
+    )
+}
+
+pub fn IndexManager.publication_pending(
+    lsm: zdb_core.storage.lsm.LsmEngine, index_id: u32,
+) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { IndexManagerError } {
+    let key = publication_pending_key(index_id)
+    let value = try { lsm.get(key.view_of(), .None)? } catch { _ => fail IndexManagerError.StorageFailure }
+    let .Some(v) = move value else { return false }
+    if v.len() != 1u64 || v[0] != 1u8 { fail IndexManagerError.StorageFailure }
+    true
+}
+
 pub fn IndexManager.set_index_state(
     im: IndexManager,
     index_id: u32,
@@ -246,6 +288,8 @@ pub fn IndexManager.set_index_state(
         let i: u64 = 0u64
         while i < st.defs.len() {
             if st.defs[i].id == index_id {
+                if st.defs[i].state == .Dropping && state != .Dropping { return false }
+                let _ = st.prepared.remove(index_id)
                 st.defs[i].state = state
                 return true
             }
@@ -260,6 +304,7 @@ pub fn IndexManager.remove_index(im: IndexManager, index_id: u32) -> bool {
         let i: u64 = 0u64
         while i < st.defs.len() {
             if st.defs[i].id == index_id {
+                let _ = st.prepared.remove(index_id)
                 let k = i
                 while k + 1u64 < st.defs.len() {
                     st.defs[k] = clone_index_def(st.defs[k + 1u64])
@@ -324,7 +369,7 @@ pub fn IndexManager.find_matching_indexes(
     std.sync.Shared.with_mutex(im.inner) { mut st =>
         let out: Vec<zdb_core.model.schema.IndexDef> = Vec.new()
         for d in st.defs.view_of() {
-            if IndexManager.matches_path(d, path) {
+            if d.state != .Dropping && IndexManager.matches_path(d, path) {
                 out.push(clone_index_def(d))
             }
         }
@@ -338,11 +383,28 @@ pub fn IndexManager.find_index_by_name(
 ) -> Option<zdb_core.model.schema.IndexDef> {
     std.sync.Shared.with_mutex(im.inner) { mut st =>
         for d in st.defs.view_of() {
-            if d.name == name {
+            if d.name == name && d.state != .Dropping {
                 return .Some(clone_index_def(d))
             }
         }
         .None
+    }
+}
+
+pub fn IndexManager.has_dropping_index(im: IndexManager) -> bool {
+    std.sync.Shared.with_mutex(im.inner) { st =>
+        for d in st.defs.view_of() {
+            if d.state == .Dropping { return true }
+        }
+        false
+    }
+}
+
+pub fn IndexManager.building_ids(im: IndexManager) -> Vec<u32> {
+    std.sync.Shared.with_mutex(im.inner) { st =>
+        let ids: Vec<u32> = Vec.new()
+        for d in st.defs.view_of() { if d.state == .Building { ids.push(d.id) } }
+        ids
     }
 }
 
@@ -579,7 +641,85 @@ pub fn IndexManager.stage_index_def(
     IndexManager.validate_def(def)?
     let key = index_def_meta_key(partition_id, def.id)
     let val = IndexManager.encode_index_def(def)
-    batch.put(key.view_of(), val.view_of())
+    batch.put_owned(move key, move val)
+}
+
+// Numeric IDs are physical key prefixes. A replica can still be sweeping
+// an old prefix after another replica has removed its definition. Reserve
+// IDs at logical drop so allocation never depends on local sweep timing.
+priv fn retired_id_key(index_id: u32) -> Vec<u8> {
+    zdb_core.codec.storage_codec.encode_meta_key(
+        zdb_core.partition.security_catalog.catalog_partition_id, "retired_idx:$index_id",
+    )
+}
+
+priv fn retired_max_key() -> Vec<u8> {
+    zdb_core.codec.storage_codec.encode_meta_key(
+        zdb_core.partition.security_catalog.catalog_partition_id, "retired_idx_max",
+    )
+}
+
+pub fn IndexManager.is_retired(
+    lsm: zdb_core.storage.lsm.LsmEngine, index_id: u32,
+) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { IndexManagerError } {
+    let key = retired_id_key(index_id)
+    let value = try { lsm.get(key.view_of(), .None)? } catch { _ => fail IndexManagerError.StorageFailure }
+    value is .Some(_)
+}
+
+priv fn read_retired_max(
+    lsm: zdb_core.storage.lsm.LsmEngine,
+) -> u32 needs { zdb_core.io.storage_io.StorageIo } fails { IndexManagerError } {
+    let key = retired_max_key()
+    let value = try { lsm.get(key.view_of(), .None)? } catch { _ => fail IndexManagerError.StorageFailure }
+    if value is .Some(bytes) {
+        if bytes.len() != 4u64 { fail IndexManagerError.CorruptIndexDef }
+        return std.bytes.load_u32_be(bytes.view_of(), 0u64)
+    }
+    0u32
+}
+
+pub fn IndexManager.next_catalog_id(
+    im: IndexManager, lsm: zdb_core.storage.lsm.LsmEngine,
+) -> u32 needs { zdb_core.io.storage_io.StorageIo } fails { IndexManagerError } {
+    let high = read_retired_max(lsm)?
+    if high == std.u32.MAX { fail IndexManagerError.InvalidIndexDef }
+    let id = std.num.max(im.next_auto_index_id(), high + 1u32)
+    if id == std.u32.MAX && im.get_index(id) is .Some(_) { fail IndexManagerError.InvalidIndexDef }
+    id
+}
+
+/// Stage all catalog changes into the caller's WAL batch. Publish the
+/// in-memory transition only after this batch (including Raft apply) succeeds.
+pub fn IndexManager.stage_drop(
+    lsm: zdb_core.storage.lsm.LsmEngine, mut batch: zdb_core.storage.wal.WriteBatch,
+    existing: zdb_core.model.schema.IndexDef,
+) needs { zdb_core.io.storage_io.StorageIo } fails { IndexManagerError } {
+    let catalog = zdb_core.partition.security_catalog.catalog_partition_id
+    let def = clone_index_def(existing)
+    def.state = .Dropping
+    IndexManager.stage_index_def(mut batch, catalog, def)?
+    batch.delete_owned(index_state_meta_key(catalog, def.id))
+    batch.delete_owned(publication_pending_key(def.id))
+    let marker = retired_id_key(def.id)
+    batch.put(marker.view_of(), [1u8])
+    if def.id > read_retired_max(lsm)? {
+        let high: Vec<u8> = Vec.with_capacity(4u64)
+        high.push_u32_be(def.id)
+        batch.put_owned(retired_max_key(), move high)
+    }
+}
+
+pub fn IndexManager.drop_catalog_index(
+    im: IndexManager, lsm: zdb_core.storage.lsm.LsmEngine, index_id: u32,
+) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { IndexManagerError } {
+    if im.get_index(index_id) is .Some(existing) {
+        if existing.state == .Dropping { return }
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        IndexManager.stage_drop(lsm, mut batch, existing)?
+        try { let _ = lsm.apply_write_batch(batch, true)? } catch { _ => fail IndexManagerError.StorageFailure }
+        let _ = im.set_index_state(index_id, .Dropping)
+    }
 }
 
 pub fn IndexManager.stage_delete_index_def(
@@ -589,8 +729,11 @@ pub fn IndexManager.stage_delete_index_def(
 ) {
     let dk = index_def_meta_key(partition_id, index_id)
     let sk = index_state_meta_key(partition_id, index_id)
-    batch.delete(dk.view_of())
-    batch.delete(sk.view_of())
+    batch.delete_owned(move dk)
+    batch.delete_owned(move sk)
+    if partition_id == zdb_core.partition.security_catalog.catalog_partition_id {
+        batch.delete_owned(publication_pending_key(index_id))
+    }
 }
 
 pub fn IndexManager.persist_index_def(
@@ -600,6 +743,10 @@ pub fn IndexManager.persist_index_def(
 ) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { IndexManagerError } {
     let batch = zdb_core.storage.wal.WriteBatch.new()
     IndexManager.stage_index_def(mut batch, partition_id, def)?
+    batch.delete_owned(index_state_meta_key(partition_id, def.id))
+    if partition_id == zdb_core.partition.security_catalog.catalog_partition_id {
+        batch.delete_owned(publication_pending_key(def.id))
+    }
     try {
         let _ = lsm.apply_write_batch(batch, true)?
     } catch {
@@ -995,7 +1142,6 @@ priv fn stage_record_index_updates_for_def_counted(
         .Some(nv) => IndexManager.build_record_index_keys(partition_id, def, path, nv)?,
         .None => Vec.new(),
     }
-    let empty_val: [u8] = []
     let puts: u64 = 0u64
     let dels: u64 = 0u64
     for ok in old_keys.view_of() {
@@ -1004,9 +1150,10 @@ priv fn stage_record_index_updates_for_def_counted(
             dels = dels + 1u64
         }
     }
-    for nk in new_keys.view_of() {
-        if !contains_key(old_keys.view_of(), nk.view_of()) {
-            batch.put(nk.view_of(), empty_val)
+    for i in 0u64..new_keys.len() {
+        if !contains_key(old_keys.view_of(), new_keys[i].view_of()) {
+            let key = std.mem.replace(mut new_keys[i], Vec.new())
+            batch.put_owned(move key, Vec.new())
             puts = puts + 1u64
         }
     }
@@ -1177,8 +1324,8 @@ priv fn locate_index_key_components_end(
         fail IndexManagerError.CorruptIndexKey
     }
     let off: u64 = 1u64
-    let _pid = try {
-        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
+    try {
+        zdb_core.codec.storage_codec.skip_bytes(key, mut off)?
     } catch {
         _ => fail IndexManagerError.CorruptIndexKey
     }
@@ -1219,20 +1366,8 @@ pub fn IndexManager.extract_index_key_path_view(
     def: zdb_core.model.schema.IndexDef,
 ) -> zdb_core.model.path.Path fails { IndexManagerError } {
     let off = locate_index_key_components_end(key, def)?
-    let raw_path = try {
-        zdb_core.codec.storage_codec.decode_bytes(key, mut off)?
-    } catch {
-        _ => fail IndexManagerError.CorruptIndexKey
-    }
-    if off != key.len {
-        fail IndexManagerError.CorruptIndexKey
-    }
-    let parsed = try {
-        zdb_core.model.path.Path.parse_bytes(raw_path.view_of())?
-    } catch {
-        _ => fail IndexManagerError.CorruptIndexKey
-    }
-    parsed
+    try { zdb_core.codec.storage_codec.decode_key_path(key, off)? }
+        catch { _ => fail IndexManagerError.CorruptIndexKey }
 }
 
 pub fn IndexManager.decode_index_key_path(
