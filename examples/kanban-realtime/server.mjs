@@ -129,9 +129,15 @@ export async function proxyToUpstream(req, res, reqUrl, targetOrigin, maxBytes =
         "Cache-Control": "no-store",
         Connection: "close",
       });
-      res.end("Payload Too Large", () => {
-        if (!req.destroyed) req.destroy();
-      });
+      // No more body buffers. A reset with unread request data can
+      // discard the 413 before the client sees it. Allow a bounded
+      // graceful close even when the client stops writing mid-body.
+      const socket = req.socket;
+      const deadline = setTimeout(() => socket.destroy(), 1000);
+      deadline.unref();
+      socket.once("close", () => clearTimeout(deadline));
+      req.resume();
+      res.end("Payload Too Large");
       return;
     }
     throw err;

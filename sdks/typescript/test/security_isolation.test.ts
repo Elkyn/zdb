@@ -1365,7 +1365,7 @@ test("Concurrent authenticate() locks OfflineZdbClient and blocks previous-user 
   await client.close();
 });
 
-test("Kanban proxy enforces MAX_PROXY_BODY_BYTES and returns 413 on oversized POST bodies", async () => {
+test("Kanban proxy enforces MAX_PROXY_BODY_BYTES and returns 413 on oversized POST bodies", async (t) => {
   const kanbanServerPath = path.join(repoRoot, "examples/kanban-realtime/server.mjs");
   const mod = (await import(pathToFileURL(kanbanServerPath).href)) as {
     MAX_PROXY_BODY_BYTES: number;
@@ -1400,8 +1400,14 @@ test("Kanban proxy enforces MAX_PROXY_BODY_BYTES and returns 413 on oversized PO
   });
   await new Promise<void>((resolve) => proxySrv.listen(0, "127.0.0.1", () => resolve()));
   const proxyPort = (proxySrv.address() as net.AddressInfo).port;
+  t.after(() => {
+    for (const server of [proxySrv, upstreamSrv]) {
+      server.close();
+      server.closeAllConnections();
+    }
+  });
 
-  try {
+  {
     // 1. Oversized Content-Length (> MAX_PROXY_BODY_BYTES) -> rejected immediately with 413, never forwarded
     const clResp = await new Promise<{ status: number; body: string }>((resolve, reject) => {
       const req = http.request(
@@ -1417,18 +1423,15 @@ test("Kanban proxy enforces MAX_PROXY_BODY_BYTES and returns 413 on oversized PO
         },
         (res) => {
           const chunks: Buffer[] = [];
+          res.on("error", reject);
           res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
           res.on("end", () =>
             resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }),
           );
         },
       );
-      req.on("error", (err) => {
-        // Ignore EPIPE/ECONNRESET if server closes socket right after sending 413
-        if ((err as NodeJS.ErrnoException).code !== "EPIPE" && (err as NodeJS.ErrnoException).code !== "ECONNRESET") {
-          reject(err);
-        }
-      });
+      req.on("error", reject);
+      req.setTimeout(5000, () => req.destroy(new Error("413 response timed out")));
       req.end(Buffer.alloc(1024, 0x61));
     });
     assert.equal(clResp.status, 413);
@@ -1450,17 +1453,15 @@ test("Kanban proxy enforces MAX_PROXY_BODY_BYTES and returns 413 on oversized PO
         },
         (res) => {
           const chunks: Buffer[] = [];
+          res.on("error", reject);
           res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
           res.on("end", () =>
             resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }),
           );
         },
       );
-      req.on("error", (err) => {
-        if ((err as NodeJS.ErrnoException).code !== "EPIPE" && (err as NodeJS.ErrnoException).code !== "ECONNRESET") {
-          reject(err);
-        }
-      });
+      req.on("error", reject);
+      req.setTimeout(5000, () => req.destroy(new Error("413 response timed out")));
       const block = Buffer.alloc(64 * 1024, 0x62);
       // 17 * 64 KiB = 1 MiB + 64 KiB > MAX_PROXY_BODY_BYTES
       for (let i = 0; i < 17; i++) {
@@ -1486,8 +1487,5 @@ test("Kanban proxy enforces MAX_PROXY_BODY_BYTES and returns 413 on oversized PO
     assert.equal(okJson.receivedBytes, validPayload.length);
     assert.equal(upstreamHits, 1);
     assert.equal(lastUpstreamBody, validPayload);
-  } finally {
-    proxySrv.close();
-    upstreamSrv.close();
   }
 });
