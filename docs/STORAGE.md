@@ -1,0 +1,177 @@
+# Storage and recovery
+
+Hemefox keeps the write-ahead log (WAL), sorted tables and manifest in the data directory. A write batch can span record, index, journal, receipt and metadata keys. Hemefox assigns the batch one storage sequence. Partition revisions are separate application-level counters.
+
+## Opening the data directory
+
+Run one process per data directory. Each Hemefox server and embedded POSIX engine takes a nonblocking exclusive lock on the directory before reading the manifest or repairing a WAL. Shared handles, table views, iterators and checkpoints can extend the lifetime of the lock. Close them all before reopening. Closing a C handle retires its ID immediately. The last in-flight request releases the resources it still uses. A second open returns `DirectoryBusy`. Stop the other owner before retrying. The kernel releases the lock on process exit. There is no lock file to remove.
+
+Use local storage with advisory directory locks, directory sync and atomic rename. The final component must be a directory, with no symlink. The parent must be readable. On a dedicated volume mounted at `/data`, use a directory such as `/data/records` and give the service permission to list `/data`. Restore also needs permission to create a sibling directory. A custom `StorageIo` provider must enforce single ownership when it can share persistent files between processes.
+
+## When a write is durable
+
+The log records the batch before the storage engine publishes its entries. A synchronous completion waits for the log flush. Group commit lets several writes share that flush. The storage engine supports multiple detached batches. The server releases the exclusive engine lock for disk I/O and waits for the previous flush before admitting the next exclusive batch. This allows one outstanding flush on that path. Ordinary readers see at most the durable sequence during a pending durable write. A job-local guard permits internal work on the applied sequence. The guard does not acknowledge writes to clients.
+
+In embedded code, `apply_write_batch_deferred_sync` returns the applied sequence. Ordinary readers cannot see those writes until `sync_wal` or a later successful sync makes the whole prefix durable. A synchronous write during an open pipeline batch returns `WriteStall`. The same error occurs when a deferred group fills the immutable MemTable queue and the oldest table still needs a sync. Finish the pending group before retrying. Aborting after applying entries blocks further operations until reopen. An explicitly asynchronous write (`sync_wal=false`) may be visible before sync and can be lost on a crash. Do not use this mode for durable acknowledgements. Switching between asynchronous and deferred writes requires a successful sync first. Otherwise the engine returns `WriteStall` and preserves the current snapshot. Before publishing an automatic MemTable flush, Hemefox synchronizes any asynchronous WAL prefix covered by that table.
+
+Every detached ticket owns its engine until the caller consumes it with `sync()` or `abort()`. Consume tickets in submission order. A later flush waits for its predecessors, so starting it on the same thread while holding an earlier ticket can stall indefinitely. An abort poisons the engine and wakes waiting writers.
+
+An explicit `flush()` returns `WriteStall` while a WAL ticket is outstanding. Once the required writes are durable, a full immutable queue is drained by at least one slot before freezing another table. During a flush the engine copies up to 256 rows at a time. It starts a new chunk after 128 KiB, finishing the current row first. The MemTable mutex is released before writing each chunk. Bloom filter construction retains eight bytes of hash data per distinct key and another eight for each extracted prefix.
+
+An interrupted submission may have committed. Reuse the same client ID and mutation ID when retrying. After a storage error, check the device and filesystem before reopening. A successful read from the OS cache does not establish that a failing device retained the data. Restore a verified backup on healthy media if persistence is in doubt.
+
+For embedded diagnostics, `last_wal_failure()` reports the most recent write failure on that handle. It includes the underlying cause, the highest sequence fully written and the phase (`Rotation`, `Append`, `CommitSync` or `SidecarSync`). A rotation failure precedes the incoming group. A completed append followed by a sync failure leaves the outcome uncertain. The diagnostic is shared by all callers and persists after a successful retry. Use receipts to resolve the outcome of a particular mutation.
+
+### Recovery modes
+
+A durable group can contain one or more atomic batches. Recovery checks frame lengths, sequence numbers and CRC32C. It can retain a contiguous prefix of complete unacknowledged batches. It never skips a damaged frame to apply later data. Replaying a complete tail includes a file sync before readers, receipts or the archiver can see it.
+
+| Setting | Recorded sequence | Commit order |
+| --- | --- | --- |
+| Server and benchmark default | Two alternating checksummed slots in the 64-byte WAL segment header | Write the frames and the next slot, then sync the segment once |
+| `--durable-watermark` or `HEMEFOX_DURABLE_WATERMARK=true` | Two alternating checksummed slots in `wal_durable.meta` | Write and sync the frames, then write and sync the separate watermark |
+
+The embedded `LsmConfig` defaults to the separate watermark. Both modes protect the sequence reached by an explicit `sync_wal`, including earlier asynchronous writes. Reopening an existing WAL requires successful replay before it accepts new writes. Detaching a flush ticket requires an open pipeline batch.
+
+The highest valid recorded sequence is a lower bound on the prefix that must survive. In the one-sync mode the slot can reach disk **before** some of the frames in a group. This can force the database to refuse startup after a power cut, even for a group that the client never saw acknowledged. The separate watermark avoids advancing the sidecar before the log sync. The two inline slots share a header and can be lost together. A sidecar can reveal loss of the latest log and its marker when the remaining files fall short of its sequence. Inline mode has no independent copy of that sequence outside the log. Either mode can refuse an interrupted group if a later sync-marked frame survives beyond a gap. A frame flag alone never proves that a sync completed.
+
+Both modes refuse startup with `CorruptWal` if a required frame is missing or damaged, or a hole precedes an intact later sync-marked frame. This includes zeroed headers, invalid lengths and checksum mismatches. A damaged sequence slot can also prevent repair. Reaching the end of a file or clean padding beyond a surviving slot cannot prove that every frame in a group survived. For an ambiguous active slot, Hemefox requires the recorded generation, version and checksum to confirm the exact next slot at the end of replay. Damage confined to the tag or one 32-bit sequence word can pass that check. A recognized predecessor with a damaged tag leaves the newer intact slot authoritative. For a sealed segment, the next segment’s checked base can also confirm the end of an otherwise intact log. With a damaged slot, a zero-length header followed by nonzero data cannot establish a complete prefix. Hemefox refuses to open without rewriting those bytes. To bound recovery work, the search for later marked frames checks plausible sequence numbers and refuses repair if candidate payload checksums would cover more than twice the remaining bytes.
+
+Each log segment is synced and published before its `active_<number>_<base>_<checksum>.head` marker. The marker records the segment ID and the last sequence before its first frame. It stays in the directory until the segment is pruned. In separate-watermark mode the first segment and its sidecar both become durable before the marker. An interrupted first open can therefore finish by verifying the unmarked segment and publishing the missing metadata.
+
+Recovery verifies the physical log prefix independently of the sequence already covered by sorted tables. After the first successful WAL initialization the manifest records that a log must exist. Opening that directory with no segments fails, even if the whole WAL directory is gone.
+
+Startup checks each live table’s size, entry count, sequence range, key bounds and unbounded deletions against the manifest. It checks the first and last data blocks against the index, decoding single-block files once. Other data blocks are verified on access. Higher levels must have ordered lower and upper bounds. Range deletion metadata is decoded through a 128 KiB buffer. The decoded keys remain resident with the reader. The checks and WAL replay must succeed before orphaned tables can be removed. A missing manifest alongside existing logs or tables prevents startup.
+A separate-watermark log with a published head requires its sidecar even when opened through the standalone WAL API. An unpacked checkpoint with only a bare log header and no published head can initialize a fresh watermark. No combination of local checksums can establish that independently lost or replaced copies of **all** recovery evidence were once present.
+
+When the server reports `WAL recovery refused`, read `segment_id`, `byte_offset`, `reason`, `verified_seq` and `required_seq`. The last two fields describe how far replay got and the lower bound it had to reach. If the first retained segment starts ahead of the flushed prefix, `verified_seq` is zero and `manifest_floor` gives the separate coverage recorded in the manifest. When a directory or header failure prevents reading the watermark, `required_seq` can be `unknown`. A numeric zero is also valid for an empty prefix. For `SegmentIo`, inspect the accompanying OS error. The byte offset points to the requested header, payload or repair range. An incomplete prefix alone cannot distinguish media damage from a group interrupted during sync.
+
+If recovery refuses to open, preserve the whole directory and restore a verified backup to a fresh directory on healthy storage. Replay verified archives to the desired recovery point. Do not delete a marker, edit the watermark or trim the log by hand.
+
+### Continuous archiving
+
+Use the backup API for a running database. It captures a consistent checkpoint. The archiver requires an attached engine or WAL. It samples the retained interval, byte offset and sequence together after all configured syncs complete. It reads through that offset, validates every frame in the prefix and exports immutable segment headers and frames. The mutable local slots stay on the host. It checks that the retained files cover consecutive segment IDs and sequences through the recorded watermark, even if the active segment has no frames. New data must extend the previously archived bytes. A missing file or shortened prefix stops publication and leaves the retention point unchanged.
+
+While an archive reader holds a segment, cleanup records a pending prune and returns. Appends and rotations continue. The next flush or background archive poll retries with the current retention limits. A crash can leave obsolete files separated by a gap below the manifest floor. The archiver starts with the contiguous suffix and still checks its starting sequence against the remote manifest. A successful manifest upload allows pruning through the last archived sealed segment. Check `wal_prune_errors_total` for cleanup failures. The engine keeps the last error in `LsmStats.last_prune_error` and retries obsolete segments and leftover markers on subsequent passes.
+
+If the durable interval has not changed, the background worker skips scanning until cleanup is due or 30 seconds have elapsed. It checks these conditions once per poll. Explicit archive requests always perform the full check. The worker counts failures to delete superseded objects in `archive_delete_errors_total` and retries in memory. A restart can lose a pending deletion. Configure a retention policy for obsolete objects separately from the active backup set.
+
+The archive keeps a root manifest under `wal/<epoch>/<node>/wal_manifest.json`. Version 1 stores all entries inline. Version 2 references immutable pages by SHA-256. A history page holds up to 64 complete segments. A timeline page holds up to 4,096 sequence ranges with their archive observation times. An observation records when the archiver saw a durable range, which can be later than the client commit. For an exact batch boundary, select a sequence number.
+
+The archiver uploads pages before publishing the new root. CRC32C protects the manifest. With a signing key, HMAC-SHA256 also covers the page references and restore verifies the content digests. Configure the same key for archive and restore. Retain every object reachable from any backup or current root. Expiring log pages by age alone can make older checkpoints unusable.
+
+Each manifest or page must fit within 8 MiB and the configured object response limit. A root can reference at most 4,096 history pages, and each segment can reference at most 4,096 timeline pages. Publication stops before exceeding those limits. The WAL stays pinned, so monitor free space and archive failures. Plan a new checkpoint and a separate archive lineage before reaching a limit. Restore skips history covered by the checkpoint, validates the selected pages and charges downloaded history and timeline pages against the restore byte budget.
+
+Point-in-time restore validates each downloaded segment before replay in a private directory. It groups up to 64 frames or 1 MiB of payload per sync. A larger frame receives its own barrier. Restore syncs the final group in each segment, checks the durable sequence and stops at the requested target before publishing the restored directory. A failed barrier aborts publication.
+
+### Interrupted restore
+
+A `RestoredCleanupRequired` result means the new directory was installed and synced, but removing a scratch directory or syncing its parent failed. The CLI reports the path. HTTP administration returns `restored_cleanup_required`. Keep the service stopped and inspect the destination, staging and previous paths before proceeding. Do not repeat the restore against that target automatically.
+
+Restore into an unused path whenever possible. Stop any process using the target before replacing it. A restore takes the parent lock exclusively during publication and also locks the existing target. An open on a sibling can briefly return `DirectoryBusy` during this interval.
+
+A crash between renames can leave the target absent. An interrupted in-place replacement on a mount can leave files from both generations. Opening the database checks for `<target>.restore_prev.*` and `<target>.restore_staging.*` beside it and for `.restore_prev.*` or `.restore_staging.*` inside it. If any remain, `InterruptedRestore` stops startup, including creation of a new empty database. This also applies to abandoned staging directories from a failed download.
+
+1. Keep the service stopped. Preserve the target and all staging and previous directories together.
+2. Restore a verified backup and its archived log into a fresh path. Do not combine individual files from different generations.
+3. Open that path in isolation. Verify the database epoch, recovery point, application records and authorization rules. Point the stopped service at the verified path before restarting it.
+
+### Switching durability modes
+
+To change modes, stop the server cleanly and restart it with the new setting. Hemefox validates the previous evidence first. A change in log format rotates the active segment before accepting new writes. The old lower bound remains in force until the new segment and watermark are durable.
+
+When creating a directory Hemefox syncs its entry in the parent. Startup resolves the data and WAL paths and syncs each directory and its ancestors on the same device. It stops before crossing to a different device. The process must be able to open those directories for synchronization. Routine manifest replacement syncs the containing directory. These barriers complete publication after a process exits between rename and directory sync. If a required sync fails, open fails.
+
+### File synchronization
+
+| Host | Data-file synchronization | Directory synchronization |
+| --- | --- | --- |
+| macOS on Apple silicon | `fcntl(F_FULLFSYNC)`, with `fsync` only when full sync is unavailable | `Fs.sync_dir_os` |
+| Linux on x86-64-v3 | `fdatasync`, with `fsync` if the operation is unavailable | `Fs.sync_dir_os` |
+
+These calls depend on the filesystem and device honoring flush requests. A disk benchmark must identify the filesystem, storage type, sync setting and whether the engine also synchronizes a separate durable-sequence metadata file. An asynchronous load or an in-memory simulation has a different durability contract. The benchmark option `--io=sim` uses the compiled checksum provider with a simulated disk. Use POSIX I/O for host storage measurements.
+
+`scripts/build.sh tools` selects Arm CRC or SSE4.2 when the build host advertises the instructions. `BLOOD_CPU=generic scripts/build.sh tools` selects the portable checksum for a binary that must run on other CPUs. Linux x86-64 release builds use `BLOOD_CPU=x86-64-v3 scripts/build.sh tools` on a compatible builder. Both use the same POSIX I/O and disk format. Both executables run `--verify-crc` during the build. This compares the compiled provider with portable CRC32C and checks the WAL and table formats in both directions. A checksum detects accidental corruption. It does not authenticate a backup.
+
+## Batch and entry sizes
+
+The maximum encoded WAL batch is 32 MiB. A smaller frame limit can be set when opening an embedded database. It applies to new writes. Recovery uses the format limit to validate earlier frames, including later sync markers after a damaged frame. The segment rotation target defaults to 16 MiB. A single commit group can exceed this target. The WAL, archiver and restore reader share a 64 MiB file limit. Recovery rejects oversized files before reading frames. Group commit splits its queue before assigning sequences, at 64 batches or 64 MiB minus 64 bytes of header space. It never splits an individual batch. A caller assembling a group explicitly must stay within the same byte limit or handle `FrameTooLarge`.
+
+One key and value together must fit in a 16 MiB uncompressed data block after reserving 25 bytes for the entry header and restart information. An oversized entry returns `FrameTooLarge` before the engine allocates a sequence or appends data. The check applies to each entry separately. Each endpoint of a range deletion is limited to 16 MiB. The same checks apply during replay. The HTTP and WebSocket interfaces have their own [message limits](REALTIME.md#delivery-and-limits).
+
+A flush or compaction error after a confirmed commit does not reverse the commit. Check `maintenance_errors_total` and `LsmStats.last_maintenance_error` when investigating a backlog.
+
+## Lookup and compaction
+
+The active MemTable uses a skip list. Each node has a 24-byte header, one 8-byte offset per level, and adjacent key and value bytes. Offsets survive growth of the arena. Entries with the same user key are ordered by descending sequence. A point tombstone removes a particular key. A range tombstone covers a half-open interval.
+
+Flush writes frozen entries and range tombstones in chunks of at most 256 records, targeting 128 KiB. A larger record can occupy its own chunk. The writer releases the table lock before checksumming or writing the chunk. A table containing only range tombstones still records its sequence bounds and participates in snapshot reads. Empty batches advance the log sequence without discarding the segments needed to recover it.
+
+A manifest change publishes a new `SstView` under the engine state lock. The view maps each manifest file to its open reader slot. A lookup checks the file ID before retaining the reader. Disk reads run after the state lock is released. Compaction can retire an old file while a reader still holds it. Its last reader closes the file.
+
+The block cache stores verified table blocks. Each shard owns its byte allowance and two recency lists. A first access admits a block to the probationary list. A hit promotes it when the protected list can hold it. A pinned block survives eviction until the consumer releases it. The byte limit applies to cache residency. It does not bound bytes still pinned by concurrent readers.
+
+Secondary scans can pin the primary sources for their partition once per scan. A `PointReadView` retains at most 256 files and 1 MiB of key bounds, including the requested range. If the view would exceed that limit, the executor performs individual LSM lookups at the same snapshot. Both paths check point and range tombstones. Neither stores document results for future queries.
+
+An embedded `get_pinned_with_callback` callback can hold both the engine state lock and a MemTable lock. Consume the borrowed bytes promptly. Do not block or reenter the engine from that callback.
+
+The background worker alternates between flushing immutable tables and compacting files when both queues have work. A server write group waits for L0 or compaction debt to fall below its limit before taking the engine lock. Reaching the limit inside an open group can return `WriteStall`. The caller must finish the outstanding group before retrying.
+
+Background compaction carries unused fractional rate credits between retries. If an allowed job consumes more than its available credit, the next job waits for the debt to clear. A timed wakeup lets a throttled worker retry even when foreground writes have stalled.
+
+## Measuring writes
+
+`LsmStats.physical_bytes_written` includes completed WAL writes and SST output. The WAL counts successful full writes of frames, headers, sequence slots, preallocation, rollback zeroes and recovery scrubs. A later sync or publication error does not undo those bytes. Incomplete writes, manifest changes, filesystem metadata and device-internal writes are outside this metric. The default 16 MiB segment is prepared under the WAL lock. Zero-filling a new segment can cause a latency spike at rollover.
+
+The embedded benchmark reports the sum of measured physical bytes divided by the sum of measured logical bytes across W2, W3, W11 and W12. It records physical bytes written before each timed interval separately in `setup_physical_bytes`. The measured interval includes flush and compaction work performed in that interval. W3 seeds its fixture records before starting the timer. Its timed flush can also write that data. The JSON report includes the setup, physical and logical counters for each contributing workload and each W2 index count. `node bench/compare/check_workloads.mjs --all benchmark.log` recomputes their sums and ratios from a complete run with `--all --json`. Compare these ratios only with identical accounting boundaries.
+
+The `commit_latency_*` fields measure synchronous foreground operations in W2, W3 and W12, in microseconds. W3 includes the patch call. W12 includes payload construction, retries and any compaction triggered by a stall. Use these percentiles to estimate caller latency. They include work outside the storage barrier.
+
+The embedded report counts all completed file barriers during setup, execution and cleanup under `file_barriers`. The `primary` field counts successful `F_FULLFSYNC` or `fdatasync` operations. The `fallback` field counts successful `fsync` calls after an unsupported primary operation. The `failed` field counts barriers that returned an error. These counters exclude directory operations and separately launched servers.
+
+W10 measures asynchronous offline processing, including receipt hits and conflicts. The fixture uses a 64 KiB MemTable. Rotating a full table can force a WAL sync within a timed operation. The throughput interval also includes one explicit sync at the end. Individual latency samples exclude that last sync. `w10_automatic_wal_syncs` and `w10_explicit_wal_syncs` count successful WAL prefix syncs between those boundaries. `w10_watermark_syncs` counts successful syncs on the separate watermark file. Segment creation, preallocation, truncation and directory syncs are outside these counters. W1 measures `cache_hit_ratio` from block hits and misses during direct LSM reads. These are warm reads. A preceding synthetic RAM mirror workload falls back to the LSM on a miss and can populate its block cache. The mirror runs only in the benchmark harness. W12 uses 100 keys when `--records` is at most 2,000 and the requested count above that threshold. The JSON output reports the actual number in `w12_working_set`.
+
+### WAL rollover
+
+Run `scripts/build.sh tools` and `node bench/compare/run_wal_rollover.mjs` from the repository root. Verify saved measurements with `node bench/compare/run_wal_rollover.mjs --verify bench/results/wal-rollover.json`. The driver checks segment counts, WAL byte totals and barrier counts. Run from a clean commit and redirect the report outside the checkout. The `--allow-dirty` flag is for local diagnostics. Each inline append requires one file barrier and each separate-watermark append requires two. A rollover adds three more in these preallocated workloads. The benchmark checks each append after stopping its timer, then verifies the setup and replay counts independently. It computes nearest-rank percentiles from the pooled observations. Each report identifies the executable by its SHA-256 digest and records the local checkout separately. A custom binary can come from a different checkout. It runs four pairs per workload, alternating the first mode in each pair. The benchmark times synchronous, single-key WAL appends. Each batch overwrites a five-byte key with a fixed-size value. It excludes opening the first segment, building the input and replay verification. Reopening each log must reproduce the contents and order of every batch.
+
+The [raw samples](../bench/results/wal-rollover.json) come from one Apple M5 Max with 48 GiB RAM and an internal 2 TB SSD using APFS. The host ran macOS, Darwin 25.4.0 arm64, with Blood 0.0.28 in release mode. All 23,412 file barriers completed with `F_FULLFSYNC`. There were no fallbacks or failed barriers. The smaller segments exercise frequent rotation. The larger segments use the server default. The two workloads also have different value sizes. Only compare durability modes within the same workload.
+
+| Segment | Value | Watermark | Appends | Rotations | Ordinary p50 / p95 / p99 (ms) | Rotating p50 / p95 / p99 (ms) |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| 64 KiB | 16 KiB | Inline | 616 | 204 | 3.93 / 4.20 / 4.30 | 19.93 / 21.32 / 25.00 |
+| 64 KiB | 16 KiB | Separate | 616 | 204 | 7.04 / 8.08 / 8.16 | 23.94 / 25.01 / 28.70 |
+| 16 MiB | 256 KiB | Inline | 6,556 | 104 | 3.94 / 4.24 / 4.47 | 28.05 / 30.95 / 33.84 |
+| 16 MiB | 256 KiB | Separate | 6,556 | 104 | 7.96 / 8.09 / 8.60 | 33.15 / 37.03 / 38.30 |
+
+Rollover includes sealing the previous file, preparing and syncing the next segment, publishing its marker and committing the incoming frame. Tail percentiles come from a single host and can vary with other disk activity. These timings exclude document processing, network requests and replication.
+
+## Iterator lifetime
+
+An iterator or point view opened on applied data ahead of the durable sequence is bound to the creating job and its active guard. Until the sequence becomes durable, reads and changes to the bounds outside that scope return `VisibilityExpired`. Entering another guard does not revive the old scope. Close the handles when finished.
+
+Open the iterator over the enclosing half-open range. An empty upper bound means no upper limit. A narrower bound can later widen up to the original limit. A seek outside the enclosing range returns `OutsideSnapshot`. Close the iterator and open a wider one to include files pruned during construction.
+
+- `next` transfers ownership of the key and value to the caller.
+- `next_borrowed` lends the current entry until the next mutable operation. Copy any data that must outlive the borrow.
+- `set_end_key_owned` takes an existing buffer. `set_end_key_in_place` rejects growth beyond its current capacity with `InsufficientCapacity` and leaves the bound unchanged.
+- `reseek` repositions the pinned sources. After a storage failure, further reads return `RepositionRequired` until a complete reposition succeeds.
+
+Live MemTable reads copy visible entries in chunks. A refill examines at most 256 nodes under one lock, including versions that are too new. Later chunks target 64 records or 128 KiB. A single large record may exceed the byte target. The lock is released before query evaluation.
+
+## Verification
+
+Run these from the workspace root with Blood 0.0.28.
+
+```sh
+blood check --all-errors
+blood test --release --timeout 600 -k SstView -k PointReadView -k BlockCache \
+  -k Manifest -k MemTable -k MVCC -k reseek -k WAL -k 'CRC-32C' -k 'Checksum provider' -k Posix -k compaction
+blood test --release --timeout 600 -k 'Storage ' -k '128 seeds' -k '128-seed' -k 'LSM DST' -k archive -k restore -k PITR
+blood test --release --timeout 600 -k 'directory ownership' -k 'retired SSTs' -k 'failed commit sync' \
+  -k 'C ABI close' -k 'directory lock' -k 'power cut after each' -k 'WalArchiver'
+```
+
+The LSM simulation runs 256 deterministic seeds per WAL mode. Each run cuts power between operations at steps 8 and 18. Half of the seeds reorder individual 128-byte pages. After each successful recovery the engine must contain all confirmed writes and at most a consecutive prefix of later writes. A second fixture records disk state after every filesystem change and barrier during first open, six two-key writes, rotation, two flushes and compaction. Each WAL mode runs 12 scenarios with different survival of directory entries, pending pages and torn writes. On reopen, both keys must agree. The database must retain the confirmed prefix and accept a new durable batch. A partial write with ambiguous durability evidence can instead cause an explicit recovery refusal. A separate restore test fails the last replay barrier and verifies that the target directory and its contents remain in place.
+
+The fault-injection tests exercise storage errors, including `OutOfMemory` returned by a storage provider. Fixed-capacity tests exercise allocation-free rejection. These cases do not simulate a process-wide heap allocation failure. In this compiler release general vector growth can trap on allocator exhaustion.

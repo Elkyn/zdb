@@ -1,219 +1,163 @@
-# ZDB Semantic Contract (`SPEC_SEMANTIC_CONTRACT.md`)
+# Hemefox data and query semantics
 
-**Status**: Canonical (v0.1)
-**Scope**: Data model, total ordering, path/record boundaries, mutation primitives, idempotency, OCC transactions, schemas, and RLS evaluation rules.
+A record is an object at a canonical path. Its partition owns the revision counter, mutation receipts and change journal. A revision orders commits within one partition. Two partitions can both have revision 42 without having committed at the same time.
 
----
+## Values and order
 
-## 1. Canonical `Value` Type System
+| Tag | Value | Representation |
+| --- | --- | --- |
+| 0 | `absent` | Missing field or patch deletion marker |
+| 1 | `null` | An explicit value |
+| 2 | `boolean` | `false` or `true` |
+| 3 | `int64` | Signed 64-bit integer |
+| 4 | `float64` | IEEE 754 binary64 |
+| 5 | `timestamp` | Signed microseconds since the Unix epoch |
+| 6 | `string` | UTF-8 |
+| 7 | `bytes` | Arbitrary bytes |
+| 8 | `reference` | Canonical path |
+| 9 | `array` | Ordered list of values |
+| 10 | `object` | Unique field names sorted by UTF-8 bytes |
 
-Every value in ZDB (storage, wire, WASM, N-API, C-ABI, and SDKs) conforms to the 11-variant `Value` union:
+The index order follows the table, with both numeric types in one rank. Booleans order false first. Integers and floats compare by value without rounding an integer to a float first. The zeros compare equal. Negative infinity precedes finite numbers, positive infinity follows them, and all NaNs compare equal at the end of the numeric rank. Timestamps compare as signed integers.
 
-| Tag | Name | Payload | Notes |
-| :---: | :--- | :--- | :--- |
-| `0` | `absent` | `void` | Missing field or `deleteField` sentinel in `patch`; never persisted inside `object`. |
-| `1` | `null` | `void` | Explicit JSON/ZDB `null`. |
-| `2` | `boolean` | `bool` | `false < true`. |
-| `3` | `int64` | `i64` | Exact 64-bit signed integer. In the TypeScript SDK (`sdks/typescript/src/wire.ts`), decodes as JS `number` when within `Number.MIN_SAFE_INTEGER..Number.MAX_SAFE_INTEGER` (`-(2^53 - 1)`..`2^53 - 1`), otherwise as `bigint`. |
-| `4` | `float64` | `f64` | IEEE-754 binary64. |
-| `5` | `timestamp` | `i64` | UTC microseconds since Unix epoch (`1970-01-01T00:00:00Z`). |
-| `6` | `string` | `[]const u8` | Valid UTF-8, binary collation. |
-| `7` | `bytes` | `[]const u8` | Arbitrary byte slice. |
-| `8` | `reference` | `Path` | Validated canonical `Path`. |
-| `9` | `array` | `[]const Value` | Ordered sequence of `Value`. |
-| `10` | `object` | `[]const Field` | Keys strictly sorted ascending by UTF-8 byte order, unique keys, no persisted `absent`. |
+Strings, bytes and reference paths compare lexicographically by byte. Arrays compare by element, objects by sorted name and value. When the common prefix is equal, the shorter sequence sorts first.
 
----
+### Missing fields
 
-## 2. Strict Total Ordering (`Value.compare`)
+Stored objects omit `absent`. A patch with that marker removes the field. A patch with `null` stores a null. Only `exists` tests presence. Other field comparisons, including `!=` and `not_in`, return false for a missing field.
 
-1. **Type Rank**:
-   `absent (0) < null (1) < boolean (2) < number{int64, float64} (3) < timestamp (4) < string (5) < bytes (6) < reference (7) < array (8) < object (9)`.
-2. **`boolean`**: `false < true`.
-3. **`number` (`int64` and `float64` unified)**:
-   - Special values: `-Inf < all finite numbers < +Inf < NaN`.
-   - All `NaN` bit patterns compare equal (`.eq`) in total index order.
-   - `-0.0 == +0.0 == int64(0)`.
-   - Exact cross-type finite comparison (`i: i64` vs `f: f64`):
-     - If `f < -9223372036854775808.0` (`-2^63`) => `i > f`.
-     - If `f >= 9223372036854775808.0` (`+2^63`) => `i < f`.
-     - Otherwise `trunc_f = @trunc(f)` fits losslessly in `i64`. Compare `i` against `@as(i64, @intFromFloat(trunc_f))`, breaking ties by the sign of `f - trunc_f`.
-4. **`timestamp`**: Signed `i64` numeric order.
-5. **`string`, `bytes`, `reference`**: Bytewise lexicographical (`std.mem.order(u8, a, b)`).
-6. **`array`**: Lexicographical element-by-element `Value.compare`; shorter prefix `<` longer array.
-7. **`object`**: Lexicographical `(key, Value.compare(val))` over canonically sorted keys; shorter prefix `<` longer object.
+| Document | `age == null` | `age != 18` | `exists(age, false)` |
+| --- | --- | --- | --- |
+| `{}` | false | false | true |
+| `{"age":null}` | true | true | false |
+| `{"age":18}` | false | false | false |
+| `{"age":20}` | false | true | false |
 
----
+Scalar and composite indexes are sparse. A document that lacks an indexed field has no entry for that index. To query `exists(age, false)`, use another indexed predicate or enable a bounded primary scan.
 
-## 3. `absent` vs `null` Semantics
+## Paths and partitioning
 
-- Persisted `object` payloads **never** store `absent` fields.
-- Every value-comparison filter (`==`, `!=`, `<`, `<=`, `>`, `>=`, `IN`, `array_contains`, `starts_with`, `array_contains_any`, `not_in`) on field `f` evaluates to **`false`** when `f` is `absent`:
-  - `where("age", "!=", 18)` and `not_in` match documents with `age: null` (unless `null` is in the `not_in` list) or `age: 20`, and do **not** match documents lacking `age`.
-  - `where("age", "==", null)` matches documents with `age: null` only.
-  - **`exists` is the sole operator that inspects field presence**: `exists(f, true)` matches any non-`absent` value (including explicit `null`), while `exists(f, false)` matches only when `f` is `absent` (never matching `f: null`).
-- Secondary index entries omit records where any indexed scalar field is `absent` (sparse indexing).
-- Filter equality `a == b` uses `Value.compare(a, b) == .eq` (so `int64(5) == float64(5.0)` is `true`).
-- In `patch(path, fields)`, a field value of `absent` deletes that key (`deleteField`), while `null` sets the key to `Value.null`.
+Paths start with `/`. The root is `/`. A non-root path has up to 32 UTF-8 segments of at most 512 bytes each. Empty segments, trailing slashes, NUL, `.` and `..` are invalid. Record paths decoded from secondary keys pass the same validation.
 
----
+With automatic boundaries, even depths identify records. Under `/tasks/t1`, `/tasks/t1/title` addresses a field and `/tasks/t1/notes/n1` addresses another record. The first segment supplies the automatic partition ID. Explicit rules take priority. The longest matching rule wins, with more literal segments taking precedence at the same depth.
 
-## 4. Canonical `Path`, `RECORD` Boundaries & Partition Bucketing
+For example, a rule for `/orgs/$orgId/messages/$messageId` can partition by `orgId` and bucket by `messageId`. With `N` buckets the suffix is `#b` followed by the 64-bit FNV-1a hash of the UTF-8 message ID modulo `N`. Transaction planning must account for the resulting partition ID.
 
-- **Path Grammar**:
-  - Must start with `/`.
-  - No trailing `/` (except root `/`).
-  - No empty segments (`//`), no `.` or `..` segments.
-  - Valid UTF-8 without `\0`.
-  - Max depth: `32` segments (root `/` is depth `0`).
-  - Max segment length: `512` bytes.
-- **Boundary Resolution**:
-  - **Zero-Config Auto-Boundary (Default)**: When no explicit boundary rule matches, `BoundaryRegistry` resolves paths uniformly using alternating collection/document depth — even depths (`2, 4, 6, ...`, e.g. `/tasks/t1`, `/orgs/acme/posts/p1`) are `RECORD` boundaries and odd depths (`>= 3`, e.g. `/orgs/acme/posts/p1/likes`) are field subpaths of their parent document, partitioned by the root segment.
-  - **Opt-In Explicit Boundaries**: Users can register explicit rules via `zdb.json` or `POST /admin/boundaries` for custom per-tenant partitioning or hotspot bucketing. Explicit rules take priority by longest/most-specific match (most segments, breaking ties by literal segment count). Examples:
-    - `/orgs/$orgId/posts/$postId` -> `partition_id = orgId`
-    - `/orgs/$orgId/messages/$messageId` -> `partition_id = "{orgId}#b{bucket(messageId, N)}"`
-- **Deterministic `bucket(id, N)`**:
-  - **FNV-1a 64-bit** (`offset_basis = 0xcbf29ce484222325`, `prime = 0x100000001b3`) over UTF-8 bytes of `id`, modulo `N` (`u32`). Identical across Zig, TypeScript, Swift, and Kotlin.
-- **Record Envelope**:
-  - `{ partition_id, path, revision: u64, generation: u64, deleted: bool, payload: Value.object }`.
-  - Payload size limit: configurable default `256 KiB`, hard ceiling `1 MiB` (`RECORD_TOO_LARGE`).
-  - `generation` starts at `1` on initial creation; `delete` at boundary writes a tombstone preserving `generation`; subsequent recreation increments `generation` to `prev_gen + 1`.
+A live record carries its path, partition ID, revision, generation and object payload. The default payload limit is 256 KiB. The hard limit is 1 MiB. A new record starts at generation 1. Deletion preserves its generation in a tombstone. Recreation increments the generation, even after physical cleanup has replaced the tombstone with a generation watermark.
 
----
+## Writes
 
-## 5. Mutation Primitives, Idempotency & OCC Transactions
+| Operation | Result |
+| --- | --- |
+| `set` | Replaces a record or assigns a field. Missing intermediate objects can be created. Descending through a scalar fails with `TYPE_MISMATCH`. |
+| `patch` | Replaces the supplied top-level fields of a live record. Missing and deleted records reject the operation. |
+| `increment` | Adds to a number, starting at zero for an absent field. Integer overflow returns `NUMERIC_OVERFLOW`. A mixed numeric operation uses floating point. |
+| `compareAndSet` | Requires the expected revision and generation. The pair `(0, 0)` requests creation. A mismatch returns `CAS_CONFLICT`. |
+| `delete` | At a record boundary, writes a tombstone. At a subpath, removes the field and keeps the record generation. |
+| `deleteSubtree` | Authorizes the affected records and stages their changes in one partition. The synchronous limit defaults to 256 records. |
 
-Every write submits `MutationEnvelope { client_id, mutation_id, base_revision, record_generation, op, path, payload }`:
+For operations with an optional generation, omission permits a blind write. Zero requests creation. A positive value requires a matching live generation.
 
-- **`set(path, val)`**:
-  - At boundary: replaces record payload (must be `.object`). Enforces `record_generation` (`null` = blind; `0` = create-only; `>= 1` = must match live generation).
-  - At subpath: creates parent record if missing (`gen = 1` or `prev_gen + 1` if tombstone and blind) and missing intermediate `.object` containers; returns `TYPE_MISMATCH` if any intermediate segment is non-object.
-- **`patch(path, fields)`**:
-  - Shallow top-level field replacement (`absent` = `deleteField`, `null` = `Value.null`). Rejects missing (`NOT_FOUND`) or tombstoned (`RECORD_DELETED`) records and generation mismatches (`GENERATION_MISMATCH`).
-- **`increment(path, delta)`**:
-  - Atomic `i64`/`f64` addition (`i64 + i64` checked overflow -> `NUMERIC_OVERFLOW`; mixed `i64`/`f64` -> `f64`). Initializes from `0` if field is `absent`; rejects non-numeric existing values with `TYPE_MISMATCH`.
-- **`compareAndSet(path, expected_rev, expected_gen, val)`**:
-  - Succeeds iff `(revision, generation) == (expected_rev, expected_gen)` on a live record (or `(0, 0)` when creating absent record); else `CAS_CONFLICT`.
-- **`delete(path, expected_gen?)`**:
-  - At boundary: writes tombstone preserving `generation`, clears payload, bumps `revision`.
-  - At subpath: deletes only the target field, bumps `revision`, preserves record and `generation`.
-- **`transaction(partition_id, read_set, range_reads, ops)`**:
-  - Strictly single-partition OCC; cross-partition ops/reads fail with `CROSS_PARTITION_TX_NOT_SUPPORTED`.
-  - Validates every `(path, expected_rev, expected_gen)` in `read_set` and every `(index_id, start_key, end_key, snapshot_rev)` in `range_reads` against `ChangeJournal` (`snapshot_rev + 1 .. current_rev`), aborting with `TX_CONFLICT` on point or phantom conflict.
-- **Idempotency, Receipts & GC Floor**:
-  - **Principal-Scoped Receipt Keys**: Post-upgrade mutation receipts are keyed by `(partition_id, principal_key, client_id, mutation_id)` — where `principal_key` is derived from the authenticated caller's `sub` (or the shared anonymous namespace in anonymous `--dev` mode) — preventing cross-principal replay, cache poisoning, or receipt squatting. Matching receipts return the stored `MutationReceipt` without re-execution.
-  - **Safe Legacy Fallback**: If no principal-scoped receipt exists, lookup falls back to the legacy raw key `(partition_id, client_id, mutation_id)` **strictly** for pre-upgrade entries with `request_hash == null`. Post-upgrade entries with a non-null `request_hash` never match across principals.
-  - **SHA-256 Request Fingerprint Validation**: Post-upgrade receipts store a SHA-256 `request_hash` over the canonical operation, path, and payload. Reusing an existing `(partition_id, principal_key, client_id, mutation_id)` with a different payload or operation fails with `IDEMPOTENCY_CONFLICT`.
-  - **Authorization-Before-Expiry Ordering**: Write RLS (`can_create`, `can_update`, `can_delete`) is evaluated **before** checking `base_revision != 0 && base_revision < gc_floor_revision` (`RECEIPT_EXPIRED`) across single-op mutations, transactions (`tx`), and subtree deletions (`deleteSubtree`). Unauthorized callers always receive `PERMISSION_DENIED` rather than `RECEIPT_EXPIRED`, preventing unauthorized probing of `gc_floor_revision` retention watermarks. Unseen authorized mutations with `base_revision != 0 && base_revision < gc_floor_revision` fail with `RECEIPT_EXPIRED`.
+A transaction validates point versions and checks journal changes after the supplied range revisions for conflicts. Point or phantom conflicts return `TX_CONFLICT`. Reads and writes must resolve to one partition. The engine accepts at most 500 operations, 512 point reads, 64 range reads and 8 MiB of staged transaction data.
 
----
+### Receipts and retries
 
-## 6. Optional Schemas & Explicit Indexes
+Use the same client and mutation IDs when retrying a write with an unknown outcome. The receipt identity is `(partition_id, principal_key, client_id, mutation_id)`. An authenticated subject has its own namespace. Anonymous clients share a namespace. The server compares a SHA-256 request fingerprint on replay. A different request for the same identity returns `IDEMPOTENCY_CONFLICT`. A raw client-ID receipt can match during fallback only when `request_hash == null`.
 
-- Schemaless by default; optional `CollectionSchema` per path pattern enforces field types (including `FieldType.geo` for `{lat, lng}` / `{lat, lon}` or GeoJSON `Point`) and required fields (`SCHEMA_VALIDATION_FAILED`).
-- Explicit indexes (`scalar`, `composite`, `array_contains`, `fulltext`, `vector`, `geo`), plus `collection_group: true` index definitions using `**/collectionId` or `**/collectionId/$docId` patterns.
-- Bounded `array_contains` indexes extract deduplicated scalar elements capped at `max_array_index_elements` (default `64`; exceeded -> `ARRAY_INDEX_LIMIT_EXCEEDED`).
-- Only `READY` indexes may be selected by query planners (`BUILDING` and `DROPPING` are excluded).
+The receipt and retention floor are read at the same visible storage sequence. A retained receipt at or below a positive floor is expired. An unseen mutation with a nonzero base revision at or below the floor is also expired. A zero base revision omits this age check and cannot prove that a collected receipt never existed.
 
----
+#### Authorization-before-expiry ordering
 
-## 7. Compiled V1 RLS Evaluation Contract
+For an expired authenticated write, the engine evaluates the applicable write rules before returning `RECEIPT_EXPIRED`. This applies to single writes, transactions and subtree deletion. An unauthorized caller gets `PERMISSION_DENIED`. See [journal cursor rules](REALTIME.md) for the distinct boundary when continuing a completed revision.
 
-Row-Level Security policies (`core/security/rls_parser.zig`, `core/security/rls_compiler.zig`) attach boolean expressions to path patterns (e.g., `/orgs/$orgId/posts/$postId`) across five operations: `can_get`, `can_list`, `can_create`, `can_update`, and `can_delete`.
+## Authorization
 
-- **Allowed Expression Roots & Values**:
-  - `auth`: `auth.uid` (JWT `sub` when authenticated, else `absent`), `auth.authenticated` (`bool`), and `auth.claims.<path...>` (nested JWT claim lookup; `absent` when unauthenticated).
-  - `record` / `record.<field...>`: existing persisted document payload.
-  - `newRecord` / `newRecord.<field...>`: incoming post-mutation document payload.
-  - `$var`: bound path segment variable extracted from the matching policy pattern (e.g., `$orgId`, `$postId`).
-  - Literals: strings (`'...'` or `"..."`), `int64`, `float64`, `true`, `false`, `null`, and list literals `[...]`.
-- **Supported Operators & Built-Ins**:
-  - Comparisons (`core/security/rls_compiler.zig:932-965`):
-    - Equality (`==`, `!=`): uses canonical `Value.compare` (so `int64(5) == float64(5.0)` is `true`). Any comparison involving `absent` evaluates to `false` (except explicit root nullity checks on `auth`, `auth.uid`, `record`, and `newRecord`).
-    - Ordering (`<`, `<=`, `>`, `>=`): **not** unrestricted canonical total ordering — comparing values with incompatible type ranks (note `int64` and `float64` share type rank `3` and remain mutually comparable) or comparing `null`, `boolean`, `array`, or `object` values always returns **`false`**.
-  - Set/array membership: `<lhs> in [...]` or `<lhs> in <array_field>`.
-  - Organization membership helper: `isMember(org_expr)` (any role), `isMember(org_expr, 'role')`, or `isMember(org_expr, ['role1', 'role2'])`, where `org_expr` is a single-step value (`$var`, literal, `auth.claims.*`, `record.*`, or `newRecord.*`).
-  - Logical operators: `&&`, `||`, `!`, and grouping parentheses `(...)`.
-- **Explicitly Rejected Constructs & Reserved Keywords (Compile-Time Error)**:
-  - Arbitrary roots (`request`, `resource`, `existing`, unbound identifiers), method calls (`.contains(...)`, `.matches(...)`, `.exists(...)`), dynamic bracket indexing (`record[k]`), cross-record arrow dereference (`->`), user functions, and expressions exceeding `max_ast_depth = 32` or `max_ast_nodes = 256`.
-  - Reserved keywords rejected by `core/security/rls_parser.zig:384-409,662` **even as field/member names** (e.g., `record.get`, `record.ref`, `record.all` fail to compile): `get`, `getAfter`, `ref`, `deref`, `map`, `filter`, `all`, `exists`, `existsAfter`, `for`, `while`, `loop`, `fn`, `function`, `return`, `let`, `var`, `const`.
-- **Fail-Closed Default**:
-  - For authenticated non-admin requests, any path without a matching policy or any policy omitting the rule for the requested operation (`can_* == null`) evaluates to **`false`** (deny).
-- **Pre-`LIMIT` Query Enforcement**:
-  - `can_list` constraints are extracted and evaluated **before** `LIMIT`, `PageCursor` pagination, and aggregations so denied records never leak via result-count oracles. `PreparedListPolicy` resolves a collection-level policy once per query while falling back to per-row `canList` if a more-specific literal child policy exists.
-- **Record Bindings by Operation**:
-  - `can_get` / `can_list`: `record = stored`, `newRecord = absent`.
-  - `can_create`: `old_record` is `null` (`record == null` evaluates to **`true`** via explicit root nullity check; `record != null` is `false`), while any field access `record.<field>` evaluates to **`absent`** so field checks like `record.x == null` evaluate to **`false`** — check `newRecord.*` for incoming fields. `newRecord = incoming`.
-  - `can_update`: `record = existing`, `newRecord = incoming`.
-  - `can_delete`: `record = existing`, `newRecord = absent`.
+A policy binds operations to a path pattern. Missing policies and omitted operations deny access for callers subject to row-level security (RLS). A caller with no authenticated identity can still have an anonymous policy context. Embedded code that passes no policy context is trusted code.
 
----
+| Rule | `record` | `newRecord` |
+| --- | --- | --- |
+| `can_get` or `can_list` | Stored value | Absent |
+| `can_create` | Null at the root | Proposed value |
+| `can_update` | Stored value | Proposed value |
+| `can_delete` | Stored value | Absent |
 
-## 8. Query & Realtime Resource Budgets
+Expressions can inspect `auth.uid`, `auth.authenticated`, nested `auth.claims`, bound path variables, the two record bindings and literals. Supported operations include comparisons, `in`, `isMember`, `&&`, `||`, `!` and parentheses. A comparison against a missing field cannot grant access. Numeric types compare by value. Ordering incompatible types fails closed. Arbitrary function calls and unbound names are rejected.
 
-To ensure predictable tail latency and prevent memory exhaustion or side-channel scan-budget oracles, ZDB enforces concrete server-side limits across query execution, reference resolution, fulltext search, and live-query views:
+For example, `isMember($orgId) && record.visibility == 'public'` permits a list result only when both terms hold. An organization mismatch can be decided from the path and membership alone. For a matching membership the engine still evaluates the document field.
 
-- **Query Complexity Limits**: `max_query_filters = 64`, `max_query_order_by = 16`, `max_query_or_groups = 16`, `max_query_includes = 16`, `max_query_projections = 64`, and `max_query_projection_bytes = 4096`.
-- **`include_refs` Resolution Caps**: Depth-1 reference batch resolution (`core/query/ref_resolver.zig`) caps each query at **`256` distinct canonical targets** and **`4 MiB` cumulative decoded bytes** (returning `QUERY_TOO_EXPENSIVE` when exceeded). Subpath aliases (references that do not address a canonical `RECORD` boundary) and unauthorized targets are rejected as `.not_found` without loading or disclosing parent record existence.
-- **Fulltext Search Limits**: Fulltext queries enforce a maximum **`4096`-byte** query text, **`256`-byte** field name, and **`64` unique query tokens** (`QUERY_TOO_EXPENSIVE` / `INVALID_ARGUMENT`; wire decoders also reject oversized text/field payloads).
-- **Residual-RLS Scan-Budget Isolation**: Query scan-budget accounting isolates per-branch `rls_filtered` records from `authorized_scanned` so OR-branch padding cannot be used as a scan-budget oracle to probe unauthorized records in sibling branches.
-- **Class B Live-Query View Memory Budgets & Revocation**: `ViewMaintainer` (`core/realtime/view_maintainer.zig`) enforces retained view memory ceilings of **`4 MiB` per view**, **`16 MiB` per tenant/principal**, and **`128 MiB` global**:
-  - Exceeding any view memory ceiling emits `FORCE_RESYNC` with `QUERY_TOO_EXPENSIVE` / `backpressure`.
-  - If an RLS policy/membership refresh exceeds view memory budgets, the engine **fails closed** by purging cached view state and keeping `security_version` un-advanced until the client performs a full resync.
-  - Outright RLS revocation immediately detaches stale view state and emits `FORCE_RESYNC` with `security_revoked`.
+Collection-group scans check whether a policy could grant access in the requested scope. They can reuse a prepared decision for a direct child of its exact parent. The query retains up to 64 parent policies. A literal child override, an unpreparable parent or a cache miss after that limit requires exact per-document evaluation. A static denial on an index entry still checks that the primary record exists and is live before charging a denial.
 
----
+## Queries and pages
 
-## 9. Advanced Query Semantics & Security Invariants
+The server runs a query on one engine. A collection-group scan visits partitions in sequence. It pins one MVCC snapshot for discovery, rows and included references. The embedded `ScatterGatherExecutor` can instead target several engines. Each target reads its own snapshot. If the merged page includes references, the executor keeps those snapshots pinned until it resolves the references. A cross-engine response carries partition revisions. There is no global transaction timestamp.
 
-### 9.1 Extended Filter Operators
-ZDB extends standard scalar comparisons with four additional filter operators (`FilterOp` codes `8..11`), all enforcing strict `absent`-vs-`null` rules and pre-`LIMIT` RLS:
+Each page starts a new read. Keep the complete cursor, query and principal together. Epoch and policy changes can invalidate a cursor. Revisions are local to a partition. A merged cursor stores the snapshot revision of the partition that returned its last row. Only that partition checks the revision against its retention floor. All partitions resume strictly after the same sort tuple and path. Concurrent edits can move a row across that position.
 
-- **`startsWith` (`starts_with`, code `8`)**: Requires a valid UTF-8 string operand (`INVALID_ARGUMENT` otherwise). Matches string fields whose UTF-8 bytes begin with the prefix (`std.mem.startsWith`). On compatible `scalar` or `composite` indexes, the planner compiles `startsWith` into a tight byte range `[0x05 | enc_bytes_no_term(prefix), 0x05 | enc_bytes_no_term(prefix) | 0xFF)` (bitwise-inverted for `DESC` indexes) and intersects it with any explicit range bounds (`<`, `<=`, `>`, `>=`) on the same field.
-- **`array-contains-any` (`array_contains_any`, code `9`)**: Requires an `array` operand (`INVALID_ARGUMENT` otherwise), capped at `max_or_branches` (`32` by default; `QUERY_TOO_EXPENSIVE` when exceeded, and capped at `32` elements in subscriptions). Matches documents where the target field is an array containing at least one element equal (`Value.compare == .eq`) to any candidate in the operand. Empty operand arrays match zero documents. Multi-key index scans over `array_contains` indexes deduplicate document paths so each document is emitted at most once.
-- **`not-in` (`not_in`, code `10`)**: Requires an `array` operand capped at `max_or_branches` (`32` by default; `32` in subscriptions). Evaluates to **`false`** when the field is `absent` (consistent with `!=`), and **`true`** when the field is present (including explicit `null`, unless `null` appears in the exclusion list) and compares unequal to every element in the operand.
-- **`exists` (`exists`, code `11`)**: Requires a `boolean` operand (`INVALID_ARGUMENT` otherwise). Strictly separates `absent` from explicit `null`:
-  - `exists(field, true)` matches any document where `field != .absent` (including `field: null`) and can be served by a sparse `scalar` or `composite` index on `field`.
-  - `exists(field, false)` matches **only** documents where `field == .absent` (excluding `field: null`). Because ZDB secondary indexes are sparse and omit `absent` fields, the planner **never** selects or suggests a sparse index on `field` to answer `exists(field, false)`; pair it with another indexed predicate/sort or dev-mode `unindexed_scan_threshold`.
+Explicit sort fields take priority. Ties break by ascending path. With no sort fields, ordinary results use path order, near and vector queries use increasing distance, and text and hybrid queries use decreasing score. The executor returns near distances even with a field order.
 
-### 9.2 Server-Side Aggregations
-Server-side aggregations (`core/query/aggregate.zig`, `PlanKind.aggregate_scan`) compute `count`, `sum`, `avg`, `min`, and `max` (`1..8` expressions per query with unique 1..64-byte UTF-8 aliases) over an optional `group_by` tuple (`0..4` unique fields), with optional `group_order_by` (referencing `group_by` fields or aggregate aliases, deterministically tie-broken by canonical `group_by` values ascending) and `group_limit` (`1..4096`):
+An ordered scan can stop after one extra match. Unordered scalar and geographic scans keep a heap of up to `limit + 1` rows per target. The merge retains per-target pages and reads their sorted heads. Ranked searches also retain bounded candidate lists, paths, sort values and scores. Large documents, large sort fields and many partitions can increase memory use.
 
-- **Exact Integer & Compensated Floating-Point Precision**:
-  - `count`: `field == null` counts all authorized matching rows (`COUNT(*)`); with `field`, counts rows where `field` is neither `absent` nor `null`. Always returns `int64` (`0` for an empty set; checked overflow -> `NUMERIC_OVERFLOW`).
-  - `sum`: Accumulates integer-only inputs in exact signed **`i128`** (order-independent across e.g. `[i64::MAX, 1, -1]`, returning `int64` if within `i64` bounds else `NUMERIC_OVERFLOW`). When any `float64` is encountered, transitions to **Neumaier compensated `f64`** summation (`sum_f64 + comp_f64`), rejecting non-finite inputs or results (`NaN`/`Inf`) with `NUMERIC_OVERFLOW` and non-numeric values with `TYPE_MISMATCH`. Returns `null` when zero non-null values exist.
-  - `avg`: Accumulates numeric values with **Neumaier compensated `f64`** summation and divides by `non_null_count` (`float64`, or `null` when zero non-null values exist). Cross-partition scatter-gather merges exact partial accumulators `(sum_f64, comp_f64, non_null_count)` rather than averaging per-partition averages.
-  - `min` / `max`: Evaluates canonical `Value.compare` over non-`absent`, non-`null` values; returns `null` when zero non-null values exist.
-- **`absent` vs `null` Group Keys**: Group keys encode `absent` (`0x00`) distinctly from `null` (`0x01`) so missing fields and explicit `null` values never coalesce into the same bucket. JSON responses omit `absent` properties from group `key` objects so `{}` and `{"f": null}` remain distinct.
-- **Strict Pre-Aggregation RLS & Redaction**: Row-level `can_list` is evaluated on every scanned record **strictly before** filters, deduplication, group creation, accumulation, `TYPE_MISMATCH`, or `NUMERIC_OVERFLOW` checks — unauthorized documents can never leak via type errors, numeric overflows, or group cardinality. When zero authorized rows match (or on static RLS short-circuit), aggregations return `groups: []` and redact `snapshot_revision = 0` for authenticated callers.
-- **Budgets & Streaming Optimization**: Enforces hard ceilings of `max_agg_groups = 1_000` default (`hard_max_agg_groups = 4_096`), `max_agg_memory_bytes = 4 MiB`, `max_agg_scan_records = 100_000`, and `max_agg_rls_filtered_per_branch = 32_768` (`QUERY_TOO_EXPENSIVE` when exceeded). When an eligible `READY` composite index covers the equality prefix followed by `group_by` fields (with non-`absent` guarantees), execution streams groups in index order using `O(1)` active group memory.
-- **Composability**: Composable with secondary filters, `fulltext`, **Geo / Spatial Search**, and **Collection Group Queries**; incompatible with `count_only`, `vector`, `hybrid`, `include_refs`, and `projection` (`INVALID_ARGUMENT`).
+For a caller under RLS, an empty result reports `snapshot_revision = 0`. This includes empty counts, aggregates with no matching rows, static denial and explain-only requests. Administrative work counters can reveal query activity. Restrict administrative access accordingly.
 
-### 9.3 Hybrid Search (BM25 + Vector RRF)
-Hybrid Search (`PlanKind.hybrid_rrf_scan`) fuses lexical **Okapi BM25** (`fulltext` leg, `all_terms` or `any_term`) and **HNSW Vector Similarity** (`vector` leg) using weighted **Reciprocal Rank Fusion (RRF)**:
+### Work limits
 
-```text
-score(d) = bm25_weight / (rrf_k + rank_bm25(d)) + vector_weight / (rrf_k + rank_vector(d))
-```
+The server defaults below apply when no stricter scan threshold is configured. The embedded `QueryBudget` defaults to one partition. Server collection-group queries allow up to 32. A count or aggregate over a collection group retains the collection group's total scan limit.
 
-- **Parameters & Pure BM25 Mode**: `rrf_k` defaults to `60` (`1..10_000`), `bm25_weight` and `vector_weight` are finite `>= 0` with `bm25_weight + vector_weight > 0`, `bm25_k1` defaults to `1.2` (`0.0..10.0`), `bm25_b` defaults to `0.75` (`0.0..1.0`), `candidate_multiplier` defaults to `4` (`1..16`), and per-leg candidate caps `bm25_k` / `vector_k` are bounded by `max_hybrid_k = 1_000`. Setting `bm25_only: true` (or `fulltext_score: true`) runs pure Okapi BM25 lexical ranking without a vector leg (`vector == null`, `vector_weight == 0.0`).
-- **Strict Post-RLS IDF, Dense Ranking & `bm25_score` Omission**: Under active residual RLS (`strict_rls_bm25_idf`), candidate retrieval avoids pre-RLS truncation oracles, enforces `can_list` on every candidate **before** computing corpus document frequency (`df`), average document length (`avgdl`), and BM25 scores strictly over the authorized candidate set, assigns dense post-RLS 1-based ranks (`1, 2, ...`) in each leg before RRF fusion, and **omits raw `bm25_score`** from both binary (`score_flags = 0x00`) and JSON responses so corpus-wide term statistics cannot leak unauthorized documents.
-- **Deterministic Ordering & Redaction**: Results sort deterministically by `(score DESC, path ASC)` (unless an explicit `order_by` is requested), support `PageCursor` pagination and `include_refs`, and redact `snapshot_revision = 0` when zero authorized documents match. Cannot be combined with `count_only`, `aggregate`, or `collection_group` in v1.
+| Query | Authorized rows per partition | Authorized rows per request | Denials per logical branch | Denials per request |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary page | 1,000 | 16,000 | 4,096 | 16,384 |
+| Count or aggregate | 100,000 | 100,000 | 32,768 | 65,536 |
+| Collection-group page | 1,000 | 16,000 | 4,096 | 16,384 |
+| Collection-group count or aggregate | 100,000 | 16,000 | 32,768 | 65,536 |
 
-### 9.4 Geo / Spatial Search
-Geo / Spatial Search (`core/partition/geo.zig`, `PlanKind.geo_index_scan`) indexes geographic points using a deterministic 64-bit 2D **Hilbert space-filling curve** (`IndexKind.geo = 5`, `GeoCurve.hilbert64 = 0`, `KeyValueTag.geo_cell = 0x0A`, default quadtree levels `4..20`, valid `1..30`) with optional leading scalar equality prefix fields (`1..9` total index fields, geo field last):
+- `authorized_scanned` counts permitted candidates **before** residual filters, cursor checks and the page limit. A highly selective filter can still return `QUERY_TOO_EXPENSIVE`. Narrow its index range. Ordered scans can inspect one extra row at the partition limit, subject to the request limit.
+- `rls_filtered` counts live documents rejected by policy. All Hilbert intervals for one logical branch share its allowance.
+- `skipped_hidden` counts excluded paths, missing index targets and soft deletes. This has independent branch and request allowances of the same sizes as the denial limits.
+- Repeated index hits for a path already selected by a branch spend a separate duplicate allowance equal to the authorized request limit. A rejected candidate can be evaluated again and charged to its original category. Explicit request ceilings, including zero, apply across partitions.
 
-- **Coordinate Formats & Validation**: Accepts canonical `{ "lat": <num>, "lng": <num> }` (plus read-only `lon` alias) and GeoJSON `{ "type": "Point", "coordinates": [lng, lat] }` with finite WGS-84 bounds `lat ∈ [-90, 90]`, `lng ∈ [-180, 180]`.
-- **Predicates & Spherical Geometry**:
-  - `near`: `(lat, lng, radius_meters >= 0)` evaluated with exact WGS-84 spherical Haversine distance (`R = 6_371_000 m`), bounded by `default_max_geo_radius_meters = 200_000 m` and `hard_max_geo_radius_meters = 20_015_086 m` (`QUERY_TOO_EXPENSIVE` when exceeded). Defaults to `(distance_m ASC, path ASC)` ordering and returns per-item `geo_distances_m` (`distance_m` in JSON).
-  - `within_box`: `(min_lat, min_lng, max_lat, max_lng)` with `min_lat <= max_lat`.
-- **Anti-Meridian & Polar Correctness**: Boxes crossing the `±180°` anti-meridian (`min_lng > max_lng`) split cleanly into two non-wrapping longitude boxes; polar caps (`|lat| + Δlat >= 90°`) and hemisphere radii expand cleanly to full longitude `[-180°, 180°]` with epsilon safety margins so boundary points are never dropped. Covering Hilbert intervals are bounded (`max_geo_ranges = 32` per branch, `max_geo_total_ranges = 64`, `max_geo_cover_nodes = 1024`).
-- **Strict Pre-Haversine RLS & Composability**: Row-level `can_list` is evaluated **before** distance evaluation, Top-K sorting, and `LIMIT`. All Hilbert sub-ranges generated for a single logical OR branch share one logical-branch RLS scan budget (`max_rls_filtered_per_branch`), paired with `max_total_rls_filtered` and zero-revision redaction on empty authenticated results. Fully composable with scalar filters, `count_only`, **Server-Side Aggregations**, and **Collection Group Queries**.
+In parallel mode the embedded scatter-gather executor can run four ordinary or geographic scans at once, including near queries. They share all four request counters. Each partition keeps its own branch limits. Text, vector and hybrid searches and aggregate partials run in target order. A failed budget check aborts the query.
 
-### 9.5 Collection Group Queries
-Collection Group Queries (`PlanKind.collection_group_scan`) query every sub-collection matching `collection_id` across arbitrary parent paths and partitions, optionally constrained by `scope_prefix` and document path depth bounds `min_depth`/`max_depth` (`2..32`, `min_depth <= max_depth`):
+Choose a page size that leaves room for lookahead across every partition. For example, 16 partitions with at least 1,001 matches each can require 16,016 authorized reads for a page of 1,000. A page of 999 fits the default 16,000 total for ordered scans when every candidate matches. Residual filters or a different sort order can require more work.
 
-- **Fail-Closed Static RLS Feasibility Gate**: Before scanning any partition, `RlsEngine.isCollectionGroupListFeasible` statically checks whether at least one registered policy matching `collection_id` (and compatible with `scope_prefix`) can feasibly grant `can_list` for the caller. If not, the planner immediately short-circuits to `.short_circuit_denied` with zero storage scans and `snapshot_revision = 0`.
-- **Mandatory Per-Document `can_list` (No Single-Parent Policy Reuse)**: Collection group execution **never** reuses a single-parent `PreparedListPolicy` across records. Every candidate document evaluates full `canList(rec.path, auth, rec.payload, membership)` against its own concrete path and bound `$pathVar`s so sibling tenants or nested parent scopes can never cross-authorize.
-- **Collection Group Indexes (`collection_group: true`)**: Declared with pattern `**/collectionId` or `**/collectionId/$docId` across `scalar`, `composite`, `array_contains`, and `geo` index kinds. Under strict production mode (`unindexed_scan_threshold == 0`), queries fail fast with `INDEX_REQUIRED` and a ready-to-apply `collection_group: true` `SuggestedIndex` unless a matching `READY` collection-group index exists.
-- **Cross-Partition Scatter-Gather Budgets & Composability**: Bounded cross-partition fan-out defaults to `default_collection_group_max_partitions = 32` (`TOO_MANY_PARTITIONS` when exceeded), `max_total_scan_records = 16_000`, and `max_total_rls_filtered = 16_384` (`65_536` for `count_only`), with deterministic K-way merge (`path ASC` tie-breaker), multi-partition `PageCursor`, and exact scatter-gather partial merging for **Server-Side Aggregations** and **Geo / Spatial Search**. Cannot be combined with `vector` or `hybrid` search in v1.
+A query can contain 64 filters, 16 order fields, 16 OR groups, 16 includes and 64 projections with 4,096 projection bytes. Expansion defaults to at most 32 branches. `include_refs` resolves one level with limits of 256 distinct canonical targets and 4 MiB cumulative decoded bytes. Missing, noncanonical and unauthorized targets appear as missing.
+
+### Indexes and filters
+
+Only ready indexes participate in planning. Scalar, composite, array, geo, full-text and vector definitions serve different predicates. A collection-group index uses a pattern such as `**/comments/$id` and `collection_group: true`. Production queries without a necessary index return `INDEX_REQUIRED` with a suggested definition. A configured fallback threshold permits bounded primary scans.
+
+- `starts_with` accepts a UTF-8 string prefix. Compatible ordered indexes narrow the scan to that prefix.
+- `array_contains_any` matches at least one common element. An empty candidate list matches nothing. Multiple matching index entries produce one document.
+- `not_in` excludes listed values and always skips absent fields.
+- `exists` accepts a boolean. Explicit null counts as present.
+
+The default array index permits 64 distinct scalar elements. Optional collection schemas can enforce required fields, types and nullability.
+
+### Aggregation
+
+One query supports up to four grouping fields and eight expressions with unique aliases of 1–64 UTF-8 bytes. Absent and null group keys remain distinct. Authorization precedes grouping and arithmetic. No matching rows yields an empty group list.
+
+`count` counts rows. Numeric aggregates ignore null and absent inputs. Integer sums check for overflow. Floating sums and averages use compensated addition. A distributed average merges sums, corrections and counts before division. Minima and maxima use the value order. Groups sort by the requested fields or aliases, with a canonical key tie-breaker.
+
+By default the executor allows 1,000 distinct groups, with a hard ceiling of 4,096. Exceeding the group budget fails the query. The separate `group_limit` applies to the ordered result after all groups have been finalized and partition results combined. The default accumulator budget is 4 MiB. Aggregation can combine with full-text, geographic and collection-group predicates. It excludes `count_only`, vector and hybrid ranking, projections and included references.
+
+### Full-text, vector and hybrid search
+
+Full-text filtering has a 4096-byte text limit, a 256-byte field-name limit and a cap of 64 unique query tokens. The analyzer considers up to 256 query tokens before deduplication and retains up to 128 bytes per token. Documents contribute at most 4,096 tokens. For authenticated requests the engine computes BM25 statistics on permitted matching candidates. Indexed queries enforce a default limit of 16,384 raw candidates before field checks, authorization and pagination, including trusted queries, counts and aggregates. The index limits traversal to 1,000,000 posting comparisons and 65,536 candidates. Exceeding a limit fails the query instead of returning a partial page or total.
+
+Full-text, vector and hybrid search require a concrete collection. The embedded scatter-gather API can apply such a query to a collection on each target. Scores are local to each target. These search modes cannot be combined with `collection_group`.
+
+Vector indexes support up to 4,096 dimensions. Search is exact through 256 active vectors. Larger indexes use approximate HNSW. The default graph degree parameter is 16 and the construction search width is 100. Increasing either raises indexing work. Graph search returns at most 1,000 neighbors and caps its search width at 1,024. Distance ties use path order.
+
+Full-text and vector indexes keep a current image per partition. When an embedded reader pins an older snapshot and an index advances, the executor can return `QueryError.IndexError`. Retry the whole query with a fresh snapshot. A single query never substitutes a newer candidate list for the pinned revision.
+
+Hybrid search ranks each leg starting at 1 after authorization. Each leg contributes `weight / (rrf_k + rank)` for a document in that leg. The final score is the sum of its contributions. The default `rrf_k` is 60. BM25 defaults to `k1 = 1.2` and `b = 0.75`. A strict RLS hybrid response omits the raw BM25 score. Candidate limits and approximate vector search can affect recall.
+
+### Geographic search
+
+A point uses latitude and longitude in degrees. GeoJSON `Point` coordinates use longitude first. The index maps points to a 64-bit Hilbert key. Box coverings may include extra cells, so the executor checks the exact box or great-circle distance after authorization. The distance calculation uses a spherical radius of 6,371,000 metres.
+
+A radius query defaults to a maximum of 200,000 metres, with a hard cap of 20,015,086 metres. Covering uses at most 32 intervals per branch and 64 across the plan. A box whose west longitude exceeds its east longitude crosses the antimeridian. Near queries sort by increasing distance unless an order is supplied.
+
+## Live queries
+
+Retained view limits default to 4 MiB per view, 16 MiB per tenant/principal and 128 MiB global. A policy refresh that cannot retain the authorized view discards stale state and requires resynchronization. Revocation can produce `security_revoked`. See [subscriptions and recovery](REALTIME.md) for client behavior.
