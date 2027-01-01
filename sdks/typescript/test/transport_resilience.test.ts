@@ -1763,7 +1763,7 @@ test("resync retires before delivery and a stale unsubscribe cannot detach a rep
 
   const isUncertain = (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.OUTCOME_UNKNOWN;
   const createdAt = Date.now();
-  const definition = { collectionPattern: "/items/*", fields: [{ name: "age", direction: "asc" as const }] };
+  const definition = { name: "items_age", collectionPattern: "/items/*", fields: [{ name: "age", direction: "asc" as const }] };
   const change = client.ensureIndex(definition);
   const catalog = client.listIndexes();
   const pending = (client as unknown as { pending: Map<number, {deadlineMs: number}> }).pending;
