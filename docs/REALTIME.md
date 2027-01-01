@@ -150,15 +150,15 @@ Each link opens the raw measurements, including the build record, binary hash an
 
 | Topology | Clients | Rounds | Deliveries | Subscribe ACK | Write reply | Last callback |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| [Standalone](../bench/results/gateway-48.json) | 48 | 100 | 4,800 | 7.194 | 5.743 | 8.146 |
-| [Standalone](../bench/results/gateway-96.json) | 96 | 300 | 28,800 | 9.110 | 6.614 | 10.122 |
-| [Raft, indexes ready](../bench/results/gateway-raft-prebuilt.json) | 48 | 100 | 4,800 | 39.651 | 30.274 | 41.316 |
-| [Raft, building indexes](../bench/results/gateway-raft-maintenance.json) | 48 | 100 | 4,800 | 94.006 | 69.402 | 111.844 |
+| [Standalone](../bench/results/gateway-48.json) | 48 | 100 | 4,800 | 7.599 | 5.953 | 8.496 |
+| [Standalone](../bench/results/gateway-96.json) | 96 | 300 | 28,800 | 9.100 | 6.839 | 10.002 |
+| [Raft, indexes ready](../bench/results/gateway-raft-prebuilt.json) | 48 | 100 | 4,800 | 39.448 | 26.396 | 40.776 |
+| [Raft, building indexes](../bench/results/gateway-raft-maintenance.json) | 48 | 100 | 4,800 | 76.028 | 52.548 | 117.826 |
 
 Both Raft runs use two groups, 512 seed records and two probe documents. The full-text index covers the text field. The vector index uses 16 dimensions, cosine distance, `m=8` and `ef_construction=32`. The standalone runs omit the seed records and vectors. Compare index overhead only within the Raft pair.
 
-The first Raft run waited for both indexes before warmup. The second submitted both builds at the start of measurement. The text index build overlapped 7 of 100 writes and the vector index build overlapped 7. These intervals run from the create request until the driver observed readiness on all three cores. The driver polls at 50 ms intervals plus request time and checks that each replica indexed 514 records for each index. The last callback took 111.844 ms at p99 across all 100 writes in that run. Shorter bursts may see a different mix of build and steady-state latency.
+The first Raft run waited for both indexes before warmup. The second submitted both builds at the start of measurement. The text index build overlapped 12 of 100 writes and the vector index build overlapped 12. These intervals run from the create request until the driver observed readiness on all three cores. The driver polls at 50 ms intervals plus request time and checks that each replica indexed 514 records for each index. The last callback took 117.826 ms at p99 across all 100 writes in that run. Shorter bursts may see a different mix of build and steady-state latency.
 
-Across all 100 writes in the online build, the slowest reply took 82.876 ms and the slowest last callback took 194.038 ms. Of those writes, 7 overlapped at least one index build. In this subset, median reply and last callback times were 44.616 ms and 59.206 ms. With 100 rounds the nearest-rank p99 excludes the single largest sample.
+Across all 100 writes in the online build, the slowest reply took 105.488 ms and the slowest last callback took 160.003 ms. Of those writes, 12 overlapped at least one index build. In this subset, median reply and last callback times were 33.964 ms and 61.922 ms. With 100 rounds the nearest-rank p99 excludes the single largest sample.
 
-The largest sampled sum of resident memory for the five server processes was 88,912 KiB with indexes ready and 90,480 KiB during the online run. The driver reads `ps` before the first round, between rounds at intervals of at least 150 ms and after completion. These 22 and 24 observations can miss short peaks and count shared pages more than once. They exclude the client.
+The largest sampled sum of resident memory for the five server processes was 89,504 KiB with indexes ready and 88,832 KiB during the online run. The driver reads `ps` before the first round, between rounds at intervals of at least 150 ms and after completion. These 24 and 25 observations can miss short peaks and count shared pages more than once. They exclude the client.

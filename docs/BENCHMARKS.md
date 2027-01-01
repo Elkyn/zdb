@@ -29,7 +29,7 @@ Choose `--workload=5` to isolate one embedded workload or `--e2e` to run only th
 
 Install the [TypeScript SDK](../sdks/typescript/README.md) development dependencies. From a clean checkout, run `node bench/compare/build_release.mjs` and `node bench/compare/verify_release.mjs`. The latter writes `build/evidence/verification.json`. It records command arguments, exit status, output and timestamps, with local paths replaced by `$ROOT` and `$TMPDIR`. Check the [saved output](../bench/results/verification.json) with `node bench/compare/verify_release.mjs --verify bench/results/verification.json`.
 
-The verifier rebuilds the native bindings, records their digests, and runs static C, dynamic C and Node checks. It also checks uncached Blood release results, SDK type checking and tests, both durability modes across all 26 smoke workloads, and five forced resyncs. Each executable has its own digest and checksum verification result. The offline check examines recorded data. To reproduce the measurements, check out the recorded commit in a fresh working directory and run the commands there.
+The verifier checks uncached Blood release results, SDK type checking and tests, both durability modes across all 26 smoke workloads, and five forced resyncs. Each executable has its own digest and checksum verification result. The offline check examines recorded data. To reproduce the measurements, check out the recorded commit in a fresh working directory and run the commands there.
 
 ## Embedded workloads
 
@@ -86,14 +86,18 @@ The record contains the commit and tree IDs, SHA-256 digests of the archive, inp
 
 The [raw results](../bench/results/index-partitions.json) measure one authenticated Node.js v26.13.0 client updating the same row over loopback HTTP on a single server. Each 171-byte JSON request changes the text and a 16-dimensional embedding. Hemefox verifies an HS256 token, enforces an owner policy and maintains full-text and cosine vector indexes. The client measures from the start of the HTTP call through response decoding. Server and client share an Apple M5 Max with 48 GiB RAM, Darwin 25.4.0 arm64 and an internal 2 TB APFS SSD. Each write waits for the WAL barrier using the default macOS mode.
 
-| Partitions | Writes | Partition visits | p50 ms | p95 ms | p99 ms |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 512 | 512 | 4.171 | 5.189 | 5.880 |
-| 32 | 512 | 512 | 4.123 | 5.033 | 5.356 |
-| 256 | 512 | 512 | 4.063 | 4.961 | 5.562 |
-| 1,024 | 512 | 512 | 4.171 | 5.188 | 6.783 |
+| Index coverage | Partitions | Writes | Partition visits | p50 ms | p95 ms | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Active only | 1 | 512 | 512 | 4.169 | 5.124 | 5.451 |
+| Active only | 32 | 512 | 512 | 4.194 | 5.121 | 5.345 |
+| Active only | 256 | 512 | 512 | 4.270 | 5.225 | 6.070 |
+| Active only | 1,024 | 512 | 512 | 4.148 | 5.105 | 5.385 |
+| All | 1 | 512 | 512 | 4.145 | 5.105 | 5.813 |
+| All | 32 | 512 | 512 | 4.120 | 5.156 | 6.425 |
+| All | 256 | 512 | 512 | 4.165 | 5.039 | 6.461 |
+| All | 1,024 | 512 | 512 | 4.153 | 5.148 | 6.037 |
 
-Each trial starts a fresh server, seeds one row per partition, checks a denied write and warms the active row with 32 updates. The driver runs 256 sequential updates at each partition count in ascending order and repeats in descending order. Percentiles use the nearest rank across both runs. Each timed update visited one partition for search maintenance. Replaying the last receipt added no visits. Both search error counters stayed at zero. The other partitions were idle. These measurements exclude TLS, concurrent writers, cold starts and index creation.
+The first four rows use indexes scoped to `/p0000`. The next four use `/$bucket/$id` so every partition has both indexes. Each trial starts a fresh server, seeds one row per partition, checks a denied write and warms the active row with 32 updates. The server must record one maintenance visit for each matching seed and each warmup. The client verifies the final text and vector searches, including an idle partition when the wildcard covers more than one. The driver runs 256 sequential updates at each partition count in ascending order and repeats in descending order. Percentiles use the nearest rank across both runs. Each timed update visited one partition for search maintenance. Replaying the last receipt added no visits. Both search error counters stayed at zero. The other partitions were idle. These measurements exclude TLS, concurrent writers, cold starts and index creation.
 
 ```sh
 node bench/compare/build_release.mjs

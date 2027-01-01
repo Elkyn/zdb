@@ -136,14 +136,14 @@ The [range measurements](../bench/results/range-coverage.json) time one in-memor
 
 | Ranges | Shape | Engine ns | Direct scan ns |
 | ---: | --- | ---: | ---: |
-| 8 | Disjoint | 25.5 | 22.4 |
-| 8 | Overlapping | 26.4 | 24.6 |
-| 128 | Disjoint | 53.7 | 331.3 |
-| 128 | Overlapping | 154.6 | 366.6 |
-| 2,048 | Disjoint | 118.1 | 5604.2 |
-| 2,048 | Overlapping | 1064.4 | 6702.4 |
-| 8,192 | Disjoint | 163.1 | 21652.1 |
-| 8,192 | Overlapping | 2486.2 | 25340.1 |
+| 8 | Disjoint | 26.4 | 25.3 |
+| 8 | Overlapping | 27.2 | 24.8 |
+| 128 | Disjoint | 54.9 | 334.5 |
+| 128 | Overlapping | 153.4 | 368.5 |
+| 2,048 | Disjoint | 114.8 | 5596.3 |
+| 2,048 | Overlapping | 1067.1 | 6678.5 |
+| 8,192 | Disjoint | 164.9 | 21651.0 |
+| 8,192 | Overlapping | 2483.8 | 25385.2 |
 
 Each range has a different start key and sequence. Disjoint ranges cover every other key. Overlapping ranges each cover half the key space. One third of probes use an earlier snapshot. The timed loop includes generating the key, selecting the snapshot and accumulating a checksum. Insertion, disk I/O and document lookup are excluded. The report records one construction time per fixture. The checker recomputes the sums independently.
 
@@ -201,10 +201,10 @@ The [raw samples](../bench/results/wal-rollover.json) come from one Apple M5 Max
 
 | Segment | Value | Watermark | Appends | Rotations | Ordinary p50 / p95 / p99 (ms) | Rotating p50 / p95 / p99 (ms) |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| 64 KiB | 16 KiB | Inline | 616 | 204 | 3.87 / 4.19 / 4.31 | 19.83 / 20.22 / 21.24 |
-| 64 KiB | 16 KiB | Separate | 616 | 204 | 6.97 / 8.05 / 8.13 | 23.08 / 25.12 / 27.89 |
-| 16 MiB | 256 KiB | Inline | 6,556 | 104 | 3.93 / 4.25 / 5.73 | 28.99 / 31.09 / 32.85 |
-| 16 MiB | 256 KiB | Separate | 6,556 | 104 | 7.95 / 8.08 / 8.40 | 32.78 / 34.97 / 36.01 |
+| 64 KiB | 16 KiB | Inline | 616 | 204 | 4.05 / 4.24 / 4.79 | 20.18 / 23.25 / 25.10 |
+| 64 KiB | 16 KiB | Separate | 616 | 204 | 7.98 / 8.12 / 10.00 | 25.01 / 26.91 / 30.98 |
+| 16 MiB | 256 KiB | Inline | 6,556 | 104 | 4.01 / 4.22 / 4.85 | 28.97 / 30.97 / 31.17 |
+| 16 MiB | 256 KiB | Separate | 6,556 | 104 | 7.99 / 8.11 / 9.01 | 33.13 / 35.19 / 36.23 |
 
 Rollover includes sealing the previous file, preparing and syncing the next segment, publishing its marker and committing the incoming frame. Tail percentiles come from a single host and can vary with other disk activity. These timings exclude document processing, network requests and replication.
 
