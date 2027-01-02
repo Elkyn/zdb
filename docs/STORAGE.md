@@ -172,20 +172,23 @@ Each restore adds a random positive increment of up to 2⁴⁸ to the largest kn
 | HTTP status | Code | Next step |
 | --- | --- | --- |
 | 404 | `backup_not_found` | Check the identifier, bucket and referenced objects. |
-| 404 | `wal_not_found` | Check the requested WAL history, node ID and archive. |
+| 404 | `wal_not_found` | Check the requested node ID and archive for missing history or a sequence gap. |
 | 409 | `directory_busy` | Stop the process using the destination or wait for another publication to finish. |
 | 400 | `restore_integrity_failed` | Verify the descriptor, file hashes, lineage and signing key. |
+| 400 | `target_not_reached` | Supply WAL history through the requested time or sequence, or choose a reachable target. |
 | 400 | `restore_failed` | Check restore arguments and the requested WAL history. |
 | 409 | `invalid_destination_manifest` | Preserve the old directory. Check the damaged, non-file or oversized manifest (64 MiB limit). Restore to a new directory with a verified `last_served_epoch`. |
 | 409 | `restore_epoch_exhausted` | No higher epoch fits in 64 bits. Keep the destination offline. Check the source and destination epochs before planning recovery. |
 | 409 | `interrupted_restore` | Inspect the staging and previous directories before proceeding. |
-| 413 | `backup_too_large` | Check the 4 MiB descriptor limit, WAL segment sizes, per-object limit and total budget. |
+| 413 | `backup_too_large` | Check the 4 MiB descriptor limit, 64 MiB WAL segment limit, per-object limit and total budget. |
 | 500 | `restore_storage_failed` | Inspect free space, file permissions and server logs. |
 | 500 | `outcome_unknown` | A directory sync or rollback failed. The target may have changed. Keep it offline and inspect the reported path. |
 | 500 | `restored_cleanup_required` | The new directory is durable. Check the remaining files and the parent directory before starting the service. |
 | 502 | `archive_unavailable` | Check connectivity and archive credentials. |
 | 503 | `restore_write_stalled` | The staged engine could not compact enough data to admit a write. The destination is unchanged. |
 | 503 | `restore_preparation_failed` | Check directory sync support and disk health. |
+
+A WAL segment declared above 64 MiB is rejected before download. A segment whose contents exceed a smaller declared size fails integrity verification.
 
 The CLI reports `RestoredCleanupRequired` and the path when cleanup fails. After `outcome_unknown` or `restored_cleanup_required`, do not repeat the restore against that target automatically.
 
@@ -316,11 +319,19 @@ The background worker alternates between flushing immutable tables and compactin
 
 `POST /admin/raft/compact` advances each group's log snapshot independently. `compacted_groups` counts the groups that advanced. `snapshot_index` is the final group's position. HTTP 503 with `write_busy` indicates storage pressure. HTTP 500 with `compaction_failed` calls for checking storage health. Earlier groups can already have advanced. Repeating the operation skips completed work.
 
+### Full-text and vector indexes
+
+The partition revision and its records must come from the same snapshot. Catch-up applies journal pages under an index lock or builds a private image and swaps it into place. Publication checks that the definitions still match. If a concurrent definition change prevents publication, retry the query with a fresh snapshot.
+
+Each image records its indexed fields and build parameters. An online build installs its own data without replacing sibling indexes. Changing a compatible definition from `Building` to `Ready` does not rescan the partition. Adding or replacing a definition at the current revision scans primary records once for the affected indexes. A missing image or expired journal can require a complete rebuild.
+
 ### Raft apply and storage pressure
 
 Each changed record shares a WAL frame with its applied position. A group of committed commands can sync several frames together. Only the applying job can read the pending writes. The engine updates search indexes and notifies listeners after the sync. An administrative command syncs its frame and all earlier frames before publishing shared policy, membership, schema or retention changes.
 
 The engine ends a group after 256 log positions, at a 4 MiB target for pending events and index updates, or before a foreground MemTable rotation. It finishes the current command even if that command exceeds the target. Rejections, replays and no-ops also require a durable position. See the [single-voter measurements](BENCHMARKS.md#durable-raft-groups).
+
+The partition commit latency sample starts when applying a mutation or subtree deletion. It ends after durability, synchronous index work and listener notification. A grouped command can spend part of this time waiting for later commands and for earlier notifications. Deferred indexing and network delivery happen outside this interval.
 
 If apply pauses, the engine syncs the accepted prefix before reporting results. A later failed sync preserves the last confirmed position. The node steps down and reports an unknown outcome until recovery. Use the original client and mutation IDs to resolve uncertain writes.
 

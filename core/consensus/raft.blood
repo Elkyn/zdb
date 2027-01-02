@@ -1563,18 +1563,8 @@ pub fn RaftNode.propose_mutation(
 pub fn RaftNode.validate_command(rn: RaftNode, cmd: RaftCommand) fails { RaftError } {
     match cmd {
         .AddIndex(def) => {
-            if def.state == .Dropping || (def.id != 0u32 && def.name.len() == 0u64) {
-                fail RaftError.InvalidIndexDef
-            }
-            let check_def = zdb_core.partition.index_manager.clone_index_def(def)
-            if check_def.id == 0u32 {
-                check_def.id = 1u32
-                if check_def.name.len() == 0u64 {
-                    check_def.name = "idx_auto"
-                }
-            }
             try {
-                zdb_core.partition.index_manager.IndexManager.validate_def(check_def)?
+                zdb_core.partition.index_manager.IndexManager.validate_create(def)?
             } catch {
                 _ => fail RaftError.InvalidIndexDef
             }

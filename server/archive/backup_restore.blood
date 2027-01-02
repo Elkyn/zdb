@@ -1035,6 +1035,10 @@ priv fn replay_archived_wal_for_pitr(
         if target_time_ns is .Some(tts) {
             if seg.min_ts_ns > tts { break }
         }
+        let segment_limit = zdb_server.archive.wal_archiver.max_wal_archive_segment_bytes
+        if seg.byte_len > segment_limit {
+            fail BackupError.WalArchive(.SegmentTooLarge { bytes: seg.byte_len, limit: segment_limit })
+        }
         if seg.byte_len > remaining_budget {
             fail .BackupBudgetExceeded
         }
@@ -1050,9 +1054,10 @@ priv fn replay_archived_wal_for_pitr(
             zdb_server.archive.wal_archiver.segment_object_key_for_node(base_epoch, node_id, seg.segment_id)
         }
 
-        let seg_limit = std.num.min(seg.byte_len, zdb_server.archive.wal_archiver.max_wal_archive_segment_bytes)
+        // The declared size is now within both budgets. A longer object
+        // disagrees with its manifest and is an integrity error.
         let get_res: Result<Vec<u8>, zdb_server.archive.local_object_store.ObjectStoreError> = try {
-            client.get_object_with_limit(seg_key, seg_limit)?
+            client.get_object_with_limit(seg_key, seg.byte_len)?
         }
         let raw = match move get_res {
             .Ok(r) => r,
@@ -3305,9 +3310,38 @@ test "Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetSeqNo
             }
             assert r3 is .Err(.TargetSeqNotReached)
 
-            // 4. WalArchiveGap
+            // Reject oversize declarations and objects that disagree with a valid declaration.
             let orig_man = zdb_server.archive.wal_archiver.WalArchiver.load_manifest_for_node(client, base_epoch, "node-fc")?
             assert orig_man.segments.len() >= 3u64
+            let man_key = zdb_server.archive.wal_archiver.manifest_object_key_for_node(base_epoch, "node-fc")
+            let max_segment = zdb_server.archive.wal_archiver.max_wal_archive_segment_bytes
+            for too_large in [true, false] {
+                let altered = orig_man.duplicate()
+                for i in 0u64..altered.segments.len() {
+                    let bytes = altered.segments[i].byte_len
+                    assert bytes > 1u64
+                    altered.segments[i].byte_len = if too_large { max_segment + 1u64 } else { bytes - 1u64 }
+                }
+                client.put_object(man_key, altered.encode_json())?
+                let rejected: Result<RestoreSummary, BackupError> = try {
+                    BackupManager.restore_from_archive(RestoreFromArchiveOptions {
+                        backup_id_or_path: "fc-base",
+                        target_data_dir: dst_dir.clone(),
+                        archive_endpoint: arch_dir.clone(),
+                        archive_bucket: "zdb-fc",
+                        replay_wal: true,
+                        node_id: "node-fc",
+                    })?
+                }
+                if too_large {
+                    assert rejected is .Err(.WalArchive(.SegmentTooLarge { bytes, limit })) &&
+                        bytes == max_segment + 1u64 && limit == max_segment
+                } else {
+                    assert rejected is .Err(.BackupIntegrityMismatch)
+                }
+            }
+
+            // A missing segment leaves a gap in the selected sequence range.
             let gapped: Vec<zdb_server.archive.wal_archiver.WalSegmentMeta> = Vec.new()
             gapped.push(orig_man.segments[0u64].duplicate())
             for i in 2..orig_man.segments.len() {
@@ -3319,7 +3353,6 @@ test "Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetSeqNo
                 lineage_id: orig_man.lineage_id,
                 segments: move gapped,
             }
-            let man_key = zdb_server.archive.wal_archiver.manifest_object_key_for_node(base_epoch, "node-fc")
             client.put_object(man_key, gap_man.encode_json())?
 
             let r4: Result<RestoreSummary, BackupError> = try {

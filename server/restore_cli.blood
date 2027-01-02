@@ -15,40 +15,109 @@ pub enum RestoreCliError {
 }
 
 pub struct RestoreDiagnostic {
+    pub status: u16,
+    pub code: str,
     pub message: str,
     pub path: Option<str> = .None,
 }
 
-pub fn diagnostic(e: RestoreCliError, target: str) -> RestoreDiagnostic {
-    let message = match e {
-        .BackupFailed(.RestoredCleanupRequired(path)) => return RestoreDiagnostic {
-            message: "RestoredCleanupRequired. Verify cleanup before starting the restored database.",
-            path: .Some(path.clone()),
-        },
-        .BackupFailed(.RestoreRollbackIncomplete) | .BackupFailed(.DirSyncFailed) => return RestoreDiagnostic {
-            message: "Restore outcome unknown. Keep the target offline and check its restore markers.",
-            path: .Some(target.clone()),
-        },
-        .BackupFailed(.DestinationRead(_)) =>
-            "Could not read the destination manifest. Check permissions and disk health.",
-        .BackupFailed(.InvalidDestinationManifest) =>
-            "Preserve the damaged manifest. Verify the highest served epoch and restore to a new directory with --last-served-epoch.",
-        .BackupFailed(.RestoreEpochExhausted) =>
+priv fn restore_issue(
+    status: u16, code: str, message: str, path: Option<str> = .None,
+) -> RestoreDiagnostic {
+    RestoreDiagnostic { status, code: code.clone(), message: message.clone(), path: path.clone() }
+}
+
+/// Both entry points must give the same recovery advice. Only the CLI
+/// flag spelling and the structured cleanup marker differ.
+pub fn backup_diagnostic(
+    error: zdb_server.archive.backup_restore.BackupError, target: str,
+) -> RestoreDiagnostic {
+    match error {
+        .InvalidRestoreCredentials => restore_issue(
+            400u16, "invalid_argument", "SigV4 restore requires complete archive credentials and lineage metadata.",
+        ),
+        .BackupBudgetExceeded | .WalArchive(.ArchiveBudgetExceeded) |
+        .WalArchive(.SegmentTooLarge { bytes: _, limit: _ }) => restore_issue(
+            413u16, "backup_too_large", "The snapshot or requested WAL data exceeds a restore limit.",
+        ),
+        .RestoreWriteStalled => restore_issue(
+            503u16, "restore_write_stalled", "Staging compaction could not admit a write. The destination is unchanged.",
+        ),
+        .PreparationSyncFailed => restore_issue(
+            503u16, "restore_preparation_failed", "The target is unchanged. Check directory sync support and available storage.",
+        ),
+        .DirSyncFailed | .RestoreRollbackIncomplete => restore_issue(
+            500u16, "outcome_unknown", "Restore outcome unknown. Keep the target offline and check its restore markers.", .Some(target.clone()),
+        ),
+        .DirectoryBusy => restore_issue(
+            409u16, "directory_busy", "Another process owns the restore destination or its parent.",
+        ),
+        .InterruptedRestore => restore_issue(
+            409u16, "interrupted_restore", "Check restore markers before retrying.", .Some(target.clone()),
+        ),
+        .InvalidTargetDir => restore_issue(
+            400u16, "invalid_argument", "Use a restore directory separate from the archive and live data.",
+        ),
+        .DestinationRead(_) => restore_issue(
+            500u16, "restore_storage_failed", "Could not read the destination manifest. Check file permissions and disk health.",
+        ),
+        .InvalidDestinationManifest => restore_issue(
+            409u16, "invalid_destination_manifest",
+            "Preserve the damaged destination. Verify the last served epoch and supply last_served_epoch when restoring to a new directory.",
+        ),
+        .RestoreEpochExhausted => restore_issue(
+            409u16, "restore_epoch_exhausted",
             "No higher database epoch is available. Keep the destination offline and check the source and destination epochs.",
-        .BackupFailed(.MissingWalArchive) | .BackupFailed(.WalArchive(.ObjectStore(.NotFound))) =>
-            "WAL history was not found. Check the requested node and archive.",
-        .BackupFailed(.BackupBudgetExceeded) | .BackupFailed(.WalArchive(.ArchiveBudgetExceeded)) |
-        .BackupFailed(.WalArchive(.SegmentTooLarge { bytes: _, limit: _ })) =>
-            "The snapshot or requested WAL data exceeds a restore limit.",
-        .BackupFailed(.WalArchive(.InvalidWalSignature)) | .BackupFailed(.WalArchive(.InvalidWalManifest)) |
-        .BackupFailed(.WalArchive(.CorruptWalArchive)) | .BackupFailed(.WalArchive(.CorruptWalSegment)) |
-        .BackupFailed(.WalArchive(.LineageMismatch)) | .BackupFailed(.WalArchive(.MissingDurabilityFence)) |
-        .BackupFailed(.BackupIntegrityMismatch) | .BackupFailed(.InvalidWalSignature) |
-        .BackupFailed(.InvalidBackupSignature) | .BackupFailed(.LineageMismatch) =>
-            "Restore integrity check failed. Verify the descriptor, objects, lineage and signing key.",
-        _ => "Restore failed (${e}).",
+        ),
+        .RestoredCleanupRequired(path) => restore_issue(
+            500u16, "restored_cleanup_required",
+            "Restored data is installed. Verify cleanup before starting the database.", .Some(path.clone()),
+        ),
+        .MissingWalArchive | .WalArchiveGap | .WalArchive(.ObjectStore(.NotFound)) => restore_issue(
+            404u16, "wal_not_found", "WAL history is missing or incomplete. Check the requested node and archive.",
+        ),
+        .ObjectStore(.NotFound) => restore_issue(
+            404u16, "backup_not_found", "Check the backup ID and object names.",
+        ),
+        .ObjectStore(_) | .WalArchive(.ObjectStore(_)) => restore_issue(
+            502u16, "archive_unavailable", "Could not read the backup from the archive.",
+        ),
+        .RestoreWriteFailed | .Storage(_) | .Io(_) |
+        .WalArchive(.Io(_)) => restore_issue(
+            500u16, "restore_storage_failed", "Storage failed while preparing the restore. Check free space and the server log.",
+        ),
+        .CorruptBackupMeta | .InvalidBackupPath | .DuplicateBackupPath |
+        .BackupIntegrityMismatch | .InvalidBackupSignature | .InvalidWalSignature |
+        .LineageMismatch | .WalArchive(.LineageMismatch) |
+        .WalArchive(.InvalidWalSignature) | .WalArchive(.CorruptWalArchive) |
+        .WalArchive(.CorruptWalSegment) | .WalArchive(.InvalidWalManifest) |
+        .WalArchive(.MissingDurabilityFence) => restore_issue(
+            400u16, "restore_integrity_failed", "Restore integrity check failed. Verify the descriptor, objects, lineage and signing key.",
+        ),
+        .TargetSeqNotReached | .TargetTimeNotReached => restore_issue(
+            400u16, "target_not_reached", "Archived WAL history ends before the requested sequence or time.",
+        ),
+        .TargetBeforeCheckpoint => restore_issue(
+            400u16, "invalid_argument", "Choose a checkpoint at or before the requested target.",
+        ),
+        _ => restore_issue(
+            400u16, "restore_failed", "Check the restore arguments and availability of the requested WAL history.",
+        ),
     }
-    RestoreDiagnostic { message }
+}
+
+pub fn diagnostic(e: RestoreCliError, target: str) -> RestoreDiagnostic {
+    if e is .BackupFailed(error) {
+        let info = backup_diagnostic(error, target)
+        if error is .InvalidDestinationManifest {
+            info.message = "Preserve the damaged manifest. Verify the highest served epoch and restore to a new directory with --last-served-epoch."
+        } else if error is .RestoredCleanupRequired(_) {
+            info.message = "RestoredCleanupRequired. Verify cleanup before starting the restored database."
+        }
+        return move info
+    }
+    if e is .ObjectStoreFailed(cause) { return backup_diagnostic(.ObjectStore(cause), target) }
+    restore_issue(400u16, "invalid_argument", "Restore failed (${e}).")
 }
 
 test "restore_cli distinguishes installation, prior destination and missing or damaged backup data" {
@@ -63,6 +132,17 @@ test "restore_cli distinguishes installation, prior destination and missing or d
     assert diagnostic(.BackupFailed(.WalArchive(.ObjectStore(.NotFound))), "/data").message.contains("WAL history")
     assert diagnostic(.BackupFailed(.WalArchive(.InvalidWalSignature)), "/data").message.contains("integrity")
     assert diagnostic(.BackupFailed(.WalArchive(.ArchiveBudgetExceeded)), "/data").message.contains("limit")
+    assert diagnostic(.BackupFailed(.WalArchiveGap), "/data").code == "wal_not_found"
+    assert diagnostic(.BackupFailed(.TargetTimeNotReached), "/data").code == "target_not_reached"
+    assert diagnostic(.BackupFailed(.InterruptedRestore), "/data").path == .Some("/data")
+    assert diagnostic(.BackupFailed(.DirectoryBusy), "/data").code == "directory_busy"
+    assert diagnostic(.BackupFailed(.RestoreWriteStalled), "/data").code == "restore_write_stalled"
+    assert diagnostic(.BackupFailed(.PreparationSyncFailed), "/data").code == "restore_preparation_failed"
+    assert diagnostic(.BackupFailed(.ObjectStore(.NotFound)), "/data").code == "backup_not_found"
+    assert diagnostic(.ObjectStoreFailed(.RequestTimedOut), "/data").code == "archive_unavailable"
+    assert diagnostic(.BackupFailed(.CorruptBackupMeta), "/data").code == "restore_integrity_failed"
+    assert diagnostic(.BackupFailed(.DuplicateBackupPath), "/data").code == "restore_integrity_failed"
+    assert diagnostic(.BackupFailed(.InvalidBackupPath), "/data").code == "restore_integrity_failed"
     assert diagnostic(.InvalidTimestamp, "/data").message.contains("InvalidTimestamp")
 }
 

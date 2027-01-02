@@ -702,6 +702,15 @@ test "server: binary wire auto-ID admin_index_req ensureIndex, OR/fulltext query
                 bad.push(zdb_core.model.schema.SortDirection.Asc.to_u8())
                 zdb_core.codec.wire_codec.write_u32_le(mut bad, 4u32)
                 bad.push(zdb_core.model.schema.VectorMetric.Cosine.to_u8())
+                if m == 3u16 {
+                    for count in 1u64..4u64 {
+                        let truncated = bad.clone()
+                        for _ in 0u64..count { truncated.push(0u8) }
+                        let raw = zdb_core.codec.wire_codec.encode_frame(.AdminIndexReq, 0u16, 8u32, truncated.view_of())
+                        let reply = zdb_server.wire_handlers.handle_wire_frame(rt, .None, .None, .None, true, raw.view_of())
+                        assert reply.response_frame == zdb_server.wire_handlers.encode_error_frame(8u32, .InvalidArgument, "incomplete vector parameters")
+                    }
+                }
                 zdb_core.codec.wire_codec.write_u16_le(mut bad, m)
                 zdb_core.codec.wire_codec.write_u16_le(mut bad, ef)
                 let raw = zdb_core.codec.wire_codec.encode_frame(.AdminIndexReq, 0u16, 9u32, bad.view_of())

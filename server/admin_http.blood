@@ -2786,7 +2786,7 @@ priv fn handle_admin_index_http(
             if !fv.is_array() {
                 return HttpResponseData.error_json(400u16, "invalid_argument", "fields must be an array")
             }
-            if fv.len() > zdb_server.wire_handlers.max_admin_index_fields.to_u64() {
+            if fv.len() > zdb_server.wire_handlers.max_admin_index_fields {
                 return HttpResponseData.error_json(400u16, "invalid_argument", "at most 64 index fields are allowed")
             }
             let fi: u64 = 0u64
@@ -2923,23 +2923,30 @@ priv fn handle_admin_index_http(
     let created = false
     let eff_name = req_name.clone()
 
+    let probe = zdb_core.model.schema.IndexDef {
+        id: req_id,
+        name: req_name.clone(),
+        collection_pattern: pattern.clone(),
+        kind: kind,
+        fields: move fields,
+        state: state,
+        max_array_index_elements: max_arr,
+        vector_dims: vector_dims,
+        vector_metric: vector_metric,
+        vector_m: vector_m,
+        vector_ef_construction: vector_ef_c,
+        geo_min_level: geo_min_level,
+        geo_max_level: geo_max_level,
+        collection_group: is_collection_group,
+    }
+    if req_id != 0u32 && req_name.len() == 0u64 && rt.raft is .None {
+        probe.name = "idx_${req_id}"
+    }
+    zdb_core.partition.index_manager.IndexManager.validate_create(probe) catch {
+        _ => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid index definition")
+    }
+
     if rt.raft is .Some(ref_r) {
-        let probe = zdb_core.model.schema.IndexDef {
-            id: req_id,
-            name: req_name.clone(),
-            collection_pattern: pattern.clone(),
-            kind: kind,
-            fields: clone_admin_index_fields(fields.view_of()),
-            state: state,
-            max_array_index_elements: max_arr,
-            vector_dims: vector_dims,
-            vector_metric: vector_metric,
-            vector_m: vector_m,
-            vector_ef_construction: vector_ef_c,
-            geo_min_level: geo_min_level,
-            geo_max_level: geo_max_level,
-            collection_group: is_collection_group,
-        }
         // The applied entry resolves both concurrent creates and automatic
         // IDs. A local pre-read could be stale by the time the proposal lands.
         let cmd = zdb_core.consensus.raft.RaftCommand.AddIndex(clone_admin_index_def(probe, .None))
@@ -2986,22 +2993,6 @@ priv fn handle_admin_index_http(
 
     let should_wake_builder = false
     if admit_writer(rt) is .Some(error) { return move error }
-    let probe = zdb_core.model.schema.IndexDef {
-        id: 0u32,
-        name: req_name.clone(),
-        collection_pattern: pattern.clone(),
-        kind: kind,
-        fields: clone_admin_index_fields(fields.view_of()),
-        state: state,
-        max_array_index_elements: max_arr,
-        vector_dims: vector_dims,
-        vector_metric: vector_metric,
-        vector_m: vector_m,
-        vector_ef_construction: vector_ef_c,
-        geo_min_level: geo_min_level,
-        geo_max_level: geo_max_level,
-        collection_group: is_collection_group,
-    }
     created = true
     for ex in rt.partition_engine.index_mgr.list_indexes().view_of() {
         if (req_id == 0u32 || ex.id == req_id) && ex.same_definition(probe) {
@@ -3617,70 +3608,11 @@ priv fn restore_response(
             out.push_str("}")
             HttpResponseData.bytes(200u16, "application/json; charset=utf-8", out.into_vec())
         }
-        .Err(.InvalidRestoreCredentials) => HttpResponseData.error_json(
-            400u16, "invalid_argument", "SigV4 restore requires complete archive credentials and lineage metadata.",
-        ),
-        .Err(.BackupBudgetExceeded) | .Err(.WalArchive(.ArchiveBudgetExceeded)) |
-        .Err(.WalArchive(.SegmentTooLarge { bytes: _, limit: _ })) => HttpResponseData.error_json(
-            413u16, "backup_too_large", "The snapshot or requested WAL data exceeds a restore limit.",
-        ),
-        .Err(.RestoreWriteStalled) => HttpResponseData.error_json(
-            503u16, "restore_write_stalled", "Staging compaction could not admit a write. The destination is unchanged.",
-        ),
-        .Err(.PreparationSyncFailed) => HttpResponseData.error_json(
-            503u16, "restore_preparation_failed", "The target is unchanged. Check directory sync support and available storage.",
-        ),
-        .Err(.DirSyncFailed) | .Err(.RestoreRollbackIncomplete) => HttpResponseData.error_json(
-            500u16, "outcome_unknown", "Check the target and its restore markers before retrying. Inspect ${canon_target}",
-        ),
-        .Err(.DirectoryBusy) => HttpResponseData.error_json(
-            409u16, "directory_busy", "Another process owns the restore destination or its parent.",
-        ),
-        .Err(.InterruptedRestore) => HttpResponseData.error_json(
-            409u16, "interrupted_restore", "Inspect restore markers before retrying. Inspect ${canon_target}",
-        ),
-        .Err(.InvalidTargetDir) => HttpResponseData.error_json(
-            400u16, "invalid_argument", "Use a restore directory separate from the archive and live data.",
-        ),
-        .Err(.DestinationRead(_)) => HttpResponseData.error_json(
-            500u16, "restore_storage_failed", "Could not read the destination manifest. Check file permissions and disk health.",
-        ),
-        .Err(.InvalidDestinationManifest) => HttpResponseData.error_json(
-            409u16, "invalid_destination_manifest",
-            "Preserve the damaged destination. Verify the last served epoch and supply last_served_epoch when restoring to a new directory.",
-        ),
-        .Err(.RestoreEpochExhausted) => HttpResponseData.error_json(
-            409u16, "restore_epoch_exhausted",
-            "No higher database epoch is available. Keep the destination offline and check the source and destination epochs.",
-        ),
-        .Err(.RestoredCleanupRequired(path)) => HttpResponseData.error_json(
-            500u16, "restored_cleanup_required",
-            "Restored data is installed. Verify cleanup before starting the database. Inspect ${path}",
-        ),
-        .Err(.MissingWalArchive) | .Err(.WalArchive(.ObjectStore(.NotFound))) => HttpResponseData.error_json(
-            404u16, "wal_not_found", "Check the requested WAL history, node and archive.",
-        ),
-        .Err(.ObjectStore(.NotFound)) => HttpResponseData.error_json(
-            404u16, "backup_not_found", "Check the backup ID and object names.",
-        ),
-        .Err(.ObjectStore(_)) | .Err(.WalArchive(.ObjectStore(_))) => HttpResponseData.error_json(
-            502u16, "archive_unavailable", "Could not read the backup from the archive.",
-        ),
-        .Err(.RestoreWriteFailed) | .Err(.Storage(_)) | .Err(.Io(_)) |
-        .Err(.WalArchive(.Io(_))) => HttpResponseData.error_json(
-            500u16, "restore_storage_failed", "Storage failed while preparing the restore. Check free space and the server log.",
-        ),
-        .Err(.CorruptBackupMeta) | .Err(.InvalidBackupPath) | .Err(.DuplicateBackupPath) |
-        .Err(.BackupIntegrityMismatch) | .Err(.InvalidBackupSignature) | .Err(.InvalidWalSignature) |
-        .Err(.LineageMismatch) | .Err(.WalArchive(.LineageMismatch)) |
-        .Err(.WalArchive(.InvalidWalSignature)) | .Err(.WalArchive(.CorruptWalArchive)) |
-        .Err(.WalArchive(.CorruptWalSegment)) | .Err(.WalArchive(.InvalidWalManifest)) |
-        .Err(.WalArchive(.MissingDurabilityFence)) => HttpResponseData.error_json(
-            400u16, "restore_integrity_failed", "Verify the descriptor, objects, lineage and signing key before retrying.",
-        ),
-        .Err(_) => HttpResponseData.error_json(
-            400u16, "restore_failed", "Check the restore arguments and availability of the requested WAL history.",
-        ),
+        .Err(e) => {
+            let info = zdb_server.restore_cli.backup_diagnostic(e, canon_target)
+            let message = if info.path is .Some(path) { "${info.message} Inspect ${path}" } else { info.message.clone() }
+            HttpResponseData.error_json(info.status, info.code, message)
+        }
     }
 }
 
@@ -4694,6 +4626,12 @@ test "HTTP security and GC reply write_busy before submission under immutable pr
 }
 
 test "HTTP restore distinguishes archive, size and local storage errors and reports recovery position" {
+    let gap = restore_response(.Err(.WalArchiveGap), "target")
+    assert gap.status == 404u16 && std.bytes.to_str(gap.body.view_of())?.contains("wal_not_found")
+    let incomplete = restore_response(.Err(.InterruptedRestore), "/target")
+    assert incomplete.status == 409u16 && std.bytes.to_str(incomplete.body.view_of())?.contains("/target")
+    let replay = restore_response(.Err(.TargetSeqNotReached), "target")
+    assert replay.status == 400u16 && std.bytes.to_str(replay.body.view_of())?.contains("target_not_reached")
     let invalid = restore_response(.Err(.InvalidRestoreCredentials), "target")
     assert invalid.status == 400u16
     let large = restore_response(.Err(.BackupBudgetExceeded), "target")

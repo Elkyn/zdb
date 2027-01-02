@@ -177,7 +177,11 @@ Request 18 starts with `action u8`, `id u32`, name and collection pattern as `by
 | 2 | Drop an index |
 | 3 | List definitions |
 
-A vector definition can append `vector_dims u32` and `vector_metric u8` followed by `vector_m u16` and `vector_ef_construction u16`. An optional trailing flags byte uses `04` for a collection group and `02` for geographic metadata. With `02` set, write the curve, minimum level and maximum level as three single bytes.
+An index has at most 16 fields. A geographic index accepts one to nine fields with the last in ascending order. Its minimum and maximum levels must be in 1–30 and in increasing or equal order.
+
+A vector create request supplies `vector_dims u32` (1–4,096) and `vector_metric u8`. The optional pair `vector_m u16` (4–64) and `vector_ef_construction u16` (16–512) defaults to 16 and 100. End the payload at the metric to use both defaults. A partial pair is invalid.
+
+An optional trailing flags byte uses `04` for a collection group and `02` for geographic metadata. Only geographic definitions accept `02`. When set, write the curve, minimum level and maximum level as three single bytes.
 
 ### Explain plans
 
