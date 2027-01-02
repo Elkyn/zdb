@@ -144,6 +144,19 @@ node bench/compare/run_raft_apply.mjs --verify build/raft-apply.json
 
 ### Single-voter results
 
+The [raw samples](../bench/results/raft-apply.json) use commit `e6f4fd2`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64.
+
+| Watermark | Records/group | File syncs/group | Proposal p50 ms | Apply p50 ms | Total p50 ms | Total p95 ms | Records/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| inline | 1 | 2 | 3.71 | 3.23 | 6.98 | 8.03 | 147 |
+| inline | 8 | 2 | 3.74 | 3.87 | 7.08 | 8.06 | 1,081 |
+| inline | 64 | 2 | 4.05 | 4.78 | 8.95 | 9.05 | 7,471 |
+| sidecar | 1 | 4 | 6.97 | 6.98 | 13.95 | 15.90 | 72 |
+| sidecar | 8 | 4 | 6.98 | 7.01 | 13.99 | 15.96 | 563 |
+| sidecar | 64 | 4 | 6.97 | 8.05 | 15.08 | 17.15 | 4,040 |
+
+All 3,816 file syncs used `F_FULLFSYNC` with no fallback or failure. The timed groups accounted for 3,456 of them. Every group synced the Raft log once and the applied changes once. The sidecar mode also synced a watermark file at each step.
+
 ## Searching during index catch-up
 
 Run the following commands from a clean checkout with two or more worker threads available.
@@ -182,16 +195,16 @@ Each process first runs 128 queries at revision 128, then the two queries that n
 
 ### Recorded results
 
-The [recorded trials](../bench/results/index-catchup.json) used commit `b4c0a8c`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64. All 2,088 file barriers used `F_FULLFSYNC` without a fallback or failure.
+The [recorded trials](../bench/results/index-catchup.json) used commit `e6f4fd2`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64. All 2,088 file barriers used `F_FULLFSYNC` without a fallback or failure.
 
 | Direct index | Catch-up ms | p99 before µs | p99 during µs | p99 after µs | Longest during µs | Peak RSS MiB |
 |---|---:|---:|---:|---:|---:|---:|
-| Full-text | 16.89 | 1.23 | 1.27 | 0.96 | 639.63 | 26.86 |
-| Vector | 133.97 | 45.70 | 31.94 | 28.99 | 218.46 | 19.95 |
+| Full-text | 16.68 | 1.06 | 1.27 | 0.83 | 614.00 | 27.19 |
+| Vector | 133.96 | 47.49 | 32.00 | 28.86 | 220.17 | 20.10 |
 
-The smallest samples during catch-up contained 15,791 full-text searches and 6,114 vector searches.
+The smallest samples during catch-up contained 15,702 full-text searches and 6,099 vector searches.
 
 | Authenticated query | p99 before µs | Shorter during ms | Longer during ms | Longest during ms | p99 after µs |
 |---|---:|---:|---:|---:|---:|
-| Full-text | 40.45 | 17.75 | 17.75 | 19.20 | 84.99 |
-| Vector | 40.96 | 139.63 | 139.63 | 141.75 | 138.75 |
+| Full-text | 46.46 | 17.83 | 17.83 | 18.81 | 77.82 |
+| Vector | 41.47 | 139.41 | 139.43 | 141.52 | 140.29 |
