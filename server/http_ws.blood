@@ -1149,7 +1149,7 @@ pub fn GroupCommitEntry.into_parts(
 pub struct GroupCommitQueueState {
     pub next_id: u64 = 1u64,
     pub leader_active: bool = false,
-    pub leader_waiting_coalesce: bool = false,
+    pub coalesce_target: u64 = 0u64,
     pub prev_batch_len: u64 = 0u64,
     pub batch_count: u64 = 0u64,
     pub queue: Vec<GroupCommitEntry>,

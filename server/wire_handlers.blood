@@ -68,7 +68,7 @@ priv fn write_u8(mut buf: Vec<u8>, b: u8) {
 
 priv const gc_max_batch_entries: u64 = 64u64
 priv const gc_max_coalesced_batch_bytes: u64 = 1024u64 * 1024u64
-priv const gc_coalesce_wait_ns: u64 = 80_000u64
+priv const gc_coalesce_wait_ns: u64 = 450_000u64
 
 priv fn estimate_mutation_envelope_bytes(env: zdb_core.model.mutation.MutationEnvelope) -> u64 {
     let total: u64 = 64u64 + env.client_id.len() + env.mutation_id.len() + env.path.bytes.len()
@@ -370,7 +370,7 @@ priv fn execute_mutate_single_node_moved(
         if !st.leader_active && st.queue.len() == 1u64 {
             st.leader_active = true
             is_leader = true
-        } else if st.leader_waiting_coalesce && st.queue.len() >= 2u64 {
+        } else if st.coalesce_target > 0u64 && st.queue.len() == st.coalesce_target {
             should_signal_coalesce = true
         }
     }
@@ -407,13 +407,18 @@ priv fn execute_mutate_single_node_moved(
         }
     }
 
-    // Adaptive 0ns-at-1c coalescing: only wait briefly if prior batch saw >1 concurrent writers.
+    // An isolated writer never waits. Under sustained concurrency, let
+    // the last group rejoin the FIFO before starting another disk sync.
+    // Stop at the predicted group size or the time bound, whichever
+    // comes first. Byte and entry limits still govern admission below.
     let need_coalesce = std.sync.Shared.with_mutex(rt.gc_state) { mut st =>
-        if st.queue.len() == 1u64 && st.prev_batch_len > 1u64 {
+        let queued = st.queue.len()
+        if st.prev_batch_len > 1u64 && queued < gc_max_batch_entries &&
+            queued <= st.prev_batch_len && st.queue[0u64].estimated_bytes < gc_max_coalesced_batch_bytes {
             std.sync.Shared.with(rt.gc_coalesce_sig) { ch =>
                 while ch.try_recv() is .Ok(_) {}
             }
-            st.leader_waiting_coalesce = true
+            st.coalesce_target = std.num.min(gc_max_batch_entries, st.prev_batch_len + queued)
             true
         } else {
             false
@@ -425,7 +430,7 @@ priv fn execute_mutate_single_node_moved(
             while ch.try_recv() is .Ok(_) {}
         }
         std.sync.Shared.with_mutex(rt.gc_state) { mut st =>
-            st.leader_waiting_coalesce = false
+            st.coalesce_target = 0u64
         }
     }
 
@@ -744,7 +749,25 @@ priv fn handle_auth_req(
                     .None => false,
                 }
                 let refreshed = false
-                if same_identity && wc.tenant_matches(tenant) {
+                let unchanged = same_identity && wc.tenant_matches(tenant)
+                if unchanged && wc.sub_count() == 0u64 {
+                    // With no subscriptions a refresh changes only the connection.
+                    // A shared lock excludes revocation and policy publication but
+                    // need not wait for an unrelated detached WAL flush.
+                    rt.engine_lock.lock_shared()
+                    refreshed = ctx.security_version == rt.partition_engine.current_security_version() &&
+                        !wc.is_auth_expired(zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64) &&
+                        wc.sub_count() == 0u64 &&
+                        std.sync.Shared.with_mutex(rt.realtime) { r =>
+                            r.backpressure.subscription_ids(wc.conn_id).len == 0u64
+                        }
+                    if refreshed {
+                        installed = .Some(wc.auth_permit(ctx.security_version, req_id))
+                        wc.set_auth(.Some(ctx.clone()), is_adm)
+                    }
+                    rt.engine_lock.unlock_shared()
+                }
+                if unchanged && !refreshed {
                     rt.engine_lock.lock_exclusive_drained(rt.lsm)
                     let prh = std.sync.Shared.share(rt.prh_state)
                     provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
