@@ -224,6 +224,64 @@ Each of the two runs uses 100,000 documents, 16 clients and a 32 MiB block cache
 | Hemefox | 673.4 | 99,846.6 | 0.313 | 25,083.9 | 1.61 |
 | Zig 8d57d98 | 454.3 | 94,736.6 | 0.518 | 23,290.7 | 3.703 |
 
+## Google Cloud
+
+The client and all six engines ran on one fresh Compute Engine VM, one engine at a time. Requests stayed on loopback. These results describe a Linux application and its attached persistent disk, without a WAN hop or TLS. The six-engine workloads use the same documents, operation counts, validation and concurrency as the [local comparison](#local-database-comparisons). Hemefox and Zig request `fdatasync`. PostgreSQL uses `fsync=on`, `synchronous_commit=on` and `wal_sync_method=fdatasync`. SQLite uses WAL with `synchronous=FULL`. Redis uses AOF with `appendfsync always`. RocksDB uses synchronous WAL batches.
+
+The six-engine runs use local test clients with no application row policies. The separate E8 WebSocket workload uses HS256 JWTs, membership checks and row policies. It counts each token refresh, write and query as one operation. The E7 latency distribution includes commit time.
+
+Zig had the higher median paired rate on six of eight WebSocket workloads. Hemefox served more cursor pages in every E6 pair. The E5 indexed query varied with run order. Hemefox led four of the six pairs, including all three in which Zig ran first. Zig had the higher median rate when each engine’s six runs were considered separately.
+
+There are no Firestore or Firebase Realtime Database results. Cloud Billing denied `billing.resourceAssociations.create` on the billing account for the disposable project. The [billing permission](https://cloud.google.com/billing/docs/how-to/modify-project) is required to link that project. It remained unbilled and was marked for deletion. Neither database service was enabled in the existing project.
+
+To check the raw Linux results, the inventory and the tables below, run these commands from the project root.
+
+```sh
+node bench/cloud/vm.mjs --verify bench/results/gcp.json
+node bench/cloud/report.mjs
+```
+
+### Cloud VM results
+
+One `n2-standard-4` VM in `us-central1-a` ran the client and servers on Intel Cascade Lake (4 vCPUs, 16 GiB visible RAM), Linux 6.1.0-59-cloud-amd64 x86-64, `debian-12-bookworm-v20261222`, ext4 on a 50 GiB `pd-ssd` boot disk. Hemefox `e8b4f6566c7c` and Zig `8d57d98` used native Linux release builds. The client ran Node.js v26.13.0. The other engines were PostgreSQL 15.20 (Debian 15.20-0+deb12u1), Redis 7.0.15, SQLite 3.54.0, RocksDB 11.13.2. The lowest CPU idle reading in the second before a process launch was 99.0%.
+
+Median operations per second across six runs. Parentheses give the number of clients. Fan-out counts deliveries per second.
+
+| Engine | Get (1) | Get (16) | Top 20 (1) | Top 20 (16) | Insert (1) | Insert (16) | Fan-out |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hemefox | 16,731.5 | 26,585.4 | 4,837.5 | 7,652.1 | 1,833.1 | 9,186.6 | 16,670.2 |
+| Zig 8d57d98 | 16,288.2 | 28,301.1 | 4,443.1 | 7,601.2 | 2,014.4 | 11,799.7 | 17,807.6 |
+| PostgreSQL | 8,575.8 | 15,248.3 | 2,868.2 | 6,544 | 1,855.7 | 14,526.7 | 15,445.5 |
+| Redis | 16,665.9 | 28,029.5 | 5,360.2 | 9,531.4 | 853.9 | 6,703.9 | 11,050.2 |
+| SQLite | 18,460.1 | 41,863.5 | 5,443.7 | 12,399.6 | 921.2 | 1,085.2 | — |
+| RocksDB | 23,775 | 48,210.2 | 2,167.9 | 3,701.5 | 957.1 | 2,474.1 | — |
+
+Median of six per-run p99 latencies in milliseconds.
+
+| Engine | Get (1) | Get (16) | Top 20 (1) | Top 20 (16) | Insert (1) | Insert (16) | Fan-out |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hemefox | 0.127 | 1.449 | 0.408 | 8.575 | 0.697 | 2.861 | 1.268 |
+| Zig 8d57d98 | 0.119 | 1.348 | 0.388 | 8.15 | 0.67 | 1.823 | 1.447 |
+| PostgreSQL | 0.273 | 3.332 | 0.564 | 11.716 | 0.712 | 2.081 | 1.895 |
+| Redis | 0.143 | 1.41 | 0.375 | 8.456 | 1.514 | 4.758 | 2.083 |
+| SQLite | 0.149 | 1.808 | 0.288 | 8.14 | 1.888 | 182.12 | — |
+| RocksDB | 0.089 | 0.849 | 1.661 | 14.511 | 1.35 | 8.752 | — |
+
+The following WebSocket rates use six alternating pairs and the same Hemefox client executable. Each rate ratio divides the Hemefox rate by the Zig rate in one pair. The last two columns show the median and range of the six ratios. Both E8 servers rejected a cross-organization read before timing.
+
+| ID | Operation | Hemefox/s | Zig/s | Hemefox p99 µs | Zig p99 µs | Rate ratio | Range |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| E1 | Get, 1 client | 26,442.9 | 35,258 | 62 | 46.1 | 0.754 | 0.685–0.991 |
+| E2 | Get, 8 clients | 70,586.5 | 105,516.3 | 545.3 | 103.7 | 0.659 | 0.492–0.714 |
+| E3 | Write, 1 client | 1,904.5 | 2,077 | 753.7 | 688.1 | 0.927 | 0.799–1.008 |
+| E4 | Write, 16 clients | 10,874.8 | 12,212.7 | 1,978.4 | 1,814.5 | 0.896 | 0.888–0.915 |
+| E5 | Indexed top 20 | 13,329.8 | 13,942.9 | 159.7 | 151.6 | 1.116 | 0.558–1.302 |
+| E6 | Cursor page | 7,958.3 | 5,762.2 | 244.7 | 438.3 | 1.409 | 1.206–2.075 |
+| E7 | Subscriber delivery | 19,818.1 | 21,375.1 | 954.4 | 878.6 | 0.893 | 0.787–0.964 |
+| E8 | JWT, write and query | 14,366.7 | 17,364.4 | 1,814.5 | 2,359.3 | 0.828 | 0.754–0.850 |
+
+The [raw measurements](../bench/results/gcp.json) include all 36 engine runs and 12 WebSocket runs. The [resource inventory](../bench/results/gcp-inventory.json) lists the VM, disk, firewall rule, subnet, network and two associated routes for each deployment. It covers two setup attempts that stopped before timing and the measured deployment. The final inventory matched the starting inventory. See [the VM runbook](../bench/cloud/README.md) for the commands and scope of the checks.
+
 ## Reproduce a recorded build
 
 From a clean checkout, run `node bench/compare/build_release.mjs`. It archives the current commit, builds both release executables in a fresh directory and puts them in `build/bin`. Keep `measured-build.json` beside them. Build output goes under `build/`, which Git ignores. Redirect new measurements there too.

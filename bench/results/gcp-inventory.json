@@ -1,0 +1,1072 @@
+{
+  "format": 1,
+  "source": "e8b4f6566c7c128f0f78e57444045669fbe48c12",
+  "vm": {
+    "zone": "us-central1-a",
+    "machine_type": "n2-standard-4",
+    "cpu_platform": "Intel Cascade Lake",
+    "image": "debian-12-bookworm-v20261222",
+    "disk_gib": 50,
+    "disk_type": "pd-ssd",
+    "auto_delete": true,
+    "service_accounts": 0,
+    "disk_id": "2587916655872270050",
+    "vm_id": "4201874192143310562"
+  },
+  "inventory": {
+    "before_utc": [
+      "2027-01-02T11:30:18.912958+00:00",
+      "2027-01-02T11:30:24.405735+00:00"
+    ],
+    "after_utc": [
+      "2027-01-02T11:46:05.144764+00:00",
+      "2027-01-02T11:46:10.433479+00:00"
+    ],
+    "prefix": "hemefox-bench-270102-1382a0d9",
+    "rtdb_api_enabled": [
+      false,
+      false
+    ],
+    "kinds": {
+      "addresses": {
+        "before": {
+          "count": 1,
+          "sha256": "51cfaa9b9824aed91238ba4e61770e2c2e8c06b200c374cf4bd3d18ef6a94dbf"
+        },
+        "after": {
+          "count": 1,
+          "sha256": "51cfaa9b9824aed91238ba4e61770e2c2e8c06b200c374cf4bd3d18ef6a94dbf"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "count": 1,
+          "sha256": "51cfaa9b9824aed91238ba4e61770e2c2e8c06b200c374cf4bd3d18ef6a94dbf"
+        }
+      },
+      "buckets": {
+        "before": {
+          "count": 3,
+          "sha256": "977be897841aa427ca94927d5e490b2c63bde663441b5dbc672db118add35beb"
+        },
+        "after": {
+          "count": 3,
+          "sha256": "977be897841aa427ca94927d5e490b2c63bde663441b5dbc672db118add35beb"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "count": 3,
+          "sha256": "977be897841aa427ca94927d5e490b2c63bde663441b5dbc672db118add35beb"
+        }
+      },
+      "disks": {
+        "before": {
+          "count": 4,
+          "sha256": "ffb9080d91d90e32b1cc70515200eaf028cc0d98a5dfc62ea04ad00fa9a87372"
+        },
+        "after": {
+          "count": 4,
+          "sha256": "ffb9080d91d90e32b1cc70515200eaf028cc0d98a5dfc62ea04ad00fa9a87372"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "count": 5,
+          "sha256": "944cc4d0a0c4eda2b57d4d1af8878848aa5b9768891768165b6d5ce402e3aca7"
+        }
+      },
+      "firestore": {
+        "before": {
+          "service": "firestore.googleapis.com",
+          "status": "SERVICE_DISABLED"
+        },
+        "after": {
+          "service": "firestore.googleapis.com",
+          "status": "SERVICE_DISABLED"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "service": "firestore.googleapis.com",
+          "status": "SERVICE_DISABLED"
+        }
+      },
+      "firewalls": {
+        "before": {
+          "count": 10,
+          "sha256": "865e8c779e9de81c12faebfa3494aedc90de32be3eabd444a7b3abbad37879bc"
+        },
+        "after": {
+          "count": 10,
+          "sha256": "865e8c779e9de81c12faebfa3494aedc90de32be3eabd444a7b3abbad37879bc"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "count": 11,
+          "sha256": "228e06423530b020a6cbd83316c376ac5fd834af489641817b945d3cc06e059c"
+        }
+      },
+      "forwarding": {
+        "before": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "after": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      },
+      "groups": {
+        "before": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "after": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      },
+      "images": {
+        "before": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "after": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      },
+      "instances": {
+        "before": {
+          "count": 4,
+          "sha256": "b346bb80f2a483a47cfbba2dab09156bb9a9c3dcc014fa93fc5b68f99c04ff84"
+        },
+        "after": {
+          "count": 4,
+          "sha256": "b346bb80f2a483a47cfbba2dab09156bb9a9c3dcc014fa93fc5b68f99c04ff84"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "count": 5,
+          "sha256": "149d4df66e5815ac82cec360a99b3a5d61d49d5a9957f56b7c1ea0ceda5ae54d"
+        }
+      },
+      "networks": {
+        "before": {
+          "count": 2,
+          "sha256": "c94e2ca4b7df4a8e64393514b1149f3632a8fc6c46849bee701b0f820eccd331"
+        },
+        "after": {
+          "count": 2,
+          "sha256": "c94e2ca4b7df4a8e64393514b1149f3632a8fc6c46849bee701b0f820eccd331"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "count": 3,
+          "sha256": "0e8afece00517accdb52fa6cf00c9a7042ff275d458ba32e1705c40c3bceb636"
+        }
+      },
+      "routers": {
+        "before": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "after": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      },
+      "service_accounts": {
+        "before": {
+          "service": "iam.googleapis.com",
+          "status": "SERVICE_DISABLED"
+        },
+        "after": {
+          "service": "iam.googleapis.com",
+          "status": "SERVICE_DISABLED"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "service": "iam.googleapis.com",
+          "status": "SERVICE_DISABLED"
+        }
+      },
+      "services": {
+        "before": {
+          "count": 30,
+          "sha256": "ebfd3815e4cc4e27d3364275b943cbcd269d8f05bfb74006862ca076f8584809"
+        },
+        "after": {
+          "count": 30,
+          "sha256": "ebfd3815e4cc4e27d3364275b943cbcd269d8f05bfb74006862ca076f8584809"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "count": 30,
+          "sha256": "ebfd3815e4cc4e27d3364275b943cbcd269d8f05bfb74006862ca076f8584809"
+        }
+      },
+      "snapshots": {
+        "before": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "after": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      },
+      "subnets": {
+        "before": {
+          "count": 43,
+          "sha256": "80f3ee95802705c14643b92d4ae8ba6c983d32b9400740700b290f820c7b3622"
+        },
+        "after": {
+          "count": 43,
+          "sha256": "80f3ee95802705c14643b92d4ae8ba6c983d32b9400740700b290f820c7b3622"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "count": 44,
+          "sha256": "4ffa64ae0cea89c983f194f72d5cb6d529afde6e6c94fae6fc1cdfc28080461f"
+        }
+      },
+      "templates": {
+        "before": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "after": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "added": [],
+        "removed": [],
+        "during": {
+          "count": 0,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      }
+    },
+    "equal": true,
+    "prefix_matches_before": 0,
+    "prefix_matches_after": 0,
+    "temporary_resources": [
+      {
+        "kind": "disks",
+        "name": "hemefox-bench-270102-1382a0d9-vm",
+        "id": "2587916655872270050",
+        "observed_utc": "2027-01-02T11:31:34.941151+00:00",
+        "verified_absent_utc": "2027-01-02T11:45:13.189989+00:00"
+      },
+      {
+        "kind": "firewalls",
+        "name": "hemefox-bench-270102-1382a0d9-iap",
+        "id": "8441352138471595754",
+        "observed_utc": "2027-01-02T11:31:22.711316+00:00",
+        "verified_absent_utc": "2027-01-02T11:45:19.469646+00:00"
+      },
+      {
+        "kind": "instances",
+        "name": "hemefox-bench-270102-1382a0d9-vm",
+        "id": "4201874192143310562",
+        "observed_utc": "2027-01-02T11:31:33.742105+00:00",
+        "verified_absent_utc": "2027-01-02T11:45:12.597805+00:00"
+      },
+      {
+        "kind": "networks",
+        "name": "hemefox-bench-270102-1382a0d9-net",
+        "id": "4348370145015849278",
+        "observed_utc": "2027-01-02T11:31:03.665199+00:00",
+        "verified_absent_utc": "2027-01-02T11:46:05.144240+00:00"
+      },
+      {
+        "kind": "subnets",
+        "name": "hemefox-bench-270102-1382a0d9-subnet",
+        "id": "4834438478736744727",
+        "observed_utc": "2027-01-02T11:31:16.702587+00:00",
+        "verified_absent_utc": "2027-01-02T11:45:31.991152+00:00"
+      }
+    ],
+    "during_utc": [
+      "2027-01-02T11:31:34.941559+00:00",
+      "2027-01-02T11:31:40.550628+00:00"
+    ]
+  },
+  "guest_sha256": "659e807d7122eba8fc178303d5637cb1671f3ffb3935401c94ff88db342a6c46",
+  "routes_during": [
+    "452878599030399253",
+    "6440094156757229827"
+  ],
+  "routes_after": [],
+  "archive_sha256": {
+    "hemefox": "f7dd95f902812d441a8ae7b6373566b015437d377638eb55abc680edd9ef0e11",
+    "reference": "0f21d05e7910177a7982a32690e0cd54b0acaae2d206f9295366c3ff2b1a3f38"
+  },
+  "build": {
+    "blood": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)",
+    "clang": "Debian clang version 19.1.7 (3~deb12u1)",
+    "zig": "0.17.1",
+    "command": [
+      "bash scripts/build.sh tools",
+      "zig build server -Doptimize=ReleaseFast"
+    ],
+    "target": "Building for Linux x86_64, CPU x86-64-v3, CRC provider sse42",
+    "checks": [
+      "hemefox --verify-crc",
+      "hemefox-bench --verify-crc"
+    ]
+  },
+  "setup_attempts": [
+    {
+      "format": 1,
+      "source": "c7a647032677dc733d36f9999c7e7d4cc91f5b60",
+      "vm": {
+        "zone": "us-central1-a",
+        "machine_type": "n2-standard-4",
+        "cpu_platform": "Intel Cascade Lake",
+        "image": "debian-12-bookworm-v20261222",
+        "disk_gib": 50,
+        "disk_type": "pd-ssd",
+        "auto_delete": true,
+        "service_accounts": 0,
+        "disk_id": "2150317925734900559",
+        "vm_id": "4508358668929295183"
+      },
+      "inventory": {
+        "before_utc": [
+          "2027-01-02T11:20:24.019355+00:00",
+          "2027-01-02T11:20:29.347583+00:00"
+        ],
+        "after_utc": [
+          "2027-01-02T11:24:24.055501+00:00",
+          "2027-01-02T11:24:29.396365+00:00"
+        ],
+        "prefix": "hemefox-bench-270102-34df9abc",
+        "rtdb_api_enabled": [
+          false,
+          false
+        ],
+        "kinds": {
+          "addresses": {
+            "before": {
+              "count": 1,
+              "sha256": "51cfaa9b9824aed91238ba4e61770e2c2e8c06b200c374cf4bd3d18ef6a94dbf"
+            },
+            "after": {
+              "count": 1,
+              "sha256": "51cfaa9b9824aed91238ba4e61770e2c2e8c06b200c374cf4bd3d18ef6a94dbf"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 1,
+              "sha256": "51cfaa9b9824aed91238ba4e61770e2c2e8c06b200c374cf4bd3d18ef6a94dbf"
+            }
+          },
+          "buckets": {
+            "before": {
+              "count": 3,
+              "sha256": "977be897841aa427ca94927d5e490b2c63bde663441b5dbc672db118add35beb"
+            },
+            "after": {
+              "count": 3,
+              "sha256": "977be897841aa427ca94927d5e490b2c63bde663441b5dbc672db118add35beb"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 3,
+              "sha256": "977be897841aa427ca94927d5e490b2c63bde663441b5dbc672db118add35beb"
+            }
+          },
+          "disks": {
+            "before": {
+              "count": 4,
+              "sha256": "ffb9080d91d90e32b1cc70515200eaf028cc0d98a5dfc62ea04ad00fa9a87372"
+            },
+            "after": {
+              "count": 4,
+              "sha256": "ffb9080d91d90e32b1cc70515200eaf028cc0d98a5dfc62ea04ad00fa9a87372"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 5,
+              "sha256": "ea8c8e0df55b3afaba6c7c1f8ae2203425dc2c2d18629ded4a65f1d629276540"
+            }
+          },
+          "firestore": {
+            "before": {
+              "service": "firestore.googleapis.com",
+              "status": "SERVICE_DISABLED"
+            },
+            "after": {
+              "service": "firestore.googleapis.com",
+              "status": "SERVICE_DISABLED"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "service": "firestore.googleapis.com",
+              "status": "SERVICE_DISABLED"
+            }
+          },
+          "firewalls": {
+            "before": {
+              "count": 10,
+              "sha256": "865e8c779e9de81c12faebfa3494aedc90de32be3eabd444a7b3abbad37879bc"
+            },
+            "after": {
+              "count": 10,
+              "sha256": "865e8c779e9de81c12faebfa3494aedc90de32be3eabd444a7b3abbad37879bc"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 11,
+              "sha256": "418879d7e4b966e18d24672d768899c6ffcdd74280b130222b8a835df1e20f77"
+            }
+          },
+          "forwarding": {
+            "before": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "after": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            }
+          },
+          "groups": {
+            "before": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "after": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            }
+          },
+          "images": {
+            "before": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "after": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            }
+          },
+          "instances": {
+            "before": {
+              "count": 4,
+              "sha256": "b346bb80f2a483a47cfbba2dab09156bb9a9c3dcc014fa93fc5b68f99c04ff84"
+            },
+            "after": {
+              "count": 4,
+              "sha256": "b346bb80f2a483a47cfbba2dab09156bb9a9c3dcc014fa93fc5b68f99c04ff84"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 5,
+              "sha256": "2afcce3bd2cc90c6dd655514120fe82c63e6d4d8708b8dc45cc3301bf4845672"
+            }
+          },
+          "networks": {
+            "before": {
+              "count": 2,
+              "sha256": "c94e2ca4b7df4a8e64393514b1149f3632a8fc6c46849bee701b0f820eccd331"
+            },
+            "after": {
+              "count": 2,
+              "sha256": "c94e2ca4b7df4a8e64393514b1149f3632a8fc6c46849bee701b0f820eccd331"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 3,
+              "sha256": "66f2b6ffe6b0b0523bd8aa062487541a5df8e66629c6d899c1c0aed48edd62da"
+            }
+          },
+          "routers": {
+            "before": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "after": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            }
+          },
+          "service_accounts": {
+            "before": {
+              "service": "iam.googleapis.com",
+              "status": "SERVICE_DISABLED"
+            },
+            "after": {
+              "service": "iam.googleapis.com",
+              "status": "SERVICE_DISABLED"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "service": "iam.googleapis.com",
+              "status": "SERVICE_DISABLED"
+            }
+          },
+          "services": {
+            "before": {
+              "count": 30,
+              "sha256": "ebfd3815e4cc4e27d3364275b943cbcd269d8f05bfb74006862ca076f8584809"
+            },
+            "after": {
+              "count": 30,
+              "sha256": "ebfd3815e4cc4e27d3364275b943cbcd269d8f05bfb74006862ca076f8584809"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 30,
+              "sha256": "ebfd3815e4cc4e27d3364275b943cbcd269d8f05bfb74006862ca076f8584809"
+            }
+          },
+          "snapshots": {
+            "before": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "after": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            }
+          },
+          "subnets": {
+            "before": {
+              "count": 43,
+              "sha256": "80f3ee95802705c14643b92d4ae8ba6c983d32b9400740700b290f820c7b3622"
+            },
+            "after": {
+              "count": 43,
+              "sha256": "80f3ee95802705c14643b92d4ae8ba6c983d32b9400740700b290f820c7b3622"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 44,
+              "sha256": "6b27043d0cd481a8486317ae03970054885b1a9fb616de8fde677ab3a5566dd6"
+            }
+          },
+          "templates": {
+            "before": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "after": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            }
+          }
+        },
+        "equal": true,
+        "prefix_matches_before": 0,
+        "prefix_matches_after": 0,
+        "temporary_resources": [
+          {
+            "kind": "disks",
+            "name": "hemefox-bench-270102-34df9abc-vm",
+            "id": "2150317925734900559",
+            "observed_utc": "2027-01-02T11:21:14.506782+00:00",
+            "verified_absent_utc": "2027-01-02T11:23:39.896561+00:00"
+          },
+          {
+            "kind": "firewalls",
+            "name": "hemefox-bench-270102-34df9abc-iap",
+            "id": "7336723108702020471",
+            "observed_utc": "2027-01-02T11:21:02.344302+00:00",
+            "verified_absent_utc": "2027-01-02T11:23:46.092377+00:00"
+          },
+          {
+            "kind": "instances",
+            "name": "hemefox-bench-270102-34df9abc-vm",
+            "id": "4508358668929295183",
+            "observed_utc": "2027-01-02T11:21:13.300097+00:00",
+            "verified_absent_utc": "2027-01-02T11:23:38.743880+00:00"
+          },
+          {
+            "kind": "networks",
+            "name": "hemefox-bench-270102-34df9abc-net",
+            "id": "3195972033713628050",
+            "observed_utc": "2027-01-02T11:20:43.263524+00:00",
+            "verified_absent_utc": "2027-01-02T11:24:24.054999+00:00"
+          },
+          {
+            "kind": "subnets",
+            "name": "hemefox-bench-270102-34df9abc-subnet",
+            "id": "7942692382273004388",
+            "observed_utc": "2027-01-02T11:20:55.969684+00:00",
+            "verified_absent_utc": "2027-01-02T11:23:59.249584+00:00"
+          }
+        ],
+        "during_utc": [
+          "2027-01-02T11:21:14.507171+00:00",
+          "2027-01-02T11:21:19.666299+00:00"
+        ]
+      },
+      "guest_sha256": null,
+      "routes_during": [
+        "8019996218733454189",
+        "9003268284674827106"
+      ],
+      "routes_after": [],
+      "archive_sha256": {
+        "hemefox": "d7dc08a793efcf917ae841ba075dff005b8b73018ce5c2ef0c167b8a57f7c2fb",
+        "reference": "0f21d05e7910177a7982a32690e0cd54b0acaae2d206f9295366c3ff2b1a3f38"
+      },
+      "stopped_before_timing": "Blood could not find Git for the locked dependencies. No measured process started."
+    },
+    {
+      "format": 1,
+      "source": "bdaac7ee62b4c0f0a2d79ed803e226ad84660c70",
+      "vm": {
+        "zone": "us-central1-a",
+        "machine_type": "n2-standard-4",
+        "cpu_platform": "Intel Cascade Lake",
+        "image": "debian-12-bookworm-v20261222",
+        "disk_gib": 50,
+        "disk_type": "pd-ssd",
+        "auto_delete": true,
+        "service_accounts": 0,
+        "disk_id": "2347034248299765835",
+        "vm_id": "2828524666574168139"
+      },
+      "inventory": {
+        "before_utc": [
+          "2027-01-02T11:24:43.349127+00:00",
+          "2027-01-02T11:24:48.644497+00:00"
+        ],
+        "after_utc": [
+          "2027-01-02T11:29:01.216849+00:00",
+          "2027-01-02T11:29:06.421988+00:00"
+        ],
+        "prefix": "hemefox-bench-270102-60bc2e7a",
+        "rtdb_api_enabled": [
+          false,
+          false
+        ],
+        "kinds": {
+          "addresses": {
+            "before": {
+              "count": 1,
+              "sha256": "51cfaa9b9824aed91238ba4e61770e2c2e8c06b200c374cf4bd3d18ef6a94dbf"
+            },
+            "after": {
+              "count": 1,
+              "sha256": "51cfaa9b9824aed91238ba4e61770e2c2e8c06b200c374cf4bd3d18ef6a94dbf"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 1,
+              "sha256": "51cfaa9b9824aed91238ba4e61770e2c2e8c06b200c374cf4bd3d18ef6a94dbf"
+            }
+          },
+          "buckets": {
+            "before": {
+              "count": 3,
+              "sha256": "977be897841aa427ca94927d5e490b2c63bde663441b5dbc672db118add35beb"
+            },
+            "after": {
+              "count": 3,
+              "sha256": "977be897841aa427ca94927d5e490b2c63bde663441b5dbc672db118add35beb"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 3,
+              "sha256": "977be897841aa427ca94927d5e490b2c63bde663441b5dbc672db118add35beb"
+            }
+          },
+          "disks": {
+            "before": {
+              "count": 4,
+              "sha256": "ffb9080d91d90e32b1cc70515200eaf028cc0d98a5dfc62ea04ad00fa9a87372"
+            },
+            "after": {
+              "count": 4,
+              "sha256": "ffb9080d91d90e32b1cc70515200eaf028cc0d98a5dfc62ea04ad00fa9a87372"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 5,
+              "sha256": "6b61166a8b6005e68a54b7151954347ab5766589ecda9299ebcb38080ef40beb"
+            }
+          },
+          "firestore": {
+            "before": {
+              "service": "firestore.googleapis.com",
+              "status": "SERVICE_DISABLED"
+            },
+            "after": {
+              "service": "firestore.googleapis.com",
+              "status": "SERVICE_DISABLED"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "service": "firestore.googleapis.com",
+              "status": "SERVICE_DISABLED"
+            }
+          },
+          "firewalls": {
+            "before": {
+              "count": 10,
+              "sha256": "865e8c779e9de81c12faebfa3494aedc90de32be3eabd444a7b3abbad37879bc"
+            },
+            "after": {
+              "count": 10,
+              "sha256": "865e8c779e9de81c12faebfa3494aedc90de32be3eabd444a7b3abbad37879bc"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 11,
+              "sha256": "23a2a21980ba269cb124e94b8ba83a9356abc015f35915b27a81870590b65690"
+            }
+          },
+          "forwarding": {
+            "before": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "after": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            }
+          },
+          "groups": {
+            "before": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "after": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            }
+          },
+          "images": {
+            "before": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "after": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            }
+          },
+          "instances": {
+            "before": {
+              "count": 4,
+              "sha256": "b346bb80f2a483a47cfbba2dab09156bb9a9c3dcc014fa93fc5b68f99c04ff84"
+            },
+            "after": {
+              "count": 4,
+              "sha256": "b346bb80f2a483a47cfbba2dab09156bb9a9c3dcc014fa93fc5b68f99c04ff84"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 5,
+              "sha256": "b13aeef93797084c9b907f6e3a6ed483309f582683de65b2a87cb5310476e35f"
+            }
+          },
+          "networks": {
+            "before": {
+              "count": 2,
+              "sha256": "c94e2ca4b7df4a8e64393514b1149f3632a8fc6c46849bee701b0f820eccd331"
+            },
+            "after": {
+              "count": 2,
+              "sha256": "c94e2ca4b7df4a8e64393514b1149f3632a8fc6c46849bee701b0f820eccd331"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 3,
+              "sha256": "876a85fc9d51980b53041305bc98c317ae2caea2adf1b059a51413efdc173c0c"
+            }
+          },
+          "routers": {
+            "before": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "after": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            }
+          },
+          "service_accounts": {
+            "before": {
+              "service": "iam.googleapis.com",
+              "status": "SERVICE_DISABLED"
+            },
+            "after": {
+              "service": "iam.googleapis.com",
+              "status": "SERVICE_DISABLED"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "service": "iam.googleapis.com",
+              "status": "SERVICE_DISABLED"
+            }
+          },
+          "services": {
+            "before": {
+              "count": 30,
+              "sha256": "ebfd3815e4cc4e27d3364275b943cbcd269d8f05bfb74006862ca076f8584809"
+            },
+            "after": {
+              "count": 30,
+              "sha256": "ebfd3815e4cc4e27d3364275b943cbcd269d8f05bfb74006862ca076f8584809"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 30,
+              "sha256": "ebfd3815e4cc4e27d3364275b943cbcd269d8f05bfb74006862ca076f8584809"
+            }
+          },
+          "snapshots": {
+            "before": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "after": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            }
+          },
+          "subnets": {
+            "before": {
+              "count": 43,
+              "sha256": "80f3ee95802705c14643b92d4ae8ba6c983d32b9400740700b290f820c7b3622"
+            },
+            "after": {
+              "count": 43,
+              "sha256": "80f3ee95802705c14643b92d4ae8ba6c983d32b9400740700b290f820c7b3622"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 44,
+              "sha256": "3267717b4d95d00414d6ca2c3facf6bfdf2f5fedf3a080d0d44dbd7eb349383c"
+            }
+          },
+          "templates": {
+            "before": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "after": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "added": [],
+            "removed": [],
+            "during": {
+              "count": 0,
+              "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            }
+          }
+        },
+        "equal": true,
+        "prefix_matches_before": 0,
+        "prefix_matches_after": 0,
+        "temporary_resources": [
+          {
+            "kind": "disks",
+            "name": "hemefox-bench-270102-60bc2e7a-vm",
+            "id": "2347034248299765835",
+            "observed_utc": "2027-01-02T11:25:35.707623+00:00",
+            "verified_absent_utc": "2027-01-02T11:28:09.134668+00:00"
+          },
+          {
+            "kind": "firewalls",
+            "name": "hemefox-bench-270102-60bc2e7a-iap",
+            "id": "6172462271958442099",
+            "observed_utc": "2027-01-02T11:25:22.867965+00:00",
+            "verified_absent_utc": "2027-01-02T11:28:16.054412+00:00"
+          },
+          {
+            "kind": "instances",
+            "name": "hemefox-bench-270102-60bc2e7a-vm",
+            "id": "2828524666574168139",
+            "observed_utc": "2027-01-02T11:25:35.030640+00:00",
+            "verified_absent_utc": "2027-01-02T11:28:08.531414+00:00"
+          },
+          {
+            "kind": "networks",
+            "name": "hemefox-bench-270102-60bc2e7a-net",
+            "id": "2960096853633622126",
+            "observed_utc": "2027-01-02T11:25:02.963353+00:00",
+            "verified_absent_utc": "2027-01-02T11:29:01.216302+00:00"
+          },
+          {
+            "kind": "subnets",
+            "name": "hemefox-bench-270102-60bc2e7a-subnet",
+            "id": "14930159770886271",
+            "observed_utc": "2027-01-02T11:25:16.095892+00:00",
+            "verified_absent_utc": "2027-01-02T11:28:28.076523+00:00"
+          }
+        ],
+        "during_utc": [
+          "2027-01-02T11:25:35.708026+00:00",
+          "2027-01-02T11:25:41.271960+00:00"
+        ]
+      },
+      "guest_sha256": null,
+      "routes_during": [
+        "4616112444833882217",
+        "5389230524031393917"
+      ],
+      "routes_after": [],
+      "archive_sha256": {
+        "hemefox": "ada14efb86e9bb4cb0f80d1e84bca960f282a11a8e7128004728f87f10464cb0",
+        "reference": "0f21d05e7910177a7982a32690e0cd54b0acaae2d206f9295366c3ff2b1a3f38"
+      },
+      "stopped_before_timing": "Clang 14 could not read Blood LLVM IR. No measured process started."
+    }
+  ],
+  "disposable_project": {
+    "project": "hemefox-bench-270102-48062eed",
+    "created_utc": "2027-01-02T11:16:45.551752+00:00",
+    "when_created": "ACTIVE",
+    "visible_billing_accounts": 0,
+    "link": {
+      "command": "gcloud billing projects link <disposable-project> --billing-account=<account>",
+      "reason": "IAM_PERMISSION_DENIED",
+      "permission": "billing.resourceAssociations.create",
+      "domain": "cloudbilling.googleapis.com"
+    },
+    "billing_enabled": false,
+    "enabled_services": [
+      "cloudbilling.googleapis.com",
+      "cloudresourcemanager.googleapis.com",
+      "serviceusage.googleapis.com"
+    ],
+    "delete_command": "gcloud projects delete hemefox-bench-270102-48062eed --quiet",
+    "delete_utc": "2027-01-02T11:19:25Z",
+    "checked_utc": "2027-01-02T11:19:30Z",
+    "check_command": "gcloud projects describe hemefox-bench-270102-48062eed --format=value(lifecycleState)",
+    "lifecycle": "DELETE_REQUESTED"
+  },
+  "preflight_matches_original_inventory": true,
+  "original_inventory_utc": "2027-01-02T11:16:41.043252+00:00"
+}
