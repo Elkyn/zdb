@@ -734,6 +734,13 @@ priv fn share_opt_cache(c: Option<zdb_core.storage.block_cache.BlockCache>) -> O
     }
 }
 
+priv fn estimated_output_bytes(builder: Option<zdb_core.storage.sstable.SstableBuilder>) -> u64 {
+    match builder {
+        .Some(b) => b.estimated_file_bytes(),
+        .None => 0u64,
+    }
+}
+
 /// Phase 2 (completely outside state lock): streams merge of retained inputs into output SSTables.
 /// `next_sst_id_counter` begins at `plan.saved_next_sst_id`; caller receives total allocated IDs.
 pub fn build_compaction_outputs(
@@ -839,7 +846,8 @@ pub fn build_compaction_outputs(
         let .Some(entry) = input_metas[idx].current else { break }
         let is_new_key = !has_last || !std.bytes.eq(entry.key.view_of(), last_key.view_of())
         if is_new_key {
-            last_key = clone_bytes(entry.key.view_of())
+            last_key.clear()
+            last_key.push_bytes(entry.key.view_of())
             has_last = true
             emitted_le_snap_for_key = false
         }
@@ -863,25 +871,9 @@ pub fn build_compaction_outputs(
         }
 
         if keep {
-            let should_rollover = if cur_builder is .Some(_) &&
-                cur_entries > 0 &&
-                !std.bytes.eq(entry.key.view_of(), cur_max_key.view_of())
-            {
-                let taken_chk = std.mem.replace(mut cur_builder, .None)
-                match move taken_chk {
-                    .Some(cb) => {
-                        let eb = cb.estimated_file_bytes()
-                        let old_chk = std.mem.replace(mut cur_builder, .Some(move cb))
-                        if move old_chk is .Some(oc) {
-                            oc.close()
-                        }
-                        eb >= config.sstable_target_file_bytes
-                    },
-                    .None => false,
-                }
-            } else {
-                false
-            }
+            let should_rollover = cur_entries > 0u64 && cur_builder is .Some(_) &&
+                !std.bytes.eq(entry.key.view_of(), cur_max_key.view_of()) &&
+                estimated_output_bytes(cur_builder) >= config.sstable_target_file_bytes
 
             if should_rollover {
                 let taken_b = std.mem.replace(mut cur_builder, .None)
@@ -976,7 +968,8 @@ pub fn build_compaction_outputs(
                 merge_err = .Some(e)
                 break
             }
-            cur_max_key = clone_bytes(entry.key.view_of())
+            cur_max_key.clear()
+            cur_max_key.push_bytes(entry.key.view_of())
             cur_entries = cur_entries + 1
         }
 

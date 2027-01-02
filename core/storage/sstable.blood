@@ -276,12 +276,13 @@ priv fn flush_data_block(mut b: SstableBuilder) needs { zdb_core.io.storage_io.S
     let crc_bytes: [u8; 4] = [0u8; 4]
     write_u32_le(mut crc_bytes, 0, crc)
 
+    // The encoder reserves trailer space. Write the checksum in the same
+    // operation as the block, with pwrite_all handling short writes.
+    comp.push_bytes(crc_bytes)
     let block_offset = b.offset
     try {
         zdb_core.io.storage_io.pwrite_all(b.handle, comp.view_of(), b.offset)?
         b.offset = b.offset + comp.len()
-        zdb_core.io.storage_io.pwrite_all(b.handle, crc_bytes, b.offset)?
-        b.offset = b.offset + 4
     } catch {
         e => fail wrap_io(e)
     }
@@ -290,7 +291,7 @@ priv fn flush_data_block(mut b: SstableBuilder) needs { zdb_core.io.storage_io.S
     b.blocks.push(BlockHandle {
         last_key: move lk,
         offset: block_offset,
-        size: (comp.len() + 4).to_u32(),
+        size: comp.len().to_u32(),
     })
     b.raw_block.clear()
     b.block_restarts.clear()

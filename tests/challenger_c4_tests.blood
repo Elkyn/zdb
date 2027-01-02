@@ -356,9 +356,14 @@ test "c4.server.lsm_background_compaction: sustained writes rotate memtable and 
                         std.tasks.Task.join_ok(move t_wrk)
                     }
 
-                    // Write ~18 MiB across 90 x 200 KiB records via ServerRuntime's group-commit path
-                    // (exceeds max_memtable_bytes = 16 MiB and triggers memtable rotation).
-                    let big_str = make_fixed_str(65u8, 200u64 * 1024u64)
+                    // About 18 MiB of deterministic, incompressible ASCII. The
+                    // records alone must exceed the 16 MiB resident limit.
+                    let data = Vec.filled<u8>(200u64 * 1024u64, 0u8)
+                    let rng = zdb_core.io.rng.Rng.init(849112u64)
+                    for j in 0u64..data.len() {
+                        data[j] = 32u8 + rng.u32_less_than(95u32).to_u8()
+                    }
+                    let big_str = std.text.from_utf8_lossy(data.view_of())
                     let i: u64 = 0u64
                     while i < 90u64 {
                         let doc = zdb_core.model.value.build_canonical_object([
@@ -378,8 +383,6 @@ test "c4.server.lsm_background_compaction: sustained writes rotate memtable and 
                     }
                     std.tasks.sleep(std.time.millis(150))?
                     let st = rt.lsm.stats()
-                    // Parity with 3aca698:server/http_ws.zig:426 (background_compaction=true + startBackgroundWorker):
-                    // Rotated memtables MUST be flushed to SSTables, not stranded forever in imm_mems!
                     assert st.total_sst_count > 0u64
                     assert st.bg_flushes_completed > 0u64
                 }

@@ -3,7 +3,14 @@ namespace zdb_core.storage.memtable
 pub const default_max_memtable_bytes: u64 = 4 * 1024 * 1024
 priv const max_height: u64 = 12
 priv const null_node: u64 = 0u64
-priv const header_bytes: u64 = 24u64
+priv const header_bytes: u64 = 16u64
+priv const packed_flag: u64 = 2u64
+priv const displacement_mask: u64 = 248u64
+priv const length_mask: u64 = (1u64 << 28) - 1u64
+// Bound temporary work on both the write and the read side. Small
+// values stay directly borrowable, including every index key.
+priv const pack_min: u64 = 256u64
+priv const pack_max: u64 = 256u64 * 1024u64
 
 @derive(Copy, Eq, Show)
 pub enum ValueKind {
@@ -84,10 +91,10 @@ pub fn compare_internal_keys(
 
 // Every link is an offset in the append-only byte arena. Offset 0 is
 // the sentinel (also the end marker on a link). The node layout is
-//   sequence | key descriptor | value length | links | key | value
-// with three little-endian u64s and one u64 per level. The descriptor
-// stores the key length in its upper 56 bits. Its low byte contains
-// the even key displacement (32..120) and the Put bit. Node boundaries
+//   sequence | descriptor | links | key | value
+// with two little-endian u64s and one u64 per level. The descriptor
+// stores two 28-bit lengths, each wider than a complete WAL frame.
+// The low byte holds key displacement, compression and Put bits. Nodes
 // need no alignment, so even a one-byte key has no trailing padding.
 @derive(Copy)
 priv struct SkipNode {
@@ -95,6 +102,7 @@ priv struct SkipNode {
     key_len: u64,
     val_off: u64,
     val_len: u64,
+    packed: bool,
     seq: u64,
     kind: ValueKind,
 }
@@ -123,6 +131,7 @@ pub struct MemTable {
     priv current_height: u64 = 1,
     max_bytes: u64,
     approx_bytes: u64 = 0,
+    priv saved_bytes: u64 = 0,
     entry_count: u64 = 0,
     frozen: bool = false,
     priv prng_state: u64,
@@ -172,11 +181,12 @@ priv fn set_node_next(mut m: MemTable, idx: u64, level: u64, target: u64) {
 priv fn read_node(m: MemTable, idx: u64) -> SkipNode {
     let bytes = m.arena.view_of()
     let desc = std.bytes.load_u64_le(bytes, idx + 8u64)
-    let key_off = idx + (desc & 254u64)
-    let key_len = desc >> 8
+    let key_off = idx + (desc & displacement_mask)
+    let key_len = (desc >> 8) & length_mask
     SkipNode {
         key_off, key_len, val_off: key_off + key_len,
-        val_len: std.bytes.load_u64_le(bytes, idx + 16u64),
+        val_len: desc >> 36,
+        packed: (desc & packed_flag) != 0u64,
         seq: std.bytes.load_u64_le(bytes, idx),
         kind: if (desc & 1u64) == 1u64 { .Put } else { .Tombstone },
     }
@@ -186,14 +196,16 @@ priv fn read_node(m: MemTable, idx: u64) -> SkipNode {
 priv fn node_key(m: MemTable, idx: u64) -> [u8] from { m } {
     let bytes = m.arena.view_of()
     let desc = std.bytes.load_u64_le(bytes, idx + 8u64)
-    let start = idx + (desc & 254u64)
-    bytes[start..(start + (desc >> 8))]
+    let start = idx + (desc & displacement_mask)
+    bytes[start..(start + ((desc >> 8) & length_mask))]
 }
 
-@inline(always)
-priv fn node_value(m: MemTable, idx: u64) -> [u8] from { m } {
-    let n = read_node(m, idx)
-    m.arena.view_of()[n.val_off..(n.val_off + n.val_len)]
+// The flag is set only by append_node for bytes compressed in this
+// arena. WAL replay passes uncompressed values through the same put path.
+priv fn owned_value(m: MemTable, n: SkipNode) -> Vec<u8> {
+    let bytes = m.arena.view_of()[n.val_off..(n.val_off + n.val_len)]
+    if !n.packed { return bytes.to_vec() }
+    zdb_core.storage.compress.decompress(bytes, pack_max) catch { _ => assert false }
 }
 
 @inline(always)
@@ -206,7 +218,10 @@ priv fn before(m: MemTable, idx: u64, key: [u8], seq: u64) -> bool {
 }
 
 pub fn MemTable.is_full(m: MemTable) -> bool {
-    m.approx_bytes >= m.max_bytes
+    // Also bound the logical bytes that one flush can expand, even
+    // when the data compresses to a few bytes per value.
+    m.approx_bytes >= m.max_bytes ||
+        m.approx_bytes.saturating_add(m.saved_bytes) / 4u64 >= m.max_bytes
 }
 
 pub fn MemTable.freeze(mut m: MemTable) {
@@ -241,8 +256,7 @@ pub fn MemTable.reserve_range_tombstones(mut m: MemTable, extra: u64) {
 /// in a single batch replace its links, leaving existing offsets valid.
 pub fn MemTable.put(mut m: MemTable, key: [u8], seq: u64, kind: ValueKind, value: [u8]) {
     assert !m.frozen
-    // The WAL frame and storage key limits are smaller than this field.
-    assert key.len <= (std.u64.MAX >> 8)
+    assert key.len <= length_mask && (kind != .Put || value.len <= length_mask)
     let prev: [u64; 12] = [0u64; 12]
     let cur: u64 = 0
     let lvl = m.current_height
@@ -263,34 +277,51 @@ pub fn MemTable.put(mut m: MemTable, key: [u8], seq: u64, kind: ValueKind, value
     if replace {
         let desc = std.bytes.load_u64_le(m.arena.view_of(), cand + 8u64)
         if kind == .Tombstone {
-            std.bytes.store_u64_le(mut m.arena.items, cand + 8u64, desc & (std.u64.MAX - 1u64))
-            std.bytes.store_u64_le(mut m.arena.items, cand + 16u64, 0u64)
+            let tombstone_desc = desc & ((length_mask << 8) | displacement_mask)
+            std.bytes.store_u64_le(mut m.arena.items, cand + 8u64, tombstone_desc)
             return
         }
-        height = ((desc & 254u64) - header_bytes) / 8u64
+        height = ((desc & displacement_mask) - header_bytes) / 8u64
     } else {
         height = random_height(mut m)
         if height > m.current_height { m.current_height = height }
     }
 
     let idx = m.arena.len()
-    let key_delta = header_bytes + height * 8u64
-    let desc = (key.len << 8) | key_delta | kind.to_u8().to_u64()
-    let value_len = if kind == .Put { value.len } else { 0u64 }
-    let size = key_delta + key.len + value_len
-    m.arena.reserve(size)
-    m.arena.resize_u8(idx + key_delta, 0u8)
-    std.bytes.store_u64_le(mut m.arena.items, idx, seq)
-    std.bytes.store_u64_le(mut m.arena.items, idx + 8u64, desc)
-    std.bytes.store_u64_le(mut m.arena.items, idx + 16u64, value_len)
-    m.arena.push_bytes(key)
-    if value_len > 0u64 { m.arena.push_bytes(value) }
+    if kind == .Put && value.len >= pack_min && value.len <= pack_max {
+        let packed = zdb_core.storage.compress.compress(value)
+        if packed.len() <= value.len - value.len / 4u64 {
+            m.saved_bytes = m.saved_bytes.saturating_add(value.len - packed.len())
+            append_node(mut m, key, seq, kind, packed.view_of(), height, packed_flag)
+        } else {
+            append_node(mut m, key, seq, kind, value, height, 0u64)
+        }
+    } else {
+        append_node(mut m, key, seq, kind, value, height, 0u64)
+    }
     for l in 0u64..height {
         let old_next = node_next(m, if replace { cand } else { prev[l] }, l)
         set_node_next(mut m, idx, l, old_next)
         set_node_next(mut m, prev[l], l, idx)
     }
     if !replace { m.entry_count = m.entry_count + 1u64 }
+}
+
+priv fn append_node(
+    mut m: MemTable, key: [u8], seq: u64, kind: ValueKind,
+    value: [u8], height: u64, flags: u64,
+) {
+    let idx = m.arena.len()
+    let key_delta = header_bytes + height * 8u64
+    let value_len = if kind == .Put { value.len } else { 0u64 }
+    let desc = (value_len << 36) | (key.len << 8) | key_delta | flags | kind.to_u8().to_u64()
+    let size = key_delta + key.len + value_len
+    m.arena.reserve(size)
+    m.arena.resize_u8(idx + key_delta, 0u8)
+    std.bytes.store_u64_le(mut m.arena.items, idx, seq)
+    std.bytes.store_u64_le(mut m.arena.items, idx + 8u64, desc)
+    m.arena.push_bytes(key)
+    if value_len > 0u64 { m.arena.push_bytes(value) }
     m.approx_bytes = m.approx_bytes + size
 }
 
@@ -357,11 +388,7 @@ pub fn MemTable.get(m: MemTable, user_key: [u8], snapshot_seq: u64) -> MemLookup
             if cn.kind == .Tombstone {
                 return .Deleted(cn.seq)
             }
-            let val: Vec<u8> = Vec.with_capacity(cn.val_len)
-            if cn.val_len > 0 {
-                val.push_bytes(m.arena.view_of()[cn.val_off..(cn.val_off + cn.val_len)])
-            }
-            return .Found { value: move val, seq: cn.seq }
+            return .Found { value: owned_value(m, cn), seq: cn.seq }
         }
     }
     if rt_seq is .Some(rseq) {
@@ -370,7 +397,7 @@ pub fn MemTable.get(m: MemTable, user_key: [u8], snapshot_seq: u64) -> MemLookup
     .NotFound
 }
 
-/// Zero-copy point lookup invoking `on_found` directly on the slice inside `m.arena`.
+/// Borrow the value from the arena or from a call-scoped decode buffer.
 pub fn MemTable.get_with_callback(
     m: MemTable,
     user_key: [u8],
@@ -390,7 +417,12 @@ pub fn MemTable.get_with_callback(
             if cn.kind == .Tombstone {
                 return .Deleted
             }
-            on_found(m.arena.view_of()[cn.val_off..(cn.val_off + cn.val_len)])
+            if cn.packed {
+                let value = owned_value(m, cn)
+                on_found(value.view_of())
+            } else {
+                on_found(m.arena.view_of()[cn.val_off..(cn.val_off + cn.val_len)])
+            }
             return .Found
         }
     }
@@ -431,10 +463,7 @@ pub fn MemTableIterator.next(mut it: MemTableIterator, m: MemTable) -> Option<In
     it.current = node_next(m, it.current, 0)
     let k: Vec<u8> = Vec.with_capacity(n.key_len)
     k.push_bytes(m.arena.view_of()[n.key_off..(n.key_off + n.key_len)])
-    let v: Vec<u8> = Vec.with_capacity(n.val_len)
-    if n.val_len > 0 {
-        v.push_bytes(m.arena.view_of()[n.val_off..(n.val_off + n.val_len)])
-    }
+    let v = owned_value(m, n)
     .Some(InternalEntry {
         key: move k,
         seq: n.seq,
@@ -464,7 +493,7 @@ pub fn MemTableIterator.next_visible(
         it.visible_head = idx
         return .Some(InternalEntry {
             key: key.to_vec(), seq: n.seq, kind: n.kind,
-            value: node_value(m, idx).to_vec(),
+            value: owned_value(m, n),
         })
     }
     .None
@@ -477,10 +506,7 @@ pub fn MemTableIterator.peek(it: MemTableIterator, m: MemTable) -> Option<Intern
     let n = read_node(m, it.current)
     let k: Vec<u8> = Vec.with_capacity(n.key_len)
     k.push_bytes(m.arena.view_of()[n.key_off..(n.key_off + n.key_len)])
-    let v: Vec<u8> = Vec.with_capacity(n.val_len)
-    if n.val_len > 0 {
-        v.push_bytes(m.arena.view_of()[n.val_off..(n.val_off + n.val_len)])
-    }
+    let v = owned_value(m, n)
     .Some(InternalEntry {
         key: move k,
         seq: n.seq,
@@ -489,7 +515,7 @@ pub fn MemTableIterator.peek(it: MemTableIterator, m: MemTable) -> Option<Intern
     })
 }
 
-/// Zero-copy iterator step passing borrowed slices directly from `m.arena` to `f`.
+/// Borrow one entry, decoding at most one packed value for the callback.
 pub fn MemTableIterator.next_with<R: ?Discard>(
     mut it: MemTableIterator,
     m: MemTable,
@@ -501,6 +527,10 @@ pub fn MemTableIterator.next_with<R: ?Discard>(
     let n = read_node(m, it.current)
     it.current = node_next(m, it.current, 0)
     let k = m.arena.view_of()[n.key_off..(n.key_off + n.key_len)]
+    if n.packed {
+        let v = owned_value(m, n)
+        return .Some(f(k, n.seq, n.kind, v.view_of()))
+    }
     let v = m.arena.view_of()[n.val_off..(n.val_off + n.val_len)]
     .Some(f(k, n.seq, n.kind, v))
 }
@@ -625,4 +655,38 @@ test "MemTable contiguous arena keeps unaligned offsets, same-sequence replaceme
         count = count + 1u64
     }
     assert count == 1027u64
+}
+
+test "MemTable compressed values retain MVCC ordering, decode limits and callback contents" {
+    let mem = MemTable.new(4096u64, 971u64)
+    let value = Vec.filled<u8>(8192u64, 0u8)
+    for i in 0u64..value.len() {
+        value[i] = (i % 27u64).to_u8()
+    }
+    mem.put("a", 1u64, .Put, value.view_of())
+    assert !mem.is_full() && mem.saved_bytes > 4096u64
+    mem.put("a", 2u64, .Put, value.view_of())
+    assert mem.is_full() && mem.approx_bytes() < 4096u64
+    let iter = mem.iterator()
+    let .Some(p) = iter.peek(mem) else { assert false }
+    assert p.seq == 2u64 && std.bytes.eq(p.value.view_of(), value.view_of())
+    let .Some(ok) = iter.next_with(mem) { k, seq, kind, bytes =>
+        std.bytes.eq(k, "a") && seq == 2u64 && kind == .Put && std.bytes.eq(bytes, value.view_of())
+    } else { assert false }
+    assert ok
+    mem.put("a", 2u64, .Tombstone, "")
+    assert mem.get("a", 2u64) == .Deleted(2u64)
+    let outcome = mem.get_with_callback("a", 1u64) { bytes =>
+        assert std.bytes.eq(bytes, value.view_of())
+    }
+    assert outcome == .Found
+    let it = mem.iterator()
+    let .Some(d) = it.next(mem) else { assert false }
+    assert d.kind == .Tombstone && d.value.len() == 0u64
+    let left: u64 = 1u64
+    let .Some(v) = it.next_visible(mem, 1u64, "", mut left) else { assert false }
+    assert left == 0u64 && v.seq == 1u64 && std.bytes.eq(v.value.view_of(), value.view_of())
+    mem.put("a", 2u64, .Put, "small")
+    let .Found { value: latest, .. } = mem.get("a", 2u64) else { assert false }
+    assert std.bytes.eq(latest.view_of(), "small")
 }

@@ -52,7 +52,7 @@ The verifier checks uncached Blood release results, SDK type checking and tests,
 | W17 | Geographic search | Hilbert range scan, distance check and row filtering. |
 | W18 | Collection group | Fan-out across partitions and per-record authorization. |
 
-Only W2, W3 and W12 contribute to the aggregate commit latency distribution. With the default 1,000 offline attempts and 64 KiB MemTable, W10 records eight automatic WAL syncs plus the final sync. Separate watermark mode adds nine watermark syncs. See [storage measurements](STORAGE.md) for byte accounting, file barriers, failure handling and rollover percentiles.
+Only W2, W3 and W12 contribute to the aggregate commit latency distribution. With the default 1,000 offline attempts and 64 KiB MemTable, W10 records seven automatic WAL syncs plus the final sync. Separate watermark mode adds eight watermark syncs. See [storage measurements](STORAGE.md) for byte accounting, file barriers, failure handling and rollover percentiles.
 
 ## WebSocket workloads
 
