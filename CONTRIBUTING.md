@@ -1,122 +1,58 @@
-# Contributing to ZDB
+# Contributing to Hemefox
 
-Thank you for your interest in contributing to ZDB! This guide covers local setup, build and test workflows, and architectural standards expected on pull requests.
+Use Git, Clang 16 or newer, Blood 0.0.28 and Node.js 22.18 or newer. Run these commands from the checkout root. If you need the compiler, `export PATH="$(scripts/setup_blood.sh):$PATH"` installs a verified copy for the current shell.
 
----
+## Build and run the engine
 
-## Prerequisites
-
-- **Zig `0.17.1`** — exact toolchain version declared in [`build.zig.zon`](build.zig.zon) (required for the core engine, server, FFI targets, WASM build, and benchmarks).
-- **Node.js `22+`** — required for the TypeScript SDK (`sdks/typescript`), React SDK (`sdks/react`), developer CLI (`cli/zdb.mjs`), and documentation verification tests (`docs/snippets/verify_docs.test.ts`).
-- **Docker / Docker Compose** *(optional)* — for validating `deploy/docker-compose.yml` and local containerized topologies.
-
----
-
-## Building & Running Tests
-
-Run the relevant suites before opening a pull request. CI runs these checks on every push to `main` and every pull request.
-
-### Zig Core, Server, FFI, WASM & Benchmarks
-
-```bash
-# Check Zig formatting across all source trees
-zig fmt --check build.zig build.zig.zon core server ffi bench tests
-
-# Run the full Zig test suite (core, C-ABI, server, Raft, Multi-Raft, black-box & hardening tests)
-zig build test
-
-# Build all native, FFI, WebAssembly, and benchmark binaries without executing the full benchmark
-zig build server c-abi napi wasm bench-build
-
-# Build and run the full benchmark suite (or use --smoke for a fast CI-friendly run)
-zig build server c-abi napi wasm bench
-zig build bench -- --smoke
+```sh
+blood check --all-errors
+blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test --release --timeout 600 --slowest 10
+BLOOD_NO_VERDICT_CACHE=1 blood test --guard --timeout 600 --slowest 10
+scripts/build.sh all
+build/bin/hemefox-bench --all --smoke --json --server-bin="$PWD/build/bin/hemefox" > build/smoke.log
+node bench/compare/check_workloads.mjs --all build/smoke.log
 ```
 
-You can also run any of the 8 targeted semantic Zig test suites during development:
+Use `scripts/build.sh server` to build just the server. `BLOOD_CPU=generic scripts/build.sh tools` builds portable server and benchmark executables. The [benchmark guide](docs/BENCHMARKS.md) covers repeated measurements, error checks and how to reproduce a recorded build.
 
-```bash
-zig build test-core       # Canonical model, codecs, I/O, conformance, and core unit tests
-zig build test-storage    # Core, server, storage/WAL, engine/query, and security/RLS tests
-zig build test-security   # Authentication, RLS, and Gateway/Core cluster security tests
-zig build test-realtime   # Realtime Class A/B/C, revocation, and backpressure tests
-zig build test-ops        # Online indexing, GC, fulltext, backup, and PITR archive tests
-zig build test-raft       # Single-Group Raft consensus and cluster harness tests
-zig build test-multiraft  # Multi-Raft routing, migration, scatter-gather, and cluster harness tests
-zig build test-server     # HTTP/WS server, Gateway/Core integration, and end-to-end server tests
-```
+Keep storage, planning and policy code in `core/` independent of the host. Use the supplied I/O and clock interfaces so tests can run those operations in simulation. The POSIX implementation lives in `core_posix/`. For changes to writes or recovery, exercise reopen and failure paths. For access policies, cover denied and allowed operations with ordinary users. Run ordering and pagination tests with the same policy enabled.
 
-### TypeScript SDK, React SDK, Swift SDK, Kotlin SDK & CLI
+## Check the clients
 
-The TypeScript/React SDK integration tests exercise `zig-out/bin/zdb-server`, `zig-out/lib/zdb_napi.node`, and `zig-out/bin/zdb_wasm.wasm`, while Swift and Kotlin exercise `zig-out/lib/libzdb.*`:
+Build the server and bindings with `scripts/build.sh all` before running integration tests.
 
-```bash
-zig build server c-abi napi wasm
-
-# TypeScript SDK, React SDK & CLI
+```sh
+npm --prefix sdks/typescript install --no-audit --no-fund
+npm --prefix sdks/react install --no-audit --no-fund --legacy-peer-deps
+npm --prefix sdks/typescript run prepublishOnly
+npm --prefix sdks/react run prepublishOnly
 node --test sdks/typescript/test/*.test.ts
 node --test sdks/react/test/*.test.ts
 node --test cli/zdb.test.mjs
+```
 
-# Swift SDK (macOS / Swift toolchain)
-(cd sdks/swift && swift test)
+On macOS, run `scripts/test_swift.sh`. For Kotlin, use Java 17, Gradle 8.10.2 and Clang. The C smoke test uses the public header and static library from the same build as the Java Native Interface tests.
 
-# Kotlin SDK standalone C JNI test + Gradle JNI/JUnit suite (Java 17 + Gradle 8 + clang)
+```sh
 clang -O2 -Wall -Wextra -Werror \
-  -Iffi/include -Isdks/kotlin/src/test/c/jni_stub \
+  -Ibuild/include -Isdks/kotlin/src/test/c/jni_stub \
   sdks/kotlin/src/main/c/zdb_jni.c sdks/kotlin/src/test/c/zdb_jni_test.c \
-  zig-out/lib/libzdb.a -o /tmp/zdb_jni_test && /tmp/zdb_jni_test
+  build/lib/libzdb.a -lpthread -ldl -lm -o build/jni-test
+build/jni-test
 (cd sdks/kotlin && gradle compileZdbJni test)
 ```
 
-### Documentation Build & Snippet Verification
+## Check the documentation
 
-```bash
-# Verify generated spec pages, internal links, anchors, and stale API guard
+Edit the Markdown references in `docs/`. The generator writes `docs/specs/` and fills the marked benchmark tables in the READMEs, home page and guide from the committed JSON. Edit the rest of `docs/index.html` and `docs/docs.html` directly. Regenerate the Studio bundle after changing `server/studio.html`, `server/studio.css` or `server/studio.js`.
+
+```sh
+node scripts/gen_studio_assets.mjs --check
+node scripts/build_docs.mjs
 node scripts/build_docs.mjs --check
-
-# Verify live documented SDK, RLS, and CLI snippets against zdb-server
-zig build server
-CI=true node --test docs/snippets/verify_docs.test.ts
+CI=true node --test docs/snippets/verify_docs.test.ts docs/snippets/guide.test.mjs
+node --test bench/compare/*.test.mjs bench/cloud/*.test.mjs scripts/check_bench_regression.test.mjs
 ```
 
-If you modify markdown specifications under `docs/`, regenerate the HTML spec pages with `node scripts/build_docs.mjs` and commit the updated output.
-
-### Deployment & Installer Validation
-
-```bash
-MINIO_ROOT_USER=ci MINIO_ROOT_PASSWORD=cisecret \
-  docker compose -f deploy/docker-compose.yml config -q
-
-helm lint deploy/helm/zdb
-
-sh -n scripts/install.sh
-bash -n scripts/install.sh
-```
-
----
-
-## Coding Standards & Architectural Invariants
-
-1. **Zero `@cImport` in `core/`**:
-   - The `core/` module must remain **100% pure Zig** with zero external dependencies and zero `@cImport` usage so it compiles identically to native binaries, `wasm32-freestanding`, C-ABI, and deterministic simulation harnesses.
-   - CI enforces this invariant (`! grep -rn '@cImport' core/`).
-2. **Deterministic Simulation Compatibility**:
-   - Code in `core/` must route I/O, clocks, and entropy through the injectable interfaces rather than raw OS syscalls so the 1,024-seed DST suites remain fully reproducible.
-3. **Security First**:
-   - Never weaken RLS pre-`LIMIT` enforcement, RFC 8725 JWT validation, `ZDB-ENC2` role-separated secrets, or non-loopback `--dev` guards.
-   - Never commit real secrets, signing keys, or credentials.
-4. **Formatting & Clarity**:
-   - Format Zig source files with `zig fmt`.
-   - Keep commits focused and include regression tests for every bug fix or new feature.
-
----
-
-## Pull Request Process
-
-1. Fork the repository and create a feature branch from `main`.
-2. Make your changes and add or update tests covering the new behavior.
-3. Run the verification commands above and confirm everything passes locally.
-4. Open a pull request describing the motivation, design trade-offs, and test evidence.
-
-By submitting a contribution, you agree that your work will be licensed under the [Apache License 2.0](LICENSE).
+Keep changes focused, include tests for the behavior you changed and list the commands you ran in the pull request. Report security issues [privately](SECURITY.md). Contributions are licensed under the [Apache License 2.0](LICENSE).

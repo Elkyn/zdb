@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Propose a new feature or improvement for ZDB
+about: Propose a new feature or improvement for Hemefox
 title: "[Feature]: "
 labels: enhancement
 ---

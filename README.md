@@ -8,7 +8,7 @@ A task at `/projects/atlas/tasks/t1` belongs to a collection you can filter and 
 
 ## Start locally
 
-Use Blood 0.0.28 with Git and Clang 16 or newer on Linux or macOS. Run the commands from the repository root. For a local compiler installation, run `export PATH="$(scripts/setup_blood.sh):$PATH"` first.
+Use Blood 0.0.28 with Git and Clang 16 or newer on x86-64 or ARM64 Linux, or on Apple Silicon macOS. Run the commands from the repository root. For a local compiler installation, run `export PATH="$(scripts/setup_blood.sh):$PATH"` first.
 
 ```sh
 scripts/build.sh server
@@ -174,4 +174,4 @@ build/bin/hemefox-bench --all --smoke --json
 
 `scripts/build.sh bindings` builds the C, Node and WebAssembly artifacts. See the [TypeScript SDK](sdks/typescript/README.md), [React hooks](sdks/react/README.md), [Swift](sdks/swift/README.md), [Kotlin](sdks/kotlin/README.md), [Kanban example](examples/kanban-realtime/README.md), [command-line tools](cli/README.md), [benchmark guide](docs/BENCHMARKS.md) and [engine comparisons](bench/compare/README.md).
 
-Hemefox is licensed under [Apache 2.0](LICENSE).
+See the [contributor guide](CONTRIBUTING.md) for the full test suite and the [security policy](SECURITY.md) for private reporting. Hemefox is licensed under [Apache 2.0](LICENSE).

@@ -1,9 +1,11 @@
 ---
 name: Bug report
-about: Report a reproducible bug in ZDB core, server, SDKs, CLI, or Studio
+about: Report a reproducible bug in Hemefox core, server, SDKs, CLI, or Studio
 title: "[Bug]: "
 labels: bug
 ---
+
+For security reports, use the private process in SECURITY.md. Redact keys and tokens from logs.
 
 ## Summary
 
@@ -25,7 +27,7 @@ labels: bug
 
 ## Environment
 
-- **ZDB Version / Commit**:
-- **Component**: (e.g. `zdb-server`, `core`, `@zdb/sdk`, `@zdb/react`, `@zdb/cli`, Swift SDK, Kotlin SDK, Studio, Helm/Docker)
+- **Hemefox Version / Commit**:
+- **Component**: (e.g. `hemefox`, `core`, `@hemefox/sdk`, `@hemefox/react`, `@hemefox/cli`, Swift SDK, Kotlin SDK, Studio, Helm/Docker)
 - **OS & Architecture**: (e.g. macOS arm64, Ubuntu 24.04 x86_64)
-- **Toolchain / Runtime**: (e.g. Zig 0.17.1, Node 22.x, Swift 6.x)
+- **Toolchain / Runtime**: (e.g. Blood 0.0.28, Node.js 24, Swift 6.x)
