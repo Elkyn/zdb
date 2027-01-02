@@ -646,6 +646,9 @@ priv fn decode_index_def_body(b: [u8], mut pos: u64) -> zdb_core.model.schema.In
     pos = pos + 2u64
     let max_arr = read_u32_r(b, mut pos)?.to_u64()
     let fcount = read_u32_r(b, mut pos)?.to_u64()
+    if fcount > zdb_core.partition.index_manager.max_composite_fields { fail RaftError.InvalidIndexDef }
+    // Each field has a four-byte name length and one direction byte.
+    if fcount > (b.len() - pos) / 5u64 { fail RaftError.UnexpectedEof }
     let fields: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(fcount)
     let fi: u64 = 0u64
     while fi < fcount {
@@ -680,6 +683,9 @@ priv fn decode_index_def_body(b: [u8], mut pos: u64) -> zdb_core.model.schema.In
     }
     if pos < b.len() {
         let v3_flags = b[pos]
+        if (v3_flags & 0xf9u8) != 0u8 || ((v3_flags & 0x02u8) != 0u8 && kind != .Geo) {
+            fail RaftError.InvalidEncoding
+        }
         pos = pos + 1u64
         collection_group = (v3_flags & 0x04u8) != 0u8
         if (v3_flags & 0x02u8) != 0u8 {
@@ -4171,7 +4177,7 @@ priv fn RaftNode.apply_decoded_command(
                 if check_def.name.len() == 0u64 { check_def.name = "idx_auto" }
             }
             try {
-                zdb_core.partition.index_manager.IndexManager.validate_def(check_def)?
+                zdb_core.partition.index_manager.IndexManager.validate_stored_def(check_def)?
             } catch {
                 _ => fail RaftError.InvalidIndexDef
             }
@@ -4215,7 +4221,7 @@ priv fn RaftNode.apply_decoded_command(
                     catch { _ => fail RaftError.StorageFailure }
                 if retired || rn.pe.index_mgr.find_index_by_name(def.name) is .Some(_) { fail RaftError.IndexIdConflict }
                 try {
-                    zdb_core.partition.index_manager.IndexManager.validate_def(def)?
+                    zdb_core.partition.index_manager.IndexManager.validate_stored_def(def)?
                 } catch {
                     _ => fail RaftError.InvalidIndexDef
                 }
@@ -4243,7 +4249,7 @@ priv fn RaftNode.apply_decoded_command(
 
             if !already_exists {
                 let add_res: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
-                    rn.pe.index_mgr.add_index(def)?
+                    rn.pe.index_mgr.install_stored_index(def)?
                     .Ok(())
                 } catch {
                     e => .Err(e)
@@ -4597,26 +4603,30 @@ priv fn RaftNode.reload_durable_state_machine_meta(
             .Some(kv) => {
                 let pos: u64 = 0u64
                 let def_res: Result<zdb_core.model.schema.IndexDef, RaftError> = try {
-                    .Ok(decode_index_def_body(kv.value.view_of(), mut pos)?)
+                    let restored = decode_index_def_body(kv.value.view_of(), mut pos)?
+                    if pos != kv.value.len() { fail RaftError.InvalidEncoding }
+                    .Ok(move restored)
                 } catch {
                     e => .Err(e)
                 }
                 if move def_res is .Ok(def) {
                     let add_res: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
-                        rn.pe.index_mgr.add_index(def)?
+                        rn.pe.index_mgr.install_stored_index(def)?
                         .Ok(())
                     } catch {
                         e => .Err(e)
                     }
                     match add_res {
                         .Ok(()) |
-                        .Err(zdb_core.partition.index_manager.IndexManagerError.DuplicateIndexId) |
-                        .Err(zdb_core.partition.index_manager.IndexManagerError.InvalidIndexDef) => {}
+                        .Err(zdb_core.partition.index_manager.IndexManagerError.DuplicateIndexId) => {}
                         .Err(_) => {
                             it_idx.close()
                             fail RaftError.StorageFailure
                         }
                     }
+                } else {
+                    it_idx.close()
+                    fail RaftError.StorageFailure
                 }
             }
         }
@@ -7257,4 +7267,37 @@ test "Raft log pressure keeps a higher-term vote and follower append ordered wit
         let ack = zdb_core.consensus.raft_transport.poll_recv_rpc(2u32)?.get()?
         assert ack.msg is .AppendEntriesResp(resp) && resp.success && resp.match_index == 2u64
     }
+}
+
+test "Raft index bodies bound the field vector and preserve committed geo layouts" {
+    let def = zdb_core.model.schema.IndexDef {
+        id: 8u32, name: "g", collection_pattern: "/p", kind: .Geo,
+        fields: [zdb_core.model.schema.IndexField { name: "x", direction: .Desc }].to_vec(),
+        state: .Ready,
+    }
+    let b: Vec<u8> = Vec.new()
+    encode_index_def_body(mut b, def)
+    let pos = 0u64
+    let recovered = decode_index_def_body(b.view_of(), mut pos)?
+    assert recovered == def && pos == b.len()
+    let im = zdb_core.partition.index_manager.IndexManager.new()
+    defer im.close()
+    assert (try { im.add_index(recovered)? }) is .Err(.InvalidIndexDef)
+    im.install_stored_index(recovered)?
+    assert im.get_index(def.id) == .Some(def.clone())
+    let flags = b.len() - 4u64
+    b[flags] = 0x80u8
+    pos = 0u64
+    assert (try { decode_index_def_body(b.view_of(), mut pos)? }) is .Err(.InvalidEncoding)
+    b[flags] = 0x02u8
+    b[15u64] = zdb_core.model.schema.IndexKind.Scalar.to_u8()
+    pos = 0u64
+    assert (try { decode_index_def_body(b.view_of(), mut pos)? }) is .Err(.InvalidEncoding)
+    let count = 21u64
+    b[count] = 16u8
+    pos = 0u64
+    assert (try { decode_index_def_body(b.view_of(), mut pos)? }) is .Err(.UnexpectedEof)
+    for i in count..count + 4u64 { b[i] = 0xffu8 }
+    pos = 0u64
+    assert (try { decode_index_def_body(b.view_of(), mut pos)? }) is .Err(.InvalidIndexDef)
 }

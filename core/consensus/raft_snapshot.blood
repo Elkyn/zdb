@@ -1291,7 +1291,7 @@ pub fn RaftSnapshot.decode(bytes: [u8]) -> RaftSnapshot fails { SnapshotError } 
             pos = pos + 2u64
             let max_arr = read_u32_le_s(body, mut pos)?.to_u64()
             let f_count = read_u32_le_s(body, mut pos)?.to_u64()
-            if f_count * 5u64 > body.len() - pos {
+            if f_count > zdb_core.partition.index_manager.max_composite_fields || f_count * 5u64 > body.len() - pos {
                 fail SnapshotError.CorruptSnapshot
             }
             let fields: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(f_count)
@@ -1321,6 +1321,7 @@ pub fn RaftSnapshot.decode(bytes: [u8]) -> RaftSnapshot fails { SnapshotError } 
                 if pos + 13u64 > body.len() {
                     fail SnapshotError.UnexpectedEof
                 }
+                if body[pos] > 1u8 { fail SnapshotError.CorruptSnapshot }
                 cg_flag = body[pos] != 0u8
                 pos = pos + 1u64
                 v_dims = read_u32_le_s(body, mut pos)?
@@ -1487,7 +1488,7 @@ priv fn read_snapshot_tail(
             }
             let max_arr = r.read_u32_le()?.to_u64()
             let f_count = r.read_u32_le()?.to_u64()
-            if f_count * 5u64 > r.remaining() {
+            if f_count > zdb_core.partition.index_manager.max_composite_fields || f_count * 5u64 > r.remaining() {
                 fail SnapshotError.CorruptSnapshot
             }
             let fields: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(f_count)
@@ -1510,7 +1511,9 @@ priv fn read_snapshot_tail(
             let g_min: u8 = zdb_core.model.schema.default_geo_min_level
             let g_max: u8 = zdb_core.model.schema.default_geo_max_level
             if ver >= 4u8 {
-                cg_flag = r.read_u8()? != 0u8
+                let group = r.read_u8()?
+                if group > 1u8 { fail SnapshotError.CorruptSnapshot }
+                cg_flag = group != 0u8
                 v_dims = r.read_u32_le()?
                 v_metric = match zdb_core.model.schema.VectorMetric.from_u8(r.read_u8()?) {
                     .Some(vm) => vm,
@@ -2584,16 +2587,8 @@ priv fn apply_catalog_metadata_from_parts(
         let _ = pe.index_mgr.remove_index(ed.id)
     }
     for si in indexes {
-        let add_res: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
-            pe.index_mgr.add_index(si.as_index_def())?
-            .Ok(())
-        } catch {
-            e => .Err(e)
-        }
-        match add_res {
-            .Ok(()) | .Err(zdb_core.partition.index_manager.IndexManagerError.InvalidIndexDef) => {}
-            .Err(_) => fail SnapshotError.InvalidIndexDef,
-        }
+        try { pe.index_mgr.install_stored_index(si.as_index_def())? }
+        catch { _ => fail SnapshotError.InvalidIndexDef }
     }
 
     if boundaries_mut is .Some(bmtx) {
@@ -2876,6 +2871,23 @@ pub fn install_snapshot_scoped_atomic_with_log(
     )?
 }
 
+// Recovery permits all stored layouts. Reject an invalid or ambiguous
+// catalog before writing the installation marker or replacing any key.
+priv fn validate_snapshot_indexes(indexes: [SnapshotIndex]) fails { SnapshotError } {
+    let ids: std.Map<u32, bool> = std.Map.new()
+    let names: std.Set<str> = std.Set.new()
+    for si in indexes {
+        if ids.contains(si.id) { fail SnapshotError.InvalidIndexDef }
+        ids.insert(si.id, true)
+        if si.state != .Dropping {
+            if names.contains_str(si.name) { fail SnapshotError.InvalidIndexDef }
+            names.insert(si.name.clone())
+        }
+        try { zdb_core.partition.index_manager.IndexManager.validate_stored_def(si.as_index_def())? }
+        catch { _ => fail SnapshotError.InvalidIndexDef }
+    }
+}
+
 priv fn stage_snapshot_kvs_to_batch(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
     snap: RaftSnapshot,
@@ -2884,6 +2896,7 @@ priv fn stage_snapshot_kvs_to_batch(
     group_index: u32,
     eff_count: u32,
 ) -> (zdb_core.storage.wal.WriteBatch, bool) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { SnapshotError } {
+    if eff_count <= 1u32 || group_index == 0u32 { validate_snapshot_indexes(snap.indexes.view_of())? }
     let incoming_keys: Vec<Vec<u8>> = Vec.new()
     for kv in snap.kvs.view_of() {
         if key_belongs_to_group(kv.key.view_of(), group_index, eff_count) {
@@ -2997,6 +3010,20 @@ priv fn stage_snapshot_kvs_to_batch(
     (move wb, marker_written)
 }
 
+// Length prefixes suffice to locate the catalog. Do not allocate or
+// read a full key or value while checking a staged file before install.
+priv fn StagingReader.skip_bytes(mut r: StagingReader) needs { zdb_core.io.storage_io.StorageIo } fails { SnapshotError } {
+    let n = r.read_u32_le()?.to_u64()
+    if n > r.remaining() { fail SnapshotError.CorruptSnapshot }
+    let buffered = r.buf_end - r.buf_start
+    if n <= buffered {
+        r.buf_start = r.buf_start + n
+    } else {
+        r.buf_start = r.buf_end
+        r.file_pos = r.file_pos + (n - buffered)
+    }
+}
+
 priv fn stage_reader_kvs_to_batch(
     mut reader: StagingReader,
     pe: zdb_core.partition.partition_engine.PartitionEngine,
@@ -3006,6 +3033,17 @@ priv fn stage_reader_kvs_to_batch(
     group_index: u32,
     eff_count: u32,
 ) -> (zdb_core.storage.wal.WriteBatch, StreamSnapTail) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { SnapshotError } {
+    let kv_start = reader.total_body_bytes - reader.remaining()
+    for _ in 0u64..hdr.kv_count.to_u64() {
+        reader.skip_bytes()?
+        reader.skip_bytes()?
+    }
+    let tail_bytes = reader.remaining()
+    let tail = read_snapshot_tail(mut reader, hdr.ver)?
+    if eff_count <= 1u32 || group_index == 0u32 { validate_snapshot_indexes(tail.indexes.view_of())? }
+    reader.file_pos = kv_start
+    reader.buf_start = 0u64
+    reader.buf_end = 0u64
     write_snap_installing_marker(
         pe.lsm,
         marker_group_id,
@@ -3086,7 +3124,7 @@ priv fn stage_reader_kvs_to_batch(
         ki = ki + 1u64
     }
 
-    let tail = read_snapshot_tail(mut reader, hdr.ver)?
+    if reader.remaining() != tail_bytes { fail SnapshotError.CorruptSnapshot }
     (move wb, move tail)
 }
 
@@ -3901,12 +3939,12 @@ test "RaftSnapshot preserves v3 IndexDef metadata (geo, vector, collection_group
         let pe_src = open_bare_pe(lsm_src)?
         defer pe_src.close()
 
-        pe_src.index_mgr.add_index(zdb_core.model.schema.IndexDef {
+        pe_src.index_mgr.install_stored_index(zdb_core.model.schema.IndexDef {
             id: 10u32,
             name: "places_geo",
             collection_pattern: r#"/orgs/$orgId/places/$placeId"#,
             kind: .Geo,
-            fields: [zdb_core.model.schema.IndexField { name: "loc", direction: .Asc }].to_vec(),
+            fields: [zdb_core.model.schema.IndexField { name: "loc", direction: .Desc }].to_vec(),
             state: .Ready,
             geo_curve: .Hilbert64,
             geo_min_level: 6u8,
@@ -3968,6 +4006,34 @@ test "RaftSnapshot preserves v3 IndexDef metadata (geo, vector, collection_group
             let rlog_dst = zdb_core.consensus.raft_log.RaftLog.open(lsm_dst, "__raft__", true)?
             defer rlog_dst.close()
 
+            let before = lsm_dst.latest_seq()
+            let invalid = dec.duplicate()
+            invalid.indexes[1].id = invalid.indexes[0].id
+            let memory: Result<(), SnapshotError> = try { install_snapshot(pe_dst, .None, .None, invalid, true)? }
+            assert memory is .Err(.InvalidIndexDef)
+            assert lsm_dst.latest_seq() == before
+            let bad = SnapshotChunkSender.init_from_owned_slice(990u64, invalid.encode(), 1024u64)
+            defer bad.close()
+            let staging = SnapshotStagingReceiver.init(
+                15u64, 3u64, 990u64, bad.total_bytes, bad.total_chunks,
+                0u64, clk.now_ns(), true, .Some("snap_v3_dst"), "__raft__",
+            )?
+            try {
+                let ci = 0u32
+                while ci < bad.total_chunks {
+                    let _ = staging.append_chunk(bad.read_chunk_at_index(ci)?, clk.now_ns())?
+                    ci = ci + 1u32
+                }
+            } catch { e => { staging.close(); fail e } }
+            let rejected: Result<StreamInstallSummary, SnapshotError> = try {
+                staging.finish_install_scoped_atomic_and_cleanup(
+                    pe_dst, .None, .None, .None, .None, true, 0u32, 1u32,
+                )?
+            }
+            assert rejected is .Err(.InvalidIndexDef)
+            assert lsm_dst.latest_seq() == before
+            assert !has_incomplete_snapshot_install(lsm_dst, "__raft__")?
+
             let sender = SnapshotChunkSender.init_from_owned_slice(991u64, move enc, 1024u64)
             defer sender.close()
             let recv = SnapshotStagingReceiver.init(
@@ -3992,7 +4058,7 @@ test "RaftSnapshot preserves v3 IndexDef metadata (geo, vector, collection_group
 
             match pe_dst.index_mgr.get_index(10u32) {
                 .Some(idx) => {
-                    assert idx.kind == .Geo
+                    assert idx.kind == .Geo && idx.fields[0].direction == .Desc
                     assert idx.geo_min_level == 6u8
                     assert idx.geo_max_level == 22u8
                 }
