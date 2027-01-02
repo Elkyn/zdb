@@ -1475,8 +1475,9 @@ priv fn retire_index(eng: ZdbEngineInner, id: u32) -> zdb_core.model.record.Erro
     .Ok
 }
 
-priv fn drop_index_page(handle_raw: u64, id: u32) -> (zdb_core.model.record.ErrorCode, bool)
+pub fn drop_index_page(handle_raw: u64, id: u32) -> (zdb_core.model.record.ErrorCode, bool)
     needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    if id == 0u32 { return (.InvalidArgument, false) }
     let sh = match try { acquire_engine(handle_raw)? } {
         .Ok(s) => s,
         .Err(code) => return (code, false),

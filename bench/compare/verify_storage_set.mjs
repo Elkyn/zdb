@@ -62,6 +62,11 @@ export function renderTables(reports, original) {
     fmt(r.ranges), r.shape === "overlap" ? "Overlapping" : "Disjoint",
     r.indexed_ns_per_lookup.toFixed(1), r.linear_ns_per_lookup.toFixed(1),
   ]));
+  const { runs } = reports["wal-rollover"];
+  const barriers = runs.reduce((n, r) => n + r.file_barriers.primary, 0);
+  const sentence = /All [\d,]+ file barriers completed with /g;
+  assert.equal(text.match(sentence)?.length, 1, "expected one WAL barrier count");
+  text = text.replace(sentence, "All " + fmt(barriers) + " file barriers completed with ");
   const pooled = [...reports["wal-rollover"].pooled];
   pooled.sort((a, b) => a.segment_bytes - b.segment_bytes || a.mode.localeCompare(b.mode));
   table("Segment | Value | Watermark", pooled.map(r => [

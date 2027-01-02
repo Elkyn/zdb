@@ -107,6 +107,10 @@ try {
   const first = bindings.open(dir);
   try {
     const invalidArgument = { code: "ZDB_INVALID_ARGUMENT" };
+    for (const bad of [0, -1, 3.5, NaN, Infinity, 2 ** 32, 1n << 32n, "1", null, undefined]) {
+      assert.throws(() => bindings.dropIndexPage(first, bad), invalidArgument);
+    }
+    assert.equal(bindings.dropIndexPage(first, 42), false);
     for (const invalid of ["", "p".repeat(257), "é".repeat(129)]) {
       assert.throws(() => bindings.pullChanges(first, invalid, 0), invalidArgument);
     }
@@ -134,6 +138,30 @@ try {
     assert.throws(() => bindings.open(dir), { code: "ZDB_DIRECTORY_BUSY" });
   } finally {
     bindings.close(first);
+  }
+  assert.throws(() => bindings.dropIndexPage(first, 17), { code: "ZDB_CLOSED" });
+  const indexedDir = dir + "-indexed";
+  const spec = JSON.stringify({
+    id: 17, name: "by_owner", collection_pattern: "/items", kind: "scalar",
+    state: "ready", fields: [{ name: "owner" }],
+  });
+  const start = bindings.open(indexedDir, '{"allow_anonymous":true}');
+  try {
+    assert.equal(bindings.registerIndex(start, spec), 0);
+    for (let i = 1; i <= 6; i++) {
+      assert.equal(bindings.mutate(start, tx(i, "items", 100, 4, "reader"))[3], 8);
+    }
+    assert.equal(bindings.dropIndexPage(start, 17), true);
+  } finally {
+    bindings.close(start);
+  }
+  const finish = bindings.open(indexedDir, '{"allow_anonymous":true}');
+  try {
+    assert.equal(bindings.dropIndexPage(finish, 17), false);
+    assert.equal(bindings.dropIndexPage(finish, 17), false);
+    assert.throws(() => bindings.registerIndex(finish, spec), { code: "INVALID_ARGUMENT" });
+  } finally {
+    bindings.close(finish);
   }
   mkdirSync(dir + ".restore_prev.interrupted");
   assert.throws(() => bindings.open(dir), { code: "ZDB_INTERRUPTED_RESTORE" });

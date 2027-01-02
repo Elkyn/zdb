@@ -52,6 +52,7 @@ export interface NativeNapiAddon {
   query(handle: unknown, wireReq: Buffer, authCtx?: string | Buffer): Buffer;
   explain(handle: unknown, wireReq: Buffer, authCtx?: string | Buffer): Buffer;
   get(handle: unknown, path: string, authCtx?: string | Buffer): Buffer;
+  dropIndexPage(handle: unknown, indexId: number): boolean;
   registerIndex(handle: unknown, defJsonOrBuffer: string | Buffer): number;
   registerPolicy(handle: unknown, pattern: string, rulesJson: string): number;
   pullChanges(handle: unknown, partitionId: string, afterRev: number | bigint, authCtx?: string | Buffer, afterOrdinal?: number, expectedEpoch?: bigint): Buffer;
@@ -218,6 +219,11 @@ export class ZdbEmbeddedClient implements ZdbTransport {
     const authArg = authCtx === undefined ? undefined : typeof authCtx === "string" ? authCtx : Buffer.from(authCtx);
     const buf = this.addon.get(h, docPath, this.operationIdentity(authArg));
     return decodeValue(buf);
+  }
+
+  /** Retire the index and reclaim a bounded page. Repeat while true. */
+  dropIndexPage(indexId: number): boolean {
+    return this.addon.dropIndexPage(this.ensureOpen(), indexId);
   }
 
   registerIndex(def: IndexDef): void {

@@ -143,6 +143,8 @@ Use the restore CLI with `--target-seq` or `--target-time` to stop at a specific
 
 For HTTP restore with `"replay_wal":true`, the default WAL source is the node recorded in the checkpoint. The receiving server can have a different node ID. Supply `node_id` only when selecting a specific archive. Use 1–128 ASCII letters, digits, periods, underscores or hyphens, excluding `.` and `..`. The recorded lineage must still match.
 
+A successful HTTP or CLI restore reports the checkpoint epoch in `previous_epoch`. The field `replaced_epoch` identifies the old destination epoch, or `null` if the destination had no manifest. The new epoch is one greater than the larger of the two. For example, restoring epoch 1 over epoch 2 produces epoch 3. Check `recovered_max_seq`, `wal_segments_replayed` and `wal_frames_replayed` before switching traffic. The response also includes `sst_count`, `wal_count` and `partitions_updated`.
+
 ### Interrupted restore
 
 | HTTP status | Code | Next step |
@@ -152,7 +154,7 @@ For HTTP restore with `"replay_wal":true`, the default WAL source is the node re
 | 400 | `restore_integrity_failed` | Verify the descriptor, file hashes, lineage and signing key. |
 | 400 | `restore_failed` | Check restore arguments and the requested WAL history. |
 | 409 | `interrupted_restore` | Inspect the staging and previous directories before proceeding. |
-| 413 | `backup_too_large` | Check the transfer limit and total budget. |
+| 413 | `backup_too_large` | Check the 4 MiB descriptor limit, per-object limit and total budget. |
 | 500 | `restore_storage_failed` | Inspect free space, file permissions and server logs. |
 | 500 | `outcome_unknown` | A directory sync or rollback failed. The target may have changed. Keep it offline and inspect the reported path. |
 | 500 | `restored_cleanup_required` | The new directory is durable. Check the remaining files and the parent directory before starting the service. |
@@ -208,6 +210,8 @@ Readers can share a handle. Mutations, policy changes and index updates wait for
 Standalone creation persists the `Building` definition before writing the first secondary key. Once every partition is covered, a second catalog commit publishes `Ready`. If a batch returns `WRITE_BUSY`, back off and repeat the same ID and definition. A stopped build can already own keys. Reopening preserves that ownership. To abandon it, drop the index and use a new ID. A dropped ID remains retired after cleanup.
 
 Use `zdb_drop_index_page(handle, index_id, &has_more)` in an embedded application. On `OK`, repeat while `has_more` is 1. The final call returns 0 in that byte. An unknown ID also returns `OK` with 0. Each page scans at most 4,096 index keys and removes up to 500 entries, including build checkpoints. On `WRITE_BUSY` the index may already be retired. Back off and retry the same ID. Only read the output byte after `OK`.
+
+In Node, call `client.dropIndexPage(indexId)` until it returns `false`. Each call is synchronous. Yield to the event loop between pages if the process also handles requests. An interrupted drop can resume after reopening the database. The native binding throws `ZDB_INVALID_ARGUMENT` for an ID outside 1 through 4,294,967,295 and `ZDB_CLOSED` for a closed handle. For `WRITE_BUSY` use the same retry rule as in C. Retired IDs cannot be registered again.
 
 #### Resuming a change pull
 

@@ -466,13 +466,13 @@ priv fn apply_env(
         cfg.archive_min_bytes = parse_u64_checked(v, .Env, "HEMEFOX_ARCHIVE_MIN_BYTES", mut diag)?
     }
     if env_get(env, "HEMEFOX_BACKUP_INTERVAL_SEC") is .Some(v) {
-        cfg.backup_interval_sec = parse_u64_checked(v, .Env, "HEMEFOX_BACKUP_INTERVAL_SEC", mut diag)?
+        cfg.backup_interval_sec = parse_seconds(v, .Env, "HEMEFOX_BACKUP_INTERVAL_SEC", mut diag)?
     }
     if env_get(env, "HEMEFOX_GC_INTERVAL_SEC") is .Some(v) {
-        cfg.gc_interval_sec = parse_u64_checked(v, .Env, "HEMEFOX_GC_INTERVAL_SEC", mut diag)?
+        cfg.gc_interval_sec = parse_seconds(v, .Env, "HEMEFOX_GC_INTERVAL_SEC", mut diag)?
     }
     if env_get(env, "HEMEFOX_GC_RETENTION_SEC") is .Some(v) {
-        cfg.gc_retention_sec = parse_u64_checked(v, .Env, "HEMEFOX_GC_RETENTION_SEC", mut diag)?
+        cfg.gc_retention_sec = parse_seconds(v, .Env, "HEMEFOX_GC_RETENTION_SEC", mut diag)?
     }
     if env_get(env, "HEMEFOX_DEV") is .Some(v) {
         cfg.dev_mode = parse_bool_checked(v, .Env, "HEMEFOX_DEV", mut diag)?
@@ -513,7 +513,7 @@ priv fn apply_env(
         cfg.ws_max_subs_per_conn = parse_u64_checked(v, .Env, "HEMEFOX_WS_MAX_SUBS_PER_CONN", mut diag)?
     }
     if env_get(env, "HEMEFOX_WS_IDLE_TIMEOUT_SEC") is .Some(v) {
-        cfg.ws_idle_timeout_sec = parse_u64_checked(v, .Env, "HEMEFOX_WS_IDLE_TIMEOUT_SEC", mut diag)?
+        cfg.ws_idle_timeout_sec = parse_seconds(v, .Env, "HEMEFOX_WS_IDLE_TIMEOUT_SEC", mut diag)?
     }
     if env_get(env, "HEMEFOX_BLOCK_CACHE_MB") is .Some(v) {
         cfg.block_cache_mb = parse_u32_checked(v, .Env, "HEMEFOX_BLOCK_CACHE_MB", mut diag)?
@@ -695,11 +695,11 @@ priv fn apply_args(
         } else if key_owned == "archive-min-bytes" {
             cfg.archive_min_bytes = parse_u64_checked(val, .Flag, "--archive-min-bytes", mut diag)?
         } else if key_owned == "backup-interval-sec" {
-            cfg.backup_interval_sec = parse_u64_checked(val, .Flag, "--backup-interval-sec", mut diag)?
+            cfg.backup_interval_sec = parse_seconds(val, .Flag, "--backup-interval-sec", mut diag)?
         } else if key_owned == "gc-interval-sec" {
-            cfg.gc_interval_sec = parse_u64_checked(val, .Flag, "--gc-interval-sec", mut diag)?
+            cfg.gc_interval_sec = parse_seconds(val, .Flag, "--gc-interval-sec", mut diag)?
         } else if key_owned == "gc-retention-sec" {
-            cfg.gc_retention_sec = parse_u64_checked(val, .Flag, "--gc-retention-sec", mut diag)?
+            cfg.gc_retention_sec = parse_seconds(val, .Flag, "--gc-retention-sec", mut diag)?
         } else if key_owned == "unindexed-scan-threshold" {
             cfg.unindexed_scan_threshold = parse_u32_checked(val, .Flag, "--unindexed-scan-threshold", mut diag)?
             state.explicit_unindexed_threshold = true
@@ -723,7 +723,7 @@ priv fn apply_args(
         } else if key_owned == "ws-max-subs-per-conn" {
             cfg.ws_max_subs_per_conn = parse_u64_checked(val, .Flag, "--ws-max-subs-per-conn", mut diag)?
         } else if key_owned == "ws-idle-timeout-sec" {
-            cfg.ws_idle_timeout_sec = parse_u64_checked(val, .Flag, "--ws-idle-timeout-sec", mut diag)?
+            cfg.ws_idle_timeout_sec = parse_seconds(val, .Flag, "--ws-idle-timeout-sec", mut diag)?
         } else if key_owned == "block-cache-mb" {
             cfg.block_cache_mb = parse_u32_checked(val, .Flag, "--block-cache-mb", mut diag)?
         } else {
@@ -960,6 +960,20 @@ priv fn parse_u32_checked(
             fail .InvalidNumber
         }
     }
+}
+
+// Intervals are eventually converted to signed nanoseconds.
+pub const max_interval_seconds: u64 = 9_223_372_036u64
+
+priv fn parse_seconds(
+    v: str, source: DiagSource, name: str, mut diag: ParseDiagnostic,
+) -> u64 fails { ConfigError } {
+    let seconds = parse_u64_checked(v, source, name, mut diag)?
+    if seconds > max_interval_seconds {
+        record_diag(mut diag, source, name, v, "seconds exceed signed nanosecond range")
+        fail .InvalidNumber
+    }
+    seconds
 }
 
 priv fn parse_u64_checked(
@@ -1285,5 +1299,25 @@ test "ServerConfig uses Hemefox settings before aliases and flags before environ
         }
         assert r is .Err(.InvalidBool)
         assert diagnostic.name == "HEMEFOX_DEV"
+    }
+}
+
+test "ServerConfig rejects intervals that cannot be represented as signed nanoseconds" {
+    provide { std.sys.SystemFs } {
+        for name in ["backup-interval-sec", "gc-interval-sec", "gc-retention-sec", "ws-idle-timeout-sec"] {
+            let _ = ServerConfig.parse_slice(["--${name}=9223372036"], .None)?
+            let result = try { ServerConfig.parse_slice(["--${name}=9223372037"], .None)? }
+            assert result is .Err(.InvalidNumber)
+        }
+        for name in ["BACKUP_INTERVAL_SEC", "GC_INTERVAL_SEC", "GC_RETENTION_SEC", "WS_IDLE_TIMEOUT_SEC"] {
+            let env: Map<str, str> = Map.new()
+            env.insert("HEMEFOX_${name}", "9223372036")
+            let _ = ServerConfig.parse_slice([], .Some(env.clone()))?
+            env.insert("HEMEFOX_${name}", "9223372037")
+            assert (try { ServerConfig.parse_slice([], .Some(env))? }) is .Err(.InvalidNumber)
+            let alias: Map<str, str> = Map.new()
+            alias.insert("ZDB_${name}", "18446744073709551615")
+            assert (try { ServerConfig.parse_slice([], .Some(alias))? }) is .Err(.InvalidNumber)
+        }
     }
 }

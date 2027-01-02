@@ -462,6 +462,7 @@ pub fn RaftLog.append_entry(
     kind: EntryKind,
     data: [u8],
 ) -> LogEntry needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftLogError } {
+    if rl.last_index() == std.u64.MAX { fail RaftLogError.LogIndexMismatch }
     let next_idx = rl.last_index() + 1u64
     let entry = LogEntry.from_slice(next_idx, term, kind, data)
     let batch: Vec<LogEntry> = Vec.with_capacity(1u64)
@@ -477,14 +478,10 @@ pub fn RaftLog.append_entries(
     if entries.len() == 0u64 {
         return
     }
-    let expected_idx = rl.last_index() + 1u64
-    let i: u64 = 0u64
-    while i < entries.len() {
-        if entries[i].index != expected_idx {
-            fail RaftLogError.LogIndexMismatch
-        }
-        expected_idx = expected_idx + 1u64
-        i = i + 1u64
+    let last = rl.last_index()
+    if entries.len() > std.u64.MAX - last { fail RaftLogError.LogIndexMismatch }
+    for i in 0u64..entries.len() {
+        if entries[i].index != last + 1u64 + i { fail RaftLogError.LogIndexMismatch }
     }
 
     let wb = zdb_core.storage.wal.WriteBatch.new()
@@ -509,6 +506,23 @@ pub fn RaftLog.append_entries(
     }
 }
 
+// A log group owns the complete raft_log: prefix. The index is an
+// ordered big-endian suffix, so a contiguous deletion takes one WAL
+// operation regardless of backlog. Use a strict upper bound even at MAX.
+priv fn discard_log_interval(
+    mut wb: zdb_core.storage.wal.WriteBatch, group_id: str, first: u64, last: u64,
+) {
+    if first > last { return }
+    let start = encode_log_key(group_id, first)
+    if first == last {
+        wb.delete_owned(move start)
+        return
+    }
+    let end = encode_log_key(group_id, last)
+    end.push(0u8)
+    wb.delete_range(start.view_of(), end.view_of())
+}
+
 pub fn RaftLog.truncate_from(
     mut rl: RaftLog,
     from_index: u64,
@@ -521,12 +535,7 @@ pub fn RaftLog.truncate_from(
     }
     let offset = from_index - rl.hard_state.snapshot_index - 1u64
     let wb = zdb_core.storage.wal.WriteBatch.new()
-    let i = offset
-    while i < rl.entries.len() {
-        let k = encode_log_key(rl.group_id, rl.entries[i].index)
-        wb.delete_owned(move k)
-        i = i + 1u64
-    }
+    discard_log_interval(mut wb, rl.group_id, from_index, rl.last_index())
     try {
         let _ = rl.lsm.apply_write_batch(wb, rl.sync_writes)?
     } catch {
@@ -550,12 +559,16 @@ pub fn RaftLog.append_from_leader(
     let first_new_pos: u64 = 0u64
     let truncate_at: Option<u64> = .None
 
+    // Validate the entire replacement before relying on its last index
+    // to delimit the tail. No gaps are legal after the first conflict.
+    if prev_log_index > rl.last_index() || entries.len() > std.u64.MAX - prev_log_index {
+        fail RaftLogError.LogIndexMismatch
+    }
+    for i in 0u64..entries.len() {
+        if entries[i].index != prev_log_index + 1u64 + i { fail RaftLogError.LogIndexMismatch }
+    }
     let i: u64 = 0u64
     while i < entries.len() {
-        let expected_idx = prev_log_index + 1u64 + i
-        if entries[i].index != expected_idx {
-            fail RaftLogError.LogIndexMismatch
-        }
         if rl.term_at(entries[i].index) is .Some(existing_term) {
             if existing_term != entries[i].term {
                 truncate_at = .Some(entries[i].index)
@@ -578,11 +591,11 @@ pub fn RaftLog.append_from_leader(
     let keep_len = rl.entries.len()
     if truncate_at is .Some(t_idx) {
         let offset = t_idx - rl.hard_state.snapshot_index - 1u64
-        let j = offset
-        while j < rl.entries.len() {
-            let k = encode_log_key(rl.group_id, rl.entries[j].index)
-            wb.delete_owned(move k)
-            j = j + 1u64
+        // Overwritten entries get a new point value. Keep them outside
+        // the tombstone, which shares their commit sequence.
+        let new_last = entries[entries.len() - 1u64].index
+        if new_last < rl.last_index() {
+            discard_log_interval(mut wb, rl.group_id, new_last + 1u64, rl.last_index())
         }
         keep_len = offset
     }
@@ -622,21 +635,9 @@ pub fn RaftLog.stage_compact_up_to(
         .Some(t) => t == snap_term,
         .None => false,
     }
-    let drop_count: u64 = if retain_suffix {
-        let c: u64 = 0u64
-        while c < rl.entries.len() && rl.entries[c].index <= snap_index {
-            c = c + 1u64
-        }
-        c
-    } else {
-        rl.entries.len()
-    }
-
-    let i: u64 = 0u64
-    while i < drop_count {
-        let k = encode_log_key(rl.group_id, rl.entries[i].index)
-        wb.delete_owned(move k)
-        i = i + 1u64
+    let drop_count = if retain_suffix { snap_index - rl.hard_state.snapshot_index } else { rl.entries.len() }
+    if drop_count > 0u64 {
+        discard_log_interval(mut wb, rl.group_id, rl.entries[0].index, rl.entries[drop_count - 1u64].index)
     }
 
     let next_applied = if rl.hard_state.raft_applied_index < snap_index {
@@ -671,7 +672,7 @@ pub fn RaftLog.commit_staged_compaction(mut rl: RaftLog, staged: StagedCompactio
         let rem = rl.entries.len() - staged.drop_count
         let i: u64 = 0u64
         while i < rem {
-            rl.entries[i] = rl.entries[staged.drop_count + i].duplicate()
+            rl.entries.swap(i, staged.drop_count + i)
             i = i + 1u64
         }
         rl.entries.truncate(rem)
@@ -749,8 +750,11 @@ pub fn encode_log_range_start(group_id: str) -> Vec<u8> {
 }
 
 pub fn encode_log_range_end(group_id: str) -> Vec<u8> {
+    // The final byte in the fixed prefix is a colon. Increment it to
+    // include log indices whose most significant byte is already 0xff.
     let buf = encode_log_range_start(group_id)
-    buf.push(0xFFu8)
+    let last = buf.len() - 1u64
+    buf[last] = buf[last] + 1u8
     buf
 }
 
@@ -912,5 +916,95 @@ test "RaftLog compact_up_to discards conflicting suffix and is_raft_internal_met
         log.reload()?
         assert log.last_index() == 3u64
         assert log.get_entry(4u64) is .None
+    }
+}
+
+test "Raft log eviction stays atomic in a small WAL frame and preserves neighbors and old snapshots" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(1299u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_000_000_000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let cfg = zdb_core.storage.lsm.LsmConfig {
+            wal_max_frame_bytes: 512u32, wal_sync_durable_meta_per_commit: true,
+        }
+        {
+            let db = zdb_core.storage.lsm.LsmEngine.open("small_raft", cfg)?
+            defer db.close()
+            let log = RaftLog.open(db, "g", true)?
+            defer log.close()
+            let peer = RaftLog.open(db, "g0", true)?
+            defer peer.close()
+            let _ = peer.append_entry(9u64, .Command, "peer")?
+            log.set_hard_state(3u64, .Some(1u32))?
+            for i in 1u64..97u64 { let _ = log.append_entry(1u64, .Command, "entry$i")? }
+            log.set_applied_index(64u64)?
+            db.flush()?
+            let snap = db.open_snapshot()
+            defer db.release_snapshot(snap)
+            let wb = zdb_core.storage.wal.WriteBatch.new()
+            let proposal = log.stage_compact_up_to(mut wb, 64u64, 1u64)
+            assert proposal.drop_count == 64u64 && wb.range_deletes.len() == 1u64
+            assert wb.entries.len() == 2u64 && log.snapshot_index() == 0u64
+            log.compact_up_to(64u64, 1u64)?
+            let key = encode_log_key("g", 64u64)
+            assert db.get(key.view_of(), .Some(snap.seq))? is .Some(_)
+            assert db.get(key.view_of(), .None)? is .None
+            assert log.last_index() == 96u64 && log.snapshot_index() == 64u64
+            assert log.get_entry(65u64) is .Some(e) && std.bytes.eq(e.data.view_of(), "entry65")
+        }
+        sim.crash()
+        {
+            let db = zdb_core.storage.lsm.LsmEngine.open("small_raft", cfg)?
+            defer db.close()
+            let log = RaftLog.open(db, "g", true)?
+            defer log.close()
+            assert log.applied_index() == 64u64 && log.snapshot_index() == 64u64
+            assert log.last_index() == 96u64 && log.voted_for() == .Some(1u32)
+            for i in 65u64..97u64 {
+                assert log.get_entry(i) is .Some(e) && std.bytes.eq(e.data.view_of(), "entry$i")
+            }
+            let broken: Vec<LogEntry> = [
+                LogEntry.from_slice(65u64, 2u64, .Command, "new"),
+                LogEntry.from_slice(67u64, 2u64, .Command, "gap"),
+            ].to_vec()
+            assert (try { log.append_from_leader(64u64, broken.view_of())? }) is .Err(.LogIndexMismatch)
+            assert log.last_index() == 96u64
+            let replacement: Vec<LogEntry> = [
+                LogEntry.from_slice(65u64, 2u64, .Command, "new"),
+                LogEntry.from_slice(66u64, 2u64, .Command, "also new"),
+            ].to_vec()
+            log.append_from_leader(64u64, replacement.view_of())?
+            db.flush()?
+        }
+        sim.crash()
+        {
+            let db = zdb_core.storage.lsm.LsmEngine.open("small_raft", cfg)?
+            defer db.close()
+            let log = RaftLog.open(db, "g", true)?
+            defer log.close()
+            assert log.last_index() == 66u64 && log.term_at(65u64) == .Some(2u64)
+            assert log.get_entry(66u64) is .Some(e) && std.bytes.eq(e.data.view_of(), "also new")
+            let peer = RaftLog.open(db, "g0", true)?
+            defer peer.close()
+            assert peer.get_entry(1u64) is .Some(v) && std.bytes.eq(v.data.view_of(), "peer")
+            for i in 67u64..101u64 { let _ = log.append_entry(3u64, .Command, "entry$i")? }
+            log.truncate_from(67u64)?
+            log.reload()?
+            assert log.last_index() == 66u64 && log.snapshot_index() == 64u64
+            // An all-ones index is still in the reserved log prefix.
+            peer.compact_up_to(std.u64.MAX - 2u64, 9u64)?
+            let _ = peer.append_entry(9u64, .Command, "a")?
+            let _ = peer.append_entry(9u64, .Command, "b")?
+            assert (try { peer.append_entry(9u64, .Command, "overflow")? }) is .Err(.LogIndexMismatch)
+            peer.reload()?
+            assert peer.last_index() == std.u64.MAX
+            peer.truncate_from(std.u64.MAX - 1u64)?
+            peer.reload()?
+            assert peer.last_index() == std.u64.MAX - 2u64
+        }
     }
 }

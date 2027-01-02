@@ -92,7 +92,7 @@ A cursor after a **complete** revision can resume when its revision equals the c
 
 ### Manual and scheduled cleanup
 
-Set `--gc-interval-sec` to a positive value **on every core** to enable scheduled cleanup. The default is zero. Raft replicates retention cutoffs. Physical cleanup of journals, tombstones and dropped index keys runs separately on each member. A successful request to one member says nothing about how much disk space its peers have reclaimed.
+Set `--gc-interval-sec` to a positive value **on every core** to enable scheduled cleanup. The default is zero. The GC interval, GC retention and WebSocket idle timeout each accept at most 9,223,372,036 seconds, so the configured duration fits in signed nanoseconds. Raft replicates retention cutoffs. Physical cleanup of journals, tombstones and dropped index keys runs separately on each member. A successful request to one member says nothing about how much disk space its peers have reclaimed.
 
 For manual cleanup, send `POST /admin/gc` with an administrator credential. Include `partition_id` to route the request to the leader for that partition. A follower returns HTTP 503 with `not_leader` before doing any work. An explicit `target_floor` requires `partition_id` on a cluster.
 

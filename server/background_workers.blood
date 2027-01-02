@@ -1213,12 +1213,28 @@ pub fn realtime_tick_loop(
 
 // --- Scheduled Backup Loop ---
 
-/// Executes one scheduled backup attempt (capture pinned MVCC checkpoint briefly under shared lock,
-/// release lock completely, then stream SSTables/WAL to object store).
+@derive(Copy, Eq)
+pub enum BackupAttempt {
+    NotLeader,
+    Deferred,
+    Failed,
+    Complete,
+}
+
+priv fn backup_retry_delay_ms(attempt: BackupAttempt, retries: u64) -> Option<u64> {
+    if attempt != .Deferred { return .None }
+    match retries {
+        0u64 => .Some(50u64),
+        1u64 => .Some(200u64),
+        2u64 => .Some(800u64),
+        _ => .None,
+    }
+}
+
 pub fn run_scheduled_backup_once(
     rt: WorkerRuntime,
     seq: u64,
-) needs { std.os.Libc,
+) -> BackupAttempt needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Dns,
@@ -1235,18 +1251,12 @@ pub fn run_scheduled_backup_once(
     // In Raft mode, only the Group 0 leader runs scheduled backups
     if WorkerHost.has_raft() {
         if !WorkerHost.raft_group_is_leader(0u32) {
-            return
+            return .NotLeader
         }
     }
 
     let epoch = std.sync.Shared.with(rt.cached_epoch) { a => a.load(.Acquire) }
-    let now_sec: i64 = zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64
-    let name = zdb_server.archive.backup_restore.generate_immutable_backup_id(
-        rt.backup_id_gen,
-        epoch,
-        now_sec,
-        seq,
-    )
+    let name = rt.backup_id_gen.automatic(epoch, seq)
 
     let client = match (try { open_archive_client(rt.config, rt.config.archive_bucket)? }) {
         .Ok(c) => c,
@@ -1256,7 +1266,7 @@ pub fn run_scheduled_backup_once(
                 zdb_server.logger.Field.str("endpoint", rt.config.archive_endpoint),
             ])
             rt.metrics.record_backup_failure()
-            return
+            return .Failed
         }
     }
     defer client.close()
@@ -1264,20 +1274,21 @@ pub fn run_scheduled_backup_once(
     // Other tasks own all pending tickets. Keep out the next writer just
     // until we have pinned a checkpoint and then release before streaming.
     WorkerHost.lock_shared()
-    rt.lsm.wait_for_wal_pipeline_drain()
     let cp_res: Result<zdb_core.storage.lsm.Checkpoint, zdb_core.storage.lsm.LsmError> = try {
-        rt.lsm.create_checkpoint()?
+        zdb_server.archive.backup_restore.capture_drained_checkpoint(rt.lsm)?
     }
     WorkerHost.unlock_shared()
 
     let cp = match move cp_res {
         .Ok(c) => c,
-        .Err(_) => {
-            rt.logger.err("backup", "failed to create pinned backup checkpoint", [
+        .Err(error) => {
+            let stalled = error is .WriteStall
+            rt.logger.err("backup", "could not capture scheduled checkpoint", [
                 zdb_server.logger.Field.str("backup_id", name),
+                zdb_server.logger.Field.str("reason", if stalled { "write_busy" } else { "storage" }),
             ])
             rt.metrics.record_backup_failure()
-            return
+            return if stalled { .Deferred } else { .Failed }
         }
     }
     defer cp.close()
@@ -1292,7 +1303,7 @@ pub fn run_scheduled_backup_once(
                 zdb_server.logger.Field.str("backup_id", name),
             ])
             rt.metrics.record_backup_failure()
-            return
+            return .Failed
         }
     }
 
@@ -1317,6 +1328,7 @@ pub fn run_scheduled_backup_once(
                 zdb_server.logger.Field.uint("sst_count", sum.sst_count),
                 zdb_server.logger.Field.uint("bytes", sum.total_bytes_uploaded),
             ])
+            BackupAttempt.Complete
         }
         .Err(reason) => {
             let class = match reason {
@@ -1336,6 +1348,7 @@ pub fn run_scheduled_backup_once(
                 zdb_server.logger.Field.str("reason", class),
             ])
             rt.metrics.record_backup_failure()
+            BackupAttempt.Failed
         }
     }
 }
@@ -1378,8 +1391,14 @@ pub fn scheduled_backup_loop(
     while !rt.is_stopping() {
         sleep_poll_interruptible(rt, mut poller, interval_ms)
         if rt.is_stopping() { break }
-        run_scheduled_backup_once(rt, backup_seq)
-        backup_seq = backup_seq + 1u64
+        let retries = 0u64
+        while !rt.is_stopping() {
+            let outcome = run_scheduled_backup_once(rt, backup_seq)
+            let .Some(delay) = backup_retry_delay_ms(outcome, retries) else { break }
+            sleep_poll_interruptible(rt, mut poller, delay)
+            retries = retries + 1u64
+        }
+        backup_seq = backup_seq.saturating_add(1u64)
     }
 }
 
@@ -1916,11 +1935,11 @@ test "refresh_raft_status_snapshot, realtime_tick_step, and run_scheduled_backup
 
             // 3. Follower skips scheduled backup; Leader completes backup and updates metrics
             std.sync.Shared.with_mutex(host) { mut s => s.is_leader = false }
-            run_scheduled_backup_once(rt, 1u64)
+            assert run_scheduled_backup_once(rt, 1u64) == .NotLeader
             assert metrics.snapshot().backup_success_total == 0u64
 
             std.sync.Shared.with_mutex(host) { mut s => s.is_leader = true }
-            run_scheduled_backup_once(rt, 2u64)
+            assert run_scheduled_backup_once(rt, 2u64) == .Complete
             assert metrics.snapshot().backup_success_total == 1u64
 
             let client = open_archive_client(rt.config, rt.config.archive_bucket)?
@@ -2135,5 +2154,15 @@ test "one-shot GC retries final page sweep failures and bounds persistent work" 
         let result = c.pass_result(pending, mut rounds)
         if i < 2u64 { assert result is .None }
         else { assert result == .Some(false) }
+    }
+}
+
+test "scheduled checkpoints only retry pre-publication stalls and stop after three delays" {
+    assert backup_retry_delay_ms(.Deferred, 0u64) == .Some(50u64)
+    assert backup_retry_delay_ms(.Deferred, 1u64) == .Some(200u64)
+    assert backup_retry_delay_ms(.Deferred, 2u64) == .Some(800u64)
+    assert backup_retry_delay_ms(.Deferred, 3u64) is .None
+    for outcome in [BackupAttempt.NotLeader, BackupAttempt.Failed, BackupAttempt.Complete] {
+        assert backup_retry_delay_ms(outcome, 0u64) is .None
     }
 }

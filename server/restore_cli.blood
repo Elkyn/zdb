@@ -505,6 +505,21 @@ priv fn write_json_u64_field(mut out: std.bytes.Bytes, key: str, val: u64, comma
     out.push_u64(val)
 }
 
+pub fn write_restore_fields(mut out: std.bytes.Bytes, summary: zdb_server.archive.backup_restore.RestoreSummary) {
+    write_json_u64_field(mut out, "previous_epoch", summary.previous_epoch, true)
+    match summary.replaced_epoch {
+        .Some(epoch) => write_json_u64_field(mut out, "replaced_epoch", epoch, true),
+        .None => out.push_str(",\"replaced_epoch\":null"),
+    }
+    write_json_u64_field(mut out, "new_epoch", summary.new_epoch, true)
+    write_json_u64_field(mut out, "sst_count", summary.sst_count, true)
+    write_json_u64_field(mut out, "wal_count", summary.wal_count, true)
+    write_json_u64_field(mut out, "partitions_updated", summary.partitions_updated, true)
+    write_json_u64_field(mut out, "wal_segments_replayed", summary.wal_segments_replayed, true)
+    write_json_u64_field(mut out, "wal_frames_replayed", summary.wal_frames_replayed, true)
+    write_json_u64_field(mut out, "recovered_max_seq", summary.recovered_max_seq, true)
+}
+
 pub fn run_restore_subcommand(
     args: [str],
 ) -> i32 needs { std.os.Libc,
@@ -606,14 +621,7 @@ pub fn run_restore_subcommand(
     out.push_str("{")
     write_json_str_field(mut out, "status", "ok", false)
     write_json_str_field(mut out, "backup_name", summary.backup_name, true)
-    write_json_u64_field(mut out, "previous_epoch", summary.previous_epoch, true)
-    write_json_u64_field(mut out, "new_epoch", summary.new_epoch, true)
-    write_json_u64_field(mut out, "sst_count", summary.sst_count, true)
-    write_json_u64_field(mut out, "wal_count", summary.wal_count, true)
-    write_json_u64_field(mut out, "partitions_updated", summary.partitions_updated, true)
-    write_json_u64_field(mut out, "wal_segments_replayed", summary.wal_segments_replayed, true)
-    write_json_u64_field(mut out, "wal_frames_replayed", summary.wal_frames_replayed, true)
-    write_json_u64_field(mut out, "recovered_max_seq", summary.recovered_max_seq, true)
+    write_restore_fields(mut out, summary)
     out.push_str("}\n")
     try {
         std.sys.Stdio.write_out_no_sigpipe(out.view_of())?

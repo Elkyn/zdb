@@ -3304,8 +3304,7 @@ pub fn capture_backup_checkpoint(
     fails { zdb_core.storage.lsm.LsmError } {
     rt.engine_lock.lock_shared()
     defer rt.engine_lock.unlock_shared()
-    rt.lsm.wait_for_wal_pipeline_drain()
-    rt.lsm.create_checkpoint()?
+    zdb_server.archive.backup_restore.capture_drained_checkpoint(rt.lsm)?
 }
 
 priv fn handle_admin_backup_http(
@@ -3341,7 +3340,7 @@ priv fn handle_admin_backup_http(
     let eff_id = if backup_id.len() > 0u64 {
         backup_id
     } else {
-        rt.backup_id_gen.next_unique_id(rt.partition_engine.database_epoch(), zdb_core.io.clock.Clock.now_ns() / 1_000_000i64, 1u64)
+        rt.backup_id_gen.automatic(rt.partition_engine.database_epoch(), 1u64)
     }
     let lineage_id = try {
         zdb_server.archive.wal_archiver.load_or_create_lineage_id(rt.config.data_dir)?
@@ -3589,8 +3588,21 @@ priv fn handle_admin_restore_http(
             e => .Err(e)
         }
     }
+    restore_response(move res, canon_target)
+}
+
+priv fn restore_response(
+    move res: Result<zdb_server.archive.backup_restore.RestoreSummary, zdb_server.archive.backup_restore.BackupError>,
+    canon_target: str,
+) -> HttpResponseData {
     match move res {
-        .Ok(s) => HttpResponseData.json(200u16, "{\"ok\":true,\"status\":\"ok\",\"previous_epoch\":${s.previous_epoch},\"new_epoch\":${s.new_epoch},\"sst_count\":${s.sst_count},\"wal_count\":${s.wal_count}}"),
+        .Ok(s) => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"ok\":true,\"status\":\"ok\"")
+            zdb_server.restore_cli.write_restore_fields(mut out, s)
+            out.push_str("}")
+            HttpResponseData.bytes(200u16, "application/json; charset=utf-8", out.into_vec())
+        }
         .Err(.BackupBudgetExceeded) => HttpResponseData.error_json(
             413u16, "backup_too_large", "A backup file or the complete snapshot exceeds the restore limit",
         ),
@@ -3619,10 +3631,10 @@ priv fn handle_admin_restore_http(
         .Err(.ObjectStore(.NotFound)) => HttpResponseData.error_json(
             404u16, "backup_not_found", "Check the backup ID and object names.",
         ),
-        .Err(.ObjectStore(_)) => HttpResponseData.error_json(
+        .Err(.ObjectStore(_)) | .Err(.WalArchive(.ObjectStore(_))) => HttpResponseData.error_json(
             502u16, "archive_unavailable", "Could not read the backup from the archive.",
         ),
-        .Err(.Storage(_)) | .Err(.Io(_)) => HttpResponseData.error_json(
+        .Err(.Storage(_)) | .Err(.Io(_)) | .Err(.WalArchive(.Io(_))) => HttpResponseData.error_json(
             500u16, "restore_storage_failed", "Storage failed while preparing the restore. Check free space and the server log.",
         ),
         .Err(.CorruptBackupMeta) | .Err(.InvalidBackupPath) | .Err(.DuplicateBackupPath) |
@@ -3786,7 +3798,7 @@ priv fn run_manual_gc(
             if !(rsv.is_null()) {
                 match rsv.as_u64() {
                     .Some(rs) => {
-                        if rs > 9_223_372_036u64 { return HttpResponseData.error_json(400u16, "invalid_argument", "retention_sec too large") }
+                        if rs > zdb_server.config.max_interval_seconds { return HttpResponseData.error_json(400u16, "invalid_argument", "retention_sec too large") }
                         retention_sec_opt = .Some(rs)
                     }
                     .None => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid retention_sec"),
@@ -4634,6 +4646,25 @@ test "HTTP security and GC reply write_busy before submission under immutable pr
             }
         }
     }
+}
+
+test "HTTP restore distinguishes archive, size and local storage errors and reports recovery position" {
+    let large = restore_response(.Err(.BackupBudgetExceeded), "target")
+    assert large.status == 413u16 && std.bytes.to_str(large.body.view_of())?.contains("backup_too_large")
+    for cause in [zdb_server.archive.local_object_store.ObjectStoreError.RequestTimedOut,
+                  zdb_server.archive.local_object_store.ObjectStoreError.HttpError] {
+        let response = restore_response(.Err(.WalArchive(.ObjectStore(cause))), "target")
+        assert response.status == 502u16 && std.bytes.to_str(response.body.view_of())?.contains("archive_unavailable")
+    }
+    let restored = restore_response(.Ok(zdb_server.archive.backup_restore.RestoreSummary {
+        backup_name: "snapshot", previous_epoch: 1u64, replaced_epoch: .Some(2u64), new_epoch: 3u64,
+        sst_count: 5u64, wal_count: 1u64, partitions_updated: 8u64, recovered_max_seq: 71u64,
+        wal_segments_replayed: 2u64, wal_frames_replayed: 14u64,
+    }), "target")
+    assert restored.status == 200u16
+    let json = std.bytes.to_str(restored.body.view_of())?
+    assert json.contains(r#""previous_epoch":1,"replaced_epoch":2,"new_epoch":3"#)
+    assert json.contains(r#""wal_segments_replayed":2,"wal_frames_replayed":14,"recovered_max_seq":71"#)
 }
 
 test "HTTP restore replays a remote checkpoint producer's WAL when the receiver has a different node ID" {

@@ -1201,11 +1201,7 @@ priv fn handle_backup_rpc(
     let eff_name = if backup_name.len() > 0u64 {
         backup_name.clone()
     } else {
-        h.runtime.backup_id_gen.next_unique_id(
-            h.runtime.partition_engine.database_epoch(),
-            zdb_core.io.clock.Clock.now_ns() / 1_000_000i64,
-            1u64,
-        )
+        h.runtime.backup_id_gen.automatic(h.runtime.partition_engine.database_epoch(), 1u64)
     }
     let client = try {
         zdb_server.background_workers.open_archive_client(cfg, cfg.archive_bucket)?
@@ -1531,6 +1527,28 @@ priv fn handle_core_unsubscribe(
     zdb_core.codec.wire_codec.encode_frame(.Pong, 0u16, request_id, out.view_of())
 }
 
+priv fn backup_wire_response(request_id: u32, payload: [u8]) -> Vec<u8> {
+    if payload.len == 14u64 {
+        if payload[13] == backup_busy {
+            return zdb_server.wire_handlers.encode_error_frame(request_id, .WriteBusy,
+                "checkpoint capture deferred by storage pressure")
+        }
+        if payload[13] == backup_too_large {
+            return zdb_server.wire_handlers.encode_error_frame(request_id, .RecordTooLarge, "backup_too_large")
+        }
+        if payload[13] == backup_exists {
+            return zdb_server.wire_handlers.encode_error_frame(request_id, .InvalidArgument,
+                "backup ID already reserved, use a new ID")
+        }
+        if payload[13] == backup_invalid {
+            return zdb_server.wire_handlers.encode_error_frame(request_id, .InvalidArgument, "invalid backup request")
+        }
+        return zdb_server.wire_handlers.encode_error_frame(request_id, .OutcomeUnknown,
+            "verify the backup manifest before retrying")
+    }
+    zdb_core.codec.wire_codec.encode_frame(.AdminBackupResp, 0u16, request_id, payload)
+}
+
 priv fn dispatch_core_wire_frame(
     h: CoreRpcHandle,
     peer: CorePeerConn,
@@ -1578,18 +1596,7 @@ priv fn dispatch_core_wire_frame(
                 _ => return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InvalidArgument, "invalid backup request"),
             }
             let resp_p = handle_backup_rpc(h, bname)
-            if resp_p.len() == 14u64 {
-                if resp_p[13] == backup_too_large {
-                    return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .RecordTooLarge, "backup_too_large")
-                }
-                if resp_p[13] == backup_exists {
-                    return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InvalidArgument,
-                        "backup ID already reserved, use a new ID")
-                }
-                return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .OutcomeUnknown,
-                    "verify the backup manifest before retrying")
-            }
-            zdb_core.codec.wire_codec.encode_frame(.AdminBackupResp, 0u16, hdr.request_id, resp_p.view_of())
+            backup_wire_response(hdr.request_id, resp_p.view_of())
         }
         _ => {
             let disp = zdb_server.wire_handlers.handle_wire_frame(h.runtime, .None, .None, auth_opt, false, frame_bytes)
@@ -4009,6 +4016,12 @@ test "Core RPC backup names consume their entire payload and failures distinguis
     let syntax = decode_backup_result(backup_failure(backup_invalid).view_of())?
     assert !big.ok && !big.outcome_unknown && big.too_large && !big.invalid_argument
     assert !syntax.ok && !syntax.outcome_unknown && syntax.invalid_argument && !syntax.too_large
+    let stalled = backup_wire_response(27u32, backup_failure(backup_busy).view_of())
+    let expected = zdb_server.wire_handlers.encode_error_frame(
+        27u32, .WriteBusy, "checkpoint capture deferred by storage pressure")
+    assert std.bytes.eq(stalled.view_of(), expected.view_of())
+    let unknown = backup_wire_response(27u32, withheld_backup().view_of())
+    assert !std.bytes.eq(stalled.view_of(), unknown.view_of())
     let busy = decode_backup_result(backup_failure(backup_busy).view_of())?
     assert !busy.ok && !busy.outcome_unknown && busy.write_busy && !busy.invalid_argument
     assert (try { decode_backup_result(backup_failure(6u8).view_of())? }) is .Err(.InvalidResponse)

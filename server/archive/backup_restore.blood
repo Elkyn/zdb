@@ -80,7 +80,10 @@ pub struct BackupSummary {
 @derive(Eq, Show)
 pub struct RestoreSummary {
     pub backup_name: str,
+    // previous_epoch is the source checkpoint epoch, including on a
+    // repeated restore. The destination may have advanced independently.
     pub previous_epoch: u64,
+    pub replaced_epoch: Option<u64> = .None,
     pub new_epoch: u64,
     pub sst_count: u64,
     pub wal_count: u64,
@@ -203,20 +206,19 @@ pub fn BackupIdGenerator.next_unique_id(
     generate_unique_backup_id_with_seq(epoch, now_ms, caller_seq, gseq)
 }
 
-pub fn generate_immutable_backup_id(
-    g: BackupIdGenerator,
-    epoch: u64,
-    now_sec: i64,
-    seq: u64,
-) -> str needs { std.sys.Clock, std.sys.Random } {
-    let now_ms: i64 = if now_sec > 0 {
-        let wall_ns = std.sys.Clock.wall().ns
-        let sub_ms = (wall_ns / 1_000_000i64) % 1000i64
-        now_sec * 1000i64 + sub_ms
-    } else {
-        0i64
-    }
-    g.next_unique_id(epoch, now_ms, seq)
+pub fn BackupIdGenerator.automatic(
+    g: BackupIdGenerator, epoch: u64, seq: u64,
+) -> str needs { zdb_core.io.clock.Clock, std.sys.Random } {
+    g.next_unique_id(epoch, zdb_core.io.clock.Clock.now_ns() / 1_000_000i64, seq)
+}
+
+// The caller holds the engine's shared gate and has no pending WAL
+// ticket. Release that gate before the first upload or retry delay.
+pub fn capture_drained_checkpoint(lsm: zdb_core.storage.lsm.LsmEngine) -> zdb_core.storage.lsm.Checkpoint
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { zdb_core.storage.lsm.LsmError }
+{
+    lsm.wait_for_wal_pipeline_drain()
+    lsm.create_checkpoint()?
 }
 
 // Standalone collision-resistant ID using monotonic wall ns + random entropy
@@ -2212,21 +2214,22 @@ pub fn BackupManager.restore_from_store_pitr_for_node(
     )?
 }
 
-priv fn next_restore_epoch(target: str, archive_epoch: u64) -> u64
+priv fn next_restore_epoch(target: str, archive_epoch: u64) -> (Option<u64>, u64)
     needs { std.os.Libc, std.sys.Fs } fails { BackupError }
 {
-    let floor = archive_epoch
+    let destination: Option<u64> = .None
     match try { zdb_server.archive.local_object_store.destination_manifest(target)? } {
         .Ok(bytes) => {
             let live = zdb_core.storage.manifest.Manifest.new(target)
             try { live.decode_bytes(bytes.view_of())? } catch { _ => fail BackupError.InvalidTargetDir }
-            floor = std.num.max(floor, live.database_epoch)
+            destination = .Some(live.database_epoch)
         }
         .Err(.NotFound) => {}
         .Err(_) => fail .InvalidTargetDir,
     }
+    let floor = std.num.max(archive_epoch, destination.unwrap_or(0u64))
     if floor == std.u64.MAX { fail .InvalidTargetDir }
-    floor + 1u64
+    (destination, floor + 1u64)
 }
 
 priv fn restore_from_store_pitr_for_node_internal(
@@ -2268,6 +2271,7 @@ priv fn restore_from_store_pitr_for_node_internal(
     let meta_raw = try {
         client.get_object_with_limit(meta_key, max_backup_meta_bytes)?
     } catch {
+        zdb_server.archive.local_object_store.ObjectStoreError.ResponseTooLarge => fail BackupError.BackupBudgetExceeded,
         e => fail wrap_obj(e)
     }
     let desc = decode_backup_meta(meta_raw.view_of(), client.signing_key, max_total_bytes)?
@@ -2360,6 +2364,7 @@ priv fn restore_from_store_pitr_for_node_internal(
 
     // 3d. Open verified staged LsmEngine, optionally replay archived PITR WAL frames, and bump `database_epoch`
     let prev_epoch: u64 = 0u64
+    let replaced_epoch: Option<u64> = .None
     let new_epoch: u64 = 0u64
     let updated_count: u64 = 0u64
     let wal_segments_replayed: u64 = 0u64
@@ -2413,7 +2418,9 @@ priv fn restore_from_store_pitr_for_node_internal(
         let guard = claim_restore_destination(clean_target)?
         errdefer guard.close()
         if checked_destination(client, target_data_dir)? != clean_target { fail .InvalidTargetDir }
-        new_epoch = next_restore_epoch(clean_target, prev_epoch)?
+        let (replaced, next_epoch) = next_restore_epoch(clean_target, prev_epoch)?
+        replaced_epoch = replaced
+        new_epoch = next_epoch
         try { lsm.set_database_epoch(new_epoch)? } catch { e => fail wrap_lsm(e) }
         updated_count = publish_staged_epochs(lsm, new_epoch)?
         move guard
@@ -2442,6 +2449,7 @@ priv fn restore_from_store_pitr_for_node_internal(
     RestoreSummary {
         backup_name: backup_name.clone(),
         previous_epoch: prev_epoch,
+        replaced_epoch,
         new_epoch: new_epoch,
         sst_count: desc.sst_entries.len(),
         wal_count: desc.wal_entries.len(),
@@ -2963,6 +2971,12 @@ test "tampered backup objects and invalid HMAC signatures fail restore without c
 
             assert std.sys.Fs.read_text(sentinel)? == "intact-before-restore"
 
+            let oversized = Vec.filled(max_backup_meta_bytes + 1u64, 0u8)
+            client.put_object("backups/oversized/backup_meta.bin", oversized.view_of())?
+            let too_large = try { BackupManager.restore_from_store(client, "oversized", dst_dir)? }
+            assert too_large is .Err(.BackupBudgetExceeded)
+            assert std.sys.Fs.read_text(sentinel)? == "intact-before-restore"
+
             let rsum = BackupManager.restore_from_store(client, "signed-snap", dst_dir)?
             assert rsum.new_epoch == 2u64
             assert !std.sys.Fs.exists(sentinel)?
@@ -2970,7 +2984,8 @@ test "tampered backup objects and invalid HMAC signatures fail restore without c
             let initial = BackupManager.restore_from_store(client, "signed-snap", nested)?
             assert initial.new_epoch == 2u64 && std.sys.Fs.exists("${nested}/MANIFEST")?
             let retry = BackupManager.restore_from_store(client, "signed-snap", nested)?
-            assert retry.new_epoch == 3u64
+            assert initial.previous_epoch == 1u64 && initial.replaced_epoch is .None
+            assert retry.previous_epoch == 1u64 && retry.replaced_epoch == .Some(2u64) && retry.new_epoch == 3u64
             let reopened = zdb_core.storage.lsm.LsmEngine.open(nested, zdb_core.storage.lsm.LsmConfig {})?
             assert reopened.stats().database_epoch == retry.new_epoch
             reopened.close()
@@ -2999,19 +3014,19 @@ test "generateImmutableBackupId produces collision-resistant safe IDs and restor
         let idgen = BackupIdGenerator.new()
         defer idgen.close()
 
-        let id1 = generate_immutable_backup_id(idgen, 1u64, 1_735_300_000i64, 1u64)
-        assert id1.starts_with("auto-1-1735300000")
+        let id1 = idgen.next_unique_id(1u64, 1_735_300_000_123i64, 1u64)
+        assert id1.starts_with("auto-1-1735300000123-")
         assert is_safe_backup_name(id1)
 
-        let id1_same_sec = generate_immutable_backup_id(idgen, 1u64, 1_735_300_000i64, 1u64)
-        assert is_safe_backup_name(id1_same_sec)
-        assert id1 != id1_same_sec
+        let id1_same_ms = idgen.next_unique_id(1u64, 1_735_300_000_123i64, 1u64)
+        assert is_safe_backup_name(id1_same_ms)
+        assert id1 != id1_same_ms
 
-        let id2 = generate_immutable_backup_id(idgen, 2u64, 1_735_300_005i64, 1u64)
+        let id2 = idgen.next_unique_id(2u64, 1_735_300_005_000i64, 1u64)
         assert id2.starts_with("auto-2-1735300005")
         assert id1 != id2
 
-        let id_neg = generate_immutable_backup_id(idgen, 1u64, -10i64, 7u64)
+        let id_neg = idgen.next_unique_id(1u64, -10i64, 7u64)
         assert id_neg.starts_with("auto-1-0-7-")
         assert is_safe_backup_name(id_neg)
 
