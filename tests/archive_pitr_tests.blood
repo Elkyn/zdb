@@ -279,7 +279,7 @@ test "archive: LocalObjectStoreServer HTTP backup and restore increments databas
 
 // ============================================================================
 // Test 2: POST /admin/backup streams from pinned checkpoint with source_node_id
-//         and lineage_id without blocking traffic
+//         and lineage_id while writers are active
 // ============================================================================
 
 test "archive: POST /admin/backup streams from pinned checkpoint with source_node_id and lineage_id without blocking traffic" {

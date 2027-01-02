@@ -1736,7 +1736,7 @@ priv fn GatewayHandle.handle_gw_wire_frame(
                 }
             } catch {
                 GatewayError.MaintenanceBusy => return zdb_server.wire_handlers.encode_error_frame(
-                    hdr.request_id, .BatchLimitExceeded, "maintenance busy, command not submitted",
+                    hdr.request_id, .WriteBusy, "maintenance busy, command not submitted",
                 ),
                 _ => break
             }

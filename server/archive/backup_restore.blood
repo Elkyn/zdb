@@ -394,10 +394,14 @@ priv fn BackupBudget.add(mut b: BackupBudget, size: u64, path_len: u64) fails { 
     b.remaining = b.remaining - size
 }
 
+priv fn admit_backup_files(tables: u64, logs: u64) fails { BackupError } {
+    if tables > max_backup_files || logs > max_backup_files - tables { fail .BackupBudgetExceeded }
+}
+
 priv fn check_snapshot_size(
     cp: zdb_core.storage.lsm.Checkpoint, limit: u64, node: str, lineage: str,
 ) fails { BackupError } {
-    if cp.segment_paths.len() + 1u64 > max_backup_files { fail .CorruptBackupMeta }
+    admit_backup_files(cp.segment_paths.len(), 1u64)?
     if cp.segment_paths.len() != cp.pinned_readers.len() { fail .BackupIntegrityMismatch }
     let budget = BackupBudget.new(limit, node, lineage)?
     budget.add(cp.manifest_bytes.len(), 0u64)?
@@ -1192,63 +1196,47 @@ priv fn download_and_verify_staged_file(
     remaining_budget - dl.bytes_written
 }
 
-priv fn collect_known_partitions(
-    lsm: zdb_core.storage.lsm.LsmEngine,
-) -> Vec<str> needs { zdb_core.io.storage_io.StorageIo } fails { BackupError } {
-    let seen: std.Map<str, u8> = std.Map.new()
-    let list: Vec<str> = Vec.new()
-    let families = [
-        zdb_core.codec.storage_codec.KeyFamily.Record.to_u8(),
-        zdb_core.codec.storage_codec.KeyFamily.Meta.to_u8(),
-    ]
-    for fam in families {
-        let start = [fam]
-        let end = [fam + 1u8]
-        let it = try {
-            lsm.iterator(start, end, .None)?
-        } catch {
-            e => fail wrap_lsm(e)
-        }
-        let it_err: Option<BackupError> = .None
-        while true {
-            let next_res = try {
-                Result<Option<zdb_core.storage.mvcc.KvViewEntry>, zdb_core.storage.sstable.SstableError>.Ok(it.next()?)
-            } catch {
-                se => Result<Option<zdb_core.storage.mvcc.KvViewEntry>, zdb_core.storage.sstable.SstableError>.Err(se)
+// Epoch writes happen only inside the unpublished staging directory.
+// Discover record-only and metadata-only partitions at a single cut.
+// Never enumerate newly added epoch keys or retain the full partition set.
+priv fn publish_staged_epochs(
+    lsm: zdb_core.storage.lsm.LsmEngine, epoch: u64,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { BackupError } {
+    let snapshot = lsm.open_snapshot()
+    defer lsm.release_snapshot(snapshot)
+    let limit = std.num.min(lsm.wal_max_frame_bytes().to_u64(), 1048576u64)
+    let value: [u8; 8] = [0u8; 8]
+    put_u64_be(mut value, epoch)
+    let batch = zdb_core.storage.wal.WriteBatch.new()
+    let bytes = zdb_core.storage.wal.encoded_write_batch_size(batch)
+    let after: Vec<u8> = Vec.new()
+    let total = 0u64
+    while true {
+        let page = try {
+            zdb_core.partition.partition_engine.partition_page(lsm, after.view_of(), snapshot.seq)?
+        } catch { _ => fail BackupError.BackupIntegrityMismatch }
+        if page.malformed != 0u64 { fail BackupError.BackupIntegrityMismatch }
+        if total == 0u64 && page.ids.len() == 0u64 && page.resume.len() == 0u64 { page.ids.push("default") }
+        for pid in page.ids.view_of() {
+            let key = zdb_core.codec.storage_codec.encode_meta_key(pid, "database_epoch")
+            let size = 9u64 + key.len() + value.len()
+            if bytes + size > limit && batch.entries.len() > 0u64 {
+                let _ = try { lsm.apply_write_batch(batch, true)? } catch { e => fail wrap_lsm(e) }
+                batch.clear()
+                bytes = zdb_core.storage.wal.encoded_write_batch_size(batch)
             }
-            match move next_res {
-                .Ok(.Some(kv)) => {
-                    if kv.key.len() < 2u64 { continue }
-                    let off: u64 = 1u64
-                    let pid_res: Result<Vec<u8>, zdb_core.codec.storage_codec.StorageCodecError> = try {
-                        zdb_core.codec.storage_codec.decode_bytes(kv.key, mut off)?
-                    }
-                    if move pid_res is .Ok(pid_bytes) {
-                        if try { std.bytes.to_str(pid_bytes.view_of())? } is .Ok(pid_str) {
-                            let has = try {
-                                let _ = seen.get(pid_str)?
-                                true
-                            } catch {
-                                std.NotFound => false
-                            }
-                            if !has {
-                                seen.insert(pid_str.clone(), 1u8)
-                                list.push(move pid_str)
-                            }
-                        }
-                    }
-                },
-                .Ok(.None) => break,
-                .Err(se) => {
-                    it_err = .Some(wrap_lsm(.Sstable(se)))
-                    break
-                },
-            }
+            if bytes + size > limit { fail BackupError.BackupBudgetExceeded }
+            batch.put_owned(move key, value.to_vec())
+            bytes = bytes + size
+            total = total + 1u64
         }
-        it.close()
-        if it_err is .Some(err) { fail err }
+        if page.resume.len() == 0u64 { break }
+        after = move page.resume
     }
-    list
+    if batch.entries.len() > 0u64 {
+        let _ = try { lsm.apply_write_batch(batch, true)? } catch { e => fail wrap_lsm(e) }
+    }
+    total
 }
 
 // --- Staging Directory Atomic Commit & Crash-Recoverable In-Place Swap ---
@@ -1773,6 +1761,7 @@ priv fn create_backup_object(
     std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.TlsRoots, tls.Tls,
 } fails { BackupError } {
+    if body.len > client.max_body_bytes { fail .BackupBudgetExceeded }
     try { client.create_object(key, body)? } catch {
         zdb_server.archive.local_object_store.ObjectStoreError.PathAlreadyExists => fail BackupError.BackupAlreadyExists,
         e => {
@@ -1796,7 +1785,7 @@ pub fn BackupManager.upload_backup_snapshot(
     tls.Tls,
 } fails { BackupError } {
     if !is_safe_backup_name(prep.backup_name) { fail .InvalidBackupName }
-    if prep.sst_files.len() + prep.wal_files.len() > max_backup_files { fail .CorruptBackupMeta }
+    admit_backup_files(prep.sst_files.len(), prep.wal_files.len())?
     let effective_node = if prep.source_node_id.len() > 0u64 {
         prep.source_node_id
     } else {
@@ -1807,6 +1796,16 @@ pub fn BackupManager.upload_backup_snapshot(
     let seen: std.Map<str, u8> = std.Map.new()
     check_prepared_files(prep.sst_files.view_of(), "sst/", mut budget, mut seen)?
     check_prepared_files(prep.wal_files.view_of(), "wal/", mut budget, mut seen)?
+
+    let json_meta = encode_backup_meta_json(
+        prep.backup_name,
+        prep.database_epoch,
+        prep.checkpoint_seq,
+        prep.checkpoint_ts_ns,
+        effective_node,
+        prep.lineage_id,
+    )
+    if json_meta.len() > client.max_body_bytes { fail .BackupBudgetExceeded }
 
     try { client.ensure_bucket()? } catch { e => fail wrap_obj(e) }
     let total_bytes: u64 = 0u64
@@ -1859,14 +1858,6 @@ pub fn BackupManager.upload_backup_snapshot(
         effective_node,
         prep.lineage_id,
         client.signing_key,
-    )
-    let json_meta = encode_backup_meta_json(
-        prep.backup_name,
-        prep.database_epoch,
-        prep.checkpoint_seq,
-        prep.checkpoint_ts_ns,
-        effective_node,
-        prep.lineage_id,
     )
     let json_key = "backups/${prep.backup_name}/backup_meta.json"
     create_backup_object(client, json_key, json_meta)?
@@ -1943,6 +1934,17 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
 
     check_snapshot_size(cp, client.max_body_bytes, effective_node, effective_lineage)?
 
+    let checkpoint_ts_ns: i64 = if cp.ts_ns > 0 { cp.ts_ns } else { zdb_core.io.clock.Clock.now_ns() }
+    let json_meta = encode_backup_meta_json(
+        backup_name,
+        cp.database_epoch,
+        cp.seq,
+        checkpoint_ts_ns,
+        effective_node,
+        effective_lineage,
+    )
+    if json_meta.len() > client.max_body_bytes { fail .BackupBudgetExceeded }
+
     try { client.ensure_bucket()? } catch { e => fail wrap_obj(e) }
     let total_bytes: u64 = 0u64
 
@@ -1983,7 +1985,6 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
         sha256: empty_wal_sha256,
     })
 
-    let checkpoint_ts_ns: i64 = if cp.ts_ns > 0 { cp.ts_ns } else { zdb_core.io.clock.Clock.now_ns() }
     let desc_bytes = encode_backup_meta_full(
         cp.database_epoch,
         cp.seq,
@@ -1995,14 +1996,6 @@ pub fn BackupManager.stream_backup_from_checkpoint_with_options(
         effective_node,
         effective_lineage,
         client.signing_key,
-    )
-    let json_meta = encode_backup_meta_json(
-        backup_name,
-        cp.database_epoch,
-        cp.seq,
-        checkpoint_ts_ns,
-        effective_node,
-        effective_lineage,
     )
     let json_key = "backups/${backup_name}/backup_meta.json"
     create_backup_object(client, json_key, json_meta)?
@@ -2361,22 +2354,7 @@ priv fn restore_from_store_pitr_for_node_internal(
 
         new_epoch = try { lsm.bump_database_epoch()? } catch { e => fail wrap_lsm(e) }
 
-        let part_ids = collect_known_partitions(lsm)?
-        let wb = zdb_core.storage.wal.WriteBatch.new()
-        let ep_buf: [u8; 8] = [0u8; 8]
-        put_u64_be(mut ep_buf, new_epoch)
-
-        for pid in part_ids {
-            let ek = zdb_core.codec.storage_codec.encode_meta_key(pid, "database_epoch")
-            wb.put(ek.view_of(), ep_buf)
-            updated_count = updated_count + 1u64
-        }
-        if updated_count == 0u64 {
-            let ek = zdb_core.codec.storage_codec.encode_meta_key("default", "database_epoch")
-            wb.put(ek.view_of(), ep_buf)
-            updated_count = 1u64
-        }
-        let _ = try { lsm.apply_write_batch(wb, true)? } catch { e => fail wrap_lsm(e) }
+        updated_count = publish_staged_epochs(lsm, new_epoch)?
     }
 
     let dmeta_path = "${absolute_staging}/wal/${zdb_core.storage.wal.wal_durable_meta_filename}"
@@ -4765,6 +4743,13 @@ test "backup transfer limit is checked for every table before reserving the ID" 
         budget.add(cap, 16u64)?
         assert (try { budget.add(cap + 1u64, 16u64)? }) is .Err(.BackupBudgetExceeded)
         assert budget.remaining == default_max_total_backup_bytes - cap
+        admit_backup_files(4095u64, 1u64)?
+        assert (try { admit_backup_files(4096u64, 1u64)? }) is .Err(.BackupBudgetExceeded)
+        let summary_only = competing_snapshot("summary-too-large-0123456789-0123456789-0123456789", "origin")
+        summary_only.sst_files.clear()
+        client.max_body_bytes = 160u64
+        assert (try { BackupManager.upload_backup_snapshot(summary_only, client)? }) is .Err(.BackupBudgetExceeded)
+        assert client.list_objects("backups/")?.len() == 0u64
         let prep = competing_snapshot("limited", "origin")
         for i in 0..2048u64 { prep.sst_files[0u64].bytes.push((i & 0xffu64).to_u8()) }
         client.max_body_bytes = 2048u64
@@ -4774,5 +4759,49 @@ test "backup transfer limit is checked for every table before reserving the ID" 
         let _ = BackupManager.upload_backup_snapshot(prep, client)?
         assert client.get_object("backups/limited/sst/sst_00000001.sst")? == prep.sst_files[0u64].bytes
         assert client.get_object("backups/limited/backup_meta.bin")?.len() > 0u64
+    }
+}
+
+test "restore epoch writes cross WAL frames and partition pages and survive reopen" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(3019u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(10i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let config = zdb_core.storage.lsm.LsmConfig { wal_max_frame_bytes: 128u32 }
+        let epoch = 0u64
+        {
+            let db = zdb_core.storage.lsm.LsmEngine.open("epoch-pages", config)?
+            defer db.close()
+            for i in 0u64..79u64 {
+                let batch = zdb_core.storage.wal.WriteBatch.new()
+                let pid = "tenant-${i}"
+                if i % 3u64 != 0u64 {
+                    batch.put_owned(zdb_core.codec.storage_codec.encode_meta_key(pid, "next_revision"), [1u8].to_vec())
+                }
+                if i % 3u64 != 1u64 {
+                    let path = zdb_core.model.path.Path.parse("/docs/a")?
+                    batch.put_owned(zdb_core.codec.storage_codec.encode_record_key(pid, path), [1u8].to_vec())
+                }
+                let _ = db.apply_write_batch(batch, true)?
+            }
+            db.flush()?
+            epoch = db.bump_database_epoch()?
+            let initial = db.stats().current_seq
+            let count = publish_staged_epochs(db, epoch)?
+            assert count == 79u64 && db.stats().current_seq > initial + 1u64
+            assert db.latest_durable_seq() == db.stats().current_seq
+        }
+        let reopened = zdb_core.storage.lsm.LsmEngine.open("epoch-pages", config)?
+        defer reopened.close()
+        assert reopened.database_epoch() == epoch
+        for i in 0u64..79u64 {
+            let key = zdb_core.codec.storage_codec.encode_meta_key("tenant-${i}", "database_epoch")
+            let bytes = reopened.get(key.view_of(), .None)?.get()?
+            assert bytes.len() == 8u64 && std.bytes.load_u64_be(bytes.view_of(), 0u64) == epoch
+        }
     }
 }

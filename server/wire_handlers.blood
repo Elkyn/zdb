@@ -207,6 +207,7 @@ priv fn wire_err_from_error_code(ec: zdb_core.model.record.ErrorCode) -> WireHan
         .CasConflict => .CasConflict,
         .NotLeader => .NotLeader(.None),
         .OutcomeUnknown => .Timeout,
+        .WriteBusy => .WriteBusy,
         .InvalidArgument | .InvalidPath | .SchemaValidationFailed | .RecordTooLarge | .TypeMismatch | .NumericOverflow | .ArrayIndexLimitExceeded | .CrossPartitionTxNotSupported => .Rejected(ec),
         .GenerationMismatch | .TxConflict | .RecordDeleted | .NotFound | .ReceiptExpired |
         .BatchLimitExceeded | .CursorExpired => .Rejected(ec),
@@ -1217,7 +1218,7 @@ priv fn handle_mutate_req(
         execute_mutate(rt, env, auth_opt.clone())?
     } catch {
         WireHandlerError.NotLeader(h) => return encode_not_leader_frame(req_id, h),
-        WireHandlerError.WriteBusy => return encode_error_frame(req_id, .BatchLimitExceeded, "write capacity reached, command not submitted"),
+        WireHandlerError.WriteBusy => return encode_error_frame(req_id, .WriteBusy, "write capacity reached, command not submitted"),
         WireHandlerError.PermissionDenied => return encode_error_frame(req_id, .PermissionDenied, "permission denied"),
         WireHandlerError.InvalidRequest => return encode_error_frame(req_id, .InvalidArgument, "invalid mutation"),
         WireHandlerError.CasConflict => return encode_error_frame(req_id, .CasConflict, "cas conflict"),
@@ -1815,7 +1816,7 @@ priv fn handle_admin_index_req(
                     if result.status != .Ok { return encode_error_frame(req_id, .InvalidArgument, "index command rejected") }
                 }
                 .Err(.NotLeader(h)) => return encode_not_leader_frame(req_id, h),
-                .Err(.WriteBusy) => return encode_error_frame(req_id, .BatchLimitExceeded, "write capacity reached, command not submitted"),
+                .Err(.WriteBusy) => return encode_error_frame(req_id, .WriteBusy, "write capacity reached, command not submitted"),
                 .Err(.RaftFailed(.InvalidIndexDef)) => return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef"),
                 .Err(.RaftFailed(.InvalidArgument)) => return encode_error_frame(req_id, .InvalidArgument, "InvalidArgument"),
                 .Err(.RaftFailed(.IndexNotFound)) => return encode_error_frame(req_id, .NotFound, "IndexNotFound"),
@@ -1853,7 +1854,7 @@ priv fn handle_admin_index_req(
         } else { .None }
         match try { rt.acquire_write_gate()? } {
             .Ok(_) => {}
-            .Err(.WriteStall) => return encode_error_frame(req_id, .BatchLimitExceeded, "write capacity reached, command not submitted"),
+            .Err(.WriteStall) => return encode_error_frame(req_id, .WriteBusy, "write capacity reached, command not submitted"),
             .Err(_) => return encode_error_frame(req_id, .InternalError, "write admission failed"),
         }
         if action == 0u8 {

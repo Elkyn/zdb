@@ -33,6 +33,7 @@ pub enum ErrorCode {
     PartitionMoved,
     PartitionSplit,
     OutcomeUnknown,
+    WriteBusy,
     InternalError,
 }
 
@@ -64,6 +65,7 @@ pub fn ErrorCode.to_u16(c: ErrorCode) -> u16 {
         .PartitionMoved => 23u16,
         .PartitionSplit => 24u16,
         .OutcomeUnknown => 25u16,
+        .WriteBusy => 26u16,
         .InternalError => 255u16,
     }
 }
@@ -96,6 +98,7 @@ pub fn ErrorCode.from_u16(v: u16) -> Option<ErrorCode> {
         23u16 => .Some(.PartitionMoved),
         24u16 => .Some(.PartitionSplit),
         25u16 => .Some(.OutcomeUnknown),
+        26u16 => .Some(.WriteBusy),
         255u16 => .Some(.InternalError),
         _ => .None,
     }
@@ -129,6 +132,7 @@ pub fn ErrorCode.name(c: ErrorCode) -> str {
         .PartitionMoved => "PARTITION_MOVED",
         .PartitionSplit => "PARTITION_SPLIT",
         .OutcomeUnknown => "OUTCOME_UNKNOWN",
+        .WriteBusy => "WRITE_BUSY",
         .InternalError => "INTERNAL_ERROR",
     }
 }

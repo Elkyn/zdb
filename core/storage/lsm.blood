@@ -3784,7 +3784,9 @@ pub fn LsmEngine.create_checkpoint(
     freeze_for_flush_locked(eng)?
     acquire_bg_lock(eng)
     defer release_bg_lock(eng)
-    finish_flush_locked(eng)?
+    // Flushing the cut is required. Leave optional compaction for the
+    // maintenance worker or a later normal flush, outside this write gate.
+    while flush_one_imm_step(eng, false)? {}
 
     let ts_ns = zdb_core.io.clock.Clock.now_ns()
     let cp_res: Result<Checkpoint, Vec<zdb_core.storage.sstable.SstableReader>> =
@@ -4231,18 +4233,25 @@ test "Checkpoint retains SstableReaders across compaction until Checkpoint.close
         let db = LsmEngine.open("zdb_cp", LsmConfig {
             max_memtable_bytes: 1024 * 1024,
             l0_compaction_trigger: 2u64,
-            auto_compact_on_flush: false,
+            auto_compact_on_flush: true, l0_stall_count: 3u64,
         })?
         defer db.close()
 
         let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("a", "1")], [], true)?
-        db.flush()?
+        {
+            let cut = db.create_checkpoint()?
+            defer cut.close()
+            assert cut.segment_paths.len() == 1u64
+        }
         let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("b", "2")], [], true)?
-        db.flush()?
+
 
         let first_sst_full = {
             let cp = db.create_checkpoint()?
             defer cp.close()
+            // The second flush crossed the trigger, but a checkpoint
+            // leaves the decision to compact to the background worker.
+            assert db.stats().l0_count == 2u64
             assert cp.segment_paths.len() == 2u64
             let path = "zdb_cp/${cp.segment_paths[0]}"
 

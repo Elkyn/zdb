@@ -31,8 +31,7 @@ extern service Napi {
     fn napi_typeof(env: u64, value: u64, mut result: i32) -> i32 = "napi_typeof"
     fn napi_get_value_string_utf8_len(env: u64, value: u64, buf: Option<std.ffi.MutPtr<u8>>, bufsize: std.ffi.CSize, mut result: std.ffi.CSize) -> i32 = "napi_get_value_string_utf8"
     fn napi_get_value_string_utf8_into(env: u64, value: u64, @ptr mut buf: [u8], bufsize: std.ffi.CSize, mut result: std.ffi.CSize) -> i32 = "napi_get_value_string_utf8"
-    fn napi_get_value_uint32(env: u64, value: u64, mut result: u32) -> i32 = "napi_get_value_uint32"
-    fn napi_get_value_int64(env: u64, value: u64, mut result: i64) -> i32 = "napi_get_value_int64"
+    fn napi_get_value_double(env: u64, value: u64, mut result: f64) -> i32 = "napi_get_value_double"
     fn napi_get_value_bigint_uint64(env: u64, value: u64, mut result: u64, mut lossless: bool) -> i32 = "napi_get_value_bigint_uint64"
     fn napi_get_buffer_info(env: u64, value: u64, mut data: u64, mut length: std.ffi.CSize) -> i32 = "napi_get_buffer_info"
     fn napi_is_buffer(env: u64, value: u64, mut result: bool) -> i32 = "napi_is_buffer"
@@ -110,6 +109,7 @@ priv fn error_code_cstr(c: zdb_core.model.record.ErrorCode) -> std.ffi.CStr {
         .PartitionMoved => c"PARTITION_MOVED",
         .PartitionSplit => c"PARTITION_SPLIT",
         .OutcomeUnknown => c"OUTCOME_UNKNOWN",
+        .WriteBusy => c"WRITE_BUSY",
         .InternalError => c"INTERNAL_ERROR",
     }
 }
@@ -205,11 +205,14 @@ priv fn read_u64_arg(env: u64, val: u64) -> Option<u64> needs { Napi } {
         return .Some(res)
     }
     if vt == NAPI_NUMBER {
-        let res: i64 = 0i64
-        if Napi.napi_get_value_int64(env, val, mut res) != NAPI_OK || res < 0i64 {
+        let value = 0.0f64
+        if Napi.napi_get_value_double(env, val, mut value) != NAPI_OK ||
+            !(value >= 0.0f64 && value <= 9007199254740991.0f64) {
             return .None
         }
-        return .Some(res.to_u64())
+        let exact = value.to_u64()
+        if exact.to_f64() != value { return .None }
+        return .Some(exact)
     }
     .None
 }
@@ -878,11 +881,14 @@ pub fn zdb_napi_bucket_fnv1a(env: u64, cbinfo: u64) -> u64 {
                 .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"id must be string or Buffer"),
             }
         }
-        let n: u32 = 0u32
-        if Napi.napi_get_value_uint32(env, argv[1], mut n) != NAPI_OK {
+        let n = match read_u64_arg(env, argv[1]) {
+            .Some(value) => value,
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"n must be a uint32"),
+        }
+        if n > std.u32.MAX.to_u64() {
             return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"n must be a uint32")
         }
-        let bucket_idx = zdb_cabi.bucket_fnv1a(id_vec.view_of(), n)
+        let bucket_idx = zdb_cabi.bucket_fnv1a(id_vec.view_of(), n.to_u32())
         let out: u64 = 0u64
         let _ = Napi.napi_create_uint32(env, bucket_idx, mut out)
         out

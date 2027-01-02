@@ -39,6 +39,7 @@ typedef enum ZdbStatus {
     ZDB_STATUS_PARTITION_MOVED = 23,
     ZDB_STATUS_PARTITION_SPLIT = 24,
     ZDB_STATUS_OUTCOME_UNKNOWN = 25,
+    ZDB_STATUS_WRITE_BUSY = 26,
     ZDB_STATUS_INTERNAL_ERROR = 255,
     ZDB_STATUS_DIRECTORY_BUSY = 256,
     ZDB_STATUS_INTERRUPTED_RESTORE = 257,
@@ -154,6 +155,10 @@ ZdbStatus zdb_get(
  *    "kind":"scalar|composite|array_contains","state":"ready|building|dropping",
  *    "fields":[{"name":"score","direction":"desc"}]}
  * or a Wire Codec `AdminIndexReq` payload.
+ * Wire action 2 or state "dropping" retires the ID permanently and
+ * advances one bounded page of index cleanup. Repeat the same drop
+ * to reclaim remaining keys. Each call scans at most 4096 index keys
+ * and deletes up to 500 entries, including build checkpoints.
  */
 ZdbStatus zdb_register_index(
     ZdbHandle* handle,

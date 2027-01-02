@@ -31,6 +31,7 @@ enum class ZdbStatus(val code: Int) {
     PARTITION_MOVED(23),
     PARTITION_SPLIT(24),
     OUTCOME_UNKNOWN(25),
+    WRITE_BUSY(26),
     INTERNAL_ERROR(255);
 
     companion object {

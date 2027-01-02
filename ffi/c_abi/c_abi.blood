@@ -644,9 +644,9 @@ pub fn open_handle_with_posix(
                     .None,
                 )?
             }
-            if b_res is .Err(_) {
+            if b_res is .Err(reason) {
                 lsm.close()
-                .Err(.InternalError)
+                if reason == .StorageFailure { .Err(.InternalError) } else { .Err(.CorruptStorage) }
             } else {
                 let schemas = zdb_core.model.schema.SchemaRegistry.new()
                 let rls = zdb_core.security.rls_compiler.RlsEngine.new()
@@ -661,11 +661,11 @@ pub fn open_handle_with_posix(
                         .None,
                     )?
                 }
-                if sc_res is .Err(_) {
+                if sc_res is .Err(reason) {
                     membership.close()
                     tracker.close()
                     lsm.close()
-                    .Err(.InternalError)
+                    if reason == .StorageFailure { .Err(.InternalError) } else { .Err(.CorruptStorage) }
                 } else {
                     let has_secret = false
                     let secret_opt: Option<Vec<u8>> = if jwt_secret is .Some(sec) {
@@ -712,7 +712,10 @@ pub fn open_handle_with_posix(
                         membership.close()
                         tracker.close()
                         lsm.close()
-                        .Err(.InternalError)
+                        if schema_res is .Err(.CorruptData) || idx_res is .Err(.CorruptIndexDef) ||
+                            idx_res is .Err(.CorruptIndexKey) || idx_res is .Err(.InvalidIndexDef) ||
+                            idx_res is .Err(.DuplicateIndexName) || idx_res is .Err(.DuplicateIndexId) ||
+                            idx_res is .Err(.CodecError) { .Err(.CorruptStorage) } else { .Err(.InternalError) }
                     } else {
                         .Ok(OpenParts {
                             lsm: move lsm,
@@ -1454,6 +1457,34 @@ pub fn execute_get(
     }
 }
 
+// Dropping is durable before reclamation. A caller can repeat the same
+// request to advance the bounded sweep, including after a process restart.
+priv fn retire_index(eng: ZdbEngineInner, id: u32) -> zdb_core.model.record.ErrorCode
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+{
+    if id == 0u32 { return .InvalidArgument }
+    let dropped = try { eng.pe.index_mgr.drop_catalog_index(eng.lsm, id)? }
+    if dropped is .Err(_) { return .InternalError }
+    let gc = zdb_core.partition.gc.GcManager.new(eng.pe, zdb_core.partition.gc.GcConfig {})
+    defer gc.close()
+    let sweep = try {
+        gc.collect_dropped_indexes(zdb_core.partition.security_catalog.catalog_partition_id, 0u64)?
+    }
+    if sweep is .Err(_) { return .InternalError }
+    .Ok
+}
+
+priv fn check_index_id(eng: ZdbEngineInner, id: u32) -> zdb_core.model.record.ErrorCode
+    needs { zdb_core.io.storage_io.StorageIo }
+{
+    if id == 0u32 { return .InvalidArgument }
+    match try { zdb_core.partition.index_manager.IndexManager.is_retired(eng.lsm, id)? } {
+        .Ok(false) => .Ok,
+        .Ok(true) => .InvalidArgument,
+        .Err(_) => .InternalError,
+    }
+}
+
 pub fn register_index(
     handle_raw: u64,
     def_bytes: [u8],
@@ -1714,6 +1745,9 @@ pub fn register_index(
                     }
                 }
 
+                if state == .Dropping { return retire_index(eng, idx_id) }
+                let allowed = check_index_id(eng, idx_id)
+                if allowed != .Ok { return allowed }
                 let new_def = zdb_core.model.schema.IndexDef {
                     id: idx_id,
                     name: move name,
@@ -1887,6 +1921,11 @@ pub fn register_index(
                 }
             }
 
+            if action == 2u8 || ((action == 0u8 || action == 1u8) && state == .Dropping) {
+                return retire_index(eng, id)
+            }
+            let allowed = check_index_id(eng, id)
+            if allowed != .Ok { return allowed }
             match action {
                 0u8 => {
                     if collection_group {
@@ -1981,20 +2020,6 @@ pub fn register_index(
                             return .InternalError
                         }
                     }
-                    .Ok
-                }
-                2u8 => {
-                    let del_r: Result<(), zdb_core.partition.index_manager.IndexManagerError> = try {
-                        zdb_core.partition.index_manager.IndexManager.delete_persisted_index_def(
-                            eng.lsm,
-                            zdb_core.partition.security_catalog.catalog_partition_id,
-                            id,
-                        )?
-                    }
-                    if del_r is .Err(_) {
-                        return .InternalError
-                    }
-                    let _ = eng.pe.index_mgr.remove_index(id)
                     .Ok
                 }
                 _ => .InvalidArgument,
@@ -2850,6 +2875,16 @@ pub fn zdb_value_compare(
     }
 }
 
+@overflow(wrap)
+priv fn bucket_from_ptr(ptr: std.ffi.Ptr<u8>, len: u64, n: u32) -> u32 needs { std.Unsafe } {
+    if n <= 1u32 { return 0u32 }
+    let hash = 0xcbf29ce484222325u64
+    for i in 0u64..len {
+        hash = (hash ^ ptr.read_at(i).to_u64()) * 0x100000001b3u64
+    }
+    (hash % n.to_u64()).to_u32()
+}
+
 @export("zdb_bucket_fnv1a")
 pub fn zdb_bucket_fnv1a(
     id: Option<std.ffi.Ptr<u8>>,
@@ -2861,8 +2896,7 @@ pub fn zdb_bucket_fnv1a(
         .None => return 0u32,
     }
     provide { std.Unsafe } {
-        let id_vec = read_ptr_bytes(ptr, id_len.to_u64())
-        bucket_fnv1a(id_vec.view_of(), n)
+        bucket_from_ptr(ptr, id_len.to_u64(), n)
     }
 }
 
@@ -2924,6 +2958,90 @@ test "C ABI validates exact reads and returns query and explain errors" {
                     assert execute_explain_with_auth(raw, explain.view_of(), .None).status == .InvalidArgument
                 }
             }
+        }
+    }
+}
+
+test "C ABI index drop resumes bounded cleanup across partitions after reopen and retires the ID" {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hemefox_index_retire_")?
+        defer tmp.close_quiet()
+        let create = std.bytes.of_str("{\"id\":21,\"name\":\"idx\",\"collection_pattern\":\"/notes\",\"fields\":[{\"name\":\"score\"}]}")
+        let drop = std.bytes.of_str("{\"id\":21,\"name\":\"idx\",\"collection_pattern\":\"/notes\",\"state\":\"dropping\",\"fields\":[{\"name\":\"score\"}]}")
+        let last = zdb_core.codec.storage_codec.encode_index_key(
+            "b", 21u32, [], zdb_core.model.path.Path.parse("/notes/999")?,
+        )?
+        for round in 0u64..3u64 {
+            let io = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+            let raw = provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(io.handle()), zdb_core_posix.real_clock.RealClock,
+            } {
+                open_handle_with_posix(tmp.path(), .None, move io)?
+            }
+            defer zdb_close(.Some(std.ffi.MutPtr.from_raw<u8>(raw)))
+            let files = acquire_posix_handle(raw).get()?
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(move files), zdb_core_posix.real_clock.RealClock } {
+                if round == 0u64 {
+                    assert register_index(raw, create) == .Ok
+                    let batch = zdb_core.storage.wal.WriteBatch.new()
+                    for i in 0u64..500u64 {
+                        let key = zdb_core.codec.storage_codec.encode_index_key(
+                            "a", 21u32, [], zdb_core.model.path.Path.parse("/notes/$i")?,
+                        )?
+                        batch.put(key.view_of(), [1u8])
+                    }
+                    batch.put(last.view_of(), [1u8])
+                    let sh = acquire_engine(raw)?
+                    defer release_engine(move sh)
+                    std.sync.Shared.with_mutex(sh) { eng =>
+                        let result = try { eng.lsm.apply_write_batch(batch, true)? }
+                        assert result is .Ok(_)
+                    }
+                }
+                if round != 2u64 { assert register_index(raw, drop) == .Ok }
+                assert register_index(raw, create) == .InvalidArgument
+                let sh = acquire_engine(raw)?
+                defer release_engine(move sh)
+                std.sync.Shared.with_mutex(sh) { eng =>
+                    let def = eng.pe.index_mgr.get_index(21u32)
+                    let value = try { eng.lsm.get(last.view_of(), .None)? }
+                    if round == 0u64 {
+                        assert def is .Some(_)
+                        assert value is .Ok(.Some(_))
+                    } else {
+                        assert def is .None
+                        assert value is .Ok(.None)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "C ABI open identifies a corrupt persisted schema and releases the lock" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hemefox_bad_schema_")?
+        defer tmp.close_quiet()
+        {
+            let io = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+            defer io.close()
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(io.handle()), zdb_core_posix.real_clock.RealClock } {
+                let db = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {})?
+                defer db.close()
+                let key = zdb_core.codec.storage_codec.encode_meta_key(
+                    zdb_core.partition.security_catalog.catalog_partition_id, "schema:/items",
+                )
+                let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put(key.view_of(), [0xffu8])], [], true)?
+            }
+        }
+        for _ in 0u64..2u64 {
+            let io = zdb_core_posix.posix_io.PosixStorageIo.new(tmp.path())
+            let result = provide {
+                zdb_core_posix.posix_io.PosixStorageLayer(io.handle()), zdb_core_posix.real_clock.RealClock,
+            } {
+                try { open_handle_with_posix(tmp.path(), .None, move io)? }
+            }
+            assert result is .Err(.CorruptStorage)
         }
     }
 }

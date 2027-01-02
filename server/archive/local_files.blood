@@ -28,7 +28,15 @@ priv fn open_component(
 ) -> std.os.DirFd needs { std.os.Libc } fails { ObjectStoreError } {
     if !is_safe_path_segment(name) || name.contains("/") { fail .InvalidPath }
     match move try { parent.open_dir_at_nofollow(name)? } {
-        .Ok(dir) => return move dir,
+        .Ok(dir) => {
+            // A prior creator may have exited between mkdir and fsync.
+            if create {
+                try { parent.sync()? } catch {
+                    e => { dir.close_quiet(); fail map_posix(e) }
+                }
+            }
+            return move dir
+        }
         .Err(e) => {
             if e.code == std.os.ENOTDIR {
                 if entry_kind(parent, name)? == .Symlink { fail .SymlinkNotAllowed }
@@ -40,7 +48,14 @@ priv fn open_component(
         e => if e.code != std.os.EEXIST { fail map_posix(e) }
     }
     try { parent.sync()? } catch { e => fail map_posix(e) }
-    try { parent.open_dir_at_nofollow(name)? } catch { e => fail map_posix(e) }
+    try { parent.open_dir_at_nofollow(name)? } catch {
+        e => {
+            if e.code == std.os.ENOTDIR && entry_kind(parent, name)? == .Symlink {
+                fail .SymlinkNotAllowed
+            }
+            fail map_posix(e)
+        }
+    }
 }
 
 priv fn walk_components(

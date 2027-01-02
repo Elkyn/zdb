@@ -1873,7 +1873,7 @@ fn run_w12(cfg: BenchConfig, mut commits: zdb_bench.stats.LatencyRecorder) -> W1
                     assert out.status == .Ok && !out.replayed
                     true
                 } catch {
-                    zdb_core.partition.partition_engine.PartitionError.StorageFailure => {
+                    zdb_core.partition.partition_engine.PartitionError.WriteBusy => {
                         if !db.lsm.stats().write_stall_active {
                             assert false
                         }

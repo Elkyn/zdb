@@ -59,7 +59,7 @@ pub fn PartitionError.to_error_code(e: PartitionError) -> zdb_core.model.record.
         .NotFound => .NotFound,
         .CorruptData => .InternalError,
         .StorageFailure => .InternalError,
-        .WriteBusy => .BatchLimitExceeded,
+        .WriteBusy => .WriteBusy,
         .JournalRetentionExpired => .CursorExpired,
         .IdempotencyConflict => .InvalidArgument,
     }
@@ -1523,6 +1523,7 @@ pub fn PartitionEngine.put_schema_rule(
         PartitionEngine.load_persisted_schema_catalog(pe)?
     }
     acquire_write_gate(pe)
+    defer release_write_gate(pe)
     let (batch, next_ver) = std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
         let nv = rt.active_schema_version + 1u64
         let wb = zdb_core.storage.wal.WriteBatch.new()
@@ -1553,22 +1554,9 @@ pub fn PartitionEngine.put_schema_rule(
         (move wb, nv)
     }
 
-    let ok = try {
-        let _ = apply_batch_for_engine(pe, batch)?
-        true
-    } catch {
-        zdb_core.storage.lsm.LsmError.Io(_) |
-        zdb_core.storage.lsm.LsmError.Wal(_) |
-        zdb_core.storage.lsm.LsmError.Sstable(_) |
-        zdb_core.storage.lsm.LsmError.Manifest(_) |
-        zdb_core.storage.lsm.LsmError.Compaction(_) |
-        zdb_core.storage.lsm.LsmError.WriteStall |
-        zdb_core.storage.lsm.LsmError.OutsideSnapshot => false
-        zdb_core.storage.lsm.LsmError.EnginePoisoned => false
-    }
-    if !ok {
-        release_write_gate(pe)
-        fail PartitionError.StorageFailure
+    try { let _ = apply_batch_for_engine(pe, batch)? } catch {
+        zdb_core.storage.lsm.LsmError.WriteStall => fail PartitionError.WriteBusy,
+        _ => fail PartitionError.StorageFailure,
     }
 
     std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
@@ -1576,7 +1564,6 @@ pub fn PartitionEngine.put_schema_rule(
         rt.active_schema_version = next_ver
         record_schema_snapshot_in_rt(mut rt, next_ver, rt.schemas.rules.view_of())
     }
-    release_write_gate(pe)
 }
 
 pub fn PartitionEngine.delete_schema_rule(
@@ -1591,6 +1578,7 @@ pub fn PartitionEngine.delete_schema_rule(
         PartitionEngine.load_persisted_schema_catalog(pe)?
     }
     acquire_write_gate(pe)
+    defer release_write_gate(pe)
     let (batch, next_ver) = std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
         let nv = rt.active_schema_version + 1u64
         let wb = zdb_core.storage.wal.WriteBatch.new()
@@ -1613,22 +1601,9 @@ pub fn PartitionEngine.delete_schema_rule(
         (move wb, nv)
     }
 
-    let ok = try {
-        let _ = apply_batch_for_engine(pe, batch)?
-        true
-    } catch {
-        zdb_core.storage.lsm.LsmError.Io(_) |
-        zdb_core.storage.lsm.LsmError.Wal(_) |
-        zdb_core.storage.lsm.LsmError.Sstable(_) |
-        zdb_core.storage.lsm.LsmError.Manifest(_) |
-        zdb_core.storage.lsm.LsmError.Compaction(_) |
-        zdb_core.storage.lsm.LsmError.WriteStall |
-        zdb_core.storage.lsm.LsmError.OutsideSnapshot => false
-        zdb_core.storage.lsm.LsmError.EnginePoisoned => false
-    }
-    if !ok {
-        release_write_gate(pe)
-        fail PartitionError.StorageFailure
+    try { let _ = apply_batch_for_engine(pe, batch)? } catch {
+        zdb_core.storage.lsm.LsmError.WriteStall => fail PartitionError.WriteBusy,
+        _ => fail PartitionError.StorageFailure,
     }
 
     let removed = std.sync.Shared.with_mutex(pe.runtime) { mut rt =>
@@ -1637,7 +1612,6 @@ pub fn PartitionEngine.delete_schema_rule(
         record_schema_snapshot_in_rt(mut rt, next_ver, rt.schemas.rules.view_of())
         rem
     }
-    release_write_gate(pe)
     removed
 }
 
@@ -5618,5 +5592,46 @@ test "partition discovery paginates whole prefixes across metadata and record-on
         let mixed = partition_page(db, [], db.stats().current_seq)?
         assert mixed.ids.len() == 6u64 && mixed.ids[4] == "other"
         assert mixed.malformed == 0u64 && mixed.resume.len() == 0u64
+    }
+}
+
+test "schema and mutation pressure leaves no revision and retries after compaction" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(819u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let db = zdb_core.storage.lsm.LsmEngine.open("catalog-capacity", zdb_core.storage.lsm.LsmConfig {
+            l0_compaction_trigger: 2u64, l0_stall_count: 2u64, auto_compact_on_flush: false,
+        })?
+        defer db.close()
+        let pe = make_test_pe(db)
+        defer pe.close()
+        let rule = zdb_core.model.schema.SchemaRule {
+            collection_pattern: "/notes", match_pattern: r#"/notes/$id"#,
+            mode: .Strict, strict_fields: false, fields: Vec.new(),
+        }
+        pe.put_schema_rule(rule)?
+        db.flush()?
+        let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put("fill", "value")], [], true)?
+        db.flush()?
+        assert db.stats().write_stall_active
+        let previous = db.latest_durable_seq()
+        assert (try { pe.put_schema_rule(rule)? }) is .Err(.WriteBusy)
+        assert (try { pe.delete_schema_rule("/notes")? }) is .Err(.WriteBusy)
+        let request = zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c", mutation_id: "m", op: .Set,
+            path: zdb_core.model.path.Path.parse("/records/x")?, payload: .Object(Vec.new()),
+        }
+        assert (try { pe.mutate(request, .None)? }) is .Err(.WriteBusy)
+        assert pe.active_schema_version() == 1u64 && db.latest_durable_seq() == previous
+        assert PartitionError.WriteBusy.to_error_code().to_u16() == 26u16
+        assert db.compact_step()?.status == .Compacted
+        let applied = pe.mutate(request, .None)?
+        assert !applied.replayed && applied.status == .Ok
+        assert pe.delete_schema_rule("/notes")? && pe.active_schema_version() == 2u64
     }
 }

@@ -52,13 +52,22 @@ If recovery refuses to open, preserve the whole directory and restore a verified
 
 Use 1 to 128 ASCII letters, digits, dots, underscores or hyphens for checkpoint names and node IDs. A single dot and a double dot are reserved. Give each checkpoint a unique name. The first writer creates `backups/<name>/MANIFEST` to reserve the name. It adds tables, WAL files and a JSON summary before publishing `backup_meta.bin`. Only that final binary descriptor makes the backup available for restore. The server never replaces a checkpoint object. A second writer receives HTTP 409 (`backup_exists`). If an upload fails midway, use a fresh name and retain the incomplete prefix for inspection. Delete abandoned files only after confirming the writer has stopped and no complete backup uses that name.
 
-The default transfer limit is 64 MiB per object and the default restore budget is 16 GiB across the manifest, tables and log files. A checkpoint can contain up to 4,096 table and log files combined. The binary descriptor is limited to 4 MiB. Backup checks table lengths and the restore budget before reserving the name. HTTP 413 (`backup_too_large`) means one of these limits was exceeded. Long-lived snapshots can keep enough versions of one key to put a table over the limit. Release unneeded snapshots, compact and check the resulting sizes before retrying.
+Checkpoint capture pauses writers while pending commits finish, the engine waits for active maintenance and frozen tables flush. Crossing the level-zero compaction threshold does not start another compaction during capture. The pause depends on the backlog and disk latency. Writers resume before upload. The checkpoint pins the tables until upload finishes.
+
+The built-in backup writer accepts at most 16 GiB across the manifest, tables and log files. HTTP restore uses the same limit. The restore CLI accepts a separate total with `--max-bytes`. Raising it does not change what the writer can create. Each transfer, including the JSON summary, is limited to 64 MiB by default. A checkpoint can contain up to 4,096 table and log files combined. The binary descriptor is limited to 4 MiB. Backup checks table lengths and the restore budget before reserving the name. HTTP 413 (`backup_too_large`) means one of these limits was exceeded. Long-lived snapshots can keep enough versions of one key to put a table over the limit. Release unneeded snapshots, compact and check the resulting sizes before retrying.
 
 Local clients open the archive root on first use and keep its directory handle until the last duplicate closes. Each path component is opened relative to its parent without following symbolic links. Use a physical path. On macOS the system aliases `/tmp` and `/var` are mapped directly to their locations under `/private`. Only the service account should be able to modify the archive directories. Each upload writes an exclusive temporary file, syncs its contents and syncs the containing directory after publication.
 
 Local archives require hard links within the archive filesystem. For HTTP storage, require [conditional PUT](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) with `If-None-Match: *`, including when signing with SigV4. An endpoint that ignores this header cannot protect a name from competing writes. This rule applies to checkpoints. A continuous archive has a separate, replaceable WAL manifest and needs a single writer per epoch and node.
 
 If a descriptor write returns HTTP 504 (`outcome_unknown`), inspect the descriptor and verify every referenced object before deciding whether to retry with a fresh ID. A timeout can leave a complete backup on the server. The default HTTP deadline is 30 seconds per request, including connection setup and data transfer. A checkpoint upload holds one complete table in memory and may also allocate an HTTP request buffer. Restore writes to disk incrementally. Chunked HTTP responses can retain a whole chunk up to the response limit.
+
+### Measuring capture and archive work
+
+Build from a clean checkout with `node bench/compare/build_release.mjs`. Run `node bench/compare/run_storage_maintenance.mjs > maintenance.json` and verify it with `node bench/compare/run_storage_maintenance.mjs --verify maintenance.json`. Use an idle local disk. Both measurements require successful primary syncs.
+
+- Checkpoint capture times the entire call, including work outside the write gate. Each of six trials starts in a fresh directory. Eight successive captures each follow a durable batch of 1,024 records with 1 KiB values. The compaction trigger is four files. Background maintenance stays off so the backlog is reproducible. The engine reopens and verifies all 8,192 records. This measures capture without contention or upload. Concurrent maintenance can increase writer wait time.
+- Archive polling measures one active WAL segment, a local object directory and 21 durable writes per run. The scheduler clock advances one second per write. The elapsed timer measures the actual poll call. Four trials alternate which setting runs first for each payload. The verifier reconstructs each publication from the frame length and the ten-second deadline. Transfer counts include segment bodies only. The largest unpublished count is measured immediately after a poll. Network latency and remote storage charges are outside this measurement.
 
 ### Continuous archiving
 
@@ -80,6 +89,8 @@ Each manifest or page must fit within 8 MiB and the configured object response l
 
 Point-in-time restore validates each downloaded segment before replay in a private directory. It groups up to 64 frames or 1 MiB of payload per sync. A larger frame receives its own barrier. Restore syncs the final group in each segment, checks the durable sequence and stops at the requested target before publishing the restored directory. A failed barrier aborts publication.
 
+Before publishing a restore, the engine updates partition epochs in the private staging directory. It writes durable batches bounded by the smaller of 1 MiB and the WAL frame limit. A failed batch leaves the live database untouched.
+
 ### Choosing a restore destination
 
 Pass a checkpoint ID and `--endpoint`, set `HEMEFOX_BACKUP_ENDPOINT`, or supply the full local path ending in `<bucket>/backups/<id>`. A bare ID never selects an archive under the destination. Choose a fresh directory outside the local archive root. Neither path may contain the other. Hemefox checks these paths before downloading and again under the publication lock. Use physical directories for the restore target and its ancestors. HTTP restore requires separate archive and restore roots and checks that the destination has the configured restore root as an ancestor. Keep the parent directories under the operator's control throughout restore.
@@ -90,6 +101,8 @@ Pass a checkpoint ID and `--endpoint`, set `HEMEFOX_BACKUP_ENDPOINT`, or supply 
 | --- | --- | --- |
 | 404 | `backup_not_found` | Check the identifier, bucket and referenced objects. |
 | 409 | `directory_busy` | Stop the process using the destination or wait for another publication to finish. |
+| 400 | `restore_integrity_failed` | Verify the descriptor, file hashes, lineage and signing key. |
+| 400 | `restore_failed` | Check restore arguments and the requested WAL history. |
 | 409 | `interrupted_restore` | Inspect the staging and previous directories before proceeding. |
 | 413 | `backup_too_large` | Check the transfer limit and total budget. |
 | 500 | `restore_storage_failed` | Inspect free space, file permissions and server logs. |
@@ -197,7 +210,7 @@ Secondary scans can pin the primary sources for their partition once per scan. A
 
 An embedded `get_pinned_with_callback` callback can hold both the engine state lock and a MemTable lock. Consume the borrowed bytes promptly. Do not block or reenter the engine from that callback.
 
-The background worker alternates between flushing immutable tables and compacting files when both queues have work. A server write group waits for L0 or compaction debt to fall below its limit before taking the engine lock. Reaching the limit inside an open group can return `WriteStall`. The standalone server syncs the accepted prefix before replying. A remaining mutation that was never submitted returns HTTP 503 (`write_busy`) or the wire code `BatchLimitExceeded`. Retry it with the same mutation ID after backing off. An uncertain outcome needs separate handling.
+The background worker alternates between flushing immutable tables and compacting files when both queues have work. A server write group waits for L0 or compaction debt to fall below its limit before taking the engine lock. Reaching the limit inside an open group can return `WriteStall`. The standalone server syncs the accepted prefix before replying. A remaining mutation that was never submitted returns HTTP 503 (`write_busy`) or the wire code `WRITE_BUSY` (26). Retry it with the same mutation ID after backing off. An uncertain outcome needs separate handling.
 
 When using the Blood LSM directly with `background_compaction=true`, start `run_background_worker_loop` before serving writes and call `stop_background_worker` on shutdown. Without a worker a caller waiting for capacity may block indefinitely. Finish any outstanding group before retrying.
 

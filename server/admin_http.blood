@@ -3193,6 +3193,10 @@ priv fn handle_admin_schema_rules_http(
             removed = try {
                 rt.partition_engine.delete_schema_rule(target_col)?
             } catch {
+                zdb_core.partition.partition_engine.PartitionError.WriteBusy => {
+                    rt.engine_lock.unlock_exclusive()
+                    return proposal_error(.WriteBusy)
+                }
                 _ => {
                     let error = catalog_failure(rt)
                     rt.engine_lock.unlock_exclusive()
@@ -3230,6 +3234,10 @@ priv fn handle_admin_schema_rules_http(
             removed = try {
                 rt.partition_engine.delete_schema_rule(pat)?
             } catch {
+                zdb_core.partition.partition_engine.PartitionError.WriteBusy => {
+                    rt.engine_lock.unlock_exclusive()
+                    return proposal_error(.WriteBusy)
+                }
                 _ => {
                     let error = catalog_failure(rt)
                     rt.engine_lock.unlock_exclusive()
@@ -3311,6 +3319,10 @@ priv fn handle_admin_schema_rules_http(
             rt.partition_engine.put_schema_rule(rule)?
             true
         } catch {
+            zdb_core.partition.partition_engine.PartitionError.WriteBusy => {
+                rt.engine_lock.unlock_exclusive()
+                return proposal_error(.WriteBusy)
+            }
             _ => false
         }
         if !put_ok {
@@ -3604,7 +3616,14 @@ priv fn handle_admin_restore_http(
         .Err(.Storage(_)) | .Err(.Io(_)) => HttpResponseData.error_json(
             500u16, "restore_storage_failed", "Storage failed while preparing the restore. Check free space and the server log.",
         ),
-        .Err(_) => HttpResponseData.error_json(400u16, "restore_failed", "restore failed"),
+        .Err(.CorruptBackupMeta) | .Err(.InvalidBackupPath) | .Err(.DuplicateBackupPath) |
+        .Err(.BackupIntegrityMismatch) | .Err(.InvalidBackupSignature) | .Err(.InvalidWalSignature) |
+        .Err(.LineageMismatch) => HttpResponseData.error_json(
+            400u16, "restore_integrity_failed", "Verify the descriptor, objects, lineage and signing key before retrying.",
+        ),
+        .Err(_) => HttpResponseData.error_json(
+            400u16, "restore_failed", "Check the restore arguments and availability of the requested WAL history.",
+        ),
     }
 }
 

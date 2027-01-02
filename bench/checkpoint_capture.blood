@@ -1,0 +1,84 @@
+namespace zdb_bench.checkpoint_capture
+
+// Time the entire cut. With no competing writers the call also bounds
+// the interval in which the engine holds its write gate. No upload here.
+priv fn measure(dir: str, trial: u64, posix: zdb_core_posix.posix_io.PosixStorageIo)
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Stdio, std.os.Libc }
+    fails { zdb_core.storage.lsm.LsmError, std.sys.IoError }
+{
+    let cfg = zdb_core.storage.lsm.LsmConfig {
+        l0_compaction_trigger: 4u64, l0_stall_count: 12u64,
+        auto_compact_on_flush: true, background_compaction: false,
+    }
+    let value = Vec.filled(1024u64, 85u8)
+    let samples: Vec<u64> = Vec.with_capacity(8u64)
+    {
+        let db = zdb_core.storage.lsm.LsmEngine.open(dir, cfg)?
+        defer db.close()
+        for level0 in 0u64..8u64 {
+            let batch = zdb_core.storage.wal.WriteBatch.new()
+            for i in 0u64..1024u64 {
+                batch.put("$level0/$i", value.view_of())
+            }
+            let _ = db.apply_write_batch(batch, true)?
+            if db.stats().l0_count != level0 { fail zdb_core.storage.lsm.LsmError.EnginePoisoned }
+            let start = zdb_bench.stats.now_ns()
+            let cut = db.create_checkpoint()?
+            let elapsed = zdb_bench.stats.elapsed_ns_since(start)
+            defer cut.close()
+            if db.stats().l0_count != level0 + 1u64 || cut.segment_paths.len() != level0 + 1u64 {
+                fail zdb_core.storage.lsm.LsmError.EnginePoisoned
+            }
+            samples.push(elapsed)
+        }
+    }
+    {
+        let db = zdb_core.storage.lsm.LsmEngine.open(dir, cfg)?
+        defer db.close()
+        for level0 in 0u64..8u64 {
+            for i in 0u64..1024u64 {
+                let found = db.get("$level0/$i", .None)?
+                if found is .Some(bytes) {
+                    if !std.bytes.eq(bytes.view_of(), value.view_of()) { fail zdb_core.storage.lsm.LsmError.EnginePoisoned }
+                } else { fail zdb_core.storage.lsm.LsmError.EnginePoisoned }
+            }
+        }
+    }
+    let syncs = posix.sync_stats()
+    if syncs.failed != 0u64 || syncs.primary == 0u64 || syncs.fallback != 0u64 {
+        fail zdb_core.storage.lsm.LsmError.EnginePoisoned
+    }
+    for i in 0u64..samples.len() {
+        let line = "{\"trial\":$trial,\"l0_before\":$i,\"rows\":1024,\"value_bytes\":1024,\"trigger\":4,\"capture_ns\":${samples[i]},\"trial_syncs\":${syncs.primary},\"verified_rows\":8192}\n"
+        std.sys.Stdio.write_out_no_sigpipe(line)?
+    }
+}
+
+priv fn run_one(trial: u64)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, zdb_core_posix.checksum.CrcInstructions }
+    fails { std.sys.IoError, zdb_core.storage.lsm.LsmError }
+{
+    let dir = ".hemefox-bench/checkpoint-${zdb_bench.stats.now_ns()}"
+    std.sys.Fs.create_dir(dir)?
+    errdefer { let _ = try { std.sys.Fs.remove_tree(dir)? } }
+    let posix = zdb_core_posix.posix_io.PosixStorageIo.new(".")
+    defer posix.close()
+    provide {
+        zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
+        zdb_core_posix.real_clock.RealClock, zdb_core_posix.checksum.NativeChecksums,
+    } {
+        measure(dir, trial, posix)?
+    }
+    std.sys.Fs.remove_tree(dir)?
+}
+
+pub fn run() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, zdb_core_posix.checksum.CrcInstructions } {
+    std.sys.Fs.make_dir_all(".hemefox-bench") catch { e => { std.sys.Stdio.eprintln("${e}"); return 1u8 } }
+    for trial in 0u64..6u64 {
+        try { run_one(trial)? } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("Checkpoint I/O failed: ${kind}"); return 1u8 }
+            e => { std.sys.Stdio.eprintln("Checkpoint measurement failed: ${e}"); return 1u8 }
+        }
+    }
+    0u8
+}

@@ -292,6 +292,8 @@ fn print_help() needs { std.sys.Stdio } {
     b.push_str("  --smoke                   Fast smoke configuration\n")
     b.push_str("  --json                    Emit === JSON SUMMARY === / === E2E JSON SUMMARY === blocks\n")
     b.push_str("  --range-coverage          Compare snapshot range coverage with exhaustive scans (standalone JSON lines)\n")
+    b.push_str("  --archive-polling         Measure local WAL transfer with and without batching (standalone JSON lines)\n")
+    b.push_str("  --checkpoint-capture      Time durable checkpoint capture with an L0 backlog (standalone JSON lines)\n")
     b.push_str("  --wal-rollover            Measure ordinary and rotating WAL writes in both modes (standalone JSON lines)\n")
     b.push_str("  --verify-crc              Verify hardware and portable CRC data compatibility\n")
     b.push_str("  --workload=N              Run only embedded workload W<N> (1..18)\n")
@@ -376,13 +378,15 @@ fn make_u64_str_main(v: u64) -> str {
     "${v}"
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
-    provide { zdb_core_posix.checksum.Portable } { run() }
+pub fn main() -> u8 needs { std.sys.Threads, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, zdb_core_posix.checksum.Portable } { run() }
 }
 
-pub fn run() -> u8 needs { zdb_core_posix.checksum.CrcInstructions, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
+pub fn run() -> u8 needs { std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core_posix.checksum.CrcInstructions, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
     let args = std.os.args()
     if args.len() == 1u64 && args[0u64] == "--range-coverage" { return zdb_bench.range_coverage.run() }
+    if args.len() == 1u64 && args[0u64] == "--archive-polling" { return zdb_bench.archive_polling.run() }
+    if args.len() == 1u64 && args[0u64] == "--checkpoint-capture" { return zdb_bench.checkpoint_capture.run() }
     if args.len() == 1u64 && args[0u64] == "--wal-rollover" { return zdb_bench.wal_rollover.run() }
     if args.len() == 1u64 && args[0u64] == "--verify-crc" {
         if !zdb_core_posix.checksum.verify() || !zdb_core_posix.checksum.verify_storage() { return 1u8 }

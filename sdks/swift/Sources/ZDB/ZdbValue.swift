@@ -27,6 +27,8 @@ public enum ZdbStatusCode: UInt16, Sendable, Equatable, Codable, CaseIterable {
     case notLeader = 22
     case partitionMoved = 23
     case partitionSplit = 24
+    case outcomeUnknown = 25
+    case writeBusy = 26
     case internalError = 255
 
     public init(rawStatus: UInt16) {

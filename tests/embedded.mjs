@@ -45,6 +45,13 @@ try {
         assert.throws(() => run(first, Buffer.alloc(0), bad), invalidArgument);
       }
     }
+    for (const bad of [-1, 1.5, NaN, Infinity, -Infinity, 2 ** 53, -1n, 1n << 64n]) {
+      assert.throws(() => bindings.pullChanges(first, "tenant", bad), invalidArgument);
+      assert.throws(() => bindings.pullChanges(first, "tenant", 0, null, bad), invalidArgument);
+      assert.throws(() => bindings.bucketFnv1a("name", bad), invalidArgument);
+    }
+    assert.throws(() => bindings.bucketFnv1a("id", 2 ** 32), invalidArgument);
+    assert.equal(bindings.bucketFnv1a("foobar", 65537), Number(0x85944171f73967e8n % 65537n));
     const huge = Buffer.alloc(16777217);
     for (const run of [bindings.mutate, bindings.query, bindings.explain, bindings.registerIndex]) {
       assert.throws(() => run(first, huge), invalidArgument);
