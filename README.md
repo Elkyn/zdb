@@ -1,3 +1,5 @@
+<a href="docs/assets/hemefox-logo.png"><img src="docs/assets/hemefox.png" width="104" height="104" align="right" alt="Hemefox logo"></a>
+
 # Hemefox
 
 Hemefox is a realtime document database written in [Blood](https://github.com/anomalyco/blood). Store documents at paths, query their fields, and subscribe to changes over WebSockets. Run the engine inside an application, start a standalone server or replicate partitions across Raft cores.

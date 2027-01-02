@@ -128,18 +128,10 @@ code, pre { font-family: var(--font-mono); }
 }
 .brand:hover { text-decoration: none; }
 .brand-mark {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  background: linear-gradient(135deg, #f7a41d 0%, #f97316 100%);
-  color: #090b10;
-  display: grid;
-  place-items: center;
-  font-family: var(--font-mono);
-  font-weight: 900;
-  font-size: 0.95rem;
-  box-shadow: 0 0 20px var(--accent-glow);
+  width: 36px;
+  height: 36px;
   flex-shrink: 0;
+  display: block;
 }
 .brand-badge {
   font-family: var(--font-mono);

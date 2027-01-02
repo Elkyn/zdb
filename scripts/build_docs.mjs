@@ -596,6 +596,8 @@ function buildSpecHtml(spec, mdSource) {
       } catch {}
     })();
   </script>
+  <link rel="icon" type="image/png" sizes="16x16" href="../assets/favicon-16.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon-32.png" />
   <link rel="stylesheet" href="../assets/style.css" />
 </head>
 <body>
@@ -605,8 +607,8 @@ function buildSpecHtml(spec, mdSource) {
       <div style="display:flex;align-items:center;gap:10px">
         <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-label="Toggle specs navigation" aria-expanded="false" aria-controls="docs-sidebar">☰ Menu</button>
         <a class="brand" href="../index.html">
-          <span class="brand-mark">Z</span>
-          <span>ZDB</span>
+          <img class="brand-mark" src="../assets/hemefox.png" width="36" height="36" alt="" />
+          <span>Hemefox</span>
           <span class="brand-badge">${escapeHtml(spec.badge)}</span>
         </a>
       </div>
