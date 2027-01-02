@@ -99,6 +99,10 @@ function checkWorkload(data, id, engine, smoke, os) {
   if (id === 12) {
     assert(row.elapsed_ms >= 1000 * data.config.duration_sec);
     assert.match(row.detail, /keys=100,/);
+    if (engine === "hemefox") {
+      const inspected = /max_gc_scanned=(\d+),/.exec(row.detail);
+      assert(inspected && Number(inspected[1]) <= 64, "W12 must report and enforce the GC inspection limit");
+    }
   } else assert.equal(row.ops, (smoke ? smokeCounts : operationCounts)[id - 1]);
 
   if (engine === "hemefox") {

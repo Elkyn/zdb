@@ -1938,6 +1938,7 @@ fn run_w12(cfg: BenchConfig, mut commits: zdb_bench.stats.LatencyRecorder) -> W1
     let gc = zdb_core.partition.gc.GcManager.new(db.pe, zdb_core.partition.gc.GcConfig {
         min_retained_revisions: 50u64,
         max_deletes_per_step: 64u64,
+        max_scanned_per_step: 64u64,
     })
 
     // W12 uses a fixed 100-key hot set for the baseline configuration.
@@ -1979,6 +1980,7 @@ fn run_w12(cfg: BenchConfig, mut commits: zdb_bench.stats.LatencyRecorder) -> W1
 
     let ops: u64 = 0u64
     let gc_sweeps: u64 = 0u64
+    let max_gc_scanned: u64 = 0u64
     let compactions: u64 = 0u64
     let stalls: u64 = 0u64
     let t0 = zdb_bench.stats.now_ns()
@@ -2039,8 +2041,10 @@ fn run_w12(cfg: BenchConfig, mut commits: zdb_bench.stats.LatencyRecorder) -> W1
 
         if ops % 10u64 == 9u64 {
             if ops % 20u64 == 19u64 {
-                let tf = gc.compute_safe_target_floor("acme", .None) catch { _ => assert false }
-                let gres = gc.sweep_step("acme", tf, 0u64) catch { _ => assert false }
+                // Run the same resumable, bounded step as the server.
+                let gres = gc.run_cycle_step("acme", .None, false) catch { _ => assert false }
+                assert gres.scanned <= 64u64
+                max_gc_scanned = std.num.max(max_gc_scanned, gres.scanned)
                 assert gres.journal_deleted + gres.receipts_deleted + gres.tombstones_deleted <= 64u64
                 if gres.journal_deleted > 0u64 || gres.receipts_deleted > 0u64 || gres.tombstones_deleted > 0u64 {
                     gc_sweeps = gc_sweeps + 1u64
@@ -2087,7 +2091,7 @@ fn run_w12(cfg: BenchConfig, mut commits: zdb_bench.stats.LatencyRecorder) -> W1
     dbuf.push_str(fmt_f64_1(h2.p99_us))
     dbuf.push_str("us (ratio=")
     dbuf.push_str(fmt_f64_2(p99_ratio))
-    dbuf.push_str("x), compactions=${compactions}, stalls=${stalls}, gc_sweeps=${gc_sweeps}, ssts=${lst.total_sst_count}, storage_bytes=${lst.storage_bytes}, recorder_mem_bytes=${recorder_mem_bytes} (3x${per_rec_bytes}), wa=")
+    dbuf.push_str("x), compactions=${compactions}, stalls=${stalls}, gc_sweeps=${gc_sweeps}, max_gc_scanned=${max_gc_scanned}, ssts=${lst.total_sst_count}, storage_bytes=${lst.storage_bytes}, recorder_mem_bytes=${recorder_mem_bytes} (3x${per_rec_bytes}), wa=")
     dbuf.push_str(fmt_f64_2(volume.ratio()))
 
     let rep = build_report(12u8, "Continuous load under compaction + GC", "local_durable_compaction_gc", "none", ops, elapsed, sum, w_bytes_to_str(move dbuf))
