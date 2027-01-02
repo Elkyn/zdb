@@ -26,6 +26,9 @@ priv fn map_catalog_write(e: zdb_core.storage.lsm.LsmError) -> IndexManagerError
 
 priv struct IndexManagerState {
     coverage_generation: u64 = 0u64,
+    // Changing partition coverage alone does not change a search image.
+    fulltext_generation: u64 = 0u64,
+    vector_generation: u64 = 0u64,
     // Local proof, invalidated by catalog replacement or a state transition.
     prepared: Map<u32, bool> = Map.new(),
     defs: Vec<zdb_core.model.schema.IndexDef>,
@@ -35,6 +38,7 @@ priv struct IndexManagerState {
 }
 
 pub linear struct IndexManager {
+    catalog: zdb_core.storage.engine_lock.EngineRwLock,
     inner: std.sync.Shared<std.sync.Mutex<IndexManagerState>>,
 }
 
@@ -67,6 +71,7 @@ pub fn clone_index_def(d: zdb_core.model.schema.IndexDef) -> zdb_core.model.sche
 
 pub fn IndexManager.new() -> IndexManager {
     IndexManager {
+        catalog: zdb_core.storage.engine_lock.EngineRwLock.new(),
         inner: std.sync.Shared.new_mutex(IndexManagerState {
             defs: Vec.new(),
             total_writes: 0u64,
@@ -88,12 +93,14 @@ pub fn IndexManager.avg_entries_per_write(im: IndexManager) -> f64 {
 
 pub fn IndexManager.share(im: IndexManager) -> IndexManager {
     IndexManager {
+        catalog: im.catalog.share(),
         inner: std.sync.Shared.share(im.inner),
     }
 }
 
 pub fn IndexManager.close(move im: IndexManager) {
-    let IndexManager { inner } = move im
+    let IndexManager { inner, catalog } = move im
+    catalog.close()
     std.sync.Shared.release_mutex(move inner)
 }
 
@@ -154,17 +161,9 @@ pub fn IndexManager.validate_def(
             }
         }
         .Vector => {
-            if flen != 1u64 {
-                fail IndexManagerError.InvalidIndexDef
-            }
-            if def.vector_dims == 0u32 || def.vector_dims.to_u64() > zdb_core.model.schema.max_vector_dimensions {
-                fail IndexManagerError.InvalidIndexDef
-            }
-            if def.vector_m < zdb_core.model.schema.min_vector_m || def.vector_m > zdb_core.model.schema.max_vector_m {
-                fail IndexManagerError.InvalidIndexDef
-            }
-            if def.vector_ef_construction < zdb_core.model.schema.min_vector_ef_construction ||
-               def.vector_ef_construction > zdb_core.model.schema.max_vector_ef_construction {
+            if flen != 1u64 || !zdb_core.model.schema.valid_vector_config(
+                def.vector_dims, def.vector_m, def.vector_ef_construction,
+            ) {
                 fail IndexManagerError.InvalidIndexDef
             }
         }
@@ -184,6 +183,8 @@ pub fn IndexManager.add_index(
     def: zdb_core.model.schema.IndexDef,
 ) fails { IndexManagerError } {
     IndexManager.validate_def(def)?
+    im.catalog.lock_exclusive()
+    defer im.catalog.unlock_exclusive()
     std.sync.Shared.with_mutex(im.inner) { mut st =>
         for existing in st.defs.view_of() {
             if existing.id == def.id {
@@ -194,6 +195,7 @@ pub fn IndexManager.add_index(
             }
         }
         st.coverage_generation = st.coverage_generation + 1u64
+        st.changed(def.kind)
         st.defs.push(clone_index_def(def))
     }
 }
@@ -203,6 +205,8 @@ pub fn IndexManager.upsert_index(
     def: zdb_core.model.schema.IndexDef,
 ) fails { IndexManagerError } {
     IndexManager.validate_def(def)?
+    im.catalog.lock_exclusive()
+    defer im.catalog.unlock_exclusive()
     std.sync.Shared.with_mutex(im.inner) { mut st =>
         let i: u64 = 0u64
         while i < st.defs.len() {
@@ -210,6 +214,11 @@ pub fn IndexManager.upsert_index(
                 if st.defs[i].state == .Dropping && def.state != .Dropping { fail IndexManagerError.DuplicateIndexId }
                 st.coverage_generation = st.coverage_generation + 1u64
                 let _ = st.prepared.remove(def.id)
+                if st.defs[i] != def {
+                    let old_kind = st.defs[i].kind
+                    st.changed(old_kind)
+                    if old_kind != def.kind { st.changed(def.kind) }
+                }
                 st.defs[i] = clone_index_def(def)
                 return
             }
@@ -221,6 +230,7 @@ pub fn IndexManager.upsert_index(
             }
         }
         st.coverage_generation = st.coverage_generation + 1u64
+        st.changed(def.kind)
         st.defs.push(clone_index_def(def))
     }
 }
@@ -232,6 +242,8 @@ pub fn IndexManager.sync_from_schema_registry(
     for d in reg.indexes.view_of() {
         IndexManager.validate_def(d)?
     }
+    im.catalog.lock_exclusive()
+    defer im.catalog.unlock_exclusive()
     std.sync.Shared.with_mutex(im.inner) { mut st =>
         for d in reg.indexes.view_of() {
             let found = false
@@ -245,6 +257,7 @@ pub fn IndexManager.sync_from_schema_registry(
             }
             if !found {
                 st.coverage_generation = st.coverage_generation + 1u64
+                st.changed(d.kind)
                 st.defs.push(clone_index_def(d))
             }
         }
@@ -265,6 +278,45 @@ pub fn IndexManager.note_build_started(im: IndexManager, id: u32) {
         st.coverage_generation = st.coverage_generation + 1u64
         let _ = st.prepared.remove(id)
     }
+}
+
+priv fn IndexManagerState.changed(mut st: IndexManagerState, kind: zdb_core.model.schema.IndexKind) {
+    if kind == .Fulltext { st.fulltext_generation += 1u64 }
+    if kind == .Vector { st.vector_generation += 1u64 }
+}
+
+priv fn IndexManagerState.search_generation(st: IndexManagerState, kind: zdb_core.model.schema.IndexKind) -> u64 {
+    assert kind == .Vector || kind == .Fulltext
+    if kind == .Vector { st.vector_generation } else { st.fulltext_generation }
+}
+
+pub fn IndexManager.search_generation(im: IndexManager, kind: zdb_core.model.schema.IndexKind) -> u64 {
+    std.sync.Shared.with_mutex(im.inner) { st => st.search_generation(kind) }
+}
+
+/// A shared catalog pin excludes definition changes during publication.
+/// Acquire after image admission and the image mutex. Catalog writers never
+/// take either image lock. The pin does not hold the manager mutex, so
+/// unrelated metadata reads can proceed while applying a journal page.
+pub linear struct SearchPin {
+    catalog: zdb_core.storage.engine_lock.EngineRwLock,
+}
+
+pub fn SearchPin.close(move pin: SearchPin) {
+    let SearchPin { catalog } = move pin
+    catalog.unlock_shared()
+    catalog.close()
+}
+
+pub fn IndexManager.pin_search(
+    im: IndexManager, kind: zdb_core.model.schema.IndexKind, expected: u64,
+) -> Option<SearchPin> {
+    im.catalog.lock_shared()
+    if im.search_generation(kind) != expected {
+        im.catalog.unlock_shared()
+        return .None
+    }
+    .Some(SearchPin { catalog: im.catalog.share() })
 }
 
 pub fn IndexManager.coverage_generation(im: IndexManager) -> u64 {
@@ -314,6 +366,8 @@ pub fn IndexManager.set_index_state(
     index_id: u32,
     state: zdb_core.model.schema.IndexState,
 ) -> bool {
+    im.catalog.lock_exclusive()
+    defer im.catalog.unlock_exclusive()
     std.sync.Shared.with_mutex(im.inner) { mut st =>
         let i: u64 = 0u64
         while i < st.defs.len() {
@@ -321,6 +375,10 @@ pub fn IndexManager.set_index_state(
                 if st.defs[i].state == .Dropping && state != .Dropping { return false }
                 st.coverage_generation = st.coverage_generation + 1u64
                 let _ = st.prepared.remove(index_id)
+                if st.defs[i].state != state {
+                    let kind = st.defs[i].kind
+                    st.changed(kind)
+                }
                 st.defs[i].state = state
                 return true
             }
@@ -331,12 +389,16 @@ pub fn IndexManager.set_index_state(
 }
 
 pub fn IndexManager.remove_index(im: IndexManager, index_id: u32) -> bool {
+    im.catalog.lock_exclusive()
+    defer im.catalog.unlock_exclusive()
     std.sync.Shared.with_mutex(im.inner) { mut st =>
         let i: u64 = 0u64
         while i < st.defs.len() {
             if st.defs[i].id == index_id {
                 st.coverage_generation = st.coverage_generation + 1u64
                 let _ = st.prepared.remove(index_id)
+                let kind = st.defs[i].kind
+                st.changed(kind)
                 let k = i
                 while k + 1u64 < st.defs.len() {
                     st.defs[k] = clone_index_def(st.defs[k + 1u64])

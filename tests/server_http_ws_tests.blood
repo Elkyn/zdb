@@ -685,6 +685,30 @@ test "server: binary wire auto-ID admin_index_req ensureIndex, OR/fulltext query
                 path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p2")?, payload: move d2,
             }, .None)?
 
+            // Reject invalid graph parameters before allocating an ID or
+            // proposing a catalog change. The first valid request below
+            // must still create exactly one auto-numbered definition.
+            for (m, ef) in [(3u16, 100u16), (65u16, 100u16), (16u16, 15u16), (16u16, 513u16)] {
+                let bad: Vec<u8> = Vec.new()
+                bad.push(0u8)
+                zdb_core.codec.wire_codec.write_u32_le(mut bad, 0u32)
+                zdb_core.codec.wire_codec.write_bytes(mut bad, "")
+                zdb_core.codec.wire_codec.write_bytes(mut bad, r#"/orgs/$orgId/posts/$postId"#)
+                bad.push(zdb_core.model.schema.IndexKind.Vector.to_u8())
+                bad.push(zdb_core.model.schema.IndexState.Ready.to_u8())
+                zdb_core.codec.wire_codec.write_u32_le(mut bad, 64u32)
+                zdb_core.codec.wire_codec.write_u32_le(mut bad, 1u32)
+                zdb_core.codec.wire_codec.write_bytes(mut bad, "embedding")
+                bad.push(zdb_core.model.schema.SortDirection.Asc.to_u8())
+                zdb_core.codec.wire_codec.write_u32_le(mut bad, 4u32)
+                bad.push(zdb_core.model.schema.VectorMetric.Cosine.to_u8())
+                zdb_core.codec.wire_codec.write_u16_le(mut bad, m)
+                zdb_core.codec.wire_codec.write_u16_le(mut bad, ef)
+                let raw = zdb_core.codec.wire_codec.encode_frame(.AdminIndexReq, 0u16, 9u32, bad.view_of())
+                let reply = zdb_server.wire_handlers.handle_wire_frame(rt, .None, .None, .None, true, raw.view_of())
+                assert reply.response_frame == zdb_server.wire_handlers.encode_error_frame(9u32, .InvalidArgument, "InvalidIndexDef")
+            }
+
             // Concurrent auto-ID requests must all observe the same single index.
             let pl: Vec<u8> = Vec.new()
             pl.push(0u8)

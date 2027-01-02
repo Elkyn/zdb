@@ -1632,7 +1632,8 @@ priv fn handle_admin_index_req(
         if kind == .ArrayContains && fields.len() != 1u64 {
             return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef")
         }
-        if kind == .Vector && (fields.len() != 1u64 || vector_dims == 0u32 || vector_dims.to_u64() > zdb_core.model.schema.max_vector_dimensions) {
+        if kind == .Vector && (fields.len() != 1u64 ||
+           !zdb_core.model.schema.valid_vector_config(vector_dims, vector_m, vector_ef_c)) {
             return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef")
         }
         if kind == .Geo {

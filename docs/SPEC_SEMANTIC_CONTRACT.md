@@ -178,7 +178,7 @@ A vector count or explicit field sort scans matching primary records at the pinn
 
 Distance-ranked index pages cover a candidate window. `has_more` describes that window. A final page cannot certify the absence of more distant rows outside the 1,000-neighbor window. Use a count to get the number of matching rows within the scan budget.
 
-Full-text and vector indexes keep a current image per partition. When an embedded reader pins an older snapshot and an index advances, the executor can return `QueryError.IndexError`. Retry the whole query with a fresh snapshot. A single query never substitutes a newer candidate list for the pinned revision.
+Full-text and vector indexes keep a current image per partition. When an embedded reader pins an older snapshot and an index advances, the executor can return `QueryError.IndexError`. A definition change during journal replay or between catch-up and search can return the same error. Retry the whole query with a fresh snapshot. A single query never substitutes a newer candidate list for the pinned revision.
 
 Hybrid search ranks each leg starting at 1 after authorization. Each leg contributes `weight / (rrf_k + rank)` for a document in that leg. The final score is the sum of its contributions. The default `rrf_k` is 60. BM25 defaults to `k1 = 1.2` and `b = 0.75`. All authenticated hybrid responses omit the raw BM25 score. Anonymous queries omit it when `strict_rls_bm25_idf` is enabled. BM25-only responses have no vector distances. The executor reads and authorizes a shared candidate once for both legs. It counts a reused index hit against the duplicate allowance.
 

@@ -1099,7 +1099,7 @@ pub fn FulltextIndex.rebuild_from_storage(
     let pid = std.sync.Shared.with_mutex(ft.inner) { mut st =>
         st.partition_id.clone()
     }
-    let generation = ft.index_mgr.coverage_generation()
+    let generation = ft.index_mgr.search_generation(.Fulltext)
     let ft_defs = list_active_fulltext_defs(ft)
 
     let range = partition_record_range(pid)
@@ -1150,9 +1150,16 @@ pub fn FulltextIndex.rebuild_from_storage(
     ft.admission.lock_exclusive()
     defer ft.admission.unlock_exclusive()
     std.sync.Shared.with_mutex(ft.inner) { mut st =>
+        let pin = match ft.index_mgr.pin_search(.Fulltext, generation) {
+            .Some(pin) => move pin,
+            .None => fail FulltextError.IndexNotFound,
+        }
+        defer pin.close()
         if st.initialized && st.indexed_revision > current_revision { return }
-        st.global = move image.global
-        st.per_index = move image.per_index
+        let old = std.mem.replace(mut st.global, std.mem.replace(mut image.global, ScopedInverted.new()))
+        image.global = move old
+        let indexes = std.mem.replace(mut st.per_index, std.mem.replace(mut image.per_index, std.Map.new()))
+        image.per_index = move indexes
         set_synced_ft_ids(mut st, ft_defs.view_of())
         st.checked_catalog = .Some(generation)
         st.indexed_revision = current_revision
@@ -1258,9 +1265,9 @@ pub fn FulltextIndex.catch_up_to_revision(
 ) -> JournalStepOutcome needs { zdb_core.io.storage_io.StorageIo } fails { FulltextError } {
     // A reader of a published revision need not join the queue for a
     // newer replay. The search itself still checks its exact revision.
-    let observed = ft.index_mgr.coverage_generation()
     ft.admission.yield_to_writers()
     let ready: Option<u64> = std.sync.Shared.with_mutex(ft.inner) { st =>
+        let observed = ft.index_mgr.search_generation(.Fulltext)
         if st.initialized && st.indexed_revision >= target_revision && st.checked_catalog == .Some(observed) {
             Option.Some(st.indexed_revision)
         } else { Option.None }
@@ -1271,13 +1278,19 @@ pub fn FulltextIndex.catch_up_to_revision(
         }
     }
     std.sync.Shared.with_mutex(ft.catchup_lock) { mut _guard =>
-        let generation = ft.index_mgr.coverage_generation()
+        let generation = ft.index_mgr.search_generation(.Fulltext)
         let ft_defs = list_active_fulltext_defs(ft)
         let (pid, need_rebuild, cur_rev) = {
             ft.admission.lock_exclusive()
             defer ft.admission.unlock_exclusive()
             std.sync.Shared.with_mutex(ft.inner) { mut st =>
-                let need_rb = !st.initialized || defs_need_rebuild_ft(st.synced_def_ids.view_of(), ft_defs.view_of())
+                let pin = match ft.index_mgr.pin_search(.Fulltext, generation) {
+                    .Some(pin) => move pin,
+                    .None => fail FulltextError.IndexNotFound,
+                }
+                defer pin.close()
+                let need_rb = !st.initialized || (st.checked_catalog is .Some(old) && old != generation) ||
+                    defs_need_rebuild_ft(st.synced_def_ids.view_of(), ft_defs.view_of())
                 if !need_rb { st.checked_catalog = .Some(generation) }
                 (st.partition_id.clone(), need_rb, st.indexed_revision)
             }
@@ -1336,15 +1349,17 @@ pub fn FulltextIndex.catch_up_to_revision(
             }
             count = count + page.events.len()
             let through = page.through_revision
-            if (!private_replay || through == target_revision) && ft.index_mgr.coverage_generation() != generation {
-                fail FulltextError.IndexNotFound
-            }
             if private_replay {
                 replay_page(mut image, ft_defs.view_of(), move page, generation)?
             } else {
                 ft.admission.lock_exclusive()
                 defer ft.admission.unlock_exclusive()
                 std.sync.Shared.with_mutex(ft.inner) { mut st =>
+                    let pin = match ft.index_mgr.pin_search(.Fulltext, generation) {
+                        .Some(pin) => move pin,
+                        .None => fail FulltextError.IndexNotFound,
+                    }
+                    defer pin.close()
                     replay_page(mut st, ft_defs.view_of(), move page, generation)?
                 }
             }
@@ -1355,6 +1370,11 @@ pub fn FulltextIndex.catch_up_to_revision(
             ft.admission.lock_exclusive()
             defer ft.admission.unlock_exclusive()
             std.sync.Shared.with_mutex(ft.inner) { mut st =>
+                let pin = match ft.index_mgr.pin_search(.Fulltext, generation) {
+                    .Some(pin) => move pin,
+                    .None => fail FulltextError.IndexNotFound,
+                }
+                defer pin.close()
                 if !publish_replay(mut st, mut image, generation) {
                     fail FulltextError.IndexNotFound
                 }
@@ -1476,8 +1496,12 @@ pub fn FulltextIndex.search_bm25(
     ft.admission.yield_to_writers()
     std.sync.Shared.with_mutex(ft.inner) { mut st =>
         if expected_revision is .Some(rev) {
-            // A newer image cannot answer a historical read.
-            if !st.initialized || st.indexed_revision != rev { fail FulltextError.IndexNotFound }
+            // The same numeric revision may refer to an older definition.
+            // The image mutex keeps this image stable through the search.
+            if !st.initialized || st.indexed_revision != rev ||
+               st.checked_catalog != .Some(ft.index_mgr.search_generation(.Fulltext)) {
+                fail FulltextError.IndexNotFound
+            }
         }
         match index_id_opt {
             .None => ScopedInverted.search_bm25(st.global, terms.view_of(), match_mode, k1, b, limit, candidate_limit, score_hits, max_search_comparisons, include_saturated)?,
@@ -1709,6 +1733,13 @@ test "partition_fulltext_initial_rebuild_and_journal_catchup_with_retention_fall
         // checked image even when no matching record has changed.
         let ready = ft.catch_up_to_revision(1u64, .None)?
         assert !ready.rebuilt && ready.applied_events == 0u64
+        im.upsert_index(make_ft_def(3u32, "articles_ft", "/articles", ["other"]))?
+        assert (try { ft.search_bm25(.Some(3u32), "quantum", .AllTerms, default_bm25_k1, default_bm25_b, 10u64, .Some(1u64))? }) is .Err(.IndexNotFound)
+        assert ft.catch_up_to_revision(1u64, .None)?.rebuilt
+        assert ft.search(.Some(3u32), "quantum", .AllTerms, 10u64)?.len() == 0u64
+        im.upsert_index(make_ft_def(3u32, "articles_ft", "/articles", ["title"]))?
+        assert ft.catch_up_to_revision(1u64, .None)?.rebuilt
+        assert ft.search(.Some(3u32), "quantum", .AllTerms, 10u64)?.len() == 1u64
         im.add_index(make_ft_def(4u32, "more_titles", "/articles", ["title"]))?
         let changed = ft.catch_up_to_revision(1u64, .None)?
         assert changed.rebuilt
@@ -2021,4 +2052,37 @@ test "Fulltext replay requires the same catalog and never overwrites a newer rev
     assert can_stage_text(st, 512u64)
     st.hooks.push(InvalidationHook { filter_index_id: .None })
     assert !can_stage_text(st, 512u64)
+}
+
+test "Fulltext publication pins the matching definitions across catalog changes" {
+    let im = zdb_core.partition.index_manager.IndexManager.new()
+    defer im.close()
+    let generation = im.search_generation(.Fulltext)
+    let st = FulltextState.empty("p")
+    st.initialized = true
+    st.indexed_revision = 10u64
+    st.checked_catalog = .Some(generation)
+    let image = FulltextState.empty("p")
+    image.indexed_revision = 20u64
+    im.note_partition_created()
+    assert im.search_generation(.Fulltext) == generation
+    let def = make_ft_def(1u32, "text", "/items", ["body"])
+    im.add_index(def)?
+    match im.pin_search(.Fulltext, generation) {
+        .Some(pin) => {
+            pin.close()
+            let _ = publish_replay(mut st, mut image, generation)
+        }
+        .None => {}
+    }
+    assert st.indexed_revision == 10u64
+    let current = im.search_generation(.Fulltext)
+    im.upsert_index(def)?
+    assert im.search_generation(.Fulltext) == current
+    def.fields[0].name = "replacement"
+    im.upsert_index(def)?
+    assert im.search_generation(.Fulltext) > current
+    let changed = im.search_generation(.Fulltext)
+    assert im.set_index_state(def.id, .Dropping)
+    assert im.search_generation(.Fulltext) > changed
 }

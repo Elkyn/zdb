@@ -1147,7 +1147,7 @@ pub fn VectorIndex.rebuild_from_storage(
     let pid = std.sync.Shared.with_mutex(vi.inner) { mut st =>
         st.partition_id.clone()
     }
-    let generation = vi.index_mgr.coverage_generation()
+    let generation = vi.index_mgr.search_generation(.Vector)
     let vec_defs = list_active_vector_defs(vi)
     let range = zdb_core.codec.storage_codec.encode_record_prefix_range(
         pid,
@@ -1200,8 +1200,14 @@ pub fn VectorIndex.rebuild_from_storage(
     vi.admission.lock_exclusive()
     defer vi.admission.unlock_exclusive()
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
+        let pin = match vi.index_mgr.pin_search(.Vector, generation) {
+            .Some(pin) => move pin,
+            .None => fail VectorError.IndexNotFound,
+        }
+        defer pin.close()
         if st.initialized && st.indexed_revision > current_revision { return }
-        st.graphs = move image.graphs
+        let old = std.mem.replace(mut st.graphs, std.mem.replace(mut image.graphs, std.Map.new()))
+        image.graphs = move old
         set_synced_vec_ids(mut st, vec_defs.view_of())
         st.checked_catalog = .Some(generation)
         st.indexed_revision = current_revision
@@ -1296,9 +1302,9 @@ pub fn VectorIndex.catch_up_to_revision(
 ) needs { zdb_core.io.storage_io.StorageIo } fails { VectorError } {
     // A reader of a published revision need not join the queue for a
     // newer replay. The search itself still checks its exact revision.
-    let observed = vi.index_mgr.coverage_generation()
     vi.admission.yield_to_writers()
     let ready: Option<u64> = std.sync.Shared.with_mutex(vi.inner) { st =>
+        let observed = vi.index_mgr.search_generation(.Vector)
         if st.initialized && st.indexed_revision >= target_revision && st.checked_catalog == .Some(observed) {
             Option.Some(st.indexed_revision)
         } else { Option.None }
@@ -1307,13 +1313,19 @@ pub fn VectorIndex.catch_up_to_revision(
         return
     }
     std.sync.Shared.with_mutex(vi.catchup_lock) { mut _guard =>
-        let generation = vi.index_mgr.coverage_generation()
+        let generation = vi.index_mgr.search_generation(.Vector)
         let vec_defs = list_active_vector_defs(vi)
         let (pid, need_rebuild, cur_rev) = {
             vi.admission.lock_exclusive()
             defer vi.admission.unlock_exclusive()
             std.sync.Shared.with_mutex(vi.inner) { mut st =>
-                let need_rb = !st.initialized || defs_need_rebuild_vec(st.synced_def_ids.view_of(), vec_defs.view_of())
+                let pin = match vi.index_mgr.pin_search(.Vector, generation) {
+                    .Some(pin) => move pin,
+                    .None => fail VectorError.IndexNotFound,
+                }
+                defer pin.close()
+                let need_rb = !st.initialized || (st.checked_catalog is .Some(old) && old != generation) ||
+                    defs_need_rebuild_vec(st.synced_def_ids.view_of(), vec_defs.view_of())
                 if !need_rb { st.checked_catalog = .Some(generation) }
                 (st.partition_id.clone(), need_rb, st.indexed_revision)
             }
@@ -1355,15 +1367,17 @@ pub fn VectorIndex.catch_up_to_revision(
                 _ => fail VectorError.StorageFailure,
             }
             let through = page.through_revision
-            if (!private_replay || through == target_revision) && vi.index_mgr.coverage_generation() != generation {
-                fail VectorError.IndexNotFound
-            }
             if private_replay {
                 replay_page(mut image, vec_defs.view_of(), move page, generation)?
             } else {
                 vi.admission.lock_exclusive()
                 defer vi.admission.unlock_exclusive()
                 std.sync.Shared.with_mutex(vi.inner) { mut st =>
+                    let pin = match vi.index_mgr.pin_search(.Vector, generation) {
+                        .Some(pin) => move pin,
+                        .None => fail VectorError.IndexNotFound,
+                    }
+                    defer pin.close()
                     replay_page(mut st, vec_defs.view_of(), move page, generation)?
                 }
             }
@@ -1374,6 +1388,11 @@ pub fn VectorIndex.catch_up_to_revision(
             vi.admission.lock_exclusive()
             defer vi.admission.unlock_exclusive()
             std.sync.Shared.with_mutex(vi.inner) { mut st =>
+                let pin = match vi.index_mgr.pin_search(.Vector, generation) {
+                    .Some(pin) => move pin,
+                    .None => fail VectorError.IndexNotFound,
+                }
+                defer pin.close()
                 if !publish_replay(mut st, mut image, generation) {
                     fail VectorError.IndexNotFound
                 }
@@ -1514,8 +1533,12 @@ pub fn VectorIndex.search_window(
     vi.admission.yield_to_writers()
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
         if expected_revision is .Some(rev) {
-            // A newer image cannot answer a historical read.
-            if !st.initialized || st.indexed_revision != rev { fail VectorError.IndexNotFound }
+            // The same numeric revision may refer to an older definition.
+            // The image mutex keeps this image stable through the search.
+            if !st.initialized || st.indexed_revision != rev ||
+               st.checked_catalog != .Some(vi.index_mgr.search_generation(.Vector)) {
+                fail VectorError.IndexNotFound
+            }
         }
         let slot = try { st.graphs.index_of(index_id)? } catch {
             std.NotFound => {
@@ -1742,6 +1765,14 @@ test "partition_vector_index_catchup_and_rebuild" {
         assert hits[0].path.eql(p2)
 
         vi.catch_up_to_revision(2u64, .None)?
+        im.upsert_index(make_vec_def(1u32, "items_vec", "/items", "other", 4u32, .Cosine))?
+        let query = [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+        assert (try { vi.search_window(1u32, query, 1u64, .None, .Some(2u64))? }) is .Err(.IndexNotFound)
+        vi.catch_up_to_revision(2u64, .None)?
+        assert vi.search_window(1u32, query, 1u64, .None, .Some(2u64))?.hits.len() == 0u64
+        im.upsert_index(make_vec_def(1u32, "items_vec", "/items", "emb", 4u32, .Cosine))?
+        vi.catch_up_to_revision(2u64, .None)?
+        assert vi.search_window(1u32, query, 1u64, .None, .Some(2u64))?.hits.len() == 1u64
         im.add_index(make_vec_def(2u32, "more_vectors", "/items", "emb", 4u32, .Cosine))?
         vi.catch_up_to_revision(2u64, .None)?
         assert vi.search(2u32, [0.0f32, 1.0f32, 0.0f32, 0.0f32], 1u64, .None)?.len() == 1u64
@@ -1981,4 +2012,37 @@ test "large finite vector inputs keep a total distance order across SIMD and sca
     let hits = g.search(x, 2u64, 16u64)?
     assert hits.len() == 2u64 && hits[0].path.bytes == "/v/b" && hits[0].distance == -limit
     assert hits[1].path.bytes == "/v/a" && hits[1].distance == 0.0f32
+}
+
+test "Vector publication pins the matching definitions across catalog changes" {
+    let im = zdb_core.partition.index_manager.IndexManager.new()
+    defer im.close()
+    let generation = im.search_generation(.Vector)
+    let st = VectorState.empty("p")
+    st.initialized = true
+    st.indexed_revision = 10u64
+    st.checked_catalog = .Some(generation)
+    let image = VectorState.empty("p")
+    image.indexed_revision = 20u64
+    im.note_partition_created()
+    assert im.search_generation(.Vector) == generation
+    let def = make_vec_def(1u32, "v", "/items", "emb", 4u32, .Cosine)
+    im.add_index(def)?
+    match im.pin_search(.Vector, generation) {
+        .Some(pin) => {
+            pin.close()
+            let _ = publish_replay(mut st, mut image, generation)
+        }
+        .None => {}
+    }
+    assert st.indexed_revision == 10u64
+    let current = im.search_generation(.Vector)
+    im.upsert_index(def)?
+    assert im.search_generation(.Vector) == current
+    def.fields[0].name = "replacement"
+    im.upsert_index(def)?
+    assert im.search_generation(.Vector) > current
+    let changed = im.search_generation(.Vector)
+    assert im.set_index_state(def.id, .Dropping)
+    assert im.search_generation(.Vector) > changed
 }

@@ -452,6 +452,12 @@ pub fn ChangeJournal.scan_from(
     since_revision: u64,
     snapshot_seq: Option<u64>,
 ) -> Vec<zdb_core.model.mutation.ChangeEvent> needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
+    // A continuation cursor is valid only in the first page's image.
+    if snapshot_seq is .None {
+        let snap = lsm.open_snapshot()
+        defer lsm.release_snapshot(snap)
+        return ChangeJournal.scan_from(lsm, partition_id, since_revision, .Some(snap.seq))?
+    }
     let all: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
     let cur_rev = since_revision
     let cur_ord = 0u32

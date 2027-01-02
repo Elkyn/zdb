@@ -9,6 +9,12 @@ pub const max_vector_m: u16 = 64u16
 pub const min_vector_ef_construction: u16 = 16u16
 pub const max_vector_ef_construction: u16 = 512u16
 
+pub fn valid_vector_config(dims: u32, m: u16, ef_construction: u16) -> bool {
+    dims > 0u32 && dims.to_u64() <= max_vector_dimensions &&
+    m >= min_vector_m && m <= max_vector_m &&
+    ef_construction >= min_vector_ef_construction && ef_construction <= max_vector_ef_construction
+}
+
 @derive(Copy, Eq, Show)
 pub enum VectorMetric {
     Cosine,
