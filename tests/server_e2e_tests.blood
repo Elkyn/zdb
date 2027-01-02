@@ -471,6 +471,7 @@ test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup
         let core_data_dir = "./.hemefox-rpc-${std.sys.Clock.now()}"
         std.sys.Fs.create_dir(core_data_dir)?
         defer { let _ = try { std.sys.Fs.remove_tree(core_data_dir)? } }
+        let issued_epoch = 0u64
         let restored_data_dir = "${base}/restored_data"
         std.sys.Fs.make_dir_all(core_data_dir)?
         std.sys.Fs.make_dir_all(restored_data_dir)?
@@ -767,11 +768,12 @@ test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup
                     let rsum = zdb_server.archive.backup_restore.BackupManager.restore_from_store(
                         obj_client, "e2e-snap-1", restored_data_dir,
                     )?
-                    assert rsum.new_epoch == 2u64
+                    assert rsum.new_epoch > rsum.previous_epoch
+                    issued_epoch = rsum.new_epoch
                 }
             }
 
-            // Start restored Core node and verify database_epoch == 2 + FORCE_RESYNC
+            // The restored node must advertise the issued epoch and force a resync.
             let rest_cfg = zdb_server.config.ServerConfig.parse_slice([
                 "--mode=core",
                 "--listen=127.0.0.1:0",
@@ -789,12 +791,12 @@ test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup
                 )?
                 defer rest_rt.close()
 
-                assert rest_rt.partition_engine.database_epoch() == 2u64
+                assert rest_rt.partition_engine.database_epoch() == issued_epoch
                 let mk = zdb_core.codec.storage_codec.encode_meta_key("orgs", "database_epoch")
                 let mraw = rest_rt.lsm.get(mk.view_of(), .None)?
                 assert mraw is .Some(_)
                 if mraw is .Some(b) {
-                    assert read_u64_be_bytes(b.view_of()) == 2u64
+                    assert read_u64_be_bytes(b.view_of()) == issued_epoch
                 }
 
                 let prh_r = rest_rt.prh_state.share()

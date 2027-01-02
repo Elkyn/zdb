@@ -52,7 +52,7 @@ If recovery refuses to open, preserve the whole directory and restore a verified
 
 Use 1 to 128 ASCII letters, digits, dots, underscores or hyphens for checkpoint names and node IDs. A single dot and a double dot are reserved. Give each checkpoint a unique name. The first writer creates `backups/<name>/MANIFEST` to reserve the name. It adds tables, WAL files and a JSON summary before publishing `backup_meta.bin`. Only that final binary descriptor makes the backup available for restore. The server never replaces a checkpoint object. A second writer receives HTTP 409 (`backup_exists`). If an upload fails midway, use a fresh name and retain the incomplete prefix for inspection. Delete abandoned files only after confirming the writer has stopped and no complete backup uses that name.
 
-Checkpoint capture pauses writers while pending commits finish, the engine waits for active maintenance and frozen tables flush. Crossing the level-zero compaction threshold does not start another compaction during capture. The pause depends on the backlog and disk latency. Writers resume before upload. The checkpoint pins the tables until upload finishes.
+Checkpoint capture waits for outstanding commits and takes the write lock. If a flush or compaction is running, the worker finishes that operation and hands the maintenance lock to the checkpoint before starting another. The checkpoint syncs the log, flushes frozen tables and pins the files for upload. Writers resume before upload starts. The pause depends on the backlog and disk latency.
 
 The built-in backup writer accepts at most 16 GiB across the manifest, tables and log files. HTTP restore uses the same limit. The restore CLI accepts a separate total with `--max-bytes`. Raising it does not change what the writer can create. Each transfer, including the JSON summary, is limited to 64 MiB by default. A checkpoint can contain up to 4,096 table and log files combined. The binary descriptor is limited to 4 MiB. Backup checks table lengths and the restore budget before reserving the name. HTTP 413 (`backup_too_large`) means one of these limits was exceeded. Long-lived snapshots can keep enough versions of one key to put a table over the limit. Release unneeded snapshots, compact and check the resulting sizes before retrying.
 
@@ -64,25 +64,31 @@ If a descriptor write returns HTTP 504 (`outcome_unknown`), inspect the descript
 
 ### Measuring capture and archive work
 
-Build from a clean checkout with `node bench/compare/build_release.mjs`. Run `node bench/compare/run_storage_maintenance.mjs > maintenance.json` and verify it with `node bench/compare/run_storage_maintenance.mjs --verify maintenance.json`. Use an idle local disk. Both measurements require successful primary syncs.
+Build from a clean checkout with `node bench/compare/build_release.mjs`. Run `node bench/compare/run_storage_maintenance.mjs > maintenance.json` and verify it with `node bench/compare/run_storage_maintenance.mjs --verify maintenance.json`. Use an idle local disk. These measurements require successful primary syncs.
 
-- Checkpoint capture times the entire call, including work outside the write gate. Each of six trials starts in a fresh directory. Eight successive captures each follow a durable batch of 1,024 records with 1 KiB values. The compaction trigger is four files. Background maintenance stays off so the backlog is reproducible. The engine reopens and verifies all 8,192 records. This measures capture without contention or upload. Concurrent maintenance can increase writer wait time.
+- Checkpoint capture times the entire call, including work outside the write gate. Each of six trials starts in a fresh directory. Eight successive captures each follow a durable batch of 1,024 records with 1 KiB values. The compaction trigger is four files. Background maintenance stays off so the backlog is reproducible. The engine reopens and verifies all 8,192 records. This measures capture without contention or upload.
+- In each of six additional trials, four captures leave four level-zero files. A fifth durable batch stays in memory. One task starts a compaction. A second task starts a checkpoint while compaction holds the maintenance lock. A third task starts a durable 1 KiB write once the checkpoint holds the write lock and is waiting for maintenance. The driver checks that the checkpoint waited, captured sequence 5 and excluded the write at sequence 6. Reopening must recover all 5,121 records. The timer for each operation includes its own lock waits and disk work.
 - Archive polling measures one active WAL segment, a local object directory and 21 durable writes per run. The scheduler clock advances one second per write. The elapsed timer measures the actual poll call. Four trials alternate which setting runs first for each payload. The verifier reconstructs each publication from the frame length and the ten-second deadline. Transfer counts include segment bodies only. The largest unpublished count is measured immediately after a poll. Network latency and remote storage charges are outside this measurement.
 
 From a checkout with full Git history, run `node bench/compare/verify_storage_set.mjs`. It recalculates the four reports, checks their shared build and benchmark executable, and compares the storage tables with the samples. It hashes the measured input files in the recorded Git tree and again in your checkout. A release must match both. Use `--historical` to verify a published measurement on a later development checkout. That check covers only the recorded commit. After replacing the reports, use `--update-tables` to regenerate the tables for a matching checkout.
 
-The [48 checkpoint captures and 336 archive polls](../bench/results/storage-maintenance.json) ran on an Apple M5 Max with 48 GiB of memory and an internal 2 TB APFS SSD. The macOS arm64 release build used Blood 0.0.28, Arm CRC32C, full file sync and a separate durable watermark. Each checkpoint row summarizes six calls.
+The [54 checkpoint captures and 336 archive polls](../bench/results/storage-maintenance.json) ran on an Apple M5 Max with 48 GiB of memory and an internal 2 TB APFS SSD. The macOS arm64 release build used Blood 0.0.28, Arm CRC32C, full file sync and a separate durable watermark. Each row in the first two tables summarizes six calls.
 
-| L0 files at start | Capture median (ms) | Slowest capture (ms) |
-| ---: | ---: | ---: |
-| 0 | 14.538 | 23.510 |
-| 1 | 14.629 | 20.333 |
-| 2 | 15.116 | 21.942 |
-| 3 | 16.420 | 23.444 |
-| 4 | 17.557 | 18.729 |
-| 5 | 17.428 | 21.534 |
-| 6 | 17.559 | 24.672 |
-| 7 | 17.586 | 21.669 |
+| L0 files at start | Fastest (ms) | Median (ms) | Slowest (ms) | Captures in trial order (ms) |
+| ---: | ---: | ---: | ---: | --- |
+| 0 | 13.925 | 14.538 | 23.510 | 13.925 / 14.037 / 14.389 / 14.795 / 14.687 / 23.510 |
+| 1 | 13.815 | 14.629 | 20.333 | 13.815 / 14.570 / 13.859 / 14.688 / 14.930 / 20.333 |
+| 2 | 13.967 | 15.116 | 21.942 | 13.967 / 14.687 / 15.475 / 15.822 / 14.757 / 21.942 |
+| 3 | 13.544 | 16.420 | 23.444 | 13.721 / 13.544 / 16.866 / 17.695 / 15.974 / 23.444 |
+| 4 | 13.939 | 17.557 | 18.729 | 13.939 / 14.685 / 17.438 / 17.677 / 18.631 / 18.729 |
+| 5 | 13.838 | 17.428 | 21.534 | 13.838 / 15.516 / 17.660 / 17.482 / 17.375 / 21.534 |
+| 6 | 13.819 | 17.559 | 24.672 | 13.819 / 17.779 / 17.449 / 17.669 / 16.728 / 24.672 |
+| 7 | 14.654 | 17.586 | 21.669 | 14.654 / 17.434 / 17.633 / 17.539 / 18.416 / 21.669 |
+
+The three operations below overlap. Their times cannot be added. The write latency includes waiting for the checkpoint and syncing the write itself.
+
+| Overlapping operation | Fastest (ms) | Median (ms) | Slowest (ms) | Calls in trial order (ms) |
+| --- | ---: | ---: | ---: | --- |
 
 Each archive row reports one run of 21 polls. The counts and byte totals repeat across four trials. Elapsed times show the minimum, median and maximum of the four trial totals for time inside the polling calls. Lag counts consecutive durable writes still missing from the published archive.
 
@@ -94,6 +100,8 @@ Each archive row reports one run of 21 polls. The counts and byte totals repeat 
 | 64 KiB | 256 KiB | 6 | 1,377,028 | 4,327,848 | 3 | 118.386 / 125.893 / 127.481 |
 
 ### Continuous archiving
+
+A checkpoint blocked by storage pressure increments `zdb_backup_deferrals_total` for each attempt. A manual HTTP or RPC request returns a busy response. It does not increment `zdb_backup_failures_total`. A scheduled backup that exhausts its retries counts as one failure.
 
 Send `POST /admin/backup` with an empty body or `{}` to request a generated ID. To supply a name, send `{"backup_id":"nightly-01"}`. Use up to 128 ASCII letters, digits, periods, underscores or hyphens. A single or double period is invalid. An invalid body returns HTTP 400 before checkpoint capture. A file or snapshot outside the transfer budget returns HTTP 413 with `backup_too_large`.
 
@@ -117,11 +125,13 @@ The archiver uploads pages before publishing the new root. CRC32C protects the m
 
 The archiver checks every segment against the object size limit before starting an upload. If a segment is too large, the log records `segment_too_large` with the measured and allowed byte counts. The local WAL stays pinned. Increase the transfer limit to cover that segment, then let the archiver retry.
 
+For HTTP and HTTPS file downloads, the client writes and hashes each received piece. A single large HTTP chunk does not have to fit in memory. Body reads request up to 16 KiB at a time. The decoder retains up to 128 bytes of a split size line and counts at most 64 KiB of framing per response, including trailers. The configured response limit still applies to the decoded bytes. Requests that return a byte array hold the complete decoded body.
+
 Each manifest or page must fit within 8 MiB and the configured object response limit. A root can reference at most 4,096 history pages, and each segment can reference at most 4,096 timeline pages. Publication stops before exceeding those limits. The WAL stays pinned, so monitor free space and archive failures. Plan a new checkpoint and a separate archive lineage before reaching a limit. Restore skips history covered by the checkpoint, validates the selected pages and charges downloaded history and timeline pages against the restore byte budget.
 
 Point-in-time restore validates each downloaded segment before replay in a private directory. It groups up to 64 frames or 1 MiB of payload per sync. A larger frame receives its own barrier. Restore syncs the final group in each segment, checks the durable sequence and stops at the requested target before publishing the restored directory. A failed barrier aborts publication.
 
-Restore uses the server’s 64 MiB level-one target. If compaction debt blocks writes, it compacts the private staging copy before replaying another group or writing epochs. A stalled step that cannot move data stops the restore. Before publication the engine sets the database and partition epochs to one above the larger of the archive and destination epochs. It reads the destination manifest under the publication lock. A corrupt or unreadable manifest, one above the 64 MiB file limit, or an exhausted epoch requires a fresh destination. It writes durable batches bounded by the smaller of 1 MiB and the WAL frame limit. A failed batch leaves the live database untouched.
+Restore uses the server’s 64 MiB level-one target. If compaction debt blocks writes, it compacts the private staging copy before replaying another group or writing epochs. A stalled step that cannot move data stops the restore. Before publication the engine sets a new epoch on the database and every restored partition. It reads the destination manifest under the publication lock. A corrupt or unreadable manifest, one above the 64 MiB file limit, or an exhausted epoch requires a fresh destination. It writes durable batches bounded by the smaller of 1 MiB and the WAL frame limit. A failed batch leaves the live database untouched.
 
 ### Choosing a restore destination
 
@@ -145,7 +155,11 @@ Use the restore CLI with `--target-seq` or `--target-time` to stop at a specific
 
 For HTTP restore with `"replay_wal":true`, the default WAL source is the node recorded in the checkpoint. The receiving server can have a different node ID. Supply `node_id` only when selecting a specific archive. Use 1–128 ASCII letters, digits, periods, underscores or hyphens, excluding `.` and `..`. The recorded lineage must still match.
 
-A successful HTTP or CLI restore reports the checkpoint epoch in `previous_epoch`. The field `replaced_epoch` identifies the old destination epoch, or `null` if the destination had no manifest. The new epoch is one greater than the larger of the two. For example, restoring epoch 1 over epoch 2 produces epoch 3. Check `recovered_max_seq`, `wal_segments_replayed` and `wal_frames_replayed` before switching traffic. The response also includes `sst_count`, `wal_count` and `partitions_updated`.
+A successful HTTP or CLI restore reports the checkpoint epoch in `previous_epoch`. The field `replaced_epoch` identifies the old destination epoch, or `null` if the destination had no manifest. The published `new_epoch` exceeds both, as well as any supplied `last_served_epoch`. Check `recovered_max_seq`, `wal_segments_replayed` and `wal_frames_replayed` before switching traffic. The response also includes `sst_count`, `wal_count` and `partitions_updated`.
+
+Before moving traffic between directories or hosts, record the highest database epoch that clients have seen. Supply that integer as `--last-served-epoch` on the CLI or `last_served_epoch` in the HTTP body. For example, if the last deployment served epoch 527, pass `--last-served-epoch 527` even for a new empty destination. Read `new_epoch` as a 64-bit integer and save it for the next cutover.
+
+Each restore adds a random positive increment of up to 2⁴⁸ to the largest known epoch. This reduces the chance of reuse for independent restores. Only the supplied floor can guarantee ordering across paths with no shared history. Serialize cutovers, because each destination lock covers a single restore location. A client with a different epoch must refresh its snapshot.
 
 ### Interrupted restore
 
@@ -291,7 +305,7 @@ The background worker alternates between flushing immutable tables and compactin
 
 `POST /admin/raft/compact` advances each group's log snapshot independently. `compacted_groups` counts the groups that advanced. `snapshot_index` is the final group's position. HTTP 503 with `write_busy` indicates storage pressure. HTTP 500 with `compaction_failed` calls for checking storage health. Earlier groups can already have advanced. Repeating the operation skips completed work.
 
-A Raft proposal group can span multiple WAL frames. An administrative command syncs its frame and all earlier frames before publishing shared policy, membership, schema or retention changes. If the group ends there, that barrier covers the applied position too. Later unsynced frames require another barrier. Under storage pressure, submitted frames keep their log positions. Only the remaining proposals receive `WRITE_BUSY`. A follower retries a refused vote or append before processing later messages. A candidate becomes leader after persisting the no-op for its term. If a manual garbage collection returns `write_busy`, retry the operation to resume. Earlier cleanup pages can already be durable.
+A Raft proposal group can span multiple WAL frames. An administrative command syncs its frame and all earlier frames before publishing shared policy, membership, schema or retention changes. When a record change and its applied position share one WAL frame, a successful synchronous write covers both. The engine checks the exact batch sequence against the durable watermark. Later unsynced frames, deferred writes and standalone applied positions require a covering barrier before the group can report success. Under storage pressure, submitted frames keep their log positions. Only the remaining proposals receive `WRITE_BUSY`. A follower retries a refused vote or append before processing later messages. A candidate becomes leader after persisting the no-op for its term. If a manual garbage collection returns `write_busy`, retry the operation to resume. Earlier cleanup pages can already be durable.
 
 When using the Blood LSM directly with `background_compaction=true`, start `run_background_worker_loop` before serving writes and call `stop_background_worker` on shutdown. Without a worker a caller waiting for capacity may block indefinitely. Finish any outstanding group before retrying.
 
@@ -313,7 +327,7 @@ W10 measures asynchronous offline processing, including receipt hits and conflic
 
 Run `node bench/compare/build_release.mjs` and `node bench/compare/run_wal_rollover.mjs` from the repository root. Verify saved measurements with `node bench/compare/run_wal_rollover.mjs --verify bench/results/wal-rollover.json`. The driver checks segment counts, WAL byte totals and barrier counts. Run from a clean commit and save the report under `build/`. The `--allow-dirty` flag is for local diagnostics. Each inline append requires one file barrier and each separate-watermark append requires two. A rollover adds three more in these preallocated workloads. The benchmark checks each append after stopping its timer, then verifies the setup and replay counts independently. It computes nearest-rank percentiles from the pooled observations. The [build record](BENCHMARKS.md) links the compiler and executable hashes to a Git archive. It runs four pairs per workload, alternating the first mode in each pair. The benchmark times synchronous, single-key WAL appends. Each batch overwrites a five-byte key with a fixed-size value. It excludes opening the first segment, building the input and replay verification. Reopening each log must reproduce the contents and order of every batch.
 
-The [raw samples](../bench/results/wal-rollover.json) come from one Apple M5 Max with 48 GiB RAM and an internal 2 TB SSD using APFS. The host ran macOS, Darwin 25.4.0 arm64, with Blood 0.0.28 in release mode. All 23,412 file barriers completed with `F_FULLFSYNC`. There were no fallbacks or failed barriers. The smaller segments exercise frequent rotation. The larger segments use the server default. The two workloads also have different value sizes. Only compare durability modes within the same workload.
+The [raw samples](../bench/results/wal-rollover.json) come from one Apple M5 Max with 48 GiB RAM and an internal 2 TB SSD using APFS. The host ran macOS, Darwin 25.4.0 arm64, with Blood 0.0.28 in release mode. Of 23,412 file barriers, 23,412 used `F_FULLFSYNC`, 0 fell back to `fsync` and 0 failed. The smaller segments exercise frequent rotation. The larger segments use the server default. The two workloads also have different value sizes. Only compare durability modes within the same workload.
 
 | Segment | Value | Watermark | Appends | Rotations | Ordinary p50 / p95 / p99 / max (ms) | Rotating p50 / p95 / p99 / max (ms) |
 | --- | --- | --- | ---: | ---: | ---: | ---: |

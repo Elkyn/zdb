@@ -1347,75 +1347,130 @@ priv fn write_body_piece(
     offset + count
 }
 
-priv fn step_chunked_body(
-    raw: std.bytes.Bytes,
-    mut pos: u64,
-    mut total_decoded: u64,
+priv enum ChunkPhase { Size, SizeLf, Data, DataCr, DataLf, Trailer, TrailerLf, Done }
+
+/// The only retained bytes are a split size line. The transfer budget
+/// charges framing separately, even if the decoded entity is very small.
+priv struct ChunkReader {
+    phase: ChunkPhase = .Size,
+    line: Vec<u8>,
+    remaining: u64 = 0u64,
+    decoded: u64 = 0u64,
+    framing: u64 = 0u64,
+    trailer_len: u64 = 0u64,
+    colon: bool = false,
+}
+
+priv fn ChunkReader.new() -> ChunkReader {
+    ChunkReader { line: Vec.with_capacity(128u64) }
+}
+
+priv fn parse_chunk_size(line_bytes: [u8]) -> u64 fails { ObjectStoreError } {
+    let semi = line_bytes.len
+    for i in 0..line_bytes.len {
+        if line_bytes[i] == ';' { semi = i; break }
+    }
+    let hex_str = try { std.bytes.to_str(line_bytes[0u64..semi])? } catch { _ => fail ObjectStoreError.HttpError }
+    let trimmed = hex_str.trim()
+    if trimmed.len() == 0u64 { fail .HttpError }
+    let chunk_sz: u64 = 0u64
+    for i in 0..trimmed.len() {
+        let ch = trimmed.byte(i)
+        let d: u64 = if ch >= '0' && ch <= '9' {
+            (ch - '0').to_u64()
+        } else if ch >= 'a' && ch <= 'f' {
+            (ch - 'a' + 10u8).to_u64()
+        } else if ch >= 'A' && ch <= 'F' {
+            (ch - 'A' + 10u8).to_u64()
+        } else {
+            fail .HttpError
+        }
+        if chunk_sz > (std.u64.MAX >> 4u64) { fail .ResponseTooLarge }
+        chunk_sz = (chunk_sz << 4u64) | d
+    }
+    chunk_sz
+}
+
+priv fn ChunkReader.feed(
+    mut c: ChunkReader,
+    incoming: [u8],
     max_bytes: u64,
     sink: ClientSink,
     mut mem_out: Vec<u8>,
     mut hasher: std.crypto.Sha256,
 ) -> bool needs { std.sys.Fs } fails { ObjectStoreError } {
-    while true {
-        let rv = raw.view_of()
-        let rem = rv[pos..rv.len]
-        let crlf: Option<u64> = find_sub_pos(rem, 0u64, "\r\n")
-        let line_len = match crlf {
-            .Some(l) => l,
-            .None => {
-                if rem.len > 128u64 { fail .HttpError }
-                return false
+    let pos = 0u64
+    while pos < incoming.len {
+        if c.phase is .Done { return true }
+        if c.phase is .Data {
+            let count = std.num.min(c.remaining, incoming.len - pos)
+            c.decoded = write_body_piece(
+                incoming[pos..(pos + count)], c.decoded, .None, max_bytes, sink, mut mem_out, mut hasher,
+            )?
+            c.remaining -= count
+            pos += count
+            if c.remaining == 0u64 { c.phase = .DataCr }
+            continue
+        }
+        if c.framing >= 65536u64 { fail .ResponseTooLarge }
+        c.framing += 1u64
+        let ch = incoming[pos]
+        pos += 1u64
+        match c.phase {
+            .Size => {
+                if ch == '\r' {
+                    c.phase = .SizeLf
+                } else {
+                    if c.line.len() >= 128u64 || (ch < 32u8 && ch != '\t') || ch == 127u8 {
+                        fail .HttpError
+                    }
+                    c.line.push(ch)
+                }
             }
-        }
-        let line_bytes = rem[0u64..line_len]
-        let semi = line_bytes.len
-        for i in 0..line_bytes.len {
-            if line_bytes[i] == ';' { semi = i; break }
-        }
-        let hex_str = try { std.bytes.to_str(line_bytes[0u64..semi])? } catch { _ => fail ObjectStoreError.HttpError }
-        let trimmed = hex_str.trim()
-        if trimmed.len() == 0u64 { fail .HttpError }
-        let chunk_sz: u64 = 0u64
-        for i in 0..trimmed.len() {
-            let ch = trimmed.byte(i)
-            let d: u64 = if ch >= '0' && ch <= '9' {
-                (ch - '0').to_u64()
-            } else if ch >= 'a' && ch <= 'f' {
-                (ch - 'a' + 10u8).to_u64()
-            } else if ch >= 'A' && ch <= 'F' {
-                (ch - 'A' + 10u8).to_u64()
-            } else {
-                fail .HttpError
+            .SizeLf => {
+                if ch != '\n' { fail .HttpError }
+                c.remaining = parse_chunk_size(c.line.view_of())?
+                c.line.clear()
+                if c.decoded > max_bytes || c.remaining > max_bytes - c.decoded { fail .ResponseTooLarge }
+                c.phase = if c.remaining == 0u64 { ChunkPhase.Trailer } else { ChunkPhase.Data }
             }
-            if chunk_sz > (std.u64.MAX >> 4u64) { fail .ResponseTooLarge }
-            chunk_sz = (chunk_sz << 4u64) | d
-        }
-
-        if chunk_sz == 0u64 {
-            let after_zero = pos + line_len + 2u64
-            if rv.len >= after_zero + 2u64 && rv[after_zero] == '\r' && rv[after_zero + 1u64] == '\n' {
-                return true
+            .DataCr => {
+                if ch != '\r' { fail .HttpError }
+                c.phase = .DataLf
             }
-            if rv.len > after_zero && find_sub_pos(rv, pos + line_len, "\r\n\r\n") is .Some(_) {
-                return true
+            .DataLf => {
+                if ch != '\n' { fail .HttpError }
+                c.phase = .Size
             }
-            return false
+            .Trailer => {
+                if ch == '\r' {
+                    c.phase = .TrailerLf
+                } else {
+                    if (ch < 32u8 && ch != '\t') || ch == 127u8 { fail .HttpError }
+                    if !c.colon {
+                        if ch == ':' {
+                            if c.trailer_len == 0u64 { fail .HttpError }
+                            c.colon = true
+                        } else if ch <= 32u8 { fail .HttpError }
+                    }
+                    c.trailer_len += 1u64
+                }
+            }
+            .TrailerLf => {
+                if ch != '\n' { fail .HttpError }
+                if c.trailer_len == 0u64 {
+                    c.phase = .Done
+                    return true
+                }
+                if !c.colon { fail .HttpError }
+                c.trailer_len = 0u64
+                c.colon = false
+                c.phase = .Trailer
+            }
+            .Data | .Done => fail .HttpError,
         }
-
-        if total_decoded > max_bytes || chunk_sz > max_bytes - total_decoded {
-            fail .ResponseTooLarge
-        }
-        let data_start = pos + line_len + 2u64
-        let needed = data_start + chunk_sz + 2u64
-        if rv.len < needed { return false }
-        if rv[data_start + chunk_sz] != '\r' || rv[data_start + chunk_sz + 1u64] != '\n' {
-            fail .HttpError
-        }
-        let piece = rv[data_start..(data_start + chunk_sz)]
-        total_decoded = write_body_piece(piece, total_decoded, .None, max_bytes, sink, mut mem_out, mut hasher)?
-        pos = needed
     }
-    false
+    c.phase is .Done
 }
 
 priv fn ObjectStoreClient.build_http_req(
@@ -1624,19 +1679,15 @@ priv fn execute_http_plain_core(
     let hasher = std.crypto.Sha256.new()
 
     if head.is_chunked {
-        let cbuf = std.bytes.Bytes.with_capacity(4096u64)
-        if rx.len() > body_start {
-            cbuf.push_bytes(rx.view_of()[body_start..rx.len()])
-        }
-        let pos: u64 = 0u64
-        let total_decoded: u64 = 0u64
+        let reader = ChunkReader.new()
+        let complete = reader.feed(rx.view_of()[body_start..rx.len()], effective_max_body, sink, mut mem_out, mut hasher)?
         while true {
-            if step_chunked_body(cbuf, mut pos, mut total_decoded, effective_max_body, sink, mut mem_out, mut hasher)? {
+            if complete {
                 let sha = if sink is .File { .. } { hasher.finish() } else { empty_sha }
                 return (
-                    HttpMeta { status: head.status, content_length: total_decoded },
+                    HttpMeta { status: head.status, content_length: reader.decoded },
                     move mem_out,
-                    StreamDownloadResult { bytes_written: total_decoded, sha256: sha },
+                    StreamDownloadResult { bytes_written: reader.decoded, sha256: sha },
                 )
             }
             if std.sys.Clock.now() >= deadline_ns { fail .RequestTimedOut }
@@ -1645,8 +1696,7 @@ priv fn execute_http_plain_core(
             match r_res {
                 .Ok(n) => {
                     if n == 0u64 { fail .UnexpectedEof }
-                    cbuf.push_bytes(tmp.view_of())
-                    if cbuf.len() > effective_max_body + 65536u64 { fail .ResponseTooLarge }
+                    complete = reader.feed(tmp.view_of(), effective_max_body, sink, mut mem_out, mut hasher)?
                 }
                 .Err(e) => {
                     if e.kind == .WouldBlock {
@@ -1929,24 +1979,19 @@ priv fn execute_https_tls_core(
     let hasher = std.crypto.Sha256.new()
 
     if head.is_chunked {
-        let cbuf = std.bytes.Bytes.with_capacity(4096u64)
-        if rx.len() > body_start {
-            cbuf.push_bytes(rx.view_of()[body_start..rx.len()])
+        let reader = ChunkReader.new()
+        let step_res: Result<bool, ObjectStoreError> = try {
+            reader.feed(rx.view_of()[body_start..rx.len()], effective_max_body, sink, mut mem_out, mut hasher)?
         }
-        let pos: u64 = 0u64
-        let total_decoded: u64 = 0u64
         while true {
-            let step_res: Result<bool, ObjectStoreError> = try {
-                step_chunked_body(cbuf, mut pos, mut total_decoded, effective_max_body, sink, mut mem_out, mut hasher)?
-            }
             match step_res {
                 .Ok(true) => {
                     cur_stream.close()
                     let sha = if sink is .File { .. } { hasher.finish() } else { empty_sha }
                     return (
-                        HttpMeta { status: head.status, content_length: total_decoded },
+                        HttpMeta { status: head.status, content_length: reader.decoded },
                         move mem_out,
-                        StreamDownloadResult { bytes_written: total_decoded, sha256: sha },
+                        StreamDownloadResult { bytes_written: reader.decoded, sha256: sha },
                     )
                 }
                 .Ok(false) => {}
@@ -1964,10 +2009,8 @@ priv fn execute_https_tls_core(
             cur_stream = move s2
             match flow {
                 .Moved { .. } => {
-                    cbuf.push_bytes(tmp.view_of())
-                    if cbuf.len() > effective_max_body + 65536u64 {
-                        cur_stream.close()
-                        fail .ResponseTooLarge
+                    step_res = try {
+                        reader.feed(tmp.view_of(), effective_max_body, sink, mut mem_out, mut hasher)?
                     }
                 }
                 .Blocked => {
@@ -2291,6 +2334,77 @@ test "ObjectStoreClient sends configured Authorization bearer header" {
             assert bad_res is .Err(.InvalidEndpoint)
         }
         assert std.sync.Shared.with(saw_auth) { a => a.load(.Acquire) }
+    }
+}
+
+test "chunked bodies survive split boundaries, enforce framing and charge only data to the sink" {
+    provide { std.sys.Host } {
+        let wire = std.bytes.of_str("3;part=1\r\nabc\r\n2\r\nde\r\n0\r\nETag: value\r\n\r\n")
+        let hash = std.crypto.Sha256.new()
+        let mem: Vec<u8> = Vec.new()
+        for split in 0u64..wire.len() {
+            let c = ChunkReader.new()
+            mem.clear()
+            assert !c.feed(wire.view_of()[0u64..split], 5u64, .Memory, mut mem, mut hash)?
+            assert c.feed(wire.view_of()[split..wire.len()], 5u64, .Memory, mut mem, mut hash)?
+            assert c.feed("trailing", 5u64, .Memory, mut mem, mut hash)?
+            assert c.decoded == 5u64 && std.bytes.eq(mem.view_of(), "abcde")
+        }
+        mem.clear()
+        let bytes = ChunkReader.new()
+        for i in 0u64..wire.len() {
+            let done = bytes.feed(wire.view_of()[i..(i + 1u64)], 5u64, .Memory, mut mem, mut hash)?
+            assert done == (i + 1u64 == wire.len())
+        }
+        assert std.bytes.eq(mem.view_of(), "abcde")
+        for invalid in ["z\r\n", "\r\n", "2\nab", "1\r\na!\n", "1\r\na\r!", "0\r\ninvalid\r\n\r\n", "0\r\n\r!"] {
+            let c = ChunkReader.new()
+            let data = std.bytes.of_str(invalid)
+            let bad = try { c.feed(data.view_of(), 5u64, .Discard, mut mem, mut hash)? }
+            assert bad is .Err(.HttpError)
+        }
+        for excessive in ["6\r\n", "4\r\nabcd\r\n2\r\n", "10000000000000000\r\n"] {
+            let c = ChunkReader.new()
+            let data = std.bytes.of_str(excessive)
+            let big = try { c.feed(data.view_of(), 5u64, .Discard, mut mem, mut hash)? }
+            assert big is .Err(.ResponseTooLarge)
+        }
+        let c = ChunkReader.new()
+        assert !c.feed("0\r\nx:", 1u64, .Discard, mut mem, mut hash)?
+        for _ in 0u64..4095u64 {
+            assert !c.feed("0123456789abcdef", 1u64, .Discard, mut mem, mut hash)?
+        }
+        let over = try { c.feed("0123456789abcdef", 1u64, .Discard, mut mem, mut hash)? }
+        assert over is .Err(.ResponseTooLarge)
+    }
+}
+
+test "chunked file download writes and hashes each piece before a large chunk ends" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hemefox-chunk-")?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/out"
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let sink = ClientSink.File { raw_fd: fd.borrow().raw_fd() }
+        let mem: Vec<u8> = Vec.new()
+        let hash = std.crypto.Sha256.new()
+        let expected = std.crypto.Sha256.new()
+        let piece: Vec<u8> = Vec.with_capacity(stream_chunk_bytes)
+        for i in 0u64..stream_chunk_bytes { piece.push((i % 251u64).to_u8()) }
+        let c = ChunkReader.new()
+        let limit = 1048576u64
+        assert !c.feed("100000\r\n", limit, sink, mut mem, mut hash)?
+        for i in 0u64..64u64 {
+            assert !c.feed(piece.view_of(), limit, sink, mut mem, mut hash)?
+            expected.update(piece.view_of())
+            assert c.decoded == (i + 1u64) * stream_chunk_bytes
+            assert c.line.len() == 0u64 && mem.len() == 0u64
+            if i == 0u64 { assert std.bytes.eq(std.sys.Fs.read(path)?.view_of(), piece.view_of()) }
+        }
+        assert c.feed("\r\n0\r\n\r\n", limit, sink, mut mem, mut hash)?
+        assert c.decoded == limit && std.sys.Fs.read(path)?.len() == limit
+        assert hash.finish() == expected.finish()
     }
 }
 

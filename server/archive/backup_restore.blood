@@ -114,6 +114,7 @@ pub struct RestoreFromArchiveOptions {
     pub replay_wal: bool = false,
     pub node_id: str = "",
     pub allow_legacy_lineage: bool = false,
+    pub last_served_epoch: u64 = 0,
 }
 
 @derive(Eq)
@@ -2219,11 +2220,15 @@ pub fn BackupManager.restore_from_store_pitr_for_node(
         replay_wal,
         node_id,
         false,
+        0u64,
     )?
 }
 
-priv fn next_restore_epoch(target: str, archive_epoch: u64) -> (Option<u64>, u64)
-    needs { std.os.Libc, std.sys.Fs } fails { BackupError }
+// Different target directories have independent locks. The last served
+// value supplies the cross-directory floor, while a random increment
+// separates independent restores that have no shared deployment history.
+priv fn next_restore_epoch(target: str, archive_epoch: u64, last_served_epoch: u64) -> (Option<u64>, u64)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { BackupError }
 {
     let destination: Option<u64> = .None
     match try { zdb_server.archive.local_object_store.destination_manifest(target)? } {
@@ -2235,9 +2240,19 @@ priv fn next_restore_epoch(target: str, archive_epoch: u64) -> (Option<u64>, u64
         .Err(.NotFound) => {}
         .Err(_) => fail .InvalidTargetDir,
     }
-    let floor = std.num.max(archive_epoch, destination.unwrap_or(0u64))
+    let floor = std.num.max(last_served_epoch, std.num.max(archive_epoch, destination.unwrap_or(0u64)))
     if floor == std.u64.MAX { fail .InvalidTargetDir }
-    (destination, floor + 1u64)
+    let nonce = try { std.sys.Random.bytes(8u64)? } catch { _ => fail .RestoreWriteFailed }
+    let room = std.num.min(1u64 << 48u64, std.u64.MAX - floor)
+    let step = 1u64 + std.bytes.load_u64_le(nonce.view_of(), 0u64) % room
+    (destination, floor + step)
+}
+
+priv fn remove_staged_watermark(path: str) needs { zdb_core.io.storage_io.StorageIo } fails { BackupError } {
+    try { zdb_core.io.storage_io.StorageIo.remove(path)? } catch {
+        zdb_core.io.storage_io.StorageError.FileNotFound => {}
+        e => fail wrap_lsm(.Io(e)),
+    }
 }
 
 priv fn restore_from_store_pitr_for_node_internal(
@@ -2250,6 +2265,7 @@ priv fn restore_from_store_pitr_for_node_internal(
     replay_wal: bool,
     node_id: str,
     allow_legacy_lineage: bool,
+    last_served_epoch: u64,
 ) -> RestoreSummary needs { std.os.Libc,
     std.sys.Fs,
     std.sys.Net,
@@ -2426,7 +2442,7 @@ priv fn restore_from_store_pitr_for_node_internal(
         let guard = claim_restore_destination(clean_target)?
         errdefer guard.close()
         if checked_destination(client, target_data_dir)? != clean_target { fail .InvalidTargetDir }
-        let (replaced, next_epoch) = next_restore_epoch(clean_target, prev_epoch)?
+        let (replaced, next_epoch) = next_restore_epoch(clean_target, prev_epoch, last_served_epoch)?
         replaced_epoch = replaced
         new_epoch = next_epoch
         try { lsm.set_database_epoch(new_epoch)? } catch { e => fail wrap_lsm(e) }
@@ -2436,12 +2452,7 @@ priv fn restore_from_store_pitr_for_node_internal(
     defer ownership.close()
 
     let dmeta_path = "${absolute_staging}/wal/${zdb_core.storage.wal.wal_durable_meta_filename}"
-    let rm_res: Result<(), zdb_core.io.storage_io.StorageError> = try {
-        zdb_core.io.storage_io.StorageIo.remove(dmeta_path)?
-    }
-    if rm_res is .Err(re) && re != .FileNotFound {
-        fail .BackupIntegrityMismatch
-    }
+    remove_staged_watermark(dmeta_path)?
 
     fsync_dir_path("${staging_path}/sst")?
     fsync_dir_path("${staging_path}/wal")?
@@ -2573,6 +2584,7 @@ pub fn BackupManager.restore_from_archive(
         opts.replay_wal,
         opts.node_id,
         opts.allow_legacy_lineage,
+        opts.last_served_epoch,
     )?
 }
 
@@ -2850,7 +2862,7 @@ test "in-place restore removes higher-numbered post-backup WAL and unlisted file
             BackupManager.restore_from_store(client, "snap-rollback", live_dir)?
         }
         assert rsum.previous_epoch == pre_backup_epoch
-        assert rsum.new_epoch == pre_backup_epoch + 1u64
+        assert rsum.new_epoch > pre_backup_epoch
 
         assert !std.sys.Fs.exists("${live_dir}/wal/wal_00009999.log")?
         assert !std.sys.Fs.exists("${live_dir}/sst/sst_00009999.sst")?
@@ -3026,14 +3038,14 @@ test "tampered backup objects and invalid HMAC signatures fail restore without c
             assert std.sys.Fs.read_text(sentinel)? == "intact-before-restore"
 
             let rsum = BackupManager.restore_from_store(client, "signed-snap", dst_dir)?
-            assert rsum.new_epoch == 2u64
+            assert rsum.new_epoch > rsum.previous_epoch
             assert !std.sys.Fs.exists(sentinel)?
             let nested = "${base}/created/for/restore/db"
             let initial = BackupManager.restore_from_store(client, "signed-snap", nested)?
-            assert initial.new_epoch == 2u64 && std.sys.Fs.exists("${nested}/MANIFEST")?
+            assert initial.new_epoch > initial.previous_epoch && initial.new_epoch != rsum.new_epoch && std.sys.Fs.exists("${nested}/MANIFEST")?
             let retry = BackupManager.restore_from_store(client, "signed-snap", nested)?
             assert initial.previous_epoch == 1u64 && initial.replaced_epoch is .None
-            assert retry.previous_epoch == 1u64 && retry.replaced_epoch == .Some(2u64) && retry.new_epoch == 3u64
+            assert retry.previous_epoch == 1u64 && retry.replaced_epoch == .Some(initial.new_epoch) && retry.new_epoch > initial.new_epoch
             let reopened = zdb_core.storage.lsm.LsmEngine.open(nested, zdb_core.storage.lsm.LsmConfig {})?
             assert reopened.stats().database_epoch == retry.new_epoch
             reopened.close()
@@ -3043,7 +3055,10 @@ test "tampered backup objects and invalid HMAC signatures fail restore without c
             let refused = try { BackupManager.restore_from_store(client, "signed-snap", corrupt)? }
             assert refused is .Err(.InvalidTargetDir)
             assert std.sys.Fs.read_text("${corrupt}/MANIFEST")? == "bad"
-            assert (try { next_restore_epoch(nested, std.u64.MAX)? }) is .Err(.InvalidTargetDir)
+            assert (try { next_restore_epoch(nested, std.u64.MAX, 0u64)? }) is .Err(.InvalidTargetDir)
+            assert (try { next_restore_epoch(nested, 1u64, std.u64.MAX)? }) is .Err(.InvalidTargetDir)
+            let (_, final_epoch) = next_restore_epoch(nested, 1u64, std.u64.MAX - 1u64)?
+            assert final_epoch == std.u64.MAX
         }
     }
 }
@@ -3154,7 +3169,7 @@ test "generateImmutableBackupId produces collision-resistant safe IDs and restor
             })?
         }
         assert rsum.backup_name == id1
-        assert rsum.new_epoch == 2u64
+        assert rsum.new_epoch > rsum.previous_epoch
 
         let relative = "restore-relative-${std.sys.Clock.now()}"
         defer { let _ = try { std.sys.Fs.remove_tree(relative)? } }
@@ -3170,7 +3185,7 @@ test "generateImmutableBackupId produces collision-resistant safe IDs and restor
             })?
             let reopened = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {})?
             defer reopened.close()
-            assert restored.new_epoch == 2u64 && reopened.stats().database_epoch == 2u64
+            assert restored.new_epoch > restored.previous_epoch && reopened.stats().database_epoch == restored.new_epoch
             let pe = make_test_pe(reopened)
             defer pe.close()
             let path = zdb_core.model.path.Path.parse("/orgs/acme/posts/p1")?
@@ -5028,5 +5043,16 @@ test "restore refuses stalled writes when no compaction can advance the staged e
         let payload = zdb_core.storage.wal.encode_batch_payload([zdb_core.storage.wal.BatchEntry.put("k", "v")], [])
         assert (try { group.append(db, 1u64, payload.view_of())? }) is .Err(.RestoreWriteStalled)
         assert db.latest_applied_seq() == 0u64 && db.latest_durable_seq() == 0u64
+    }
+}
+
+test "archive restore reports local I/O failure when staged watermark cleanup is denied" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(220u64, zdb_core.io.sim_io.StorageFaultConfig {
+        fail_remove_after: .Some(0u64),
+    })
+    defer sim.close()
+    provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()) } {
+        let r = try { remove_staged_watermark("staging/wal/watermark")? }
+        assert r is .Err(.Storage(.Io(.AccessDenied)))
     }
 }

@@ -35,7 +35,8 @@ for (const [i, r] of runs.entries()) {
   assert.equal(r.segment_bytes, i % 2 ? 16777216 : 65536);
   assert.equal(r.file_sync, runs[0].file_sync);
   assert.equal(r.crc, runs[0].crc);
-  assert(["F_FULLFSYNC (fsync fallback)", "fdatasync (fsync fallback)"].includes(r.file_sync));
+  const os = saved ? saved.platform : platform();
+  assert.equal(r.file_sync, os === "darwin" ? "F_FULLFSYNC (fsync fallback)" : "fdatasync (fsync fallback)");
   const { primary, fallback, failed } = r.file_barriers;
   assert(Number.isSafeInteger(primary) && primary >= 0);
   assert(Number.isSafeInteger(fallback) && fallback >= 0);

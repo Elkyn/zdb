@@ -41,6 +41,9 @@ test "archive: LocalObjectStoreServer HTTP backup and restore increments databas
         let base = tmp.path()
         let store_dir = "${base}/objstore"
         let live_dir = "${base}/live_data"
+        let other_dir = "${base}/other-restored-data"
+        let other_epoch = 0u64
+        let issued_epoch = 0u64
         let restored_dir = "${base}/restored_data"
         std.sys.Fs.make_dir_all(live_dir)?
         std.sys.Fs.make_dir_all(restored_dir)?
@@ -152,14 +155,70 @@ test "archive: LocalObjectStoreServer HTTP backup and restore increments databas
                         payload: move pre_doc,
                     }, .None)?
 
-                    // Restore into restored_dir -> database_epoch increments 1 -> 2
+                    // Restore to a fresh directory and retain the published epoch.
                     let rsum = zdb_server.archive.backup_restore.BackupManager.restore_from_store(
                         obj_client,
                         "snap-1",
                         restored_dir,
                     )?
                     assert rsum.previous_epoch == 1u64
-                    assert rsum.new_epoch == 2u64
+                    assert rsum.new_epoch > rsum.previous_epoch
+                    issued_epoch = rsum.new_epoch
+                    let other = zdb_server.archive.backup_restore.BackupManager.restore_from_store(
+                        obj_client, "snap-1", other_dir,
+                    )?
+                    assert other.replaced_epoch is .None && other.new_epoch != issued_epoch
+                    other_epoch = other.new_epoch
+                }
+            }
+
+            // Acquire a real resume cursor from another independent restore
+            // of the same checkpoint, with the same path and revision.
+            let other_cursor: Option<zdb_core.codec.wire_codec.Cursor> = .None
+            {
+                let rest_cfg = zdb_server.config.ServerConfig.parse_slice([
+                    "--mode=single-node",
+                    "--listen=127.0.0.1:0",
+                    "--data-dir",
+                    other_dir.clone(),
+                    "--allow-anonymous-dev",
+                ], .None)?
+
+                let rest_px = zdb_core_posix.posix_io.PosixStorageIo.new(other_dir)
+                defer rest_px.close()
+
+                provide { zdb_core_posix.posix_io.PosixStorageLayer(rest_px.handle()), zdb_core_posix.real_clock.RealClock } {
+                    let rest_rt = zdb_server.http_ws.ServerRuntime.init(
+                        rest_cfg,
+                        zdb_server.logger.Logger.default(),
+                        zdb_server.metrics.MetricsRegistry.new(),
+                    )?
+                    defer rest_rt.close()
+
+                    assert rest_rt.partition_engine.database_epoch() == other_epoch
+                    let prh_live = rest_rt.prh_state.share()
+                    provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh_live) } {
+                        let out = std.sync.Shared.with_mutex(rest_rt.realtime) { mut eng =>
+                            eng.register_connection(1u64, "default")
+                            eng.subscribe_class_a(
+                                1u64,
+                                zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+                                .DirectCollection,
+                                .None,
+                                .None,
+                            )?
+                        }
+                        match move out {
+                            .Ok(ack) => {
+                                assert ack.cursor.database_epoch == other_epoch
+                                other_cursor = .Some(ack.cursor)
+                            }
+                            .Resync(_) => { assert false }
+                        }
+                    }
+                    std.sync.Shared.with_mutex(rest_rt.realtime) { mut eng =>
+                        eng.unsubscribe_connection(1u64)
+                    }
                 }
             }
 
@@ -182,13 +241,13 @@ test "archive: LocalObjectStoreServer HTTP backup and restore increments databas
                 )?
                 defer rest_rt.close()
 
-                assert rest_rt.partition_engine.database_epoch() == 2u64
+                assert rest_rt.partition_engine.database_epoch() == issued_epoch
                 let meta_key = zdb_core.codec.storage_codec.encode_meta_key("orgs", "database_epoch")
                 let meta_raw_opt = rest_rt.lsm.get(meta_key.view_of(), .None)?
                 assert meta_raw_opt is .Some(_)
                 if meta_raw_opt is .Some(raw) {
                     assert raw.len() == 8u64
-                    assert read_u64_be_bytes(raw.view_of()) == 2u64
+                    assert read_u64_be_bytes(raw.view_of()) == issued_epoch
                 }
 
                 // Pre-backup data intact, post-backup write absent
@@ -223,9 +282,27 @@ test "archive: LocalObjectStoreServer HTTP backup and restore increments databas
                         }
                         .Ok(_) => { assert false }
                     }
+                    let other_out = std.sync.Shared.with_mutex(rest_rt.realtime) { mut eng =>
+                        eng.register_connection(2u64, "default")
+                        eng.subscribe_class_a(
+                            2u64,
+                            zdb_core.model.path.Path.parse("/orgs/acme/posts")?,
+                            .DirectCollection,
+                            .None,
+                            other_cursor,
+                        )?
+                    }
+                    match move other_out {
+                        .Resync(sig) => {
+                            assert sig.code == .ForceResync
+                            assert sig.reason == .EpochChanged
+                        }
+                        .Ok(_) => { assert false }
+                    }
                 }
                 std.sync.Shared.with_mutex(rest_rt.realtime) { mut eng =>
                     eng.unsubscribe_connection(1u64)
+                    eng.unsubscribe_connection(2u64)
                 }
 
                 // Client SyncPullReq over HttpWsServer with old epoch=1 receives ErrorResp(force_resync)

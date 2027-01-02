@@ -56,8 +56,136 @@ priv fn measure(dir: str, trial: u64, posix: zdb_core_posix.posix_io.PosixStorag
     }
 }
 
-priv fn run_one(trial: u64)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, zdb_core_posix.checksum.CrcInstructions }
+priv struct Timings {
+    compact_ns: u64 = 0u64,
+    checkpoint_ns: u64 = 0u64,
+    writer_ns: u64 = 0u64,
+    cut_seq: u64 = 0u64,
+    writer_seq: u64 = 0u64,
+    waited: bool = false,
+}
+
+// Force a real three-way overlap without adding delays to the database.
+// The cut must exclude the concurrent write. Discard no slow samples.
+priv fn measure_contention(dir: str, trial: u64, posix: zdb_core_posix.posix_io.PosixStorageIo)
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Stdio, std.os.Libc,
+        zdb_core_posix.checksum.CrcInstructions, std.tasks.Tasks }
+    fails { zdb_core.storage.lsm.LsmError, std.sys.IoError }
+{
+    let cfg = zdb_core.storage.lsm.LsmConfig {
+        l0_compaction_trigger: 4u64, l0_stall_count: 12u64,
+        auto_compact_on_flush: true, background_compaction: false, wal_sync_durable_meta_per_commit: true,
+    }
+    let value = Vec.filled(1024u64, 85u8)
+    let times = std.sync.Shared.new_mutex(Timings {})
+    defer std.sync.Shared.release_mutex(move times)
+    {
+        let db = zdb_core.storage.lsm.LsmEngine.open(dir, cfg)?
+        defer db.close()
+        for level0 in 0u64..5u64 {
+            let batch = zdb_core.storage.wal.WriteBatch.new()
+            for i in 0u64..1024u64 { batch.put("$level0/$i", value.view_of()) }
+            let _ = db.apply_write_batch(batch, true)?
+            if level0 < 4u64 {
+                let cut = db.create_checkpoint()?
+                cut.close()
+            }
+        }
+        let target = db.latest_seq()
+        if db.stats().l0_count != 4u64 || target != 5u64 { fail zdb_core.storage.lsm.LsmError.EnginePoisoned }
+        let ready = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move ready)
+        let launch = zdb_bench.stats.now_ns()
+        std.tasks.parallel_for(3u64, { worker =>
+            let engine = db.share()
+            defer engine.close()
+            let gate = ready.share()
+            defer std.sync.Shared.release_atomic(move gate)
+            let samples = times.share()
+            defer std.sync.Shared.release_mutex(move samples)
+            let _ = std.sync.Shared.with(gate) { v => v.fetch_add(1u64, .AcqRel) }
+            let probe = std.sync.Channel.new<()>(1u64)
+            defer std.sync.Channel.release(move probe)
+            let arrived = false
+            while zdb_bench.stats.elapsed_ns_since(launch) < 5_000_000_000u64 {
+                if (std.sync.Shared.with(gate) { v => v.load(.Acquire) == 3u64 }) {
+                    if worker == 0u64 || (worker == 1u64 && engine.maintenance_active()) ||
+                        (worker == 2u64 && engine.checkpoint_waiting()) {
+                        arrived = true
+                        break
+                    }
+                }
+                let _ = probe.recv_timeout(100_000u64)
+            }
+            if arrived {
+                let start = zdb_bench.stats.now_ns()
+                if worker == 0u64 {
+                    let result = try { engine.compact_step()? }
+                    let ns = zdb_bench.stats.elapsed_ns_since(start)
+                    if result is .Ok(step) {
+                        if step.status == .Compacted { std.sync.Shared.with_mutex(samples) { mut t => t.compact_ns = ns } }
+                    }
+                } else if worker == 1u64 {
+                    let result = try { engine.create_checkpoint()? }
+                    let ns = zdb_bench.stats.elapsed_ns_since(start)
+                    match move result {
+                        .Ok(cut) => {
+                            defer cut.close()
+                            std.sync.Shared.with_mutex(samples) { mut t =>
+                                t.checkpoint_ns = ns
+                                t.waited = cut.waited_for_maintenance
+                                t.cut_seq = cut.seq
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                } else {
+                    let result = try { engine.apply_batch([zdb_core.storage.wal.BatchEntry.put("after", value.view_of())], [], true)? }
+                    let ns = zdb_bench.stats.elapsed_ns_since(start)
+                    if result is .Ok(seq) {
+                        std.sync.Shared.with_mutex(samples) { mut t =>
+                            t.writer_ns = ns
+                            t.writer_seq = seq
+                        }
+                    }
+                }
+            }
+        })
+    }
+    let (compact, capture, writer) = std.sync.Shared.with_mutex(times) { t => (t.compact_ns, t.checkpoint_ns, t.writer_ns) }
+    let (waited, seq, after) = std.sync.Shared.with_mutex(times) { t => (t.waited, t.cut_seq, t.writer_seq) }
+    if !waited || compact == 0u64 || capture == 0u64 || writer == 0u64 || seq != 5u64 || after != 6u64 {
+        std.sys.Stdio.eprintln("Expected overlapping compaction, checkpoint and durable write. Saw $compact, $capture, $writer ns and sequences $seq, $after")
+        fail zdb_core.storage.lsm.LsmError.EnginePoisoned
+    }
+    {
+        let reopened = zdb_core.storage.lsm.LsmEngine.open(dir, cfg)?
+        defer reopened.close()
+        for level0 in 0u64..5u64 {
+            for i in 0u64..1024u64 {
+                let found = reopened.get("$level0/$i", .None)?
+                if found is .Some(bytes) {
+                    if !std.bytes.eq(bytes.view_of(), value.view_of()) { fail zdb_core.storage.lsm.LsmError.EnginePoisoned }
+                } else { fail zdb_core.storage.lsm.LsmError.EnginePoisoned }
+            }
+        }
+        let latest = reopened.get("after", .None)?
+        if latest is .Some(bytes) {
+            if !std.bytes.eq(bytes.view_of(), value.view_of()) { fail zdb_core.storage.lsm.LsmError.EnginePoisoned }
+        } else { fail zdb_core.storage.lsm.LsmError.EnginePoisoned }
+    }
+    let crc = zdb_core_posix.checksum.CrcInstructions.provider()
+    let sync = zdb_bench.stats.host_sync()
+    let syncs = posix.sync_stats()
+    if syncs.failed != 0u64 || syncs.primary == 0u64 || syncs.fallback != 0u64 {
+        fail zdb_core.storage.lsm.LsmError.EnginePoisoned
+    }
+    let line = "{\"file_sync\":\"${sync}\",\"crc\":\"${crc}\",\"wal_sync_durable_meta_per_commit\":${cfg.wal_sync_durable_meta_per_commit},\"trial_fallback\":${syncs.fallback},\"trial_failed\":${syncs.failed},\"trial\":$trial,\"l0_before\":4,\"rows\":1024,\"value_bytes\":1024,\"trigger\":4,\"compact_ns\":$compact,\"capture_ns\":$capture,\"writer_ns\":$writer,\"waited\":$waited,\"cut_seq\":$seq,\"write_seq\":$after,\"trial_syncs\":${syncs.primary},\"verified_rows\":5121}\n"
+    std.sys.Stdio.write_out_no_sigpipe(line)?
+}
+
+priv fn run_one(trial: u64, contended: bool)
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, zdb_core_posix.checksum.CrcInstructions }
     fails { std.sys.IoError, zdb_core.storage.lsm.LsmError }
 {
     let dir = ".hemefox-bench/checkpoint-${zdb_bench.stats.now_ns()}"
@@ -69,15 +197,15 @@ priv fn run_one(trial: u64)
         zdb_core_posix.posix_io.PosixStorageLayer(posix.handle()),
         zdb_core_posix.real_clock.RealClock, zdb_core_posix.checksum.NativeChecksums,
     } {
-        measure(dir, trial, posix)?
+        if contended { measure_contention(dir, trial, posix)? } else { measure(dir, trial, posix)? }
     }
     std.sys.Fs.remove_tree(dir)?
 }
 
-pub fn run() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, zdb_core_posix.checksum.CrcInstructions } {
+pub fn run(contended: bool) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, zdb_core_posix.checksum.CrcInstructions } {
     std.sys.Fs.make_dir_all(".hemefox-bench") catch { e => { std.sys.Stdio.eprintln("${e}"); return 1u8 } }
     for trial in 0u64..6u64 {
-        try { run_one(trial)? } catch {
+        try { run_one(trial, contended)? } catch {
             std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("Checkpoint I/O failed: ${kind}"); return 1u8 }
             e => { std.sys.Stdio.eprintln("Checkpoint measurement failed: ${e}"); return 1u8 }
         }

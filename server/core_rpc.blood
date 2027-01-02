@@ -1217,14 +1217,8 @@ priv fn handle_backup_rpc(
         return encode_backup_resp(false, 0u64, 0u32)
     }
     let cp = try { zdb_server.admin_http.capture_backup_checkpoint(h.runtime)? } catch {
-        zdb_core.storage.lsm.LsmError.WriteStall => {
-            h.runtime.metrics.record_backup_failure()
-            return backup_failure(backup_busy)
-        }
-        _ => {
-            h.runtime.metrics.record_backup_failure()
-            return encode_backup_resp(false, 0u64, 0u32)
-        }
+        zdb_core.storage.lsm.LsmError.WriteStall => return backup_failure(backup_busy),
+        _ => return encode_backup_resp(false, 0u64, 0u32),
     }
     defer cp.close()
     let lineage = try {

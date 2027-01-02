@@ -144,6 +144,7 @@ pub linear struct Checkpoint {
     pub manifest_bytes: Vec<u8>,
     pub segment_paths: Vec<str>,
     pub pinned_readers: Vec<zdb_core.storage.sstable.SstableReader>,
+    pub waited_for_maintenance: bool,
     pub ts_ns: i64,
     pub wal_min_segment: u64,
 }
@@ -155,6 +156,7 @@ pub fn Checkpoint.close(move cp: Checkpoint) needs { zdb_core.io.storage_io.Stor
         manifest_bytes: _,
         segment_paths: _,
         pinned_readers,
+        waited_for_maintenance: _,
         ts_ns: _,
         wal_min_segment: _,
     } = move cp
@@ -232,6 +234,7 @@ priv linear struct BgSignalState {
 
 priv linear struct BgWorkToken {
     active: bool = false,
+    checkpoint: Vec<std.sync.Sink<()>>,
     waiters: Vec<std.sync.Sink<()>>,
 }
 
@@ -758,6 +761,7 @@ pub fn LsmEngine.open(
         }),
         bg_work_lock: std.sync.Shared.new_mutex(BgWorkToken {
             active: false,
+            checkpoint: Vec.new_linear(),
             waiters: Vec.new_linear(),
         }),
         wal_pipeline_state: std.sync.Shared.new_mutex(WalPipelineState {
@@ -956,7 +960,8 @@ pub fn LsmEngine.close(move eng: LsmEngine) needs { zdb_core.io.storage_io.Stora
         wake_all_sinks(move waiters)
     }
     std.sync.Shared.release_mutex_with(move bg_work_lock) { move tok =>
-        let BgWorkToken { active: _, waiters } = move tok
+        let BgWorkToken { active: _, checkpoint, waiters } = move tok
+        wake_all_sinks(move checkpoint)
         wake_all_sinks(move waiters)
     }
     std.sync.Shared.release_mutex_with(move wal_pipeline_state) { move ps =>
@@ -1199,11 +1204,50 @@ priv fn try_acquire_bg_lock(eng: LsmEngine) -> bool {
     }
 }
 
+// Only one checkpoint can hold the write gate. A worker that already
+// owns the maintenance gate finishes its current operation and hands
+// ownership directly to that checkpoint, ahead of other maintenance.
+priv fn acquire_checkpoint_bg_lock(eng: LsmEngine) -> bool {
+    let wait_ch: Option<std.sync.Channel<()>> = std.sync.Shared.with_mutex(eng.bg_work_lock) { mut tok =>
+        if !tok.active {
+            tok.active = true
+            .None
+        } else {
+            let ch = std.sync.Channel.new<()>(1u64)
+            std.Vec.push_linear(mut tok.checkpoint, ch.sink())
+            .Some(move ch)
+        }
+    }
+    if move wait_ch is .Some(ch) {
+        let _ = try { ch.recv()? }
+        std.sync.Channel.release(move ch)
+        return true
+    }
+    false
+}
+
+/// Momentary occupancy of the gate shared by flush, compaction and checkpoint.
+pub fn LsmEngine.maintenance_active(eng: LsmEngine) -> bool {
+    std.sync.Shared.with_mutex(eng.bg_work_lock) { tok => tok.active }
+}
+
+/// True while a checkpoint owns the writer gate and waits for maintenance.
+pub fn LsmEngine.checkpoint_waiting(eng: LsmEngine) -> bool {
+    std.sync.Shared.with_mutex(eng.bg_work_lock) { tok => tok.checkpoint.len() != 0u64 }
+}
+
 priv fn release_bg_lock(eng: LsmEngine) {
     std.sync.Shared.with_mutex(eng.bg_work_lock) { mut tok =>
-        tok.active = false
-        let ws = std.mem.replace(mut tok.waiters, Vec.new_linear())
-        wake_all_sinks(move ws)
+        let handoff: Option<std.sync.Sink<()>> = try { tok.checkpoint.pop_linear()? }
+        if move handoff is .Some(signal) {
+            // Leave active set. The recipient owns the next release.
+            signal.close()
+            std.sync.Sink.release(move signal)
+        } else {
+            tok.active = false
+            let ws = std.mem.replace(mut tok.waiters, Vec.new_linear())
+            wake_all_sinks(move ws)
+        }
     }
 }
 
@@ -1563,19 +1607,19 @@ priv fn run_background_step(
 ) -> (u64, u64) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { LsmError } {
     let flushes: u64 = 0
     let compactions: u64 = 0
-    while !atomic_load_bool(eng.bg_stopping_atomic) && atomic_load_u64(eng.imm_mem_count) > 0 {
+    while !atomic_load_bool(eng.bg_stopping_atomic) && !eng.checkpoint_waiting() && atomic_load_u64(eng.imm_mem_count) > 0 {
         let did = flush_one_imm_step(eng, true)?
         if !did {
             break
         }
         flushes = flushes + 1
-        if eng.config.auto_compact_on_flush && atomic_load_u64(eng.imm_mem_count) > 0u64 {
+        if eng.config.auto_compact_on_flush && atomic_load_u64(eng.imm_mem_count) > 0u64 && !eng.checkpoint_waiting() {
             let result = compact_step_internal(eng, true)?
             if result.status == .Compacted { compactions = compactions + 1u64 }
         }
     }
     if eng.config.auto_compact_on_flush {
-        while !atomic_load_bool(eng.bg_stopping_atomic) {
+        while !atomic_load_bool(eng.bg_stopping_atomic) && !eng.checkpoint_waiting() {
             let res = compact_step_internal(eng, true)?
             if res.status != .Compacted {
                 break
@@ -1636,7 +1680,7 @@ pub fn LsmEngine.run_background_worker_loop(
             acquire_bg_lock(eng)
             defer release_bg_lock(eng)
 
-            while !atomic_load_bool(eng.bg_stopping_atomic) && atomic_load_u64(eng.imm_mem_count) > 0 {
+            while !atomic_load_bool(eng.bg_stopping_atomic) && !eng.checkpoint_waiting() && atomic_load_u64(eng.imm_mem_count) > 0 {
                 let r: Result<bool, LsmError> = try { Result.Ok(flush_one_imm_step(eng, true)?) } catch { e => Result.Err(e) }
                 match r {
                     .Ok(did) => {
@@ -1658,7 +1702,7 @@ pub fn LsmEngine.run_background_worker_loop(
                 }
             }
             if eng.config.auto_compact_on_flush {
-                while !atomic_load_bool(eng.bg_stopping_atomic) {
+                while !atomic_load_bool(eng.bg_stopping_atomic) && !eng.checkpoint_waiting() {
                     let cr: Result<zdb_core.storage.compaction.CompactionStepOutcome, LsmError> = try {
                         Result.Ok(compact_step_internal(eng, true)?)
                     } catch {
@@ -2169,19 +2213,21 @@ priv fn oldest_needs_sync(eng: LsmEngine) -> bool {
 /// the queue while this check runs. Never block here on an unfinished
 /// ticket, including a ticket still owned by the calling task.
 priv fn reserve_immutable_slot_locked(
-    eng: LsmEngine,
+    eng: LsmEngine, owns_bg_gate: bool,
 ) needs { zdb_core.io.storage_io.StorageIo } fails { LsmError } {
     let limit = std.num.max(1u64, eng.config.max_immutable_memtables)
     if atomic_load_u64(eng.imm_mem_count) < limit { return }
     if oldest_needs_sync(eng) { fail LsmError.WriteStall }
-    if eng.is_wal_pipeline_active() {
-        if !try_acquire_bg_lock(eng) { fail LsmError.WriteStall }
-    } else {
-        // All immutable tables are durable. The maintenance worker can
-        // finish without waiting for a ticket held by this writer.
-        acquire_bg_lock(eng)
+    if !owns_bg_gate {
+        if eng.is_wal_pipeline_active() {
+            if !try_acquire_bg_lock(eng) { fail LsmError.WriteStall }
+        } else {
+            // All immutable tables are durable. The maintenance worker can
+            // finish without waiting for a ticket held by this writer.
+            acquire_bg_lock(eng)
+        }
     }
-    defer release_bg_lock(eng)
+    defer { if !owns_bg_gate { release_bg_lock(eng) } }
     if atomic_load_u64(eng.imm_mem_count) >= limit &&
         (oldest_needs_sync(eng) || !flush_one_imm_step(eng, false)?) { fail LsmError.WriteStall }
 }
@@ -2323,7 +2369,7 @@ priv fn prepare_space_for_write_locked(
         std.sync.Shared.with_mutex(st.active_mem.mem.inner) { mut m => m.is_full() }
     }
     if is_full {
-        reserve_immutable_slot_locked(eng)?
+        reserve_immutable_slot_locked(eng, false)?
         sync_async_before_rotation(eng)?
         std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
             rotate_active_mem_locked(eng, mut st)
@@ -3708,7 +3754,7 @@ pub fn LsmEngine.flush(
     acquire_write_lock(eng)
     {
         defer release_write_lock(eng)
-        freeze_for_flush_locked(eng)?
+        freeze_for_flush_locked(eng, false)?
     }
 
     acquire_bg_lock(eng)
@@ -3718,7 +3764,7 @@ pub fn LsmEngine.flush(
 
 // Requires the write gate. Freeze only after the active log is durable.
 priv fn freeze_for_flush_locked(
-    eng: LsmEngine,
+    eng: LsmEngine, owns_bg_gate: bool,
 ) needs { zdb_core.io.storage_io.StorageIo } fails { LsmError } {
     let pipe_open = std.sync.Shared.with_mutex(eng.write_lock) { mut wl => wl.pipeline_batch_open }
     if eng.is_poisoned() {
@@ -3745,7 +3791,7 @@ priv fn freeze_for_flush_locked(
         std.sync.Shared.with_mutex(st.active_mem.mem.inner) { m => !m.is_empty() }
     }
     if nonempty {
-        reserve_immutable_slot_locked(eng)?
+        reserve_immutable_slot_locked(eng, owns_bg_gate)?
     }
     std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
         rotate_active_mem_locked(eng, mut st)
@@ -3762,7 +3808,7 @@ priv fn finish_flush_locked(
         eng.config.auto_compact_on_flush &&
             st.manifest.levels[0].len() >= eng.config.l0_compaction_trigger
     }
-    if should_compact {
+    if should_compact && !eng.checkpoint_waiting() {
         let _ = compact_step_internal(eng, false)?
     }
 }
@@ -3798,9 +3844,9 @@ pub fn LsmEngine.create_checkpoint(
 
     // Wake maintenance after dropping both gates, including when a
     // later checkpoint step fails after publishing a new L0 file.
-    let flushed = false
+    let resume_maintenance = false
     defer {
-        if flushed && eng.config.background_compaction && eng.config.auto_compact_on_flush {
+        if resume_maintenance && eng.config.background_compaction && eng.config.auto_compact_on_flush {
             signal_bg_worker(eng)
         }
     }
@@ -3810,12 +3856,17 @@ pub fn LsmEngine.create_checkpoint(
     if eng.is_wal_pipeline_active() { fail .WriteStall }
     acquire_write_lock(eng)
     defer release_write_lock(eng)
-    freeze_for_flush_locked(eng)?
-    acquire_bg_lock(eng)
+    // Recheck after acquiring the write gate. A detached ticket could
+    // have started while we waited, and the worker may depend on it.
+    if eng.is_wal_pipeline_active() { fail .WriteStall }
+    let waited = acquire_checkpoint_bg_lock(eng)
+    resume_maintenance = waited
     defer release_bg_lock(eng)
+    if atomic_load_u64(eng.imm_mem_count) > 0u64 { resume_maintenance = true }
+    freeze_for_flush_locked(eng, true)?
     // Flushing the cut is required. Leave optional compaction for the
     // maintenance worker or a later normal flush, outside this write gate.
-    while flush_one_imm_step(eng, false)? { flushed = true }
+    while flush_one_imm_step(eng, false)? { resume_maintenance = true }
 
     let ts_ns = zdb_core.io.clock.Clock.now_ns()
     let cp_res: Result<Checkpoint, Vec<zdb_core.storage.sstable.SstableReader>> =
@@ -3854,6 +3905,7 @@ pub fn LsmEngine.create_checkpoint(
                     manifest_bytes: move manifest_bytes,
                     segment_paths: move paths,
                     pinned_readers: move pinned_readers,
+                    waited_for_maintenance: waited,
                     ts_ns: ts_ns,
                     wal_min_segment: wal_min,
                 })
@@ -6632,6 +6684,80 @@ test "checkpoint flush schedules maintenance while pinned files survive compacti
         let (_, compacted) = db.step_background_work()?
         assert compacted == 1u64 && db.stats().l0_count == 0u64 && cp.seq == 1u64
         assert std.bytes.eq(db.get("k", .None)?.get()?.view_of(), "v")
+    }
+}
+
+test "queued checkpoint receives maintenance after one flush before optional compaction" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(8821u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(0i64)
+    defer clk.close()
+    provide {
+        std.tasks.PoolTasks,
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        for finish_current in [true, false] {
+            let db = LsmEngine.open(if finish_current { "mid-flush" } else { "full-queue" }, LsmConfig {
+                background_compaction: true, auto_compact_on_flush: true,
+                max_memtable_bytes: 1u64, max_immutable_memtables: 1u64,
+                l0_stall_count: 4u64, l0_compaction_trigger: 1u64,
+            })?
+            defer db.close()
+            for key in ["a", "b"] {
+                let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put(key, "input")], [], true)?
+            }
+            assert db.stats().imm_memtable_count == 1u64
+            let input = std.sync.Channel.new<LsmEngine>(1u64)
+            defer std.sync.Channel.close_drain(move input) { move engine => engine.close() }
+            match move input.try_send(db.share()) {
+                .Ok(()) => {}
+                .Err(.Full { item }) | .Err(.Closed { item }) => { item.close(); assert false }
+            }
+            let completed = std.sync.Channel.new<bool>(1u64)
+            defer std.sync.Channel.release(move completed)
+            // Own the worker gate, as if a flush has just been admitted.
+            acquire_bg_lock(db)
+            scope {
+                let capture = fork {
+                    if move try { input.recv()? } is .Ok(engine) {
+                        defer engine.close()
+                        let result = try { engine.create_checkpoint()? }
+                        let ok = match move result {
+                            .Ok(cut) => {
+                                defer cut.close()
+                                cut.waited_for_maintenance && cut.segment_paths.len() == 2u64 && cut.seq == 2u64
+                            }
+                            .Err(_) => false,
+                        }
+                        let _ = completed.try_send(ok)
+                    }
+                }
+                let attempts = 0u64
+                let probe = std.sync.Channel.new<()>(1u64)
+                defer std.sync.Channel.release(move probe)
+                while !db.checkpoint_waiting() && attempts < 2000u64 {
+                    attempts += 1u64
+                    let _ = probe.recv_timeout(1_000_000u64)
+                }
+                let pending = db.checkpoint_waiting()
+                let flushed = !finish_current || (try { flush_one_imm_step(db, true)? }) is .Ok(true)
+                // Worker still owns the gate here. No new flush or
+                // compaction may start before ownership transfers.
+                let work = try { run_background_step(db)? }
+                release_bg_lock(db)
+                let ok = completed.recv_timeout(2_000_000_000u64)
+                std.tasks.Task.join_ok(move capture)
+                assert pending && flushed && ok is .Ok(true)
+                assert work is .Ok((0u64, 0u64))
+            }
+            assert !db.maintenance_active() && !db.checkpoint_waiting()
+            assert db.stats().l0_count == 2u64 && db.stats().imm_memtable_count == 0u64
+            assert std.sync.Shared.with_mutex(db.bg_signal) { bs => bs.work_pending }
+            let (_, merges) = db.step_background_work()?
+            assert merges > 0u64 && db.stats().l0_count == 0u64
+            for key in ["a", "b"] { assert std.bytes.eq(db.get(key, .None)?.get()?.view_of(), "input") }
+        }
     }
 }
 

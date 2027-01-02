@@ -690,18 +690,6 @@ pub fn open_handle_with_posix(
                     lsm.close()
                     if reason == .StorageFailure { .Err(.InternalError) } else { .Err(.CorruptStorage) }
                 } else {
-                    let jwt_config = zdb_core.security.jwt.JwtValidationConfig {
-                        expected_issuer: jwt_issuer,
-                        expected_audience: jwt_audience,
-                        clock_skew_seconds: 30i64,
-                        require_exp: true,
-                        require_kid: false,
-                    }
-
-                    let validator: Option<zdb_core.security.jwt.SharedSecretValidator> = if jwt_secret is .Some(sec) {
-                        .Some(zdb_core.security.jwt.SharedSecretValidator.new(std.bytes.of_str(sec), move jwt_config))
-                    } else { .None }
-
                     let opt_mem: Option<zdb_core.security.revocation.MembershipStore> = .Some(membership.share())
                     let opt_trk: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(tracker.share())
                     let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
@@ -737,6 +725,20 @@ pub fn open_handle_with_posix(
                             idx_res is .Err(.DuplicateIndexName) || idx_res is .Err(.DuplicateIndexId) ||
                             idx_res is .Err(.CodecError) { .Err(.CorruptStorage) } else { .Err(.InternalError) }
                     } else {
+                        // Construct the key owner only once catalog loading has
+                        // succeeded. The handle is then responsible for wiping it.
+                        let jwt_config = zdb_core.security.jwt.JwtValidationConfig {
+                            expected_issuer: jwt_issuer,
+                            expected_audience: jwt_audience,
+                            clock_skew_seconds: 30i64,
+                            require_exp: true,
+                            require_kid: false,
+                        }
+
+                        let validator: Option<zdb_core.security.jwt.SharedSecretValidator> = if jwt_secret is .Some(sec) {
+                            .Some(zdb_core.security.jwt.SharedSecretValidator.new(std.bytes.of_str(sec), move jwt_config))
+                        } else { .None }
+
                         .Ok(OpenParts {
                             lsm: move lsm,
                             boundaries: move boundaries,
@@ -1066,10 +1068,11 @@ pub fn execute_query_with_auth(
             }
         }
     }
-    if zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64() > wire_req.len() {
+    if hdr.msg_type != .QueryReq ||
+       zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64() != wire_req.len() {
         return FrameOutcome {
             status: .InvalidArgument,
-            frame: encode_err_frame(hdr.request_id, .InvalidArgument, "truncated wire payload", ""),
+            frame: encode_err_frame(hdr.request_id, .InvalidArgument, "invalid query frame type or length", ""),
         }
     }
     let payload = wire_req[zdb_core.codec.wire_codec.header_size..(zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64())]
@@ -1299,10 +1302,11 @@ pub fn execute_explain_with_auth(
             }
         }
     }
-    if zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64() > wire_req.len() {
+    if (hdr.msg_type != .QueryReq && hdr.msg_type != .ExplainReq) ||
+       zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64() != wire_req.len() {
         return FrameOutcome {
             status: .InvalidArgument,
-            frame: encode_err_frame(hdr.request_id, .InvalidArgument, "truncated payload", ""),
+            frame: encode_err_frame(hdr.request_id, .InvalidArgument, "invalid query frame type or length", ""),
         }
     }
     let payload = wire_req[zdb_core.codec.wire_codec.header_size..(zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64())]
@@ -3013,7 +3017,27 @@ test "C ABI validates exact reads and returns query and explain errors" {
                         assert rejected.status == .PermissionDenied
                     }
                 }
-                if flag == 0x20u8 { assert result.status == .Ok }
+                if flag == 0x20u8 {
+                    assert result.status == .Ok
+                    let explain = zdb_core.codec.wire_codec.encode_frame(.ExplainReq, 0u16, 13u32, payload.view_of())
+                    assert execute_query_with_auth(raw, explain.view_of(), .None).status == .InvalidArgument
+                    // Explain accepts collection queries, never a document path.
+                    assert execute_explain_with_auth(raw, explain.view_of(), .None).status == .InvalidArgument
+                    let collection: Vec<u8> = Vec.new()
+                    zdb_core.codec.wire_codec.write_bytes(mut collection, "/users")
+                    collection.push(0u8)
+                    for _ in 0u64..4u64 { zdb_core.codec.wire_codec.write_u32_le(mut collection, 0u32) }
+                    for kind in [zdb_core.codec.wire_codec.MsgType.ExplainReq, zdb_core.codec.wire_codec.MsgType.QueryReq] {
+                        let req = zdb_core.codec.wire_codec.encode_frame(kind, 0u16, 13u32, collection.view_of())
+                        assert execute_explain_with_auth(raw, req.view_of(), .None).status == .Ok
+                    }
+                    let other = zdb_core.codec.wire_codec.encode_frame(.MutateReq, 0u16, 14u32, payload.view_of())
+                    assert execute_query_with_auth(raw, other.view_of(), .None).status == .InvalidArgument
+                    assert execute_explain_with_auth(raw, other.view_of(), .None).status == .InvalidArgument
+                    query.push(0u8)
+                    assert execute_query_with_auth(raw, query.view_of(), .None).status == .InvalidArgument
+                    assert execute_explain_with_auth(raw, query.view_of(), .None).status == .InvalidArgument
+                }
                 else { assert result.status == .InvalidArgument }
                 if flag == 0u8 {
                     let explain = zdb_core.codec.wire_codec.encode_frame(.ExplainReq, 0u16, 13u32, payload.view_of())

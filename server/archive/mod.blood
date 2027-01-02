@@ -324,7 +324,7 @@ test "LocalObjectStoreServer HTTP PUT/GET/HEAD/LIST/DELETE and BackupManager res
                 restore_from_store(client, "snap-001", dst_dir)?
             }
             assert rsum.previous_epoch == initial_epoch
-            assert rsum.new_epoch == initial_epoch + 1u64
+            assert rsum.new_epoch > initial_epoch
             assert rsum.partitions_updated >= 1u64
 
             let dst_posix = zdb_core_posix.posix_io.PosixStorageIo.new(dst_dir)
@@ -338,11 +338,11 @@ test "LocalObjectStoreServer HTTP PUT/GET/HEAD/LIST/DELETE and BackupManager res
                 let pe_dst = open_test_pe(lsm_dst, boundaries.clone())
                 defer pe_dst.close()
 
-                assert pe_dst.database_epoch() == initial_epoch + 1u64
+                assert pe_dst.database_epoch() == rsum.new_epoch
                 let meta_key = zdb_core.codec.storage_codec.encode_meta_key("acme", "database_epoch")
                 let meta_raw = lsm_dst.get(meta_key.view_of(), .None)?.unwrap_or(Vec.new())
                 assert meta_raw.len() == 8u64
-                assert read_u64_be_slice(meta_raw.view_of()) == initial_epoch + 1u64
+                assert read_u64_be_slice(meta_raw.view_of()) == rsum.new_epoch
 
                 let val = pe_dst.get_with_metadata(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/title")?, .None, .None)?.projected
                 assert val == zdb_core.model.value.Value.String("Persisted across archive restore")
@@ -565,7 +565,7 @@ test "WalArchiver continuous incremental WAL archiving and true PITR restore to 
                     target_seq: .Some(seq_t1),
                 })?
             }
-            assert rsum.new_epoch == base_epoch + 1u64
+            assert rsum.new_epoch > base_epoch
             assert rsum.wal_frames_replayed >= 2u64
             assert rsum.recovered_max_seq == seq_t1
 
@@ -601,7 +601,7 @@ test "WalArchiver continuous incremental WAL archiving and true PITR restore to 
                     target_time_ns: .Some(ts_t2),
                 })?
             }
-            assert rsum.new_epoch == base_epoch + 1u64
+            assert rsum.new_epoch > base_epoch
             assert rsum.wal_segments_replayed >= 2u64
             assert rsum.wal_frames_replayed >= 72u64
 

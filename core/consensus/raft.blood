@@ -3779,7 +3779,7 @@ priv fn RaftNode.advance_applied(
 
 priv fn RaftNode.apply_committed_loop(
     mut rn: RaftNode,
-    mut synced_admin: u64,
+    mut synced_index: u64,
 ) needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { RaftError } {
     while rn.applied_index < rn.commit_index {
         // apply_committed syncs even a partial prefix before it can be polled.
@@ -3796,7 +3796,7 @@ priv fn RaftNode.apply_committed_loop(
                 // application rejection. Leave the applied prefix intact.
                 let cmd = try { decode_command(entry.data.view_of())? }
                     catch { _ => fail RaftError.CorruptRaftState }
-                let result = try { rn.apply_decoded_command(cmd, next_idx, mut synced_admin)? } catch {
+                let result = try { rn.apply_decoded_command(cmd, next_idx, mut synced_index)? } catch {
                     e => {
                         let code: zdb_core.model.record.ErrorCode = match e {
                             .SchemaVersionEvicted => zdb_core.model.record.ErrorCode.SchemaValidationFailed,
@@ -3831,14 +3831,14 @@ priv fn RaftNode.apply_committed(
     let start = rn.applied_index
     let sync = rn.log.sync_writes
     rn.log.sync_writes = false
-    let synced_admin = 0u64
-    let result: Result<(), RaftError> = try { rn.apply_committed_loop(mut synced_admin)? }
+    let synced_index = 0u64
+    let result: Result<(), RaftError> = try { rn.apply_committed_loop(mut synced_index)? }
     rn.log.sync_writes = sync
-    // Admin frames must be stable before publishing shared policy,
-    // membership, schema or GC state. Their barrier also covers any
-    // earlier frames. Only this group's explicit admin sync qualifies.
-    // Ordinary mutations and deferred markers keep their final barrier.
-    if sync && rn.applied_index > start && (synced_admin != rn.applied_index || rn.pe.lsm.is_poisoned()) {
+    // Only reuse an explicit barrier for this exact applied position.
+    // A record can qualify when its WAL frame also staged the position.
+    // No-ops, rejected commands, replays and deferred writes need the
+    // final sync unless a later durable frame already covers them.
+    if sync && rn.applied_index > start && (synced_index != rn.applied_index || rn.pe.lsm.is_poisoned()) {
         try { rn.pe.lsm.sync_wal(rn.applied_index - start)? } catch {
             _ => {
                 rn.applied_results.clear()
@@ -3898,7 +3898,7 @@ priv fn RaftNode.apply_decoded_command(
     mut rn: RaftNode,
     cmd: RaftCommand,
     entry_idx: u64,
-    mut synced_admin: u64,
+    mut synced_index: u64,
 ) -> Option<zdb_core.partition.partition_engine.MutateOutcome> needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } fails { RaftError } {
     match cmd {
         .Mutate(m) => {
@@ -3923,12 +3923,13 @@ priv fn RaftNode.apply_decoded_command(
             let update = rn.log.applied_update(entry_idx)
             let next = update.next
             let out = try {
-                zdb_core.partition.partition_engine.PartitionEngine.mutate_with_schema_version(
+                zdb_core.partition.partition_engine.PartitionEngine.apply_mutation(
                     rn.pe,
                     m.env,
                     m.auth,
                     exact_ver,
                     .Some(move update),
+                    mut synced_index,
                 )?
             } catch {
                 e => match e {
@@ -3949,7 +3950,7 @@ priv fn RaftNode.apply_decoded_command(
             let update = rn.log.applied_update(entry_idx)
             let next = update.next
             let out = try {
-                zdb_core.partition.partition_engine.PartitionEngine.delete_subtree(
+                zdb_core.partition.partition_engine.PartitionEngine.apply_subtree_delete(
                     rn.pe,
                     d.prefix_path,
                     d.auth,
@@ -3959,6 +3960,7 @@ priv fn RaftNode.apply_decoded_command(
                     .None,
                     0u64,
                     .Some(move update),
+                    mut synced_index,
                 )?
             } catch {
                 e => match e {
@@ -4002,7 +4004,7 @@ priv fn RaftNode.apply_decoded_command(
                 rn.stage_security_version(mut wb, g.partition_id, new_ver)
             }
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_admin = rn.apply_admin_batch(wb, entry_idx)?
+            synced_index = rn.apply_admin_batch(wb, entry_idx)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4042,7 +4044,7 @@ priv fn RaftNode.apply_decoded_command(
                 rn.stage_security_version(mut wb, r.partition_id, new_ver)
             }
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_admin = rn.apply_admin_batch(wb, entry_idx)?
+            synced_index = rn.apply_admin_batch(wb, entry_idx)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4068,7 +4070,7 @@ priv fn RaftNode.apply_decoded_command(
             let wb = zdb_core.storage.wal.WriteBatch.new()
             rn.stage_security_version(mut wb, zdb_core.partition.security_catalog.catalog_partition_id, next)
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_admin = rn.apply_admin_batch(wb, entry_idx)?
+            synced_index = rn.apply_admin_batch(wb, entry_idx)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
             if rn.membership_store is .Some(ms) {
@@ -4111,7 +4113,7 @@ priv fn RaftNode.apply_decoded_command(
                 rn.stage_security_version(mut wb, rp.partition_id, new_ver)
             }
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_admin = rn.apply_admin_batch(wb, entry_idx)?
+            synced_index = rn.apply_admin_batch(wb, entry_idx)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4220,7 +4222,7 @@ priv fn RaftNode.apply_decoded_command(
                 }
             }
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_admin = rn.apply_admin_batch(wb, entry_idx)?
+            synced_index = rn.apply_admin_batch(wb, entry_idx)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4242,7 +4244,7 @@ priv fn RaftNode.apply_decoded_command(
             .Some(move outcome)
         }
         .SetIndexState(s) => {
-            if s.state == .Dropping { return rn.apply_drop_index(s.index_id, entry_idx, mut synced_admin)? }
+            if s.state == .Dropping { return rn.apply_drop_index(s.index_id, entry_idx, mut synced_index)? }
             let existing_def = match rn.pe.index_mgr.get_index(s.index_id) {
                 .Some(d) => move d,
                 .None => fail RaftError.IndexNotFound,
@@ -4276,7 +4278,7 @@ priv fn RaftNode.apply_decoded_command(
             }
 
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_admin = rn.apply_admin_batch(wb, entry_idx)?
+            synced_index = rn.apply_admin_batch(wb, entry_idx)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4309,7 +4311,7 @@ priv fn RaftNode.apply_decoded_command(
                 rb.bucket_count,
             )
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_admin = rn.apply_admin_batch(wb, entry_idx)?
+            synced_index = rn.apply_admin_batch(wb, entry_idx)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4344,7 +4346,7 @@ priv fn RaftNode.apply_decoded_command(
             if pe_b_res is .Err(_) { fail RaftError.InvalidPattern }
             .Some(admin_ok_outcome(entry_idx))
         }
-        .DropIndex(di) => rn.apply_drop_index(di.index_id, entry_idx, mut synced_admin)?,
+        .DropIndex(di) => rn.apply_drop_index(di.index_id, entry_idx, mut synced_index)?,
         .PutSchema(rule) => {
             if rule.collection_pattern.len() == 0u64 {
                 fail RaftError.InvalidPattern
@@ -4380,7 +4382,7 @@ priv fn RaftNode.apply_decoded_command(
             wb.put(hist_key.view_of(), hist_val.view_of())
 
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_admin = rn.apply_admin_batch(wb, entry_idx)?
+            synced_index = rn.apply_admin_batch(wb, entry_idx)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4414,7 +4416,7 @@ priv fn RaftNode.apply_decoded_command(
             wb.put(hist_key.view_of(), hist_val.view_of())
 
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_admin = rn.apply_admin_batch(wb, entry_idx)?
+            synced_index = rn.apply_admin_batch(wb, entry_idx)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
 
@@ -4500,7 +4502,7 @@ priv fn RaftNode.apply_decoded_command(
                 wb.delete(pending_key.view_of())
             }
             let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-            synced_admin = rn.apply_admin_batch(wb, entry_idx)?
+            synced_index = rn.apply_admin_batch(wb, entry_idx)?
             rn.log.commit_staged_hard_state(next_hs)
             rn.applied_index = entry_idx
             .Some(admin_ok_outcome(entry_idx))
@@ -4509,7 +4511,7 @@ priv fn RaftNode.apply_decoded_command(
 }
 
 priv fn RaftNode.apply_drop_index(
-    mut rn: RaftNode, id: u32, entry_idx: u64, mut synced_admin: u64,
+    mut rn: RaftNode, id: u32, entry_idx: u64, mut synced_index: u64,
 ) -> Option<zdb_core.partition.partition_engine.MutateOutcome>
     needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { RaftError }
 {
@@ -4523,7 +4525,7 @@ priv fn RaftNode.apply_drop_index(
     wb.delete_owned(encode_index_def_storage_key(rn.config.group_id, id))
     wb.delete_owned(encode_index_state_storage_key(rn.config.group_id, id))
     let next_hs = rn.log.stage_applied_index_update(mut wb, entry_idx)
-    synced_admin = rn.apply_admin_batch(wb, entry_idx)?
+    synced_index = rn.apply_admin_batch(wb, entry_idx)?
     rn.log.commit_staged_hard_state(next_hs)
     rn.applied_index = entry_idx
     let _ = rn.pe.index_mgr.set_index_state(id, .Dropping)
@@ -6714,6 +6716,73 @@ test "Raft applies an admin barrier before publication, reuses it for the prefix
         let log = zdb_core.consensus.raft_log.RaftLog.open(db, cfg.group_id, true)?
         defer log.close()
         assert log.applied_index() == 4u64 && log.last_index() == 5u64
+    }
+}
+
+test "Raft record barriers cover the exact applied position across replay, subtree deletion and crash" {
+    for mode in 0u64..6u64 {
+        let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+        defer clk.close()
+        let sim = zdb_core.io.sim_io.SimStorageIo.new(9440u64 + mode, zdb_core.io.sim_io.StorageFaultConfig {})
+        defer sim.close()
+        let ch = zdb_core.consensus.raft_transport.ChannelNetworkIo.new()
+        defer ch.close()
+        let single: [u32; 1] = [1u32]
+        provide {
+            zdb_core.consensus.raft_transport.ChannelNetworkLayer(ch.handle()),
+            zdb_core.io.clock.SimClockLayer(clk.handle()),
+            zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        } {
+            let cfg = RaftConfig { auto_compact_threshold: 0u64 }
+            let storage = zdb_core.storage.lsm.LsmConfig {
+                wal_sync_durable_meta_per_commit: mode % 2u64 == 0u64,
+                enable_group_commit: mode == 1u64,
+            }
+            let dir = "raft-record-barrier"
+            let path = zdb_core.model.path.Path.parse("/orders/a")?
+            {
+                let db = zdb_core.storage.lsm.LsmEngine.open(dir, storage)?
+                defer db.close()
+                let pe = make_apply_test_engine(db)
+                defer pe.close()
+                pe.set_sync_wal(mode < 4u64)
+                pe.set_defer_wal_sync(mode >= 2u64 && mode < 4u64)
+                let node = RaftNode.init(1u32, single, cfg.duplicate(), 9444u64, pe, .None, .None, .None)?
+                defer node.close()
+                node.log.set_hard_state(1u64, .Some(1u32))?
+                let put = encode_command(.Mutate(MutateCmd {
+                    env: zdb_core.model.mutation.MutationEnvelope {
+                        client_id: "client", mutation_id: "insert", op: .Set,
+                        path: path.clone(), payload: .Object(Vec.new()),
+                    },
+                }))
+                let del = encode_command(.DeleteSubtree(DeleteSubtreeCmd {
+                    client_id: "client", mutation_id: "remove", prefix_path: path.clone(),
+                }))
+                let _ = node.log.append_entry(1u64, .Command, put.view_of())?
+                let _ = node.log.append_entry(1u64, .Command, put.view_of())?
+                let _ = node.log.append_entry(1u64, .Command, del.view_of())?
+                let base = db.latest_durable_seq()
+                let barriers = db.wal_sync_counts().segments
+                for idx in 1u64..4u64 {
+                    node.commit_index = idx
+                    node.apply_committed()?
+                    assert node.applied_index == idx && node.log.applied_index() == idx
+                    assert db.latest_durable_seq() == base + idx
+                    assert db.wal_sync_counts().segments == barriers + idx
+                    assert pe.current_revision("orders", .None)? == (if idx == 3u64 { 2u64 } else { 1u64 })
+                }
+                sim.crash()
+            }
+            let db = zdb_core.storage.lsm.LsmEngine.open(dir, storage)?
+            defer db.close()
+            let log = zdb_core.consensus.raft_log.RaftLog.open(db, cfg.group_id, true)?
+            defer log.close()
+            assert log.applied_index() == 3u64 && log.last_index() == 3u64
+            let key = zdb_core.codec.storage_codec.encode_record_key("orders", path)
+            let tomb = db.get(key.view_of(), .None)?.get()?
+            assert zdb_core.codec.storage_codec.decode_record_value_trusted("orders", path, tomb.view_of())?.deleted
+        }
     }
 }
 

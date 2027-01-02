@@ -41,6 +41,8 @@ jobs:
         run: blood check --all-errors
       - name: Run uncached release tests
         run: blood test --release --timeout 600 --slowest 10
+      - name: Check storage report formatting
+        run: node --test bench/compare/storage_reports.test.mjs
       - name: Verify published measurements against the recorded Git inputs
         if: ${{ !inputs.release }}
         run: node bench/compare/verify_storage_set.mjs --historical

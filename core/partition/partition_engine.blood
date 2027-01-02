@@ -668,17 +668,38 @@ pub fn PartitionEngine.is_defer_wal_sync(pe: PartitionEngine) -> bool {
     }
 }
 
+// Keep the selected sync mode alongside this sequence. A later flag
+// read cannot prove which mode the writer used for this batch.
 priv fn apply_batch_for_engine(
     pe: PartitionEngine,
     batch: zdb_core.storage.wal.WriteBatch,
-) -> u64 needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { zdb_core.storage.lsm.LsmError } {
+) -> (u64, bool) needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { zdb_core.storage.lsm.LsmError } {
     if !PartitionEngine.is_sync_wal(pe) {
-        pe.lsm.apply_write_batch(batch, false)?
+        (pe.lsm.apply_write_batch(batch, false)?, false)
     } else if PartitionEngine.is_defer_wal_sync(pe) {
-        pe.lsm.apply_write_batch_deferred_sync(batch)?
+        (pe.lsm.apply_write_batch_deferred_sync(batch)?, false)
     } else {
-        pe.lsm.apply_write_batch(batch, true)?
+        (pe.lsm.apply_write_batch(batch, true)?, true)
     }
+}
+
+priv fn apply_record_batch(
+    pe: PartitionEngine,
+    mut batch: zdb_core.storage.wal.WriteBatch,
+    position: Option<zdb_core.consensus.raft_log.AppliedUpdate>,
+    mut synced_index: u64,
+) -> u64 needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { PartitionError } {
+    if position is .Some(update) { update.stage(mut batch) }
+    let (seq, synced) = try { apply_batch_for_engine(pe, batch)? } catch {
+        zdb_core.storage.lsm.LsmError.WriteStall => fail PartitionError.WriteBusy,
+        _ => fail PartitionError.StorageFailure,
+    }
+    if synced && position is .Some(update) {
+        if pe.lsm.latest_durable_seq() >= seq {
+            synced_index = update.next.raft_applied_index
+        }
+    }
+    seq
 }
 
 pub fn PartitionEngine.register_policy(
@@ -3370,6 +3391,21 @@ pub fn PartitionEngine.mutate_with_schema_version(
     needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { PartitionError }
 {
+    let synced_index = 0u64
+    pe.apply_mutation(env, auth_opt, schema_version_opt, applied_update, mut synced_index)?
+}
+
+pub fn PartitionEngine.apply_mutation(
+    pe: PartitionEngine,
+    env: zdb_core.model.mutation.MutationEnvelope,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    schema_version_opt: Option<u64>,
+    applied_update: Option<zdb_core.consensus.raft_log.AppliedUpdate>,
+    mut synced_index: u64,
+) -> MutateOutcome
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { PartitionError }
+{
     let start_ns = zdb_core.io.clock.Clock.now_ns()
     try {
         env.validate_envelope()?
@@ -3843,13 +3879,7 @@ pub fn PartitionEngine.mutate_with_schema_version(
     )
     write_rev_ts_to_batch(mut batch, target_pid, rev, zdb_core.io.clock.Clock.now_ns())
 
-    if applied_update is .Some(update) { update.stage(mut batch) }
-    let applied_seq = try {
-        apply_batch_for_engine(pe, batch)?
-    } catch {
-        zdb_core.storage.lsm.LsmError.WriteStall => fail PartitionError.WriteBusy,
-        _ => fail PartitionError.StorageFailure,
-    }
+    let applied_seq = apply_record_batch(pe, mut batch, applied_update, mut synced_index)?
 
     if rev == 1u64 { pe.index_mgr.note_partition_created() }
     let (now_seq, now_epoch) = lsm_seq_and_epoch(pe)
@@ -3910,6 +3940,25 @@ pub fn PartitionEngine.delete_subtree(
     expected_generation: Option<u64>,
     max_sync_delete_records_in: u64,
     applied_update: Option<zdb_core.consensus.raft_log.AppliedUpdate> = .None,
+) -> MutateOutcome
+    needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
+    fails { PartitionError }
+{
+    let synced_index = 0u64
+    pe.apply_subtree_delete(prefix_path, auth_opt, client_id, mutation_id, base_revision, expected_generation, max_sync_delete_records_in, applied_update, mut synced_index)?
+}
+
+pub fn PartitionEngine.apply_subtree_delete(
+    pe: PartitionEngine,
+    prefix_path: zdb_core.model.path.Path,
+    auth_opt: Option<zdb_core.security.jwt.AuthContext>,
+    client_id: str,
+    mutation_id: str,
+    base_revision: u64,
+    expected_generation: Option<u64>,
+    max_sync_delete_records_in: u64,
+    applied_update: Option<zdb_core.consensus.raft_log.AppliedUpdate>,
+    mut synced_index: u64,
 ) -> MutateOutcome
     needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
     fails { PartitionError }
@@ -4153,13 +4202,7 @@ pub fn PartitionEngine.delete_subtree(
     stage_meta_u64(mut batch, pid, zdb_core.partition.change_journal.meta_next_tx_id, tx_id + 1u64)
     write_rev_ts_to_batch(mut batch, pid, rev, zdb_core.io.clock.Clock.now_ns())
 
-    if applied_update is .Some(update) { update.stage(mut batch) }
-    let applied_seq = try {
-        apply_batch_for_engine(pe, batch)?
-    } catch {
-        zdb_core.storage.lsm.LsmError.WriteStall => fail PartitionError.WriteBusy,
-        _ => fail PartitionError.StorageFailure,
-    }
+    let applied_seq = apply_record_batch(pe, mut batch, applied_update, mut synced_index)?
 
     if rev == 1u64 { pe.index_mgr.note_partition_created() }
     let (now_seq, now_epoch) = lsm_seq_and_epoch(pe)

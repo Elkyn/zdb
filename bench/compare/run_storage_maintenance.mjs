@@ -25,6 +25,7 @@ for (const field of ["filesystem", "medium"]) {
 const measure = flag => execFileSync(executable, [flag], { encoding: "utf8" })
   .trim().split("\n").map(row => JSON.parse(row));
 const checkpoints = saved ? saved.checkpoints : measure("--checkpoint-capture");
+const contended = saved ? saved.contended : measure("--checkpoint-contended");
 const polls = saved ? saved.polls : measure("--archive-polling");
 const settings = {
   file_sync: checkpoints[0].file_sync,
@@ -35,7 +36,7 @@ const os = saved ? saved.platform : platform();
 assert.equal(settings.file_sync, os === "darwin" ? "F_FULLFSYNC (fsync fallback)" : "fdatasync (fsync fallback)");
 assert(["portable", "arm_crc32c", "sse4.2"].includes(settings.crc));
 assert.equal(settings.wal_sync_durable_meta_per_commit, true);
-for (const row of [...checkpoints, ...polls]) {
+for (const row of [...checkpoints, ...contended, ...polls]) {
   for (const [key, value] of Object.entries(settings)) assert.equal(row[key], value);
 }
 const median = values => {
@@ -62,6 +63,26 @@ for (let l0 = 0; l0 < 8; l0++) {
   const times = samples.map(r => r.capture_ns);
   capture.push({ l0_before: l0, median_ns: median(times), max_ns: Math.max(...times) });
 }
+
+assert.deepEqual(contended.map(r => r.trial), [0, 1, 2, 3, 4, 5]);
+for (const row of contended) {
+  assert.equal(row.l0_before, 4);
+  assert.equal(row.trigger, 4);
+  assert.equal(row.rows, 1024);
+  assert.equal(row.value_bytes, 1024);
+  assert.equal(row.waited, true, "checkpoint did not wait for maintenance");
+  assert.equal(row.cut_seq, 5);
+  assert.equal(row.write_seq, 6);
+  assert.equal(row.verified_rows, 5121);
+  positive(row.trial_syncs);
+  assert.equal(row.trial_fallback, 0);
+  assert.equal(row.trial_failed, 0);
+  for (const t of [row.compact_ns, row.capture_ns, row.writer_ns]) positive(t);
+}
+const contention = ["compact_ns", "capture_ns", "writer_ns"].map(field => {
+  const times = contended.map(row => row[field]);
+  return { field, min_ns: Math.min(...times), median_ns: median(times), max_ns: Math.max(...times) };
+});
 
 const archive = [];
 assert.equal(polls.length, 336);
@@ -104,13 +125,13 @@ for (const bytes of [4096, 65536]) {
     archive.push({ ...result, median_total_poll_ns: median(elapsed) });
   }
 }
-const summary = { settings, capture, archive };
+const summary = { settings, capture, contention, archive };
 if (saved) {
   assert.deepEqual(saved.summary, summary);
-  console.log(args[1], "48 checkpoint captures and 336 archive polls verified");
+  console.log(args[1], "48 isolated captures, 6 contended captures and 336 archive polls verified");
 } else {
   assert.deepEqual(sourceId(), source);
   assert.deepEqual(binaryInfo(executable, "hemefox-bench", source), binary);
   console.log(JSON.stringify({ started, source, ...binary, storage, platform: platform(), arch: arch(),
-    release: release(), cpu: cpus()[0].model, memory_bytes: totalmem(), summary, checkpoints, polls }, null, 2));
+    release: release(), cpu: cpus()[0].model, memory_bytes: totalmem(), summary, checkpoints, contended, polls }, null, 2));
 }

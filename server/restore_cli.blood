@@ -32,6 +32,7 @@ pub struct RestoreCliArgs {
     pub max_total_bytes: u64 = zdb_server.archive.backup_restore.default_max_total_backup_bytes,
     pub target_time_ns: Option<i64> = .None,
     pub target_seq: Option<u64> = .None,
+    pub last_served_epoch: u64 = 0,
     pub replay_wal: bool = false,
     pub help: bool = false,
 }
@@ -336,6 +337,10 @@ pub fn parse_restore_cli_args(args: [str]) -> RestoreCliArgs needs { std.sys.Env
         } else if flag == "--target-time" {
             out.target_time_ns = .Some(parse_target_time_ns(v)?)
             out.replay_wal = true
+        } else if flag == "--last-served-epoch" {
+            let n = parse_u64_strict(v) ?? { fail .InvalidArgs }
+            if n == 0u64 || n == std.u64.MAX || out.last_served_epoch != 0u64 { fail .InvalidArgs }
+            out.last_served_epoch = n
         } else if flag == "--target-seq" {
             out.target_seq = .Some(parse_u64_strict(v) ?? { fail .InvalidArgs })
             out.replay_wal = true
@@ -453,6 +458,7 @@ pub fn print_restore_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("                               Unavailable for SigV4. Supply both AWS credentials for a signed restore.")
     std.sys.Stdio.eprintln("  --max-bytes <n>              Maximum total downloaded/restored bytes budget")
     std.sys.Stdio.eprintln("  --target-time <ts>           PITR cutoff time (Unix seconds or RFC-3339 e.g. 2026-01-01T00:00:00Z)")
+    std.sys.Stdio.eprintln("  --last-served-epoch <n>      Allocate an epoch above the largest one clients have seen")
     std.sys.Stdio.eprintln("  --target-seq <seq>           PITR cutoff sequence number (inclusive)")
     std.sys.Stdio.eprintln("  --replay-wal                 Replay archived WAL segments up to PITR target")
     std.sys.Stdio.eprintln("  -h, --help                   Show this help message")
@@ -565,6 +571,7 @@ pub fn run_restore_subcommand(
         max_total_bytes: parsed.max_total_bytes,
         target_time_ns: parsed.target_time_ns,
         target_seq: parsed.target_seq,
+        last_served_epoch: parsed.last_served_epoch,
         replay_wal: parsed.replay_wal,
         node_id: parsed.node_id,
         allow_legacy_lineage: parsed.allow_legacy_lineage,
@@ -653,6 +660,12 @@ test "restore_cli parse_restore_cli_args pitr flags" {
         std.sys.Env.Test.unset("AWS_REGION")
         std.sys.Env.Test.unset("AWS_DEFAULT_REGION")
 
+        let floor = parse_restore_cli_args(["snap-01", "--last-served-epoch=37"])?
+        assert floor.last_served_epoch == 37u64 && !floor.replay_wal
+        for bad in ["0", "18446744073709551615", "x", "-1"] {
+            assert (try { parse_restore_cli_args(["snap-01", "--last-served-epoch", bad.clone()])? }) is .Err(.InvalidArgs)
+        }
+        assert (try { parse_restore_cli_args(["snap-01", "--last-served-epoch=3", "--last-served-epoch=5"])? }) is .Err(.InvalidArgs)
         // --target-seq implies replay_wal and defaults target_data_dir to ./hemefox_data
         let seq_only = parse_restore_cli_args(["snap-01", "--target-seq=42"])?
         assert seq_only.target_data_dir == "./hemefox_data"

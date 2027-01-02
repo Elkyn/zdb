@@ -2040,7 +2040,7 @@ test "refresh_raft_status_snapshot, realtime_tick_step, and run_scheduled_backup
             assert desc.sst_entries.len() > 0u64 && desc.lineage_id.len() == 32u64
             assert zdb_server.archive.wal_archiver.read_lineage_id_optional(db_dir)? == .Some(desc.lineage_id)
             let restored = zdb_server.archive.backup_restore.BackupManager.restore_from_store(client, name, "${base}/restored")?
-            assert restored.new_epoch == restored.previous_epoch + 1u64
+            assert restored.new_epoch > restored.previous_epoch
 
             // 4. WAL archiver + cooperative stop
             let arch = start_wal_archiver(rt)?

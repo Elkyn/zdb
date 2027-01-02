@@ -35,6 +35,27 @@ const ms = ns => (ns / 1e6).toFixed(3);
 const size = bytes => bytes % 1048576 === 0 ? (bytes / 1048576) + " MiB" : (bytes / 1024) + " KiB";
 const latencies = r => [r.p50_ms, r.p95_ms, r.p99_ms, r.max_ms].map(n => n.toFixed(2)).join(" / ");
 
+export function barrierSummary(runs) {
+  assert(runs.length > 0, "missing WAL trials");
+  const policy = runs[0].file_sync;
+  assert(["F_FULLFSYNC (fsync fallback)", "fdatasync (fsync fallback)"].includes(policy));
+  const counts = { primary: 0, fallback: 0, failed: 0 };
+  for (const run of runs) {
+    assert.equal(run.file_sync, policy, "inconsistent WAL sync policy");
+    for (const field of Object.keys(counts)) {
+      const n = run.file_barriers[field];
+      assert(Number.isSafeInteger(n) && n >= 0, "invalid barrier count");
+      counts[field] += n;
+    }
+  }
+  const { primary, fallback, failed } = counts;
+  const total = primary + fallback + failed;
+  assert(Number.isSafeInteger(total) && total > 0);
+  assert.equal(failed, 0, "WAL barrier failure");
+  return "Of " + fmt(total) + " file barriers, " + fmt(primary) + " used `" +
+    policy.split(" ")[0] + "`, " + fmt(fallback) + " fell back to `fsync` and " + fmt(failed) + " failed.";
+}
+
 export function renderTables(reports, original) {
   let text = original;
   function table(header, rows) {
@@ -49,7 +70,18 @@ export function renderTables(reports, original) {
   }
 
   const { capture, archive } = reports["storage-maintenance"].summary;
-  table("L0 files at start", capture.map(r => [r.l0_before, ms(r.median_ns), ms(r.max_ns)]));
+  table("L0 files at start", capture.map(r => {
+    const trials = reports["storage-maintenance"].checkpoints.filter(c => c.l0_before === r.l0_before);
+    assert.deepEqual(trials.map(c => c.trial), [0, 1, 2, 3, 4, 5]);
+    const times = trials.map(c => c.capture_ns);
+    return [r.l0_before, ms(Math.min(...times)), ms(r.median_ns), ms(r.max_ns), times.map(ms).join(" / ")];
+  }));
+  const labels = { compact_ns: "Compaction", capture_ns: "Checkpoint", writer_ns: "Durable write" };
+  const maintenance = reports["storage-maintenance"];
+  table("Overlapping operation", maintenance.summary.contention.map(r => [
+    labels[r.field], ms(r.min_ns), ms(r.median_ns), ms(r.max_ns),
+    maintenance.contended.map(c => ms(c[r.field])).join(" / "),
+  ]));
   table("Value | Upload threshold", archive.map(r => {
     const totals = [0, 0, 0, 0];
     for (const sample of reports["storage-maintenance"].polls) {
@@ -66,10 +98,9 @@ export function renderTables(reports, original) {
     r.indexed_ns_per_lookup.toFixed(1), r.linear_ns_per_lookup.toFixed(1),
   ]));
   const { runs } = reports["wal-rollover"];
-  const barriers = runs.reduce((n, r) => n + r.file_barriers.primary, 0);
-  const sentence = /All [\d,]+ file barriers completed with /g;
-  assert.equal(text.match(sentence)?.length, 1, "expected one WAL barrier count");
-  text = text.replace(sentence, "All " + fmt(barriers) + " file barriers completed with ");
+  const sentence = /Of [\d,]+ file barriers, [^.\n]+ failed\./g;
+  assert.equal(text.match(sentence)?.length, 1, "expected one WAL barrier summary");
+  text = text.replace(sentence, barrierSummary(runs));
   const pooled = [...reports["wal-rollover"].pooled];
   pooled.sort((a, b) => a.segment_bytes - b.segment_bytes || a.mode.localeCompare(b.mode));
   table("Segment | Value | Watermark", pooled.map(r => [

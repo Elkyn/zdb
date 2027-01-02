@@ -619,7 +619,7 @@ test "server: auto-boundary discovery in /admin/schema, SchemaRegistry strict/wa
                 )?
                 assert rres.status == 200u16
                 let rpp = std.json.Value.parse_bytes(rres.body_slice())?
-                assert rpp.get_view("new_epoch").get()?.as_i64().get()? == rpp.get_view("previous_epoch").get()?.as_i64().get()? + 1i64
+                assert rpp.get_view("new_epoch").get()?.as_i64().get()? > rpp.get_view("previous_epoch").get()?.as_i64().get()?
             }
         }
     }
