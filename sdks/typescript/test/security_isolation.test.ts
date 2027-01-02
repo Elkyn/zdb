@@ -602,12 +602,12 @@ test("Kanban example removes inline handlers/innerHTML and enforces strict scrip
 // --- CLI bearer token channel hardening ---
 
 test("CLI hides --token from help, supports --token-file/--token-stdin, warns on --token, and redacts errors", async () => {
-  const cliPath = path.join(repoRoot, "cli/zdb.mjs");
+  const cliPath = path.join(repoRoot, "cli/hemefoxctl.mjs");
 
   // 1. Help text does not recommend --token and documents secure channels
   const { stdout: helpOut } = await execFileAsync(process.execPath, [cliPath, "--help"]);
   assert.equal(/--token(?:\s|<|=|$)/m.test(helpOut), false, "Help output must not recommend --token");
-  assert.match(helpOut, /ZDB_TOKEN/);
+  assert.match(helpOut, /HEMEFOX_TOKEN/);
   assert.match(helpOut, /--token-file/);
   assert.match(helpOut, /--token-stdin/);
 
@@ -634,7 +634,22 @@ test("CLI hides --token from help, supports --token-file/--token-stdin, warns on
   await fs.writeFile(tokenFile, `  ${secretToken}\n`, { mode: 0o600 });
 
   try {
+    for (const [script, variable] of [
+      [cliPath, "HEMEFOX_TOKEN"],
+      [path.join(repoRoot, "cli/zdb.mjs"), "ZDB_TOKEN"],
+    ]) {
+      const env = { ...process.env };
+      delete env.HEMEFOX_TOKEN;
+      delete env.ZDB_TOKEN;
+      env[variable] = secretToken;
+      lastAuthHeader = "";
+      const result = await execFileAsync(process.execPath, [script, "schema", "--url", url], { env });
+      assert.equal(lastAuthHeader, `Bearer ${secretToken}`);
+      assert.equal(result.stderr, "");
+    }
+
     // 2. --token-file works cleanly with no stderr warning
+    lastAuthHeader = "";
     const resFile = await execFileAsync(process.execPath, [
       cliPath,
       "schema",
