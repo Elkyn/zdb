@@ -1,27 +1,27 @@
 {
-  "started": "2027-01-02T02:44:06.548Z",
+  "started": "2027-01-02T03:23:51.231Z",
   "source": {
-    "commit": "cf45d744215ef49cb1d29f57ab545258614ac181",
+    "commit": "1cf7ccb04fa6aea9f3a3fb4cf456803289098181",
     "dirty": false,
-    "inputs_sha256": "ded2cc5f06afc7a7aac37cce36077c3629133a184953c5c2bdb8b1f8315e8870"
+    "inputs_sha256": "1f076a5c704f2361db770c4f9dd50951fa067c487b1e3867d8ed265d00e87881"
   },
-  "binary_sha256": "def7b015e0bc69716cbe926b0be614178ae34122b50b268ed6e28880909f81f0",
+  "binary_sha256": "19a0e35ef2d1496851b2fd83632fcbb4cac2195e74481cabf03bc3ad8530ac85",
   "build": {
     "format": 2,
     "source": {
-      "commit": "cf45d744215ef49cb1d29f57ab545258614ac181",
+      "commit": "1cf7ccb04fa6aea9f3a3fb4cf456803289098181",
       "dirty": false,
-      "inputs_sha256": "ded2cc5f06afc7a7aac37cce36077c3629133a184953c5c2bdb8b1f8315e8870"
+      "inputs_sha256": "1f076a5c704f2361db770c4f9dd50951fa067c487b1e3867d8ed265d00e87881"
     },
-    "tree": "80163339f57c18e1dc885f3adfd42de2f378de9d",
-    "archive_sha256": "eeadb5ba12a319e2745297d20301eef92f064ab82957325fe0a0246afb18d851",
+    "tree": "2d1205c4f761dc746840aebc24d49f4b7d56533c",
+    "archive_sha256": "4a27542291dd80c0a3c0bcfb66180a51064d0a8cd3211718203cfeedd0b9c668",
     "compiler": "blood 0.0.28 (#43475fb3, store vintage #b6a0044a)",
     "platform": "darwin",
     "arch": "arm64",
     "command": "bash scripts/build.sh tools",
     "blood_cpu": null,
-    "started": "2027-01-02T02:43:50.794Z",
-    "completed": "2027-01-02T02:44:06.417Z",
+    "started": "2027-01-02T03:23:38.414Z",
+    "completed": "2027-01-02T03:23:51.102Z",
     "log": [
       "Building for Darwin arm64, CPU default, CRC provider arm_crc",
       "ok: built hemefox.arm_crc.main -> build/bin/hemefox",
@@ -32,15 +32,15 @@
       "CRC-32C, WAL and SST format verification passed"
     ],
     "binaries": {
-      "hemefox": "3403195c4e2c2fe80f01a59c1766e7dc0ac2443559acb8bda0626d4167774c6d",
-      "hemefox-bench": "def7b015e0bc69716cbe926b0be614178ae34122b50b268ed6e28880909f81f0"
+      "hemefox": "e8c79f0f689561755828606a83d55a67fb222fe0353b2438cc99239c401c68c6",
+      "hemefox-bench": "19a0e35ef2d1496851b2fd83632fcbb4cac2195e74481cabf03bc3ad8530ac85"
     },
     "checks": {
       "hemefox": {
         "args": [
           "--verify-crc"
         ],
-        "sha256": "3403195c4e2c2fe80f01a59c1766e7dc0ac2443559acb8bda0626d4167774c6d",
+        "sha256": "e8c79f0f689561755828606a83d55a67fb222fe0353b2438cc99239c401c68c6",
         "status": 0,
         "stdout": "",
         "stderr": "CRC-32C, WAL and SST format verification passed"
@@ -49,7 +49,7 @@
         "args": [
           "--verify-crc"
         ],
-        "sha256": "def7b015e0bc69716cbe926b0be614178ae34122b50b268ed6e28880909f81f0",
+        "sha256": "19a0e35ef2d1496851b2fd83632fcbb4cac2195e74481cabf03bc3ad8530ac85",
         "status": 0,
         "stdout": "",
         "stderr": "CRC-32C, WAL and SST format verification passed"
@@ -65,58 +65,58 @@
     {
       "ranges": 8,
       "shape": "disjoint",
-      "build_ns": 32708,
-      "indexed_ns_per_lookup": 25.4873046875,
-      "linear_ns_per_lookup": 22.4813232421875
+      "build_ns": 17334,
+      "indexed_ns_per_lookup": 25.146484375,
+      "linear_ns_per_lookup": 22.903564453125
     },
     {
       "ranges": 8,
       "shape": "overlap",
-      "build_ns": 500,
-      "indexed_ns_per_lookup": 27.2877197265625,
-      "linear_ns_per_lookup": 24.4852294921875
+      "build_ns": 541,
+      "indexed_ns_per_lookup": 27.17578125,
+      "linear_ns_per_lookup": 24.6328125
     },
     {
       "ranges": 128,
       "shape": "disjoint",
-      "build_ns": 32667,
-      "indexed_ns_per_lookup": 52.9326171875,
-      "linear_ns_per_lookup": 328.8931884765625
+      "build_ns": 22125,
+      "indexed_ns_per_lookup": 52.8260498046875,
+      "linear_ns_per_lookup": 328.9693603515625
     },
     {
       "ranges": 128,
       "shape": "overlap",
-      "build_ns": 19625,
-      "indexed_ns_per_lookup": 155.2734375,
-      "linear_ns_per_lookup": 364.02392578125
+      "build_ns": 21250,
+      "indexed_ns_per_lookup": 153.645751953125,
+      "linear_ns_per_lookup": 363.240478515625
     },
     {
       "ranges": 2048,
       "shape": "disjoint",
-      "build_ns": 440292,
-      "indexed_ns_per_lookup": 115.7532958984375,
-      "linear_ns_per_lookup": 5379.4351806640625
+      "build_ns": 446500,
+      "indexed_ns_per_lookup": 116.7247314453125,
+      "linear_ns_per_lookup": 5567.4541015625
     },
     {
       "ranges": 2048,
       "shape": "overlap",
-      "build_ns": 417958,
-      "indexed_ns_per_lookup": 1058.53271484375,
-      "linear_ns_per_lookup": 6258.1634521484375
+      "build_ns": 434083,
+      "indexed_ns_per_lookup": 1054.96728515625,
+      "linear_ns_per_lookup": 6637.4918212890625
     },
     {
       "ranges": 8192,
       "shape": "disjoint",
-      "build_ns": 2015417,
-      "indexed_ns_per_lookup": 163.41650390625,
-      "linear_ns_per_lookup": 20678.593872070312
+      "build_ns": 2045667,
+      "indexed_ns_per_lookup": 162.05859375,
+      "linear_ns_per_lookup": 21542.388916015625
     },
     {
       "ranges": 8192,
       "shape": "overlap",
-      "build_ns": 1934208,
-      "indexed_ns_per_lookup": 2489.2120361328125,
-      "linear_ns_per_lookup": 23737.503173828125
+      "build_ns": 1941792,
+      "indexed_ns_per_lookup": 2460.8409423828125,
+      "linear_ns_per_lookup": 25277.7099609375
     }
   ],
   "runs": [
@@ -125,9 +125,9 @@
       "ranges": 8,
       "probes": 4096,
       "trial": 0,
-      "build_ns": 32708,
-      "indexed_ns": 110916,
-      "linear_ns": 105583,
+      "build_ns": 17334,
+      "indexed_ns": 110500,
+      "linear_ns": 102875,
       "sum": 7090
     },
     {
@@ -135,9 +135,9 @@
       "ranges": 8,
       "probes": 4096,
       "trial": 1,
-      "build_ns": 32708,
-      "indexed_ns": 103000,
-      "linear_ns": 92292,
+      "build_ns": 17334,
+      "indexed_ns": 99584,
+      "linear_ns": 92584,
       "sum": 7431
     },
     {
@@ -145,9 +145,9 @@
       "ranges": 8,
       "probes": 4096,
       "trial": 2,
-      "build_ns": 32708,
-      "indexed_ns": 106708,
-      "linear_ns": 91042,
+      "build_ns": 17334,
+      "indexed_ns": 106250,
+      "linear_ns": 97500,
       "sum": 6828
     },
     {
@@ -155,9 +155,9 @@
       "ranges": 8,
       "probes": 4096,
       "trial": 3,
-      "build_ns": 32708,
-      "indexed_ns": 100708,
-      "linear_ns": 92667,
+      "build_ns": 17334,
+      "indexed_ns": 99917,
+      "linear_ns": 95042,
       "sum": 7168
     },
     {
@@ -165,9 +165,9 @@
       "ranges": 8,
       "probes": 4096,
       "trial": 4,
-      "build_ns": 32708,
-      "indexed_ns": 105792,
-      "linear_ns": 91875,
+      "build_ns": 17334,
+      "indexed_ns": 106083,
+      "linear_ns": 92208,
       "sum": 6744
     },
     {
@@ -175,9 +175,9 @@
       "ranges": 8,
       "probes": 4096,
       "trial": 5,
-      "build_ns": 32708,
-      "indexed_ns": 98917,
-      "linear_ns": 91167,
+      "build_ns": 17334,
+      "indexed_ns": 99583,
+      "linear_ns": 91416,
       "sum": 7084
     },
     {
@@ -185,9 +185,9 @@
       "ranges": 8,
       "probes": 4096,
       "trial": 0,
-      "build_ns": 500,
-      "indexed_ns": 111750,
-      "linear_ns": 101541,
+      "build_ns": 541,
+      "indexed_ns": 111708,
+      "linear_ns": 101042,
       "sum": 19039
     },
     {
@@ -195,9 +195,9 @@
       "ranges": 8,
       "probes": 4096,
       "trial": 1,
-      "build_ns": 500,
-      "indexed_ns": 111041,
-      "linear_ns": 101042,
+      "build_ns": 541,
+      "indexed_ns": 110250,
+      "linear_ns": 101917,
       "sum": 18787
     },
     {
@@ -205,9 +205,9 @@
       "ranges": 8,
       "probes": 4096,
       "trial": 2,
-      "build_ns": 500,
-      "indexed_ns": 113167,
-      "linear_ns": 99750,
+      "build_ns": 541,
+      "indexed_ns": 112458,
+      "linear_ns": 99417,
       "sum": 18780
     },
     {
@@ -215,9 +215,9 @@
       "ranges": 8,
       "probes": 4096,
       "trial": 3,
-      "build_ns": 500,
-      "indexed_ns": 107583,
-      "linear_ns": 99709,
+      "build_ns": 541,
+      "indexed_ns": 108292,
+      "linear_ns": 100500,
       "sum": 18518
     },
     {
@@ -225,9 +225,9 @@
       "ranges": 8,
       "probes": 4096,
       "trial": 4,
-      "build_ns": 500,
-      "indexed_ns": 112375,
-      "linear_ns": 99875,
+      "build_ns": 541,
+      "indexed_ns": 113459,
+      "linear_ns": 100750,
       "sum": 18689
     },
     {
@@ -235,9 +235,9 @@
       "ranges": 8,
       "probes": 4096,
       "trial": 5,
-      "build_ns": 500,
-      "indexed_ns": 111791,
-      "linear_ns": 100708,
+      "build_ns": 541,
+      "indexed_ns": 110916,
+      "linear_ns": 107709,
       "sum": 18435
     },
     {
@@ -245,9 +245,9 @@
       "ranges": 128,
       "probes": 4096,
       "trial": 0,
-      "build_ns": 32667,
-      "indexed_ns": 250584,
-      "linear_ns": 1347209,
+      "build_ns": 22125,
+      "indexed_ns": 255250,
+      "linear_ns": 1358042,
       "sum": 102567
     },
     {
@@ -255,9 +255,9 @@
       "ranges": 128,
       "probes": 4096,
       "trial": 1,
-      "build_ns": 32667,
-      "indexed_ns": 247292,
-      "linear_ns": 1354500,
+      "build_ns": 22125,
+      "indexed_ns": 240000,
+      "linear_ns": 1351041,
       "sum": 102727
     },
     {
@@ -265,9 +265,9 @@
       "ranges": 128,
       "probes": 4096,
       "trial": 2,
-      "build_ns": 32667,
-      "indexed_ns": 214375,
-      "linear_ns": 1345584,
+      "build_ns": 22125,
+      "indexed_ns": 221834,
+      "linear_ns": 1338708,
       "sum": 102848
     },
     {
@@ -275,9 +275,9 @@
       "ranges": 128,
       "probes": 4096,
       "trial": 3,
-      "build_ns": 32667,
-      "indexed_ns": 216583,
-      "linear_ns": 1350375,
+      "build_ns": 22125,
+      "indexed_ns": 207084,
+      "linear_ns": 1348417,
       "sum": 102717
     },
     {
@@ -285,9 +285,9 @@
       "ranges": 128,
       "probes": 4096,
       "trial": 4,
-      "build_ns": 32667,
-      "indexed_ns": 217041,
-      "linear_ns": 1341834,
+      "build_ns": 22125,
+      "indexed_ns": 210917,
+      "linear_ns": 1346500,
       "sum": 102819
     },
     {
@@ -295,9 +295,9 @@
       "ranges": 128,
       "probes": 4096,
       "trial": 5,
-      "build_ns": 32667,
-      "indexed_ns": 213209,
-      "linear_ns": 1347084,
+      "build_ns": 22125,
+      "indexed_ns": 209292,
+      "linear_ns": 1344583,
       "sum": 102572
     },
     {
@@ -305,9 +305,9 @@
       "ranges": 128,
       "probes": 4096,
       "trial": 0,
-      "build_ns": 19625,
-      "indexed_ns": 637250,
-      "linear_ns": 1498667,
+      "build_ns": 21250,
+      "indexed_ns": 627458,
+      "linear_ns": 1502042,
       "sum": 417011
     },
     {
@@ -315,9 +315,9 @@
       "ranges": 128,
       "probes": 4096,
       "trial": 1,
-      "build_ns": 19625,
-      "indexed_ns": 638042,
-      "linear_ns": 1495791,
+      "build_ns": 21250,
+      "indexed_ns": 635917,
+      "linear_ns": 1494500,
       "sum": 415705
     },
     {
@@ -325,9 +325,9 @@
       "ranges": 128,
       "probes": 4096,
       "trial": 2,
-      "build_ns": 19625,
-      "indexed_ns": 639333,
-      "linear_ns": 1486083,
+      "build_ns": 21250,
+      "indexed_ns": 642000,
+      "linear_ns": 1478541,
       "sum": 415734
     },
     {
@@ -335,9 +335,9 @@
       "ranges": 128,
       "probes": 4096,
       "trial": 3,
-      "build_ns": 19625,
-      "indexed_ns": 628000,
-      "linear_ns": 1487417,
+      "build_ns": 21250,
+      "indexed_ns": 627125,
+      "linear_ns": 1487666,
       "sum": 416638
     },
     {
@@ -345,9 +345,9 @@
       "ranges": 128,
       "probes": 4096,
       "trial": 4,
-      "build_ns": 19625,
-      "indexed_ns": 634750,
-      "linear_ns": 1478875,
+      "build_ns": 21250,
+      "indexed_ns": 631208,
+      "linear_ns": 1483334,
       "sum": 416176
     },
     {
@@ -355,9 +355,9 @@
       "ranges": 128,
       "probes": 4096,
       "trial": 5,
-      "build_ns": 19625,
-      "indexed_ns": 631875,
-      "linear_ns": 1494667,
+      "build_ns": 21250,
+      "indexed_ns": 624667,
+      "linear_ns": 1488000,
       "sum": 415438
     },
     {
@@ -365,9 +365,9 @@
       "ranges": 2048,
       "probes": 4096,
       "trial": 0,
-      "build_ns": 440292,
-      "indexed_ns": 480375,
-      "linear_ns": 22179250,
+      "build_ns": 446500,
+      "indexed_ns": 486292,
+      "linear_ns": 22975708,
       "sum": 1626771
     },
     {
@@ -375,9 +375,9 @@
       "ranges": 2048,
       "probes": 4096,
       "trial": 1,
-      "build_ns": 440292,
-      "indexed_ns": 480875,
-      "linear_ns": 22183000,
+      "build_ns": 446500,
+      "indexed_ns": 487042,
+      "linear_ns": 22777959,
       "sum": 1626362
     },
     {
@@ -385,9 +385,9 @@
       "ranges": 2048,
       "probes": 4096,
       "trial": 2,
-      "build_ns": 440292,
-      "indexed_ns": 476792,
-      "linear_ns": 22060292,
+      "build_ns": 446500,
+      "indexed_ns": 479834,
+      "linear_ns": 22803292,
       "sum": 1627957
     },
     {
@@ -395,9 +395,9 @@
       "ranges": 2048,
       "probes": 4096,
       "trial": 3,
-      "build_ns": 440292,
-      "indexed_ns": 469792,
-      "linear_ns": 22008041,
+      "build_ns": 446500,
+      "indexed_ns": 473959,
+      "linear_ns": 22863208,
       "sum": 1625574
     },
     {
@@ -405,9 +405,9 @@
       "ranges": 2048,
       "probes": 4096,
       "trial": 4,
-      "build_ns": 440292,
-      "indexed_ns": 466125,
-      "linear_ns": 21964708,
+      "build_ns": 446500,
+      "indexed_ns": 470375,
+      "linear_ns": 22805292,
       "sum": 1627352
     },
     {
@@ -415,9 +415,9 @@
       "ranges": 2048,
       "probes": 4096,
       "trial": 5,
-      "build_ns": 440292,
-      "indexed_ns": 471459,
-      "linear_ns": 21943625,
+      "build_ns": 446500,
+      "indexed_ns": 476375,
+      "linear_ns": 22790667,
       "sum": 1626192
     },
     {
@@ -425,9 +425,9 @@
       "ranges": 2048,
       "probes": 4096,
       "trial": 0,
-      "build_ns": 417958,
-      "indexed_ns": 4326666,
-      "linear_ns": 25833917,
+      "build_ns": 434083,
+      "indexed_ns": 4324417,
+      "linear_ns": 27367375,
       "sum": 6954254
     },
     {
@@ -435,9 +435,9 @@
       "ranges": 2048,
       "probes": 4096,
       "trial": 1,
-      "build_ns": 417958,
-      "indexed_ns": 4415083,
-      "linear_ns": 25583625,
+      "build_ns": 434083,
+      "indexed_ns": 4368750,
+      "linear_ns": 27155917,
       "sum": 6950438
     },
     {
@@ -445,9 +445,9 @@
       "ranges": 2048,
       "probes": 4096,
       "trial": 2,
-      "build_ns": 417958,
-      "indexed_ns": 4328458,
-      "linear_ns": 25575709,
+      "build_ns": 434083,
+      "indexed_ns": 4308875,
+      "linear_ns": 27179333,
       "sum": 6954532
     },
     {
@@ -455,9 +455,9 @@
       "ranges": 2048,
       "probes": 4096,
       "trial": 3,
-      "build_ns": 417958,
-      "indexed_ns": 4342208,
-      "linear_ns": 25683250,
+      "build_ns": 434083,
+      "indexed_ns": 4294458,
+      "linear_ns": 27295500,
       "sum": 6954573
     },
     {
@@ -465,9 +465,9 @@
       "ranges": 2048,
       "probes": 4096,
       "trial": 4,
-      "build_ns": 417958,
-      "indexed_ns": 4400959,
-      "linear_ns": 25698375,
+      "build_ns": 434083,
+      "indexed_ns": 4366208,
+      "linear_ns": 27195000,
       "sum": 6950414
     },
     {
@@ -475,9 +475,9 @@
       "ranges": 2048,
       "probes": 4096,
       "trial": 5,
-      "build_ns": 417958,
-      "indexed_ns": 4329292,
-      "linear_ns": 25527250,
+      "build_ns": 434083,
+      "indexed_ns": 4317875,
+      "linear_ns": 27176667,
       "sum": 6953551
     },
     {
@@ -485,9 +485,9 @@
       "ranges": 8192,
       "probes": 4096,
       "trial": 0,
-      "build_ns": 2015417,
-      "indexed_ns": 667166,
-      "linear_ns": 84913917,
+      "build_ns": 2045667,
+      "indexed_ns": 677375,
+      "linear_ns": 88260042,
       "sum": 6520453
     },
     {
@@ -495,9 +495,9 @@
       "ranges": 8192,
       "probes": 4096,
       "trial": 1,
-      "build_ns": 2015417,
-      "indexed_ns": 671542,
-      "linear_ns": 84582750,
+      "build_ns": 2045667,
+      "indexed_ns": 668458,
+      "linear_ns": 88461000,
       "sum": 6503839
     },
     {
@@ -505,9 +505,9 @@
       "ranges": 8192,
       "probes": 4096,
       "trial": 2,
-      "build_ns": 2015417,
-      "indexed_ns": 674750,
-      "linear_ns": 84618625,
+      "build_ns": 2045667,
+      "indexed_ns": 665959,
+      "linear_ns": 87936083,
       "sum": 6490633
     },
     {
@@ -515,9 +515,9 @@
       "ranges": 8192,
       "probes": 4096,
       "trial": 3,
-      "build_ns": 2015417,
-      "indexed_ns": 681750,
-      "linear_ns": 85045500,
+      "build_ns": 2045667,
+      "indexed_ns": 659625,
+      "linear_ns": 88455958,
       "sum": 6512723
     },
     {
@@ -525,9 +525,9 @@
       "ranges": 8192,
       "probes": 4096,
       "trial": 4,
-      "build_ns": 2015417,
-      "indexed_ns": 660708,
-      "linear_ns": 84692458,
+      "build_ns": 2045667,
+      "indexed_ns": 661167,
+      "linear_ns": 88069750,
       "sum": 6473258
     },
     {
@@ -535,9 +535,9 @@
       "ranges": 8192,
       "probes": 4096,
       "trial": 5,
-      "build_ns": 2015417,
-      "indexed_ns": 652125,
-      "linear_ns": 84706583,
+      "build_ns": 2045667,
+      "indexed_ns": 661625,
+      "linear_ns": 88215208,
       "sum": 6521115
     },
     {
@@ -545,9 +545,9 @@
       "ranges": 8192,
       "probes": 4096,
       "trial": 0,
-      "build_ns": 1934208,
-      "indexed_ns": 10189250,
-      "linear_ns": 97325250,
+      "build_ns": 1941792,
+      "indexed_ns": 10072542,
+      "linear_ns": 103554334,
       "sum": 27892570
     },
     {
@@ -555,9 +555,9 @@
       "ranges": 8192,
       "probes": 4096,
       "trial": 1,
-      "build_ns": 1934208,
-      "indexed_ns": 10206000,
-      "linear_ns": 97296750,
+      "build_ns": 1941792,
+      "indexed_ns": 10073500,
+      "linear_ns": 103604250,
       "sum": 27884274
     },
     {
@@ -565,9 +565,9 @@
       "ranges": 8192,
       "probes": 4096,
       "trial": 2,
-      "build_ns": 1934208,
-      "indexed_ns": 10198708,
-      "linear_ns": 97045583,
+      "build_ns": 1941792,
+      "indexed_ns": 10063416,
+      "linear_ns": 103421417,
       "sum": 27893116
     },
     {
@@ -575,9 +575,9 @@
       "ranges": 8192,
       "probes": 4096,
       "trial": 3,
-      "build_ns": 1934208,
-      "indexed_ns": 10190958,
-      "linear_ns": 97193959,
+      "build_ns": 1941792,
+      "indexed_ns": 10086791,
+      "linear_ns": 103743833,
       "sum": 27886868
     },
     {
@@ -585,9 +585,9 @@
       "ranges": 8192,
       "probes": 4096,
       "trial": 4,
-      "build_ns": 1934208,
-      "indexed_ns": 10192917,
-      "linear_ns": 97082375,
+      "build_ns": 1941792,
+      "indexed_ns": 10085709,
+      "linear_ns": 103501666,
       "sum": 27885760
     },
     {
@@ -595,9 +595,9 @@
       "ranges": 8192,
       "probes": 4096,
       "trial": 5,
-      "build_ns": 1934208,
-      "indexed_ns": 10217250,
-      "linear_ns": 97263667,
+      "build_ns": 1941792,
+      "indexed_ns": 10130792,
+      "linear_ns": 103520666,
       "sum": 27890650
     }
   ]

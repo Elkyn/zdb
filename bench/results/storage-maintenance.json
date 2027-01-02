@@ -1,27 +1,27 @@
 {
-  "started": "2027-01-02T02:47:51.077Z",
+  "started": "2027-01-02T03:27:43.020Z",
   "source": {
-    "commit": "cf45d744215ef49cb1d29f57ab545258614ac181",
+    "commit": "1cf7ccb04fa6aea9f3a3fb4cf456803289098181",
     "dirty": false,
-    "inputs_sha256": "ded2cc5f06afc7a7aac37cce36077c3629133a184953c5c2bdb8b1f8315e8870"
+    "inputs_sha256": "1f076a5c704f2361db770c4f9dd50951fa067c487b1e3867d8ed265d00e87881"
   },
-  "binary_sha256": "def7b015e0bc69716cbe926b0be614178ae34122b50b268ed6e28880909f81f0",
+  "binary_sha256": "19a0e35ef2d1496851b2fd83632fcbb4cac2195e74481cabf03bc3ad8530ac85",
   "build": {
     "format": 2,
     "source": {
-      "commit": "cf45d744215ef49cb1d29f57ab545258614ac181",
+      "commit": "1cf7ccb04fa6aea9f3a3fb4cf456803289098181",
       "dirty": false,
-      "inputs_sha256": "ded2cc5f06afc7a7aac37cce36077c3629133a184953c5c2bdb8b1f8315e8870"
+      "inputs_sha256": "1f076a5c704f2361db770c4f9dd50951fa067c487b1e3867d8ed265d00e87881"
     },
-    "tree": "80163339f57c18e1dc885f3adfd42de2f378de9d",
-    "archive_sha256": "eeadb5ba12a319e2745297d20301eef92f064ab82957325fe0a0246afb18d851",
+    "tree": "2d1205c4f761dc746840aebc24d49f4b7d56533c",
+    "archive_sha256": "4a27542291dd80c0a3c0bcfb66180a51064d0a8cd3211718203cfeedd0b9c668",
     "compiler": "blood 0.0.28 (#43475fb3, store vintage #b6a0044a)",
     "platform": "darwin",
     "arch": "arm64",
     "command": "bash scripts/build.sh tools",
     "blood_cpu": null,
-    "started": "2027-01-02T02:43:50.794Z",
-    "completed": "2027-01-02T02:44:06.417Z",
+    "started": "2027-01-02T03:23:38.414Z",
+    "completed": "2027-01-02T03:23:51.102Z",
     "log": [
       "Building for Darwin arm64, CPU default, CRC provider arm_crc",
       "ok: built hemefox.arm_crc.main -> build/bin/hemefox",
@@ -32,15 +32,15 @@
       "CRC-32C, WAL and SST format verification passed"
     ],
     "binaries": {
-      "hemefox": "3403195c4e2c2fe80f01a59c1766e7dc0ac2443559acb8bda0626d4167774c6d",
-      "hemefox-bench": "def7b015e0bc69716cbe926b0be614178ae34122b50b268ed6e28880909f81f0"
+      "hemefox": "e8c79f0f689561755828606a83d55a67fb222fe0353b2438cc99239c401c68c6",
+      "hemefox-bench": "19a0e35ef2d1496851b2fd83632fcbb4cac2195e74481cabf03bc3ad8530ac85"
     },
     "checks": {
       "hemefox": {
         "args": [
           "--verify-crc"
         ],
-        "sha256": "3403195c4e2c2fe80f01a59c1766e7dc0ac2443559acb8bda0626d4167774c6d",
+        "sha256": "e8c79f0f689561755828606a83d55a67fb222fe0353b2438cc99239c401c68c6",
         "status": 0,
         "stdout": "",
         "stderr": "CRC-32C, WAL and SST format verification passed"
@@ -49,7 +49,7 @@
         "args": [
           "--verify-crc"
         ],
-        "sha256": "def7b015e0bc69716cbe926b0be614178ae34122b50b268ed6e28880909f81f0",
+        "sha256": "19a0e35ef2d1496851b2fd83632fcbb4cac2195e74481cabf03bc3ad8530ac85",
         "status": 0,
         "stdout": "",
         "stderr": "CRC-32C, WAL and SST format verification passed"
@@ -57,7 +57,7 @@
     }
   },
   "storage": {
-    "observed_at": "2027-01-02T02:47:51.121Z",
+    "observed_at": "2027-01-02T03:27:43.065Z",
     "filesystem": "APFS",
     "medium": "SSD",
     "location": "Internal",
@@ -78,43 +78,43 @@
     "capture": [
       {
         "l0_before": 0,
-        "median_ns": 14645771,
-        "max_ns": 16358000
+        "median_ns": 14760229,
+        "max_ns": 21749584
       },
       {
         "l0_before": 1,
-        "median_ns": 15627542,
-        "max_ns": 16876291
+        "median_ns": 14885979,
+        "max_ns": 15725666
       },
       {
         "l0_before": 2,
-        "median_ns": 16255083.5,
-        "max_ns": 19393542
+        "median_ns": 15694208.5,
+        "max_ns": 16805166
       },
       {
         "l0_before": 3,
-        "median_ns": 16728812,
-        "max_ns": 17882000
+        "median_ns": 16675875,
+        "max_ns": 18353458
       },
       {
         "l0_before": 4,
-        "median_ns": 17853708,
-        "max_ns": 19823417
+        "median_ns": 17220437.5,
+        "max_ns": 18483291
       },
       {
         "l0_before": 5,
-        "median_ns": 17617562.5,
-        "max_ns": 18838083
+        "median_ns": 17415354.5,
+        "max_ns": 18563792
       },
       {
         "l0_before": 6,
-        "median_ns": 18067166.5,
-        "max_ns": 19545333
+        "median_ns": 17754250,
+        "max_ns": 18519500
       },
       {
         "l0_before": 7,
-        "median_ns": 17552562.5,
-        "max_ns": 21517875
+        "median_ns": 17657000,
+        "max_ns": 18351875
       }
     ],
     "archive": [
@@ -125,7 +125,7 @@
         "published": 86788,
         "uploaded": 954828,
         "max_unpublished_writes": 0,
-        "median_total_poll_ns": 368081810.5
+        "median_total_poll_ns": 384880728
       },
       {
         "value_bytes": 4096,
@@ -134,7 +134,7 @@
         "published": 86788,
         "uploaded": 136404,
         "max_unpublished_writes": 9,
-        "median_total_poll_ns": 70005876.5
+        "median_total_poll_ns": 69794960
       },
       {
         "value_bytes": 65536,
@@ -143,7 +143,7 @@
         "published": 1377028,
         "uploaded": 15147468,
         "max_unpublished_writes": 0,
-        "median_total_poll_ns": 419412749.5
+        "median_total_poll_ns": 423300936.5
       },
       {
         "value_bytes": 65536,
@@ -152,7 +152,7 @@
         "published": 1377028,
         "uploaded": 4327848,
         "max_unpublished_writes": 3,
-        "median_total_poll_ns": 131303999.5
+        "median_total_poll_ns": 130191146
       }
     ]
   },
@@ -168,7 +168,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 13998875,
+      "capture_ns": 13968334,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -183,7 +183,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 13750333,
+      "capture_ns": 13662208,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -198,7 +198,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 13979041,
+      "capture_ns": 13965958,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -213,7 +213,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 13715125,
+      "capture_ns": 14778916,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -228,7 +228,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 14916250,
+      "capture_ns": 14034833,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -243,7 +243,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 14605375,
+      "capture_ns": 14640708,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -258,7 +258,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 15003708,
+      "capture_ns": 14914417,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -273,7 +273,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 15641667,
+      "capture_ns": 14609875,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -288,7 +288,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 14678792,
+      "capture_ns": 14701750,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -303,7 +303,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 14907500,
+      "capture_ns": 14925000,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -318,7 +318,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 17394250,
+      "capture_ns": 15766000,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -333,7 +333,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 14910792,
+      "capture_ns": 14893917,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -348,7 +348,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 15510417,
+      "capture_ns": 15598500,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -363,7 +363,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 16872000,
+      "capture_ns": 16829709,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -378,7 +378,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 19545333,
+      "capture_ns": 17546375,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -393,7 +393,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 17705417,
+      "capture_ns": 17690375,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -408,7 +408,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 16358000,
+      "capture_ns": 14864333,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -423,7 +423,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 16876291,
+      "capture_ns": 15417000,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -438,7 +438,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 19393542,
+      "capture_ns": 16805166,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -453,7 +453,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 17882000,
+      "capture_ns": 18353458,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -468,7 +468,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 18377666,
+      "capture_ns": 17756833,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -483,7 +483,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 17840334,
+      "capture_ns": 17366417,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -498,7 +498,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 19419291,
+      "capture_ns": 17780916,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -513,7 +513,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 17825041,
+      "capture_ns": 18351875,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -528,7 +528,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 14981875,
+      "capture_ns": 14590375,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -543,7 +543,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 15542709,
+      "capture_ns": 14846958,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -558,7 +558,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 16021167,
+      "capture_ns": 15622417,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -573,7 +573,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 16462791,
+      "capture_ns": 17684625,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -588,7 +588,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 19823417,
+      "capture_ns": 18453083,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -603,7 +603,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 17394791,
+      "capture_ns": 17758875,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -618,7 +618,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 17698541,
+      "capture_ns": 18472625,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -633,7 +633,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 17399708,
+      "capture_ns": 17749792,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -648,7 +648,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 14612750,
+      "capture_ns": 14818708,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -663,7 +663,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 15976458,
+      "capture_ns": 14665875,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -678,7 +678,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 16489000,
+      "capture_ns": 14756458,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -693,7 +693,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 17012500,
+      "capture_ns": 15667125,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -708,7 +708,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 19397875,
+      "capture_ns": 16684042,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -723,7 +723,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 17858583,
+      "capture_ns": 17464292,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -738,7 +738,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 18435792,
+      "capture_ns": 17727584,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -753,7 +753,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 21517875,
+      "capture_ns": 17472500,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -768,7 +768,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 14553208,
+      "capture_ns": 21749584,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -783,7 +783,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 15712375,
+      "capture_ns": 15725666,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -798,7 +798,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 15511584,
+      "capture_ns": 16620584,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -813,7 +813,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 16994833,
+      "capture_ns": 17760292,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -828,7 +828,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 17329750,
+      "capture_ns": 18483291,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -843,7 +843,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 18838083,
+      "capture_ns": 18563792,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -858,7 +858,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 17287042,
+      "capture_ns": 18519500,
       "trial_syncs": 47,
       "verified_rows": 8192
     },
@@ -873,7 +873,7 @@
       "rows": 1024,
       "value_bytes": 1024,
       "trigger": 4,
-      "capture_ns": 16807875,
+      "capture_ns": 17623625,
       "trial_syncs": 47,
       "verified_rows": 8192
     }
@@ -893,7 +893,7 @@
       "sent": true,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 34278334
+      "poll_ns": 36131833
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -909,7 +909,7 @@
       "sent": true,
       "uploaded": 12428,
       "published": 8280,
-      "poll_ns": 16288416
+      "poll_ns": 16108167
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -925,7 +925,7 @@
       "sent": true,
       "uploaded": 24840,
       "published": 12412,
-      "poll_ns": 15982708
+      "poll_ns": 16972209
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -941,7 +941,7 @@
       "sent": true,
       "uploaded": 41384,
       "published": 16544,
-      "poll_ns": 16016417
+      "poll_ns": 18113417
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -957,7 +957,7 @@
       "sent": true,
       "uploaded": 62060,
       "published": 20676,
-      "poll_ns": 18000708
+      "poll_ns": 16978666
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -973,7 +973,7 @@
       "sent": true,
       "uploaded": 86868,
       "published": 24808,
-      "poll_ns": 15994625
+      "poll_ns": 18038208
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -989,7 +989,7 @@
       "sent": true,
       "uploaded": 115808,
       "published": 28940,
-      "poll_ns": 15964791
+      "poll_ns": 18050708
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1005,7 +1005,7 @@
       "sent": true,
       "uploaded": 148880,
       "published": 33072,
-      "poll_ns": 16977291
+      "poll_ns": 18020125
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1021,7 +1021,7 @@
       "sent": true,
       "uploaded": 186084,
       "published": 37204,
-      "poll_ns": 17009042
+      "poll_ns": 18063583
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1037,7 +1037,7 @@
       "sent": true,
       "uploaded": 227420,
       "published": 41336,
-      "poll_ns": 17000709
+      "poll_ns": 18094584
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1053,7 +1053,7 @@
       "sent": true,
       "uploaded": 272888,
       "published": 45468,
-      "poll_ns": 17009167
+      "poll_ns": 17940292
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1069,7 +1069,7 @@
       "sent": true,
       "uploaded": 322488,
       "published": 49600,
-      "poll_ns": 16974875
+      "poll_ns": 17983958
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1085,7 +1085,7 @@
       "sent": true,
       "uploaded": 376220,
       "published": 53732,
-      "poll_ns": 16921875
+      "poll_ns": 18006917
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1101,7 +1101,7 @@
       "sent": true,
       "uploaded": 434084,
       "published": 57864,
-      "poll_ns": 16979333
+      "poll_ns": 18048708
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1117,7 +1117,7 @@
       "sent": true,
       "uploaded": 496080,
       "published": 61996,
-      "poll_ns": 17002125
+      "poll_ns": 18041375
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1133,7 +1133,7 @@
       "sent": true,
       "uploaded": 562208,
       "published": 66128,
-      "poll_ns": 17010750
+      "poll_ns": 17961875
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1149,7 +1149,7 @@
       "sent": true,
       "uploaded": 632468,
       "published": 70260,
-      "poll_ns": 16999291
+      "poll_ns": 18080459
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1165,7 +1165,7 @@
       "sent": true,
       "uploaded": 706860,
       "published": 74392,
-      "poll_ns": 17010916
+      "poll_ns": 17968250
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1181,7 +1181,7 @@
       "sent": true,
       "uploaded": 785384,
       "published": 78524,
-      "poll_ns": 17007250
+      "poll_ns": 18136958
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1197,7 +1197,7 @@
       "sent": true,
       "uploaded": 868040,
       "published": 82656,
-      "poll_ns": 17006958
+      "poll_ns": 16972250
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1213,7 +1213,7 @@
       "sent": true,
       "uploaded": 954828,
       "published": 86788,
-      "poll_ns": 17999542
+      "poll_ns": 16904750
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1229,7 +1229,7 @@
       "sent": true,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 31871875
+      "poll_ns": 36140875
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1245,7 +1245,7 @@
       "sent": false,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 5500
+      "poll_ns": 3750
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1261,7 +1261,7 @@
       "sent": false,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 2458
+      "poll_ns": 2916
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1277,7 +1277,7 @@
       "sent": false,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 1666
+      "poll_ns": 2083
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1290,38 +1290,6 @@
       "value_bytes": 4096,
       "min_bytes": 262144,
       "seq": 5,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 2833
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 17,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 0,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 6,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 1708
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 19,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 0,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 7,
       "sent": false,
       "uploaded": 4148,
       "published": 4148,
@@ -1331,6 +1299,38 @@
       "file_sync": "F_FULLFSYNC (fsync fallback)",
       "crc": "arm_crc32c",
       "wal_sync_durable_meta_per_commit": true,
+      "syncs": 17,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 0,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 6,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 1542
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 19,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 0,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 7,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 1375
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
       "syncs": 21,
       "fallback": 0,
       "failed": 0,
@@ -1341,7 +1341,7 @@
       "sent": false,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 3334
+      "poll_ns": 2334
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1357,7 +1357,7 @@
       "sent": false,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 3042
+      "poll_ns": 1250
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1373,7 +1373,7 @@
       "sent": false,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 1916
+      "poll_ns": 1375
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1389,7 +1389,7 @@
       "sent": true,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 16008583
+      "poll_ns": 16988541
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1405,7 +1405,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 3167
+      "poll_ns": 3666
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1421,7 +1421,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 1750
+      "poll_ns": 3583
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1437,7 +1437,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 1666
+      "poll_ns": 2083
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1453,7 +1453,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 2583
+      "poll_ns": 1458
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1469,7 +1469,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 1291
+      "poll_ns": 3042
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1485,7 +1485,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 2917
+      "poll_ns": 1292
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1501,7 +1501,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 1417
+      "poll_ns": 1292
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1517,7 +1517,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 2000
+      "poll_ns": 1500
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1533,7 +1533,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 1291
+      "poll_ns": 1292
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1549,7 +1549,7 @@
       "sent": true,
       "uploaded": 136404,
       "published": 86788,
-      "poll_ns": 32219041
+      "poll_ns": 17130500
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1565,7 +1565,7 @@
       "sent": true,
       "uploaded": 65588,
       "published": 65588,
-      "poll_ns": 36271166
+      "poll_ns": 36166125
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1581,7 +1581,7 @@
       "sent": true,
       "uploaded": 196748,
       "published": 131160,
-      "poll_ns": 16967917
+      "poll_ns": 16968584
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1597,7 +1597,7 @@
       "sent": true,
       "uploaded": 393480,
       "published": 196732,
-      "poll_ns": 16918292
+      "poll_ns": 16950750
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1613,7 +1613,7 @@
       "sent": true,
       "uploaded": 655784,
       "published": 262304,
-      "poll_ns": 17176083
+      "poll_ns": 16968834
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1629,7 +1629,7 @@
       "sent": true,
       "uploaded": 983660,
       "published": 327876,
-      "poll_ns": 18070042
+      "poll_ns": 18955792
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1645,7 +1645,7 @@
       "sent": true,
       "uploaded": 1377108,
       "published": 393448,
-      "poll_ns": 20873833
+      "poll_ns": 18074000
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1661,7 +1661,7 @@
       "sent": true,
       "uploaded": 1836128,
       "published": 459020,
-      "poll_ns": 18074041
+      "poll_ns": 17972917
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1677,7 +1677,7 @@
       "sent": true,
       "uploaded": 2360720,
       "published": 524592,
-      "poll_ns": 17924292
+      "poll_ns": 18046625
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1693,7 +1693,7 @@
       "sent": true,
       "uploaded": 2950884,
       "published": 590164,
-      "poll_ns": 19062500
+      "poll_ns": 19023917
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1709,7 +1709,7 @@
       "sent": true,
       "uploaded": 3606620,
       "published": 655736,
-      "poll_ns": 18993167
+      "poll_ns": 18883584
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1725,7 +1725,7 @@
       "sent": true,
       "uploaded": 4327928,
       "published": 721308,
-      "poll_ns": 18893083
+      "poll_ns": 18940916
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1741,7 +1741,7 @@
       "sent": true,
       "uploaded": 5114808,
       "published": 786880,
-      "poll_ns": 19047041
+      "poll_ns": 20028833
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1757,7 +1757,7 @@
       "sent": true,
       "uploaded": 5967260,
       "published": 852452,
-      "poll_ns": 18931625
+      "poll_ns": 21065583
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1773,7 +1773,7 @@
       "sent": true,
       "uploaded": 6885284,
       "published": 918024,
-      "poll_ns": 20086084
+      "poll_ns": 20077625
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1789,7 +1789,7 @@
       "sent": true,
       "uploaded": 7868880,
       "published": 983596,
-      "poll_ns": 19964500
+      "poll_ns": 21005958
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1805,7 +1805,7 @@
       "sent": true,
       "uploaded": 8918048,
       "published": 1049168,
-      "poll_ns": 18947208
+      "poll_ns": 21026834
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1821,7 +1821,7 @@
       "sent": true,
       "uploaded": 10032788,
       "published": 1114740,
-      "poll_ns": 19843417
+      "poll_ns": 20754666
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1837,7 +1837,7 @@
       "sent": true,
       "uploaded": 11213100,
       "published": 1180312,
-      "poll_ns": 20896750
+      "poll_ns": 22062375
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1853,7 +1853,7 @@
       "sent": true,
       "uploaded": 12458984,
       "published": 1245884,
-      "poll_ns": 23035625
+      "poll_ns": 20998959
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1869,7 +1869,7 @@
       "sent": true,
       "uploaded": 13770440,
       "published": 1311456,
-      "poll_ns": 21960917
+      "poll_ns": 20991583
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1885,7 +1885,7 @@
       "sent": true,
       "uploaded": 15147468,
       "published": 1377028,
-      "poll_ns": 20983750
+      "poll_ns": 21932292
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1901,7 +1901,7 @@
       "sent": true,
       "uploaded": 65588,
       "published": 65588,
-      "poll_ns": 36196458
+      "poll_ns": 35193167
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1917,7 +1917,7 @@
       "sent": false,
       "uploaded": 65588,
       "published": 65588,
-      "poll_ns": 5625
+      "poll_ns": 2875
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1933,7 +1933,7 @@
       "sent": false,
       "uploaded": 65588,
       "published": 65588,
-      "poll_ns": 6083
+      "poll_ns": 2709
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1949,7 +1949,7 @@
       "sent": false,
       "uploaded": 65588,
       "published": 65588,
-      "poll_ns": 3542
+      "poll_ns": 1666
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1965,7 +1965,7 @@
       "sent": true,
       "uploaded": 393464,
       "published": 327876,
-      "poll_ns": 17024250
+      "poll_ns": 16900750
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1981,7 +1981,7 @@
       "sent": false,
       "uploaded": 393464,
       "published": 327876,
-      "poll_ns": 4083
+      "poll_ns": 2250
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -1997,7 +1997,7 @@
       "sent": false,
       "uploaded": 393464,
       "published": 327876,
-      "poll_ns": 3084
+      "poll_ns": 1416
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -2013,7 +2013,7 @@
       "sent": false,
       "uploaded": 393464,
       "published": 327876,
-      "poll_ns": 3416
+      "poll_ns": 1333
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -2029,7 +2029,7 @@
       "sent": true,
       "uploaded": 983628,
       "published": 590164,
-      "poll_ns": 18025334
+      "poll_ns": 17031625
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -2045,7 +2045,7 @@
       "sent": false,
       "uploaded": 983628,
       "published": 590164,
-      "poll_ns": 3583
+      "poll_ns": 3792
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -2061,1079 +2061,71 @@
       "sent": false,
       "uploaded": 983628,
       "published": 590164,
-      "poll_ns": 1667
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 29,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 0,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 12,
-      "sent": false,
-      "uploaded": 983628,
-      "published": 590164,
-      "poll_ns": 2042
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 31,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 0,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 13,
-      "sent": true,
-      "uploaded": 1836080,
-      "published": 852452,
-      "poll_ns": 19714125
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 33,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 0,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 14,
-      "sent": false,
-      "uploaded": 1836080,
-      "published": 852452,
-      "poll_ns": 2042
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 35,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 0,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 15,
-      "sent": false,
-      "uploaded": 1836080,
-      "published": 852452,
-      "poll_ns": 2166
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 37,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 0,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 16,
-      "sent": false,
-      "uploaded": 1836080,
-      "published": 852452,
-      "poll_ns": 1833
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 39,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 0,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 17,
-      "sent": true,
-      "uploaded": 2950820,
-      "published": 1114740,
-      "poll_ns": 20090791
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 41,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 0,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 18,
-      "sent": false,
-      "uploaded": 2950820,
-      "published": 1114740,
-      "poll_ns": 2042
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 43,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 0,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 19,
-      "sent": false,
-      "uploaded": 2950820,
-      "published": 1114740,
-      "poll_ns": 2750
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 45,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 0,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 20,
-      "sent": false,
-      "uploaded": 2950820,
-      "published": 1114740,
-      "poll_ns": 1875
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 47,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 0,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 21,
-      "sent": true,
-      "uploaded": 4327848,
-      "published": 1377028,
-      "poll_ns": 21769916
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 7,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 1,
-      "sent": true,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 35889625
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 9,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 2,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 3542
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 11,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 3,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 3042
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 13,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 4,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 2292
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 15,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 5,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 1708
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 17,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 6,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 1541
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 19,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 7,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 1334
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 21,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 8,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 1375
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 23,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 9,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 2084
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 25,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 10,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 1167
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 27,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 11,
-      "sent": true,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 16078375
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 29,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 12,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 2125
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 31,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 13,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 2084
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 33,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 14,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 1750
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 35,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 15,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 1833
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 37,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 16,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 1541
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 39,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 17,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 1291
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 41,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 18,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 1459
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 43,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 19,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 1958
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 45,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 20,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 1458
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 47,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 21,
-      "sent": true,
-      "uploaded": 136404,
-      "published": 86788,
-      "poll_ns": 15945875
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 7,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 1,
-      "sent": true,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 34810792
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 9,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 2,
-      "sent": true,
-      "uploaded": 12428,
-      "published": 8280,
-      "poll_ns": 16037209
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 11,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 3,
-      "sent": true,
-      "uploaded": 24840,
-      "published": 12412,
-      "poll_ns": 15995417
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 13,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 4,
-      "sent": true,
-      "uploaded": 41384,
-      "published": 16544,
-      "poll_ns": 16031916
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 15,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 5,
-      "sent": true,
-      "uploaded": 62060,
-      "published": 20676,
-      "poll_ns": 15979667
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 17,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 6,
-      "sent": true,
-      "uploaded": 86868,
-      "published": 24808,
-      "poll_ns": 15982125
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 19,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 7,
-      "sent": true,
-      "uploaded": 115808,
-      "published": 28940,
-      "poll_ns": 16143041
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 21,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 8,
-      "sent": true,
-      "uploaded": 148880,
-      "published": 33072,
-      "poll_ns": 16959875
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 23,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 9,
-      "sent": true,
-      "uploaded": 186084,
-      "published": 37204,
-      "poll_ns": 17058459
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 25,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 10,
-      "sent": true,
-      "uploaded": 227420,
-      "published": 41336,
-      "poll_ns": 17024375
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 27,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 11,
-      "sent": true,
-      "uploaded": 272888,
-      "published": 45468,
-      "poll_ns": 17001000
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 29,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 12,
-      "sent": true,
-      "uploaded": 322488,
-      "published": 49600,
-      "poll_ns": 17111708
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 31,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 13,
-      "sent": true,
-      "uploaded": 376220,
-      "published": 53732,
-      "poll_ns": 16942583
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 33,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 14,
-      "sent": true,
-      "uploaded": 434084,
-      "published": 57864,
-      "poll_ns": 17078750
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 35,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 15,
-      "sent": true,
-      "uploaded": 496080,
-      "published": 61996,
-      "poll_ns": 16975958
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 37,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 16,
-      "sent": true,
-      "uploaded": 562208,
-      "published": 66128,
-      "poll_ns": 16930334
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 39,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 17,
-      "sent": true,
-      "uploaded": 632468,
-      "published": 70260,
-      "poll_ns": 17065584
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 41,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 18,
-      "sent": true,
-      "uploaded": 706860,
-      "published": 74392,
-      "poll_ns": 17935458
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 43,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 19,
-      "sent": true,
-      "uploaded": 785384,
-      "published": 78524,
-      "poll_ns": 17107292
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 45,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 20,
-      "sent": true,
-      "uploaded": 868040,
-      "published": 82656,
-      "poll_ns": 16962666
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 47,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 4096,
-      "min_bytes": 0,
-      "seq": 21,
-      "sent": true,
-      "uploaded": 954828,
-      "published": 86788,
-      "poll_ns": 16903791
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 7,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 1,
-      "sent": true,
-      "uploaded": 65588,
-      "published": 65588,
-      "poll_ns": 35873833
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 9,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 2,
-      "sent": false,
-      "uploaded": 65588,
-      "published": 65588,
-      "poll_ns": 3917
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 11,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 3,
-      "sent": false,
-      "uploaded": 65588,
-      "published": 65588,
-      "poll_ns": 2667
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 13,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 4,
-      "sent": false,
-      "uploaded": 65588,
-      "published": 65588,
-      "poll_ns": 1833
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 15,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 5,
-      "sent": true,
-      "uploaded": 393464,
-      "published": 327876,
-      "poll_ns": 16994375
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 17,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 6,
-      "sent": false,
-      "uploaded": 393464,
-      "published": 327876,
-      "poll_ns": 1917
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 19,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 7,
-      "sent": false,
-      "uploaded": 393464,
-      "published": 327876,
-      "poll_ns": 1250
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 21,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 8,
-      "sent": false,
-      "uploaded": 393464,
-      "published": 327876,
-      "poll_ns": 1375
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 23,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 9,
-      "sent": true,
-      "uploaded": 983628,
-      "published": 590164,
-      "poll_ns": 17968250
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 25,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 10,
-      "sent": false,
-      "uploaded": 983628,
-      "published": 590164,
-      "poll_ns": 2000
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 27,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 11,
-      "sent": false,
-      "uploaded": 983628,
-      "published": 590164,
-      "poll_ns": 1375
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 29,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 12,
-      "sent": false,
-      "uploaded": 983628,
-      "published": 590164,
-      "poll_ns": 2084
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 31,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 13,
-      "sent": true,
-      "uploaded": 1836080,
-      "published": 852452,
-      "poll_ns": 19098208
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 33,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 14,
-      "sent": false,
-      "uploaded": 1836080,
-      "published": 852452,
       "poll_ns": 1834
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
       "crc": "arm_crc32c",
       "wal_sync_durable_meta_per_commit": true,
+      "syncs": 29,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 0,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 12,
+      "sent": false,
+      "uploaded": 983628,
+      "published": 590164,
+      "poll_ns": 1833
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 31,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 0,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 13,
+      "sent": true,
+      "uploaded": 1836080,
+      "published": 852452,
+      "poll_ns": 18008250
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 33,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 0,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 14,
+      "sent": false,
+      "uploaded": 1836080,
+      "published": 852452,
+      "poll_ns": 2125
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
       "syncs": 35,
       "fallback": 0,
       "failed": 0,
-      "trial": 1,
+      "trial": 0,
       "value_bytes": 65536,
       "min_bytes": 262144,
       "seq": 15,
       "sent": false,
       "uploaded": 1836080,
       "published": 852452,
-      "poll_ns": 1458
+      "poll_ns": 1875
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3142,14 +2134,14 @@
       "syncs": 37,
       "fallback": 0,
       "failed": 0,
-      "trial": 1,
+      "trial": 0,
       "value_bytes": 65536,
       "min_bytes": 262144,
       "seq": 16,
       "sent": false,
       "uploaded": 1836080,
       "published": 852452,
-      "poll_ns": 1208
+      "poll_ns": 1416
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3158,14 +2150,14 @@
       "syncs": 39,
       "fallback": 0,
       "failed": 0,
-      "trial": 1,
+      "trial": 0,
       "value_bytes": 65536,
       "min_bytes": 262144,
       "seq": 17,
       "sent": true,
       "uploaded": 2950820,
       "published": 1114740,
-      "poll_ns": 19994750
+      "poll_ns": 20017500
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3174,42 +2166,10 @@
       "syncs": 41,
       "fallback": 0,
       "failed": 0,
-      "trial": 1,
+      "trial": 0,
       "value_bytes": 65536,
       "min_bytes": 262144,
       "seq": 18,
-      "sent": false,
-      "uploaded": 2950820,
-      "published": 1114740,
-      "poll_ns": 2708
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 43,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 19,
-      "sent": false,
-      "uploaded": 2950820,
-      "published": 1114740,
-      "poll_ns": 1708
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 45,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 1,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 20,
       "sent": false,
       "uploaded": 2950820,
       "published": 1114740,
@@ -3219,6 +2179,1046 @@
       "file_sync": "F_FULLFSYNC (fsync fallback)",
       "crc": "arm_crc32c",
       "wal_sync_durable_meta_per_commit": true,
+      "syncs": 43,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 0,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 19,
+      "sent": false,
+      "uploaded": 2950820,
+      "published": 1114740,
+      "poll_ns": 2000
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 45,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 0,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 20,
+      "sent": false,
+      "uploaded": 2950820,
+      "published": 1114740,
+      "poll_ns": 1750
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 47,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 0,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 21,
+      "sent": true,
+      "uploaded": 4327848,
+      "published": 1377028,
+      "poll_ns": 22079833
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 7,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 1,
+      "sent": true,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 36101875
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 9,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 2,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 3125
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 11,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 3,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 2042
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 13,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 4,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 1709
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 15,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 5,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 2834
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 17,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 6,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 2666
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 19,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 7,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 1542
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 21,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 8,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 1916
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 23,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 9,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 1834
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 25,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 10,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 1375
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 27,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 11,
+      "sent": true,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 16087958
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 29,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 12,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 1709
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 31,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 13,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 1458
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 33,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 14,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 4000
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 35,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 15,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 1375
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 37,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 16,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 1875
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 39,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 17,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 1500
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 41,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 18,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 1333
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 43,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 19,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 1417
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 45,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 20,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 1375
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 47,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 21,
+      "sent": true,
+      "uploaded": 136404,
+      "published": 86788,
+      "poll_ns": 17132333
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 7,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 1,
+      "sent": true,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 36103208
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 9,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 2,
+      "sent": true,
+      "uploaded": 12428,
+      "published": 8280,
+      "poll_ns": 16149208
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 11,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 3,
+      "sent": true,
+      "uploaded": 24840,
+      "published": 12412,
+      "poll_ns": 15993166
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 13,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 4,
+      "sent": true,
+      "uploaded": 41384,
+      "published": 16544,
+      "poll_ns": 17005000
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 15,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 5,
+      "sent": true,
+      "uploaded": 62060,
+      "published": 20676,
+      "poll_ns": 17037250
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 17,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 6,
+      "sent": true,
+      "uploaded": 86868,
+      "published": 24808,
+      "poll_ns": 17006666
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 19,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 7,
+      "sent": true,
+      "uploaded": 115808,
+      "published": 28940,
+      "poll_ns": 18158792
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 21,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 8,
+      "sent": true,
+      "uploaded": 148880,
+      "published": 33072,
+      "poll_ns": 17058041
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 23,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 9,
+      "sent": true,
+      "uploaded": 186084,
+      "published": 37204,
+      "poll_ns": 17047000
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 25,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 10,
+      "sent": true,
+      "uploaded": 227420,
+      "published": 41336,
+      "poll_ns": 17025250
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 27,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 11,
+      "sent": true,
+      "uploaded": 272888,
+      "published": 45468,
+      "poll_ns": 17138375
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 29,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 12,
+      "sent": true,
+      "uploaded": 322488,
+      "published": 49600,
+      "poll_ns": 17055875
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 31,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 13,
+      "sent": true,
+      "uploaded": 376220,
+      "published": 53732,
+      "poll_ns": 17009958
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 33,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 14,
+      "sent": true,
+      "uploaded": 434084,
+      "published": 57864,
+      "poll_ns": 17040375
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 35,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 15,
+      "sent": true,
+      "uploaded": 496080,
+      "published": 61996,
+      "poll_ns": 17014334
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 37,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 16,
+      "sent": true,
+      "uploaded": 562208,
+      "published": 66128,
+      "poll_ns": 17086208
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 39,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 17,
+      "sent": true,
+      "uploaded": 632468,
+      "published": 70260,
+      "poll_ns": 17025375
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 41,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 18,
+      "sent": true,
+      "uploaded": 706860,
+      "published": 74392,
+      "poll_ns": 17982333
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 43,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 19,
+      "sent": true,
+      "uploaded": 785384,
+      "published": 78524,
+      "poll_ns": 18094791
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 45,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 20,
+      "sent": true,
+      "uploaded": 868040,
+      "published": 82656,
+      "poll_ns": 17023334
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 47,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 4096,
+      "min_bytes": 0,
+      "seq": 21,
+      "sent": true,
+      "uploaded": 954828,
+      "published": 86788,
+      "poll_ns": 18089625
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 7,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 1,
+      "sent": true,
+      "uploaded": 65588,
+      "published": 65588,
+      "poll_ns": 35140041
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 9,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 2,
+      "sent": false,
+      "uploaded": 65588,
+      "published": 65588,
+      "poll_ns": 3708
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 11,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 3,
+      "sent": false,
+      "uploaded": 65588,
+      "published": 65588,
+      "poll_ns": 1792
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 13,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 4,
+      "sent": false,
+      "uploaded": 65588,
+      "published": 65588,
+      "poll_ns": 1708
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 15,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 5,
+      "sent": true,
+      "uploaded": 393464,
+      "published": 327876,
+      "poll_ns": 16896708
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 17,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 6,
+      "sent": false,
+      "uploaded": 393464,
+      "published": 327876,
+      "poll_ns": 2458
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 19,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 7,
+      "sent": false,
+      "uploaded": 393464,
+      "published": 327876,
+      "poll_ns": 1417
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 21,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 8,
+      "sent": false,
+      "uploaded": 393464,
+      "published": 327876,
+      "poll_ns": 1375
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 23,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 9,
+      "sent": true,
+      "uploaded": 983628,
+      "published": 590164,
+      "poll_ns": 16949084
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 25,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 10,
+      "sent": false,
+      "uploaded": 983628,
+      "published": 590164,
+      "poll_ns": 2666
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 27,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 11,
+      "sent": false,
+      "uploaded": 983628,
+      "published": 590164,
+      "poll_ns": 2375
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 29,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 12,
+      "sent": false,
+      "uploaded": 983628,
+      "published": 590164,
+      "poll_ns": 2208
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 31,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 13,
+      "sent": true,
+      "uploaded": 1836080,
+      "published": 852452,
+      "poll_ns": 19095833
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 33,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 14,
+      "sent": false,
+      "uploaded": 1836080,
+      "published": 852452,
+      "poll_ns": 3125
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 35,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 15,
+      "sent": false,
+      "uploaded": 1836080,
+      "published": 852452,
+      "poll_ns": 1708
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 37,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 16,
+      "sent": false,
+      "uploaded": 1836080,
+      "published": 852452,
+      "poll_ns": 1625
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 39,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 17,
+      "sent": true,
+      "uploaded": 2950820,
+      "published": 1114740,
+      "poll_ns": 19058250
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 41,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 18,
+      "sent": false,
+      "uploaded": 2950820,
+      "published": 1114740,
+      "poll_ns": 1916
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 43,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 19,
+      "sent": false,
+      "uploaded": 2950820,
+      "published": 1114740,
+      "poll_ns": 1666
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 45,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 1,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 20,
+      "sent": false,
+      "uploaded": 2950820,
+      "published": 1114740,
+      "poll_ns": 1292
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
       "syncs": 47,
       "fallback": 0,
       "failed": 0,
@@ -3229,7 +3229,7 @@
       "sent": true,
       "uploaded": 4327848,
       "published": 1377028,
-      "poll_ns": 20899042
+      "poll_ns": 21024417
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3245,7 +3245,7 @@
       "sent": true,
       "uploaded": 65588,
       "published": 65588,
-      "poll_ns": 35785500
+      "poll_ns": 36184833
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3261,7 +3261,7 @@
       "sent": true,
       "uploaded": 196748,
       "published": 131160,
-      "poll_ns": 16978209
+      "poll_ns": 17060500
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3277,7 +3277,7 @@
       "sent": true,
       "uploaded": 393480,
       "published": 196732,
-      "poll_ns": 16934583
+      "poll_ns": 16956375
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3293,7 +3293,7 @@
       "sent": true,
       "uploaded": 655784,
       "published": 262304,
-      "poll_ns": 17038875
+      "poll_ns": 17021208
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3309,7 +3309,7 @@
       "sent": true,
       "uploaded": 983660,
       "published": 327876,
-      "poll_ns": 17004625
+      "poll_ns": 16990416
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3325,7 +3325,7 @@
       "sent": true,
       "uploaded": 1377108,
       "published": 393448,
-      "poll_ns": 16924667
+      "poll_ns": 18066708
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3341,7 +3341,7 @@
       "sent": true,
       "uploaded": 1836128,
       "published": 459020,
-      "poll_ns": 18039250
+      "poll_ns": 17986125
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3357,7 +3357,7 @@
       "sent": true,
       "uploaded": 2360720,
       "published": 524592,
-      "poll_ns": 17965875
+      "poll_ns": 17975166
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3373,7 +3373,7 @@
       "sent": true,
       "uploaded": 2950884,
       "published": 590164,
-      "poll_ns": 18023875
+      "poll_ns": 18138625
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3389,7 +3389,7 @@
       "sent": true,
       "uploaded": 3606620,
       "published": 655736,
-      "poll_ns": 18009834
+      "poll_ns": 18988500
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3405,7 +3405,7 @@
       "sent": true,
       "uploaded": 4327928,
       "published": 721308,
-      "poll_ns": 18947625
+      "poll_ns": 20096666
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3421,7 +3421,7 @@
       "sent": true,
       "uploaded": 5114808,
       "published": 786880,
-      "poll_ns": 19041875
+      "poll_ns": 18939875
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3437,7 +3437,7 @@
       "sent": true,
       "uploaded": 5967260,
       "published": 852452,
-      "poll_ns": 18993208
+      "poll_ns": 18964083
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3453,7 +3453,7 @@
       "sent": true,
       "uploaded": 6885284,
       "published": 918024,
-      "poll_ns": 19007875
+      "poll_ns": 20083458
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3469,7 +3469,7 @@
       "sent": true,
       "uploaded": 7868880,
       "published": 983596,
-      "poll_ns": 19960666
+      "poll_ns": 19923959
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3485,7 +3485,7 @@
       "sent": true,
       "uploaded": 8918048,
       "published": 1049168,
-      "poll_ns": 20004833
+      "poll_ns": 21163833
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3501,7 +3501,7 @@
       "sent": true,
       "uploaded": 10032788,
       "published": 1114740,
-      "poll_ns": 20072209
+      "poll_ns": 19990000
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3517,7 +3517,7 @@
       "sent": true,
       "uploaded": 11213100,
       "published": 1180312,
-      "poll_ns": 19923750
+      "poll_ns": 21000792
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3533,7 +3533,7 @@
       "sent": true,
       "uploaded": 12458984,
       "published": 1245884,
-      "poll_ns": 21027958
+      "poll_ns": 21061666
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3549,7 +3549,7 @@
       "sent": true,
       "uploaded": 13770440,
       "published": 1311456,
-      "poll_ns": 21006917
+      "poll_ns": 20998625
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3565,7 +3565,7 @@
       "sent": true,
       "uploaded": 15147468,
       "published": 1377028,
-      "poll_ns": 22000708
+      "poll_ns": 22113708
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3581,7 +3581,7 @@
       "sent": true,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 33870458
+      "poll_ns": 43147750
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3597,7 +3597,7 @@
       "sent": true,
       "uploaded": 12428,
       "published": 8280,
-      "poll_ns": 16056375
+      "poll_ns": 16114500
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3613,7 +3613,7 @@
       "sent": true,
       "uploaded": 24840,
       "published": 12412,
-      "poll_ns": 15969750
+      "poll_ns": 24901083
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3629,7 +3629,7 @@
       "sent": true,
       "uploaded": 41384,
       "published": 16544,
-      "poll_ns": 16003083
+      "poll_ns": 16059708
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3645,7 +3645,7 @@
       "sent": true,
       "uploaded": 62060,
       "published": 20676,
-      "poll_ns": 16015500
+      "poll_ns": 19879583
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3661,7 +3661,7 @@
       "sent": true,
       "uploaded": 86868,
       "published": 24808,
-      "poll_ns": 15980625
+      "poll_ns": 16049250
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3677,7 +3677,7 @@
       "sent": true,
       "uploaded": 115808,
       "published": 28940,
-      "poll_ns": 16055208
+      "poll_ns": 15966500
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3693,7 +3693,7 @@
       "sent": true,
       "uploaded": 148880,
       "published": 33072,
-      "poll_ns": 16034042
+      "poll_ns": 15987208
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3709,7 +3709,7 @@
       "sent": true,
       "uploaded": 186084,
       "published": 37204,
-      "poll_ns": 15996166
+      "poll_ns": 15979875
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3725,7 +3725,7 @@
       "sent": true,
       "uploaded": 227420,
       "published": 41336,
-      "poll_ns": 16010000
+      "poll_ns": 20225167
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3741,7 +3741,7 @@
       "sent": true,
       "uploaded": 272888,
       "published": 45468,
-      "poll_ns": 16967167
+      "poll_ns": 17017292
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3757,7 +3757,7 @@
       "sent": true,
       "uploaded": 322488,
       "published": 49600,
-      "poll_ns": 17058000
+      "poll_ns": 17035417
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3773,7 +3773,7 @@
       "sent": true,
       "uploaded": 376220,
       "published": 53732,
-      "poll_ns": 16954041
+      "poll_ns": 16102875
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3789,7 +3789,7 @@
       "sent": true,
       "uploaded": 434084,
       "published": 57864,
-      "poll_ns": 17065041
+      "poll_ns": 15967375
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3805,7 +3805,7 @@
       "sent": true,
       "uploaded": 496080,
       "published": 61996,
-      "poll_ns": 16996833
+      "poll_ns": 16072334
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3821,7 +3821,7 @@
       "sent": true,
       "uploaded": 562208,
       "published": 66128,
-      "poll_ns": 17014833
+      "poll_ns": 17059292
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3837,7 +3837,7 @@
       "sent": true,
       "uploaded": 632468,
       "published": 70260,
-      "poll_ns": 17032834
+      "poll_ns": 18102125
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3853,7 +3853,7 @@
       "sent": true,
       "uploaded": 706860,
       "published": 74392,
-      "poll_ns": 17033125
+      "poll_ns": 18026375
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3869,7 +3869,7 @@
       "sent": true,
       "uploaded": 785384,
       "published": 78524,
-      "poll_ns": 18033291
+      "poll_ns": 17957500
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3885,7 +3885,7 @@
       "sent": true,
       "uploaded": 868040,
       "published": 82656,
-      "poll_ns": 16974291
+      "poll_ns": 18157250
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3901,7 +3901,7 @@
       "sent": true,
       "uploaded": 954828,
       "published": 86788,
-      "poll_ns": 17004958
+      "poll_ns": 17972958
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3917,7 +3917,7 @@
       "sent": true,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 34741625
+      "poll_ns": 36105417
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3933,7 +3933,7 @@
       "sent": false,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 3667
+      "poll_ns": 3541
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3949,7 +3949,7 @@
       "sent": false,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 3917
+      "poll_ns": 2750
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3965,7 +3965,7 @@
       "sent": false,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 2500
+      "poll_ns": 2834
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -3975,6 +3975,1014 @@
       "fallback": 0,
       "failed": 0,
       "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 5,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 2000
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 17,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 6,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 3042
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 19,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 7,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 2250
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 21,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 8,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 1792
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 23,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 9,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 2625
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 25,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 10,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 1750
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 27,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 11,
+      "sent": true,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 17078209
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 29,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 12,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 2292
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 31,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 13,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 2209
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 33,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 14,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 1834
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 35,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 15,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 1292
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 37,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 16,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 1583
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 39,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 17,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 1375
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 41,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 18,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 1250
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 43,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 19,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 1500
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 45,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 20,
+      "sent": false,
+      "uploaded": 49616,
+      "published": 45468,
+      "poll_ns": 1333
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 47,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 21,
+      "sent": true,
+      "uploaded": 136404,
+      "published": 86788,
+      "poll_ns": 17011791
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 7,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 1,
+      "sent": true,
+      "uploaded": 65588,
+      "published": 65588,
+      "poll_ns": 36144334
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 9,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 2,
+      "sent": true,
+      "uploaded": 196748,
+      "published": 131160,
+      "poll_ns": 18087875
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 11,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 3,
+      "sent": true,
+      "uploaded": 393480,
+      "published": 196732,
+      "poll_ns": 16950625
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 13,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 4,
+      "sent": true,
+      "uploaded": 655784,
+      "published": 262304,
+      "poll_ns": 17950750
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 15,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 5,
+      "sent": true,
+      "uploaded": 983660,
+      "published": 327876,
+      "poll_ns": 18073667
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 17,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 6,
+      "sent": true,
+      "uploaded": 1377108,
+      "published": 393448,
+      "poll_ns": 23845375
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 19,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 7,
+      "sent": true,
+      "uploaded": 1836128,
+      "published": 459020,
+      "poll_ns": 18979958
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 21,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 8,
+      "sent": true,
+      "uploaded": 2360720,
+      "published": 524592,
+      "poll_ns": 19066417
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 23,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 9,
+      "sent": true,
+      "uploaded": 2950884,
+      "published": 590164,
+      "poll_ns": 19855042
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 25,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 10,
+      "sent": true,
+      "uploaded": 3606620,
+      "published": 655736,
+      "poll_ns": 19066000
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 27,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 11,
+      "sent": true,
+      "uploaded": 4327928,
+      "published": 721308,
+      "poll_ns": 18988916
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 29,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 12,
+      "sent": true,
+      "uploaded": 5114808,
+      "published": 786880,
+      "poll_ns": 19091583
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 31,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 13,
+      "sent": true,
+      "uploaded": 5967260,
+      "published": 852452,
+      "poll_ns": 19069125
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 33,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 14,
+      "sent": true,
+      "uploaded": 6885284,
+      "published": 918024,
+      "poll_ns": 20978417
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 35,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 15,
+      "sent": true,
+      "uploaded": 7868880,
+      "published": 983596,
+      "poll_ns": 20079750
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 37,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 16,
+      "sent": true,
+      "uploaded": 8918048,
+      "published": 1049168,
+      "poll_ns": 21100542
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 39,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 17,
+      "sent": true,
+      "uploaded": 10032788,
+      "published": 1114740,
+      "poll_ns": 20913375
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 41,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 18,
+      "sent": true,
+      "uploaded": 11213100,
+      "published": 1180312,
+      "poll_ns": 21047791
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 43,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 19,
+      "sent": true,
+      "uploaded": 12458984,
+      "published": 1245884,
+      "poll_ns": 21759458
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 45,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 20,
+      "sent": true,
+      "uploaded": 13770440,
+      "published": 1311456,
+      "poll_ns": 21074500
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 47,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 0,
+      "seq": 21,
+      "sent": true,
+      "uploaded": 15147468,
+      "published": 1377028,
+      "poll_ns": 21035875
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 7,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 1,
+      "sent": true,
+      "uploaded": 65588,
+      "published": 65588,
+      "poll_ns": 35792375
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 9,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 2,
+      "sent": false,
+      "uploaded": 65588,
+      "published": 65588,
+      "poll_ns": 2959
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 11,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 3,
+      "sent": false,
+      "uploaded": 65588,
+      "published": 65588,
+      "poll_ns": 2250
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 13,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 4,
+      "sent": false,
+      "uploaded": 65588,
+      "published": 65588,
+      "poll_ns": 2542
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 15,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 5,
+      "sent": true,
+      "uploaded": 393464,
+      "published": 327876,
+      "poll_ns": 17056458
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 17,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 6,
+      "sent": false,
+      "uploaded": 393464,
+      "published": 327876,
+      "poll_ns": 2667
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 19,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 7,
+      "sent": false,
+      "uploaded": 393464,
+      "published": 327876,
+      "poll_ns": 2042
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 21,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 8,
+      "sent": false,
+      "uploaded": 393464,
+      "published": 327876,
+      "poll_ns": 1666
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 23,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 9,
+      "sent": true,
+      "uploaded": 983628,
+      "published": 590164,
+      "poll_ns": 18046250
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 25,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 10,
+      "sent": false,
+      "uploaded": 983628,
+      "published": 590164,
+      "poll_ns": 2416
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 27,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 11,
+      "sent": false,
+      "uploaded": 983628,
+      "published": 590164,
+      "poll_ns": 2750
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 29,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 12,
+      "sent": false,
+      "uploaded": 983628,
+      "published": 590164,
+      "poll_ns": 1709
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 31,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 13,
+      "sent": true,
+      "uploaded": 1836080,
+      "published": 852452,
+      "poll_ns": 19986042
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 33,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 14,
+      "sent": false,
+      "uploaded": 1836080,
+      "published": 852452,
+      "poll_ns": 3083
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 35,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 15,
+      "sent": false,
+      "uploaded": 1836080,
+      "published": 852452,
+      "poll_ns": 1708
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 37,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 16,
+      "sent": false,
+      "uploaded": 1836080,
+      "published": 852452,
+      "poll_ns": 1917
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 39,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 17,
+      "sent": true,
+      "uploaded": 2950820,
+      "published": 1114740,
+      "poll_ns": 19896833
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 41,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 18,
+      "sent": false,
+      "uploaded": 2950820,
+      "published": 1114740,
+      "poll_ns": 2042
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 43,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 19,
+      "sent": false,
+      "uploaded": 2950820,
+      "published": 1114740,
+      "poll_ns": 2125
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 45,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 20,
+      "sent": false,
+      "uploaded": 2950820,
+      "published": 1114740,
+      "poll_ns": 1792
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 47,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 2,
+      "value_bytes": 65536,
+      "min_bytes": 262144,
+      "seq": 21,
+      "sent": true,
+      "uploaded": 4327848,
+      "published": 1377028,
+      "poll_ns": 21019750
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 7,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 3,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 1,
+      "sent": true,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 35634542
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 9,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 3,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 2,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 3875
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 11,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 3,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 3,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 1750
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 13,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 3,
+      "value_bytes": 4096,
+      "min_bytes": 262144,
+      "seq": 4,
+      "sent": false,
+      "uploaded": 4148,
+      "published": 4148,
+      "poll_ns": 1625
+    },
+    {
+      "file_sync": "F_FULLFSYNC (fsync fallback)",
+      "crc": "arm_crc32c",
+      "wal_sync_durable_meta_per_commit": true,
+      "syncs": 15,
+      "fallback": 0,
+      "failed": 0,
+      "trial": 3,
       "value_bytes": 4096,
       "min_bytes": 262144,
       "seq": 5,
@@ -3990,14 +4998,14 @@
       "syncs": 17,
       "fallback": 0,
       "failed": 0,
-      "trial": 2,
+      "trial": 3,
       "value_bytes": 4096,
       "min_bytes": 262144,
       "seq": 6,
       "sent": false,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 1708
+      "poll_ns": 4250
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -4006,14 +5014,14 @@
       "syncs": 19,
       "fallback": 0,
       "failed": 0,
-      "trial": 2,
+      "trial": 3,
       "value_bytes": 4096,
       "min_bytes": 262144,
       "seq": 7,
       "sent": false,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 4459
+      "poll_ns": 2709
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -4022,954 +5030,26 @@
       "syncs": 21,
       "fallback": 0,
       "failed": 0,
-      "trial": 2,
+      "trial": 3,
       "value_bytes": 4096,
       "min_bytes": 262144,
       "seq": 8,
       "sent": false,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 5458
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 23,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 9,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 6333
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 25,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 10,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 4375
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 27,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 11,
-      "sent": true,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 20262292
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 29,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 12,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 3625
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 31,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 13,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 2667
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 33,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 14,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 3542
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 35,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 15,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 3291
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 37,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 16,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 2000
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 39,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 17,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 1917
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 41,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 18,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 1708
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 43,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 19,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
-      "poll_ns": 2084
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 45,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 20,
-      "sent": false,
-      "uploaded": 49616,
-      "published": 45468,
       "poll_ns": 1459
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
       "crc": "arm_crc32c",
       "wal_sync_durable_meta_per_commit": true,
-      "syncs": 47,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 21,
-      "sent": true,
-      "uploaded": 136404,
-      "published": 86788,
-      "poll_ns": 17004167
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 7,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 1,
-      "sent": true,
-      "uploaded": 65588,
-      "published": 65588,
-      "poll_ns": 36272833
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 9,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 2,
-      "sent": true,
-      "uploaded": 196748,
-      "published": 131160,
-      "poll_ns": 16060250
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 11,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 3,
-      "sent": true,
-      "uploaded": 393480,
-      "published": 196732,
-      "poll_ns": 17091375
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 13,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 4,
-      "sent": true,
-      "uploaded": 655784,
-      "published": 262304,
-      "poll_ns": 17122250
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 15,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 5,
-      "sent": true,
-      "uploaded": 983660,
-      "published": 327876,
-      "poll_ns": 15943500
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 17,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 6,
-      "sent": true,
-      "uploaded": 1377108,
-      "published": 393448,
-      "poll_ns": 18104291
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 19,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 7,
-      "sent": true,
-      "uploaded": 1836128,
-      "published": 459020,
-      "poll_ns": 18079000
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 21,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 8,
-      "sent": true,
-      "uploaded": 2360720,
-      "published": 524592,
-      "poll_ns": 18053917
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
       "syncs": 23,
       "fallback": 0,
       "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 9,
-      "sent": true,
-      "uploaded": 2950884,
-      "published": 590164,
-      "poll_ns": 18042708
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 25,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 10,
-      "sent": true,
-      "uploaded": 3606620,
-      "published": 655736,
-      "poll_ns": 18028834
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 27,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 11,
-      "sent": true,
-      "uploaded": 4327928,
-      "published": 721308,
-      "poll_ns": 19020959
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 29,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 12,
-      "sent": true,
-      "uploaded": 5114808,
-      "published": 786880,
-      "poll_ns": 19104500
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 31,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 13,
-      "sent": true,
-      "uploaded": 5967260,
-      "published": 852452,
-      "poll_ns": 19014833
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 33,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 14,
-      "sent": true,
-      "uploaded": 6885284,
-      "published": 918024,
-      "poll_ns": 19043167
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 35,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 15,
-      "sent": true,
-      "uploaded": 7868880,
-      "published": 983596,
-      "poll_ns": 19993166
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 37,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 16,
-      "sent": true,
-      "uploaded": 8918048,
-      "published": 1049168,
-      "poll_ns": 20019208
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 39,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 17,
-      "sent": true,
-      "uploaded": 10032788,
-      "published": 1114740,
-      "poll_ns": 19990917
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 41,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 18,
-      "sent": true,
-      "uploaded": 11213100,
-      "published": 1180312,
-      "poll_ns": 21100458
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 43,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 19,
-      "sent": true,
-      "uploaded": 12458984,
-      "published": 1245884,
-      "poll_ns": 23825750
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 45,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 20,
-      "sent": true,
-      "uploaded": 13770440,
-      "published": 1311456,
-      "poll_ns": 21005625
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 47,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 0,
-      "seq": 21,
-      "sent": true,
-      "uploaded": 15147468,
-      "published": 1377028,
-      "poll_ns": 20986625
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 7,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 1,
-      "sent": true,
-      "uploaded": 65588,
-      "published": 65588,
-      "poll_ns": 34791125
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 9,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 2,
-      "sent": false,
-      "uploaded": 65588,
-      "published": 65588,
-      "poll_ns": 4375
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 11,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 3,
-      "sent": false,
-      "uploaded": 65588,
-      "published": 65588,
-      "poll_ns": 2208
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 13,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 4,
-      "sent": false,
-      "uploaded": 65588,
-      "published": 65588,
-      "poll_ns": 2417
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 15,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 5,
-      "sent": true,
-      "uploaded": 393464,
-      "published": 327876,
-      "poll_ns": 16950791
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 17,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 6,
-      "sent": false,
-      "uploaded": 393464,
-      "published": 327876,
-      "poll_ns": 1958
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 19,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 7,
-      "sent": false,
-      "uploaded": 393464,
-      "published": 327876,
-      "poll_ns": 2042
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 21,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 8,
-      "sent": false,
-      "uploaded": 393464,
-      "published": 327876,
-      "poll_ns": 1625
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 23,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
+      "trial": 3,
+      "value_bytes": 4096,
       "min_bytes": 262144,
       "seq": 9,
-      "sent": true,
-      "uploaded": 983628,
-      "published": 590164,
-      "poll_ns": 17980083
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 25,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 10,
-      "sent": false,
-      "uploaded": 983628,
-      "published": 590164,
-      "poll_ns": 2125
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 27,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 11,
-      "sent": false,
-      "uploaded": 983628,
-      "published": 590164,
-      "poll_ns": 1791
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 29,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 12,
-      "sent": false,
-      "uploaded": 983628,
-      "published": 590164,
-      "poll_ns": 3833
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 31,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 13,
-      "sent": true,
-      "uploaded": 1836080,
-      "published": 852452,
-      "poll_ns": 22258834
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 33,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 14,
-      "sent": false,
-      "uploaded": 1836080,
-      "published": 852452,
-      "poll_ns": 2959
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 35,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 15,
-      "sent": false,
-      "uploaded": 1836080,
-      "published": 852452,
-      "poll_ns": 1583
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 37,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 16,
-      "sent": false,
-      "uploaded": 1836080,
-      "published": 852452,
-      "poll_ns": 1375
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 39,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 17,
-      "sent": true,
-      "uploaded": 2950820,
-      "published": 1114740,
-      "poll_ns": 18954041
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 41,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 18,
-      "sent": false,
-      "uploaded": 2950820,
-      "published": 1114740,
-      "poll_ns": 2875
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 43,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 19,
-      "sent": false,
-      "uploaded": 2950820,
-      "published": 1114740,
-      "poll_ns": 1875
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 45,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 20,
-      "sent": false,
-      "uploaded": 2950820,
-      "published": 1114740,
-      "poll_ns": 1459
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 47,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 2,
-      "value_bytes": 65536,
-      "min_bytes": 262144,
-      "seq": 21,
-      "sent": true,
-      "uploaded": 4327848,
-      "published": 1377028,
-      "poll_ns": 20780291
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 7,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 3,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 1,
-      "sent": true,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 34828916
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 9,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 3,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 2,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 3750
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 11,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 3,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 3,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 3125
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 13,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 3,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 4,
       "sent": false,
       "uploaded": 4148,
       "published": 4148,
@@ -4979,86 +5059,6 @@
       "file_sync": "F_FULLFSYNC (fsync fallback)",
       "crc": "arm_crc32c",
       "wal_sync_durable_meta_per_commit": true,
-      "syncs": 15,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 3,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 5,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 1583
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 17,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 3,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 6,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 1208
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 19,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 3,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 7,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 2042
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 21,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 3,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 8,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 1375
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
-      "syncs": 23,
-      "fallback": 0,
-      "failed": 0,
-      "trial": 3,
-      "value_bytes": 4096,
-      "min_bytes": 262144,
-      "seq": 9,
-      "sent": false,
-      "uploaded": 4148,
-      "published": 4148,
-      "poll_ns": 1458
-    },
-    {
-      "file_sync": "F_FULLFSYNC (fsync fallback)",
-      "crc": "arm_crc32c",
-      "wal_sync_durable_meta_per_commit": true,
       "syncs": 25,
       "fallback": 0,
       "failed": 0,
@@ -5069,7 +5069,7 @@
       "sent": false,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 1333
+      "poll_ns": 1708
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5085,7 +5085,7 @@
       "sent": true,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 16026500
+      "poll_ns": 16038042
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5101,7 +5101,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 2583
+      "poll_ns": 1542
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5117,7 +5117,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 1792
+      "poll_ns": 1500
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5133,7 +5133,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 1792
+      "poll_ns": 3250
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5149,7 +5149,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 1375
+      "poll_ns": 1458
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5165,7 +5165,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 1333
+      "poll_ns": 2041
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5181,7 +5181,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 1417
+      "poll_ns": 2750
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5197,7 +5197,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 1375
+      "poll_ns": 1584
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5213,7 +5213,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 1459
+      "poll_ns": 1666
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5229,7 +5229,7 @@
       "sent": false,
       "uploaded": 49616,
       "published": 45468,
-      "poll_ns": 1458
+      "poll_ns": 1416
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5245,7 +5245,7 @@
       "sent": true,
       "uploaded": 136404,
       "published": 86788,
-      "poll_ns": 16035334
+      "poll_ns": 16999333
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5261,7 +5261,7 @@
       "sent": true,
       "uploaded": 4148,
       "published": 4148,
-      "poll_ns": 34732916
+      "poll_ns": 34844917
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5277,7 +5277,7 @@
       "sent": true,
       "uploaded": 12428,
       "published": 8280,
-      "poll_ns": 16028667
+      "poll_ns": 16046042
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5293,7 +5293,7 @@
       "sent": true,
       "uploaded": 24840,
       "published": 12412,
-      "poll_ns": 15950000
+      "poll_ns": 16027833
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5309,7 +5309,7 @@
       "sent": true,
       "uploaded": 41384,
       "published": 16544,
-      "poll_ns": 15994292
+      "poll_ns": 16939250
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5325,7 +5325,7 @@
       "sent": true,
       "uploaded": 62060,
       "published": 20676,
-      "poll_ns": 15990958
+      "poll_ns": 16044291
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5341,7 +5341,7 @@
       "sent": true,
       "uploaded": 86868,
       "published": 24808,
-      "poll_ns": 15991000
+      "poll_ns": 16926208
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5357,7 +5357,7 @@
       "sent": true,
       "uploaded": 115808,
       "published": 28940,
-      "poll_ns": 16051375
+      "poll_ns": 16978375
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5373,7 +5373,7 @@
       "sent": true,
       "uploaded": 148880,
       "published": 33072,
-      "poll_ns": 15972084
+      "poll_ns": 16984042
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5389,7 +5389,7 @@
       "sent": true,
       "uploaded": 186084,
       "published": 37204,
-      "poll_ns": 16007041
+      "poll_ns": 16984917
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5405,7 +5405,7 @@
       "sent": true,
       "uploaded": 227420,
       "published": 41336,
-      "poll_ns": 16005583
+      "poll_ns": 16982541
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5421,7 +5421,7 @@
       "sent": true,
       "uploaded": 272888,
       "published": 45468,
-      "poll_ns": 16996875
+      "poll_ns": 16943208
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5437,7 +5437,7 @@
       "sent": true,
       "uploaded": 322488,
       "published": 49600,
-      "poll_ns": 16009500
+      "poll_ns": 17071542
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5453,7 +5453,7 @@
       "sent": true,
       "uploaded": 376220,
       "published": 53732,
-      "poll_ns": 16946708
+      "poll_ns": 16980708
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5469,7 +5469,7 @@
       "sent": true,
       "uploaded": 434084,
       "published": 57864,
-      "poll_ns": 17085500
+      "poll_ns": 17096542
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5485,7 +5485,7 @@
       "sent": true,
       "uploaded": 496080,
       "published": 61996,
-      "poll_ns": 17003583
+      "poll_ns": 18022541
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5501,7 +5501,7 @@
       "sent": true,
       "uploaded": 562208,
       "published": 66128,
-      "poll_ns": 16963417
+      "poll_ns": 16962583
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5517,7 +5517,7 @@
       "sent": true,
       "uploaded": 632468,
       "published": 70260,
-      "poll_ns": 17065500
+      "poll_ns": 17056375
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5533,7 +5533,7 @@
       "sent": true,
       "uploaded": 706860,
       "published": 74392,
-      "poll_ns": 16926917
+      "poll_ns": 17980209
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5549,7 +5549,7 @@
       "sent": true,
       "uploaded": 785384,
       "published": 78524,
-      "poll_ns": 17074375
+      "poll_ns": 15947792
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5565,7 +5565,7 @@
       "sent": true,
       "uploaded": 868040,
       "published": 82656,
-      "poll_ns": 17003125
+      "poll_ns": 16039042
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5581,7 +5581,7 @@
       "sent": true,
       "uploaded": 954828,
       "published": 86788,
-      "poll_ns": 16884833
+      "poll_ns": 15955000
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5597,7 +5597,7 @@
       "sent": true,
       "uploaded": 65588,
       "published": 65588,
-      "poll_ns": 33768792
+      "poll_ns": 35814667
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5613,7 +5613,7 @@
       "sent": false,
       "uploaded": 65588,
       "published": 65588,
-      "poll_ns": 4958
+      "poll_ns": 4417
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5629,7 +5629,7 @@
       "sent": false,
       "uploaded": 65588,
       "published": 65588,
-      "poll_ns": 1917
+      "poll_ns": 1833
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5645,7 +5645,7 @@
       "sent": false,
       "uploaded": 65588,
       "published": 65588,
-      "poll_ns": 2459
+      "poll_ns": 1667
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5661,7 +5661,7 @@
       "sent": true,
       "uploaded": 393464,
       "published": 327876,
-      "poll_ns": 16952083
+      "poll_ns": 16994250
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5677,7 +5677,7 @@
       "sent": false,
       "uploaded": 393464,
       "published": 327876,
-      "poll_ns": 7667
+      "poll_ns": 1833
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5693,7 +5693,7 @@
       "sent": false,
       "uploaded": 393464,
       "published": 327876,
-      "poll_ns": 3791
+      "poll_ns": 1750
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5709,7 +5709,7 @@
       "sent": false,
       "uploaded": 393464,
       "published": 327876,
-      "poll_ns": 5042
+      "poll_ns": 1417
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5725,7 +5725,7 @@
       "sent": true,
       "uploaded": 983628,
       "published": 590164,
-      "poll_ns": 18037000
+      "poll_ns": 18036708
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5741,7 +5741,7 @@
       "sent": false,
       "uploaded": 983628,
       "published": 590164,
-      "poll_ns": 6000
+      "poll_ns": 2125
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5757,7 +5757,7 @@
       "sent": false,
       "uploaded": 983628,
       "published": 590164,
-      "poll_ns": 6833
+      "poll_ns": 1625
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5773,7 +5773,7 @@
       "sent": false,
       "uploaded": 983628,
       "published": 590164,
-      "poll_ns": 3750
+      "poll_ns": 1875
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5789,7 +5789,7 @@
       "sent": true,
       "uploaded": 1836080,
       "published": 852452,
-      "poll_ns": 19012166
+      "poll_ns": 19048917
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5805,7 +5805,7 @@
       "sent": false,
       "uploaded": 1836080,
       "published": 852452,
-      "poll_ns": 7166
+      "poll_ns": 1792
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5821,7 +5821,7 @@
       "sent": false,
       "uploaded": 1836080,
       "published": 852452,
-      "poll_ns": 2084
+      "poll_ns": 3584
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5837,7 +5837,7 @@
       "sent": false,
       "uploaded": 1836080,
       "published": 852452,
-      "poll_ns": 1791
+      "poll_ns": 1667
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5853,7 +5853,7 @@
       "sent": true,
       "uploaded": 2950820,
       "published": 1114740,
-      "poll_ns": 17990458
+      "poll_ns": 21173375
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5869,7 +5869,7 @@
       "sent": false,
       "uploaded": 2950820,
       "published": 1114740,
-      "poll_ns": 3417
+      "poll_ns": 2833
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5885,7 +5885,7 @@
       "sent": false,
       "uploaded": 2950820,
       "published": 1114740,
-      "poll_ns": 875
+      "poll_ns": 1583
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5901,7 +5901,7 @@
       "sent": false,
       "uploaded": 2950820,
       "published": 1114740,
-      "poll_ns": 708
+      "poll_ns": 1583
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5917,7 +5917,7 @@
       "sent": true,
       "uploaded": 4327848,
       "published": 1377028,
-      "poll_ns": 21914375
+      "poll_ns": 20020250
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5933,7 +5933,7 @@
       "sent": true,
       "uploaded": 65588,
       "published": 65588,
-      "poll_ns": 34826750
+      "poll_ns": 35870333
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5949,7 +5949,7 @@
       "sent": true,
       "uploaded": 196748,
       "published": 131160,
-      "poll_ns": 16114250
+      "poll_ns": 17065333
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5965,7 +5965,7 @@
       "sent": true,
       "uploaded": 393480,
       "published": 196732,
-      "poll_ns": 16977375
+      "poll_ns": 17048208
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5981,7 +5981,7 @@
       "sent": true,
       "uploaded": 655784,
       "published": 262304,
-      "poll_ns": 16941000
+      "poll_ns": 16910042
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -5997,7 +5997,7 @@
       "sent": true,
       "uploaded": 983660,
       "published": 327876,
-      "poll_ns": 20232209
+      "poll_ns": 17125500
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6013,7 +6013,7 @@
       "sent": true,
       "uploaded": 1377108,
       "published": 393448,
-      "poll_ns": 18007084
+      "poll_ns": 16905917
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6029,7 +6029,7 @@
       "sent": true,
       "uploaded": 1836128,
       "published": 459020,
-      "poll_ns": 21059208
+      "poll_ns": 20294250
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6045,7 +6045,7 @@
       "sent": true,
       "uploaded": 2360720,
       "published": 524592,
-      "poll_ns": 17957417
+      "poll_ns": 16989000
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6061,7 +6061,7 @@
       "sent": true,
       "uploaded": 2950884,
       "published": 590164,
-      "poll_ns": 19008000
+      "poll_ns": 18029292
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6077,7 +6077,7 @@
       "sent": true,
       "uploaded": 3606620,
       "published": 655736,
-      "poll_ns": 19114042
+      "poll_ns": 19185625
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6093,7 +6093,7 @@
       "sent": true,
       "uploaded": 4327928,
       "published": 721308,
-      "poll_ns": 19086958
+      "poll_ns": 16990958
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6109,7 +6109,7 @@
       "sent": true,
       "uploaded": 5114808,
       "published": 786880,
-      "poll_ns": 19043625
+      "poll_ns": 18093291
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6125,7 +6125,7 @@
       "sent": true,
       "uploaded": 5967260,
       "published": 852452,
-      "poll_ns": 18994208
+      "poll_ns": 18020250
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6141,7 +6141,7 @@
       "sent": true,
       "uploaded": 6885284,
       "published": 918024,
-      "poll_ns": 21062708
+      "poll_ns": 20054625
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6157,7 +6157,7 @@
       "sent": true,
       "uploaded": 7868880,
       "published": 983596,
-      "poll_ns": 21165416
+      "poll_ns": 21049958
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6173,7 +6173,7 @@
       "sent": true,
       "uploaded": 8918048,
       "published": 1049168,
-      "poll_ns": 20052250
+      "poll_ns": 20897875
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6189,7 +6189,7 @@
       "sent": true,
       "uploaded": 10032788,
       "published": 1114740,
-      "poll_ns": 21100708
+      "poll_ns": 21165833
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6205,7 +6205,7 @@
       "sent": true,
       "uploaded": 11213100,
       "published": 1180312,
-      "poll_ns": 21996625
+      "poll_ns": 20995458
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6221,7 +6221,7 @@
       "sent": true,
       "uploaded": 12458984,
       "published": 1245884,
-      "poll_ns": 21667250
+      "poll_ns": 24739875
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6237,7 +6237,7 @@
       "sent": true,
       "uploaded": 13770440,
       "published": 1311456,
-      "poll_ns": 24231084
+      "poll_ns": 21068125
     },
     {
       "file_sync": "F_FULLFSYNC (fsync fallback)",
@@ -6253,7 +6253,7 @@
       "sent": true,
       "uploaded": 15147468,
       "published": 1377028,
-      "poll_ns": 22824167
+      "poll_ns": 21043459
     }
   ]
 }
