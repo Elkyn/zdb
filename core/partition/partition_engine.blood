@@ -1242,9 +1242,11 @@ pub fn PartitionEngine.catch_up_built_in_fulltext(
         .None => return,
         .Some(ft) => {
             defer ft.close()
-            let cur_rev = PartitionEngine.current_revision(pe, partition_id, .None)?
+            let snap = pe.lsm.open_snapshot()
+            defer pe.lsm.release_snapshot(snap)
+            let cur_rev = PartitionEngine.current_revision(pe, partition_id, .Some(snap.seq))?
             try {
-                let _ = zdb_core.partition.fulltext.FulltextIndex.catch_up_to_revision(ft, cur_rev, .None)?
+                let _ = ft.catch_up_to_revision(cur_rev, .Some(snap.seq))?
             } catch {
                 _ => fail PartitionError.StorageFailure
             }
@@ -1281,9 +1283,11 @@ pub fn PartitionEngine.catch_up_built_in_vector(
         .None => return,
         .Some(vi) => {
             defer vi.close()
-            let cur_rev = PartitionEngine.current_revision(pe, partition_id, .None)?
+            let snap = pe.lsm.open_snapshot()
+            defer pe.lsm.release_snapshot(snap)
+            let cur_rev = PartitionEngine.current_revision(pe, partition_id, .Some(snap.seq))?
             try {
-                let _ = zdb_core.partition.vector_index.VectorIndex.catch_up_to_revision(vi, cur_rev, .None)?
+                let _ = vi.catch_up_to_revision(cur_rev, .Some(snap.seq))?
             } catch {
                 _ => fail PartitionError.StorageFailure
             }
@@ -3412,18 +3416,10 @@ priv fn on_post_commit_built_in_indexes(
             defer ft.close()
             ft.on_commit(live_updates.view_of(), rev)
             if zdb_core.partition.fulltext.FulltextIndex.indexed_revision(ft) < rev {
-                let _ = try {
-                    let _ = zdb_core.partition.fulltext.FulltextIndex.catch_up_to_revision(ft, rev, .None)?
-                    true
-                } catch {
-                    zdb_core.partition.fulltext.FulltextError.IndexNotFound |
-                    zdb_core.partition.fulltext.FulltextError.BudgetExceeded |
-                    zdb_core.partition.fulltext.FulltextError.NotFulltextIndex |
-                    zdb_core.partition.fulltext.FulltextError.TooManyQueryTerms |
-                    zdb_core.partition.fulltext.FulltextError.StorageFailure |
-                    zdb_core.partition.fulltext.FulltextError.CorruptRecord |
-                    zdb_core.partition.fulltext.FulltextError.CorruptJournalEntry => false
-                }
+                // A group may already contain later durable revisions.
+                // A rebuild must use the revision visible to its own
+                // snapshot. If it fails, the next reader retries catch-up.
+                let _ = try { pe.catch_up_built_in_fulltext(partition_id)? }
             }
         }
     }
@@ -3438,19 +3434,10 @@ priv fn on_post_commit_built_in_indexes(
             defer vi.close()
             vi.on_commit(live_updates.view_of(), rev)
             if zdb_core.partition.vector_index.VectorIndex.indexed_revision(vi) < rev {
-                let _ = try {
-                    let _ = zdb_core.partition.vector_index.VectorIndex.catch_up_to_revision(vi, rev, .None)?
-                    true
-                } catch {
-                    zdb_core.partition.vector_index.VectorError.IndexNotFound |
-                    zdb_core.partition.vector_index.VectorError.NotVectorIndex |
-                    zdb_core.partition.vector_index.VectorError.DimensionMismatch |
-                    zdb_core.partition.vector_index.VectorError.InvalidVector |
-                    zdb_core.partition.vector_index.VectorError.ZeroNormVector |
-                    zdb_core.partition.vector_index.VectorError.StorageFailure |
-                    zdb_core.partition.vector_index.VectorError.CorruptRecord |
-                    zdb_core.partition.vector_index.VectorError.CorruptJournalEntry => false
-                }
+                // A group may already contain later durable revisions.
+                // A rebuild must use the revision visible to its own
+                // snapshot. If it fails, the next reader retries catch-up.
+                let _ = try { pe.catch_up_built_in_vector(partition_id)? }
             }
         }
     }

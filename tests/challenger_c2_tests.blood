@@ -60,7 +60,7 @@ priv fn unwrap_sg_ok(move o: zdb_core.query.scatter_gather.ScatterGatherOutcome)
 // FOCUS 1: Partition & Indexes
 // =============================================================================
 
-test "c2.partition: packed .Bytes LE f32 vectors, reopen HNSW rebuild, and synced_def_ids" {
+test "c2.partition: packed .Bytes LE f32 vectors, reopen HNSW rebuild, and installed definitions" {
     let sim = zdb_core.io.sim_io.SimStorageIo.new(20101u64, zdb_core.io.sim_io.StorageFaultConfig {})
     defer sim.close()
     let clk = zdb_core.io.clock.SimClock.new(1_000_000i64)
@@ -139,7 +139,7 @@ test "c2.partition: packed .Bytes LE f32 vectors, reopen HNSW rebuild, and synce
             }, .None)?
         }
 
-        // Phase 2: Reopen LSM + PartitionEngine, reload persisted index def, verify HNSW rebuild + synced_def_ids
+        // Phase 2: Reopen LSM + PartitionEngine, reload persisted index def, verify HNSW rebuild + installed definitions
         {
             let lsm = zdb_core.storage.lsm.LsmEngine.open("c2_vec_reopen", zdb_core.storage.lsm.LsmConfig {})?
             defer lsm.close()
@@ -183,7 +183,7 @@ test "c2.partition: packed .Bytes LE f32 vectors, reopen HNSW rebuild, and synce
             assert res.records[0].path.bytes == "/items/v2"
             assert res.records[1].path.bytes == "/items/v1"
 
-            // Add a second vector index def -> synced_def_ids mismatch triggers rebuild on catch_up_to_revision
+            // Add a second vector index def -> installed definitions mismatch triggers rebuild on catch_up_to_revision
             let d3 = zdb_core.model.value.build_canonical_object([
                 zdb_core.model.value.Field { key: "emb", value: .Bytes(pack_le_f32([1.0f32, 0.0f32, 0.0f32, 0.0f32])) },
                 zdb_core.model.value.Field { key: "emb2", value: .Bytes(pack_le_f32([0.0f32, 0.0f32, 1.0f32, 0.0f32])) },
@@ -222,7 +222,7 @@ test "c2.partition: packed .Bytes LE f32 vectors, reopen HNSW rebuild, and synce
             assert res2.records.len() == 1u64
             assert res2.records[0].path.bytes == "/items/v3"
 
-            // Drop index 1 -> has_removed_def detects stale synced_def_ids
+            // Drop index 1 -> has_removed_def detects stale installed definitions
             let _ = zdb_core.partition.index_manager.IndexManager.remove_index(pe.index_mgr, 1u32)
             let vi = pe.vector_for("items")
             defer vi.close()

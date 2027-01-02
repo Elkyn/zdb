@@ -114,9 +114,23 @@ pub fn get_field_by_name(
 pub fn IndexManager.validate_def(
     def: zdb_core.model.schema.IndexDef,
 ) fails { IndexManagerError } {
-    if def.id == 0u32 || def.name.len() == 0u64 || def.collection_pattern.len() == 0u64 {
+    if def.id == 0u32 || def.name.len() == 0u64 { fail IndexManagerError.InvalidIndexDef }
+    validate_layout(def)?
+}
+
+/// An auto-numbered create may omit the name and ID. Validate its
+/// complete physical layout before reserving an ID or proposing to Raft.
+pub fn IndexManager.validate_create(
+    def: zdb_core.model.schema.IndexDef,
+) fails { IndexManagerError } {
+    if def.state == .Dropping || (def.id != 0u32 && def.name.len() == 0u64) {
         fail IndexManagerError.InvalidIndexDef
     }
+    validate_layout(def)?
+}
+
+priv fn validate_layout(def: zdb_core.model.schema.IndexDef) fails { IndexManagerError } {
+    if def.collection_pattern.len() == 0u64 { fail IndexManagerError.InvalidIndexDef }
     if def.collection_group {
         if def.kind == .Vector || def.kind == .Fulltext {
             fail IndexManagerError.InvalidIndexDef
@@ -168,10 +182,8 @@ pub fn IndexManager.validate_def(
             }
         }
         .Geo => {
-            if flen == 0u64 || flen > max_composite_fields {
-                fail IndexManagerError.InvalidIndexDef
-            }
-            if def.geo_min_level > def.geo_max_level {
+            if flen == 0u64 || flen > 9u64 || def.fields[flen - 1u64].direction != .Asc ||
+               def.geo_min_level < 1u8 || def.geo_max_level > 30u8 || def.geo_min_level > def.geo_max_level {
                 fail IndexManagerError.InvalidIndexDef
             }
         }
@@ -317,6 +329,102 @@ pub fn IndexManager.pin_search(
         return .None
     }
     .Some(SearchPin { catalog: im.catalog.share() })
+}
+
+/// An online builder populates one definition at a time. A drop or
+/// replacement while it was scanning must not reinstall its old data.
+pub fn IndexManager.pin_build(
+    im: IndexManager, def: zdb_core.model.schema.IndexDef,
+) -> Option<SearchPin> {
+    im.catalog.lock_shared()
+    if im.get_index(def.id) is .Some(d) && d.same_definition(def) {
+        return .Some(SearchPin { catalog: im.catalog.share() })
+    }
+    im.catalog.unlock_shared()
+    .None
+}
+
+/// Physical definitions that produced one search image, including empty
+/// indexes. A catalog generation is a fast equality check. Only this
+/// content comparison can qualify an image after its generation changes.
+pub struct SearchDefinitions {
+    priv defs: Vec<zdb_core.model.schema.IndexDef> = Vec.new(),
+}
+
+pub fn SearchDefinitions.new() -> SearchDefinitions {
+    SearchDefinitions {}
+}
+
+pub fn SearchDefinitions.contains(image: SearchDefinitions, def: zdb_core.model.schema.IndexDef) -> bool {
+    for d in image.defs.view_of() {
+        if d.id == def.id { return d.same_definition(def) }
+    }
+    false
+}
+
+pub fn SearchDefinitions.matches(image: SearchDefinitions, active: [zdb_core.model.schema.IndexDef]) -> bool {
+    if active.len != image.defs.len() { return false }
+    for d in active {
+        if !image.contains(d) { return false }
+    }
+    true
+}
+
+/// The caller can retain an unchanged image at the same record revision.
+/// Scan the primary records just once for all new or changed definitions.
+pub fn SearchDefinitions.changed(
+    image: SearchDefinitions, active: [zdb_core.model.schema.IndexDef],
+) -> Vec<zdb_core.model.schema.IndexDef> {
+    let out: Vec<zdb_core.model.schema.IndexDef> = Vec.new()
+    for d in active {
+        if !image.contains(d) { out.push(d.clone()) }
+    }
+    out
+}
+
+pub fn SearchDefinitions.has_removed(image: SearchDefinitions, active: [zdb_core.model.schema.IndexDef]) -> bool {
+    for old in image.defs.view_of() {
+        let present = for d in active {
+            if d.id == old.id { break true }
+        } else { false }
+        if !present { return true }
+    }
+    false
+}
+
+pub fn SearchDefinitions.replace_all(mut image: SearchDefinitions, active: [zdb_core.model.schema.IndexDef]) {
+    image.defs.clear()
+    for d in active { image.defs.push(d.clone()) }
+}
+
+pub fn SearchDefinitions.install(mut image: SearchDefinitions, def: zdb_core.model.schema.IndexDef) {
+    for i in 0u64..image.defs.len() {
+        if image.defs[i].id == def.id {
+            image.defs[i] = def.clone()
+            return
+        }
+    }
+    image.defs.push(def.clone())
+}
+
+pub fn SearchDefinitions.remove(mut image: SearchDefinitions, id: u32) -> bool {
+    for i in 0u64..image.defs.len() {
+        if image.defs[i].id == id {
+            let _ = image.defs.swap_remove(i) catch { std.NotFound => return false }
+            return true
+        }
+    }
+    false
+}
+
+pub fn SearchDefinitions.copy_bytes(image: SearchDefinitions) -> u64 {
+    let bytes = image.defs.cap() * std.mem.size_of<zdb_core.model.schema.IndexDef>()
+    for d in image.defs.view_of() {
+        bytes = bytes.saturating_add(d.name.len() + d.collection_pattern.len())
+        bytes = bytes.saturating_add(d.fields.cap() * std.mem.size_of<zdb_core.model.schema.IndexField>())
+        for f in d.fields.view_of() { bytes = bytes.saturating_add(f.name.len()) }
+    }
+    bytes
 }
 
 pub fn IndexManager.coverage_generation(im: IndexManager) -> u64 {
@@ -1873,4 +1981,74 @@ test "partition_index_manager_scalar_multi_field_allowed" {
         fields: move fs,
     }
     IndexManager.validate_def(multi_scalar)?
+}
+
+test "search pin excludes a catalog writer through publication" {
+    provide { std.tasks.PoolTasks } {
+        let im = IndexManager.new()
+        defer im.close()
+        let def = make_scalar_def(1u32, "notes", "/items", "title", .Asc)
+        def.kind = .Fulltext
+        im.add_index(def)?
+        let input = std.sync.Channel.new<IndexManager>(1u64)
+        defer std.sync.Channel.close_drain(move input) { move other => other.close() }
+        match move input.try_send(im.share()) {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => { item.close(); assert false; return }
+        }
+        let done = std.sync.Channel.new<bool>(1u64)
+        defer std.sync.Channel.release(move done)
+        scope {
+            let generation = im.search_generation(.Fulltext)
+            let pin = match im.pin_search(.Fulltext, generation) {
+                .Some(p) => move p,
+                .None => { assert false; return }
+            }
+            let writer = fork {
+                if move try { input.recv()? } is .Ok(other) {
+                    defer other.close()
+                    let _ = done.try_send(other.remove_index(1u32))
+                }
+            }
+            let attempts = 0u64
+            while !im.catalog.writer_waiting() && attempts < 2000u64 {
+                attempts += 1u64
+                if done.recv_timeout(1_000_000u64) is .Ok(_) { break }
+            }
+            let waiting = im.catalog.writer_waiting()
+            let unchanged = im.search_generation(.Fulltext) == generation && im.get_index(1u32) is .Some(_)
+            pin.close()
+            std.tasks.Task.join_ok(move writer)
+            assert waiting && unchanged
+            assert done.try_recv() is .Ok(true)
+            assert im.get_index(1u32) is .None && im.search_generation(.Fulltext) > generation
+        }
+    }
+}
+
+test "catalog, automatic ID and explicit index creation share field and geo bounds" {
+    let d = make_scalar_def(1u32, "location", "/places", "point", .Asc)
+    d.kind = .Geo
+    d.geo_min_level = 1u8
+    d.geo_max_level = 30u8
+    IndexManager.validate_create(d)?
+    IndexManager.validate_def(d)?
+    for mode in 0u64..6u64 {
+        let bad = d.clone()
+        if mode == 0u64 { bad.fields[0].direction = .Desc }
+        if mode == 1u64 { bad.geo_min_level = 0u8 }
+        if mode == 2u64 { bad.geo_max_level = 31u8 }
+        if mode == 3u64 { bad.collection_pattern = "relative" }
+        if mode == 4u64 {
+            for _ in 1u64..10u64 { bad.fields.push(d.fields[0].clone()) }
+        }
+        if mode == 5u64 {
+            bad.kind = .Composite
+            for _ in 1u64..17u64 { bad.fields.push(d.fields[0].clone()) }
+        }
+        assert (try { IndexManager.validate_def(bad)? }) is .Err(.InvalidIndexDef)
+        bad.id = 0u32
+        bad.name = ""
+        assert (try { IndexManager.validate_create(bad)? }) is .Err(.InvalidIndexDef)
+    }
 }

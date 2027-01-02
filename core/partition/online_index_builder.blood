@@ -805,33 +805,24 @@ pub fn OnlineIndexBuilder.validate_and_repair_index(
         .None => fail OnlineBuildError.IndexNotFound,
     }
     if def.state == .Dropping { fail OnlineBuildError.IndexNotFound }
-    if def.kind == .Fulltext {
-        let ft = zdb_core.partition.partition_engine.PartitionEngine.fulltext_for(b.pe, partition_id)
-        defer ft.close()
-        let cur_rev = try {
-            zdb_core.partition.partition_engine.PartitionEngine.current_revision(b.pe, partition_id, .None)?
-        } catch {
-            _ => fail OnlineBuildError.StorageFailure
-        }
-        try {
-            zdb_core.partition.fulltext.FulltextIndex.rebuild_from_storage(ft, cur_rev, .None)?
-        } catch {
-            _ => fail OnlineBuildError.StorageFailure
-        }
-        return (1u64, 0u64)
-    }
-    if def.kind == .Vector {
-        let vi = zdb_core.partition.partition_engine.PartitionEngine.vector_for(b.pe, partition_id)
-        defer vi.close()
-        let cur_rev = try {
-            zdb_core.partition.partition_engine.PartitionEngine.current_revision(b.pe, partition_id, .None)?
-        } catch {
-            _ => fail OnlineBuildError.StorageFailure
-        }
-        try {
-            zdb_core.partition.vector_index.VectorIndex.rebuild_from_storage(vi, cur_rev, .None)?
-        } catch {
-            _ => fail OnlineBuildError.StorageFailure
+    if def.kind == .Fulltext || def.kind == .Vector {
+        // The revision must describe the same records as the scan, even
+        // if a writer finishes before the repair gets its catch-up lock.
+        let snap = b.pe.lsm.open_snapshot()
+        defer b.pe.lsm.release_snapshot(snap)
+        let seq = Option.Some(snap.seq)
+        let cur_rev = try { b.pe.current_revision(partition_id, seq)? }
+            catch { _ => fail OnlineBuildError.StorageFailure }
+        if def.kind == .Fulltext {
+            let ft = b.pe.fulltext_for(partition_id)
+            defer ft.close()
+            try { ft.rebuild_from_storage(cur_rev, seq)? }
+                catch { _ => fail OnlineBuildError.StorageFailure }
+        } else {
+            let vi = b.pe.vector_for(partition_id)
+            defer vi.close()
+            try { vi.rebuild_from_storage(cur_rev, seq)? }
+                catch { _ => fail OnlineBuildError.StorageFailure }
         }
         return (1u64, 0u64)
     }

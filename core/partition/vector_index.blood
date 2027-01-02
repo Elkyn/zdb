@@ -866,7 +866,7 @@ priv struct VectorState {
     partition_id: str,
     indexed_revision: u64,
     initialized: bool,
-    synced_def_ids: Vec<u32>,
+    definitions: zdb_core.partition.index_manager.SearchDefinitions,
     // Set only for an image checked against this catalog generation.
     checked_catalog: Option<u64> = .None,
     graphs: std.Map<u32, HnswGraph>,
@@ -887,7 +887,7 @@ priv fn VectorState.empty(partition_id: str) -> VectorState {
         partition_id: partition_id.clone(),
         indexed_revision: 0u64,
         initialized: false,
-        synced_def_ids: Vec.new(),
+        definitions: zdb_core.partition.index_manager.SearchDefinitions.new(),
         graphs: std.Map.new(),
     }
 }
@@ -940,9 +940,7 @@ priv fn list_active_vector_defs(vi: VectorIndex) -> Vec<zdb_core.model.schema.In
         if d.kind != .Vector || d.state == .Dropping { continue }
         if d.state == .Building {
             let installed = std.sync.Shared.with_mutex(vi.inner) { st =>
-                for id in st.synced_def_ids.view_of() {
-                    if id == d.id { break true }
-                } else { false }
+                st.definitions.contains(d)
             }
             if !installed { continue }
         }
@@ -955,46 +953,10 @@ pub fn VectorIndex.has_live_definition(vi: VectorIndex) -> bool {
     list_active_vector_defs(vi).len() != 0u64
 }
 
-priv fn defs_need_rebuild_vec(synced: [u32], active: [zdb_core.model.schema.IndexDef]) -> bool {
-    for d in active {
-        let found = for sid in synced {
-            if sid == d.id {
-                break true
-            }
-        } else {
-            false
-        }
-        if !found {
-            return true
-        }
-    }
-    false
-}
-
-priv fn set_synced_vec_ids(mut st: VectorState, active: [zdb_core.model.schema.IndexDef]) {
-    st.checked_catalog = .None
-    st.synced_def_ids.clear()
-    for d in active {
-        st.synced_def_ids.push(d.id)
-    }
-}
-
 pub fn VectorIndex.has_removed_def(vi: VectorIndex) -> bool {
     let active = list_active_vector_defs(vi)
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
-        for sid in st.synced_def_ids.view_of() {
-            let still_exists = for d in active.view_of() {
-                if d.id == sid {
-                    break true
-                }
-            } else {
-                false
-            }
-            if !still_exists {
-                return true
-            }
-        }
-        false
+        st.definitions.has_removed(active.view_of())
     }
 }
 
@@ -1126,11 +1088,15 @@ pub fn VectorIndex.install_build(vi: VectorIndex, move build: VectorBuild, revis
         vi.admission.lock_exclusive()
         defer vi.admission.unlock_exclusive()
         std.sync.Shared.with_mutex(vi.inner) { mut st =>
+            let pin = match vi.index_mgr.pin_build(defs[0]) {
+                .Some(pin) => move pin,
+                .None => return,
+            }
+            defer pin.close()
             let _ = st.graphs.remove(id)
             if image.graphs.remove(id) is .Some(value) { st.graphs.insert(id, move value) }
-            let known = for k in st.synced_def_ids.view_of() { if k == id { break true } } else { false }
+            st.definitions.install(defs[0])
             st.checked_catalog = .None
-            if !known { st.synced_def_ids.push(id) }
             if !st.initialized {
                 st.indexed_revision = revision
                 st.initialized = true
@@ -1144,11 +1110,32 @@ pub fn VectorIndex.rebuild_from_storage(
     current_revision: u64,
     snapshot_seq: Option<u64>,
 ) needs { zdb_core.io.storage_io.StorageIo } fails { VectorError } {
+    std.sync.Shared.with_mutex(vi.catchup_lock) { mut _guard =>
+        rebuild_locked(vi, current_revision, snapshot_seq)?
+    }
+}
+
+priv fn rebuild_locked(
+    vi: VectorIndex,
+    current_revision: u64,
+    snapshot_seq: Option<u64>,
+    reuse_at_revision: bool = false,
+) needs { zdb_core.io.storage_io.StorageIo } fails { VectorError } {
     let pid = std.sync.Shared.with_mutex(vi.inner) { mut st =>
         st.partition_id.clone()
     }
     let generation = vi.index_mgr.search_generation(.Vector)
     let vec_defs = list_active_vector_defs(vi)
+    // A lifecycle transition may change the generation without changing
+    // any physical definition. Catch-up handles that without opening an
+    // iterator. For new definitions at this revision, keep the other scopes.
+    let (partial, changed) = std.sync.Shared.with_mutex(vi.inner) { st =>
+        if reuse_at_revision && st.initialized && st.indexed_revision == current_revision &&
+           !st.definitions.has_removed(vec_defs.view_of()) {
+            (true, st.definitions.changed(vec_defs.view_of()))
+        } else { (false, Vec.new<zdb_core.model.schema.IndexDef>()) }
+    }
+    let selected = if partial { changed.view_of() } else { vec_defs.view_of() }
     let range = zdb_core.codec.storage_codec.encode_record_prefix_range(
         pid,
         zdb_core.model.path.Path.root(),
@@ -1189,7 +1176,7 @@ pub fn VectorIndex.rebuild_from_storage(
                     }
                 }
                 if !env.deleted {
-                    apply_vec_doc_to_state(mut image, vec_defs.view_of(), path, .Some(move env.payload))
+                    apply_vec_doc_to_state(mut image, selected, path, .Some(move env.payload))
                 }
             }
         }
@@ -1205,10 +1192,29 @@ pub fn VectorIndex.rebuild_from_storage(
             .None => fail VectorError.IndexNotFound,
         }
         defer pin.close()
-        if st.initialized && st.indexed_revision > current_revision { return }
-        let old = std.mem.replace(mut st.graphs, std.mem.replace(mut image.graphs, std.Map.new()))
-        image.graphs = move old
-        set_synced_vec_ids(mut st, vec_defs.view_of())
+        if st.indexed_revision > current_revision {
+            if !st.initialized || st.checked_catalog != .Some(generation) {
+                fail VectorError.IndexNotFound
+            }
+            return
+        }
+        if partial {
+            if !st.initialized || st.indexed_revision != current_revision ||
+               st.definitions.changed(vec_defs.view_of()) != changed {
+                fail VectorError.IndexNotFound
+            }
+            for d in changed.view_of() {
+                let fresh = image.graphs.remove(d.id)
+                if st.graphs.remove(d.id) is .Some(old) {
+                    image.graphs.insert(d.id, move old)
+                }
+                if move fresh is .Some(value) { st.graphs.insert(d.id, move value) }
+            }
+        } else {
+            let old = std.mem.replace(mut st.graphs, std.mem.replace(mut image.graphs, std.Map.new()))
+            image.graphs = move old
+        }
+        st.definitions.replace_all(vec_defs.view_of())
         st.checked_catalog = .Some(generation)
         st.indexed_revision = current_revision
         st.initialized = true
@@ -1222,7 +1228,7 @@ pub fn VectorIndex.ensure_indexed_initial(
 ) needs { zdb_core.io.storage_io.StorageIo } fails { VectorError } {
     let active = list_active_vector_defs(vi)
     let already = std.sync.Shared.with_mutex(vi.inner) { mut st =>
-        st.initialized && !defs_need_rebuild_vec(st.synced_def_ids.view_of(), active.view_of())
+        st.initialized && st.definitions.matches(active.view_of())
     }
     if already {
         return
@@ -1230,10 +1236,10 @@ pub fn VectorIndex.ensure_indexed_initial(
     std.sync.Shared.with_mutex(vi.catchup_lock) { mut _guard =>
         let active2 = list_active_vector_defs(vi)
         let already2 = std.sync.Shared.with_mutex(vi.inner) { mut st =>
-            st.initialized && !defs_need_rebuild_vec(st.synced_def_ids.view_of(), active2.view_of())
+            st.initialized && st.definitions.matches(active2.view_of())
         }
         if !already2 {
-            VectorIndex.rebuild_from_storage(vi, current_revision, snapshot_seq)?
+            rebuild_locked(vi, current_revision, snapshot_seq)?
         }
     }
 }
@@ -1245,7 +1251,7 @@ priv const replay_copy_limit: u64 = 8u64 * 1024u64 * 1024u64
 priv fn can_stage_graphs(st: VectorState, lag: u64) -> bool {
     if lag < 32u64 || st.graphs.len() > 32u64 { return false }
     let slots = 0u64
-    let bytes = 0u64
+    let bytes = st.definitions.copy_bytes()
     st.graphs.for_each { _, g =>
         slots = slots.saturating_add(g.nodes.len())
         // Include the path table, free list, generations, visit marks,
@@ -1324,14 +1330,13 @@ pub fn VectorIndex.catch_up_to_revision(
                     .None => fail VectorError.IndexNotFound,
                 }
                 defer pin.close()
-                let need_rb = !st.initialized || (st.checked_catalog is .Some(old) && old != generation) ||
-                    defs_need_rebuild_vec(st.synced_def_ids.view_of(), vec_defs.view_of())
+                let need_rb = !st.initialized || !st.definitions.matches(vec_defs.view_of())
                 if !need_rb { st.checked_catalog = .Some(generation) }
                 (st.partition_id.clone(), need_rb, st.indexed_revision)
             }
         }
         if need_rebuild {
-            VectorIndex.rebuild_from_storage(vi, target_revision, snapshot_seq)?
+            rebuild_locked(vi, target_revision, snapshot_seq, true)?
             return
         }
         if target_revision <= cur_rev {
@@ -1342,7 +1347,7 @@ pub fn VectorIndex.catch_up_to_revision(
             zdb_core.partition.change_journal.ChangeJournal.catchup_stream(vi.lsm, pid, cur_rev, target_revision, snapshot_seq)?
         } catch {
             zdb_core.partition.change_journal.JournalError.JournalRetentionExpired => {
-                VectorIndex.rebuild_from_storage(vi, target_revision, snapshot_seq)?
+                rebuild_locked(vi, target_revision, snapshot_seq)?
                 return
             }
             zdb_core.partition.change_journal.JournalError.CorruptJournalEntry => fail VectorError.CorruptJournalEntry,
@@ -1408,13 +1413,13 @@ priv fn prepare_revision(
 ) -> bool {
     if st.initialized {
         if revision <= st.indexed_revision || revision > st.indexed_revision.saturating_add(1u64) { return false }
-        if defs_need_rebuild_vec(st.synced_def_ids.view_of(), defs) {
+        if !st.definitions.matches(defs) {
             st.initialized = false
             return false
         }
     } else {
         if revision > 1u64 || st.indexed_revision != 0u64 { return false }
-        set_synced_vec_ids(mut st, defs)
+        st.definitions.replace_all(defs)
         st.initialized = true
     }
     true
@@ -1426,12 +1431,19 @@ pub fn VectorIndex.on_commit(
     updates: [(zdb_core.model.path.Path, Option<zdb_core.model.value.Value>)],
     revision: u64,
 ) {
+    let generation = vi.index_mgr.search_generation(.Vector)
     let defs = list_active_vector_defs(vi)
     if defs.len() == 0u64 { return }
     vi.admission.lock_exclusive()
     defer vi.admission.unlock_exclusive()
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
+        let pin = match vi.index_mgr.pin_search(.Vector, generation) {
+            .Some(pin) => move pin,
+            .None => return,
+        }
+        defer pin.close()
         if !prepare_revision(mut st, defs.view_of(), revision) { return }
+        st.checked_catalog = .Some(generation)
         for (path, value) in updates {
             apply_vec_doc_to_state(mut st, defs.view_of(), path, value)
         }
@@ -1445,12 +1457,19 @@ pub fn VectorIndex.on_mutation(
     new_val: Option<zdb_core.model.value.Value>,
     revision: u64,
 ) {
+    let generation = vi.index_mgr.search_generation(.Vector)
     let defs = list_active_vector_defs(vi)
     if defs.len() == 0u64 { return }
     vi.admission.lock_exclusive()
     defer vi.admission.unlock_exclusive()
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
+        let pin = match vi.index_mgr.pin_search(.Vector, generation) {
+            .Some(pin) => move pin,
+            .None => return,
+        }
+        defer pin.close()
         if !prepare_revision(mut st, defs.view_of(), revision) { return }
+        st.checked_catalog = .Some(generation)
         apply_vec_doc_to_state(mut st, defs.view_of(), path, new_val)
         st.indexed_revision = revision
     }
@@ -1469,13 +1488,7 @@ pub fn VectorIndex.on_drop_index(vi: VectorIndex, index_id: u32) {
     defer vi.admission.unlock_exclusive()
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
         let _ = st.graphs.remove(index_id)
-        for i in 0..st.synced_def_ids.len() {
-            if st.synced_def_ids[i] == index_id {
-                st.checked_catalog = .None
-                let _ = st.synced_def_ids.swap_remove(i) catch { std.NotFound => break }
-                break
-            }
-        }
+        if st.definitions.remove(index_id) { st.checked_catalog = .None }
     }
 }
 
@@ -1515,23 +1528,23 @@ pub fn VectorIndex.search_window(
     ef_search_opt: Option<u64>,
     expected_revision: Option<u64> = .None,
 ) -> SearchWindow fails { VectorError } {
-    let def = match zdb_core.partition.index_manager.IndexManager.get_index(vi.index_mgr, index_id) {
-        .None => fail VectorError.IndexNotFound,
-        .Some(d) => d,
-    }
-    if def.state != .Ready { fail VectorError.IndexNotFound }
-    if def.kind != .Vector {
-        fail VectorError.NotVectorIndex
-    }
-    if query.len != def.vector_dims.to_u64() {
-        fail VectorError.DimensionMismatch
-    }
     let ef = match ef_search_opt {
         .Some(v) => v,
         .None => 0u64,
     }
     vi.admission.yield_to_writers()
     std.sync.Shared.with_mutex(vi.inner) { mut st =>
+        let def = match zdb_core.partition.index_manager.IndexManager.get_index(vi.index_mgr, index_id) {
+            .None => fail VectorError.IndexNotFound,
+            .Some(d) => d,
+        }
+        if def.state != .Ready { fail VectorError.IndexNotFound }
+        if def.kind != .Vector {
+            fail VectorError.NotVectorIndex
+        }
+        if query.len != def.vector_dims.to_u64() {
+            fail VectorError.DimensionMismatch
+        }
         if expected_revision is .Some(rev) {
             // The same numeric revision may refer to an older definition.
             // The image mutex keeps this image stable through the search.
@@ -1546,6 +1559,7 @@ pub fn VectorIndex.search_window(
                 return SearchWindow { hits: Vec.new(), exact: true }
             }
         }
+        if !st.definitions.contains(def) { fail VectorError.IndexNotFound }
         let outcome: Result<Vec<VectorHit>, VectorError> = .Err(.IndexNotFound)
         let exact = false
         st.graphs.with_value_mut(slot) { mut graph =>
@@ -2045,4 +2059,81 @@ test "Vector publication pins the matching definitions across catalog changes" {
     let changed = im.search_generation(.Vector)
     assert im.set_index_state(def.id, .Dropping)
     assert im.search_generation(.Vector) > changed
+}
+
+test "Vector keeps per-index definitions through first commit, sibling build and drop" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(7152u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("definitions", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let path = zdb_core.model.path.Path.parse("/items/one")?
+        let values: Vec<zdb_core.model.value.Value> = Vec.new()
+        values.push(.Float64(1.0))
+        values.push(.Float64(0.0))
+        let input = zdb_core.model.value.Value.Array(move values)
+        let doc = zdb_core.model.value.build_canonical_object([
+            zdb_core.model.value.Field { key: "input", value: move input },
+        ])?
+        // Seed the index directly. The empty primary makes any accidental
+        // rebuild of the unchanged sibling observable as a missing hit.
+        for mode in 0u64..5u64 {
+            let im = zdb_core.partition.index_manager.IndexManager.new()
+            defer im.close()
+            let first = make_vec_def(1u32, "v1", "/items", "input", 2u32, .L2)
+            im.add_index(first)?
+            let idx = VectorIndex.new("p", lsm, im)
+            defer idx.close()
+            idx.on_mutation(path, .Some(doc.clone()), 1u64)
+            assert idx.search(1u32, [1.0f32, 0.0f32], 4u64, .None, .Some(1u64))?.len() == 1u64
+            let replacement = first.clone()
+            replacement.fields[0].name = "other"
+            if mode > 0u64 {
+                let sibling = make_vec_def(2u32, "v2", "/items", "input", 2u32, .L2)
+                sibling.state = .Building
+                im.add_index(sibling)?
+                let _ = idx.catch_up_to_revision(1u64, .None)?
+                assert idx.search(1u32, [1.0f32, 0.0f32], 4u64, .None, .Some(1u64))?.len() == 1u64
+                let build = idx.begin_build(sibling)
+                build.apply(path, .Some(doc.clone()))
+                if mode == 1u64 { im.upsert_index(replacement)? }
+                if mode == 4u64 {
+                    // A build that loses its own definition is discarded.
+                    sibling.fields[0].name = "later"
+                    im.upsert_index(sibling)?
+                }
+                idx.install_build(move build, 1u64)
+                assert im.set_index_state(2u32, .Ready)
+                if mode != 1u64 {
+                    let _ = idx.catch_up_to_revision(1u64, .None)?
+                    assert idx.search(1u32, [1.0f32, 0.0f32], 4u64, .None, .Some(1u64))?.len() == 1u64
+                    if mode == 4u64 {
+                        assert idx.search(2u32, [1.0f32, 0.0f32], 4u64, .None, .Some(1u64))?.is_empty()
+                        continue
+                    }
+                    assert idx.search(2u32, [1.0f32, 0.0f32], 4u64, .None, .Some(1u64))?.len() == 1u64
+                }
+            }
+            if mode != 1u64 { im.upsert_index(replacement)? }
+            if mode == 2u64 {
+                assert im.remove_index(2u32)
+                idx.on_drop_index(2u32)
+            }
+            if mode == 3u64 {
+                idx.on_commit([(path.clone(), .Some(doc.clone()))], 2u64)
+                assert idx.indexed_revision() == 1u64
+            }
+            assert (try { idx.search(1u32, [1.0f32, 0.0f32], 4u64, .None)? }) is .Err(.IndexNotFound)
+            assert (try { idx.rebuild_from_storage(0u64, .None)? }) is .Err(.IndexNotFound)
+            assert (try { idx.search(1u32, [1.0f32, 0.0f32], 4u64, .None, .Some(1u64))? }) is .Err(.IndexNotFound)
+            let _ = idx.catch_up_to_revision(1u64, .None)?
+            assert idx.search(1u32, [1.0f32, 0.0f32], 4u64, .None, .Some(1u64))?.is_empty()
+            if mode == 1u64 { assert idx.search(2u32, [1.0f32, 0.0f32], 4u64, .None, .Some(1u64))?.len() == 1u64 }
+        }
+    }
 }
