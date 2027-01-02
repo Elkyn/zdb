@@ -523,7 +523,19 @@ pub struct IndexSweepPoint {
 }
 
 @derive(Show)
+pub struct RealtimeCounts {
+    pub active_subscriptions: u64 = 0u64,
+    pub shared_views: u64 = 0u64,
+    pub retired_items: u64 = 0u64,
+    pub events: u64 = 0u64,
+    pub view_deltas: u64 = 0u64,
+    pub segment_syncs: u64 = 0u64,
+    pub watermark_syncs: u64 = 0u64,
+}
+
+@derive(Show)
 pub struct WorkloadReport {
+    pub realtime: Option<RealtimeCounts> = .None,
     pub volume: Option<WriteVolume> = .None,
     pub id: u8,
     pub name: str,
@@ -791,6 +803,23 @@ pub fn render_embedded_json_report(
         append_json_f64(mut out, r.p999_us, 3u64)
         out.push_str(", \"detail\": ")
         append_json_escaped(mut out, r.detail)
+        if r.realtime is .Some(counts) {
+            out.push_str(", \"realtime\": {\"active_subscriptions\": ")
+            out.push_u64(counts.active_subscriptions)
+            out.push_str(", \"shared_views\": ")
+            out.push_u64(counts.shared_views)
+            out.push_str(", \"retired_items\": ")
+            out.push_u64(counts.retired_items)
+            out.push_str(", \"events\": ")
+            out.push_u64(counts.events)
+            out.push_str(", \"view_deltas\": ")
+            out.push_u64(counts.view_deltas)
+            out.push_str(", \"segment_syncs\": ")
+            out.push_u64(counts.segment_syncs)
+            out.push_str(", \"watermark_syncs\": ")
+            out.push_u64(counts.watermark_syncs)
+            out.push_str("}")
+        }
         if r.volume is .Some(v) { append_volume(mut out, v) }
         if r.compact_steps is .Some(v) {
             out.push_str(", \"compact_steps\": ")

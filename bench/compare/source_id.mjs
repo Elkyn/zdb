@@ -17,7 +17,7 @@ export function inputDigest(root) {
   for (const pkg of ["core", "core_posix", "cmd", "server", "bench", "ffi", "sim", "tests"]) {
     for (const name of readdirSync(join(root, pkg), { recursive: true })) {
       if (name.endsWith(".blood") || (pkg === "bench" && name.startsWith("compare/") &&
-          name.endsWith(".mjs") && !name.includes("/node_modules/"))) files.push(join(pkg, name));
+          (name.endsWith(".mjs") || name.endsWith(".patch")) && !name.includes("/node_modules/"))) files.push(join(pkg, name));
     }
   }
   for (const directory of ["sdks/typescript/src", "sdks/typescript/test", "cli"]) {

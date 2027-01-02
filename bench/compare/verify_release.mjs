@@ -14,7 +14,7 @@ const server = "build/bin/hemefox";
 const bench = "build/bin/hemefox-bench";
 const sdk = "sdks/typescript";
 const sdkEnv = { HEMEFOX_SERVER_BIN: "$ROOT/" + server };
-const commands = tests => [
+const commands = (tests, legacy = false) => [
   ["blood", ".", { BLOOD_NO_VERDICT_CACHE: "1" }, "blood", "test", "--release", "--timeout", "600", "--slowest", "10"],
   ["bindings", ".", {}, "bash", "scripts/build.sh", "bindings"],
   ["ts-version", sdk, {}, "node_modules/.bin/tsc", "--version"],
@@ -22,6 +22,9 @@ const commands = tests => [
   ["ts-test", sdk, sdkEnv, "node", "--test", "--test-reporter=tap", "--test-timeout=60000", ...tests],
   ["inline", ".", {}, bench, "--smoke", "--all", "--json", "--server-bin=" + server],
   ["separate", ".", {}, bench, "--smoke", "--all", "--json", "--server-bin=" + server, "--durable-watermark"],
+  ...legacy ? [] : [7, 8].flatMap(id => ["inline", "separate"].map((mode, index) =>
+    ["delivery-" + id + "-" + mode, ".", {}, bench, "--smoke", "--authorized-delivery", "--json",
+      "--workload=" + id, ...(index ? ["--durable-watermark"] : [])])),
   ...Array.from({ length: 5 }, (_, n) => ["resync-" + (n + 1), ".", sdkEnv,
     "node", "bench/compare/run_gateway_load.mjs", "--check-resync"]),
 ];
@@ -36,14 +39,15 @@ function bindingHashes() {
   return Object.fromEntries(bindingFiles(process.platform).map(name => [name, sha256(readFileSync(name))]));
 }
 
-function verify(report) {
+function verify(report, legacy = false) {
+  if (!legacy) assert.equal(report.format, 2, "Missing delivery verification");
   const { source, build, started, finished, steps, tests } = report;
   assert(tests.length && tests.every(name => /^test\/[^/]+\.test\.ts$/.test(name)));
   assert.deepEqual(tests, [...new Set(tests)].sort());
   for (const tool of ["hemefox", "hemefox-bench"]) {
     verifyBuild({ source, build, started, binary_sha256: build.binaries[tool] }, tool);
   }
-  assert.deepEqual(steps.map(s => [s.name, s.cwd, s.env, ...s.command]), commands(tests));
+  assert.deepEqual(steps.map(s => [s.name, s.cwd, s.env, ...s.command]), commands(tests, legacy));
   let previous = Date.parse(started);
   for (const step of steps) {
     assert(previous <= Date.parse(step.started) && Date.parse(step.started) <= Date.parse(step.finished));
@@ -81,7 +85,11 @@ function verify(report) {
   }
   assert([...ts.matchAll(/^ok \d+ - /gm)].length >= +total[1]);
   for (const [index, name] of ["inline", "separate"].entries()) {
-    checkWorkloadLog(get(name).stdout, name, index, true, true);
+    checkWorkloadLog(get(name).stdout, name, index, true, true, { legacy, authorized: false });
+    if (!legacy) for (const workload of [7, 8]) {
+      const file = "delivery-" + workload + "-" + name;
+      checkWorkloadLog(get(file).stdout, file, index, true, false, { workload, authorized: true });
+    }
   }
   for (let i = 1; i <= 5; i++) {
     const obs = JSON.parse(get("resync-" + i).stdout);
@@ -93,7 +101,7 @@ function verify(report) {
     assert.equal(obs.invalid_boundary_status, 400);
   }
   console.log("Verified", source.commit, "Blood", release[1], "TypeScript", total[1],
-    "workloads 18+8 in both modes, resync 5/5");
+    "workloads 18+8 in both modes, resync 5/5", legacy ? "" : "delivery 4/4");
 }
 
 function capture() {
@@ -115,7 +123,7 @@ function capture() {
   const output = join(root, "build/evidence");
   mkdirSync(output, { recursive: true });
   const scratch = mkdtempSync(join(output, "checks-"));
-  const report = { source, build, started, node: process.version, tests, steps: [] };
+  const report = { format: 2, source, build, started, node: process.version, tests, steps: [] };
   const clean = text => text.replaceAll(scratch, "$TMPDIR").replaceAll(root, "$ROOT");
   try {
     for (const [name, cwd, env, ...command] of commands(tests)) {
@@ -159,5 +167,5 @@ else {
   assert(args.length === 2 && args[0] === "--verify", "usage: verify_release.mjs [--verify verification.json [--historical]]");
   const report = JSON.parse(readFileSync(args[1], "utf8"));
   verifySource(report, { historical });
-  verify(report);
+  verify(report, historical && report.format == null);
 }

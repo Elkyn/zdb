@@ -18,6 +18,7 @@ pub struct BenchConfig {
     pub smoke: bool,
     pub io_backend: IoBackend,
     pub durable_watermark: bool = false,
+    pub authorized_delivery: bool = false,
     pub duration_sec: u64,
     pub connections: u64,
     pub subscribers: u64,
@@ -143,6 +144,7 @@ fn open_bench_db(
     is_posix: bool,
     lsm_cfg: zdb_core.storage.lsm.LsmConfig,
     rls_policies: [zdb_core.security.rls_parser.RawPolicy],
+    extra_boundary: Option<str> = .None,
 ) -> BenchDb needs { zdb_core.io.storage_io.StorageIo, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
     let dir = make_bench_dir(tag)
     if is_posix {
@@ -163,9 +165,9 @@ fn open_bench_db(
     boundaries.add_rule(r#"/orgs/$orgId/tasks/$taskId"#, "orgId", false, .None, 0u32) catch { _ => assert false }
     boundaries.add_rule(r#"/orgs/$orgId/projects/$projId"#, "orgId", false, .None, 0u32) catch { _ => assert false }
     boundaries.add_rule(r#"/orgs/$orgId/projects/$projId/tasks/$taskId"#, "orgId", false, .None, 0u32) catch { _ => assert false }
-    boundaries.add_rule(r#"/orgs/$orgId/orders/$orderId"#, "orgId", false, .None, 0u32) catch { _ => assert false }
-    boundaries.add_rule(r#"/orgs/$orgId/places/$placeId"#, "orgId", false, .None, 0u32) catch { _ => assert false }
-    boundaries.add_rule(r#"/orgs/$orgId/posts/$postId/comments/$commentId"#, "orgId", false, .None, 0u32) catch { _ => assert false }
+    if extra_boundary is .Some(pattern) {
+        boundaries.add_rule(pattern, "orgId", false, .None, 0u32) catch { _ => assert false }
+    }
 
     let schemas = zdb_core.model.schema.SchemaRegistry.new()
     let rls = zdb_core.security.rls_compiler.RlsEngine.new()
@@ -1060,6 +1062,50 @@ fn run_w6(cfg: BenchConfig) -> zdb_bench.stats.WorkloadReport needs { zdb_core.i
 }
 
 // ============================================================================
+// W7 and W8 share the same recipient policy and drain boundary.
+// The verified context is supplied directly. No sockets or JWT verifier
+// run in these embedded workloads.
+fn realtime_fixture(tag: str, cfg: BenchConfig, lsm_cfg: zdb_core.storage.lsm.LsmConfig) -> BenchDb
+    needs { zdb_core.io.storage_io.StorageIo, std.sys.Fs, std.os.Libc, std.sys.Stdio }
+{
+    let policies: Vec<zdb_core.security.rls_parser.RawPolicy> = Vec.new()
+    if cfg.authorized_delivery {
+        policies.push(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/posts/$postId"#,
+            can_get: .Some(r#"isMember($orgId)"#),
+            can_list: .Some(r#"isMember($orgId)"#),
+            can_create: .Some(r#"isMember($orgId)"#),
+            can_update: .Some(r#"isMember($orgId)"#),
+            can_delete: .Some("false"),
+        })
+    }
+    let db = open_bench_db(tag, cfg.io_backend == .Posix, lsm_cfg, policies.view_of())
+    if cfg.authorized_delivery {
+        let _ = db.membership.grant_membership("acme", "alice", "member")
+    }
+    db.pe.set_sync_wal(cfg.authorized_delivery)
+    move db
+}
+
+fn realtime_drain(
+    mut rt: zdb_core.realtime.engine.RealtimeEngine, conn_id: u64,
+    authorized: bool, mut counts: zdb_bench.stats.RealtimeCounts,
+) needs { zdb_core.realtime.types.RealtimeHost, zdb_core.io.clock.Clock } {
+    if !authorized {
+        let batch = rt.backpressure.drain_connection(conn_id)
+        assert batch.force_resync is .None
+        counts.retired_items += batch.items.len()
+        rt.backpressure.recycle_drain(move batch)
+        return
+    }
+    let results = rt.drain_connection_events(conn_id) catch { _ => assert false }
+    for batch in results.view_of() {
+        assert batch.resync is .None && batch.invalidates.is_empty() && batch.conn_id == conn_id
+        counts.events += batch.events.len()
+        counts.view_deltas += batch.view_deltas.len()
+    }
+}
+
 // W7: Active Class A & B Subscriptions
 // ============================================================================
 
@@ -1071,12 +1117,22 @@ struct W7Outcome {
 }
 
 fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
-    let is_posix = cfg.io_backend == .Posix
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         max_memtable_bytes: 64u64 * 1024u64,
         wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
-    let db = open_bench_db("w7", is_posix, lsm_cfg, [])
+    let db = realtime_fixture("w7", cfg, lsm_cfg)
+    let auth: Option<zdb_core.security.jwt.AuthContext> = if cfg.authorized_delivery {
+        .Some(zdb_core.security.jwt.AuthContext {
+            uid: "alice", claims: w_canon_obj([]), security_version: db.sec_tracker.current_version(), authenticated: true,
+        })
+    } else { .None }
+    let recipient: Option<zdb_core.realtime.types.RealtimeAuth> = if cfg.authorized_delivery {
+        .Some(zdb_core.realtime.types.RealtimeAuth {
+            uid: "alice", claims: w_canon_obj([]), security_version: db.sec_tracker.current_version(), authenticated: true,
+        })
+    } else { .None }
+    let counts = zdb_bench.stats.RealtimeCounts {}
 
     let flds: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(1u64)
     flds.push(zdb_core.model.schema.IndexField { name: "score", direction: .Desc })
@@ -1093,7 +1149,6 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
     defer std.sync.Channel.release(move ev_ch)
     db.pe.add_listener(std.sync.Channel.sink(ev_ch))
 
-    db.pe.set_sync_wal(false)
     let s0: u64 = 0u64
     while s0 < 30u64 {
         let p = make_item_path("/orgs/acme/posts/p", s0)
@@ -1102,7 +1157,7 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
             zdb_core.model.value.Field { key: "score", value: .Int64((s0 * 10u64).to_i64()) },
             zdb_core.model.value.Field { key: "tag", value: .String(tag) },
         ])
-        put_doc(db.pe, p, doc, "bench", make_str_with_u64("w7-init-", s0), .None)
+        put_doc(db.pe, p, doc, "bench", make_str_with_u64("w7-init-", s0), auth)
         s0 = s0 + 1u64
     }
     let init_drained: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
@@ -1110,11 +1165,15 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
 
     let rt_cfg = zdb_core.realtime.engine.RealtimeConfig {
         coalesce_window_ns: 0u64,
-        backpressure: zdb_core.realtime.backpressure.BackpressureConfig {
-            max_pending_bytes: 64u64 * 1024u64 * 1024u64,
-            max_tenant_pending_bytes: 0u64,
-            max_subscriptions_per_conn: 0u64,
-            max_subscriptions_per_tenant: 0u64,
+        backpressure: if cfg.authorized_delivery {
+            zdb_core.realtime.backpressure.BackpressureConfig {}
+        } else {
+            zdb_core.realtime.backpressure.BackpressureConfig {
+                max_pending_bytes: 64u64 * 1024u64 * 1024u64,
+                max_tenant_pending_bytes: 0u64,
+                max_subscriptions_per_conn: 0u64,
+                max_subscriptions_per_tenant: 0u64,
+            }
         },
     }
 
@@ -1122,6 +1181,7 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
     let n_conns = if n_subs < 500u64 { n_subs } else { 500u64 }
     let n_writes = cfg.iter_count(150u64, 40u64)
 
+    let start_syncs = db.lsm.wal_sync_counts()
     let host_pe = zdb_server.http_ws.make_prh_state(db.pe)
     let rec = zdb_bench.stats.LatencyRecorder.init()
     let cands_per_w: f64 = 0.0
@@ -1148,7 +1208,8 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
         while ai < class_a_cnt {
             let cid = (ai % n_conns) + 1u64
             let p = make_item_path("/orgs/acme/posts/p", ai % 30u64)
-            let _ = rt.subscribe_class_a(cid, p, .ExactPath, .None, .None) catch { _ => assert false }
+            let ack = rt.subscribe_class_a(cid, p, .ExactPath, recipient.clone(), .None) catch { _ => assert false }
+            assert ack is .Ok(_)
             ai = ai + 1u64
         }
 
@@ -1159,12 +1220,19 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
             let cid = (bi % n_conns) + 1u64
             let q = empty_query(col_path)
             q.order_by.push(zdb_core.codec.wire_codec.QueryOrderBy { field: "score", direction: .Desc })
-            q.limit = .Some(q_limits[bi % 5u64])
-            let _ = rt.subscribe_class_b(cid, q, .None, .None) catch { _ => assert false }
+            // Fix the delivery comparison at one shared top-10 query.
+            // Queue-only measurements also exercise distinct windows.
+            q.limit = .Some(if cfg.authorized_delivery { 10u32 } else { q_limits[bi % 5u64] })
+            let ack = rt.subscribe_class_b(cid, q, recipient.clone(), .None) catch { _ => assert false }
+            match ack {
+                .Ok(a) => if cfg.authorized_delivery { assert a.snapshot.len() == 10u64 },
+                .Resync(_) => assert false,
+            }
             bi = bi + 1u64
         }
 
         t0 = zdb_bench.stats.now_ns()
+        let durable = db.lsm.latest_durable_seq()
         let w: u64 = 0u64
         while w < n_writes {
             let p = make_item_path("/orgs/acme/posts/p", w % 30u64)
@@ -1173,7 +1241,12 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
                 zdb_core.model.value.Field { key: "tag", value: .String("zig") },
             ])
             let op_t0 = zdb_bench.stats.now_ns()
-            put_doc(db.pe, p, doc, "bench", make_str_with_u64("w7-w-", w), .None)
+            put_doc(db.pe, p, doc, "bench", make_str_with_u64("w7-w-", w), auth)
+            if cfg.authorized_delivery {
+                let next = db.lsm.latest_durable_seq()
+                assert next > durable && next == db.lsm.latest_applied_seq()
+                durable = next
+            }
             let drained: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
             let _ = std.sync.Channel.drain(ev_ch, mut drained)
             rt.ingest_events(drained.view_of()) catch { _ => assert false }
@@ -1182,21 +1255,41 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
             rt.tick() catch { _ => assert false }
             let dc: u64 = 0u64
             while dc < n_conns {
-                rt.backpressure.drain_connection(dc + 1u64).close()
+                realtime_drain(mut rt, dc + 1u64, cfg.authorized_delivery, mut counts)
                 dc = dc + 1u64
             }
             rec.record_ns(zdb_bench.stats.elapsed_ns_since(op_t0))
             w = w + 1u64
         }
         elapsed = zdb_bench.stats.elapsed_ns_since(t0)
+        counts.active_subscriptions = rt.active_subscriptions_count()
+        counts.shared_views = rt.shared_views_count()
+        assert counts.active_subscriptions == n_subs && rt.pending_socket_bytes() == 0u64
         cands_per_w = rt.subscription_candidates_per_write()
         fanout_per_w = rt.subscription_fanout()
-        active_cnt = rt.active_subscriptions_count()
-        shared_cnt = rt.shared_views_count()
+        active_cnt = counts.active_subscriptions
+        shared_cnt = counts.shared_views
     }
 
     let sum = rec.summarize()
     rec.deinit()
+    let end_syncs = db.lsm.wal_sync_counts()
+    counts.segment_syncs = end_syncs.segments - start_syncs.segments
+    counts.watermark_syncs = end_syncs.watermarks - start_syncs.watermarks
+    if cfg.authorized_delivery {
+        assert counts.segment_syncs >= n_writes
+        assert !cfg.durable_watermark || counts.watermark_syncs >= n_writes
+        let expected = 0u64
+        for w in 0u64..n_writes {
+            let paths = n_subs / 2u64
+            expected += paths / 30u64 + (if w % 30u64 < paths % 30u64 { 1u64 } else { 0u64 })
+        }
+        assert shared_cnt == 1u64
+        assert counts.events == expected
+        assert counts.view_deltas == 2u64 * (n_subs - n_subs / 2u64) * n_writes
+    } else {
+        assert shared_cnt == std.num.min(5u64, n_subs - n_subs / 2u64)
+    }
     close_bench_db(move db)
 
     let dbuf = std.bytes.Bytes.new()
@@ -1206,8 +1299,13 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
     dbuf.push_str(fmt_f64_1(fanout_per_w))
     dbuf.push_str(", peak_pending=${peak_pending}B")
 
+    let report = build_report(7u8, "${active_cnt} active Class A & B subscriptions",
+        if cfg.authorized_delivery { "synchronous_wal" } else { "async_wal" },
+        if cfg.authorized_delivery { "member_rls_delivery" } else { "trusted_queue_retirement" },
+        n_writes, elapsed, sum, w_bytes_to_str(move dbuf))
+    report.realtime = .Some(move counts)
     W7Outcome {
-        report: build_report(7u8, "${active_cnt} active Class A & B subscriptions", "realtime_engine_local", "rls_outbound_filtered", n_writes, elapsed, sum, w_bytes_to_str(move dbuf)),
+        report: move report,
         candidates_per_write: cands_per_w,
         fanout: fanout_per_w,
         peak_pending_bytes: peak_pending,
@@ -1226,13 +1324,22 @@ struct W8Outcome {
 }
 
 fn run_w8(cfg: BenchConfig) -> W8Outcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
-    let is_posix = cfg.io_backend == .Posix
     let lsm_cfg = zdb_core.storage.lsm.LsmConfig {
         max_memtable_bytes: 64u64 * 1024u64,
         wal_sync_durable_meta_per_commit: cfg.durable_watermark,
     }
-    let db = open_bench_db("w8", is_posix, lsm_cfg, [])
-    db.pe.set_sync_wal(false)
+    let db = realtime_fixture("w8", cfg, lsm_cfg)
+    let auth: Option<zdb_core.security.jwt.AuthContext> = if cfg.authorized_delivery {
+        .Some(zdb_core.security.jwt.AuthContext {
+            uid: "alice", claims: w_canon_obj([]), security_version: db.sec_tracker.current_version(), authenticated: true,
+        })
+    } else { .None }
+    let recipient: Option<zdb_core.realtime.types.RealtimeAuth> = if cfg.authorized_delivery {
+        .Some(zdb_core.realtime.types.RealtimeAuth {
+            uid: "alice", claims: w_canon_obj([]), security_version: db.sec_tracker.current_version(), authenticated: true,
+        })
+    } else { .None }
+    let counts = zdb_bench.stats.RealtimeCounts {}
 
     let ev_ch = std.sync.Channel.new<zdb_core.model.mutation.ChangeEvent>(4096u64)
     defer std.sync.Channel.release(move ev_ch)
@@ -1240,11 +1347,15 @@ fn run_w8(cfg: BenchConfig) -> W8Outcome needs { zdb_core.io.storage_io.StorageI
 
     let rt_cfg = zdb_core.realtime.engine.RealtimeConfig {
         coalesce_window_ns: 0u64,
-        backpressure: zdb_core.realtime.backpressure.BackpressureConfig {
-            max_pending_bytes: 0u64,
-            max_tenant_pending_bytes: 0u64,
-            max_subscriptions_per_conn: 0u64,
-            max_subscriptions_per_tenant: 0u64,
+        backpressure: if cfg.authorized_delivery {
+            zdb_core.realtime.backpressure.BackpressureConfig {}
+        } else {
+            zdb_core.realtime.backpressure.BackpressureConfig {
+                max_pending_bytes: 0u64,
+                max_tenant_pending_bytes: 0u64,
+                max_subscriptions_per_conn: 0u64,
+                max_subscriptions_per_tenant: 0u64,
+            }
         },
     }
 
@@ -1253,6 +1364,7 @@ fn run_w8(cfg: BenchConfig) -> W8Outcome needs { zdb_core.io.storage_io.StorageI
     let hot_path = w_parse_path("/orgs/acme/posts/hot")
     let cold_path = w_parse_path("/orgs/acme/posts/cold")
 
+    let start_syncs = db.lsm.wal_sync_counts()
     let host_pe = zdb_server.http_ws.make_prh_state(db.pe)
     let rec = zdb_bench.stats.LatencyRecorder.init()
     let cands_per_w: f64 = 0.0
@@ -1268,14 +1380,17 @@ fn run_w8(cfg: BenchConfig) -> W8Outcome needs { zdb_core.io.storage_io.StorageI
             let cid = s + 1u64
             rt.register_connection(cid, "acme")
             if s % 5u64 != 0u64 {
-                let _ = rt.subscribe_class_a(cid, hot_path, .ExactPath, .None, .None) catch { _ => assert false }
+                let ack = rt.subscribe_class_a(cid, hot_path, .ExactPath, recipient.clone(), .None) catch { _ => assert false }
+                assert ack is .Ok(_)
             } else {
-                let _ = rt.subscribe_class_a(cid, cold_path, .ExactPath, .None, .None) catch { _ => assert false }
+                let ack = rt.subscribe_class_a(cid, cold_path, .ExactPath, recipient.clone(), .None) catch { _ => assert false }
+                assert ack is .Ok(_)
             }
             s = s + 1u64
         }
 
         let t0 = zdb_bench.stats.now_ns()
+        let durable = db.lsm.latest_durable_seq()
         let w: u64 = 0u64
         while w < n_writes {
             let doc = w_canon_obj([
@@ -1283,7 +1398,12 @@ fn run_w8(cfg: BenchConfig) -> W8Outcome needs { zdb_core.io.storage_io.StorageI
                 zdb_core.model.value.Field { key: "msg", value: .String("fanout-broadcast") },
             ])
             let op_t0 = zdb_bench.stats.now_ns()
-            put_doc(db.pe, hot_path, doc, "broadcaster", make_str_with_u64("fan-", w), .None)
+            put_doc(db.pe, hot_path, doc, "broadcaster", make_str_with_u64("fan-", w), auth)
+            if cfg.authorized_delivery {
+                let next = db.lsm.latest_durable_seq()
+                assert next > durable && next == db.lsm.latest_applied_seq()
+                durable = next
+            }
             let drained: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
             let _ = std.sync.Channel.drain(ev_ch, mut drained)
             rt.ingest_events(drained.view_of()) catch { _ => assert false }
@@ -1292,19 +1412,31 @@ fn run_w8(cfg: BenchConfig) -> W8Outcome needs { zdb_core.io.storage_io.StorageI
             rt.tick() catch { _ => assert false }
             let di: u64 = 0u64
             while di < n_subs {
-                rt.backpressure.drain_connection(di + 1u64).close()
+                realtime_drain(mut rt, di + 1u64, cfg.authorized_delivery, mut counts)
                 di = di + 1u64
             }
             rec.record_ns(zdb_bench.stats.elapsed_ns_since(op_t0))
             w = w + 1u64
         }
         elapsed = zdb_bench.stats.elapsed_ns_since(t0)
+        counts.active_subscriptions = rt.active_subscriptions_count()
+        counts.shared_views = rt.shared_views_count()
+        assert counts.active_subscriptions == n_subs && rt.pending_socket_bytes() == 0u64
         cands_per_w = rt.subscription_candidates_per_write()
         fanout_per_w = rt.subscription_fanout()
     }
 
     let sum = rec.summarize()
     rec.deinit()
+    let end_syncs = db.lsm.wal_sync_counts()
+    counts.segment_syncs = end_syncs.segments - start_syncs.segments
+    counts.watermark_syncs = end_syncs.watermarks - start_syncs.watermarks
+    if cfg.authorized_delivery {
+        assert counts.segment_syncs >= n_writes
+        assert !cfg.durable_watermark || counts.watermark_syncs >= n_writes
+    }
+    let expected = n_writes * (n_subs - (n_subs + 4u64) / 5u64)
+    assert counts.events + counts.retired_items == expected && counts.view_deltas == 0u64
     close_bench_db(move db)
 
     let dbuf = std.bytes.Bytes.new()
@@ -1314,8 +1446,13 @@ fn run_w8(cfg: BenchConfig) -> W8Outcome needs { zdb_core.io.storage_io.StorageI
     dbuf.push_str(fmt_f64_1(fanout_per_w))
     dbuf.push_str(", peak_pending_socket_bytes=${peak_pending}")
 
+    let report = build_report(8u8, "Fan-out: 1 write -> N subscribers",
+        if cfg.authorized_delivery { "synchronous_wal" } else { "async_wal" },
+        if cfg.authorized_delivery { "member_rls_delivery" } else { "trusted_queue_retirement" },
+        n_writes, elapsed, sum, w_bytes_to_str(move dbuf))
+    report.realtime = .Some(move counts)
     W8Outcome {
-        report: build_report(8u8, "Fan-out: 1 write -> N subscribers", "realtime_fanout_local", "rls_outbound_filtered", n_writes, elapsed, sum, w_bytes_to_str(move dbuf)),
+        report: move report,
         candidates_per_write: cands_per_w,
         fanout: fanout_per_w,
         peak_pending_bytes: peak_pending,
@@ -2248,7 +2385,7 @@ fn run_w15(cfg: BenchConfig) -> W15Outcome needs { zdb_core.io.storage_io.Storag
             can_delete: .Some("false"),
         },
     ]
-    let db = open_bench_db("w15", is_posix, lsm_cfg, policies)
+    let db = open_bench_db("w15", is_posix, lsm_cfg, policies, .Some(policies[0].pattern.clone()))
     let _ = db.membership.grant_membership("acme", "alice", "member")
 
     let flds: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(1u64)
@@ -2547,7 +2684,7 @@ fn run_w17(cfg: BenchConfig) -> W17Outcome needs { zdb_core.io.storage_io.Storag
             can_delete: .Some("false"),
         },
     ]
-    let db = open_bench_db("w17", is_posix, lsm_cfg, policies)
+    let db = open_bench_db("w17", is_posix, lsm_cfg, policies, .Some(policies[0].pattern.clone()))
     let _ = db.membership.grant_membership("acme", "alice", "member")
 
     let f_geo: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(1u64)
@@ -2678,7 +2815,7 @@ fn run_w18(cfg: BenchConfig) -> W18Outcome needs { zdb_core.io.storage_io.Storag
             can_delete: .Some("false"),
         },
     ]
-    let db = open_bench_db("w18", is_posix, lsm_cfg, policies)
+    let db = open_bench_db("w18", is_posix, lsm_cfg, policies, .Some(policies[0].pattern.clone()))
 
     let _ = db.membership.grant_membership("org0", "alice", "member")
     let _ = db.membership.grant_membership("org1", "alice", "member")

@@ -1,0 +1,178 @@
+--- a/bench/workloads.zig
++++ b/bench/workloads.zig
+@@ -1118 +1118,18 @@
+-    db.pe.sync_wal = false;
++    db.pe.sync_wal = true;
++    _ = try db.membership.grantMembership("acme", "alice", "member");
++    try db.rls.registerPolicy(.{
++        .pattern = "/orgs/$orgId/posts/$postId",
++        .can_get = "isMember($orgId)",
++        .can_list = "isMember($orgId)",
++        .can_create = "isMember($orgId)",
++        .can_update = "isMember($orgId)",
++        .can_delete = "false",
++    });
++    const claims = try model.buildCanonicalObject(allocator, &.{});
++    defer claims.deinit(allocator);
++    const member = AuthContext{
++        .uid = "alice",
++        .claims = claims,
++        .security_version = db.tracker.currentVersion(),
++        .authenticated = true,
++    };
+@@ -1135 +1152,2 @@
+-        }, null);
++        }, member);
++        const committed = out == .ok and out.ok.status == .ok;
+@@ -1136,0 +1155 @@
++        if (!committed) return error.MutationFailed;
+@@ -1141,6 +1160 @@
+-        .backpressure = .{
+-            .max_pending_bytes = 64 * 1024 * 1024,
+-            .max_tenant_pending_bytes = 0,
+-            .max_subscriptions_per_conn = 0,
+-            .max_subscriptions_per_tenant = 0,
+-        },
++        .backpressure = .{},
+@@ -1163,2 +1177,3 @@
+-        const ack = try rt.subscribeClassA(cid, try Path.parse(pstr), .exact_path, null, null);
+-        ack.deinit(allocator);
++        const ack = try rt.subscribeClassA(cid, try Path.parse(pstr), .exact_path, member, null);
++        defer ack.deinit(allocator);
++        if (ack != .ok) return error.SubscriptionFailed;
+@@ -1168 +1182,0 @@
+-    const q_limits = [_]u32{ 10, 15, 20, 25, 30 };
+@@ -1171 +1185 @@
+-        const lim = q_limits[i % q_limits.len];
++        const lim: u32 = 10;
+@@ -1177,2 +1191,3 @@
+-        const ack = try rt.subscribeClassB(cid, q, null, null);
+-        ack.deinit(allocator);
++        const ack = try rt.subscribeClassB(cid, q, member, null);
++        defer ack.deinit(allocator);
++        if (ack != .ok or ack.ok.snapshot.len != 10) return error.SubscriptionFailed;
+@@ -1185,0 +1201,2 @@
++    var events: usize = 0;
++    var view_deltas: usize = 0;
+@@ -1186,0 +1204 @@
++    var durable = db.lsm.latestDurableSeq();
+@@ -1203 +1221,2 @@
+-        }, null);
++        }, member);
++        const committed = out == .ok and out.ok.status == .ok;
+@@ -1204,0 +1224,4 @@
++        if (!committed) return error.MutationFailed;
++        const next = db.lsm.latestDurableSeq();
++        if (next <= durable or next != db.lsm.latestAppliedSeq()) return error.WalFence;
++        durable = next;
+@@ -1211,2 +1234,11 @@
+-            const dr = try rt.backpressure.drainConnection(allocator, @intCast(c + 1));
+-            dr.deinit(allocator);
++            const results = try rt.drainConnectionEvents(allocator, @intCast(c + 1));
++            defer {
++                for (results) |batch| batch.deinit(allocator);
++                allocator.free(results);
++            }
++            for (results) |batch| {
++                if (batch.resync != null or batch.invalidates.len != 0 or batch.conn_id != c + 1)
++                    return error.UnexpectedDelivery;
++                events += batch.events.len;
++                view_deltas += batch.view_deltas.len;
++            }
+@@ -1216,0 +1249,7 @@
++    if (rt.activeSubscriptionsCount() != n_subs or rt.pendingSocketBytes() != 0)
++        return error.UnexpectedPending;
++    var expected: usize = 0;
++    for (0..n_writes) |w| {
++        expected += class_a_cnt / 30 + @as(usize, @intFromBool(w % 30 < class_a_cnt % 30));
++    }
++    if (rt.sharedViewsCount() != 1 or events != expected or view_deltas != 2 * class_b_cnt * n_writes) return error.UnexpectedEventCount;
+@@ -1227,2 +1266,2 @@
+-        "subs={d} (A+B), shared_views={d}, cands/w={d:.1}, fanout/w={d:.1}, peak_pending={d}B",
+-        .{ rt.activeSubscriptionsCount(), rt.sharedViewsCount(), cands_per_w, fanout_per_w, peak_pending },
++        "subs={d} (A+B), shared_views={d}, cands/w={d:.1}, fanout/w={d:.1}, peak_pending={d}B, events={d}, view_deltas={d}",
++        .{ rt.activeSubscriptionsCount(), rt.sharedViewsCount(), cands_per_w, fanout_per_w, peak_pending, events, view_deltas },
+@@ -1233,3 +1272,3 @@
+-        .name = "10k active Class A & B subscriptions",
+-        .durability_tier = "realtime_engine_local",
+-        .security_tier = "rls_outbound_filtered",
++        .name = "Active Class A & B subscriptions",
++        .durability_tier = "synchronous_wal",
++        .security_tier = "member_rls_delivery",
+@@ -1262 +1301,18 @@
+-    db.pe.sync_wal = false;
++    db.pe.sync_wal = true;
++    _ = try db.membership.grantMembership("acme", "alice", "member");
++    try db.rls.registerPolicy(.{
++        .pattern = "/orgs/$orgId/posts/$postId",
++        .can_get = "isMember($orgId)",
++        .can_list = "isMember($orgId)",
++        .can_create = "isMember($orgId)",
++        .can_update = "isMember($orgId)",
++        .can_delete = "false",
++    });
++    const claims = try model.buildCanonicalObject(allocator, &.{});
++    defer claims.deinit(allocator);
++    const member = AuthContext{
++        .uid = "alice",
++        .claims = claims,
++        .security_version = db.tracker.currentVersion(),
++        .authenticated = true,
++    };
+@@ -1265,6 +1321 @@
+-        .backpressure = .{
+-            .max_pending_bytes = 0, // unbounded for full fan-out delivery measurement
+-            .max_tenant_pending_bytes = 0,
+-            .max_subscriptions_per_conn = 0,
+-            .max_subscriptions_per_tenant = 0,
+-        },
++        .backpressure = .{},
+@@ -1284,2 +1335,3 @@
+-        const ack = try rt.subscribeClassA(cid, target, .exact_path, null, null);
+-        ack.deinit(allocator);
++        const ack = try rt.subscribeClassA(cid, target, .exact_path, member, null);
++        defer ack.deinit(allocator);
++        if (ack != .ok) return error.SubscriptionFailed;
+@@ -1294,0 +1347,2 @@
++    var events: usize = 0;
++    var view_deltas: usize = 0;
+@@ -1295,0 +1350 @@
++    var durable = db.lsm.latestDurableSeq();
+@@ -1311 +1366,2 @@
+-        }, null);
++        }, member);
++        const committed = out == .ok and out.ok.status == .ok;
+@@ -1312,0 +1369,4 @@
++        if (!committed) return error.MutationFailed;
++        const next = db.lsm.latestDurableSeq();
++        if (next <= durable or next != db.lsm.latestAppliedSeq()) return error.WalFence;
++        durable = next;
+@@ -1319,2 +1379,11 @@
+-            const dr = try rt.backpressure.drainConnection(allocator, @intCast(i + 1));
+-            dr.deinit(allocator);
++            const results = try rt.drainConnectionEvents(allocator, @intCast(i + 1));
++            defer {
++                for (results) |batch| batch.deinit(allocator);
++                allocator.free(results);
++            }
++            for (results) |batch| {
++                if (batch.resync != null or batch.invalidates.len != 0 or batch.conn_id != i + 1)
++                    return error.UnexpectedDelivery;
++                events += batch.events.len;
++                view_deltas += batch.view_deltas.len;
++            }
+@@ -1324,0 +1394,4 @@
++    if (rt.activeSubscriptionsCount() != n_subs or rt.pendingSocketBytes() != 0)
++        return error.UnexpectedPending;
++    const expected = n_writes * (n_subs - (n_subs + 4) / 5);
++    if (events != expected or view_deltas != 0) return error.UnexpectedEventCount;
+@@ -1335,2 +1408,2 @@
+-        "subs={d}, candidates/write={d:.1}, fanout={d:.1}, peak_pending_socket_bytes={d}",
+-        .{ n_subs, cands_per_w, fanout_per_w, peak_pending },
++        "subs={d}, candidates/write={d:.1}, fanout={d:.1}, peak_pending_socket_bytes={d}, events={d}, view_deltas={d}",
++        .{ n_subs, cands_per_w, fanout_per_w, peak_pending, events, view_deltas },
+@@ -1342,2 +1415,2 @@
+-        .durability_tier = "realtime_fanout_local",
+-        .security_tier = "rls_outbound_filtered",
++        .durability_tier = "synchronous_wal",
++        .security_tier = "member_rls_delivery",

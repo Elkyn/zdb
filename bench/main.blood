@@ -85,6 +85,8 @@ fn parse_args(args: Vec<str>) -> CliOptions {
         } else if a == "--smoke" {
             smoke_set = true
             ecfg.smoke = true
+        } else if a == "--authorized-delivery" {
+            bcfg.authorized_delivery = true
         } else if a == "--durable-watermark" {
             bcfg.durable_watermark = true
             ecfg.durable_watermark = true
@@ -270,6 +272,25 @@ fn parse_args(args: Vec<str>) -> CliOptions {
     if explicit_e2e && !explicit_all {
         run_embedded = false
     }
+    if bcfg.authorized_delivery && error_msg is .None &&
+       (!run_embedded || bcfg.io_backend != .Posix ||
+        (bcfg.workload_filter is .Some(w) && w != 7u8 && w != 8u8)) {
+        error_msg = .Some("--authorized-delivery requires POSIX W7, W8 or the embedded suite.")
+    }
+    if bcfg.authorized_delivery && error_msg is .None {
+        let quota = zdb_core.realtime.backpressure.BackpressureConfig {}.max_subscriptions_per_tenant
+        if !subs_set && !bcfg.smoke {
+            bcfg.subscribers = quota
+            bcfg.fanout_subscribers = quota
+        }
+        if (bcfg.workload_filter != .Some(8u8) && bcfg.subscribers > quota) ||
+           (bcfg.workload_filter != .Some(7u8) && bcfg.fanout_subscribers > quota) {
+            error_msg = .Some("Authorized delivery exceeds the tenant quota. Use --subscribers=${quota} or fewer.")
+        }
+    }
+    if error_msg is .None && (bcfg.subscribers == 0u64 || bcfg.fanout_subscribers == 0u64) {
+        error_msg = .Some("Subscriber counts must be positive.")
+    }
     CliOptions {
         bench_cfg: move bcfg,
         e2e_cfg: move ecfg,
@@ -304,12 +325,14 @@ fn print_help() needs { std.sys.Stdio } {
     b.push_str("  --catchup-vector          Search a vector index during journal catch-up\n")
     b.push_str("  --catchup-fulltext        Search a full-text index during journal catch-up\n")
     b.push_str("  --workload=N              Run only embedded workload W<N> (1..18)\n")
+    b.push_str("  --authorized-delivery     W7 and W8 with synchronous writes and authenticated RLS delivery\n")
     b.push_str("  --durable-watermark       Sync a second durable sequence file for embedded and managed servers\n")
     b.push_str("  --io=posix|sim            Storage/clock IO backend (default: posix)\n")
     b.push_str("  --duration=N              Mixed-load duration in seconds\n")
     b.push_str("  --conns=N                 Subscription churn connections\n")
-    b.push_str("  --subs=N                  Hot broadcast subscriber count\n")
-    b.push_str("  --fanout-subs=N           Selective fanout subscriber count\n")
+    b.push_str("  --subscribers=N           Set both W7 and W8 subscriber counts\n")
+    b.push_str("  --subs=N                  W7 mixed path and query subscriptions\n")
+    b.push_str("  --fanout-subs=N           W8 hot and cold path subscriptions\n")
     b.push_str("  --recs=N                  Base record count\n")
     b.push_str("  --offline-mutations=N     Offline replay queue size\n")
     b.push_str("  --server-url=URL          Connect to existing server instead of auto-spawning (also --server-url URL, --url=URL)\n")

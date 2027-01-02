@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 
-function readSummary(log, prefix = '') {
+export function readSummary(log, prefix = '') {
   const start = '=== ' + prefix + 'JSON SUMMARY ==='
   const stop = '=== END ' + prefix + 'JSON SUMMARY ==='
   const chunks = log.split(start)
@@ -64,7 +64,82 @@ function assertRatio(actual, numerator, denominator) {
   }
 }
 
-function checkEmbedded(data) {
+// One merge-free event per hot-path write and one per matching Class A
+// path in the mixed workload. Counts are derived from the input schedule.
+export function expectedDelivery(id, n, writes) {
+  assert([7, 8].includes(id))
+  assert(Number.isSafeInteger(n) && n > 0 && n <= 4096)
+  assert(Number.isSafeInteger(writes) && writes > 0)
+  if (id === 8) return { events: writes * (n - Math.ceil(n / 5)), view_deltas: 0 }
+  const a = Math.floor(n / 2)
+  return {
+    events: pathEvents(a, writes),
+    view_deltas: 2 * (n - a) * writes,
+  }
+}
+
+function pathEvents(paths, writes) {
+  return Math.floor(writes / 30) * paths + Math.floor(paths / 30) * (writes % 30) +
+    Math.min(paths % 30, writes % 30)
+}
+
+function queueItems(id, n, writes) {
+  if (id === 8) return writes * (n - Math.ceil(n / 5))
+  const a = Math.floor(n / 2)
+  let items = pathEvents(a, writes)
+  for (const [i, k] of [10, 15, 20, 25, 30].entries()) {
+    const count = Math.floor((n - a + 4 - i) / 5)
+    // Direct retirement does not mark new entries delivered. Only paths
+    // in the initial window can produce an exit. The 30-row view updates
+    // in place. A complete pass through the 30 paths resets the ordering.
+    const exits = k === 30 ? 0 : Math.floor(writes / 30) * k + Math.min(k, writes % 30)
+    items += (writes + exits) * count
+  }
+  return items
+}
+
+export function checkRealtime(data, row, options = {}) {
+  const { id, ops, realtime: counts } = row
+  const n = id === 7 ? data.config.subscribers : data.config.fanout_subscribers
+  assert(Number.isSafeInteger(n) && n > 0)
+  assert(["smoke", "full"].includes(data.mode))
+  assert.equal(ops, id === 7 ? (data.mode === "smoke" ? 40 : 150) : (data.mode === "smoke" ? 5 : 10))
+  if (options.legacy) {
+    assert.equal(row.durability_tier, id === 7 ? "realtime_engine_local" : "realtime_fanout_local")
+    assert.equal(row.security_tier, "rls_outbound_filtered")
+    assert.equal(counts, undefined)
+    return 0
+  }
+  for (const key of ["active_subscriptions", "shared_views", "retired_items", "events",
+    "view_deltas", "segment_syncs", "watermark_syncs"]) {
+    assert(Number.isSafeInteger(counts?.[key]) && counts[key] >= 0, "invalid realtime counter " + key)
+  }
+  assert.equal(counts.active_subscriptions, n)
+  assert(counts.watermark_syncs <= counts.segment_syncs)
+  if (!data.wal_sync_durable_meta_per_commit) assert.equal(counts.watermark_syncs, 0)
+  const authorized = row.security_tier === "member_rls_delivery"
+  if (options.authorized != null) assert.equal(authorized, options.authorized)
+  if (authorized) {
+    assert.equal(row.durability_tier, "synchronous_wal")
+    assert.equal(data.io_backend, "posix")
+    assert(counts.segment_syncs >= ops)
+    if (data.wal_sync_durable_meta_per_commit) assert(counts.watermark_syncs >= ops)
+    assert.equal(counts.shared_views, id === 7 ? 1 : 0)
+    assert.equal(counts.retired_items, 0)
+    const expected = expectedDelivery(id, n, ops)
+    assert.equal(counts.events, expected.events)
+    assert.equal(counts.view_deltas, expected.view_deltas)
+  } else {
+    assert.equal(row.security_tier, "trusted_queue_retirement")
+    assert.equal(row.durability_tier, "async_wal")
+    assert.equal(counts.shared_views, id === 7 ? Math.min(5, Math.ceil(n / 2)) : 0)
+    assert.equal(counts.events + counts.view_deltas, 0)
+    assert.equal(counts.retired_items, queueItems(id, n, ops))
+  }
+  return counts.segment_syncs + counts.watermark_syncs
+}
+
+export function checkEmbedded(data, options = {}) {
   const {primary, fallback, failed} = data.file_barriers
   assert(Number.isSafeInteger(primary) && primary >= 0)
   assert(Number.isSafeInteger(fallback) && fallback >= 0)
@@ -74,6 +149,12 @@ function checkEmbedded(data) {
     assert(primary + fallback > 0, 'no successful file barrier recorded')
   }
   const rows = checkRows(data.workloads, 18)
+  let barriers = 0
+  for (const id of [7, 8]) {
+    if (rows.has(id)) barriers += checkRealtime(data, rows.get(id), options)
+  }
+  if (options.workload != null) assert.deepEqual([...rows.keys()], [options.workload])
+  if (data.io_backend === "posix") assert(primary + fallback >= barriers, "missing realtime file barriers")
   const metrics = data.observability_metrics
   const mixed = rows.get(12)?.ops ?? 0
   const writes = 6 * Math.floor(mixed / 10) + Math.min(mixed % 10, 6)
@@ -127,14 +208,14 @@ function checkEmbedded(data) {
   return rows.size
 }
 
-export function checkWorkloadLog(log, file, index, paired, full) {
+export function checkWorkloadLog(log, file, index, paired, full, options = {}) {
   const data = readSummary(log)
   assert.equal(typeof data.wal_sync_durable_meta_per_commit, 'boolean')
   if (paired) {
     assert.equal(data.io_backend, 'posix')
     assert.equal(data.wal_sync_durable_meta_per_commit, index === 1, file + ' embedded watermark mode')
   }
-  const embedded = checkEmbedded(data)
+  const embedded = checkEmbedded(data, options)
   let clients = 0
   if (full || log.includes('=== E2E JSON SUMMARY ===')) {
     const network = readSummary(log, 'E2E ')
