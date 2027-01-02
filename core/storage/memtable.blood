@@ -7,6 +7,8 @@ priv const directory_min_entries: u64 = 1024u64
 priv const directory_probe_limit: u64 = 32u64
 priv const header_bytes: u64 = 16u64
 priv const packed_flag: u64 = 2u64
+priv const span_flag: u64 = 4u64
+priv const span_min: u64 = 160u64
 priv const displacement_mask: u64 = 248u64
 priv const length_mask: u64 = (1u64 << 28) - 1u64
 // Bound temporary work on both the write and the read side. Small
@@ -105,7 +107,7 @@ priv struct SkipNode {
     key_len: u64,
     val_off: u64,
     val_len: u64,
-    packed: bool,
+    packing: u64,
     seq: u64,
     kind: ValueKind,
 }
@@ -137,6 +139,7 @@ pub struct MemTable {
     max_bytes: u64,
     approx_bytes: u64 = 0,
     priv saved_bytes: u64 = 0,
+    priv raw_source: u64 = null_node,
     entry_count: u64 = 0,
     frozen: bool = false,
     priv prng_state: u64,
@@ -192,7 +195,7 @@ priv fn read_node(m: MemTable, idx: u64) -> SkipNode {
     SkipNode {
         key_off, key_len, val_off: key_off + key_len,
         val_len: desc >> 36,
-        packed: (desc & packed_flag) != 0u64,
+        packing: desc & (packed_flag | span_flag),
         seq: std.bytes.load_u64_le(bytes, idx),
         kind: if (desc & 1u64) == 1u64 { .Put } else { .Tombstone },
     }
@@ -210,7 +213,17 @@ priv fn node_key(m: MemTable, idx: u64) -> [u8] from { m } {
 // arena. WAL replay passes uncompressed values through the same put path.
 priv fn owned_value(m: MemTable, n: SkipNode) -> Vec<u8> {
     let bytes = m.arena.view_of()[n.val_off..(n.val_off + n.val_len)]
-    if !n.packed { return bytes.to_vec() }
+    if n.packing == 0u64 { return bytes.to_vec() }
+    if n.packing == span_flag {
+        let source = std.bytes.load_u64_le(bytes, 0u64)
+        let count = std.bytes.load_u32_le(bytes, 8u64).to_u64()
+        let split = 16u64 + std.bytes.load_u32_le(bytes, 12u64).to_u64()
+        let out: Vec<u8> = Vec.with_capacity(bytes.len - 16u64 + count)
+        out.push_bytes(bytes[16u64..split])
+        out.push_bytes(m.arena.view_of()[source..source + count])
+        out.push_bytes(bytes[split..bytes.len])
+        return out
+    }
     zdb_core.storage.compress.decompress(bytes, pack_max) catch { _ => assert false }
 }
 
@@ -258,6 +271,48 @@ pub fn MemTable.reserve_range_tombstones(mut m: MemTable, extra: u64) {
     m.range_tombstones.reserve(extra)
 }
 
+// A batch can encode the same document in records, receipts and events.
+// Match at most one run of bytes from the most recent *raw* value. The
+// source is an immutable byte range, never a node link or another span.
+// Replacing the source node preserves its bytes until the arena is freed.
+priv fn share_span(m: MemTable, seq: u64, value: [u8]) -> Option<Vec<u8>> {
+    if m.raw_source == null_node { return .None }
+    let base = read_node(m, m.raw_source)
+    if base.seq != seq || base.val_len < span_min || base.packing != 0u64 { return .None }
+    let raw = m.arena.view_of()[base.val_off..base.val_off + base.val_len]
+    let anchor = 80u64
+    let word = std.bytes.load_u64_le(raw, anchor)
+    // Values can end with the same document after different headers
+    // or an older image. Search at most 256 positions near that offset.
+    let first = value.len.saturating_sub(raw.len + 48u64)
+    let end = std.num.min(first + 256u64, value.len - 7u64)
+    for pos in first..end {
+        if std.bytes.load_u64_le(value, pos) != word { continue }
+        let start = pos
+        let source = anchor
+        while start > 0u64 && source > 0u64 && value[start - 1u64] == raw[source - 1u64] {
+            start = start - 1u64
+            source = source - 1u64
+        }
+        let limit = std.num.min(value.len - start, raw.len - source)
+        let count = anchor - source + 8u64
+        while count + 8u64 <= limit &&
+            std.bytes.load_u64_le(raw, source + count) == std.bytes.load_u64_le(value, start + count) {
+            count = count + 8u64
+        }
+        while count < limit && raw[source + count] == value[start + count] { count = count + 1u64 }
+        if count < 16u64 + value.len / 4u64 { return .None }
+        let packed: Vec<u8> = Vec.with_capacity(value.len - count + 16u64)
+        packed.push_u64_le(base.val_off + source)
+        packed.push_u32_le(count.to_u32())
+        packed.push_u32_le(start.to_u32())
+        packed.push_bytes(value[0u64..start])
+        packed.push_bytes(value[start + count..value.len])
+        return .Some(move packed)
+    }
+    .None
+}
+
 /// Publish one version per (key, sequence). Multiple updates to a key
 /// in a single batch replace its links, leaving existing offsets valid.
 pub fn MemTable.put(mut m: MemTable, key: [u8], seq: u64, kind: ValueKind, value: [u8]) {
@@ -294,13 +349,19 @@ pub fn MemTable.put(mut m: MemTable, key: [u8], seq: u64, kind: ValueKind, value
     }
 
     let idx = m.arena.len()
-    if kind == .Put && value.len >= pack_min && value.len <= pack_max {
-        let packed = zdb_core.storage.compress.compress(value)
-        if packed.len() <= value.len - value.len / 4u64 {
-            m.saved_bytes = m.saved_bytes.saturating_add(value.len - packed.len())
-            append_node(mut m, key, seq, kind, packed.view_of(), height, packed_flag)
+    if kind == .Put && value.len >= span_min && value.len <= pack_max {
+        if share_span(m, seq, value) is .Some(span) {
+            m.saved_bytes = m.saved_bytes.saturating_add(value.len - span.len())
+            append_node(mut m, key, seq, kind, span.view_of(), height, span_flag)
         } else {
-            append_node(mut m, key, seq, kind, value, height, 0u64)
+            let packed = if value.len >= pack_min { zdb_core.storage.compress.compress(value) } else { Vec.new<u8>() }
+            if !packed.is_empty() && packed.len() <= value.len - value.len / 4u64 {
+                m.saved_bytes = m.saved_bytes.saturating_add(value.len - packed.len())
+                append_node(mut m, key, seq, kind, packed.view_of(), height, packed_flag)
+            } else {
+                append_node(mut m, key, seq, kind, value, height, 0u64)
+                m.raw_source = idx
+            }
         }
     } else {
         append_node(mut m, key, seq, kind, value, height, 0u64)
@@ -499,7 +560,7 @@ pub fn MemTable.get_with_callback(
             if cn.kind == .Tombstone {
                 return .Deleted
             }
-            if cn.packed {
+            if cn.packing != 0u64 {
                 let value = owned_value(m, cn)
                 on_found(value.view_of())
             } else {
@@ -609,7 +670,7 @@ pub fn MemTableIterator.next_with<R: ?Discard>(
     let n = read_node(m, it.current)
     it.current = node_next(m, it.current, 0)
     let k = m.arena.view_of()[n.key_off..(n.key_off + n.key_len)]
-    if n.packed {
+    if n.packing != 0u64 {
         let v = owned_value(m, n)
         return .Some(f(k, n.seq, n.kind, v.view_of()))
     }
@@ -771,6 +832,35 @@ test "MemTable compressed values retain MVCC ordering, decode limits and callbac
     mem.put("a", 2u64, .Put, "small")
     let .Found { value: latest, .. } = mem.get("a", 2u64) else { assert false }
     assert std.bytes.eq(latest.view_of(), "small")
+}
+
+test "MemTable shared spans survive source replacement and never cross a batch" {
+    let mem = MemTable.new(1048576u64, 19u64)
+    let base: Vec<u8> = Vec.new()
+    for i in 0u64..211u64 { base.push(i.to_u8()) }
+    let second: Vec<u8> = Vec.new()
+    second.push_bytes("different header")
+    second.push_bytes(base.view_of()[7u64..202u64])
+    second.push_bytes("trailer")
+    mem.put("p", 1u64, .Put, base.view_of())
+    mem.put("r", 1u64, .Put, second.view_of())
+    let longer: Vec<u8> = Vec.filled(288u64, 55u8)
+    longer.push_bytes(base.view_of())
+    longer.push_bytes("trailer")
+    mem.put("event", 1u64, .Put, longer.view_of())
+    mem.put("s", 1u64, .Put, base.view_of())
+    assert mem.saved_bytes == 195u64 + 211u64 * 2u64 - 48u64
+    mem.put("p", 1u64, .Tombstone, "")
+    mem.put("x", 1u64, .Put, base.view_of())
+    mem.put("p", 2u64, .Put, base.view_of())
+    assert mem.saved_bytes == 195u64 + 211u64 * 2u64 - 48u64
+    assert mem.get("p", 1u64) == .Deleted(1u64)
+    assert mem.get("r", 0u64) == .NotFound
+    assert mem.get_with_callback("event", 1u64) { v => assert std.bytes.eq(v, longer.view_of()) } == .Found
+    assert mem.get_with_callback("r", 1u64) { v => assert std.bytes.eq(v, second.view_of()) } == .Found
+    let .Found { value, seq } = mem.get("s", 2u64) else { assert false }
+    assert seq == 1u64 && std.bytes.eq(value.view_of(), base.view_of())
+    assert mem.approx_bytes() == mem.arena.len() - header_bytes - max_height * 8u64
 }
 
 test "MemTable point directory agrees with ordered seek across resize, replacement and older snapshots" {

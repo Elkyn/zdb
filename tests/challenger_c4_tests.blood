@@ -381,10 +381,27 @@ test "c4.server.lsm_background_compaction: sustained writes rotate memtable and 
                         assert out.status == .Ok
                         i = i + 1u64
                     }
-                    std.tasks.sleep(std.time.millis(150))?
+                    // A flush expands packed values into independent disk
+                    // entries. Wait for the worker to publish the table.
                     let st = rt.lsm.stats()
+                    let waits = 0u64
+                    while st.bg_flushes_completed == 0u64 && waits < 500u64 {
+                        assert st.maintenance_errors == 0u64
+                        std.tasks.sleep(std.time.millis(10))?
+                        waits = waits + 1u64
+                        st = rt.lsm.stats()
+                    }
                     assert st.total_sst_count > 0u64
                     assert st.bg_flushes_completed > 0u64
+                    assert st.maintenance_errors == 0u64
+                    for row in [0u64, 49u64, 89u64] {
+                        let path = zdb_core.model.path.Path.parse("/orgs/acme/big/d_${row}")?
+                        let .Some(record) = rt.partition_engine.get(path, .None, .None)? else { assert false }
+                        let .Object(fields) = record.payload else { assert false }
+                        assert fields.len() == 1u64 && fields[0].key == "blob"
+                        let .String(contents) = fields[0].value else { assert false }
+                        assert contents == big_str
+                    }
                 }
             }
         }

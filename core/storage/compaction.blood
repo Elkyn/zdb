@@ -974,7 +974,8 @@ pub fn build_compaction_outputs(
         }
 
         let adv_res: Result<Option<zdb_core.storage.memtable.InternalEntry>, CompactionError> = try {
-            Result.Ok(iters[idx].next()?)
+            let previous = std.mem.replace(mut input_metas[idx].current, .None)
+            Result.Ok(iters[idx].next_reusing(move previous)?)
         } catch {
             e => Result.Err(wrap_sst(e))
         }
