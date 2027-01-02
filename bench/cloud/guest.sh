@@ -12,7 +12,7 @@ if [[ ! -f tools/ready ]]; then
   mkdir -p tools
   sudo apt-get -q -o Acquire::Retries=4 update
   sudo env DEBIAN_FRONTEND=noninteractive apt-get -yq --no-install-recommends -o Acquire::Retries=4 install \
-    build-essential clang curl ca-certificates xz-utils postgresql-15 redis-server
+    build-essential clang curl git ca-certificates xz-utils postgresql-15 redis-server
   # The comparison creates a private cluster and AOF for each run.
   sudo systemctl stop postgresql redis-server
   function unpack_tool() {
@@ -30,11 +30,13 @@ if [[ ! -f tools/ready ]]; then
   touch tools/ready
 fi
 export PATH="$(cat tools/blood-path):$dir/tools/node/bin:$dir/tools/zig:/usr/lib/postgresql/15/bin:$PATH"
+export BLOOD_GIT=/usr/bin/git
 export ZIG_GLOBAL_CACHE_DIR="$dir/zig-cache"
 cd "$dir/hemefox"
 export TMPDIR="$dir/tmp"
 mkdir -p "$TMPDIR" build/reference
 node --version
+git --version
 blood --version
 zig version
 postgres --version
