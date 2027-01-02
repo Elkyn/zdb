@@ -356,7 +356,7 @@ priv fn split_flag_eq(arg: str) -> Option<(str, str)> {
         let pos = arg.find("=")?
         .Some((arg[0u64..pos].clone(), arg[(pos + 1u64)..arg.len()].clone()))
     } catch {
-        _ => .None
+        std.NotFound { .. } => .None
     }
 }
 

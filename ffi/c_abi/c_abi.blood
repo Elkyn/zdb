@@ -839,11 +839,9 @@ pub fn validate_auth_frame(handle: u64, raw: [u8]) -> FrameOutcome needs {
     std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock
 } {
     if raw.len() == 0u64 || raw.len() > max_option_bytes { return oversized_frame() }
-    let sh = try { acquire_engine(handle)? } catch {
-        _ => return FrameOutcome {
-            status: .InvalidArgument,
-            frame: encode_err_frame(0u32, .InvalidArgument, "invalid handle", ""),
-        }
+    let sh = acquire_engine(handle) ?? return FrameOutcome {
+        status: .InvalidArgument,
+        frame: encode_err_frame(0u32, .InvalidArgument, "invalid handle", ""),
     }
     defer release_engine(move sh)
     let parsed: Result<zdb_core.security.jwt.AuthContext, zdb_core.model.record.ErrorCode> =
@@ -1091,11 +1089,9 @@ pub fn execute_query_with_auth(
         }
     }
 
-    let eng = try { read_lease(sh, auth_raw)? } catch {
-        _ => return FrameOutcome {
-            status: .PermissionDenied,
-            frame: encode_err_frame(hdr.request_id, .PermissionDenied, "authentication required", ""),
-        }
+    let eng = read_lease(sh, auth_raw) ?? return FrameOutcome {
+        status: .PermissionDenied,
+        frame: encode_err_frame(hdr.request_id, .PermissionDenied, "authentication required", ""),
     }
     defer eng.close()
     let auth = eng.auth
@@ -1325,11 +1321,9 @@ pub fn execute_explain_with_auth(
         }
     }
 
-    let eng = try { read_lease(sh, auth_raw)? } catch {
-        _ => return FrameOutcome {
-            status: .PermissionDenied,
-            frame: encode_err_frame(hdr.request_id, .PermissionDenied, "authentication required", ""),
-        }
+    let eng = read_lease(sh, auth_raw) ?? return FrameOutcome {
+        status: .PermissionDenied,
+        frame: encode_err_frame(hdr.request_id, .PermissionDenied, "authentication required", ""),
     }
     defer eng.close()
     let auth = eng.auth
@@ -1424,9 +1418,7 @@ pub fn execute_get(
         .Err(_) => return GetOutcome { status: .InvalidPath, bytes: .None },
     }
 
-    let eng = try { read_lease(sh, auth_raw)? } catch {
-        _ => return GetOutcome { status: .PermissionDenied, bytes: .None }
-    }
+    let eng = read_lease(sh, auth_raw) ?? return GetOutcome { status: .PermissionDenied, bytes: .None }
     defer eng.close()
     let auth = eng.auth
 
@@ -1960,13 +1952,14 @@ pub fn register_index(
                     if prev.state == state { return .Ok }
                     prev.state = state
                     if state == .Ready { return eng.pe.install_local_index(prev, eng.sync_wal) }
-                    try {
+                    match move try {
                         zdb_core.partition.index_manager.IndexManager.persist_index_def(
                             eng.lsm, zdb_core.partition.security_catalog.catalog_partition_id, prev,
                         )?
-                    } catch {
-                        zdb_core.partition.index_manager.IndexManagerError.WriteBusy => return .WriteBusy,
-                        _ => return if eng.lsm.is_poisoned() { .OutcomeUnknown } else { .InternalError },
+                    } {
+                        .Ok(()) => {},
+                        .Err(.WriteBusy) => return .WriteBusy,
+                        .Err(_) => return if eng.lsm.is_poisoned() { .OutcomeUnknown } else { .InternalError },
                     }
                     if eng.pe.index_mgr.set_index_state(id, state) { .Ok } else { .OutcomeUnknown }
                 }
@@ -2076,11 +2069,9 @@ pub fn pull_changes_with_auth(
     }
     defer release_engine(move sh)
 
-    let eng = try { read_lease(sh, auth_raw)? } catch {
-        _ => return FrameOutcome {
-            status: .PermissionDenied,
-            frame: encode_err_frame(0u32, .PermissionDenied, "authentication required", ""),
-        }
+    let eng = read_lease(sh, auth_raw) ?? return FrameOutcome {
+        status: .PermissionDenied,
+        frame: encode_err_frame(0u32, .PermissionDenied, "authentication required", ""),
     }
     defer eng.close()
     let auth_opt = eng.auth
@@ -2959,12 +2950,7 @@ test "C ABI shares readers, drains before publishing policy and retains closed h
                     let status = register_policy(raw, "/users/{id}", "{\"can_get\":\"true\"}")
                     assert status == .Ok
                 }
-                let turns = 0u64
-                while !access.writer_waiting() && turns < 2000u64 {
-                    let _ = try { std.tasks.sleep(std.time.millis(1))? }
-                    turns = turns + 1u64
-                }
-                let waiting = access.writer_waiting()
+                let waiting = zdb_core_posix.test_deadline.wait_until(2000u64) { access.writer_waiting() }
                 first.close()
                 let draining = access.writer_waiting() && !access.writer_active()
                 second.close()

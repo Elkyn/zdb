@@ -142,7 +142,7 @@ priv fn print_startup_banner(
         b.push_str("  WARNING : --dev / anonymous access active (unindexed_scan_threshold=${cfg.unindexed_scan_threshold}); DO NOT use in production!\n")
     }
     b.push_str("\n")
-    let text = try { std.text.from_utf8_slice(b.view_of())? } catch { _ => "" }
+    let text = std.text.from_utf8_slice(b.view_of()) ?? ""
     log.write_banner(text)
 }
 
@@ -164,11 +164,7 @@ priv fn open_shutdown_watcher() -> Option<std.sys.SignalWatcher> needs { std.sys
     let sigs: Vec<std.sys.Signal> = Vec.new()
     sigs.push(.Term)
     sigs.push(.Int)
-    try {
-        .Some(std.sys.Signals.open(sigs)?)
-    } catch {
-        _ => .None
-    }
+    (try { std.sys.Signals.open(sigs)? }).ok()
 }
 
 priv fn wait_for_shutdown_signal(
@@ -628,7 +624,7 @@ priv fn run_core_mode(
                 joined_peers.push_str(cfg.peers[pi])
                 pi = pi + 1u64
             }
-            let peers_csv = try { std.text.from_utf8_slice(joined_peers.view_of())? } catch { _ => "" }
+            let peers_csv = std.text.from_utf8_slice(joined_peers.view_of()) ?? ""
             let peer_specs = match try { zdb_server.raft_net.parse_peer_specs(peers_csv)? } {
                 .Ok(ps) => move ps,
                 .Err(e) => {
@@ -981,11 +977,7 @@ pub fn run() -> u8 needs {
     std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals,
     std.sys.Process, std.os.Libc, std.tasks.Tasks, tls.Tls, zdb_core_posix.checksum.CrcInstructions,
 } {
-    let sigpipe_guard: Option<std.sys.SigpipeGuard> = try {
-        .Some(std.sys.ignore_sigpipe_scoped()?)
-    } catch {
-        _ => .None
-    }
+    let sigpipe_guard: Option<std.sys.SigpipeGuard> = (try { std.sys.ignore_sigpipe_scoped()? }).ok()
     defer {
         if move sigpipe_guard is .Some(g) { g.restore() }
     }

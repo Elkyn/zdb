@@ -101,7 +101,7 @@ pub fn is_sibling_under(parent: str, raw: [u8]) -> bool {
         high = high | c
     }
     if high >= 128u8 {
-        try { std.bytes.validate_utf8(tail)? } catch { _ => return false }
+        std.bytes.validate_utf8(tail) ?? return false
     }
     true
 }

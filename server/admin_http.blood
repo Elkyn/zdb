@@ -208,11 +208,7 @@ pub fn withheld_reply(writes: bool) -> HttpResponseData {
 
 priv fn parse_json_body(body: [u8]) -> Option<std.json.Value> {
     if body.len == 0u64 { return .None }
-    try {
-        .Some(std.json.Value.parse_bytes(body)?)
-    } catch {
-        _ => .None
-    }
+    (try { std.json.Value.parse_bytes(body)? }).ok()
 }
 
 priv fn conflicting_keys(obj: view std.json.Value, a: str, b: str) -> bool {
@@ -460,19 +456,13 @@ priv fn handle_rls_simulate(
     }
 
     let op_str = j_str(root, "operation") ?? "get"
-    let op = try {
-        zdb_server.json_codec.parse_rls_operation_str(op_str)?
-    } catch {
-        _ => return HttpResponseData.json(400u16, zdb_server.json_codec.format_rls_simulate_resp(false, .None, .None, .Some("invalid operation")))
-    }
+    let op = zdb_server.json_codec.parse_rls_operation_str(op_str) ??
+        return HttpResponseData.json(400u16, zdb_server.json_codec.format_rls_simulate_resp(false, .None, .None, .Some("invalid operation")))
     let path_str = j_str(root, "path") ?? {
         return HttpResponseData.json(400u16, zdb_server.json_codec.format_rls_simulate_resp(false, .None, .None, .Some("missing path")))
     }
-    let target_path = try {
-        zdb_core.model.path.Path.parse(path_str)?
-    } catch {
-        _ => return HttpResponseData.json(400u16, zdb_server.json_codec.format_rls_simulate_resp(false, .None, .None, .Some("invalid ZDB path")))
-    }
+    let target_path = zdb_core.model.path.Path.parse(path_str) ??
+        return HttpResponseData.json(400u16, zdb_server.json_codec.format_rls_simulate_resp(false, .None, .None, .Some("invalid ZDB path")))
 
     // Build AuthContext from `auth` object or default anonymous.
     let auth_ctx = match root.get_view("auth") {
@@ -513,13 +503,15 @@ priv fn handle_rls_simulate(
 
     let raw_rec_fallback: Option<zdb_core.model.value.Value> = match root.get_view("record") {
         .Some(rv) => if rv.is_null() { .None } else {
-            .Some(try { zdb_server.json_codec.json_value_to_model_value(rv)? } catch { _ => return HttpResponseData.error_json(400u16, "invalid_record", "invalid record") })
+            .Some(zdb_server.json_codec.json_value_to_model_value(rv) ??
+                return HttpResponseData.error_json(400u16, "invalid_record", "invalid record"))
         },
         .None => .None,
     }
     let raw_old_rec: Option<zdb_core.model.value.Value> = match root.get_view("old_record") {
         .Some(rv) => if rv.is_null() { .None } else {
-            .Some(try { zdb_server.json_codec.json_value_to_model_value(rv)? } catch { _ => return HttpResponseData.error_json(400u16, "invalid_record", "invalid old_record") })
+            .Some(zdb_server.json_codec.json_value_to_model_value(rv) ??
+                return HttpResponseData.error_json(400u16, "invalid_record", "invalid old_record"))
         },
         .None => match raw_rec_fallback {
             .Some(ref_v) => .Some(ref_v.clone()),
@@ -528,7 +520,8 @@ priv fn handle_rls_simulate(
     }
     let raw_new_rec: Option<zdb_core.model.value.Value> = match root.get_view("new_record") {
         .Some(rv) => if rv.is_null() { .None } else {
-            .Some(try { zdb_server.json_codec.json_value_to_model_value(rv)? } catch { _ => return HttpResponseData.error_json(400u16, "invalid_record", "invalid new_record") })
+            .Some(zdb_server.json_codec.json_value_to_model_value(rv) ??
+                return HttpResponseData.error_json(400u16, "invalid_record", "invalid new_record"))
         },
         .None => match raw_rec_fallback {
             .Some(ref_v) => .Some(ref_v.clone()),
@@ -615,7 +608,7 @@ priv fn handle_rls_simulate(
                     .Some(pp) => .Some(pp),
                     .None => {
                         let breg = rt.partition_engine.boundaries_snapshot()
-                        try { .Some(breg.resolve(target_path)?.rule_pattern) } catch { _ => .None }
+                        (try { breg.resolve(target_path)?.rule_pattern }).ok()
                     }
                 }
             }
@@ -838,12 +831,7 @@ priv fn handle_admin_security(
             can_update: can_update,
             can_delete: can_delete,
         }
-        let compiled_ok = try {
-            let _ = zdb_core.security.rls_compiler.CompiledPolicy.compile(raw_pol)?
-            true
-        } catch {
-            _ => false
-        }
+        let compiled_ok = (try { zdb_core.security.rls_compiler.CompiledPolicy.compile(raw_pol)? }) is .Ok(_)
         if !compiled_ok {
             return HttpResponseData.error_json(400u16, "invalid_argument", "invalid RLS policy expression")
         }
@@ -1063,7 +1051,7 @@ priv fn discover_collection_counts_locked(
         defer it.close()
         let scanned: u64 = 0u64
         while scanned < 5000u64 {
-            let nxt = try { it.next()? } catch { _ => break }
+            let nxt = it.next() ?? break
             let kv = match move nxt { .Some(k) => move k, .None => break }
             scanned = scanned + 1u64
             let kpos: u64 = 1u64
@@ -1296,13 +1284,11 @@ priv fn handle_json_query(
     let page_cursor_opt: Option<zdb_core.codec.wire_codec.PageCursor> = match pc_str_opt {
         .None => .None,
         .Some(pcs) => if pcs.len() == 0u64 { .None } else {
-            let raw_pc = try { std.enc.base64_decode_vec(pcs, .Standard)? } catch {
-                _ => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid page_cursor base64")
-            }
+            let raw_pc = std.enc.base64_decode_vec(pcs, .Standard) ??
+                return HttpResponseData.error_json(400u16, "invalid_argument", "invalid page_cursor base64")
             let pc_pos: u64 = 0u64
-            let pc = try { zdb_core.codec.wire_codec.decode_page_cursor(raw_pc.view_of(), mut pc_pos)? } catch {
-                _ => return HttpResponseData.error_json(400u16, "invalid_argument", "malformed page_cursor")
-            }
+            let pc = zdb_core.codec.wire_codec.decode_page_cursor(raw_pc.view_of(), mut pc_pos) ??
+                return HttpResponseData.error_json(400u16, "invalid_argument", "malformed page_cursor")
             if pc_pos != raw_pc.len() {
                 return HttpResponseData.error_json(400u16, "invalid_argument", "malformed page_cursor")
             }
@@ -1311,11 +1297,8 @@ priv fn handle_json_query(
     }
 
     let col_str = j_str(root, "collection") ?? j_str(root, "path") ?? "/"
-    let col_path = try {
-        zdb_core.model.path.Path.parse(col_str)?
-    } catch {
-        _ => return HttpResponseData.error_json(400u16, "invalid_path", "invalid collection path")
-    }
+    let col_path = zdb_core.model.path.Path.parse(col_str) ??
+        return HttpResponseData.error_json(400u16, "invalid_path", "invalid collection path")
 
     let filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new()
     if root.get_view("filters") is .Some(fv) {
@@ -1326,11 +1309,8 @@ priv fn handle_json_query(
             if fv.len() > 64u64 {
                 return HttpResponseData.error_json(400u16, "invalid_argument", "too many filters (max 64)")
             }
-            try {
-                zdb_server.json_codec.parse_json_filter_list(fv, mut filters)?
-            } catch {
-                _ => return HttpResponseData.error_json(400u16, "invalid_filters", "invalid filters")
-            }
+            zdb_server.json_codec.parse_json_filter_list(fv, mut filters) ??
+                return HttpResponseData.error_json(400u16, "invalid_filters", "invalid filters")
         }
     }
 
@@ -1353,11 +1333,8 @@ priv fn handle_json_query(
                         return HttpResponseData.error_json(400u16, "invalid_argument", "too many filters in or_group (max 64)")
                     }
                     let g_list: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new()
-                    try {
-                        zdb_server.json_codec.parse_json_filter_list(grp_jv, mut g_list)?
-                    } catch {
-                        _ => return HttpResponseData.error_json(400u16, "invalid_argument", "malformed or_groups filter")
-                    }
+                    zdb_server.json_codec.parse_json_filter_list(grp_jv, mut g_list) ??
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "malformed or_groups filter")
                     or_groups.push(move g_list)
                 }
                 gi = gi + 1u64
@@ -1506,11 +1483,8 @@ priv fn handle_json_query(
                                         if sp_s.len() == 0u64 {
                                             if col_str != "/" { .Some(col_path.clone()) } else { .None }
                                         } else {
-                                            let sp_parsed = try {
-                                                zdb_core.model.path.Path.parse(sp_s.to_owned())?
-                                            } catch {
-                                                _ => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid collection_group scope_prefix")
-                                            }
+                                            let sp_parsed = zdb_core.model.path.Path.parse(sp_s.to_owned()) ??
+                                                return HttpResponseData.error_json(400u16, "invalid_argument", "invalid collection_group scope_prefix")
                                             if sp_parsed.bytes != "/" { .Some(move sp_parsed) } else { .None }
                                         }
                                     }
@@ -1664,11 +1638,8 @@ priv fn handle_json_query(
                         else { return HttpResponseData.error_json(400u16, "invalid_argument", "invalid vector metric") },
                     .None => .Cosine,
                 }
-                let ef_u64_opt: Option<u64> = try {
-                    zdb_server.json_codec.parse_json_opt_u64(vv, "ef_search")?
-                } catch {
-                    _ => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid vector.ef_search")
-                }
+                let ef_u64_opt: Option<u64> = zdb_server.json_codec.parse_json_opt_u64(vv, "ef_search") ??
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "invalid vector.ef_search")
                 let ef_search: u16 = match ef_u64_opt {
                     .Some(e) => std.num.min(e, std.u16.MAX.to_u64()).to_u16(),
                     .None => 0u16,
@@ -2341,7 +2312,7 @@ priv fn parse_mutation_op_str(s: str) -> Option<zdb_core.model.mutation.Mutation
 priv fn json_mutation_id(root: std.json.Value) -> Option<str> needs { std.sys.Random } {
     if j_str(root, "mutationId") is .Some(id) { return .Some(id) }
     if j_str(root, "mutation_id") is .Some(id) { return .Some(id) }
-    let data = try { std.sys.Random.bytes(16u64)? } catch { _ => return .None }
+    let data = std.sys.Random.bytes(16u64) ?? return .None
     if data.len() != 16u64 { return .None }
     let hex = std.enc.hex_str(data.view_of())
     .Some("m-${hex}")
@@ -2373,11 +2344,8 @@ priv fn handle_json_mutate(
     let path_str = j_str(root, "path") ?? {
         return HttpResponseData.error_json(400u16, "missing_path", "missing path")
     }
-    let target_path = try {
-        zdb_core.model.path.Path.parse(path_str)?
-    } catch {
-        _ => return HttpResponseData.error_json(400u16, "invalid_path", "invalid path")
-    }
+    let target_path = zdb_core.model.path.Path.parse(path_str) ??
+        return HttpResponseData.error_json(400u16, "invalid_path", "invalid path")
 
     let cid = j_str(root, "clientId") ?? j_str(root, "client_id") ?? "http"
     let mid = match move json_mutation_id(root) {
@@ -2386,11 +2354,14 @@ priv fn handle_json_mutate(
     }
     let payload_mv: zdb_core.model.value.Value =
         if root.get_view("payload") is .Some(pv) {
-            try { zdb_server.json_codec.json_value_to_model_value(pv)? } catch { _ => return HttpResponseData.error_json(400u16, "invalid_payload", "invalid payload") }
+            zdb_server.json_codec.json_value_to_model_value(pv) ??
+                return HttpResponseData.error_json(400u16, "invalid_payload", "invalid payload")
         } else if root.get_view("value") is .Some(pv) {
-            try { zdb_server.json_codec.json_value_to_model_value(pv)? } catch { _ => return HttpResponseData.error_json(400u16, "invalid_payload", "invalid payload") }
+            zdb_server.json_codec.json_value_to_model_value(pv) ??
+                return HttpResponseData.error_json(400u16, "invalid_payload", "invalid payload")
         } else if root.get_view("doc") is .Some(pv) {
-            try { zdb_server.json_codec.json_value_to_model_value(pv)? } catch { _ => return HttpResponseData.error_json(400u16, "invalid_payload", "invalid payload") }
+            zdb_server.json_codec.json_value_to_model_value(pv) ??
+                return HttpResponseData.error_json(400u16, "invalid_payload", "invalid payload")
         } else {
             .Absent
         }
@@ -2403,7 +2374,7 @@ priv fn handle_json_mutate(
             },
         }
     } catch {
-        _ => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid expected_revision")
+        zdb_server.json_codec.JsonCodecError.InvalidArgument => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid expected_revision")
     }
     let exp_gen_opt: Option<u64> = try {
         match zdb_server.json_codec.parse_json_opt_u64(root, "expected_generation")? {
@@ -2420,7 +2391,7 @@ priv fn handle_json_mutate(
             },
         }
     } catch {
-        _ => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid expected_generation")
+        zdb_server.json_codec.JsonCodecError.InvalidArgument => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid expected_generation")
     }
     if exp_rev_opt is .Some(_) && op == .Set {
         op = .CompareAndSet
@@ -2711,7 +2682,7 @@ priv fn handle_admin_index_http(
     if method == "DELETE" {
         let drop_id: u32 = 0u32
         if extract_query_param(query_str, "id") is .Some(id_str) {
-            drop_id = try { std.num.parse_u32(id_str)? } catch { _ => 0u32 }
+            drop_id = std.num.parse_u32(id_str) ?? 0u32
         }
         if drop_id == 0u32 && body.len > 0u64 {
             if parse_json_body(body) is .Some(jv) {
@@ -2943,9 +2914,8 @@ priv fn handle_admin_index_http(
     if req_id != 0u32 && req_name.len() == 0u64 && rt.raft is .None {
         probe.name = "idx_${req_id}"
     }
-    zdb_core.partition.index_manager.IndexManager.validate_create(probe) catch {
-        _ => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid index definition")
-    }
+zdb_core.partition.index_manager.IndexManager.validate_create(probe) ??
+        return HttpResponseData.error_json(400u16, "invalid_argument", "invalid index definition")
 
     if rt.raft is .Some(ref_r) {
         // The applied entry resolves both concurrent creates and automatic
@@ -3004,11 +2974,9 @@ priv fn handle_admin_index_http(
         }
     }
     if resolved_id == 0u32 {
-        resolved_id = try { rt.partition_engine.index_mgr.next_catalog_id(rt.lsm)? } catch {
-            _ => {
-                rt.engine_lock.unlock_exclusive()
-                return HttpResponseData.error_json(500u16, "storage_error", "cannot allocate index ID")
-            }
+        resolved_id = rt.partition_engine.index_mgr.next_catalog_id(rt.lsm) ?? {
+            rt.engine_lock.unlock_exclusive()
+            return HttpResponseData.error_json(500u16, "storage_error", "cannot allocate index ID")
         }
     }
     if eff_name.len() == 0u64 { eff_name = "idx_${resolved_id}" }
@@ -3069,12 +3037,7 @@ priv fn handle_admin_boundaries_http(
     }
 
     let check_reg = zdb_core.model.path.BoundaryRegistry.new()
-    let rule_ok = try {
-        check_reg.add_rule(pat, psrc, is_lit, bvar, bcount)?
-        true
-    } catch {
-        _ => false
-    }
+    let rule_ok = (try { check_reg.add_rule(pat, psrc, is_lit, bvar, bcount)? }) is .Ok(_)
     if !rule_ok {
         return HttpResponseData.error_json(400u16, "invalid_argument", "invalid boundary pattern")
     }
@@ -3106,12 +3069,7 @@ priv fn handle_admin_boundaries_http(
         } catch {
             error => return security_write_failed(rt, error),
         }
-        let add_ok = try {
-            rt.partition_engine.add_boundary_rule(pat, psrc, is_lit, bvar, bcount)?
-            true
-        } catch {
-            _ => false
-        }
+        let add_ok = (try { rt.partition_engine.add_boundary_rule(pat, psrc, is_lit, bvar, bcount)? }) is .Ok(_)
         rt.engine_lock.unlock_exclusive()
         if !add_ok {
             return HttpResponseData.error_json(400u16, "invalid_argument", "invalid boundary pattern")
@@ -3160,14 +3118,15 @@ priv fn handle_admin_schema_rules_http(
             removed = true
         } else {
             if admit_writer(rt) is .Some(error) { return move error }
-            removed = try {
+            removed = match move try {
                 rt.partition_engine.delete_schema_rule(target_col)?
-            } catch {
-                zdb_core.partition.partition_engine.PartitionError.WriteBusy => {
+            } {
+                .Ok(value) => move value,
+                .Err(.WriteBusy) => {
                     rt.engine_lock.unlock_exclusive()
                     return proposal_error(.WriteBusy)
                 }
-                _ => {
+                .Err(_) => {
                     let error = catalog_failure(rt)
                     rt.engine_lock.unlock_exclusive()
                     return move error
@@ -3201,14 +3160,15 @@ priv fn handle_admin_schema_rules_http(
             removed = true
         } else {
             if admit_writer(rt) is .Some(error) { return move error }
-            removed = try {
+            removed = match move try {
                 rt.partition_engine.delete_schema_rule(pat)?
-            } catch {
-                zdb_core.partition.partition_engine.PartitionError.WriteBusy => {
+            } {
+                .Ok(value) => move value,
+                .Err(.WriteBusy) => {
                     rt.engine_lock.unlock_exclusive()
                     return proposal_error(.WriteBusy)
                 }
-                _ => {
+                .Err(_) => {
                     let error = catalog_failure(rt)
                     rt.engine_lock.unlock_exclusive()
                     return move error
@@ -3253,11 +3213,8 @@ priv fn handle_admin_schema_rules_http(
                         return HttpResponseData.error_json(400u16, "invalid_argument", "field missing name")
                     }
                     let type_str = j_str(item, "type") ?? j_str(item, "field_type") ?? "any"
-                    let ftype = try {
-                        zdb_server.json_codec.parse_field_type_str(type_str)?
-                    } catch {
-                        _ => return HttpResponseData.error_json(400u16, "invalid_argument", "invalid field type"),
-                    }
+                    let ftype = zdb_server.json_codec.parse_field_type_str(type_str) ??
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "invalid field type")
                     let req = j_bool(item, "required") ?? false
                     let nul = j_bool(item, "nullable") ?? false
                     field_rules.push(zdb_core.model.schema.FieldRule {
@@ -3285,15 +3242,16 @@ priv fn handle_admin_schema_rules_http(
         if submit_admin(ref_r, move cmd) is .Some(error) { return move error }
     } else {
         if admit_writer(rt) is .Some(error) { return move error }
-        let put_ok = try {
+        let put_ok = match move try {
             rt.partition_engine.put_schema_rule(rule)?
             true
-        } catch {
-            zdb_core.partition.partition_engine.PartitionError.WriteBusy => {
+        } {
+            .Ok(value) => move value,
+            .Err(.WriteBusy) => {
                 rt.engine_lock.unlock_exclusive()
                 return proposal_error(.WriteBusy)
             }
-            _ => false
+            .Err(_) => false
         }
         if !put_ok {
             let error = catalog_failure(rt)
@@ -3367,11 +3325,8 @@ priv fn handle_admin_backup_http(
             move supplied
         }
     }
-    let client = try {
-        zdb_server.background_workers.open_archive_client(rt.config, rt.config.archive_bucket)?
-    } catch {
-        _ => return HttpResponseData.error_json(400u16, "archive_unconfigured", "backup archive endpoint not configured")
-    }
+    let client = zdb_server.background_workers.open_archive_client(rt.config, rt.config.archive_bucket) ??
+        return HttpResponseData.error_json(400u16, "archive_unconfigured", "backup archive endpoint not configured")
     defer client.close()
     let eff_id = if backup_id.len() > 0u64 {
         backup_id
@@ -3539,23 +3494,20 @@ priv fn handle_admin_restore_http(
     if zdb_server.archive.paths.invalid(target_dir) {
         return HttpResponseData.error_json(400u16, "invalid_argument", "target_data_dir contains invalid path traversal")
     }
-    let canon_root = try { zdb_server.archive.paths.canonical(rt.config.restore_root, true)? } catch {
-        _ => return HttpResponseData.error_json(403u16, "forbidden", "configured restore_root does not exist")
-    }
-    let canon_data = try { zdb_server.archive.paths.canonical(rt.config.data_dir, true)? } catch {
-        _ => return HttpResponseData.error_json(500u16, "internal_error", "failed to canonicalize live data_dir")
-    }
+    let canon_root = zdb_server.archive.paths.canonical(rt.config.restore_root, true) ??
+        return HttpResponseData.error_json(403u16, "forbidden", "configured restore_root does not exist")
+    let canon_data = zdb_server.archive.paths.canonical(rt.config.data_dir, true) ??
+        return HttpResponseData.error_json(500u16, "internal_error", "failed to canonicalize live data_dir")
     let canon_target = try { zdb_server.archive.paths.destination(target_dir)? } catch {
         zdb_server.archive.paths.PathError.Linked => return HttpResponseData.error_json(403u16, "forbidden", "Use a restore path without symbolic links"),
-        _ => return HttpResponseData.error_json(400u16, "invalid_argument", "failed to canonicalize target_data_dir")
+        zdb_server.archive.paths.PathError.Invalid => return HttpResponseData.error_json(400u16, "invalid_argument", "failed to canonicalize target_data_dir")
     }
-    let contained = try { zdb_server.archive.paths.strictly_inside(canon_target, canon_root)? } catch { _ => false }
+    let contained = zdb_server.archive.paths.strictly_inside(canon_target, canon_root) ?? false
     if !contained {
         return HttpResponseData.error_json(403u16, "forbidden", "target_data_dir must be strictly inside configured restore_root")
     }
-    let overlaps_live = try { zdb_server.archive.paths.overlap(canon_target, canon_data)? } catch {
-        _ => return HttpResponseData.error_json(400u16, "invalid_argument", "cannot verify target_data_dir")
-    }
+    let overlaps_live = zdb_server.archive.paths.overlap(canon_target, canon_data) ??
+        return HttpResponseData.error_json(400u16, "invalid_argument", "cannot verify target_data_dir")
     if overlaps_live {
         return HttpResponseData.error_json(400u16, "invalid_argument", "cannot restore directly over live running data_dir")
     }
@@ -3568,10 +3520,10 @@ priv fn handle_admin_restore_http(
     }
     if !effective_ep.starts_with("http://") && !effective_ep.starts_with("https://") {
         let folder = if effective_ep.starts_with("file://") { effective_ep[7u64..effective_ep.len()].clone() } else { effective_ep.clone() }
-        let conflict = try {
+        let conflict = (try {
             let archive = zdb_server.archive.paths.canonical(folder, false)?
             zdb_server.archive.paths.overlap(archive, canon_root)?
-        } catch { _ => true }
+        }).unwrap_or(true)
         if conflict {
             return HttpResponseData.error_json(400u16, "invalid_argument", "Configure separate archive and restore roots.")
         }
@@ -3884,11 +3836,11 @@ priv fn run_manual_gc(
             return move error
         }
         defer rt.engine_lock.unlock_exclusive()
-        let committed = try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.lsm, pid, .None)? }
-            catch { _ => return HttpResponseData.error_json(500u16, "gc_failed", "cannot read gc floor") }
+        let committed = zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.lsm, pid, .None) ??
+            return HttpResponseData.error_json(500u16, "gc_failed", "cannot read gc floor")
         if replicated {
-            let pending = try { zdb_core.consensus.raft.has_receipt_sweep_pending(rt.lsm, pid)? }
-                catch { _ => return HttpResponseData.error_json(500u16, "gc_failed", "cannot read receipt sweep") }
+            let pending = zdb_core.consensus.raft.has_receipt_sweep_pending(rt.lsm, pid) ??
+                return HttpResponseData.error_json(500u16, "gc_failed", "cannot read receipt sweep")
             if pending { has_more = true }
         } else {
             previous_gc_floor = std.num.max(previous_gc_floor, committed)
@@ -4420,11 +4372,9 @@ test "server group and admin write wait for compaction without blocking readers"
                         let _ = result.try_send(response.status)
                     }
                 }
-                let end = std.sys.Clock.now() + 2_000_000_000u64
-                while rt.lsm.pending_capacity_waiters() < 2u64 && std.sys.Clock.now() < end {
-                    std.sys.Clock.sleep(std.time.millis(1i64))
+                let queued = zdb_core_posix.test_deadline.wait_until(2000u64) {
+                    rt.lsm.pending_capacity_waiters() == 2u64
                 }
-                let queued = rt.lsm.pending_capacity_waiters() == 2u64
                 rt.engine_lock.unlock_shared()
                 let no_group = !rt.lsm.is_wal_pipeline_active() && rt.lsm.latest_seq() == before
                 let maintenance = try { rt.lsm.step_background_work()? }
@@ -4759,7 +4709,8 @@ test "HTTP restore replays a remote checkpoint producer's WAL when the receiver 
                 defer parent.close_quiet()
                 let fd = parent.open_at_bytes("MANIFEST", std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0u32)?
                 std.sys.Fs.close_quiet(move fd)
-                let can_read = try { let _ = std.sys.Fs.read_text("$root/unreadable/MANIFEST")?; true } catch { _ => false }
+                let manifest: Option<str> = try { std.sys.Fs.read_text("$root/unreadable/MANIFEST")? }
+                let can_read = manifest is .Some(_)
                 let denied = handle_admin_restore_http(rt,
                     "{\"backup_id\":\"origin\",\"target_dir\":\"$root/unreadable\"}")
                 // A privileged process can read a mode-zero file. The

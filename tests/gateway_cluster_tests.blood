@@ -529,13 +529,20 @@ test "gateway: role-bound SecureChannel, Core JWT verification, Raft snapshot ca
                 let closed_by_srv = false
                 let ping_frame: [u8; 6] = [0x89u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
                 let k: u64 = 0u64
+                let next_ping = std.sys.Clock.now()
                 while k < 12u64 {
-                    std.tasks.sleep(std.time.millis(40))?
-                    let wr_ok = try { zdb_tests.support.http_helpers.send_all(ws_u, ping_frame)?; true } catch { zdb_tests.support.http_helpers.HelperError.Net(_) => false, e => fail e }
-                    if !wr_ok { closed_by_srv = true; break }
+                    if std.sys.Clock.now() >= next_ping {
+                        let wr_ok = try { zdb_tests.support.http_helpers.send_all(ws_u, ping_frame)?; true } catch {
+                            zdb_tests.support.http_helpers.HelperError.Net(_) => false,
+                            e => fail e,
+                        }
+                        if !wr_ok { closed_by_srv = true; break }
+                        k = k + 1u64
+                        next_ping = std.sys.Clock.now().saturating_add(40_000_000u64)
+                    }
                     let pbuf = std.bytes.Bytes.with_capacity(64u64)
                     let rdy = try {
-                        zdb_server.net_util.wait_socket_readable(ws_u.borrow(), std.sys.Clock.now().saturating_add(20_000_000u64))?
+                        zdb_server.net_util.wait_socket_readable(ws_u.borrow(), next_ping)?
                         true
                     } catch {
                         zdb_server.net_util.NetError.RequestTimedOut => false,
@@ -550,7 +557,6 @@ test "gateway: role-bound SecureChannel, Core JWT verification, Raft snapshot ca
                             break
                         }
                     }
-                    k = k + 1u64
                 }
                 assert closed_by_srv
             }
@@ -711,8 +717,13 @@ test "gateway: blocks HTTP unsubscribe_req cross-user DoS and bounds pre-auth WS
                     let _ = try { zdb_tests.support.http_helpers.send_all(s2, ping_f.view_of())? }
                     fk = fk + 1u64
                 }
-                std.tasks.sleep(std.time.millis(300))?
-                assert zdb_tests.support.http_helpers.send_ws_handshake_status(gw_addr, "/ws", "localhost", .None)? == 101u16
+                let deadline = zdb_core_posix.test_deadline.Deadline.after_ms(300u64)
+                let status = 503u16
+                while status == 503u16 {
+                    status = zdb_tests.support.http_helpers.send_ws_handshake_status(gw_addr, "/ws", "localhost", .None)?
+                    if status != 503u16 || !deadline.retry() { break }
+                }
+                assert status == 101u16
             }
         }
     }

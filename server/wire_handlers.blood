@@ -300,9 +300,9 @@ pub fn ensure_linearizable_read_barrier(
 
     rt.engine_lock.lock_shared()
     let pid_opt: Option<str> = if exact_get {
-        try { .Some(rt.partition_engine.resolve_wire_target(ast.collection_path)?.0) } catch { _ => .None }
+        (try { rt.partition_engine.resolve_wire_target(ast.collection_path)?.0 }).ok()
     } else {
-        try { .Some(rt.partition_engine.resolve_collection_partition_fast(ast.collection_path)?) } catch { _ => .None }
+        (try { rt.partition_engine.resolve_collection_partition_fast(ast.collection_path)? }).ok()
     }
     rt.engine_lock.unlock_shared()
     let gid: u32 = match move pid_opt {
@@ -705,11 +705,8 @@ priv fn handle_auth_req(
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
 {
     let pos: u64 = 0u64
-    let token = try {
-        zdb_core.codec.wire_codec.read_str(payload, mut pos)?
-    } catch {
-        _ => return WireDispatchResult { response_frame: encode_error_frame(req_id, .InvalidArgument, "invalid AuthReq") }
-    }
+    let token = zdb_core.codec.wire_codec.read_str(payload, mut pos) ??
+        return WireDispatchResult { response_frame: encode_error_frame(req_id, .InvalidArgument, "invalid AuthReq") }
     let installed: Option<zdb_server.http_ws.ReplyPermit> = .None
     if token.len() == 0u64 && rt.config.allow_anonymous_dev {
         let sec_ver = rt.partition_engine.current_security_version()
@@ -821,11 +818,8 @@ priv fn handle_query_req(
     if !rt.config.allow_anonymous_dev && auth_opt is .None {
         return encode_error_frame(req_id, .PermissionDenied, "authentication required")
     }
-    let decoded = try {
-        zdb_core.codec.wire_payloads.decode_query_payload(payload)?
-    } catch {
-        _ => return encode_error_frame(req_id, .InvalidArgument, "invalid QueryReq payload")
-    }
+    let decoded = zdb_core.codec.wire_payloads.decode_query_payload(payload) ??
+        return encode_error_frame(req_id, .InvalidArgument, "invalid QueryReq payload")
     let qb = zdb_core.query.budgets.QueryBudget.for_server(
         if decoded.ast.collection_group is .Some(_) {
             zdb_core.query.budgets.default_collection_group_max_partitions
@@ -854,13 +848,9 @@ priv fn handle_query_req(
 
     if decoded.exact_get {
         let read_snap_seq = rt.lsm.latest_applied_seq()
-        let (pid, whole_record) = try {
-            rt.partition_engine.resolve_wire_target(decoded.ast.collection_path)?
-        } catch {
-            _ => {
-                rt.engine_lock.unlock_shared()
-                return encode_error_frame(req_id, .InvalidPath, "no matching boundary")
-            }
+        let (pid, whole_record) = rt.partition_engine.resolve_wire_target(decoded.ast.collection_path) ?? {
+            rt.engine_lock.unlock_shared()
+            return encode_error_frame(req_id, .InvalidPath, "no matching boundary")
         }
         let got = try {
             if whole_record {
@@ -884,17 +874,13 @@ priv fn handle_query_req(
                 }
             }
         } catch {
-            zdb_core.partition.partition_engine.PartitionError.PermissionDenied => {
+            err => {
                 rt.engine_lock.unlock_shared()
-                return encode_error_frame(req_id, .PermissionDenied, "permission denied")
-            }
-            zdb_core.partition.partition_engine.PartitionError.InvalidPath => {
-                rt.engine_lock.unlock_shared()
-                return encode_error_frame(req_id, .InvalidPath, "no matching boundary")
-            }
-            _ => {
-                rt.engine_lock.unlock_shared()
-                return encode_error_frame(req_id, .InternalError, "exact get failed")
+                return match err {
+                    .PermissionDenied => encode_error_frame(req_id, .PermissionDenied, "permission denied"),
+                    .InvalidPath => encode_error_frame(req_id, .InvalidPath, "no matching boundary"),
+                    _ => encode_error_frame(req_id, .InternalError, "exact get failed"),
+                }
             }
         }
         let zdb_core.partition.partition_engine.GetExactWireResult {
@@ -904,17 +890,13 @@ priv fn handle_query_req(
             payload: got_payload,
         } = move got
         let snap_rev: u64 = if (got_found || auth_opt is .None) && pid.len() > 0u64 {
-            try {
-                zdb_core.partition.partition_engine.PartitionEngine.current_revision(
-                    rt.partition_engine,
-                    pid,
-                    .Some(read_snap_seq),
-                )?
-            } catch {
-                _ => {
-                    rt.engine_lock.unlock_shared()
-                    return encode_error_frame(req_id, .InternalError, "snapshot revision read failed")
-                }
+            zdb_core.partition.partition_engine.PartitionEngine.current_revision(
+                rt.partition_engine,
+                pid,
+                .Some(read_snap_seq),
+            ) ?? {
+                rt.engine_lock.unlock_shared()
+                return encode_error_frame(req_id, .InternalError, "snapshot revision read failed")
             }
         } else {
             0u64
@@ -1030,11 +1012,8 @@ priv fn handle_explain_req(
     if !rt.config.allow_anonymous_dev && auth_opt is .None {
         return encode_error_frame(req_id, .PermissionDenied, "authentication required")
     }
-    let decoded = try {
-        zdb_core.codec.wire_payloads.decode_query_payload(payload)?
-    } catch {
-        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed ExplainReq")
-    }
+    let decoded = zdb_core.codec.wire_payloads.decode_query_payload(payload) ??
+        return encode_error_frame(req_id, .InvalidArgument, "malformed ExplainReq")
     let qb = zdb_core.query.budgets.QueryBudget.for_server(
         if decoded.ast.collection_group is .Some(_) {
             zdb_core.query.budgets.default_collection_group_max_partitions
@@ -1087,7 +1066,7 @@ priv fn handle_explain_req(
             if is_admin {
                 write_u8(mut out, res.explain.kind.to_u8())
                 let iid_opt: Option<u32> = match res.explain.index_id {
-                    .Some(s) => try { .Some(std.num.parse_u32(s)?) } catch { _ => .None },
+                    .Some(s) => (try { std.num.parse_u32(s)? }).ok(),
                     .None => .None,
                 }
                 match iid_opt {
@@ -1131,9 +1110,11 @@ priv fn handle_mutate_req(
         return encode_error_frame(req_id, .PermissionDenied, "authentication required")
     }
     let env = if msg_type == .TxReq {
-        try { zdb_core.codec.wire_payloads.decode_tx_req(payload)? } catch { _ => return encode_error_frame(req_id, .InvalidArgument, "invalid TxReq") }
+        zdb_core.codec.wire_payloads.decode_tx_req(payload) ??
+            return encode_error_frame(req_id, .InvalidArgument, "invalid TxReq")
     } else {
-        try { zdb_core.codec.wire_payloads.decode_mutation_envelope(payload)? } catch { _ => return encode_error_frame(req_id, .InvalidArgument, "invalid MutateReq") }
+        zdb_core.codec.wire_payloads.decode_mutation_envelope(payload) ??
+            return encode_error_frame(req_id, .InvalidArgument, "invalid MutateReq")
     }
     let out = try {
         execute_mutate(rt, env, auth_opt.clone())?
@@ -1183,12 +1164,10 @@ priv fn handle_subscribe_req(
     }
 
     let pos: u64 = 0u64
-    let raw_path = try { zdb_core.codec.wire_codec.read_str(payload, mut pos)? } catch {
-        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed SubscribeReq"),
-    }
-    let target_path = try { zdb_core.model.path.Path.parse(raw_path)? } catch {
-        _ => return encode_error_frame(req_id, .InvalidPath, "invalid subscription path"),
-    }
+    let raw_path = zdb_core.codec.wire_codec.read_str(payload, mut pos) ??
+        return encode_error_frame(req_id, .InvalidArgument, "malformed SubscribeReq")
+    let target_path = zdb_core.model.path.Path.parse(raw_path) ??
+        return encode_error_frame(req_id, .InvalidPath, "invalid subscription path")
     if pos >= payload.len {
         return encode_error_frame(req_id, .InvalidArgument, "missing subscription kind")
     }
@@ -1204,25 +1183,21 @@ priv fn handle_subscribe_req(
     let has_cur = payload[pos] != 0u8
     pos = pos + 1u64
     let resume_cursor: Option<zdb_core.codec.wire_codec.Cursor> = if has_cur {
-        let c = try { zdb_core.codec.wire_codec.decode_cursor(payload, mut pos)? } catch {
-            _ => return encode_error_frame(req_id, .InvalidArgument, "malformed Cursor"),
-        }
+        let c = zdb_core.codec.wire_codec.decode_cursor(payload, mut pos) ??
+            return encode_error_frame(req_id, .InvalidArgument, "malformed Cursor")
         .Some(move c)
     } else {
         .None
     }
-    let qspec_opt = try {
-        zdb_core.codec.wire_payloads.decode_optional_subscribe_query_spec(payload, mut pos)?
-    } catch {
-        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed SubscribeReq query spec"),
-    }
+    let qspec_opt = zdb_core.codec.wire_payloads.decode_optional_subscribe_query_spec(payload, mut pos) ??
+        return encode_error_frame(req_id, .InvalidArgument, "malformed SubscribeReq query spec")
 
     if rt.raft is .Some(ref_r) {
         let breg = rt.partition_engine.boundaries_snapshot()
         let pid_opt: Option<str> = if kind == .ExactPath {
-            try { .Some(breg.resolve(target_path)?.partition_id) } catch { _ => .None }
+            (try { breg.resolve(target_path)?.partition_id }).ok()
         } else {
-            try { .Some(breg.resolve_collection_partition(target_path)?) } catch { _ => .None }
+            (try { breg.resolve_collection_partition(target_path)? }).ok()
         }
         let gid = match pid_opt {
             .Some(pid) => ref_r.group_for_partition(pid),
@@ -1335,9 +1310,8 @@ priv fn handle_unsubscribe_req(
         return encode_error_frame(req_id, .PermissionDenied, "unsubscribe requires owning WebSocket connection")
     }
     let pos: u64 = 0u64
-    let sub_id = try { zdb_core.codec.wire_codec.read_u64_le(payload, mut pos)? } catch {
-        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed UnsubscribeReq"),
-    }
+    let sub_id = zdb_core.codec.wire_codec.read_u64_le(payload, mut pos) ??
+        return encode_error_frame(req_id, .InvalidArgument, "malformed UnsubscribeReq")
     if ws_conn_opt is .Some(wc) {
         if wc.remove_sub_id(sub_id) {
             rt.engine_lock.lock_exclusive_drained(rt.lsm)
@@ -1363,27 +1337,20 @@ priv fn handle_sync_pull_req(
         return encode_error_frame(req_id, .PermissionDenied, "authentication required")
     }
     let pos: u64 = 0u64
-    let part_id = try {
-        zdb_core.codec.wire_codec.read_str(payload, mut pos)?
-    } catch {
-        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed SyncPullReq"),
-    }
+    let part_id = zdb_core.codec.wire_codec.read_str(payload, mut pos) ??
+        return encode_error_frame(req_id, .InvalidArgument, "malformed SyncPullReq")
     if part_id.len() == 0u64 || part_id.len() > 256u64 {
         return encode_error_frame(req_id, .InvalidArgument, "invalid partition_id length")
     }
-    let after_rev = try {
-        zdb_core.codec.wire_codec.read_u64_le(payload, mut pos)?
-    } catch {
-        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed SyncPullReq"),
-    }
+    let after_rev = zdb_core.codec.wire_codec.read_u64_le(payload, mut pos) ??
+        return encode_error_frame(req_id, .InvalidArgument, "malformed SyncPullReq")
     let expected_epoch: Option<u64> = .None
     if pos < payload.len {
         let has_ep = payload[pos] != 0u8
         pos = pos + 1u64
         if has_ep {
-            let ee = try { zdb_core.codec.wire_codec.read_u64_le(payload, mut pos)? } catch {
-                _ => return encode_error_frame(req_id, .InvalidArgument, "malformed SyncPullReq epoch"),
-            }
+            let ee = zdb_core.codec.wire_codec.read_u64_le(payload, mut pos) ??
+                return encode_error_frame(req_id, .InvalidArgument, "malformed SyncPullReq epoch")
             expected_epoch = .Some(ee)
         }
     }
@@ -1392,9 +1359,8 @@ priv fn handle_sync_pull_req(
         let has_ord = payload[pos] != 0u8
         pos = pos + 1u64
         if has_ord {
-            let ao = try { zdb_core.codec.wire_codec.read_u32_le(payload, mut pos)? } catch {
-                _ => return encode_error_frame(req_id, .InvalidArgument, "malformed SyncPullReq ordinal"),
-            }
+            let ao = zdb_core.codec.wire_codec.read_u32_le(payload, mut pos) ??
+                return encode_error_frame(req_id, .InvalidArgument, "malformed SyncPullReq ordinal")
             after_ordinal = .Some(ao)
         }
     }
@@ -1490,21 +1456,12 @@ priv fn handle_admin_index_req(
     let action = payload[pos]
     pos = pos + 1u64
 
-    let id = try {
-        zdb_core.codec.wire_codec.read_u32_le(payload, mut pos)?
-    } catch {
-        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq"),
-    }
-    let name = try {
-        zdb_core.codec.wire_codec.read_str(payload, mut pos)?
-    } catch {
-        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq"),
-    }
-    let pat = try {
-        zdb_core.codec.wire_codec.read_str(payload, mut pos)?
-    } catch {
-        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq"),
-    }
+    let id = zdb_core.codec.wire_codec.read_u32_le(payload, mut pos) ??
+        return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq")
+    let name = zdb_core.codec.wire_codec.read_str(payload, mut pos) ??
+        return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq")
+    let pat = zdb_core.codec.wire_codec.read_str(payload, mut pos) ??
+        return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq")
     if pos + 2u64 > payload.len {
         return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq")
     }
@@ -1519,16 +1476,10 @@ priv fn handle_admin_index_req(
     }
     if action == 0u8 && rt.raft.is_some() && state == .Ready { state = .Building }
     pos = pos + 1u64
-    let max_arr = try {
-        zdb_core.codec.wire_codec.read_u32_le(payload, mut pos)?
-    } catch {
-        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq"),
-    }
-    let fcount = try {
-        zdb_core.codec.wire_codec.read_u32_le(payload, mut pos)?
-    } catch {
-        _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq"),
-    }
+    let max_arr = zdb_core.codec.wire_codec.read_u32_le(payload, mut pos) ??
+        return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq")
+    let fcount = zdb_core.codec.wire_codec.read_u32_le(payload, mut pos) ??
+        return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq")
     if fcount.to_u64() > max_admin_index_fields {
         return encode_error_frame(req_id, .InvalidArgument, "invalid AdminIndexReq field count")
     }
@@ -1536,11 +1487,8 @@ priv fn handle_admin_index_req(
     let fields: Vec<zdb_core.model.schema.IndexField> = Vec.with_capacity(fcount.to_u64())
     let fi: u32 = 0u32
     while fi < fcount {
-        let fname = try {
-            zdb_core.codec.wire_codec.read_str(payload, mut pos)?
-        } catch {
-            _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq field"),
-        }
+        let fname = zdb_core.codec.wire_codec.read_str(payload, mut pos) ??
+            return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq field")
         if pos >= payload.len {
             return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq dir")
         }
@@ -1563,11 +1511,8 @@ priv fn handle_admin_index_req(
     let collection_group: bool = false
 
     if kind == .Vector && pos < payload.len {
-        vector_dims = try {
-            zdb_core.codec.wire_codec.read_u32_le(payload, mut pos)?
-        } catch {
-            _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq vector_dims"),
-        }
+        vector_dims = zdb_core.codec.wire_codec.read_u32_le(payload, mut pos) ??
+            return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq vector_dims")
         if pos >= payload.len {
             return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq vector_metric")
         }
@@ -1582,16 +1527,10 @@ priv fn handle_admin_index_req(
             return encode_error_frame(req_id, .InvalidArgument, "incomplete vector parameters")
         }
         if pos < payload.len {
-            vector_m = try {
-                zdb_core.codec.wire_codec.read_u16_le(payload, mut pos)?
-            } catch {
-                _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq vector_m"),
-            }
-            vector_ef_c = try {
-                zdb_core.codec.wire_codec.read_u16_le(payload, mut pos)?
-            } catch {
-                _ => return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq vector_ef_construction"),
-            }
+            vector_m = zdb_core.codec.wire_codec.read_u16_le(payload, mut pos) ??
+                return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq vector_m")
+            vector_ef_c = zdb_core.codec.wire_codec.read_u16_le(payload, mut pos) ??
+                return encode_error_frame(req_id, .InvalidArgument, "malformed AdminIndexReq vector_ef_construction")
         }
     }
     if pos < payload.len {
@@ -1646,9 +1585,8 @@ priv fn handle_admin_index_req(
     }
 
     if action == 0u8 {
-        zdb_core.partition.index_manager.IndexManager.validate_create(requested) catch {
-            _ => return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef")
-        }
+zdb_core.partition.index_manager.IndexManager.validate_create(requested) ??
+            return encode_error_frame(req_id, .InvalidArgument, "InvalidIndexDef")
     }
 
     if rt.raft is .Some(ref_r) {
@@ -1709,9 +1647,8 @@ priv fn handle_admin_index_req(
     } else {
         let should_wake_builder = false
         let coverage: Option<zdb_core.partition.online_index_builder.Coverage> = if action == 1u8 && state == .Ready {
-            try { rt.online_index_builder.inspect_coverage(id)? } catch {
-                _ => return encode_error_frame(req_id, .InternalError, "index validation failed")
-            }
+            rt.online_index_builder.inspect_coverage(id) ??
+                return encode_error_frame(req_id, .InternalError, "index validation failed")
         } else { .None }
         match try { rt.acquire_write_gate()? } {
             .Ok(_) => {}
@@ -1725,11 +1662,9 @@ priv fn handle_admin_index_req(
                     requested.id = found.id
                     requested.name = found.name.clone()
                 } else {
-                    requested.id = try { rt.partition_engine.index_mgr.next_catalog_id(rt.lsm)? } catch {
-                        _ => {
-                            rt.engine_lock.unlock_exclusive()
-                            return encode_error_frame(req_id, .InternalError, "cannot allocate index ID")
-                        }
+                    requested.id = rt.partition_engine.index_mgr.next_catalog_id(rt.lsm) ?? {
+                        rt.engine_lock.unlock_exclusive()
+                        return encode_error_frame(req_id, .InternalError, "cannot allocate index ID")
                     }
                     if name.len() == 0u64 { requested.name = "idx_${requested.id}" }
                 }
@@ -1893,11 +1828,8 @@ pub fn dispatch_wire_frame(
         zdb_core.io.clock.Clock,
     }
 {
-    let hdr = try {
-        zdb_core.codec.wire_codec.FrameHeader.decode(raw_frame)?
-    } catch {
-        _ => return WireDispatchResult { response_frame: encode_error_frame(0u32, .InvalidArgument, "invalid frame header") }
-    }
+    let hdr = zdb_core.codec.wire_codec.FrameHeader.decode(raw_frame) ??
+        return WireDispatchResult { response_frame: encode_error_frame(0u32, .InvalidArgument, "invalid frame header") }
     if !hdr.has_exact_size(raw_frame.len) {
         return WireDispatchResult { response_frame: encode_error_frame(hdr.request_id, .InvalidArgument, "frame payload length mismatch") }
     }

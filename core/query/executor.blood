@@ -766,9 +766,8 @@ priv fn compute_cursor_seek_bounds(
                 // The physical tuple runs opposite to the requested
                 // sort, but equal tuples still have ascending paths.
                 // Keep the full tie group and filter it by path later.
-                let prefix = try {
-                    zdb_core.query.planner.encode_index_prefix_bytes(plan.partition_id, idx_meta.id, comps.view_of())?
-                } catch { _ => return (move out_start, move out_end) }
+                let prefix = zdb_core.query.planner.encode_index_prefix_bytes(plan.partition_id, idx_meta.id, comps.view_of()) ??
+                    return (move out_start, move out_end)
                 let upper = zdb_core.query.planner.prefix_successor(prefix.view_of())
                 if out_end.len() == 0u64 || std.bytes.cmp(upper.view_of(), out_end.view_of()) is .Less {
                     return (move out_start, move upper)
@@ -833,8 +832,7 @@ priv fn decode_record_key_path(partition_id: str, key: [u8]) -> Option<zdb_core.
     if !std.bytes.eq(pid_bytes.view_of(), partition_id) {
         return .None
     }
-    try { .Some(zdb_core.codec.storage_codec.decode_key_path(key, pos)?) }
-        catch { _ => .None }
+    (try { zdb_core.codec.storage_codec.decode_key_path(key, pos)? }).ok()
 }
 
 priv fn owned_meta_to_index_def(m: zdb_core.query.planner.OwnedIndexMeta) -> zdb_core.model.schema.IndexDef {

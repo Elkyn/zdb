@@ -1208,7 +1208,7 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
         while ai < class_a_cnt {
             let cid = (ai % n_conns) + 1u64
             let p = make_item_path("/orgs/acme/posts/p", ai % 30u64)
-            let ack = rt.subscribe_class_a(cid, p, .ExactPath, recipient.clone(), .None) catch { _ => assert false }
+            let ack = rt.subscribe_class_a(cid, p, .ExactPath, recipient, .None) catch { _ => assert false }
             assert ack is .Ok(_)
             ai = ai + 1u64
         }
@@ -1223,7 +1223,7 @@ fn run_w7(cfg: BenchConfig) -> W7Outcome needs { zdb_core.io.storage_io.StorageI
             // Fix the delivery comparison at one shared top-10 query.
             // Queue-only measurements also exercise distinct windows.
             q.limit = .Some(if cfg.authorized_delivery { 10u32 } else { q_limits[bi % 5u64] })
-            let ack = rt.subscribe_class_b(cid, q, recipient.clone(), .None) catch { _ => assert false }
+            let ack = rt.subscribe_class_b(cid, q, recipient, .None) catch { _ => assert false }
             match ack {
                 .Ok(a) => if cfg.authorized_delivery { assert a.snapshot.len() == 10u64 },
                 .Resync(_) => assert false,
@@ -1380,10 +1380,10 @@ fn run_w8(cfg: BenchConfig) -> W8Outcome needs { zdb_core.io.storage_io.StorageI
             let cid = s + 1u64
             rt.register_connection(cid, "acme")
             if s % 5u64 != 0u64 {
-                let ack = rt.subscribe_class_a(cid, hot_path, .ExactPath, recipient.clone(), .None) catch { _ => assert false }
+                let ack = rt.subscribe_class_a(cid, hot_path, .ExactPath, recipient, .None) catch { _ => assert false }
                 assert ack is .Ok(_)
             } else {
-                let ack = rt.subscribe_class_a(cid, cold_path, .ExactPath, recipient.clone(), .None) catch { _ => assert false }
+                let ack = rt.subscribe_class_a(cid, cold_path, .ExactPath, recipient, .None) catch { _ => assert false }
                 assert ack is .Ok(_)
             }
             s = s + 1u64

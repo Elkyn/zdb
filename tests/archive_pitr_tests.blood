@@ -491,10 +491,8 @@ test "archive: POST /admin/backup streams from pinned checkpoint with source_nod
                             std.tasks.Task.join_ok(move t_traffic)
                         }
 
-                        let wait_i: u64 = 0u64
-                        while (std.sync.Shared.with(traffic_ok) { a => a.load(.Acquire) }) < 1u64 && wait_i < 200u64 {
-                            std.tasks.sleep(std.time.millis(5))?
-                            wait_i = wait_i + 1u64
+                        assert zdb_core_posix.test_deadline.wait_until(1000u64) {
+                            std.sync.Shared.with(traffic_ok) { a => a.load(.Acquire) } > 0u64
                         }
                         let bres = zdb_tests.support.http_helpers.send_http_json_with_host(addr, "POST", "/admin/backup", host, "", "{}")?
 

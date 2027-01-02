@@ -5255,8 +5255,14 @@ test "reseek read failures stop the merge until a complete reposition succeeds" 
         let _ = db.apply_write_batch(live, true)?
         let it = db.iterator("b", "s", .None)?
         defer it.close()
-        assert try { it.reseek("a", "e")?; false } catch { _ => true }
-        assert try { it.reseek("t", "s")?; false } catch { _ => true }
+        assert try { it.reseek("a", "e")?; false } catch {
+            zdb_core.storage.mvcc.CursorRangeError.OutsideSnapshot => true,
+            e => fail e,
+        }
+        assert try { it.reseek("t", "s")?; false } catch {
+            zdb_core.storage.mvcc.CursorRangeError.OutsideSnapshot => true,
+            e => fail e,
+        }
         assert (try { it.set_end_key("t")? }) is .Err(.OutsideSnapshot)
         assert (try { it.set_end_key("")? }) is .Err(.OutsideSnapshot)
         assert std.bytes.eq(it.next()?.get()?.key.view_of(), "b")
@@ -5268,7 +5274,10 @@ test "reseek read failures stop the merge until a complete reposition succeeds" 
         it.set_end_key_in_place("s")?
         for err in [zdb_core.io.storage_io.StorageError.InputOutput, zdb_core.io.storage_io.StorageError.OutOfMemory] {
             sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { read_error: .Some(err) })
-            assert try { it.reseek("g", "s")?; false } catch { _ => true }
+            assert try { it.reseek("g", "s")?; false } catch {
+                zdb_core.storage.sstable.SstableError.Io(actual) => actual == err,
+                e => fail e,
+            }
             sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
             assert (try { it.next()? }) is .Err(.RepositionRequired)
             it.reseek("g", "s")?
@@ -5354,11 +5363,11 @@ test "WAL recovery syncs complete cached frames before publishing receipts or th
             }
             sim.process_exit()
             sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { sync_error: .Some(.InputOutput) })
-            let rejected = try {
+            let rejected = (try {
                 let bad = LsmEngine.open(dir, cfg)?
                 bad.close()
                 false
-            } catch { _ => true }
+            }) is .Err(_)
             assert rejected
             sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
             for attempt in 0..2u64 {
@@ -5522,17 +5531,16 @@ test "SstView keeps snapshots and reads stable during concurrent flush and compa
                 if worker == 0u64 {
                     for i in 0..32u64 {
                         let value = "value-${i}"
-                        let result = try {
+                        let result = (try {
                             let _ = local.apply_batch([zdb_core.storage.wal.BatchEntry.put("a", value)], [], true)?
                             local.flush()?
-                            let _ = local.compact_step()?
-                            true
-                        } catch { _ => false }
+                            local.compact_step()?
+                        }) is .Ok(_)
                         if !result { std.sync.Shared.with(failed) { a => a.store(true, .Release) } }
                     }
                 } else {
                     for i in 0..212u64 {
-                        let read = try {
+                        let read: Option<bool> = try {
                             let cursor = local.iterator("a", "b", .Some(snap.seq))?
                             defer cursor.close()
                             let row = cursor.next()?.get()?
@@ -5543,8 +5551,8 @@ test "SstView keeps snapshots and reads stable during concurrent flush and compa
                             let valid = false
                             let _ = view.get_pinned_with_callback("a") { data => valid = std.bytes.eq(data, "initial") }?
                             std.bytes.eq(row.value.view_of(), "initial") && valid && std.bytes.eq(old.view_of(), "initial") && live.len() >= 7u64
-                        } catch { _ => false }
-                        if !read { std.sync.Shared.with(failed) { a => a.store(true, .Release) } }
+                        }
+                        if read != .Some(true) { std.sync.Shared.with(failed) { a => a.store(true, .Release) } }
                     }
                 }
             })
@@ -5620,11 +5628,11 @@ test "Storage directory recovery finishes interrupted manifest and segment publi
             }
             sim.process_exit()
             if reopen {
-                let refused = try {
+                let refused = (try {
                     let unexpected = LsmEngine.open(dir, cfg)?
                     unexpected.close()
                     false
-                } catch { _ => true }
+                }) is .Err(_)
                 assert refused
                 sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
                 let db = LsmEngine.open(dir, cfg)?
@@ -5723,11 +5731,11 @@ test "Storage missing manifest and unreadable SST directory leave all files unch
         let before = sim.total_bytes_used()
         for e in [zdb_core.io.storage_io.StorageError.AccessDenied, zdb_core.io.storage_io.StorageError.InputOutput] {
             sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { list_error: .Some(e) })
-            let rejected = try {
+            let rejected = (try {
                 let db = LsmEngine.open(dir, LsmConfig {})?
                 db.close()
                 false
-            } catch { _ => true }
+            }) is .Err(_)
             assert rejected
             sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig {})
             assert sim.total_bytes_used() == before
@@ -5784,7 +5792,10 @@ test "Storage applied-only iterators and points require the same job and guard u
             assert (try { it.next()? }) is .Err(.VisibilityExpired)
             assert (try { it.next_borrowed()? }) is .Err(.VisibilityExpired)
             assert (try { it.set_end_key("b")? }) is .Err(.VisibilityExpired)
-            assert try { it.reseek("b", "c")?; false } catch { _ => true }
+            assert try { it.reseek("b", "c")?; false } catch {
+                zdb_core.storage.mvcc.CursorRangeError.VisibilityExpired => true,
+                e => fail e,
+            }
             {
                 let second = db.begin_applied_visibility()
                 defer second.close()
@@ -5929,9 +5940,7 @@ test "Storage background compaction wakes a stalled writer after a throttle time
             let writer = fork {
                 if move try { input.recv()? } is .Ok(engine) {
                     defer engine.close()
-                    let ok = try {
-                        engine.apply_batch([zdb_core.storage.wal.BatchEntry.put("c", "after")], [], true)? == 3u64
-                    } catch { _ => false }
+                    let ok = (try { engine.apply_batch([zdb_core.storage.wal.BatchEntry.put("c", "after")], [], true)? }) is .Ok(3u64)
                     let _ = completed.try_send(ok)
                 }
             }

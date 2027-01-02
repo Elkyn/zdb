@@ -1257,8 +1257,8 @@ test "ClusterSingleRaftRunner 3-node localhost TCP + PosixStorageIO write, stepd
                     assert out1.revision == 1u64
 
                     let l_read_ok = false
-                    let lr_deadline = std.sys.Clock.now().saturating_add(5_000_000_000u64)
-                    while std.sys.Clock.now() < lr_deadline {
+                    let lr_deadline = zdb_core_posix.test_deadline.Deadline.after_ms(5000u64)
+                    while true {
                         if find_leader_node(nodes) is .Some(cur_li) {
                             leader1_idx = cur_li
                         }
@@ -1271,13 +1271,12 @@ test "ClusterSingleRaftRunner 3-node localhost TCP + PosixStorageIO write, stepd
                                 break
                             }
                         }
-                        let _ = try { std.tasks.sleep(std.time.millis(20))? }
+                        if !lr_deadline.retry() { break }
                     }
                     assert l_read_ok
 
                     // 4. Trigger leader stepdown / failover via HTTP POST /v1/admin/stepdown
                     http_post_stepdown(nodes[leader1_idx].http_port)?
-                    let _ = try { std.tasks.sleep(std.time.millis(150))? }
                     let leader2_idx = wait_leader_node(nodes, 5000u64)
 
                     // 5. Verify client read & write continuity after failover
@@ -1303,7 +1302,6 @@ test "ClusterSingleRaftRunner 3-node localhost TCP + PosixStorageIO write, stepd
                     // 6. Stop leader2 and verify remaining 2 nodes maintain quorum & continuity, then restart leader2!
                     let leader2_id = nodes[leader2_idx].id
                     nodes[leader2_idx].stop_node()
-                    let _ = try { std.tasks.sleep(std.time.millis(200))? }
                     let leader3_idx = wait_leader_node(nodes, 5000u64)
                     assert nodes[leader3_idx].id != leader2_id
 
@@ -1311,7 +1309,11 @@ test "ClusterSingleRaftRunner 3-node localhost TCP + PosixStorageIO write, stepd
                     assert v_after_stop == zdb_core.model.value.Value.String("after-failover")
 
                     nodes[leader2_idx].restart_node()?
-                    let _ = try { std.tasks.sleep(std.time.millis(250))? }
+                    let committed = nodes[leader3_idx].status().commit_index
+                    assert zdb_core_posix.test_deadline.wait_until(5000u64) {
+                        let restarted = nodes[leader2_idx].status()
+                        restarted.running && restarted.applied_index >= committed
+                    }
                     let _v_restarted = nodes[leader2_idx].linearizable_read(zdb_core.model.path.Path.parse("/orgs/acme/posts/p1/title")?, .Some(alice), 2000u64)
                 }
         }

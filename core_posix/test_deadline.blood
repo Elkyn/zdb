@@ -1,0 +1,29 @@
+namespace zdb_core_posix.test_deadline
+
+/// Real I/O tests that observe external state without a notification handle.
+/// Check immediately, then back off to limit contention with the worker.
+/// One monotonic deadline also counts time spent inside the condition.
+pub struct Deadline {
+    end_ns: u64,
+    interval_ns: u64 = 250_000u64,
+}
+
+pub fn Deadline.after_ms(ms: u64) -> Deadline needs { std.sys.Clock } {
+    Deadline { end_ns: std.sys.Clock.now().saturating_add(ms.saturating_mul(1_000_000u64)) }
+}
+
+pub fn Deadline.retry(mut d: Deadline) -> bool needs { std.sys.Clock } {
+    let remaining = d.end_ns.saturating_sub(std.sys.Clock.now())
+    if remaining == 0u64 { return false }
+    std.sys.Clock.sleep(std.time.nanos(std.num.min(remaining, d.interval_ns)))
+    d.interval_ns = std.num.min(d.interval_ns * 2u64, 10_000_000u64)
+    true
+}
+
+pub fn wait_until(timeout_ms: u64, ready: () -> bool from { ready }) -> bool needs { std.sys.Clock } {
+    let deadline = Deadline.after_ms(timeout_ms)
+    while !ready() {
+        if !deadline.retry() { return false }
+    }
+    true
+}

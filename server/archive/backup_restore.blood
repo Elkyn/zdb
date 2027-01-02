@@ -2264,9 +2264,9 @@ priv fn next_restore_epoch(target: str, archive_epoch: u64, last_served_epoch: u
 }
 
 priv fn remove_staged_watermark(path: str) needs { zdb_core.io.storage_io.StorageIo } fails { BackupError } {
-    try { zdb_core.io.storage_io.StorageIo.remove(path)? } catch {
-        zdb_core.io.storage_io.StorageError.FileNotFound => {}
-        e => fail wrap_lsm(.Io(e)),
+    match try { zdb_core.io.storage_io.StorageIo.remove(path)? } {
+        .Ok(()) | .Err(.FileNotFound) => {},
+        .Err(e) => fail wrap_lsm(.Io(e)),
     }
 }
 

@@ -806,8 +806,8 @@ test "index: OnlineIndexBuilder async building-to-ready background build and ind
                 // 3. Poll GET /admin/schema until background OnlineIndexBuilder promotes the index to .Ready
                 let became_ready = false
                 let saw_index_job = false
-                let poll: u64 = 0u64
-                while poll < 100u64 {
+                let publication = zdb_core_posix.test_deadline.Deadline.after_ms(2000u64)
+                while true {
                     let sr = zdb_tests.support.http_helpers.send_http_json_bearer(addr, "GET", "/admin/schema", .None, "")?
                     assert sr.status == 200u16
                     let schema = std.json.Value.parse_bytes(sr.body_slice())?
@@ -830,8 +830,7 @@ test "index: OnlineIndexBuilder async building-to-ready background build and ind
                         }
                     }
                     if became_ready && saw_index_job { break }
-                    std.tasks.sleep(std.time.millis(20))?
-                    poll = poll + 1u64
+                    if !publication.retry() { break }
                 }
                 assert saw_index_job
                 assert became_ready
@@ -942,8 +941,8 @@ test "fulltext: online fulltext index scheduling and concurrent multi-threaded f
 
                 // Wait up to 3s for OnlineIndexBuilder to promote to READY
                 let promoted = false
-                let poll: u64 = 0u64
-                while poll < 120u64 {
+                let publication = zdb_core_posix.test_deadline.Deadline.after_ms(3000u64)
+                while true {
                     rt.engine_lock.lock_shared()
                     let defs = zdb_core.partition.index_manager.IndexManager.list_indexes(rt.partition_engine.index_mgr)
                     rt.engine_lock.unlock_shared()
@@ -954,8 +953,7 @@ test "fulltext: online fulltext index scheduling and concurrent multi-threaded f
                         }
                     }
                     if promoted { break }
-                    std.tasks.sleep(std.time.millis(25))?
-                    poll = poll + 1u64
+                    if !publication.retry() { break }
                 }
                 assert promoted
 

@@ -728,16 +728,12 @@ priv fn close_mr_lock_ch(
     move ch: std.sync.Channel<(
         zdb_server.raft_net.CoreRaftHandle,
         std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>,
-        std.sync.Shared<std.sync.Atomic<bool>>,
-        std.sync.Shared<std.sync.Atomic<u64>>,
     )>,
 ) needs { zdb_core.io.storage_io.StorageIo } {
     std.sync.Channel.close_drain(move ch) { move item =>
-        let (h, ioh, hold, ent) = move item
+        let (h, ioh) = move item
         h.close()
         std.sync.Shared.release_mutex(move ioh)
-        std.sync.Shared.release_atomic(move hold)
-        std.sync.Shared.release_atomic(move ent)
     }
 }
 
@@ -999,8 +995,8 @@ test "Multi-Raft per-group locking: holding one group's lock does not block conc
                 }
 
                 // Wait for leaders on all 4 Raft groups (0..3)
-                let w: u64 = 0u64
-                while w < 300u64 {
+                let election = zdb_core_posix.test_deadline.Deadline.after_ms(6000u64)
+                while true {
                     let all_up = true
                     let g: u32 = 0u32
                     while g < 4u32 {
@@ -1008,9 +1004,7 @@ test "Multi-Raft per-group locking: holding one group's lock does not block conc
                         if !gl { all_up = false; break }
                         g = g + 1u32
                     }
-                    if all_up { break }
-                    std.tasks.sleep(std.time.millis(20))?
-                    w = w + 1u64
+                    if all_up || !election.retry() { break }
                 }
                 let gchk: u32 = 0u32
                 while gchk < 4u32 {
@@ -1036,250 +1030,186 @@ test "Multi-Raft per-group locking: holding one group's lock does not block conc
                     oi = oi + 1u64
                 }
 
-                // Lock group 1 across ALL 3 replicas in holder tasks while workers run on groups 0, 2, 3!
-                // (Group 0 stays unlocked so ReadIndex/lease checks across data groups never lose Group 0 heartbeat continuity.)
-                let hold_g1 = std.sync.Shared.new_atomic(true)
-                let entered_g1 = std.sync.Shared.new_atomic(0u64)
-                defer std.sync.Shared.release_atomic(move hold_g1)
-                defer std.sync.Shared.release_atomic(move entered_g1)
-
-                let h0_lock = hs[0u64].share()
-                let h1_lock = hs[1u64].share()
-                let h2_lock = hs[2u64].share()
-                let hold0_c = std.sync.Shared.share(hold_g1)
-                let hold1_c = std.sync.Shared.share(hold_g1)
-                let hold2_c = std.sync.Shared.share(hold_g1)
-                let ent0_c = std.sync.Shared.share(entered_g1)
-                let ent1_c = std.sync.Shared.share(entered_g1)
-                let ent2_c = std.sync.Shared.share(entered_g1)
-
-                let ioh0_l = ios[0u64].handle()
-                let ioh1_l = ios[1u64].handle()
-                let ioh2_l = ios[2u64].handle()
-
+                // Hold group 1 on each replica. The other groups must make
+                // progress before the holders are signaled to release.
                 let lock_ch = std.sync.Channel.new<(
                     zdb_server.raft_net.CoreRaftHandle,
                     std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>,
-                    std.sync.Shared<std.sync.Atomic<bool>>,
-                    std.sync.Shared<std.sync.Atomic<u64>>,
                 )>(3u64)
                 defer close_mr_lock_ch(move lock_ch)
-                match move lock_ch.try_send((move h0_lock, move ioh0_l, move hold0_c, move ent0_c)) {
-                    .Ok(()) => {},
-                    .Err(.Full { item }) | .Err(.Closed { item }) => {
-                        let (ha, ia, ha2, ea) = move item
-                        ha.close(); std.sync.Shared.release_mutex(move ia); std.sync.Shared.release_atomic(move ha2); std.sync.Shared.release_atomic(move ea)
+                for i in 0u64..3u64 {
+                    match move lock_ch.try_send((hs[i].share(), ios[i].handle())) {
+                        .Ok(()) => {},
+                        .Err(.Full { item }) | .Err(.Closed { item }) => {
+                            let (h, io) = move item
+                            h.close()
+                            std.sync.Shared.release_mutex(move io)
+                            assert false
+                        }
                     }
                 }
-                match move lock_ch.try_send((move h1_lock, move ioh1_l, move hold1_c, move ent1_c)) {
-                    .Ok(()) => {},
-                    .Err(.Full { item }) | .Err(.Closed { item }) => {
-                        let (ha, ia, ha2, ea) = move item
-                        ha.close(); std.sync.Shared.release_mutex(move ia); std.sync.Shared.release_atomic(move ha2); std.sync.Shared.release_atomic(move ea)
-                    }
-                }
-                match move lock_ch.try_send((move h2_lock, move ioh2_l, move hold2_c, move ent2_c)) {
-                    .Ok(()) => {},
-                    .Err(.Full { item }) | .Err(.Closed { item }) => {
-                        let (ha, ia, ha2, ea) = move item
-                        ha.close(); std.sync.Shared.release_mutex(move ia); std.sync.Shared.release_atomic(move ha2); std.sync.Shared.release_atomic(move ea)
-                    }
-                }
+
+                let acquired = std.sync.Channel.new<()>(3u64)
+                let release_locks = std.sync.Channel.new<()>(1u64)
+                defer std.sync.Channel.release(move acquired)
+                defer std.sync.Channel.release(move release_locks)
                 scope {
                     let t_lock_vec: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
                     defer {
-                        std.sync.Shared.with(hold_g1) { a => a.store(false, .Release) }
+                        release_locks.close()
                         std.Vec.drain_with(move t_lock_vec) { move t => std.tasks.Task.join_ok(move t) }
                     }
-                std.Vec.push_linear(mut t_lock_vec, fork {
-                    if try { lock_ch.recv()? } is .Ok(item) {
-                        let (hl, iohl, holdl, entl) = move item
-                        provide { zdb_core_posix.posix_io.PosixStorageLayer(iohl) } {
-                            defer hl.close()
-                            defer std.sync.Shared.release_atomic(move holdl)
-                            defer std.sync.Shared.release_atomic(move entl)
-                            let _ = hl.with_group_locked(1u32) { _st =>
-                                std.sync.Shared.with(entl) { a => let _ = a.fetch_add(1u64, .AcqRel) }
-                                while (std.sync.Shared.with(holdl) { a => a.load(.Acquire) }) {
-                                    let _ = try { std.tasks.sleep(std.time.millis(2))? }
+                    for _replica in 0u64..3u64 {
+                        std.Vec.push_linear(mut t_lock_vec, fork {
+                            if try { lock_ch.recv()? } is .Ok(item) {
+                                let (hl, iohl) = move item
+                                provide { zdb_core_posix.posix_io.PosixStorageLayer(iohl) } {
+                                    defer hl.close()
+                                    let _ = hl.with_group_locked(1u32) { _st =>
+                                        assert acquired.try_send(()) is .Ok(())
+                                        // Closing the channel wakes all three holders.
+                                        assert (try { release_locks.recv()? }) is .Err(_)
+                                    }
                                 }
                             }
-                        }
+                        })
                     }
-                })
-                std.Vec.push_linear(mut t_lock_vec, fork {
-                    if try { lock_ch.recv()? } is .Ok(item) {
-                        let (hl, iohl, holdl, entl) = move item
-                        provide { zdb_core_posix.posix_io.PosixStorageLayer(iohl) } {
-                            defer hl.close()
-                            defer std.sync.Shared.release_atomic(move holdl)
-                            defer std.sync.Shared.release_atomic(move entl)
-                            let _ = hl.with_group_locked(1u32) { _st =>
-                                std.sync.Shared.with(entl) { a => let _ = a.fetch_add(1u64, .AcqRel) }
-                                while (std.sync.Shared.with(holdl) { a => a.load(.Acquire) }) {
-                                    let _ = try { std.tasks.sleep(std.time.millis(2))? }
+                    for _replica in 0u64..3u64 {
+                        assert acquired.recv_timeout(1_000_000_000u64) is .Ok(())
+                    }
+
+                    let wok1 = std.sync.Shared.new_atomic(0u64)
+                    let rok1 = std.sync.Shared.new_atomic(0u64)
+                    let fail1 = std.sync.Shared.new_atomic(false)
+                    let wok2 = std.sync.Shared.new_atomic(0u64)
+                    let rok2 = std.sync.Shared.new_atomic(0u64)
+                    let fail2 = std.sync.Shared.new_atomic(false)
+                    let wok3 = std.sync.Shared.new_atomic(0u64)
+                    let rok3 = std.sync.Shared.new_atomic(0u64)
+                    let fail3 = std.sync.Shared.new_atomic(false)
+                    defer std.sync.Shared.release_atomic(move wok1)
+                    defer std.sync.Shared.release_atomic(move rok1)
+                    defer std.sync.Shared.release_atomic(move fail1)
+                    defer std.sync.Shared.release_atomic(move wok2)
+                    defer std.sync.Shared.release_atomic(move rok2)
+                    defer std.sync.Shared.release_atomic(move fail2)
+                    defer std.sync.Shared.release_atomic(move wok3)
+                    defer std.sync.Shared.release_atomic(move rok3)
+                    defer std.sync.Shared.release_atomic(move fail3)
+
+                    let w_ch = std.sync.Channel.new<(str, u32, Vec<zdb_server.raft_net.CoreRaftHandle>, Vec<zdb_server.http_ws.ServerRuntime>, Vec<std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>>, std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>, std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Atomic<bool>>)>(3u64)
+                    defer std.sync.Channel.close_drain(move w_ch) { move tup =>
+                        let (_, _, hs_d, rts_d, ios_d, ioh_d, a1, a2, a3) = move tup
+                        provide { zdb_core_posix.posix_io.PosixStorageLayer(ioh_d) } {
+                            for h in move hs_d { h.close() }
+                            for r in move rts_d { r.close() }
+                        }
+                        for ioh in move ios_d { std.sync.Shared.release_mutex(move ioh) }
+                        std.sync.Shared.release_atomic(move a1)
+                        std.sync.Shared.release_atomic(move a2)
+                        std.sync.Shared.release_atomic(move a3)
+                    }
+                    let worker_gids: [u32; 3] = [0u32, 2u32, 3u32]
+                    let wi_s: u64 = 0u64
+                    while wi_s < 3u64 {
+                        let gid_val = worker_gids[wi_s]
+                        let whs: Vec<zdb_server.raft_net.CoreRaftHandle> = Vec.new_linear()
+                        std.Vec.push_linear(mut whs, hs[0u64].share())
+                        std.Vec.push_linear(mut whs, hs[1u64].share())
+                        std.Vec.push_linear(mut whs, hs[2u64].share())
+                        let wrts: Vec<zdb_server.http_ws.ServerRuntime> = Vec.new_linear()
+                        std.Vec.push_linear(mut wrts, rts[0u64].share())
+                        std.Vec.push_linear(mut wrts, rts[1u64].share())
+                        std.Vec.push_linear(mut wrts, rts[2u64].share())
+                        let wios: Vec<std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>> = Vec.new_linear()
+                        std.Vec.push_linear(mut wios, ios[0u64].handle())
+                        std.Vec.push_linear(mut wios, ios[1u64].handle())
+                        std.Vec.push_linear(mut wios, ios[2u64].handle())
+                        let (wk, rk, fk) = if wi_s == 0u64 {
+                            (std.sync.Shared.share(wok1), std.sync.Shared.share(rok1), std.sync.Shared.share(fail1))
+                        } else if wi_s == 1u64 {
+                            (std.sync.Shared.share(wok2), std.sync.Shared.share(rok2), std.sync.Shared.share(fail2))
+                        } else {
+                            (std.sync.Shared.share(wok3), std.sync.Shared.share(rok3), std.sync.Shared.share(fail3))
+                        }
+                        let tup = (org_for_gid[gid_val.to_u64()].clone(), gid_val, move whs, move wrts, move wios, ios[0u64].handle(), move wk, move rk, move fk)
+                        match move w_ch.try_send(move tup) {
+                            .Ok(()) => {}
+                            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                                let (_, _, hs_d, rts_d, ios_d, ioh_d, a1, a2, a3) = move item
+                                provide { zdb_core_posix.posix_io.PosixStorageLayer(ioh_d) } {
+                                    for h in move hs_d { h.close() }
+                                    for r in move rts_d { r.close() }
                                 }
+                                for ioh in move ios_d { std.sync.Shared.release_mutex(move ioh) }
+                                std.sync.Shared.release_atomic(move a1)
+                                std.sync.Shared.release_atomic(move a2)
+                                std.sync.Shared.release_atomic(move a3)
+                            }
+                        }
+                        wi_s = wi_s + 1u64
+                    }
+                    let t_w1 = fork {
+                        if try { w_ch.recv()? } is .Ok(tup) {
+                            let (org_w, gid_w, whs, wrts, wios, ioh_w, wk, rk, fk) = move tup
+                            provide { zdb_core_posix.posix_io.PosixStorageLayer(ioh_w) } {
+                                run_group_worker(org_w, gid_w, move whs, move wrts, move wios, move wk, move rk, move fk)
                             }
                         }
                     }
-                })
-                std.Vec.push_linear(mut t_lock_vec, fork {
-                    if try { lock_ch.recv()? } is .Ok(item) {
-                        let (hl, iohl, holdl, entl) = move item
-                        provide { zdb_core_posix.posix_io.PosixStorageLayer(iohl) } {
-                            defer hl.close()
-                            defer std.sync.Shared.release_atomic(move holdl)
-                            defer std.sync.Shared.release_atomic(move entl)
-                            let _ = hl.with_group_locked(1u32) { _st =>
-                                std.sync.Shared.with(entl) { a => let _ = a.fetch_add(1u64, .AcqRel) }
-                                while (std.sync.Shared.with(holdl) { a => a.load(.Acquire) }) {
-                                    let _ = try { std.tasks.sleep(std.time.millis(2))? }
-                                }
+                    let t_w2 = fork {
+                        if try { w_ch.recv()? } is .Ok(tup) {
+                            let (org_w, gid_w, whs, wrts, wios, ioh_w, wk, rk, fk) = move tup
+                            provide { zdb_core_posix.posix_io.PosixStorageLayer(ioh_w) } {
+                                run_group_worker(org_w, gid_w, move whs, move wrts, move wios, move wk, move rk, move fk)
                             }
                         }
                     }
-                })
-
-                // Wait until all 3 replicas hold group 1's lock
-                let ew: u64 = 0u64
-                while (std.sync.Shared.with(entered_g1) { a => a.load(.Acquire) }) < 3u64 && ew < 200u64 {
-                    std.tasks.sleep(std.time.millis(5))?
-                    ew = ew + 1u64
-                }
-                assert (std.sync.Shared.with(entered_g1) { a => a.load(.Acquire) }) == 3u64
-
-                let wok1 = std.sync.Shared.new_atomic(0u64)
-                let rok1 = std.sync.Shared.new_atomic(0u64)
-                let fail1 = std.sync.Shared.new_atomic(false)
-                let wok2 = std.sync.Shared.new_atomic(0u64)
-                let rok2 = std.sync.Shared.new_atomic(0u64)
-                let fail2 = std.sync.Shared.new_atomic(false)
-                let wok3 = std.sync.Shared.new_atomic(0u64)
-                let rok3 = std.sync.Shared.new_atomic(0u64)
-                let fail3 = std.sync.Shared.new_atomic(false)
-                defer std.sync.Shared.release_atomic(move wok1)
-                defer std.sync.Shared.release_atomic(move rok1)
-                defer std.sync.Shared.release_atomic(move fail1)
-                defer std.sync.Shared.release_atomic(move wok2)
-                defer std.sync.Shared.release_atomic(move rok2)
-                defer std.sync.Shared.release_atomic(move fail2)
-                defer std.sync.Shared.release_atomic(move wok3)
-                defer std.sync.Shared.release_atomic(move rok3)
-                defer std.sync.Shared.release_atomic(move fail3)
-
-                let w_ch = std.sync.Channel.new<(str, u32, Vec<zdb_server.raft_net.CoreRaftHandle>, Vec<zdb_server.http_ws.ServerRuntime>, Vec<std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>>, std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>, std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Atomic<u64>>, std.sync.Shared<std.sync.Atomic<bool>>)>(3u64)
-                defer std.sync.Channel.close_drain(move w_ch) { move tup =>
-                    let (_, _, hs_d, rts_d, ios_d, ioh_d, a1, a2, a3) = move tup
-                    provide { zdb_core_posix.posix_io.PosixStorageLayer(ioh_d) } {
-                        for h in move hs_d { h.close() }
-                        for r in move rts_d { r.close() }
-                    }
-                    for ioh in move ios_d { std.sync.Shared.release_mutex(move ioh) }
-                    std.sync.Shared.release_atomic(move a1)
-                    std.sync.Shared.release_atomic(move a2)
-                    std.sync.Shared.release_atomic(move a3)
-                }
-                let worker_gids: [u32; 3] = [0u32, 2u32, 3u32]
-                let wi_s: u64 = 0u64
-                while wi_s < 3u64 {
-                    let gid_val = worker_gids[wi_s]
-                    let whs: Vec<zdb_server.raft_net.CoreRaftHandle> = Vec.new_linear()
-                    std.Vec.push_linear(mut whs, hs[0u64].share())
-                    std.Vec.push_linear(mut whs, hs[1u64].share())
-                    std.Vec.push_linear(mut whs, hs[2u64].share())
-                    let wrts: Vec<zdb_server.http_ws.ServerRuntime> = Vec.new_linear()
-                    std.Vec.push_linear(mut wrts, rts[0u64].share())
-                    std.Vec.push_linear(mut wrts, rts[1u64].share())
-                    std.Vec.push_linear(mut wrts, rts[2u64].share())
-                    let wios: Vec<std.sync.Shared<std.sync.Mutex<zdb_core_posix.posix_io.PosixStorageState>>> = Vec.new_linear()
-                    std.Vec.push_linear(mut wios, ios[0u64].handle())
-                    std.Vec.push_linear(mut wios, ios[1u64].handle())
-                    std.Vec.push_linear(mut wios, ios[2u64].handle())
-                    let (wk, rk, fk) = if wi_s == 0u64 {
-                        (std.sync.Shared.share(wok1), std.sync.Shared.share(rok1), std.sync.Shared.share(fail1))
-                    } else if wi_s == 1u64 {
-                        (std.sync.Shared.share(wok2), std.sync.Shared.share(rok2), std.sync.Shared.share(fail2))
-                    } else {
-                        (std.sync.Shared.share(wok3), std.sync.Shared.share(rok3), std.sync.Shared.share(fail3))
-                    }
-                    let tup = (org_for_gid[gid_val.to_u64()].clone(), gid_val, move whs, move wrts, move wios, ios[0u64].handle(), move wk, move rk, move fk)
-                    match move w_ch.try_send(move tup) {
-                        .Ok(()) => {}
-                        .Err(.Full { item }) | .Err(.Closed { item }) => {
-                            let (_, _, hs_d, rts_d, ios_d, ioh_d, a1, a2, a3) = move item
-                            provide { zdb_core_posix.posix_io.PosixStorageLayer(ioh_d) } {
-                                for h in move hs_d { h.close() }
-                                for r in move rts_d { r.close() }
+                    let t_w3 = fork {
+                        if try { w_ch.recv()? } is .Ok(tup) {
+                            let (org_w, gid_w, whs, wrts, wios, ioh_w, wk, rk, fk) = move tup
+                            provide { zdb_core_posix.posix_io.PosixStorageLayer(ioh_w) } {
+                                run_group_worker(org_w, gid_w, move whs, move wrts, move wios, move wk, move rk, move fk)
                             }
-                            for ioh in move ios_d { std.sync.Shared.release_mutex(move ioh) }
-                            std.sync.Shared.release_atomic(move a1)
-                            std.sync.Shared.release_atomic(move a2)
-                            std.sync.Shared.release_atomic(move a3)
                         }
                     }
-                    wi_s = wi_s + 1u64
-                }
-                let t_w1 = fork {
-                    if try { w_ch.recv()? } is .Ok(tup) {
-                        let (org_w, gid_w, whs, wrts, wios, ioh_w, wk, rk, fk) = move tup
-                        provide { zdb_core_posix.posix_io.PosixStorageLayer(ioh_w) } {
-                            run_group_worker(org_w, gid_w, move whs, move wrts, move wios, move wk, move rk, move fk)
-                        }
-                    }
-                }
-                let t_w2 = fork {
-                    if try { w_ch.recv()? } is .Ok(tup) {
-                        let (org_w, gid_w, whs, wrts, wios, ioh_w, wk, rk, fk) = move tup
-                        provide { zdb_core_posix.posix_io.PosixStorageLayer(ioh_w) } {
-                            run_group_worker(org_w, gid_w, move whs, move wrts, move wios, move wk, move rk, move fk)
-                        }
-                    }
-                }
-                let t_w3 = fork {
-                    if try { w_ch.recv()? } is .Ok(tup) {
-                        let (org_w, gid_w, whs, wrts, wios, ioh_w, wk, rk, fk) = move tup
-                        provide { zdb_core_posix.posix_io.PosixStorageLayer(ioh_w) } {
-                            run_group_worker(org_w, gid_w, move whs, move wrts, move wios, move wk, move rk, move fk)
-                        }
-                    }
-                }
-                std.tasks.Task.join_ok(move t_w1)
-                std.tasks.Task.join_ok(move t_w2)
-                std.tasks.Task.join_ok(move t_w3)
+                    std.tasks.Task.join_ok(move t_w1)
+                    std.tasks.Task.join_ok(move t_w2)
+                    std.tasks.Task.join_ok(move t_w3)
 
-                // Release group 1 locks across all 3 replicas
-                std.sync.Shared.with(hold_g1) { a => a.store(false, .Release) }
-                while !t_lock_vec.is_empty() {
-                    let t_lk = t_lock_vec.pop()?
-                    std.tasks.Task.join_ok(move t_lk)
+                    // Release group 1 locks across all 3 replicas
+                    release_locks.close()
+                    while !t_lock_vec.is_empty() {
+                        let t_lk = t_lock_vec.pop()?
+                        std.tasks.Task.join_ok(move t_lk)
+                    }
+
+                    assert !(std.sync.Shared.with(fail1) { a => a.load(.Acquire) })
+                    assert !(std.sync.Shared.with(fail2) { a => a.load(.Acquire) })
+                    assert !(std.sync.Shared.with(fail3) { a => a.load(.Acquire) })
+                    assert (std.sync.Shared.with(wok1) { a => a.load(.Acquire) }) == 6u64
+                    assert (std.sync.Shared.with(rok1) { a => a.load(.Acquire) }) == 6u64
+                    assert (std.sync.Shared.with(wok2) { a => a.load(.Acquire) }) == 6u64
+                    assert (std.sync.Shared.with(rok2) { a => a.load(.Acquire) }) == 6u64
+                    assert (std.sync.Shared.with(wok3) { a => a.load(.Acquire) }) == 6u64
+                    assert (std.sync.Shared.with(rok3) { a => a.load(.Acquire) }) == 6u64
                 }
 
-                assert !(std.sync.Shared.with(fail1) { a => a.load(.Acquire) })
-                assert !(std.sync.Shared.with(fail2) { a => a.load(.Acquire) })
-                assert !(std.sync.Shared.with(fail3) { a => a.load(.Acquire) })
-                assert (std.sync.Shared.with(wok1) { a => a.load(.Acquire) }) == 6u64
-                assert (std.sync.Shared.with(rok1) { a => a.load(.Acquire) }) == 6u64
-                assert (std.sync.Shared.with(wok2) { a => a.load(.Acquire) }) == 6u64
-                assert (std.sync.Shared.with(rok2) { a => a.load(.Acquire) }) == 6u64
-                assert (std.sync.Shared.with(wok3) { a => a.load(.Acquire) }) == 6u64
-                assert (std.sync.Shared.with(rok3) { a => a.load(.Acquire) }) == 6u64
-                }
-
-                // After releasing group 1's locks, group 1 resumes and commits mutations cleanly (retry transient NotLeader during re-election up to 4000ms, matching Zig mutateWithGateway)
+                // Group 1 must commit again. Allow up to four seconds for re-election.
                 let doc_a = zdb_core.model.value.build_canonical_object([
                     zdb_core.model.value.Field { key: "v", value: .Int64(99i64) },
                 ])?
                 let pa_path = zdb_core.model.path.Path.parse("/orgs/${org_for_gid[1u64]}/posts/p1")?
-                let a_deadline = std.sys.Clock.now().saturating_add(4_000_000_000u64)
+                let a_deadline = zdb_core_posix.test_deadline.Deadline.after_ms(4000u64)
                 let a_committed = false
-                while std.sys.Clock.now() < a_deadline {
+                while true {
                     let l1_idx: u64 = 0u64
                     while l1_idx < 3u64 {
                         if hs[l1_idx].is_leader(1u32) { break }
                         l1_idx = l1_idx + 1u64
                     }
                     if l1_idx >= 3u64 {
-                        std.tasks.sleep(std.time.millis(10))?
+                        if !a_deadline.retry() { break }
                         continue
                     }
                     let prop_res: Result<zdb_core.partition.partition_engine.MutateOutcome, zdb_server.raft_net.RaftNetError> = try {
@@ -1305,7 +1235,7 @@ test "Multi-Raft per-group locking: holding one group's lock does not block conc
                             break
                         }
                         .Err(.NotLeader(_)) | .Err(.Timeout) => {
-                            std.tasks.sleep(std.time.millis(10))?
+                            if !a_deadline.retry() { break }
                         }
                         .Err(e) => fail e,
                     }

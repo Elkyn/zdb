@@ -221,11 +221,7 @@ pub fn RefResolver.get_many(
     max_targets: u64,
     max_bytes: u64,
 ) -> Vec<RefResult> needs { zdb_core.io.storage_io.StorageIo } {
-    try {
-        get_many_impl(pe, targets, auth_opt, snapshot_seq, max_targets, max_bytes, false, Map.new())?
-    } catch {
-        _ => Vec.new()
-    }
+    get_many_impl(pe, targets, auth_opt, snapshot_seq, max_targets, max_bytes, false, Map.new()) ?? Vec.new()
 }
 
 // A merged page can contain records from several boundary registries.
@@ -330,11 +326,7 @@ pub fn RefResolver.resolve_included_refs(
     max_targets: u64,
     max_bytes: u64,
 ) -> Vec<RefResult> needs { zdb_core.io.storage_io.StorageIo } {
-    try {
-        resolve_included_refs_impl(pe, base_records, include_refs, auth_opt, snapshot_seq, max_targets, max_bytes, false)?
-    } catch {
-        _ => Vec.new()
-    }
+    resolve_included_refs_impl(pe, base_records, include_refs, auth_opt, snapshot_seq, max_targets, max_bytes, false) ?? Vec.new()
 }
 
 test "ref_resolver_masks_rls_denial_as_not_found" {

@@ -1925,8 +1925,8 @@ priv fn read_prefixes(
         let pos = 1u64
         let id: Option<str> = try {
             let bytes = zdb_core.codec.storage_codec.decode_bytes(ent.key.view_of(), mut pos)?
-            .Some(std.text.from_utf8(bytes)?)
-        } catch { _ => .None }
+            std.text.from_utf8(bytes)?
+        }
         if id is .Some(_) {
             ent.key.truncate(pos)
             ent.key[pos - 1u64] = 1u8

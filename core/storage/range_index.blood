@@ -176,6 +176,7 @@ pub fn RangeSet.covering(set: RangeSet, key: [u8], snapshot: u64) -> Option<u64>
 }
 
 test "RangeSet AVL index matches exhaustive MVCC coverage for duplicates, infinite ends, rotations and sequence zero" {
+    let comparisons = 0u64
     for pattern in 0u64..4u64 {
         let mem = MemTable.new(4_194_304u64, 42u64)
         mem.reserve_range_tombstones(513u64)
@@ -203,9 +204,12 @@ test "RangeSet AVL index matches exhaustive MVCC coverage for duplicates, infini
                             }
                         }
                         assert mem.max_covering_range_tombstone(key, snap) == expected
+                        comparisons = comparisons + 1u64
                     }
                 }
             }
         }
     }
+    // Ten initial checks, six every 83 inserts and the final tree.
+    assert comparisons == 4u64 * 17u64 * 211u64 * 7u64
 }

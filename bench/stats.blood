@@ -74,7 +74,7 @@ pub fn TrackingAllocator.reset(mut t: TrackingAllocator) {
     t.total_allocated_bytes = 0u64
 }
 
-pub fn TrackingAllocator.allocs_delta(t: TrackingAllocator) -> u64 {
+priv fn TrackingAllocator.allocs_delta(t: TrackingAllocator) -> u64 {
     std.perf.heap_allocs().saturating_sub(t.start_allocs)
 }
 
@@ -86,7 +86,7 @@ pub fn TrackingAllocator.elapsed_ns(t: TrackingAllocator) -> u64 {
     std.perf.now_ns().saturating_sub(t.start_ns)
 }
 
-pub fn TrackingAllocator.sample(mut t: TrackingAllocator) -> AllocDelta {
+priv fn TrackingAllocator.sample(mut t: TrackingAllocator) -> AllocDelta {
     let snap = TrackingAllocator.snapshot()
     let allocs = snap.allocs.saturating_sub(t.start_allocs)
     let bytes = snap.heap_bytes.saturating_sub(t.start_heap_bytes)
@@ -99,36 +99,6 @@ pub fn TrackingAllocator.sample(mut t: TrackingAllocator) -> AllocDelta {
         elapsed_ns: elapsed,
     }
 }
-
-pub fn TrackingAllocator.record_increase(mut t: TrackingAllocator, delta: u64) {
-    t.live_bytes = t.live_bytes.saturating_add(delta)
-    t.total_allocated_bytes = t.total_allocated_bytes.saturating_add(delta)
-    if t.live_bytes > t.peak_bytes {
-        t.peak_bytes = t.live_bytes
-    }
-}
-
-pub fn TrackingAllocator.record_alloc(mut t: TrackingAllocator, len: u64) {
-    t.alloc_count = t.alloc_count + 1u64
-    t.record_increase(len)
-}
-
-pub fn TrackingAllocator.record_resize(mut t: TrackingAllocator, old_len: u64, new_len: u64) {
-    if new_len >= old_len {
-        t.record_increase(new_len - old_len)
-    } else {
-        t.live_bytes = t.live_bytes.saturating_sub(old_len - new_len)
-    }
-}
-
-pub fn TrackingAllocator.record_free(mut t: TrackingAllocator, len: u64) {
-    t.free_count = t.free_count + 1u64
-    t.live_bytes = t.live_bytes.saturating_sub(len)
-}
-
-// ============================================================================
-// Monotonic Timing & Process RSS Helpers
-// ============================================================================
 
 pub fn now_ns() -> u64 {
     std.perf.now_ns()
@@ -296,7 +266,7 @@ pub fn HdrHistogram.merge(mut h: HdrHistogram, other: HdrHistogram) {
     }
 }
 
-pub fn HdrHistogram.reset(mut h: HdrHistogram) {
+priv fn HdrHistogram.reset(mut h: HdrHistogram) {
     let b: u64 = 0u64
     while b < num_buckets {
         h.buckets[b] = 0u64
@@ -406,7 +376,7 @@ pub fn LatencyRecorder.memory_bytes() -> u64 {
 }
 
 pub fn LatencyRecorder.allocated_bytes(r: LatencyRecorder) -> u64 {
-    if r.allocated { hdr_memory_bytes } else { 0u64 }
+    if r.allocated { LatencyRecorder.memory_bytes() } else { 0u64 }
 }
 
 pub fn LatencyRecorder.init() -> LatencyRecorder {
@@ -417,10 +387,6 @@ pub fn LatencyRecorder.init() -> LatencyRecorder {
 }
 
 pub fn LatencyRecorder.new() -> LatencyRecorder {
-    LatencyRecorder.init()
-}
-
-pub fn LatencyRecorder.init_capacity(_capacity: u64) -> LatencyRecorder {
     LatencyRecorder.init()
 }
 
@@ -448,7 +414,7 @@ pub fn LatencyRecorder.record_ns(mut r: LatencyRecorder, delta_ns: u64) {
     r.hist.record(delta_ns)
 }
 
-pub fn LatencyRecorder.record(mut r: LatencyRecorder, delta_ns: u64) {
+priv fn LatencyRecorder.record(mut r: LatencyRecorder, delta_ns: u64) {
     r.record_ns(delta_ns)
 }
 
@@ -464,7 +430,7 @@ pub fn LatencyRecorder.merge(mut r: LatencyRecorder, other: LatencyRecorder) {
     r.hist.merge(other.hist)
 }
 
-pub fn LatencyRecorder.reset(mut r: LatencyRecorder) {
+priv fn LatencyRecorder.reset(mut r: LatencyRecorder) {
     if r.allocated {
         r.hist.reset()
     }
@@ -1024,4 +990,52 @@ pub fn render_e2e_json_block(mut out: std.bytes.Bytes, s: E2eBenchSummary) {
     out.push_str("\n=== E2E JSON SUMMARY ===\n")
     render_e2e_json_report(mut out, s)
     out.push_str("\n=== END E2E JSON SUMMARY ===\n")
+}
+
+test "LatencyRecorder zero heap growth across 100,000 recordNs calls" {
+    let expected_bytes = LatencyRecorder.memory_bytes()
+    // Bounded constant footprint (~33 KiB, strictly < 64 KiB)
+    assert expected_bytes > 0u64 && expected_bytes <= 64u64 * 1024u64
+
+    let rec = LatencyRecorder.init()
+    defer rec.deinit()
+    assert rec.allocated_bytes() == expected_bytes
+
+    // Snapshot runtime heap counters AFTER init to prove zero heap growth on record_ns/reset
+    let tracker = TrackingAllocator.init()
+    let allocs_before = tracker.allocs_delta()
+    let bytes_before = tracker.bytes_delta()
+    assert allocs_before == 0u64
+    assert bytes_before == 0u64
+
+    let i: u64 = 0u64
+    while i < 100_000u64 {
+        let shift = i % 34u64
+        let ns = (1u64 << shift) + (i % 1023u64)
+        rec.record_ns(ns)
+        i = i + 1u64
+    }
+
+    // Recording uses the histogram allocated at initialization.
+    let delta = tracker.sample()
+    assert delta.allocs == 0u64
+    assert delta.heap_bytes == 0u64
+    assert rec.count() == 100_000u64
+
+    let sum = rec.summarize()
+    assert sum.count == 100_000u64
+    assert sum.p50_ns > 0u64
+    assert sum.p99_ns >= sum.p50_ns
+    assert sum.p999_ns >= sum.p99_ns
+
+    // Reset and re-record also performs zero allocations
+    rec.reset()
+    assert rec.count() == 0u64
+    rec.record(42_000u64)
+    assert tracker.allocs_delta() == 0u64
+    assert tracker.bytes_delta() == 0u64
+    assert rec.count() == 1u64
+
+    rec.deinit()
+    assert rec.allocated_bytes() == 0u64
 }

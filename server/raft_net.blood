@@ -362,11 +362,7 @@ priv fn deliver_inbound_wire_frame(
     if !allowed { return false }
 
     let mux_slice = frame[4u64..frame.len]
-    let pkt = try {
-        zdb_core.consensus.multi_raft.decode_mux_packet(mux_slice)?
-    } catch {
-        _ => return true
-    }
+    let pkt = zdb_core.consensus.multi_raft.decode_mux_packet(mux_slice) ?? return true
 
     // Look up the group's ChannelNetworkIo handle + wake handle under short mutex, then release.
     let target: Option<(zdb_core.consensus.raft_transport.ChannelNetworkIo, WakeSignal, std.sync.Shared<std.sync.Atomic<u64>>)> =
@@ -473,16 +469,9 @@ priv fn try_connect_peer(
 ) -> Option<(std.os.Fd, zdb_server.cluster_crypto.SecureChannel)>
     needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random }
 {
-    let sa = try {
-        zdb_server.net_util.resolve_connect_address(addr)?
-    } catch {
-        _ => return .None
-    }
-    let fd = try {
-        zdb_server.net_util.connect_tcp_nonblocking_deadline(sa, std.sys.Clock.now().saturating_add(default_raft_io_timeout_ms.to_u64() * 1_000_000u64))?
-    } catch {
-        _ => return .None
-    }
+    let sa = zdb_server.net_util.resolve_connect_address(addr) ?? return .None
+    let fd = zdb_server.net_util.connect_tcp_nonblocking_deadline(sa, std.sys.Clock.now().saturating_add(default_raft_io_timeout_ms.to_u64() * 1_000_000u64)) ??
+        return .None
     if cluster_secret.len() > 0u64 {
         let ch_res: Result<zdb_server.cluster_crypto.SecureChannel, zdb_server.cluster_crypto.ClusterCryptoError> = try {
             .Ok(zdb_server.cluster_crypto.SecureChannel.handshake_initiator_for_role(
@@ -540,7 +529,7 @@ priv fn run_peer_sender(
             if q.frames.len() == 0u64 {
                 return .None
             }
-            let f = try { q.frames.remove(0u64)? } catch { _ => return .None }
+            let f = q.frames.remove(0u64) ?? return .None
             q.queued_bytes = if q.queued_bytes >= f.data.len() { q.queued_bytes - f.data.len() } else { 0u64 }
             .Some(move f)
         }
@@ -577,17 +566,12 @@ priv fn run_peer_sender(
 
         let sent = if cluster_secret.len() > 0u64 {
             let sl = frame.data.slice_mut(0u64, frame.data.len())
-            try {
-                sc.send_record_in_place_bounded(
+            (try { sc.send_record_in_place_bounded(
                     active_fd,
                     mut sl,
                     default_raft_io_timeout_ms,
                     .Some(std.sync.Shared.share(stop)),
-                )?
-                true
-            } catch {
-                _ => false
-            }
+                )? }) is .Ok(_)
         } else {
             let len_le: [u8; 4] = [0u8; 4]
             let plen = frame.data.len().to_u32()
@@ -598,18 +582,13 @@ priv fn run_peer_sender(
             let deadline = std.sys.Clock.now().saturating_add(
                 default_raft_io_timeout_ms.to_u64().saturating_mul(1_000_000u64),
             )
-            try {
-                zdb_server.net_util.write_two_bounded_with_stop(
+            (try { zdb_server.net_util.write_two_bounded_with_stop(
                     active_fd,
                     len_le,
                     frame.data.view_of(),
                     deadline,
                     .Some(std.sync.Shared.share(stop)),
-                )?
-                true
-            } catch {
-                _ => false
-            }
+                )? }) is .Ok(_)
         }
 
         if sent {
@@ -902,12 +881,7 @@ pub fn PeerTcpRaftNetwork.serve(
         let conn_workers = Vec.new()
 
         let listen_tok = std.sys.Token { raw: 1u64 }
-        let reg_ok = try {
-            std.sys.Poll.register_fd(mut poller, listener.borrow(), listen_tok, std.sys.Interest.of(.Readable))?
-            true
-        } catch {
-            _ => false
-        }
+        let reg_ok = (try { std.sys.Poll.register_fd(mut poller, listener.borrow(), listen_tok, std.sys.Interest.of(.Readable))? }) is .Ok(_)
 
         if reg_ok {
             let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16u64)
@@ -915,7 +889,7 @@ pub fn PeerTcpRaftNetwork.serve(
                 let _ = try {
                     std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000u64))?
                 } catch {
-                    _ => {
+                    std.sys.IoError { .. } => {
                         if atomic_load_bool(stop) { break }
                         continue
                     }
@@ -1079,7 +1053,7 @@ pub fn PeerTcpRaftNetwork.send_group_packet(
         defer std.sync.Shared.release_atomic(move dropped_ctr)
         std.sync.Shared.with_mutex(q_handle) { mut q =>
             while q.queued_bytes + frame.len() > max_peer_outbound_queue_bytes && q.frames.len() > 0u64 {
-                let dropped = try { q.frames.remove(0u64)? } catch { _ => break }
+                let dropped = q.frames.remove(0u64) ?? break
                 q.queued_bytes = if q.queued_bytes >= dropped.data.len() { q.queued_bytes - dropped.data.len() } else { 0u64 }
                 let _ = atomic_fetch_add_u64(dropped_ctr, 1u64)
             }
@@ -1162,7 +1136,7 @@ priv fn tcp_group_net_poll(
     provide {
         zdb_core.consensus.raft_transport.ChannelNetworkLayer(ch.handle()),
     } {
-        try { zdb_core.io.network_io.NetworkIo.poll_recv(node)? } catch { _ => .None }
+        zdb_core.io.network_io.NetworkIo.poll_recv(node) ?? .None
     }
 }
 
@@ -1421,11 +1395,7 @@ priv fn notify_all_group_waiters(mut st: RaftGroupState) {
 
 priv fn clone_cmd(cmd: zdb_core.consensus.raft.RaftCommand) -> zdb_core.consensus.raft.RaftCommand {
     let raw = zdb_core.consensus.raft.encode_command(cmd)
-    try {
-        zdb_core.consensus.raft.decode_command(raw.view_of())?
-    } catch {
-        _ => .DropIndex(zdb_core.consensus.raft.DropIndexCmd { index_id: 0u32 })
-    }
+    zdb_core.consensus.raft.decode_command(raw.view_of()) ?? .DropIndex(zdb_core.consensus.raft.DropIndexCmd { index_id: 0u32 })
 }
 
 priv fn make_group_net_state(
@@ -1603,7 +1573,7 @@ priv fn step_group_inner(
                 i = i + 1u64
             }
             .Committed(mut_out) => {
-                let removed = try { st.in_flight.remove(i)? } catch { _ => break }
+                let removed = st.in_flight.remove(i) ?? break
                 let InFlightProposal { done_flag, result, .. } = move removed
                 std.sync.Shared.with_mutex(result) { mut r =>
                     r.val = .Some(.Ok(move mut_out))
@@ -1613,7 +1583,7 @@ priv fn step_group_inner(
                 std.sync.Shared.release_mutex(move result)
             }
             .OutcomeUnknown => {
-                let removed = try { st.in_flight.remove(i)? } catch { _ => break }
+                let removed = st.in_flight.remove(i) ?? break
                 let InFlightProposal { done_flag, result, .. } = move removed
                 std.sync.Shared.with_mutex(result) { mut r =>
                     r.val = .Some(.Err(.Timeout))
@@ -2932,7 +2902,7 @@ test "raft_net per-group lock independence: Group 1 ticks and commits while Grou
 
                 rh.trigger_election_timeout(0u32)?
                 rh.trigger_election_timeout(1u32)?
-                std.tasks.sleep(std.time.millis(20))?
+                assert zdb_core_posix.test_deadline.wait_until(2000u64) { rh.is_leader(0u32) && rh.is_leader(1u32) }
 
                 // Hold Group 0's mutex while Group 1's independent ticker steps, proposes & commits!
                 let g1_committed: bool = rh.with_group_locked(0u32) { _g0 =>
@@ -3007,13 +2977,13 @@ test "raft_net WaitFlag wakeup, ReadIndex linearizability, and idle skips engine
                     std.tasks.Task.join_ok(move t_eng)
                 }
 
-                std.tasks.sleep(std.time.millis(60))?
-                let after_idle = rh.engine_lock_acquisitions_count()
-                assert after_idle == before
+                // Check the entire idle window for a spurious engine lock acquisition.
+                let touched = zdb_core_posix.test_deadline.wait_until(60u64) { rh.engine_lock_acquisitions_count() != before }
+                assert !touched
 
                 // Trigger election and assert ReadIndex transitions cleanly via WaitFlag wakeup.
                 rh.trigger_election_timeout(0u32)?
-                std.tasks.sleep(std.time.millis(30))?
+                assert zdb_core_posix.test_deadline.wait_until(2000u64) { rh.is_leader(0u32) }
                 let rres = rh.await_linearizable_read(0u32, 2000u64)
                 assert rres is .Ready { .. }
             }
@@ -3129,13 +3099,11 @@ test "raft_net apply barrier rejects success on a failed WAL sync or corrupt com
                 let ran = eng.with_group_locked(0u32) { mut st =>
                     let before = st.raft.applied_index
                     let kind: zdb_core.consensus.raft_log.EntryKind = if mode == 5u64 { .Noop } else { .Command }
-                    let entry = try { st.raft.log.append_entry(1u64, kind, data.view_of())? }
-                        catch { _ => return false }
+                    let entry = st.raft.log.append_entry(1u64, kind, data.view_of()) ?? return false
                     st.raft.commit_index = entry.index
                     if mode == 1u64 || mode == 8u64 {
                         // The record and marker share the group barrier.
-                        let suffix = try { st.raft.log.append_entry(1u64, .Noop, [])? }
-                            catch { _ => return false }
+                        let suffix = st.raft.log.append_entry(1u64, .Noop, []) ?? return false
                         st.raft.commit_index = suffix.index
                     }
                     if mode == 7u64 { pe.set_defer_wal_sync(true) }
@@ -3216,7 +3184,7 @@ test "Raft apply defers under L0 pressure while ordinary reads and heartbeats pr
             defer eng.close()
             let staged = eng.with_group_locked(0u32) { mut st =>
                 st.raft.role = .Leader
-                let entry = try { st.raft.log.append_entry(st.raft.current_term(), .Noop, [])? } catch { _ => return false }
+                let entry = st.raft.log.append_entry(st.raft.current_term(), .Noop, []) ?? return false
                 st.raft.commit_index = entry.index
                 st.raft.last_heartbeat_sent_ns = 0i64
                 true

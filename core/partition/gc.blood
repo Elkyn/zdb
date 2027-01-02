@@ -901,7 +901,7 @@ priv fn index_prefix(key: [u8]) -> Option<(u64, u32)> {
         return .None
     }
     let off: u64 = 1u64
-    try { zdb_core.codec.storage_codec.skip_bytes(key, mut off)? } catch { _ => return .None }
+    zdb_core.codec.storage_codec.skip_bytes(key, mut off) ?? return .None
     if key.len - off < 4u64 { return .None }
     .Some((off, std.bytes.load_u32_be(key, off)))
 }

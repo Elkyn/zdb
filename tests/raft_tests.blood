@@ -2159,8 +2159,8 @@ test "raft: follower fails closed on sync_pull_req and subscribe_req without sta
 
             // Wait up to 4s for leader election
             let leader_idx: Option<u64> = .None
-            let w: u64 = 0u64
-            while w < 200u64 {
+            let election = zdb_core_posix.test_deadline.Deadline.after_ms(4000u64)
+            while true {
                 let ci: u64 = 0u64
                 while ci < 3u64 {
                     if raft_handles[ci].is_leader(0u32) {
@@ -2169,9 +2169,7 @@ test "raft: follower fails closed on sync_pull_req and subscribe_req without sta
                     }
                     ci = ci + 1u64
                 }
-                if leader_idx is .Some(_) { break }
-                std.tasks.sleep(std.time.millis(20))?
-                w = w + 1u64
+                if leader_idx is .Some(_) || !election.retry() { break }
             }
             let li = match leader_idx { .Some(x) => x, .None => { assert false; 0u64 } }
             let fi = (li + 1u64) % 3u64

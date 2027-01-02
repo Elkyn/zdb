@@ -176,7 +176,7 @@ test "Checksum provider and portable format round trip WAL and SST data" {
 /// Exercise the selected CPU provider across both directions of the
 /// persistent format, including unflushed records recovered from a log.
 pub fn verify_storage() -> bool needs { CrcInstructions } {
-    try { verify_storage_format()? } catch { _ => false }
+    verify_storage_format() ?? false
 }
 
 priv fn verify_storage_format() -> bool needs { CrcInstructions } fails { zdb_core.storage.lsm.LsmError } {

@@ -369,7 +369,6 @@ test "c3.snapshot: streaming InstallSnapshot full state replacement, security_ve
 
         let li = wait_c3_leader(mut nodes, clk, 200u64)?
         let lag_idx = (li + 1u64) % 3u64
-        let other_idx = (li + 2u64) % 3u64
 
         // Isolate lagging follower BEFORE schema_rules and memberships are added on leader
         net.isolate_node(nodes[lag_idx].id, ids, true)
@@ -755,7 +754,6 @@ test "c3.raft: admin_ok_outcome __catalog__ sync, is_catalog_caught_up, ReadInde
 
         let li = wait_c3_leader(mut nodes, clk, 200u64)?
         let f1 = (li + 1u64) % 3u64
-        let f2 = (li + 2u64) % 3u64
         step_c3(mut nodes, clk, 10u64, 5i64)?
 
         // 1. GrantMembership -> admin_ok_outcome & __catalog__ security_version + is_catalog_caught_up

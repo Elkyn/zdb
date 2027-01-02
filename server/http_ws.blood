@@ -192,7 +192,7 @@ pub fn WsConnHandle.send_ws_frame_direct(
         // again under the writer lock and suppress the original bytes.
         let replacement: Vec<u8> = Vec.new()
         if opcode == 2u8 {
-            let hdr = try { zdb_core.codec.wire_codec.FrameHeader.decode(payload)? } catch { _ => return false }
+            let hdr = zdb_core.codec.wire_codec.FrameHeader.decode(payload) ?? return false
             let expired = match c.get_exp_sec() {
                 .Some(exp) => zdb_core.io.clock.Clock.now_ns() / 1_000_000_000i64 >= exp,
                 .None => false,
@@ -218,12 +218,7 @@ pub fn WsConnHandle.send_ws_frame_direct(
         }
         let bytes = if replacement.len() == 0u64 { payload } else { replacement.view_of() }
         let deadline = std.sys.Clock.now().saturating_add(write_timeout_ms.saturating_mul(1_000_000u64))
-        try {
-            zdb_server.http_codec.write_ws_frame_bounded(fd, opcode, bytes, deadline, .Some(c.closed.share()))?
-            true
-        } catch {
-            _ => false
-        }
+        (try { zdb_server.http_codec.write_ws_frame_bounded(fd, opcode, bytes, deadline, .Some(c.closed.share()))? }) is .Ok(_)
     }
 }
 
@@ -724,7 +719,7 @@ pub layer PartitionRealtimeHostLayer(
             let i: u64 = 0u64
             while i < st.snaps.len() {
                 if st.snaps[i].id == snap_id {
-                    let removed = try { st.snaps.remove(i)? } catch { _ => break }
+                    let removed = st.snaps.remove(i) ?? break
                     st.pe.lsm.release_snapshot(removed.snap)
                     break
                 }
@@ -2409,7 +2404,7 @@ priv fn recv_more_status_with_poller(
         let wait_ns = std.num.min(deadline - now, 25_000_000u64)
         ready = try {
             std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))? > 0u64
-        } catch { _ => return .EofOrErr }
+        } catch { std.sys.IoError { .. } => return .EofOrErr }
     }
     .EofOrErr
 }
@@ -2668,7 +2663,7 @@ priv fn run_ws_session(
                 .None
             }
         } catch {
-            _ => .None
+            std.sys.IoError { .. } => .None
         }
         defer {
             if move read_poller_opt is .Some(p) {
@@ -3021,12 +3016,7 @@ priv fn handle_http_conn(
         let resp = dispatch_http_route(rt, parsed_head, body.view_of())
         let security = rt.security_handle()
         defer security.close()
-        let wrote = try {
-            resp.write_bounded(fd, keep_alive, security, rt.stop_flag.share(), rt.opts.http_write_timeout_ms)?
-            true
-        } catch {
-            _ => false
-        }
+        let wrote = (try { resp.write_bounded(fd, keep_alive, security, rt.stop_flag.share(), rt.opts.http_write_timeout_ms)? }) is .Ok(_)
         if !wrote || !keep_alive { break }
         header_deadline = std.sys.Clock.now().saturating_add(http_keep_alive_timeout_ms.saturating_mul(1_000_000u64))
     }
@@ -3295,12 +3285,7 @@ pub fn HttpWsServer.serve(
         let workers = Vec.new()
 
         let listen_tok = std.sys.Token { raw: 1u64 }
-        let reg_ok = try {
-            std.sys.Poll.register_fd(mut poller, listener.borrow(), listen_tok, std.sys.Interest.of(.Readable))?
-            true
-        } catch {
-            _ => false
-        }
+        let reg_ok = (try { std.sys.Poll.register_fd(mut poller, listener.borrow(), listen_tok, std.sys.Interest.of(.Readable))? }) is .Ok(_)
 
         if reg_ok {
             let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16u64)
@@ -3308,7 +3293,7 @@ pub fn HttpWsServer.serve(
                 let _ = try {
                     std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000u64))?
                 } catch {
-                    _ => {
+                    std.sys.IoError { .. } => {
                         if (std.sync.Shared.with(rt.stop_flag) { a => a.load(.Acquire) }) { break }
                         continue
                     }
@@ -3542,7 +3527,7 @@ test "http_ws pipelined 2-phase execute_mutate_single_node concurrent writers + 
                     tasks.push(fork {
                         if try { rt_ch.recv()? } is .Ok(wrt) {
                             defer wrt.close()
-                            let step_ok = try {
+                            let step_ok: Option<bool> = try {
                                 let doc = zdb_core.model.value.build_canonical_object([
                                     zdb_core.model.value.Field { key: "w", value: .Int64(tid.to_i64()) },
                                 ])?
@@ -3555,10 +3540,8 @@ test "http_ws pipelined 2-phase execute_mutate_single_node concurrent writers + 
                                 }
                                 let out = zdb_server.wire_handlers.execute_mutate_single_node(wrt, env, .None)?
                                 out.status == .Ok
-                            } catch {
-                                _ => false
                             }
-                            assert step_ok
+                            assert step_ok == .Some(true)
                         }
                     })
                     ti = ti + 1u64
@@ -3628,11 +3611,14 @@ test "http_ws lock_engine_exclusive_drained vs GC Phase 2 race" {
                 }
                 defer std.tasks.Task.join_ok(move t)
 
-                std.tasks.sleep(std.time.millis(20))?
-                assert !std.sync.Shared.with(drained_flag) { a => a.load(.Acquire) }
+                let premature = zdb_core_posix.test_deadline.wait_until(20u64) {
+                    std.sync.Shared.with(drained_flag) { a => a.load(.Acquire) }
+                }
                 rt.lsm.abort_wal_pipeline_batch()
-                std.tasks.sleep(std.time.millis(20))?
-                assert std.sync.Shared.with(drained_flag) { a => a.load(.Acquire) }
+                assert !premature
+                assert zdb_core_posix.test_deadline.wait_until(2000u64) {
+                    std.sync.Shared.with(drained_flag) { a => a.load(.Acquire) }
+                }
             }
         }
     }

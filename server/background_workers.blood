@@ -694,11 +694,9 @@ priv fn publish_index(
     rt: WorkerRuntime, id: u32,
 ) needs { std.sys.Stdio, std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, WorkerHost } {
     let raft = WorkerHost.has_raft()
-    let coverage = try { rt.online_index_builder.inspect_coverage(id)? } catch {
-        _ => {
-            rt.logger.err("index_builder", "cannot validate partition coverage", [])
-            return
-        }
+    let coverage = rt.online_index_builder.inspect_coverage(id) ?? {
+        rt.logger.err("index_builder", "cannot validate partition coverage", [])
+        return
     }
     if coverage is .None { return }
     if !admit_background_write(rt) { return }
@@ -708,12 +706,11 @@ priv fn publish_index(
         return
     }
     let pending = if raft {
-        try { zdb_core.partition.index_manager.IndexManager.publication_pending(rt.lsm, id)? }
-            catch { _ => {
-                WorkerHost.unlock_exclusive()
-                rt.logger.err("index_builder", "cannot read catalog publication marker", [])
-                return
-            } }
+        zdb_core.partition.index_manager.IndexManager.publication_pending(rt.lsm, id) ?? {
+            WorkerHost.unlock_exclusive()
+            rt.logger.err("index_builder", "cannot read catalog publication marker", [])
+            return
+        }
     } else { false }
     let local = !raft || pending
     let result: Result<bool, zdb_core.partition.online_index_builder.OnlineBuildError> = try {
@@ -980,15 +977,13 @@ priv fn run_gc_page(rt: WorkerRuntime, mut cursor: GcCursor)
 
             // Physically sweep ONLY up to the Raft-replicated `gc_floor_revision`.
             if !admit_background_write(rt) { cursor.sweep_failed = true; break }
-            let rep_floor = try { zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.lsm, pid, .None)? } catch {
-                _ => {
-                    WorkerHost.unlock_exclusive()
-                    cursor.sweep_failed = true
-                    rt.logger.err("gc", "cannot read committed floor, skipping sweep", [
-                        zdb_server.logger.Field.str("partition_id", pid),
-                    ])
-                    continue
-                }
+            let rep_floor = zdb_core.partition.change_journal.ChangeJournal.read_gc_floor(rt.lsm, pid, .None) ?? {
+                WorkerHost.unlock_exclusive()
+                cursor.sweep_failed = true
+                rt.logger.err("gc", "cannot read committed floor, skipping sweep", [
+                    zdb_server.logger.Field.str("partition_id", pid),
+                ])
+                continue
             }
             let s_res: Result<zdb_core.partition.gc.GcCycleStats, zdb_core.partition.gc.GcError> = try {
                 rt.gc_manager.run_cycle_step(pid, .Some(rep_floor), true)?
@@ -2176,7 +2171,7 @@ test "GC and index enrollment wait outside the engine lock at a stalled L0" {
                 fields: [zdb_core.model.schema.IndexField { name: "title", direction: .Asc }],
                 state: .Building,
             }
-            zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, def.clone())?
+            zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, def)?
 
             let rt = WorkerRuntime.new(
                 zdb_server.config.ServerConfig { data_dir: "admission" },

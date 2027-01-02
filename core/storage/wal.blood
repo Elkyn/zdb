@@ -797,13 +797,13 @@ priv fn parse_head(name: str) -> Option<(u64, Option<u64>)> {
     let end = name.len() - 5u64
     let first = 7u64
     while first < end && name.byte(first) != 95u8 { first = first + 1u64 }
-    let id = try { std.num.parse_u64(name[7u64..first])? } catch { _ => return .None }
+    let id = std.num.parse_u64(name[7u64..first]) ?? return .None
     if id == 0u64 { return .None }
     if first == end { return .Some((id, .None)) }
     let second = first + 1u64
     while second < end && name.byte(second) != 95u8 { second = second + 1u64 }
     if second >= end { return .None }
-    let base = try { std.num.parse_u64(name[first + 1u64..second])? } catch { _ => return .None }
+    let base = std.num.parse_u64(name[first + 1u64..second]) ?? return .None
     if base == std.u64.MAX || name != head_filename(id, base) { return .None }
     .Some((id, .Some(base)))
 }
@@ -942,8 +942,9 @@ pub fn Wal.pin_archive(w: Wal) -> WalArchivePin {
                 }
             }
         if move waiter is .Some(ch) {
-            let _ = try { ch.recv()? } catch { std.sync.ChannelClosed => () }
+            let wake: Option<()> = try { ch.recv()? }
             std.sync.Channel.release(move ch)
+            if wake is .None { continue }
         }
         if fence is .Some(f) { return WalArchivePin { queue: w.io_queue.share(), fence: f } }
     }
@@ -2901,9 +2902,9 @@ pub fn Wal.recover_and_replay_with_flushed_seq(
 
 priv fn remove_head_marker(w: Wal, marker: str) needs { zdb_core.io.storage_io.StorageIo } fails { WalError } {
     let dir = w.dir
-    try { zdb_core.io.storage_io.StorageIo.remove("$dir/$marker")? } catch {
-        zdb_core.io.storage_io.StorageError.FileNotFound => {}
-        e => fail wrap_io(e)
+    match try { zdb_core.io.storage_io.StorageIo.remove("$dir/$marker")? } {
+        .Ok(()) | .Err(.FileNotFound) => {},
+        .Err(e) => fail wrap_io(e),
     }
 }
 
@@ -2937,9 +2938,9 @@ pub fn Wal.delete_segments_before(
         let next = segs[i + 1u64]
         if next.id != seg.id + 1u64 && next.id > cutoff { fail WalError.CorruptWal }
         let path = w.segment_path(seg.id)
-        try { zdb_core.io.storage_io.StorageIo.remove(path)? } catch {
-            zdb_core.io.storage_io.StorageError.FileNotFound => {}
-            e => fail wrap_io(e)
+        match try { zdb_core.io.storage_io.StorageIo.remove(path)? } {
+            .Ok(()) | .Err(.FileNotFound) => {},
+            .Err(e) => fail wrap_io(e),
         }
         // Publish each successful unlink before attempting any more I/O.
         // In particular a failure removing the marker cannot leave the
@@ -4193,7 +4194,7 @@ test "WAL length limits cannot alias the frame durability flag" {
             false
         } catch {
             WalError.FrameTooLarge => true,
-            _ => false,
+            e => fail e,
         }
         assert rejected
     }

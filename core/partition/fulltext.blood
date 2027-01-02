@@ -1056,7 +1056,9 @@ pub fn FulltextIndex.try_install_build(
                 zdb_core.partition.change_journal.ChangeJournal.install_tail(ft.lsm, pid, current, revision)?
             } catch {
                 zdb_core.partition.change_journal.JournalError.CorruptJournalEntry => fail FulltextError.CorruptJournalEntry,
-                _ => return false,
+                zdb_core.partition.change_journal.JournalError.JournalRetentionExpired |
+                zdb_core.partition.change_journal.JournalError.StorageFailure |
+                zdb_core.partition.change_journal.JournalError.InvalidCursor => return false,
             }
             let .Some(page) = move tail else { return false }
             let siblings = list_active_fulltext_defs(ft)

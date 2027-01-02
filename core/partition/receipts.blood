@@ -398,10 +398,10 @@ priv fn receipt_partition_range(partition_id: str) -> zdb_core.codec.storage_cod
 pub fn valid_sweep_key(partition_id: str, key: [u8]) -> bool {
     if key.len == 0u64 || key[0] != zdb_core.codec.storage_codec.KeyFamily.Receipt.to_u8() { return false }
     let pos = 1u64
-    let pid = try { zdb_core.codec.storage_codec.decode_bytes(key, mut pos)? } catch { _ => return false }
+    let pid = zdb_core.codec.storage_codec.decode_bytes(key, mut pos) ?? return false
     if std.bytes.cmp(pid.view_of(), partition_id) != .Equal { return false }
-    let _client = try { zdb_core.codec.storage_codec.decode_bytes(key, mut pos)? } catch { _ => return false }
-    let _mutation = try { zdb_core.codec.storage_codec.decode_bytes(key, mut pos)? } catch { _ => return false }
+    let _client = zdb_core.codec.storage_codec.decode_bytes(key, mut pos) ?? return false
+    let _mutation = zdb_core.codec.storage_codec.decode_bytes(key, mut pos) ?? return false
     pos == key.len
 }
 

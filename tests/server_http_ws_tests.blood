@@ -2474,7 +2474,11 @@ test "http: split HTTP POST with large body growth does not trigger header-slice
                 let s = zdb_server.net_util.connect_tcp_with_timeout(addr, 2000u32)?
                 defer std.sys.Net.close_quiet(move s)
                 zdb_tests.support.http_helpers.send_all(s, headers)?
-                std.tasks.sleep(std.time.millis(30))?
+                // The server must wait for the body before dispatching the frame.
+                let before_body = try {
+                    zdb_server.net_util.wait_socket_readable(s.borrow(), std.sys.Clock.now().saturating_add(30_000_000u64))?
+                }
+                assert before_body is .Err(.RequestTimedOut)
 
                 let off: u64 = 0u64
                 while off < ping_frame.len() {

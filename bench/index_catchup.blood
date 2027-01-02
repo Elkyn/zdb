@@ -68,9 +68,9 @@ priv fn probe(
     let query = if vector { embedding(i % base) } else { Vec.new() }
     let t = zdb_bench.stats.now_ns()
     let n = if vector {
-        try { vi.search(2u32, query.view_of(), 10u64, .Some(64u64))?.len() } catch { _ => return false }
+        (vi.search(2u32, query.view_of(), 10u64, .Some(64u64)) ?? return false).len()
     } else {
-        try { ft.search(.Some(1u32), "anchor", .AllTerms, 10u64)?.len() } catch { _ => return false }
+        (ft.search(.Some(1u32), "anchor", .AllTerms, 10u64) ?? return false).len()
     }
     hist.record(zdb_bench.stats.elapsed_ns_since(t))
     n == 10u64
@@ -84,7 +84,7 @@ priv fn catch_up(
         if try { vi.catch_up_to_revision(end_rev, .None)? } is .Err(_) { return false }
         vi.indexed_revision() == end_rev
     } else {
-        let step = try { ft.catch_up_to_revision(end_rev, .None)? } catch { _ => return false }
+        let step = ft.catch_up_to_revision(end_rev, .None) ?? return false
         !step.rebuilt && step.applied_events == backlog && ft.indexed_revision() == end_rev
     }
 }
@@ -101,7 +101,7 @@ priv fn execute_read(
     expected: u64,
     mut hist: zdb_bench.stats.HdrHistogram,
 ) -> bool needs { zdb_core.io.storage_io.StorageIo } {
-    let path = try { zdb_core.model.path.Path.parse("/items")? } catch { _ => return false }
+    let path = zdb_core.model.path.Path.parse("/items") ?? return false
     let q = zdb_core.codec.wire_payloads.QueryAst { collection_path: move path, limit: .Some(10u32) }
     if vector {
         q.vector = .Some(zdb_core.codec.wire_payloads.VectorQuery {
@@ -116,9 +116,8 @@ priv fn execute_read(
         uid: "reader", claims: .Object(Vec.new()), security_version: pe.current_security_version(), authenticated: true,
     }
     let t = zdb_bench.stats.now_ns()
-    let out = try {
-        zdb_core.query.executor.Executor.execute(pe, q, .Some(auth), zdb_core.query.budgets.QueryBudget {})?
-    } catch { _ => return false }
+    let out = zdb_core.query.executor.Executor.execute(pe, q, .Some(auth), zdb_core.query.budgets.QueryBudget {}) ??
+        return false
     let dt = zdb_bench.stats.elapsed_ns_since(t)
     let .Ok(response) = move out else { return false }
     if response.records.len() != 10u64 { return false }

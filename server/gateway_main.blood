@@ -156,7 +156,7 @@ pub fn GwWsConn.remove_sub_by_gw_id(c: GwWsConn, gw_sub_id: u64) -> Option<GwSub
         let i: u64 = 0u64
         while i < st.sub_ids.len() {
             if st.sub_ids[i].gw_sub_id == gw_sub_id {
-                let rem = try { st.sub_ids.remove(i)? } catch { _ => return Option.None }
+                let rem = st.sub_ids.remove(i) ?? return Option.None
                 let _ = c.transport.remove_sub_id(gw_sub_id)
                 return Option.Some(move rem)
             }
@@ -258,8 +258,8 @@ pub fn extract_wire_route_hash(msg_type: zdb_core.codec.wire_codec.MsgType, payl
     let pos: u64 = 0u64
     let raw_key: str = match msg_type {
         .MutateReq => {
-            let _ = try { zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos)? } catch { _ => return .None }
-            let _ = try { zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos)? } catch { _ => return .None }
+            let _ = zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos) ?? return .None
+            let _ = zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos) ?? return .None
             if pos + 9u64 > payload.len { return .None }
             pos = pos + 8u64
             let has_gen = payload[pos] != 0u8
@@ -270,25 +270,25 @@ pub fn extract_wire_route_hash(msg_type: zdb_core.codec.wire_codec.MsgType, payl
             }
             if pos + 1u64 > payload.len { return .None }
             pos = pos + 1u64
-            let sl = try { zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos)? } catch { _ => return .None }
-            try { std.text.from_utf8_slice(sl)?.clone() } catch { _ => return .None }
+            let sl = zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos) ?? return .None
+            (std.text.from_utf8_slice(sl) ?? return .None).clone()
         }
         .TxReq => {
-            let _ = try { zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos)? } catch { _ => return .None }
-            let _ = try { zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos)? } catch { _ => return .None }
+            let _ = zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos) ?? return .None
+            let _ = zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos) ?? return .None
             if pos + 8u64 > payload.len { return .None }
             pos = pos + 8u64
-            let sl = try { zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos)? } catch { _ => return .None }
-            let s = try { std.text.from_utf8_slice(sl)? } catch { _ => return .None }
+            let sl = zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos) ?? return .None
+            let s = std.text.from_utf8_slice(sl) ?? return .None
             return .Some(zdb_core.model.path.fnv1a64(s))
         }
         .QueryReq | .SubscribeReq => {
-            let sl = try { zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos)? } catch { _ => return .None }
-            try { std.text.from_utf8_slice(sl)?.clone() } catch { _ => return .None }
+            let sl = zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos) ?? return .None
+            (std.text.from_utf8_slice(sl) ?? return .None).clone()
         }
         .SyncPullReq => {
-            let sl = try { zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos)? } catch { _ => return .None }
-            let s = try { std.text.from_utf8_slice(sl)? } catch { _ => return .None }
+            let sl = zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos) ?? return .None
+            let s = std.text.from_utf8_slice(sl) ?? return .None
             return .Some(zdb_core.model.path.fnv1a64(s))
         }
         _ => return .None,
@@ -404,7 +404,7 @@ priv fn unquote_simple_json_string(val_raw: [u8]) -> Option<str> {
     for b in inner {
         if b == 0x5Cu8 { return .None }
     }
-    let s = try { std.text.from_utf8_slice(inner)? } catch { _ => return .None }
+    let s = std.text.from_utf8_slice(inner) ?? return .None
     .Some(s.clone())
 }
 
@@ -471,7 +471,7 @@ pub fn extract_json_admin_route_hash(action_raw: u8, json_body: [u8]) -> Option<
 }
 
 priv fn is_not_leader_error_frame(frame_bytes: [u8]) -> bool {
-    let hdr = try { zdb_core.codec.wire_codec.FrameHeader.decode(frame_bytes)? } catch { _ => return false }
+    let hdr = zdb_core.codec.wire_codec.FrameHeader.decode(frame_bytes) ?? return false
     if hdr.msg_type != .ErrorResp { return false }
     if frame_bytes.len < zdb_core.codec.wire_codec.header_size + 2u64 { return false }
     let code = read_u16_le_slice(frame_bytes, zdb_core.codec.wire_codec.header_size)
@@ -548,7 +548,7 @@ priv fn GatewayConnsTable.take_route(mut ct: GatewayConnsTable, key: RouteKey) -
             subscription: ct.sub_to_conn[idx].core_sub_id,
         }, idx)
     }
-    let entry = try { ct.sub_to_conn.pop_linear()? } catch { _ => return .None }
+    let entry = ct.sub_to_conn.pop_linear() ?? return .None
     let SubRouteEntry { route, .. } = move entry
     .Some(move route)
 }
@@ -821,7 +821,7 @@ priv fn GatewayHandle.evict_client(
         let i: u64 = 0u64
         while i < st.core_clients.len() {
             if st.core_clients[i].session_id == dead.session_id {
-                let r = try { st.core_clients.remove(i)? } catch { _ => return Option.None }
+                let r = st.core_clients.remove(i) ?? return Option.None
                 return Option.Some(move r)
             }
             i = i + 1u64
@@ -829,7 +829,7 @@ priv fn GatewayHandle.evict_client(
         i = 0u64
         while i < st.rpc_pool.len() {
             if st.rpc_pool[i].session_id == dead.session_id {
-                let r = try { st.rpc_pool.remove(i)? } catch { _ => return Option.None }
+                let r = st.rpc_pool.remove(i) ?? return Option.None
                 return Option.Some(move r)
             }
             i = i + 1u64
@@ -860,7 +860,7 @@ priv fn GatewayHandle.acquire_client_for_route(
             false
         }
         if !dialing || std.sys.Clock.now() >= until_ns { break }
-        let _ = try { std.tasks.sleep(std.time.millis(1))? } catch { _ => break }
+        let _ = std.tasks.sleep(std.time.millis(1)) ?? break
     }
     fail .CoreRpcFailed
 }
@@ -885,7 +885,7 @@ priv fn GatewayHandle.try_acquire_route(
         let i: u64 = 0u64
         while i < st.core_clients.len() {
             if st.core_clients[i].is_closed() {
-                let rem = try { st.core_clients.remove(i)? } catch { _ => break }
+                let rem = st.core_clients.remove(i) ?? break
                 if st.preferred_leader_ep is .Some(cur) {
                     if cur == rem.endpoint { st.preferred_leader_ep = .None }
                 }
@@ -1036,7 +1036,7 @@ priv fn GatewayHandle.seed_policy(
     h: GatewayHandle, mut ctx: zdb_core.security.jwt.AuthContext,
 ) -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if h.security.current_version() == 0u64 {
-        let client = try { h.acquire_client_for_route(true, .None, [], true)? } catch { _ => return false }
+        let client = h.acquire_client_for_route(true, .None, [], true) ?? return false
         defer client.close()
         if h.security.current_version() == 0u64 && (try { client.ping()? }) is .Err(_) { return false }
     }
@@ -1071,7 +1071,7 @@ priv fn GatewayHandle.acquire_rpc_client_for_route(
             pending_dial(st.pool_dials.view_of(), target_ep, maintenance)
         }
         if !pending || std.sys.Clock.now() >= until_ns { break }
-        let _ = try { std.tasks.sleep(std.time.millis(1))? } catch { _ => break }
+        let _ = std.tasks.sleep(std.time.millis(1)) ?? break
     }
     fail .CoreRpcFailed
 }
@@ -1116,7 +1116,7 @@ priv fn GatewayHandle.acquire_request_slot(
             let pi: u64 = 0u64
             while pi < st.rpc_pool.len() {
                 if st.rpc_pool[pi].is_closed() {
-                    let rem = try { st.rpc_pool.remove(pi)? } catch { _ => break }
+                    let rem = st.rpc_pool.remove(pi) ?? break
                     std.Vec.push_linear(mut dead_cleanup, move rem)
                     continue
                 }
@@ -1295,9 +1295,7 @@ priv fn GatewayHandle.forward_push(
     if conn.is_auth_expired(now_sec) { conn.mark_closed(); return }
     let off = zdb_core.codec.wire_codec.header_size
     if msg.frame_bytes.len() < off + 8u64 { conn.mark_closed(); return }
-    let hdr = try { zdb_core.codec.wire_codec.FrameHeader.decode(msg.frame_bytes.view_of())? } catch {
-        _ => { conn.mark_closed(); return },
-    }
+    let hdr = zdb_core.codec.wire_codec.FrameHeader.decode(msg.frame_bytes.view_of()) ?? { conn.mark_closed(); return }
     if hdr.msg_type != .SubscribeDelta && hdr.msg_type != .SubscribeResync { conn.mark_closed(); return }
     if read_u64_le_slice(msg.frame_bytes.view_of(), off) != msg.sub_id { conn.mark_closed(); return }
     let frame = move msg.frame_bytes
@@ -1524,11 +1522,8 @@ priv fn GatewayHandle.handle_gw_wire_frame(
             .None => {},
         }
     }
-    let hdr = try {
-        zdb_core.codec.wire_codec.FrameHeader.decode(frame_bytes)?
-    } catch {
-        _ => return zdb_server.wire_handlers.encode_error_frame(0u32, .InvalidArgument, "invalid wire frame header")
-    }
+    let hdr = zdb_core.codec.wire_codec.FrameHeader.decode(frame_bytes) ??
+        return zdb_server.wire_handlers.encode_error_frame(0u32, .InvalidArgument, "invalid wire frame header")
     if !hdr.has_exact_size(frame_bytes.len) {
         return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InvalidArgument, "frame payload length mismatch")
     }
@@ -1549,12 +1544,10 @@ priv fn GatewayHandle.handle_gw_wire_frame(
 
     if hdr.msg_type == .AuthReq {
         let pos: u64 = 0u64
-        let sl = try { zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos)? } catch {
-            _ => return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InvalidArgument, "malformed AuthReq"),
-        }
-        let token = try { std.text.from_utf8_slice(sl)? } catch {
-            _ => return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InvalidArgument, "non-utf8 token"),
-        }
+        let sl = zdb_core.codec.wire_codec.read_bytes_slice(payload, mut pos) ??
+            return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InvalidArgument, "malformed AuthReq")
+        let token = std.text.from_utf8_slice(sl) ??
+            return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InvalidArgument, "non-utf8 token")
         if token.len() == 0u64 && h.config.allow_anonymous_dev {
             if ws_conn_opt is .Some(wc) {
                 let (prev_a, _) = wc.get_auth()
@@ -1577,11 +1570,8 @@ priv fn GatewayHandle.handle_gw_wire_frame(
         if token.len() == 0u64 {
             return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .PermissionDenied, "empty bearer token")
         }
-        let ctx = try {
-            h.jwks_fetcher.validate_token(h.jwt_validation_cfg, token, h.security.current_version())?
-        } catch {
-            _ => return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .PermissionDenied, "invalid bearer token"),
-        }
+        let ctx = h.jwks_fetcher.validate_token(h.jwt_validation_cfg, token, h.security.current_version()) ??
+            return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .PermissionDenied, "invalid bearer token")
         if !h.seed_policy(mut ctx) {
             return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InternalError, "core policy unavailable")
         }
@@ -1658,9 +1648,8 @@ priv fn GatewayHandle.handle_gw_wire_frame(
             return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .PermissionDenied, "unsubscribe requires owning WebSocket connection")
         }
         let pos: u64 = 0u64
-        let gw_sub_id = try { zdb_core.codec.wire_codec.read_u64_le(payload, mut pos)? } catch {
-            _ => return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InvalidArgument, "malformed UnsubscribeReq"),
-        }
+        let gw_sub_id = zdb_core.codec.wire_codec.read_u64_le(payload, mut pos) ??
+            return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InvalidArgument, "malformed UnsubscribeReq")
         if ws_conn_opt is .Some(wc) {
             if move wc.remove_sub_by_gw_id(gw_sub_id) is .Some(entry) {
                 let (ws_cnt, sub_cnt) = std.sync.Shared.with_mutex(h.conns_mu) { mut ct =>
@@ -1727,24 +1716,25 @@ priv fn GatewayHandle.handle_gw_wire_frame(
         tried_nl = Vec.new()
         let attempts: u64 = 0u64
         while attempts < ep_count {
-            let client = try {
+            let client = match move try {
                 if hdr.msg_type == .SubscribeReq {
                     h.acquire_client_for_route(true, route_hash, tried_nl.view_of())?
                 } else {
                     h.acquire_rpc_client_for_route(is_leader_op, route_hash, tried_nl.view_of(),
                         hdr.msg_type == .AdminBackupReq || hdr.msg_type == .AdminIndexReq)?
                 }
-            } catch {
-                GatewayError.MaintenanceBusy => return zdb_server.wire_handlers.encode_error_frame(
+            } {
+                .Ok(value) => move value,
+                .Err(.MaintenanceBusy) => return zdb_server.wire_handlers.encode_error_frame(
                     hdr.request_id, .WriteBusy, "maintenance busy, command not submitted",
                 ),
-                _ => break
+                .Err(_) => break
             }
             let c_ep = client.endpoint.clone()
             // A cached route can point to a stopped leader. Only a failure
             // before we send the mutation permits a fresh route here.
             if changes_state && ep_count > 1u64 &&
-                !(try { client.ping()?.ready } catch { _ => false }) {
+                !((try { client.ping()? }) is .Ok(reply) && reply.ready) {
                 h.clear_route_leader_if(route_hash, c_ep)
                 if client.is_closed() { h.evict_client(c_ep, client) }
                 tried_nl.push(c_ep)
@@ -1847,19 +1837,20 @@ priv fn GatewayHandle.handle_gw_admin_security(
         tried_nl = Vec.new()
         let attempts: u64 = 0u64
         while attempts < ep_count {
-            let client = try {
+            let client = match move try {
                 let maintenance = action == 8u8 || action == 9u8 || action == 12u8 || action == 13u8
                 h.acquire_rpc_client_for_route(true, route_hash, tried_nl.view_of(), maintenance)?
-            } catch {
-                GatewayError.MaintenanceBusy => fail .MaintenanceBusy,
-                _ => break
+            } {
+                .Ok(value) => move value,
+                .Err(.MaintenanceBusy) => fail .MaintenanceBusy,
+                .Err(_) => break
             }
             let c_ep = client.endpoint.clone()
             // A failed readiness check has not sent a command. After the
             // command starts, only an explicit redirect proves non-execution.
             let changes_state = zdb_server.admin_http.admin_changes_state(action)
             if changes_state && ep_count > 1u64 &&
-                !(try { client.ping()?.ready } catch { _ => false }) {
+                !((try { client.ping()? }) is .Ok(reply) && reply.ready) {
                 h.clear_route_leader_if(route_hash, c_ep)
                 if client.is_closed() { h.evict_client(c_ep, client) }
                 tried_nl.push(c_ep)
@@ -1926,17 +1917,13 @@ priv fn GatewayHandle.monitoring_permit(
         return .Some(zdb_server.reply_guard.Authorization.create(version, .None))
     }
     let tok = match bearer_token { .Some(t) => t, .None => return .None }
-    let auth = try {
-        h.jwks_fetcher.validate_token(h.jwt_validation_cfg, tok, version)?
-    } catch {
-        _ => return .None
-    }
+    let auth = h.jwks_fetcher.validate_token(h.jwt_validation_cfg, tok, version) ?? return .None
     if !zdb_core.security.jwt.is_metrics_authorized(auth) { return .None }
     .Some(zdb_server.reply_guard.Authorization.create(version, .Some(auth)))
 }
 
 priv fn is_admin_redirect(body: [u8]) -> bool {
-    let data = try { std.json.Value.parse_bytes(body)? } catch { _ => return false }
+    let data = std.json.Value.parse_bytes(body) ?? return false
     if data.get_view("error") is .Some(code) {
         if code.as_str_view() is .Some(t) { return t == "not_leader" }
     }
@@ -2010,11 +1997,8 @@ priv fn GatewayHandle.dispatch_http(
                 .Some(t) => t,
                 .None => return zdb_server.admin_http.HttpResponseData.error_json(401u16, "permission_denied", "monitoring credentials required"),
             }
-            let auth = try {
-                h.jwks_fetcher.validate_token(h.jwt_validation_cfg, tok, version)?
-            } catch {
-                _ => return zdb_server.admin_http.HttpResponseData.error_json(401u16, "permission_denied", "invalid bearer token"),
-            }
+            let auth = h.jwks_fetcher.validate_token(h.jwt_validation_cfg, tok, version) ??
+                return zdb_server.admin_http.HttpResponseData.error_json(401u16, "permission_denied", "invalid bearer token")
             if !h.seed_policy(mut auth) {
                 return zdb_server.admin_http.HttpResponseData.error_json(503u16, "unavailable", "core policy unavailable")
             }
@@ -2145,9 +2129,8 @@ priv fn GatewayHandle.dispatch_http(
                 if query_param_val(head.query, "id") is .Some(idv) {
                     let sb = std.bytes.Bytes.new()
                     sb.push_str("{\"id\":")
-                    let index_id = try { std.num.parse_u32(idv)? } catch {
-                        _ => return zdb_server.admin_http.HttpResponseData.error_json(400u16, "invalid_argument", "invalid index id"),
-                    }
+                    let index_id = std.num.parse_u32(idv) ??
+                        return zdb_server.admin_http.HttpResponseData.error_json(400u16, "invalid_argument", "invalid index id")
                     if index_id == 0u32 {
                         return zdb_server.admin_http.HttpResponseData.error_json(400u16, "invalid_argument", "invalid index id")
                     }
@@ -2174,10 +2157,14 @@ priv fn GatewayHandle.dispatch_http(
         let (status, rbody, version) = try {
             h.handle_gw_admin_security(http_auth, head.bearer_token, act, eff_body)?
         } catch {
-            GatewayError.MaintenanceBusy => return zdb_server.admin_http.HttpResponseData.error_json(
-                503u16, "maintenance_busy", "another maintenance request is running, command not submitted",
-            ),
-            _ => return zdb_server.admin_http.HttpResponseData.error_json(503u16, "core_rpc_failed", "core rpc failed"),
+            err => {
+                if err is .MaintenanceBusy {
+                    return zdb_server.admin_http.HttpResponseData.error_json(
+                        503u16, "maintenance_busy", "another maintenance request is running, command not submitted",
+                    )
+                }
+                return zdb_server.admin_http.HttpResponseData.error_json(503u16, "core_rpc_failed", "core rpc failed")
+            }
         }
         // Use the core's observation through the final check. A different
         // reader can advance the shared tracker after the RPC returns.
@@ -2259,12 +2246,7 @@ priv fn recv_more_with_timeout(
                 let now = std.sys.Clock.now()
                 if now >= deadline { return false }
                 let wait_ns = std.num.min(deadline - now, 25_000_000u64)
-                let wr = try {
-                    zdb_server.net_util.wait_socket_readable(fd.borrow(), std.sys.Clock.now().saturating_add(wait_ns))?
-                    true
-                } catch {
-                    _ => false
-                }
+                let wr = (try { zdb_server.net_util.wait_socket_readable(fd.borrow(), std.sys.Clock.now().saturating_add(wait_ns))? }) is .Ok(_)
                 if !wr && std.sys.Clock.now() >= deadline { return false }
             }
         }
@@ -2378,13 +2360,8 @@ priv fn run_gw_ws_session(
     // Send 101 Switching Protocols upgrade response.
     let accept_val = zdb_server.http_codec.compute_ws_accept(ws_key)
     let hdr = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_val}\r\n\r\n"
-    let wr_ok = try {
-        let dl = std.sys.Clock.now().saturating_add(5_000_000_000u64)
-        zdb_server.net_util.write_all_bounded_with_stop(fd, std.bytes.of_str(hdr).view_of(), dl, .Some(std.sync.Shared.share(h.stop_flag)))?
-        true
-    } catch {
-        _ => false
-    }
+    let wr_ok = (try { let dl = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+        zdb_server.net_util.write_all_bounded_with_stop(fd, std.bytes.of_str(hdr).view_of(), dl, .Some(std.sync.Shared.share(h.stop_flag)))? }) is .Ok(_)
     if !wr_ok {
         if inc_unauth {
             let _ = std.sync.Shared.with(h.unauth_ws_count) { a => a.fetch_sub(1u64, .Relaxed) }
@@ -2412,7 +2389,7 @@ priv fn run_gw_ws_session(
             let i: u64 = 0u64
             while i < ct.ws_conns.len() {
                 if ct.ws_conns[i].id == conn_id {
-                    let rem = try { ct.ws_conns.remove(i)? } catch { _ => break }
+                    let rem = ct.ws_conns.remove(i) ?? break
                     rem.close()
                     break
                 }
@@ -2672,12 +2649,7 @@ priv fn handle_gw_http_conn(
             !(std.sync.Shared.with(h.stop_flag) { a => a.load(.Acquire) })
 
         let resp = h.dispatch_http(head, body.view_of())
-        let w_ok = try {
-            resp.write_bounded(fd, keep_alive, h.security, h.stop_flag.share(), http_write_timeout_ms)?
-            true
-        } catch {
-            _ => false
-        }
+        let w_ok = (try { resp.write_bounded(fd, keep_alive, h.security, h.stop_flag.share(), http_write_timeout_ms)? }) is .Ok(_)
         zdb_server.http_codec.consume_prefix(mut buf, total_len)
         req_count = req_count + 1u64
         if !keep_alive || !w_ok { return }
@@ -2782,12 +2754,7 @@ pub fn GatewayServer.start_with_quotas(
     }
     let gw_sec = cfg.effective_gateway_secret()
     for ep in eps.view_of() {
-        let ok = try {
-            zdb_server.cluster_crypto.validate_cluster_secret_for_address(ep, gw_sec)?
-            true
-        } catch {
-            _ => false
-        }
+        let ok = (try { zdb_server.cluster_crypto.validate_cluster_secret_for_address(ep, gw_sec)? }) is .Ok(_)
         if !ok { fail .InsecureClusterSecret }
     }
 
@@ -2841,12 +2808,7 @@ pub fn GatewayServer.start_with_quotas(
     }
     if cfg.jwks_url.len() > 0u64 {
         let now_ns = zdb_core.io.clock.Clock.now_ns()
-        let load_ok = try {
-            let _ = jwks.load_from_url(cfg.jwks_url, now_ns, .None)?
-            true
-        } catch {
-            _ => false
-        }
+        let load_ok = (try { jwks.load_from_url(cfg.jwks_url, now_ns, .None)? }) is .Ok(_)
         if !load_ok {
             jwks.close()
             waker.release()

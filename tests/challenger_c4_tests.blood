@@ -384,11 +384,9 @@ test "c4.server.lsm_background_compaction: sustained writes rotate memtable and 
                     // A flush expands packed values into independent disk
                     // entries. Wait for the worker to publish the table.
                     let st = rt.lsm.stats()
-                    let waits = 0u64
-                    while st.bg_flushes_completed == 0u64 && waits < 500u64 {
+                    let publication = zdb_core_posix.test_deadline.Deadline.after_ms(5000u64)
+                    while st.bg_flushes_completed == 0u64 && publication.retry() {
                         assert st.maintenance_errors == 0u64
-                        std.tasks.sleep(std.time.millis(10))?
-                        waits = waits + 1u64
                         st = rt.lsm.stats()
                     }
                     assert st.total_sst_count > 0u64
@@ -960,7 +958,7 @@ test "c4.ws_http.frames_and_408_timeout: unmasked/fragmented/preauth WS rejectio
             data_dir: dir.clone(),
             listen: "127.0.0.1:0",
             allow_anonymous_dev: false,
-            jwt_hs256_secret: jwt_sec.clone(),
+            jwt_hs256_secret: jwt_sec,
             ws_auth_deadline_ms: 150u32,
         }
         let opts = zdb_server.http_ws.RuntimeOptions {
@@ -1115,8 +1113,10 @@ test "c4.ws_http.expired_jwt_closes_session: expired JWT closes active WS connec
                 let ar_exp = zdb_tests.support.http_helpers.read_next_ws_payload(mut rx_exp, fd_exp)?
                 assert zdb_core.codec.wire_codec.FrameHeader.decode(ar_exp.view_of())?.msg_type == .AuthResp
 
-                // Sleep past `exp = now_sec + 1` (wait 2.1s to cross integer second boundary cleanly)
-                std.tasks.sleep(std.time.millis(2100))?
+                // The verifier uses integer wall-clock seconds. Send the ping only after expiry.
+                assert zdb_core_posix.test_deadline.wait_until(2100u64) {
+                    std.sys.Clock.wall().ns / 1_000_000_000i64 >= now_sec + 1i64
+                }
                 let ping_f = build_ws_frame_raw(true, 9u8, true, [])
                 let _ = try { zdb_tests.support.http_helpers.send_all(fd_exp, ping_f.view_of())? }
                 let exp_raw = read_all_bounded_ms(fd_exp, 1200u64)
@@ -1383,7 +1383,16 @@ test "c4.gateway_core_rpc: ws_per_source quota, unauth_ws_count release on auth/
                     let _ = rx1
                     let _ = rx2
                 }
-                std.tasks.sleep(std.time.millis(50))?
+                // Closing the two sockets must return the reserved source slots.
+                let quota = zdb_core_posix.test_deadline.Deadline.after_ms(1000u64)
+                let released = false
+                while !released {
+                    let status = zdb_tests.support.http_helpers.send_ws_handshake_status(gw_addr, "/ws", "127.0.0.1", .None)?
+                    if status == 101u16 { released = true; break }
+                    assert status == 503u16
+                    if !quota.retry() { break }
+                }
+                assert released
             }
         }
     }
@@ -1613,13 +1622,7 @@ test "c4.raft.compact_and_gc_raft_floor: /admin/raft/compact advances snapshot_i
 
                 // Wait for single-node Raft leader
                 rh.trigger_election_timeout(0u32)?
-                let wi: u64 = 0u64
-                while wi < 50u64 {
-                    if rh.is_leader(0u32) { break }
-                    std.tasks.sleep(std.time.millis(20))?
-                    wi = wi + 1u64
-                }
-                assert rh.is_leader(0u32)
+                assert zdb_core_posix.test_deadline.wait_until(1000u64) { rh.is_leader(0u32) }
 
                 // Propose 15 mutations
                 let mi: u64 = 0u64

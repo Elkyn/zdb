@@ -1584,7 +1584,7 @@ pub fn build_point_offsets(block: [u8]) -> Vec<u16> {
     if block.len < 512u64 || block.len > 65535u64 {
         return Vec.new()
     }
-    let end = data_block_payload_end(block, true) catch { _ => return Vec.new() }
+    let end = data_block_payload_end(block, true) ?? return Vec.new()
     let data = block[0..end]
     let count = end >> 5u64
     if count < 8u64 { return Vec.new() }
@@ -1600,7 +1600,7 @@ pub fn build_point_offsets(block: [u8]) -> Vec<u16> {
             }
             restart = restart + 1u64
         }
-        let dec = decode_entry_slice(data, pos) catch { _ => return Vec.new() }
+        let dec = decode_entry_slice(data, pos) ?? return Vec.new()
         let (hash, _) = zdb_core.storage.bloom.hash_pair_v2(data[dec.key_start..dec.key_end])
         let index = (hash.to_u64() * count) >> 32u64
         for _probe in 0u64..4u64 {
