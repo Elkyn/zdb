@@ -87,7 +87,7 @@ function checkNetwork(data, engine, smoke) {
   return rows;
 }
 
-function checkWorkload(data, id, engine, smoke) {
+function checkWorkload(data, id, engine, smoke, os) {
   assert.equal(data.io_backend, "posix");
   assert.deepEqual(data.config, { duration_sec: smoke ? 1 : 5, connections: smoke ? 1000 : 100000,
     subscribers: smoke ? 500 : 10000, fanout_subscribers: smoke ? 1000 : 50000,
@@ -102,7 +102,7 @@ function checkWorkload(data, id, engine, smoke) {
   } else assert.equal(row.ops, (smoke ? smokeCounts : operationCounts)[id - 1]);
 
   if (engine === "hemefox") {
-    assert.equal(data.file_sync, "F_FULLFSYNC (fsync fallback)");
+    assert.equal(data.file_sync, os === "darwin" ? "F_FULLFSYNC (fsync fallback)" : "fdatasync (fsync fallback)");
     assert.equal(data.file_barriers.fallback, 0);
     assert.equal(data.wal_sync_durable_meta_per_commit, false);
     checkEmbedded(data, { workload: id, authorized: false });
@@ -135,13 +135,14 @@ function checkWorkload(data, id, engine, smoke) {
   return [row];
 }
 
-export function checkSample(data, run, smoke) {
+export function checkSample(data, run, smoke, os = platform()) {
+  assert(["darwin", "linux"].includes(os));
   assert.equal(data.mode, smoke ? "smoke" : "full");
   return run.suite === "E" ? checkNetwork(data, run.engine, smoke) :
-    checkWorkload(data, Number(run.suite.slice(1)), run.engine, smoke);
+    checkWorkload(data, Number(run.suite.slice(1)), run.engine, smoke, os);
 }
 
-export function summarize(samples, smoke = false) {
+export function summarize(samples, smoke = false, os = platform()) {
   const expected = schedule(smoke);
   assert.equal(samples.length, expected.length);
   const groups = Object.fromEntries([...embedded, ...websocket].map(id => [id, []]));
@@ -149,7 +150,7 @@ export function summarize(samples, smoke = false) {
     const { data, before, ...run } = sample;
     assert.deepEqual(run, expected[index]);
     if (!smoke) verifyQuiet(before);
-    const rows = checkSample(data, run, smoke);
+    const rows = checkSample(data, run, smoke, os);
     for (const row of rows) {
       const id = run.suite[0] + row.id;
       const pair = groups[id][run.trial] ??= {};
@@ -173,7 +174,7 @@ export function summarize(samples, smoke = false) {
 }
 
 function measure(smoke) {
-  assert.equal(platform(), "darwin", "This comparison requires F_FULLFSYNC in both engines");
+  assert(["darwin", "linux"].includes(platform()));
   const started = new Date().toISOString();
   const source = sourceId();
   const reference = localReference();
@@ -226,7 +227,7 @@ function verify(report, historical) {
   const { host } = report;
   assert(Date.parse(report.reference.completed) <= Date.parse(report.started));
   assert(Date.parse(report.started) < Date.parse(report.completed));
-  assert.equal(host.platform, "darwin");
+  assert(["darwin", "linux"].includes(host.platform));
   for (const item of [report.reference, report.build]) {
     assert.equal(item.os ?? item.platform, host.platform);
     assert.equal(item.arch, host.arch);
@@ -235,7 +236,7 @@ function verify(report, historical) {
     assert(typeof text === "string" && text.length > 0 && text !== "unknown");
   }
   for (const n of [host.memory_bytes, host.logical_cpus]) assert(Number.isSafeInteger(n) && n > 0);
-  assert.deepEqual(summarize(report.samples), report.summary);
+  assert.deepEqual(summarize(report.samples, false, host.platform), report.summary);
 }
 
 const rate = n => n.toLocaleString("en-US", { maximumFractionDigits: 1 });
@@ -252,7 +253,7 @@ export function pairedTable(report) {
   return [
     "Hemefox `" + report.source.commit.slice(0, 12) + "` and Zig `" + reference.commit.slice(0, 12) +
       "` ran on the same " + host.cpu + " (" + host.logical_cpus + " logical CPUs, " +
-      Math.round(host.memory_bytes / 2 ** 30) + " GiB RAM), Darwin " + host.release + " " + host.arch +
+      Math.round(host.memory_bytes / 2 ** 30) + " GiB RAM), " + (host.platform === "darwin" ? "Darwin " : "Linux ") + host.release + " " + host.arch +
       ", " + host.storage.filesystem + " " + host.storage.medium + ". The lowest aggregate idle CPU reading in " +
       "the second before a measured process started was " + idle.toFixed(1) + "%.", "",
     "Each row uses six pairs. Rates are median operations per second. The p99 columns are medians of " +

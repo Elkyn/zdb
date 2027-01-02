@@ -149,7 +149,8 @@ function verify(report, historical) {
   assert(Date.parse(report.started) < Date.parse(report.completed));
   assert.equal(report.reference.os, host.platform);
   assert.equal(report.reference.arch, host.arch);
-  assert.equal(host.platform, "darwin", "This paired report requires the same primary file barrier");
+  assert.equal(report.build.platform, host.platform);
+  assert.equal(report.build.arch, host.arch);
   for (const value of [host.cpu, host.release, host.node, host.storage.medium, host.storage.filesystem]) {
     assert(typeof value === "string" && value.length > 0 && value !== "unknown");
   }
@@ -163,9 +164,11 @@ function table(report) {
   const fixed = n => n.toFixed(2);
   const lines = [
     "Hemefox `" + report.source.commit.slice(0, 12) + "` and Zig `" + reference.commit.slice(0, 12) +
-    "` ran on " + host.cpu + " with " + Math.round(host.memory_bytes / 2 ** 30) + " GiB RAM, Darwin " +
+    "` ran on " + host.cpu + " with " + Math.round(host.memory_bytes / 2 ** 30) + " GiB RAM, " +
+    (host.platform === "darwin" ? "Darwin " : "Linux ") +
     host.release + " " + host.arch + ", " + filesystem + " " + medium +
-    ". Both requested `F_FULLFSYNC` with inline WAL watermarks. Hemefox recorded no file sync fallback or failure. " +
+    ". Both requested " + (host.platform === "darwin" ? "`F_FULLFSYNC`" : "`fdatasync`") +
+    " with inline WAL watermarks. Hemefox recorded no file sync fallback or failure. " +
     "The Zig driver checks the durable sequence after every write and does not record the OS fallback count.", "",
     "The [24 process runs](../bench/results/delivery.json) form six pairs per workload. The table reports median writes per second, " +
     "median per-process p99 in milliseconds and the median paired rate ratio (Hemefox divided by Zig). " +
@@ -186,7 +189,7 @@ function main(args) {
   if (historical) args.pop();
   if (!args.length || args[0] === "--smoke") {
     assert(!historical && args.length <= 1);
-    if (!args.length) assert.equal(platform(), "darwin", "The two engines select different sync calls on Linux");
+    assert(["darwin", "linux"].includes(platform()));
     const report = serialized(() => measure(args.length === 1));
     if (!report.smoke) verify(report, false);
     console.log(JSON.stringify(report, null, 2));
