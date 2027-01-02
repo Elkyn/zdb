@@ -150,7 +150,7 @@ node bench/compare/run_gateway_load.mjs --raft --maintenance > build/gateway-raf
 node bench/compare/check_gateway_load.mjs build/gateway*.json
 ```
 
-Measured at `75d2d9162671` with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. Across all storage processes the measured intervals recorded 1,712 `F_FULLFSYNC` calls, 0 `fdatasync` calls, 0 `fsync` fallbacks and 0 failed file barriers. The WAL used an inline watermark with 1,712 segment syncs and 0 separate watermark syncs. These counts include background I/O.
+Measured at `f24d617d1b20` with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. Across all storage processes the measured intervals recorded 1,712 `F_FULLFSYNC` calls, 0 `fdatasync` calls, 0 `fsync` fallbacks and 0 failed file barriers. The WAL used an inline watermark with 1,712 segment syncs and 0 separate watermark syncs. These counts include background I/O.
 
 The client and all servers shared one machine with 48 GiB of RAM and an internal SSD. Each write included a 256-byte text field. The driver generates temporary HS256 credentials and uses owner-based policies, encrypted core RPC and plain WebSockets on loopback. Keep these listeners local.
 
@@ -158,10 +158,10 @@ Each link opens the raw measurements, including the build record, binary hash an
 
 | Topology | Clients | Rounds | Deliveries | Subscribe ACK | Write reply | Last callback |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| [Standalone](../bench/results/gateway-48.json) | 48 | 100 | 4,800 | 7.615 | 6.061 | 8.308 |
-| [Standalone](../bench/results/gateway-96.json) | 96 | 300 | 28,800 | 9.766 | 8.091 | 11.311 |
-| [Raft, indexes ready](../bench/results/gateway-raft-prebuilt.json) | 48 | 100 | 4,800 | 26.491 | 21.265 | 28.672 |
-| [Raft, building indexes](../bench/results/gateway-raft-maintenance.json) | 48 | 100 | 4,800 | 45.667 | 36.348 | 45.489 |
+| [Standalone](../bench/results/gateway-48.json) | 48 | 100 | 4,800 | 6.995 | 6.182 | 7.968 |
+| [Standalone](../bench/results/gateway-96.json) | 96 | 300 | 28,800 | 8.646 | 6.243 | 9.690 |
+| [Raft, indexes ready](../bench/results/gateway-raft-prebuilt.json) | 48 | 100 | 4,800 | 25.987 | 19.767 | 26.875 |
+| [Raft, building indexes](../bench/results/gateway-raft-maintenance.json) | 48 | 100 | 4,800 | 80.716 | 67.963 | 96.093 |
 
 Both Raft runs use two groups, 512 seed records and two probe documents. The full-text index covers the text field. The vector index uses 16 dimensions, cosine distance, `m=8` and `ef_construction=32`. The standalone runs omit the seed records and vectors. Compare index overhead only within the Raft pair.
 
@@ -171,7 +171,7 @@ Times below are milliseconds. Medians cover only overlapping writes. Maximums co
 
 | Raft indexes | Writes during builds | Median reply | Median last callback | Max reply | Max last callback | Peak RSS KiB | RSS samples |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Ready | 0 | — | — | 23.457 | 29.155 | 90,176 | 17 |
-| Online | 7 | 26.611 | 37.852 | 229.294 | 282.814 | 90,608 | 19 |
+| Ready | 0 | — | — | 20.415 | 27.287 | 89,824 | 17 |
+| Online | 15 | 27.256 | 37.365 | 75.811 | 112.047 | 89,520 | 19 |
 
 RSS is the largest sampled sum across the five server processes. The driver reads `ps` before the first round, between rounds at intervals of at least 150 ms and after completion. Samples exclude the client, can miss short peaks and can count shared pages more than once.

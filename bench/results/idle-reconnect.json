@@ -15,29 +15,29 @@
       10000
     ]
   },
-  "started": "2027-01-02T06:46:48.076Z",
+  "started": "2027-01-02T13:11:10.551Z",
   "source": {
-    "commit": "b4c0a8cf685b3b3d28f55a2efed4329e11916664",
+    "commit": "f24d617d1b20d725b698b9c2783c2a62a02be8ad",
     "dirty": false,
-    "inputs_sha256": "999ebb67132c661e1545c4eb7723f15bb9a2d10167036c70bc18952cda310ec2"
+    "inputs_sha256": "43c7adb793da23e1b38da46918c8166ad227c64f1e149e8998d81a66e0aedb68"
   },
-  "binary_sha256": "37e3a511d6bc8043d839243c0176248f8198bf481ef662c0416b82dd2f32fa9b",
+  "binary_sha256": "ccdb574f671482a71c22c479bed835932492a58b25cbc6bccb00a7106332c449",
   "build": {
     "format": 2,
     "source": {
-      "commit": "b4c0a8cf685b3b3d28f55a2efed4329e11916664",
+      "commit": "f24d617d1b20d725b698b9c2783c2a62a02be8ad",
       "dirty": false,
-      "inputs_sha256": "999ebb67132c661e1545c4eb7723f15bb9a2d10167036c70bc18952cda310ec2"
+      "inputs_sha256": "43c7adb793da23e1b38da46918c8166ad227c64f1e149e8998d81a66e0aedb68"
     },
-    "tree": "4ec8eb7f4d83b0b46ea5bbc9b05dec894244f4ea",
-    "archive_sha256": "9665fd175b264eb6f6ea19d6ace13fc8b69472b6487dfcaddf27e46bbf0a7597",
+    "tree": "4acb891e7b38b3858d0778fdfe79426973456187",
+    "archive_sha256": "24b3003fec3e45d4fe3014b0b29425f70c217937c9cec37e188baac2e53de3a1",
     "compiler": "blood 0.0.28 (#43475fb3, store vintage #b6a0044a)",
     "platform": "darwin",
     "arch": "arm64",
     "command": "bash scripts/build.sh tools",
     "blood_cpu": null,
-    "started": "2027-01-02T06:46:38.560Z",
-    "completed": "2027-01-02T06:46:47.892Z",
+    "started": "2027-01-02T12:43:32.661Z",
+    "completed": "2027-01-02T12:43:38.721Z",
     "log": [
       "Building for Darwin arm64, CPU default, CRC provider arm_crc",
       "ok: built hemefox.arm_crc.main -> build/bin/hemefox",
@@ -48,15 +48,15 @@
       "CRC-32C, WAL and SST format verification passed"
     ],
     "binaries": {
-      "hemefox": "37e3a511d6bc8043d839243c0176248f8198bf481ef662c0416b82dd2f32fa9b",
-      "hemefox-bench": "3f21a74888724fd84112ac7a32e1cc515a2efa2b6059d339ee914f09cf466dfa"
+      "hemefox": "ccdb574f671482a71c22c479bed835932492a58b25cbc6bccb00a7106332c449",
+      "hemefox-bench": "3a64bb92868fa97e96a3845ec356865b9706c334612e39b4ec5c1ff1f7dff3d7"
     },
     "checks": {
       "hemefox": {
         "args": [
           "--verify-crc"
         ],
-        "sha256": "37e3a511d6bc8043d839243c0176248f8198bf481ef662c0416b82dd2f32fa9b",
+        "sha256": "ccdb574f671482a71c22c479bed835932492a58b25cbc6bccb00a7106332c449",
         "status": 0,
         "stdout": "",
         "stderr": "CRC-32C, WAL and SST format verification passed"
@@ -65,7 +65,7 @@
         "args": [
           "--verify-crc"
         ],
-        "sha256": "3f21a74888724fd84112ac7a32e1cc515a2efa2b6059d339ee914f09cf466dfa",
+        "sha256": "3a64bb92868fa97e96a3845ec356865b9706c334612e39b4ec5c1ff1f7dff3d7",
         "status": 0,
         "stdout": "",
         "stderr": "CRC-32C, WAL and SST format verification passed"
@@ -83,7 +83,7 @@
       "reads": 100,
       "high_water": 8,
       "pulls": 1,
-      "ms": 3.6689999999999827,
+      "ms": 3.1485829999999737,
       "cursor": "2",
       "checked": 100
     },
@@ -93,7 +93,7 @@
       "reads": 100,
       "high_water": 8,
       "pulls": 1,
-      "ms": 3.5885829999999714,
+      "ms": 2.862291999999968,
       "cursor": "2",
       "checked": 100
     },
@@ -103,7 +103,7 @@
       "reads": 100,
       "high_water": 8,
       "pulls": 1,
-      "ms": 3.3711250000000064,
+      "ms": 2.672957999999994,
       "cursor": "2",
       "checked": 100
     },
@@ -113,7 +113,7 @@
       "reads": 100,
       "high_water": 8,
       "pulls": 1,
-      "ms": 3.4419999999998936,
+      "ms": 2.633125000000007,
       "cursor": "2",
       "checked": 100
     },
@@ -123,7 +123,7 @@
       "reads": 100,
       "high_water": 8,
       "pulls": 1,
-      "ms": 3.3944159999999783,
+      "ms": 2.5812910000000215,
       "cursor": "2",
       "checked": 100
     },
@@ -133,7 +133,7 @@
       "reads": 1000,
       "high_water": 8,
       "pulls": 1,
-      "ms": 22.663667000000032,
+      "ms": 17.120959000000084,
       "cursor": "20",
       "checked": 1000
     },
@@ -143,7 +143,7 @@
       "reads": 1000,
       "high_water": 8,
       "pulls": 1,
-      "ms": 22.744249999999965,
+      "ms": 17.056666999999948,
       "cursor": "20",
       "checked": 1000
     },
@@ -153,7 +153,7 @@
       "reads": 1000,
       "high_water": 8,
       "pulls": 1,
-      "ms": 22.208375000000046,
+      "ms": 16.510708000000022,
       "cursor": "20",
       "checked": 1000
     },
@@ -163,7 +163,7 @@
       "reads": 1000,
       "high_water": 8,
       "pulls": 1,
-      "ms": 20.32741599999997,
+      "ms": 13.866667000000007,
       "cursor": "20",
       "checked": 1000
     },
@@ -173,7 +173,7 @@
       "reads": 1000,
       "high_water": 8,
       "pulls": 1,
-      "ms": 18.648916999999983,
+      "ms": 12.05058299999996,
       "cursor": "20",
       "checked": 1000
     },
@@ -183,7 +183,7 @@
       "reads": 10000,
       "high_water": 8,
       "pulls": 1,
-      "ms": 166.72024999999985,
+      "ms": 121.59095799999977,
       "cursor": "200",
       "checked": 10000
     },
@@ -193,7 +193,7 @@
       "reads": 10000,
       "high_water": 8,
       "pulls": 1,
-      "ms": 160.4345000000003,
+      "ms": 116.75624999999991,
       "cursor": "200",
       "checked": 10000
     },
@@ -203,7 +203,7 @@
       "reads": 10000,
       "high_water": 8,
       "pulls": 1,
-      "ms": 158.6933339999996,
+      "ms": 115.72954200000004,
       "cursor": "200",
       "checked": 10000
     },
@@ -213,7 +213,7 @@
       "reads": 10000,
       "high_water": 8,
       "pulls": 1,
-      "ms": 164.83108300000004,
+      "ms": 115.017875,
       "cursor": "200",
       "checked": 10000
     },
@@ -223,13 +223,13 @@
       "reads": 10000,
       "high_water": 8,
       "pulls": 1,
-      "ms": 157.22029199999997,
+      "ms": 124.45179199999984,
       "cursor": "200",
       "checked": 10000
     }
   ],
   "storage": {
-    "observed_at": "2027-01-02T06:46:48.127Z",
+    "observed_at": "2027-01-02T13:11:10.588Z",
     "filesystem": "APFS",
     "medium": "SSD",
     "location": "Internal",

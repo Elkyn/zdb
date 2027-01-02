@@ -72,35 +72,35 @@ Build from a clean checkout with `node bench/compare/build_release.mjs`. Run `no
 
 From a checkout with full Git history, run `node bench/compare/verify_storage_set.mjs --historical` to check the published reports. It recalculates the four reports, checks their shared build and benchmark executable, and compares the storage tables with the samples. It hashes the measured input files in the recorded Git tree. Omit `--historical` to require that your checkout matches the recorded commit as well. After replacing the reports, use `--update-tables` to regenerate the tables for a matching checkout.
 
-The [54 checkpoint captures and 336 archive polls](../bench/results/storage-maintenance.json) at commit `ef3fb15b0411` ran on an Apple M5 Max with 48 GiB of memory and an internal 2 TB APFS SSD. The macOS arm64 release build used Blood 0.0.28, Arm CRC32C, full file sync and a separate durable watermark. Each row in the first two tables summarizes six calls.
+The [54 checkpoint captures and 336 archive polls](../bench/results/storage-maintenance.json) at commit `f24d617d1b20` ran on an Apple M5 Max with 48 GiB of memory and an internal 2 TB APFS SSD. The macOS arm64 release build used Blood 0.0.28, Arm CRC32C, full file sync and a separate durable watermark. Each row in the first two tables summarizes six calls.
 
 | L0 files at start | Fastest (ms) | Median (ms) | Slowest (ms) | Captures in trial order (ms) |
 | ---: | ---: | ---: | ---: | --- |
-| 0 | 13.705 | 14.879 | 18.570 | 13.705 / 15.113 / 18.570 / 14.644 / 15.996 / 14.532 |
-| 1 | 14.013 | 14.930 | 15.654 | 14.013 / 14.594 / 15.582 / 14.926 / 15.654 / 14.934 |
-| 2 | 13.800 | 16.017 | 16.960 | 13.800 / 14.966 / 16.960 / 16.506 / 16.934 / 15.528 |
-| 3 | 14.001 | 17.202 | 19.535 | 14.001 / 15.387 / 19.535 / 17.765 / 17.493 / 16.912 |
-| 4 | 13.773 | 17.417 | 17.823 | 13.773 / 14.990 / 17.811 / 17.419 / 17.823 / 17.416 |
-| 5 | 13.925 | 17.600 | 18.490 | 13.925 / 15.544 / 18.490 / 17.715 / 17.485 / 17.881 |
-| 6 | 14.827 | 17.402 | 19.771 | 14.827 / 16.794 / 17.832 / 17.438 / 19.771 / 17.365 |
-| 7 | 14.965 | 17.603 | 24.862 | 14.965 / 16.396 / 18.517 / 17.781 / 17.424 / 24.862 |
+| 0 | 12.510 | 13.110 | 13.398 | 12.510 / 13.398 / 12.999 / 13.146 / 13.394 / 13.074 |
+| 1 | 12.244 | 12.682 | 13.429 | 12.707 / 13.164 / 12.656 / 13.429 / 12.244 / 12.597 |
+| 2 | 12.475 | 13.087 | 13.510 | 12.475 / 13.510 / 12.967 / 13.150 / 13.494 / 13.023 |
+| 3 | 13.275 | 13.739 | 14.547 | 13.625 / 14.037 / 14.547 / 13.275 / 13.852 / 13.332 |
+| 4 | 13.274 | 13.861 | 14.006 | 13.274 / 14.006 / 13.856 / 13.747 / 14.003 / 13.866 |
+| 5 | 12.535 | 13.397 | 14.175 | 12.535 / 13.073 / 14.175 / 13.102 / 13.692 / 14.044 |
+| 6 | 12.832 | 13.133 | 14.065 | 13.250 / 13.015 / 12.915 / 13.630 / 14.065 / 12.832 |
+| 7 | 13.169 | 13.689 | 14.230 | 13.414 / 13.691 / 14.186 / 13.169 / 13.686 / 14.230 |
 
 The three operations below overlap. Their times cannot be added. The write latency includes waiting for the checkpoint and syncing the write itself.
 
 | Overlapping operation | Fastest (ms) | Median (ms) | Slowest (ms) | Calls in trial order (ms) |
 | --- | ---: | ---: | ---: | --- |
-| Compaction | 34.944 | 37.001 | 38.150 | 37.961 / 38.150 / 38.048 / 34.944 / 36.006 / 36.040 |
-| Checkpoint | 54.546 | 55.568 | 57.534 | 57.464 / 57.534 / 56.474 / 54.621 / 54.663 / 54.546 |
-| Durable write | 61.496 | 62.528 | 65.486 | 64.243 / 65.486 / 63.419 / 61.637 / 61.544 / 61.496 |
+| Compaction | 22.544 | 24.515 | 28.102 | 28.102 / 24.531 / 22.544 / 25.566 / 24.499 / 23.001 |
+| Checkpoint | 38.968 | 41.821 | 45.388 | 45.388 / 42.830 / 38.968 / 43.755 / 40.812 / 40.423 |
+| Durable write | 45.759 | 49.540 | 53.238 | 53.238 / 50.770 / 45.759 / 51.711 / 47.696 / 48.309 |
 
 Each archive row reports one run of 21 polls. The counts and byte totals repeat across four trials. Elapsed times show the minimum, median and maximum of the four trial totals for time inside the polling calls. Lag counts consecutive durable writes still missing from the published archive.
 
 | Value | Upload threshold | Uploads | New bytes | Segment bytes sent | Max lag (writes) | Min / median / max (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 4 KiB | Every change | 21 | 86,788 | 954,828 | 0 | 360.887 / 375.361 / 381.689 |
-| 4 KiB | 256 KiB | 3 | 86,788 | 136,404 | 9 | 66.852 / 67.312 / 68.189 |
-| 64 KiB | Every change | 21 | 1,377,028 | 15,147,468 | 0 | 412.844 / 418.820 / 493.813 |
-| 64 KiB | 256 KiB | 6 | 1,377,028 | 4,327,848 | 3 | 127.096 / 130.439 / 134.257 |
+| 4 KiB | Every change | 21 | 86,788 | 954,828 | 0 | 379.085 / 382.542 / 393.350 |
+| 4 KiB | 256 KiB | 3 | 86,788 | 136,404 | 9 | 67.091 / 68.946 / 70.056 |
+| 64 KiB | Every change | 21 | 1,377,028 | 15,147,468 | 0 | 412.578 / 419.127 / 444.647 |
+| 64 KiB | 256 KiB | 6 | 1,377,028 | 4,327,848 | 3 | 126.025 / 130.606 / 132.248 |
 
 ### Continuous archiving
 
@@ -269,18 +269,18 @@ An idle authenticated reconnect can require reading the full local cache. The cl
 
 ### Range coverage cost
 
-The [range measurements](../bench/results/range-coverage.json) at commit `ef3fb15b0411` time one in-memory check for a covering deletion at a snapshot. The data is from an Apple M5 Max, 48 GiB, macOS arm64, Blood 0.0.28 release build. Values are median nanoseconds per lookup over six paired trials of 4,096 probes each, with alternating execution order. At eight ranges the engine scans directly. The comparison loop scans every interval at every size.
+The [range measurements](../bench/results/range-coverage.json) at commit `f24d617d1b20` time one in-memory check for a covering deletion at a snapshot. The data is from an Apple M5 Max, 48 GiB, macOS arm64, Blood 0.0.28 release build. Values are median nanoseconds per lookup over six paired trials of 4,096 probes each, with alternating execution order. At eight ranges the engine scans directly. The comparison loop scans every interval at every size.
 
 | Ranges | Shape | Engine ns | Direct scan ns |
 | ---: | --- | ---: | ---: |
-| 8 | Disjoint | 31.6 | 27.5 |
-| 8 | Overlapping | 31.1 | 29.0 |
-| 128 | Disjoint | 63.2 | 369.4 |
-| 128 | Overlapping | 156.9 | 430.1 |
-| 2,048 | Disjoint | 122.3 | 5369.7 |
-| 2,048 | Overlapping | 940.6 | 6301.6 |
-| 8,192 | Disjoint | 167.6 | 20644.1 |
-| 8,192 | Overlapping | 2259.7 | 21805.2 |
+| 8 | Disjoint | 19.6 | 17.6 |
+| 8 | Overlapping | 18.2 | 17.2 |
+| 128 | Disjoint | 40.6 | 212.5 |
+| 128 | Overlapping | 91.0 | 243.8 |
+| 2,048 | Disjoint | 78.3 | 3232.0 |
+| 2,048 | Overlapping | 570.8 | 3762.4 |
+| 8,192 | Disjoint | 115.0 | 12930.5 |
+| 8,192 | Overlapping | 1478.6 | 14508.0 |
 
 Each range has a different start key and sequence. Disjoint ranges cover every other key. Overlapping ranges each cover half the key space. One third of probes use an earlier snapshot. The timed loop includes generating the key, selecting the snapshot and accumulating a checksum. Insertion, disk I/O and document lookup are excluded. The report records one construction time per fixture. The checker recomputes the sums independently.
 
@@ -382,14 +382,14 @@ W10 measures asynchronous offline processing, including receipt hits and conflic
 
 Run `node bench/compare/build_release.mjs` and `node bench/compare/run_wal_rollover.mjs` from the repository root. Verify saved measurements with `node bench/compare/run_wal_rollover.mjs --verify bench/results/wal-rollover.json --historical`. The driver checks segment counts, WAL byte totals and barrier counts. Run from a clean commit and save the report under `build/`. The `--allow-dirty` flag is for local diagnostics. Each inline append requires one file barrier and each separate-watermark append requires two. A rollover adds three more in these preallocated workloads. The benchmark checks each append after stopping its timer, then verifies the setup and replay counts independently. It computes nearest-rank percentiles from the pooled observations. The [build record](BENCHMARKS.md) links the compiler and executable hashes to a Git archive. It runs four pairs per workload, alternating the first mode in each pair. The benchmark times synchronous, single-key WAL appends. Each batch overwrites a five-byte key with a fixed-size value. It excludes opening the first segment, building the input and replay verification. Reopening each log must reproduce the contents and order of every batch.
 
-The [raw samples](../bench/results/wal-rollover.json) at commit `ef3fb15b0411` come from one Apple M5 Max with 48 GiB RAM and an internal 2 TB SSD using APFS. The host ran macOS, Darwin 25.4.0 arm64, with Blood 0.0.28 in release mode. Of 23,412 file barriers, 23,412 used `F_FULLFSYNC`, 0 fell back to `fsync` and 0 failed. The smaller segments exercise frequent rotation. The larger segments use the server default. The two workloads also have different value sizes. Only compare durability modes within the same workload.
+The [raw samples](../bench/results/wal-rollover.json) at commit `f24d617d1b20` come from one Apple M5 Max with 48 GiB RAM and an internal 2 TB SSD using APFS. The host ran macOS, Darwin 25.4.0 arm64, with Blood 0.0.28 in release mode. Of 23,412 file barriers, 23,412 used `F_FULLFSYNC`, 0 fell back to `fsync` and 0 failed. The smaller segments exercise frequent rotation. The larger segments use the server default. The two workloads also have different value sizes. Only compare durability modes within the same workload.
 
 | Segment | Value | Watermark | Appends | Rotations | Ordinary p50 / p95 / p99 / max (ms) | Rotating p50 / p95 / p99 / max (ms) |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| 64 KiB | 16 KiB | Inline | 616 | 204 | 3.80 / 4.22 / 4.26 / 4.31 | 19.73 / 20.25 / 23.89 / 26.14 |
-| 64 KiB | 16 KiB | Separate | 616 | 204 | 6.97 / 7.98 / 8.07 / 8.96 | 22.96 / 24.12 / 27.12 / 28.18 |
-| 16 MiB | 256 KiB | Inline | 6,556 | 104 | 3.86 / 4.22 / 4.30 / 8.67 | 27.96 / 29.12 / 33.76 / 35.00 |
-| 16 MiB | 256 KiB | Separate | 6,556 | 104 | 7.03 / 8.06 / 8.21 / 12.96 | 31.94 / 33.29 / 35.05 / 35.92 |
+| 64 KiB | 16 KiB | Inline | 616 | 204 | 3.93 / 4.21 / 4.25 / 5.18 | 20.05 / 23.04 / 26.12 / 27.87 |
+| 64 KiB | 16 KiB | Separate | 616 | 204 | 7.97 / 8.12 / 8.98 / 9.95 | 24.95 / 26.08 / 30.12 / 30.93 |
+| 16 MiB | 256 KiB | Inline | 6,556 | 104 | 3.89 / 4.24 / 4.96 / 8.80 | 28.09 / 30.50 / 35.89 / 58.97 |
+| 16 MiB | 256 KiB | Separate | 6,556 | 104 | 7.09 / 8.07 / 8.20 / 13.59 | 32.85 / 34.29 / 36.87 / 38.07 |
 
 Rollover includes sealing the previous file, preparing and syncing the next segment, publishing its marker and committing the incoming frame. Tail percentiles come from a single host and can vary with other disk activity. These timings exclude document processing, network requests and replication.
 

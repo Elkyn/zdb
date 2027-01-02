@@ -155,20 +155,20 @@
 
 <p>From a checkout with full Git history, run <code>node bench/compare/verify_storage_set.mjs --historical</code> to check the published reports. It recalculates the four reports, checks their shared build and benchmark executable, and compares the storage tables with the samples. It hashes the measured input files in the recorded Git tree. Omit <code>--historical</code> to require that your checkout matches the recorded commit as well. After replacing the reports, use <code>--update-tables</code> to regenerate the tables for a matching checkout.</p>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/storage-maintenance.json" target="_blank" rel="noopener">54 checkpoint captures and 336 archive polls</a> at commit <code>ef3fb15b0411</code> ran on an Apple M5 Max with 48 GiB of memory and an internal 2 TB APFS SSD. The macOS arm64 release build used Blood 0.0.28, Arm CRC32C, full file sync and a separate durable watermark. Each row in the first two tables summarizes six calls.</p>
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/storage-maintenance.json" target="_blank" rel="noopener">54 checkpoint captures and 336 archive polls</a> at commit <code>f24d617d1b20</code> ran on an Apple M5 Max with 48 GiB of memory and an internal 2 TB APFS SSD. The macOS arm64 release build used Blood 0.0.28, Arm CRC32C, full file sync and a separate durable watermark. Each row in the first two tables summarizes six calls.</p>
 
 <div class="table-wrap">
 <table>
 <thead><tr><th style="text-align:right">L0 files at start</th><th style="text-align:right">Fastest (ms)</th><th style="text-align:right">Median (ms)</th><th style="text-align:right">Slowest (ms)</th><th>Captures in trial order (ms)</th></tr></thead>
 <tbody>
-<tr><td style="text-align:right">0</td><td style="text-align:right">13.705</td><td style="text-align:right">14.879</td><td style="text-align:right">18.570</td><td>13.705 / 15.113 / 18.570 / 14.644 / 15.996 / 14.532</td></tr>
-<tr><td style="text-align:right">1</td><td style="text-align:right">14.013</td><td style="text-align:right">14.930</td><td style="text-align:right">15.654</td><td>14.013 / 14.594 / 15.582 / 14.926 / 15.654 / 14.934</td></tr>
-<tr><td style="text-align:right">2</td><td style="text-align:right">13.800</td><td style="text-align:right">16.017</td><td style="text-align:right">16.960</td><td>13.800 / 14.966 / 16.960 / 16.506 / 16.934 / 15.528</td></tr>
-<tr><td style="text-align:right">3</td><td style="text-align:right">14.001</td><td style="text-align:right">17.202</td><td style="text-align:right">19.535</td><td>14.001 / 15.387 / 19.535 / 17.765 / 17.493 / 16.912</td></tr>
-<tr><td style="text-align:right">4</td><td style="text-align:right">13.773</td><td style="text-align:right">17.417</td><td style="text-align:right">17.823</td><td>13.773 / 14.990 / 17.811 / 17.419 / 17.823 / 17.416</td></tr>
-<tr><td style="text-align:right">5</td><td style="text-align:right">13.925</td><td style="text-align:right">17.600</td><td style="text-align:right">18.490</td><td>13.925 / 15.544 / 18.490 / 17.715 / 17.485 / 17.881</td></tr>
-<tr><td style="text-align:right">6</td><td style="text-align:right">14.827</td><td style="text-align:right">17.402</td><td style="text-align:right">19.771</td><td>14.827 / 16.794 / 17.832 / 17.438 / 19.771 / 17.365</td></tr>
-<tr><td style="text-align:right">7</td><td style="text-align:right">14.965</td><td style="text-align:right">17.603</td><td style="text-align:right">24.862</td><td>14.965 / 16.396 / 18.517 / 17.781 / 17.424 / 24.862</td></tr>
+<tr><td style="text-align:right">0</td><td style="text-align:right">12.510</td><td style="text-align:right">13.110</td><td style="text-align:right">13.398</td><td>12.510 / 13.398 / 12.999 / 13.146 / 13.394 / 13.074</td></tr>
+<tr><td style="text-align:right">1</td><td style="text-align:right">12.244</td><td style="text-align:right">12.682</td><td style="text-align:right">13.429</td><td>12.707 / 13.164 / 12.656 / 13.429 / 12.244 / 12.597</td></tr>
+<tr><td style="text-align:right">2</td><td style="text-align:right">12.475</td><td style="text-align:right">13.087</td><td style="text-align:right">13.510</td><td>12.475 / 13.510 / 12.967 / 13.150 / 13.494 / 13.023</td></tr>
+<tr><td style="text-align:right">3</td><td style="text-align:right">13.275</td><td style="text-align:right">13.739</td><td style="text-align:right">14.547</td><td>13.625 / 14.037 / 14.547 / 13.275 / 13.852 / 13.332</td></tr>
+<tr><td style="text-align:right">4</td><td style="text-align:right">13.274</td><td style="text-align:right">13.861</td><td style="text-align:right">14.006</td><td>13.274 / 14.006 / 13.856 / 13.747 / 14.003 / 13.866</td></tr>
+<tr><td style="text-align:right">5</td><td style="text-align:right">12.535</td><td style="text-align:right">13.397</td><td style="text-align:right">14.175</td><td>12.535 / 13.073 / 14.175 / 13.102 / 13.692 / 14.044</td></tr>
+<tr><td style="text-align:right">6</td><td style="text-align:right">12.832</td><td style="text-align:right">13.133</td><td style="text-align:right">14.065</td><td>13.250 / 13.015 / 12.915 / 13.630 / 14.065 / 12.832</td></tr>
+<tr><td style="text-align:right">7</td><td style="text-align:right">13.169</td><td style="text-align:right">13.689</td><td style="text-align:right">14.230</td><td>13.414 / 13.691 / 14.186 / 13.169 / 13.686 / 14.230</td></tr>
 </tbody>
 </table>
 </div>
@@ -179,9 +179,9 @@
 <table>
 <thead><tr><th>Overlapping operation</th><th style="text-align:right">Fastest (ms)</th><th style="text-align:right">Median (ms)</th><th style="text-align:right">Slowest (ms)</th><th>Calls in trial order (ms)</th></tr></thead>
 <tbody>
-<tr><td>Compaction</td><td style="text-align:right">34.944</td><td style="text-align:right">37.001</td><td style="text-align:right">38.150</td><td>37.961 / 38.150 / 38.048 / 34.944 / 36.006 / 36.040</td></tr>
-<tr><td>Checkpoint</td><td style="text-align:right">54.546</td><td style="text-align:right">55.568</td><td style="text-align:right">57.534</td><td>57.464 / 57.534 / 56.474 / 54.621 / 54.663 / 54.546</td></tr>
-<tr><td>Durable write</td><td style="text-align:right">61.496</td><td style="text-align:right">62.528</td><td style="text-align:right">65.486</td><td>64.243 / 65.486 / 63.419 / 61.637 / 61.544 / 61.496</td></tr>
+<tr><td>Compaction</td><td style="text-align:right">22.544</td><td style="text-align:right">24.515</td><td style="text-align:right">28.102</td><td>28.102 / 24.531 / 22.544 / 25.566 / 24.499 / 23.001</td></tr>
+<tr><td>Checkpoint</td><td style="text-align:right">38.968</td><td style="text-align:right">41.821</td><td style="text-align:right">45.388</td><td>45.388 / 42.830 / 38.968 / 43.755 / 40.812 / 40.423</td></tr>
+<tr><td>Durable write</td><td style="text-align:right">45.759</td><td style="text-align:right">49.540</td><td style="text-align:right">53.238</td><td>53.238 / 50.770 / 45.759 / 51.711 / 47.696 / 48.309</td></tr>
 </tbody>
 </table>
 </div>
@@ -192,10 +192,10 @@
 <table>
 <thead><tr><th>Value</th><th>Upload threshold</th><th style="text-align:right">Uploads</th><th style="text-align:right">New bytes</th><th style="text-align:right">Segment bytes sent</th><th style="text-align:right">Max lag (writes)</th><th style="text-align:right">Min / median / max (ms)</th></tr></thead>
 <tbody>
-<tr><td>4 KiB</td><td>Every change</td><td style="text-align:right">21</td><td style="text-align:right">86,788</td><td style="text-align:right">954,828</td><td style="text-align:right">0</td><td style="text-align:right">360.887 / 375.361 / 381.689</td></tr>
-<tr><td>4 KiB</td><td>256 KiB</td><td style="text-align:right">3</td><td style="text-align:right">86,788</td><td style="text-align:right">136,404</td><td style="text-align:right">9</td><td style="text-align:right">66.852 / 67.312 / 68.189</td></tr>
-<tr><td>64 KiB</td><td>Every change</td><td style="text-align:right">21</td><td style="text-align:right">1,377,028</td><td style="text-align:right">15,147,468</td><td style="text-align:right">0</td><td style="text-align:right">412.844 / 418.820 / 493.813</td></tr>
-<tr><td>64 KiB</td><td>256 KiB</td><td style="text-align:right">6</td><td style="text-align:right">1,377,028</td><td style="text-align:right">4,327,848</td><td style="text-align:right">3</td><td style="text-align:right">127.096 / 130.439 / 134.257</td></tr>
+<tr><td>4 KiB</td><td>Every change</td><td style="text-align:right">21</td><td style="text-align:right">86,788</td><td style="text-align:right">954,828</td><td style="text-align:right">0</td><td style="text-align:right">379.085 / 382.542 / 393.350</td></tr>
+<tr><td>4 KiB</td><td>256 KiB</td><td style="text-align:right">3</td><td style="text-align:right">86,788</td><td style="text-align:right">136,404</td><td style="text-align:right">9</td><td style="text-align:right">67.091 / 68.946 / 70.056</td></tr>
+<tr><td>64 KiB</td><td>Every change</td><td style="text-align:right">21</td><td style="text-align:right">1,377,028</td><td style="text-align:right">15,147,468</td><td style="text-align:right">0</td><td style="text-align:right">412.578 / 419.127 / 444.647</td></tr>
+<tr><td>64 KiB</td><td>256 KiB</td><td style="text-align:right">6</td><td style="text-align:right">1,377,028</td><td style="text-align:right">4,327,848</td><td style="text-align:right">3</td><td style="text-align:right">126.025 / 130.606 / 132.248</td></tr>
 </tbody>
 </table>
 </div>
@@ -392,20 +392,20 @@
 
 <h3 id="range-coverage-cost">Range coverage cost</h3>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/range-coverage.json" target="_blank" rel="noopener">range measurements</a> at commit <code>ef3fb15b0411</code> time one in-memory check for a covering deletion at a snapshot. The data is from an Apple M5 Max, 48 GiB, macOS arm64, Blood 0.0.28 release build. Values are median nanoseconds per lookup over six paired trials of 4,096 probes each, with alternating execution order. At eight ranges the engine scans directly. The comparison loop scans every interval at every size.</p>
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/range-coverage.json" target="_blank" rel="noopener">range measurements</a> at commit <code>f24d617d1b20</code> time one in-memory check for a covering deletion at a snapshot. The data is from an Apple M5 Max, 48 GiB, macOS arm64, Blood 0.0.28 release build. Values are median nanoseconds per lookup over six paired trials of 4,096 probes each, with alternating execution order. At eight ranges the engine scans directly. The comparison loop scans every interval at every size.</p>
 
 <div class="table-wrap">
 <table>
 <thead><tr><th style="text-align:right">Ranges</th><th>Shape</th><th style="text-align:right">Engine ns</th><th style="text-align:right">Direct scan ns</th></tr></thead>
 <tbody>
-<tr><td style="text-align:right">8</td><td>Disjoint</td><td style="text-align:right">31.6</td><td style="text-align:right">27.5</td></tr>
-<tr><td style="text-align:right">8</td><td>Overlapping</td><td style="text-align:right">31.1</td><td style="text-align:right">29.0</td></tr>
-<tr><td style="text-align:right">128</td><td>Disjoint</td><td style="text-align:right">63.2</td><td style="text-align:right">369.4</td></tr>
-<tr><td style="text-align:right">128</td><td>Overlapping</td><td style="text-align:right">156.9</td><td style="text-align:right">430.1</td></tr>
-<tr><td style="text-align:right">2,048</td><td>Disjoint</td><td style="text-align:right">122.3</td><td style="text-align:right">5369.7</td></tr>
-<tr><td style="text-align:right">2,048</td><td>Overlapping</td><td style="text-align:right">940.6</td><td style="text-align:right">6301.6</td></tr>
-<tr><td style="text-align:right">8,192</td><td>Disjoint</td><td style="text-align:right">167.6</td><td style="text-align:right">20644.1</td></tr>
-<tr><td style="text-align:right">8,192</td><td>Overlapping</td><td style="text-align:right">2259.7</td><td style="text-align:right">21805.2</td></tr>
+<tr><td style="text-align:right">8</td><td>Disjoint</td><td style="text-align:right">19.6</td><td style="text-align:right">17.6</td></tr>
+<tr><td style="text-align:right">8</td><td>Overlapping</td><td style="text-align:right">18.2</td><td style="text-align:right">17.2</td></tr>
+<tr><td style="text-align:right">128</td><td>Disjoint</td><td style="text-align:right">40.6</td><td style="text-align:right">212.5</td></tr>
+<tr><td style="text-align:right">128</td><td>Overlapping</td><td style="text-align:right">91.0</td><td style="text-align:right">243.8</td></tr>
+<tr><td style="text-align:right">2,048</td><td>Disjoint</td><td style="text-align:right">78.3</td><td style="text-align:right">3232.0</td></tr>
+<tr><td style="text-align:right">2,048</td><td>Overlapping</td><td style="text-align:right">570.8</td><td style="text-align:right">3762.4</td></tr>
+<tr><td style="text-align:right">8,192</td><td>Disjoint</td><td style="text-align:right">115.0</td><td style="text-align:right">12930.5</td></tr>
+<tr><td style="text-align:right">8,192</td><td>Overlapping</td><td style="text-align:right">1478.6</td><td style="text-align:right">14508.0</td></tr>
 </tbody>
 </table>
 </div>
@@ -520,16 +520,16 @@ node bench/compare/run_range_coverage.mjs --verify build/range-coverage.json</co
 
 <p>Run <code>node bench/compare/build_release.mjs</code> and <code>node bench/compare/run_wal_rollover.mjs</code> from the repository root. Verify saved measurements with <code>node bench/compare/run_wal_rollover.mjs --verify bench/results/wal-rollover.json --historical</code>. The driver checks segment counts, WAL byte totals and barrier counts. Run from a clean commit and save the report under <code>build/</code>. The <code>--allow-dirty</code> flag is for local diagnostics. Each inline append requires one file barrier and each separate-watermark append requires two. A rollover adds three more in these preallocated workloads. The benchmark checks each append after stopping its timer, then verifies the setup and replay counts independently. It computes nearest-rank percentiles from the pooled observations. The <a href="benchmarks.html">build record</a> links the compiler and executable hashes to a Git archive. It runs four pairs per workload, alternating the first mode in each pair. The benchmark times synchronous, single-key WAL appends. Each batch overwrites a five-byte key with a fixed-size value. It excludes opening the first segment, building the input and replay verification. Reopening each log must reproduce the contents and order of every batch.</p>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/wal-rollover.json" target="_blank" rel="noopener">raw samples</a> at commit <code>ef3fb15b0411</code> come from one Apple M5 Max with 48 GiB RAM and an internal 2 TB SSD using APFS. The host ran macOS, Darwin 25.4.0 arm64, with Blood 0.0.28 in release mode. Of 23,412 file barriers, 23,412 used <code>F_FULLFSYNC</code>, 0 fell back to <code>fsync</code> and 0 failed. The smaller segments exercise frequent rotation. The larger segments use the server default. The two workloads also have different value sizes. Only compare durability modes within the same workload.</p>
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/wal-rollover.json" target="_blank" rel="noopener">raw samples</a> at commit <code>f24d617d1b20</code> come from one Apple M5 Max with 48 GiB RAM and an internal 2 TB SSD using APFS. The host ran macOS, Darwin 25.4.0 arm64, with Blood 0.0.28 in release mode. Of 23,412 file barriers, 23,412 used <code>F_FULLFSYNC</code>, 0 fell back to <code>fsync</code> and 0 failed. The smaller segments exercise frequent rotation. The larger segments use the server default. The two workloads also have different value sizes. Only compare durability modes within the same workload.</p>
 
 <div class="table-wrap">
 <table>
 <thead><tr><th>Segment</th><th>Value</th><th>Watermark</th><th style="text-align:right">Appends</th><th style="text-align:right">Rotations</th><th style="text-align:right">Ordinary p50 / p95 / p99 / max (ms)</th><th style="text-align:right">Rotating p50 / p95 / p99 / max (ms)</th></tr></thead>
 <tbody>
-<tr><td>64 KiB</td><td>16 KiB</td><td>Inline</td><td style="text-align:right">616</td><td style="text-align:right">204</td><td style="text-align:right">3.80 / 4.22 / 4.26 / 4.31</td><td style="text-align:right">19.73 / 20.25 / 23.89 / 26.14</td></tr>
-<tr><td>64 KiB</td><td>16 KiB</td><td>Separate</td><td style="text-align:right">616</td><td style="text-align:right">204</td><td style="text-align:right">6.97 / 7.98 / 8.07 / 8.96</td><td style="text-align:right">22.96 / 24.12 / 27.12 / 28.18</td></tr>
-<tr><td>16 MiB</td><td>256 KiB</td><td>Inline</td><td style="text-align:right">6,556</td><td style="text-align:right">104</td><td style="text-align:right">3.86 / 4.22 / 4.30 / 8.67</td><td style="text-align:right">27.96 / 29.12 / 33.76 / 35.00</td></tr>
-<tr><td>16 MiB</td><td>256 KiB</td><td>Separate</td><td style="text-align:right">6,556</td><td style="text-align:right">104</td><td style="text-align:right">7.03 / 8.06 / 8.21 / 12.96</td><td style="text-align:right">31.94 / 33.29 / 35.05 / 35.92</td></tr>
+<tr><td>64 KiB</td><td>16 KiB</td><td>Inline</td><td style="text-align:right">616</td><td style="text-align:right">204</td><td style="text-align:right">3.93 / 4.21 / 4.25 / 5.18</td><td style="text-align:right">20.05 / 23.04 / 26.12 / 27.87</td></tr>
+<tr><td>64 KiB</td><td>16 KiB</td><td>Separate</td><td style="text-align:right">616</td><td style="text-align:right">204</td><td style="text-align:right">7.97 / 8.12 / 8.98 / 9.95</td><td style="text-align:right">24.95 / 26.08 / 30.12 / 30.93</td></tr>
+<tr><td>16 MiB</td><td>256 KiB</td><td>Inline</td><td style="text-align:right">6,556</td><td style="text-align:right">104</td><td style="text-align:right">3.89 / 4.24 / 4.96 / 8.80</td><td style="text-align:right">28.09 / 30.50 / 35.89 / 58.97</td></tr>
+<tr><td>16 MiB</td><td>256 KiB</td><td>Separate</td><td style="text-align:right">6,556</td><td style="text-align:right">104</td><td style="text-align:right">7.09 / 8.07 / 8.20 / 13.59</td><td style="text-align:right">32.85 / 34.29 / 36.87 / 38.07</td></tr>
 </tbody>
 </table>
 </div>

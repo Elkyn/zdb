@@ -196,7 +196,7 @@ node bench/compare/run_delivery.mjs --verify build/delivery.json</code></pre>
 <p>Four details affect interpretation.</p>
 
 <ul>
-<li>W1 times the direct LSM phase. A separately timed map lookup does not serve these reads. W6 counts registered contexts. Its two memory counters measure different things, so only rates are compared.
+<li>W1 times 10,000 direct LSM reads over 2,000 seeded records. Both drivers time the RAM mirror separately. W6 counts registered contexts. Its two memory counters measure different things, so only rates are compared.
 </li>
 <li>Hemefox retains mutation results in retry receipts. Zig records an absent result for these mutations. W3 and W11 therefore write different numbers of bytes for identical input documents.
 </li>
@@ -206,13 +206,13 @@ node bench/compare/run_delivery.mjs --verify build/delivery.json</code></pre>
 </li>
 </ul>
 
-<p>The median paired rate favored Hemefox on 21 of 26 workloads, using the authorized delivery rows for W7 and W8. Zig led on subtree deletion (W11), collection groups (W18), concurrent point reads (E2), single-client writes (E3) and subscriber throughput (E7). Zig led all six E3 pairs. The other four ranges include pairs in both directions. The measurements cannot isolate disk time from other costs.</p>
+<p>The median paired rate favored Hemefox on 21 of 26 workloads, using the authorized delivery rows for W7 and W8. Zig led on subtree deletion (W11), collection-group queries (W18), concurrent point reads (E2), single-client writes (E3) and subscriber delivery (E7). Both engines won at least one pair on each of those workloads. The measurements do not separate disk time from the rest of each operation.</p>
 
-<p>For E7 the median per-run p99 delay after the write acknowledgment was 104.45 µs for Hemefox and 129.45 µs for Zig. The E7 row below includes the commit as well.</p>
+<p>For E7 the median per-run p99 delay after the write acknowledgment was 97.55 µs for Hemefox and 101.10 µs for Zig. The E7 row below includes the commit as well.</p>
 
 <h3 id="paired-results">Paired results</h3>
 
-<p>Hemefox <code>23caaa93d9d2</code> and Zig <code>8d57d98003d3</code> ran on the same Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. The lowest aggregate idle CPU reading in the second before a measured process started was 90.5%.</p>
+<p>Hemefox <code>f24d617d1b20</code> and Zig <code>8d57d98003d3</code> ran on the same Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. The lowest aggregate idle CPU reading in the second before a measured process started was 90.7%.</p>
 
 <p>Each row uses six pairs. Rates are median operations per second. The p99 columns are medians of per-run percentiles in microseconds. The ratio is the median of the six Hemefox/Zig rate ratios. The range includes every pair. A ratio over 1 favors Hemefox. <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/paired.json" target="_blank" rel="noopener">Full measurements</a> include the build hashes, arguments and counters.</p>
 
@@ -220,32 +220,32 @@ node bench/compare/run_delivery.mjs --verify build/delivery.json</code></pre>
 <table>
 <thead><tr><th>ID</th><th>Operation</th><th style="text-align:right">Hemefox/s</th><th style="text-align:right">Zig/s</th><th style="text-align:right">Hemefox p99 µs</th><th style="text-align:right">Zig p99 µs</th><th style="text-align:right">Rate ratio</th><th style="text-align:right">Pair range</th></tr></thead>
 <tbody>
-<tr><td>W1</td><td>Exact LSM read</td><td style="text-align:right">901,302.4</td><td style="text-align:right">579,443.1</td><td style="text-align:right">1.6</td><td style="text-align:right">2.5</td><td style="text-align:right">1.546</td><td style="text-align:right">1.396–1.879</td></tr>
-<tr><td>W2</td><td>Index write sweep</td><td style="text-align:right">229.8</td><td style="text-align:right">224.2</td><td style="text-align:right">18,087.9</td><td style="text-align:right">31,916</td><td style="text-align:right">1.026</td><td style="text-align:right">1.013–1.035</td></tr>
-<tr><td>W3</td><td>32 KiB patch</td><td style="text-align:right">186.1</td><td style="text-align:right">127.9</td><td style="text-align:right">42,205.2</td><td style="text-align:right">53,084.2</td><td style="text-align:right">1.460</td><td style="text-align:right">1.429–1.492</td></tr>
-<tr><td>W4</td><td>Indexed top 20</td><td style="text-align:right">30,052.7</td><td style="text-align:right">27,275.1</td><td style="text-align:right">55.4</td><td style="text-align:right">56.4</td><td style="text-align:right">1.191</td><td style="text-align:right">1.044–1.495</td></tr>
-<tr><td>W5</td><td>Selective RLS top 20</td><td style="text-align:right">7,554.4</td><td style="text-align:right">5,075.6</td><td style="text-align:right">225.3</td><td style="text-align:right">374.8</td><td style="text-align:right">1.499</td><td style="text-align:right">1.370–1.553</td></tr>
-<tr><td>W6</td><td>Register idle context</td><td style="text-align:right">12,730,828.8</td><td style="text-align:right">7,152,739.4</td><td style="text-align:right">0.1</td><td style="text-align:right">1</td><td style="text-align:right">1.774</td><td style="text-align:right">0.910–2.032</td></tr>
-<tr><td>W7</td><td>Mixed subscriptions¹</td><td style="text-align:right">2,457.8</td><td style="text-align:right">1,879.3</td><td style="text-align:right">806.9</td><td style="text-align:right">11,993.1</td><td style="text-align:right">—</td><td style="text-align:right">—</td></tr>
-<tr><td>W8</td><td>Broadcast¹</td><td style="text-align:right">792</td><td style="text-align:right">362.6</td><td style="text-align:right">2,059.8</td><td style="text-align:right">4,216.5</td><td style="text-align:right">—</td><td style="text-align:right">—</td></tr>
-<tr><td>W9</td><td>Reconnect</td><td style="text-align:right">70,406.7</td><td style="text-align:right">63,795.9</td><td style="text-align:right">45.9</td><td style="text-align:right">47</td><td style="text-align:right">1.087</td><td style="text-align:right">1.039–1.272</td></tr>
-<tr><td>W10</td><td>Offline replay</td><td style="text-align:right">6,920</td><td style="text-align:right">6,620.4</td><td style="text-align:right">99.6</td><td style="text-align:right">84.7</td><td style="text-align:right">1.037</td><td style="text-align:right">0.923–1.116</td></tr>
-<tr><td>W11</td><td>Subtree records removed</td><td style="text-align:right">45,439.8</td><td style="text-align:right">48,134.6</td><td style="text-align:right">27,721.7</td><td style="text-align:right">25,612.3</td><td style="text-align:right">0.950</td><td style="text-align:right">0.867–1.032</td></tr>
-<tr><td>W12</td><td>Mixed load</td><td style="text-align:right">242.6</td><td style="text-align:right">220.8</td><td style="text-align:right">17,825.8</td><td style="text-align:right">18,874.4</td><td style="text-align:right">1.090</td><td style="text-align:right">1.067–1.102</td></tr>
-<tr><td>W13</td><td>HNSW 128D</td><td style="text-align:right">28,470.1</td><td style="text-align:right">27,456.3</td><td style="text-align:right">44.3</td><td style="text-align:right">47</td><td style="text-align:right">1.038</td><td style="text-align:right">1.035–1.047</td></tr>
-<tr><td>W14</td><td>Field filters</td><td style="text-align:right">2,965.7</td><td style="text-align:right">2,032.3</td><td style="text-align:right">1,014.8</td><td style="text-align:right">1,716.2</td><td style="text-align:right">1.457</td><td style="text-align:right">1.446–2.149</td></tr>
-<tr><td>W15</td><td>Aggregation</td><td style="text-align:right">1,385.9</td><td style="text-align:right">1,050.1</td><td style="text-align:right">2,310.1</td><td style="text-align:right">2,981.9</td><td style="text-align:right">1.318</td><td style="text-align:right">1.207–1.365</td></tr>
-<tr><td>W16</td><td>Hybrid RRF</td><td style="text-align:right">2,611.4</td><td style="text-align:right">1,752.1</td><td style="text-align:right">790.5</td><td style="text-align:right">1,646.6</td><td style="text-align:right">1.487</td><td style="text-align:right">1.442–1.543</td></tr>
-<tr><td>W17</td><td>Geographic search</td><td style="text-align:right">2,547.6</td><td style="text-align:right">2,217.9</td><td style="text-align:right">1,065</td><td style="text-align:right">1,170.4</td><td style="text-align:right">1.149</td><td style="text-align:right">0.787–1.296</td></tr>
-<tr><td>W18</td><td>Collection group</td><td style="text-align:right">3,295.6</td><td style="text-align:right">3,310.7</td><td style="text-align:right">641</td><td style="text-align:right">575</td><td style="text-align:right">0.985</td><td style="text-align:right">0.716–1.360</td></tr>
-<tr><td>E1</td><td>Point read, 1 client</td><td style="text-align:right">28,571</td><td style="text-align:right">26,514.1</td><td style="text-align:right">61.2</td><td style="text-align:right">63.9</td><td style="text-align:right">1.086</td><td style="text-align:right">0.975–1.115</td></tr>
-<tr><td>E2</td><td>Point read, 8 clients</td><td style="text-align:right">80,027.1</td><td style="text-align:right">81,508.4</td><td style="text-align:right">188.4</td><td style="text-align:right">181.2</td><td style="text-align:right">0.976</td><td style="text-align:right">0.922–1.139</td></tr>
-<tr><td>E3</td><td>Write, 1 client</td><td style="text-align:right">275.2</td><td style="text-align:right">283.6</td><td style="text-align:right">4,685.8</td><td style="text-align:right">4,259.8</td><td style="text-align:right">0.970</td><td style="text-align:right">0.948–0.979</td></tr>
-<tr><td>E4</td><td>Write, 16 clients</td><td style="text-align:right">3,404.5</td><td style="text-align:right">2,021</td><td style="text-align:right">8,077.3</td><td style="text-align:right">8,650.8</td><td style="text-align:right">1.658</td><td style="text-align:right">1.608–1.737</td></tr>
-<tr><td>E5</td><td>Indexed top 20</td><td style="text-align:right">13,011.6</td><td style="text-align:right">11,226.1</td><td style="text-align:right">129.8</td><td style="text-align:right">158.7</td><td style="text-align:right">1.166</td><td style="text-align:right">1.081–1.304</td></tr>
-<tr><td>E6</td><td>Cursor page</td><td style="text-align:right">8,767.3</td><td style="text-align:right">6,556.1</td><td style="text-align:right">157.2</td><td style="text-align:right">339.6</td><td style="text-align:right">1.416</td><td style="text-align:right">0.803–1.559</td></tr>
-<tr><td>E7</td><td>Subscriber delta</td><td style="text-align:right">4,017.2</td><td style="text-align:right">4,029.2</td><td style="text-align:right">4,325.4</td><td style="text-align:right">4,276.2</td><td style="text-align:right">0.997</td><td style="text-align:right">0.980–1.008</td></tr>
-<tr><td>E8</td><td>JWT, write and query²</td><td style="text-align:right">4,783.1</td><td style="text-align:right">2,904.8</td><td style="text-align:right">8,282.1</td><td style="text-align:right">8,159.2</td><td style="text-align:right">1.646</td><td style="text-align:right">1.516–1.772</td></tr>
+<tr><td>W1</td><td>Exact LSM read</td><td style="text-align:right">850,819.2</td><td style="text-align:right">556,641.2</td><td style="text-align:right">1.7</td><td style="text-align:right">3</td><td style="text-align:right">1.548</td><td style="text-align:right">1.367–1.776</td></tr>
+<tr><td>W2</td><td>Index write sweep</td><td style="text-align:right">225.9</td><td style="text-align:right">222.9</td><td style="text-align:right">18,022.4</td><td style="text-align:right">31,916</td><td style="text-align:right">1.016</td><td style="text-align:right">0.994–1.043</td></tr>
+<tr><td>W3</td><td>32 KiB patch</td><td style="text-align:right">184.5</td><td style="text-align:right">126.5</td><td style="text-align:right">43,122.7</td><td style="text-align:right">54,263.8</td><td style="text-align:right">1.458</td><td style="text-align:right">1.426–1.520</td></tr>
+<tr><td>W4</td><td>Indexed top 20</td><td style="text-align:right">29,474.8</td><td style="text-align:right">23,508.4</td><td style="text-align:right">46.8</td><td style="text-align:right">60.5</td><td style="text-align:right">1.257</td><td style="text-align:right">0.970–1.320</td></tr>
+<tr><td>W5</td><td>Selective RLS top 20</td><td style="text-align:right">7,303.4</td><td style="text-align:right">5,099.9</td><td style="text-align:right">212</td><td style="text-align:right">383</td><td style="text-align:right">1.429</td><td style="text-align:right">1.402–1.568</td></tr>
+<tr><td>W6</td><td>Register idle context</td><td style="text-align:right">12,667,437.4</td><td style="text-align:right">7,160,762.7</td><td style="text-align:right">0.1</td><td style="text-align:right">1</td><td style="text-align:right">1.751</td><td style="text-align:right">1.341–2.093</td></tr>
+<tr><td>W7</td><td>Mixed subscriptions¹</td><td style="text-align:right">2,461.3</td><td style="text-align:right">1,862</td><td style="text-align:right">800.8</td><td style="text-align:right">12,582.9</td><td style="text-align:right">—</td><td style="text-align:right">—</td></tr>
+<tr><td>W8</td><td>Broadcast¹</td><td style="text-align:right">782.7</td><td style="text-align:right">371.1</td><td style="text-align:right">2,074.8</td><td style="text-align:right">4,145.2</td><td style="text-align:right">—</td><td style="text-align:right">—</td></tr>
+<tr><td>W9</td><td>Reconnect</td><td style="text-align:right">71,895.9</td><td style="text-align:right">66,247.3</td><td style="text-align:right">40</td><td style="text-align:right">37.5</td><td style="text-align:right">1.079</td><td style="text-align:right">0.926–1.254</td></tr>
+<tr><td>W10</td><td>Offline replay</td><td style="text-align:right">6,914.3</td><td style="text-align:right">6,514.3</td><td style="text-align:right">99.1</td><td style="text-align:right">82.2</td><td style="text-align:right">1.058</td><td style="text-align:right">1.031–1.094</td></tr>
+<tr><td>W11</td><td>Subtree records removed</td><td style="text-align:right">45,838.8</td><td style="text-align:right">47,678.6</td><td style="text-align:right">27,370.5</td><td style="text-align:right">25,755.6</td><td style="text-align:right">0.987</td><td style="text-align:right">0.888–1.065</td></tr>
+<tr><td>W12</td><td>Mixed load</td><td style="text-align:right">239.1</td><td style="text-align:right">220.4</td><td style="text-align:right">18,022.4</td><td style="text-align:right">19,005.4</td><td style="text-align:right">1.089</td><td style="text-align:right">1.072–1.092</td></tr>
+<tr><td>W13</td><td>HNSW 128D</td><td style="text-align:right">28,339.3</td><td style="text-align:right">27,178.1</td><td style="text-align:right">44.5</td><td style="text-align:right">47.5</td><td style="text-align:right">1.044</td><td style="text-align:right">1.033–1.052</td></tr>
+<tr><td>W14</td><td>Field filters</td><td style="text-align:right">2,967.7</td><td style="text-align:right">2,020.3</td><td style="text-align:right">1,047.6</td><td style="text-align:right">1,650.7</td><td style="text-align:right">1.453</td><td style="text-align:right">1.178–2.218</td></tr>
+<tr><td>W15</td><td>Aggregation</td><td style="text-align:right">1,427.6</td><td style="text-align:right">1,041.2</td><td style="text-align:right">1,988.6</td><td style="text-align:right">3,522.6</td><td style="text-align:right">1.374</td><td style="text-align:right">1.315–1.427</td></tr>
+<tr><td>W16</td><td>Hybrid RRF</td><td style="text-align:right">2,524.2</td><td style="text-align:right">1,764.5</td><td style="text-align:right">952.3</td><td style="text-align:right">1,703.9</td><td style="text-align:right">1.425</td><td style="text-align:right">1.231–1.595</td></tr>
+<tr><td>W17</td><td>Geographic search</td><td style="text-align:right">2,537.8</td><td style="text-align:right">2,087.1</td><td style="text-align:right">1,069.1</td><td style="text-align:right">1,507.3</td><td style="text-align:right">1.213</td><td style="text-align:right">1.197–1.477</td></tr>
+<tr><td>W18</td><td>Collection group</td><td style="text-align:right">3,343.3</td><td style="text-align:right">3,399.6</td><td style="text-align:right">667.6</td><td style="text-align:right">565.2</td><td style="text-align:right">0.980</td><td style="text-align:right">0.522–1.027</td></tr>
+<tr><td>E1</td><td>Point read, 1 client</td><td style="text-align:right">28,130.8</td><td style="text-align:right">26,474.5</td><td style="text-align:right">59.6</td><td style="text-align:right">66.3</td><td style="text-align:right">1.064</td><td style="text-align:right">1.009–1.170</td></tr>
+<tr><td>E2</td><td>Point read, 8 clients</td><td style="text-align:right">79,844.1</td><td style="text-align:right">80,446.5</td><td style="text-align:right">185.3</td><td style="text-align:right">182.3</td><td style="text-align:right">0.978</td><td style="text-align:right">0.791–1.133</td></tr>
+<tr><td>E3</td><td>Write, 1 client</td><td style="text-align:right">270.4</td><td style="text-align:right">276.7</td><td style="text-align:right">4,341.8</td><td style="text-align:right">4,587.5</td><td style="text-align:right">0.963</td><td style="text-align:right">0.939–1.002</td></tr>
+<tr><td>E4</td><td>Write, 16 clients</td><td style="text-align:right">3,300.9</td><td style="text-align:right">2,004</td><td style="text-align:right">8,233</td><td style="text-align:right">8,585.2</td><td style="text-align:right">1.644</td><td style="text-align:right">1.585–1.842</td></tr>
+<tr><td>E5</td><td>Indexed top 20</td><td style="text-align:right">13,519.3</td><td style="text-align:right">11,316.6</td><td style="text-align:right">127</td><td style="text-align:right">182.3</td><td style="text-align:right">1.260</td><td style="text-align:right">1.106–1.635</td></tr>
+<tr><td>E6</td><td>Cursor page</td><td style="text-align:right">9,052.3</td><td style="text-align:right">5,986</td><td style="text-align:right">140.1</td><td style="text-align:right">340.7</td><td style="text-align:right">1.493</td><td style="text-align:right">1.144–1.758</td></tr>
+<tr><td>E7</td><td>Subscriber delta</td><td style="text-align:right">3,987.8</td><td style="text-align:right">4,012.6</td><td style="text-align:right">4,374.5</td><td style="text-align:right">4,472.8</td><td style="text-align:right">0.994</td><td style="text-align:right">0.991–1.025</td></tr>
+<tr><td>E8</td><td>JWT, write and query²</td><td style="text-align:right">4,527.4</td><td style="text-align:right">2,947.8</td><td style="text-align:right">8,413.2</td><td style="text-align:right">8,323.1</td><td style="text-align:right">1.549</td><td style="text-align:right">1.477–1.596</td></tr>
 </tbody>
 </table>
 </div>
@@ -265,9 +265,11 @@ node bench/compare/run_delivery.mjs --verify build/delivery.json</code></pre>
 
 <p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/compare/zig_delivery.patch" target="_blank" rel="noopener">Zig driver patch</a> changes only W7 and W8 in the archived benchmark source. It leaves the engine and the stock binaries intact. W7 uses 2,048 exact paths and 2,048 subscribers to one shared top-ten query. W8 targets one hot record with 3,276 matching subscriptions and 820 nonmatching subscriptions.</p>
 
+<p>Hemefox led all six W7 pairs. Each engine led three W8 pairs. The W8 median ratio favors Hemefox, with substantial variation across trials.</p>
+
 <h3 id="delivery-results">Delivery results</h3>
 
-<p>Hemefox <code>23caaa93d9d2</code> and Zig <code>8d57d98003d3</code> ran on Apple M5 Max with 48 GiB RAM, Darwin 25.4.0 arm64, APFS SSD. Both requested <code>F_FULLFSYNC</code> with inline WAL watermarks. Hemefox recorded no file sync fallback or failure. The Zig driver checks the durable sequence after every write and does not record the OS fallback count.</p>
+<p>Hemefox <code>f24d617d1b20</code> and Zig <code>8d57d98003d3</code> ran on Apple M5 Max with 48 GiB RAM, Darwin 25.4.0 arm64, APFS SSD. Both requested <code>F_FULLFSYNC</code> with inline WAL watermarks. Hemefox recorded no file sync fallback or failure. The Zig driver checks the durable sequence after every write and does not record the OS fallback count.</p>
 
 <p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/delivery.json" target="_blank" rel="noopener">24 process runs</a> form six pairs per workload. The table reports median writes per second, median per-process p99 in milliseconds and the median paired rate ratio (Hemefox divided by Zig). A ratio above 1 favors Hemefox. The range covers all six pairs.</p>
 
@@ -275,8 +277,8 @@ node bench/compare/run_delivery.mjs --verify build/delivery.json</code></pre>
 <table>
 <thead><tr><th>Workload</th><th style="text-align:right">Writes</th><th style="text-align:right">Events</th><th style="text-align:right">View deltas</th><th style="text-align:right">Hemefox/s</th><th style="text-align:right">Zig/s</th><th style="text-align:right">Hemefox p99 ms</th><th style="text-align:right">Zig p99 ms</th><th style="text-align:right">Rate ratio</th><th style="text-align:right">Pair range</th></tr></thead>
 <tbody>
-<tr><td>Paths and one top-10 query</td><td style="text-align:right">150</td><td style="text-align:right">10240</td><td style="text-align:right">614400</td><td style="text-align:right">126.74</td><td style="text-align:right">119.38</td><td style="text-align:right">20.71</td><td style="text-align:right">21.43</td><td style="text-align:right">1.06</td><td style="text-align:right">0.94–1.17</td></tr>
-<tr><td>80% matching paths</td><td style="text-align:right">10</td><td style="text-align:right">32760</td><td style="text-align:right">0</td><td style="text-align:right">136.27</td><td style="text-align:right">127.66</td><td style="text-align:right">7.88</td><td style="text-align:right">8.64</td><td style="text-align:right">1.07</td><td style="text-align:right">0.70–1.11</td></tr>
+<tr><td>Paths and one top-10 query</td><td style="text-align:right">150</td><td style="text-align:right">10240</td><td style="text-align:right">614400</td><td style="text-align:right">126.93</td><td style="text-align:right">120.31</td><td style="text-align:right">20.64</td><td style="text-align:right">21.04</td><td style="text-align:right">1.06</td><td style="text-align:right">1.01–1.12</td></tr>
+<tr><td>80% matching paths</td><td style="text-align:right">10</td><td style="text-align:right">32760</td><td style="text-align:right">0</td><td style="text-align:right">130.98</td><td style="text-align:right">125.87</td><td style="text-align:right">8.48</td><td style="text-align:right">8.70</td><td style="text-align:right">1.04</td><td style="text-align:right">0.96–1.61</td></tr>
 </tbody>
 </table>
 </div>
@@ -321,7 +323,7 @@ node bench/compare/run_engine_set.mjs --verify-tables bench/results/engines.json
 
 <h3 id="local-results">Local results</h3>
 
-<p>Hemefox <code>ccf3d3593dbe</code> and Zig <code>8d57d98</code> ran alongside PostgreSQL 16.16, Redis 8.6.10, SQLite 3.54.0, RocksDB 11.13.2. The client used Node.js v26.13.0 on Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/engines.json" target="_blank" rel="noopener">All samples</a> include durations, counts, driver versions and sync settings.</p>
+<p>Hemefox <code>f24d617d1b20</code> and Zig <code>8d57d98</code> ran alongside PostgreSQL 16.16, Redis 8.6.10, SQLite 3.54.0, RocksDB 11.13.2. The client used Node.js v26.13.0 on Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/engines.json" target="_blank" rel="noopener">All samples</a> include durations, counts, driver versions and sync settings.</p>
 
 <p>Median operations per second across six runs. Parentheses give the number of clients. Fan-out counts deliveries per second.</p>
 
@@ -329,12 +331,12 @@ node bench/compare/run_engine_set.mjs --verify-tables bench/results/engines.json
 <table>
 <thead><tr><th>Engine</th><th style="text-align:right">Get (1)</th><th style="text-align:right">Get (16)</th><th style="text-align:right">Top 20 (1)</th><th style="text-align:right">Top 20 (16)</th><th style="text-align:right">Insert (1)</th><th style="text-align:right">Insert (16)</th><th style="text-align:right">Fan-out</th></tr></thead>
 <tbody>
-<tr><td>Hemefox</td><td style="text-align:right">19,784.1</td><td style="text-align:right">133,880.6</td><td style="text-align:right">16,720.7</td><td style="text-align:right">47,058.1</td><td style="text-align:right">278.3</td><td style="text-align:right">3,256.4</td><td style="text-align:right">3,988.2</td></tr>
-<tr><td>Zig 8d57d98</td><td style="text-align:right">20,119.6</td><td style="text-align:right">133,294.9</td><td style="text-align:right">14,248.1</td><td style="text-align:right">45,185.9</td><td style="text-align:right">288.4</td><td style="text-align:right">2,063.6</td><td style="text-align:right">3,982.7</td></tr>
-<tr><td>PostgreSQL</td><td style="text-align:right">20,730.4</td><td style="text-align:right">106,162.5</td><td style="text-align:right">10,927.7</td><td style="text-align:right">49,851.3</td><td style="text-align:right">277</td><td style="text-align:right">2,145.8</td><td style="text-align:right">3,998</td></tr>
-<tr><td>Redis</td><td style="text-align:right">26,221.9</td><td style="text-align:right">152,966.3</td><td style="text-align:right">13,627</td><td style="text-align:right">41,348.7</td><td style="text-align:right">274.2</td><td style="text-align:right">2,114.5</td><td style="text-align:right">4,003.7</td></tr>
-<tr><td>SQLite</td><td style="text-align:right">67,386.4</td><td style="text-align:right">193,936.8</td><td style="text-align:right">28,521.5</td><td style="text-align:right">93,514.4</td><td style="text-align:right">243</td><td style="text-align:right">234.8</td><td style="text-align:right">—</td></tr>
-<tr><td>RocksDB</td><td style="text-align:right">78,426.8</td><td style="text-align:right">185,692.3</td><td style="text-align:right">10,006.4</td><td style="text-align:right">20,050.4</td><td style="text-align:right">269.5</td><td style="text-align:right">697.9</td><td style="text-align:right">—</td></tr>
+<tr><td>Hemefox</td><td style="text-align:right">20,293.5</td><td style="text-align:right">132,474.5</td><td style="text-align:right">16,305</td><td style="text-align:right">45,840.6</td><td style="text-align:right">277</td><td style="text-align:right">3,333.8</td><td style="text-align:right">3,981.5</td></tr>
+<tr><td>Zig 8d57d98</td><td style="text-align:right">20,722.9</td><td style="text-align:right">134,114.4</td><td style="text-align:right">14,143.6</td><td style="text-align:right">46,390.3</td><td style="text-align:right">281.6</td><td style="text-align:right">2,076.3</td><td style="text-align:right">3,983.6</td></tr>
+<tr><td>PostgreSQL</td><td style="text-align:right">20,933.3</td><td style="text-align:right">104,317.9</td><td style="text-align:right">11,222</td><td style="text-align:right">47,761.8</td><td style="text-align:right">273.9</td><td style="text-align:right">2,111.4</td><td style="text-align:right">4,023</td></tr>
+<tr><td>Redis</td><td style="text-align:right">26,620.1</td><td style="text-align:right">153,711.2</td><td style="text-align:right">13,665.1</td><td style="text-align:right">41,580.5</td><td style="text-align:right">276.5</td><td style="text-align:right">2,035.2</td><td style="text-align:right">4,005.1</td></tr>
+<tr><td>SQLite</td><td style="text-align:right">67,691.9</td><td style="text-align:right">194,147.7</td><td style="text-align:right">28,823.6</td><td style="text-align:right">94,035.8</td><td style="text-align:right">248.8</td><td style="text-align:right">247.1</td><td style="text-align:right">—</td></tr>
+<tr><td>RocksDB</td><td style="text-align:right">78,768</td><td style="text-align:right">186,929.2</td><td style="text-align:right">10,050.4</td><td style="text-align:right">20,049.4</td><td style="text-align:right">277.2</td><td style="text-align:right">708.1</td><td style="text-align:right">—</td></tr>
 </tbody>
 </table>
 </div>
@@ -345,12 +347,12 @@ node bench/compare/run_engine_set.mjs --verify-tables bench/results/engines.json
 <table>
 <thead><tr><th>Engine</th><th style="text-align:right">Get (1)</th><th style="text-align:right">Get (16)</th><th style="text-align:right">Top 20 (1)</th><th style="text-align:right">Top 20 (16)</th><th style="text-align:right">Insert (1)</th><th style="text-align:right">Insert (16)</th><th style="text-align:right">Fan-out</th></tr></thead>
 <tbody>
-<tr><td>Hemefox</td><td style="text-align:right">0.114</td><td style="text-align:right">0.281</td><td style="text-align:right">0.084</td><td style="text-align:right">1.041</td><td style="text-align:right">4.259</td><td style="text-align:right">7.72</td><td style="text-align:right">4.419</td></tr>
-<tr><td>Zig 8d57d98</td><td style="text-align:right">0.112</td><td style="text-align:right">0.281</td><td style="text-align:right">0.093</td><td style="text-align:right">0.933</td><td style="text-align:right">4.171</td><td style="text-align:right">8.522</td><td style="text-align:right">4.592</td></tr>
-<tr><td>PostgreSQL</td><td style="text-align:right">0.085</td><td style="text-align:right">0.478</td><td style="text-align:right">0.131</td><td style="text-align:right">1.577</td><td style="text-align:right">4.236</td><td style="text-align:right">11.013</td><td style="text-align:right">4.356</td></tr>
-<tr><td>Redis</td><td style="text-align:right">0.074</td><td style="text-align:right">0.201</td><td style="text-align:right">0.091</td><td style="text-align:right">1.326</td><td style="text-align:right">4.225</td><td style="text-align:right">9.578</td><td style="text-align:right">4.398</td></tr>
-<tr><td>SQLite</td><td style="text-align:right">0.04</td><td style="text-align:right">0.156</td><td style="text-align:right">0.057</td><td style="text-align:right">0.301</td><td style="text-align:right">5.976</td><td style="text-align:right">1,542.488</td><td style="text-align:right">—</td></tr>
-<tr><td>RocksDB</td><td style="text-align:right">0.026</td><td style="text-align:right">0.179</td><td style="text-align:right">0.353</td><td style="text-align:right">1.812</td><td style="text-align:right">4.219</td><td style="text-align:right">31.469</td><td style="text-align:right">—</td></tr>
+<tr><td>Hemefox</td><td style="text-align:right">0.109</td><td style="text-align:right">0.276</td><td style="text-align:right">0.086</td><td style="text-align:right">0.953</td><td style="text-align:right">4.319</td><td style="text-align:right">7.95</td><td style="text-align:right">4.498</td></tr>
+<tr><td>Zig 8d57d98</td><td style="text-align:right">0.109</td><td style="text-align:right">0.279</td><td style="text-align:right">0.096</td><td style="text-align:right">1.025</td><td style="text-align:right">4.252</td><td style="text-align:right">8.446</td><td style="text-align:right">4.373</td></tr>
+<tr><td>PostgreSQL</td><td style="text-align:right">0.082</td><td style="text-align:right">0.473</td><td style="text-align:right">0.117</td><td style="text-align:right">1.635</td><td style="text-align:right">4.309</td><td style="text-align:right">11.493</td><td style="text-align:right">4.492</td></tr>
+<tr><td>Redis</td><td style="text-align:right">0.074</td><td style="text-align:right">0.2</td><td style="text-align:right">0.1</td><td style="text-align:right">1.319</td><td style="text-align:right">4.238</td><td style="text-align:right">10.052</td><td style="text-align:right">4.244</td></tr>
+<tr><td>SQLite</td><td style="text-align:right">0.037</td><td style="text-align:right">0.165</td><td style="text-align:right">0.058</td><td style="text-align:right">0.286</td><td style="text-align:right">4.612</td><td style="text-align:right">1,543.086</td><td style="text-align:right">—</td></tr>
+<tr><td>RocksDB</td><td style="text-align:right">0.024</td><td style="text-align:right">0.168</td><td style="text-align:right">0.333</td><td style="text-align:right">1.935</td><td style="text-align:right">4.195</td><td style="text-align:right">31.973</td><td style="text-align:right">—</td></tr>
 </tbody>
 </table>
 </div>
@@ -361,8 +363,8 @@ node bench/compare/run_engine_set.mjs --verify-tables bench/results/engines.json
 <table>
 <thead><tr><th>Engine</th><th style="text-align:right">Disk MiB</th><th style="text-align:right">Point reads/s</th><th style="text-align:right">Point p99 ms</th><th style="text-align:right">Top 20/s</th><th style="text-align:right">Top 20 p99 ms</th></tr></thead>
 <tbody>
-<tr><td>Hemefox</td><td style="text-align:right">673.4</td><td style="text-align:right">99,846.6</td><td style="text-align:right">0.313</td><td style="text-align:right">25,083.9</td><td style="text-align:right">1.61</td></tr>
-<tr><td>Zig 8d57d98</td><td style="text-align:right">454.3</td><td style="text-align:right">94,736.6</td><td style="text-align:right">0.518</td><td style="text-align:right">23,290.7</td><td style="text-align:right">3.703</td></tr>
+<tr><td>Hemefox</td><td style="text-align:right">674</td><td style="text-align:right">97,000.3</td><td style="text-align:right">0.334</td><td style="text-align:right">21,968.3</td><td style="text-align:right">3.017</td></tr>
+<tr><td>Zig 8d57d98</td><td style="text-align:right">455.2</td><td style="text-align:right">95,644.8</td><td style="text-align:right">0.551</td><td style="text-align:right">23,111.7</td><td style="text-align:right">3.189</td></tr>
 </tbody>
 </table>
 </div>
@@ -458,7 +460,7 @@ node bench/cloud/report.mjs</code></pre>
 <section id="indexed-writes-as-partition-count-grows">
 <h2>Indexed writes as partition count grows</h2>
 
-<p>Measured at <code>75d2d9162671</code> with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. Across all storage processes the measured intervals recorded 4,096 <code>F_FULLFSYNC</code> calls, 0 <code>fdatasync</code> calls, 0 <code>fsync</code> fallbacks and 0 failed file barriers. The WAL used an inline watermark with 4,096 segment syncs and 0 separate watermark syncs. These counts include background I/O.</p>
+<p>Measured at <code>f24d617d1b20</code> with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. Across all storage processes the measured intervals recorded 4,096 <code>F_FULLFSYNC</code> calls, 0 <code>fdatasync</code> calls, 0 <code>fsync</code> fallbacks and 0 failed file barriers. The WAL used an inline watermark with 4,096 segment syncs and 0 separate watermark syncs. These counts include background I/O.</p>
 
 <p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/index-partitions.json" target="_blank" rel="noopener">raw results</a> measure one authenticated client updating the same row over loopback HTTP on a single server. Each 171-byte JSON request changes the text and a 16-dimensional embedding. Hemefox verifies an HS256 token, enforces an owner policy and maintains full-text and cosine vector indexes. The client measures from the start of the HTTP call through response decoding. Server and client share a machine with 48 GiB of RAM and an internal 2 TB SSD.</p>
 
@@ -466,14 +468,14 @@ node bench/cloud/report.mjs</code></pre>
 <table>
 <thead><tr><th>Index coverage</th><th style="text-align:right">Partitions</th><th style="text-align:right">Writes</th><th style="text-align:right">Partition visits</th><th style="text-align:right">p50 ms</th><th style="text-align:right">p95 ms</th><th style="text-align:right">p99 ms</th></tr></thead>
 <tbody>
-<tr><td>Active only</td><td style="text-align:right">1</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.046</td><td style="text-align:right">4.302</td><td style="text-align:right">5.069</td></tr>
-<tr><td>Active only</td><td style="text-align:right">32</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.037</td><td style="text-align:right">4.428</td><td style="text-align:right">4.952</td></tr>
-<tr><td>Active only</td><td style="text-align:right">256</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.051</td><td style="text-align:right">4.314</td><td style="text-align:right">5.453</td></tr>
-<tr><td>Active only</td><td style="text-align:right">1,024</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.029</td><td style="text-align:right">4.260</td><td style="text-align:right">4.410</td></tr>
-<tr><td>All</td><td style="text-align:right">1</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">3.972</td><td style="text-align:right">4.235</td><td style="text-align:right">4.885</td></tr>
-<tr><td>All</td><td style="text-align:right">32</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.021</td><td style="text-align:right">4.239</td><td style="text-align:right">4.898</td></tr>
-<tr><td>All</td><td style="text-align:right">256</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.015</td><td style="text-align:right">4.235</td><td style="text-align:right">4.800</td></tr>
-<tr><td>All</td><td style="text-align:right">1,024</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">3.979</td><td style="text-align:right">4.223</td><td style="text-align:right">4.412</td></tr>
+<tr><td>Active only</td><td style="text-align:right">1</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.168</td><td style="text-align:right">5.092</td><td style="text-align:right">5.267</td></tr>
+<tr><td>Active only</td><td style="text-align:right">32</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.082</td><td style="text-align:right">4.842</td><td style="text-align:right">5.526</td></tr>
+<tr><td>Active only</td><td style="text-align:right">256</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.030</td><td style="text-align:right">4.637</td><td style="text-align:right">4.987</td></tr>
+<tr><td>Active only</td><td style="text-align:right">1,024</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.040</td><td style="text-align:right">4.392</td><td style="text-align:right">4.915</td></tr>
+<tr><td>All</td><td style="text-align:right">1</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.009</td><td style="text-align:right">4.589</td><td style="text-align:right">5.016</td></tr>
+<tr><td>All</td><td style="text-align:right">32</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.037</td><td style="text-align:right">4.642</td><td style="text-align:right">5.139</td></tr>
+<tr><td>All</td><td style="text-align:right">256</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.073</td><td style="text-align:right">4.924</td><td style="text-align:right">5.287</td></tr>
+<tr><td>All</td><td style="text-align:right">1,024</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.082</td><td style="text-align:right">4.531</td><td style="text-align:right">4.921</td></tr>
 </tbody>
 </table>
 </div>
@@ -509,15 +511,15 @@ node bench/compare/run_idle_reconnect.mjs --verify build/results/idle.json</code
 
 <p>Timing starts before connecting and ends after publishing the refreshed partition to <code>MemoryStorage</code>. The cache and server are warm. Each record has an owner and 128 ASCII bytes of data. Setup commits 50 records per transaction, checks that a second user sees an empty result with revision zero and populates the cache from authorized journal pages. The runner discards one warm-up and checks every record after each timed reconnect. These measurements exclude TLS, network transit beyond loopback, persistent client storage and offline write replay.</p>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/idle-reconnect.json" target="_blank" rel="noopener">five timed trials per size</a> used commit <code>b4c0a8c</code>, Blood 0.0.28, Node v26.13.0, Apple M5 Max, 48 GiB RAM and an internal APFS SSD on Darwin 25.4.0 arm64. Each trial issued one pull and reached eight concurrent reads.</p>
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/idle-reconnect.json" target="_blank" rel="noopener">five timed trials per size</a> used commit <code>f24d617</code>, Blood 0.0.28, Node v26.13.0, Apple M5 Max, 48 GiB RAM and an internal APFS SSD on Darwin 25.4.0 arm64. Each trial issued one pull and reached eight concurrent reads.</p>
 
 <div class="table-wrap">
 <table>
 <thead><tr><th style="text-align:right">Cached records</th><th style="text-align:right">Exact reads</th><th style="text-align:right">Median ms</th><th style="text-align:right">Minimum ms</th><th style="text-align:right">Maximum ms</th></tr></thead>
 <tbody>
-<tr><td style="text-align:right">100</td><td style="text-align:right">100</td><td style="text-align:right">3.442</td><td style="text-align:right">3.371</td><td style="text-align:right">3.669</td></tr>
-<tr><td style="text-align:right">1,000</td><td style="text-align:right">1,000</td><td style="text-align:right">22.208</td><td style="text-align:right">18.649</td><td style="text-align:right">22.744</td></tr>
-<tr><td style="text-align:right">10,000</td><td style="text-align:right">10,000</td><td style="text-align:right">160.435</td><td style="text-align:right">157.220</td><td style="text-align:right">166.720</td></tr>
+<tr><td style="text-align:right">100</td><td style="text-align:right">100</td><td style="text-align:right">2.673</td><td style="text-align:right">2.581</td><td style="text-align:right">3.149</td></tr>
+<tr><td style="text-align:right">1,000</td><td style="text-align:right">1,000</td><td style="text-align:right">16.511</td><td style="text-align:right">12.051</td><td style="text-align:right">17.121</td></tr>
+<tr><td style="text-align:right">10,000</td><td style="text-align:right">10,000</td><td style="text-align:right">116.756</td><td style="text-align:right">115.018</td><td style="text-align:right">124.452</td></tr>
 </tbody>
 </table>
 </div>
@@ -552,18 +554,18 @@ node bench/compare/run_raft_apply.mjs --verify-tables bench/results/raft-apply.j
 
 <h3 id="single-voter-results">Single-voter results</h3>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/raft-apply.json" target="_blank" rel="noopener">raw samples</a> use commit <code>75d2d91</code>, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64.</p>
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/raft-apply.json" target="_blank" rel="noopener">raw samples</a> use commit <code>f24d617</code>, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64.</p>
 
 <div class="table-wrap">
 <table>
 <thead><tr><th>Watermark</th><th style="text-align:right">Records/group</th><th style="text-align:right">File syncs/group</th><th style="text-align:right">Proposal p50 ms</th><th style="text-align:right">Apply p50 ms</th><th style="text-align:right">Total p50 ms</th><th style="text-align:right">Total p95 ms</th><th style="text-align:right">Records/s</th></tr></thead>
 <tbody>
-<tr><td>inline</td><td style="text-align:right">1</td><td style="text-align:right">2</td><td style="text-align:right">3.73</td><td style="text-align:right">3.22</td><td style="text-align:right">6.97</td><td style="text-align:right">7.96</td><td style="text-align:right">146</td></tr>
-<tr><td>inline</td><td style="text-align:right">8</td><td style="text-align:right">2</td><td style="text-align:right">3.77</td><td style="text-align:right">4.15</td><td style="text-align:right">7.96</td><td style="text-align:right">8.06</td><td style="text-align:right">1,031</td></tr>
-<tr><td>inline</td><td style="text-align:right">64</td><td style="text-align:right">2</td><td style="text-align:right">3.82</td><td style="text-align:right">4.82</td><td style="text-align:right">8.97</td><td style="text-align:right">9.08</td><td style="text-align:right">7,289</td></tr>
-<tr><td>sidecar</td><td style="text-align:right">1</td><td style="text-align:right">4</td><td style="text-align:right">6.98</td><td style="text-align:right">7.00</td><td style="text-align:right">13.97</td><td style="text-align:right">16.01</td><td style="text-align:right">72</td></tr>
-<tr><td>sidecar</td><td style="text-align:right">8</td><td style="text-align:right">4</td><td style="text-align:right">6.98</td><td style="text-align:right">7.93</td><td style="text-align:right">14.04</td><td style="text-align:right">15.08</td><td style="text-align:right">555</td></tr>
-<tr><td>sidecar</td><td style="text-align:right">64</td><td style="text-align:right">4</td><td style="text-align:right">7.00</td><td style="text-align:right">8.06</td><td style="text-align:right">15.04</td><td style="text-align:right">17.09</td><td style="text-align:right">4,193</td></tr>
+<tr><td>inline</td><td style="text-align:right">1</td><td style="text-align:right">2</td><td style="text-align:right">3.75</td><td style="text-align:right">3.76</td><td style="text-align:right">7.02</td><td style="text-align:right">8.07</td><td style="text-align:right">138</td></tr>
+<tr><td>inline</td><td style="text-align:right">8</td><td style="text-align:right">2</td><td style="text-align:right">3.78</td><td style="text-align:right">3.93</td><td style="text-align:right">7.94</td><td style="text-align:right">8.10</td><td style="text-align:right">1,049</td></tr>
+<tr><td>inline</td><td style="text-align:right">64</td><td style="text-align:right">2</td><td style="text-align:right">3.91</td><td style="text-align:right">5.09</td><td style="text-align:right">8.99</td><td style="text-align:right">10.01</td><td style="text-align:right">7,099</td></tr>
+<tr><td>sidecar</td><td style="text-align:right">1</td><td style="text-align:right">4</td><td style="text-align:right">6.98</td><td style="text-align:right">7.02</td><td style="text-align:right">13.98</td><td style="text-align:right">16.04</td><td style="text-align:right">73</td></tr>
+<tr><td>sidecar</td><td style="text-align:right">8</td><td style="text-align:right">4</td><td style="text-align:right">7.01</td><td style="text-align:right">7.90</td><td style="text-align:right">14.94</td><td style="text-align:right">15.92</td><td style="text-align:right">549</td></tr>
+<tr><td>sidecar</td><td style="text-align:right">64</td><td style="text-align:right">4</td><td style="text-align:right">7.97</td><td style="text-align:right">8.91</td><td style="text-align:right">16.89</td><td style="text-align:right">18.04</td><td style="text-align:right">3,815</td></tr>
 </tbody>
 </table>
 </div>
@@ -616,26 +618,26 @@ node bench/compare/run_index_catchup.mjs --verify-tables bench/results/index-cat
 
 <h3 id="recorded-results">Recorded results</h3>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/index-catchup.json" target="_blank" rel="noopener">recorded trials</a> used commit <code>75d2d91</code>, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64. All 4,236 file barriers used <code>F_FULLFSYNC</code> without a fallback or failure.</p>
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/index-catchup.json" target="_blank" rel="noopener">recorded trials</a> used commit <code>f24d617</code>, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64. All 4,164 file barriers used <code>F_FULLFSYNC</code> without a fallback or failure.</p>
 
 <div class="table-wrap">
 <table>
 <thead><tr><th>Direct index</th><th style="text-align:right">Catch-up ms</th><th style="text-align:right">p99 before µs</th><th style="text-align:right">p99 during µs</th><th style="text-align:right">p99 after µs</th><th style="text-align:right">Longest during µs</th><th style="text-align:right">Peak RSS MiB</th></tr></thead>
 <tbody>
-<tr><td>Full-text</td><td style="text-align:right">17.73</td><td style="text-align:right">1.31</td><td style="text-align:right">1.31</td><td style="text-align:right">1.00</td><td style="text-align:right">654.79</td><td style="text-align:right">27.20</td></tr>
-<tr><td>Vector</td><td style="text-align:right">133.92</td><td style="text-align:right">48.64</td><td style="text-align:right">31.87</td><td style="text-align:right">28.86</td><td style="text-align:right">231.00</td><td style="text-align:right">20.28</td></tr>
+<tr><td>Full-text</td><td style="text-align:right">19.63</td><td style="text-align:right">1.73</td><td style="text-align:right">1.61</td><td style="text-align:right">1.21</td><td style="text-align:right">827.54</td><td style="text-align:right">22.49</td></tr>
+<tr><td>Vector</td><td style="text-align:right">102.82</td><td style="text-align:right">57.47</td><td style="text-align:right">28.10</td><td style="text-align:right">17.36</td><td style="text-align:right">239.08</td><td style="text-align:right">15.23</td></tr>
 </tbody>
 </table>
 </div>
 
-<p>The smallest samples during catch-up contained 15,106 full-text searches and 6,128 vector searches.</p>
+<p>The smallest samples during catch-up contained 14,346 full-text searches and 6,549 vector searches.</p>
 
 <div class="table-wrap">
 <table>
 <thead><tr><th>Authenticated query</th><th style="text-align:right">p99 before µs</th><th style="text-align:right">Shorter during ms</th><th style="text-align:right">Longer during ms</th><th style="text-align:right">Longest during ms</th><th style="text-align:right">p99 after µs</th></tr></thead>
 <tbody>
-<tr><td>Full-text</td><td style="text-align:right">59.97</td><td style="text-align:right">18.03</td><td style="text-align:right">18.03</td><td style="text-align:right">19.52</td><td style="text-align:right">95.49</td></tr>
-<tr><td>Vector</td><td style="text-align:right">42.24</td><td style="text-align:right">138.83</td><td style="text-align:right">138.86</td><td style="text-align:right">140.88</td><td style="text-align:right">141.31</td></tr>
+<tr><td>Full-text</td><td style="text-align:right">79.81</td><td style="text-align:right">19.02</td><td style="text-align:right">19.03</td><td style="text-align:right">20.54</td><td style="text-align:right">72.19</td></tr>
+<tr><td>Vector</td><td style="text-align:right">31.49</td><td style="text-align:right">116.41</td><td style="text-align:right">116.43</td><td style="text-align:right">117.15</td><td style="text-align:right">29.76</td></tr>
 </tbody>
 </table>
 </div>
@@ -648,8 +650,8 @@ node bench/compare/run_index_catchup.mjs --verify-tables bench/results/index-cat
 <table>
 <thead><tr><th>Second index</th><th style="text-align:right">Build ms</th><th style="text-align:right">Replay outside lock ms</th><th style="text-align:right">Defer under lock µs</th><th style="text-align:right">Install under lock ms</th><th style="text-align:right">Longest step under lock ms</th></tr></thead>
 <tbody>
-<tr><td>Full-text</td><td style="text-align:right">340.88</td><td style="text-align:right">21.38</td><td style="text-align:right">50.90</td><td style="text-align:right">6.98</td><td style="text-align:right">9.00</td></tr>
-<tr><td>Vector</td><td style="text-align:right">714.70</td><td style="text-align:right">137.51</td><td style="text-align:right">43.06</td><td style="text-align:right">7.91</td><td style="text-align:right">17.08</td></tr>
+<tr><td>Full-text</td><td style="text-align:right">349.18</td><td style="text-align:right">20.26</td><td style="text-align:right">49.58</td><td style="text-align:right">6.94</td><td style="text-align:right">10.05</td></tr>
+<tr><td>Vector</td><td style="text-align:right">693.09</td><td style="text-align:right">101.26</td><td style="text-align:right">52.75</td><td style="text-align:right">7.86</td><td style="text-align:right">48.98</td></tr>
 </tbody>
 </table>
 </div>

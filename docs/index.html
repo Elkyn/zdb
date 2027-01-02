@@ -141,12 +141,12 @@
 <div class="table-wrap" role="region" tabindex="0" aria-label="Mac · Six engines">
 <table aria-label="Mac · Six engines"><thead><tr><th scope="col">Database</th><th scope="col">Get/s</th><th scope="col">Top 20/s</th><th scope="col">Insert/s</th><th scope="col">Deliveries/s</th></tr></thead>
 <tbody>
-<tr><th scope="row">Hemefox</th><td>133,880.6</td><td>47,058.1</td><td>3,256.4</td><td>3,988.2</td></tr>
-<tr><th scope="row">Zig 8d57d98</th><td>133,294.9</td><td>45,185.9</td><td>2,063.6</td><td>3,982.7</td></tr>
-<tr><th scope="row">PostgreSQL</th><td>106,162.5</td><td>49,851.3</td><td>2,145.8</td><td>3,998</td></tr>
-<tr><th scope="row">Redis</th><td>152,966.3</td><td>41,348.7</td><td>2,114.5</td><td>4,003.7</td></tr>
-<tr><th scope="row">SQLite</th><td>193,936.8</td><td>93,514.4</td><td>234.8</td><td>—</td></tr>
-<tr><th scope="row">RocksDB</th><td>185,692.3</td><td>20,050.4</td><td>697.9</td><td>—</td></tr>
+<tr><th scope="row">Hemefox</th><td>132,474.5</td><td>45,840.6</td><td>3,333.8</td><td>3,981.5</td></tr>
+<tr><th scope="row">Zig 8d57d98</th><td>134,114.4</td><td>46,390.3</td><td>2,076.3</td><td>3,983.6</td></tr>
+<tr><th scope="row">PostgreSQL</th><td>104,317.9</td><td>47,761.8</td><td>2,111.4</td><td>4,023</td></tr>
+<tr><th scope="row">Redis</th><td>153,711.2</td><td>41,580.5</td><td>2,035.2</td><td>4,005.1</td></tr>
+<tr><th scope="row">SQLite</th><td>194,147.7</td><td>94,035.8</td><td>247.1</td><td>—</td></tr>
+<tr><th scope="row">RocksDB</th><td>186,929.2</td><td>20,049.4</td><td>708.1</td><td>—</td></tr>
 </tbody></table>
 </div>
 <p class="table-note">Six runs per engine with 10,000 documents, 16 clients and local development access. Fan-out counts deliveries to 16 subscribers. SQLite and RocksDB run in process and have no subscription adapter.</p>
@@ -171,24 +171,24 @@
 <div class="table-wrap" role="region" tabindex="0" aria-label="Mac · Embedded">
 <table aria-label="Mac · Embedded"><thead><tr><th scope="col">Workload</th><th scope="col">Hemefox/s</th><th scope="col">Zig/s</th><th scope="col">Pair ratio</th><th scope="col">Range</th></tr></thead>
 <tbody>
-<tr><th scope="row">W1 · Exact LSM read</th><td>901,302.4</td><td>579,443.1</td><td>1.546</td><td>1.396–1.879</td></tr>
-<tr><th scope="row">W2 · Index write sweep</th><td>229.8</td><td>224.2</td><td>1.026</td><td>1.013–1.035</td></tr>
-<tr><th scope="row">W3 · 32 KiB patch</th><td>186.1</td><td>127.9</td><td>1.460</td><td>1.429–1.492</td></tr>
-<tr><th scope="row">W4 · Indexed top 20</th><td>30,052.7</td><td>27,275.1</td><td>1.191</td><td>1.044–1.495</td></tr>
-<tr><th scope="row">W5 · Selective RLS top 20</th><td>7,554.4</td><td>5,075.6</td><td>1.499</td><td>1.370–1.553</td></tr>
-<tr><th scope="row">W6 · Register idle context</th><td>12,730,828.8</td><td>7,152,739.4</td><td>1.774</td><td>0.910–2.032</td></tr>
-<tr><th scope="row">W7 · Mixed subscriptions</th><td>126.7</td><td>119.4</td><td>1.057</td><td>0.943–1.171</td></tr>
-<tr><th scope="row">W8 · Broadcast</th><td>136.3</td><td>127.7</td><td>1.070</td><td>0.701–1.109</td></tr>
-<tr><th scope="row">W9 · Reconnect</th><td>70,406.7</td><td>63,795.9</td><td>1.087</td><td>1.039–1.272</td></tr>
-<tr><th scope="row">W10 · Offline replay</th><td>6,920</td><td>6,620.4</td><td>1.037</td><td>0.923–1.116</td></tr>
-<tr><th scope="row">W11 · Subtree records removed</th><td>45,439.8</td><td>48,134.6</td><td>0.950</td><td>0.867–1.032</td></tr>
-<tr><th scope="row">W12 · Mixed load</th><td>242.6</td><td>220.8</td><td>1.090</td><td>1.067–1.102</td></tr>
-<tr><th scope="row">W13 · HNSW 128D</th><td>28,470.1</td><td>27,456.3</td><td>1.038</td><td>1.035–1.047</td></tr>
-<tr><th scope="row">W14 · Field filters</th><td>2,965.7</td><td>2,032.3</td><td>1.457</td><td>1.446–2.149</td></tr>
-<tr><th scope="row">W15 · Aggregation</th><td>1,385.9</td><td>1,050.1</td><td>1.318</td><td>1.207–1.365</td></tr>
-<tr><th scope="row">W16 · Hybrid RRF</th><td>2,611.4</td><td>1,752.1</td><td>1.487</td><td>1.442–1.543</td></tr>
-<tr><th scope="row">W17 · Geographic search</th><td>2,547.6</td><td>2,217.9</td><td>1.149</td><td>0.787–1.296</td></tr>
-<tr><th scope="row">W18 · Collection group</th><td>3,295.6</td><td>3,310.7</td><td>0.985</td><td>0.716–1.360</td></tr>
+<tr><th scope="row">W1 · Exact LSM read</th><td>850,819.2</td><td>556,641.2</td><td>1.548</td><td>1.367–1.776</td></tr>
+<tr><th scope="row">W2 · Index write sweep</th><td>225.9</td><td>222.9</td><td>1.016</td><td>0.994–1.043</td></tr>
+<tr><th scope="row">W3 · 32 KiB patch</th><td>184.5</td><td>126.5</td><td>1.458</td><td>1.426–1.520</td></tr>
+<tr><th scope="row">W4 · Indexed top 20</th><td>29,474.8</td><td>23,508.4</td><td>1.257</td><td>0.970–1.320</td></tr>
+<tr><th scope="row">W5 · Selective RLS top 20</th><td>7,303.4</td><td>5,099.9</td><td>1.429</td><td>1.402–1.568</td></tr>
+<tr><th scope="row">W6 · Register idle context</th><td>12,667,437.4</td><td>7,160,762.7</td><td>1.751</td><td>1.341–2.093</td></tr>
+<tr><th scope="row">W7 · Mixed subscriptions</th><td>126.9</td><td>120.3</td><td>1.057</td><td>1.013–1.122</td></tr>
+<tr><th scope="row">W8 · Broadcast</th><td>131</td><td>125.9</td><td>1.043</td><td>0.965–1.613</td></tr>
+<tr><th scope="row">W9 · Reconnect</th><td>71,895.9</td><td>66,247.3</td><td>1.079</td><td>0.926–1.254</td></tr>
+<tr><th scope="row">W10 · Offline replay</th><td>6,914.3</td><td>6,514.3</td><td>1.058</td><td>1.031–1.094</td></tr>
+<tr><th scope="row">W11 · Subtree records removed</th><td>45,838.8</td><td>47,678.6</td><td>0.987</td><td>0.888–1.065</td></tr>
+<tr><th scope="row">W12 · Mixed load</th><td>239.1</td><td>220.4</td><td>1.089</td><td>1.072–1.092</td></tr>
+<tr><th scope="row">W13 · HNSW 128D</th><td>28,339.3</td><td>27,178.1</td><td>1.044</td><td>1.033–1.052</td></tr>
+<tr><th scope="row">W14 · Field filters</th><td>2,967.7</td><td>2,020.3</td><td>1.453</td><td>1.178–2.218</td></tr>
+<tr><th scope="row">W15 · Aggregation</th><td>1,427.6</td><td>1,041.2</td><td>1.374</td><td>1.315–1.427</td></tr>
+<tr><th scope="row">W16 · Hybrid RRF</th><td>2,524.2</td><td>1,764.5</td><td>1.425</td><td>1.231–1.595</td></tr>
+<tr><th scope="row">W17 · Geographic search</th><td>2,537.8</td><td>2,087.1</td><td>1.213</td><td>1.197–1.477</td></tr>
+<tr><th scope="row">W18 · Collection group</th><td>3,343.3</td><td>3,399.6</td><td>0.980</td><td>0.522–1.027</td></tr>
 </tbody></table>
 </div>
 <p class="table-note">Six alternating pairs. Rates are medians. Ratios divide Hemefox by Zig within each pair and show the median and the full range. W7 and W8 count writes with 4,096 authenticated subscriptions and checked deliveries. Both drivers use one shared query for W7. W13 recall was 89.5% for both engines.</p>
@@ -198,14 +198,14 @@
 <div class="table-wrap" role="region" tabindex="0" aria-label="Mac · WebSocket">
 <table aria-label="Mac · WebSocket"><thead><tr><th scope="col">Workload</th><th scope="col">Hemefox/s</th><th scope="col">Zig/s</th><th scope="col">Pair ratio</th><th scope="col">Range</th></tr></thead>
 <tbody>
-<tr><th scope="row">E1 · Point read, 1 client</th><td>28,571</td><td>26,514.1</td><td>1.086</td><td>0.975–1.115</td></tr>
-<tr><th scope="row">E2 · Point read, 8 clients</th><td>80,027.1</td><td>81,508.4</td><td>0.976</td><td>0.922–1.139</td></tr>
-<tr><th scope="row">E3 · Write, 1 client</th><td>275.2</td><td>283.6</td><td>0.970</td><td>0.948–0.979</td></tr>
-<tr><th scope="row">E4 · Write, 16 clients</th><td>3,404.5</td><td>2,021</td><td>1.658</td><td>1.608–1.737</td></tr>
-<tr><th scope="row">E5 · Indexed top 20</th><td>13,011.6</td><td>11,226.1</td><td>1.166</td><td>1.081–1.304</td></tr>
-<tr><th scope="row">E6 · Cursor page</th><td>8,767.3</td><td>6,556.1</td><td>1.416</td><td>0.803–1.559</td></tr>
-<tr><th scope="row">E7 · Subscriber delta</th><td>4,017.2</td><td>4,029.2</td><td>0.997</td><td>0.980–1.008</td></tr>
-<tr><th scope="row">E8 · JWT, write and query</th><td>4,783.1</td><td>2,904.8</td><td>1.646</td><td>1.516–1.772</td></tr>
+<tr><th scope="row">E1 · Point read, 1 client</th><td>28,130.8</td><td>26,474.5</td><td>1.064</td><td>1.009–1.170</td></tr>
+<tr><th scope="row">E2 · Point read, 8 clients</th><td>79,844.1</td><td>80,446.5</td><td>0.978</td><td>0.791–1.133</td></tr>
+<tr><th scope="row">E3 · Write, 1 client</th><td>270.4</td><td>276.7</td><td>0.963</td><td>0.939–1.002</td></tr>
+<tr><th scope="row">E4 · Write, 16 clients</th><td>3,300.9</td><td>2,004</td><td>1.644</td><td>1.585–1.842</td></tr>
+<tr><th scope="row">E5 · Indexed top 20</th><td>13,519.3</td><td>11,316.6</td><td>1.260</td><td>1.106–1.635</td></tr>
+<tr><th scope="row">E6 · Cursor page</th><td>9,052.3</td><td>5,986</td><td>1.493</td><td>1.144–1.758</td></tr>
+<tr><th scope="row">E7 · Subscriber delta</th><td>3,987.8</td><td>4,012.6</td><td>0.994</td><td>0.991–1.025</td></tr>
+<tr><th scope="row">E8 · JWT, write and query</th><td>4,527.4</td><td>2,947.8</td><td>1.549</td><td>1.477–1.596</td></tr>
 </tbody></table>
 </div>
 <p class="table-note">Six alternating pairs. Rates are medians. Ratios divide Hemefox by Zig within each pair and show the median and the full range. One client executable drove both servers over loopback without TLS. E7 includes commit time. E8 counts JWT refresh, authorized write and authorized query separately.</p>

@@ -98,49 +98,49 @@ Both engines use their release builds, the same default seed and an inline WAL w
 
 Four details affect interpretation.
 
-- W1 times the direct LSM phase. A separately timed map lookup does not serve these reads. W6 counts registered contexts. Its two memory counters measure different things, so only rates are compared.
+- W1 times 10,000 direct LSM reads over 2,000 seeded records. Both drivers time the RAM mirror separately. W6 counts registered contexts. Its two memory counters measure different things, so only rates are compared.
 - Hemefox retains mutation results in retry receipts. Zig records an absent result for these mutations. W3 and W11 therefore write different numbers of bytes for identical input documents.
 - W12 caps GC inspections at 64 keys per step in both engines. Hemefox uses the same resumable collector as the server. Sweeps that delete rows, elapsed time, compaction count and write amplification are included in the raw data.
 - W16 returns ten results per query in both engines. A document found by both search indexes needs one primary read and policy decision in Hemefox. The two engines count filtered candidates differently.
 
-The median paired rate favored Hemefox on 21 of 26 workloads, using the authorized delivery rows for W7 and W8. Zig led on subtree deletion (W11), collection groups (W18), concurrent point reads (E2), single-client writes (E3) and subscriber throughput (E7). Zig led all six E3 pairs. The other four ranges include pairs in both directions. The measurements cannot isolate disk time from other costs.
+The median paired rate favored Hemefox on 21 of 26 workloads, using the authorized delivery rows for W7 and W8. Zig led on subtree deletion (W11), collection-group queries (W18), concurrent point reads (E2), single-client writes (E3) and subscriber delivery (E7). Both engines won at least one pair on each of those workloads. The measurements do not separate disk time from the rest of each operation.
 
-For E7 the median per-run p99 delay after the write acknowledgment was 104.45 µs for Hemefox and 129.45 µs for Zig. The E7 row below includes the commit as well.
+For E7 the median per-run p99 delay after the write acknowledgment was 97.55 µs for Hemefox and 101.10 µs for Zig. The E7 row below includes the commit as well.
 
 ### Paired results
 
-Hemefox `23caaa93d9d2` and Zig `8d57d98003d3` ran on the same Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. The lowest aggregate idle CPU reading in the second before a measured process started was 90.5%.
+Hemefox `f24d617d1b20` and Zig `8d57d98003d3` ran on the same Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. The lowest aggregate idle CPU reading in the second before a measured process started was 90.7%.
 
 Each row uses six pairs. Rates are median operations per second. The p99 columns are medians of per-run percentiles in microseconds. The ratio is the median of the six Hemefox/Zig rate ratios. The range includes every pair. A ratio over 1 favors Hemefox. [Full measurements](../bench/results/paired.json) include the build hashes, arguments and counters.
 
 | ID | Operation | Hemefox/s | Zig/s | Hemefox p99 µs | Zig p99 µs | Rate ratio | Pair range |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| W1 | Exact LSM read | 901,302.4 | 579,443.1 | 1.6 | 2.5 | 1.546 | 1.396–1.879 |
-| W2 | Index write sweep | 229.8 | 224.2 | 18,087.9 | 31,916 | 1.026 | 1.013–1.035 |
-| W3 | 32 KiB patch | 186.1 | 127.9 | 42,205.2 | 53,084.2 | 1.460 | 1.429–1.492 |
-| W4 | Indexed top 20 | 30,052.7 | 27,275.1 | 55.4 | 56.4 | 1.191 | 1.044–1.495 |
-| W5 | Selective RLS top 20 | 7,554.4 | 5,075.6 | 225.3 | 374.8 | 1.499 | 1.370–1.553 |
-| W6 | Register idle context | 12,730,828.8 | 7,152,739.4 | 0.1 | 1 | 1.774 | 0.910–2.032 |
-| W7 | Mixed subscriptions¹ | 2,457.8 | 1,879.3 | 806.9 | 11,993.1 | — | — |
-| W8 | Broadcast¹ | 792 | 362.6 | 2,059.8 | 4,216.5 | — | — |
-| W9 | Reconnect | 70,406.7 | 63,795.9 | 45.9 | 47 | 1.087 | 1.039–1.272 |
-| W10 | Offline replay | 6,920 | 6,620.4 | 99.6 | 84.7 | 1.037 | 0.923–1.116 |
-| W11 | Subtree records removed | 45,439.8 | 48,134.6 | 27,721.7 | 25,612.3 | 0.950 | 0.867–1.032 |
-| W12 | Mixed load | 242.6 | 220.8 | 17,825.8 | 18,874.4 | 1.090 | 1.067–1.102 |
-| W13 | HNSW 128D | 28,470.1 | 27,456.3 | 44.3 | 47 | 1.038 | 1.035–1.047 |
-| W14 | Field filters | 2,965.7 | 2,032.3 | 1,014.8 | 1,716.2 | 1.457 | 1.446–2.149 |
-| W15 | Aggregation | 1,385.9 | 1,050.1 | 2,310.1 | 2,981.9 | 1.318 | 1.207–1.365 |
-| W16 | Hybrid RRF | 2,611.4 | 1,752.1 | 790.5 | 1,646.6 | 1.487 | 1.442–1.543 |
-| W17 | Geographic search | 2,547.6 | 2,217.9 | 1,065 | 1,170.4 | 1.149 | 0.787–1.296 |
-| W18 | Collection group | 3,295.6 | 3,310.7 | 641 | 575 | 0.985 | 0.716–1.360 |
-| E1 | Point read, 1 client | 28,571 | 26,514.1 | 61.2 | 63.9 | 1.086 | 0.975–1.115 |
-| E2 | Point read, 8 clients | 80,027.1 | 81,508.4 | 188.4 | 181.2 | 0.976 | 0.922–1.139 |
-| E3 | Write, 1 client | 275.2 | 283.6 | 4,685.8 | 4,259.8 | 0.970 | 0.948–0.979 |
-| E4 | Write, 16 clients | 3,404.5 | 2,021 | 8,077.3 | 8,650.8 | 1.658 | 1.608–1.737 |
-| E5 | Indexed top 20 | 13,011.6 | 11,226.1 | 129.8 | 158.7 | 1.166 | 1.081–1.304 |
-| E6 | Cursor page | 8,767.3 | 6,556.1 | 157.2 | 339.6 | 1.416 | 0.803–1.559 |
-| E7 | Subscriber delta | 4,017.2 | 4,029.2 | 4,325.4 | 4,276.2 | 0.997 | 0.980–1.008 |
-| E8 | JWT, write and query² | 4,783.1 | 2,904.8 | 8,282.1 | 8,159.2 | 1.646 | 1.516–1.772 |
+| W1 | Exact LSM read | 850,819.2 | 556,641.2 | 1.7 | 3 | 1.548 | 1.367–1.776 |
+| W2 | Index write sweep | 225.9 | 222.9 | 18,022.4 | 31,916 | 1.016 | 0.994–1.043 |
+| W3 | 32 KiB patch | 184.5 | 126.5 | 43,122.7 | 54,263.8 | 1.458 | 1.426–1.520 |
+| W4 | Indexed top 20 | 29,474.8 | 23,508.4 | 46.8 | 60.5 | 1.257 | 0.970–1.320 |
+| W5 | Selective RLS top 20 | 7,303.4 | 5,099.9 | 212 | 383 | 1.429 | 1.402–1.568 |
+| W6 | Register idle context | 12,667,437.4 | 7,160,762.7 | 0.1 | 1 | 1.751 | 1.341–2.093 |
+| W7 | Mixed subscriptions¹ | 2,461.3 | 1,862 | 800.8 | 12,582.9 | — | — |
+| W8 | Broadcast¹ | 782.7 | 371.1 | 2,074.8 | 4,145.2 | — | — |
+| W9 | Reconnect | 71,895.9 | 66,247.3 | 40 | 37.5 | 1.079 | 0.926–1.254 |
+| W10 | Offline replay | 6,914.3 | 6,514.3 | 99.1 | 82.2 | 1.058 | 1.031–1.094 |
+| W11 | Subtree records removed | 45,838.8 | 47,678.6 | 27,370.5 | 25,755.6 | 0.987 | 0.888–1.065 |
+| W12 | Mixed load | 239.1 | 220.4 | 18,022.4 | 19,005.4 | 1.089 | 1.072–1.092 |
+| W13 | HNSW 128D | 28,339.3 | 27,178.1 | 44.5 | 47.5 | 1.044 | 1.033–1.052 |
+| W14 | Field filters | 2,967.7 | 2,020.3 | 1,047.6 | 1,650.7 | 1.453 | 1.178–2.218 |
+| W15 | Aggregation | 1,427.6 | 1,041.2 | 1,988.6 | 3,522.6 | 1.374 | 1.315–1.427 |
+| W16 | Hybrid RRF | 2,524.2 | 1,764.5 | 952.3 | 1,703.9 | 1.425 | 1.231–1.595 |
+| W17 | Geographic search | 2,537.8 | 2,087.1 | 1,069.1 | 1,507.3 | 1.213 | 1.197–1.477 |
+| W18 | Collection group | 3,343.3 | 3,399.6 | 667.6 | 565.2 | 0.980 | 0.522–1.027 |
+| E1 | Point read, 1 client | 28,130.8 | 26,474.5 | 59.6 | 66.3 | 1.064 | 1.009–1.170 |
+| E2 | Point read, 8 clients | 79,844.1 | 80,446.5 | 185.3 | 182.3 | 0.978 | 0.791–1.133 |
+| E3 | Write, 1 client | 270.4 | 276.7 | 4,341.8 | 4,587.5 | 0.963 | 0.939–1.002 |
+| E4 | Write, 16 clients | 3,300.9 | 2,004 | 8,233 | 8,585.2 | 1.644 | 1.585–1.842 |
+| E5 | Indexed top 20 | 13,519.3 | 11,316.6 | 127 | 182.3 | 1.260 | 1.106–1.635 |
+| E6 | Cursor page | 9,052.3 | 5,986 | 140.1 | 340.7 | 1.493 | 1.144–1.758 |
+| E7 | Subscriber delta | 3,987.8 | 4,012.6 | 4,374.5 | 4,472.8 | 0.994 | 0.991–1.025 |
+| E8 | JWT, write and query² | 4,527.4 | 2,947.8 | 8,413.2 | 8,323.1 | 1.549 | 1.477–1.596 |
 
 ¹ W7 and W8 measure the stock queue paths. W7 maintains five top-k views in Hemefox and one in Zig. These rates do not measure authorized delivery. See the separate delivery trials below.
 
@@ -154,16 +154,18 @@ The stock embedded drivers retire queue entries before delivery. For the deliver
 
 The [Zig driver patch](../bench/compare/zig_delivery.patch) changes only W7 and W8 in the archived benchmark source. It leaves the engine and the stock binaries intact. W7 uses 2,048 exact paths and 2,048 subscribers to one shared top-ten query. W8 targets one hot record with 3,276 matching subscriptions and 820 nonmatching subscriptions.
 
+Hemefox led all six W7 pairs. Each engine led three W8 pairs. The W8 median ratio favors Hemefox, with substantial variation across trials.
+
 ### Delivery results
 
-Hemefox `23caaa93d9d2` and Zig `8d57d98003d3` ran on Apple M5 Max with 48 GiB RAM, Darwin 25.4.0 arm64, APFS SSD. Both requested `F_FULLFSYNC` with inline WAL watermarks. Hemefox recorded no file sync fallback or failure. The Zig driver checks the durable sequence after every write and does not record the OS fallback count.
+Hemefox `f24d617d1b20` and Zig `8d57d98003d3` ran on Apple M5 Max with 48 GiB RAM, Darwin 25.4.0 arm64, APFS SSD. Both requested `F_FULLFSYNC` with inline WAL watermarks. Hemefox recorded no file sync fallback or failure. The Zig driver checks the durable sequence after every write and does not record the OS fallback count.
 
 The [24 process runs](../bench/results/delivery.json) form six pairs per workload. The table reports median writes per second, median per-process p99 in milliseconds and the median paired rate ratio (Hemefox divided by Zig). A ratio above 1 favors Hemefox. The range covers all six pairs.
 
 | Workload | Writes | Events | View deltas | Hemefox/s | Zig/s | Hemefox p99 ms | Zig p99 ms | Rate ratio | Pair range |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Paths and one top-10 query | 150 | 10240 | 614400 | 126.74 | 119.38 | 20.71 | 21.43 | 1.06 | 0.94–1.17 |
-| 80% matching paths | 10 | 32760 | 0 | 136.27 | 127.66 | 7.88 | 8.64 | 1.07 | 0.70–1.11 |
+| Paths and one top-10 query | 150 | 10240 | 614400 | 126.93 | 120.31 | 20.64 | 21.04 | 1.06 | 1.01–1.12 |
+| 80% matching paths | 10 | 32760 | 0 | 130.98 | 125.87 | 8.48 | 8.70 | 1.04 | 0.96–1.61 |
 
 ## Verify the published tables
 
@@ -197,36 +199,36 @@ node bench/compare/run_engine_set.mjs --verify-tables bench/results/engines.json
 
 ### Local results
 
-Hemefox `ccf3d3593dbe` and Zig `8d57d98` ran alongside PostgreSQL 16.16, Redis 8.6.10, SQLite 3.54.0, RocksDB 11.13.2. The client used Node.js v26.13.0 on Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. [All samples](../bench/results/engines.json) include durations, counts, driver versions and sync settings.
+Hemefox `f24d617d1b20` and Zig `8d57d98` ran alongside PostgreSQL 16.16, Redis 8.6.10, SQLite 3.54.0, RocksDB 11.13.2. The client used Node.js v26.13.0 on Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. [All samples](../bench/results/engines.json) include durations, counts, driver versions and sync settings.
 
 Median operations per second across six runs. Parentheses give the number of clients. Fan-out counts deliveries per second.
 
 | Engine | Get (1) | Get (16) | Top 20 (1) | Top 20 (16) | Insert (1) | Insert (16) | Fan-out |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Hemefox | 19,784.1 | 133,880.6 | 16,720.7 | 47,058.1 | 278.3 | 3,256.4 | 3,988.2 |
-| Zig 8d57d98 | 20,119.6 | 133,294.9 | 14,248.1 | 45,185.9 | 288.4 | 2,063.6 | 3,982.7 |
-| PostgreSQL | 20,730.4 | 106,162.5 | 10,927.7 | 49,851.3 | 277 | 2,145.8 | 3,998 |
-| Redis | 26,221.9 | 152,966.3 | 13,627 | 41,348.7 | 274.2 | 2,114.5 | 4,003.7 |
-| SQLite | 67,386.4 | 193,936.8 | 28,521.5 | 93,514.4 | 243 | 234.8 | — |
-| RocksDB | 78,426.8 | 185,692.3 | 10,006.4 | 20,050.4 | 269.5 | 697.9 | — |
+| Hemefox | 20,293.5 | 132,474.5 | 16,305 | 45,840.6 | 277 | 3,333.8 | 3,981.5 |
+| Zig 8d57d98 | 20,722.9 | 134,114.4 | 14,143.6 | 46,390.3 | 281.6 | 2,076.3 | 3,983.6 |
+| PostgreSQL | 20,933.3 | 104,317.9 | 11,222 | 47,761.8 | 273.9 | 2,111.4 | 4,023 |
+| Redis | 26,620.1 | 153,711.2 | 13,665.1 | 41,580.5 | 276.5 | 2,035.2 | 4,005.1 |
+| SQLite | 67,691.9 | 194,147.7 | 28,823.6 | 94,035.8 | 248.8 | 247.1 | — |
+| RocksDB | 78,768 | 186,929.2 | 10,050.4 | 20,049.4 | 277.2 | 708.1 | — |
 
 Median of six per-run p99 latencies in milliseconds.
 
 | Engine | Get (1) | Get (16) | Top 20 (1) | Top 20 (16) | Insert (1) | Insert (16) | Fan-out |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Hemefox | 0.114 | 0.281 | 0.084 | 1.041 | 4.259 | 7.72 | 4.419 |
-| Zig 8d57d98 | 0.112 | 0.281 | 0.093 | 0.933 | 4.171 | 8.522 | 4.592 |
-| PostgreSQL | 0.085 | 0.478 | 0.131 | 1.577 | 4.236 | 11.013 | 4.356 |
-| Redis | 0.074 | 0.201 | 0.091 | 1.326 | 4.225 | 9.578 | 4.398 |
-| SQLite | 0.04 | 0.156 | 0.057 | 0.301 | 5.976 | 1,542.488 | — |
-| RocksDB | 0.026 | 0.179 | 0.353 | 1.812 | 4.219 | 31.469 | — |
+| Hemefox | 0.109 | 0.276 | 0.086 | 0.953 | 4.319 | 7.95 | 4.498 |
+| Zig 8d57d98 | 0.109 | 0.279 | 0.096 | 1.025 | 4.252 | 8.446 | 4.373 |
+| PostgreSQL | 0.082 | 0.473 | 0.117 | 1.635 | 4.309 | 11.493 | 4.492 |
+| Redis | 0.074 | 0.2 | 0.1 | 1.319 | 4.238 | 10.052 | 4.244 |
+| SQLite | 0.037 | 0.165 | 0.058 | 0.286 | 4.612 | 1,543.086 | — |
+| RocksDB | 0.024 | 0.168 | 0.333 | 1.935 | 4.195 | 31.973 | — |
 
 Each of the two runs uses 100,000 documents, 16 clients and a 32 MiB block cache. Point reads and top-20 queries use separate server restarts. The OS page cache can stay warm. Disk usage includes WAL files, indexes and metadata. Each value is the mean of the two observations.
 
 | Engine | Disk MiB | Point reads/s | Point p99 ms | Top 20/s | Top 20 p99 ms |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Hemefox | 673.4 | 99,846.6 | 0.313 | 25,083.9 | 1.61 |
-| Zig 8d57d98 | 454.3 | 94,736.6 | 0.518 | 23,290.7 | 3.703 |
+| Hemefox | 674 | 97,000.3 | 0.334 | 21,968.3 | 3.017 |
+| Zig 8d57d98 | 455.2 | 95,644.8 | 0.551 | 23,111.7 | 3.189 |
 
 ## Google Cloud
 
@@ -294,20 +296,20 @@ The record contains the commit and tree IDs, SHA-256 digests of the archive, inp
 
 ## Indexed writes as partition count grows
 
-Measured at `75d2d9162671` with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. Across all storage processes the measured intervals recorded 4,096 `F_FULLFSYNC` calls, 0 `fdatasync` calls, 0 `fsync` fallbacks and 0 failed file barriers. The WAL used an inline watermark with 4,096 segment syncs and 0 separate watermark syncs. These counts include background I/O.
+Measured at `f24d617d1b20` with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. Across all storage processes the measured intervals recorded 4,096 `F_FULLFSYNC` calls, 0 `fdatasync` calls, 0 `fsync` fallbacks and 0 failed file barriers. The WAL used an inline watermark with 4,096 segment syncs and 0 separate watermark syncs. These counts include background I/O.
 
 The [raw results](../bench/results/index-partitions.json) measure one authenticated client updating the same row over loopback HTTP on a single server. Each 171-byte JSON request changes the text and a 16-dimensional embedding. Hemefox verifies an HS256 token, enforces an owner policy and maintains full-text and cosine vector indexes. The client measures from the start of the HTTP call through response decoding. Server and client share a machine with 48 GiB of RAM and an internal 2 TB SSD.
 
 | Index coverage | Partitions | Writes | Partition visits | p50 ms | p95 ms | p99 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Active only | 1 | 512 | 512 | 4.046 | 4.302 | 5.069 |
-| Active only | 32 | 512 | 512 | 4.037 | 4.428 | 4.952 |
-| Active only | 256 | 512 | 512 | 4.051 | 4.314 | 5.453 |
-| Active only | 1,024 | 512 | 512 | 4.029 | 4.260 | 4.410 |
-| All | 1 | 512 | 512 | 3.972 | 4.235 | 4.885 |
-| All | 32 | 512 | 512 | 4.021 | 4.239 | 4.898 |
-| All | 256 | 512 | 512 | 4.015 | 4.235 | 4.800 |
-| All | 1,024 | 512 | 512 | 3.979 | 4.223 | 4.412 |
+| Active only | 1 | 512 | 512 | 4.168 | 5.092 | 5.267 |
+| Active only | 32 | 512 | 512 | 4.082 | 4.842 | 5.526 |
+| Active only | 256 | 512 | 512 | 4.030 | 4.637 | 4.987 |
+| Active only | 1,024 | 512 | 512 | 4.040 | 4.392 | 4.915 |
+| All | 1 | 512 | 512 | 4.009 | 4.589 | 5.016 |
+| All | 32 | 512 | 512 | 4.037 | 4.642 | 5.139 |
+| All | 256 | 512 | 512 | 4.073 | 4.924 | 5.287 |
+| All | 1,024 | 512 | 512 | 4.082 | 4.531 | 4.921 |
 
 The first four rows use indexes scoped to `/p0000`. The next four use `/$bucket/$id` so every partition has both indexes. Each trial starts a fresh server, seeds one row per partition, checks a denied write and warms the active row with 32 updates. The server must record one maintenance visit for each matching seed and each warmup. The client verifies the final text and vector searches, including an idle partition when the wildcard covers more than one. The driver runs 256 sequential updates at each partition count in ascending order and repeats in descending order. Percentiles use the nearest rank across both runs. Each timed update visited one partition for search maintenance. Replaying the last receipt added no visits. Both search error counters stayed at zero. The other partitions were idle. These measurements exclude TLS, concurrent writers, cold starts and index creation.
 
@@ -335,13 +337,13 @@ The TypeScript client reopens a WebSocket on IPv4 loopback, authenticates with a
 
 Timing starts before connecting and ends after publishing the refreshed partition to `MemoryStorage`. The cache and server are warm. Each record has an owner and 128 ASCII bytes of data. Setup commits 50 records per transaction, checks that a second user sees an empty result with revision zero and populates the cache from authorized journal pages. The runner discards one warm-up and checks every record after each timed reconnect. These measurements exclude TLS, network transit beyond loopback, persistent client storage and offline write replay.
 
-The [five timed trials per size](../bench/results/idle-reconnect.json) used commit `b4c0a8c`, Blood 0.0.28, Node v26.13.0, Apple M5 Max, 48 GiB RAM and an internal APFS SSD on Darwin 25.4.0 arm64. Each trial issued one pull and reached eight concurrent reads.
+The [five timed trials per size](../bench/results/idle-reconnect.json) used commit `f24d617`, Blood 0.0.28, Node v26.13.0, Apple M5 Max, 48 GiB RAM and an internal APFS SSD on Darwin 25.4.0 arm64. Each trial issued one pull and reached eight concurrent reads.
 
 | Cached records | Exact reads | Median ms | Minimum ms | Maximum ms |
 | ---: | ---: | ---: | ---: | ---: |
-| 100 | 100 | 3.442 | 3.371 | 3.669 |
-| 1,000 | 1,000 | 22.208 | 18.649 | 22.744 |
-| 10,000 | 10,000 | 160.435 | 157.220 | 166.720 |
+| 100 | 100 | 2.673 | 2.581 | 3.149 |
+| 1,000 | 1,000 | 16.511 | 12.051 | 17.121 |
+| 10,000 | 10,000 | 116.756 | 115.018 | 124.452 |
 
 ## Verifying published results
 
@@ -366,16 +368,16 @@ node bench/compare/run_raft_apply.mjs --verify-tables bench/results/raft-apply.j
 
 ### Single-voter results
 
-The [raw samples](../bench/results/raft-apply.json) use commit `75d2d91`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64.
+The [raw samples](../bench/results/raft-apply.json) use commit `f24d617`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64.
 
 | Watermark | Records/group | File syncs/group | Proposal p50 ms | Apply p50 ms | Total p50 ms | Total p95 ms | Records/s |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| inline | 1 | 2 | 3.73 | 3.22 | 6.97 | 7.96 | 146 |
-| inline | 8 | 2 | 3.77 | 4.15 | 7.96 | 8.06 | 1,031 |
-| inline | 64 | 2 | 3.82 | 4.82 | 8.97 | 9.08 | 7,289 |
-| sidecar | 1 | 4 | 6.98 | 7.00 | 13.97 | 16.01 | 72 |
-| sidecar | 8 | 4 | 6.98 | 7.93 | 14.04 | 15.08 | 555 |
-| sidecar | 64 | 4 | 7.00 | 8.06 | 15.04 | 17.09 | 4,193 |
+| inline | 1 | 2 | 3.75 | 3.76 | 7.02 | 8.07 | 138 |
+| inline | 8 | 2 | 3.78 | 3.93 | 7.94 | 8.10 | 1,049 |
+| inline | 64 | 2 | 3.91 | 5.09 | 8.99 | 10.01 | 7,099 |
+| sidecar | 1 | 4 | 6.98 | 7.02 | 13.98 | 16.04 | 73 |
+| sidecar | 8 | 4 | 7.01 | 7.90 | 14.94 | 15.92 | 549 |
+| sidecar | 64 | 4 | 7.97 | 8.91 | 16.89 | 18.04 | 3,815 |
 
 All 3,816 file syncs used `F_FULLFSYNC` with no fallback or failure. The timed groups accounted for 3,456 of them. Every group synced the Raft log once and the applied changes once. The sidecar mode also synced a watermark file at each step.
 
@@ -421,19 +423,19 @@ Run `build/bin/hemefox-bench --handoff-fulltext` or `--handoff-vector` for one l
 
 ### Recorded results
 
-The [recorded trials](../bench/results/index-catchup.json) used commit `75d2d91`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64. All 4,236 file barriers used `F_FULLFSYNC` without a fallback or failure.
+The [recorded trials](../bench/results/index-catchup.json) used commit `f24d617`, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64. All 4,164 file barriers used `F_FULLFSYNC` without a fallback or failure.
 
 | Direct index | Catch-up ms | p99 before µs | p99 during µs | p99 after µs | Longest during µs | Peak RSS MiB |
 |---|---:|---:|---:|---:|---:|---:|
-| Full-text | 17.73 | 1.31 | 1.31 | 1.00 | 654.79 | 27.20 |
-| Vector | 133.92 | 48.64 | 31.87 | 28.86 | 231.00 | 20.28 |
+| Full-text | 19.63 | 1.73 | 1.61 | 1.21 | 827.54 | 22.49 |
+| Vector | 102.82 | 57.47 | 28.10 | 17.36 | 239.08 | 15.23 |
 
-The smallest samples during catch-up contained 15,106 full-text searches and 6,128 vector searches.
+The smallest samples during catch-up contained 14,346 full-text searches and 6,549 vector searches.
 
 | Authenticated query | p99 before µs | Shorter during ms | Longer during ms | Longest during ms | p99 after µs |
 |---|---:|---:|---:|---:|---:|
-| Full-text | 59.97 | 18.03 | 18.03 | 19.52 | 95.49 |
-| Vector | 42.24 | 138.83 | 138.86 | 140.88 | 141.31 |
+| Full-text | 79.81 | 19.02 | 19.03 | 20.54 | 72.19 |
+| Vector | 31.49 | 116.41 | 116.43 | 117.15 | 29.76 |
 
 The online builder adds a second index over 5,120 records. The first index is 4,096 changes behind. After replay, one transaction adds eight records before the worker reacquires the write lock. Each trial checks both indexes at revision 641, with 5,128 rows each and one backfill pass.
 
@@ -441,5 +443,5 @@ The table gives medians of six trials per type. Build time includes the interlea
 
 | Second index | Build ms | Replay outside lock ms | Defer under lock µs | Install under lock ms | Longest step under lock ms |
 |---|---:|---:|---:|---:|---:|
-| Full-text | 340.88 | 21.38 | 50.90 | 6.98 | 9.00 |
-| Vector | 714.70 | 137.51 | 43.06 | 7.91 | 17.08 |
+| Full-text | 349.18 | 20.26 | 49.58 | 6.94 | 10.05 |
+| Vector | 693.09 | 101.26 | 52.75 | 7.86 | 48.98 |
