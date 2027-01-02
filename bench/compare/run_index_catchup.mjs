@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { arch, cpus, platform, release, totalmem } from "node:os";
 import { resolve } from "node:path";
 import { storageInfo } from "./host_info.mjs";
-import { binaryInfo, sourceId, verifyBuild } from "./source_id.mjs";
+import { binaryInfo, sourceId, verifyBuild, verifySource } from "./source_id.mjs";
 
 const args = process.argv.slice(2);
 const tables = args[0] === "--update-tables" || args[0] === "--verify-tables";
@@ -122,6 +122,7 @@ const summary = ["fulltext", "vector"].map(kind => {
     } };
 });
 if (saved) {
+  verifySource(saved, { historical: true });
   assert.deepEqual(saved.summary, summary);
   console.log(args[1], "12 direct and 12 authenticated executor catch-up trials verified");
 } else {

@@ -43,6 +43,10 @@ jobs:
         run: blood test --release --timeout 600 --slowest 10
       - name: Check storage report formatting
         run: node --test bench/compare/storage_reports.test.mjs
+      - name: Recalculate the published search and Raft results
+        run: |
+          node bench/compare/run_index_catchup.mjs --verify-tables bench/results/index-catchup.json
+          node bench/compare/run_raft_apply.mjs --verify-tables bench/results/raft-apply.json
       - name: Verify published measurements against the recorded Git inputs
         if: ${{ !inputs.release }}
         run: node bench/compare/verify_storage_set.mjs --historical

@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { barrierSummary } from "./verify_storage_set.mjs";
 
 function sample(policy, primary, fallback = 0, failed = 0) {
@@ -21,4 +25,21 @@ test("invalid, mixed or failed WAL observations cannot generate a table", () => 
     [sample("fdatasync", 1, 0, 1)], [sample("fdatasync", 1, -1)],
     [sample("F_FULLFSYNC", Number.MAX_SAFE_INTEGER, 2)],
   ]) assert.throws(() => barrierSummary(rows));
+});
+
+test("a report with a different Git tree cannot supply search or Raft results", t => {
+  const build = fileURLToPath(new URL("../../build", import.meta.url));
+  mkdirSync(build, { recursive: true });
+  const dir = mkdtempSync(join(build, "report-check-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const stem of ["index-catchup", "raft-apply"]) {
+    const report = JSON.parse(readFileSync(new URL(`../results/${stem}.json`, import.meta.url)));
+    report.build.tree = "0".repeat(40);
+    const copy = join(dir, stem + ".json");
+    writeFileSync(copy, JSON.stringify(report));
+    const runner = fileURLToPath(new URL(`run_${stem.replace("-", "_")}.mjs`, import.meta.url));
+    const result = spawnSync(process.execPath, [runner, "--verify", copy], { encoding: "utf8" });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /recorded source tree/);
+  }
 });

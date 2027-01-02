@@ -134,12 +134,15 @@ A single voter accepts groups of 1, 8 or 64 authenticated writes on local disk. 
 
 The proposal timer covers validation, encoding and the durable Raft log append. Apply measures one Raft step, including the state-machine changes and their WAL barrier. Total time also includes polling and checking every result. Command construction and leader election take place outside the timers. Every trial closes the database, reopens it and checks the durable log position, partition revision, values and row revisions.
 
+The server defaults to `inline`. Each barrier writes the watermark in the WAL segment header and syncs the file once. With `--durable-watermark` (`sidecar`), each barrier syncs the segment, then writes and syncs a separate watermark file. A group crosses two barriers, one for proposal and one for apply.
+
 The harness rotates the order of the three group sizes and alternates which watermark mode runs first. Each row pools 192 groups from six freshly created databases. The median and nearest-rank p95 describe latency per group. Throughput is the median of the six trial rates, calculated from the sum of the timed group durations. The 32 MiB MemTable keeps foreground rotation outside these trials.
 
 ```sh
 node bench/compare/build_release.mjs
 node bench/compare/run_raft_apply.mjs > build/raft-apply.json
 node bench/compare/run_raft_apply.mjs --verify build/raft-apply.json
+node bench/compare/run_raft_apply.mjs --verify-tables bench/results/raft-apply.json
 ```
 
 ### Single-voter results
