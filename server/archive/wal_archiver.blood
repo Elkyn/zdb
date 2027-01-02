@@ -15,6 +15,7 @@ pub const default_superseded_grace_ns: i64 = 60_000_000_000
 pub enum WalArchiveError {
     CorruptWalArchive,
     CorruptWalSegment,
+    SegmentTooLarge { bytes: u64, limit: u64 },
     MissingDurabilityFence,
     InvalidWalManifest,
     ArchiveBudgetExceeded,
@@ -2220,10 +2221,16 @@ priv fn archive_once_inner(
     // nothing until every retained segment has proved contiguous coverage.
     if covered != fence.seq { fail WalArchiveError.CorruptWalSegment }
     if uploads.len() > 0u64 {
+        // A body limit is an operator setting. Check the whole set
+        // before creating the bucket or transferring a partial prefix.
+        for upload in uploads.view_of() {
+            if upload.length > client.max_body_bytes {
+                fail WalArchiveError.SegmentTooLarge { bytes: upload.length, limit: client.max_body_bytes }
+            }
+        }
         try { client.ensure_bucket()? } catch { e => fail wrap_obj(e) }
         bucket_ensured = true
         for upload in uploads {
-            if upload.length > client.max_body_bytes { fail .CorruptWalSegment }
             if upload.active {
                 try { client.put_object(upload.key, active_bytes.view_of())? } catch { e => fail wrap_obj(e) }
             } else {
@@ -2879,12 +2886,18 @@ test "WalArchiver manifest upload failure keeps WAL archival pin unchanged and r
             let segs0 = list_sorted_wal_seg_ids(src_dir)
             assert segs0.len() >= 2u64
 
+            std.sync.Shared.with_mutex(arch.state) { mut st => st.client.max_body_bytes = 64u64 }
+            let oversize = try { arch.archive_once()? }
+            assert oversize is .Err(.SegmentTooLarge { bytes, limit }) && bytes > limit && limit == 64u64
+            assert lsm.archived_wal_segment_id() == 0u64
+            std.sync.Shared.with_mutex(arch.state) { mut st => st.client.max_body_bytes = client.max_body_bytes }
+
             let blocker_dir = "${arch_dir}/zdb-f5/wal/${epoch}/${node_id}/wal_manifest.json.tmp"
             std.sys.Fs.make_dir_all(blocker_dir)?
 
             let cyc1: Result<WalArchiveStats, WalArchiveError> = try { arch.archive_once()? }
             assert cyc1 is .Err(.ObjectStore(.IsDir))
-            assert arch.archive_errors_total() == 1u64
+            assert arch.archive_errors_total() == 2u64
             assert arch.is_manifest_dirty()
             assert lsm.archived_wal_segment_id() == 0u64
 

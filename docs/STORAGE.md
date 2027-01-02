@@ -69,6 +69,8 @@ Build from a clean checkout with `node bench/compare/build_release.mjs`. Run `no
 - Checkpoint capture times the entire call, including work outside the write gate. Each of six trials starts in a fresh directory. Eight successive captures each follow a durable batch of 1,024 records with 1 KiB values. The compaction trigger is four files. Background maintenance stays off so the backlog is reproducible. The engine reopens and verifies all 8,192 records. This measures capture without contention or upload. Concurrent maintenance can increase writer wait time.
 - Archive polling measures one active WAL segment, a local object directory and 21 durable writes per run. The scheduler clock advances one second per write. The elapsed timer measures the actual poll call. Four trials alternate which setting runs first for each payload. The verifier reconstructs each publication from the frame length and the ten-second deadline. Transfer counts include segment bodies only. The largest unpublished count is measured immediately after a poll. Network latency and remote storage charges are outside this measurement.
 
+From a checkout with full Git history, run `node bench/compare/verify_storage_set.mjs`. It recalculates each report, checks that all four files refer to the same clean release build and benchmark executable, and checks the recorded tree against an ancestor of the checkout. It also compares the tables below, the range lookup table and the WAL rotation table with the samples. After replacing the reports, use `--update-tables` to regenerate those rows.
+
 The [48 checkpoint captures and 336 archive polls](../bench/results/storage-maintenance.json) ran on an Apple M5 Max with 48 GiB of memory and an internal 2 TB APFS SSD. The macOS arm64 release build used Blood 0.0.28, Arm CRC32C, full file sync and a separate durable watermark. Each checkpoint row summarizes six calls.
 
 | L0 files at start | Capture median (ms) | Slowest capture (ms) |
@@ -95,6 +97,8 @@ Each archive row reports one run of 21 polls. The counts and byte totals repeat 
 
 Send `POST /admin/backup` with an empty body or `{}` to request a generated ID. To supply a name, send `{"backup_id":"nightly-01"}`. Use up to 128 ASCII letters, digits, periods, underscores or hyphens. A single or double period is invalid. An invalid body returns HTTP 400 before checkpoint capture. A file or snapshot outside the transfer budget returns HTTP 413 with `backup_too_large`.
 
+HTTP 503 with `write_busy` during checkpoint capture means no upload started. Retry when the write backlog clears.
+
 Use the backup API for a running database. It captures a consistent checkpoint. When WAL archiving is configured, the engine pins the log at open, before startup writes or the first flush. This protects flushed segments during restart until the archiver verifies the remote prefix. The archiver requires an attached engine or WAL. It samples the retained interval, byte offset and sequence together after all configured syncs complete. It reads through that offset, validates every frame in the prefix and exports immutable segment headers and frames. The mutable local slots stay on the host. It checks that the retained files cover consecutive segment IDs and sequences through the recorded watermark, even if the active segment has no frames. New data must extend the previously archived bytes. A missing file or shortened prefix stops publication and leaves the retention point unchanged.
 
 While an archive reader holds a segment, cleanup records a pending prune and returns. Appends and rotations continue. The next flush or background archive poll retries with the current retention limits. A crash can leave obsolete files separated by a gap below the manifest floor. The archiver starts with the contiguous suffix and still checks its starting sequence against the remote manifest. A successful manifest upload allows pruning through the last archived sealed segment. Check `wal_prune_errors_total` for cleanup failures. The engine keeps the last error in `LsmStats.last_prune_error` and retries obsolete segments and leftover markers on subsequent passes.
@@ -111,6 +115,8 @@ The archive keeps a root manifest under `wal/<epoch>/<node>/wal_manifest.json`. 
 
 The archiver uploads pages before publishing the new root. CRC32C protects the manifest. With a signing key, HMAC-SHA256 also covers the page references and restore verifies the content digests. Configure the same key for archive and restore. Retain every object reachable from any backup or current root. Expiring log pages by age alone can make older checkpoints unusable.
 
+The archiver checks every segment against the object size limit before starting an upload. If a segment is too large, the log records `segment_too_large` with the measured and allowed byte counts. The local WAL stays pinned. Increase the transfer limit to cover that segment, then let the archiver retry.
+
 Each manifest or page must fit within 8 MiB and the configured object response limit. A root can reference at most 4,096 history pages, and each segment can reference at most 4,096 timeline pages. Publication stops before exceeding those limits. The WAL stays pinned, so monitor free space and archive failures. Plan a new checkpoint and a separate archive lineage before reaching a limit. Restore skips history covered by the checkpoint, validates the selected pages and charges downloaded history and timeline pages against the restore byte budget.
 
 Point-in-time restore validates each downloaded segment before replay in a private directory. It groups up to 64 frames or 1 MiB of payload per sync. A larger frame receives its own barrier. Restore syncs the final group in each segment, checks the durable sequence and stops at the requested target before publishing the restored directory. A failed barrier aborts publication.
@@ -120,6 +126,20 @@ Restore uses the server’s 64 MiB level-one target. If compaction debt blocks w
 ### Choosing a restore destination
 
 Pass a checkpoint ID and `--endpoint`, set `HEMEFOX_BACKUP_ENDPOINT`, or supply the full local path ending in `<bucket>/backups/<id>`. A bare ID never selects an archive under the destination. Choose a fresh directory outside the local archive root. Neither path may contain the other. Hemefox checks these paths before downloading and again under the publication lock. Use physical directories for the restore target and its ancestors. HTTP restore requires separate archive and restore roots and checks that the destination has the configured restore root as an ancestor. Keep the parent directories under the operator's control throughout restore.
+
+Send a JSON object to `POST /admin/restore` on a node with `--restore-root` configured. Use a fresh destination inside that root, separate from the running database. The server rejects unknown keys and multiple names for one field before staging any data.
+
+| Field | Accepted value |
+| --- | --- |
+| `backup_id` | Required checkpoint name. The alias `backup` is accepted. |
+| `target_data_dir` | Required path. The aliases `target_dir` and `data_dir` are accepted. |
+| `replay_wal` | Boolean, default `false`. Enable to replay subsequent archived writes. |
+| `node_id` | Optional source node for the archived log. |
+| `allow_legacy_lineage` | Boolean, default `false`. Signed S3 requests require lineage metadata. |
+| `archive_bucket` | Omit, use `null` or match the configured bucket. |
+| `archive_endpoint` | Omit or use `null`. Only the configured endpoint is used. |
+
+Use the restore CLI with `--target-seq` or `--target-time` to stop at a specific sequence or timestamp. HTTP rejects `target_seq` and `target_time_ns`. Omitting `replay_wal` restores only the checkpoint. A quoted value such as `"true"` or a JSON null returns HTTP 400.
 
 For HTTP restore with `"replay_wal":true`, the default WAL source is the node recorded in the checkpoint. The receiving server can have a different node ID. Supply `node_id` only when selecting a specific archive. Use 1–128 ASCII letters, digits, periods, underscores or hyphens, excluding `.` and `..`. The recorded lineage must still match.
 
@@ -186,6 +206,8 @@ Readers can share a handle. Mutations, policy changes and index updates wait for
 #### Creating an index
 
 Standalone creation persists the `Building` definition before writing the first secondary key. Once every partition is covered, a second catalog commit publishes `Ready`. If a batch returns `WRITE_BUSY`, back off and repeat the same ID and definition. A stopped build can already own keys. Reopening preserves that ownership. To abandon it, drop the index and use a new ID. A dropped ID remains retired after cleanup.
+
+Use `zdb_drop_index_page(handle, index_id, &has_more)` in an embedded application. On `OK`, repeat while `has_more` is 1. The final call returns 0 in that byte. An unknown ID also returns `OK` with 0. Each page scans at most 4,096 index keys and removes up to 500 entries, including build checkpoints. On `WRITE_BUSY` the index may already be retired. Back off and retry the same ID. Only read the output byte after `OK`.
 
 #### Resuming a change pull
 
@@ -258,6 +280,8 @@ Secondary scans can pin the primary sources for their partition once per scan. A
 An embedded `get_pinned_with_callback` callback can hold both the engine state lock and a MemTable lock. Consume the borrowed bytes promptly. Do not block or reenter the engine from that callback.
 
 The background worker alternates between flushing immutable tables and compacting files when both queues have work. A server write group waits for L0 or compaction debt to fall below its limit before taking the engine lock. Reaching the limit inside an open group can return `WriteStall`. The standalone server syncs the accepted prefix before replying. A remaining mutation that was never submitted returns HTTP 503 (`write_busy`) or the wire code `WRITE_BUSY` (26). Retry it with the same mutation ID after backing off. An uncertain outcome needs separate handling.
+
+`POST /admin/raft/compact` advances each group's log snapshot independently. `compacted_groups` counts the groups that advanced. `snapshot_index` is the final group's position. HTTP 503 with `write_busy` indicates storage pressure. HTTP 500 with `compaction_failed` calls for checking storage health. Earlier groups can already have advanced. Repeating the operation skips completed work.
 
 A Raft proposal group can span multiple WAL frames. Under storage pressure, submitted frames keep their log positions. Only the remaining proposals receive `WRITE_BUSY`. A follower retries a refused vote or append before processing later messages. A candidate becomes leader after persisting the no-op for its term. If a manual garbage collection returns `write_busy`, retry the operation to resume. Earlier cleanup pages can already be durable.
 

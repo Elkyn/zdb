@@ -593,7 +593,8 @@ pub fn Planner.validate_ast(
     if budget.max_partitions == 0u32 {
         fail PlanError.BudgetExceeded
     }
-    if ast.collection_path.bytes.len() == 0u64 {
+    if ast.collection_path.bytes.len() == 0u64 ||
+        (ast.depth is .Some(depth) && depth.to_u64() > zdb_core.model.path.max_depth) {
         fail PlanError.InvalidQueryAst
     }
     if exact_get {
@@ -3162,4 +3163,15 @@ test "planner_suggested_index_pattern_uses_boundary_rule_or_docId_fallback" {
             assert fi.suggested_indexes[0].collection_pattern == r#"/orgs/$orgId/posts/$postId"#
         }
     }
+}
+
+test "typed ordinary queries enforce the path depth ceiling" {
+    let ast = zdb_core.codec.wire_payloads.QueryAst {
+        collection_path: zdb_core.model.path.Path.parse("/notes")?,
+        depth: .Some(zdb_core.model.path.max_depth.to_u16()),
+    }
+    let budget = zdb_core.query.budgets.QueryBudget {}
+    Planner.validate_ast(ast, budget)?
+    ast.depth = .Some(zdb_core.model.path.max_depth.to_u16() + 1u16)
+    assert (try { Planner.validate_ast(ast, budget)? }) is .Err(.InvalidQueryAst)
 }

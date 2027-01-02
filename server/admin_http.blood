@@ -3288,13 +3288,14 @@ priv fn handle_admin_backup_http(
             return HttpResponseData.error_json(400u16, "invalid_argument", "Only backup_id is accepted.")
         }
         if root.len() == 0u64 { "" } else {
-            j_str(root, "backup_id") ?? {
+            let supplied = j_str(root, "backup_id") ?? {
                 return HttpResponseData.error_json(400u16, "invalid_argument", "Expected a backup_id string.")
             }
+            if !zdb_server.archive.backup_restore.is_safe_backup_name(supplied) {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "Invalid backup ID.")
+            }
+            move supplied
         }
-    }
-    if backup_id.len() > 0u64 && !zdb_server.archive.backup_restore.is_safe_backup_name(backup_id) {
-        return HttpResponseData.error_json(400u16, "invalid_argument", "Invalid backup ID.")
     }
     let client = try {
         zdb_server.background_workers.open_archive_client(rt.config, rt.config.archive_bucket)?
@@ -3318,6 +3319,10 @@ priv fn handle_admin_backup_http(
     let cp_res = try { capture_backup_checkpoint(rt)? }
     let cp = match move cp_res {
         .Ok(c) => move c,
+        .Err(.WriteStall) => {
+            rt.metrics.record_backup_failure()
+            return HttpResponseData.error_json(503u16, "write_busy", "checkpoint capture deferred by storage pressure")
+        }
         .Err(_) => {
             rt.metrics.record_backup_failure()
             return HttpResponseData.error_json(500u16, "backup_failed", "manual backup checkpoint failed")
@@ -3394,6 +3399,35 @@ priv fn handle_admin_restore_http(
     if !root.is_object() {
         return HttpResponseData.error_json(400u16, "invalid_argument", "JSON body must be an object")
     }
+    // Reject unsupported bounds, conflicting aliases and type mistakes
+    // before inspecting or creating a destination. Both stores consume
+    // the same validated options.
+    let known = 0u64
+    let sources = 0u64
+    let destinations = 0u64
+    for key in ["backup_id", "backup", "target_data_dir", "target_dir", "data_dir",
+                "archive_endpoint", "archive_bucket", "node_id", "replay_wal", "allow_legacy_lineage"] {
+        if root.get_view(key) is .Some(_) {
+            known = known + 1u64
+            if key == "backup_id" || key == "backup" { sources = sources + 1u64 }
+            if key == "target_data_dir" || key == "target_dir" || key == "data_dir" {
+                destinations = destinations + 1u64
+            }
+        }
+    }
+    if root.len() != known || sources > 1u64 || destinations > 1u64 {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "Unknown or conflicting restore options.")
+    }
+    let replay_wal = if root.get_view("replay_wal") is .Some(v) {
+        v.as_bool() ?? {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "replay_wal must be a boolean")
+        }
+    } else { false }
+    let allow_legacy_lineage = if root.get_view("allow_legacy_lineage") is .Some(v) {
+        v.as_bool() ?? {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "allow_legacy_lineage must be a boolean")
+        }
+    } else { false }
     if root.get_view("archive_endpoint") is .Some(epv) {
         if !(epv.is_null()) {
             return HttpResponseData.error_json(403u16, "forbidden", "archive_endpoint override is not allowed via HTTP restore")
@@ -3425,7 +3459,7 @@ priv fn handle_admin_restore_http(
     let backup_id = j_str(root, "backup_id") ?? j_str(root, "backup") ?? {
         return HttpResponseData.error_json(400u16, "missing_backup_id", "missing backup_id")
     }
-    if backup_id.len() == 0u64 || backup_id.contains("/") || backup_id.contains("\\") || zdb_server.archive.paths.invalid(backup_id) {
+    if !zdb_server.archive.backup_restore.is_safe_backup_name(backup_id) {
         return HttpResponseData.error_json(400u16, "invalid_argument", "invalid backup_id")
     }
     let target_dir = j_str(root, "target_data_dir") ?? j_str(root, "target_dir") ?? j_str(root, "data_dir") ?? {
@@ -3475,7 +3509,7 @@ priv fn handle_admin_restore_http(
         rt.config.archive_secret_access_key.len() > 0u64 &&
         (effective_ep.starts_with("http://") || effective_ep.starts_with("https://"))
 
-    if use_sigv4 && (j_bool(root, "allow_legacy_lineage") ?? false) {
+    if use_sigv4 && allow_legacy_lineage {
         return HttpResponseData.error_json(400u16, "invalid_argument", "SigV4 restore requires lineage metadata")
     }
     let res: Result<zdb_server.archive.backup_restore.RestoreSummary, zdb_server.archive.backup_restore.BackupError> = if use_sigv4 {
@@ -3495,7 +3529,7 @@ priv fn handle_admin_restore_http(
                     zdb_server.archive.backup_restore.default_max_total_backup_bytes,
                     .None,
                     .None,
-                    j_bool(root, "replay_wal") ?? false,
+                    replay_wal,
                     source,
                 )?)
             } catch {
@@ -3510,9 +3544,9 @@ priv fn handle_admin_restore_http(
             archive_bucket: archive_bucket,
             signing_key: if rt.config.archive_signing_key.len() > 0u64 { .Some(rt.config.archive_signing_key.clone()) } else { .None },
             bearer_token: if rt.config.archive_bearer_token.len() > 0u64 { .Some(rt.config.archive_bearer_token.clone()) } else { .None },
-            replay_wal: j_bool(root, "replay_wal") ?? false,
+            replay_wal,
             node_id: source.clone(),
-            allow_legacy_lineage: j_bool(root, "allow_legacy_lineage") ?? false,
+            allow_legacy_lineage,
         }
         try {
             .Ok(zdb_server.archive.backup_restore.BackupManager.restore_from_archive(opts)?)
@@ -3606,6 +3640,43 @@ priv layer ManualGcRaft : ManualGc needs { std.sys.Clock } {
             submit_admin(group, move cmd, group.group_for_partition(pid))
         } else { .Some(withheld_reply(true)) }
     }
+}
+
+// Compact each group under its own lock. An earlier group may have
+// advanced even if a later write failed. Repeating a completed group
+// is a no-op, and only actual advances count as compacted.
+priv fn compact_raft_groups(
+    raft: zdb_server.raft_net.CoreRaftHandle,
+) -> HttpResponseData needs { zdb_core.io.clock.Clock, zdb_core.io.storage_io.StorageIo } {
+    let compacted = 0u32
+    let last_snap = 0u64
+    for group in 0u32..raft.group_count() {
+        let result: Option<Result<(u64, bool), zdb_core.consensus.raft.RaftError>> =
+            raft.with_group_locked(group) { mut st =>
+                let previous = st.raft.log.snapshot_index()
+                try {
+                    if st.raft.applied_index > previous {
+                        st.raft.compact_log(st.raft.applied_index)?
+                    }
+                    let current = st.raft.log.snapshot_index()
+                    .Ok((current, current > previous))
+                } catch { e => .Err(e) }
+            }
+        match result {
+            .Some(.Ok((index, advanced))) => {
+                last_snap = index
+                if advanced { compacted = compacted + 1u32 }
+            }
+            .Some(.Err(.StoragePaused)) => return HttpResponseData.error_json(
+                503u16, "write_busy", "Raft compaction paused by storage pressure",
+            ),
+            .Some(.Err(_)) => return HttpResponseData.error_json(
+                500u16, "compaction_failed", "Raft log compaction failed",
+            ),
+            .None => return HttpResponseData.error_json(503u16, "unavailable", "Raft group unavailable"),
+        }
+    }
+    HttpResponseData.json(200u16, "{\"ok\":true,\"compacted_groups\":${compacted},\"snapshot_index\":${last_snap}}")
 }
 
 priv fn handle_admin_gc_http(
@@ -3966,28 +4037,9 @@ pub fn handle_http_request(
             return handle_admin_gc_http(rt, body)
         }
         if p == "/admin/raft/compact" {
-            match rt.raft {
-                .None => return HttpResponseData.error_json(400u16, "raft_not_enabled", "raft not enabled"),
-                .Some(ref_r) => {
-                    let compacted: u32 = 0u32
-                    let last_snap: u64 = 0u64
-                    let gcount = ref_r.group_count()
-                    let gi: u32 = 0u32
-                    while gi < gcount {
-                        let c_res: Option<u64> = ref_r.with_group_locked(gi) { mut st =>
-                            if st.raft.applied_index > st.raft.log.snapshot_index() {
-                                let _ = try { st.raft.compact_log(st.raft.applied_index)? }
-                            }
-                            st.raft.log.snapshot_index()
-                        }
-                        if c_res is .Some(si) {
-                            last_snap = si
-                            compacted = compacted + 1u32
-                        }
-                        gi = gi + 1u32
-                    }
-                    return HttpResponseData.json(200u16, "{\"ok\":true,\"compacted_groups\":${compacted},\"snapshot_index\":${last_snap}}")
-                }
+            return match rt.raft {
+                .None => HttpResponseData.error_json(400u16, "raft_not_enabled", "raft not enabled"),
+                .Some(raft) => compact_raft_groups(raft),
             }
         }
         return HttpResponseData.error_json(404u16, "not_found", "unknown admin endpoint")
@@ -4596,10 +4648,36 @@ test "HTTP restore replays a remote checkpoint producer's WAL when the receiver 
                 )?
                 defer rt.close()
                 assert rt.lsm.is_wal_archival_pin_enabled()
+                let empty_name = handle_admin_backup_http(rt, r#"{"backup_id":""}"#)
+                assert empty_name.status == 400u16
+                for extra in [
+                    r#""replay_wal":"true""#, r#""replay_wal":1"#, r#""replay_wal":null"#,
+                    r#""allow_legacy_lineage":"false""#, r#""allow_legacy_lineage":null"#,
+                    r#""backup":"origin""#, r#""data_dir":"/tmp""#, r#""target_data_dir":"other""#,
+                    r#""target_seq":1"#, r#""target_time_ns":0"#, r#""replayWal":true"#,
+                ] {
+                    let invalid = handle_admin_restore_http(rt,
+                        "{\"backup_id\":\"origin\",\"target_dir\":\"$root/bad\",${extra}}")
+                    assert invalid.status == 400u16 && !std.sys.Fs.exists("$root/bad")?
+                }
+                let defaulted = handle_admin_restore_http(rt,
+                    "{\"backup\":\"origin\",\"target_dir\":\"$root/defaulted\"}")
+                let checkpoint_only = handle_admin_restore_http(rt,
+                    "{\"backup_id\":\"origin\",\"target_data_dir\":\"$root/no-replay\",\"replay_wal\":false,\"allow_legacy_lineage\":false}")
+                assert defaulted.status == 200u16 && checkpoint_only.status == 200u16
                 let reply = handle_admin_restore_http(rt,
                     "{\"backup_id\":\"origin\",\"target_dir\":\"$root/check\",\"replay_wal\":true}")
                 assert reply.status == 200u16
                 assert rt.lsm.get("after", .None)? is .None
+            }
+        }
+        for dir in ["defaulted", "no-replay"] {
+            let image = zdb_core_posix.posix_io.PosixStorageIo.new("$root/$dir")
+            defer image.close()
+            provide { zdb_core_posix.posix_io.PosixStorageLayer(image.handle()), zdb_core_posix.real_clock.RealClock } {
+                let db = zdb_core.storage.lsm.LsmEngine.open(".", zdb_core.storage.lsm.LsmConfig {})?
+                defer db.close()
+                assert db.get("base", .None)? is .Some(_) && db.get("after", .None)? is .None
             }
         }
         let restored = zdb_core_posix.posix_io.PosixStorageIo.new("$root/check")
@@ -4609,6 +4687,66 @@ test "HTTP restore replays a remote checkpoint producer's WAL when the receiver 
             defer db.close()
             let post = db.get("after", .None)?
             assert post is .Some(v) && std.bytes.eq(v.view_of(), "from-producer")
+        }
+    }
+}
+
+test "manual Raft compaction counts advances and reports refused or failed storage writes" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        for mode in ["success", "pressure", "disk"] {
+            let sim = zdb_core.io.sim_io.SimStorageIo.new(9317u64, zdb_core.io.sim_io.StorageFaultConfig {})
+            defer sim.close()
+            provide { zdb_core.io.sim_io.SimStorageLayer(sim.handle()), zdb_core_posix.real_clock.RealClock } {
+                let rt = zdb_server.http_ws.ServerRuntime.init(
+                    zdb_server.config.ServerConfig { data_dir: "", allow_anonymous_dev: true },
+                    zdb_server.logger.Logger.default(), zdb_server.metrics.MetricsRegistry.new(), .None,
+                    zdb_server.http_ws.RuntimeOptions {
+                        max_memtable_bytes: if mode == "pressure" { 1u64 } else { 1048576u64 },
+                        max_immutable_memtables: 1u64,
+                    },
+                )?
+                defer rt.close()
+                let engine = zdb_server.raft_net.CoreRaftEngine.init(
+                    zdb_server.raft_net.RaftEngineConfig {
+                        node_id: 1u32, all_nodes: [1u32].to_vec(), num_groups: 1u32,
+                    }, rt.partition_engine, .None, .None,
+                )?
+                defer engine.close()
+                let raft = engine.handle()
+                defer raft.close()
+                let seeded = raft.with_group_locked(0u32) { mut st =>
+                    match try { st.raft.log.append_entry(1u64, .Noop, [])? } {
+                        .Ok(entry) => { st.raft.applied_index = entry.index; true }
+                        .Err(_) => false,
+                    }
+                }
+                assert seeded == .Some(true)
+                if mode == "pressure" {
+                    if !rt.lsm.write_capacity_blocked() {
+                        let _ = rt.lsm.apply_batch([zdb_core.storage.wal.BatchEntry.put("full", "v")], [], true)?
+                    }
+                    assert rt.lsm.write_capacity_blocked()
+                    rt.lsm.stop_background_worker()
+                } else if mode == "disk" {
+                    sim.set_fault_config(zdb_core.io.sim_io.StorageFaultConfig { fail_file_sync_after: .Some(0u64) })
+                }
+                let result = compact_raft_groups(raft)
+                let snap = raft.with_group_locked(0u32) { st => st.raft.log.snapshot_index() }
+                let parsed = parse_json_body(result.body.view_of()).get()?
+                if mode == "success" {
+                    assert result.status == 200u16 && snap == .Some(1u64)
+                    assert j_u64(parsed, "compacted_groups") == .Some(1u64)
+                    let again = compact_raft_groups(raft)
+                    let second = parse_json_body(again.body.view_of()).get()?
+                    assert again.status == 200u16 && j_u64(second, "compacted_groups") == .Some(0u64)
+                } else if mode == "pressure" {
+                    assert result.status == 503u16 && snap == .Some(0u64)
+                    assert j_str(parsed, "error") == .Some("write_busy")
+                } else {
+                    assert result.status == 500u16 && snap == .Some(0u64)
+                    assert j_str(parsed, "error") == .Some("compaction_failed")
+                }
+            }
         }
     }
 }

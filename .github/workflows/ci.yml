@@ -26,6 +26,8 @@ jobs:
       BLOOD_NO_VERDICT_CACHE: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
@@ -36,11 +38,7 @@ jobs:
       - name: Run uncached release tests
         run: blood test --release --timeout 600 --slowest 10
       - name: Verify recorded storage measurements and release checks
-        run: |
-          node bench/compare/run_wal_rollover.mjs --verify bench/results/wal-rollover.json
-          node bench/compare/run_storage_maintenance.mjs --verify bench/results/storage-maintenance.json
-          node bench/compare/run_range_coverage.mjs --verify bench/results/range-coverage.json
-          node bench/compare/verify_release.mjs --verify bench/results/verification.json
+        run: node bench/compare/verify_storage_set.mjs
       - name: Run all tests with runtime guards
         run: blood test --guard --timeout 600 --slowest 10
       - name: Check the portable server and benchmark

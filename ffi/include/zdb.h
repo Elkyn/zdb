@@ -176,12 +176,24 @@ ZdbStatus zdb_get(
  * advances one bounded page of index cleanup. Repeat the same drop
  * to reclaim remaining keys. Each call scans at most 4096 index keys
  * and deletes up to 500 entries, including build checkpoints.
+ * OK confirms the step succeeded. WRITE_BUSY can follow durable
+ * retirement if a cleanup write was refused. Retry the same ID.
+ * Use zdb_drop_index_page to observe completion.
  */
 ZdbStatus zdb_register_index(
     ZdbHandle* handle,
     const uint8_t* index_def_wire_or_json,
     size_t def_len
 );
+
+/**
+ * Retires a nonzero ID and advances one bounded cleanup page.
+ * Supply a writable byte for has_more. On OK, repeat for the same ID
+ * while *has_more == 1. A zero means cleanup is complete or the ID
+ * was unknown. On WRITE_BUSY, back off and retry the same ID. Ignore
+ * the output byte for every non-OK status.
+ */
+ZdbStatus zdb_drop_index_page(ZdbHandle* handle, uint32_t index_id, uint8_t* has_more);
 
 /**
  * Registers a compiled RLS policy and any initial memberships in one

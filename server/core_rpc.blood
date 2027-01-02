@@ -1221,6 +1221,10 @@ priv fn handle_backup_rpc(
         return encode_backup_resp(false, 0u64, 0u32)
     }
     let cp = try { zdb_server.admin_http.capture_backup_checkpoint(h.runtime)? } catch {
+        zdb_core.storage.lsm.LsmError.WriteStall => {
+            h.runtime.metrics.record_backup_failure()
+            return backup_failure(backup_busy)
+        }
         _ => {
             h.runtime.metrics.record_backup_failure()
             return encode_backup_resp(false, 0u64, 0u32)
@@ -2506,6 +2510,7 @@ pub struct BackupRpcResult {
     pub already_exists: bool = false,
     pub too_large: bool = false,
     pub invalid_argument: bool = false,
+    pub write_busy: bool = false,
     pub ok: bool,
     pub outcome_unknown: bool = false,
     pub epoch: u64,
@@ -3093,6 +3098,7 @@ priv const backup_unknown: u8 = 1u8
 priv const backup_exists: u8 = 2u8
 priv const backup_too_large: u8 = 3u8
 priv const backup_invalid: u8 = 4u8
+priv const backup_busy: u8 = 5u8
 
 priv fn backup_failure(reason: u8) -> Vec<u8> {
     let reply = encode_backup_resp(false, 0u64, 0u32)
@@ -3106,11 +3112,12 @@ priv fn withheld_backup() -> Vec<u8> { backup_failure(backup_unknown) }
 priv fn decode_backup_result(resp: [u8]) -> BackupRpcResult fails { CoreRpcError } {
     if resp.len != 13u64 && resp.len != 14u64 { fail .InvalidResponse }
     if resp.len == 14u64 {
-        if resp[0] != 0u8 || resp[13] < backup_unknown || resp[13] > backup_invalid ||
+        if resp[0] != 0u8 || resp[13] < backup_unknown || resp[13] > backup_busy ||
             read_u64_le_arr(resp, 1u64) != 0u64 || read_u32_le_arr(resp, 9u64) != 0u32 { fail .InvalidResponse }
         return BackupRpcResult {
             ok: false, outcome_unknown: resp[13] == backup_unknown, already_exists: resp[13] == backup_exists,
             too_large: resp[13] == backup_too_large, invalid_argument: resp[13] == backup_invalid,
+            write_busy: resp[13] == backup_busy,
             epoch: 0u64, sst_count: 0u32,
         }
     }
@@ -4002,5 +4009,7 @@ test "Core RPC backup names consume their entire payload and failures distinguis
     let syntax = decode_backup_result(backup_failure(backup_invalid).view_of())?
     assert !big.ok && !big.outcome_unknown && big.too_large && !big.invalid_argument
     assert !syntax.ok && !syntax.outcome_unknown && syntax.invalid_argument && !syntax.too_large
-    assert (try { decode_backup_result(backup_failure(5u8).view_of())? }) is .Err(.InvalidResponse)
+    let busy = decode_backup_result(backup_failure(backup_busy).view_of())?
+    assert !busy.ok && !busy.outcome_unknown && busy.write_busy && !busy.invalid_argument
+    assert (try { decode_backup_result(backup_failure(6u8).view_of())? }) is .Err(.InvalidResponse)
 }

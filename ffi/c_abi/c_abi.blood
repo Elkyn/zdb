@@ -1475,6 +1475,23 @@ priv fn retire_index(eng: ZdbEngineInner, id: u32) -> zdb_core.model.record.Erro
     .Ok
 }
 
+priv fn drop_index_page(handle_raw: u64, id: u32) -> (zdb_core.model.record.ErrorCode, bool)
+    needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
+    let sh = match try { acquire_engine(handle_raw)? } {
+        .Ok(s) => s,
+        .Err(code) => return (code, false),
+    }
+    defer release_engine(move sh)
+    std.sync.Shared.with_mutex(sh) { mut eng =>
+        eng.access.lock_exclusive_drained(eng.lsm)
+        defer eng.access.unlock_exclusive()
+        let code = retire_index(eng, id)
+        // A drop removes the catalog definition only after its final
+        // checkpoint and secondary keys have been reclaimed.
+        (code, code == .Ok && eng.pe.index_mgr.get_index(id) is .Some(_))
+    }
+}
+
 priv fn check_index_id(eng: ZdbEngineInner, id: u32) -> zdb_core.model.record.ErrorCode
     needs { zdb_core.io.storage_io.StorageIo }
 {
@@ -1607,17 +1624,14 @@ pub fn register_index(
                     }
                     vector_dims = dv_i.to_u32()
                     if parsed.get_view("metric") is .Some(mv) {
-                        if mv.as_str() is .Some(ms) {
-                            if ms == "cosine" {
-                                vector_metric = .Cosine
-                            } else if ms == "euclidean" || ms == "l2" {
-                                vector_metric = .L2
-                            } else if ms == "dot" {
-                                vector_metric = .Dot
-                            } else {
-                                return .InvalidArgument
-                            }
-                        }
+                        let ms = mv.as_str() ?? { return .InvalidArgument }
+                        if ms == "cosine" {
+                            vector_metric = .Cosine
+                        } else if ms == "euclidean" || ms == "l2" {
+                            vector_metric = .L2
+                        } else if ms == "dot" {
+                            vector_metric = .Dot
+                        } else { return .InvalidArgument }
                     }
                     if parsed.get_view("m") is .Some(mv) {
                         match mv.as_i64() {
@@ -1725,11 +1739,9 @@ pub fn register_index(
                     }
                     let dir = zdb_core.model.schema.SortDirection.Asc
                     if item.get_view("direction") is .Some(dv) {
-                        if dv.as_str() is .Some(ds) {
-                            if ds == "desc" {
-                                dir = .Desc
-                            }
-                        }
+                        let ds = dv.as_str() ?? { return .InvalidArgument }
+                        if ds == "desc" { dir = .Desc }
+                        else if ds != "asc" { return .InvalidArgument }
                     }
                     fields_vec.push(zdb_core.model.schema.IndexField {
                         name: move fname,
@@ -1976,6 +1988,12 @@ pub fn register_policy(
     }
     if !parsed.is_object() {
         return .InvalidArgument
+    }
+
+    for name in ["can_get", "can_list", "can_create", "can_update", "can_delete"] {
+        if parsed.get_view(name) is .Some(rule) && rule.as_str_view() is .None {
+            return .InvalidArgument
+        }
     }
 
     std.sync.Shared.with_mutex(sh) { mut eng =>
@@ -2614,6 +2632,33 @@ pub fn zdb_register_index(
     }
 }
 
+@export("zdb_drop_index_page")
+pub fn zdb_drop_index_page(
+    handle: Option<std.ffi.MutPtr<u8>>,
+    index_id: u32,
+    has_more: Option<std.ffi.MutPtr<u8>>,
+) -> i32 {
+    let .Some(out) = has_more else { return status_int(.InvalidArgument) }
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.Clock.Live } {
+        out.write(0u8)
+        let .Some(h) = handle else { return status_int(.InvalidArgument) }
+        if index_id == 0u32 { return status_int(.InvalidArgument) }
+        let files = match acquire_posix_handle(h.raw()) {
+            .Some(f) => f,
+            .None => return status_int(.InvalidArgument),
+        }
+        provide {
+            zdb_core_posix.posix_io.PosixStorageLayer(move files), zdb_core_posix.checksum.Intrinsics,
+            zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
+            zdb_core_posix.real_clock.RealClock,
+        } {
+            let (code, pending) = drop_index_page(h.raw(), index_id)
+            if pending { out.write(1u8) }
+            status_int(code)
+        }
+    }
+}
+
 @export("zdb_register_policy")
 pub fn zdb_register_policy(
     handle: Option<std.ffi.MutPtr<u8>>,
@@ -3010,7 +3055,14 @@ test "C ABI index drop resumes bounded cleanup across partitions after reopen an
                         assert result is .Ok(_)
                     }
                 }
-                if round != 2u64 { assert register_index(raw, drop) == .Ok }
+                if round != 2u64 {
+                    let (code, pending) = drop_index_page(raw, 21u32)
+                    assert code == .Ok && pending == (round == 0u64)
+                } else {
+                    assert register_index(raw, drop) == .Ok
+                    let (code, pending) = drop_index_page(raw, 21u32)
+                    assert code == .Ok && !pending
+                }
                 assert register_index(raw, create) == .InvalidArgument
                 let sh = acquire_engine(raw)?
                 defer release_engine(move sh)

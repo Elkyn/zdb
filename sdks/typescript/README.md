@@ -82,7 +82,7 @@ An empty authenticated pull can request a fresh snapshot. The client stages the 
 
 Use one live client per storage directory or browser database. The SDK serializes cache writes on one adapter instance. If several tabs or processes need the same store, coordinate ownership before opening it.
 
-During a snapshot refresh the SDK keeps the staged rows in memory and writes a recovery record containing the replacements, query coverage, owner and checkpoint. Allow extra memory and disk space for that second copy. If storage fails, close and reopen the client. On startup it finishes any recorded refresh before exposing the cache. A permission denial discards the affected partition’s cached payloads.
+During a snapshot refresh the SDK keeps the staged rows in memory and writes a recovery record containing the replacements, query coverage, owner and checkpoint. Allow extra memory and disk space for that second copy. If storage fails, close and reopen the client. On startup it finishes any recorded refresh before exposing the cache. An interrupted first OPFS write can leave an empty recovery file. Startup removes this uncommitted file and keeps the previous view. If a nonempty recovery record is unreadable, startup fails and preserves the file. A permission denial during a partition refresh discards that partition’s cached payloads.
 
 A custom `StorageBackend` must replace each key atomically, preserve acknowledged writes in order and reject storage errors. Return `null` from `get` only for a missing key. The optional `applyCacheUpdates` operation must accept the same batch again after an interruption. Recovery depends on the storage provider retaining acknowledged writes. Browser storage can be evicted.
 

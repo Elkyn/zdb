@@ -28,6 +28,7 @@ import { getFieldValueByPath, matchesFulltextQuery, matchesOrGroups } from "../b
 import {
   decodeJsonBytes,
   encodeJsonBytes,
+  OpfsStorageAdapter,
   type IntegrityReport,
   type CacheUpdate,
   type StorageBackend,
@@ -1222,10 +1223,22 @@ export class NormalizedRecordCache {
     // Integrity checks may discard an unfinished view. Finish a committed
     // refresh first and never expose rows while the adapter is unavailable.
     const pending = await this.storage.get("meta", REFRESH_KEY);
-    if (pending) {
+    if (pending !== null) {
       interrupted.add(this.storage);
       this.recoveryRequired = true;
-      await this.materializeRefresh(decodeJsonBytes<PendingRefresh>(pending));
+      try {
+        // OPFS creates a zero-length directory entry before the first
+        // writable closes. No row writes can precede a committed plan.
+        if (pending.byteLength === 0 && this.storage instanceof OpfsStorageAdapter) {
+          await this.storage.delete("meta", REFRESH_KEY);
+        } else {
+          await this.materializeRefresh(decodeJsonBytes<PendingRefresh>(pending));
+        }
+      } catch (error) {
+        this.invalidateInMemoryOnly();
+        this.onOwnershipLost?.(this.persistedIdentity);
+        throw error;
+      }
     }
     this.recoveryRequired = false;
     const report = await this.storage.checkIntegrityOrReset();

@@ -242,6 +242,20 @@ test "C-ABI zdb_open config JSON, auth enforcement, DoS guard, index, stats, and
         defer zdb_close(.Some(h))
 
         let pat_c = std.ffi.CStr.from_str("/orgs/$$orgId/posts/$$postId")?
+        for field in ["can_get", "can_list", "can_create", "can_update", "can_delete"] {
+            let invalid = std.ffi.CStr.from_str("{\"$field\":false}")?
+            assert zdb_register_policy(.Some(h), .Some(pat_c), .Some(invalid)) == status_int(.InvalidArgument)
+        }
+        for option in [
+            r#""fields":[{"name":"score","direction":"descending"}]"#,
+            r#""fields":[{"name":"score","direction":1}]"#,
+            r#""fields":[{"name":"score"}],"kind":"vector","dimensions":2,"metric":true"#,
+        ] {
+            let bad = std.bytes.of_str("{\"id\":1,\"name\":\"idx_score\",\"collection_pattern\":\"/orgs/*/posts\",${option}}")
+            let raw = alloc_bytes(bad)
+            defer LibcMem.free(.Some(raw))
+            assert zdb_register_index(.Some(h), .Some(std.ffi.Ptr.as_const(raw)), std.ffi.CSize.from_u64(bad.len())) == status_int(.InvalidArgument)
+        }
         let rules_c = std.ffi.CStr.from_str("{\"can_get\":\"auth.authenticated\",\"can_list\":\"auth.authenticated\",\"can_create\":\"auth.authenticated\",\"can_update\":\"auth.authenticated\",\"can_delete\":\"auth.authenticated\"}")?
         assert zdb_register_policy(.Some(h), .Some(pat_c), .Some(rules_c)) == status_int(.Ok)
 

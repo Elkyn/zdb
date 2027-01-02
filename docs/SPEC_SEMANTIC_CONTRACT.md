@@ -93,6 +93,8 @@ Collection-group scans check whether a policy could grant access in the requeste
 
 ## Queries and pages
 
+List queries accept an integer `depth` from 0 to 32 inclusive. An exact get takes a path and no depth option. For a collection group, `min_depth` and `max_depth` range from 2 to 32 inclusive. The minimum cannot exceed the maximum. Use only one spelling for each field, such as `minDepth` or `min_depth`.
+
 The server runs a query on one engine. A collection-group scan visits partitions in sequence. It pins one MVCC snapshot for discovery, rows and included references. The embedded `ScatterGatherExecutor` can instead target several engines. Each target reads its own snapshot. If the merged page includes references, the executor keeps those snapshots pinned until it resolves the references. A cross-engine response carries partition revisions. There is no global transaction timestamp.
 
 Supply disjoint targets to `execute_targets`. Each target applies its own list policy. For a collection group, the scan uses the narrower of the supplied target prefix and the query scope. A disjoint target contributes no rows. The executor rejects overlapping prefixes of the same storage partition and directory. Independent stores must have disjoint document paths. The executor cannot check for copies in other engines without scanning those engines. Counts and aggregates add the per-target results. They assume that each document belongs to exactly one target.

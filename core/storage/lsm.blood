@@ -2261,36 +2261,42 @@ priv fn prepare_space_for_write_locked(
     let pipe_open = std.sync.Shared.with_mutex(eng.write_lock) { mut wl => wl.pipeline_batch_open }
 
     if eng.config.background_compaction {
-        let stalled_now = std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
-            let s = zdb_core.storage.compaction.is_write_stalled(st.manifest, comp_cfg)
-            atomic_store_bool(eng.l0_stalled, s)
-            s
-        }
-        if stalled_now {
-            // A pending ticket may be needed by the worker. An open
-            // group cannot block here or append past the pressure cap.
-            if pipe_open || eng.is_wal_pipeline_active() { fail .WriteStall }
-            wait_for_l0(eng)?
-        }
-
-        let active_full = std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
-            std.sync.Shared.with_mutex(st.active_mem.mem.inner) { mut m => m.is_full() }
-        }
-        if active_full {
-            let max_imm = std.num.max(1u64, eng.config.max_immutable_memtables)
-            if atomic_load_u64(eng.imm_mem_count) >= max_imm {
-                // A group leader must release its gate and sync the staged
-                // prefix before waiting. No sequence exists for this request.
-                if pipe_open || oldest_needs_sync(eng) { fail LsmError.WriteStall }
+        let max_imm = std.num.max(1u64, eng.config.max_immutable_memtables)
+        // The same flush can free an immutable slot and stall L0. Sample
+        // both limits together after every wait, while the write gate
+        // excludes other rotations. A worker can still publish a table.
+        while true {
+            let (stalled, full, at_limit) = std.sync.Shared.with_mutex(eng.state_lock) { st =>
+                let blocked = zdb_core.storage.compaction.is_write_stalled(st.manifest, comp_cfg)
+                atomic_store_bool(eng.l0_stalled, blocked)
+                let full = !blocked && std.sync.Shared.with_mutex(st.active_mem.mem.inner) { m => m.is_full() }
+                (blocked, full, st.imm_mems.len() >= max_imm)
+            }
+            if stalled {
+                if pipe_open || eng.is_wal_pipeline_active() { fail .WriteStall }
+                wait_for_l0(eng)?
+                continue
+            }
+            if !full { return }
+            if at_limit {
+                if pipe_open || oldest_needs_sync(eng) { fail .WriteStall }
                 wait_on_pressure(eng, .Some(max_imm))?
+                continue
             }
             sync_async_before_rotation(eng)?
-            std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
-                rotate_active_mem_locked(eng, mut st)
+            let rotated = std.sync.Shared.with_mutex(eng.state_lock) { mut st =>
+                if zdb_core.storage.compaction.is_write_stalled(st.manifest, comp_cfg) {
+                    false
+                } else {
+                    rotate_active_mem_locked(eng, mut st)
+                    true
+                }
             }
-            signal_bg_worker(eng)
+            if rotated {
+                signal_bg_worker(eng)
+                return
+            }
         }
-        return
     }
 
     // Synchronous deterministic mode
@@ -6620,5 +6626,63 @@ test "checkpoint flush schedules maintenance while pinned files survive compacti
         let (_, compacted) = db.step_background_work()?
         assert compacted == 1u64 && db.stats().l0_count == 0u64 && cp.seq == 1u64
         assert std.bytes.eq(db.get("k", .None)?.get()?.view_of(), "v")
+    }
+}
+
+test "background flush freeing an immutable slot at the L0 cap refuses the waiting batch" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(8319u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(5_000_000_000i64)
+    defer clk.close()
+    provide {
+        std.tasks.PoolTasks,
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let db = LsmEngine.open("pressure-transition", LsmConfig {
+            background_compaction: true, auto_compact_on_flush: false,
+            max_memtable_bytes: 1u64, max_immutable_memtables: 1u64,
+            l0_stall_count: 1u64, l0_compaction_trigger: 1u64,
+        })?
+        defer db.close()
+        for key in ["a", "b"] {
+            let _ = db.apply_batch([zdb_core.storage.wal.BatchEntry.put(key, "input")], [], true)?
+        }
+        let before = db.latest_seq()
+        assert db.write_capacity_blocked() && !db.stats().write_stall_active
+        let input = std.sync.Channel.new<LsmEngine>(1u64)
+        defer std.sync.Channel.close_drain(move input) { move engine => engine.close() }
+        match move input.try_send(db.share()) {
+            .Ok(()) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => { item.close(); assert false; return }
+        }
+        let completed = std.sync.Channel.new<bool>(1u64)
+        defer std.sync.Channel.release(move completed)
+        scope {
+            let writer = fork {
+                if move try { input.recv()? } is .Ok(engine) {
+                    defer engine.close()
+                    let result = try { engine.apply_batch([zdb_core.storage.wal.BatchEntry.put("c", "later")], [], true)? }
+                    let _ = completed.try_send(result is .Err(.WriteStall))
+                }
+            }
+            let attempts = 0u64
+            let probe = std.sync.Channel.new<()>(1u64)
+            defer std.sync.Channel.release(move probe)
+            while db.pending_capacity_waiters() == 0u64 && attempts < 2000u64 {
+                attempts = attempts + 1u64
+                let _ = probe.recv_timeout(1_000_000u64)
+            }
+            let waiting = db.pending_capacity_waiters() == 1u64
+            let flushed = try { db.step_background_work()? }
+            let result = completed.recv_timeout(2_000_000_000u64)
+            db.stop_background_worker()
+            std.tasks.Task.join_ok(move writer)
+            assert waiting
+            assert flushed is .Ok(_)
+            assert result is .Ok(true)
+        }
+        assert db.latest_seq() == before && !db.is_poisoned() && db.stats().write_stall_active
+        assert db.get("c", .None)? is .None
     }
 }

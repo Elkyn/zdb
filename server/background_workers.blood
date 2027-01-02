@@ -501,6 +501,7 @@ priv fn archive_error_class(error: zdb_server.archive.wal_archiver.WalArchiveErr
         .ArchiveBudgetExceeded => "archive_budget_exceeded",
         .CorruptWalArchive => "corrupt_archive",
         .CorruptWalSegment => "corrupt_segment",
+        .SegmentTooLarge { .. } => "segment_too_large",
         .MissingDurabilityFence => "missing_durability_fence",
         .InvalidWalManifest => "invalid_manifest",
         .InvalidWalSignature => "invalid_signature",
@@ -529,9 +530,17 @@ priv fn archive_tick(
         if now >= next_report {
             next_report = now.saturating_add(30_000_000_000u64)
             // Do not put object keys or provider response bodies in logs.
-            rt.logger.warn("archive", "WAL archive pass failed", [
-                zdb_server.logger.Field.str("reason", archive_error_class(error)),
-            ])
+            if error is .SegmentTooLarge { bytes, limit } {
+                rt.logger.warn("archive", "WAL segment exceeds the transfer limit", [
+                    zdb_server.logger.Field.str("reason", "segment_too_large"),
+                    zdb_server.logger.Field.uint("bytes", bytes),
+                    zdb_server.logger.Field.uint("limit", limit),
+                ])
+            } else {
+                rt.logger.warn("archive", "WAL archive pass failed", [
+                    zdb_server.logger.Field.str("reason", archive_error_class(error)),
+                ])
+            }
         }
     }
 }
@@ -803,16 +812,28 @@ pub fn index_builder_loop(
 
 // --- Scheduled Garbage Collection ---
 
-/// Executes one GC pass across active partitions (respecting Raft replicated floor when Raft is enabled).
+/// Returns false on interruption, repeated discovery failures or
+/// outstanding sweep work after three traversals. A failed partition
+/// never prevents a later page from being visited in the same traversal.
 pub fn run_gc_pass_once(
     rt: WorkerRuntime,
-) needs { std.sys.Stdio, std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, WorkerHost } {
+) -> bool needs { std.sys.Stdio, std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock, WorkerHost } {
     let cursor = GcCursor {}
-    while true {
-        let _ = run_gc_page(rt, mut cursor)
-        if rt.is_stopping() || cursor.failures >= 3u64 { break }
-        if cursor.failures == 0u64 && cursor.after.len() == 0u64 { break }
+    let rounds = 0u64
+    while !rt.is_stopping() {
+        let pending = run_gc_page(rt, mut cursor)
+        if rt.is_stopping() { return false }
+        if cursor.pass_result(pending, mut rounds) is .Some(complete) { return complete }
     }
+    false
+}
+
+priv fn GcCursor.pass_result(cursor: GcCursor, pending: bool, mut rounds: u64) -> Option<bool> {
+    if cursor.failures >= 3u64 { return .Some(false) }
+    if cursor.failures > 0u64 || cursor.after.len() > 0u64 { return .None }
+    if !pending { return .Some(true) }
+    rounds = rounds + 1u64
+    if rounds >= 3u64 { .Some(false) } else { .None }
 }
 
 priv struct GcCursor {
@@ -1923,7 +1944,7 @@ test "refresh_raft_status_snapshot, realtime_tick_step, and run_scheduled_backup
             assert st.segments_uploaded >= 1u64
 
             // 5. GC pass does not hold engine lock during Raft proposals
-            run_gc_pass_once(rt)
+            assert run_gc_pass_once(rt)
             assert !(std.sync.Shared.with_mutex(host) { s => s.lock_was_held_during_raft })
 
             // 6. Zero intervals disable scheduled_gc_loop and scheduled_backup_loop immediately
@@ -2075,7 +2096,7 @@ test "GC and index enrollment wait outside the engine lock at a stalled L0" {
                 let sweep = fork {
                     if try { ch.recv()? } is .Ok(worker) {
                         defer worker.close()
-                        run_gc_pass_once(worker)
+                        let _ = run_gc_pass_once(worker)
                     }
                 }
                 let end = std.sys.Clock.now() + 2_000_000_000u64
@@ -2095,5 +2116,24 @@ test "GC and index enrollment wait outside the engine lock at a stalled L0" {
                 assert ob.active_job_phase_for_partition("acme", 88u32) is .Some(_)
             }
         }
+    }
+}
+
+test "one-shot GC retries final page sweep failures and bounds persistent work" {
+    let c = GcCursor {}
+    let rounds = 0u64
+    c.sweep_failed = true
+    let failure = c.finish_page(false)
+    assert c.failures == 0u64 && c.after.len() == 0u64 && failure
+    assert c.pass_result(failure, mut rounds) is .None
+    let clear = c.finish_page(false)
+    assert c.pass_result(clear, mut rounds) == .Some(true)
+    rounds = 0u64
+    for i in 0u64..3u64 {
+        c.sweep_failed = i > 0u64
+        let pending = c.finish_page(i == 0u64)
+        let result = c.pass_result(pending, mut rounds)
+        if i < 2u64 { assert result is .None }
+        else { assert result == .Some(false) }
     }
 }

@@ -3075,7 +3075,7 @@ test "security: empty authenticated WS subscriptions redact cursor.revision and 
 
                 for bad in [
                     r#""limit":"10""#, r#""limit":-1"#, r#""limit":1.5"#, r#""limit":1001"#,
-                    r#""depth":-2"#, r#""depth":65537"#, r#""shallow":"yes""#,
+                    r#""depth":-2"#, r#""depth":33"#, r#""depth":65537"#, r#""shallow":"yes""#,
                     r#""count_only":"true""#, r#""countOnly":1"#, r#""fulltextScore":0"#,
                     r#""order_by":[{}]"#, r#""orderBy":[{"field":17}]"#,
                     r#""order_by":[{"field":"a","direction":"descending"}]"#,
@@ -3110,6 +3110,12 @@ test "security: empty authenticated WS subscriptions redact cursor.revision and 
                     "{\"collection\":\"/orgs/other/posts\",\"fulltext\":{\"field\":\"${long_field}\",\"text\":\"hello\"}}",
                 )?
                 assert rf2.status == 400u16 && rf2.body_str().contains("query_too_expensive")
+
+                let maximum = zdb_tests.support.http_helpers.send_http_json_bearer(
+                    addr, "POST", "/v1/query", .Some(bob_jwt.clone()),
+                    r#"{"collection":"/orgs/victim/posts","depth":32}"#,
+                )?
+                assert maximum.status == 200u16
 
                 // 2. Bob queries victim -> count=0, snapshot_revision=0
                 let rq_bob = zdb_tests.support.http_helpers.send_http_json_bearer(

@@ -32,6 +32,7 @@ import {
   IndexedDbStorageAdapter,
   MemoryPersistenceAdapter,
   OfflineZdbClient,
+  NormalizedRecordCache,
   OpfsStorageAdapter,
   WasmWorkerClient,
   attachWasmWorkerPort,
@@ -665,6 +666,7 @@ test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters",
   type MockFile = { data: Uint8Array };
   type MockDir = Map<string, MockFile | MockDir>;
   const rootOpfs: MockDir = new Map();
+  let interruptClose = false;
   function wrapDir(name: string, dir: MockDir) {
     return {
       kind: "directory" as const,
@@ -692,9 +694,16 @@ test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters",
             return { arrayBuffer: async () => file!.data.slice().buffer };
           },
           async createWritable() {
+            let buffered: Uint8Array = new Uint8Array();
             return {
-              async write(d: Uint8Array) { file!.data = d.slice(); },
-              async close() {},
+              async write(d: Uint8Array) { buffered = d.slice(); },
+              async close() {
+                if (interruptClose) {
+                  interruptClose = false;
+                  throw new Error("interrupted close");
+                }
+                file!.data = buffered;
+              },
             };
           },
         };
@@ -744,6 +753,39 @@ test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters",
   ]);
   assert.equal((await opfs.checkIntegrityOrReset()).intact, true);
   await opfs.close();
+  const openStorage = () => new OpfsStorageAdapter("opfs_refresh", async () => wrapDir("root", rootOpfs));
+  const original = openStorage();
+  const initial = new NormalizedRecordCache(original);
+  await initial.load();
+  const row: RecordEnvelope = {
+    path: "/notes/a", partitionId: "notes", generation: 1n, revision: 4n, deleted: false, payload: { text: "before" },
+  };
+  await initial.putRecord(row);
+  await initial.updatePartitionCursor("notes", 4n, 1n, 1n);
+  const updated = new Map([[row.path, { ...row, revision: 6n }]]);
+  const seed = initial.preparePartitionRefresh("notes", initial.getAuthGeneration());
+  interruptClose = true;
+  await assert.rejects(seed.publish(updated, [], 1n), /interrupted close/);
+  assert.equal((await original.get("meta", "cache_refresh_v1"))?.byteLength, 0);
+
+  // A crash after creating the file but before committing a single
+  // byte leaves the old view intact and permits a normal retry.
+  const after = openStorage();
+  const recovered = new NormalizedRecordCache(after);
+  assert.equal((await recovered.load()).evicted, false);
+  assert.equal(await after.get("meta", "cache_refresh_v1"), null);
+  assert.equal(recovered.getRecord(row.path)?.revision, 4n);
+  const retry = recovered.preparePartitionRefresh("notes", recovered.getAuthGeneration());
+  assert.equal(await retry.publish(updated, [], 1n), true);
+  assert.equal(recovered.getRecord(row.path)?.revision, 6n);
+
+  // Nonempty invalid bytes could describe an unfinished publication.
+  // Do not clear the marker or serve an unverified view.
+  await after.set("meta", "cache_refresh_v1", Uint8Array.of(123));
+  await assert.rejects(recovered.load());
+  assert.equal(recovered.getRecord(row.path), undefined);
+  assert.deepEqual(await after.get("meta", "cache_refresh_v1"), Uint8Array.of(123));
+
   const broken = new OpfsStorageAdapter("broken", async () => { throw new Error("storage unavailable"); });
   await assert.rejects(broken.get("meta", "cache_refresh_v1"), /storage unavailable/);
   await assert.rejects(broken.delete("meta", "cache_refresh_v1"), /storage unavailable/);

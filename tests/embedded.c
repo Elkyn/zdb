@@ -116,6 +116,10 @@ int main(int argc, char **argv) {
     CHECK_EMPTY(zdb_pull_changes_auth(first, "tenant", 0, (const uint8_t *)excessive, 65537, &out));
     assert(zdb_register_policy(first, "/orgs", excessive) == ZDB_STATUS_INVALID_ARGUMENT);
     assert(zdb_register_index(first, (const uint8_t *)excessive, 16777217) == ZDB_STATUS_INVALID_ARGUMENT);
+    uint8_t more = 9;
+    assert(zdb_drop_index_page(first, 0, &more) == ZDB_STATUS_INVALID_ARGUMENT);
+    assert(zdb_drop_index_page(first, 42, NULL) == ZDB_STATUS_INVALID_ARGUMENT);
+    assert(zdb_drop_index_page(first, 42, &more) == ZDB_STATUS_OK && more == 0);
     if (zdb_open(argv[2], NULL, &second) != ZDB_STATUS_DIRECTORY_BUSY || second) return 5;
     zdb_close(first);
     if (zdb_open(argv[2], NULL, &second) != ZDB_STATUS_OK || !second) return 6;
