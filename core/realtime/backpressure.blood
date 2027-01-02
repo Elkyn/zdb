@@ -478,8 +478,9 @@ pub fn BackpressureManager.register_connection(
         return
     }
     let t_slot = bp.ensure_tenant(tenant_id)
-    let slot = try { bp.unused_queues.pop()? } catch {
-        _ => {
+    let slot = match bp.unused_queues.try_pop() {
+        .Some(i) => i,
+        .None => {
             let pos = bp.queues.len()
             bp.queues.push(Vec.new())
             pos
@@ -821,11 +822,12 @@ pub fn BackpressureManager.drain_connection(
     }
 
     let resync_sig: Option<zdb_core.realtime.types.ResyncSignal> = .None
-    let slot: Option<u64> = .None
-    let t_slot: u64 = 0
-    let freed_bytes: u64 = 0
-
+    let info = bp.connections.values_view()[idx]
+    let slot = info.queue_slot
+    let t_slot = info.tenant_slot
+    let freed_bytes = info.pending_bytes
     bp.connections.with_value_mut(idx) { mut cq =>
+        cq.pending_bytes = 0u64
         if cq.force_resync_pending || !cq.resync_subs.is_empty() {
             let sig = cq.force_resync_signal.clone() ?? default_backpressure_resync()
             if !cq.force_resync_pending && !cq.resync_subs.is_empty() {
@@ -838,19 +840,19 @@ pub fn BackpressureManager.drain_connection(
             cq.force_resync_signal = .None
             cq.resync_subs.clear()
             resync_sig = .Some(move sig)
-        } else {
-            t_slot = cq.tenant_slot
-            freed_bytes = cq.pending_bytes
-            cq.pending_bytes = 0u64
-            slot = .Some(cq.queue_slot)
         }
     }
     bp.release_tenant_slot_and_total_bytes(t_slot, freed_bytes)
-    let items = match slot {
-        .Some(i) => std.mem.replace(mut bp.queues[i], Vec.new()),
-        .None => Vec.new(),
+    if resync_sig is .Some(_) {
+        // This API emits a single connection-wide resync. No sibling
+        // item may survive it. Per-subscription drains take their own
+        // signals first and can still deliver healthy siblings.
+        let dropped = bp.discard_connection_queue(idx)
+        bp.dropped_events_count += dropped
+        return DrainBatch { items: Vec.new(), force_resync: move resync_sig }
     }
-    DrainBatch { items: move items, force_resync: move resync_sig }
+    let items = std.mem.replace(mut bp.queues[slot], Vec.new())
+    DrainBatch { items: move items, force_resync: .None }
 }
 
 priv fn BackpressureManager.discard_connection_queue(mut bp: BackpressureManager, idx: u64) -> u64 {
@@ -1366,4 +1368,42 @@ test "BackpressureManager checks the subscription owner before admission and res
     assert bp.take_sub_force_resync(6u64) is .Some(b) && b.reason == .SecurityRevoked
     assert !bp.is_force_resync_pending(8u64)
     assert bp.pending_socket_bytes() == 0u64 && shared.body.strong_count() == 1u64
+}
+
+test "connection resync clears sibling payloads and charges while per-subscription signals preserve them" {
+    for split in [true, false] {
+        let bp = BackpressureManager.new(BackpressureConfig {})
+        defer bp.close()
+        let delta = SharedPayload.new(.ViewDelta(zdb_core.realtime.view_maintainer.ViewDelta {
+            kind: .Enter, record_path: zdb_core.model.path.Path.parse("/items/1")?,
+            revision: 1u64, ordinal: 0u32,
+        }))
+        defer delta.close()
+        bp.register_connection(11u64, "one")
+        for sid in [7u64, 9u64] {
+            bp.add_subscription(11u64, sid)?
+            assert bp.enqueue_shared_payload_for_conn(11u64, sid, delta) == .Enqueued
+        }
+        assert bp.mark_force_resync_for_sub(7u64, default_backpressure_resync())
+        assert bp.pending_socket_bytes() == delta.byte_size && delta.body.strong_count() == 2u64
+        if split {
+            let signals = bp.drain_connection_resync_subs(11u64)
+            assert signals.len() == 1u64 && signals[0].0 == 7u64
+        }
+        let batch = bp.drain_connection(11u64)
+        if split {
+            assert batch.force_resync is .None && batch.items.len() == 1u64 && batch.items[0].sub_id == 9u64
+            assert bp.dropped_events_count == 1u64
+        } else {
+            assert batch.force_resync is .Some(_) && batch.items.is_empty()
+            assert bp.dropped_events_count == 2u64
+        }
+        batch.close()
+        assert delta.body.strong_count() == 1u64
+        assert bp.pending_socket_bytes() == 0u64 && bp.tenant_pending_bytes("one") == 0u64
+        assert bp.connection_pending_bytes(11u64) == 0u64
+        let empty = bp.drain_connection(11u64)
+        assert empty.items.is_empty() && empty.force_resync is .None
+        empty.close()
+    }
 }

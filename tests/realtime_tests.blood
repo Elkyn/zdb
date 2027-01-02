@@ -1308,6 +1308,128 @@ test "realtime: sync_pull redacts before_indexed_fields when caller could not re
     }
 }
 
+test "shared realtime events recheck authorization for all three drains after enqueue" {
+    let sim_io = zdb_core.io.sim_io.SimStorageIo.new(4104u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim_io.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000i64 * 1_000_000_000i64)
+    defer clk.close()
+
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim_io.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("rt_sec_db", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+
+        let b = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+        b.add_rule(r#"/orgs/$orgId/docs/$docId"#, "orgId", false, .None, 0u32)?
+        let s = zdb_core.model.schema.SchemaRegistry.new()
+        let rls = zdb_core.security.rls_compiler.RlsEngine.new()
+        rls.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/orgs/$orgId/docs/$docId"#,
+            can_get: .Some("record.public == true || record.owner == auth.uid"),
+            can_list: .Some("record.public == true || record.owner == auth.uid"),
+            can_create: .Some("auth.authenticated"),
+            can_update: .Some("auth.authenticated"),
+        })?
+
+        let tr = zdb_core.security.revocation.SecurityVersionTracker.new(1u64)
+        let ms = zdb_core.security.revocation.MembershipStore.new(tr)
+        let mem_opt: Option<zdb_core.security.revocation.MembershipStore> = .Some(ms.share())
+        let trk_opt: Option<zdb_core.security.revocation.SecurityVersionTracker> = .Some(tr.share())
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, move b, s, rls, mem_opt, trk_opt, zdb_core.model.record.RecordConfig {},
+        )
+        if move mem_opt is .Some(m) { m.close() }
+        if move trk_opt is .Some(t) { t.close() }
+        defer pe.close()
+        defer ms.close()
+        defer tr.close()
+
+        let prh = zdb_server.http_ws.make_prh_state(pe)
+        provide { zdb_server.http_ws.PartitionRealtimeHostLayer(move prh) } {
+            let rt = zdb_core.realtime.engine.RealtimeEngine.new(zdb_core.realtime.engine.RealtimeConfig {
+                coalesce_window_ns: 0u64,
+            })
+            defer rt.close()
+            let subs: Vec<u64> = Vec.new()
+            // Each API gets an owner, a reader, an expiring reader and
+            // a reader whose path is denied between ingest and drain.
+            for i in 0u64..12u64 {
+                let conn = 1u64 + i
+                let recipient = i % 4u64
+                let auth = match recipient {
+                    0u64 => make_rt_auth("alice", 1u64),
+                    2u64 => make_rt_auth("eve", 1u64, .Some(1_700_000_010i64)),
+                    _ => make_rt_auth("bob", 1u64),
+                }
+                let path = if recipient == 3u64 { "/orgs/acme/docs/d2" } else { "/orgs/acme/docs/d1" }
+                rt.register_connection(conn, "acme")
+                let sub = rt.subscribe_class_a(conn, zdb_core.model.path.Path.parse(path)?, .ExactPath, .Some(auth), .None)?
+                let .Ok(info) = sub else { assert false; return }
+                subs.push(info.subscription_id)
+            }
+            for i in 1u64..3u64 {
+                let ev = zdb_core.model.mutation.ChangeEvent {
+                    partition_id: "acme", revision: i, ordinal: 0u32, tx_id: i,
+                    mutation_id: "share${i}", record_path: zdb_core.model.path.Path.parse("/orgs/acme/docs/d${i}")?,
+                    op: .Update, changed_fields: ["public"].to_vec(),
+                    before_indexed_fields: zdb_core.model.value.build_canonical_object([
+                        zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+                        zdb_core.model.value.Field { key: "public", value: .Boolean(false) },
+                        zdb_core.model.value.Field { key: "note", value: .String("draft") },
+                    ])?,
+                    after_or_delta: zdb_core.model.value.build_canonical_object([
+                        zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+                        zdb_core.model.value.Field { key: "public", value: .Boolean(true) },
+                        zdb_core.model.value.Field { key: "note", value: .String("published") },
+                    ])?,
+                }
+                rt.ingest_events([ev])?
+            }
+            for conn in 1u64..13u64 { assert rt.backpressure.connection_pending_bytes(conn) > 0u64 }
+            clk.advance_ns(10i64 * 1_000_000_000i64)
+            pe.register_policy(zdb_core.security.rls_parser.RawPolicy {
+                pattern: "/orgs/acme/docs/d2", can_get: .Some("false"), can_list: .Some("false"),
+            })?
+            for i in 0u64..12u64 {
+                let rows: Vec<zdb_core.model.mutation.ChangeEvent> = Vec.new()
+                match i / 4u64 {
+                    0u64 => {
+                        let batch = rt.drain_subscription_events(subs[i])?
+                        rows = move batch.events
+                    }
+                    1u64 => {
+                        let batches = rt.drain_connection_events(i + 1u64)?
+                        for batch in move batches {
+                            assert batch.sub_id == subs[i]
+                            for ev in move batch.events { rows.push(move ev) }
+                        }
+                    }
+                    _ => {
+                        let batch = rt.drain_connection(i + 1u64)?
+                        for item in batch.items.view_of() {
+                            let .ChangeEvent(ev) = item.payload() else { assert false; return }
+                            rows.push(ev.clone())
+                        }
+                    }
+                }
+                if i % 4u64 >= 2u64 {
+                    assert rows.is_empty()
+                } else {
+                    assert rows.len() == 1u64 && rows[0].after_or_delta.get_field("note") == .String("published")
+                    if i % 4u64 == 0u64 {
+                        assert rows[0].before_indexed_fields.get_field("note") == .String("draft")
+                    } else {
+                        assert rows[0].before_indexed_fields == .Absent
+                    }
+                }
+            }
+            assert rt.pending_socket_bytes() == 0u64 && rt.dirty_subs_count() == 0u64
+        }
+    }
+}
+
 test "realtime: redacts unauthorized before_indexed_fields and stops delivery after JWT exp" {
     let sim_io = zdb_core.io.sim_io.SimStorageIo.new(404u64, zdb_core.io.sim_io.StorageFaultConfig {})
     defer sim_io.close()
