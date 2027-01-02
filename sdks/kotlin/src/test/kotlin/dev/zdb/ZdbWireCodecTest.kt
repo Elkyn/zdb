@@ -264,6 +264,10 @@ class ZdbWireCodecTest {
         assertEquals(extPullResp, parsedExtPull)
         assertTrue(parsedExtPull.hasMore)
         assertEquals(9L, parsedExtPull.lastOrdinal)
+        val masked = SyncPullResp(2L, 14L, 0L, 1L, emptyList(), snapshotRequired = true)
+        assertEquals(masked, ZdbWireCodec.parseResponseFrame(
+            ZdbWireCodec.encodeSyncPullResp(8L, masked), MsgType.SYNC_PULL_RESP, ZdbWireCodec::decodeSyncPullResp
+        ))
 
         // 6. AdminIndexReq / AdminIndexResp
         val idxDef = IndexDef(

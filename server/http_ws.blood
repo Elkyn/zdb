@@ -1,4 +1,4 @@
-/// Single-node / Core HTTP/1.1 + WebSocket server, `ServerRuntime`, `EngineRwLock`,
+/// Single-node / Core HTTP/1.1 + WebSocket server, `ServerRuntime`, `zdb_core.storage.engine_lock.EngineRwLock`,
 /// bounded WS outbound queues, `PartitionRealtimeHostLayer`, `ServerWorkerHost`,
 /// Studio asset serving, `/healthz`, `/readyz`, `/metrics`, `/v1/rpc`, and `/ws`.
 namespace zdb_server.http_ws
@@ -61,166 +61,6 @@ pub fn constant_time_eql_str(a: str, b: str) -> bool {
         i = i + 1u64
     }
     diff == 0u8
-}
-
-// ============================================================================
-// EngineRwLock (Shared Readers / Exclusive Drained Writers, Zero Mutex Across Waits)
-// ============================================================================
-
-priv const rw_writer_active: u64 = 0x8000_0000_0000_0000u64
-priv const rw_writer_waiting: u64 = 0x4000_0000_0000_0000u64
-priv const rw_reader_mask: u64 = 0x3FFF_FFFF_FFFF_FFFFu64
-
-priv struct EngineRwState {
-    writers_waiting: u32 = 0u32,
-    waiters: Vec<std.sync.Shared<std.sync.WaitFlag>>,
-}
-
-priv fn release_engine_rw_state(move st: EngineRwState) {
-    let EngineRwState { waiters, .. } = move st
-    for wf in move waiters {
-        std.sync.Shared.with(wf) { f => f.notify_all() }
-        std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
-    }
-}
-
-priv fn notify_rw_waiters(mut st: EngineRwState) {
-    let drained = std.mem.take(mut st.waiters)
-    for wf in move drained {
-        std.sync.Shared.with(wf) { f => f.notify_all() }
-        std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
-    }
-}
-
-pub linear struct EngineRwLock {
-    counts: std.sync.Shared<std.sync.Atomic<u64>>,
-    state: std.sync.Shared<std.sync.Mutex<EngineRwState>>,
-}
-
-pub fn EngineRwLock.new() -> EngineRwLock {
-    EngineRwLock {
-        counts: std.sync.Shared.new_atomic(0u64),
-        state: std.sync.Shared.new_mutex(EngineRwState { waiters: Vec.new() }),
-    }
-}
-
-pub fn EngineRwLock.share(l: EngineRwLock) -> EngineRwLock {
-    EngineRwLock {
-        counts: std.sync.Shared.share(l.counts),
-        state: std.sync.Shared.share(l.state),
-    }
-}
-
-pub fn EngineRwLock.close(move l: EngineRwLock) {
-    let EngineRwLock { counts, state } = move l
-    std.sync.Shared.release_atomic(move counts)
-    std.sync.Shared.release_mutex_with(move state) { move st => release_engine_rw_state(move st) }
-}
-
-pub fn EngineRwLock.lock_shared(l: EngineRwLock) {
-    let spin: u32 = 0u32
-    while spin < 32u32 {
-        let cur = std.sync.Shared.with(l.counts) { a => a.load(.Acquire) }
-        if (cur & (rw_writer_active | rw_writer_waiting)) == 0u64 {
-            let ok = std.sync.Shared.with(l.counts) { a =>
-                let (_, swapped) = a.compare_exchange(cur, cur + 1u64, .AcqRel, .Acquire)
-                swapped
-            }
-            if ok { return }
-        } else {
-            break
-        }
-        spin = spin + 1u32
-    }
-
-    while true {
-        let cur = std.sync.Shared.with(l.counts) { a => a.load(.Acquire) }
-        if (cur & (rw_writer_active | rw_writer_waiting)) == 0u64 {
-            let ok = std.sync.Shared.with(l.counts) { a =>
-                let (_, swapped) = a.compare_exchange(cur, cur + 1u64, .AcqRel, .Acquire)
-                swapped
-            }
-            if ok { return }
-            continue
-        }
-        let wf = std.sync.Shared.new(std.sync.WaitFlag.new())
-        let acquired = std.sync.Shared.with_mutex(l.state) { mut st =>
-            let cur2 = std.sync.Shared.with(l.counts) { a => a.load(.Acquire) }
-            if (cur2 & (rw_writer_active | rw_writer_waiting)) == 0u64 {
-                std.sync.Shared.with(l.counts) { a =>
-                    let (_, swapped) = a.compare_exchange(cur2, cur2 + 1u64, .AcqRel, .Acquire)
-                    swapped
-                }
-            } else {
-                st.waiters.push(std.sync.Shared.share(wf))
-                false
-            }
-        }
-        if acquired {
-            std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
-            return
-        }
-        let _ = std.sync.Shared.with(wf) { f => f.wait_timeout(10_000_000u64) }
-        std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
-    }
-}
-
-pub fn EngineRwLock.unlock_shared(l: EngineRwLock) {
-    let prev = std.sync.Shared.with(l.counts) { a => a.fetch_sub(1u64, .AcqRel) }
-    if (prev & rw_reader_mask) == 1u64 && (prev & rw_writer_waiting) != 0u64 {
-        std.sync.Shared.with_mutex(l.state) { mut st =>
-            notify_rw_waiters(mut st)
-        }
-    }
-}
-
-pub fn EngineRwLock.lock_exclusive_drained(l: EngineRwLock, lsm: zdb_core.storage.lsm.LsmEngine) {
-    std.sync.Shared.with_mutex(l.state) { mut st =>
-        st.writers_waiting = st.writers_waiting + 1u32
-        let _ = std.sync.Shared.with(l.counts) { a => a.fetch_or(rw_writer_waiting, .AcqRel) }
-    }
-    while true {
-        let cur = std.sync.Shared.with(l.counts) { a => a.load(.Acquire) }
-        if (cur & (rw_writer_active | rw_reader_mask)) == 0u64 {
-            let ok = std.sync.Shared.with(l.counts) { a =>
-                let (_, swapped) = a.compare_exchange(cur, cur | rw_writer_active, .AcqRel, .Acquire)
-                swapped
-            }
-            if ok {
-                std.sync.Shared.with_mutex(l.state) { mut st =>
-                    if st.writers_waiting > 0u32 { st.writers_waiting = st.writers_waiting - 1u32 }
-                    if st.writers_waiting == 0u32 {
-                        let _ = std.sync.Shared.with(l.counts) { a => a.fetch_and(0xFFFF_FFFF_FFFF_FFFFu64 ^ rw_writer_waiting, .AcqRel) }
-                    }
-                }
-                // Drain any in-flight Phase-2 WAL syncs without holding EngineRwLock's internal mutex.
-                lsm.wait_for_wal_pipeline_quiesce()
-                return
-            }
-            continue
-        }
-        let wf = std.sync.Shared.new(std.sync.WaitFlag.new())
-        let need_wait = std.sync.Shared.with_mutex(l.state) { mut st =>
-            let cur2 = std.sync.Shared.with(l.counts) { a => a.load(.Acquire) }
-            if (cur2 & (rw_writer_active | rw_reader_mask)) == 0u64 {
-                false
-            } else {
-                st.waiters.push(std.sync.Shared.share(wf))
-                true
-            }
-        }
-        if need_wait {
-            let _ = std.sync.Shared.with(wf) { f => f.wait_timeout(10_000_000u64) }
-        }
-        std.sync.Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
-    }
-}
-
-pub fn EngineRwLock.unlock_exclusive(l: EngineRwLock) {
-    let _ = std.sync.Shared.with(l.counts) { a => a.fetch_and(0xFFFF_FFFF_FFFF_FFFFu64 ^ rw_writer_active, .Release) }
-    std.sync.Shared.with_mutex(l.state) { mut st =>
-        notify_rw_waiters(mut st)
-    }
 }
 
 // ============================================================================
@@ -1322,7 +1162,7 @@ pub linear struct ServerRuntime {
     pub jwks_fetcher: zdb_server.jwks_fetcher.JwksFetcher,
     pub backup_id_gen: zdb_server.archive.backup_restore.BackupIdGenerator,
     pub raft: Option<zdb_server.raft_net.CoreRaftHandle>,
-    pub engine_lock: EngineRwLock,
+    pub engine_lock: zdb_core.storage.engine_lock.EngineRwLock,
     pub metrics: zdb_server.metrics.MetricsRegistry,
     pub logger: zdb_server.logger.Logger,
     pub ws_conns: std.sync.Shared<std.sync.Mutex<Vec<WsConnHandle>>>,
@@ -1571,7 +1411,7 @@ pub fn ServerRuntime.init(
         jwks_fetcher: move jwks,
         backup_id_gen: zdb_server.archive.backup_restore.BackupIdGenerator.new(),
         raft: move raft,
-        engine_lock: EngineRwLock.new(),
+        engine_lock: zdb_core.storage.engine_lock.EngineRwLock.new(),
         metrics: move metrics,
         logger: move logger,
         ws_conns: std.sync.Shared.new_mutex(Vec.new()),
@@ -4271,7 +4111,7 @@ test "Concurrent WS broadcasts wait for durable WAL and deliver a committed revi
                 let deadline = std.sys.Clock.now() + 2_000_000_000u64
                 let waiting = false
                 while !waiting && std.sys.Clock.now() < deadline {
-                    waiting = std.sync.Shared.with(rt.engine_lock.counts) { a => (a.load(.Acquire) & rw_writer_active) != 0u64 }
+                    waiting = rt.engine_lock.writer_active()
                 }
                 let still_buffered = std.sync.Shared.with(rt.ev_ch) { ch => ch.len() == 1u64 }
                 let no_delivery = std.sync.Shared.with_mutex(wc.queue) { q => q.items.len() == 0u64 }

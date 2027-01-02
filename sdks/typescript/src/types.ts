@@ -686,6 +686,8 @@ export interface SyncPullResp {
   events: ChangeEvent[];
   hasMore: boolean;
   lastOrdinal: number;
+  /** A masked empty response cannot establish completeness. Refresh authorized scopes. */
+  snapshotRequired?: boolean;
 }
 
 export interface ExplainReport {

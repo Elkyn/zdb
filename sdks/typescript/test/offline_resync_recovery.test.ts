@@ -855,6 +855,8 @@ test("CURSOR_EXPIRED resync with shallow parent query preserves nested descendan
   let commentRev = 5n;
   let commentBody = "comment-v1";
   let expireCursor = false;
+  let masked = false;
+  let maskedPulls = 0;
 
   const transport: OfflineTransport = {
     defaultClientId: "shallow-resync-client",
@@ -930,6 +932,13 @@ test("CURSOR_EXPIRED resync with shallow parent query preserves nested descendan
       throw new Error("unused");
     },
     async pullChanges(): Promise<SyncPullResp> {
+      if (masked) {
+        maskedPulls++;
+        return {
+          databaseEpoch: 1n, currentRevision: 0n, gcFloorRevision: 0n, securityVersion: 1n,
+          events: [], hasMore: false, lastOrdinal: 0xffffffff, snapshotRequired: true,
+        };
+      }
       if (expireCursor) {
         throw new ZdbError(ErrorCode.CURSOR_EXPIRED, "journal cursor expired");
       }
@@ -1015,6 +1024,20 @@ test("CURSOR_EXPIRED resync with shallow parent query preserves nested descendan
     { revision: 0n, ordinal: null },
     "shallow parent resync must NEVER set a partition checkpoint",
   );
+
+  // A masked page on the follow-up pull must not create a resync loop.
+  masked = true;
+  expireCursor = false;
+  postRev = 75n;
+  commentRev = 75n;
+  commentBody = "after masked batch";
+  const refreshed = await client.reconnect();
+  assert.equal(refreshed.resynced, true);
+  assert.equal(refreshed.incomplete, false);
+  assert.ok(maskedPulls > 0 && maskedPulls <= 3);
+  await client.simulateOffline();
+  const fresh = await client.at("/orgs/acme/posts/p1/comments/c1").get();
+  assert.deepEqual(fresh.data, { body: "after masked batch" });
 
   await client.close();
 });

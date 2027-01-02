@@ -322,17 +322,18 @@ JNIEXPORT jint JNICALL Java_dev_zdb_ZdbNative_nativeRegisterPolicy(
     return (jint)status;
 }
 
-JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChanges(
+JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChangesCursor(
     JNIEnv* env,
     jclass cls,
     jlong handle,
     jstring partition_id,
-    jlong after_rev
+    jlong after_rev,
+    jlong ordinal
 ) {
     (void)cls;
     ZdbHandle* h = handle_from_jlong(handle);
-    if (h == NULL || partition_id == NULL) {
-        throw_zdb_exception(env, ZDB_STATUS_INVALID_ARGUMENT, "invalid handle or partitionId");
+    if (h == NULL || partition_id == NULL || ordinal < 0 || ordinal > UINT32_MAX) {
+        throw_zdb_exception(env, ZDB_STATUS_INVALID_ARGUMENT, "invalid handle, partitionId or ordinal");
         return NULL;
     }
 
@@ -342,10 +343,20 @@ JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChanges(
     }
 
     ZdbBuffer out = {0};
-    ZdbStatus status = normalize_status(zdb_pull_changes(h, pid_utf, (uint64_t)after_rev, &out));
+    ZdbStatus status = normalize_status(zdb_pull_changes_cursor(h, pid_utf, (uint64_t)after_rev, (uint32_t)ordinal, NULL, 0, &out));
     (*env)->ReleaseStringUTFChars(env, partition_id, pid_utf);
 
     return handle_wire_buffer_result(env, status, &out, "zdb_pull_changes failed");
+}
+
+JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChanges(
+    JNIEnv* env,
+    jclass cls,
+    jlong handle,
+    jstring partition_id,
+    jlong after_rev
+) {
+    return Java_dev_zdb_ZdbNative_nativePullChangesCursor(env, cls, handle, partition_id, after_rev, UINT32_MAX);
 }
 
 JNIEXPORT jstring JNICALL Java_dev_zdb_ZdbNative_nativeStatsJson(

@@ -441,7 +441,7 @@ priv fn run_single_node(
 }
 
 priv struct RaftHostLockBox {
-    lock: zdb_server.http_ws.EngineRwLock,
+    lock: zdb_core.storage.engine_lock.EngineRwLock,
     lsm: zdb_core.storage.lsm.LsmEngine,
 }
 

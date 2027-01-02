@@ -1022,6 +1022,7 @@ priv fn handle_query_req(
         return zdb_core.codec.wire_codec.encode_frame(.QueryResp, 0u16, req_id, out.view_of())
     }
 
+    let result_epoch = rt.partition_engine.database_epoch()
     let qres: Result<zdb_core.query.executor.QueryOutcome, zdb_core.query.executor.QueryError> = try {
         .Ok(zdb_core.query.executor.Executor.execute(
             rt.partition_engine,
@@ -1049,52 +1050,9 @@ priv fn handle_query_req(
             let dur_us = (std.sys.Clock.now() - t0_ns) / 1000u64
             rt.metrics.record_query_with_latency(dur_us, res.explain.records_scanned, res.records.len())
 
-            let exposed_snap_rev: u64 = if auth_opt is .Some(_) && !is_admin && res.count == 0u64 && res.records.len() == 0u64 {
-                0u64
-            } else {
-                res.explain.snapshot_revision
-            }
-
-            let out: Vec<u8> = Vec.new()
-            let bm25_f32: Vec<f32> = Vec.with_capacity(res.fulltext_scores.len())
-            for s in res.fulltext_scores.view_of() { bm25_f32.push(s.to_f32()) }
-            let geo_f32: Vec<f32> = Vec.with_capacity(res.geo_distances_f64.len())
-            for d in res.geo_distances_f64.view_of() { geo_f32.push(d.to_f32()) }
-            let scores_f32: Vec<f32> = if res.hybrid_scores.len() > 0u64 {
-                let hyb_v: Vec<f32> = Vec.with_capacity(res.hybrid_scores.len())
-                for hs in res.hybrid_scores.view_of() { hyb_v.push(hs.to_f32()) }
-                move hyb_v
-            } else {
-                bm25_f32.clone()
-            }
-            let ext = zdb_core.codec.wire_payloads.QueryRespExt {
-                distances: res.vector_distances,
-                scores: move scores_f32,
-                has_bm25_scores: bm25_f32.len() > 0u64,
-                bm25_scores: move bm25_f32,
-                aggregate_result: res.aggregate,
-                geo_distances: move geo_f32,
-            }
-            let ref_results: Vec<zdb_core.codec.wire_payloads.RefResult> = Vec.with_capacity(res.included_refs.len())
-            for rr in move res.included_refs {
-                ref_results.push(zdb_core.codec.wire_payloads.RefResult {
-                    path: rr.path,
-                    status: rr.status.to_wire(),
-                    record: move rr.record,
-                })
-            }
-            zdb_core.codec.wire_payloads.encode_query_resp_payload_with_ext(
-                mut out,
-                exposed_snap_rev,
-                rt.partition_engine.database_epoch(),
-                res.count,
-                res.records.view_of(),
-                res.page_cursor,
-                ref_results.view_of(),
-                ext,
+            zdb_core.query.executor.QueryResult.encode_frame(
+                move res, req_id, result_epoch, auth_opt is .Some(_) && !is_admin,
             )
-            let flags: u16 = if res.page_cursor is .Some(_) { zdb_core.codec.wire_codec.flag_has_cursor } else { 0u16 }
-            zdb_core.codec.wire_codec.encode_frame(.QueryResp, flags, req_id, out.view_of())
         }
     }
 }
@@ -1495,17 +1453,12 @@ priv fn handle_sync_pull_req(
         }
     }
 
-    let is_restricted_auth = match auth_opt {
-        .Some(a) => !zdb_server.http_ws.is_admin_claims(a),
-        .None => false,
-    }
-
     // The network sentinel requests an initial pull. Revisions start at one.
     let start = if after_rev == std.u64.MAX { 0u64 } else { after_rev }
     let ordinal: Option<u32> = if after_rev == std.u64.MAX { Option.None } else { after_ordinal }
     let response: Result<zdb_core.partition.change_journal.PullPage, zdb_core.partition.change_journal.JournalError> = try {
         zdb_core.partition.change_journal.ChangeJournal.pull_page(
-            rt.partition_engine, part_id, start, ordinal, auth_opt, is_restricted_auth,
+            rt.partition_engine, part_id, start, ordinal, auth_opt,
         )?
     }
     rt.engine_lock.unlock_shared()

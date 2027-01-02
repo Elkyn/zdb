@@ -5,6 +5,8 @@ import { ZdbBuilder, ZdbCollectionRef, ZdbDocRef, type ZdbTransport } from "./bu
 import { normalizeEnsureIndexInput } from "./client.ts";
 import {
   GeoCurve,
+  ErrorCode,
+  ZdbError,
   IndexKind,
   IndexState,
   VectorMetric,
@@ -28,6 +30,8 @@ import {
   decodeMutationReceipt,
   decodeQueryResp,
   decodeSyncPullResp,
+  syncCursorValue,
+  validateSyncOrdinal,
   decodeValue,
   encodeExplainReq,
   encodeMutateReq,
@@ -41,9 +45,9 @@ export interface NativeNapiAddon {
   abiVersion(): number;
   open(dataDir: string, configJson?: string): unknown;
   close(handle: unknown): void;
-  mutate(handle: unknown, wireReq: Buffer): Buffer;
-  query(handle: unknown, wireReq: Buffer): Buffer;
-  explain(handle: unknown, wireReq: Buffer): Buffer;
+  mutate(handle: unknown, wireReq: Buffer, authCtx?: string | Buffer): Buffer;
+  query(handle: unknown, wireReq: Buffer, authCtx?: string | Buffer): Buffer;
+  explain(handle: unknown, wireReq: Buffer, authCtx?: string | Buffer): Buffer;
   get(handle: unknown, path: string, authCtx?: string | Buffer): Buffer;
   registerIndex(handle: unknown, defJsonOrBuffer: string | Buffer): number;
   registerPolicy(handle: unknown, pattern: string, rulesJson: string): number;
@@ -243,13 +247,23 @@ export class ZdbEmbeddedClient implements ZdbTransport {
     this.addon.registerPolicy(h, pattern, JSON.stringify(payload));
   }
 
-  pullChanges(partitionId: string, afterRevision: bigint | number, afterOrdinal?: number, authCtx?: string | Buffer): SyncPullResp {
+  pullChanges(
+    partitionId: string,
+    afterRevision: bigint | number,
+    expectedEpoch?: bigint | number,
+    afterOrdinal?: number,
+    authCtx?: string | Buffer,
+  ): SyncPullResp {
     const h = this.ensureOpen();
-    const after = typeof afterRevision === "bigint" ? afterRevision : BigInt(afterRevision);
-    const respBuf = afterOrdinal === undefined
-      ? this.addon.pullChanges(h, partitionId, after, authCtx)
-      : this.addon.pullChanges(h, partitionId, after, authCtx, afterOrdinal);
-    return parseResponseFrame(respBuf, MsgType.SYNC_PULL_RESP, decodeSyncPullResp);
+    const after = syncCursorValue(afterRevision);
+    const epoch = expectedEpoch === undefined ? undefined : syncCursorValue(expectedEpoch);
+    validateSyncOrdinal(afterOrdinal);
+    const bytes = this.addon.pullChanges(h, partitionId, after, authCtx, afterOrdinal);
+    const page = parseResponseFrame(bytes, MsgType.SYNC_PULL_RESP, decodeSyncPullResp);
+    if (epoch !== undefined && page.databaseEpoch !== epoch) {
+      throw new ZdbError(ErrorCode.FORCE_RESYNC, "Database epoch changed");
+    }
+    return page;
   }
 
   stats(): Record<string, number> {
@@ -257,35 +271,35 @@ export class ZdbEmbeddedClient implements ZdbTransport {
     return JSON.parse(this.addon.statsJson(h)) as Record<string, number>;
   }
 
-  async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+  async executeQuery(req: QueryRequest, authCtx?: string | Buffer): Promise<QueryResponse> {
     const h = this.ensureOpen();
     const reqId = this.nextReqId++;
     const reqBuf = Buffer.from(encodeQueryReq(reqId, req));
-    const respBuf = this.addon.query(h, reqBuf);
+    const respBuf = this.addon.query(h, reqBuf, authCtx);
     return parseResponseFrame(respBuf, MsgType.QUERY_RESP, decodeQueryResp);
   }
 
-  async executeExplain(req: QueryRequest): Promise<ExplainReport> {
+  async executeExplain(req: QueryRequest, authCtx?: string | Buffer): Promise<ExplainReport> {
     const h = this.ensureOpen();
     const reqId = this.nextReqId++;
     const reqBuf = Buffer.from(encodeExplainReq(reqId, req));
-    const respBuf = this.addon.explain(h, reqBuf);
+    const respBuf = this.addon.explain(h, reqBuf, authCtx);
     return parseResponseFrame(respBuf, MsgType.EXPLAIN_RESP, decodeExplainResp);
   }
 
-  async executeMutate(env: MutationEnvelope): Promise<MutationReceipt> {
+  async executeMutate(env: MutationEnvelope, authCtx?: string | Buffer): Promise<MutationReceipt> {
     const h = this.ensureOpen();
     const reqId = this.nextReqId++;
     const reqBuf = Buffer.from(encodeMutateReq(reqId, env));
-    const respBuf = this.addon.mutate(h, reqBuf);
+    const respBuf = this.addon.mutate(h, reqBuf, authCtx);
     return parseResponseFrame(respBuf, MsgType.MUTATE_RESP, decodeMutationReceipt);
   }
 
-  async executeTx(tx: TxRequest): Promise<MutationReceipt> {
+  async executeTx(tx: TxRequest, authCtx?: string | Buffer): Promise<MutationReceipt> {
     const h = this.ensureOpen();
     const reqId = this.nextReqId++;
     const reqBuf = Buffer.from(encodeTxReq(reqId, tx));
-    const respBuf = this.addon.mutate(h, reqBuf);
+    const respBuf = this.addon.mutate(h, reqBuf, authCtx);
     return parseResponseFrame(respBuf, MsgType.TX_RESP, decodeMutationReceipt);
   }
 }

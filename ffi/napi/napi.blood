@@ -745,11 +745,18 @@ pub fn zdb_napi_pull_changes(env: u64, cbinfo: u64) -> u64 {
             .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"afterRev must be a non-negative integer or bigint"),
         }
         let ordinal: Option<u32> = if argc > 4u64 {
-            let ord = read_u64_arg(env, argv[4]) ?? std.u64.MAX
-            if ord > std.u32.MAX.to_u64() {
-                return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"afterOrdinal must fit in uint32")
+            let ty = NAPI_UNDEFINED
+            if Napi.napi_typeof(env, argv[4], mut ty) != NAPI_OK {
+                return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"invalid afterOrdinal")
             }
-            .Some(ord.to_u32())
+            if ty == NAPI_UNDEFINED || ty == NAPI_NULL { .None }
+            else {
+                let ord = read_u64_arg(env, argv[4]) ?? std.u64.MAX
+                if ord > std.u32.MAX.to_u64() {
+                    return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"afterOrdinal must fit in uint32")
+                }
+                .Some(ord.to_u32())
+            }
         } else { .None }
         let (has_auth, auth_vec): (bool, Vec<u8>) = if argc >= 4u64 {
             match read_optional_auth_arg(env, argv[3]) {

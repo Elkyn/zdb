@@ -419,9 +419,10 @@ extension WireCodec {
         for ev in resp.events {
             writeChangeEvent(ev, to: &w)
         }
-        if resp.hasMore || resp.lastOrdinal != nil {
+        if resp.hasMore || resp.lastOrdinal != nil || resp.snapshotRequired {
             w.writeU8(resp.hasMore ? 1 : 0)
             w.writeU32(resp.lastOrdinal ?? UInt32.max)
+            if resp.snapshotRequired { w.writeU8(1) }
         }
         return encodeFrame(msgType: .syncPullResp, requestId: requestId, payload: w.data)
     }

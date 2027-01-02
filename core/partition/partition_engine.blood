@@ -522,6 +522,12 @@ pub fn PartitionEngine.current_security_version(pe: PartitionEngine) -> u64 {
     }
 }
 
+pub fn PartitionEngine.cursor_security_version(pe: PartitionEngine) -> u64 {
+    std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
+        rls.cursor_security_version(pe.current_security_version())
+    }
+}
+
 priv fn inc_gets_total(pe: PartitionEngine) {
     let _ = std.sync.Shared.with(pe.gets_total_atomic) { a => a.fetch_add(1u64, .AcqRel) }
 }
@@ -678,9 +684,11 @@ pub fn PartitionEngine.register_policy(
     pe: PartitionEngine,
     policy: zdb_core.security.rls_parser.RawPolicy,
 ) fails { PartitionError } {
+    let encoded = zdb_core.partition.security_catalog.SecurityCatalog.encode_raw_policy(policy)
+    let identity = zdb_core.model.path.fnv1a64(encoded.view_of())
     let ok = std.sync.Shared.with_mutex(pe.rls_shared) { mut rls =>
         try {
-            rls.register_policy(policy)?
+            rls.register_local_policy(policy, identity)?
             true
         } catch {
             zdb_core.security.rls_parser.ParseError.UnsupportedRlsConstruct |

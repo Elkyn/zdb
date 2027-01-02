@@ -972,3 +972,23 @@ test("Live watch: sends querySpec on wire AND filters/sorts/limits deltas client
 
   await unsub();
 });
+
+test("Sync pull validates unsigned cursor bounds and the masked snapshot flag", () => {
+  for (const n of [-1, 0.5, NaN, Infinity, 2 ** 32]) {
+    assert.throws(() => encodeSyncPullReq(1, "p", 0n, undefined, n));
+  }
+  for (const n of [-1n, 1n << 64n, Number.MAX_SAFE_INTEGER + 1, 0.5, NaN]) {
+    assert.throws(() => encodeSyncPullReq(1, "p", n as bigint));
+    assert.throws(() => encodeSyncPullReq(1, "p", 0n, n as bigint));
+  }
+  const masked = new Uint8Array(42);
+  masked[41] = 1;
+  assert.equal(decodeSyncPullResp(masked).snapshotRequired, true);
+  assert.equal(decodeSyncPullResp(masked.subarray(0, 41)).snapshotRequired, undefined);
+  for (let i = 37; i < 41; i++) assert.throws(() => decodeSyncPullResp(masked.subarray(0, i)));
+  for (const i of [16, 36, 41]) {
+    const bad = masked.slice();
+    bad[i] = i === 41 ? 2 : 1;
+    assert.throws(() => decodeSyncPullResp(bad));
+  }
+});

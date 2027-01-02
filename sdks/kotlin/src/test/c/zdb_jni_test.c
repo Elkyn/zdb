@@ -1,4 +1,7 @@
+#define _DARWIN_C_SOURCE 1
+#define _XOPEN_SOURCE 700
 #include <assert.h>
+#include <ftw.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -350,11 +353,18 @@ static Buf build_likes_query_req(uint32_t req_id, uint8_t msg_type, const char* 
     return f;
 }
 
+static int remove_test_entry(const char *path, const struct stat *stat_info, int type, struct FTW *state) {
+    (void)stat_info;
+    (void)type;
+    (void)state;
+    return remove(path);
+}
+
 int main(void) {
     JNIEnv env_val = &g_jni_iface;
     JNIEnv* env = &env_val;
 
-    char tmpl[] = "/tmp/zdb_jni_test_XXXXXX";
+    char tmpl[] = "./hemefox-jni-XXXXXX";
     char* dir = mkdtemp(tmpl);
     assert(dir != NULL);
 
@@ -513,9 +523,14 @@ int main(void) {
 
     /* 14. Fail-closed auth enforcement when jwt_hs256_secret is configured and allow_anonymous is false */
     jstring jdir2 = (*env)->NewStringUTF(env, dir);
+    jstring short_key = (*env)->NewStringUTF(env, "{\"jwt_hs256_secret\":\"too-short\"}");
+    assert(Java_dev_zdb_ZdbNative_nativeOpen(env, NULL, jdir2, short_key) == 0);
+    assert((*env)->ExceptionCheck(env) && g_last_ex_code == ZDB_STATUS_INVALID_ARGUMENT);
+    (*env)->ExceptionClear(env);
+    free_obj(short_key);
     jstring jsec_cfg = (*env)->NewStringUTF(
         env,
-        "{\"allow_anonymous\":false,\"jwt_hs256_secret\":\"jni-test-hs256-secret-key\"}"
+        "{\"allow_anonymous\":false,\"jwt_hs256_secret\":\"jni-test-only-placeholder-32-bytes-long\"}"
     );
     jlong sec_handle = Java_dev_zdb_ZdbNative_nativeOpen(env, NULL, jdir2, jsec_cfg);
     ASSERT_NO_EXC(env);
@@ -542,12 +557,7 @@ int main(void) {
     Java_dev_zdb_ZdbNative_nativeClose(env, NULL, sec_handle);
     ASSERT_NO_EXC(env);
 
-    /* Cleanup temp directory */
-    char rm_cmd[512];
-    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s", dir);
-    int rc = system(rm_cmd);
-    (void)rc;
-
-    printf("ALL 14 ZDB JNI C-ABI TESTS PASSED!\n");
+    assert(nftw(dir, remove_test_entry, 16, FTW_DEPTH | FTW_PHYS) == 0);
+    printf("14 Hemefox JNI checks passed\n");
     return 0;
 }

@@ -796,7 +796,8 @@ data class SyncPullResp(
     val securityVersion: Long,
     val events: List<ChangeEvent>,
     val hasMore: Boolean = false,
-    val lastOrdinal: Long? = null
+    val lastOrdinal: Long? = null,
+    val snapshotRequired: Boolean = false
 )
 
 internal fun normalizeUnsignedOrdinal(ordinal: Long?): Long? {
@@ -1786,14 +1787,21 @@ object WireCodec {
         for (i in 0 until count) events.add(readChangeEvent(r))
         var hasMore = false
         var lastOrdinal: Long? = null
-        if (r.remaining >= 1) {
-            hasMore = r.readU8() != 0
+        val trailer = r.remaining
+        if (trailer != 0 && trailer != 5 && trailer != 6) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid change page trailer length")
         }
-        if (r.remaining >= 4) {
+        if (trailer != 0) {
+            val flag = r.readU8()
+            if (flag > 1) throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid change page flag")
+            hasMore = flag == 1
             val rawOrdinal = r.readU32Unsigned()
             lastOrdinal = if (rawOrdinal == 0xFFFFFFFFL) null else rawOrdinal
         }
-        return SyncPullResp(epoch, curRev, gcFloor, secVer, events, hasMore, lastOrdinal)
+        if (trailer == 6 && (r.readU8() != 1 || hasMore || events.isNotEmpty() || gcFloor != 0L)) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid snapshot requirement")
+        }
+        return SyncPullResp(epoch, curRev, gcFloor, secVer, events, hasMore, lastOrdinal, trailer == 6)
     }
 
     fun <T> parseResponseFrame(frameBytes: ByteArray, expectedType: MsgType, decode: (ByteArray) -> T): T {
@@ -2129,9 +2137,10 @@ object WireCodec {
             writeChangeEvent(w, ev)
         }
         val normalizedLastOrdinal = normalizeUnsignedOrdinal(resp.lastOrdinal)
-        if (resp.hasMore || normalizedLastOrdinal != null) {
+        if (resp.hasMore || normalizedLastOrdinal != null || resp.snapshotRequired) {
             w.writeU8(if (resp.hasMore) 1 else 0)
             w.writeU32(normalizedLastOrdinal?.toInt() ?: -1)
+            if (resp.snapshotRequired) w.writeU8(1)
         }
         return encodeFrame(MsgType.SYNC_PULL_RESP, requestId, w.toByteArray())
     }

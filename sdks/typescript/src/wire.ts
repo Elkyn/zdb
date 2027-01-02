@@ -1992,6 +1992,19 @@ export function encodeUnsubscribeReq(requestId: number, subscriptionId: bigint):
   return encodeUnsubscribeReqInto(new ByteWriter(32), requestId, subscriptionId);
 }
 
+export function syncCursorValue(value: number | bigint): bigint {
+  if ((typeof value !== "bigint" && !Number.isSafeInteger(value)) || value < 0 || value > 0xffffffffffffffffn) {
+    throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Use an unsigned 64-bit bigint or a nonnegative safe integer");
+  }
+  return BigInt(value);
+}
+
+export function validateSyncOrdinal(value: number | undefined): void {
+  if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 0xffffffff)) {
+    throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "The change ordinal must be an unsigned 32-bit integer");
+  }
+}
+
 export function encodeSyncPullReqInto(
   w: ByteWriter,
   requestId: number,
@@ -2000,12 +2013,13 @@ export function encodeSyncPullReqInto(
   expectedEpoch?: bigint,
   afterOrdinal?: number,
 ): Uint8Array {
+  validateSyncOrdinal(afterOrdinal);
   w.beginFrame();
   w.writeString(partitionId);
-  w.writeU64Le(afterRevision);
+  w.writeU64Le(syncCursorValue(afterRevision));
   if (expectedEpoch !== undefined) {
     w.writeU8(1);
-    w.writeU64Le(expectedEpoch);
+    w.writeU64Le(syncCursorValue(expectedEpoch));
   } else {
     w.writeU8(0);
   }
@@ -2043,11 +2057,20 @@ export function decodeSyncPullResp(payload: Uint8Array): SyncPullResp {
     }
     let hasMore = false;
     let lastOrdinal = 0xffffffff;
-    if (r.remaining >= 5) {
-      hasMore = r.readU8() !== 0;
+    const trailerLength = r.remaining;
+    if (trailerLength !== 0) {
+      if (trailerLength !== 5 && trailerLength !== 6) throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Invalid change page trailer length");
+      const flag = r.readU8();
+      if (flag > 1) throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Invalid change page flag");
+      hasMore = flag === 1;
       lastOrdinal = r.readU32Le();
     }
-    return { databaseEpoch, currentRevision, gcFloorRevision, securityVersion, events, hasMore, lastOrdinal };
+    const response = { databaseEpoch, currentRevision, gcFloorRevision, securityVersion, events, hasMore, lastOrdinal };
+    if (trailerLength !== 6) return response;
+    if (r.readU8() !== 1 || hasMore || count !== 0 || gcFloorRevision !== 0n) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Invalid change page trailer");
+    }
+    return { ...response, snapshotRequired: true };
   } finally {
     releaseInterner(interner);
   }

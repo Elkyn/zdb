@@ -422,13 +422,16 @@ test "C-ABI persists RLS policies, memberships, and security_version across clos
         assert zdb_core.codec.wire_codec.read_u64_le(invisible.view_of(), mut pos)? == 0u64
         let _ = zdb_core.codec.wire_codec.read_u64_le(invisible.view_of(), mut pos)?
         assert zdb_core.codec.wire_codec.read_u32_le(invisible.view_of(), mut pos)? == 0u32
-        assert invisible[pos] == 0u8 && pos + 5u64 == invisible.len()
+        assert invisible[pos] == 0u8 && pos + 6u64 == invisible.len()
+        assert invisible[pos + 5u64] == 1u8
         assert zdb_pull_changes_cursor(.Some(h2), .Some(c"orgs"), 0u64, std.u32.MAX,
             .Some(std.ffi.Ptr.as_const(ap)), std.ffi.CSize.from_u64(alice_bytes.len()), .Some(out_buf)) == status_int(.Ok)
         let visible = read_zdb_buffer_vec(out_buf)
         zdb_buffer_free(.Some(out_buf))
         let count_pos = zdb_core.codec.wire_codec.header_size + 32u64
         assert zdb_core.codec.wire_codec.read_u32_le(visible.view_of(), mut count_pos)? == 1u32
+        assert visible[visible.len() - 5u64] == 0u8
+        assert std.bytes.load_u32_le(visible.view_of(), visible.len() - 4u64) == std.u32.MAX
 
         // Alice still sees d1 in both point-get and collection query
         assert zdb_get(.Some(h2), .Some(c"/orgs/org1/posts/d1"), .Some(std.ffi.Ptr.as_const(ap)), std.ffi.CSize.from_u64(alice_bytes.len()), .Some(out_buf)) == status_int(.Ok)

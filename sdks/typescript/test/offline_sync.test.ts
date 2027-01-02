@@ -950,7 +950,7 @@ test("Lost-ACK INCREMENT against real ZdbEmbeddedClient never double-applies", a
       executeQuery: (req) => embedded.executeQuery(req),
       executeExplain: (req) => embedded.executeExplain(req),
       executeTx: (tx) => embedded.executeTx(tx),
-      pullChanges: (pid, afterRev) => embedded.pullChanges(pid, afterRev),
+      pullChanges: (pid, afterRev, epoch, ordinal) => embedded.pullChanges(pid, afterRev, epoch, ordinal),
       async executeMutate(env) {
         const receipt = await embedded.executeMutate(env);
         if (dropNextAck) {

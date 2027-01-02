@@ -1686,7 +1686,7 @@ export class OfflineZdbClient implements ZdbTransport {
           }
           const expectedEpoch = detectedNewEpoch > 0n ? detectedNewEpoch : undefined;
           try {
-            const loopRes = await this.pullPartitionLoop(pid, snapCp, expectedEpoch, session, pullFn);
+            const loopRes = await this.pullPartitionLoop(pid, snapCp, expectedEpoch, session, pullFn, true);
             pulledPartitions.add(pid);
             pulledEventsCount += loopRes.eventsCount;
             if (detectedNewEpoch === 0n && this.cache.getDatabaseEpoch() > 0n) {
@@ -1789,6 +1789,7 @@ export class OfflineZdbClient implements ZdbTransport {
     expectedEpoch: bigint | undefined,
     session: CapturedOfflineSession,
     pullFn: NonNullable<OfflineTransport["pullChanges"]>,
+    afterSnapshot = false,
   ): Promise<{ eventsCount: number; epochReset: boolean; newEpoch: bigint; pages: number }> {
     let curRev = startCheckpoint.revision;
     let curOrdinal: number | undefined = startCheckpoint.ordinal ?? undefined;
@@ -1809,6 +1810,14 @@ export class OfflineZdbClient implements ZdbTransport {
           newEpoch: pullResp.databaseEpoch,
           pages,
         };
+      }
+
+      if (pullResp.snapshotRequired) {
+        // An empty restricted pull never acknowledges a revision. The
+        // authorized snapshot is sufficient for this reconnect. Preserve
+        // its checkpoint on the single follow-up pull.
+        if (afterSnapshot) break;
+        throw new ZdbError(ErrorCode.FORCE_RESYNC, "Refresh the authorized snapshot");
       }
 
       for (const ev of pullResp.events) {

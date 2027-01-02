@@ -150,9 +150,17 @@ Embedded access defaults to `allow_anonymous=true` and `sync_wal=true`. Without 
 
 The configuration JSON, authentication context, path and each policy string may each occupy at most 64 KiB. A change pull accepts partition IDs of 1–256 bytes. Each wire request, encoded value and index definition has a 16 MiB limit. Set `max_payload_bytes` between 1 and 16,777,216 inclusive. Leave space for the request metadata and frame header within the wire limit.
 
-For changes after a revision, use `zdb_pull_changes_auth` with the same identity bytes as `zdb_mutate_auth`. The C function `zdb_pull_changes` reads as anonymous. Node accepts a fourth argument in `pullChanges(handle, partitionId, afterRev, authCtx)`. Pass a token or JSON string, or a buffer containing its UTF-8 bytes.
+Readers can share a handle. Mutations, policy changes and index updates wait for active readers. Closing the handle prevents new calls from acquiring the engine. Calls already using it can finish. The data directory stays locked until the last call releases it.
 
-A page scans up to 2,048 events or 4 MiB of encoded journal entries. The first entry can exceed the byte target. When every event is hidden, the reader can scan up to four such batches. A page with no visible events echoes the supplied revision and masks the retention floor. When `has_more` is true, resume with the returned revision and last ordinal using `zdb_pull_changes_cursor`. The Node addon accepts the ordinal as a fifth argument. Passing `UINT32_MAX` as the ordinal skips the rest of that revision.
+#### Resuming a change pull
+
+Start after a complete revision with `zdb_pull_changes_auth`. Use the same identity bytes as `zdb_mutate_auth`. The shorter `zdb_pull_changes` call requests anonymous access. If a response sets `has_more`, pass **both** its revision and its last ordinal to `zdb_pull_changes_cursor`. The ordinal counts from zero. `UINT32_MAX` marks a complete revision. A transaction can span pages, and the last visible event may precede the page boundary.
+
+The TypeScript embedded client takes `pullChanges(partitionId, afterRevision, expectedEpoch?, afterOrdinal?, authCtx?)`. The raw Node addon takes `pullChanges(handle, partitionId, afterRevision, authCtx?, afterOrdinal?)`. Supply the token or JSON identity as a string or UTF-8 buffer. Use `bigint` for revisions and epochs above `Number.MAX_SAFE_INTEGER`. Pass ordinals as integers between 0 and 4,294,967,295.
+
+A batch scans up to 2,048 events or 4 MiB of encoded entries. A single large entry can exceed the byte target. A pull can skip up to four batches of hidden events. **Every empty authenticated page requires a fresh authorized snapshot**, including a page from an empty partition. Both cases echo the input position, set the retention floor to zero and clear `has_more`. This prevents an empty response from disclosing hidden activity. On `snapshotRequired`, a changed epoch or an expired cursor, refresh the local view from a snapshot before resuming. Retrying the same position can return the same empty page indefinitely.
+
+On the wire, `SyncPullResp` ends with a one-byte `has_more` and a little-endian `u32` ordinal. An additional byte of 1 signals `snapshot_required`. Its absence means no snapshot was requested.
 
 | Embedded open failure | C status | Node error code | Action |
 |---|---|---|---|

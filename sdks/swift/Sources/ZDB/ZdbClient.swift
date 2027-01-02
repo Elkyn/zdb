@@ -459,7 +459,9 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
         }
     }
 
-    public func pullChangesSync(partitionId: String, afterRevision: UInt64) throws -> SyncPullResp {
+    public func pullChangesSync(
+        partitionId: String, afterRevision: UInt64, expectedEpoch: UInt64? = nil, afterOrdinal: UInt32? = nil
+    ) throws -> SyncPullResp {
         lock.lock()
         defer { lock.unlock() }
         let h = try requireHandleLocked()
@@ -467,11 +469,15 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
         defer { zdb_buffer_free(&outBuf) }
 
         let status = partitionId.withCString { pidPtr in
-            zdb_pull_changes(h, pidPtr, afterRevision, &outBuf)
+            zdb_pull_changes_cursor(h, pidPtr, afterRevision, afterOrdinal ?? UInt32.max, nil, 0, &outBuf)
         }
-        return try decodeFrameResponse(status: status, outBuf: outBuf, expectedType: .syncPullResp) {
+        let page = try decodeFrameResponse(status: status, outBuf: outBuf, expectedType: .syncPullResp) {
             try WireCodec.decodeSyncPullResp($0)
         }
+        if let expectedEpoch, expectedEpoch != page.databaseEpoch {
+            throw ZdbError(code: .forceResync, message: "Database epoch changed")
+        }
+        return page
     }
 
     public func statsJson() throws -> String {
@@ -524,6 +530,17 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
 
     public func pullChanges(partitionId: String, afterRevision: UInt64) async throws -> SyncPullResp {
         try pullChangesSync(partitionId: partitionId, afterRevision: afterRevision)
+    }
+
+    public func pullChanges(partitionId: String, afterRevision: UInt64, afterOrdinal: UInt32?) async throws -> SyncPullResp {
+        try pullChangesSync(partitionId: partitionId, afterRevision: afterRevision, afterOrdinal: afterOrdinal)
+    }
+
+    public func pullChanges(
+        partitionId: String, afterRevision: UInt64, expectedEpoch: UInt64?, afterOrdinal: UInt32?
+    ) async throws -> SyncPullResp {
+        try pullChangesSync(partitionId: partitionId, afterRevision: afterRevision,
+                            expectedEpoch: expectedEpoch, afterOrdinal: afterOrdinal)
     }
 
     private func decodeFrameResponse<T>(
@@ -1560,6 +1577,11 @@ public final class ZdbClient: @unchecked Sendable {
                             pull.databaseEpoch,
                             expectedGeneration: session.authGeneration
                         )
+                    }
+                    if pull.snapshotRequired {
+                        let cleared = try store.resetPartitionCache(pid, expectedGeneration: session.authGeneration)
+                        try await resyncPartitionSnapshot(partitionId: pid, cachedPaths: cleared, session: session)
+                        break
                     }
                     try store.applySyncPull(pull, partitionId: pid, expectedGeneration: session.authGeneration)
                     pulledEvents += pull.events.count

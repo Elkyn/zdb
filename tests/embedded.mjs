@@ -1,12 +1,73 @@
 // SPDX-License-Identifier: Apache-2.0
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 
 const bindings = createRequire(import.meta.url)("../build/lib/zdb_napi.node");
+// Exercise the public framing without requiring a TypeScript compiler or
+// any generated SDK files in the native binding build.
+function u32(value) {
+  const bytes = Buffer.alloc(4);
+  bytes.writeUInt32LE(value);
+  return bytes;
+}
+function string(bytes) {
+  const data = Buffer.from(bytes);
+  return Buffer.concat([u32(data.length), data]);
+}
+function tx(id, partition, count, bytes, owner) {
+  const header = Buffer.from([0x44, 0x5a, 1, 7, 0, 0, 0, 0]);
+  const value = Buffer.concat([Buffer.from([10]), u32(2), string("data"), Buffer.from([7]),
+    string(Buffer.alloc(bytes, 0x55)), string("owner"), Buffer.from([6]), string(owner)]);
+  const payload = [string("test"), string(String(id)), Buffer.alloc(8), string(partition), u32(0), u32(0), u32(count)];
+  for (let i = 0; i < count; i++) {
+    payload.push(Buffer.from([0]), string("/" + partition + "/" + id + "_" + i), Buffer.from([0]), value, Buffer.alloc(16));
+  }
+  const body = Buffer.concat(payload);
+  return Buffer.concat([header, u32(id), u32(body.length), body]);
+}
+
+function checkPaging(dir) {
+  const h = bindings.open(dir, '{"allow_anonymous":true}');
+  const auth = '{"uid":"reader","authenticated":true}';
+  try {
+    const commit = (id, ...args) => {
+      const reply = bindings.mutate(h, tx(id, ...args));
+      assert.equal(reply[3], 8, "transaction reply " + reply.subarray(0, 128).toString("hex"));
+    };
+    commit(1, "notes", 21, 204800, "reader");
+    const first = bindings.pullChanges(h, "notes", 0);
+    assert.equal(first[3], 15);
+    assert.equal(first.readUInt32LE(48), 20);
+    assert.equal(first.at(-5), 1);
+    assert.equal(first.readUInt32LE(first.length - 4), 19);
+    const tail = bindings.pullChanges(h, "notes", first.readBigUInt64LE(24), undefined, 19);
+    assert.equal(tail.readUInt32LE(48), 1);
+    assert.equal(tail.at(-5), 0);
+    assert.equal(tail.readUInt32LE(tail.length - 4), 0xffffffff);
+    assert.equal(bindings.registerPolicy(h, "/hidden/$id",
+      JSON.stringify({can_list: "record.owner == auth.uid"})), 0);
+    const empty = bindings.pullChanges(h, "hidden", 0, auth, undefined);
+    assert.equal(empty.length, 58);
+    assert.equal(empty.at(-1), 1);
+    for (let i = 2; i <= 5; i++) commit(i, "hidden", 17, 245760, "other");
+    commit(6, "hidden", 1, 65536, "reader");
+    const masked = bindings.pullChanges(h, "hidden", 0n, auth, null);
+    assert.deepEqual(masked, empty);
+    const next = bindings.pullChanges(h, "hidden", 4n, auth);
+    assert.equal(next.readUInt32LE(48), 1);
+    assert.equal(next.readBigUInt64LE(24), 5n);
+  } finally {
+    bindings.close(h);
+  }
+  for (const client of process.argv.slice(2)) execFileSync(client, ["--paging", dir], { stdio: "inherit" });
+}
+
 const temp = mkdtempSync(resolve("build/embedded-"));
 try {
+  checkPaging(resolve(temp, "paging"));
   const dir = resolve(temp, "data");
   assert.throws(() => bindings.open("tests/embedded.c"), { code: "ZDB_INVALID_ARGUMENT" });
   for (const invalid of [

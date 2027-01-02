@@ -1652,3 +1652,33 @@ test "vector slots stay bounded across replacement and exact ties use paths" {
     let replacement = graph.search([0.0f32, 1.0f32], 1u64, 1u64)?
     assert replacement[0].path.eql(other)
 }
+
+test "vector graph retains nearest neighbors after heavy slot reuse above the exact limit" {
+    let graph = HnswGraph.new(2u32, .L2, 12u16, 64u16)
+    for pass in 0u64..4u64 {
+        for n in 0u64..512u64 {
+            let i = (n * 307u64) % 512u64
+            let path = zdb_core.model.path.Path.parse("/items/${i}")?
+            if pass > 0u64 && i % 4u64 == pass - 1u64 { assert graph.delete(path) }
+            let j = (i + pass * 117u64) % 512u64
+            graph.upsert(path, [(j % 32u64).to_f32(), (j / 32u64).to_f32()])?
+        }
+        assert graph.stats().active_nodes == 512u64 && graph.stats().total_slots == 512u64
+        let recalled = 0u64
+        for n in 0u64..128u64 {
+            let i = (n * 193u64) % 512u64
+            let j = (i + pass * 117u64) % 512u64
+            let hits = graph.search([(j % 32u64).to_f32(), (j / 32u64).to_f32()], 4u64, 48u64)?
+            assert hits.len() == 4u64
+            if hits[0].distance == 0.0f32 {
+                assert hits[0].path.bytes == "/items/${i}"
+                recalled = recalled + 1u64
+            }
+            for k in 1u64..hits.len() {
+                assert hits[k - 1u64].distance <= hits[k].distance
+                for prior in 0u64..k { assert hits[prior].path.bytes != hits[k].path.bytes }
+            }
+        }
+        assert recalled >= 122u64
+    }
+}

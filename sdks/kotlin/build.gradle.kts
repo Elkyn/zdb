@@ -42,18 +42,14 @@ tasks.register<Exec>("compileZdbJni") {
     val osInclude = if (isMac) "darwin" else "linux"
     val libzdbDir = File(zdbRoot, "build/lib")
     val libzdbArchive = File(libzdbDir, "libzdb.a")
-    val libzdbShared = File(libzdbDir, if (isMac) "libzdb.dylib" else "libzdb.so")
 
     inputs.file(file("src/main/c/zdb_jni.c"))
     inputs.file(File(zdbRoot, "ffi/include/zdb.h"))
     inputs.file(libzdbArchive)
-    if (libzdbShared.exists()) {
-        inputs.file(libzdbShared)
-    }
     outputs.file(outFile)
 
     doFirst {
-        require(libzdbArchive.exists() || libzdbShared.exists()) {
+        require(libzdbArchive.exists()) {
             "Missing native libzdb archive in ${libzdbDir.absolutePath}. Run `scripts/build.sh bindings` from the repository root first."
         }
         outDir.mkdirs()
@@ -71,8 +67,8 @@ tasks.register<Exec>("compileZdbJni") {
         "-I$javaHome/include",
         "-I$javaHome/include/$osInclude",
         file("src/main/c/zdb_jni.c").absolutePath,
-        "-L${libzdbDir.absolutePath}",
-        "-lzdb",
+        libzdbArchive.absolutePath,
+        "-lpthread", "-lm", "-ldl",
         "-o",
         outFile.absolutePath,
     )

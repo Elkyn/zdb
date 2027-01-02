@@ -121,5 +121,5 @@ if [[ "$selection" == all || "$selection" == bindings ]]; then
             "${CC:-cc}" -shared -Wl,--whole-archive build/lib/libzdb_napi.a -Wl,--no-whole-archive -Wl,--allow-shlib-undefined -lpthread -lm -ldl -o build/lib/zdb_napi.node
             ;;
     esac
-    node tests/embedded.mjs
+    node tests/embedded.mjs "$stage/check" "$stage/check-dynamic"
 fi

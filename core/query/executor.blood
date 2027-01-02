@@ -50,6 +50,46 @@ pub struct QueryResult {
     pub hybrid_scores: Vec<f64> = Vec.new(),
 }
 
+priv fn wire_scores(values: [f64]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(values.len)
+    for v in values { out.push(v.to_f32()) }
+    out
+}
+
+/// One frame layout for the server and embedded clients. Text-only
+/// results expose BM25 as both their rank and their text component.
+pub fn QueryResult.encode_frame(
+    move res: QueryResult, req_id: u32, epoch: u64, mask_empty: bool,
+) -> Vec<u8> {
+    let revision = if mask_empty && res.count == 0u64 && res.records.len() == 0u64 {
+        0u64
+    } else { res.explain.snapshot_revision }
+    let bm25 = wire_scores(res.fulltext_scores.view_of())
+    let scores = if res.hybrid_scores.len() > 0u64 {
+        wire_scores(res.hybrid_scores.view_of())
+    } else { bm25.clone() }
+    let ext = zdb_core.codec.wire_payloads.QueryRespExt {
+        distances: move res.vector_distances,
+        scores: move scores,
+        has_bm25_scores: bm25.len() > 0u64,
+        bm25_scores: move bm25,
+        aggregate_result: move res.aggregate,
+        geo_distances: wire_scores(res.geo_distances_f64.view_of()),
+    }
+    let refs: Vec<zdb_core.codec.wire_payloads.RefResult> = Vec.with_capacity(res.included_refs.len())
+    for rr in move res.included_refs {
+        refs.push(zdb_core.codec.wire_payloads.RefResult {
+            path: move rr.path, status: rr.status.to_wire(), record: move rr.record,
+        })
+    }
+    let out: Vec<u8> = Vec.new()
+    zdb_core.codec.wire_payloads.encode_query_resp_payload_with_ext(
+        mut out, revision, epoch, res.count, res.records.view_of(), res.page_cursor, refs.view_of(), ext,
+    )
+    let flags = if res.page_cursor is .Some(_) { zdb_core.codec.wire_codec.flag_has_cursor } else { 0u16 }
+    zdb_core.codec.wire_codec.encode_frame(.QueryResp, flags, req_id, out.view_of())
+}
+
 pub enum QueryOutcome {
     Ok(QueryResult),
     Rejected(zdb_core.query.planner.PlanFailure),
@@ -578,7 +618,7 @@ priv fn validate_cursor_fields(
     if pc.database_epoch != pe.database_epoch() {
         fail QueryError.StaleCursorEpoch
     }
-    if pc.security_version != pe.current_security_version() {
+    if pc.security_version != pe.cursor_security_version() {
         fail QueryError.StaleCursorSecurity
     }
     if pc.query_hash != query_hash {
@@ -1472,7 +1512,7 @@ priv fn build_result_page_cursor(
     .Some(zdb_core.codec.wire_codec.PageCursor {
         database_epoch: pe.database_epoch(),
         query_hash: plan.query_hash,
-        security_version: pe.current_security_version(),
+        security_version: pe.cursor_security_version(),
         snapshot_revision: rev,
         last_sort_tuple: move tuple,
         last_path: records[last_idx].path.clone(),
@@ -1493,7 +1533,7 @@ priv fn build_score_page_cursor(
     .Some(zdb_core.codec.wire_codec.PageCursor {
         database_epoch: pe.database_epoch(),
         query_hash: plan.query_hash,
-        security_version: pe.current_security_version(),
+        security_version: pe.cursor_security_version(),
         snapshot_revision: rev,
         last_sort_tuple: [zdb_core.model.value.Value.Float64(score_val)].to_vec(),
         last_path: last_path.clone(),
@@ -1824,6 +1864,26 @@ priv fn matches_collection_group_path(
     true
 }
 
+/// Resolve the same scoped partition or bounded catalog for direct queries
+/// and for verifying explicit target sets before sharing a page cursor.
+pub fn collection_group_targets(
+    pe: zdb_core.partition.partition_engine.PartitionEngine,
+    boundaries: zdb_core.model.path.BoundaryRegistry,
+    cg: zdb_core.codec.wire_payloads.CollectionGroupSpec,
+    limit: u32,
+    snap_seq: Option<u64>,
+) -> Vec<str> needs { zdb_core.io.storage_io.StorageIo } fails { QueryError } {
+    if cg.scope_prefix is .Some(sp) {
+        if zdb_core.query.planner.resolve_single_partition_for_collection_group_scope_for_col(
+            boundaries, sp, .Some(cg.collection_id.clone()),
+        ) is .Some(pid) {
+            return [move pid].to_vec()
+        }
+    }
+    try { pe.discover_partitions_bounded(limit.to_u64() + 1u64, snap_seq)? }
+        catch { _ => fail QueryError.StorageFailure }
+}
+
 priv fn execute_cg_on_pe(
     pe: zdb_core.partition.partition_engine.PartitionEngine,
     ast: zdb_core.codec.wire_payloads.QueryAst,
@@ -1881,22 +1941,7 @@ priv fn execute_cg_on_pe(
     let snapshot = pe.lsm.open_snapshot()
     defer pe.lsm.release_snapshot(snapshot)
     let snap_seq: Option<u64> = .Some(snapshot.seq)
-    let part_ids: Vec<str> = Vec.new()
-    if cg.scope_prefix is .Some(sp) {
-        if zdb_core.query.planner.resolve_single_partition_for_collection_group_scope_for_col(boundaries, sp, .Some(cg.collection_id.clone())) is .Some(spid) {
-            part_ids.push(move spid)
-        }
-    }
-    if part_ids.len() == 0u64 {
-        let disc = try {
-            pe.discover_partitions_bounded(budget.max_partitions.to_u64() + 1u64, snap_seq)?
-        } catch {
-            _ => fail QueryError.StorageFailure
-        }
-        for pid in move disc {
-            part_ids.push(move pid)
-        }
-    }
+    let part_ids = collection_group_targets(pe, boundaries, cg, budget.max_partitions, snap_seq)?
     if budget.max_partitions == 0u32 || part_ids.len() > budget.max_partitions.to_u64() {
         return QueryOutcome.Rejected(zdb_core.query.planner.PlanFailure {
             code: .TooManyPartitions,
@@ -1946,6 +1991,7 @@ priv fn execute_cg_on_pe(
         let global_tbl = zdb_core.query.aggregate.AggTable.init(agg_spec, budget.effective_max_agg_groups(), budget.max_agg_memory_bytes)
         let remaining = zdb_core.query.budgets.FanoutBudget.from_query(budget, ast.count_only, ast.aggregate is .Some(_), ast.collection_group is .Some(_))
         let total_rec_scan: u64 = 0u64
+        let scanned_partitions = 0u32
         let total_idx_scan: u64 = 0u64
         let total_bytes_scan: u64 = 0u64
         let total_rls_filt: u64 = 0u64
@@ -1983,6 +2029,7 @@ priv fn execute_cg_on_pe(
             }
             try { remaining.consume(pres.explain)? }
                 catch { _ => fail zdb_core.query.executor.QueryError.QueryTooExpensive }
+            scanned_partitions = scanned_partitions + pres.explain.partitions_scanned
             total_rec_scan = total_rec_scan + pres.explain.records_scanned
             total_idx_scan = total_idx_scan + pres.explain.index_entries_scanned
             total_bytes_scan = total_bytes_scan + pres.explain.bytes_scanned
@@ -2016,7 +2063,7 @@ priv fn execute_cg_on_pe(
                 kind: .CollectionGroupScan,
                 index_id: move first_idx_id,
                 index_name: move first_idx_name,
-                partitions_scanned: part_ids.len().to_u32(),
+                partitions_scanned: scanned_partitions,
                 records_scanned: total_rec_scan,
                 index_entries_scanned: total_idx_scan,
                 bytes_scanned: total_bytes_scan,
@@ -2043,6 +2090,7 @@ priv fn execute_cg_on_pe(
     let any_more = false
     let remaining = zdb_core.query.budgets.FanoutBudget.from_query(budget, ast.count_only, ast.aggregate is .Some(_), ast.collection_group is .Some(_))
     let total_rec_scan: u64 = 0u64
+    let scanned_partitions = 0u32
     let total_idx_scan: u64 = 0u64
     let total_bytes_scan: u64 = 0u64
     let total_rls_filt: u64 = 0u64
@@ -2098,6 +2146,7 @@ priv fn execute_cg_on_pe(
         }
         try { remaining.consume(qres.explain)? }
             catch { _ => fail zdb_core.query.executor.QueryError.QueryTooExpensive }
+        scanned_partitions = scanned_partitions + qres.explain.partitions_scanned
         total_rec_scan = total_rec_scan + qres.explain.records_scanned
         total_idx_scan = total_idx_scan + qres.explain.index_entries_scanned
         total_bytes_scan = total_bytes_scan + qres.explain.bytes_scanned
@@ -2119,7 +2168,7 @@ priv fn execute_cg_on_pe(
         }
         if !multi_part {
             qres.explain.kind = .CollectionGroupScan
-            qres.explain.partitions_scanned = 1u32
+            qres.explain.partitions_scanned = scanned_partitions
             return QueryOutcome.Ok(move qres)
         }
         if qres.has_more { any_more = true }
@@ -2144,7 +2193,7 @@ priv fn execute_cg_on_pe(
                 kind: .CollectionGroupScan,
                 index_id: move first_idx_id,
                 index_name: move first_idx_name,
-                partitions_scanned: part_ids.len().to_u32(),
+                partitions_scanned: scanned_partitions,
                 records_scanned: total_rec_scan,
                 index_entries_scanned: total_idx_scan,
                 bytes_scanned: total_bytes_scan,
@@ -2195,7 +2244,7 @@ priv fn execute_cg_on_pe(
         .Some(zdb_core.codec.wire_codec.PageCursor {
             database_epoch: pe.database_epoch(),
             query_hash: orig_qhash,
-            security_version: pe.current_security_version(),
+            security_version: pe.cursor_security_version(),
             snapshot_revision: run_revisions[run_for_row(run_ends.view_of(), ord[last_idx])?],
             last_sort_tuple: move tup,
             last_path: page_recs[last_idx].path.clone(),
@@ -2244,7 +2293,7 @@ priv fn execute_cg_on_pe(
             kind: .CollectionGroupScan,
             index_id: move first_idx_id,
             index_name: move first_idx_name,
-            partitions_scanned: part_ids.len().to_u32(),
+            partitions_scanned: scanned_partitions,
             records_scanned: total_rec_scan,
             index_entries_scanned: total_idx_scan,
             bytes_scanned: total_bytes_scan,
@@ -4749,5 +4798,32 @@ test "executor_collection_group_rls_cache_literal_override_fail_closed" {
         assert r.records.len() == 2u64
         assert r.records[0].path.bytes == "/orgs/org1/tasks/ok2"
         assert r.records[1].path.bytes == "/orgs/org0/tasks/ok1"
+    }
+}
+
+test "query frames emit the cursor flag and paired rank and BM25 score for text" {
+    let path = zdb_core.model.path.Path.parse("/posts/item")?
+    let result = QueryResult {
+        count: 1u64, has_more: true,
+        page_cursor: .Some(zdb_core.codec.wire_codec.PageCursor {
+            database_epoch: 2u64, query_hash: 1u64, security_version: 3u64,
+            snapshot_revision: 4u64, last_sort_tuple: Vec.new(), last_path: path.clone(),
+        }),
+        explain: zdb_core.query.explain.ExplainReport { kind: .IndexFulltext, snapshot_revision: 4u64 },
+    }
+    result.records.push(zdb_core.model.record.RecordEnvelope {
+        partition_id: "p", path, revision: 4u64, generation: 1u64, deleted: false, payload: .Object(Vec.new()),
+    })
+    result.fulltext_scores.push(1.25f64)
+    let frame = QueryResult.encode_frame(move result, 55u32, 2u64, true)
+    let header = zdb_core.codec.wire_codec.FrameHeader.decode(frame.view_of())?
+    assert header.msg_type == .QueryResp && header.request_id == 55u32
+    assert header.flags == zdb_core.codec.wire_codec.flag_has_cursor
+    let pos = frame.len() - 14u64
+    assert frame[pos] == 2u8 && frame[pos + 1u64] == 1u8
+    pos = pos + 2u64
+    assert zdb_core.codec.wire_codec.read_u32_le(frame.view_of(), mut pos)? == 1u32
+    for _ in 0u64..2u64 {
+        assert zdb_core.codec.wire_codec.read_u32_le(frame.view_of(), mut pos)? == std.f32.to_bits(1.25f32)
     }
 }

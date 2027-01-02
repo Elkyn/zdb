@@ -48,7 +48,7 @@ typedef enum ZdbStatus {
 } ZdbStatus;
 
 /**
- * Arena-backed output buffer returned by ZDB C-ABI calls.
+ * Heap buffer returned by Hemefox. The capacity and arena_handle are private.
  * Must be released via `zdb_buffer_free(&buf)`.
  */
 typedef struct ZdbBuffer {
@@ -82,7 +82,8 @@ void zdb_buffer_free(ZdbBuffer* buf);
  * supply a secret, and configure the expected issuer and audience.
  * Unknown or duplicate keys, wrong types and empty JWT strings are rejected.
  * HS256 secrets require at least 32 bytes. Issuer and audience require a secret.
- * Configuration, auth, path, policy and partition strings allow 64 KiB each.
+ * Configuration, auth, path and policy strings allow 64 KiB each.
+ * A change pull requires a partition ID of 1 to 256 bytes.
  * Wire requests, encoded values and index definitions allow 16 MiB each.
  * max_payload_bytes must be between 1 and 16777216, inclusive. The entire
  * request including metadata and framing still has to fit the wire limit.
@@ -93,7 +94,12 @@ void zdb_buffer_free(ZdbBuffer* buf);
  */
 ZdbStatus zdb_open(const char* data_dir, const char* config_json_or_null, ZdbHandle** out);
 
-/** Closes and frees an open `ZdbHandle`. Safe to call with NULL. */
+/**
+ * Retires the handle. NULL is safe. Calls that have already acquired the
+ * engine can finish and keep its directory busy until they release it.
+ * Do not start new calls with a retired handle. Readers can run together.
+ * A write, policy update or index change waits for active readers.
+ */
 void zdb_close(ZdbHandle* handle);
 
 /**
@@ -149,13 +155,15 @@ ZdbStatus zdb_get(
 );
 
 /**
- * Registers or updates a secondary index definition.
+ * Registers a secondary index definition or advances an existing build or drop.
  * `index_def_wire_or_json` may be either a UTF-8 JSON object:
  *   {"id":1,"name":"...","collection_pattern":"/orgs/$orgId/posts/$postId",
- *    "kind":"scalar|composite|array_contains","state":"ready|building|dropping",
+ *    "kind":"scalar|composite|array_contains|fulltext|vector|geo",
+ *    "state":"ready|building|dropping",
  *    "fields":[{"name":"score","direction":"desc"}]}
  * or a Wire Codec `AdminIndexReq` payload.
- * Wire action 2 or state "dropping" retires the ID permanently and
+ * Dropping an unknown ID is a no-op. For an existing index, wire action 2
+ * or state "dropping" retires the ID permanently and
  * advances one bounded page of index cleanup. Repeat the same drop
  * to reclaim remaining keys. Each call scans at most 4096 index keys
  * and deletes up to 500 entries, including build checkpoints.
@@ -179,7 +187,11 @@ ZdbStatus zdb_register_policy(
 
 /**
  * Pulls changes as an anonymous reader strictly after `after_rev`.
- * Writes a Wire Codec `SyncPullResp` frame (or `ErrorResp` on CURSOR_EXPIRED) to `out`.
+ * All three pull functions return a SyncPullResp frame or an ErrorResp.
+ * A successful payload ends with has_more (u8), last_ordinal (u32 LE),
+ * then an optional snapshot_required byte. A final 1 after the ordinal
+ * calls for a fresh authorized snapshot, even when has_more is zero.
+ * For CURSOR_EXPIRED also discard the old cursor and refresh.
  */
 ZdbStatus zdb_pull_changes(
     ZdbHandle* handle,
@@ -189,7 +201,9 @@ ZdbStatus zdb_pull_changes(
 );
 
 /**
- * Authenticated pull. Identity bytes use the same encoding as zdb_mutate_auth.
+ * Pull strictly after a complete revision. Identity bytes use the same
+ * encoding as zdb_mutate_auth. Authenticated empty pages always request
+ * a fresh snapshot, echo the supplied cursor and mask the retention floor.
  */
 ZdbStatus zdb_pull_changes_auth(
     ZdbHandle* handle,
@@ -202,7 +216,8 @@ ZdbStatus zdb_pull_changes_auth(
 
 /**
  * Resume a bounded SyncPullResp using its revision and last ordinal when
- * has_more is set. UINT32_MAX skips the remainder of the given revision.
+ * has_more is set. Copy both fields from the response, even if the final
+ * visible event differs. UINT32_MAX marks a completed revision.
  * Pass NULL and zero for anonymous access where enabled.
  */
 ZdbStatus zdb_pull_changes_cursor(

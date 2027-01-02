@@ -4179,6 +4179,9 @@ test "query.audit: collection_group RLS denial zero-leak (no partition count ora
             limit: .Some(1u32),
         }
         let budget = zdb_core.query.budgets.QueryBudget { max_partitions: 16u32 }
+        let explain_page = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, page, .Some(alice.clone()),
+            zdb_core.query.budgets.QueryBudget { max_partitions: 16u32, explain_only: true })?)
+        assert explain_page.explain.partitions_scanned == 0u32 && explain_page.records.len() == 0u64
         let routed = unwrap_sg_ok(exec_cg(pe, page, .Some(alice.clone()), budget)?)
         let direct = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, page, .Some(alice.clone()), budget)?)
         for shard in routed.explain.partition_revisions.view_of() {
@@ -4188,6 +4191,15 @@ test "query.audit: collection_group RLS denial zero-leak (no partition count ora
         assert direct.page_cursor.clone().get()?.snapshot_revision == 2u64
         assert routed.page_cursor.clone().get()?.snapshot_revision == 2u64
         page.page_cursor = move direct.page_cursor
+        {
+            let subset: Vec<zdb_core.query.scatter_gather.PartitionTarget> = Vec.new_linear()
+            defer close_targets(move subset)
+            std.Vec.push_linear(mut subset, zdb_core.query.scatter_gather.PartitionTarget.new("acme", pe.share()))
+            let narrowed = try { zdb_core.query.scatter_gather.ScatterGatherExecutor.execute_targets(
+                subset.view_of(), page, .Some(alice.clone()), budget, .Sequential,
+            )? }
+            assert narrowed is .Err(.CursorQueryMismatch)
+        }
         let direct_two = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, page, .Some(alice.clone()), budget)?)
         page.page_cursor = move routed.page_cursor
         let routed_two = unwrap_sg_ok(exec_cg(pe, page, .Some(alice.clone()), budget)?)

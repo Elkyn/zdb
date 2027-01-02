@@ -2969,6 +2969,36 @@ test "security: sync_pull redacts truncated unauthorized scans (>2048 events) an
             assert zdb_core.codec.wire_codec.FrameHeader.decode(resp_bob0.view_of())?.msg_type == .ErrorResp
             let pb0 = zdb_core.codec.wire_codec.header_size
             assert zdb_core.codec.wire_codec.read_u16_le(resp_bob0.view_of(), mut pb0)? == zdb_core.model.record.ErrorCode.CursorExpired.to_u16()
+
+            // Empty, fully hidden and truncated pages have the same public
+            // cursor and the same snapshot requirement. The 8,193rd record
+            // is readable when pulled from just before its revision.
+            let blank = do_sync_pull_auth(rt, "window", 0u64, bob)
+            let window = zdb_core.storage.wal.WriteBatch.new()
+            let next: Vec<u8> = Vec.new()
+            zdb_core.codec.storage_codec.encode_u64_be(mut next, 8194u64)
+            window.put_owned(zdb_core.codec.storage_codec.encode_meta_key("window", "next_revision"), move next)
+            for i in 1u64..8194u64 {
+                let owner = if i == 8193u64 { "bob" } else { "alice" }
+                let doc = zdb_core.model.value.build_canonical_object([
+                    zdb_core.model.value.Field { key: "owner", value: .String(owner) },
+                ])?
+                zdb_core.partition.change_journal.ChangeJournal.append_to_batch(mut window, "window", zdb_core.model.mutation.ChangeEvent {
+                    partition_id: "window", revision: i, ordinal: 0u32, tx_id: i, mutation_id: "m$i",
+                    record_path: zdb_core.model.path.Path.parse("/orgs/window/posts/$i")?, op: .Insert,
+                    changed_fields: Vec.new(), before_indexed_fields: .Absent, after_or_delta: move doc,
+                })?
+            }
+            let _ = rt.partition_engine.lsm.apply_write_batch(window, true)?
+            rt.partition_engine.invalidate_meta_cache()
+            let masked = do_sync_pull_auth(rt, "window", 0u64, bob)
+            assert std.bytes.eq(blank.view_of(), masked.view_of())
+            assert masked.len() == zdb_core.codec.wire_codec.header_size + 42u64
+            assert masked[masked.len() - 1u64] == 1u8
+            let visible = do_sync_pull_auth(rt, "window", 8192u64, bob)
+            let offset = zdb_core.codec.wire_codec.header_size + 32u64
+            assert zdb_core.codec.wire_codec.read_u32_le(visible.view_of(), mut offset)? == 1u32
+            assert zdb_tests.support.http_helpers.decode_change_event_wire(visible.view_of(), mut offset)?.path == "/orgs/window/posts/8193"
         }
     }
 }
@@ -3038,6 +3068,23 @@ test "security: empty authenticated WS subscriptions redact cursor.revision and 
 
                 let addr = std.sys.SocketAddr.localhost(port)
 
+                for bad in [
+                    r#""limit":"10""#, r#""limit":-1"#, r#""limit":1.5"#, r#""limit":1001"#,
+                    r#""depth":-2"#, r#""depth":65537"#, r#""shallow":"yes""#,
+                    r#""count_only":"true""#, r#""countOnly":1"#, r#""fulltextScore":0"#,
+                    r#""order_by":[{}]"#, r#""orderBy":[{"field":17}]"#,
+                    r#""order_by":[{"field":"a","direction":"descending"}]"#,
+                    r#""order_by":[{"field":"a","dir":13}]"#,
+                    r#""order_by":[{"field":"a","desc":"false"}]"#,
+                    r#""fulltext":{"text":"word","field":7}"#,
+                    r#""fulltext":{"text":""}"#, r#""fulltext":{"text":"x","match_mode":false}"#,
+                ] {
+                    let invalid = zdb_tests.support.http_helpers.send_http_json_bearer(
+                        addr, "POST", "/admin/query", .Some(bob_jwt.clone()),
+                        "{\"collection\":\"/orgs/other/posts\",${bad}}",
+                    )?
+                    assert invalid.status == 400u16 && invalid.body_str().contains("invalid_argument")
+                }
                 // 1. /admin/query fulltext caps -> 400 query_too_expensive
                 let long_text = repeat_ascii('a', 4097u64)
                 let rf1 = zdb_tests.support.http_helpers.send_http_json_bearer(

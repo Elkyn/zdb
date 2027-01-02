@@ -506,83 +506,42 @@ priv fn check_sync_partition_scope(
     ctx: zdb_core.security.jwt.AuthContext,
     now_sec: i64,
     mem: Option<zdb_core.security.rls_compiler.MembershipLookup>,
-) -> bool needs { zdb_core.io.storage_io.StorageIo } {
+) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
     if ctx.security_version != cur_sv { return false }
     if ctx.effective_exp_sec() is .Some(exp) {
         if now_sec >= exp { return false }
     }
-    let probe_res: Result<zdb_core.partition.change_journal.BoundedScanResult, zdb_core.partition.change_journal.JournalError> = try {
-        Result.Ok(zdb_core.partition.change_journal.ChangeJournal.scan_from_bounded_cursor(
-            pe.lsm,
-            pid,
-            gc_floor,
-            0u32,
-            .None,
-            zdb_core.partition.change_journal.ScanBudget {
-                max_events: 2048u64,
-                max_bytes: 4u64 * 1024u64 * 1024u64,
-                max_scanned_keys: 8192u64,
-            },
-        )?)
-    } catch {
-        e => Result.Err(e)
-    }
-    if move probe_res is .Ok(ps) {
-        for ev in ps.events.view_of() {
-            let san = std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
-                zdb_core.security.revocation.sanitize_outbound_change_event(
-                    rls,
-                    .List,
-                    ev,
-                    ctx,
-                    ctx.security_version,
-                    cur_sv,
-                    mem,
-                    ctx.effective_exp_sec(),
-                    .Some(now_sec),
-                )
-            }
-            if san is .Some(_) {
-                return true
-            }
+    // A storage or decoding failure cannot establish the absence of scope.
+    // Propagate a generic error without attaching the retention boundary.
+    let probe = ChangeJournal.scan_from_bounded_cursor(
+        pe.lsm, pid, gc_floor, 0u32, .None,
+        ScanBudget { max_events: 2048u64, max_bytes: 4u64 * 1024u64 * 1024u64, max_scanned_keys: 8192u64 },
+    )?
+    for ev in probe.events.view_of() {
+        let visible = std.sync.Shared.with_mutex(pe.rls_shared) { rls =>
+            zdb_core.security.revocation.sanitize_outbound_change_event(
+                rls, .List, ev, ctx, ctx.security_version, cur_sv, mem,
+                ctx.effective_exp_sec(), .Some(now_sec),
+            )
         }
+        if visible is .Some(_) { return true }
     }
-    // 2. Scan a bounded window of live records in pid (up to 512 keys)
     let range = zdb_core.codec.storage_codec.encode_record_prefix_range(pid, zdb_core.model.path.Path.root())
-    let it_res: Result<zdb_core.storage.mvcc.SnapshotIterator, zdb_core.storage.lsm.LsmError> = try {
-        .Ok(pe.lsm.iterator(range.start.view_of(), range.end.view_of(), .None)?)
-    } catch {
-        e => .Err(e)
-    }
-    if move it_res is .Ok(it) {
-        defer it.close()
-        let scanned: u64 = 0u64
-        while scanned < 512u64 {
-            let nxt = try { it.next()? } catch { _ => break }
-            let kv = match move nxt { .Some(k) => move k, .None => break }
-            scanned = scanned + 1u64
-            let kpos: u64 = 1u64
-            let rpid_res: Result<str, zdb_core.codec.storage_codec.StorageCodecError> = try {
-                let pb = zdb_core.codec.storage_codec.decode_bytes(kv.key.view_of(), mut kpos)?
-                try { std.bytes.to_str(pb)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 }
-            }
-            let rpid = match rpid_res { .Ok(s) => s, .Err(_) => continue }
-            let rp_res: Result<zdb_core.model.path.Path, zdb_core.codec.storage_codec.StorageCodecError> = try {
-                let rp = zdb_core.codec.storage_codec.decode_bytes(kv.key.view_of(), mut kpos)?
-                let ps = try { std.bytes.to_str(rp)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidUtf8 }
-                try { zdb_core.model.path.Path.parse(ps)? } catch { _ => fail zdb_core.codec.storage_codec.StorageCodecError.InvalidEncoding }
-            }
-            let p = match rp_res { .Ok(pv) => pv, .Err(_) => continue }
-            let rec_res: Result<zdb_core.model.record.RecordEnvelope, zdb_core.codec.storage_codec.StorageCodecError> = try {
-                .Ok(zdb_core.codec.storage_codec.decode_record_value_trusted(rpid, p.clone(), kv.value.view_of())?)
-            } catch {
-                e => .Err(e)
-            }
-            if move rec_res is .Ok(rec) {
-                if rec.deleted { continue }
-                if rec.partition_id == pid && pe.rls_can_list_doc(rec.path, ctx, rec.payload) { return true }
-            }
-        }
+    let it = try { pe.lsm.iterator(range.start.view_of(), range.end.view_of(), .None)? }
+        catch { _ => fail JournalError.StorageFailure }
+    defer it.close()
+    for _ in 0u64..512u64 {
+        let nxt = try { it.next()? } catch { _ => fail JournalError.StorageFailure }
+        let kv = match move nxt { .Some(k) => move k, .None => break }
+        let pos = 1u64
+        let raw_pid = try { zdb_core.codec.storage_codec.decode_bytes(kv.key.view_of(), mut pos)? }
+            catch { _ => fail JournalError.CorruptJournalEntry }
+        if !std.bytes.eq(raw_pid.view_of(), pid) { fail .CorruptJournalEntry }
+        let path = try { zdb_core.codec.storage_codec.decode_key_path(kv.key.view_of(), pos)? }
+            catch { _ => fail JournalError.CorruptJournalEntry }
+        let rec = try { zdb_core.codec.storage_codec.decode_record_value_trusted(pid, path, kv.value.view_of())? }
+            catch { _ => fail JournalError.CorruptJournalEntry }
+        if !rec.deleted && pe.rls_can_list_doc(rec.path, ctx, rec.payload) { return true }
     }
     false
 }
@@ -597,6 +556,7 @@ pub struct PullPage {
     events: Vec<zdb_core.model.mutation.ChangeEvent>,
     has_more: bool,
     last_ordinal: u32,
+    snapshot_required: bool = false,
 }
 
 pub fn ChangeJournal.pull_page(
@@ -605,7 +565,6 @@ pub fn ChangeJournal.pull_page(
     after_rev: u64,
     after_ordinal: Option<u32>,
     auth_opt: Option<zdb_core.security.jwt.AuthContext>,
-    is_restricted_auth: bool,
 ) -> PullPage needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { JournalError } {
     let epoch = pe.database_epoch()
     let cur_rev = try { pe.current_revision(part_id, .None)? }
@@ -647,9 +606,10 @@ pub fn ChangeJournal.pull_page(
         }
         match move scan_res {
             .Err(.JournalRetentionExpired) => {
-                if batch_idx == 0u64 && is_restricted_auth {
+                if batch_idx == 0u64 {
                     if auth_opt is .Some(a) {
-                        if !check_sync_partition_scope(pe, part_id, gc_floor, cur_sv, a, now_sec, mem) {
+                        if !zdb_core.security.jwt.is_admin_claims(a) &&
+                            !check_sync_partition_scope(pe, part_id, gc_floor, cur_sv, a, now_sec, mem)? {
                             has_more = false
                             resp_rev = after_rev
                             gc_floor = 0u64
@@ -668,7 +628,10 @@ pub fn ChangeJournal.pull_page(
                 let tail_ev_rev = if ev_count > 0u64 { sr.events[ev_count - 1u64].revision } else { sr.next_revision }
                 let tail_ev_ord = if ev_count > 0u64 { sr.events[ev_count - 1u64].ordinal } else { std.u32.MAX }
                 resp_rev = if trunc { tail_ev_rev } else { cur_rev }
-                last_ordinal = if trunc { tail_ev_ord } else { std.u32.MAX }
+                // A boundary (including a trimmed partial revision) can be
+                // resumed when the floor advances to the last complete revision.
+                let split = trunc && ev_count > 0u64 && sr.next_revision == tail_ev_rev
+                last_ordinal = if split { tail_ev_ord } else { std.u32.MAX }
                 total_raw_events = total_raw_events + ev_count
                 for ev in sr.events.view_of() {
                     let include_ev: Option<zdb_core.model.mutation.ChangeEvent> = match auth_opt {
@@ -695,12 +658,12 @@ pub fn ChangeJournal.pull_page(
                 }
                 if auth_opt is .Some(_) && filtered.len() == 0u64 && trunc {
                     let prev_ord = cur_after_ord ?? std.u32.MAX
-                    let made_progress = ev_count > 0u64 && (tail_ev_rev != cur_after_rev || tail_ev_ord != prev_ord)
+                    let made_progress = ev_count > 0u64 && (tail_ev_rev != cur_after_rev || last_ordinal != prev_ord)
                     if !made_progress || batch_idx + 1u64 >= 4u64 || total_raw_events >= 8192u64 {
                         break
                     }
                     cur_after_rev = tail_ev_rev
-                    cur_after_ord = if tail_ev_ord < std.u32.MAX { .Some(tail_ev_ord) } else { .None }
+                    cur_after_ord = if split { .Some(last_ordinal) } else { .None }
                     batch_idx = batch_idx + 1u64
                     continue
                 }
@@ -709,8 +672,11 @@ pub fn ChangeJournal.pull_page(
         }
     }
 
-    // Unconditionally redact history metadata when authenticated sync_pull yields zero authorized events.
-    if auth_opt is .Some(_) && filtered.len() == 0u64 {
+    // Four invisible pages are indistinguishable from an empty journal.
+    // A reader needs a fresh authorized snapshot in either case. Never use
+    // a public continuation to disclose where the private scan stopped.
+    let snapshot_required = auth_opt is .Some(_) && filtered.len() == 0u64
+    if snapshot_required {
         has_more = false
         resp_rev = after_rev
         gc_floor = 0u64
@@ -719,6 +685,7 @@ pub fn ChangeJournal.pull_page(
     PullPage {
         epoch: epoch, revision: resp_rev, gc_floor: gc_floor, security_version: cur_sv,
         events: move filtered, has_more: has_more, last_ordinal: last_ordinal,
+        snapshot_required: snapshot_required,
     }
 }
 
@@ -734,6 +701,7 @@ pub fn PullPage.encode(page: PullPage, req_id: u32) -> Vec<u8> {
     }
     out.push(if page.has_more { 1u8 } else { 0u8 })
     zdb_core.codec.wire_codec.write_u32_le(mut out, page.last_ordinal)
+    if page.snapshot_required { out.push(1u8) }
     zdb_core.codec.wire_codec.encode_frame(.SyncPullResp, 0u16, req_id, out.view_of())
 }
 
@@ -871,9 +839,9 @@ test "change journal pages split revisions by ordinal and mask expired cursors w
             })?
         }
         let _ = lsm.apply_write_batch(batch, true)?
-        let page = ChangeJournal.pull_page(pe, "items", 0u64, .None, .None, false)?
+        let page = ChangeJournal.pull_page(pe, "items", 0u64, .None, .None)?
         assert page.events.len() == 2048u64 && page.last_ordinal == 2047u32 && page.has_more
-        let rest = ChangeJournal.pull_page(pe, "items", page.revision, .Some(page.last_ordinal), .None, false)?
+        let rest = ChangeJournal.pull_page(pe, "items", page.revision, .Some(page.last_ordinal), .None)?
         assert rest.events.len() == 1u64 && rest.events[0].ordinal == 2048u32 && !rest.has_more
         assert rest.last_ordinal == std.u32.MAX && rest.revision == 2u64
         let gc = zdb_core.storage.wal.WriteBatch.new()
@@ -882,11 +850,99 @@ test "change journal pages split revisions by ordinal and mask expired cursors w
         let user: Option<zdb_core.security.jwt.AuthContext> = .Some(zdb_core.security.jwt.AuthContext {
             uid: "member", authenticated: true, security_version: 1u64, claims: .Object(Vec.new()),
         })
-        let hidden = ChangeJournal.pull_page(pe, "items", 0u64, .None, user, true)?
-        assert hidden.revision == 0u64 && hidden.gc_floor == 0u64 && !hidden.has_more && hidden.events.len() == 0u64
+        let hidden = ChangeJournal.pull_page(pe, "items", 0u64, .None, user)?
+        assert hidden.snapshot_required && hidden.revision == 0u64 && hidden.gc_floor == 0u64 && !hidden.has_more && hidden.events.len() == 0u64
         pe.register_policy(zdb_core.security.rls_parser.RawPolicy {
             pattern: r#"/items/$id"#, can_list: .Some("true"),
         })?
-        assert (try { ChangeJournal.pull_page(pe, "items", 0u64, .None, user, true)? }) is .Err(.JournalRetentionExpired)
+        assert (try { ChangeJournal.pull_page(pe, "items", 0u64, .None, user)? }) is .Err(.JournalRetentionExpired)
+    }
+}
+
+
+test "journal continuation at a complete or trimmed revision tolerates a new equal retention floor" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(391u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("cj_bounds", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let members: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let versions: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), members, versions, zdb_core.model.record.RecordConfig {},
+        )
+        defer pe.close()
+        if move members is .Some(m) { m.close() }
+        if move versions is .Some(t) { t.close() }
+        for pid in ["clean", "trim"] {
+            let batch = zdb_core.storage.wal.WriteBatch.new()
+            let next: Vec<u8> = Vec.new()
+            zdb_core.codec.storage_codec.encode_u64_be(mut next, 4u64)
+            batch.put_owned(zdb_core.codec.storage_codec.encode_meta_key(pid, meta_next_revision), move next)
+            let count = if pid == "clean" { 2048u32 } else { 2047u32 }
+            for i in 0u32..2050u32 {
+                ChangeJournal.append_to_batch(mut batch, pid, zdb_core.model.mutation.ChangeEvent {
+                    partition_id: pid.clone(), revision: if i < count { 2u64 } else { 3u64 },
+                    ordinal: if i < count { i } else { i - count }, tx_id: 1u64, mutation_id: "m",
+                    record_path: zdb_core.model.path.Path.parse("/items/${i}")?, op: .Insert,
+                    changed_fields: Vec.new(), before_indexed_fields: .Absent, after_or_delta: .Int64(1),
+                })?
+            }
+            let _ = lsm.apply_write_batch(batch, true)?
+            let page = ChangeJournal.pull_page(pe, pid, 0u64, .None, .None)?
+            assert page.events.len() == count.to_u64() && page.revision == 2u64 && page.has_more
+            assert page.last_ordinal == std.u32.MAX && !page.snapshot_required
+            let gc = zdb_core.storage.wal.WriteBatch.new()
+            ChangeJournal.write_gc_floor_to_batch(mut gc, pid, page.revision)
+            let _ = lsm.apply_write_batch(gc, true)?
+            let tail = ChangeJournal.pull_page(pe, pid, page.revision, .Some(page.last_ordinal), .None)?
+            assert !tail.has_more && tail.events.len() == 2050u64 - count.to_u64()
+            assert tail.events[0u64].revision == 3u64 && tail.events[0u64].ordinal == 0u32
+            assert (try { ChangeJournal.pull_page(pe, pid, 2u64, .Some(7u32), .None)? }) is .Err(.JournalRetentionExpired)
+        }
+    }
+}
+
+test "journal retention scope propagates damaged journal entries and record values" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(391u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        let lsm = zdb_core.storage.lsm.LsmEngine.open("cj_corrupt", zdb_core.storage.lsm.LsmConfig {})?
+        defer lsm.close()
+        let members: Option<zdb_core.security.revocation.MembershipStore> = .None
+        let versions: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+        let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+            lsm, zdb_core.model.path.BoundaryRegistry.init_auto(), zdb_core.model.schema.SchemaRegistry.new(),
+            zdb_core.security.rls_compiler.RlsEngine.new(), members, versions, zdb_core.model.record.RecordConfig {},
+        )
+        defer pe.close()
+        if move members is .Some(m) { m.close() }
+        if move versions is .Some(t) { t.close() }
+        let batch = zdb_core.storage.wal.WriteBatch.new()
+        ChangeJournal.write_gc_floor_to_batch(mut batch, "events", 2u64)
+        ChangeJournal.write_gc_floor_to_batch(mut batch, "records", 2u64)
+        let broken = zdb_core.codec.storage_codec.encode_change_journal_key("events", 3u64, 0u32)
+        batch.put(broken.view_of(), [0xffu8])
+        let key = zdb_core.codec.storage_codec.encode_record_key("records", zdb_core.model.path.Path.parse("/records/a")?)
+        batch.put(key.view_of(), [0xffu8])
+        let _ = lsm.apply_write_batch(batch, true)?
+        let user: Option<zdb_core.security.jwt.AuthContext> = .Some(zdb_core.security.jwt.AuthContext {
+            uid: "member", authenticated: true, security_version: 1u64, claims: .Object(Vec.new()),
+        })
+        for pid in ["events", "records"] {
+            let res = try { ChangeJournal.pull_page(pe, pid, 0u64, .None, user)? }
+            assert res is .Err(.CorruptJournalEntry)
+        }
     }
 }

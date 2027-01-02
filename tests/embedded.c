@@ -20,8 +20,39 @@ static void invalid_open(const char *dir, const char *json) {
     zdb_buffer_free(&out); \
 } while (0)
 
+static uint32_t le32(const uint8_t *p) {
+    return p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void check_paging(const char *dir) {
+    ZdbHandle *db = NULL;
+    assert(zdb_open(dir, "{\"allow_anonymous\":true}", &db) == ZDB_STATUS_OK);
+    ZdbBuffer out = {0};
+    assert(zdb_pull_changes(db, "notes", 0, &out) == ZDB_STATUS_OK);
+    assert(out.len >= 57 && out.ptr[3] == 15 && le32(out.ptr + 48) == 20);
+    assert(le32(out.ptr + 24) == 1 && le32(out.ptr + 28) == 0);
+    assert(out.ptr[out.len - 5] == 1 && le32(out.ptr + out.len - 4) == 19);
+    uint32_t ordinal = le32(out.ptr + out.len - 4);
+    zdb_buffer_free(&out);
+    assert(zdb_pull_changes_cursor(db, "notes", 1, ordinal, NULL, 0, &out) == ZDB_STATUS_OK);
+    assert(out.len >= 57 && le32(out.ptr + 48) == 1 && out.ptr[out.len - 5] == 0);
+    assert(le32(out.ptr + out.len - 4) == UINT32_MAX);
+    zdb_buffer_free(&out);
+    const uint8_t auth[] = "{\"uid\":\"reader\",\"authenticated\":true}";
+    assert(zdb_pull_changes_auth(db, "hidden", 0, auth, sizeof(auth) - 1, &out) == ZDB_STATUS_OK);
+    assert(out.len == 58 && !le32(out.ptr + 48) && !out.ptr[52] && out.ptr[57] == 1);
+    assert(!le32(out.ptr + 24) && !le32(out.ptr + 28) && !le32(out.ptr + 32) && !le32(out.ptr + 36));
+    zdb_buffer_free(&out);
+    assert(zdb_pull_changes_auth(db, "hidden", 4, auth, sizeof(auth) - 1, &out) == ZDB_STATUS_OK);
+    assert(out.len >= 57 && le32(out.ptr + 48) == 1 && le32(out.ptr + 24) == 5);
+    zdb_buffer_free(&out);
+    zdb_close(db);
+    puts("Embedded C continuation and masked refresh checks passed");
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
+    if (!strcmp(argv[1], "--paging")) { check_paging(argv[2]); return 0; }
     int32_t provider = zdb_crc32c_provider();
     if (provider < 0 || provider != atoi(argv[1])) return 3;
     printf("Embedded CRC32C self-test passed (provider=%d)\n", (int)provider);

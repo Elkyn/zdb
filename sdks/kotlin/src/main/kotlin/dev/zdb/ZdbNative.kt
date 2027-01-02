@@ -33,6 +33,9 @@ object ZdbNative {
     external fun nativePullChanges(handle: Long, partitionId: String, afterRev: Long): ByteArray
 
     @JvmStatic
+    external fun nativePullChangesCursor(handle: Long, partitionId: String, afterRev: Long, afterOrdinal: Long): ByteArray
+
+    @JvmStatic
     external fun nativeExplain(handle: Long, wireReq: ByteArray): ByteArray
 
     @JvmStatic

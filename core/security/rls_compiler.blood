@@ -392,6 +392,9 @@ pub fn PreparedListPolicy.matches_record_doc(
 @derive(Eq, Show)
 pub struct RlsEngine {
     policies: Vec<CompiledPolicy>,
+    // Direct partition API registrations have no persisted security version.
+    // This identity is used only for cursors, never for authorizing a token.
+    local_cursor_version: u64 = 0u64,
 }
 
 pub fn RlsEngine.new() -> RlsEngine {
@@ -402,6 +405,19 @@ pub fn RlsEngine.new() -> RlsEngine {
 
 pub fn RlsEngine.init() -> RlsEngine {
     RlsEngine.new()
+}
+
+pub fn RlsEngine.register_local_policy(
+    mut engine: RlsEngine, raw: zdb_core.security.rls_parser.RawPolicy, identity: u64,
+) fails { zdb_core.security.rls_parser.ParseError } {
+    engine.register_policy(raw)?
+    let next = zdb_core.model.path.fnv1a64("${engine.local_cursor_version}/$identity")
+    engine.local_cursor_version = if next == 0u64 { 1u64 } else { next }
+}
+
+pub fn RlsEngine.cursor_security_version(engine: RlsEngine, catalog_version: u64) -> u64 {
+    if engine.local_cursor_version == 0u64 { return catalog_version }
+    zdb_core.model.path.fnv1a64("$catalog_version/${engine.local_cursor_version}")
 }
 
 pub fn RlsEngine.register_policy(

@@ -60,6 +60,7 @@ import {
   encodeQueryReqInto,
   encodeSubscribeReqInto,
   encodeSyncPullReqInto,
+  syncCursorValue,
   encodeTxReqInto,
   encodeUnsubscribeReqInto,
 } from "./wire.ts";
@@ -1202,13 +1203,8 @@ export class ZdbClient implements ZdbTransport {
     }
     try {
       const reqId = this.allocReqId();
-      const after = typeof afterRevision === "bigint" ? afterRevision : BigInt(afterRevision);
-      const epoch =
-        expectedEpoch === undefined
-          ? undefined
-          : typeof expectedEpoch === "bigint"
-            ? expectedEpoch
-            : BigInt(expectedEpoch);
+      const after = syncCursorValue(afterRevision);
+      const epoch = expectedEpoch === undefined ? undefined : syncCursorValue(expectedEpoch);
       const frame = encodeSyncPullReqInto(this.frameWriter, reqId, partitionId, after, epoch, afterOrdinal);
       return this.sendTypedRpc(reqId, frame, MsgType.SYNC_PULL_RESP, decodeSyncPullResp);
     } catch (err) {

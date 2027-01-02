@@ -223,10 +223,23 @@ class ZdbEmbeddedEngine private constructor(
         WireCodec.parseResponseFrame(resp, MsgType.TX_RESP, WireCodec::decodeMutationReceipt)
     }
 
-    override fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp = synchronized(lock) {
+    override fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp =
+        pullChanges(partitionId, afterRevision, null, null)
+
+    override fun pullChanges(partitionId: String, afterRevision: Long, afterOrdinal: Long?): SyncPullResp =
+        pullChanges(partitionId, afterRevision, null, afterOrdinal)
+
+    override fun pullChanges(
+        partitionId: String, afterRevision: Long, expectedEpoch: Long?, afterOrdinal: Long?
+    ): SyncPullResp = synchronized(lock) {
         val h = requireHandle()
-        val resp = ZdbNative.nativePullChanges(h, partitionId, afterRevision)
-        WireCodec.parseResponseFrame(resp, MsgType.SYNC_PULL_RESP, WireCodec::decodeSyncPullResp)
+        val ordinal = normalizeUnsignedOrdinal(afterOrdinal) ?: 0xFFFFFFFFL
+        val resp = ZdbNative.nativePullChangesCursor(h, partitionId, afterRevision, ordinal)
+        val page = WireCodec.parseResponseFrame(resp, MsgType.SYNC_PULL_RESP, WireCodec::decodeSyncPullResp)
+        if (expectedEpoch != null && page.databaseEpoch != expectedEpoch) {
+            throw ZdbException(ZdbStatus.FORCE_RESYNC, "Database epoch changed")
+        }
+        page
     }
 }
 
@@ -1109,6 +1122,11 @@ class ZdbClient(
                             pull.databaseEpoch,
                             expectedGeneration = session.authGeneration
                         )
+                    }
+                    if (pull.snapshotRequired) {
+                        val cleared = store.resetPartitionCache(pid, expectedGeneration = session.authGeneration)
+                        resyncPartitionSnapshot(pid, cleared, session)
+                        break
                     }
                     store.applySyncPull(pull, pid, expectedGeneration = session.authGeneration)
                     pulledEvents += pull.events.size

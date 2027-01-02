@@ -258,6 +258,13 @@ struct ZdbWireCodecTests {
         #expect(decPullExt == pullRespExt)
         #expect(decPullExt.hasMore == true)
         #expect(decPullExt.lastOrdinal == 9)
+        let masked = SyncPullResp(databaseEpoch: 2, currentRevision: 14, gcFloorRevision: 0,
+                                  securityVersion: 1, events: [], snapshotRequired: true)
+        let decoded = try ZdbWireCodec.parseResponseFrame(
+            ZdbWireCodec.encodeSyncPullResp(requestId: 8, resp: masked),
+            expectedType: .syncPullResp, decode: ZdbWireCodec.decodeSyncPullResp
+        )
+        #expect(decoded == masked)
 
         // 6. AdminIndexReq / AdminIndexResp
         let idxDef = IndexDef(

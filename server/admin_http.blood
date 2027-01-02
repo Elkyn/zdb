@@ -1336,20 +1336,15 @@ priv fn handle_json_query(
         }
     }
 
+    if root.get_view("order_by") is .Some(_) && root.get_view("orderBy") is .Some(_) {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "provide one order_by list")
+    }
     let order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy> = Vec.new()
-    if root.get_view("order_by") is .Some(obv) {
-        if !(obv.is_null()) {
-            if !obv.is_array() || obv.len() > zdb_core.codec.wire_payloads.max_query_order_by {
-                return HttpResponseData.error_json(400u16, "invalid_argument", "invalid order_by")
+    for key in ["order_by", "orderBy"] {
+        if root.get_view(key) is .Some(obv) {
+            if !obv.is_null() && !parse_json_order_by_list(obv, mut order_by) {
+                return HttpResponseData.error_json(400u16, "invalid_argument", "invalid order_by field or direction")
             }
-            parse_json_order_by_list(obv, mut order_by)
-        }
-    } else if root.get_view("orderBy") is .Some(obv) {
-        if !(obv.is_null()) {
-            if !obv.is_array() || obv.len() > zdb_core.codec.wire_payloads.max_query_order_by {
-                return HttpResponseData.error_json(400u16, "invalid_argument", "invalid orderBy")
-            }
-            parse_json_order_by_list(obv, mut order_by)
         }
     }
 
@@ -1381,15 +1376,32 @@ priv fn handle_json_query(
         }
     }
 
-    let limit_opt: Option<u32> = match j_u64(root, "limit") {
-        .Some(l) => .Some(std.num.min(l, 10000u64).to_u32()),
-        .None => .None,
+    for key in ["count_only", "countOnly", "shallow", "fulltext_score", "fulltextScore"] {
+        if root.get_view(key) is .Some(v) && v.as_bool() is .None {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "$key must be a boolean")
+        }
+    }
+    if (root.get_view("count_only") is .Some(_) && root.get_view("countOnly") is .Some(_)) ||
+       (root.get_view("fulltext_score") is .Some(_) && root.get_view("fulltextScore") is .Some(_)) {
+        return HttpResponseData.error_json(400u16, "invalid_argument", "conflicting query option aliases")
+    }
+    let limit_opt: Option<u32> = .None
+    if root.get_view("limit") is .Some(v) {
+        let limit = v.as_u64() ?? 0u64
+        if limit == 0u64 || limit > zdb_core.query.ast.max_query_limit.to_u64() {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "limit must be an integer from 1 to 1000")
+        }
+        limit_opt = .Some(limit.to_u32())
     }
     let count_only = j_bool(root, "countOnly") ?? j_bool(root, "count_only") ?? false
     let shallow = j_bool(root, "shallow") ?? false
-    let depth_opt: Option<u16> = match j_u64(root, "depth") {
-        .Some(d) => .Some(std.num.min(d, 32u64).to_u16()),
-        .None => .None,
+    let depth_opt: Option<u16> = .None
+    if root.get_view("depth") is .Some(v) {
+        let depth = v.as_u64() ?? std.u64.MAX
+        if depth > zdb_core.model.path.max_depth {
+            return HttpResponseData.error_json(400u16, "invalid_argument", "invalid query depth")
+        }
+        depth_opt = .Some(depth.to_u16())
     }
 
     let projection: Vec<str> = Vec.new()
@@ -1505,16 +1517,31 @@ priv fn handle_json_query(
                 if !ftv.is_object() {
                     return HttpResponseData.error_json(400u16, "invalid_argument", "fulltext must be an object")
                 }
+                for key in ["field", "text", "query", "match_mode", "matchMode"] {
+                    if ftv.get_view(key) is .Some(v) && v.as_str_view() is .None {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "fulltext.${key} must be a string")
+                    }
+                }
+                if (ftv.get_view("text") is .Some(_) && ftv.get_view("query") is .Some(_)) ||
+                    (ftv.get_view("match_mode") is .Some(_) && ftv.get_view("matchMode") is .Some(_)) {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "conflicting fulltext aliases")
+                }
                 let qtxt_opt: Option<str> = match j_str(ftv, "text") {
                     .Some(t) => .Some(t),
                     .None => j_str(ftv, "query"),
                 }
                 if qtxt_opt is .Some(qstr) {
-                    if qstr.len() == 0u64 || qstr.len() > zdb_core.codec.wire_payloads.max_fulltext_query_bytes {
+                    if qstr.trim().len() == 0u64 {
+                        return HttpResponseData.error_json(400u16, "invalid_argument", "fulltext requires non-empty text")
+                    }
+                    if qstr.len() > zdb_core.codec.wire_payloads.max_fulltext_query_bytes {
                         return HttpResponseData.error_json(400u16, "query_too_expensive", "fulltext text length out of range")
                     }
                     let ft_fld = j_str(ftv, "field")
                     if ft_fld is .Some(ff) {
+                        if ff.trim().len() == 0u64 {
+                            return HttpResponseData.error_json(400u16, "invalid_argument", "empty fulltext field")
+                        }
                         if ff.len() > zdb_core.codec.wire_payloads.max_fulltext_field_bytes {
                             return HttpResponseData.error_json(400u16, "query_too_expensive", "fulltext field length out of range")
                         }
@@ -1827,11 +1854,14 @@ priv fn handle_json_query(
                 }
                 if gobv_opt is .Some(gobv) {
                     if !(gobv.is_null()) {
-                        if !gobv.is_array() || gobv.len() > zdb_core.codec.wire_payloads.max_query_order_by {
+                        if !parse_json_order_by_list(gobv, mut gob_list) {
                             return HttpResponseData.error_json(400u16, "invalid_argument", "invalid group_order_by")
                         }
-                        parse_json_order_by_list(gobv, mut gob_list)
                     }
+                }
+                if (root.get_view("group_limit") is .Some(v) && v.as_u64() is .None) ||
+                    (aggv.is_object() && aggv.get_view("group_limit") is .Some(n) && n.as_u64() is .None) {
+                    return HttpResponseData.error_json(400u16, "invalid_argument", "group_limit must be an integer")
                 }
                 let gl_u64_opt: Option<u64> = match j_u64(root, "group_limit") {
                     .Some(v) => .Some(v),
@@ -1989,7 +2019,7 @@ priv fn handle_json_query(
         return HttpResponseData.error_json(400u16, ecode, "invalid query AST")
     }
     if zdb_server.wire_handlers.ensure_linearizable_read_barrier(rt, ast, false, eff_auth, qb.max_partitions) is .Err((ec, msg, _det)) {
-        let status: u16 = if ec == .NotLeader { 503u16 } else { 400u16 }
+        let status: u16 = if ec == .NotLeader || ec == .InternalError { 503u16 } else { 400u16 }
         return HttpResponseData.error_json(status, ec.name(), msg)
     }
 
@@ -2447,73 +2477,33 @@ priv fn handle_json_mutate(
 priv fn parse_json_order_by_list(
     obv: view std.json.Value,
     mut order_by: Vec<zdb_core.codec.wire_codec.QueryOrderBy>,
-) {
-    if !obv.is_array() { return }
-    let oi: u64 = 0u64
-    while oi < obv.len() {
-        if obv.at_view(oi) is .Some(item) {
-            if j_str(item, "field") is .Some(fld) {
-                let dir_s: Option<str> = match j_str(item, "direction") {
-                    .Some(s) => .Some(s),
-                    .None => j_str(item, "dir"),
-                }
-                let desc = match dir_s {
-                    .Some(ds) => ds == "desc" || ds == "DESC",
-                    .None => j_bool(item, "desc") ?? false,
-                }
-                order_by.push(zdb_core.codec.wire_codec.QueryOrderBy {
-                    field: fld,
-                    direction: if desc { .Desc } else { .Asc },
-                })
+) -> bool {
+    if !obv.is_array() || obv.len() > zdb_core.codec.wire_payloads.max_query_order_by { return false }
+    for i in 0u64..obv.len() {
+        let item = match obv.at_view(i) { .Some(v) => v, .None => return false }
+        if !item.is_object() { return false }
+        let field = j_str(item, "field") ?? { return false }
+        if field.trim().len() == 0u64 { return false }
+        let descending = false
+        let specified = false
+        for key in ["direction", "dir"] {
+            if item.get_view(key) is .Some(value) {
+                if specified { return false }
+                specified = true
+                let dir = value.as_str() ?? { return false }
+                if dir == "desc" || dir == "DESC" { descending = true }
+                else if dir != "asc" && dir != "ASC" { return false }
             }
         }
-        oi = oi + 1u64
-    }
-}
-
-priv fn parse_json_vector_query(
-    vv: view std.json.Value,
-    fld: str,
-    arr: view std.json.Value,
-) -> zdb_core.codec.wire_payloads.VectorQuery {
-    let vvec: Vec<f32> = Vec.with_capacity(arr.len())
-    let vi: u64 = 0u64
-    while vi < arr.len() {
-        if arr.at_view(vi) is .Some(el) {
-            let fv = el.as_f64() ?? 0.0f64
-            vvec.push(fv.to_f32())
+        if item.get_view("desc") is .Some(value) {
+            if specified { return false }
+            descending = value.as_bool() ?? { return false }
         }
-        vi = vi + 1u64
+        order_by.push(zdb_core.codec.wire_codec.QueryOrderBy {
+            field: move field, direction: if descending { .Desc } else { .Asc },
+        })
     }
-    let metric: zdb_core.model.schema.VectorMetric = match j_str(vv, "metric") {
-        .Some(ms) => if ms == "l2" || ms == "euclidean" { .L2 }
-            else if ms == "dot" || ms == "ip" { .Dot }
-            else { .Cosine },
-        .None => .Cosine,
-    }
-    let ef_u64_opt: Option<u64> = try {
-        zdb_server.json_codec.parse_json_opt_u64(vv, "ef_search")?
-    } catch {
-        _ => .None
-    }
-    let ef_search: u16 = match ef_u64_opt {
-        .Some(e) => std.num.min(e, std.u16.MAX.to_u64()).to_u16(),
-        .None => 0u16,
-    }
-    let max_dist_opt: Option<f32> = match vv.get_view("max_distance") {
-        .Some(mdv) => match mdv.as_f64() {
-            .Some(d) => .Some(d.to_f32()),
-            .None => .None,
-        },
-        .None => .None,
-    }
-    zdb_core.codec.wire_payloads.VectorQuery {
-        field: fld.clone(),
-        values: move vvec,
-        metric: metric,
-        ef_search: ef_search,
-        max_distance: max_dist_opt,
-    }
+    true
 }
 
 priv fn extract_query_param(query_str: str, key: str) -> Option<str> {

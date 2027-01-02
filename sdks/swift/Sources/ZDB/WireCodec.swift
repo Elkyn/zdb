@@ -1343,6 +1343,7 @@ public struct SyncPullResp: Sendable, Equatable {
     public let events: [ChangeEvent]
     public let hasMore: Bool
     public let lastOrdinal: UInt32?
+    public let snapshotRequired: Bool
 
     public init(
         databaseEpoch: UInt64,
@@ -1351,7 +1352,8 @@ public struct SyncPullResp: Sendable, Equatable {
         securityVersion: UInt64,
         events: [ChangeEvent],
         hasMore: Bool = false,
-        lastOrdinal: UInt32? = nil
+        lastOrdinal: UInt32? = nil,
+        snapshotRequired: Bool = false
     ) {
         self.databaseEpoch = databaseEpoch
         self.currentRevision = currentRevision
@@ -1360,6 +1362,7 @@ public struct SyncPullResp: Sendable, Equatable {
         self.events = events
         self.hasMore = hasMore
         self.lastOrdinal = lastOrdinal
+        self.snapshotRequired = snapshotRequired
     }
 }
 
@@ -2635,12 +2638,23 @@ public enum WireCodec {
         }
         var hasMore = false
         var lastOrdinal: UInt32? = nil
-        if r.remaining >= 1 {
-            hasMore = (try r.readU8()) != 0
+        let trailer = r.remaining
+        guard trailer == 0 || trailer == 5 || trailer == 6 else {
+            throw ZdbError(code: .invalidArgument, message: "Invalid change page trailer length")
         }
-        if r.remaining >= 4 {
+        if trailer != 0 {
+            let flag = try r.readU8()
+            guard flag <= 1 else {
+                throw ZdbError(code: .invalidArgument, message: "Invalid change page flag")
+            }
+            hasMore = flag == 1
             let rawOrdinal = try r.readU32()
-            lastOrdinal = (rawOrdinal == UInt32.max) ? nil : rawOrdinal
+            lastOrdinal = rawOrdinal == UInt32.max ? nil : rawOrdinal
+        }
+        if trailer == 6 {
+            guard try r.readU8() == 1, !hasMore, events.isEmpty, gcFloorRevision == 0 else {
+                throw ZdbError(code: .invalidArgument, message: "Invalid snapshot requirement")
+            }
         }
         return SyncPullResp(
             databaseEpoch: databaseEpoch,
@@ -2649,7 +2663,8 @@ public enum WireCodec {
             securityVersion: securityVersion,
             events: events,
             hasMore: hasMore,
-            lastOrdinal: lastOrdinal
+            lastOrdinal: lastOrdinal,
+            snapshotRequired: trailer == 6
         )
     }
 
