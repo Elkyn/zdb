@@ -135,7 +135,7 @@ function rewriteMarkdownUrl(rawUrl) {
   if (mapped && path.dirname(file) === DOCS_DIR) return mapped + fragment;
   if (relative.startsWith("docs/")) return "../" + relative.slice(5) + fragment;
   if (relative === "README.md") return "../index.html" + fragment;
-  return "https://github.com/Elkyn/zdb/blob/blood-port/" + relative + fragment;
+  return "https://github.com/Elkyn/hemefox/blob/main/" + relative + fragment;
 }
 
 function renderInline(raw) {

@@ -144,7 +144,7 @@ Each row uses six pairs. Rates are median operations per second. The p99 columns
 
 ¹ W7 and W8 measure the stock queue paths. W7 maintains five top-k views in Hemefox and one in Zig. These rates do not measure authorized delivery. See the separate delivery trials below.
 
-² E8 counts each JWT refresh, RLS write and RLS query as one operation. Both servers also rejected a cross-organization read.
+² E8 counts each JWT refresh, RLS write and RLS query as one operation. Both servers also rejected a cross-organization write and verified via an authorized read that the target was unchanged before timing.
 
 W13 used 10,000 vectors of 128 dimensions, k = 10 and ef = 64. Both engines reported recall@10 of 89.5%.
 
@@ -273,7 +273,7 @@ Median of six per-run p99 latencies in milliseconds.
 | SQLite | 0.149 | 1.808 | 0.288 | 8.14 | 1.888 | 182.12 | — |
 | RocksDB | 0.089 | 0.849 | 1.661 | 14.511 | 1.35 | 8.752 | — |
 
-The following WebSocket rates use six alternating pairs and the same Hemefox client executable. Each rate ratio divides the Hemefox rate by the Zig rate in one pair. The last two columns show the median and range of the six ratios. Both E8 servers rejected a cross-organization read before timing.
+The following WebSocket rates use six alternating pairs and the same Hemefox client executable. Each rate ratio divides the Hemefox rate by the Zig rate in one pair. The last two columns show the median and range of the six ratios. Both E8 servers rejected a cross-organization write and verified via an authorized read that the target was unchanged before timing.
 
 | ID | Operation | Hemefox/s | Zig/s | Hemefox p99 µs | Zig p99 µs | Rate ratio | Range |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |

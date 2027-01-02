@@ -12,7 +12,7 @@ keywords:
   - multi-raft
   - realtime
   - local-first
-home: https://github.com/Elkyn/zdb/tree/blood-port
-icon: https://raw.githubusercontent.com/Elkyn/zdb/blood-port/docs/assets/hemefox.png
+home: https://github.com/Elkyn/hemefox
+icon: https://raw.githubusercontent.com/Elkyn/hemefox/main/docs/assets/hemefox.png
 sources:
-  - https://github.com/Elkyn/zdb
+  - https://github.com/Elkyn/hemefox

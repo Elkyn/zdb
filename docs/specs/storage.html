@@ -155,7 +155,7 @@
 
 <p>From a checkout with full Git history, run <code>node bench/compare/verify_storage_set.mjs --historical</code> to check the published reports. It recalculates the four reports, checks their shared build and benchmark executable, and compares the storage tables with the samples. It hashes the measured input files in the recorded Git tree. Omit <code>--historical</code> to require that your checkout matches the recorded commit as well. After replacing the reports, use <code>--update-tables</code> to regenerate the tables for a matching checkout.</p>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/storage-maintenance.json" target="_blank" rel="noopener">54 checkpoint captures and 336 archive polls</a> at commit <code>f24d617d1b20</code> ran on an Apple M5 Max with 48 GiB of memory and an internal 2 TB APFS SSD. The macOS arm64 release build used Blood 0.0.28, Arm CRC32C, full file sync and a separate durable watermark. Each row in the first two tables summarizes six calls.</p>
+<p>The <a href="https://github.com/Elkyn/hemefox/blob/main/bench/results/storage-maintenance.json" target="_blank" rel="noopener">54 checkpoint captures and 336 archive polls</a> at commit <code>f24d617d1b20</code> ran on an Apple M5 Max with 48 GiB of memory and an internal 2 TB APFS SSD. The macOS arm64 release build used Blood 0.0.28, Arm CRC32C, full file sync and a separate durable watermark. Each row in the first two tables summarizes six calls.</p>
 
 <div class="table-wrap">
 <table>
@@ -380,7 +380,7 @@
 <table>
 <thead><tr><th>Embedded open failure</th><th>C status</th><th>Node error code</th><th>Action</th></tr></thead>
 <tbody>
-<tr><td>Invalid directory or configuration</td><td><code>ZDB_STATUS_INVALID_ARGUMENT</code> (20)</td><td><code>ZDB_INVALID_ARGUMENT</code></td><td>Check the directory and options in <a href="https://github.com/Elkyn/zdb/blob/blood-port/ffi/include/zdb.h" target="_blank" rel="noopener">zdb.h</a>.</td></tr>
+<tr><td>Invalid directory or configuration</td><td><code>ZDB_STATUS_INVALID_ARGUMENT</code> (20)</td><td><code>ZDB_INVALID_ARGUMENT</code></td><td>Check the directory and options in <a href="https://github.com/Elkyn/hemefox/blob/main/ffi/include/zdb.h" target="_blank" rel="noopener">zdb.h</a>.</td></tr>
 <tr><td>Directory in use</td><td><code>ZDB_STATUS_DIRECTORY_BUSY</code> (256)</td><td><code>ZDB_DIRECTORY_BUSY</code></td><td>Close the other handle or retry later.</td></tr>
 <tr><td>Restore interrupted</td><td><code>ZDB_STATUS_INTERRUPTED_RESTORE</code> (257)</td><td><code>ZDB_INTERRUPTED_RESTORE</code></td><td>Follow the recovery steps above.</td></tr>
 <tr><td>Corrupt write-ahead log</td><td><code>ZDB_STATUS_CORRUPT_WAL</code> (258)</td><td><code>ZDB_CORRUPT_WAL</code></td><td>Preserve the directory. Restore a verified copy to a new path.</td></tr>
@@ -392,7 +392,7 @@
 
 <h3 id="range-coverage-cost">Range coverage cost</h3>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/range-coverage.json" target="_blank" rel="noopener">range measurements</a> at commit <code>f24d617d1b20</code> time one in-memory check for a covering deletion at a snapshot. The data is from an Apple M5 Max, 48 GiB, macOS arm64, Blood 0.0.28 release build. Values are median nanoseconds per lookup over six paired trials of 4,096 probes each, with alternating execution order. At eight ranges the engine scans directly. The comparison loop scans every interval at every size.</p>
+<p>The <a href="https://github.com/Elkyn/hemefox/blob/main/bench/results/range-coverage.json" target="_blank" rel="noopener">range measurements</a> at commit <code>f24d617d1b20</code> time one in-memory check for a covering deletion at a snapshot. The data is from an Apple M5 Max, 48 GiB, macOS arm64, Blood 0.0.28 release build. Values are median nanoseconds per lookup over six paired trials of 4,096 probes each, with alternating execution order. At eight ranges the engine scans directly. The comparison loop scans every interval at every size.</p>
 
 <div class="table-wrap">
 <table>
@@ -520,7 +520,7 @@ node bench/compare/run_range_coverage.mjs --verify build/range-coverage.json</co
 
 <p>Run <code>node bench/compare/build_release.mjs</code> and <code>node bench/compare/run_wal_rollover.mjs</code> from the repository root. Verify saved measurements with <code>node bench/compare/run_wal_rollover.mjs --verify bench/results/wal-rollover.json --historical</code>. The driver checks segment counts, WAL byte totals and barrier counts. Run from a clean commit and save the report under <code>build/</code>. The <code>--allow-dirty</code> flag is for local diagnostics. Each inline append requires one file barrier and each separate-watermark append requires two. A rollover adds three more in these preallocated workloads. The benchmark checks each append after stopping its timer, then verifies the setup and replay counts independently. It computes nearest-rank percentiles from the pooled observations. The <a href="benchmarks.html">build record</a> links the compiler and executable hashes to a Git archive. It runs four pairs per workload, alternating the first mode in each pair. The benchmark times synchronous, single-key WAL appends. Each batch overwrites a five-byte key with a fixed-size value. It excludes opening the first segment, building the input and replay verification. Reopening each log must reproduce the contents and order of every batch.</p>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/wal-rollover.json" target="_blank" rel="noopener">raw samples</a> at commit <code>f24d617d1b20</code> come from one Apple M5 Max with 48 GiB RAM and an internal 2 TB SSD using APFS. The host ran macOS, Darwin 25.4.0 arm64, with Blood 0.0.28 in release mode. Of 23,412 file barriers, 23,412 used <code>F_FULLFSYNC</code>, 0 fell back to <code>fsync</code> and 0 failed. The smaller segments exercise frequent rotation. The larger segments use the server default. The two workloads also have different value sizes. Only compare durability modes within the same workload.</p>
+<p>The <a href="https://github.com/Elkyn/hemefox/blob/main/bench/results/wal-rollover.json" target="_blank" rel="noopener">raw samples</a> at commit <code>f24d617d1b20</code> come from one Apple M5 Max with 48 GiB RAM and an internal 2 TB SSD using APFS. The host ran macOS, Darwin 25.4.0 arm64, with Blood 0.0.28 in release mode. Of 23,412 file barriers, 23,412 used <code>F_FULLFSYNC</code>, 0 fell back to <code>fsync</code> and 0 failed. The smaller segments exercise frequent rotation. The larger segments use the server default. The two workloads also have different value sizes. Only compare durability modes within the same workload.</p>
 
 <div class="table-wrap">
 <table>

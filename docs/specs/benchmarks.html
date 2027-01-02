@@ -105,7 +105,7 @@ node bench/compare/check_workloads.mjs --both build/results/inline.log build/res
 <section id="verify-a-build">
 <h2>Verify a build</h2>
 
-<p>Install the <a href="https://github.com/Elkyn/zdb/blob/blood-port/sdks/typescript/README.md" target="_blank" rel="noopener">TypeScript SDK</a> development dependencies. From a clean checkout, run <code>node bench/compare/build_release.mjs</code> and <code>node bench/compare/verify_release.mjs</code>. The latter writes <code>build/evidence/verification.json</code>. It records command arguments, exit status, output and timestamps, with local paths replaced by <code>$ROOT</code> and <code>$TMPDIR</code>. Check the <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/verification.json" target="_blank" rel="noopener">saved output</a> with <code>node bench/compare/verify_release.mjs --verify bench/results/verification.json --historical</code>.</p>
+<p>Install the <a href="https://github.com/Elkyn/hemefox/blob/main/sdks/typescript/README.md" target="_blank" rel="noopener">TypeScript SDK</a> development dependencies. From a clean checkout, run <code>node bench/compare/build_release.mjs</code> and <code>node bench/compare/verify_release.mjs</code>. The latter writes <code>build/evidence/verification.json</code>. It records command arguments, exit status, output and timestamps, with local paths replaced by <code>$ROOT</code> and <code>$TMPDIR</code>. Check the <a href="https://github.com/Elkyn/hemefox/blob/main/bench/results/verification.json" target="_blank" rel="noopener">saved output</a> with <code>node bench/compare/verify_release.mjs --verify bench/results/verification.json --historical</code>.</p>
 
 <p>The verifier checks uncached Blood release results, SDK type checking and tests, both durability modes across all 26 smoke workloads, and five forced resyncs. Each executable has its own digest and checksum verification result. The offline check examines recorded data. To reproduce the measurements, check out the recorded commit in a fresh working directory and run the commands there.</p>
 
@@ -166,7 +166,7 @@ node bench/compare/check_workloads.mjs --both build/results/inline.log build/res
 <section id="comparing-engines">
 <h2>Comparing engines</h2>
 
-<p>Use the <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/compare/README.md" target="_blank" rel="noopener">comparison drivers</a> for other databases. Keep record bytes, batch size, index count, result count, warm-up, client concurrency and cache state fixed. Record the engine revision, compiler, CPU, RAM, filesystem, storage medium and sync policy. A simulated disk (<code>--io=sim</code>) is useful for repeatable execution checks. Exclude it from host-storage results.</p>
+<p>Use the <a href="https://github.com/Elkyn/hemefox/blob/main/bench/compare/README.md" target="_blank" rel="noopener">comparison drivers</a> for other databases. Keep record bytes, batch size, index count, result count, warm-up, client concurrency and cache state fixed. Record the engine revision, compiler, CPU, RAM, filesystem, storage medium and sync policy. A simulated disk (<code>--io=sim</code>) is useful for repeatable execution checks. Exclude it from host-storage results.</p>
 
 <p>For local disk tests the default mode syncs the WAL with its inline sequence watermark. The <code>--durable-watermark</code> mode syncs a separate sequence file after the WAL. On macOS the storage layer requests <code>F_FULLFSYNC</code>. On Linux it requests <code>fdatasync</code>. See <a href="storage.html#file-synchronization">file synchronization</a> for fallback behavior.</p>
 
@@ -214,7 +214,7 @@ node bench/compare/run_delivery.mjs --verify build/delivery.json</code></pre>
 
 <p>Hemefox <code>f24d617d1b20</code> and Zig <code>8d57d98003d3</code> ran on the same Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. The lowest aggregate idle CPU reading in the second before a measured process started was 90.7%.</p>
 
-<p>Each row uses six pairs. Rates are median operations per second. The p99 columns are medians of per-run percentiles in microseconds. The ratio is the median of the six Hemefox/Zig rate ratios. The range includes every pair. A ratio over 1 favors Hemefox. <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/paired.json" target="_blank" rel="noopener">Full measurements</a> include the build hashes, arguments and counters.</p>
+<p>Each row uses six pairs. Rates are median operations per second. The p99 columns are medians of per-run percentiles in microseconds. The ratio is the median of the six Hemefox/Zig rate ratios. The range includes every pair. A ratio over 1 favors Hemefox. <a href="https://github.com/Elkyn/hemefox/blob/main/bench/results/paired.json" target="_blank" rel="noopener">Full measurements</a> include the build hashes, arguments and counters.</p>
 
 <div class="table-wrap">
 <table>
@@ -252,7 +252,7 @@ node bench/compare/run_delivery.mjs --verify build/delivery.json</code></pre>
 
 <p>¹ W7 and W8 measure the stock queue paths. W7 maintains five top-k views in Hemefox and one in Zig. These rates do not measure authorized delivery. See the separate delivery trials below.</p>
 
-<p>² E8 counts each JWT refresh, RLS write and RLS query as one operation. Both servers also rejected a cross-organization read.</p>
+<p>² E8 counts each JWT refresh, RLS write and RLS query as one operation. Both servers also rejected a cross-organization write and verified via an authorized read that the target was unchanged before timing.</p>
 
 <p>W13 used 10,000 vectors of 128 dimensions, k = 10 and ef = 64. Both engines reported recall@10 of 89.5%.</p>
 
@@ -263,7 +263,7 @@ node bench/compare/run_delivery.mjs --verify build/delivery.json</code></pre>
 
 <p>The stock embedded drivers retire queue entries before delivery. For the delivery test, both engines use 4,096 authenticated subscriptions, the default per-tenant quota. Each writer waits for a durable sequence advance. Every drain applies the membership policy, and the driver verifies event and view-delta counts. A resync, a failed registration or a missing delivery invalidates the sample. This measures local dispatch through the authorized drain. For socket delivery, use E7.</p>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/compare/zig_delivery.patch" target="_blank" rel="noopener">Zig driver patch</a> changes only W7 and W8 in the archived benchmark source. It leaves the engine and the stock binaries intact. W7 uses 2,048 exact paths and 2,048 subscribers to one shared top-ten query. W8 targets one hot record with 3,276 matching subscriptions and 820 nonmatching subscriptions.</p>
+<p>The <a href="https://github.com/Elkyn/hemefox/blob/main/bench/compare/zig_delivery.patch" target="_blank" rel="noopener">Zig driver patch</a> changes only W7 and W8 in the archived benchmark source. It leaves the engine and the stock binaries intact. W7 uses 2,048 exact paths and 2,048 subscribers to one shared top-ten query. W8 targets one hot record with 3,276 matching subscriptions and 820 nonmatching subscriptions.</p>
 
 <p>Hemefox led all six W7 pairs. Each engine led three W8 pairs. The W8 median ratio favors Hemefox, with substantial variation across trials.</p>
 
@@ -271,7 +271,7 @@ node bench/compare/run_delivery.mjs --verify build/delivery.json</code></pre>
 
 <p>Hemefox <code>f24d617d1b20</code> and Zig <code>8d57d98003d3</code> ran on Apple M5 Max with 48 GiB RAM, Darwin 25.4.0 arm64, APFS SSD. Both requested <code>F_FULLFSYNC</code> with inline WAL watermarks. Hemefox recorded no file sync fallback or failure. The Zig driver checks the durable sequence after every write and does not record the OS fallback count.</p>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/delivery.json" target="_blank" rel="noopener">24 process runs</a> form six pairs per workload. The table reports median writes per second, median per-process p99 in milliseconds and the median paired rate ratio (Hemefox divided by Zig). A ratio above 1 favors Hemefox. The range covers all six pairs.</p>
+<p>The <a href="https://github.com/Elkyn/hemefox/blob/main/bench/results/delivery.json" target="_blank" rel="noopener">24 process runs</a> form six pairs per workload. The table reports median writes per second, median per-process p99 in milliseconds and the median paired rate ratio (Hemefox divided by Zig). A ratio above 1 favors Hemefox. The range covers all six pairs.</p>
 
 <div class="table-wrap">
 <table>
@@ -309,7 +309,7 @@ node bench/compare/run_delivery.mjs --verify-tables bench/results/delivery.json 
 
 <p>Fan-out uses 100 sequential changes to one document with 16 subscribers. The timer starts before the write. The next write waits for its acknowledgment and one decoded copy at each subscriber. Hemefox and Zig deliver document deltas. PostgreSQL sends the updated document in a transactional notification. Redis publishes it in the transaction that updates the value and its index. Redis subscribers can receive the event before the writer sees its acknowledgment. Dashes indicate engines without a subscription adapter.</p>
 
-<p>For <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/compare/README.md" target="_blank" rel="noopener">installation and individual commands</a>, see the driver guide. Run the recorded schedule with the following commands.</p>
+<p>For <a href="https://github.com/Elkyn/hemefox/blob/main/bench/compare/README.md" target="_blank" rel="noopener">installation and individual commands</a>, see the driver guide. Run the recorded schedule with the following commands.</p>
 
 <div class="code-wrap">
   <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
@@ -323,7 +323,7 @@ node bench/compare/run_engine_set.mjs --verify-tables bench/results/engines.json
 
 <h3 id="local-results">Local results</h3>
 
-<p>Hemefox <code>f24d617d1b20</code> and Zig <code>8d57d98</code> ran alongside PostgreSQL 16.16, Redis 8.6.10, SQLite 3.54.0, RocksDB 11.13.2. The client used Node.js v26.13.0 on Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/engines.json" target="_blank" rel="noopener">All samples</a> include durations, counts, driver versions and sync settings.</p>
+<p>Hemefox <code>f24d617d1b20</code> and Zig <code>8d57d98</code> ran alongside PostgreSQL 16.16, Redis 8.6.10, SQLite 3.54.0, RocksDB 11.13.2. The client used Node.js v26.13.0 on Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. <a href="https://github.com/Elkyn/hemefox/blob/main/bench/results/engines.json" target="_blank" rel="noopener">All samples</a> include durations, counts, driver versions and sync settings.</p>
 
 <p>Median operations per second across six runs. Parentheses give the number of clients. Fan-out counts deliveries per second.</p>
 
@@ -426,7 +426,7 @@ node bench/cloud/report.mjs</code></pre>
 </table>
 </div>
 
-<p>The following WebSocket rates use six alternating pairs and the same Hemefox client executable. Each rate ratio divides the Hemefox rate by the Zig rate in one pair. The last two columns show the median and range of the six ratios. Both E8 servers rejected a cross-organization read before timing.</p>
+<p>The following WebSocket rates use six alternating pairs and the same Hemefox client executable. Each rate ratio divides the Hemefox rate by the Zig rate in one pair. The last two columns show the median and range of the six ratios. Both E8 servers rejected a cross-organization write and verified via an authorized read that the target was unchanged before timing.</p>
 
 <div class="table-wrap">
 <table>
@@ -444,7 +444,7 @@ node bench/cloud/report.mjs</code></pre>
 </table>
 </div>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/gcp.json" target="_blank" rel="noopener">raw measurements</a> include all 36 engine runs and 12 WebSocket runs. The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/gcp-inventory.json" target="_blank" rel="noopener">resource inventory</a> lists the VM, disk, firewall rule, subnet, network and two associated routes for each deployment. It covers two setup attempts that stopped before timing and the measured deployment. The final inventory matched the starting inventory. See <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/cloud/README.md" target="_blank" rel="noopener">the VM runbook</a> for the commands and scope of the checks.</p>
+<p>The <a href="https://github.com/Elkyn/hemefox/blob/main/bench/results/gcp.json" target="_blank" rel="noopener">raw measurements</a> include all 36 engine runs and 12 WebSocket runs. The <a href="https://github.com/Elkyn/hemefox/blob/main/bench/results/gcp-inventory.json" target="_blank" rel="noopener">resource inventory</a> lists the VM, disk, firewall rule, subnet, network and two associated routes for each deployment. It covers two setup attempts that stopped before timing and the measured deployment. The final inventory matched the starting inventory. See <a href="https://github.com/Elkyn/hemefox/blob/main/bench/cloud/README.md" target="_blank" rel="noopener">the VM runbook</a> for the commands and scope of the checks.</p>
 
 </section>
 
@@ -462,7 +462,7 @@ node bench/cloud/report.mjs</code></pre>
 
 <p>Measured at <code>f24d617d1b20</code> with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. Across all storage processes the measured intervals recorded 4,096 <code>F_FULLFSYNC</code> calls, 0 <code>fdatasync</code> calls, 0 <code>fsync</code> fallbacks and 0 failed file barriers. The WAL used an inline watermark with 4,096 segment syncs and 0 separate watermark syncs. These counts include background I/O.</p>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/index-partitions.json" target="_blank" rel="noopener">raw results</a> measure one authenticated client updating the same row over loopback HTTP on a single server. Each 171-byte JSON request changes the text and a 16-dimensional embedding. Hemefox verifies an HS256 token, enforces an owner policy and maintains full-text and cosine vector indexes. The client measures from the start of the HTTP call through response decoding. Server and client share a machine with 48 GiB of RAM and an internal 2 TB SSD.</p>
+<p>The <a href="https://github.com/Elkyn/hemefox/blob/main/bench/results/index-partitions.json" target="_blank" rel="noopener">raw results</a> measure one authenticated client updating the same row over loopback HTTP on a single server. Each 171-byte JSON request changes the text and a 16-dimensional embedding. Hemefox verifies an HS256 token, enforces an owner policy and maintains full-text and cosine vector indexes. The client measures from the start of the HTTP call through response decoding. Server and client share a machine with 48 GiB of RAM and an internal 2 TB SSD.</p>
 
 <div class="table-wrap">
 <table>
@@ -511,7 +511,7 @@ node bench/compare/run_idle_reconnect.mjs --verify build/results/idle.json</code
 
 <p>Timing starts before connecting and ends after publishing the refreshed partition to <code>MemoryStorage</code>. The cache and server are warm. Each record has an owner and 128 ASCII bytes of data. Setup commits 50 records per transaction, checks that a second user sees an empty result with revision zero and populates the cache from authorized journal pages. The runner discards one warm-up and checks every record after each timed reconnect. These measurements exclude TLS, network transit beyond loopback, persistent client storage and offline write replay.</p>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/idle-reconnect.json" target="_blank" rel="noopener">five timed trials per size</a> used commit <code>f24d617</code>, Blood 0.0.28, Node v26.13.0, Apple M5 Max, 48 GiB RAM and an internal APFS SSD on Darwin 25.4.0 arm64. Each trial issued one pull and reached eight concurrent reads.</p>
+<p>The <a href="https://github.com/Elkyn/hemefox/blob/main/bench/results/idle-reconnect.json" target="_blank" rel="noopener">five timed trials per size</a> used commit <code>f24d617</code>, Blood 0.0.28, Node v26.13.0, Apple M5 Max, 48 GiB RAM and an internal APFS SSD on Darwin 25.4.0 arm64. Each trial issued one pull and reached eight concurrent reads.</p>
 
 <div class="table-wrap">
 <table>
@@ -554,7 +554,7 @@ node bench/compare/run_raft_apply.mjs --verify-tables bench/results/raft-apply.j
 
 <h3 id="single-voter-results">Single-voter results</h3>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/raft-apply.json" target="_blank" rel="noopener">raw samples</a> use commit <code>f24d617</code>, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64.</p>
+<p>The <a href="https://github.com/Elkyn/hemefox/blob/main/bench/results/raft-apply.json" target="_blank" rel="noopener">raw samples</a> use commit <code>f24d617</code>, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64.</p>
 
 <div class="table-wrap">
 <table>
@@ -618,7 +618,7 @@ node bench/compare/run_index_catchup.mjs --verify-tables bench/results/index-cat
 
 <h3 id="recorded-results">Recorded results</h3>
 
-<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/index-catchup.json" target="_blank" rel="noopener">recorded trials</a> used commit <code>f24d617</code>, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64. All 4,164 file barriers used <code>F_FULLFSYNC</code> without a fallback or failure.</p>
+<p>The <a href="https://github.com/Elkyn/hemefox/blob/main/bench/results/index-catchup.json" target="_blank" rel="noopener">recorded trials</a> used commit <code>f24d617</code>, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64. All 4,164 file barriers used <code>F_FULLFSYNC</code> without a fallback or failure.</p>
 
 <div class="table-wrap">
 <table>

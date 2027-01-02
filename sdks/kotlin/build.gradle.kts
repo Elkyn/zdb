@@ -103,7 +103,7 @@ publishing {
             pom {
                 name.set("ZDB Kotlin SDK")
                 description.set("Embedded and remote offline-first Kotlin/JVM SDK for ZDB")
-                url.set("https://github.com/Elkyn/zdb")
+                url.set("https://github.com/Elkyn/hemefox")
                 licenses {
                     license {
                         name.set("Apache License, Version 2.0")
@@ -111,9 +111,9 @@ publishing {
                     }
                 }
                 scm {
-                    url.set("https://github.com/Elkyn/zdb")
-                    connection.set("scm:git:git://github.com/Elkyn/zdb.git")
-                    developerConnection.set("scm:git:ssh://git@github.com/Elkyn/zdb.git")
+                    url.set("https://github.com/Elkyn/hemefox")
+                    connection.set("scm:git:git://github.com/Elkyn/hemefox.git")
+                    developerConnection.set("scm:git:ssh://git@github.com/Elkyn/hemefox.git")
                 }
             }
         }

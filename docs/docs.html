@@ -32,7 +32,7 @@
         <a href="specs/benchmarks.html">Benchmarks</a>
       </nav>
       <div class="nav-actions">
-        <a class="repo" href="https://github.com/Elkyn/zdb/tree/blood-port">GitHub ↗</a>
+        <a class="repo" href="https://github.com/Elkyn/hemefox">GitHub ↗</a>
         <button type="button" id="theme-toggle" class="icon-btn">Dark</button>
         <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-expanded="false" aria-controls="docs-sidebar">Menu</button>
       </div>
@@ -80,7 +80,7 @@
 
 <section id="quickstart">
 <h2>Start locally</h2>
-<p>Use Linux on x86-64 or ARM64, or macOS on Apple Silicon. Install Git, Clang 16 or newer, Blood 0.0.28 and Node.js 22.18 or newer. Open the root of the <a href="https://github.com/Elkyn/zdb/tree/blood-port">source checkout</a>. If you need the compiler, this command installs a checksum-verified copy under the project directory and adds it to the current shell.</p>
+<p>Use Linux on x86-64 or ARM64, or macOS on Apple Silicon. Install Git, Clang 16 or newer, Blood 0.0.28 and Node.js 22.18 or newer. Open the root of the <a href="https://github.com/Elkyn/hemefox">source checkout</a>. If you need the compiler, this command installs a checksum-verified copy under the project directory and adds it to the current shell.</p>
 <div class="code-wrap">
 <div class="code-head"><span>Optional compiler setup</span><button class="copy-btn" type="button">Copy</button></div>
 <pre><code>export PATH="$(scripts/setup_blood.sh):$PATH"</code></pre>
@@ -222,7 +222,7 @@ console.log(byState.groups)</code></pre>
 await stop()</code></pre>
 </div>
 <p>When the server requests a resync, discard the cursor and cached view. Start a fresh watch after verifying the identity. Treat <code>security_revoked</code> as a reason to stop displaying the old result immediately. Retained query views default to 4 MiB per view, 16 MiB per tenant/principal and 128 MiB global.</p>
-<p>Use a single query for vector, hybrid, aggregate, geographic and collection-group results. For queued writes, use <code>OfflineHemefoxClient</code> and initialize it before reading from its local cache. The <a href="https://github.com/Elkyn/zdb/tree/blood-port/examples/kanban-realtime">Kanban example</a> shows edits made offline and replayed at reconnect.</p>
+<p>Use a single query for vector, hybrid, aggregate, geographic and collection-group results. For queued writes, use <code>OfflineHemefoxClient</code> and initialize it before reading from its local cache. The <a href="https://github.com/Elkyn/hemefox/tree/main/examples/kanban-realtime">Kanban example</a> shows edits made offline and replayed at reconnect.</p>
 <p><a href="specs/realtime.html#subscribe-and-resume">Resume a watch</a> · <a href="specs/realtime.html#token-refresh">Refresh a token</a></p>
 </section>
 
@@ -307,7 +307,7 @@ await stop()</code></pre>
 node cli/hemefoxctl.mjs schema
 node cli/hemefoxctl.mjs plan -f docs/snippets/rls_example.json --json</code></pre>
 </div>
-<p><code>plan</code> reads the schema. <code>apply</code> sends each change separately. If a step fails, review the server state before retrying. See the <a href="https://github.com/Elkyn/zdb/blob/blood-port/cli/README.md">CLI guide</a> for queries and index management.</p>
+<p><code>plan</code> reads the schema. <code>apply</code> sends each change separately. If a step fails, review the server state before retrying. See the <a href="https://github.com/Elkyn/hemefox/blob/main/cli/README.md">CLI guide</a> for queries and index management.</p>
 </section>
 
 <section id="benchmarks">
@@ -433,10 +433,10 @@ node cli/hemefoxctl.mjs plan -f docs/snippets/rls_example.json --json</code></pr
     </main>
     <aside class="docs-toc" aria-label="Related guides">
       <div class="docs-toc-title">Client libraries</div>
-      <a href="https://github.com/Elkyn/zdb/blob/blood-port/sdks/typescript/README.md">TypeScript</a>
-      <a href="https://github.com/Elkyn/zdb/blob/blood-port/sdks/react/README.md">React</a>
-      <a href="https://github.com/Elkyn/zdb/blob/blood-port/sdks/swift/README.md">Swift</a>
-      <a href="https://github.com/Elkyn/zdb/blob/blood-port/sdks/kotlin/README.md">Kotlin</a>
+      <a href="https://github.com/Elkyn/hemefox/blob/main/sdks/typescript/README.md">TypeScript</a>
+      <a href="https://github.com/Elkyn/hemefox/blob/main/sdks/react/README.md">React</a>
+      <a href="https://github.com/Elkyn/hemefox/blob/main/sdks/swift/README.md">Swift</a>
+      <a href="https://github.com/Elkyn/hemefox/blob/main/sdks/kotlin/README.md">Kotlin</a>
     </aside>
   </div>
   <footer class="site-footer">
@@ -445,7 +445,7 @@ node cli/hemefoxctl.mjs plan -f docs/snippets/rls_example.json --json</code></pr
       <nav class="footer-links" aria-label="Footer">
         <a href="index.html">Home</a>
         <a href="specs/benchmarks.html">Benchmarks</a>
-        <a href="https://github.com/Elkyn/zdb/tree/blood-port">GitHub ↗</a>
+        <a href="https://github.com/Elkyn/hemefox">GitHub ↗</a>
       </nav>
     </div>
   </footer>

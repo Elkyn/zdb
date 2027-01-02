@@ -5,13 +5,13 @@
 #   sh scripts/install.sh   # requires a published Hemefox release
 #
 # Environment variables:
-#   HEMEFOX_REPO         GitHub repository slug (default: Elkyn/zdb)
+#   HEMEFOX_REPO         GitHub repository slug (default: Elkyn/hemefox)
 #   HEMEFOX_VERSION      Release version tag (e.g. v0.1.0) or "latest" (default: latest)
 #   HEMEFOX_INSTALL_DIR  Destination directory for hemefox (default: $HOME/.local/bin)
 
 set -eu
 
-HEMEFOX_REPO="${HEMEFOX_REPO:-${ZDB_REPO:-Elkyn/zdb}}"
+HEMEFOX_REPO="${HEMEFOX_REPO:-${ZDB_REPO:-Elkyn/hemefox}}"
 HEMEFOX_VERSION="${HEMEFOX_VERSION:-${ZDB_VERSION:-latest}}"
 HEMEFOX_INSTALL_DIR="${HEMEFOX_INSTALL_DIR:-${ZDB_INSTALL_DIR:-${HOME}/.local/bin}}"
 
