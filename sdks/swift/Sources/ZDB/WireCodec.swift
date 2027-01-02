@@ -1226,6 +1226,7 @@ public struct ChangeEvent: Sendable, Equatable, Codable {
     public let changedFields: [String]
     public let beforeIndexedFields: ZdbValue
     public let afterOrDelta: ZdbValue
+    public internal(set) var generation: UInt64?
 
     public init(
         partitionId: String,
@@ -1237,7 +1238,8 @@ public struct ChangeEvent: Sendable, Equatable, Codable {
         op: ChangeOp,
         changedFields: [String],
         beforeIndexedFields: ZdbValue,
-        afterOrDelta: ZdbValue
+        afterOrDelta: ZdbValue,
+        generation: UInt64? = nil
     ) {
         self.partitionId = partitionId
         self.revision = revision
@@ -1249,6 +1251,7 @@ public struct ChangeEvent: Sendable, Equatable, Codable {
         self.changedFields = changedFields
         self.beforeIndexedFields = beforeIndexedFields
         self.afterOrDelta = afterOrDelta
+        self.generation = generation
     }
 }
 
@@ -2606,7 +2609,8 @@ public enum WireCodec {
         partitionId: String,
         afterRevision: UInt64,
         expectedEpoch: UInt64? = nil,
-        afterOrdinal: UInt32? = nil
+        afterOrdinal: UInt32? = nil,
+        generations: Bool = false
     ) -> Data {
         var w = ByteWriter(capacity: 72)
         w.writeString(partitionId)
@@ -2621,7 +2625,7 @@ public enum WireCodec {
             w.writeU8(1)
             w.writeU32(ordinal)
         }
-        return encodeFrame(msgType: .syncPullReq, requestId: requestId, payload: w.data)
+        return encodeFrame(msgType: .syncPullReq, requestId: requestId, payload: w.data, flags: generations ? 1 : 0)
     }
 
     public static func decodeSyncPullResp(_ payload: Data) throws -> SyncPullResp {
@@ -2639,7 +2643,7 @@ public enum WireCodec {
         var hasMore = false
         var lastOrdinal: UInt32? = nil
         let trailer = r.remaining
-        guard trailer == 0 || trailer == 5 || trailer == 6 else {
+        guard trailer == 0 || trailer == 5 || trailer == 6 || trailer == 6 + 8 * count else {
             throw ZdbError(code: .invalidArgument, message: "Invalid change page trailer length")
         }
         if trailer != 0 {
@@ -2650,6 +2654,15 @@ public enum WireCodec {
             hasMore = flag == 1
             let rawOrdinal = try r.readU32()
             lastOrdinal = rawOrdinal == UInt32.max ? nil : rawOrdinal
+        }
+        if trailer > 6 {
+            guard try r.readU8() == 2 else {
+                throw ZdbError(code: .invalidArgument, message: "Invalid change generation tag")
+            }
+            for i in events.indices {
+                let generation = try r.readU64()
+                events[i].generation = generation == 0 ? nil : generation
+            }
         }
         if trailer == 6 {
             guard try r.readU8() == 1, !hasMore, events.isEmpty, gcFloorRevision == 0 else {

@@ -2989,20 +2989,9 @@ priv fn execute_plan_at_snapshot(
         let rls_branch = ScanBranch {}
         let strict_rls_bm25_idf = plan.budget.strict_rls_bm25_idf || auth is .Some(_)
 
-        // Candidate limit per sub-branch (with max(..., 64) floor matching ast.query_hash!)
-        let mult = hyb.candidate_multiplier.to_u64()
-        let base_k = plan.effective_limit.to_u64()
-        let auto_k = std.num.min(std.num.max(base_k * mult, 64u64), zdb_core.query.ast.max_hybrid_k.to_u64())
-        let bm25_k = if hyb.bm25_k > 0u32 {
-            std.num.min(hyb.bm25_k.to_u64(), plan.budget.max_bm25_rls_candidates)
-        } else {
-            std.num.min(auto_k, plan.budget.max_bm25_rls_candidates)
-        }
-        let vec_k = if hyb.vector_k > 0u32 {
-            std.num.min(hyb.vector_k.to_u64(), zdb_core.query.ast.max_hybrid_k.to_u64())
-        } else {
-            auto_k
-        }
+        let (bm25_k, vec_k) = zdb_core.query.ast.hybrid_windows(
+            hyb, plan.effective_limit, plan.budget.max_bm25_rls_candidates,
+        )
 
         let want_text = hyb.bm25_weight > 0.0f32
         let want_vectors = !hyb.bm25_only && hyb.vector_weight > 0.0f32
@@ -3917,7 +3906,11 @@ test "executor_rls_short_circuit_and_post_filter_empty_revision_mask" {
         let ast = zdb_core.codec.wire_payloads.QueryAst { collection_path: col }
 
         let bob = zdb_core.security.jwt.AuthContext { uid: "bob", claims: .Object(Vec.new()), authenticated: true }
-        let out_bob = Executor.execute(pe, ast, .Some(bob), zdb_core.query.budgets.QueryBudget { allow_fallback_scan: true })?
+        let alice = zdb_core.security.jwt.AuthContext { uid: "alice", claims: .Object(Vec.new()), authenticated: true }
+        let visible = Executor.execute(pe, ast, .Some(alice), zdb_core.query.budgets.QueryBudget {})?
+        let .Ok(allowed) = visible else { assert false; return }
+        assert allowed.records.len() == 1u64 && allowed.explain.kind == .PrimaryScan
+        let out_bob = Executor.execute(pe, ast, .Some(bob), zdb_core.query.budgets.QueryBudget {})?
         let rb = match move out_bob { .Ok(r) => r, .Rejected(_) => { assert false; return } }
         assert rb.records.len() == 0u64
         assert rb.explain.snapshot_revision == 0u64

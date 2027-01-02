@@ -57,6 +57,7 @@ import {
   MemoryPersistenceAdapter,
   MemoryStorage,
   OfflineZdbClient,
+  NormalizedRecordCache,
   evalQueryRecords,
   type OfflineResyncEvent,
   type OfflineTransport,
@@ -1018,4 +1019,34 @@ test("Sync pull validates unsigned cursor bounds and the masked snapshot flag", 
     bad[i] = i === 41 ? 2 : 1;
     assert.throws(() => decodeSyncPullResp(bad));
   }
+});
+
+test("SyncPull generation extensions preserve unknowns and bind receipts to one revision", async () => {
+  const request = decodeFrame(encodeSyncPullReq(1, "x", 0n, undefined, undefined, true));
+  assert.equal(request.header.flags, 1);
+  assert.equal(decodeFrame(encodeSyncPullReq(1, "x", 0n)).header.flags, 0);
+  const bytes = Buffer.from("AQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAABAAAAAQAAAHgBAAAAAAAAAAAAAAABAAAAAAAAAAEAAAAxBgAAAC94LzFfMAAAAAAAAAoCAAAABAAAAGRhdGEHAAAAAAUAAABvd25lcgYBAAAAcwD/////AgcAAAAAAAAA", "base64");
+  const page = decodeSyncPullResp(bytes);
+  const base = decodeSyncPullResp(bytes.subarray(0, -9));
+  assert.equal(page.events[0].generation, 7n);
+  assert.equal(base.events[0].generation, undefined);
+  for (let missing = 1; missing < 9; missing++) {
+    assert.throws(() => decodeSyncPullResp(bytes.subarray(0, -missing)));
+  }
+  bytes[bytes.length - 8] = 0;
+  assert.equal(decodeSyncPullResp(bytes).events[0].generation, undefined);
+  bytes[bytes.length - 9] = 1;
+  assert.throws(() => decodeSyncPullResp(bytes));
+  const cache = new NormalizedRecordCache(new MemoryStorage());
+  await cache.load();
+  await cache.applyChangeEvent(base.events[0]);
+  const path = base.events[0].recordPath;
+  assert.equal(cache.getRecord(path)?.generation, 0n);
+  await cache.confirmGeneration(path, 0n, 5n, cache.getAuthGeneration());
+  assert.equal(cache.getRecord(path)?.generation, 0n);
+  await cache.confirmGeneration(path, 1n, 7n, cache.getAuthGeneration());
+  assert.equal(cache.getRecord(path)?.generation, 7n);
+  await cache.applyChangeEvent({ ...page.events[0], revision: 9n, generation: 11n });
+  await cache.confirmGeneration(path, 1n, 7n, cache.getAuthGeneration());
+  assert.equal(cache.getRecord(path)?.generation, 11n);
 });

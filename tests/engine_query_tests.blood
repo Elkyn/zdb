@@ -5120,6 +5120,27 @@ test "query.tour2: contradictory fulltext_score+hybrid rejected, hybrid queryHas
         assert routed_grp.agg_values[0] == .Int64(25)
         assert routed_grp.agg_values[1] == .Int64(250)
 
+        // An embedded caller may omit the limit. Changing a budget that
+        // changes either ranked prefix must invalidate the cursor.
+        let first_budget = zdb_core.query.budgets.QueryBudget { max_results: 20u32 }
+        let hybrid = zdb_core.codec.wire_payloads.QueryAst {
+            collection_path: col.clone(),
+            fulltext: .Some(zdb_core.codec.wire_payloads.FulltextQuery { field: .Some("title"), text: "antigravity" }),
+            hybrid: .Some(zdb_core.codec.wire_payloads.HybridRrfSpec { bm25_only: true, vector_weight: 0.0f32 }),
+        }
+        let first = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, hybrid, .None, first_budget)?)
+        assert first.records.len() == 20u64 && first.page_cursor is .Some(_)
+        hybrid.page_cursor = .Some(clone_page_cursor(first.page_cursor.get()?))
+        let second = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, hybrid, .None, first_budget)?)
+        assert second.records.len() == 5u64
+        for changed in [
+            zdb_core.query.budgets.QueryBudget { max_results: 50u32 },
+            zdb_core.query.budgets.QueryBudget { max_results: 20u32, max_bm25_rls_candidates: 70u64 },
+        ] {
+            let mismatch = try { zdb_core.query.executor.Executor.execute(pe, hybrid, .None, changed)? }
+            assert mismatch is .Err(.CursorQueryMismatch)
+        }
+
         // 4. Hybrid/BM25 queryHash folds effective candidate window
         let p1 = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, zdb_core.codec.wire_payloads.QueryAst {
             collection_path: col.clone(),

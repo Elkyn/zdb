@@ -815,8 +815,12 @@ pub fn FulltextIndex.indexed_revision(ft: FulltextIndex) -> u64 {
 }
 
 pub fn FulltextIndex.add_invalidation_hook(ft: FulltextIndex, move hook: InvalidationHook) {
-    std.sync.Shared.with_mutex(ft.inner) { mut st =>
-        st.hooks.push(move hook)
+    // Register between replays. A replay that observed no hooks can
+    // publish a complete image without retaining per-event notifications.
+    std.sync.Shared.with_mutex(ft.catchup_lock) { _guard =>
+        std.sync.Shared.with_mutex(ft.inner) { mut st =>
+            st.hooks.push(move hook)
+        }
     }
 }
 
@@ -1179,6 +1183,69 @@ pub fn FulltextIndex.ensure_indexed_initial(
     }
 }
 
+// Charge live path and term strings, posting positions and the backing
+// buffers. Stop inspecting a scope as soon as it exceeds the copy budget.
+priv const replay_copy_limit: u64 = 8u64 * 1024u64 * 1024u64
+
+priv fn scope_copy_bytes(inv: ScopedInverted) -> u64 {
+    if inv.docs.len() > 4096u64 || inv.postings.len() > 8192u64 { return replay_copy_limit + 1u64 }
+    let bytes = inv.docs.cap() * 320u64 + inv.free_slots.cap() * 4u64 +
+        inv.saturated.rows.cap() * 64u64 + inv.postings.len() * 320u64
+    for doc in inv.docs.view_of() {
+        bytes = bytes.saturating_add(doc.path.bytes.len() * 2u64 + doc.terms.cap() * 64u64)
+        if bytes > replay_copy_limit { return bytes }
+        for entry in doc.terms.view_of() {
+            bytes = bytes.saturating_add(entry.term.len())
+        }
+    }
+    inv.postings.for_each { term, list =>
+        bytes = bytes.saturating_add(term.len() + list.rows.cap() * 64u64)
+    }
+    bytes
+}
+
+priv fn can_stage_text(st: FulltextState, lag: u64) -> bool {
+    if lag < 128u64 || st.hooks.len() != 0u64 || st.invalidation_log.len() != 0u64 ||
+       st.per_index.len() > 32u64 { return false }
+    let slots = st.global.docs.len()
+    let bytes = scope_copy_bytes(st.global)
+    st.per_index.for_each { _, inv =>
+        slots = slots.saturating_add(inv.docs.len())
+        if slots <= 4096u64 && bytes <= replay_copy_limit {
+            bytes = bytes.saturating_add(scope_copy_bytes(inv))
+        }
+    }
+    slots <= 4096u64 && bytes <= replay_copy_limit && lag >= slots / 8u64
+}
+
+priv fn replay_page(
+    mut st: FulltextState, defs: [zdb_core.model.schema.IndexDef],
+    move page: zdb_core.partition.change_journal.CommitPage,
+) {
+    let through = page.through_revision
+    for ev in move page.events {
+        if ev.revision <= st.indexed_revision { continue }
+        if ev.op == .Delete {
+            apply_doc_to_state(mut st, defs, ev.record_path, .None, ev.revision)
+        } else if !(ev.after_or_delta is .Absent) {
+            apply_doc_to_state(mut st, defs, ev.record_path, .Some(ev.after_or_delta), ev.revision)
+        }
+    }
+    if through > st.indexed_revision { st.indexed_revision = through }
+}
+
+// The caller releases the old image after dropping the index mutex.
+priv fn publish_replay(mut st: FulltextState, mut image: FulltextState, generation: u64) -> bool {
+    if !st.initialized || st.checked_catalog != .Some(generation) { return false }
+    if st.indexed_revision >= image.indexed_revision { return true }
+    let global = std.mem.replace(mut image.global, ScopedInverted.new())
+    image.global = std.mem.replace(mut st.global, move global)
+    let per_index = std.mem.replace(mut image.per_index, std.Map.new())
+    image.per_index = std.mem.replace(mut st.per_index, move per_index)
+    st.indexed_revision = image.indexed_revision
+    true
+}
+
 pub fn FulltextIndex.catch_up_to_revision(
     ft: FulltextIndex,
     target_revision: u64,
@@ -1244,29 +1311,46 @@ pub fn FulltextIndex.catch_up_to_revision(
             _ => fail FulltextError.StorageFailure,
         }
         defer stream.close()
+        let staged: Option<FulltextState> = if target_revision - cur_rev < 128u64 { .None } else {
+            ft.admission.lock_exclusive()
+            defer ft.admission.unlock_exclusive()
+            std.sync.Shared.with_mutex(ft.inner) { st =>
+                if st.initialized && st.indexed_revision == cur_rev && st.checked_catalog == .Some(generation) &&
+                   can_stage_text(st, target_revision - cur_rev) {
+                    Option.Some(st.clone())
+                } else { Option.None }
+            }
+        }
+        let private_replay = staged is .Some(_)
+        let image = move staged ?? FulltextState.empty(pid)
         let count = 0u64
         while true {
-            let page = try { stream.next_commits(64u64)? } catch {
+            let page = try { stream.next_commits(if private_replay { 256u64 } else { 64u64 })? } catch {
                 zdb_core.partition.change_journal.JournalError.CorruptJournalEntry => fail FulltextError.CorruptJournalEntry,
                 _ => fail FulltextError.StorageFailure,
             }
+            count = count + page.events.len()
             let through = page.through_revision
-            let events = move page.events
-            count = count + events.len()
+            if private_replay {
+                replay_page(mut image, ft_defs.view_of(), move page)
+            } else {
+                ft.admission.lock_exclusive()
+                defer ft.admission.unlock_exclusive()
+                std.sync.Shared.with_mutex(ft.inner) { mut st =>
+                    replay_page(mut st, ft_defs.view_of(), move page)
+                }
+            }
+            if through == target_revision { break }
+        }
+        if private_replay {
+            // A changed catalog or newer image wins over this replay.
             ft.admission.lock_exclusive()
             defer ft.admission.unlock_exclusive()
             std.sync.Shared.with_mutex(ft.inner) { mut st =>
-                for ev in move events {
-                    if ev.revision <= st.indexed_revision { continue }
-                    if ev.op == .Delete {
-                        apply_doc_to_state(mut st, ft_defs.view_of(), ev.record_path, .None, ev.revision)
-                    } else if !(ev.after_or_delta is .Absent) {
-                        apply_doc_to_state(mut st, ft_defs.view_of(), ev.record_path, .Some(ev.after_or_delta), ev.revision)
-                    }
+                if !publish_replay(mut st, mut image, generation) {
+                    fail FulltextError.IndexNotFound
                 }
-                if through > st.indexed_revision { st.indexed_revision = through }
             }
-            if through == target_revision { break }
         }
         return JournalStepOutcome {
             applied_events: count, from_revision: cur_rev, to_revision: target_revision, rebuilt: false,
@@ -1692,6 +1776,34 @@ test "partition_fulltext_initial_rebuild_and_journal_catchup_with_retention_fall
         let last = ft.catch_up_to_revision(71u64, .None)?
         assert !last.rebuilt && last.applied_events == 2u64 && ft.indexed_revision() == 71u64
         assert ft.search(.Some(3u32), "consensus", .AllTerms, 10u64)?.len() == 0u64
+        // A private page can complete before a corrupt entry is read.
+        // No part of the new image may escape, even after the first page.
+        let staged = zdb_core.storage.wal.WriteBatch.new()
+        for r in 72u64..400u64 {
+            zdb_core.partition.change_journal.ChangeJournal.append_to_batch(mut staged, "p0",
+                zdb_core.model.mutation.ChangeEvent {
+                    partition_id: "p0", revision: r, ordinal: 0u32, tx_id: r, mutation_id: "m$r",
+                    record_path: zdb_core.model.path.Path.parse("/articles/a1")?,
+                    op: .Delete, changed_fields: Vec.new(), before_indexed_fields: .Absent, after_or_delta: .Absent,
+                })?
+        }
+        let bad = zdb_core.codec.storage_codec.encode_change_journal_key("p0", 400u64, 0u32)
+        staged.put(bad.view_of(), [0xffu8])
+        let _ = lsm.apply_write_batch(staged, true)?
+        assert (try { ft.catch_up_to_revision(400u64, .None)? }) is .Err(.CorruptJournalEntry)
+        assert ft.indexed_revision() == 71u64
+        assert ft.search(.Some(3u32), "quantum", .AllTerms, 10u64)?.len() == 1u64
+        let fixed = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.append_to_batch(mut fixed, "p0",
+            zdb_core.model.mutation.ChangeEvent {
+                partition_id: "p0", revision: 400u64, ordinal: 0u32, tx_id: 400u64, mutation_id: "done",
+                record_path: zdb_core.model.path.Path.parse("/articles/a1")?,
+                op: .Delete, changed_fields: Vec.new(), before_indexed_fields: .Absent, after_or_delta: .Absent,
+            })?
+        let _ = lsm.apply_write_batch(fixed, true)?
+        let _ = ft.catch_up_to_revision(400u64, .None)?
+        assert ft.indexed_revision() == 400u64
+        assert ft.search(.Some(3u32), "quantum", .AllTerms, 10u64)?.len() == 0u64
     }
 }
 
@@ -1862,4 +1974,26 @@ test "fulltext query-only token counts match the posting analyzer" {
             assert selected.frequencies[i] == expected
         }
     }
+}
+
+test "Fulltext replay requires the same catalog and never overwrites a newer revision" {
+    let st = FulltextState.empty("p")
+    let image = FulltextState.empty("p")
+    image.indexed_revision = 300u64
+    assert !publish_replay(mut st, mut image, 1u64)
+    st.initialized = true
+    st.checked_catalog = .Some(2u64)
+    st.indexed_revision = 200u64
+    assert !publish_replay(mut st, mut image, 1u64)
+    assert st.indexed_revision == 200u64
+    st.indexed_revision = 301u64
+    assert publish_replay(mut st, mut image, 2u64)
+    assert st.indexed_revision == 301u64
+    image.indexed_revision = 302u64
+    assert publish_replay(mut st, mut image, 2u64)
+    assert st.indexed_revision == 302u64
+    assert !can_stage_text(st, 1u64)
+    assert can_stage_text(st, 512u64)
+    st.hooks.push(InvalidationHook { filter_index_id: .None })
+    assert !can_stage_text(st, 512u64)
 }

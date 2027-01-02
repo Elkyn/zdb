@@ -417,9 +417,9 @@ JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChangesChecked(
     }
     uint64_t expected = (uint64_t)epoch;
     ZdbBuffer out = {0};
-    ZdbStatus status = normalize_status(zdb_pull_changes_checked(
+    ZdbStatus status = normalize_status(zdb_pull_changes_ex(
         h, pid_utf, (uint64_t)after_rev, (uint32_t)ordinal, has_epoch ? &expected : NULL,
-        (const uint8_t*)auth.bytes, auth.len, &out));
+        (const uint8_t*)auth.bytes, auth.len, 1u, &out));
     release_auth(env, auth);
     free(pid_utf);
 

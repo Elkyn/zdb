@@ -100,7 +100,9 @@ For an embedded journal read, pass `-1L` as the revision to start at the beginni
 
 Call `reconnect` after restoring connectivity. The client flushes queued writes and resumes each partition from its last saved revision and ordinal. Check `report.incomplete` before treating the local view as current. Call `reconnect` again after a transient failure or when the page limit leaves work pending.
 
-An empty authenticated [change pull](../../docs/STORAGE.md#resuming-a-change-pull) can request a fresh snapshot. The client loads the watched query pages first. It then reads each live cached path or watched path missing from those full records. Projections and counts cannot satisfy a document read. A refresh with **P** query pages and **N** uncovered paths uses **P + N** sequential reads.
+An empty authenticated [change pull](../../docs/STORAGE.md#resuming-a-change-pull) requires a fresh snapshot. The client loads the watched query pages first. It then reads each live cached path or watched path missing from those full records. Projections and counts cannot satisfy a document read. With P query pages and N uncovered paths, expect P + N reads. The remote client runs up to eight exact reads concurrently. A custom transport can opt in by implementing `ConcurrentQueryTransport`. This also applies to an idle reconnect.
+
+The client requests record generations on change pulls. If a cached record has generation zero, read the record from the server before using a generation precondition. The server can supply the generation even when the change is the first one this device has seen.
 
 On a database restore the SDK saves the new epoch, the affected partition IDs and the live paths it must recover in a single file replacement. Old payloads and cursors are discarded. If a pull fails, reopen the same store and call `reconnect()`. No partition list is needed. The SDK removes each recovery entry when it saves a complete journal replay or a complete snapshot. The Kotlin reader accepts offline store formats 1 through 4 and writes format 4.
 

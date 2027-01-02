@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
@@ -176,7 +178,7 @@ class ZdbRemoteClient(
     override val defaultClientId: String = "kotlin-remote-${UUID.randomUUID().toString().take(8)}",
     val reconnectPolicy: ReconnectPolicy = ReconnectPolicy(),
     val requestTimeoutMs: Long = 15_000L
-) : ZdbTransport, ZdbDocumentOperations, Closeable {
+) : ConcurrentQueryTransport, ZdbDocumentOperations, Closeable {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val closed = AtomicBoolean(false)
@@ -192,6 +194,9 @@ class ZdbRemoteClient(
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
 
     private val pending = ConcurrentHashMap<Long, CompletableFuture<WireResponse>>()
+    // The JDK WebSocket allows a single pending binary send. Replies
+    // remain independent and can complete in any request-id order.
+    private val sendMutex = Mutex()
     private val subsByLocalId = ConcurrentHashMap<String, ActiveFlowSubscription>()
     private val subsByServerId = ConcurrentHashMap<Long, ActiveFlowSubscription>()
 
@@ -463,7 +468,12 @@ class ZdbRemoteClient(
         }
         pending[requestId] = fut
         try {
-            conn.sendBinary(frame).awaitFuture()
+            sendMutex.withLock {
+                if (activeConn.get() !== conn) {
+                    throw ZdbException(ZdbStatus.INTERNAL_ERROR, "Connection changed before send")
+                }
+                if (!fut.isDone) conn.sendBinary(frame).awaitFuture()
+            }
             val resp = fut.awaitFuture()
             if (resp.msgType != expectedType) {
                 throw ZdbException(
@@ -558,7 +568,7 @@ class ZdbRemoteClient(
         )
     )
 
-    suspend fun query(req: QueryRequest): QueryResponse {
+    override suspend fun query(req: QueryRequest): QueryResponse {
         val reqId = nextRequestId()
         val frame = WireCodec.encodeQueryReq(reqId, req)
         val payload = sendRequest(reqId, frame, MsgType.QUERY_RESP)
@@ -827,7 +837,7 @@ class ZdbRemoteClient(
         afterOrdinal: Long? = null
     ): SyncPullResp {
         val reqId = nextRequestId()
-        val frame = WireCodec.encodeSyncPullReq(reqId, partitionId, afterRevision, expectedEpoch, afterOrdinal)
+        val frame = WireCodec.encodeSyncPullReq(reqId, partitionId, afterRevision, expectedEpoch, afterOrdinal, generations = true)
         val payload = sendRequest(reqId, frame, MsgType.SYNC_PULL_RESP)
         return WireCodec.decodeSyncPullResp(payload)
     }

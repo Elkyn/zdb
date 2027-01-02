@@ -38,6 +38,12 @@ static void check_paging(const char *dir) {
     assert(zdb_pull_changes_checked(db, "notes", UINT64_MAX, 7, &epoch, NULL, 0, &out) == ZDB_STATUS_OK);
     assert(le32(out.ptr + 48) == 20 && le32(out.ptr + out.len - 4) == ordinal);
     zdb_buffer_free(&out);
+    assert(zdb_pull_changes_ex(db, "notes", 1, ordinal, &epoch, NULL, 0, 1, &out) == ZDB_STATUS_OK);
+    assert(out.len >= 66 && le32(out.ptr + 48) == 1 && out.ptr[out.len - 9] == 2);
+    assert(le32(out.ptr + out.len - 8) == 1 && le32(out.ptr + out.len - 4) == 0);
+    zdb_buffer_free(&out);
+    assert(zdb_pull_changes_ex(db, "notes", 1, ordinal, &epoch, NULL, 0, 2, &out) == ZDB_STATUS_INVALID_ARGUMENT);
+    assert(!out.ptr && !out.len);
     epoch++;
     assert(zdb_pull_changes_checked(db, "notes", 0, UINT32_MAX, &epoch, NULL, 0, &out) == ZDB_STATUS_FORCE_RESYNC);
     assert(out.len > 17 && out.ptr[16] == ZDB_STATUS_FORCE_RESYNC);
@@ -50,6 +56,10 @@ static void check_paging(const char *dir) {
     assert(zdb_pull_changes_auth(db, "hidden", 0, auth, sizeof(auth) - 1, &out) == ZDB_STATUS_OK);
     assert(out.len == 58 && !le32(out.ptr + 48) && !out.ptr[52] && out.ptr[57] == 1);
     assert(!le32(out.ptr + 24) && !le32(out.ptr + 28) && !le32(out.ptr + 32) && !le32(out.ptr + 36));
+    zdb_buffer_free(&out);
+    assert(zdb_pull_changes_ex(db, "hidden", UINT64_MAX, 7, NULL, auth, sizeof(auth) - 1, 1, &out) == ZDB_STATUS_OK);
+    assert(out.len == 58 && !le32(out.ptr + 24) && !le32(out.ptr + 28) && !le32(out.ptr + 48));
+    assert(!out.ptr[52] && le32(out.ptr + 53) == UINT32_MAX && out.ptr[57] == 1);
     zdb_buffer_free(&out);
     assert(zdb_pull_changes_auth(db, "hidden", 4, auth, sizeof(auth) - 1, &out) == ZDB_STATUS_OK);
     assert(out.len >= 57 && le32(out.ptr + 48) == 1 && le32(out.ptr + 24) == 5);

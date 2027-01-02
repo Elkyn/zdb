@@ -22,6 +22,7 @@ import {
   cloneValue,
   evalQueryRecords,
   getFieldByPath,
+  getRecordSubpath,
   pathHasPrefix,
   stripQueryMetadata,
 } from "./cache.ts";
@@ -454,7 +455,7 @@ export class ReactiveMirror {
       };
     }
 
-    const val = resolved.subpath === "" ? rec.payload : getFieldByPath(rec.payload, resolved.subpath);
+    const val = resolved.subpath === "" ? rec.payload : getRecordSubpath(rec.payload, resolved.subpath);
     const includedRefs =
       req.includeRefs && req.includeRefs.length > 0
         ? this.resolveRefsSync([rec], req.includeRefs)

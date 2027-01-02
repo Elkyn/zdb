@@ -2012,6 +2012,7 @@ export function encodeSyncPullReqInto(
   afterRevision: bigint,
   expectedEpoch?: bigint,
   afterOrdinal?: number,
+  generations = false,
 ): Uint8Array {
   validateSyncOrdinal(afterOrdinal);
   w.beginFrame();
@@ -2028,7 +2029,7 @@ export function encodeSyncPullReqInto(
     w.writeU8(1);
     w.writeU32Le(afterOrdinal);
   }
-  return w.finishFrame(MsgType.SYNC_PULL_REQ, requestId);
+  return w.finishFrame(MsgType.SYNC_PULL_REQ, requestId, generations ? 1 : 0);
 }
 
 export function encodeSyncPullReq(
@@ -2037,8 +2038,9 @@ export function encodeSyncPullReq(
   afterRevision: bigint,
   expectedEpoch?: bigint,
   afterOrdinal?: number,
+  generations = false,
 ): Uint8Array {
-  return encodeSyncPullReqInto(new ByteWriter(80), requestId, partitionId, afterRevision, expectedEpoch, afterOrdinal);
+  return encodeSyncPullReqInto(new ByteWriter(80), requestId, partitionId, afterRevision, expectedEpoch, afterOrdinal, generations);
 }
 
 export function decodeSyncPullResp(payload: Uint8Array): SyncPullResp {
@@ -2059,13 +2061,20 @@ export function decodeSyncPullResp(payload: Uint8Array): SyncPullResp {
     let lastOrdinal = 0xffffffff;
     const trailerLength = r.remaining;
     if (trailerLength !== 0) {
-      if (trailerLength !== 5 && trailerLength !== 6) throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Invalid change page trailer length");
+      if (trailerLength !== 5 && trailerLength !== 6 && trailerLength !== 6 + 8 * count) throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Invalid change page trailer length");
       const flag = r.readU8();
       if (flag > 1) throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Invalid change page flag");
       hasMore = flag === 1;
       lastOrdinal = r.readU32Le();
     }
     const response = { databaseEpoch, currentRevision, gcFloorRevision, securityVersion, events, hasMore, lastOrdinal };
+    if (trailerLength > 6) {
+      if (r.readU8() !== 2) throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Invalid change generation tag");
+      for (const event of events) {
+        const generation = r.readU64Le();
+        if (generation !== 0n) event.generation = generation;
+      }
+    }
     if (trailerLength !== 6) return response;
     if (r.readU8() !== 1 || hasMore || count !== 0 || gcFloorRevision !== 0n) {
       throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Invalid change page trailer");

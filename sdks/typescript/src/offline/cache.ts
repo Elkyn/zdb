@@ -272,7 +272,9 @@ export function pathHasPrefix(path: string, prefix: string): boolean {
   return path.length === prefix.length || path[prefix.length] === "/";
 }
 
-export function getFieldByPath(payload: ZdbValue, fieldPath: string): ZdbValue {
+export const getFieldByPath = getFieldValueByPath;
+
+export function getRecordSubpath(payload: ZdbValue, fieldPath: string): ZdbValue {
   if (
     payload === ABSENT ||
     payload === null ||
@@ -416,9 +418,34 @@ export function projectPayload(payload: ZdbValue, fields: string[]): ZdbValue {
   }
   const obj = payload as Record<string, ZdbValue>;
   const out: Record<string, ZdbValue> = {};
-  for (const f of fields) {
-    if (hasOwn(obj, f) && obj[f] !== ABSENT && obj[f] !== undefined) {
-      defineOwnField(out, f, obj[f]);
+  // Projection paths select subtrees. Selecting the whole parent wins
+  // over any narrower paths, regardless of input order.
+  const groups = new Map<string, string[] | null>();
+  for (const path of fields) {
+    if (!path) continue;
+    const dot = path.indexOf(".");
+    if (dot < 0) {
+      groups.set(path, null);
+      continue;
+    }
+    const key = path.slice(0, dot);
+    if (groups.get(key) === null) continue;
+    const children = groups.get(key) ?? [];
+    children.push(path.slice(dot + 1));
+    groups.set(key, children);
+  }
+  for (const [key, children] of groups) {
+    if (!hasOwn(obj, key)) continue;
+    const value = obj[key];
+    if (value === ABSENT || value === undefined) continue;
+    if (children === null) {
+      defineOwnField(out, key, value);
+    } else if (value !== null && typeof value === "object" && !Array.isArray(value) &&
+               !(value instanceof Uint8Array) && !isZdbTaggedValue(value)) {
+      const child = projectPayload(value, children);
+      if (child !== null && typeof child === "object" && Object.keys(child).length) {
+        defineOwnField(out, key, child);
+      }
     }
   }
   return out;
@@ -656,6 +683,7 @@ export function evalQueryRecords(
         if (d < baseDepth || d - baseDepth > req.depth) continue;
       }
     }
+    if (orderBy.some(({ field }) => field !== "__path__" && getFieldByPath(rec.payload, field) === ABSENT)) continue;
     if (!matchesAllFilters(rec.payload, rec.path, filters)) continue;
     if (orGroups.length > 0 && !matchesOrGroups(rec.payload, rec.path, orGroups)) continue;
     if (fulltext && !matchesFulltextQuery(rec.payload, fulltext)) continue;
@@ -1652,10 +1680,23 @@ export class NormalizedRecordCache {
     return withCacheWriter(this.storage, () => this.putRecordLocked(rec, gen));
   }
 
+  async confirmGeneration(path: string, revision: bigint, generation: bigint, authGeneration: number): Promise<void> {
+    await withCacheWriter(this.storage, async () => {
+      await this.assertStorageOwnership(authGeneration);
+      const current = this.records.get(path);
+      if (!current || current.revision !== revision || generation <= 0n || current.generation === generation) return;
+      const confirmed = { ...current, generation };
+      await this.persistRecord(confirmed, authGeneration);
+      this.records.set(path, confirmed);
+    });
+  }
+
   private async putRecordLocked(rec: RecordEnvelope, expectedGeneration?: number): Promise<void> {
     const gen = expectedGeneration ?? this.authGeneration;
     await this.assertStorageOwnership(gen);
     const cloned = stripQueryMetadata(rec);
+    const current = this.records.get(cloned.path);
+    if (current && current.revision > cloned.revision) return;
     await this.persistRecord(cloned, gen);
     this.records.set(cloned.path, cloned);
     let metaDirty = this.clampBootstrappedCheckpointForPath(
@@ -1890,7 +1931,7 @@ export class NormalizedRecordCache {
         partitionId: ev.partitionId,
         path: ev.recordPath,
         revision: ev.revision,
-        generation: existing?.generation ?? 1n,
+        generation: ev.generation ?? existing?.generation ?? 0n,
         deleted: false,
         payload: cloneValue(ev.afterOrDelta),
       };
@@ -1916,21 +1957,20 @@ export class NormalizedRecordCache {
         partitionId: ev.partitionId,
         path: ev.recordPath,
         revision: ev.revision,
-        generation: existing?.generation ?? 1n,
+        generation: ev.generation ?? existing?.generation ?? 0n,
         deleted: true,
         payload: {},
       };
       await this.persistRecord(tomb, gen);
       this.records.set(tomb.path, tomb);
     } else {
-      const nextGen =
-        ev.op === ChangeOp.INSERT
-          ? existing
-            ? existing.deleted
-              ? existing.generation + 1n
-              : existing.generation
-            : 1n
-          : existing?.generation ?? 1n;
+      // A legacy page can begin midway through the life of a record.
+      const prior = existing?.generation ?? 0n;
+      const nextGen = ev.generation ?? (
+        ev.op === ChangeOp.INSERT && existing?.deleted
+          ? prior > 0n && prior < 0xffff_ffff_ffff_ffffn ? prior + 1n : 0n
+          : prior
+      );
       const updated: RecordEnvelope = {
         partitionId: ev.partitionId,
         path: ev.recordPath,

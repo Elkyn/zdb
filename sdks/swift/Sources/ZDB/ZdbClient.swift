@@ -149,6 +149,9 @@ public protocol ZdbTransport: AnyObject, Sendable {
     func pullChanges(partitionId: String, afterRevision: UInt64, expectedEpoch: UInt64?, afterOrdinal: UInt32?) async throws -> SyncPullResp
 }
 
+/// Transports that can multiplex independent reads on one session.
+public protocol ConcurrentQueryTransport: ZdbTransport {}
+
 public extension ZdbTransport {
     func pullChanges(
         partitionId: String,
@@ -538,10 +541,10 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
             auth.withUnsafeBytes { raw in
                 let ptr = raw.bindMemory(to: UInt8.self).baseAddress
                 if var epoch = expectedEpoch {
-                    return zdb_pull_changes_checked(h, pid, afterRevision, afterOrdinal ?? UInt32.max,
-                                                    &epoch, ptr, auth.count, &outBuf)
+                    return zdb_pull_changes_ex(h, pid, afterRevision, afterOrdinal ?? UInt32.max,
+                                                    &epoch, ptr, auth.count, 1, &outBuf)
                 }
-                return zdb_pull_changes_cursor(h, pid, afterRevision, afterOrdinal ?? UInt32.max, ptr, auth.count, &outBuf)
+                return zdb_pull_changes_ex(h, pid, afterRevision, afterOrdinal ?? UInt32.max, nil, ptr, auth.count, 1, &outBuf)
             }
         }
         return try decodeFrameResponse(status: status, outBuf: outBuf, expectedType: .syncPullResp) {
@@ -1756,15 +1759,34 @@ public final class ZdbClient: @unchecked Sendable {
                 paths.insert(boundary.boundaryPath)
             }
         }
-        if paths.isEmpty && queries.isEmpty {
-            // With no known scope only try a collection the registry assigns
-            // to this partition. Never accept another partition's watermark.
-            for path in ["/orgs/\(id)", "/\(id)"] where store.boundaries.resolveCollectionPartition(path) == id {
-                queries.append(QueryRequest(path: path))
-                break
-            }
+        if paths.isEmpty && queries.isEmpty, let path = store.boundaries.implicitCollection(for: id),
+           store.boundaries.resolveCollectionPartition(path) == id {
+            queries.append(QueryRequest(path: path))
         }
         return queries + paths.sorted().map { QueryRequest(path: $0, exactGet: true) }
+    }
+
+    private func readRefreshWindow(
+        _ requests: [QueryRequest],
+        session: OfflineSessionToken
+    ) async -> [String: Result<QueryResponse, Error>] {
+        await withTaskGroup(of: (String, Result<QueryResponse, Error>).self) { group in
+            for request in requests {
+                group.addTask { [store, transport] in
+                    do {
+                        try Task.checkCancellation()
+                        try store.assertSessionCurrent(session, operation: "resyncing partition")
+                        let response = try await transport.executeQuery(request)
+                        return (request.path, .success(response))
+                    } catch {
+                        return (request.path, .failure(error))
+                    }
+                }
+            }
+            var results: [String: Result<QueryResponse, Error>] = [:]
+            for await (path, result) in group { results[path] = result }
+            return results
+        }
     }
 
     private func resyncPartitionSnapshot(
@@ -1776,10 +1798,14 @@ public final class ZdbClient: @unchecked Sendable {
         var floor: UInt64?
         var records: [String: RecordEnvelope] = [:]
         var coverage: [(QueryRequest, UInt64)] = []
-        for root in refreshRequests(for: seed) {
+        let requests = refreshRequests(for: seed)
+        var pending: [String: Result<QueryResponse, Error>] = [:]
+        for (index, root) in requests.enumerated() {
             // Only complete rows enter records. A projection, count or
             // missing match cannot replace a cached document read.
             if root.exactGet && records[root.path] != nil { continue }
+            var collected = Set<String>()
+            var continuations = Set<String>()
             var request = root
             var pages = 0
             var snapshot: UInt64?
@@ -1788,7 +1814,31 @@ public final class ZdbClient: @unchecked Sendable {
                 try store.assertSessionCurrent(session, operation: "resyncing partition")
                 let page: QueryResponse
                 do {
-                    page = try await transport.executeQuery(request)
+                    if root.exactGet && transport is any ConcurrentQueryTransport {
+                        if pending[root.path] == nil {
+                            var batch: [QueryRequest] = []
+                            for item in requests[index...] {
+                                guard item.exactGet, batch.count < 8 else { break }
+                                if records[item.path] == nil { batch.append(item) }
+                            }
+                            pending = await readRefreshWindow(batch, session: session)
+                            try Task.checkCancellation()
+                            try store.assertSessionCurrent(session, operation: "resyncing partition")
+                            // A denial takes precedence over a transport failure.
+                            for case .failure(let error) in pending.values {
+                                if (error as? ZdbError)?.code == .permissionDenied { throw error }
+                            }
+                        }
+                        guard let reply = pending.removeValue(forKey: root.path) else { return false }
+                        if case .failure(let error) = reply,
+                           error is URLError || (error as? ZdbError)?.code == .internalError {
+                            page = try await transport.executeQuery(root)
+                        } else {
+                            page = try reply.get()
+                        }
+                    } else {
+                        page = try await transport.executeQuery(request)
+                    }
                 } catch {
                     try Task.checkCancellation()
                     try store.assertSessionCurrent(session, operation: "resyncing partition")
@@ -1803,7 +1853,11 @@ public final class ZdbClient: @unchecked Sendable {
                 try store.assertSessionCurrent(session, operation: "resyncing partition")
                 guard epoch == 0 || page.databaseEpoch == epoch,
                       snapshot == nil || snapshot == page.snapshotRevision,
-                      page.items.allSatisfy({ $0.partitionId == partitionId && (!root.exactGet || $0.path == root.path) })
+                      !root.exactGet || page.items.count <= 1,
+                      page.items.allSatisfy({
+                          $0.partitionId == partitionId &&
+                            (root.exactGet ? $0.path == root.path : collected.insert($0.path).inserted)
+                      })
                 else { return false }
                 epoch = page.databaseEpoch
                 snapshot = page.snapshotRevision
@@ -1820,9 +1874,13 @@ public final class ZdbClient: @unchecked Sendable {
                     break
                 }
                 pages += 1
-                guard !root.exactGet, pages < maxSyncPullPages, cursor != request.pageCursor,
+                guard !root.exactGet, pages < maxSyncPullPages, continuations.insert(cursor.lastPath).inserted,
                       cursor.queryHash != 0, cursor.databaseEpoch == epoch,
                       cursor.snapshotRevision == page.snapshotRevision else { return false }
+                if let previous = request.pageCursor,
+                   previous.queryHash != cursor.queryHash || previous.securityVersion != cursor.securityVersion {
+                    return false
+                }
                 request = root.resuming(at: cursor)
             }
         }

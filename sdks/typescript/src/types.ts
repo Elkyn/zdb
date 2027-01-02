@@ -623,6 +623,8 @@ export const ChangeOp = {
 export type ChangeOp = (typeof ChangeOp)[keyof typeof ChangeOp];
 
 export interface ChangeEvent {
+  /** Record generation at this revision, when supplied by the journal. */
+  generation?: bigint;
   partitionId: string;
   revision: bigint;
   ordinal: number;

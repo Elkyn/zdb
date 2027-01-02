@@ -798,12 +798,12 @@ pub fn zdb_napi_register_policy(env: u64, cbinfo: u64) -> u64 {
 @c_fn("zdb_napi_pull_changes")
 pub fn zdb_napi_pull_changes(env: u64, cbinfo: u64) -> u64 {
     provide { std.Unsafe, Napi, std.sys.SystemFs, std.sys.Clock.Live } {
-        let (argc, argv) = match get_cb_args(env, cbinfo, 6u64) {
+        let (argc, argv) = match get_cb_args(env, cbinfo, 7u64) {
             .Some(pair) => pair,
-            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pullChanges(handle, partitionId, afterRev, authCtx?, afterOrdinal?, expectedEpoch?) requires 3-6 args"),
+            .None => return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pullChanges(handle, partitionId, afterRev, authCtx?, afterOrdinal?, expectedEpoch?, flags?) requires 3-7 args"),
         }
-        if argc < 3u64 || argc > 6u64 {
-            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pullChanges(handle, partitionId, afterRev, authCtx?, afterOrdinal?, expectedEpoch?) requires 3-6 args")
+        if argc < 3u64 || argc > 7u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pullChanges(handle, partitionId, afterRev, authCtx?, afterOrdinal?, expectedEpoch?, flags?) requires 3-7 args")
         }
         let h = match unwrap_open_handle(env, argv[0]) {
             .Some(tok) => tok,
@@ -845,6 +845,10 @@ pub fn zdb_napi_pull_changes(env: u64, cbinfo: u64) -> u64 {
                 .Some(expected)
             }
         } else { .None }
+        let flags = if argc >= 7u64 { read_u64_arg(env, argv[6]) ?? std.u64.MAX } else { 0u64 }
+        if flags > 1u64 {
+            return throw_err(env, c"ZDB_INVALID_ARGUMENT", c"pull flags must be 0 or 1")
+        }
         let (has_auth, auth_vec): (bool, Vec<u8>) = if argc >= 4u64 {
             match read_optional_auth_arg(env, argv[3]) {
                 .Some(.Some(v)) => (true, move v),
@@ -864,7 +868,7 @@ pub fn zdb_napi_pull_changes(env: u64, cbinfo: u64) -> u64 {
             zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
-            zdb_cabi.pull_changes_with_auth(h, pid, after_rev, auth_slice, ordinal, epoch)
+            zdb_cabi.pull_changes_with_auth(h, pid, after_rev, auth_slice, ordinal, epoch, flags == 1u64)
         }
         match move res.frame {
             .Some(frame) => create_buffer_from_bytes(env, frame.view_of()),

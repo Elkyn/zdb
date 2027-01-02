@@ -1,80 +1,86 @@
-# ZDB Binary Codecs Specification (`SPEC_CODECS.md`)
+# Hemefox binary formats
 
-**Status**: Canonical (v0.1)
-**Modules**: `core/codec/storage_codec.zig`, `core/codec/wire_codec.zig`, `core/codec/wire_payloads.zig`, `core/codec/ffi_codec.zig`
+Storage keys and records use big-endian numbers. Network frames use little-endian numbers. Within each format, `bytes` means a `u32` length followed by exactly that many bytes. Text uses UTF-8. Square brackets mark optional fields. The layout tables list fields in encoding order.
 
----
+## Storage
 
-## 1. Storage Codec (`storage_codec.zig`)
+### Keys
 
-All keys are big-endian and strictly lexicographically order-preserving (`std.mem.order(u8, encode(a), encode(b)) == Value.compare(a, b)`).
+Each key starts with a family byte and an escaped partition ID. Escape an embedded `00` byte as `00 ff` and terminate the result with `00 00`. In this table `E(s)` means the complete escaped string, including that terminator.
 
-### 1.1 Key Families
-| Prefix | Key Layout | Value |
-| :---: | :--- | :--- |
-| `0x01` | `0x01 \| enc_bytes(partition_id) \| enc_bytes(path)` | `RecordEnvelope(rev: u64 BE, gen: u64 BE, deleted: u8, payload)` |
-| `0x02` | `0x02 \| enc_bytes(partition_id) \| index_id (u32 BE) \| enc_tuple(...) \| enc_bytes(path)`; Geo index key: `0x02 \| enc_bytes(partition_id) \| index_id (u32 BE) \| [prefix_comps...] \| 0x0A \| hilbert_u64_be \| enc_bytes(path)` | `∅` (0 bytes) |
-| `0x03` | `0x03 \| enc_bytes(partition_id) \| revision (u64 BE) \| ordinal (u32 BE)` | `ChangeEvent` |
-| `0x04` | `0x04 \| enc_bytes(partition_id) \| enc_bytes(client_id) \| enc_bytes(mutation_id)` | `MutationReceipt` |
-| `0x05` | `0x05 \| enc_bytes(partition_id) \| enc_bytes(meta_key)` | Metadata value (`database_epoch`, `security_version`, `next_revision`, `gc_floor_revision`, `index_state`, `raft_applied_index`) |
+| Family | After the partition ID | Stored value |
+| --- | --- | --- |
+| `01` | `E(path)` | Record |
+| `02` | `index_id u32`, ordered components, `E(path)` | Secondary entry |
+| `03` | `revision u64`, `ordinal u32` | Journal event |
+| `04` | `E(client_id)`, `E(mutation_id)` | Mutation receipt |
+| `05` | `E(meta_key)` | Metadata |
 
-### 1.2 Byte Escaping & Prefix Bounds
-- `enc_bytes_no_term(b)`: replaces every `0x00` byte with `0x00 0xFF`.
-- `enc_bytes(b)`: `enc_bytes_no_term(b) || 0x00 0x00`.
-- Child prefix scan (`encodeRecordPrefixRange` in `core/codec/storage_codec.zig`) strictly enumerates descendants under path `P` while excluding `P` itself:
-  - **Non-root `P` (`P != "/"`)**:
-    `[0x01 | enc_bytes(partition_id) | enc_bytes_no_term(P ++ "/"), 0x01 | enc_bytes(partition_id) | enc_bytes_no_term(P ++ "/") | 0xFF)`.
-  - **Root `P == "/"` edge case**:
-    Do **not** append a second `'/'`. Because the exact record key for `"/"` ends with the `0x00 0x00` byte-string terminator (`0x01 | enc_bytes(partition_id) | "/" | 0x00 0x00`), the lower bound appends `0x00 0x01` to exclude `"/"` itself while matching every child path `"/..."`:
-    `[0x01 | enc_bytes(partition_id) | "/" | 0x00 0x01, 0x01 | enc_bytes(partition_id) | "/" | 0xFF)`.
+For descendants of a non-root path, form a prefix from the record family, escaped partition, and the escaped path followed by `/` without a terminator. Scan from the prefix inclusive to the prefix plus `ff` exclusive. For the root, use one slash. Append `00 01` to the lower bound to skip the exact root record. The upper bound still ends in `ff`.
 
-### 1.3 Unified Order-Preserving Index Key Value Encoding
+A geographic index inserts an ordered Hilbert cell after its equality fields and before the path. All record and index keys end in a canonical path. The decoder checks the path and its final terminator.
+
+### Ordered components
+
 | Tag | Type | Encoding |
 | :---: | :--- | :--- |
 | `0x01` | `null` | `0x01` |
 | `0x02` | `boolean` | `0x02 \| (0x00 if false else 0x01)` |
 | `0x03` | `number` (`int64` / `float64`) | See Section 1.4 |
-| `0x04` | `timestamp` | `0x04 \| u64_be(@bitCast(ts) ^ (1 << 63))` |
+| `0x04` | `timestamp` | `0x04 \| u64_be(bits(ts) ^ (1 << 63))` |
 | `0x05` | `string` | `0x05 \| enc_bytes(s)` |
 | `0x06` | `bytes` | `0x06 \| enc_bytes(b)` |
 | `0x07` | `reference` | `0x07 \| enc_bytes(path.bytes)` |
 | `0x08` | `array` | `0x08 \| (0x01 \| enc(elem_i))* \| 0x00` |
 | `0x09` | `object` | `0x09 \| (0x01 \| enc_bytes(key_i) \| enc(val_i))* \| 0x00` |
-| `0x0A` | `geo_cell` | `0x0A \| hilbert_u64_be` (64-bit big-endian Hilbert curve cell key for `IndexKind.geo = 5`, `GeoCurve.hilbert64 = 0`) |
+| `0x0A` | `geo_cell` | `0x0A \| hilbert_u64_be` (Hilbert cell in a geographic index) |
 
-**`DESC` Direction**: Every byte of the `ASC` key value encoding is XORed with `0xFF`. Because all encodings are strictly prefix-free, bitwise inversion strictly reverses lexicographical order.
+Descending components complement each byte of the ascending encoding. The path remains ascending and breaks ties.
 
-### 1.4 Unified Numeric Encoding (`0x03`)
-Both `int64` and `float64` encode with tag `0x03` using exponent bias **`32768`** (`biased: u16 = unbiased_exp + 32768`) and 64-bit normalized mantissa `mantissa_norm` (leading `1` bit aligned at bit 63):
+Integers and floating-point numbers share the tag `03`. The next byte selects the numeric class. For a nonzero finite number, bias the binary exponent by 32,768 and store it in a `u16`. Shift the unsigned significand so the leading one occupies bit 63 of a `u64`. Both fields are big-endian.
 
-- `0x03 0x00`: `-Inf`
-- `0x03 0x01 | ~u16_be(biased) | ~u64_be(mantissa_norm)`: negative finite (`< 0`)
-- `0x03 0x02`: `0`, `-0.0`, `+0.0`
-- `0x03 0x03 | u16_be(biased) | u64_be(mantissa_norm)`: positive finite (`> 0`)
-- `0x03 0x04`: `+Inf`
-- `0x03 0x05`: `NaN`
+| Class byte | Value | Following bytes |
+| --- | --- | --- |
+| `00` | Negative infinity | None |
+| `01` | Negative finite | Complemented exponent and significand |
+| `02` | Zero, including signed zero | None |
+| `03` | Positive finite | Exponent and significand |
+| `04` | Positive infinity | None |
+| `05` | NaN | None |
 
-This ensures `encode(int64(5)) == encode(float64(5.0))`, lossless `2^53 < 2^53 + 1` byte ordering, and exact subnormal `f64` coverage (`-1074 + 32768 = 31694`).
+The keys for integer 5 and floating-point 5.0 compare equal. The keys for the integers 2⁵³ and 2⁵³ + 1 remain distinct. The smallest positive subnormal has a biased exponent of 31,694.
 
-### 1.5 Index Catalog Metadata (`IndexKind`, `GeoCurve`, Persistence v1/v2/v3)
+### Records and journal events
 
-- **`IndexKind` (`u8`)**: `scalar = 0`, `composite = 1`, `array_contains = 2`, `fulltext = 3`, `vector = 4`, `geo = 5`.
-- **`GeoCurve` (`u8`)**: `hilbert64 = 0` (`geo_min_level` default `4`, `geo_max_level` default `20`; valid range `1..30` with `geo_min_level <= geo_max_level`).
-- **`IndexDef` Catalog Record (`0x05 | enc_bytes("__catalog__") | enc_bytes("index_def:<10-digit-id>")`)**:
-  - **Base payload (all versions)**:
-    `version (u8: 1 | 2 | 3) | id (u32 LE) | kind (u8) | state (u8) | max_array_index_elements (u32 LE) | name (bytes) | collection_pattern (bytes) | field_count (u32 LE) | (field_name (bytes) | direction (u8))*`.
-  - **v1 (`version = 1`)**: Base payload only (non-vector, non-geo, non-collection-group indexes).
-  - **v2 (`version = 2`)**: Appends a 9-byte vector trailer: `vector_dims (u32 LE) | vector_metric (u8: 0=cosine, 1=l2, 2=dot) | vector_m (u16 LE) | vector_ef_construction (u16 LE)`.
-  - **v3 (`version = 3`, emitted whenever `kind == .geo` or `collection_group == true`)**: Appends `meta_flags (u8)` followed by flagged trailers in ascending bit order:
-    - `0x01`: Vector metadata present — 9 bytes (`vector_dims: u32 LE | vector_metric: u8 | vector_m: u16 LE | vector_ef_construction: u16 LE`).
-    - `0x02`: Geo metadata present — 3 bytes (`geo_curve: u8 | geo_min_level: u8 | geo_max_level: u8`).
-    - `0x04`: `collection_group = true` (boolean flag only; no extra trailing bytes).
+A record stores `revision u64`, `generation u64`, `deleted u8` and the payload. The payload tag is one byte. The network value codec uses the same tags with little-endian lengths and numbers.
 
----
+| Tag | Value | Following data |
+| --- | --- | --- |
+| 0, 1 | Absent, null | None |
+| 2 | Boolean | One byte, 0 or 1 |
+| 3, 4, 5 | Signed integer, double, timestamp | Eight bytes |
+| 6, 7, 8 | String, bytes, reference | `bytes`, with a canonical path for a reference |
+| 9 | Array | `count u32` and that many values |
+| 10 | Object | `count u32` and that many field-name and value pairs |
 
-## 2. Wire Codec (`wire_codec.zig`, `wire_payloads.zig`)
+The journal key supplies the partition, revision and ordinal. The value contains `tx_id u64`, mutation ID and path as `bytes`, `op u8`, a `u32` field count and those field names, then two values for the prior indexed fields and the new state or delta. A known generation adds `01` and a nonzero `u64`. An event without the suffix has unknown generation. A partial or invalid suffix makes the entry unreadable.
 
-### 2.1 16-Byte Little-Endian Frame Header
+### Index catalog
+
+Index definitions use metadata keys of the form `idx_def:42` with the decimal ID in the catalog partition `__catalog__`. Writers emit format 3. Readers accept formats 1 through 3. The following rows are cumulative.
+
+| First version | Fields |
+| --- | --- |
+| 1 | `version u8`, `id u32`, name and collection pattern as `bytes`, `kind u8`, `state u8`, `field_count u16`, then the name as `bytes` and direction as `u8` for each field |
+| 2 | `max_array_index_elements u64`, `vector_dims u32`, `vector_metric u8`, `vector_m u16`, `vector_ef_construction u16`, `geo_curve u8`, `geo_min_level u8`, `geo_max_level u8` |
+| 3 | `collection_group u8` |
+
+Kinds 0 through 5 mean scalar, composite, array membership, full-text, vector and geographic. States 0 through 2 mean building, ready and dropping. Directions 0 and 1 mean ascending and descending. Metrics 0 through 2 mean cosine, squared L2 and negative dot product. Curve 0 is Hilbert64.
+
+## Network frames
+
+### Header
+
 ```text
 Offset  Size  Field
 0       2     magic       (u16 LE = 0x5A44)
@@ -86,16 +92,34 @@ Offset  Size  Field
 12      4     payload_len (u32 LE)
 ```
 
-### 2.2 Message Types
+A frame has 16 header bytes followed by `payload_len` bytes. A response repeats the request ID. Set the reserved field to zero.
+
+### Message numbers
+
 `auth_req (1)`, `auth_resp (2)`, `query_req (3)`, `query_resp (4)`, `mutate_req (5)`, `mutate_resp (6)`, `tx_req (7)`, `tx_resp (8)`, `subscribe_req (9)`, `subscribe_ack (10)`, `subscribe_delta (11)`, `subscribe_resync (12)`, `unsubscribe_req (13)`, `sync_pull_req (14)`, `sync_pull_resp (15)`, `explain_req (16)`, `explain_resp (17)`, `admin_index_req (18)`, `admin_index_resp (19)`, `admin_backup_req (20)`, `admin_backup_resp (21)`, `ping (22)`, `pong (23)`, `error_resp (255)`.
 
-### 2.3 Split Cursors
-- **`Cursor` (Sync / Subscription)**:
-  `{ database_epoch: u64, partition_id: bytes, revision: u64, query_hash: u64, security_version: u64, partition_cursors: []PartitionRevision }`.
-- **`PageCursor` (Query Pagination)**:
-  `{ database_epoch: u64, query_hash: u64, security_version: u64, snapshot_revision: u64, last_sort_tuple: []Value, last_path: Path }`.
+### Cursors
 
-### 2.4 Filter Operators (`FilterOp`)
+A subscription cursor contains the database epoch, partition ID, revision, query hash, security version and partition revisions. A query page cursor contains the database epoch, query hash, security version, snapshot revision, last sort tuple and last path. The two cursors have different layouts. A change pull uses a revision and an optional ordinal.
+
+### Change pulls
+
+For request 14, write a partition ID as `bytes`, `after_revision u64`, `has_epoch u8`, and an optional `expected_epoch u64`. A cursor within a revision adds byte `01` and `after_ordinal u32`. Set header flag `0x0001` to request generations. A starting revision of `UINT64_MAX` means revision zero with no ordinal.
+
+Response 15 begins with four `u64` fields in order, the database epoch, current revision, retention floor and security version. A `u32` count precedes the events. Each event starts with partition ID as `bytes`, `revision u64` and `ordinal u32`. The remaining fields follow the journal value order through the two values, using little-endian lengths and numbers. Operations 0 through 4 mean insert, update, delete, view exit and view invalidation.
+
+Hemefox then writes `has_more u8` and `last_ordinal u32`. The ordinal `UINT32_MAX` marks a completed revision. A decoder can also read pages without either pagination field. Exactly one of the following endings applies after the ordinal.
+
+| Suffix | Meaning |
+| --- | --- |
+| Empty | Base response |
+| `01` | Refresh the authorized snapshot. The event count, retention floor and `has_more` are zero. |
+| `02` and one `u64` per event | Generations in event order, only on a nonempty opted-in page. Zero means unknown. |
+
+Authenticated empty pages have the same layout regardless of flags. See [resuming a change pull](STORAGE.md#resuming-a-change-pull) for checkpoint rules.
+
+### Filter operators
+
 | Code | Name | Operand Type & Wire Validation |
 | :---: | :--- | :--- |
 | `0` | `eq` | Any `Value` |
@@ -107,63 +131,74 @@ Offset  Size  Field
 | `6` | `in` | `array` |
 | `7` | `array_contains` | Any scalar `Value` |
 | `8` | `starts_with` | Valid UTF-8 `string` |
-| `9` | `array_contains_any` | `array` (capped at `32` elements in subscriptions; `max_or_branches` in queries) |
-| `10` | `not_in` | `array` (capped at `32` elements in subscriptions; `max_or_branches` in queries) |
+| `9` | `array_contains_any` | Array, up to 32 elements in subscriptions |
+| `10` | `not_in` | Array, up to 32 elements in subscriptions |
 | `11` | `exists` | `boolean` (`true` = field non-`absent`, `false` = field `absent`) |
 
-### 2.5 `QueryReq` (`msg_type = 3`) Trailing `ext_flags`
-After the base fields (`collection_path`, `flags`, optional `depth`, `filters`, `order_by`, optional `limit`, optional `page_cursor`, `projection`, `include_refs`) and optional legacy `or_groups` (`flags & 0x40`) and `fulltext` (`flags & 0x80`) blocks, `QueryReq` supports a backwards-compatible trailing extension block beginning with `ext_flags (u8)`. Flagged sections are encoded and decoded strictly in ascending bit order:
+### Query request
+
+Request 3 starts with the collection path and a flags byte. The flags identify shallow reads (`01`), count (`02`), depth (`04`), limit (`08`), page cursor (`10`), exact read (`20`), OR groups (`40`) and text search (`80`). The remaining base fields are optional depth, filters, order, optional limit, optional page cursor, projection and included references. OR groups and text search follow when selected.
+
+An optional extension byte selects the following blocks. Write them in ascending bit order. Floating-point parameters must be finite. All lengths and numbers in these blocks are little-endian.
 
 | Bit | Extension | Wire Layout (Little-Endian) |
 | :---: | :--- | :--- |
-| `0x01` | **VectorQuery** | `field (bytes, 1..256) \| metric (u8: 0=cosine, 1=l2, 2=dot) \| ef_search (u16) \| has_max_distance (u8) \| [max_distance (f32)] \| dims (u32, 1..4096) \| values (f32[dims])` — all floats must be finite |
-| `0x02` | **HybridRrfConfig** | `cfg_flags (u8: 0x01 = bm25_only; bits 0xFC must be 0) \| rrf_k (u32) \| bm25_weight (f32) \| vector_weight (f32) \| bm25_k1 (f32) \| bm25_b (f32) \| bm25_k (u32) \| vector_k (u32) \| candidate_multiplier (u16) \| fulltext_match_mode (u8: 0=all_terms, 1=any_term)` — all floats must be finite |
+| `0x01` | **VectorQuery** | `field (bytes, 1..256) \| metric (u8: 0=cosine, 1=l2, 2=dot) \| ef_search (u16) \| has_max_distance (u8) \| [max_distance (f32)] \| dims (u32, 1..4096) \| values (f32[dims])` |
+| `0x02` | **HybridRrfConfig** | `cfg_flags (u8: 0x01 = bm25_only, bits 0xFC must be 0) \| rrf_k (u32) \| bm25_weight (f32) \| vector_weight (f32) \| bm25_k1 (f32) \| bm25_b (f32) \| bm25_k (u32) \| vector_k (u32) \| candidate_multiplier (u16) \| fulltext_match_mode (u8: 0=all_terms, 1=any_term)` |
 | `0x04` | **AggregateSpec** | `group_by_count (u32, <=4) \| group_by (bytes[group_by_count]) \| agg_count (u32, 1..8) \| (alias (bytes, 1..64 UTF-8) \| op (u8: 0=count, 1=sum, 2=avg, 3=min, 4=max) \| has_field (u8) \| [field (bytes)])* \| has_group_limit (u8) \| [group_limit (u32)] \| group_order_by_count (u32, <=16) \| (field (bytes) \| direction (u8))*` |
-| `0x08` | **GeoQuery** | `field (bytes, 1..256 UTF-8) \| kind (u8: 0=near, 1=within_box) \| payload` — `near (0)`: `lat (f64) \| lng (f64) \| radius_meters (f64)`; `within_box (1)`: `min_lat (f64) \| min_lng (f64) \| max_lat (f64) \| max_lng (f64)` (all finite) |
+| `0x08` | **GeoQuery** | `field (bytes, 1..256 UTF-8) \| kind (u8: 0=near, 1=within_box) \| payload`. Near uses `lat (f64) \| lng (f64) \| radius_meters (f64)`. Box uses `min_lat (f64) \| min_lng (f64) \| max_lat (f64) \| max_lng (f64)` (all finite) |
 | `0x10` | **CollectionGroupSpec** | `collection_id (bytes) \| has_scope_prefix (u8) \| [scope_prefix (bytes)] \| has_depth (u8) \| [min_depth (u16) \| max_depth (u16)]` (`0` = unset) |
 
-### 2.6 `QueryResp` (`msg_type = 4`) Trailing `resp_ext_flags`
-After the base fields (`snapshot_revision`, `database_epoch`, `count`, `items`, `next_page_cursor`, `included_refs`), `QueryResp` omits any trailing byte when no extension is present (`resp_ext_flags == 0`). When non-zero, `resp_ext_flags (u8)` is appended followed by flagged sections in ascending bit order:
+### Query response
+
+Response 4 contains the snapshot revision, database epoch, count, items, next-page cursor and included references. If any extensions are present, the server appends a flags byte followed by the selected blocks in ascending bit order.
 
 | Bit | Extension | Wire Layout (Little-Endian) |
 | :---: | :--- | :--- |
 | `0x01` | **Vector Distances** | `count (u32) \| distances (f32[count])` |
-| `0x02` | **Hybrid RRF / BM25 Scores** | `score_flags (u8: 0x01 = bm25_score interleaved; 0x00 = omitted, e.g., under residual RLS) \| count (u32) \| (score (f32) \| [bm25_score (f32)])*` |
-| `0x04` | **Self-Describing `AggregateResult`** | `group_count (u32) \| alias_count (u32) \| aliases (bytes[alias_count]) \| group_by_count (u32) \| group_by (bytes[group_by_count]) \| groups[group_count]: (key_values (Value[group_by_count]) \| agg_values (Value[alias_count]))` |
+| `0x02` | **Hybrid RRF / BM25 Scores** | `score_flags (u8: 0x01 = bm25_score interleaved, 0x00 = omitted, e.g., under residual RLS) \| count (u32) \| (score (f32) \| [bm25_score (f32)])*` |
+| `0x04` | **Aggregate result** | `group_count (u32) \| alias_count (u32) \| aliases (bytes[alias_count]) \| group_by_count (u32) \| group_by (bytes[group_by_count]) \| groups[group_count]: (key_values (Value[group_by_count]) \| agg_values (Value[alias_count]))` |
 | `0x08` | **Geo Distances (meters)** | `count (u32) \| geo_distances_m (f32[count])` |
 
-### 2.7 `SubscribeQuerySpec` Trailing Extension Gate
-Inside `SUBSCRIBE_REQ` (`msg_type = 9`), the optional trailing Class B/C `SubscribeQuerySpec` (`has_spec`, `filters`, `order_by`, `limit`, `or_groups`, `fulltext`, optional `count_only`) may be followed by an optional `sub_ext_flags (u8)`. Decoders strictly reject any non-zero `sub_ext_flags` with `InvalidEncoding`: live subscriptions support extended filter operators (`starts_with`, `array_contains_any`, `not_in`, `exists`), while Hybrid Search, Server-Side Aggregations, Geo / Spatial Search, and Collection Group Queries are one-shot query operations.
+### Subscription filters
 
-### 2.8 `AdminIndexReq` (`msg_type = 18`) v3 Trailer
-Base layout: `action (u8: 0=create, 1=mark_ready, 2=drop, 3=list) | id (u32 LE) | name (bytes) | collection_pattern (bytes) | kind (u8) | state (u8) | max_array_index_elements (u32 LE) | field_count (u32 LE) | (field_name (bytes) | direction (u8))*`.
+Request 9 can carry a query specification with filters, order, limit, OR groups, text search and an optional count flag. If an extension byte follows the count flag it must be zero. Use ordinary queries for hybrid, aggregate, vector, geographic and collection-group reads.
 
-- When `kind == vector (4)` and bytes remain: `vector_dims (u32 LE) | vector_metric (u8) | [vector_m (u16 LE) | vector_ef_construction (u16 LE)]`.
-- Optional **v3 trailer** when bytes remain after base (and vector) fields: `v3_flags (u8)`:
-  - `0x04`: sets `collection_group = true` (pattern must match `**/collectionId` or `**/collectionId/$docId`).
-  - `0x02`: followed by 3-byte geo metadata: `geo_curve (u8) | geo_min_level (u8) | geo_max_level (u8)`.
+### Index administration
 
-### 2.9 Query Execution `PlanKind` (`explain_resp`, `msg_type = 17`)
-| Code | `PlanKind` | Description |
-| :---: | :--- | :--- |
-| `0` | `primary_scan` | Primary record-key range scan |
-| `1` | `index_scan` | Single-range secondary index scan |
-| `2` | `multi_range_index_scan` | Multi-range (`IN` / `OR` / `array_contains_any`) index scan |
-| `3` | `array_index_scan` | `array_contains` index scan |
-| `4` | `short_circuit_denied` | Statically denied by RLS (zero storage scans) |
-| `5` | `fulltext_index_scan` | Inverted full-text token index scan |
-| `6` | `vector_index_scan` | HNSW vector similarity index scan |
-| `7` | `hybrid_rrf_scan` | Hybrid Search (Okapi BM25 + HNSW Reciprocal Rank Fusion or pure BM25) |
-| `8` | `aggregate_scan` | Server-Side Aggregation scan (hash or streaming ordered) |
-| `9` | `geo_index_scan` | 64-bit Hilbert Geo / Spatial index scan |
-| `10` | `collection_group_scan` | Cross-partition Collection Group fan-out scan |
+Request 18 starts with `action u8`, `id u32`, name and collection pattern as `bytes`, `kind u8`, `state u8`, `max_array_index_elements u32` and `field_count u32`. Each field has a name as `bytes` and a direction as `u8`.
 
----
+| Action | Operation |
+| --- | --- |
+| 0 | Create an index |
+| 1 | Change its state |
+| 2 | Drop an index |
+| 3 | List definitions |
 
-## 3. FFI ABI Codec (`ffi_codec.zig`)
+A vector definition can append `vector_dims u32` and `vector_metric u8` followed by `vector_m u16` and `vector_ef_construction u16`. An optional trailing flags byte uses `04` for a collection group and `02` for geographic metadata. With `02` set, write the curve, minimum level and maximum level as three single bytes.
 
-- **Native C-ABI / N-API Buffer**:
-  `ZdbBuffer { uint8_t* ptr; size_t len; size_t cap; void* arena_handle; }`
-- **`wasm32` Packed Result**:
-  `u64 = (@as(u64, out_ptr) << 32) | @as(u64, out_len)` pointing to `[u32_le status_code | canonical_payload]`.
-- Canonical Value and `RecordEnvelope` batch framing reuses little-endian Wire value encoding for zero ambiguity across Zig, WASM, Node N-API, Swift, and Kotlin.
+### Explain plans
+
+The plan code in response 17 identifies the access method. A ranked or aggregate query can use more than one operation.
+
+| Code | Plan |
+| --- | --- |
+| 0 | `primary_scan` |
+| 1 | `index_eq` |
+| 2 | `index_range` |
+| 3 | `index_geo` |
+| 4 | `index_fulltext` |
+| 5 | `index_vector` |
+| 6 | `composite_scan` |
+| 7 | `or_union` |
+| 8 | `fallback_scan` |
+| 9 | `short_circuit_denied` |
+| 10 | `collection_group_scan` |
+
+## Native and WebAssembly results
+
+C calls return a status and write a `ZdbBuffer` with a pointer, length, capacity and arena handle. Read only the first `len` bytes. Release the result once with `zdb_buffer_free`. The Node addon returns an owned Buffer.
+
+A packed WebAssembly result uses the high 32 bits for the pointer and the low 32 bits for the length. The addressed memory contains a little-endian `u32` status followed by the payload. Copy the result before calling `zdb_wasm_free(ptr, len)`.
+
+The [storage codec](../core/codec/storage_codec.blood), [wire payloads](../core/codec/wire_payloads.blood), [index catalog](../core/partition/index_manager.blood) and [C header](../ffi/include/zdb.h) define the field layouts.

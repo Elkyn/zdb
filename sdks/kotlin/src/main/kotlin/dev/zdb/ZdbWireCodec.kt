@@ -72,8 +72,9 @@ object ZdbWireCodec {
         partitionId: String,
         afterRevision: Long,
         expectedEpoch: Long? = null,
-        afterOrdinal: Long? = null
-    ): ByteArray = WireCodec.encodeSyncPullReq(requestId, partitionId, afterRevision, expectedEpoch, afterOrdinal)
+        afterOrdinal: Long? = null,
+        generations: Boolean = false
+    ): ByteArray = WireCodec.encodeSyncPullReq(requestId, partitionId, afterRevision, expectedEpoch, afterOrdinal, generations)
     fun decodeSyncPullReq(payload: ByteArray): SyncPullRequest = WireCodec.decodeSyncPullReq(payload)
     fun decodeSyncPullResp(payload: ByteArray): SyncPullResp = WireCodec.decodeSyncPullResp(payload)
     fun encodeSyncPullResp(requestId: Long, resp: SyncPullResp): ByteArray = WireCodec.encodeSyncPullResp(requestId, resp)

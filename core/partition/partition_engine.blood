@@ -3588,6 +3588,7 @@ pub fn PartitionEngine.apply_mutation(
             mutation_id: env.mutation_id.clone(),
             record_path: staged.boundary_path.clone(),
             op: staged.change_op,
+            generation: staged.new_generation,
             changed_fields: Vec.new(),
             before_indexed_fields: match staged.old_payload {
                 .Some(ov) => ov,
@@ -3780,6 +3781,7 @@ pub fn PartitionEngine.apply_mutation(
                 mutation_id: env.mutation_id.clone(),
                 record_path: staged.boundary_path.clone(),
                 op: staged.change_op,
+                generation: staged.new_generation,
                 changed_fields: Vec.new(),
                 before_indexed_fields: match staged.old_payload {
                     .Some(ov) => ov,
@@ -4174,6 +4176,7 @@ pub fn PartitionEngine.apply_subtree_delete(
             mutation_id: mutation_id.clone(),
             record_path: t.path.clone(),
             op: .Delete,
+            generation: new_gen,
             changed_fields: Vec.new(),
             before_indexed_fields: t.payload,
             after_or_delta: .Absent,

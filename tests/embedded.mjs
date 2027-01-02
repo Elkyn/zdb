@@ -50,6 +50,11 @@ function checkPaging(dir) {
     const tail = bindings.pullChanges(h, "notes", first.readBigUInt64LE(24), undefined, 19);
     assert.equal(tail.readUInt32LE(48), 1);
     assert.equal(tail.at(-5), 0);
+    const versioned = bindings.pullChanges(h, "notes", first.readBigUInt64LE(24), undefined, 19, epoch, 1);
+    assert.deepEqual(versioned.subarray(16, -9), tail.subarray(16));
+    assert.equal(versioned.at(-9), 2);
+    assert.equal(versioned.readBigUInt64LE(versioned.length - 8), 1n);
+    assert.throws(() => bindings.pullChanges(h, "notes", 0, null, null, epoch, 2));
     assert.equal(tail.readUInt32LE(tail.length - 4), 0xffffffff);
     assert.equal(bindings.registerPolicy(h, "/hidden/$id",
       JSON.stringify({can_list: "record.owner == auth.uid"})), 0);
@@ -63,6 +68,7 @@ function checkPaging(dir) {
     commit(6, "hidden", 1, 65536, "reader");
     const masked = bindings.pullChanges(h, "hidden", 0n, auth, null);
     assert.deepEqual(masked, empty);
+    assert.deepEqual(bindings.pullChanges(h, "hidden", 0n, auth, null, epoch, 1), masked);
     const next = bindings.pullChanges(h, "hidden", 4n, auth);
     assert.equal(next.readUInt32LE(48), 1);
     assert.equal(next.readBigUInt64LE(24), 5n);

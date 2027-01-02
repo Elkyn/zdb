@@ -111,6 +111,15 @@ public final class BoundaryRegistry: @unchecked Sendable {
         lock.unlock()
     }
 
+    // Only a purely automatic registry maps a partition ID back to a
+    // collection. Named and bucketed partitions require an observed scope.
+    internal func implicitCollection(for id: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard _autoBoundary, rules.isEmpty, !id.isEmpty, !id.contains("/") else { return nil }
+        return "/" + id
+    }
+
     private func matchBestRule(for pathSegs: [String], in currentRules: [BoundaryRule]) -> BoundaryRule? {
         var best: BoundaryRule?
         for rule in currentRules {
@@ -1075,7 +1084,16 @@ public final class OfflineStore: @unchecked Sendable {
 
         let previousRecords = records
         let previousMeta = meta
-        for path in seed.records.keys { records.removeValue(forKey: path) }
+        // The retained cursor may replay a split revision. Preserve its
+        // per-record deletion floor and reject an older staged row.
+        if seed.epoch == epoch {
+            for (path, prior) in seed.records where prior.deleted {
+                if let replacement = replacements[path], replacement.revision <= prior.revision { return false }
+            }
+        }
+        for (path, prior) in seed.records where seed.epoch != epoch || !prior.deleted {
+            records.removeValue(forKey: path)
+        }
         meta.databaseEpoch = epoch
         // Earlier pulls have already applied this checkpoint. Never
         // lose a split revision's ordinal to a masked empty page.
@@ -1471,7 +1489,7 @@ public final class OfflineStore: @unchecked Sendable {
         if let existing, existing.revision > ev.revision { return }
         switch ev.op {
         case .delete:
-            let keptGen = max(existing?.generation ?? 1, 1)
+            let keptGen = ev.generation ?? existing?.generation ?? 0
             records[ev.recordPath] = RecordEnvelope(
                 partitionId: ev.partitionId,
                 path: ev.recordPath,
@@ -1487,7 +1505,7 @@ public final class OfflineStore: @unchecked Sendable {
                     partitionId: ev.partitionId,
                     path: ev.recordPath,
                     revision: ev.revision,
-                    generation: max(existing?.generation ?? 1, 1),
+                    generation: ev.generation ?? existing?.generation ?? 0,
                     deleted: false,
                     payload: ev.afterOrDelta
                 )
@@ -1497,15 +1515,14 @@ public final class OfflineStore: @unchecked Sendable {
             // Single-view invalidation hint; never mutate shared records or reset epoch.
             return
         case .insert, .update:
+            let prior = existing?.generation ?? 0
             let newGen: UInt64
-            if ev.op == .insert {
-                if let ex = existing, ex.deleted {
-                    newGen = ex.generation + 1
-                } else {
-                    newGen = max(existing?.generation ?? 1, 1)
-                }
+            if let generation = ev.generation {
+                newGen = generation
+            } else if ev.op == .insert, existing?.deleted == true {
+                newGen = prior > 0 && prior < UInt64.max ? prior + 1 : 0
             } else {
-                newGen = max(existing?.generation ?? 1, 1)
+                newGen = prior
             }
             // PartitionEngine emits the full post-mutation record payload in `afterOrDelta`.
             records[ev.recordPath] = RecordEnvelope(

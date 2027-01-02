@@ -79,28 +79,7 @@ pub fn OwnedAggregateSpec.duplicate(spec: OwnedAggregateSpec) -> OwnedAggregateS
 }
 
 pub fn estimate_value_mem_bytes(val: zdb_core.model.value.Value) -> u64 {
-    match val {
-        .Absent | .Null => 0u64,
-        .Boolean(_) => 1u64,
-        .Int64(_) | .Float64(_) | .Timestamp(_) => 8u64,
-        .String(s) => 16u64 + s.len(),
-        .Bytes(b) => 16u64 + b.len(),
-        .Reference(p) => 16u64 + p.bytes.len(),
-        .Array(items) => {
-            let total: u64 = 24u64
-            for item in items {
-                total = total + estimate_value_mem_bytes(item)
-            }
-            total
-        }
-        .Object(fields) => {
-            let total: u64 = 24u64
-            for f in fields {
-                total = total + 16u64 + f.key.len() + estimate_value_mem_bytes(f.value)
-            }
-            total
-        }
-    }
+    val.retained_bytes()
 }
 
 @derive(Copy, Eq, Show)
@@ -250,7 +229,7 @@ pub fn AggAccumulator.add_value(
         }
         .Min => {
             if !acc.has_min || zdb_core.model.value.Value.compare(v, acc.min_val) is .Less {
-                let nb = estimate_value_mem_bytes(v)
+                let nb = v.owned_bytes()
                 if nb > acc.stored_bytes && (nb - acc.stored_bytes) > max_add_bytes {
                     fail AggError.MemoryLimitExceeded
                 }
@@ -265,7 +244,7 @@ pub fn AggAccumulator.add_value(
         }
         .Max => {
             if !acc.has_max || zdb_core.model.value.Value.compare(v, acc.max_val) is .Greater {
-                let nb = estimate_value_mem_bytes(v)
+                let nb = v.owned_bytes()
                 if nb > acc.stored_bytes && (nb - acc.stored_bytes) > max_add_bytes {
                     fail AggError.MemoryLimitExceeded
                 }
@@ -310,7 +289,7 @@ pub fn AggAccumulator.merge_from(
         }
         .Min => {
             if other.has_min && (!acc.has_min || zdb_core.model.value.Value.compare(other.min_val, acc.min_val) is .Less) {
-                let nb = estimate_value_mem_bytes(other.min_val)
+                let nb = other.min_val.owned_bytes()
                 if nb > acc.stored_bytes && (nb - acc.stored_bytes) > max_add_bytes {
                     fail AggError.MemoryLimitExceeded
                 }
@@ -325,7 +304,7 @@ pub fn AggAccumulator.merge_from(
         }
         .Max => {
             if other.has_max && (!acc.has_max || zdb_core.model.value.Value.compare(other.max_val, acc.max_val) is .Greater) {
-                let nb = estimate_value_mem_bytes(other.max_val)
+                let nb = other.max_val.owned_bytes()
                 if nb > acc.stored_bytes && (nb - acc.stored_bytes) > max_add_bytes {
                     fail AggError.MemoryLimitExceeded
                 }
@@ -476,7 +455,10 @@ pub fn group_memory(
     key_values: [zdb_core.model.value.Value],
     expressions: u64,
 ) -> u64 {
-    let bytes = encoded_bytes + lookup_bytes + 64u64 + expressions * 64u64
+    // Accumulator slots include both inline extrema. Their dynamic
+    // charges track only additional storage, even after a partial merge.
+    let bytes = encoded_bytes + lookup_bytes + std.mem.size_of<AggPartialGroup>() +
+        expressions * std.mem.size_of<AggAccumulator>()
     for key in key_values { bytes = bytes + estimate_value_mem_bytes(key) }
     bytes
 }
@@ -944,7 +926,9 @@ test "aggregate min and max release replaced bytes and account for lookup keys" 
         let partial = AggTable.init(spec, 1u32, 4096u64)
         partial.add_record(row)?
         let part = partial.groups[0]
-        let expected = 64u64 + 128u64 + part.encoded_key.len() * 3u64 + 21u64 + 32u64 + pair.0.len() + pair.1.len()
+        let expected = std.mem.size_of<AggPartialGroup>() + 2u64 * std.mem.size_of<AggAccumulator>() +
+            part.encoded_key.len() * 3u64 + std.mem.size_of<zdb_core.model.value.Value>() +
+            5u64 + pair.0.len() + pair.1.len()
         if largest == 0u64 {
             largest = expected
             direct.max_memory_bytes = largest
@@ -957,4 +941,29 @@ test "aggregate min and max release replaced bytes and account for lookup keys" 
         assert direct.used_bytes == expected && merged.used_bytes == expected
     }
     assert direct.used_bytes == largest
+}
+
+test "aggregate slots for null arrays count toward admission before retaining or merging" {
+    let values: Vec<zdb_core.model.value.Value> = Vec.with_capacity(256u64)
+    for _ in 0u64..256u64 { values.push(.Null) }
+    let nested = zdb_core.model.value.build_canonical_object([
+        zdb_core.model.value.Field { key: "nulls", value: .Array(move values) },
+    ])?
+    let full = estimate_value_mem_bytes(nested)
+    assert full >= std.mem.size_of<zdb_core.model.value.Value>() * 257u64 +
+        std.mem.size_of<zdb_core.model.value.Field>() + 5u64
+    assert group_memory(0u64, 0u64, [nested.clone()], 1u64) >= full + std.mem.size_of<AggAccumulator>()
+    let backing = full - std.mem.size_of<zdb_core.model.value.Value>()
+    for op in [zdb_core.codec.wire_payloads.AggOp.Min, zdb_core.codec.wire_payloads.AggOp.Max] {
+        let small = AggAccumulator.new(op)
+        let rejected = try { small.add_value(.Some(nested.clone()), backing - 1u64)? }
+        assert rejected is .Err(.MemoryLimitExceeded)
+        assert !small.has_min && !small.has_max && small.stored_bytes == 0u64
+        let exact = AggAccumulator.new(op)
+        assert exact.add_value(.Some(nested.clone()), backing)? == backing
+        let merged = AggAccumulator.new(op)
+        let refused = try { merged.merge_from(exact, backing - 1u64)? }
+        assert refused is .Err(.MemoryLimitExceeded)
+        assert !merged.has_min && !merged.has_max && merged.stored_bytes == 0u64
+    }
 }

@@ -44,32 +44,12 @@ pub fn RefResult.duplicate(r: RefResult) -> RefResult {
 }
 
 pub fn estimate_value_bytes(val: zdb_core.model.value.Value) -> u64 {
-    match val {
-        .Absent | .Null => 0u64,
-        .Boolean(_) => 1u64,
-        .Int64(_) | .Float64(_) | .Timestamp(_) => 8u64,
-        .String(s) => s.len(),
-        .Bytes(b) => b.len(),
-        .Reference(p) => p.bytes.len(),
-        .Array(items) => {
-            let total: u64 = 0u64
-            for item in items {
-                total = total + estimate_value_bytes(item)
-            }
-            total
-        }
-        .Object(fields) => {
-            let total: u64 = 0u64
-            for f in fields {
-                total = total + f.key.len() + estimate_value_bytes(f.value)
-            }
-            total
-        }
-    }
+    val.retained_bytes()
 }
 
 pub fn estimate_record_bytes(rec: zdb_core.model.record.RecordEnvelope) -> u64 {
-    rec.path.bytes.len() + estimate_value_bytes(rec.payload) + 64u64
+    std.mem.size_of<zdb_core.model.record.RecordEnvelope>() + rec.partition_id.len() +
+        rec.path.bytes.len() + rec.payload.owned_bytes()
 }
 
 pub fn make_resolved_key(partition_id: str, boundary_path: zdb_core.model.path.Path) -> str {
@@ -479,6 +459,28 @@ test "ref_resolver_subpath_target_cap_and_byte_budget_fail_with_query_too_expens
             path: zdb_core.model.path.Path.parse("/a/x")?,
             payload: big_doc.clone(),
         }, .None)?
+
+        let nulls: Vec<zdb_core.model.value.Value> = Vec.with_capacity(256u64)
+        for _ in 0u64..256u64 { nulls.push(.Null) }
+        let target = zdb_core.model.path.Path.parse("/a/nullable")?
+        let _ = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+            client_id: "c1", mutation_id: "nullable", op: .Set, path: target.clone(),
+            payload: zdb_core.model.value.build_canonical_object([
+                zdb_core.model.value.Field { key: "items", value: .Array(move nulls) },
+            ])?,
+        }, .None)?
+        let slots_only = 256u64 * std.mem.size_of<zdb_core.model.value.Value>()
+        let too_small = try {
+            RefResolver.get_many_checked(pe, [target.clone()], .None, .None, max_included_targets, slots_only)?
+        }
+        assert too_small is .Err(.QueryTooExpensive)
+        let ok = RefResolver.get_many_checked(pe, [target.clone()], .None, .None, max_included_targets, max_included_bytes)?
+        assert ok.len() == 1u64 && ok[0].status == .Ok
+        if ok[0].record is .Some(rec) {
+            let exact = estimate_record_bytes(rec)
+            assert exact > slots_only
+            assert RefResolver.get_many_checked(pe, [target], .None, .None, max_included_targets, exact)?.len() == 1u64
+        } else { assert false }
 
         // 1. Subpath aliases rejected as NotFound while exact /a/x succeeds
         let sub_res = RefResolver.get_many_checked(

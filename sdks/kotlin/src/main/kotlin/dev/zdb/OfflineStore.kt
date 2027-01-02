@@ -73,6 +73,11 @@ class BoundaryRegistry(autoBoundary: Boolean = false) {
         get() = synchronized(lock) { _autoBoundary }
         set(value) = synchronized(lock) { _autoBoundary = value }
 
+    // A named or bucketed ID does not identify a collection path.
+    internal fun implicitCollection(id: String): String? = synchronized(lock) {
+        if (_autoBoundary && rules.isEmpty() && id.isNotEmpty() && !id.contains('/')) "/$id" else null
+    }
+
     fun addRule(
         pattern: String,
         partitionSource: String,
@@ -1091,8 +1096,14 @@ class OfflineStore(
             }
         ) return@synchronized false
 
+        // Retaining a split cursor also retains its per-record deletion floors.
+        if (seed.epoch == epoch && seed.records.any { (path, old) ->
+                old.deleted && replacements[path]?.let { it.revision <= old.revision } == true
+            }) return@synchronized false
         try {
-            for (path in seed.records.keys) records.remove(path)
+            for ((path, old) in seed.records) {
+                if (seed.epoch != epoch || !old.deleted) records.remove(path)
+            }
             meta.databaseEpoch = epoch
             // Earlier pulls have already applied this checkpoint. Never
             // lose a split revision's ordinal to a masked empty page.
@@ -1817,7 +1828,7 @@ class OfflineStore(
         if (existing != null && ev.revision < existing.revision) return
         when (ev.op) {
             ChangeOp.DELETE -> {
-                val keptGen = maxOf(existing?.generation ?: 1L, 1L)
+                val keptGen = ev.generation ?: existing?.generation ?: 0L
                 records[ev.recordPath] = RecordEnvelope(
                     ev.partitionId,
                     ev.recordPath,
@@ -1834,7 +1845,7 @@ class OfflineStore(
                         ev.partitionId,
                         ev.recordPath,
                         ev.revision,
-                        maxOf(existing?.generation ?: 1L, 1L),
+                        ev.generation ?: existing?.generation ?: 0L,
                         false,
                         ev.afterOrDelta
                     )
@@ -1846,11 +1857,10 @@ class OfflineStore(
                 return
             }
             ChangeOp.INSERT, ChangeOp.UPDATE -> {
-                val gen = if (ev.op == ChangeOp.INSERT && existing?.deleted == true) {
-                    existing.generation + 1L
-                } else {
-                    maxOf(existing?.generation ?: 1L, 1L)
-                }
+                val prior = existing?.generation ?: 0L
+                val gen = ev.generation ?: if (ev.op == ChangeOp.INSERT && existing?.deleted == true) {
+                    if (prior > 0L && prior < Long.MAX_VALUE) prior + 1L else 0L
+                } else prior
                 // PartitionEngine emits the full post-mutation payload in `afterOrDelta`.
                 records[ev.recordPath] = RecordEnvelope(
                     ev.partitionId,

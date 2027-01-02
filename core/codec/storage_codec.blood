@@ -895,6 +895,10 @@ pub fn encode_change_event_value(ev: zdb_core.model.mutation.ChangeEvent) -> Vec
     }
     encode_payload_value(mut buf, ev.before_indexed_fields)?
     encode_payload_value(mut buf, ev.after_or_delta)?
+    if ev.generation > 0u64 {
+        buf.push(1u8)
+        encode_u64_be(mut buf, ev.generation)
+    }
     buf
 }
 
@@ -959,8 +963,16 @@ pub fn decode_change_event_value(
 
     let before = decode_payload_value(encoded, mut pos)?
     let after = decode_payload_value(encoded, mut pos)?
+    let generation = if pos == encoded.len { 0u64 } else {
+        if encoded.len - pos != 9u64 || encoded[pos] != 1u8 { fail StorageCodecError.InvalidEncoding }
+        pos += 1u64
+        let value = read_u64_be(encoded, mut pos)?
+        if value == 0u64 { fail StorageCodecError.InvalidEncoding }
+        value
+    }
 
     zdb_core.model.mutation.ChangeEvent {
+        generation,
         partition_id: partition_id.clone(),
         revision: revision,
         ordinal: ordinal,
@@ -1279,4 +1291,33 @@ test "StorageCodec encode_payload_value and encode_key_value enforce max_value_d
     }
     let r_er: Result<Vec<u8>, StorageCodecError> = try { encode_record_value(env)? }
     assert r_er is .Err(.MaxDepthExceeded)
+}
+
+test "change journal generation survives storage and rejects partial or invalid trailers" {
+    let ev = zdb_core.model.mutation.ChangeEvent {
+        generation: 7u64, partition_id: "x", revision: 14u64, ordinal: 0u32,
+        tx_id: 3u64, mutation_id: "replace",
+        record_path: zdb_core.model.path.Path.parse("/x/a")?, op: .Insert,
+        changed_fields: Vec.new(), before_indexed_fields: .Absent, after_or_delta: .Int64(5i64),
+    }
+    let bytes = encode_change_event_value(ev)?
+    let decoded = decode_change_event_value("x", 14u64, 0u32, bytes.view_of())?
+    assert decoded.generation == 7u64
+    let base = bytes.len() - 9u64
+    let legacy = decode_change_event_value("x", 14u64, 0u32, bytes.view_of()[0u64..base])?
+    assert legacy.generation == 0u64
+    assert encode_change_event_value(legacy)?.len() == base
+    let k = 1u64
+    while k < 9u64 {
+        let partial = try { decode_change_event_value("x", 14u64, 0u32, bytes.view_of()[0u64..(base + k)])? }
+        assert partial is .Err(.InvalidEncoding)
+        k += 1u64
+    }
+    bytes[base] = 2u8
+    let invalid = try { decode_change_event_value("x", 14u64, 0u32, bytes.view_of())? }
+    assert invalid is .Err(.InvalidEncoding)
+    bytes[base] = 1u8
+    bytes[base + 8u64] = 0u8
+    let zero = try { decode_change_event_value("x", 14u64, 0u32, bytes.view_of())? }
+    assert zero is .Err(.InvalidEncoding)
 }

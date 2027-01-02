@@ -55,7 +55,7 @@ export interface NativeNapiAddon {
   dropIndexPage(handle: unknown, indexId: number): boolean;
   registerIndex(handle: unknown, defJsonOrBuffer: string | Buffer): number;
   registerPolicy(handle: unknown, pattern: string, rulesJson: string): number;
-  pullChanges(handle: unknown, partitionId: string, afterRev: number | bigint, authCtx?: string | Buffer, afterOrdinal?: number, expectedEpoch?: number | bigint): Buffer;
+  pullChanges(handle: unknown, partitionId: string, afterRev: number | bigint, authCtx?: string | Buffer, afterOrdinal?: number, expectedEpoch?: number | bigint, flags?: 0 | 1): Buffer;
   statsJson(handle: unknown): string;
   valueCompare(aBuf: Buffer, bBuf: Buffer): number;
   bucketFnv1a(id: string | Buffer, n: number): number;
@@ -288,7 +288,7 @@ export class ZdbEmbeddedClient implements ZdbTransport {
     const after = syncCursorValue(afterRevision);
     const epoch = expectedEpoch === undefined ? undefined : syncCursorValue(expectedEpoch);
     validateSyncOrdinal(afterOrdinal);
-    const bytes = this.addon.pullChanges(h, partitionId, after, this.operationIdentity(authCtx), afterOrdinal, epoch);
+    const bytes = this.addon.pullChanges(h, partitionId, after, this.operationIdentity(authCtx), afterOrdinal, epoch, 1);
     const page = parseResponseFrame(bytes, MsgType.SYNC_PULL_RESP, decodeSyncPullResp);
     if (epoch !== undefined && page.databaseEpoch !== epoch) {
       throw new ZdbError(ErrorCode.FORCE_RESYNC, "Database epoch changed");

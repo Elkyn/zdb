@@ -2053,6 +2053,7 @@ pub fn pull_changes_with_auth(
     auth_raw: Option<[u8]>,
     after_ordinal: Option<u32> = .None,
     expected_epoch: Option<u64> = .None,
+    generations: bool = false,
 ) -> FrameOutcome needs { std.sys.Clock, std.sys.Fs, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } {
     if partition_id.len() == 0u64 {
         return FrameOutcome {
@@ -2097,7 +2098,7 @@ pub fn pull_changes_with_auth(
         )?
     }
     match move response {
-        .Ok(page) => FrameOutcome { status: .Ok, frame: .Some(page.encode(0u32)) },
+        .Ok(page) => FrameOutcome { status: .Ok, frame: .Some(page.encode(0u32, generations)) },
         .Err(.JournalRetentionExpired) => FrameOutcome {
             status: .CursorExpired,
             frame: encode_err_frame(0u32, .CursorExpired, "change journal retention expired", ""),
@@ -2749,16 +2750,33 @@ pub fn zdb_pull_changes_checked(
     auth_len: std.ffi.CSize,
     out: Option<std.ffi.MutPtr<ZdbBuffer>>,
 ) -> i32 {
-    let out_buf = match out {
-        .Some(o) => o,
-        .None => return status_int(.InvalidArgument),
-    }
+    zdb_pull_changes_ex(handle, partition_id, after_rev, after_ordinal, epoch_or_null, auth_ctx_or_null, auth_len, 0u32, out)
+}
+
+@export("zdb_pull_changes_ex")
+pub fn zdb_pull_changes_ex(
+    handle: Option<std.ffi.MutPtr<u8>>,
+    partition_id: Option<std.ffi.CStr>,
+    after_rev: u64,
+    after_ordinal: u32,
+    epoch_or_null: Option<std.ffi.Ptr<u64>>,
+    auth_ctx_or_null: Option<std.ffi.Ptr<u8>>,
+    auth_len: std.ffi.CSize,
+    flags: u32,
+    out: Option<std.ffi.MutPtr<ZdbBuffer>>,
+) -> i32 {
     provide { std.Unsafe, LibcMem, std.sys.SystemFs, std.sys.Clock.Live } {
+        let generations = flags == 1u32
+        let out_buf = match out {
+            .Some(o) => o,
+            .None => return status_int(.InvalidArgument),
+        }
         let expected_epoch: Option<u64> = match epoch_or_null {
             .Some(p) => .Some(p.read_at(0u64)),
             .None => .None,
         }
         out_buf.write(ZdbBuffer { ptr: 0u64, len: 0u64, cap: 0u64, arena_handle: 0u64 })
+        if flags > 1u32 { return status_int(.InvalidArgument) }
         let h = match handle {
             .Some(p) => p,
             .None => return status_int(.InvalidArgument),
@@ -2799,7 +2817,7 @@ pub fn zdb_pull_changes_checked(
             zdb_cabi.BindingChecksums, zdb_core_posix.checksum.NativeChecksums,
             zdb_core_posix.real_clock.RealClock,
         } {
-            pull_changes_with_auth(h.raw(), pid_str, after_rev, auth, .Some(after_ordinal), expected_epoch)
+            pull_changes_with_auth(h.raw(), pid_str, after_rev, auth, .Some(after_ordinal), expected_epoch, generations)
         }
         if outcome.frame is .Some(frame) {
             if !write_zdb_buffer(out_buf, frame.view_of()) {

@@ -1580,7 +1580,7 @@ export class OfflineZdbClient implements ZdbTransport {
     }
 
     // Step 2 & 3: Flush pending outbox idempotently & reconcile ACKs / conflicts / permanent rejections
-    const ackedGenerations = new Map<string, bigint>();
+    const ackedGenerations = new Map<string, Pick<MutationReceipt, "revision" | "generation">>();
     const ackedPaths = new Set<string>();
     const transport = this.transport;
     const hasPullChanges = typeof transport.pullChanges === "function";
@@ -1601,7 +1601,7 @@ export class OfflineZdbClient implements ZdbTransport {
         const res = this.boundaries.resolve(entry.path);
         if (!res) return;
         partitionsToSync.add(res.partitionId);
-        ackedGenerations.set(res.boundaryPath, receipt.generation);
+        ackedGenerations.set(res.boundaryPath, { revision: receipt.revision, generation: receipt.generation });
         ackedPaths.add(res.boundaryPath);
 
         // If transport supports pullChanges, Step 4 will fetch canonical server state from
@@ -1704,6 +1704,7 @@ export class OfflineZdbClient implements ZdbTransport {
       }
 
       if (epochReset) {
+        ackedGenerations.clear();
         pulledPartitions.clear();
         pulledEventsCount = 0;
         await this.beginRecovery(detectedNewEpoch, previouslyCoveredQueries,
@@ -1764,14 +1765,11 @@ export class OfflineZdbClient implements ZdbTransport {
     await this.reattachRemoteSubscriptions(session);
     this.assertSessionCurrent(session, "reconnect");
 
-    // Restore exact generation from any ACKed mutation on the same path
-    for (const [bpath, gen] of ackedGenerations.entries()) {
+    // The journal can already include a subsequent delete and recreation.
+    // A receipt belongs only to the revision it acknowledges.
+    for (const [path, receipt] of ackedGenerations) {
       this.assertSessionCurrent(session, "reconnect");
-      const rec = this.cache.getRecord(bpath);
-      if (rec && rec.generation !== gen) {
-        rec.generation = gen;
-        await this.cache.putRecord(rec, session.authGeneration);
-      }
+      await this.cache.confirmGeneration(path, receipt.revision, receipt.generation, session.authGeneration);
     }
     this.assertSessionCurrent(session, "reconnect");
 
@@ -2155,26 +2153,23 @@ export class OfflineZdbClient implements ZdbTransport {
       queries.set(canonicalQueryKey(req), req);
     }
 
-    const requests = function* () {
-      yield* queries.values();
-      for (const path of paths) if (!rows.has(path)) yield { path, exactGet: true };
-    };
+    const transport = this.transport;
     let observedEpoch = epoch || undefined;
-    for (const root of requests()) {
+    const readScope = async (root: QueryRequest) => {
       let cursor: PageCursor | undefined;
       let snapshot: bigint | undefined;
       const collected = new Set<string>();
+      const continuations = new Set<string>();
       let retried = false;
       for (let page = 0; ; page++) {
         if (page >= this.maxSyncPullPages) return fail(root.path);
         this.assertSessionCurrent(session, "partition refresh");
         let result: QueryResponse;
         try {
-          result = await this.transport.executeQuery({ ...root, pageCursor: cursor });
+          result = await transport.executeQuery({ ...root, pageCursor: cursor });
         } catch (err) {
           this.assertSessionCurrent(session, "partition refresh");
           if (!rebuilding && err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED) {
-            await this.cache.invalidateDeniedPartition(id, session.authGeneration);
             throw err;
           }
           if (err instanceof ZdbError && isPermanentResyncEvictionCode(err.code) &&
@@ -2183,7 +2178,10 @@ export class OfflineZdbClient implements ZdbTransport {
             scopes.push({ request: root, revision: 0n, paths: [] });
             break;
           }
-          if (rebuilding && root.exactGet && !retried) {
+          // Retain successful reads for this attempt only. A changed
+          // identity, epoch or cursor must start a new authorized snapshot.
+          const transient = !(err instanceof ZdbError) || err.code === ErrorCode.INTERNAL_ERROR;
+          if (root.exactGet && !retried && transient && this.isOnline()) {
             retried = true;
             page--;
             continue;
@@ -2208,12 +2206,56 @@ export class OfflineZdbClient implements ZdbTransport {
           break;
         }
         if (root.exactGet || !next.queryHash || next.databaseEpoch !== observedEpoch ||
-            next.snapshotRevision !== snapshot || (cursor && (cursor.queryHash !== next.queryHash ||
-            cursor.securityVersion !== next.securityVersion || next.lastPath === cursor.lastPath))) {
+            next.snapshotRevision !== snapshot || continuations.has(next.lastPath) ||
+            (cursor && (cursor.queryHash !== next.queryHash || cursor.securityVersion !== next.securityVersion))) {
           return fail(root.path);
         }
+        continuations.add(next.lastPath);
         cursor = next;
       }
+    };
+
+    try {
+      for (const query of queries.values()) {
+        const failed = await readScope(query);
+        if (failed) return failed;
+      }
+      // Drain a whole window before accepting any failure. In particular a
+      // denied read in a later slot must still invalidate the partition.
+      const readWindow = async (window: QueryRequest[]) => {
+        const results = await Promise.allSettled(window.map(readScope));
+        this.assertSessionCurrent(session, "partition refresh");
+        for (const result of results) {
+          if (result.status === "rejected" && result.reason instanceof ZdbError &&
+              result.reason.code === ErrorCode.PERMISSION_DENIED) throw result.reason;
+        }
+        const failedPaths: string[] = [];
+        for (const result of results) {
+          if (result.status === "rejected") throw result.reason;
+          if (result.value) failedPaths.push(...result.value.failedPaths);
+        }
+        if (failedPaths.length) return { resyncedRecordsCount: 0, incomplete: true, failedPaths };
+      };
+      const window: QueryRequest[] = [];
+      for (const path of paths) {
+        if (rows.has(path)) continue;
+        window.push({ path, exactGet: true });
+        if (window.length === 8) {
+          const failed = await readWindow(window);
+          if (failed) return failed;
+          window.length = 0;
+        }
+      }
+      if (window.length) {
+        const failed = await readWindow(window);
+        if (failed) return failed;
+      }
+    } catch (err) {
+      this.assertSessionCurrent(session, "partition refresh");
+      if (!rebuilding && err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED) {
+        await this.cache.invalidateDeniedPartition(id, session.authGeneration);
+      }
+      throw err;
     }
     this.assertSessionCurrent(session, "partition refresh");
     if (!await seed.publish(rows, scopes, observedEpoch ?? 0n, rebuilding)) return fail(id);

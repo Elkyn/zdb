@@ -1011,9 +1011,6 @@ pub fn build_suggested_index(
             }
         }
     }
-    if fields.len() == 0u64 {
-        fields.push(zdb_core.model.schema.IndexField { name: "_key", direction: .Asc })
-    }
     let kind: zdb_core.model.schema.IndexKind = if fields.len() > 1u64 { .Composite } else { .Scalar }
     zdb_core.codec.wire_payloads.SuggestedIndex {
         name: "idx_suggested",
@@ -1311,6 +1308,7 @@ priv fn compute_index_eq_and_range_for_fields(
     filters: [zdb_core.codec.wire_codec.QueryFilter],
     order_by: [zdb_core.codec.wire_codec.QueryOrderBy],
     is_collection_group: bool,
+    required_access: [zdb_core.codec.wire_codec.QueryFilter] = [],
 ) -> Option<(ScanRange, u32)> fails { PlanError } {
     if def.kind != .Scalar && def.kind != .Composite && def.kind != .ArrayContains {
         return Option.None
@@ -1342,6 +1340,12 @@ priv fn compute_index_eq_and_range_for_fields(
     // ArrayContains index: only usable on single field with ArrayContains predicate
     if def.kind == .ArrayContains {
         let f0 = def.fields[0]
+        if required_access.len > 0u64 {
+            let matches = for f in required_access {
+                if f.field == f0.name && f.op == .ArrayContains { break true }
+            } else { false }
+            if !matches { return .None }
+        }
         for f in filters {
             if f.field == f0.name && f.op == .ArrayContains && is_filter_index_safe(f.op, f.value) {
                 let comp = zdb_core.codec.storage_codec.IndexKeyComponent {
@@ -1541,6 +1545,15 @@ priv fn compute_index_eq_and_range_for_fields(
         return Option.None
     }
 
+    // A policy equality can unlock a composite prefix, but an unrelated
+    // policy index cannot satisfy the caller's access requirement.
+    if required_access.len > 0u64 && order_matched == 0u32 {
+        let used = matched_eq_count.to_u64() + (if matched_range { 1u64 } else { 0u64 })
+        let matches = for i in 0u64..used {
+            if filter_targets_field(required_access, def.fields[i].name) { break true }
+        } else { false }
+        if !matches { return .None }
+    }
     let final_range = if matched_range {
         ScanRange { start_key: move range_start, end_key: move range_end, reverse: reverse_scan }
     } else {
@@ -1728,6 +1741,7 @@ priv fn expand_or_branches(
     filter_tree: Option<zdb_core.codec.wire_payloads.FilterNode>,
     or_groups: [Vec<zdb_core.codec.wire_codec.QueryFilter>],
     max_branches: u32,
+    scalar_hints: [zdb_core.codec.wire_codec.QueryFilter] = [],
 ) -> Option<Vec<Vec<zdb_core.codec.wire_codec.QueryFilter>>> fails { PlanError } {
     let has_in = for f in filters {
         if f.op == .In || f.op == .ArrayContainsAny { break true }
@@ -1765,6 +1779,11 @@ priv fn expand_or_branches(
             }
         }
         branches = move next
+    }
+    // A scalar predicate may complete a composite prefix. Keep it
+    // after the branch's user filters so it cannot stand in for them.
+    for br in mut branches {
+        for hint in scalar_hints { br.push(hint.clone()) }
     }
     Option.Some(move branches)
 }
@@ -1951,7 +1970,7 @@ pub fn Planner.plan_with_indexes_in_partition(
 ) -> PlanOutcome fails { PlanError } {
     Planner.validate_ast(ast, budget)?
 
-    let qhash = zdb_core.query.ast.query_hash(ast)
+    let qhash = zdb_core.query.ast.query_hash(ast, budget.max_results, budget.max_bm25_rls_candidates)
     let eff_limit: u32 = match ast.limit {
         .Some(lim) => std.num.min(lim, budget.max_results),
         .None => budget.max_results,
@@ -2016,6 +2035,13 @@ pub fn Planner.plan_with_indexes_in_partition(
             })
         }
     }
+    let user_secondary = for f in user_filters.view_of() {
+        if f.field != "__path__" { break true }
+    } else { false }
+    let expands = for f in user_filters.view_of() {
+        if f.op == .In || f.op == .ArrayContainsAny { break true }
+    } else { false }
+    let user_union = ast.or_groups.len() > 0u64 || ast.filter_tree is .Some(_) || expands
     let eff_filters: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.with_capacity(user_filters.len())
     for f in user_filters.view_of() { eff_filters.push(f.clone()) }
     let rls_pushed: Vec<zdb_core.codec.wire_codec.QueryFilter> = Vec.new()
@@ -2112,9 +2138,11 @@ pub fn Planner.plan_with_indexes_in_partition(
             rls_residual = constraint.has_residual
             for rp in constraint.predicates.view_of() {
                 if convert_rls_predicate_op(rp.op) is .Some(fop) {
-                    if fop == .In && !can_push_policy_list(
+                    // Keep user branches and index requirements independent
+                    // of the optional access path supplied by the policy.
+                    if fop == .In && (user_union || user_secondary || !can_push_policy_list(
                         ast, eff_filters.view_of(), indexes, rp.field_name, rp.value, budget.max_or_branches,
-                    ) {
+                    )) {
                         rls_residual = true
                         continue
                     }
@@ -2135,7 +2163,12 @@ pub fn Planner.plan_with_indexes_in_partition(
     // Filter candidate READY indexes matching collection pattern (or collection_group)
     // Apply one branch limit before selecting an access path. A predicate
     // with no possible matches needs no index, ranking or candidate scan.
-    let expanded = expand_or_branches(eff_filters.view_of(), ast.filter_tree, base_or_grps.view_of(), budget.max_or_branches)?
+    let expanded = if user_union {
+        expand_or_branches(user_filters.view_of(), ast.filter_tree, base_or_grps.view_of(),
+                           budget.max_or_branches, rls_pushed.view_of())?
+    } else {
+        expand_or_branches(eff_filters.view_of(), ast.filter_tree, base_or_grps.view_of(), budget.max_or_branches)?
+    }
     if expanded is .Some(branches) {
         if branches.len() == 0u64 {
             return PlanOutcome.Ok(PhysicalPlan {
@@ -2609,8 +2642,11 @@ pub fn Planner.plan_with_indexes_in_partition(
             let best_idx: Option<OwnedIndexMeta> = .None
             let best_range: Option<ScanRange> = .None
             let best_score: u32 = 0u32
+            let required = if user_union && rls_pushed.len() > 0u64 { br.len() - rls_pushed.len() } else { 0u64 }
             for idx in ready_indexes.view_of() {
-                if compute_index_eq_and_range_for_fields(partition_id, idx, br.view_of(), [], is_cg)? is .Some(pair) {
+                if compute_index_eq_and_range_for_fields(
+                    partition_id, idx, br.view_of(), [], is_cg, br.view_of()[0u64..required],
+                )? is .Some(pair) {
                     if pair.1 > best_score {
                         best_score = pair.1
                         best_range = Option.Some(move pair.0)
@@ -2675,7 +2711,7 @@ pub fn Planner.plan_with_indexes_in_partition(
             return PlanOutcome.Rejected(PlanFailure {
                 code: .IndexRequired,
                 message: "OR/IN query requires indexes covering all branches",
-                suggested_indexes: [move sugg],
+                suggested_indexes: if !is_cg && sugg.fields.len() == 0u64 { Vec.new() } else { [move sugg] },
             })
         }
         return PlanOutcome.Ok(PhysicalPlan {
@@ -2704,7 +2740,7 @@ pub fn Planner.plan_with_indexes_in_partition(
             used_fallback: true,
             explain_only: budget.explain_only,
             estimated_cost: 1000u64,
-            suggested_indexes: [move sugg],
+            suggested_indexes: if !is_cg && sugg.fields.len() == 0u64 { Vec.new() } else { [move sugg] },
             budget: budget.duplicate(),
         })
     }
@@ -2716,7 +2752,7 @@ pub fn Planner.plan_with_indexes_in_partition(
                 false
             } else {
                 for gb in agg.group_by.view_of() {
-                    if !is_field_guaranteed_non_absent(eff_filters.view_of(), gb) {
+                    if !is_field_guaranteed_non_absent(user_filters.view_of(), gb) {
                         break false
                     }
                 } else {
@@ -2743,20 +2779,19 @@ pub fn Planner.plan_with_indexes_in_partition(
 
     // PrimaryScan if direct collection & no non-__path__ filters / non-__path__-asc ordering
     let only_path_order = !has_non_path_asc_order_by(agg_order_hints.view_of()) || (obs.len() == 1u64 && obs[0].field == "__path__")
-    let has_non_path_filter = for f in eff_filters.view_of() {
-        if f.field != "__path__" { break true }
-    } else {
-        false
-    }
-    let needs_secondary = is_cg || has_non_path_filter || ast.filter_tree is .Some(_) || !only_path_order
+    let needs_secondary = is_cg || user_secondary || ast.filter_tree is .Some(_) || !only_path_order
 
     let best_idx: Option<OwnedIndexMeta> = .None
     let best_range: Option<ScanRange> = .None
     let best_score: u32 = 0u32
 
-    if needs_secondary {
+    if needs_secondary || rls_pushed.len() > 0u64 {
+        let required = if user_secondary && rls_pushed.len() > 0u64 { user_filters.len() } else { 0u64 }
         for idx in ready_indexes.view_of() {
-            if compute_index_eq_and_range_for_fields(partition_id, idx, eff_filters.view_of(), agg_order_hints.view_of(), is_cg)? is .Some(pair) {
+            if compute_index_eq_and_range_for_fields(
+                partition_id, idx, eff_filters.view_of(), agg_order_hints.view_of(), is_cg,
+                user_filters.view_of()[0u64..required],
+            )? is .Some(pair) {
                 let better = if pair.1 > best_score {
                     true
                 } else if pair.1 == best_score && best_idx is .Some(cur) {
@@ -2834,7 +2869,7 @@ pub fn Planner.plan_with_indexes_in_partition(
             partition_id: partition_id,
             collection_path: ast.collection_path.clone(),
             collection_prefix: col_prefix,
-            filters: move eff_filters,
+            filters: move user_filters,
             or_groups: move base_or_grps,
             aggregate: match ast.aggregate { .Some(v) => .Some(v.clone()), .None => .None },
             order_by: move obs,
@@ -2848,8 +2883,8 @@ pub fn Planner.plan_with_indexes_in_partition(
             page_cursor: match ast.page_cursor { .Some(v) => .Some(v.clone()), .None => .None },
             query_hash: qhash,
             primary_range: .Some(move primary_range),
-            rls_pushed_predicates: move rls_pushed,
-            rls_residual_needed: rls_residual,
+            rls_pushed_predicates: Vec.new(),
+            rls_residual_needed: rls_residual || rls_pushed.len() > 0u64,
             explain_only: budget.explain_only,
             estimated_cost: 100u64,
             budget: budget.duplicate(),
@@ -2869,7 +2904,7 @@ pub fn Planner.plan_with_indexes_in_partition(
             } else {
                 "Query requires an index (fallback scan disabled by budget)"
             },
-            suggested_indexes: [move sugg],
+            suggested_indexes: if !is_cg && sugg.fields.len() == 0u64 { Vec.new() } else { [move sugg] },
         })
     }
 
@@ -2899,7 +2934,7 @@ pub fn Planner.plan_with_indexes_in_partition(
         used_fallback: true,
         explain_only: budget.explain_only,
         estimated_cost: 1000u64,
-        suggested_indexes: [move sugg],
+        suggested_indexes: if !is_cg && sugg.fields.len() == 0u64 { Vec.new() } else { [move sugg] },
         budget: budget.duplicate(),
     })
 }
@@ -3250,5 +3285,57 @@ test "policy lists require neither a user branch nor a public index suggestion" 
     assert info.code == .IndexRequired
     for suggestion in info.suggested_indexes.view_of() {
         for f in suggestion.fields.view_of() { assert f.name != "internal" }
+    }
+}
+
+test "policy hints neither require an index for a bare list nor satisfy an unrelated caller filter" {
+    let registry = zdb_core.model.path.BoundaryRegistry.init_auto()
+    let auth = zdb_core.security.jwt.AuthContext { uid: "reader", authenticated: true, claims: .Object(Vec.new()) }
+    let normal = zdb_core.query.budgets.QueryBudget {}
+    for rule in [
+        "record.owner == auth.uid", "record.owner != auth.uid", "record.owner < auth.uid",
+        "record.owner <= auth.uid", "record.owner > auth.uid", "record.owner >= auth.uid",
+        "auth.uid in record.owner", "record.owner in ['reader', 'editor']",
+    ] {
+        let policy = zdb_core.security.rls_compiler.RlsEngine.new()
+        policy.register_policy(zdb_core.security.rls_parser.RawPolicy {
+            pattern: r#"/posts/$id"#, can_list: .Some(rule.clone()),
+        })?
+        let ast = zdb_core.codec.wire_payloads.QueryAst { collection_path: zdb_core.model.path.Path.parse("/posts")? }
+        let owner = OwnedIndexMeta {
+            id: 11u32, name: "owner", collection_pattern: "/posts",
+            kind: if rule == "auth.uid in record.owner" { zdb_core.model.schema.IndexKind.ArrayContains } else { zdb_core.model.schema.IndexKind.Scalar },
+            fields: [zdb_core.model.schema.IndexField { name: "owner", direction: .Asc }],
+        }
+        let bare = Planner.plan_with_indexes(ast, registry, [], policy, .Some(auth.clone()), .None, normal, false, .Allowed)?
+        let .Ok(plain) = bare else { assert false; return }
+        assert plain.kind == .PrimaryScan && plain.rls_residual_needed
+        assert plain.filters.len() == 0u64 && plain.rls_pushed_predicates.len() == 0u64
+        let indexed = Planner.plan_with_indexes(ast, registry, [owner.duplicate()], policy, .Some(auth.clone()), .None, normal, false, .Allowed)?
+        let .Ok(narrow) = indexed else { assert false; return }
+        assert narrow.kind != .FallbackScan && narrow.kind != .PrimaryScan
+        assert narrow.rls_pushed_predicates.len() == 1u64
+        ast.filters.push(zdb_core.codec.wire_codec.QueryFilter { field: "rank", op: .Eq, value: .Int64(1i64) })
+        let missing = Planner.plan_with_indexes(ast, registry, [owner.duplicate()], policy, .Some(auth.clone()), .None, normal, false, .Allowed)?
+        let .Rejected(reason) = missing else { assert false; return }
+        assert reason.code == .IndexRequired && reason.suggested_indexes.len() == 1u64
+        assert reason.suggested_indexes[0].fields.len() == 1u64 && reason.suggested_indexes[0].fields[0].name == "rank"
+        let rank = OwnedIndexMeta {
+            id: 12u32, name: "rank", collection_pattern: "/posts", kind: .Scalar,
+            fields: [zdb_core.model.schema.IndexField { name: "rank", direction: .Asc }],
+        }
+        let ok = Planner.plan_with_indexes(ast, registry, [owner.duplicate(), rank.duplicate()], policy, .Some(auth.clone()), .None, normal, false, .Allowed)?
+        let .Ok(chosen) = ok else { assert false; return }
+        assert chosen.selected_index is .Some(idx) && idx.name == "rank"
+        ast.filters = Vec.new()
+        for n in 0u64..2u64 {
+            ast.or_groups.push([zdb_core.codec.wire_codec.QueryFilter {
+                field: "rank", op: .Eq, value: .Int64(n.to_i64()),
+            }].to_vec())
+        }
+        let wrong = Planner.plan_with_indexes(ast, registry, [owner.duplicate()], policy, .Some(auth.clone()), .None, normal, false, .Allowed)?
+        assert wrong is .Rejected(err) && err.code == .IndexRequired
+        let union = Planner.plan_with_indexes(ast, registry, [owner, rank], policy, .Some(auth.clone()), .None, normal, false, .Allowed)?
+        assert union is .Ok(plan) && plan.kind == .OrUnion
     }
 }

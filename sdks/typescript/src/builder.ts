@@ -223,8 +223,9 @@ export function getFieldValueByPath(payload: ZdbValue, fieldPath: string): ZdbVa
     const direct = rootObj[fieldPath];
     return direct === undefined ? ABSENT : direct;
   }
-  const sep = fieldPath.includes("/") ? "/" : ".";
-  const segs = fieldPath.split(sep);
+  // A literal property wins over a dotted field traversal. Slashes
+  // delimit record subpaths and have no special meaning in a query.
+  const segs = fieldPath.split(".");
   let cur: ZdbValue = payload;
   for (const seg of segs) {
     if (
@@ -491,23 +492,19 @@ function createFilteredWatchHandler<T>(
     }
     if (d.op === ChangeOp.DELETE) {
       const prev = allRecords.get(d.recordPath);
-      if (prev) lastKnownGeneration.set(d.recordPath, prev.generation);
+      if (prev && d.revision < prev.revision) return;
+      lastKnownGeneration.set(d.recordPath, d.generation ?? prev?.generation ?? 0n);
       allRecords.delete(d.recordPath);
       return;
     }
     const prev = allRecords.get(d.recordPath);
     if (prev && d.revision < prev.revision) return;
-    const prevGen = prev?.generation ?? lastKnownGeneration.get(d.recordPath);
-    const nextGen =
-      d.op === ChangeOp.INSERT
-        ? prev
-          ? prev.deleted
-            ? prev.generation + 1n
-            : prev.generation
-          : prevGen !== undefined
-            ? prevGen + 1n
-            : 1n
-        : prevGen ?? 1n;
+    const prior = prev?.generation ?? lastKnownGeneration.get(d.recordPath) ?? 0n;
+    const nextGen = d.generation ?? (
+      d.op === ChangeOp.INSERT && (!prev || prev.deleted)
+        ? prior > 0n && prior < 0xffff_ffff_ffff_ffffn ? prior + 1n : 0n
+        : prior
+    );
     lastKnownGeneration.set(d.recordPath, nextGen);
     allRecords.set(d.recordPath, {
       partitionId: d.partitionId,

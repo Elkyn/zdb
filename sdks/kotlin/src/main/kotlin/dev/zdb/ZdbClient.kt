@@ -1,5 +1,8 @@
 package dev.zdb
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
 import java.io.Closeable
 import java.io.File
 import java.util.UUID
@@ -93,6 +96,11 @@ interface ZdbTransport : Closeable {
         expectedEpoch: Long?,
         afterOrdinal: Long?
     ): SyncPullResp = pullChanges(partitionId, afterRevision, afterOrdinal)
+}
+
+/** Transports that can multiplex independent reads on one session. */
+interface ConcurrentQueryTransport : ZdbTransport {
+    suspend fun query(req: QueryRequest): QueryResponse
 }
 
 class ZdbEmbeddedEngine private constructor(
@@ -1235,15 +1243,31 @@ class ZdbClient(
             }
         }
         if (paths.isEmpty() && queries.isEmpty()) {
-            // Never accept another partition's watermark for an unknown scope.
-            for (path in listOf("/orgs/${seed.id}", "/${seed.id}")) {
-                if (store.boundaries.resolveCollectionPartition(path) == seed.id) {
-                    queries.add(QueryRequest(path = path))
-                    break
-                }
+            val path = store.boundaries.implicitCollection(seed.id)
+            if (path != null && store.boundaries.resolveCollectionPartition(path) == seed.id) {
+                queries.add(QueryRequest(path = path))
             }
         }
         return queries + paths.map { QueryRequest(path = it, exactGet = true) }
+    }
+
+    private fun readRefreshWindow(
+        channel: ConcurrentQueryTransport,
+        requests: List<QueryRequest>,
+        session: OfflineSessionToken
+    ): Map<String, Result<QueryResponse>> = runBlocking {
+        requests.map { request ->
+            async {
+                val response = try {
+                    store.assertSessionCurrent(session, "resyncing partition")
+                    Result.success(channel.query(request))
+                } catch (e: Exception) {
+                    if (e is CancellationException || e is InterruptedException) throw e
+                    Result.failure(e)
+                }
+                request.path to response
+            }
+        }.awaitAll().toMap()
     }
 
     private fun resyncPartitionSnapshot(partitionId: String, session: OfflineSessionToken): Boolean {
@@ -1252,10 +1276,14 @@ class ZdbClient(
         var floor: Long? = null
         val records = linkedMapOf<String, RecordEnvelope>()
         val coverage = mutableListOf<Pair<QueryRequest, Long>>()
-        for (root in refreshRequests(seed)) {
+        val requests = refreshRequests(seed)
+        var pending = emptyMap<String, Result<QueryResponse>>()
+        for ((index, root) in requests.withIndex()) {
             // Only complete rows enter records. A projection, count or
             // missing match cannot replace a cached document read.
             if (root.exactGet && root.path in records) continue
+            val collected = hashSetOf<String>()
+            val continuations = hashSetOf<String>()
             var request = root
             var pages = 0
             var snapshot: Long? = null
@@ -1263,7 +1291,28 @@ class ZdbClient(
                 if (Thread.currentThread().isInterrupted) throw InterruptedException()
                 store.assertSessionCurrent(session, "resyncing partition")
                 val page = try {
-                    transport.executeQuery(request)
+                    if (root.exactGet && transport is ConcurrentQueryTransport) {
+                        if (root.path !in pending) {
+                            val batch = requests.subList(index, requests.size).asSequence()
+                                .takeWhile { it.exactGet }.filter { it.path !in records }.take(8).toList()
+                            pending = readRefreshWindow(transport, batch, session)
+                            store.assertSessionCurrent(session, "resyncing partition")
+                            // A denial must take precedence over a transient
+                            // failure in another slot of the same window.
+                            for (reply in pending.values) {
+                                val error = reply.exceptionOrNull()
+                                if (error is ZdbException && error.status == ZdbStatus.PERMISSION_DENIED) throw error
+                            }
+                        }
+                        val response = pending.getValue(root.path)
+                        val error = response.exceptionOrNull()
+                        if (error is java.io.IOException || error is java.util.concurrent.TimeoutException ||
+                            (error is ZdbException && error.status == ZdbStatus.INTERNAL_ERROR)
+                        ) {
+                            store.assertSessionCurrent(session, "retrying exact read")
+                            transport.executeQuery(root)
+                        } else response.getOrThrow()
+                    } else transport.executeQuery(request)
                 } catch (err: Exception) {
                     store.assertSessionCurrent(session, "resyncing partition")
                     if (err is CancellationException || err is InterruptedException) throw err
@@ -1277,7 +1326,11 @@ class ZdbClient(
                 store.assertSessionCurrent(session, "resyncing partition")
                 if ((epoch != 0L && page.databaseEpoch != epoch) ||
                     (snapshot != null && snapshot != page.snapshotRevision) ||
-                    page.items.any { it.partitionId != partitionId || (root.exactGet && it.path != root.path) }
+                    (root.exactGet && page.items.size > 1) ||
+                    page.items.any {
+                        it.partitionId != partitionId || (root.exactGet && it.path != root.path) ||
+                            (!root.exactGet && !collected.add(it.path))
+                    }
                 ) return false
                 epoch = page.databaseEpoch
                 snapshot = page.snapshotRevision
@@ -1294,8 +1347,10 @@ class ZdbClient(
                     break
                 }
                 pages += 1
-                if (root.exactGet || pages >= maxOf(1, maxSyncPullPages) || next == request.pageCursor ||
-                    next.queryHash == 0L || next.databaseEpoch != epoch || next.snapshotRevision != page.snapshotRevision
+                val previous = request.pageCursor
+                if (root.exactGet || pages >= maxOf(1, maxSyncPullPages) || !continuations.add(next.lastPath) ||
+                    next.queryHash == 0L || next.databaseEpoch != epoch || next.snapshotRevision != page.snapshotRevision ||
+                    (previous != null && (previous.queryHash != next.queryHash || previous.securityVersion != next.securityVersion))
                 ) return false
                 request = root.copy(pageCursor = next)
             }

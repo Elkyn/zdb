@@ -214,8 +214,8 @@ ZdbStatus zdb_register_policy(
 
 /**
  * Pulls changes as an anonymous reader strictly after `after_rev`.
- * All three pull functions return a SyncPullResp frame or an ErrorResp.
- * A successful payload ends with has_more (u8), last_ordinal (u32 LE),
+ * All pull functions return a SyncPullResp frame or an ErrorResp.
+ * The base response ends with has_more (u8), last_ordinal (u32 LE),
  * then an optional snapshot_required byte. A final 1 after the ordinal
  * calls for a fresh authorized snapshot, even when has_more is zero.
  * For CURSOR_EXPIRED also discard the old cursor and refresh.
@@ -271,6 +271,24 @@ ZdbStatus zdb_pull_changes_checked(
     const uint64_t* expected_epoch_or_null,
     const uint8_t* auth_ctx_or_null,
     size_t auth_len,
+    ZdbBuffer* out
+);
+
+/**
+ * Set flags to 1 for per-event generations or 0 for the base format.
+ * With flag 1 a nonempty response appends 0x02 after last_ordinal, then
+ * one little-endian uint64_t per event. Zero means unknown.
+ * Empty pages retain the checked layout. Other flags are invalid.
+ */
+ZdbStatus zdb_pull_changes_ex(
+    ZdbHandle* handle,
+    const char* partition_id,
+    uint64_t after_rev,
+    uint32_t after_ordinal,
+    const uint64_t* expected_epoch_or_null,
+    const uint8_t* auth_ctx_or_null,
+    size_t auth_len,
+    uint32_t flags,
     ZdbBuffer* out
 );
 

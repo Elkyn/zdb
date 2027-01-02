@@ -783,7 +783,8 @@ data class ChangeEvent(
     val op: ChangeOp,
     val changedFields: List<String>,
     val beforeIndexedFields: ZdbValue,
-    val afterOrDelta: ZdbValue
+    val afterOrDelta: ZdbValue,
+    val generation: Long? = null
 ) {
     val ordinalUnsigned: Long
         get() = ordinal.toLong() and 0xFFFFFFFFL
@@ -1794,7 +1795,7 @@ object WireCodec {
         var hasMore = false
         var lastOrdinal: Long? = null
         val trailer = r.remaining
-        if (trailer != 0 && trailer != 5 && trailer != 6) {
+        if (trailer != 0 && trailer != 5 && trailer != 6 && trailer.toLong() != 6L + 8L * count) {
             throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid change page trailer length")
         }
         if (trailer != 0) {
@@ -1803,6 +1804,13 @@ object WireCodec {
             hasMore = flag == 1
             val rawOrdinal = r.readU32Unsigned()
             lastOrdinal = if (rawOrdinal == 0xFFFFFFFFL) null else rawOrdinal
+        }
+        if (trailer > 6) {
+            if (r.readU8() != 2) throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid change generation tag")
+            for (i in events.indices) {
+                val generation = r.readU64()
+                if (generation != 0L) events[i] = events[i].copy(generation = generation)
+            }
         }
         if (trailer == 6 && (r.readU8() != 1 || hasMore || events.isNotEmpty() || gcFloor != 0L)) {
             throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid snapshot requirement")
@@ -2091,7 +2099,8 @@ object WireCodec {
         partitionId: String,
         afterRevision: Long,
         expectedEpoch: Long? = null,
-        afterOrdinal: Long? = null
+        afterOrdinal: Long? = null,
+        generations: Boolean = false
     ): ByteArray {
         if (afterRevision < -1L || (expectedEpoch != null && expectedEpoch < 0L) ||
             partitionId.length !in 1..256 || '\u0000' in partitionId
@@ -2112,7 +2121,7 @@ object WireCodec {
             w.writeU8(1)
             w.writeU32(normalizedOrdinal.toInt())
         }
-        return encodeFrame(MsgType.SYNC_PULL_REQ, requestId, w.toByteArray())
+        return encodeFrame(MsgType.SYNC_PULL_REQ, requestId, w.toByteArray(), flags = if (generations) 1 else 0)
     }
 
     fun decodeSyncPullReq(payload: ByteArray): SyncPullRequest {
@@ -2148,10 +2157,15 @@ object WireCodec {
             writeChangeEvent(w, ev)
         }
         val normalizedLastOrdinal = normalizeUnsignedOrdinal(resp.lastOrdinal)
-        if (resp.hasMore || normalizedLastOrdinal != null || resp.snapshotRequired) {
+        val generations = resp.events.any { it.generation != null }
+        if (resp.hasMore || normalizedLastOrdinal != null || resp.snapshotRequired || generations) {
             w.writeU8(if (resp.hasMore) 1 else 0)
             w.writeU32(normalizedLastOrdinal?.toInt() ?: -1)
             if (resp.snapshotRequired) w.writeU8(1)
+            else if (generations) {
+                w.writeU8(2)
+                for (ev in resp.events) w.writeU64(ev.generation ?: 0L)
+            }
         }
         return encodeFrame(MsgType.SYNC_PULL_RESP, requestId, w.toByteArray())
     }

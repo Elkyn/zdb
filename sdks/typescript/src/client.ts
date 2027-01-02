@@ -1208,7 +1208,7 @@ export class ZdbClient implements ZdbTransport {
       const reqId = this.allocReqId();
       const after = syncCursorValue(afterRevision);
       const epoch = expectedEpoch === undefined ? undefined : syncCursorValue(expectedEpoch);
-      const frame = encodeSyncPullReqInto(this.frameWriter, reqId, partitionId, after, epoch, afterOrdinal);
+      const frame = encodeSyncPullReqInto(this.frameWriter, reqId, partitionId, after, epoch, afterOrdinal, true);
       return this.sendTypedRpc(reqId, frame, MsgType.SYNC_PULL_RESP, decodeSyncPullResp);
     } catch (err) {
       return Promise.reject(err instanceof Error ? err : new Error(String(err)));

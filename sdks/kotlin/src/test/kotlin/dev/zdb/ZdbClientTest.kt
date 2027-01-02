@@ -1037,6 +1037,48 @@ class ZdbClientTest {
     }
 
     @Test
+    fun emptyCustomPartitionNeverBecomesACollectionPath() {
+        val store = OfflineStore()
+        store.boundaries.addRule("/orgs/\$orgId/messages/\$messageId", "orgId")
+        val transport = SnapshotTransport()
+        val client = ZdbClient(transport, store, online = false)
+        store.setPartitionRevision("notes", 4L, 1L)
+        val queries = mutableListOf<String>()
+        transport.query = {
+            queries.add(it.path)
+            QueryResponse(0L, 1L, 0L, emptyList(), null, emptyList())
+        }
+        assertTrue(client.reconnect().incomplete)
+        assertTrue(queries.isEmpty())
+        assertEquals(4L, store.partitionCheckpoint("notes").revision)
+    }
+
+    @Test
+    fun changeGenerationsAreOptionalAndAuthoritative() {
+        val request = ZdbWireCodec.encodeSyncPullReq(1, "x", 0, generations = true)
+        assertEquals(1, ZdbWireCodec.decodeFrame(request).header.flags)
+        val bytes = java.util.Base64.getDecoder().decode("AQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAABAAAAAQAAAHgBAAAAAAAAAAAAAAABAAAAAAAAAAEAAAAxBgAAAC94LzFfMAAAAAAAAAoCAAAABAAAAGRhdGEHAAAAAAUAAABvd25lcgYBAAAAcwD/////AgcAAAAAAAAA")
+        val page = ZdbWireCodec.decodeSyncPullResp(bytes)
+        val base = ZdbWireCodec.decodeSyncPullResp(bytes.copyOf(bytes.size - 9))
+        assertEquals(7L, page.events.single().generation)
+        assertNull(base.events.single().generation)
+        assertEquals(page, ZdbWireCodec.decodeSyncPullResp(
+            ZdbWireCodec.decodeFrame(ZdbWireCodec.encodeSyncPullResp(1, page)).payload))
+        for (missing in 1..8) {
+            assertThrows(ZdbException::class.java) { ZdbWireCodec.decodeSyncPullResp(bytes.copyOf(bytes.size - missing)) }
+        }
+        bytes[bytes.size - 8] = 0
+        assertNull(ZdbWireCodec.decodeSyncPullResp(bytes).events.single().generation)
+        bytes[bytes.size - 9] = 1
+        assertThrows(ZdbException::class.java) { ZdbWireCodec.decodeSyncPullResp(bytes) }
+        val store = OfflineStore()
+        store.applyChangeEvents(base.events)
+        assertEquals(0L, store.cachedRecord("/x/1_0")?.generation)
+        store.applyChangeEvents(page.events)
+        assertEquals(7L, store.cachedRecord("/x/1_0")?.generation)
+    }
+
+    @Test
     fun maskedEmptyPageRetainsSplitCheckpointAndReportsExpirationSeparately() {
         for (gcFloor in listOf(0L, 3L, 7L)) {
             val dir = java.nio.file.Files.createTempDirectory("empty-watch").toFile()
@@ -1045,6 +1087,8 @@ class ZdbClientTest {
                 val transport = SnapshotTransport()
                 val client = ZdbClient(transport, store, online = false)
                 val stop = client.at("/notes").orderBy("rank", SortDirection.ASC).watch {}
+                val tombstone = RecordEnvelope("notes", "/notes/gone", 5L, 7L, true, ZdbValue.Absent)
+                store.putRecord(tombstone, 1L)
                 store.putRecord(note("deleted", 3), 1L)
                 store.applySyncPull(SyncPullResp(1L, 6L, 0L, 1L, emptyList(), true, 7L), "notes")
                 val paths = mutableListOf<String>()
@@ -1066,6 +1110,7 @@ class ZdbClientTest {
                     assertFalse(report.incomplete || report.epochReset)
                     assertEquals(gcFloor == 7L, report.cursorExpired)
                     val reopened = OfflineStore(dir)
+                    assertEquals(tombstone, reopened.cachedEnvelopeIncludingTombstone("/notes/gone"))
                     assertNull(reopened.cachedRecord("/notes/deleted"))
                     assertEquals(PartitionJournalCheckpoint(6L, 7L), reopened.partitionCheckpoint("notes"))
                 }
@@ -1076,6 +1121,47 @@ class ZdbClientTest {
                 dir.deleteRecursively()
             }
         }
+    }
+
+    @Test
+    fun exactRefreshWindowsAreBoundedAndRetryOnlyTheInterruptedPath() {
+        val store = OfflineStore()
+        val serial = SnapshotTransport()
+        val calls = mutableListOf<String>()
+        var busy = 0
+        var peak = 0
+        var stale = false
+        fun page(req: QueryRequest): QueryResponse {
+            val epoch = if (stale && req.path == "/notes/12") 2L else 1L
+            val revision = if (stale) 12L else 6L
+            return QueryResponse(revision, epoch, 1L, listOf(note(req.path.substringAfterLast('/'), revision)), null, emptyList())
+        }
+        serial.query = { req -> calls.add(req.path); page(req) }
+        val channel = object : ConcurrentQueryTransport, ZdbTransport by serial {
+            override suspend fun query(req: QueryRequest): QueryResponse {
+                assertTrue(req.exactGet)
+                calls.add(req.path)
+                peak = maxOf(peak, ++busy)
+                try {
+                    kotlinx.coroutines.yield()
+                    if (!stale && req.path == "/notes/02") throw java.io.IOException("disconnected")
+                    return page(req)
+                } finally { busy-- }
+            }
+        }
+        val client = ZdbClient(channel, store, online = false)
+        val rows = (0..19).map { note(it.toString().padStart(2, '0'), 1L) }
+        store.putRecords(rows, 1L)
+        assertFalse(client.reconnect().incomplete)
+        assertEquals(8, peak)
+        assertEquals(21, calls.size)
+        assertEquals(2, calls.count { it == "/notes/02" })
+        assertEquals(6L, store.partitionCheckpoint("notes").revision)
+        stale = true
+        assertTrue(client.reconnect().incomplete)
+        assertEquals(6L, store.partitionCheckpoint("notes").revision)
+        assertTrue(rows.all { store.cachedRecord(it.path)?.revision == 6L })
+        assertEquals(0, busy)
     }
 
     @Test

@@ -105,6 +105,21 @@ node bench/compare/run_index_partitions.mjs > build/partitions.json
 node bench/compare/run_index_partitions.mjs --verify build/partitions.json
 ```
 
+## Idle reconnects
+
+Run from a clean checkout with Blood and Node on `PATH`.
+
+```sh
+node bench/compare/build_release.mjs
+mkdir -p build/results
+node bench/compare/run_idle_reconnect.mjs > build/results/idle.json
+node bench/compare/run_idle_reconnect.mjs --verify build/results/idle.json
+```
+
+The TypeScript client reopens a WebSocket on IPv4 loopback, authenticates with a signed JWT and receives an empty change page. To avoid disclosing hidden activity, an authenticated empty page always requires a snapshot. The benchmark has no active watches. Every live cached path therefore needs a fresh read under the owner policy. Up to eight reads run concurrently.
+
+Timing starts before connecting and ends after publishing the refreshed partition to `MemoryStorage`. The cache and server are warm. Each record has an owner and 128 ASCII bytes of data. Setup commits 50 records per transaction, checks that a second user sees an empty result with revision zero and populates the cache from authorized journal pages. The runner discards one warm-up and checks every record after each timed reconnect. These measurements exclude TLS, network transit beyond loopback, persistent client storage and offline write replay.
+
 ## Searching during index catch-up
 
 Run the following commands from a clean checkout with two or more worker threads available.
@@ -123,7 +138,13 @@ The runner alternates the two index types and the order of the direct and execut
 
 One reader requests ten results without a pause. Full-text queries search 32 titles containing `anchor`. Vector queries rotate through the initial 1,024 embeddings and use 32-dimensional cosine distance, M = 8, construction beam 32 and search beam 64. These internal index operations omit query planning, row policies, document loading and the network. Use W5, W16 and the WebSocket suite for those costs.
 
-The reader takes 512 samples before and after catch-up. During catch-up it times every search started while the writer runs, including the last one if it finishes later. The index accepts up to 64 full-text events or 16 vector events per page, with a 1 MiB encoded input target. It finishes the current transaction even if a target is exceeded and keeps one event for the following page. Each publication holds the image mutex. A new reader that sees an active or waiting writer waits for one handoff, with a 10 ms timeout. It then competes for the same mutex. The timeout does not bound the search latency.
+The reader takes 512 samples before and after catch-up. It times every search started while the writer runs, even if it finishes later.
+
+For a long replay on a small index, a writer copies the published image under the mutex. It applies journal pages to the private copy, then swaps the finished image under the mutex. Readers can search the previous revision during replay. The catalog and revision checks prevent publication over a changed definition or a newer revision. A damaged page discards the private copy. The copy itself can stall a search, so the table includes both p99 and the longest observed read.
+
+The vector copy needs at least 32 revisions of lag and at least one revision per 16 slots, rounded down. Full-text needs at least 128 revisions and one per eight slots, counting the global and named scopes. Both paths limit copies to 4,096 slots, 32 named indexes and an estimated 8 MiB of existing index data. Full-text also limits a scope to 8,192 distinct posting lists and uses incremental publication when invalidation hooks are registered. These estimates bound the decision to copy. They do not cap the final index size or process RSS.
+
+Private replay targets 256 events per page. Incremental publication targets 64 full-text events or 16 vector events and holds the image mutex while applying each page. All paths use a 1 MiB encoded page target and finish each transaction even if it exceeds a target. A reader facing an active or waiting writer waits for one handoff with a 10 ms timeout before competing for the mutex. That timeout does not bound search latency.
 
 These samples exclude `catch_up_to_revision`. If the current image already covers the target revision and catalog generation, a query can skip the replay queue. A search still checks the exact requested revision before using an image.
 

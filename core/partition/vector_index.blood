@@ -162,6 +162,31 @@ pub fn normalize_into(src: [f32], mut dst: Vec<f32>) -> bool {
     true
 }
 
+// Finite components can overflow a SIMD lane, including opposing
+// infinities in a dot product. Recompute only that case in double
+// precision. The index, heap and wire all order finite f32 distances.
+priv fn wide_distance(a: [f32], b: [f32], squared: bool) -> f32 {
+    let sum = 0.0
+    let correction = 0.0
+    for i in 0u64..std.num.min(a.len, b.len) {
+        let x = a[i].to_f64()
+        let y = b[i].to_f64()
+        let value = if squared { (x - y) * (x - y) } else { -x * y }
+        let next = sum + value
+        if std.f64.abs(sum) >= std.f64.abs(value) {
+            correction = correction + ((sum - next) + value)
+        } else {
+            correction = correction + ((value - next) + sum)
+        }
+        sum = next
+    }
+    let distance = sum + correction
+    let limit = std.f32.from_bits(0x7f7fffffu32)
+    if distance > limit.to_f64() { return limit }
+    if distance < -limit.to_f64() { return -limit }
+    distance.to_f32()
+}
+
 pub fn compute_prepared_distance(
     metric: zdb_core.model.schema.VectorMetric,
     a: [f32],
@@ -170,10 +195,16 @@ pub fn compute_prepared_distance(
     match metric {
         .Cosine => {
             let d = 1.0f32 - dot_simd(a, b)
-            if d < 0.0f32 { 0.0f32 } else { d }
+            if d < 0.0f32 { 0.0f32 } else if d > 2.0f32 { 2.0f32 } else { d }
         }
-        .L2 => l2_squared_simd(a, b),
-        .Dot => -dot_simd(a, b),
+        .L2 => {
+            let d = l2_squared_simd(a, b)
+            if std.f32.is_finite(d) { d } else { wide_distance(a, b, true) }
+        }
+        .Dot => {
+            let d = -dot_simd(a, b)
+            if std.f32.is_finite(d) { d } else { wide_distance(a, b, false) }
+        }
     }
 }
 
@@ -1201,6 +1232,58 @@ pub fn VectorIndex.ensure_indexed_initial(
     }
 }
 
+// A long replay can leave the last complete revision searchable.
+// Limit the work of copying the old graph and the space it retains.
+priv const replay_copy_limit: u64 = 8u64 * 1024u64 * 1024u64
+
+priv fn can_stage_graphs(st: VectorState, lag: u64) -> bool {
+    if lag < 32u64 || st.graphs.len() > 32u64 { return false }
+    let slots = 0u64
+    let bytes = 0u64
+    st.graphs.for_each { _, g =>
+        slots = slots.saturating_add(g.nodes.len())
+        // Include the path table, free list, generations, visit marks,
+        // and an allowance for each separate layer allocation.
+        bytes = bytes.saturating_add(512u64 + g.nodes.cap() * 320u64 + g.vectors.cap() * 4u64)
+        if slots <= 4096u64 && bytes <= replay_copy_limit {
+            for node in g.nodes.view_of() {
+                bytes = bytes.saturating_add(node.path.bytes.len() * 2u64)
+                for layer in node.neighbors.view_of() {
+                    bytes = bytes.saturating_add(64u64 + 8u64 * layer.cap())
+                }
+                if bytes > replay_copy_limit { break }
+            }
+        }
+    }
+    slots <= 4096u64 && bytes <= replay_copy_limit && lag >= slots / 16u64
+}
+
+priv fn replay_page(
+    mut st: VectorState, defs: [zdb_core.model.schema.IndexDef],
+    move page: zdb_core.partition.change_journal.CommitPage,
+) {
+    let through = page.through_revision
+    for ev in move page.events {
+        if ev.revision <= st.indexed_revision { continue }
+        if ev.op == .Delete {
+            apply_vec_doc_to_state(mut st, defs, ev.record_path, .None)
+        } else if !(ev.after_or_delta is .Absent) {
+            apply_vec_doc_to_state(mut st, defs, ev.record_path, .Some(ev.after_or_delta))
+        }
+    }
+    if through > st.indexed_revision { st.indexed_revision = through }
+}
+
+// The caller releases the old image after dropping the index mutex.
+priv fn publish_replay(mut st: VectorState, mut image: VectorState, generation: u64) -> bool {
+    if !st.initialized || st.checked_catalog != .Some(generation) { return false }
+    if st.indexed_revision >= image.indexed_revision { return true }
+    let graphs = std.mem.replace(mut image.graphs, std.Map.new())
+    image.graphs = std.mem.replace(mut st.graphs, move graphs)
+    st.indexed_revision = image.indexed_revision
+    true
+}
+
 pub fn VectorIndex.catch_up_to_revision(
     vi: VectorIndex,
     target_revision: u64,
@@ -1249,27 +1332,44 @@ pub fn VectorIndex.catch_up_to_revision(
             _ => fail VectorError.StorageFailure,
         }
         defer stream.close()
+        let staged: Option<VectorState> = if target_revision - cur_rev < 32u64 { .None } else {
+            vi.admission.lock_exclusive()
+            defer vi.admission.unlock_exclusive()
+            std.sync.Shared.with_mutex(vi.inner) { st =>
+                if st.initialized && st.indexed_revision == cur_rev && st.checked_catalog == .Some(generation) &&
+                   can_stage_graphs(st, target_revision - cur_rev) {
+                    Option.Some(st.clone())
+                } else { Option.None }
+            }
+        }
+        let private_replay = staged is .Some(_)
+        let image = move staged ?? VectorState.empty(pid)
         while true {
-            let page = try { stream.next_commits(16u64)? } catch {
+            let page = try { stream.next_commits(if private_replay { 256u64 } else { 16u64 })? } catch {
                 zdb_core.partition.change_journal.JournalError.CorruptJournalEntry => fail VectorError.CorruptJournalEntry,
                 _ => fail VectorError.StorageFailure,
             }
             let through = page.through_revision
-            let events = move page.events
+            if private_replay {
+                replay_page(mut image, vec_defs.view_of(), move page)
+            } else {
+                vi.admission.lock_exclusive()
+                defer vi.admission.unlock_exclusive()
+                std.sync.Shared.with_mutex(vi.inner) { mut st =>
+                    replay_page(mut st, vec_defs.view_of(), move page)
+                }
+            }
+            if through == target_revision { break }
+        }
+        if private_replay {
+            // A changed catalog or newer image wins over this replay.
             vi.admission.lock_exclusive()
             defer vi.admission.unlock_exclusive()
             std.sync.Shared.with_mutex(vi.inner) { mut st =>
-                for ev in move events {
-                    if ev.revision <= st.indexed_revision { continue }
-                    if ev.op == .Delete {
-                        apply_vec_doc_to_state(mut st, vec_defs.view_of(), ev.record_path, .None)
-                    } else if !(ev.after_or_delta is .Absent) {
-                        apply_vec_doc_to_state(mut st, vec_defs.view_of(), ev.record_path, .Some(ev.after_or_delta))
-                    }
+                if !publish_replay(mut st, mut image, generation) {
+                    fail VectorError.IndexNotFound
                 }
-                if through > st.indexed_revision { st.indexed_revision = through }
             }
-            if through == target_revision { break }
         }
     }
 }
@@ -1665,6 +1765,34 @@ test "partition_vector_index_catchup_and_rebuild" {
         vi.catch_up_to_revision(20u64, .None)?
         assert vi.indexed_revision() == 20u64
         assert vi.stats(1u32) is .Some(stats) && stats.active_nodes == 1u64
+        // A private page can complete before a corrupt entry is read.
+        // No part of the new image may escape, even after the first page.
+        let staged = zdb_core.storage.wal.WriteBatch.new()
+        for r in 21u64..400u64 {
+            zdb_core.partition.change_journal.ChangeJournal.append_to_batch(mut staged, "p0",
+                zdb_core.model.mutation.ChangeEvent {
+                    partition_id: "p0", revision: r, ordinal: 0u32, tx_id: r, mutation_id: "m$r",
+                    record_path: zdb_core.model.path.Path.parse("/items/i1")?,
+                    op: .Delete, changed_fields: Vec.new(), before_indexed_fields: .Absent, after_or_delta: .Absent,
+                })?
+        }
+        let bad = zdb_core.codec.storage_codec.encode_change_journal_key("p0", 400u64, 0u32)
+        staged.put(bad.view_of(), [0xffu8])
+        let _ = lsm.apply_write_batch(staged, true)?
+        assert (try { vi.catch_up_to_revision(400u64, .None)? }) is .Err(.CorruptJournalEntry)
+        assert vi.indexed_revision() == 20u64
+        assert vi.stats(1u32) is .Some(nodes) && nodes.active_nodes == 1u64
+        let fixed = zdb_core.storage.wal.WriteBatch.new()
+        zdb_core.partition.change_journal.ChangeJournal.append_to_batch(mut fixed, "p0",
+            zdb_core.model.mutation.ChangeEvent {
+                partition_id: "p0", revision: 400u64, ordinal: 0u32, tx_id: 400u64, mutation_id: "done",
+                record_path: zdb_core.model.path.Path.parse("/items/i1")?,
+                op: .Delete, changed_fields: Vec.new(), before_indexed_fields: .Absent, after_or_delta: .Absent,
+            })?
+        let _ = lsm.apply_write_batch(fixed, true)?
+        let _ = vi.catch_up_to_revision(400u64, .None)?
+        assert vi.indexed_revision() == 400u64
+        assert vi.stats(1u32) is .Some(nodes) && nodes.active_nodes == 0u64
     }
 }
 
@@ -1786,4 +1914,46 @@ test "vector graph retains nearest neighbors after heavy slot reuse above the ex
         }
         assert recalled >= 122u64
     }
+}
+
+test "Vector replay requires the same catalog and never overwrites a newer revision" {
+    let st = VectorState.empty("p")
+    let image = VectorState.empty("p")
+    image.indexed_revision = 300u64
+    assert !publish_replay(mut st, mut image, 1u64)
+    st.initialized = true
+    st.checked_catalog = .Some(2u64)
+    st.indexed_revision = 200u64
+    assert !publish_replay(mut st, mut image, 1u64)
+    assert st.indexed_revision == 200u64
+    st.indexed_revision = 301u64
+    assert publish_replay(mut st, mut image, 2u64)
+    assert st.indexed_revision == 301u64
+    image.indexed_revision = 302u64
+    assert publish_replay(mut st, mut image, 2u64)
+    assert st.indexed_revision == 302u64
+    assert !can_stage_graphs(st, 1u64)
+    assert can_stage_graphs(st, 512u64)
+    let graph = HnswGraph.new(32u32, .Cosine, 8u16, 64u16)
+    graph.vectors = Vec.with_capacity(2097153u64)
+    st.graphs.insert(3u32, move graph)
+    assert !can_stage_graphs(st, 512u64)
+}
+
+test "large finite vector inputs keep a total distance order across SIMD and scalar tails" {
+    let limit = std.f32.from_bits(0x7f7fffffu32)
+    let x = [limit; 32]
+    let y = [-limit; 32]
+    assert compute_prepared_distance(.L2, x, y) == limit
+    assert compute_prepared_distance(.Dot, x, y) == limit
+    assert compute_prepared_distance(.Dot, x, x) == -limit
+    assert compute_prepared_distance(.Dot, [limit, 1.0f32, limit], [limit, 2.0f32, -limit]) == -2.0f32
+    for i in 0u64..16u64 { y[i] = limit }
+    assert compute_prepared_distance(.Dot, x, y) == 0.0f32
+    let g = HnswGraph.new(32u32, .Dot, 8u16, 32u16)
+    g.upsert(zdb_core.model.path.Path.parse("/v/a")?, y)?
+    g.upsert(zdb_core.model.path.Path.parse("/v/b")?, x)?
+    let hits = g.search(x, 2u64, 16u64)?
+    assert hits.len() == 2u64 && hits[0].path.bytes == "/v/b" && hits[0].distance == -limit
+    assert hits[1].path.bytes == "/v/a" && hits[1].distance == 0.0f32
 }

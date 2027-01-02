@@ -154,6 +154,8 @@ pub fn ChangeOp.from_u8(b: u8) -> Option<ChangeOp> {
 
 @derive(Show)
 pub struct ChangeEvent {
+    // Old journal entries and view controls have no authoritative generation.
+    generation: u64 = 0u64,
     partition_id: str,
     revision: u64,
     ordinal: u32,

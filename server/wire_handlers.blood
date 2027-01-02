@@ -1347,6 +1347,7 @@ priv fn handle_unsubscribe_req(
 priv fn handle_sync_pull_req(
     rt: zdb_server.http_ws.ServerRuntime,
     req_id: u32,
+    flags: u16,
     auth_opt: Option<zdb_core.security.jwt.AuthContext>,
     payload: [u8],
 ) -> Vec<u8>
@@ -1417,7 +1418,7 @@ priv fn handle_sync_pull_req(
     }
     rt.engine_lock.unlock_shared()
     match move response {
-        .Ok(page) => page.encode(req_id),
+        .Ok(page) => page.encode(req_id, (flags & zdb_core.partition.change_journal.request_generations) != 0u16),
         .Err(.JournalRetentionExpired) => encode_error_frame(req_id, .CursorExpired, "change journal retention expired"),
         .Err(_) => encode_error_frame(req_id, .InternalError, "cannot read change journal"),
     }
@@ -1929,7 +1930,7 @@ pub fn handle_wire_frame(
             response_frame: handle_unsubscribe_req(rt, ws_conn_opt, hdr.request_id, auth_opt, payload),
         },
         .SyncPullReq => WireDispatchResult {
-            response_frame: handle_sync_pull_req(rt, hdr.request_id, auth_opt, payload),
+            response_frame: handle_sync_pull_req(rt, hdr.request_id, hdr.flags, auth_opt, payload),
         },
         .AdminIndexReq => WireDispatchResult {
             response_frame: handle_admin_index_req(rt, hdr.request_id, auth_opt, has_valid_admin_token, payload),

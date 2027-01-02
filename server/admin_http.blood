@@ -1653,7 +1653,7 @@ priv fn handle_json_query(
                     vi = vi + 1u64
                 }
                 if vv.get_view("metric") is .Some(value) {
-                    if value.as_str_view() is .None {
+                    if !value.is_null() && value.as_str_view() is .None {
                         return HttpResponseData.error_json(400u16, "invalid_argument", "vector metric must be a string")
                     }
                 }
@@ -1877,7 +1877,7 @@ priv fn handle_json_query(
                             else if ascii_eq_icase(ops, "max") { .Max }
                             else { return HttpResponseData.error_json(400u16, "invalid_argument", "unknown aggregation op") }
                         if it.get_view("field") is .Some(value) {
-                            if value.as_str_view() is .None {
+                            if !value.is_null() && value.as_str_view() is .None {
                                 return HttpResponseData.error_json(400u16, "invalid_argument", "aggregation field must be a string")
                             }
                         }
@@ -1926,8 +1926,8 @@ priv fn handle_json_query(
                         }
                     }
                 }
-                if (root.get_view("group_limit") is .Some(v) && v.as_u64() is .None) ||
-                    (aggv.is_object() && aggv.get_view("group_limit") is .Some(n) && n.as_u64() is .None) {
+                if (root.get_view("group_limit") is .Some(v) && !v.is_null() && v.as_u64() is .None) ||
+                    (aggv.is_object() && aggv.get_view("group_limit") is .Some(n) && !n.is_null() && n.as_u64() is .None) {
                     return HttpResponseData.error_json(400u16, "invalid_argument", "group_limit must be an integer")
                 }
                 let gl_u64_opt: Option<u64> = match j_u64(root, "group_limit") {

@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 import {
   ABSENT,
   ChangeOp,
+  FilterOp,
+  SortDirection,
   ErrorCode,
   IndexKind,
   IndexState,
@@ -27,6 +29,7 @@ import {
   type ZdbValue,
 } from "../src/types.ts";
 import { ZdbClient } from "../src/client.ts";
+import { evalQueryRecords, getFieldByPath, getRecordSubpath, projectPayload } from "../src/offline/cache.ts";
 import { ZdbEmbeddedClient } from "../src/node_napi.ts";
 import {
   IndexedDbStorageAdapter,
@@ -180,6 +183,7 @@ class MockOfflineServerTransport implements OfflineTransport {
     this.records.set(env.path, updated);
     this.changeLog.push({
       partitionId: "acme",
+      generation: nextGen,
       revision: this.revision,
       ordinal: 0,
       txId: this.revision,
@@ -245,6 +249,7 @@ class MockOfflineServerTransport implements OfflineTransport {
       txId: this.revision,
       mutationId: `srv-del-${this.revision}`,
       recordPath: pathStr,
+      generation: gen,
       op: ChangeOp.DELETE,
       changedFields: [],
       beforeIndexedFields: ABSENT,
@@ -1853,5 +1858,63 @@ test("Embedded auth validates locally, scopes each query, and locks after a fail
   } finally {
     engine.close();
     await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("offline filters, order, projection and resume use the server's field paths", () => {
+  const row = (id: string, payload: ZdbValue): RecordEnvelope => ({
+    partitionId: "posts", path: "/posts/" + id, revision: 1n, generation: 1n, deleted: false, payload,
+  });
+  const rows = [
+    row("a", { meta: { tier: "pro", rank: 3, internal: true } }),
+    row("b", { meta: { tier: "pro", rank: 2, internal: false } }),
+    row("c", { "meta.tier": "basic", meta: { tier: "pro", rank: 1 } }),
+    row("d", { meta: { tier: "pro" } }),
+  ];
+  const q: QueryRequest = {
+    path: "/posts", limit: 1, projection: ["meta.rank", "meta.rank"],
+    filters: [{ field: "meta.tier", op: FilterOp.EQ, value: "pro" }],
+    orderBy: [{ field: "meta.rank", direction: SortDirection.ASC }],
+  };
+  const page = evalQueryRecords(rows, q);
+  assert.deepEqual(page.items.map(r => r.path), ["/posts/b"]);
+  assert.deepEqual(page.items[0].payload, { meta: { rank: 2 } });
+  assert.deepEqual(page.nextPageCursor?.lastSortTuple, [2]);
+  const next = evalQueryRecords(rows, { ...q, pageCursor: page.nextPageCursor });
+  assert.deepEqual(next.items.map(r => r.path), ["/posts/a"]);
+  assert.equal(next.nextPageCursor, undefined);
+  assert.equal(getFieldByPath(rows[2].payload, "meta.tier"), "basic");
+  assert.equal(getFieldByPath(rows[2].payload, "meta/tier"), ABSENT);
+  assert.equal(getRecordSubpath(rows[2].payload, "meta/tier"), "pro");
+  assert.equal(getRecordSubpath(rows[0].payload, "meta.tier"), ABSENT);
+  assert.deepEqual(projectPayload(rows[0].payload, ["meta.rank", "meta"]), rows[0].payload);
+  assert.deepEqual(projectPayload(rows[0].payload, ["meta.missing", "meta.rank.absent"]), {});
+});
+
+test("reconnect cannot apply a stale acknowledgement to a recreated record", async () => {
+  class RecreatingServer extends MockOfflineServerTransport {
+    override async executeMutate(env: MutationEnvelope): Promise<MutationReceipt> {
+      const ack = await super.executeMutate(env);
+      this.serverDelete(env.path);
+      await super.executeMutate({
+        clientId: "other", mutationId: "replacement", op: MutationOp.SET,
+        path: env.path, payload: { title: "Replacement" },
+      });
+      return ack;
+    }
+  }
+  const target = "/orgs/acme/posts/p1";
+  const server = new RecreatingServer();
+  const client = new OfflineZdbClient({ clientId: "first", transport: server, online: false });
+  await client.init();
+  try {
+    await client.at(target).set({ title: "First" }, { mutationId: "initial" });
+    await client.reconnect();
+    const row = client.getCache().getRecord(target);
+    assert.equal(row?.revision, 3n);
+    assert.equal(row?.generation, 2n);
+    assert.deepEqual(row?.payload, { title: "Replacement" });
+  } finally {
+    await client.close();
   }
 });

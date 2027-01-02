@@ -131,7 +131,7 @@ private final class ActiveSubscription: @unchecked Sendable {
 
 /// Binary WebSocket remote client implementing ZDB v1 wire framing, auto-reconnect with
 /// exponential backoff, `AsyncSequence` real-time subscriptions, and `Codable` helpers.
-public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchecked Sendable {
+public final class ZdbRemoteClient: ConcurrentQueryTransport, ZdbDocumentOperations, @unchecked Sendable {
     public let defaultClientId: String
     public let reconnectPolicy: ZdbReconnectPolicy
     public let requestTimeoutMs: UInt64
@@ -998,7 +998,8 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
             partitionId: partitionId,
             afterRevision: afterRevision,
             expectedEpoch: expectedEpoch,
-            afterOrdinal: afterOrdinal
+            afterOrdinal: afterOrdinal,
+            generations: true
         )
         let payload = try await sendRequest(requestId: reqId, frame: frame, expectedType: .syncPullResp)
         return try WireCodec.decodeSyncPullResp(payload)

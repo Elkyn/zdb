@@ -757,7 +757,11 @@ pub fn ChangeJournal.pull_page(
     }
 }
 
-pub fn PullPage.encode(page: PullPage, req_id: u32) -> Vec<u8> {
+// Request flag. Responses retain the original layout through last_ordinal.
+// A nonempty page can append tag 2 and one u64 per authorized event.
+pub const request_generations: u16 = 0x0001u16
+
+pub fn PullPage.encode(page: PullPage, req_id: u32, generations: bool = false) -> Vec<u8> {
     let out: Vec<u8> = Vec.new()
     zdb_core.codec.wire_codec.write_u64_le(mut out, page.epoch)
     zdb_core.codec.wire_codec.write_u64_le(mut out, page.revision)
@@ -769,7 +773,15 @@ pub fn PullPage.encode(page: PullPage, req_id: u32) -> Vec<u8> {
     }
     out.push(if page.has_more { 1u8 } else { 0u8 })
     zdb_core.codec.wire_codec.write_u32_le(mut out, page.last_ordinal)
-    if page.snapshot_required { out.push(1u8) }
+    if page.snapshot_required {
+        out.push(1u8)
+    } else if generations && page.events.len() != 0u64 {
+        out.push(2u8)
+        for ev in page.events.view_of() {
+            let gen = if ev.op == .ViewExit || ev.op == .ViewInvalidate { 0u64 } else { ev.generation }
+            zdb_core.codec.wire_codec.write_u64_le(mut out, gen)
+        }
+    }
     zdb_core.codec.wire_codec.encode_frame(.SyncPullResp, 0u16, req_id, out.view_of())
 }
 

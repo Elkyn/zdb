@@ -172,6 +172,18 @@ test "server: sync_pull wire trailing pagination with after_ordinal, has_more, a
             assert has_more1 == 0u8
             assert last_ord1 == std.u32.MAX
 
+            let gen_req = zdb_core.codec.wire_codec.encode_frame(.SyncPullReq,
+                zdb_core.partition.change_journal.request_generations, 1u32, req1.view_of())
+            let gen_result = zdb_server.wire_handlers.handle_wire_frame(rt, .None, .None, .None, false, gen_req.view_of())
+            let gen_bytes = gen_result.response_frame.view_of()
+            assert gen_bytes.len == resp1.len + 25u64
+            assert gen_bytes[resp1.len] == 2u8
+            let gen_pos = resp1.len + 1u64
+            while gen_pos < gen_bytes.len {
+                let generation = zdb_core.codec.wire_codec.read_u64_le(gen_bytes, mut gen_pos)?
+                assert generation == 1u64
+            }
+
             // 2. Pull with after_rev=tx_rev and after_ordinal=0 -> resumes at ordinal 1 and 2 ONLY!
             let req2: Vec<u8> = Vec.new()
             zdb_core.codec.wire_codec.write_bytes(mut req2, "orgs")
@@ -3116,6 +3128,17 @@ test "security: empty authenticated WS subscriptions redact cursor.revision and 
                     r#"{"collection":"/orgs/other/posts","fulltext":{"text":"word","field":null,"match_mode":null}}"#,
                 )?
                 assert !nullable.body_str().contains("invalid_argument")
+                for fields in [
+                    r#""vector":{"field":"v","values":[1],"metric":null}"#,
+                    r#""aggregate":[{"alias":"n","op":"count","field":null}],"group_limit":null"#,
+                    r#""aggregate":{"aggs":[{"alias":"n","op":"count","field":null}],"group_limit":null}"#,
+                ] {
+                    let optional = zdb_tests.support.http_helpers.send_http_json_bearer(
+                        addr, "POST", "/admin/query", .Some(bob_jwt.clone()),
+                        "{\"collection\":\"/orgs/other/posts\",${fields}}",
+                    )?
+                    assert !optional.body_str().contains("invalid_argument")
+                }
                 // 1. /admin/query fulltext caps -> 400 query_too_expensive
                 let long_text = repeat_ascii('a', 4097u64)
                 let rf1 = zdb_tests.support.http_helpers.send_http_json_bearer(

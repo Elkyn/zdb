@@ -2243,3 +2243,67 @@ test("An interrupted epoch reset resumes from the saved plan before another read
     await retry.close();
   }
 });
+
+test("Exact refresh windows drain before denial and retry only an interrupted read", async () => {
+  let mode: "retry" | "deny" | "stale" = "retry";
+  const row = (path: string, revision: bigint): RecordEnvelope => ({
+    path, revision, partitionId: "notes", deleted: false, generation: 1n, payload: { text: path },
+  });
+  const inputs = Array.from({ length: 20 }, (_, i) => row("/notes/" + String(i).padStart(2, "0"), 1n));
+  const calls = new Map<string, number>();
+  let busy = 0, peak = 0;
+  const transport: OfflineTransport = {
+    defaultClientId: "parallel", nextMutationId: () => "unused",
+    async executeQuery(req) {
+      assert.equal(req.exactGet, true);
+      const path = req.path;
+      const attempt = 1 + (calls.get(path) ?? 0);
+      calls.set(path, attempt);
+      peak = Math.max(peak, ++busy);
+      try {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        if (path === "/notes/02" && (mode === "deny" || (mode === "retry" && attempt === 1))) {
+          throw new Error("connection reset");
+        }
+        if (path === "/notes/07" && mode === "deny") {
+          throw new ZdbError(ErrorCode.PERMISSION_DENIED, "revoked");
+        }
+        const revision = mode === "retry" ? 6n : 12n;
+        return {
+          databaseEpoch: mode === "stale" && path === "/notes/12" ? 2n : 1n, snapshotRevision: revision,
+          count: 1n, items: [row(path, revision)], includedRefs: [], nextPageCursor: null,
+        };
+      } finally { busy--; }
+    },
+    async executeExplain() { throw new Error("unused"); },
+    async executeMutate() { throw new Error("unused"); },
+    async executeTx() { throw new Error("unused"); },
+    async pullChanges(_, revision) {
+      return { databaseEpoch: 1n, currentRevision: BigInt(revision), gcFloorRevision: 0n,
+        securityVersion: 1n, events: [], hasMore: false, snapshotRequired: true, lastOrdinal: 0xffffffff };
+    },
+  };
+  const client = new OfflineZdbClient({ storage: new MemoryStorage(), transport, online: true, clientId: "parallel" });
+  await client.init();
+  const cache = client.getCache();
+  await cache.putRecords(inputs);
+  await cache.updatePartitionCursor("notes", 1n, 1n, 1n);
+  assert.equal((await client.reconnect()).incomplete, false);
+  assert.equal(peak, 8);
+  assert.equal(calls.size, 20);
+  assert.equal(calls.get("/notes/02"), 2);
+  assert.equal([...calls.values()].reduce((a, b) => a + b), 21);
+  assert.equal(cache.getPartitionCheckpoint("notes").revision, 6n);
+  mode = "stale";
+  calls.clear();
+  assert.equal((await client.reconnect()).incomplete, true);
+  assert.equal(cache.getPartitionCheckpoint("notes").revision, 6n);
+  assert.ok(inputs.every(item => cache.getRecord(item.path)?.revision === 6n));
+  mode = "deny";
+  calls.clear();
+  await assert.rejects(client.reconnect(), { code: ErrorCode.PERMISSION_DENIED });
+  assert.equal(calls.size, 8);
+  assert.equal(busy, 0);
+  assert.ok(inputs.every(item => cache.getRecord(item.path)?.deleted));
+  await client.close();
+});

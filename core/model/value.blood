@@ -81,6 +81,32 @@ pub enum Value {
     Object(Vec<Field>), // strictly sorted ascending by key, unique keys, no absent values
 }
 
+/// Backing storage retained in addition to the inline Value slot.
+/// Array capacity includes slots for nulls and spare elements. Object
+/// fields contain inline keys and values. Count their owned bytes once.
+pub fn Value.owned_bytes(v: Value) -> u64 {
+    match v {
+        .Absent | .Null | .Boolean(_) | .Int64(_) | .Float64(_) | .Timestamp(_) => 0u64,
+        .String(s) => s.len(),
+        .Bytes(b) => b.cap(),
+        .Reference(p) => p.bytes.len(),
+        .Array(items) => {
+            let total = items.cap() * std.mem.size_of<Value>()
+            for item in items { total += item.owned_bytes() }
+            total
+        }
+        .Object(fields) => {
+            let total = fields.cap() * std.mem.size_of<Field>()
+            for field in fields { total += field.key.len() + field.value.owned_bytes() }
+            total
+        }
+    }
+}
+
+pub fn Value.retained_bytes(v: Value) -> u64 {
+    std.mem.size_of<Value>() + v.owned_bytes()
+}
+
 impl std.Eq for Value {
     pub fn eq(a: Value, b: Value) -> bool {
         Value.compare(a, b) == Ordering.Equal
