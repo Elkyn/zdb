@@ -82,12 +82,9 @@ pub fn QueryResult.encode_frame(
             path: move rr.path, status: rr.status.to_wire(), record: move rr.record,
         })
     }
-    let out: Vec<u8> = Vec.new()
-    zdb_core.codec.wire_payloads.encode_query_resp_payload_with_ext(
-        mut out, revision, epoch, res.count, res.records.view_of(), res.page_cursor, refs.view_of(), ext,
+    zdb_core.codec.wire_payloads.encode_query_resp_frame(
+        req_id, revision, epoch, res.count, res.records.view_of(), res.page_cursor, refs.view_of(), ext,
     )
-    let flags = if res.page_cursor is .Some(_) { zdb_core.codec.wire_codec.flag_has_cursor } else { 0u16 }
-    zdb_core.codec.wire_codec.encode_frame(.QueryResp, flags, req_id, out.view_of())
 }
 
 pub enum QueryOutcome {

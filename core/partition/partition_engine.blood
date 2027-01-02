@@ -2247,22 +2247,30 @@ pub fn PartitionEngine.get_envelope_in_partition(
     needs { zdb_core.io.storage_io.StorageIo }
     fails { PartitionError }
 {
+    match get_body_in_partition(pe, partition_id, record_path, snapshot_seq)? {
+        .None => .None,
+        .Some(body) => .Some(body.into_envelope(partition_id.clone(), record_path.clone())),
+    }
+}
+
+priv fn get_body_in_partition(
+    pe: PartitionEngine, partition_id: str, record_path: zdb_core.model.path.Path, snapshot_seq: Option<u64>,
+) -> Option<zdb_core.codec.storage_codec.RecordBody>
+    needs { zdb_core.io.storage_io.StorageIo }
+    fails { PartitionError }
+{
     let key = zdb_core.codec.storage_codec.encode_record_key(partition_id, record_path)
-    let env_out: Option<zdb_core.model.record.RecordEnvelope> = .None
+    let body_out: Option<zdb_core.codec.storage_codec.RecordBody> = .None
     let corrupt = false
     let found = try {
         pe.lsm.get_pinned_with_callback(key.view_of(), snapshot_seq) { raw =>
-            let r_dec: Result<zdb_core.model.record.RecordEnvelope, zdb_core.codec.storage_codec.StorageCodecError> = try {
-                .Ok(zdb_core.codec.storage_codec.decode_record_value_trusted(
-                    partition_id,
-                    record_path,
-                    raw,
-                )?)
+            let r_dec: Result<zdb_core.codec.storage_codec.RecordBody, zdb_core.codec.storage_codec.StorageCodecError> = try {
+                .Ok(zdb_core.codec.storage_codec.decode_record_body_trusted(raw)?)
             } catch {
                 e => .Err(e)
             }
             match move r_dec {
-                .Ok(env) => env_out = .Some(move env),
+                .Ok(env) => body_out = .Some(move env),
                 .Err(_) => corrupt = true,
             }
         }?
@@ -2275,7 +2283,7 @@ pub fn PartitionEngine.get_envelope_in_partition(
     if !found {
         return .None
     }
-    env_out
+    body_out
 }
 
 pub fn PartitionEngine.get_envelope(
@@ -2379,7 +2387,7 @@ pub fn PartitionEngine.get_exact_for_wire(
     fails { PartitionError }
 {
     inc_gets_total(pe)
-    let env_opt = PartitionEngine.get_envelope_in_partition(
+    let env_opt = get_body_in_partition(
         pe,
         partition_id,
         record_path,
@@ -2467,23 +2475,24 @@ pub fn PartitionEngine.get(
     fails { PartitionError }
 {
     let res = resolve_path(pe, path)?
-    let env_opt = PartitionEngine.get_envelope_in_partition(
+    let body_opt = get_body_in_partition(
         pe,
         res.partition_id,
         res.boundary_path,
         snapshot_seq,
     )?
-    match move env_opt {
+    match move body_opt {
         .None => .None,
-        .Some(env) => {
-            if env.deleted {
+        .Some(body) => {
+            if body.deleted {
                 return .None
             }
             if auth_opt is .Some(_) {
-                if !is_rls_get_doc_allowed(pe, res.boundary_path, auth_opt, env.payload) {
+                if !is_rls_get_doc_allowed(pe, res.boundary_path, auth_opt, body.payload) {
                     return .None
                 }
             }
+            let env = body.into_envelope(move res.partition_id, move res.boundary_path)
             if res.subpath.len() == 0u64 {
                 .Some(move env)
             } else {

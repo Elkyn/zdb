@@ -1117,6 +1117,46 @@ pub fn encode_wire_change_event(mut buf: Vec<u8>, ev: zdb_core.model.mutation.Ch
     zdb_core.codec.wire_codec.encode_value(mut buf, ev.after_or_delta)
 }
 
+/// Assemble the response in one buffer. Keep the header space in front
+/// of the payload as the encoder grows it, then fill in the final length.
+pub fn encode_query_resp_frame(
+    request_id: u32, snapshot_revision: u64, database_epoch: u64, count: u64,
+    items: [zdb_core.model.record.RecordEnvelope],
+    next_page_cursor: Option<zdb_core.codec.wire_codec.PageCursor>,
+    included_refs: [RefResult], ext: QueryRespExt,
+) -> Vec<u8> {
+    let header = zdb_core.codec.wire_codec.header_size
+    let n = std.num.min(items.len(), 64u64)
+    let out: Vec<u8> = Vec.with_capacity(96u64 + n * 160u64)
+    out.push_bytes([0u8; 16])
+    encode_query_resp_payload_with_ext(
+        mut out, snapshot_revision, database_epoch, count, items, next_page_cursor, included_refs, ext,
+    )
+    let hdr = zdb_core.codec.wire_codec.FrameHeader {
+        msg_type: .QueryResp,
+        flags: if next_page_cursor is .Some(_) { zdb_core.codec.wire_codec.flag_has_cursor } else { 0u16 },
+        request_id,
+        payload_len: (out.len() - header).to_u32(),
+    }.encode()
+    out.copy_from_slice(0u64, hdr, 0u64, header)
+    out
+}
+
+test "QueryResp assembled in place preserves the header, records and extensions" {
+    let doc = zdb_core.model.record.RecordEnvelope {
+        partition_id: "tenant", path: zdb_core.model.path.Path.parse("/items/a")?,
+        revision: 9u64, generation: 2u64, deleted: false,
+        payload: .String("value"),
+    }
+    let ext = QueryRespExt {}
+    ext.distances.push(2.5f32)
+    let buf: Vec<u8> = Vec.new()
+    encode_query_resp_payload_with_ext(mut buf, 10u64, 4u64, 1u64, [doc.clone()], .None, [], ext)
+    let expected = zdb_core.codec.wire_codec.encode_frame(.QueryResp, 0u16, 15u32, buf.view_of())
+    let actual = encode_query_resp_frame(15u32, 10u64, 4u64, 1u64, [doc], .None, [], ext)
+    assert std.bytes.eq(actual.view_of(), expected.view_of())
+}
+
 pub fn encode_query_resp_payload(
     mut buf: Vec<u8>,
     snapshot_revision: u64,

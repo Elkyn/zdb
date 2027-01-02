@@ -815,6 +815,34 @@ priv fn decode_record_value_internal(
     path: zdb_core.model.path.Path,
     encoded: [u8],
 ) -> zdb_core.model.record.RecordEnvelope fails { StorageCodecError } {
+    let body = decode_record_body(validate_utf8, encoded)?
+    body.into_envelope(partition_id.clone(), path.clone())
+}
+
+/// Record keys already own the path and partition. Delay copying them
+/// until the caller actually needs a complete envelope.
+pub struct RecordBody {
+    revision: u64,
+    generation: u64,
+    deleted: bool,
+    payload: zdb_core.model.value.Value,
+}
+
+pub fn RecordBody.into_envelope(
+    move body: RecordBody, move partition_id: str, move path: zdb_core.model.path.Path,
+) -> zdb_core.model.record.RecordEnvelope {
+    zdb_core.model.record.RecordEnvelope {
+        partition_id: move partition_id, path: move path,
+        revision: body.revision, generation: body.generation, deleted: body.deleted,
+        payload: move body.payload,
+    }
+}
+
+pub fn decode_record_body_trusted(encoded: [u8]) -> RecordBody fails { StorageCodecError } {
+    decode_record_body(false, encoded)?
+}
+
+priv fn decode_record_body(validate_utf8: bool, encoded: [u8]) -> RecordBody fails { StorageCodecError } {
     let pos: u64 = 0
     let rev = read_u64_be(encoded, mut pos)?
     let gen = read_u64_be(encoded, mut pos)?
@@ -829,9 +857,7 @@ priv fn decode_record_value_internal(
         _ => fail StorageCodecError.InvalidEncoding,
     }
     let payload = decode_payload_value_internal(validate_utf8, encoded, mut pos, 0)?
-    zdb_core.model.record.RecordEnvelope {
-        partition_id: partition_id.clone(),
-        path: path.clone(),
+    RecordBody {
         revision: rev,
         generation: gen,
         deleted: deleted,

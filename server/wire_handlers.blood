@@ -920,7 +920,7 @@ priv fn handle_query_req(
             0u64
         }
 
-        let items: Vec<zdb_core.model.record.RecordEnvelope> = Vec.new()
+        let items: Vec<zdb_core.model.record.RecordEnvelope> = Vec.with_capacity(if got_found { 1u64 } else { 0u64 })
         if got_found {
             items.push(zdb_core.model.record.RecordEnvelope {
                 partition_id: pid,
@@ -979,26 +979,10 @@ priv fn handle_query_req(
         let dur_us = (std.sys.Clock.now() - t0_ns) / 1000u64
         rt.metrics.record_query_with_latency(dur_us, 1u64, items.len())
 
-        let out: Vec<u8> = Vec.new()
-        let ext = zdb_core.codec.wire_payloads.QueryRespExt {
-            distances: Vec.new(),
-            scores: Vec.new(),
-            has_bm25_scores: false,
-            bm25_scores: Vec.new(),
-            aggregate_result: .None,
-            geo_distances: Vec.new(),
-        }
-        zdb_core.codec.wire_payloads.encode_query_resp_payload_with_ext(
-            mut out,
-            snap_rev,
-            epoch,
-            items.len(),
-            items.view_of(),
-            .None,
-            ref_results.view_of(),
-            ext,
+        return zdb_core.codec.wire_payloads.encode_query_resp_frame(
+            req_id, snap_rev, epoch, items.len(), items.view_of(), .None, ref_results.view_of(),
+            zdb_core.codec.wire_payloads.QueryRespExt {},
         )
-        return zdb_core.codec.wire_codec.encode_frame(.QueryResp, 0u16, req_id, out.view_of())
     }
 
     let result_epoch = rt.partition_engine.database_epoch()
