@@ -5694,6 +5694,95 @@ test "query.tour3: unrestricted fulltext (field == null) rejects declared-field-
     }
 }
 
+test "optional policy indexes preserve path pages beyond the default scan cap" {
+    let sim = zdb_core.io.sim_io.SimStorageIo.new(5554u64, zdb_core.io.sim_io.StorageFaultConfig {})
+    defer sim.close()
+    let clk = zdb_core.io.clock.SimClock.new(1_700_000_000_000_000_000i64)
+    defer clk.close()
+    provide {
+        zdb_core.io.sim_io.SimStorageLayer(sim.handle()),
+        zdb_core.io.clock.SimClockLayer(clk.handle()),
+    } {
+        for scenario in 0u64..4u64 {
+            let rule = match scenario {
+                0u64 => "record.visibility != 'private'",
+                1u64 => "record.visibility >= 'open'",
+                2u64 => "record.visibility in ['open', 'review']",
+                _ => "record.owner == auth.uid",
+            }
+            let lsm = zdb_core.storage.lsm.LsmEngine.open("policy_pages_${scenario}", zdb_core.storage.lsm.LsmConfig {})?
+            defer lsm.close()
+            let rules = zdb_core.security.rls_compiler.RlsEngine.new()
+            rules.register_policy(zdb_core.security.rls_parser.RawPolicy {
+                pattern: r#"/orgs/$orgId/posts/$postId"#,
+                can_list: .Some(rule),
+            })?
+            let br = zdb_core.model.path.BoundaryRegistry.init_default(8u32)?
+            let no_mem: Option<zdb_core.security.revocation.MembershipStore> = .None
+            let no_trk: Option<zdb_core.security.revocation.SecurityVersionTracker> = .None
+            let pe = zdb_core.partition.partition_engine.PartitionEngine.new(
+                lsm, move br,
+                zdb_core.model.schema.SchemaRegistry.new(), move rules, no_mem, no_trk,
+                zdb_core.model.record.RecordConfig {},
+            )
+            if move no_mem is .Some(m) { m.close() }
+            if move no_trk is .Some(t) { t.close() }
+            defer pe.close()
+            let alice = make_auth("alice", 1u64)
+            let fields: Vec<zdb_core.model.schema.IndexField> = Vec.new()
+            if scenario == 3u64 {
+                fields.push(zdb_core.model.schema.IndexField { name: "owner", direction: .Asc })
+                fields.push(zdb_core.model.schema.IndexField { name: "created", direction: .Asc })
+            } else {
+                fields.push(zdb_core.model.schema.IndexField { name: "visibility", direction: .Asc })
+            }
+            zdb_core.partition.index_manager.IndexManager.add_index(pe.index_mgr, zdb_core.model.schema.IndexDef {
+                id: 975u32, name: "policy_access", collection_pattern: r#"/orgs/$orgId/posts/$postId"#,
+                kind: if scenario == 3u64 { .Composite } else { .Scalar },
+                fields: move fields, state: .Ready,
+            })?
+            for i in 0u64..1002u64 {
+                let label = if i % 2u64 == 0u64 { "review" } else { "open" }
+                let result = pe.mutate(zdb_core.model.mutation.MutationEnvelope {
+                    op: .Set, client_id: "pages", mutation_id: "m${i}",
+                    path: zdb_core.model.path.Path.parse("/orgs/acme/posts/p${pad_num_4(i)}")?,
+                    payload: zdb_core.model.value.build_canonical_object([
+                        zdb_core.model.value.Field { key: "visibility", value: .String(label) },
+                        zdb_core.model.value.Field { key: "owner", value: .String("alice") },
+                        zdb_core.model.value.Field { key: "created", value: .Int64(1002i64 - i.to_i64()) },
+                    ])?,
+                }, .None)?
+                assert result.status == .Ok
+            }
+            let ast = zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: zdb_core.model.path.Path.parse("/orgs/acme/posts")?, limit: .Some(20u32),
+            }
+            let budget = zdb_core.query.budgets.QueryBudget.default()
+            for n in 0u64..2u64 {
+                let page = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, ast, .Some(alice.clone()), budget)?)
+                assert page.explain.kind == .PrimaryScan && page.explain.authorized_scanned == 21u64
+                assert page.records.len() == 20u64 && page.has_more && page.page_cursor is .Some(_)
+                for j in 0u64..20u64 {
+                    assert page.records[j].path.bytes == "/orgs/acme/posts/p${pad_num_4(20u64 * n + j)}"
+                }
+                ast.page_cursor = move page.page_cursor
+            }
+            // Counts can still use the index. A sparse composite needs
+            // evidence that its trailing field exists on matching rows.
+            ast.page_cursor = .None
+            ast.limit = .None
+            ast.count_only = true
+            if scenario == 3u64 {
+                ast.filters.push(zdb_core.codec.wire_codec.QueryFilter {
+                    field: "created", op: .Exists, value: .Boolean(true),
+                })
+            }
+            let count = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, ast, .Some(alice), budget)?)
+            assert count.count == 1002u64 && count.explain.kind != .PrimaryScan
+        }
+    }
+}
+
 test "row policy lists work without an index and fallback pages stop after authorized lookahead" {
     let sim = zdb_core.io.sim_io.SimStorageIo.new(5548u64, zdb_core.io.sim_io.StorageFaultConfig {})
     defer sim.close()
@@ -5741,6 +5830,23 @@ test "row policy lists work without an index and fallback pages stop after autho
         let all = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, ast, .Some(alice.clone()), prod)?)
         assert all.records.len() == 8u64 && all.explain.rls_filtered == 1u64
         assert all.records[0].path.bytes == "/orgs/acme/posts/post1"
+        for reverse in [true, false] {
+            let page = zdb_core.codec.wire_payloads.QueryAst {
+                collection_path: ast.collection_path.clone(), limit: .Some(1u32),
+                order_by: [zdb_core.codec.wire_codec.QueryOrderBy {
+                    field: "__path__", direction: if reverse { .Desc } else { .Asc },
+                }].to_vec(),
+            }
+            let cap = zdb_core.query.budgets.QueryBudget { max_scan_records: 0u64, max_total_scan_records: 100u64 }
+            assert (try { zdb_core.query.executor.Executor.execute(pe, page, .Some(alice.clone()), cap)? }) is .Err(.QueryTooExpensive)
+            cap.max_scan_records = 1u64
+            if reverse {
+                assert (try { zdb_core.query.executor.Executor.execute(pe, page, .Some(alice.clone()), cap)? }) is .Err(.QueryTooExpensive)
+            } else {
+                let first = unwrap_q_ok(zdb_core.query.executor.Executor.execute(pe, page, .Some(alice.clone()), cap)?)
+                assert first.records.len() == 1u64 && first.has_more && first.explain.authorized_scanned == 2u64
+            }
+        }
         ast.filters.push(zdb_core.codec.wire_codec.QueryFilter {
             field: "published", op: .Eq, value: .Boolean(true),
         })

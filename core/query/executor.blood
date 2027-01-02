@@ -675,75 +675,8 @@ priv fn scan_order_matches_plan(plan: zdb_core.query.planner.PhysicalPlan) -> bo
         .Some(d) => d,
         .None => return false,
     }
-    if idx.kind == .ArrayContains {
-        return plan.order_by.len() == 0u64
-    }
-    if idx.fields.len() == 0u64 {
-        return plan.order_by.len() == 0u64 ||
-               (plan.order_by.len() == 1u64 && plan.order_by[0].field == "__path__" && plan.order_by[0].direction == .Asc)
-    }
-    // Count leading equality-pinned fields
-    let eq_len: u64 = 0u64
-    while eq_len < idx.fields.len() {
-        let is_eq = for f in plan.filters.view_of() {
-            if f.field == idx.fields[eq_len].name && f.op == .Eq {
-                break true
-            }
-        } else {
-            false
-        }
-        if !is_eq {
-            break
-        }
-        eq_len = eq_len + 1u64
-    }
-    if plan.order_by.len() == 0u64 {
-        // The implicit page key is the path. A free index component
-        // precedes the path on disk and would change that order.
-        return eq_len == idx.fields.len()
-    }
     let reverse = if plan.index_ranges.len() > 0u64 { plan.index_ranges[0].reverse } else { false }
-    let obi: u64 = 0u64
-    let fi = eq_len
-    while obi < plan.order_by.len() {
-        let ob = plan.order_by[obi]
-        if ob.field == "__path__" {
-            // Trailing path tie-break only matches when all unpinned index columns are consumed!
-            return obi + 1u64 == plan.order_by.len() && fi == idx.fields.len() &&
-                   ob.direction == .Asc
-        }
-        // Any field already equality-pinned in idx.fields[0..eq_len] is constant across scanned rows
-        let is_eq_pinned = false
-        let eqi: u64 = 0u64
-        while eqi < eq_len {
-            if idx.fields[eqi].name == ob.field {
-                is_eq_pinned = true
-                break
-            }
-            eqi = eqi + 1u64
-        }
-        if is_eq_pinned {
-            obi = obi + 1u64
-            continue
-        }
-        if fi >= idx.fields.len() {
-            return false
-        }
-        if idx.fields[fi].name != ob.field {
-            return false
-        }
-        let eff_dir = if reverse {
-            if idx.fields[fi].direction == .Asc { zdb_core.model.schema.SortDirection.Desc } else { zdb_core.model.schema.SortDirection.Asc }
-        } else {
-            idx.fields[fi].direction
-        }
-        if eff_dir != ob.direction {
-            return false
-        }
-        obi = obi + 1u64
-        fi = fi + 1u64
-    }
-    fi == idx.fields.len()
+    zdb_core.query.planner.index_preserves_order(idx, plan.filters.view_of(), plan.order_by.view_of(), reverse)
 }
 
 priv fn compute_cursor_seek_bounds(
@@ -1928,6 +1861,7 @@ pub fn collection_group_targets(
 // partition or sampling a retention watermark would reveal hidden state.
 pub fn validate_denied_group_cursor(
     ast: zdb_core.codec.wire_payloads.QueryAst,
+    query_hash: u64,
     epoch: u64,
     security: u64,
 ) fails { QueryError } {
@@ -1936,7 +1870,7 @@ pub fn validate_denied_group_cursor(
         let scored = ast.order_by.len() == 0u64 &&
             (ast.hybrid is .Some(_) || ast.fulltext is .Some(_) || ast.fulltext_score ||
              ast.vector is .Some(_) || (ast.geo is .Some(g) && g.kind == .Near))
-        validate_cursor_fields(stamp, pc, zdb_core.query.ast.query_hash(ast),
+        validate_cursor_fields(stamp, pc, query_hash,
             ast.order_by.len(), scored, ast.geo is .Some(_))?
     }
 }
@@ -1965,7 +1899,7 @@ priv fn execute_cg_on_pe(
         if !pe.rls_is_collection_group_list_feasible(cg.collection_id, cg.scope_prefix, ctx) {
             // Validate the envelope without discovering partitions or
             // consulting a hidden partition's retention watermark.
-            validate_denied_group_cursor(ast, stamp.epoch, stamp.security)?
+            validate_denied_group_cursor(ast, zdb_core.query.ast.query_hash_for_budget(ast, budget), stamp.epoch, stamp.security)?
             let agg_res: Option<zdb_core.codec.wire_payloads.AggregateResult> = match ast.aggregate {
                 .Some(spec) => {
                     let empty = try {
@@ -2172,7 +2106,7 @@ priv fn execute_cg_on_pe(
         count_only: ast.count_only,
         include_refs: if multi_part { Vec.new() } else { ast.include_refs.clone() },
     }
-    let orig_qhash = zdb_core.query.ast.query_hash(ast)
+    let orig_qhash = zdb_core.query.ast.query_hash_for_budget(ast, budget)
 
     for pid in part_ids.view_of() {
         let plan_res: Result<zdb_core.query.planner.PlanOutcome, zdb_core.query.planner.PlanError> = std.sync.Shared.with_mutex(pe.rls_shared) { mut rls =>
@@ -3613,7 +3547,7 @@ priv fn execute_plan_at_snapshot(
             }
             let rec = match scan_candidate(
                 pe, plan, boundaries, is_idx, def_opt, ent, snap_seq, seen_paths,
-                auth, mut rls_cache, mut cb, mut rls_branch, !plan.count_only && in_order && out_recs.len() == eff_lim,
+                auth, mut rls_cache, mut cb, mut rls_branch, !plan.count_only && in_order && eff_lim > 0u64 && out_recs.len() == eff_lim,
             )? {
                 .Some(r) => move r,
                 .None => continue,

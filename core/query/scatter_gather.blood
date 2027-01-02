@@ -551,7 +551,7 @@ priv fn target_cursor_set(
                 } else { true }
                 if exact && discovered.len() == jobs.len { return CursorSet { epoch, security } }
             } else if ast.page_cursor is .Some(pc) && pc.query_hash == query_hash {
-                zdb_core.query.executor.validate_denied_group_cursor(ast, epoch, security)?
+                zdb_core.query.executor.validate_denied_group_cursor(ast, query_hash, epoch, security)?
                 return CursorSet { epoch, security, denied: true }
             }
         }
@@ -695,7 +695,7 @@ priv fn execute_versioned_targets(
     versions: [(u64, u64)],
 ) -> ScatterGatherOutcome needs { std.tasks.Tasks, zdb_core.io.storage_io.StorageIo } fails { zdb_core.query.executor.QueryError } {
     let is_cg = ast.collection_group is .Some(_)
-    let orig_qhash = zdb_core.query.ast.query_hash(ast)
+    let orig_qhash = zdb_core.query.ast.query_hash_for_budget(ast, budget)
     let eff_lim: u32 = match ast.limit {
         .Some(l) => std.num.min(l, budget.max_results),
         .None => budget.max_results,
@@ -2232,6 +2232,25 @@ test "scatter_gather_retarget_wildcard_parallel_and_cross_shard_ref_budget" {
                 assert ranked.vector_distances.len() == 0u64
                 if strict || user is .Some(_) { assert ranked.fulltext_scores.len() == 0u64 }
                 else { assert ranked.fulltext_scores.len() == 1u64 && ranked.fulltext_scores[0] > 0.0 }
+                q.page_cursor = move ranked.page_cursor
+                assert q.page_cursor is .Some(_)
+                let limits = zdb_core.query.budgets.QueryBudget {
+                    max_partitions: 2u32, allow_fallback_scan: true, strict_rls_bm25_idf: strict,
+                    max_bm25_rls_candidates: 32u64,
+                }
+                assert (try { ScatterGatherExecutor.execute_targets(
+                    targets.view_of(), q, user, limits, .Sequential,
+                )? }) is .Err(.CursorQueryMismatch)
+                // Both the original budget and this one cover the automatic
+                // 64-row prefix. A different raw cap alone changes nothing.
+                limits.max_bm25_rls_candidates = 128u64
+                let resumed = ScatterGatherExecutor.execute_targets(
+                    targets.view_of(), q, user, limits, .Sequential,
+                )?
+                let .Ok(tail) = move resumed else { assert false; return }
+                assert tail.records.len() == 1u64 && !tail.has_more
+                assert tail.records[0].path.bytes != ranked.records[0].path.bytes
+                q.page_cursor = .None
             }
         }
     }

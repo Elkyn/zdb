@@ -146,7 +146,7 @@ pub fn CostBudget.record_raw_doc(mut b: CostBudget, byte_count: u64) {
 
 pub fn CostBudget.record_authorized_doc(mut b: CostBudget, allow_lookahead: bool) fails { BudgetError } {
     b.authorized_scanned = b.authorized_scanned + 1u64
-    let eff_cap = if allow_lookahead { b.max_scan_records.saturating_add(1u64) } else { b.max_scan_records }
+    let eff_cap = if allow_lookahead && b.max_scan_records > 0u64 { b.max_scan_records.saturating_add(1u64) } else { b.max_scan_records }
     if b.authorized_scanned > eff_cap || b.authorized_scanned > b.max_total_scan_records {
         fail BudgetError.BudgetExceeded
     }
@@ -266,6 +266,10 @@ test "Query budgets honor explicit scan caps in all modes, including zero" {
             let budget = QueryBudget { max_scan_records: limit }
             let work = CostBudget.for_query(budget, mode, false)
             assert work.max_scan_records == limit
+            if limit == 0u64 {
+                let empty = CostBudget.for_query(budget, mode, false)
+                assert (try { empty.record_authorized_doc(true)? }) is .Err(.BudgetExceeded)
+            }
             for _ in 0u64..limit { work.record_authorized_doc(false)? }
             assert (try { work.record_authorized_doc(false)? }) is .Err(.BudgetExceeded)
         }

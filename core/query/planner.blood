@@ -1930,6 +1930,85 @@ priv fn match_fulltext_index_for_query(idx: OwnedIndexMeta, field_opt: Option<st
 // multiply a caller's union branches by a policy list. A single-field
 // scalar index can cover all the equalities of one small policy list.
 // Keep other lists in the mandatory per-document policy check.
+/// An index may stop after the page and its lookahead only when every
+/// unpinned key component appears in the requested sort order. Use the
+/// same test for access-path selection, cursor seeks and early stopping.
+pub fn index_preserves_order(
+    idx: OwnedIndexMeta,
+    filters: [zdb_core.codec.wire_codec.QueryFilter],
+    order_by: [zdb_core.codec.wire_codec.QueryOrderBy],
+    reverse: bool,
+) -> bool {
+    if idx.kind == .ArrayContains {
+        return order_by.len == 0u64
+    }
+    if idx.fields.len() == 0u64 {
+        return order_by.len == 0u64 ||
+               (order_by.len == 1u64 && order_by[0].field == "__path__" && order_by[0].direction == .Asc)
+    }
+    // Count leading equality-pinned fields
+    let eq_len: u64 = 0u64
+    while eq_len < idx.fields.len() {
+        let is_eq = for f in filters {
+            if f.field == idx.fields[eq_len].name && f.op == .Eq {
+                break true
+            }
+        } else {
+            false
+        }
+        if !is_eq {
+            break
+        }
+        eq_len = eq_len + 1u64
+    }
+    if order_by.len == 0u64 {
+        // The implicit page key is the path. A free index component
+        // precedes the path on disk and would change that order.
+        return eq_len == idx.fields.len()
+    }
+    let obi: u64 = 0u64
+    let fi = eq_len
+    while obi < order_by.len {
+        let ob = order_by[obi]
+        if ob.field == "__path__" {
+            // Trailing path tie-break only matches when all unpinned index columns are consumed!
+            return obi + 1u64 == order_by.len && fi == idx.fields.len() &&
+                   ob.direction == .Asc
+        }
+        // Any field already equality-pinned in idx.fields[0..eq_len] is constant across scanned rows
+        let is_eq_pinned = false
+        let eqi: u64 = 0u64
+        while eqi < eq_len {
+            if idx.fields[eqi].name == ob.field {
+                is_eq_pinned = true
+                break
+            }
+            eqi = eqi + 1u64
+        }
+        if is_eq_pinned {
+            obi = obi + 1u64
+            continue
+        }
+        if fi >= idx.fields.len() {
+            return false
+        }
+        if idx.fields[fi].name != ob.field {
+            return false
+        }
+        let eff_dir = if reverse {
+            if idx.fields[fi].direction == .Asc { zdb_core.model.schema.SortDirection.Desc } else { zdb_core.model.schema.SortDirection.Asc }
+        } else {
+            idx.fields[fi].direction
+        }
+        if eff_dir != ob.direction {
+            return false
+        }
+        obi = obi + 1u64
+        fi = fi + 1u64
+    }
+    fi == idx.fields.len()
+}
+
 priv fn can_push_policy_list(
     ast: zdb_core.codec.wire_payloads.QueryAst,
     existing: [zdb_core.codec.wire_codec.QueryFilter],
@@ -1938,6 +2017,9 @@ priv fn can_push_policy_list(
     value: zdb_core.model.value.Value,
     limit: u32,
 ) -> bool {
+    // A membership hint would turn a path-ordered page into an unordered
+    // union. Counts and aggregates already need every qualifying row.
+    if !ast.count_only && ast.aggregate is .None { return false }
     if ast.or_groups.len() > 0u64 || ast.filter_tree is .Some(_) ||
         ast.fulltext is .Some(_) || ast.vector is .Some(_) || ast.geo is .Some(_) ||
         ast.hybrid is .Some(_) { return false }
@@ -1970,7 +2052,7 @@ pub fn Planner.plan_with_indexes_in_partition(
 ) -> PlanOutcome fails { PlanError } {
     Planner.validate_ast(ast, budget)?
 
-    let qhash = zdb_core.query.ast.query_hash(ast, budget.max_results, budget.max_bm25_rls_candidates)
+    let qhash = zdb_core.query.ast.query_hash_for_budget(ast, budget)
     let eff_limit: u32 = match ast.limit {
         .Some(lim) => std.num.min(lim, budget.max_results),
         .None => budget.max_results,
@@ -2785,6 +2867,8 @@ pub fn Planner.plan_with_indexes_in_partition(
     let best_range: Option<ScanRange> = .None
     let best_score: u32 = 0u32
 
+    let preserve_page = !ast.count_only && ast.aggregate is .None && rls_pushed.len() > 0u64
+    let best_ordered = false
     if needs_secondary || rls_pushed.len() > 0u64 {
         let required = if user_secondary && rls_pushed.len() > 0u64 { user_filters.len() } else { 0u64 }
         for idx in ready_indexes.view_of() {
@@ -2792,7 +2876,14 @@ pub fn Planner.plan_with_indexes_in_partition(
                 partition_id, idx, eff_filters.view_of(), agg_order_hints.view_of(), is_cg,
                 user_filters.view_of()[0u64..required],
             )? is .Some(pair) {
-                let better = if pair.1 > best_score {
+                // Policy hints are optional. Prefer a streaming candidate,
+                // including the primary key when the caller needs no index.
+                let ordered = preserve_page && !pair.0.reverse &&
+                    index_preserves_order(idx, eff_filters.view_of(), obs.view_of(), false)
+                if preserve_page && !needs_secondary && !ordered { continue }
+                let better = if ordered != best_ordered {
+                    ordered
+                } else if pair.1 > best_score {
                     true
                 } else if pair.1 == best_score && best_idx is .Some(cur) {
                     idx.id < cur.id
@@ -2800,6 +2891,7 @@ pub fn Planner.plan_with_indexes_in_partition(
                     best_idx is .None
                 }
                 if better {
+                    best_ordered = ordered
                     best_score = pair.1
                     best_range = Option.Some(move pair.0)
                     best_idx = Option.Some(idx.duplicate())
@@ -3263,7 +3355,11 @@ test "policy lists require neither a user branch nor a public index suggestion" 
     let plain = Planner.plan_with_indexes(ast, registry, [], policy, .Some(auth.clone()), .None, normal, false, .Allowed)?
     assert plain is .Ok(p) && p.kind == .PrimaryScan && p.rls_residual_needed
     let indexed = Planner.plan_with_indexes(ast, registry, [meta.duplicate()], policy, .Some(auth.clone()), .None, normal, false, .Allowed)?
-    assert indexed is .Ok(plan) && plan.kind == .OrUnion && plan.rls_pushed_predicates.len() == 1u64
+    assert indexed is .Ok(page) && page.kind == .PrimaryScan && page.rls_residual_needed
+    ast.count_only = true
+    let count = Planner.plan_with_indexes(ast, registry, [meta.duplicate()], policy, .Some(auth.clone()), .None, normal, false, .Allowed)?
+    assert count is .Ok(plan) && plan.kind == .OrUnion && plan.rls_pushed_predicates.len() == 1u64
+    ast.count_only = false
     let tight = zdb_core.query.budgets.QueryBudget { max_or_branches: 1u32 }
     let large = Planner.plan_with_indexes(ast, registry, [meta.duplicate()], policy, .Some(auth.clone()), .None, tight, false, .Allowed)?
     assert large is .Ok(filtered) && filtered.kind == .PrimaryScan && filtered.rls_residual_needed
@@ -3313,8 +3409,17 @@ test "policy hints neither require an index for a bare list nor satisfy an unrel
         assert plain.filters.len() == 0u64 && plain.rls_pushed_predicates.len() == 0u64
         let indexed = Planner.plan_with_indexes(ast, registry, [owner.duplicate()], policy, .Some(auth.clone()), .None, normal, false, .Allowed)?
         let .Ok(narrow) = indexed else { assert false; return }
-        assert narrow.kind != .FallbackScan && narrow.kind != .PrimaryScan
-        assert narrow.rls_pushed_predicates.len() == 1u64
+        if rule == "record.owner == auth.uid" || rule == "auth.uid in record.owner" {
+            assert narrow.kind == .IndexEq && narrow.rls_pushed_predicates.len() == 1u64
+        } else {
+            assert narrow.kind == .PrimaryScan && narrow.rls_residual_needed
+        }
+        ast.count_only = true
+        let counted = Planner.plan_with_indexes(ast, registry, [owner.duplicate()], policy, .Some(auth.clone()), .None, normal, false, .Allowed)?
+        let .Ok(count) = counted else { assert false; return }
+        assert count.kind != .FallbackScan && count.kind != .PrimaryScan
+        assert count.rls_pushed_predicates.len() == 1u64
+        ast.count_only = false
         ast.filters.push(zdb_core.codec.wire_codec.QueryFilter { field: "rank", op: .Eq, value: .Int64(1i64) })
         let missing = Planner.plan_with_indexes(ast, registry, [owner.duplicate()], policy, .Some(auth.clone()), .None, normal, false, .Allowed)?
         let .Rejected(reason) = missing else { assert false; return }

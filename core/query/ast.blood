@@ -286,8 +286,6 @@ priv fn hash_filter_node(mut h: Hash64, node: zdb_core.codec.wire_payloads.Filte
     }
 }
 
-/// Computes a deterministic 64-bit hash over all structural fields of `QueryAst`
-/// (excluding `page_cursor` itself) for binding `PageCursor.query_hash`.
 /// Cursor identity and execution must agree on both ranked prefixes,
 /// including embedded budgets that cap the default or requested limit.
 pub fn hybrid_windows(
@@ -304,11 +302,20 @@ pub fn hybrid_windows(
     (std.num.min(text, max_text_candidates), vectors)
 }
 
-pub fn query_hash(
+/// Bind a cursor to the query under the default subscription limits.
+/// The continuation itself is excluded from the hash.
+pub fn query_hash(ast: zdb_core.codec.wire_payloads.QueryAst) -> u64 {
+    query_hash_for_budget(ast, zdb_core.query.budgets.QueryBudget.default())
+}
+
+/// Bind an executable query to its effective ranking windows. Limits that
+/// leave both ranked prefixes unchanged preserve cursor compatibility.
+pub fn query_hash_for_budget(
     ast: zdb_core.codec.wire_payloads.QueryAst,
-    max_results: u32 = zdb_core.query.budgets.default_max_results,
-    max_text_candidates: u64 = zdb_core.query.budgets.default_max_bm25_rls_candidates,
+    budget: zdb_core.query.budgets.QueryBudget,
 ) -> u64 {
+    let max_results = budget.max_results
+    let max_text_candidates = budget.max_bm25_rls_candidates
     let h = Hash64 {}
     h.update_len_bytes(ast.collection_path.bytes)
 

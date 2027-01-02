@@ -1261,7 +1261,12 @@ priv fn can_stage_graphs(st: VectorState, lag: u64) -> bool {
 priv fn replay_page(
     mut st: VectorState, defs: [zdb_core.model.schema.IndexDef],
     move page: zdb_core.partition.change_journal.CommitPage,
-) {
+    generation: u64,
+) fails { VectorError } {
+    // An incremental replay releases the image mutex between pages. A
+    // dropped definition or invalidated image must stop the old stream
+    // before it can restore entries or advance the published revision.
+    if !st.initialized || st.checked_catalog != .Some(generation) { fail VectorError.IndexNotFound }
     let through = page.through_revision
     for ev in move page.events {
         if ev.revision <= st.indexed_revision { continue }
@@ -1350,13 +1355,16 @@ pub fn VectorIndex.catch_up_to_revision(
                 _ => fail VectorError.StorageFailure,
             }
             let through = page.through_revision
+            if (!private_replay || through == target_revision) && vi.index_mgr.coverage_generation() != generation {
+                fail VectorError.IndexNotFound
+            }
             if private_replay {
-                replay_page(mut image, vec_defs.view_of(), move page)
+                replay_page(mut image, vec_defs.view_of(), move page, generation)?
             } else {
                 vi.admission.lock_exclusive()
                 defer vi.admission.unlock_exclusive()
                 std.sync.Shared.with_mutex(vi.inner) { mut st =>
-                    replay_page(mut st, vec_defs.view_of(), move page)
+                    replay_page(mut st, vec_defs.view_of(), move page, generation)?
                 }
             }
             if through == target_revision { break }
@@ -1913,6 +1921,23 @@ test "vector graph retains nearest neighbors after heavy slot reuse above the ex
             }
         }
         assert recalled >= 122u64
+    }
+}
+
+test "Vector incremental replay stops when a page loses its catalog or initialization" {
+    let st = VectorState.empty("p")
+    st.initialized = true
+    st.checked_catalog = .Some(1u64)
+    replay_page(mut st, [], zdb_core.partition.change_journal.CommitPage {
+        events: Vec.new(), through_revision: 10u64,
+    }, 1u64)?
+    for scenario in 0u64..3u64 {
+        st.initialized = scenario != 0u64
+        st.checked_catalog = if scenario == 1u64 { .None } else if scenario == 2u64 { .Some(2u64) } else { .Some(1u64) }
+        assert (try { replay_page(mut st, [], zdb_core.partition.change_journal.CommitPage {
+            events: Vec.new(), through_revision: 20u64,
+        }, 1u64)? }) is .Err(.IndexNotFound)
+        assert st.indexed_revision == 10u64
     }
 }
 
