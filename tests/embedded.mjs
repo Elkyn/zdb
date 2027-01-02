@@ -29,6 +29,42 @@ function tx(id, partition, count, bytes, owner) {
   return Buffer.concat([header, u32(id), u32(body.length), body]);
 }
 
+function checkFrameAndIndexLimits(dir) {
+  const h = bindings.open(dir, '{"allow_anonymous":true}');
+  try {
+    const valid = tx(17, "items", 1, 4, "reader");
+    for (const malformed of [
+      valid.subarray(0, valid.length - 1), Buffer.concat([valid, Buffer.of(0)]), Buffer.concat([valid, valid]),
+    ]) {
+      const reply = bindings.mutate(h, malformed);
+      assert.equal(reply[3], 255);
+      assert.equal(reply.readUInt32LE(8), 17);
+      assert.equal(reply.readUInt16LE(16), 20);
+    }
+    assert.equal(bindings.pullChanges(h, "items", 0).readUInt32LE(48), 0);
+    assert.equal(bindings.mutate(h, valid)[3], 8);
+    assert.equal(bindings.pullChanges(h, "items", 0).readUInt32LE(48), 1);
+
+    const vector = {
+      id: 83, name: "neighbors", collection_pattern: "/vectors", kind: "vector",
+      state: "ready", fields: [{ name: "embedding" }], dimensions: 3,
+    };
+    for (const extra of [{ m: 3 }, { m: 65 }, { ef_construction: 15 }, { ef_construction: 513 }]) {
+      assert.throws(() => bindings.registerIndex(h, JSON.stringify({ ...vector, ...extra })), {
+        code: "INVALID_ARGUMENT",
+      });
+    }
+    for (const bounds of [
+      { m: 4, ef_construction: 16 },
+      { id: 84, name: "neighbors_wide", m: 64, ef_construction: 512 },
+    ]) {
+      assert.equal(bindings.registerIndex(h, JSON.stringify({ ...vector, ...bounds })), 0);
+    }
+  } finally {
+    bindings.close(h);
+  }
+}
+
 function checkPaging(dir) {
   const h = bindings.open(dir, '{"allow_anonymous":true}');
   const auth = '{"uid":"reader","authenticated":true}';
@@ -80,6 +116,7 @@ function checkPaging(dir) {
 
 const temp = mkdtempSync(resolve("build/embedded-"));
 try {
+  checkFrameAndIndexLimits(resolve(temp, "limits"));
   checkPaging(resolve(temp, "paging"));
   const dir = resolve(temp, "data");
   assert.throws(() => bindings.open("tests/embedded.c"), { code: "ZDB_INVALID_ARGUMENT" });

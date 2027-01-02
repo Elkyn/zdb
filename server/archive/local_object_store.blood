@@ -1044,9 +1044,9 @@ pub fn ObjectStoreClient.get_object_with_limit(
     }
 }
 
-/// Streams an object into `dest_fd`. Local reads use 16 KiB chunks. HTTP may buffer
-/// a whole encoded chunk, up to the response limit. The reader computes
-/// SHA-256 as bytes arrive and enforces `max_bytes`.
+/// Streams an object into `dest_fd`. Local and HTTP reads request up to
+/// 16 KiB at a time. The reader hashes decoded bytes as they arrive,
+/// even within a larger HTTP chunk, and enforces `max_bytes`.
 pub fn ObjectStoreClient.get_object_to_file(
     c: ObjectStoreClient,
     key: str,

@@ -181,6 +181,7 @@ ZdbStatus zdb_get(
  * OK confirms the step succeeded. WRITE_BUSY can follow durable
  * retirement if a cleanup write was refused. Retry the same ID.
  * Use zdb_drop_index_page to observe completion.
+ * On OUTCOME_UNKNOWN reopen and check the catalog before retrying.
  */
 ZdbStatus zdb_register_index(
     ZdbHandle* handle,
@@ -193,7 +194,8 @@ ZdbStatus zdb_register_index(
  * Supply a writable byte for has_more. On OK, repeat for the same ID
  * while *has_more == 1. A zero means cleanup is complete or the ID
  * was unknown. On WRITE_BUSY, back off and retry the same ID. Ignore
- * the output byte for every non-OK status.
+ * the output byte for every non-OK status. On OUTCOME_UNKNOWN reopen
+ * and check the catalog before retrying.
  */
 ZdbStatus zdb_drop_index_page(ZdbHandle* handle, uint32_t index_id, uint8_t* has_more);
 

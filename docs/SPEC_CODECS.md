@@ -26,7 +26,7 @@ A geographic index inserts an ordered Hilbert cell after its equality fields and
 | :---: | :--- | :--- |
 | `0x01` | `null` | `0x01` |
 | `0x02` | `boolean` | `0x02 \| (0x00 if false else 0x01)` |
-| `0x03` | `number` (`int64` / `float64`) | See Section 1.4 |
+| `0x03` | `number` (`int64` / `float64`) | [Numeric encoding](#numeric-encoding) |
 | `0x04` | `timestamp` | `0x04 \| u64_be(bits(ts) ^ (1 << 63))` |
 | `0x05` | `string` | `0x05 \| enc_bytes(s)` |
 | `0x06` | `bytes` | `0x06 \| enc_bytes(b)` |
@@ -36,6 +36,8 @@ A geographic index inserts an ordered Hilbert cell after its equality fields and
 | `0x0A` | `geo_cell` | `0x0A \| hilbert_u64_be` (Hilbert cell in a geographic index) |
 
 Descending components complement each byte of the ascending encoding. The path remains ascending and breaks ties.
+
+#### Numeric encoding
 
 Integers and floating-point numbers share the tag `03`. The next byte selects the numeric class. For a nonzero finite number, bias the binary exponent by 32,768 and store it in a `u16`. Shift the unsigned significand so the leading one occupies bit 63 of a `u64`. Both fields are big-endian.
 

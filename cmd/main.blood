@@ -991,6 +991,12 @@ pub fn run() -> u8 needs {
                             log.err("restore", "RestoredCleanupRequired. Verify cleanup before starting the restored database.", [
                                 zdb_server.logger.Field.str("path", path),
                             ])
+                        } else if e is .BackupFailed(.DestinationRead(_)) {
+                            log.err("restore", "could not read the destination manifest. Check permissions and disk health.", [])
+                        } else if e is .BackupFailed(.InvalidDestinationManifest) {
+                            log.err("restore", "preserve the damaged manifest. Verify the highest served epoch and restore to a new directory with --last-served-epoch.", [])
+                        } else if e is .BackupFailed(.RestoreEpochExhausted) {
+                            log.err("restore", "no higher database epoch is available. Keep the destination offline and check the source and destination epochs.", [])
                         } else if e is .BackupFailed(.RestoreRollbackIncomplete) || e is .BackupFailed(.DirSyncFailed) {
                             log.err("restore", "restore outcome unknown, keep the target offline and check its restore markers", [
                                 zdb_server.logger.Field.str("path", parsed_dir),

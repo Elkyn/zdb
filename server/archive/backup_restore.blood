@@ -30,6 +30,9 @@ pub enum BackupError {
     InvalidNodeId,
     BackupBudgetExceeded,
     InvalidTargetDir,
+    InvalidDestinationManifest,
+    DestinationRead(zdb_server.archive.local_object_store.ObjectStoreError),
+    RestoreEpochExhausted,
     DirectoryBusy,
     InterruptedRestore,
     MissingWalArchive,
@@ -2234,14 +2237,16 @@ priv fn next_restore_epoch(target: str, archive_epoch: u64, last_served_epoch: u
     match try { zdb_server.archive.local_object_store.destination_manifest(target)? } {
         .Ok(bytes) => {
             let live = zdb_core.storage.manifest.Manifest.new(target)
-            try { live.decode_bytes(bytes.view_of())? } catch { _ => fail BackupError.InvalidTargetDir }
+            try { live.decode_bytes(bytes.view_of())? } catch { _ => fail BackupError.InvalidDestinationManifest }
             destination = .Some(live.database_epoch)
         }
         .Err(.NotFound) => {}
-        .Err(_) => fail .InvalidTargetDir,
+        .Err(.SymlinkNotAllowed) | .Err(.NotDir) | .Err(.InvalidPath) => fail .InvalidTargetDir,
+        .Err(.ResponseTooLarge) | .Err(.IsDir) => fail .InvalidDestinationManifest,
+        .Err(e) => fail .DestinationRead(e),
     }
     let floor = std.num.max(last_served_epoch, std.num.max(archive_epoch, destination.unwrap_or(0u64)))
-    if floor == std.u64.MAX { fail .InvalidTargetDir }
+    if floor == std.u64.MAX { fail .RestoreEpochExhausted }
     let nonce = try { std.sys.Random.bytes(8u64)? } catch { _ => fail .RestoreWriteFailed }
     let room = std.num.min(1u64 << 48u64, std.u64.MAX - floor)
     let step = 1u64 + std.bytes.load_u64_le(nonce.view_of(), 0u64) % room
@@ -3053,10 +3058,10 @@ test "tampered backup objects and invalid HMAC signatures fail restore without c
             std.sys.Fs.create_dir(corrupt)?
             std.sys.write_text("${corrupt}/MANIFEST", "bad")?
             let refused = try { BackupManager.restore_from_store(client, "signed-snap", corrupt)? }
-            assert refused is .Err(.InvalidTargetDir)
+            assert refused is .Err(.InvalidDestinationManifest)
             assert std.sys.Fs.read_text("${corrupt}/MANIFEST")? == "bad"
-            assert (try { next_restore_epoch(nested, std.u64.MAX, 0u64)? }) is .Err(.InvalidTargetDir)
-            assert (try { next_restore_epoch(nested, 1u64, std.u64.MAX)? }) is .Err(.InvalidTargetDir)
+            assert (try { next_restore_epoch(nested, std.u64.MAX, 0u64)? }) is .Err(.RestoreEpochExhausted)
+            assert (try { next_restore_epoch(nested, 1u64, std.u64.MAX)? }) is .Err(.RestoreEpochExhausted)
             let (_, final_epoch) = next_restore_epoch(nested, 1u64, std.u64.MAX - 1u64)?
             assert final_epoch == std.u64.MAX
         }

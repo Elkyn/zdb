@@ -119,6 +119,12 @@ pub struct FrameHeader {
     payload_len: u32,
 }
 
+/// Single-frame transports must consume the entire input. Stream
+/// decoders can still decode a header before the payload has arrived.
+pub fn FrameHeader.has_exact_size(hdr: FrameHeader, size: u64) -> bool {
+    size == header_size + hdr.payload_len.to_u64()
+}
+
 pub fn FrameHeader.encode(hdr: FrameHeader) -> [u8; 16] {
     let buf: [u8; 16] = [0u8; 16]
     buf[0] = (hdr.magic & 0xFFu16).to_u8()
@@ -795,6 +801,9 @@ test "WireCodec frame header, value, cursor, and page cursor roundtrips" {
     assert hdr.flags == 0x0003u16
     assert hdr.request_id == 42u32
     assert hdr.payload_len == 3u32
+    assert hdr.has_exact_size(frame.len())
+    assert !hdr.has_exact_size(frame.len() - 1u64)
+    assert !hdr.has_exact_size(frame.len() + 1u64)
 
     let buf: Vec<u8> = Vec.new()
     let cur = Cursor {

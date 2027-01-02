@@ -3641,6 +3641,17 @@ priv fn restore_response(
         .Err(.InvalidTargetDir) => HttpResponseData.error_json(
             400u16, "invalid_argument", "Use a restore directory separate from the archive and live data.",
         ),
+        .Err(.DestinationRead(_)) => HttpResponseData.error_json(
+            500u16, "restore_storage_failed", "Could not read the destination manifest. Check file permissions and disk health.",
+        ),
+        .Err(.InvalidDestinationManifest) => HttpResponseData.error_json(
+            409u16, "invalid_destination_manifest",
+            "Preserve the damaged destination. Verify the last served epoch and supply last_served_epoch when restoring to a new directory.",
+        ),
+        .Err(.RestoreEpochExhausted) => HttpResponseData.error_json(
+            409u16, "restore_epoch_exhausted",
+            "No higher database epoch is available. Keep the destination offline and check the source and destination epochs.",
+        ),
         .Err(.RestoredCleanupRequired(path)) => HttpResponseData.error_json(
             500u16, "restored_cleanup_required",
             "Restored data is installed. Verify cleanup before starting the database. Inspect ${path}",
@@ -4687,6 +4698,13 @@ test "HTTP restore distinguishes archive, size and local storage errors and repo
     }
     let local = restore_response(.Err(.Storage(.Io(.AccessDenied))), "target")
     assert local.status == 500u16 && std.bytes.to_str(local.body.view_of())?.contains("restore_storage_failed")
+    for cause in [zdb_server.archive.local_object_store.ObjectStoreError.InputOutput,
+                  zdb_server.archive.local_object_store.ObjectStoreError.UnexpectedEof] {
+        let read = restore_response(.Err(.DestinationRead(cause)), "target")
+        assert read.status == 500u16 && std.bytes.to_str(read.body.view_of())?.contains("restore_storage_failed")
+    }
+    let exhausted = restore_response(.Err(.RestoreEpochExhausted), "target")
+    assert exhausted.status == 409u16 && std.bytes.to_str(exhausted.body.view_of())?.contains("restore_epoch_exhausted")
     let failed = restore_response(.Err(.RestoreWriteFailed), "target")
     assert failed.status == 500u16 && std.bytes.to_str(failed.body.view_of())?.contains("restore_storage_failed")
     let restored = restore_response(.Ok(zdb_server.archive.backup_restore.RestoreSummary {
@@ -4751,6 +4769,7 @@ test "HTTP restore replays a remote checkpoint producer's WAL when the receiver 
                 assert empty_name.status == 400u16
                 for extra in [
                     r#""replay_wal":"true""#, r#""replay_wal":1"#, r#""replay_wal":null"#,
+                    r#""last_served_epoch":18446744073709551615"#, r#""last_served_epoch":-1"#,
                     r#""last_served_epoch":null"#, r#""last_served_epoch":0"#, r#""last_served_epoch":"5""#,
                     r#""allow_legacy_lineage":"false""#, r#""allow_legacy_lineage":null"#,
                     r#""backup":"origin""#, r#""data_dir":"/tmp""#, r#""target_data_dir":"other""#,
@@ -4760,6 +4779,35 @@ test "HTTP restore replays a remote checkpoint producer's WAL when the receiver 
                         "{\"backup_id\":\"origin\",\"target_dir\":\"$root/bad\",${extra}}")
                     assert invalid.status == 400u16 && !std.sys.Fs.exists("$root/bad")?
                 }
+                std.sys.Fs.create_dir("$root/damaged")?
+                std.sys.write_text("$root/damaged/MANIFEST", "bad")?
+                let damaged = handle_admin_restore_http(rt,
+                    "{\"backup_id\":\"origin\",\"target_dir\":\"$root/damaged\"}")
+                assert damaged.status == 409u16 && std.bytes.to_str(damaged.body.view_of())?.contains("invalid_destination_manifest")
+                assert std.sys.Fs.read_text("$root/damaged/MANIFEST")? == "bad"
+
+                std.sys.Fs.create_dir("$root/unreadable")?
+                let parent = std.os.DirFd.open_dir_nofollow("$root/unreadable")?
+                defer parent.close_quiet()
+                let fd = parent.open_at_bytes("MANIFEST", std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0u32)?
+                std.sys.Fs.close_quiet(move fd)
+                let can_read = try { let _ = std.sys.Fs.read_text("$root/unreadable/MANIFEST")?; true } catch { _ => false }
+                let denied = handle_admin_restore_http(rt,
+                    "{\"backup_id\":\"origin\",\"target_dir\":\"$root/unreadable\"}")
+                // A privileged process can read a mode-zero file. The
+                // decoder must then reject its empty contents.
+                if can_read {
+                    assert denied.status == 409u16 && std.bytes.to_str(denied.body.view_of())?.contains("invalid_destination_manifest")
+                } else {
+                    assert denied.status == 500u16 && std.bytes.to_str(denied.body.view_of())?.contains("restore_storage_failed")
+                }
+                assert std.sys.Fs.exists("$root/unreadable/MANIFEST")?
+                let highest = handle_admin_restore_http(rt,
+                    "{\"backup_id\":\"origin\",\"target_dir\":\"$root/final\",\"last_served_epoch\":18446744073709551614}")
+                assert highest.status == 200u16 && std.bytes.to_str(highest.body.view_of())?.contains("18446744073709551615")
+                let exhausted = handle_admin_restore_http(rt,
+                    "{\"backup_id\":\"origin\",\"target_dir\":\"$root/final\"}")
+                assert exhausted.status == 409u16 && std.bytes.to_str(exhausted.body.view_of())?.contains("restore_epoch_exhausted")
                 let defaulted = handle_admin_restore_http(rt,
                     "{\"backup\":\"origin\",\"target_dir\":\"$root/defaulted\"}")
                 let checkpoint_only = handle_admin_restore_http(rt,

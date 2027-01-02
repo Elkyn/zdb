@@ -791,7 +791,6 @@ priv fn handle_query_req(
     rt: zdb_server.http_ws.ServerRuntime,
     req_id: u32,
     auth_opt: Option<zdb_core.security.jwt.AuthContext>,
-    is_admin: bool,
     payload: [u8],
 ) -> Vec<u8>
     needs { std.sys.Clock, zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock }
@@ -1008,7 +1007,7 @@ priv fn handle_query_req(
             rt.metrics.record_query_with_latency(dur_us, res.explain.records_scanned, res.records.len())
 
             zdb_core.query.executor.QueryResult.encode_frame(
-                move res, req_id, result_epoch, auth_opt is .Some(_) && !is_admin,
+                move res, req_id, result_epoch, auth_opt is .Some(_),
             )
         }
     }
@@ -1891,8 +1890,8 @@ pub fn handle_wire_frame(
     } catch {
         _ => return WireDispatchResult { response_frame: encode_error_frame(0u32, .InvalidArgument, "invalid frame header") }
     }
-    if raw_frame.len < zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64() {
-        return WireDispatchResult { response_frame: encode_error_frame(hdr.request_id, .InvalidArgument, "truncated frame payload") }
+    if !hdr.has_exact_size(raw_frame.len) {
+        return WireDispatchResult { response_frame: encode_error_frame(hdr.request_id, .InvalidArgument, "frame payload length mismatch") }
     }
     let payload = raw_frame[zdb_core.codec.wire_codec.header_size..(zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64())]
     let is_adm = zdb_server.http_ws.is_admin_auth(auth_opt, has_valid_admin_token, rt.config, rt.opts)
@@ -1915,7 +1914,7 @@ pub fn handle_wire_frame(
         }
         .AuthReq => handle_auth_req(rt, ws_conn_opt, hdr.request_id, payload),
         .QueryReq => WireDispatchResult {
-            response_frame: handle_query_req(rt, hdr.request_id, auth_opt, is_adm, payload),
+            response_frame: handle_query_req(rt, hdr.request_id, auth_opt, payload),
         },
         .ExplainReq => WireDispatchResult {
             response_frame: handle_explain_req(rt, hdr.request_id, auth_opt, is_adm, payload),

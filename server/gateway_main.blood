@@ -1529,8 +1529,8 @@ priv fn GatewayHandle.handle_gw_wire_frame(
     } catch {
         _ => return zdb_server.wire_handlers.encode_error_frame(0u32, .InvalidArgument, "invalid wire frame header")
     }
-    if zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64() > frame_bytes.len {
-        return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InvalidArgument, "truncated frame payload")
+    if !hdr.has_exact_size(frame_bytes.len) {
+        return zdb_server.wire_handlers.encode_error_frame(hdr.request_id, .InvalidArgument, "frame payload length mismatch")
     }
     let payload = frame_bytes[zdb_core.codec.wire_codec.header_size..(zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64())]
 

@@ -895,10 +895,10 @@ pub fn execute_mutate_with_auth(
             }
         }
     }
-    if zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64() > wire_req.len() {
+    if !hdr.has_exact_size(wire_req.len()) {
         return FrameOutcome {
             status: .InvalidArgument,
-            frame: encode_err_frame(hdr.request_id, .InvalidArgument, "truncated wire payload", ""),
+            frame: encode_err_frame(hdr.request_id, .InvalidArgument, "wire payload length mismatch", ""),
         }
     }
     let payload = wire_req[zdb_core.codec.wire_codec.header_size..(zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64())]
@@ -1069,7 +1069,7 @@ pub fn execute_query_with_auth(
         }
     }
     if hdr.msg_type != .QueryReq ||
-       zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64() != wire_req.len() {
+       !hdr.has_exact_size(wire_req.len()) {
         return FrameOutcome {
             status: .InvalidArgument,
             frame: encode_err_frame(hdr.request_id, .InvalidArgument, "invalid query frame type or length", ""),
@@ -1303,7 +1303,7 @@ pub fn execute_explain_with_auth(
         }
     }
     if (hdr.msg_type != .QueryReq && hdr.msg_type != .ExplainReq) ||
-       zdb_core.codec.wire_codec.header_size + hdr.payload_len.to_u64() != wire_req.len() {
+       !hdr.has_exact_size(wire_req.len()) {
         return FrameOutcome {
             status: .InvalidArgument,
             frame: encode_err_frame(hdr.request_id, .InvalidArgument, "invalid query frame type or length", ""),
@@ -1621,6 +1621,9 @@ pub fn register_index(
 
                 let vector_dims: u32 = 0u32
                 let vector_metric = zdb_core.model.schema.VectorMetric.Cosine
+                // The parser checks integer representation. Both JSON
+                // and binary requests reach IndexManager.validate_def via
+                // install_local_index for the shared HNSW limits.
                 let vector_m = zdb_core.model.schema.default_vector_m
                 let vector_ef = zdb_core.model.schema.default_vector_ef_construction
                 if kind == .Vector {
