@@ -195,6 +195,11 @@ jobs:
       - name: Verify generated docs and links
         run: node scripts/build_docs.mjs --check
 
+      - name: Exercise the documentation against a live Hemefox server
+        env:
+          CI: "true"
+        run: node --test docs/snippets/verify_docs.test.ts docs/snippets/guide.test.mjs
+
   kotlin-sdk-linux:
     name: Kotlin SDK & JNI (Linux)
     runs-on: ubuntu-latest

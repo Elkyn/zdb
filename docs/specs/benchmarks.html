@@ -1,43 +1,43 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Benchmarks &amp; Methodology — ZDB Specs</title>
-  <meta name="description" content="ZDB equivalent-durability benchmark methodology, 12 embedded workloads, 15 observability metrics, and live-server E2E suite." />
+  <title>Benchmarks — Hemefox</title>
+  <meta name="description" content="Workload definitions, paired rates, tail latencies and reproduction commands." />
   <script>
     (() => {
       try {
-        const t = localStorage.getItem("zdb-theme");
+        const t = localStorage.getItem("hemefox-theme");
         if (t === "light" || t === "dark") {
           document.documentElement.setAttribute("data-theme", t);
-        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
-          document.documentElement.setAttribute("data-theme", "light");
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+          document.documentElement.setAttribute("data-theme", "dark");
         }
       } catch {}
     })();
   </script>
+  <link rel="icon" type="image/png" sizes="16x16" href="../assets/favicon-16.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon-32.png" />
   <link rel="stylesheet" href="../assets/style.css" />
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="site-header">
     <div class="header-inner">
-      <div style="display:flex;align-items:center;gap:10px">
-        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-label="Toggle specs navigation" aria-expanded="false" aria-controls="docs-sidebar">☰ Menu</button>
-        <a class="brand" href="../index.html">
-          <span class="brand-mark">Z</span>
-          <span>ZDB</span>
-          <span class="brand-badge">Bench</span>
-        </a>
-      </div>
+      <a class="brand" href="../index.html">
+        <img class="brand-mark" src="../assets/hemefox.png" width="38" height="38" alt="" />
+        <span>Hemefox</span>
+        <span class="brand-badge">Reference</span>
+      </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="../index.html">Home</a>
         <a href="../docs.html">Documentation</a>
-        <a href="../docs.html#specs" class="active">Specs</a>
+        <a href="benchmarks.html">Benchmarks</a>
       </nav>
       <div class="nav-actions">
-        <button id="theme-toggle" class="icon-btn" type="button">☀ Light</button>
+        <button id="theme-toggle" class="icon-btn" type="button">Dark</button>
+        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-expanded="false" aria-controls="docs-sidebar">Menu</button>
       </div>
     </div>
   </header>
@@ -47,442 +47,648 @@
       <div class="sidebar-group">
         <div class="sidebar-title">Navigation</div>
         <ul class="sidebar-nav">
-          <li><a href="../docs.html">← Back to Documentation</a></li>
-          <li><a href="../index.html">Overview Home</a></li>
+          <li><a href="../docs.html">← Developer guide</a></li>
+          <li><a href="../index.html">Hemefox home</a></li>
         </ul>
       </div>
 
       <div class="sidebar-group">
-        <div class="sidebar-title">Technical Specs</div>
+        <div class="sidebar-title">Reference</div>
         <ul class="sidebar-nav">
-          <li><a href="codecs.html">Binary &amp; Storage Codecs</a></li>
-          <li><a href="semantic-contract.html">Semantic Contract</a></li>
-          <li><a href="deploy-topologies.html">Deploy Topologies</a></li>
-          <li><a href="benchmarks.html" class="active" aria-current="page">Benchmarks &amp; Methodology</a></li>
-          <li><a href="auth-providers.html">OIDC Auth Providers</a></li>
+          <li><a href="auth-providers.html">Authentication</a></li>
+          <li><a href="realtime.html">Subscriptions</a></li>
+          <li><a href="semantic-contract.html">Query semantics</a></li>
+          <li><a href="storage.html">Storage and recovery</a></li>
+          <li><a href="deploy-topologies.html">Deployment</a></li>
+          <li><a href="codecs.html">Wire and storage formats</a></li>
+          <li><a href="benchmarks.html" class="active" aria-current="page">Benchmarks</a></li>
         </ul>
       </div>
     </aside>
 
     <main id="main-content" class="docs-main">
-      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px;font-size:0.88rem">
-        <a href="../docs.html">← Back to Documentation</a>
-        <span class="brand-badge">Bench</span>
-      </div>
+      <div class="eyebrow">Reference</div>
+<h1 id="benchmarking-hemefox">Benchmarking Hemefox</h1>
 
-<h1 id="zdb-benchmarks-observability-guide">ZDB Benchmarks &amp; Observability Guide</h1>
+<p>Use the embedded workloads to measure a storage operation or a query plan. Use the WebSocket workloads to include request encoding, scheduling, transport and delivery. Compare results only when the fixture, durability, authorization and unit of work match.</p>
 
-<blockquote class="callout">
-<p><strong>Reference Specifications</strong>: <a href="semantic-contract.html"><code>SPEC_SEMANTIC_CONTRACT.md</code></a> · <a href="codecs.html"><code>SPEC_CODECS.md</code></a> · <a href="deploy-topologies.html"><code>DEPLOY_TOPOLOGIES.md</code></a></p>
-</blockquote>
+<p>Jump to the <a href="#paired-results">paired results</a>, <a href="#delivery-results">authenticated delivery</a>, <a href="#local-results">six local engines</a> or <a href="#cloud-vm-results">Compute Engine measurements</a>.</p>
 
-<p>The ZDB benchmark suite (<code>bench/</code> / <code>zig build bench</code>) exercises both:</p>
+<section id="run-the-suite">
+<h2>Run the suite</h2>
 
-<ol>
-<li><strong>Embedded Core Suite (default)</strong>: exercises the real <code>zdb_core</code> storage (<code>LsmEngine</code>), partition/OCC (<code>PartitionEngine</code>, <code>GcManager</code>), query (<code>Planner</code>, <code>Executor</code>), security (<code>RlsEngine</code>), and real-time (<code>RealtimeEngine</code>, <code>SubscriptionIndex</code>, <code>ViewMaintainer</code>, <code>BackpressureManager</code>) engines across <strong>12 application workloads</strong> and <strong>15 mandatory observability metrics</strong>.
-</li>
-<li><strong>Live-Server E2E Suite (<code>--e2e</code> / <code>--all</code>)</strong>: connects over real TCP + RFC 6455 Binary WebSocket + ZDB v1 wire frames (<code>0x5A44</code>) to a live <code>zdb-server</code> — running <strong>E1–E7</strong> against an auto-spawned <code>--dev</code> server (or an external server via <code>--server-url</code>), plus <strong>E8</strong> against its own dedicated local authenticated JWT+RLS server (<code>runE2eAuthJwtRls</code> in <code>bench/e2e_server_bench.zig</code>) — to measure true end-to-end client→server→WAL/LSM→network latencies (<code>p50</code>, <code>p95</code>, <code>p99</code>, <code>max</code>) and concurrent throughput.
-</li>
-</ol>
-
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
-
-<section id="1-equivalent-durability-equivalent-security-methodology">
-<h2>1. Equivalent-Durability &amp; Equivalent-Security Methodology</h2>
-
-<p>Benchmarking databases without specifying durability and security guarantees produces misleading numbers (e.g., comparing an in-memory optimistic read against a quorum-replicated disk write). Every ZDB benchmark workload explicitly tags its <code>durability_tier</code> and <code>security_tier</code>:</p>
-
-<div class="table-wrap">
-<table>
-<thead><tr><th style="text-align:left">Tier</th><th style="text-align:left">Guarantees</th><th style="text-align:left">Latency Profile</th><th style="text-align:left">Representative Workloads</th></tr></thead>
-<tbody>
-<tr><td style="text-align:left"><strong>Optimistic UI / RAM Mirror (<code>ram_mirror_0ms</code>)</strong></td><td style="text-align:left">Client-side normalized RAM cache + optimistic overlay. Zero FFI/disk/network calls on cache hit; <code>5%</code> cache-miss fallback to local <code>PartitionEngine</code>.</td><td style="text-align:left">Sub-microsecond (<code>&lt; 0.1 ms</code>)</td><td style="text-align:left">Workload 1 (Phase A)</td></tr>
-<tr><td style="text-align:left"><strong>Local Durable WAL + LSM (<code>local_durable_wal_lsm</code>)</strong></td><td style="text-align:left">Single-node <code>PosixStorageIO</code> with <code>sync_wal = true</code> (<code>fsync</code> per commit), CRC32C WAL framing, atomic <code>WriteBatch</code> across <code>0x01..0x05</code>, MemTable + SSTable flush + leveled compaction.</td><td style="text-align:left">Sub-millisecond to few ms (disk <code>fsync</code>-bound)</td><td style="text-align:left">Workloads 2, 3, 12</td></tr>
-<tr><td style="text-align:left"><strong>Group-Commit Durable (<code>group_commit_idempotent_occ</code>)</strong></td><td style="text-align:left">Batched WAL <code>fsync</code> at group-commit boundary with per-mutation idempotency receipts (<code>0x04</code>) and OCC <code>read_set</code> conflict validation.</td><td style="text-align:left">Tens of microseconds/op amortized</td><td style="text-align:left">Workload 10</td></tr>
-<tr><td style="text-align:left"><strong>Local Indexed Query (<code>local_indexed_query</code>)</strong></td><td style="text-align:left">MVCC snapshot read over MemTable + SSTables with Bloom filters; <code>none</code> vs compiled <code>rls_compiled_v1</code> predicate injection <strong>before</strong> <code>LIMIT</code>.</td><td style="text-align:left">Sub-millisecond (<code>&lt; 1–2 ms</code>)</td><td style="text-align:left">Workloads 1 (Phase B), 4, 5</td></tr>
-<tr><td style="text-align:left"><strong>Real-Time Dispatch (<code>realtime_engine_local</code>)</strong></td><td style="text-align:left">Inverted candidate index lookup (<code>SubscriptionIndex</code>), Class B view mutualization (<code>ViewMaintainer</code>), coalescing, outbound RLS check, and bounded <code>BackpressureManager</code> queuing.</td><td style="text-align:left">Microseconds to low ms depending on fan-out</td><td style="text-align:left">Workloads 6, 7, 8, 9</td></tr>
-<tr><td style="text-align:left"><strong>Raft Quorum (<code>raft_quorum</code>, cluster mode)</strong></td><td style="text-align:left">Leader WAL + <code>AppendEntries</code> majority quorum <code>fsync</code> + deterministic <code>apply()</code> across 3–5 replicas (<code>zdb-server --mode=core</code> / <code>tests/harness/cluster_{single,multi}_raft.zig</code>).</td><td style="text-align:left">Network RTT + quorum <code>fsync</code></td><td style="text-align:left">Cluster harnesses (<code>tests/harness/cluster_{single,multi}_raft.zig</code>)</td></tr>
-</tbody>
-</table>
-</div>
-
-<p><strong>Golden Rule</strong>: Never compare a <code>ram_mirror_0ms</code> latency against a <code>local_durable_wal_lsm</code> or <code>raft_quorum</code> commit, and never compare an unauthenticated query (<code>security_tier=none</code>) against a selective RLS query (<code>rls_compiled_v1</code>) that must filter denied records before applying <code>LIMIT</code>.</p>
-
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
-
-</section>
-
-<section id="2-cli-usage">
-<h2>2. CLI Usage</h2>
-
-<p>Run via Zig&#39;s <code>bench</code> step (pass <code>--</code> before benchmark flags):</p>
+<p>You need Blood 0.0.28, Git, Clang 16 or newer and Node.js 24 or newer. From the repository root, build on the machine you want to measure. The build checks that the selected CPU checksum instructions and portable code read the same WAL and table bytes.</p>
 
 <div class="code-wrap">
-  <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code># Fast deterministic CI smoke run (all 12 workloads, completes in ~1–3s)
-zig build bench -- --smoke
-
-# Smoke run emitting both human-readable tables and structured JSON summary block
-zig build bench -- --smoke --json
-
-# ReleaseFast production-scale run (all 12 workloads)
-zig build bench -Doptimize=ReleaseFast -- --duration=30s --connections=100000 --subscribers=10000 --records=5000
-
-# Operator 24-hour continuous compaction + GC stability soak on dedicated hardware (Workload 12)
-zig build bench -Doptimize=ReleaseFast -- --workload=12 --duration=24h
-
-# Single workload with deterministic SimStorageIO (zero disk variance)
-zig build bench -- --workload=5 --io=sim --records=2000 --json
-
-# Live-server E2E benchmark suite (auto-spawns ./zig-out/bin/zdb-server --dev on a free port)
-zig build -Doptimize=ReleaseFast server
-zig build -Doptimize=ReleaseFast bench -- --e2e
-
-# Fast CI smoke run of the live-server E2E suite
-zig build bench -- --e2e --smoke --json
-
-# Live-server E2E benchmark against an already-running zdb-server instance
-# (targets external server for E1-E7; E8 always spawns its own dedicated authenticated server)
-zig build -Doptimize=ReleaseFast bench -- --e2e --server-url=ws://127.0.0.1:7654/ws
-
-# Run BOTH the 12 embedded workloads AND the live-server E2E suite in one pass
-zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>scripts/build.sh tools
+mkdir -p build/results
+build/bin/hemefox-bench --smoke --all --json &gt; build/results/smoke.log
+node bench/compare/check_workloads.mjs --all build/results/smoke.log</code></pre>
 </div>
 
-<h3 id="supported-cli-flags">Supported CLI Flags</h3>
+<p>Remove <code>--smoke</code> to collect measurements. Use a quiet machine and run the two sync modes separately.</p>
 
-<div class="table-wrap">
-<table>
-<thead><tr><th style="text-align:left">Flag</th><th style="text-align:left">Default (Full)</th><th style="text-align:left">Default (<code>--smoke</code>)</th><th style="text-align:left">Description</th></tr></thead>
-<tbody>
-<tr><td style="text-align:left"><code>--smoke</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left"><code>true</code></td><td style="text-align:left">Fast deterministic CI mode running all 12 workloads (and scaled E2E workloads) in seconds.</td></tr>
-<tr><td style="text-align:left"><code>--e2e</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left">Run the real live-server TCP + WebSocket E2E benchmark suite (<code>bench/e2e_server_bench.zig</code>) instead of the embedded suite.</td></tr>
-<tr><td style="text-align:left"><code>--all</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left">Run both the 12 embedded workloads and the live-server E2E benchmark suite.</td></tr>
-<tr><td style="text-align:left"><code>--server-url=&lt;ws://...&gt;</code></td><td style="text-align:left"><em>(auto-spawn)</em></td><td style="text-align:left"><em>(auto-spawn)</em></td><td style="text-align:left">Target an existing live <code>zdb-server</code> WebSocket endpoint (e.g. <code>ws://127.0.0.1:7654/ws</code>) for <strong>E1–E7</strong>; when omitted, <code>--e2e</code> auto-spawns <code>./zig-out/bin/zdb-server --dev</code> on an ephemeral loopback port with a temporary data directory. <strong>E8 always spawns its own dedicated local authenticated server</strong> (no <code>--dev</code>, with HS256 JWT + RLS; <code>runE2eAuthJwtRls</code> in <code>bench/e2e_server_bench.zig</code>).</td></tr>
-<tr><td style="text-align:left"><code>--server-bin=&lt;path&gt;</code></td><td style="text-align:left"><code>./zig-out/bin/zdb-server</code></td><td style="text-align:left"><code>./zig-out/bin/zdb-server</code></td><td style="text-align:left">Path to the <code>zdb-server</code> binary used when <code>--e2e</code> auto-spawns a server.</td></tr>
-<tr><td style="text-align:left"><code>--e2e-clients=&lt;N&gt;</code></td><td style="text-align:left"><code>8</code> (read) / <code>16</code> (write)</td><td style="text-align:left"><code>8</code></td><td style="text-align:left">Concurrent WebSocket client count for E2E point-get and concurrent write benchmarks.</td></tr>
-<tr><td style="text-align:left"><code>--e2e-subscribers=&lt;N&gt;</code></td><td style="text-align:left"><code>16</code></td><td style="text-align:left"><code>8</code></td><td style="text-align:left">Active WebSocket subscriber count for the E2E realtime fan-out benchmark.</td></tr>
-<tr><td style="text-align:left"><code>--json</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left">Appends a delimited <code>=== JSON SUMMARY ===</code> (and/or <code>=== E2E JSON SUMMARY ===</code>) block with per-workload stats, index sweep, and all 15 observability metrics.</td></tr>
-<tr><td style="text-align:left"><code>--duration=&lt;N|Ns|Nm|Nh&gt;</code></td><td style="text-align:left"><code>5s</code></td><td style="text-align:left"><code>1s</code></td><td style="text-align:left">Continuous load duration for Workload 12 (supports <code>s</code>, <code>m</code>, <code>h</code> suffixes, e.g. <code>24h</code>).</td></tr>
-<tr><td style="text-align:left"><code>--connections=&lt;N&gt;</code></td><td style="text-align:left"><code>100000</code></td><td style="text-align:left"><code>1000</code></td><td style="text-align:left">Idle connection contexts allocated in Workload 6 (reports exact <code>bytes_per_connection</code> and 100k projection).</td></tr>
-<tr><td style="text-align:left"><code>--subscribers=&lt;N&gt;</code></td><td style="text-align:left"><code>10000</code> (W7) / <code>50000</code> (W8)</td><td style="text-align:left"><code>500</code> (W7) / <code>1000</code> (W8)</td><td style="text-align:left">Active subscriber count for Workloads 7 and 8.</td></tr>
-<tr><td style="text-align:left"><code>--records=&lt;N&gt;</code></td><td style="text-align:left"><code>2000</code></td><td style="text-align:left"><code>200</code></td><td style="text-align:left">Base dataset size for read/query workloads (1, 4, 5, 11).</td></tr>
-<tr><td style="text-align:left"><code>--offline-mutations=&lt;N&gt;</code></td><td style="text-align:left"><code>1000</code></td><td style="text-align:left"><code>1000</code></td><td style="text-align:left">Outbox mutation replay count for Workload 10.</td></tr>
-<tr><td style="text-align:left"><code>--workload=&lt;all|1..12&gt;</code></td><td style="text-align:left"><code>all</code></td><td style="text-align:left"><code>all</code></td><td style="text-align:left">Run all 12 workloads or isolate a specific workload ID (<code>1..12</code>).</td></tr>
-<tr><td style="text-align:left"><code>--io=&lt;posix|sim&gt;</code></td><td style="text-align:left"><code>posix</code></td><td style="text-align:left"><code>posix</code></td><td style="text-align:left">Storage backend: <code>posix</code> (real OS files + <code>fsync</code> in <code>.zig-cache/zdb_bench_*</code>, cleaned up on exit) or <code>sim</code> (<code>SimStorageIO</code>).</td></tr>
-<tr><td style="text-align:left"><code>--seed=&lt;u64&gt;</code></td><td style="text-align:left"><code>0x5A4442B34C4</code></td><td style="text-align:left"><code>0x5A4442B34C4</code></td><td style="text-align:left">Deterministic PRNG seed for key selection and simulated workloads.</td></tr>
-</tbody>
-</table>
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>build/bin/hemefox-bench --all --json &gt; build/results/inline.log
+build/bin/hemefox-bench --all --durable-watermark --json &gt; build/results/separate.log
+node bench/compare/check_workloads.mjs --both build/results/inline.log build/results/separate.log</code></pre>
 </div>
 
-<div class="callout cyan" role="note">
-  <p style="margin:0 0 6px"><strong>Tip</strong></p>
-  <p><strong>CI qualification profiles vs. operator long-duration soaks</strong>: Reproducible CI qualification runs automatically every week and on demand via <code>.github/workflows/benchmark.yml</code> (<code>-Doptimize=ReleaseFast</code>, uploading <code>benchmark-report.txt</code> and peak RSS metrics):</p>
+<p>The logs contain human-readable rows and delimited JSON summaries. The checker validates operation counts, percentile ordering, durability labels, byte totals and sync counters. Keep the entire log, including the run settings. A smoke run checks the harness. Its sample counts are too small for a speed claim.</p>
 
-<ul>
-<li><strong><code>standard</code></strong> (<code>5s</code> Workload 12 embedded + full E2E) and <strong><code>extended</code></strong> (<code>30s</code> sustained compaction/GC Workload 12 + full E2E): <strong>both</strong> profiles enforce mandatory <code>--require-rss</code> peak-memory verification and all Workload 11/12 (<code>compact_steps</code>, <code>reclaimed_bytes</code>, <code>compactions</code>, <code>stalls</code>, <code>gc_sweeps</code>, <code>p99_ratio</code>, <code>recorder_mem_bytes</code>) and E2E (including E7 <code>p99</code> and <code>post_ack_skew_p99_us</code>) pass/fail gates against <code>bench/baselines.json</code> via <code>scripts/check_bench_regression.mjs</code>.
-</li>
-<li><strong><code>quick</code></strong>: fast <code>--smoke</code> sanity check.
-</li>
-</ul>
-
-<p>CI profiles use a default 100-key hot working set in Workload 12 (<code>--records=2000</code>) to fit GitHub-hosted runner limits; for multi-hour production stability qualification on dedicated hardware with a dataset larger than cache, scale Workload 12&#39;s working set directly via <code>--records=&lt;N&gt;</code> (<code>&gt; 2000</code>, e.g., <code>--workload=12 --records=100000 --duration=24h</code>). Each <code>LatencyRecorder</code> in <code>bench/stats.zig</code> uses a fixed <strong>33,840-byte O(1) HDR histogram</strong> (Workload 12 maintains 3 recorders — aggregate, half-1, and half-2 — for a constant <strong>101,520-byte</strong> total footprint regardless of soak duration).</p>
-</div>
-
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<p>Choose <code>--workload=5</code> to isolate one embedded workload or <code>--e2e</code> to run only the server tests. The default server binary is <code>build/bin/hemefox</code>. Set <code>--server-bin=PATH</code> to use another build. Use a disposable server for <code>--server-url</code> because the tests write fixtures. E8 starts a managed server with its own policy.</p>
 
 </section>
 
-<section id="3-the-12-application-workloads">
-<h2>3. The 12 Application Workloads</h2>
+<section id="verify-a-build">
+<h2>Verify a build</h2>
 
-<p>Every workload reports <code>ops</code>, <code>ops/sec</code>, and nanosecond-measured <strong>p50, p95, p99, p99.9</strong> latencies (displayed in microseconds). Latency recording in <code>bench/stats.zig</code> uses a fixed <strong>33,840-byte O(1) bounded-memory HDR log-linear histogram</strong>, keeping instrumentation memory overhead constant even across multi-hour (<code>--duration=1h</code> / <code>--duration=24h</code>) operator soak runs without growing unbounded sample arrays.</p>
+<p>Install the <a href="https://github.com/Elkyn/zdb/blob/blood-port/sdks/typescript/README.md" target="_blank" rel="noopener">TypeScript SDK</a> development dependencies. From a clean checkout, run <code>node bench/compare/build_release.mjs</code> and <code>node bench/compare/verify_release.mjs</code>. The latter writes <code>build/evidence/verification.json</code>. It records command arguments, exit status, output and timestamps, with local paths replaced by <code>$ROOT</code> and <code>$TMPDIR</code>. Check the <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/verification.json" target="_blank" rel="noopener">saved output</a> with <code>node bench/compare/verify_release.mjs --verify bench/results/verification.json --historical</code>.</p>
 
-<ol>
-<li><strong>Exact Key Read (RAM Mirror vs Local LSM)</strong>
-<ul>
-<li><strong>Measures</strong>: Normalized in-memory RAM mirror lookups (<code>95%</code> hit / <code>5%</code> LSM fallback -&gt; <code>cache_hit_ratio</code>) side-by-side with direct <code>PartitionEngine.get</code> lookups hitting <code>LsmEngine</code> SSTables + Bloom filters + MemTable.
-</li>
-</ul>
-</li>
-<li><strong>Insert / Patch Sweep with <code>0, 5, 20, 30</code> Explicit Indexes</strong>
-<ul>
-<li><strong>Measures</strong>: Durable WAL+LSM insert and multi-field patch commit latency across <code>0</code>, <code>5</code>, <code>20</code>, and <code>30</code> explicit <code>.ready</code> secondary indexes on <code>/orgs/$orgId/items/$itemId</code>.
-</li>
-<li><strong>Key Output</strong>: Explicitly reports <code>write_amplification</code> and <code>index_entries_per_write</code> at each index count (<code>0, 5, 20, 30</code>), proving linear, predictable index maintenance cost with zero surprise auto-indexing.
-</li>
-</ul>
-</li>
-<li><strong>Single-Field Patch in a 32 KiB Record</strong>
-<ul>
-<li><strong>Measures</strong>: Durable <code>op = .patch</code> latency updating a single indexed scalar field (<code>likes</code>) inside a <code>32 KiB</code> <code>RECORD</code> payload, along with <code>write_amplification</code> and <code>storage_bytes_per_record</code>.
-</li>
-</ul>
-</li>
-<li><strong>Top-20 Sorted Query (No RLS)</strong>
-<ul>
-<li><strong>Measures</strong>: <code>Executor.execute</code> latency using a composite <code>.ready</code> index <code>(status ASC, score DESC)</code> with <code>LIMIT 20</code> and <code>auth = null</code>. Establishes baseline <code>records_scanned_per_result ≈ 1.0</code>.
-</li>
-</ul>
-</li>
-<li><strong>Top-20 Sorted Query (Selective RLS)</strong>
-<ul>
-<li><strong>Measures</strong>: Same <code>ORDER BY score DESC LIMIT 20</code> query with compiled V1 RLS (<code>isMember($orgId) &amp;&amp; (record.visibility == &#39;public&#39; || record.owner == auth.uid)</code>) where only <code>10%</code> of records are visible to the caller. Verifies RLS injection happens <strong>before</strong> <code>LIMIT 20</code> and reports <code>records_scanned_per_result</code> (~10x) and <code>rls_filtered</code>.
-</li>
-</ul>
-</li>
-<li><strong>100k Idle WebSockets / Connection Contexts Memory Footprint</strong>
-<ul>
-<li><strong>Measures</strong>: Exact live heap bytes consumed per idle connection in <code>RealtimeEngine</code> / <code>BackpressureManager</code> via <code>TrackingAllocator</code>, computing <code>bytes_per_connection</code>, <code>projected_100k</code> (MiB), registration latency percentiles, and verifying <code>0 B</code> leaked on teardown.
-</li>
-</ul>
-</li>
-<li><strong>10k Active Class A &amp; B Subscriptions</strong>
-<ul>
-<li><strong>Measures</strong>: Mixed <code>exact_path</code> (Class A) and <code>ORDER BY score DESC LIMIT K</code> (Class B) active subscriptions under live writes. Demonstrates <code>ViewMaintainer</code> view mutualization (<code>shared_views</code>), <code>subscription_candidates_per_write</code>, <code>subscription_fanout</code>, and <code>pending_socket_bytes</code>.
-</li>
-</ul>
-</li>
-<li><strong>Fan-Out: 1 Write → 50k Subscribers</strong>
-<ul>
-<li><strong>Measures</strong>: Single hot-path write dispatching through <code>SubscriptionIndex</code> (with <code>80%</code> hot / <code>20%</code> cold subscriber split to exercise candidate pruning) and draining outbound queues, reporting dispatch latency percentiles, <code>subscription_candidates_per_write</code>, <code>subscription_fanout</code>, and peak <code>pending_socket_bytes</code>.
-</li>
-</ul>
-</li>
-<li><strong>Reconnection After Simulated 24h Delta / Retention Gap</strong>
-<ul>
-<li><strong>Measures</strong>: Advances <code>SimClock</code> by <code>24h</code> while server mutations occur, benchmarking both:
-<ul>
-<li><strong>Delta Catch-Up</strong>: <code>subscribeClassA(..., resume_cursor)</code> replaying <code>R+1..live</code> deltas within journal retention.
-</li>
-<li><strong>Retention Expired Fallback</strong>: After <code>GcManager.sweepAll</code> advances <code>gc_floor_revision</code>, <code>subscribeClassA</code> returns <code>CURSOR_EXPIRED</code> and cleanly resets via a fresh MVCC snapshot.
-</li>
-</ul>
-</li>
-</ul>
-</li>
-<li><strong>Replay of 1,000 Offline Mutations (Idempotency &amp; Conflict Rate)</strong>
-<ul>
-<li><strong>Measures</strong>: Replays a mixed offline outbox (<code>75%</code> unique writes, <code>14%</code> duplicate <code>mutation_id</code> idempotency receipt hits, <code>10%</code> OCC <code>tx</code> with intentional stale <code>read_set</code> conflicts), reporting <code>offline_replay_latency</code> and <code>transaction_conflict_rate</code>.
-</li>
-</ul>
-</li>
-<li><strong>Large Subtree Deletion (Bounded Logical Delete + Async Cleanup)</strong>
-<ul>
-<li><strong>Measures</strong>: Confirms synchronous <code>deleteSubtree</code> rejects subtrees exceeding <code>max_sync_delete_records (256)</code> with <code>BATCH_LIMIT_EXCEEDED</code>, then executes an O(1) logical <code>RangeDelete</code> tombstone followed by async <code>LsmEngine.compactStep()</code> cleanup while proving physical compaction reclamation (<code>compact_steps &gt;= 1</code>, <code>reclaimed_bytes &gt; 0</code>) and verifying sibling subtrees remain intact.
-</li>
-</ul>
-</li>
-<li><strong>Continuous Write/Read Load Under Compaction + GC</strong>
-<ul>
-<li><strong>Measures</strong>: Sustained <code>60% write / 30% read / 10% top-20 query</code> workload over <code>--duration</code> (<code>1s</code> smoke, <code>5s</code> CI <code>standard</code>, <code>30s</code> CI <code>extended</code> qualification using a default <code>100</code>-key hot working set, or multi-hour operator soaks scaling the working set larger than cache via <code>--records=&lt;N&gt;</code> for <code>N &gt; 2000</code> and <code>--duration=1h</code>/<code>24h</code>) with aggressive MemTable flushes, leveled compaction (<code>compactStep</code>), and <code>GcManager.sweepStep</code>. Publishes <code>keys</code>, <code>compactions</code>, <code>stalls</code> (write-stall events triggered when L0 files reach the LSM <code>l0_stall_count</code> configuration threshold), <code>gc_sweeps</code>, <code>ssts</code>, <code>storage_bytes</code>, <code>recorder_mem_bytes</code> (aggregate <strong>101,520 B</strong> across 3 fixed <strong>33,840 B</strong> O(1) HDR histograms: aggregate, half-1, and half-2), and the first-half vs second-half <code>p99_ratio</code> to verify sustained compaction/GC progress and tail-latency stability without write-stall runaway.
-</li>
-</ul>
-</li>
-</ol>
-
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<p>The verifier checks uncached Blood release results, SDK type checking and tests, both durability modes across all 26 smoke workloads, and five forced resyncs. Each executable has its own digest and checksum verification result. The offline check examines recorded data. To reproduce the measurements, check out the recorded commit in a fresh working directory and run the commands there.</p>
 
 </section>
 
-<section id="4-interpreting-the-15-mandatory-observability-metrics">
-<h2>4. Interpreting the 15 Mandatory Observability Metrics</h2>
-
-<p>These 15 metrics are emitted both by the live server (<code>/metrics</code> in Prometheus &amp; JSON formats) and at the end of every <code>zdb-bench</code> run:</p>
+<section id="embedded-workloads">
+<h2>Embedded workloads</h2>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th style="text-align:left">Metric</th><th style="text-align:left">Unit</th><th style="text-align:left">Healthy Target / Interpretation</th></tr></thead>
+<thead><tr><th>ID</th><th>Timed work</th><th>Interpretation</th></tr></thead>
 <tbody>
-<tr><td style="text-align:left"><code>commit_latency_p50</code></td><td style="text-align:left"><code>us</code></td><td style="text-align:left">Median write commit latency (<code>WAL + MemTable + Index + ChangeJournal + Receipt</code>).</td></tr>
-<tr><td style="text-align:left"><code>commit_latency_p95</code></td><td style="text-align:left"><code>us</code></td><td style="text-align:left">95th-percentile commit latency; tracks group-commit / MemTable rotation smoothness.</td></tr>
-<tr><td style="text-align:left"><code>commit_latency_p99</code></td><td style="text-align:left"><code>us</code></td><td style="text-align:left">99th-percentile commit latency; watch for spikes during L0 flushes or compaction.</td></tr>
-<tr><td style="text-align:left"><code>commit_latency_p999</code></td><td style="text-align:left"><code>us</code></td><td style="text-align:left">99.9th-percentile tail latency; detects L0 write stalls (triggered at the <code>l0_stall_count</code> LSM threshold; published as <code>stalls</code> in Workload 12) or <code>fsync</code> outliers.</td></tr>
-<tr><td style="text-align:left"><code>write_amplification</code></td><td style="text-align:left">ratio (<code>physical / logical</code>)</td><td style="text-align:left">Ratio of WAL + SSTable physical bytes written to logical key/value bytes. Increases with index count and compaction depth; should stay bounded under leveled compaction.</td></tr>
-<tr><td style="text-align:left"><code>index_entries_per_write</code></td><td style="text-align:left">entries/write</td><td style="text-align:left">Average <code>0x02</code> secondary index mutations (<code>put</code> + <code>delete</code>) per committed write. Scales linearly with explicit index count (0 when unindexed).</td></tr>
-<tr><td style="text-align:left"><code>records_scanned_per_result</code></td><td style="text-align:left">ratio (<code>scanned / returned</code>)</td><td style="text-align:left"><code>~1.0</code> for selective composite index scans; increases proportionally when selective residual RLS filters out records before <code>LIMIT</code>. High values indicate a need for an RLS-aligned composite index.</td></tr>
-<tr><td style="text-align:left"><code>subscription_candidates_per_write</code></td><td style="text-align:left">subs/write</td><td style="text-align:left">Average candidate subscriptions touched per write via <code>SubscriptionIndex</code>. Measures routing selectivity (should stay far below total active subscriptions when predicates/paths differ).</td></tr>
-<tr><td style="text-align:left"><code>subscription_fanout</code></td><td style="text-align:left">deliveries/write</td><td style="text-align:left">Average outbound events/deltas actually delivered after RLS and view-delta checks.</td></tr>
-<tr><td style="text-align:left"><code>changefeed_lag</code></td><td style="text-align:left">revisions</td><td style="text-align:left">Pending revision lag between latest committed partition revision and changefeed/resync/async-fulltext consumer watermark (<code>0</code> when caught up). <em>(Live server engine gauge currently reports <code>0</code> for synchronous in-process dispatch.)</em></td></tr>
-<tr><td style="text-align:left"><code>pending_socket_bytes</code></td><td style="text-align:left">bytes</td><td style="text-align:left">Total queued outbound bytes across all active connections in <code>BackpressureManager</code>. Strictly bounded by <code>max_pending_bytes</code> / <code>max_tenant_pending_bytes</code> (<code>FORCE_RESYNC</code> triggers before OOM).</td></tr>
-<tr><td style="text-align:left"><code>offline_replay_latency</code></td><td style="text-align:left"><code>us</code></td><td style="text-align:left">95th-percentile latency per replayed offline outbox mutation (including idempotency check and OCC validation).</td></tr>
-<tr><td style="text-align:left"><code>transaction_conflict_rate</code></td><td style="text-align:left">ratio (<code>conflicts / tx_total</code>)</td><td style="text-align:left">Fraction of OCC transactions (<code>op = .tx</code>) aborted with <code>TX_CONFLICT</code> due to point or range phantom contention.</td></tr>
-<tr><td style="text-align:left"><code>cache_hit_ratio</code></td><td style="text-align:left">ratio (<code>hits / total</code>)</td><td style="text-align:left">In benchmark Workload 1, measures local client RAM-mirror hits vs LSM fallbacks; on the live server (<code>/metrics</code>), reflects <strong>LSM SSTable block-cache counters</strong> (<code>block_cache_hits</code> / <code>block_cache_misses</code>).</td></tr>
-<tr><td style="text-align:left"><code>storage_bytes_per_record</code></td><td style="text-align:left">bytes/record</td><td style="text-align:left">In benchmarks, physical SSTable storage footprint divided by live record count; on the live server (<code>/metrics</code>), approximates bytes per commit using <strong>commit count</strong> (<code>max(1, commit_count)</code>) as the denominator.</td></tr>
+<tr><td>W1</td><td>Warm point lookup</td><td>Direct LSM read after a separately timed map lookup. Cache hit ratio uses changes in block-cache hits and misses over the LSM interval.</td></tr>
+<tr><td>W2</td><td>Insert and patch</td><td>Synchronous writes with 0, 5, 20 and 30 indexes. Inspect each index count separately.</td></tr>
+<tr><td>W3</td><td>One-field patch</td><td>Synchronous update of a 32 KiB record.</td></tr>
+<tr><td>W4, W5</td><td>Sorted top 20</td><td>W4 has no row policy. W5 applies a selective policy.</td></tr>
+<tr><td>W6</td><td>Idle connection state</td><td>Connection registration and release in memory. Cumulative allocated bytes per context and process RSS change measure different things.</td></tr>
+<tr><td>W7, W8</td><td>Selective subscriptions and broadcast</td><td>Stock runs use asynchronous writes, matching and queue retirement. Use <code>--authorized-delivery</code> to measure a synchronous commit and member-authorized delivery. Both modes run inside the process.</td></tr>
+<tr><td>W9</td><td>Reconnect after a retention gap</td><td>Journal catch-up and a fallback snapshot for an expired cursor.</td></tr>
+<tr><td>W10</td><td>Offline mutation replay</td><td>Asynchronous apply, receipt hits and conflicts. Throughput includes automatic WAL barriers and one final explicit sync. Individual operation timings exclude the final sync.</td></tr>
+<tr><td>W11</td><td>Subtree deletion</td><td>A synchronous range deletion and flush followed by compaction. Throughput counts covered records. Latency samples describe the delete and individual maintenance steps.</td></tr>
+<tr><td>W12</td><td>Continuous load</td><td>60% synchronous writes, 30% point reads and 10% queries. Check compaction every ten operations. Run a GC step every twenty operations with a 64-key inspection limit and 50 retained revisions.</td></tr>
+<tr><td>W13</td><td>Vector retrieval</td><td>In-memory 128-dimensional cosine search for ten neighbors.</td></tr>
+<tr><td>W14</td><td>Field filters</td><td>Prefix, tag and existence predicates.</td></tr>
+<tr><td>W15</td><td>Aggregation</td><td>Grouping, sum and average with row filtering.</td></tr>
+<tr><td>W16</td><td>Hybrid retrieval</td><td>Reciprocal rank fusion of BM25 and HNSW results with row filtering.</td></tr>
+<tr><td>W17</td><td>Geographic search</td><td>Hilbert range scan, distance check and row filtering.</td></tr>
+<tr><td>W18</td><td>Collection group</td><td>Fan-out across partitions and per-record authorization.</td></tr>
 </tbody>
 </table>
 </div>
 
-<blockquote class="callout">
-<p><strong>Live telemetry vs. benchmark metrics</strong>: On a live <code>zdb-server</code>, <code>/metrics</code> populates <code>cache_hit_ratio</code> from LSM block-cache hits/misses, computes <code>storage_bytes_per_record</code> as <code>storage_bytes / max(1, commit_count)</code>, and reports <code>changefeed_lag = 0</code> from the live engine gauge.</p>
-</blockquote>
-
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<p>Only W2, W3 and W12 contribute to the aggregate commit latency distribution. With the default 1,000 offline attempts and 64 KiB MemTable, W10 records seven automatic WAL syncs plus the final sync. Separate watermark mode adds eight watermark syncs. See <a href="storage.html">storage measurements</a> for byte accounting, file barriers, failure handling and rollover percentiles.</p>
 
 </section>
 
-<section id="5-live-server-end-to-end-e2e-benchmark-suite-e2e">
-<h2>5. Live-Server End-to-End (E2E) Benchmark Suite (<code>--e2e</code>)</h2>
-
-<p>Implemented in <code>bench/e2e_server_bench.zig</code>, the <code>--e2e</code> suite measures full-stack production latency and throughput over real loopback TCP sockets (<code>TCP_NODELAY</code>), RFC 6455 binary WebSocket frames, and ZDB v1 wire protocol framing (<code>0x5A44</code>). By default, <code>zig build bench -- --e2e</code> runs <strong>E1–E7</strong> against an auto-spawned <code>--dev</code> server (or against <code>--server-url</code> when supplied) and <strong>always spawns a dedicated local authenticated JWT+RLS server for E8</strong> (<code>runE2eAuthJwtRls</code> in <code>bench/e2e_server_bench.zig</code>).</p>
+<section id="websocket-workloads">
+<h2>WebSocket workloads</h2>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th style="text-align:left">ID</th><th style="text-align:left">E2E Benchmark</th><th style="text-align:left">Protocol / Concurrency</th><th style="text-align:left">What It Measures</th></tr></thead>
+<thead><tr><th>ID</th><th>Unit counted</th><th>Measurement</th></tr></thead>
 <tbody>
-<tr><td style="text-align:left"><strong>E1</strong></td><td style="text-align:left"><strong>E2E Point-Get (<code>exact_get</code>, 1 client)</strong></td><td style="text-align:left">1 WS client, <code>query_req</code> (<code>exact_get</code>)</td><td style="text-align:left">Baseline single-connection round-trip latency (<code>p50/p95/p99/max</code> µs) over 5,000 seeded documents (<code>500</code> in <code>--smoke</code>).</td></tr>
-<tr><td style="text-align:left"><strong>E2</strong></td><td style="text-align:left"><strong>E2E Point-Get (<code>exact_get</code>, concurrent)</strong></td><td style="text-align:left">8 concurrent WS clients</td><td style="text-align:left">Multi-client concurrent point-read throughput (<code>ops/sec</code>) and tail latency under parallel socket I/O.</td></tr>
-<tr><td style="text-align:left"><strong>E3</strong></td><td style="text-align:left"><strong>E2E Writes (<code>mutate_req</code>, 1 client)</strong></td><td style="text-align:left">1 WS client, <code>mutate_req</code> (<code>.set</code>)</td><td style="text-align:left">End-to-end single-client durable commit latency (wire decode + WAL + LSM + receipt encode).</td></tr>
-<tr><td style="text-align:left"><strong>E4</strong></td><td style="text-align:left"><strong>E2E Writes (<code>mutate_req</code>, concurrent)</strong></td><td style="text-align:left">16 concurrent WS clients (<code>8</code> in <code>--smoke</code>)</td><td style="text-align:left">Concurrent durable write throughput stressing server mutex/group-commit batching (<code>GroupCommitQueue</code> + WAL).</td></tr>
-<tr><td style="text-align:left"><strong>E5</strong></td><td style="text-align:left"><strong>E2E Indexed Query (top-20)</strong></td><td style="text-align:left">1 WS client, <code>query_req</code></td><td style="text-align:left">Filtered (<code>status == &quot;open&quot;</code>) + sorted (<code>score DESC</code>) top-20 query over 5,000 seeded documents using a <code>.ready</code> composite index.</td></tr>
-<tr><td style="text-align:left"><strong>E6</strong></td><td style="text-align:left"><strong>E2E Deep Cursor Pagination (<code>PageCursor</code>)</strong></td><td style="text-align:left">1 WS client, sequential <code>query_req</code> + <code>PageCursor</code></td><td style="text-align:left">Walks every page (<code>LIMIT 50</code>, 50 pages) across 2,500 matching documents via physical <code>PageCursor</code> seek (<code>O(log N + page_size)</code> on single-range index scans without in-memory sorting), comparing page 1 vs final page latency to confirm deep-page stability without offset-scan degradation.</td></tr>
-<tr><td style="text-align:left"><strong>E7</strong></td><td style="text-align:left"><strong>E2E Realtime WS Fan-Out (<code>commit→delta</code>)</strong></td><td style="text-align:left">1 writer + 16 active WS subscribers (<code>8</code> in <code>--smoke</code>), <code>5</code> warmup + <code>120</code> measured commits (<code>1,920</code> deltas)</td><td style="text-align:left">End-to-end <code>commit→delta</code> (<code>subscribe_delta</code>) delivery latency (<code>p50/p95/p99/max</code> µs) and aggregate fan-out deliveries/sec across live WebSocket subscribers. End-to-end <code>commit→delta</code> p99 includes the single writer&#39;s durable WAL <code>fdatasync</code> commit latency alongside the 16-subscriber WebSocket broadcast; E7 also publishes and gates <code>post_ack_skew_p99_us</code> (<code>max(0, subscriber_recv_ns - writer_ack_recv_ns)</code> — residual delivery skew observed after the writer receives its <code>mutate_req</code> acknowledgment).</td></tr>
-<tr><td style="text-align:left"><strong>E8</strong></td><td style="text-align:left"><strong>E2E Authenticated HS256 JWT + RLS</strong></td><td style="text-align:left">Always spawns its own dedicated local authenticated <code>zdb-server</code> (no <code>--dev</code>, ignores <code>--server-url</code>), concurrent WS clients (<code>4</code> in <code>--smoke</code>)</td><td style="text-align:left">Spawns a dedicated local server (<code>runE2eAuthJwtRls</code> in <code>bench/e2e_server_bench.zig</code>) with <code>--jwt-hs256-secret</code>/<code>--jwt-issuer</code>/<code>--jwt-audience</code>, mints real HS256 JWTs for <code>admin</code>, <code>alice</code> (<code>org alpha</code>), and <code>bob</code> (<code>org beta</code>), registers compiled RLS policies (<code>/admin/rls</code>), org memberships (<code>/admin/memberships</code>), and a composite index <code>(status ASC, score DESC)</code>, verifies negative cross-org RLS isolation (alice denied writing to <code>beta</code>), and measures concurrent <code>auth_req</code> + RLS-checked <code>mutate_req</code> + RLS-checked indexed <code>query_req</code> throughput and latency.</td></tr>
+<tr><td>E1, E2</td><td>Point read</td><td>One client and concurrent clients</td></tr>
+<tr><td>E3, E4</td><td>Confirmed mutation</td><td>One writer and concurrent writers</td></tr>
+<tr><td>E5</td><td>Query</td><td>Indexed top 20</td></tr>
+<tr><td>E6</td><td>Page</td><td>Deep pagination with a continuation cursor</td></tr>
+<tr><td>E7</td><td>Delivered delta</td><td>Writer starts a mutation to subscriber receipt. Includes commit time. Post-acknowledgment skew is reported separately.</td></tr>
+<tr><td>E8</td><td>Protocol operation</td><td>Each round separately times JWT authentication, an authorized write and an authorized indexed query. The combined distribution mixes the three operations.</td></tr>
 </tbody>
 </table>
 </div>
 
-<div class="callout cyan" role="note">
-  <p style="margin:0 0 6px"><strong>Note</strong></p>
-  <p>All core engine optimizations — pre-zeroed 16 MiB WAL segments with <code>fdatasync</code>, 2-phase pipelined WAL Group Commit (<code>fdatasync</code> outside <code>engine_rwlock</code> + direct <code>WriteBatch</code> → <code>coalesce_buf</code>), SSTable v2 (<code>ZDBSST02</code>) with 16-entry restart points and zero-copy <code>PinnedBlock</code> decoding, lock-free <code>PosixStorageIO</code>, <code>PreparedListPolicy</code> RLS, and O(matching) <code>dirty_subs</code> realtime dispatch — are active by default in <code>zdb-server</code>.</p>
-</div>
-
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<p>E7 counts one delivery per subscriber. Its throughput depends on subscriber count, so keep <code>--e2e-subscribers</code> fixed across runs. Report the client count and whether TLS, JWT and row filtering were active. E8 uses an isolated access policy and checks both allowed and denied access before timing.</p>
 
 </section>
 
-<section id="6-comparative-gcp-benchmarks">
-<h2>6. Comparative GCP Benchmarks</h2>
+<section id="comparing-engines">
+<h2>Comparing engines</h2>
 
-<div class="callout cyan" role="note">
-  <p style="margin:0 0 6px"><strong>Note</strong></p>
-  <p>The tables below report comparative measurements collected on a dedicated GCP <code>n2-standard-4</code> instance (<code>pd-ssd</code>, Debian 12). To reproduce them locally or on your own cloud VM, use the harnesses in <a href="../index.html"><code>bench/compare/</code></a> or run the built-in <code>zig build bench -- --all</code> suite.</p>
+<p>Use the <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/compare/README.md" target="_blank" rel="noopener">comparison drivers</a> for other databases. Keep record bytes, batch size, index count, result count, warm-up, client concurrency and cache state fixed. Record the engine revision, compiler, CPU, RAM, filesystem, storage medium and sync policy. A simulated disk (<code>--io=sim</code>) is useful for repeatable execution checks. Exclude it from host-storage results.</p>
+
+<p>For local disk tests the default mode syncs the WAL with its inline sequence watermark. The <code>--durable-watermark</code> mode syncs a separate sequence file after the WAL. On macOS the storage layer requests <code>F_FULLFSYNC</code>. On Linux it requests <code>fdatasync</code>. See <a href="storage.html#file-synchronization">file synchronization</a> for fallback behavior.</p>
+
+<p>Report median throughput from repeated runs alongside latency percentiles and operation counts. Alternate engine order. If a run loses a reply, returns the wrong row count or fails the durability checks, keep the error and exclude the run from speed comparisons. Do not infer a cold-cache result from restarting the database process. The operating system can retain file pages.</p>
+
+</section>
+
+<section id="hemefox-and-zig-on-one-machine">
+<h2>Hemefox and Zig on one machine</h2>
+
+<p>Use Node.js 24 or later, Blood 0.0.28 and Zig 0.17.1. The reference build reads commit <code>8d57d98</code> from Git. If the object is in another checkout, set <code>ZIG_REFERENCE_REPO</code> to its path. Both builds extract private copies under <code>build/</code>.</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>node bench/compare/build_release.mjs
+node bench/compare/build_reference.mjs
+node bench/compare/run_paired.mjs &gt; build/paired.json
+node bench/compare/run_delivery.mjs &gt; build/delivery.json
+node bench/compare/run_paired.mjs --verify build/paired.json
+node bench/compare/run_delivery.mjs --verify build/delivery.json</code></pre>
 </div>
 
-<p>To evaluate ZDB against mature database engines without methodology bias (same VM, clean data directory per engine, explicit durability/security tiers, compiled native clients, same Node.js 22 SDK runtime, and cold-disk larger-than-cache reads), we ran three independent suites on GCP.</p>
+<p>The paired run starts each embedded workload in its own process with a fresh directory. The WebSocket suite uses the same Hemefox client binary for both servers. E1 through E7 use a loopback development server. E8 starts a separate server with HS256 JWT verification, membership checks and row policies. Each pair alternates which engine runs first. Before each launch, at least 90% of aggregate CPU time must be idle over a one-second interval. The driver retains every completed timing and stops if it cannot get a quiet interval in a minute.</p>
 
-<h3 id="6-1-hardware-build-methodology">6.1 Hardware, Build &amp; Methodology</h3>
+<p>Both engines use their release builds, the same default seed and an inline WAL watermark. Synchronous writes request <code>F_FULLFSYNC</code> on macOS or <code>fdatasync</code> on Linux. The embedded Hemefox driver rejects any fallback or failed file barrier when recording a comparison. The Zig driver and the WebSocket client do not expose fallback counts. W10 replays asynchronous mutations through a final explicit sync. Automatic barriers depend on how quickly each MemTable fills.</p>
+
+<p>Four details affect interpretation.</p>
 
 <ul>
-<li><strong>VM</strong>: GCP <code>n2-standard-4</code> (<code>europe-west1-b</code>, 4 vCPU Intel Cascade Lake, 16 GiB RAM, 50 GiB <code>pd-ssd</code>, Debian 12). Each engine ran solo on a clean directory.
+<li>W1 times the direct LSM phase. A separately timed map lookup does not serve these reads. W6 counts registered contexts. Its two memory counters measure different things, so only rates are compared.
 </li>
-<li><strong>ZDB Build</strong>: Zig <code>0.17.1</code>, <code>-Doptimize=ReleaseFast</code> (<code>v0.1.0</code>), strict WAL <code>fdatasync</code> + Group Commit + compiled V1 RLS + composite index <code>(status ASC, score DESC)</code>.
+<li>Hemefox retains mutation results in retry receipts. Zig records an absent result for these mutations. W3 and W11 therefore write different numbers of bytes for identical input documents.
 </li>
-<li><strong>Native Compiled Clients (<code>10,000</code> docs <code>~250 B</code> JSON, <code>pd-ssd</code>)</strong>: Each engine driven by its fastest native compiled client — ZDB <code>zdb-bench</code> (Binary WS &amp; Embedded LSM/RAM Mirror), PostgreSQL 15.20 (<code>pgbench -M prepared</code>, <code>synchronous_commit=on</code>, measured both with and without RLS), Redis 7.0.15 (<code>redis-benchmark</code>, AOF <code>appendfsync=always</code> and volatile RAM), and SQLite 3.40.1 Pure C <code>-O3</code> (<code>sqlite3_stmt</code> prepared, <code>synchronous=FULL</code> and <code>NORMAL</code>).
+<li>W12 caps GC inspections at 64 keys per step in both engines. Hemefox uses the same resumable collector as the server. Sweeps that delete rows, elapsed time, compaction count and write amplification are included in the raw data.
 </li>
-<li><strong>Node.js 22 Official SDKs (<code>16</code> concurrent clients, <code>0</code> errors)</strong>: <code>@zdb/sdk</code> (Node.js <code>22.24.0</code>, native <code>NodeWebSocket</code> over <code>node:net</code>/<code>node:tls</code>, Binary WS + HS256 JWT + compiled V1 RLS + <code>fdatasync</code>) vs <code>pg</code> (prepared statements + RLS) vs <code>ioredis</code> (AOF <code>always</code>, 0 RLS, manual ZSET) vs PocketBase 0.40.6 (<code>undici</code> Keep-Alive, SQLite WAL <code>synchronous=NORMAL</code>) vs SurrealDB 4.0.2 (<code>undici</code> Keep-Alive + JWT Bearer, SurrealKV).
-</li>
-<li><strong>Cold-Disk &gt; Cache (<code>100,000 × ~2 KiB</code> records, <code>32 MiB</code> engine cache, <code>drop_caches</code>)</strong>: Dataset filled with high-entropy incompressible random base64 payloads (<code>453 MiB</code> on disk for ZDB = <code>14.16×</code> its <code>32 MiB</code> <code>BlockCache</code>, <code>432 MB</code> for PostgreSQL, <code>200 MB</code> for SQLite) to prevent SSTable compression shortcuts; engine restarted and OS page cache cleared via <code>sync &amp;&amp; echo 3 &gt; /proc/sys/vm/drop_caches</code> before random reads.
+<li>W16 returns ten results per query in both engines. A document found by both search indexes needs one primary read and policy decision in Hemefox. The two engines count filtered candidates differently.
 </li>
 </ul>
 
-<h3 id="6-2-native-compiled-clients-embedded-local-engine-10k-docs-pd-ssd">6.2 Native Compiled Clients &amp; Embedded Local Engine (<code>10k docs</code>, <code>pd-ssd</code>)</h3>
+<p>The median paired rate favored Hemefox on 21 of 26 workloads, using the authorized delivery rows for W7 and W8. Zig led on subtree deletion (W11), collection groups (W18), concurrent point reads (E2), single-client writes (E3) and subscriber throughput (E7). Zig led all six E3 pairs. The other four ranges include pairs in both directions. The measurements cannot isolate disk time from other costs.</p>
+
+<p>For E7 the median per-run p99 delay after the write acknowledgment was 104.45 µs for Hemefox and 129.45 µs for Zig. The E7 row below includes the commit as well.</p>
+
+<h3 id="paired-results">Paired results</h3>
+
+<p>Hemefox <code>23caaa93d9d2</code> and Zig <code>8d57d98003d3</code> ran on the same Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. The lowest aggregate idle CPU reading in the second before a measured process started was 90.5%.</p>
+
+<p>Each row uses six pairs. Rates are median operations per second. The p99 columns are medians of per-run percentiles in microseconds. The ratio is the median of the six Hemefox/Zig rate ratios. The range includes every pair. A ratio over 1 favors Hemefox. <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/paired.json" target="_blank" rel="noopener">Full measurements</a> include the build hashes, arguments and counters.</p>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th style="text-align:left">Benchmark (Native C / Zig)</th><th style="text-align:right"><strong>ZDB (<code>v0.1.0</code>, <code>ReleaseFast</code>)</strong></th><th style="text-align:left">Reference Competitors (Same VM)</th></tr></thead>
+<thead><tr><th>ID</th><th>Operation</th><th style="text-align:right">Hemefox/s</th><th style="text-align:right">Zig/s</th><th style="text-align:right">Hemefox p99 µs</th><th style="text-align:right">Zig p99 µs</th><th style="text-align:right">Rate ratio</th><th style="text-align:right">Pair range</th></tr></thead>
 <tbody>
-<tr><td style="text-align:left"><strong>Embedded Point-Get (<code>local_lsm</code>, 1t)</strong></td><td style="text-align:right"><strong>629,547 ops/s</strong> (<code>p50 1.46 µs</code>, <code>p99 1.89 µs</code>)</td><td style="text-align:left">SQLite Pure C <code>-O3</code> <code>FULL</code>: <code>427,106 ops/s</code> (<code>2.18 µs</code>)</td></tr>
-<tr><td style="text-align:left"><strong>Embedded RAM Mirror (1t, offline)</strong></td><td style="text-align:right"><strong>3,655,289 ops/s</strong> (<code>p50 0.07 µs</code>)</td><td style="text-align:left">Local synchronous client cache mirror (<code>0</code> disk/network)</td></tr>
-<tr><td style="text-align:left"><strong>Embedded Durable Writes (1t, 0 idx)</strong></td><td style="text-align:right"><strong>1,629 ops/s</strong> (<code>p50 0.43 ms</code>)</td><td style="text-align:left">SQLite Pure C <code>-O3</code> <code>FULL</code>: <code>1,112 ops/s</code> (<code>1.09 ms</code>)</td></tr>
-<tr><td style="text-align:left"><strong>Native WS Point-Get (16c)</strong></td><td style="text-align:right"><strong>124,461 ops/s</strong> (<code>p50 32–39 µs</code>)</td><td style="text-align:left">Redis 7 C: <code>132,979 ops/s</code> · PG 15 C (<code>pgbench</code>): <code>80,077</code> (RLS) / <code>89,190</code> (no RLS)</td></tr>
-<tr><td style="text-align:left"><strong>Native WS Durable Writes (1c, <code>fdatasync</code>)</strong></td><td style="text-align:right"><strong>2,321 ops/s</strong> (<code>p50 0.41 ms</code>)</td><td style="text-align:left">PG 15 C: <code>1,892 ops/s</code> · Redis 7 C AOF <code>always</code>: <code>824 ops/s</code></td></tr>
-<tr><td style="text-align:left"><strong>Native WS Durable Writes (16c, <code>fdatasync</code>)</strong></td><td style="text-align:right"><strong>12,692 ops/s</strong> (<code>p50 1.20 ms</code>, <code>p99 1.76–2.15 ms</code>)</td><td style="text-align:left">PG 15 C: <code>19,596 ops/s</code> · Redis 7 C AOF <code>always</code>: <code>5,721 ops/s</code></td></tr>
-<tr><td style="text-align:left"><strong>Native WS Range+Sort <code>LIMIT 20</code> (1c)</strong></td><td style="text-align:right"><strong>14,047 ops/s</strong> (<code>p50 59.5 µs</code>)</td><td style="text-align:left">PG 15 C 16c: <code>707 ops/s</code> (RLS) / <code>22,358 ops/s</code> (superuser no RLS)</td></tr>
-<tr><td style="text-align:left"><strong>Native WS Realtime Fan-Out (17c)</strong></td><td style="text-align:right"><strong>22,082 deltas/s</strong> (<code>p50 0.55–0.61 ms</code>)</td><td style="text-align:left">End-to-end <code>fdatasync</code> commit → pushed delta (<code>21.7k–24.3k</code>)</td></tr>
-<tr><td style="text-align:left"><strong>Native WS Auth HS256 JWT + RLS (E8, 16c)</strong></td><td style="text-align:right"><strong>25,938 ops/s</strong> (<code>p50 234–243 µs</code>)</td><td style="text-align:left"><code>PreparedListPolicy</code> + pre-zeroed WAL</td></tr>
+<tr><td>W1</td><td>Exact LSM read</td><td style="text-align:right">901,302.4</td><td style="text-align:right">579,443.1</td><td style="text-align:right">1.6</td><td style="text-align:right">2.5</td><td style="text-align:right">1.546</td><td style="text-align:right">1.396–1.879</td></tr>
+<tr><td>W2</td><td>Index write sweep</td><td style="text-align:right">229.8</td><td style="text-align:right">224.2</td><td style="text-align:right">18,087.9</td><td style="text-align:right">31,916</td><td style="text-align:right">1.026</td><td style="text-align:right">1.013–1.035</td></tr>
+<tr><td>W3</td><td>32 KiB patch</td><td style="text-align:right">186.1</td><td style="text-align:right">127.9</td><td style="text-align:right">42,205.2</td><td style="text-align:right">53,084.2</td><td style="text-align:right">1.460</td><td style="text-align:right">1.429–1.492</td></tr>
+<tr><td>W4</td><td>Indexed top 20</td><td style="text-align:right">30,052.7</td><td style="text-align:right">27,275.1</td><td style="text-align:right">55.4</td><td style="text-align:right">56.4</td><td style="text-align:right">1.191</td><td style="text-align:right">1.044–1.495</td></tr>
+<tr><td>W5</td><td>Selective RLS top 20</td><td style="text-align:right">7,554.4</td><td style="text-align:right">5,075.6</td><td style="text-align:right">225.3</td><td style="text-align:right">374.8</td><td style="text-align:right">1.499</td><td style="text-align:right">1.370–1.553</td></tr>
+<tr><td>W6</td><td>Register idle context</td><td style="text-align:right">12,730,828.8</td><td style="text-align:right">7,152,739.4</td><td style="text-align:right">0.1</td><td style="text-align:right">1</td><td style="text-align:right">1.774</td><td style="text-align:right">0.910–2.032</td></tr>
+<tr><td>W7</td><td>Mixed subscriptions¹</td><td style="text-align:right">2,457.8</td><td style="text-align:right">1,879.3</td><td style="text-align:right">806.9</td><td style="text-align:right">11,993.1</td><td style="text-align:right">—</td><td style="text-align:right">—</td></tr>
+<tr><td>W8</td><td>Broadcast¹</td><td style="text-align:right">792</td><td style="text-align:right">362.6</td><td style="text-align:right">2,059.8</td><td style="text-align:right">4,216.5</td><td style="text-align:right">—</td><td style="text-align:right">—</td></tr>
+<tr><td>W9</td><td>Reconnect</td><td style="text-align:right">70,406.7</td><td style="text-align:right">63,795.9</td><td style="text-align:right">45.9</td><td style="text-align:right">47</td><td style="text-align:right">1.087</td><td style="text-align:right">1.039–1.272</td></tr>
+<tr><td>W10</td><td>Offline replay</td><td style="text-align:right">6,920</td><td style="text-align:right">6,620.4</td><td style="text-align:right">99.6</td><td style="text-align:right">84.7</td><td style="text-align:right">1.037</td><td style="text-align:right">0.923–1.116</td></tr>
+<tr><td>W11</td><td>Subtree records removed</td><td style="text-align:right">45,439.8</td><td style="text-align:right">48,134.6</td><td style="text-align:right">27,721.7</td><td style="text-align:right">25,612.3</td><td style="text-align:right">0.950</td><td style="text-align:right">0.867–1.032</td></tr>
+<tr><td>W12</td><td>Mixed load</td><td style="text-align:right">242.6</td><td style="text-align:right">220.8</td><td style="text-align:right">17,825.8</td><td style="text-align:right">18,874.4</td><td style="text-align:right">1.090</td><td style="text-align:right">1.067–1.102</td></tr>
+<tr><td>W13</td><td>HNSW 128D</td><td style="text-align:right">28,470.1</td><td style="text-align:right">27,456.3</td><td style="text-align:right">44.3</td><td style="text-align:right">47</td><td style="text-align:right">1.038</td><td style="text-align:right">1.035–1.047</td></tr>
+<tr><td>W14</td><td>Field filters</td><td style="text-align:right">2,965.7</td><td style="text-align:right">2,032.3</td><td style="text-align:right">1,014.8</td><td style="text-align:right">1,716.2</td><td style="text-align:right">1.457</td><td style="text-align:right">1.446–2.149</td></tr>
+<tr><td>W15</td><td>Aggregation</td><td style="text-align:right">1,385.9</td><td style="text-align:right">1,050.1</td><td style="text-align:right">2,310.1</td><td style="text-align:right">2,981.9</td><td style="text-align:right">1.318</td><td style="text-align:right">1.207–1.365</td></tr>
+<tr><td>W16</td><td>Hybrid RRF</td><td style="text-align:right">2,611.4</td><td style="text-align:right">1,752.1</td><td style="text-align:right">790.5</td><td style="text-align:right">1,646.6</td><td style="text-align:right">1.487</td><td style="text-align:right">1.442–1.543</td></tr>
+<tr><td>W17</td><td>Geographic search</td><td style="text-align:right">2,547.6</td><td style="text-align:right">2,217.9</td><td style="text-align:right">1,065</td><td style="text-align:right">1,170.4</td><td style="text-align:right">1.149</td><td style="text-align:right">0.787–1.296</td></tr>
+<tr><td>W18</td><td>Collection group</td><td style="text-align:right">3,295.6</td><td style="text-align:right">3,310.7</td><td style="text-align:right">641</td><td style="text-align:right">575</td><td style="text-align:right">0.985</td><td style="text-align:right">0.716–1.360</td></tr>
+<tr><td>E1</td><td>Point read, 1 client</td><td style="text-align:right">28,571</td><td style="text-align:right">26,514.1</td><td style="text-align:right">61.2</td><td style="text-align:right">63.9</td><td style="text-align:right">1.086</td><td style="text-align:right">0.975–1.115</td></tr>
+<tr><td>E2</td><td>Point read, 8 clients</td><td style="text-align:right">80,027.1</td><td style="text-align:right">81,508.4</td><td style="text-align:right">188.4</td><td style="text-align:right">181.2</td><td style="text-align:right">0.976</td><td style="text-align:right">0.922–1.139</td></tr>
+<tr><td>E3</td><td>Write, 1 client</td><td style="text-align:right">275.2</td><td style="text-align:right">283.6</td><td style="text-align:right">4,685.8</td><td style="text-align:right">4,259.8</td><td style="text-align:right">0.970</td><td style="text-align:right">0.948–0.979</td></tr>
+<tr><td>E4</td><td>Write, 16 clients</td><td style="text-align:right">3,404.5</td><td style="text-align:right">2,021</td><td style="text-align:right">8,077.3</td><td style="text-align:right">8,650.8</td><td style="text-align:right">1.658</td><td style="text-align:right">1.608–1.737</td></tr>
+<tr><td>E5</td><td>Indexed top 20</td><td style="text-align:right">13,011.6</td><td style="text-align:right">11,226.1</td><td style="text-align:right">129.8</td><td style="text-align:right">158.7</td><td style="text-align:right">1.166</td><td style="text-align:right">1.081–1.304</td></tr>
+<tr><td>E6</td><td>Cursor page</td><td style="text-align:right">8,767.3</td><td style="text-align:right">6,556.1</td><td style="text-align:right">157.2</td><td style="text-align:right">339.6</td><td style="text-align:right">1.416</td><td style="text-align:right">0.803–1.559</td></tr>
+<tr><td>E7</td><td>Subscriber delta</td><td style="text-align:right">4,017.2</td><td style="text-align:right">4,029.2</td><td style="text-align:right">4,325.4</td><td style="text-align:right">4,276.2</td><td style="text-align:right">0.997</td><td style="text-align:right">0.980–1.008</td></tr>
+<tr><td>E8</td><td>JWT, write and query²</td><td style="text-align:right">4,783.1</td><td style="text-align:right">2,904.8</td><td style="text-align:right">8,282.1</td><td style="text-align:right">8,159.2</td><td style="text-align:right">1.646</td><td style="text-align:right">1.516–1.772</td></tr>
 </tbody>
 </table>
 </div>
 
-<h3 id="6-3-node-js-22-runtime-official-sdks-16c-10k-docs-0-errors">6.3 Node.js 22 Runtime &amp; Official SDKs (<code>16c</code>, <code>10k docs</code>, <code>0</code> errors)</h3>
+<p>¹ W7 and W8 measure the stock queue paths. W7 maintains five top-k views in Hemefox and one in Zig. These rates do not measure authorized delivery. See the separate delivery trials below.</p>
+
+<p>² E8 counts each JWT refresh, RLS write and RLS query as one operation. Both servers also rejected a cross-organization read.</p>
+
+<p>W13 used 10,000 vectors of 128 dimensions, k = 10 and ef = 64. Both engines reported recall@10 of 89.5%.</p>
+
+</section>
+
+<section id="authorized-realtime-delivery">
+<h2>Authorized realtime delivery</h2>
+
+<p>The stock embedded drivers retire queue entries before delivery. For the delivery test, both engines use 4,096 authenticated subscriptions, the default per-tenant quota. Each writer waits for a durable sequence advance. Every drain applies the membership policy, and the driver verifies event and view-delta counts. A resync, a failed registration or a missing delivery invalidates the sample. This measures local dispatch through the authorized drain. For socket delivery, use E7.</p>
+
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/compare/zig_delivery.patch" target="_blank" rel="noopener">Zig driver patch</a> changes only W7 and W8 in the archived benchmark source. It leaves the engine and the stock binaries intact. W7 uses 2,048 exact paths and 2,048 subscribers to one shared top-ten query. W8 targets one hot record with 3,276 matching subscriptions and 820 nonmatching subscriptions.</p>
+
+<h3 id="delivery-results">Delivery results</h3>
+
+<p>Hemefox <code>23caaa93d9d2</code> and Zig <code>8d57d98003d3</code> ran on Apple M5 Max with 48 GiB RAM, Darwin 25.4.0 arm64, APFS SSD. Both requested <code>F_FULLFSYNC</code> with inline WAL watermarks. Hemefox recorded no file sync fallback or failure. The Zig driver checks the durable sequence after every write and does not record the OS fallback count.</p>
+
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/delivery.json" target="_blank" rel="noopener">24 process runs</a> form six pairs per workload. The table reports median writes per second, median per-process p99 in milliseconds and the median paired rate ratio (Hemefox divided by Zig). A ratio above 1 favors Hemefox. The range covers all six pairs.</p>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th style="text-align:left">Engine &amp; SDK (Node.js 22)</th><th style="text-align:left">Durability &amp; Security</th><th style="text-align:right">Point-Get (16c)</th><th style="text-align:right">Writes (1c)</th><th style="text-align:right">Writes (16c)</th><th style="text-align:right">Range+Sort <code>LIMIT 20</code> (16c)</th></tr></thead>
+<thead><tr><th>Workload</th><th style="text-align:right">Writes</th><th style="text-align:right">Events</th><th style="text-align:right">View deltas</th><th style="text-align:right">Hemefox/s</th><th style="text-align:right">Zig/s</th><th style="text-align:right">Hemefox p99 ms</th><th style="text-align:right">Zig p99 ms</th><th style="text-align:right">Rate ratio</th><th style="text-align:right">Pair range</th></tr></thead>
 <tbody>
-<tr><td style="text-align:left"><strong><code>@zdb/sdk</code> (Binary WS)</strong></td><td style="text-align:left">WAL <code>fdatasync</code> + Group Commit + <strong>RLS</strong></td><td style="text-align:right"><strong>25,741 ops/s</strong> (<code>p50 0.54 ms</code>, <code>p99 1.44 ms</code>)</td><td style="text-align:right"><strong>1,799 ops/s</strong> (<code>p50 0.55 ms</code>)</td><td style="text-align:right"><strong>11,265 ops/s</strong> (<code>p50 1.40 ms</code>, <code>p99 2.06 ms</code>)</td><td style="text-align:right"><strong>8,709 ops/s</strong> (<code>p50 1.62 ms</code>)</td></tr>
-<tr><td style="text-align:left"><strong><code>pg</code> (PostgreSQL 15.20 Prepared)</strong></td><td style="text-align:left"><code>synchronous_commit=on</code> + <strong>RLS</strong> + B-Tree</td><td style="text-align:right">16,557 ops/s (<code>p99 3.69 ms</code>)</td><td style="text-align:right">1,752 ops/s (<code>0.55 ms</code>)</td><td style="text-align:right"><strong>12,340 ops/s</strong> (<code>p99 3.65 ms</code>)</td><td style="text-align:right">6,568 ops/s (<code>1.82 ms</code>)</td></tr>
-<tr><td style="text-align:left"><strong><code>ioredis</code> (Redis 7.0.15 AOF)</strong></td><td style="text-align:left">AOF <code>always</code> <em>(0 RLS, manual ZSET)</em></td><td style="text-align:right"><strong>31,224 ops/s</strong> (<code>p99 1.96 ms</code>)</td><td style="text-align:right">739 ops/s (<code>1.33 ms</code>)</td><td style="text-align:right">6,795 ops/s (<code>p99 9.62 ms</code>)</td><td style="text-align:right"><strong>16,072 ops/s</strong> (<code>0.74 ms</code>)</td></tr>
-<tr><td style="text-align:left"><strong>PocketBase 0.40.6 (<code>undici</code> KA)</strong></td><td style="text-align:left">SQLite WAL <code>synchronous=NORMAL</code> <em>(no fsync/tx)</em></td><td style="text-align:right">3,314 ops/s (<code>p99 15.26 ms</code>)</td><td style="text-align:right">925 ops/s (<code>0.92 ms</code>)</td><td style="text-align:right">2,162 ops/s (<code>p99 22.11 ms</code>)</td><td style="text-align:right">2,253 ops/s (<code>5.52 ms</code>)</td></tr>
-<tr><td style="text-align:left"><strong>SurrealDB 4.0.2 (<code>undici</code> KA + JWT)</strong></td><td style="text-align:left">SurrealKV disk + composite index</td><td style="text-align:right">2,574 ops/s (<code>p99 15.63 ms</code>)</td><td style="text-align:right">453 ops/s (<code>2.16 ms</code>)</td><td style="text-align:right">1,836 ops/s (<code>p99 18.89 ms</code>)</td><td style="text-align:right">1,653 ops/s (<code>8.77 ms</code>)</td></tr>
+<tr><td>Paths and one top-10 query</td><td style="text-align:right">150</td><td style="text-align:right">10240</td><td style="text-align:right">614400</td><td style="text-align:right">126.74</td><td style="text-align:right">119.38</td><td style="text-align:right">20.71</td><td style="text-align:right">21.43</td><td style="text-align:right">1.06</td><td style="text-align:right">0.94–1.17</td></tr>
+<tr><td>80% matching paths</td><td style="text-align:right">10</td><td style="text-align:right">32760</td><td style="text-align:right">0</td><td style="text-align:right">136.27</td><td style="text-align:right">127.66</td><td style="text-align:right">7.88</td><td style="text-align:right">8.64</td><td style="text-align:right">1.07</td><td style="text-align:right">0.70–1.11</td></tr>
 </tbody>
 </table>
 </div>
 
-<p><em>Realtime Fan-Out in <code>@zdb/sdk</code> (Node.js 22, 16 subscribers + 1 writer, <code>fdatasync</code> + RLS): <strong>16,620 deliveries/s</strong> (<code>p50 0.82 ms</code>, <code>p99 1.81 ms</code>, <code>0</code> errors).</em></p>
+</section>
 
-<h3 id="6-4-cold-disk-cache-100k-2-kib-incompressible-32-mib-cache-drop-caches">6.4 Cold-Disk &gt; Cache (<code>100k × ~2 KiB</code> incompressible, <code>32 MiB</code> cache, <code>drop_caches</code>)</h3>
+<section id="verify-the-published-tables">
+<h2>Verify the published tables</h2>
+
+<p>These checks recompute each pair and validate the source against its Git commit. Run them from a checkout with the measured commits in its history.</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>node bench/compare/run_paired.mjs --verify-tables bench/results/paired.json --historical
+node bench/compare/run_delivery.mjs --verify-tables bench/results/delivery.json --historical</code></pre>
+</div>
+
+</section>
+
+<section id="local-database-comparisons">
+<h2>Local database comparisons</h2>
+
+<p>One Node.js process tests one engine at a time. Each engine occupies each of six positions once. Adjacent Hemefox and Zig runs alternate order. Every run starts with a fresh database and uses 10,000 documents. Setup time is excluded. The driver checks the selected index, warms the connections with 200 point reads and 30 queries, then measures reads, queries and inserts. Each query returns the 20 highest scores for open documents in the requested score interval. The client checks all 20 documents and their order. It reads back every measured insert.</p>
+
+<p>Columns marked 1 and 16 give the number of active clients. Each waits for one reply before sending the next request. Both database servers use the same Hemefox TypeScript SDK over loopback WebSockets with anonymous development access. PostgreSQL and Redis use loopback TCP. SQLite runs one worker and connection per client. RocksDB runs asynchronous sessions inside the Node.js process. These are application rates. Transport costs and the work that each database does for a commit differ.</p>
+
+<p>Hemefox and Zig request <code>F_FULLFSYNC</code> with the WAL watermark in the batch. PostgreSQL runs with <code>fsync=on</code>, <code>synchronous_commit=on</code> and <code>wal_sync_method=fsync_writethrough</code>. Redis uses AOF with <code>appendfsync always</code> and indexes every status in a sorted set. SQLite uses WAL, <code>synchronous=FULL</code> and <code>fullfsync=ON</code>. RocksDB writes primary and secondary keys in one <code>WriteBatch</code> with <code>sync=true</code>. The driver records the requested sync settings. It cannot independently confirm the physical flush of every engine.</p>
+
+<p>Fan-out uses 100 sequential changes to one document with 16 subscribers. The timer starts before the write. The next write waits for its acknowledgment and one decoded copy at each subscriber. Hemefox and Zig deliver document deltas. PostgreSQL sends the updated document in a transactional notification. Redis publishes it in the transaction that updates the value and its index. Redis subscribers can receive the event before the writer sees its acknowledgment. Dashes indicate engines without a subscription adapter.</p>
+
+<p>For <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/compare/README.md" target="_blank" rel="noopener">installation and individual commands</a>, see the driver guide. Run the recorded schedule with the following commands.</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>node bench/compare/build_release.mjs
+node bench/compare/build_reference.mjs
+npm ci --ignore-scripts --prefix bench/compare
+node bench/compare/run_engine_set.mjs &gt; build/engines.json
+node bench/compare/run_engine_set.mjs --verify build/engines.json
+node bench/compare/run_engine_set.mjs --verify-tables bench/results/engines.json --historical</code></pre>
+</div>
+
+<h3 id="local-results">Local results</h3>
+
+<p>Hemefox <code>ccf3d3593dbe</code> and Zig <code>8d57d98</code> ran alongside PostgreSQL 16.16, Redis 8.6.10, SQLite 3.54.0, RocksDB 11.13.2. The client used Node.js v26.13.0 on Apple M5 Max (18 logical CPUs, 48 GiB RAM), Darwin 25.4.0 arm64, APFS SSD. <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/engines.json" target="_blank" rel="noopener">All samples</a> include durations, counts, driver versions and sync settings.</p>
+
+<p>Median operations per second across six runs. Parentheses give the number of clients. Fan-out counts deliveries per second.</p>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th style="text-align:left">Engine (<code>32 MiB</code> cache cap, OS page cache dropped)</th><th style="text-align:right">On-Disk Size</th><th style="text-align:right">Cold Point-Get (5,000 reads)</th><th style="text-align:right">Cold Range+Sort <code>LIMIT 20</code> (500 queries)</th></tr></thead>
+<thead><tr><th>Engine</th><th style="text-align:right">Get (1)</th><th style="text-align:right">Get (16)</th><th style="text-align:right">Top 20 (1)</th><th style="text-align:right">Top 20 (16)</th><th style="text-align:right">Insert (1)</th><th style="text-align:right">Insert (16)</th><th style="text-align:right">Fan-out</th></tr></thead>
 <tbody>
-<tr><td style="text-align:left"><strong>ZDB (16c WS, <code>BlockCache=32 MiB</code>)</strong></td><td style="text-align:right"><code>453 MiB</code> <em>(14.2× cache)</em></td><td style="text-align:right"><strong>10,940 ops/s</strong> (<code>p50 1.21 ms</code>, <code>p99 4.02 ms</code>)</td><td style="text-align:right"><strong>803 ops/s</strong> (<code>p50 13.5 ms</code>, <code>p95 49.5 ms</code>)</td></tr>
-<tr><td style="text-align:left"><strong>PostgreSQL 15.20 (<code>pgbench -M prepared</code>, 16c, no RLS)</strong></td><td style="text-align:right"><code>432 MB</code></td><td style="text-align:right"><strong>29,556 ops/s</strong> (<code>avg 0.541 ms</code>)</td><td style="text-align:right"><strong>2,299 ops/s</strong> (<code>avg 6.96 ms</code>)</td></tr>
-<tr><td style="text-align:left"><strong>SQLite 3.40.1 Pure C <code>-O3</code> (1t embedded, <code>FULL</code>)</strong></td><td style="text-align:right"><code>200 MB</code></td><td style="text-align:right">3,816 ops/s (<code>p50 0.224 ms</code>, <code>p99 0.785 ms</code>)</td><td style="text-align:right">249 ops/s (<code>p50 3.93 ms</code>, <code>p99 5.74 ms</code>)</td></tr>
+<tr><td>Hemefox</td><td style="text-align:right">19,784.1</td><td style="text-align:right">133,880.6</td><td style="text-align:right">16,720.7</td><td style="text-align:right">47,058.1</td><td style="text-align:right">278.3</td><td style="text-align:right">3,256.4</td><td style="text-align:right">3,988.2</td></tr>
+<tr><td>Zig 8d57d98</td><td style="text-align:right">20,119.6</td><td style="text-align:right">133,294.9</td><td style="text-align:right">14,248.1</td><td style="text-align:right">45,185.9</td><td style="text-align:right">288.4</td><td style="text-align:right">2,063.6</td><td style="text-align:right">3,982.7</td></tr>
+<tr><td>PostgreSQL</td><td style="text-align:right">20,730.4</td><td style="text-align:right">106,162.5</td><td style="text-align:right">10,927.7</td><td style="text-align:right">49,851.3</td><td style="text-align:right">277</td><td style="text-align:right">2,145.8</td><td style="text-align:right">3,998</td></tr>
+<tr><td>Redis</td><td style="text-align:right">26,221.9</td><td style="text-align:right">152,966.3</td><td style="text-align:right">13,627</td><td style="text-align:right">41,348.7</td><td style="text-align:right">274.2</td><td style="text-align:right">2,114.5</td><td style="text-align:right">4,003.7</td></tr>
+<tr><td>SQLite</td><td style="text-align:right">67,386.4</td><td style="text-align:right">193,936.8</td><td style="text-align:right">28,521.5</td><td style="text-align:right">93,514.4</td><td style="text-align:right">243</td><td style="text-align:right">234.8</td><td style="text-align:right">—</td></tr>
+<tr><td>RocksDB</td><td style="text-align:right">78,426.8</td><td style="text-align:right">185,692.3</td><td style="text-align:right">10,006.4</td><td style="text-align:right">20,050.4</td><td style="text-align:right">269.5</td><td style="text-align:right">697.9</td><td style="text-align:right">—</td></tr>
 </tbody>
 </table>
 </div>
 
-<h3 id="6-5-server-resource-footprint-binary-sizes-10k-docs-composite-index">6.5 Server Resource Footprint &amp; Binary Sizes (<code>10k docs</code> + composite index)</h3>
+<p>Median of six per-run p99 latencies in milliseconds.</p>
 
-<ul>
-<li><strong>Server RAM (<code>10k docs</code> + composite index, Linux <code>x86_64</code>)</strong>: <code>19.6 MB</code> <code>VmRSS</code> (<code>3.6 MB</code> idle) and <code>16.0 MB</code> disk (including pre-zeroed 16 MiB WAL) — vs PocketBase <code>106.45 MB</code> RSS (<code>32.0 MB</code> binary), PostgreSQL <code>35.25 MB</code> RSS, SurrealDB <code>185.72 MB</code> RSS (<code>287.8 MB</code> binary), and Redis <code>19.68 MB</code> RSS.
-</li>
-<li><strong>Release Binary Sizes (<code>-Doptimize=ReleaseFast</code>)</strong>: <code>~27.9 MB</code> static Linux <code>x86_64</code> binary (<code>x86_64-linux-musl</code>) · <code>~13 MB</code> macOS <code>arm64</code> binary (<code>aarch64-macos</code>).
-</li>
-</ul>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th style="text-align:right">Get (1)</th><th style="text-align:right">Get (16)</th><th style="text-align:right">Top 20 (1)</th><th style="text-align:right">Top 20 (16)</th><th style="text-align:right">Insert (1)</th><th style="text-align:right">Insert (16)</th><th style="text-align:right">Fan-out</th></tr></thead>
+<tbody>
+<tr><td>Hemefox</td><td style="text-align:right">0.114</td><td style="text-align:right">0.281</td><td style="text-align:right">0.084</td><td style="text-align:right">1.041</td><td style="text-align:right">4.259</td><td style="text-align:right">7.72</td><td style="text-align:right">4.419</td></tr>
+<tr><td>Zig 8d57d98</td><td style="text-align:right">0.112</td><td style="text-align:right">0.281</td><td style="text-align:right">0.093</td><td style="text-align:right">0.933</td><td style="text-align:right">4.171</td><td style="text-align:right">8.522</td><td style="text-align:right">4.592</td></tr>
+<tr><td>PostgreSQL</td><td style="text-align:right">0.085</td><td style="text-align:right">0.478</td><td style="text-align:right">0.131</td><td style="text-align:right">1.577</td><td style="text-align:right">4.236</td><td style="text-align:right">11.013</td><td style="text-align:right">4.356</td></tr>
+<tr><td>Redis</td><td style="text-align:right">0.074</td><td style="text-align:right">0.201</td><td style="text-align:right">0.091</td><td style="text-align:right">1.326</td><td style="text-align:right">4.225</td><td style="text-align:right">9.578</td><td style="text-align:right">4.398</td></tr>
+<tr><td>SQLite</td><td style="text-align:right">0.04</td><td style="text-align:right">0.156</td><td style="text-align:right">0.057</td><td style="text-align:right">0.301</td><td style="text-align:right">5.976</td><td style="text-align:right">1,542.488</td><td style="text-align:right">—</td></tr>
+<tr><td>RocksDB</td><td style="text-align:right">0.026</td><td style="text-align:right">0.179</td><td style="text-align:right">0.353</td><td style="text-align:right">1.812</td><td style="text-align:right">4.219</td><td style="text-align:right">31.469</td><td style="text-align:right">—</td></tr>
+</tbody>
+</table>
+</div>
 
-<h3 id="6-6-engine-architecture-highlights-trade-offs">6.6 Engine Architecture Highlights &amp; Trade-Offs</h3>
+<p>Each of the two runs uses 100,000 documents, 16 clients and a 32 MiB block cache. Point reads and top-20 queries use separate server restarts. The OS page cache can stay warm. Disk usage includes WAL files, indexes and metadata. Each value is the mean of the two observations.</p>
 
-<p>Key design choices behind ZDB&#39;s latency and memory profile (with zero durability or security trade-offs):</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th style="text-align:right">Disk MiB</th><th style="text-align:right">Point reads/s</th><th style="text-align:right">Point p99 ms</th><th style="text-align:right">Top 20/s</th><th style="text-align:right">Top 20 p99 ms</th></tr></thead>
+<tbody>
+<tr><td>Hemefox</td><td style="text-align:right">673.4</td><td style="text-align:right">99,846.6</td><td style="text-align:right">0.313</td><td style="text-align:right">25,083.9</td><td style="text-align:right">1.61</td></tr>
+<tr><td>Zig 8d57d98</td><td style="text-align:right">454.3</td><td style="text-align:right">94,736.6</td><td style="text-align:right">0.518</td><td style="text-align:right">23,290.7</td><td style="text-align:right">3.703</td></tr>
+</tbody>
+</table>
+</div>
 
-<ul>
-<li><strong>Storage &amp; Commit Path</strong>: Pre-zeroed 16 MiB WAL segments with Linux <code>fdatasync</code> (eliminating separate metadata <code>fsync</code> per commit), direct <code>WriteBatch</code> → <code>coalesce_buf</code> serialization, 2-phase pipelined Group Commit (<code>fdatasync</code> outside <code>engine_rwlock</code> with <code>durable_seq</code> visibility), lock-free <code>PosixStorageIO</code> (<code>syncDir</code>/<code>rename</code>/<code>pread</code> + <code>POSIX_FADV_RANDOM</code>), and compaction <code>fill_cache=false</code>.
-</li>
-<li><strong>Read &amp; Query Path</strong>: <strong>SSTable v2 (<code>ZDBSST02</code>)</strong> with 16-entry restart points, adaptive blocks + <code>Mode.raw</code>, 14-bit Bloom + <code>prefix_bloom</code>, zero-copy <code>PinnedBlock</code> decoding (<code>getPinnedWithCallback</code>), lazy chunked active-MemTable + <code>LevelConcatSource</code>, arena-backed <code>QueryResult</code>, and <code>PreparedListPolicy</code> resolving collection RLS once per query.
-</li>
-<li><strong>Network &amp; SDK</strong>: <code>iovec</code> single-<code>sendmsg</code> WebSocket framing + 64-bit in-place unmasking, lock-free atomic <code>MetricsRegistry</code>, and <code>@zdb/sdk</code> native RFC 6455 <code>NodeWebSocket</code> over <code>node:net</code>/<code>node:tls</code>.
-</li>
-</ul>
+</section>
 
-<p><strong>Where mature C engines still hold an objective advantage</strong>:</p>
+<section id="google-cloud">
+<h2>Google Cloud</h2>
 
-<ul>
-<li><strong>High-concurrency durable writes (16c)</strong>: PostgreSQL 15 (<code>19.6k ops/s</code> C / <code>12.3k</code> Node <code>pg</code>) remains ahead of ZDB (<code>12.7k</code> Zig / <code>11.3k</code> Node, though ZDB delivers lower 16c Node p99 at <code>2.06 ms</code> vs <code>3.65 ms</code>) due to its multi-buffered WAL ring buffer and mature <code>bgwriter</code>.
-</li>
-<li><strong>Cold-disk random I/O larger than RAM (<code>drop_caches</code>)</strong>: PostgreSQL 15 (<code>29.6k</code> cold get, <code>2.3k</code> cold range, tested without RLS) remains ahead of ZDB (<code>10.9k</code> cold get, <code>803</code> cold range) thanks to OS page-cache readahead over single-level B-Trees vs multi-SST LSM merges.
-</li>
-<li><strong>Single-thread local embedded Range+Sort</strong>: SQLite Pure C <code>-O3</code> (<code>107.7k ops/s</code>, <code>9 µs</code>) remains faster than ZDB Local LSM (<code>22.2k ops/s</code>, <code>42 µs</code>) on single-threaded local sorted scans.
-</li>
-<li><strong>Unindexed / no-RLS RAM workloads</strong>: Redis <code>ioredis</code> (<code>31.2k</code> point-get / <code>16.1k</code> manual ZSET range) outperforms <code>@zdb/sdk</code> when RLS, secondary index maintenance, and structured document decoding are not required.
-</li>
-</ul>
+<p>The client and all six engines ran on one fresh Compute Engine VM, one engine at a time. Requests stayed on loopback. These results describe a Linux application and its attached persistent disk, without a WAN hop or TLS. The six-engine workloads use the same documents, operation counts, validation and concurrency as the <a href="#local-database-comparisons">local comparison</a>. Hemefox and Zig request <code>fdatasync</code>. PostgreSQL uses <code>fsync=on</code>, <code>synchronous_commit=on</code> and <code>wal_sync_method=fdatasync</code>. SQLite uses WAL with <code>synchronous=FULL</code>. Redis uses AOF with <code>appendfsync always</code>. RocksDB uses synchronous WAL batches.</p>
+
+<p>The six-engine runs use local test clients with no application row policies. The separate E8 WebSocket workload uses HS256 JWTs, membership checks and row policies. It counts each token refresh, write and query as one operation. The E7 latency distribution includes commit time.</p>
+
+<p>Zig had the higher median paired rate on six of eight WebSocket workloads. Hemefox served more cursor pages in every E6 pair. The E5 indexed query varied with run order. Hemefox led four of the six pairs, including all three in which Zig ran first. Zig had the higher median rate when each engine’s six runs were considered separately.</p>
+
+<p>There are no Firestore or Firebase Realtime Database results. Cloud Billing denied <code>billing.resourceAssociations.create</code> on the billing account for the disposable project. The <a href="https://cloud.google.com/billing/docs/how-to/modify-project" target="_blank" rel="noopener">billing permission</a> is required to link that project. It remained unbilled and was marked for deletion. Neither database service was enabled in the existing project.</p>
+
+<p>To check the raw Linux results, the inventory and the tables below, run these commands from the project root.</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>node bench/cloud/vm.mjs --verify bench/results/gcp.json
+node bench/cloud/report.mjs</code></pre>
+</div>
+
+<h3 id="cloud-vm-results">Cloud VM results</h3>
+
+<p>One <code>n2-standard-4</code> VM in <code>us-central1-a</code> ran the client and servers on Intel Cascade Lake (4 vCPUs, 16 GiB visible RAM), Linux 6.1.0-59-cloud-amd64 x86-64, <code>debian-12-bookworm-v20261222</code>, ext4 on a 50 GiB <code>pd-ssd</code> boot disk. Hemefox <code>e8b4f6566c7c</code> and Zig <code>8d57d98</code> used native Linux release builds. The client ran Node.js v26.13.0. The other engines were PostgreSQL 15.20 (Debian 15.20-0+deb12u1), Redis 7.0.15, SQLite 3.54.0, RocksDB 11.13.2. The lowest CPU idle reading in the second before a process launch was 99.0%.</p>
+
+<p>Median operations per second across six runs. Parentheses give the number of clients. Fan-out counts deliveries per second.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th style="text-align:right">Get (1)</th><th style="text-align:right">Get (16)</th><th style="text-align:right">Top 20 (1)</th><th style="text-align:right">Top 20 (16)</th><th style="text-align:right">Insert (1)</th><th style="text-align:right">Insert (16)</th><th style="text-align:right">Fan-out</th></tr></thead>
+<tbody>
+<tr><td>Hemefox</td><td style="text-align:right">16,731.5</td><td style="text-align:right">26,585.4</td><td style="text-align:right">4,837.5</td><td style="text-align:right">7,652.1</td><td style="text-align:right">1,833.1</td><td style="text-align:right">9,186.6</td><td style="text-align:right">16,670.2</td></tr>
+<tr><td>Zig 8d57d98</td><td style="text-align:right">16,288.2</td><td style="text-align:right">28,301.1</td><td style="text-align:right">4,443.1</td><td style="text-align:right">7,601.2</td><td style="text-align:right">2,014.4</td><td style="text-align:right">11,799.7</td><td style="text-align:right">17,807.6</td></tr>
+<tr><td>PostgreSQL</td><td style="text-align:right">8,575.8</td><td style="text-align:right">15,248.3</td><td style="text-align:right">2,868.2</td><td style="text-align:right">6,544</td><td style="text-align:right">1,855.7</td><td style="text-align:right">14,526.7</td><td style="text-align:right">15,445.5</td></tr>
+<tr><td>Redis</td><td style="text-align:right">16,665.9</td><td style="text-align:right">28,029.5</td><td style="text-align:right">5,360.2</td><td style="text-align:right">9,531.4</td><td style="text-align:right">853.9</td><td style="text-align:right">6,703.9</td><td style="text-align:right">11,050.2</td></tr>
+<tr><td>SQLite</td><td style="text-align:right">18,460.1</td><td style="text-align:right">41,863.5</td><td style="text-align:right">5,443.7</td><td style="text-align:right">12,399.6</td><td style="text-align:right">921.2</td><td style="text-align:right">1,085.2</td><td style="text-align:right">—</td></tr>
+<tr><td>RocksDB</td><td style="text-align:right">23,775</td><td style="text-align:right">48,210.2</td><td style="text-align:right">2,167.9</td><td style="text-align:right">3,701.5</td><td style="text-align:right">957.1</td><td style="text-align:right">2,474.1</td><td style="text-align:right">—</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Median of six per-run p99 latencies in milliseconds.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Engine</th><th style="text-align:right">Get (1)</th><th style="text-align:right">Get (16)</th><th style="text-align:right">Top 20 (1)</th><th style="text-align:right">Top 20 (16)</th><th style="text-align:right">Insert (1)</th><th style="text-align:right">Insert (16)</th><th style="text-align:right">Fan-out</th></tr></thead>
+<tbody>
+<tr><td>Hemefox</td><td style="text-align:right">0.127</td><td style="text-align:right">1.449</td><td style="text-align:right">0.408</td><td style="text-align:right">8.575</td><td style="text-align:right">0.697</td><td style="text-align:right">2.861</td><td style="text-align:right">1.268</td></tr>
+<tr><td>Zig 8d57d98</td><td style="text-align:right">0.119</td><td style="text-align:right">1.348</td><td style="text-align:right">0.388</td><td style="text-align:right">8.15</td><td style="text-align:right">0.67</td><td style="text-align:right">1.823</td><td style="text-align:right">1.447</td></tr>
+<tr><td>PostgreSQL</td><td style="text-align:right">0.273</td><td style="text-align:right">3.332</td><td style="text-align:right">0.564</td><td style="text-align:right">11.716</td><td style="text-align:right">0.712</td><td style="text-align:right">2.081</td><td style="text-align:right">1.895</td></tr>
+<tr><td>Redis</td><td style="text-align:right">0.143</td><td style="text-align:right">1.41</td><td style="text-align:right">0.375</td><td style="text-align:right">8.456</td><td style="text-align:right">1.514</td><td style="text-align:right">4.758</td><td style="text-align:right">2.083</td></tr>
+<tr><td>SQLite</td><td style="text-align:right">0.149</td><td style="text-align:right">1.808</td><td style="text-align:right">0.288</td><td style="text-align:right">8.14</td><td style="text-align:right">1.888</td><td style="text-align:right">182.12</td><td style="text-align:right">—</td></tr>
+<tr><td>RocksDB</td><td style="text-align:right">0.089</td><td style="text-align:right">0.849</td><td style="text-align:right">1.661</td><td style="text-align:right">14.511</td><td style="text-align:right">1.35</td><td style="text-align:right">8.752</td><td style="text-align:right">—</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The following WebSocket rates use six alternating pairs and the same Hemefox client executable. Each rate ratio divides the Hemefox rate by the Zig rate in one pair. The last two columns show the median and range of the six ratios. Both E8 servers rejected a cross-organization read before timing.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>ID</th><th>Operation</th><th style="text-align:right">Hemefox/s</th><th style="text-align:right">Zig/s</th><th style="text-align:right">Hemefox p99 µs</th><th style="text-align:right">Zig p99 µs</th><th style="text-align:right">Rate ratio</th><th style="text-align:right">Range</th></tr></thead>
+<tbody>
+<tr><td>E1</td><td>Get, 1 client</td><td style="text-align:right">26,442.9</td><td style="text-align:right">35,258</td><td style="text-align:right">62</td><td style="text-align:right">46.1</td><td style="text-align:right">0.754</td><td style="text-align:right">0.685–0.991</td></tr>
+<tr><td>E2</td><td>Get, 8 clients</td><td style="text-align:right">70,586.5</td><td style="text-align:right">105,516.3</td><td style="text-align:right">545.3</td><td style="text-align:right">103.7</td><td style="text-align:right">0.659</td><td style="text-align:right">0.492–0.714</td></tr>
+<tr><td>E3</td><td>Write, 1 client</td><td style="text-align:right">1,904.5</td><td style="text-align:right">2,077</td><td style="text-align:right">753.7</td><td style="text-align:right">688.1</td><td style="text-align:right">0.927</td><td style="text-align:right">0.799–1.008</td></tr>
+<tr><td>E4</td><td>Write, 16 clients</td><td style="text-align:right">10,874.8</td><td style="text-align:right">12,212.7</td><td style="text-align:right">1,978.4</td><td style="text-align:right">1,814.5</td><td style="text-align:right">0.896</td><td style="text-align:right">0.888–0.915</td></tr>
+<tr><td>E5</td><td>Indexed top 20</td><td style="text-align:right">13,329.8</td><td style="text-align:right">13,942.9</td><td style="text-align:right">159.7</td><td style="text-align:right">151.6</td><td style="text-align:right">1.116</td><td style="text-align:right">0.558–1.302</td></tr>
+<tr><td>E6</td><td>Cursor page</td><td style="text-align:right">7,958.3</td><td style="text-align:right">5,762.2</td><td style="text-align:right">244.7</td><td style="text-align:right">438.3</td><td style="text-align:right">1.409</td><td style="text-align:right">1.206–2.075</td></tr>
+<tr><td>E7</td><td>Subscriber delivery</td><td style="text-align:right">19,818.1</td><td style="text-align:right">21,375.1</td><td style="text-align:right">954.4</td><td style="text-align:right">878.6</td><td style="text-align:right">0.893</td><td style="text-align:right">0.787–0.964</td></tr>
+<tr><td>E8</td><td>JWT, write and query</td><td style="text-align:right">14,366.7</td><td style="text-align:right">17,364.4</td><td style="text-align:right">1,814.5</td><td style="text-align:right">2,359.3</td><td style="text-align:right">0.828</td><td style="text-align:right">0.754–0.850</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/gcp.json" target="_blank" rel="noopener">raw measurements</a> include all 36 engine runs and 12 WebSocket runs. The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/gcp-inventory.json" target="_blank" rel="noopener">resource inventory</a> lists the VM, disk, firewall rule, subnet, network and two associated routes for each deployment. It covers two setup attempts that stopped before timing and the measured deployment. The final inventory matched the starting inventory. See <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/cloud/README.md" target="_blank" rel="noopener">the VM runbook</a> for the commands and scope of the checks.</p>
+
+</section>
+
+<section id="reproduce-a-recorded-build">
+<h2>Reproduce a recorded build</h2>
+
+<p>From a clean checkout, run <code>node bench/compare/build_release.mjs</code>. It archives the current commit, builds both release executables in a fresh directory and puts them in <code>build/bin</code>. Keep <code>measured-build.json</code> beside them. Build output goes under <code>build/</code>, which Git ignores. Redirect new measurements there too.</p>
+
+<p>The record contains the commit and tree IDs, SHA-256 digests of the archive, inputs and executables, Blood version, CPU setting, build command, times and checksum test output. The input digest includes the workspace manifest and lock file, build script, Blood sources, TypeScript client sources and comparison drivers. Verifiers check the executable digest and timing order, then recompute the input digest from the recorded Git tree. Add <code>--historical</code> as the last argument to check results from another revision. Release checks also require a match to the current checkout. Independent reproduction still requires the source commit and compiler. A locally supplied executable with no matching build record is suitable for diagnosis only.</p>
+
+</section>
+
+<section id="indexed-writes-as-partition-count-grows">
+<h2>Indexed writes as partition count grows</h2>
+
+<p>Measured at <code>75d2d9162671</code> with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. Across all storage processes the measured intervals recorded 4,096 <code>F_FULLFSYNC</code> calls, 0 <code>fdatasync</code> calls, 0 <code>fsync</code> fallbacks and 0 failed file barriers. The WAL used an inline watermark with 4,096 segment syncs and 0 separate watermark syncs. These counts include background I/O.</p>
+
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/index-partitions.json" target="_blank" rel="noopener">raw results</a> measure one authenticated client updating the same row over loopback HTTP on a single server. Each 171-byte JSON request changes the text and a 16-dimensional embedding. Hemefox verifies an HS256 token, enforces an owner policy and maintains full-text and cosine vector indexes. The client measures from the start of the HTTP call through response decoding. Server and client share a machine with 48 GiB of RAM and an internal 2 TB SSD.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Index coverage</th><th style="text-align:right">Partitions</th><th style="text-align:right">Writes</th><th style="text-align:right">Partition visits</th><th style="text-align:right">p50 ms</th><th style="text-align:right">p95 ms</th><th style="text-align:right">p99 ms</th></tr></thead>
+<tbody>
+<tr><td>Active only</td><td style="text-align:right">1</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.046</td><td style="text-align:right">4.302</td><td style="text-align:right">5.069</td></tr>
+<tr><td>Active only</td><td style="text-align:right">32</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.037</td><td style="text-align:right">4.428</td><td style="text-align:right">4.952</td></tr>
+<tr><td>Active only</td><td style="text-align:right">256</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.051</td><td style="text-align:right">4.314</td><td style="text-align:right">5.453</td></tr>
+<tr><td>Active only</td><td style="text-align:right">1,024</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.029</td><td style="text-align:right">4.260</td><td style="text-align:right">4.410</td></tr>
+<tr><td>All</td><td style="text-align:right">1</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">3.972</td><td style="text-align:right">4.235</td><td style="text-align:right">4.885</td></tr>
+<tr><td>All</td><td style="text-align:right">32</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.021</td><td style="text-align:right">4.239</td><td style="text-align:right">4.898</td></tr>
+<tr><td>All</td><td style="text-align:right">256</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">4.015</td><td style="text-align:right">4.235</td><td style="text-align:right">4.800</td></tr>
+<tr><td>All</td><td style="text-align:right">1,024</td><td style="text-align:right">512</td><td style="text-align:right">512</td><td style="text-align:right">3.979</td><td style="text-align:right">4.223</td><td style="text-align:right">4.412</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The first four rows use indexes scoped to <code>/p0000</code>. The next four use <code>/$bucket/$id</code> so every partition has both indexes. Each trial starts a fresh server, seeds one row per partition, checks a denied write and warms the active row with 32 updates. The server must record one maintenance visit for each matching seed and each warmup. The client verifies the final text and vector searches, including an idle partition when the wildcard covers more than one. The driver runs 256 sequential updates at each partition count in ascending order and repeats in descending order. Percentiles use the nearest rank across both runs. Each timed update visited one partition for search maintenance. Replaying the last receipt added no visits. Both search error counters stayed at zero. The other partitions were idle. These measurements exclude TLS, concurrent writers, cold starts and index creation.</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>node bench/compare/build_release.mjs
+node bench/compare/run_index_partitions.mjs &gt; build/partitions.json
+node bench/compare/run_index_partitions.mjs --verify build/partitions.json
+node bench/compare/verify_deployments.mjs --historical</code></pre>
+</div>
+
+<p>The last command checks the published partition and <a href="realtime.html#measuring-subscription-latency">gateway</a> tables against the samples from one build. To publish new results, collect all five files on the same machine with that build, replace the corresponding files in <code>bench/results/</code> and run <code>node bench/compare/verify_deployments.mjs --update-tables</code>. Run the verifier with no arguments for the release check.</p>
+
+</section>
+
+<section id="idle-reconnects">
+<h2>Idle reconnects</h2>
+
+<p>Run from a clean checkout with Blood and Node on <code>PATH</code>.</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>node bench/compare/build_release.mjs
+mkdir -p build/results
+node bench/compare/run_idle_reconnect.mjs &gt; build/results/idle.json
+node bench/compare/run_idle_reconnect.mjs --verify build/results/idle.json</code></pre>
+</div>
+
+<p>The TypeScript client reopens a WebSocket on IPv4 loopback, authenticates with a signed JWT and receives an empty change page. To avoid disclosing hidden activity, an authenticated empty page always requires a snapshot. The benchmark has no active watches. Every live cached path therefore needs a fresh read under the owner policy. Up to eight reads run concurrently.</p>
+
+<p>Timing starts before connecting and ends after publishing the refreshed partition to <code>MemoryStorage</code>. The cache and server are warm. Each record has an owner and 128 ASCII bytes of data. Setup commits 50 records per transaction, checks that a second user sees an empty result with revision zero and populates the cache from authorized journal pages. The runner discards one warm-up and checks every record after each timed reconnect. These measurements exclude TLS, network transit beyond loopback, persistent client storage and offline write replay.</p>
+
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/idle-reconnect.json" target="_blank" rel="noopener">five timed trials per size</a> used commit <code>b4c0a8c</code>, Blood 0.0.28, Node v26.13.0, Apple M5 Max, 48 GiB RAM and an internal APFS SSD on Darwin 25.4.0 arm64. Each trial issued one pull and reached eight concurrent reads.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th style="text-align:right">Cached records</th><th style="text-align:right">Exact reads</th><th style="text-align:right">Median ms</th><th style="text-align:right">Minimum ms</th><th style="text-align:right">Maximum ms</th></tr></thead>
+<tbody>
+<tr><td style="text-align:right">100</td><td style="text-align:right">100</td><td style="text-align:right">3.442</td><td style="text-align:right">3.371</td><td style="text-align:right">3.669</td></tr>
+<tr><td style="text-align:right">1,000</td><td style="text-align:right">1,000</td><td style="text-align:right">22.208</td><td style="text-align:right">18.649</td><td style="text-align:right">22.744</td></tr>
+<tr><td style="text-align:right">10,000</td><td style="text-align:right">10,000</td><td style="text-align:right">160.435</td><td style="text-align:right">157.220</td><td style="text-align:right">166.720</td></tr>
+</tbody>
+</table>
+</div>
+
+</section>
+
+<section id="verifying-published-results">
+<h2>Verifying published results</h2>
+
+<p>Use the full Git history to verify the recorded source trees. Verification checks the measured input files against the current checkout by default. Append <code>--historical</code> when checking results from an earlier commit. This still verifies the original tree, input digests, raw samples and calculations. Release checks require matching inputs. Updating a table requires a measurement from the current inputs.</p>
+
+</section>
+
+<section id="durable-raft-groups">
+<h2>Durable Raft groups</h2>
+
+<p>A single voter accepts groups of 1, 8 or 64 authenticated writes on local disk. Each write sets a record with a 128-byte data field, an integer and the owner ID. The first group creates the records. The next 31 update the same keys with distinct mutation IDs. The owner policy checks creation and update permissions. A verified caller context is supplied directly. This test excludes token parsing, network traffic, replication to other voters and client-side batching delays.</p>
+
+<p>The proposal timer covers validation, encoding and the durable Raft log append. Apply measures one Raft step, including the state-machine changes and their WAL barrier. Total time also includes polling and checking every result. Command construction and leader election take place outside the timers. Every trial closes the database, reopens it and checks the durable log position, partition revision, values and row revisions.</p>
+
+<p>The server defaults to <code>inline</code>. Each barrier writes the watermark in the WAL segment header and syncs the file once. With <code>--durable-watermark</code> (<code>sidecar</code>), each barrier syncs the segment, then writes and syncs a separate watermark file. A group crosses two barriers, one for proposal and one for apply.</p>
+
+<p>The harness rotates the order of the three group sizes and alternates which watermark mode runs first. Each row pools 192 groups from six freshly created databases. The median and nearest-rank p95 describe latency per group. Throughput is the median of the six trial rates, calculated from the sum of the timed group durations. The 32 MiB MemTable keeps foreground rotation outside these trials.</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>node bench/compare/build_release.mjs
+node bench/compare/run_raft_apply.mjs &gt; build/raft-apply.json
+node bench/compare/run_raft_apply.mjs --verify build/raft-apply.json
+node bench/compare/run_raft_apply.mjs --verify-tables bench/results/raft-apply.json --historical</code></pre>
+</div>
+
+<h3 id="single-voter-results">Single-voter results</h3>
+
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/raft-apply.json" target="_blank" rel="noopener">raw samples</a> use commit <code>75d2d91</code>, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Watermark</th><th style="text-align:right">Records/group</th><th style="text-align:right">File syncs/group</th><th style="text-align:right">Proposal p50 ms</th><th style="text-align:right">Apply p50 ms</th><th style="text-align:right">Total p50 ms</th><th style="text-align:right">Total p95 ms</th><th style="text-align:right">Records/s</th></tr></thead>
+<tbody>
+<tr><td>inline</td><td style="text-align:right">1</td><td style="text-align:right">2</td><td style="text-align:right">3.73</td><td style="text-align:right">3.22</td><td style="text-align:right">6.97</td><td style="text-align:right">7.96</td><td style="text-align:right">146</td></tr>
+<tr><td>inline</td><td style="text-align:right">8</td><td style="text-align:right">2</td><td style="text-align:right">3.77</td><td style="text-align:right">4.15</td><td style="text-align:right">7.96</td><td style="text-align:right">8.06</td><td style="text-align:right">1,031</td></tr>
+<tr><td>inline</td><td style="text-align:right">64</td><td style="text-align:right">2</td><td style="text-align:right">3.82</td><td style="text-align:right">4.82</td><td style="text-align:right">8.97</td><td style="text-align:right">9.08</td><td style="text-align:right">7,289</td></tr>
+<tr><td>sidecar</td><td style="text-align:right">1</td><td style="text-align:right">4</td><td style="text-align:right">6.98</td><td style="text-align:right">7.00</td><td style="text-align:right">13.97</td><td style="text-align:right">16.01</td><td style="text-align:right">72</td></tr>
+<tr><td>sidecar</td><td style="text-align:right">8</td><td style="text-align:right">4</td><td style="text-align:right">6.98</td><td style="text-align:right">7.93</td><td style="text-align:right">14.04</td><td style="text-align:right">15.08</td><td style="text-align:right">555</td></tr>
+<tr><td>sidecar</td><td style="text-align:right">64</td><td style="text-align:right">4</td><td style="text-align:right">7.00</td><td style="text-align:right">8.06</td><td style="text-align:right">15.04</td><td style="text-align:right">17.09</td><td style="text-align:right">4,193</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>All 3,816 file syncs used <code>F_FULLFSYNC</code> with no fallback or failure. The timed groups accounted for 3,456 of them. Every group synced the Raft log once and the applied changes once. The sidecar mode also synced a watermark file at each step.</p>
+
+</section>
+
+<section id="searching-during-index-catch-up">
+<h2>Searching during index catch-up</h2>
+
+<p>Run the following commands from a clean checkout with two or more worker threads available.</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>node bench/compare/build_release.mjs
+mkdir -p build/results
+node bench/compare/run_index_catchup.mjs &gt; build/results/catchup.json
+node bench/compare/run_index_catchup.mjs --verify build/results/catchup.json
+node bench/compare/run_index_catchup.mjs --verify-tables bench/results/index-catchup.json --historical</code></pre>
+</div>
+
+<p>The runner alternates the two index types and the order of the direct and executor measurements. It launches six processes per index for each of three measurements, 36 in all. Each process starts a fresh on-disk database. It builds one index over 1,024 rows and appends 4,096 records and their journal events with eight events per revision. Setup uses 128 records per durable batch and a separate WAL metadata barrier. Setup and final row verification are outside the measured interval.</p>
+
+<h3 id="direct-index-searches">Direct index searches</h3>
+
+<p>One reader requests ten results without a pause. Full-text queries search 32 titles containing <code>anchor</code>. Vector queries rotate through the initial 1,024 embeddings and use 32-dimensional cosine distance, M = 8, construction beam 32 and search beam 64. These internal index operations omit query planning, row policies, document loading and the network. Use W5, W16 and the WebSocket suite for those costs.</p>
+
+<p>The reader takes 512 samples before and after catch-up. It times every search started while the writer runs, even if it finishes later.</p>
+
+<p>For a long replay on a small index, a writer copies the published image under the mutex. It applies journal pages to the private copy, then swaps the finished image under the mutex. Readers can search the previous revision during replay. The catalog and revision checks prevent publication over a changed definition or a newer revision. A damaged page discards the private copy. The copy itself can stall a search, so the table includes both p99 and the longest observed read.</p>
+
+<p>The vector copy needs at least 32 revisions of lag and at least one revision per 16 slots, rounded down. Full-text needs at least 128 revisions and one per eight slots, counting the global and named scopes. Both paths limit copies to 4,096 slots, 32 named indexes and an estimated 8 MiB of existing index data. Full-text also limits a scope to 8,192 distinct posting lists and uses incremental publication when invalidation hooks are registered. These estimates bound the decision to copy. They do not cap the final index size or process RSS.</p>
+
+<p>Private replay targets 256 events per page. Incremental publication targets 64 full-text events or 16 vector events and holds the image mutex while applying each page. All paths use a 1 MiB encoded page target and finish each transaction even if it exceeds a target. A reader facing an active or waiting writer waits for one handoff with a 10 ms timeout before competing for the mutex. That timeout does not bound search latency.</p>
+
+<p>These samples exclude <code>catch_up_to_revision</code>. If the current image already covers the target revision and catalog generation, a query can skip the replay queue. A search still checks the exact requested revision before using an image.</p>
+
+<p>The report gives the median of six per-process p99 estimates in each phase, the longest observed search during catch-up and the median time to reach revision 640. Read the sample counts alongside p99. Small samples make tail estimates sensitive to a single delay. Peak resident memory covers the whole process through the final search, including database setup.</p>
+
+<h3 id="paired-queries-during-index-catch-up">Paired queries during index catch-up</h3>
+
+<p>A second set of processes runs authenticated queries through <code>Executor.execute</code>. Two readers leave a common start gate and request the newly committed revision, 640. The timer covers planning, any replay or contention, policy checks, ranking and fetching records. The harness does not record which reader applied changes or how much time either spent waiting. It excludes request encoding, transport and response serialization.</p>
+
+<p>Each process first runs 128 queries at revision 128, then the two queries that need revision 640, then 128 more queries at revision 640. The policy checks <code>record.owner == auth.uid</code>. Every sixteenth row belongs to a different user. The harness checks the index plan, revision and ownership of all ten results for each query. It times each query separately. The table shows the median shorter and longer durations across the six pairs, the longest single query and the median p99 for each warm phase.</p>
+
+<h3 id="online-index-installation">Online index installation</h3>
+
+<p>Run <code>build/bin/hemefox-bench --handoff-fulltext</code> or <code>--handoff-vector</code> for one local build. A second index scans 128 records per page. The first index starts 4,096 events behind. The worker times each step after acquiring the exclusive lock through its release, including durable checkpoint writes. The benchmark adds eight records after the first index catches up and checks both indexes after installation. The run uses prepared record and journal batches on disk. It excludes the network and authentication.</p>
+
+<h3 id="recorded-results">Recorded results</h3>
+
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/index-catchup.json" target="_blank" rel="noopener">recorded trials</a> used commit <code>75d2d91</code>, Blood 0.0.28, Apple M5 Max, 48 GiB RAM and Internal APFS SSD on darwin 25.4.0 arm64. All 4,236 file barriers used <code>F_FULLFSYNC</code> without a fallback or failure.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Direct index</th><th style="text-align:right">Catch-up ms</th><th style="text-align:right">p99 before µs</th><th style="text-align:right">p99 during µs</th><th style="text-align:right">p99 after µs</th><th style="text-align:right">Longest during µs</th><th style="text-align:right">Peak RSS MiB</th></tr></thead>
+<tbody>
+<tr><td>Full-text</td><td style="text-align:right">17.73</td><td style="text-align:right">1.31</td><td style="text-align:right">1.31</td><td style="text-align:right">1.00</td><td style="text-align:right">654.79</td><td style="text-align:right">27.20</td></tr>
+<tr><td>Vector</td><td style="text-align:right">133.92</td><td style="text-align:right">48.64</td><td style="text-align:right">31.87</td><td style="text-align:right">28.86</td><td style="text-align:right">231.00</td><td style="text-align:right">20.28</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The smallest samples during catch-up contained 15,106 full-text searches and 6,128 vector searches.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Authenticated query</th><th style="text-align:right">p99 before µs</th><th style="text-align:right">Shorter during ms</th><th style="text-align:right">Longer during ms</th><th style="text-align:right">Longest during ms</th><th style="text-align:right">p99 after µs</th></tr></thead>
+<tbody>
+<tr><td>Full-text</td><td style="text-align:right">59.97</td><td style="text-align:right">18.03</td><td style="text-align:right">18.03</td><td style="text-align:right">19.52</td><td style="text-align:right">95.49</td></tr>
+<tr><td>Vector</td><td style="text-align:right">42.24</td><td style="text-align:right">138.83</td><td style="text-align:right">138.86</td><td style="text-align:right">140.88</td><td style="text-align:right">141.31</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The online builder adds a second index over 5,120 records. The first index is 4,096 changes behind. After replay, one transaction adds eight records before the worker reacquires the write lock. Each trial checks both indexes at revision 641, with 5,128 rows each and one backfill pass.</p>
+
+<p>The table gives medians of six trials per type. Build time includes the interleaved transaction and ends at local completion, before catalog publication. The last column is the maximum lock hold across all 43 worker steps in each trial, including checkpoint syncs. These are storage timings on one process. Client latency also depends on queueing and transport.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Second index</th><th style="text-align:right">Build ms</th><th style="text-align:right">Replay outside lock ms</th><th style="text-align:right">Defer under lock µs</th><th style="text-align:right">Install under lock ms</th><th style="text-align:right">Longest step under lock ms</th></tr></thead>
+<tbody>
+<tr><td>Full-text</td><td style="text-align:right">340.88</td><td style="text-align:right">21.38</td><td style="text-align:right">50.90</td><td style="text-align:right">6.98</td><td style="text-align:right">9.00</td></tr>
+<tr><td>Vector</td><td style="text-align:right">714.70</td><td style="text-align:right">137.51</td><td style="text-align:right">43.06</td><td style="text-align:right">7.91</td><td style="text-align:right">17.08</td></tr>
+</tbody>
+</table>
+</div>
 </section>
     </main>
 
     <aside class="docs-toc" aria-label="On this page">
       <div class="docs-toc-title">On this page</div>
-      <a href="#1-equivalent-durability-equivalent-security-methodology" class="active">1. Equivalent-Durability &amp; Equivalent-Security Methodology</a>
-      <a href="#2-cli-usage">2. CLI Usage</a>
-      <a href="#supported-cli-flags" style="padding-left:20px;font-size:0.78rem">Supported CLI Flags</a>
-      <a href="#3-the-12-application-workloads">3. The 12 Application Workloads</a>
-      <a href="#4-interpreting-the-15-mandatory-observability-metrics">4. Interpreting the 15 Mandatory Observability Metrics</a>
-      <a href="#5-live-server-end-to-end-e2e-benchmark-suite-e2e">5. Live-Server End-to-End (E2E) Benchmark Suite (--e2e)</a>
-      <a href="#6-comparative-gcp-benchmarks">6. Comparative GCP Benchmarks</a>
-      <a href="#6-1-hardware-build-methodology" style="padding-left:20px;font-size:0.78rem">6.1 Hardware, Build &amp; Methodology</a>
-      <a href="#6-2-native-compiled-clients-embedded-local-engine-10k-docs-pd-ssd" style="padding-left:20px;font-size:0.78rem">6.2 Native Compiled Clients &amp; Embedded Local Engine (10k docs, pd-ssd)</a>
-      <a href="#6-3-node-js-22-runtime-official-sdks-16c-10k-docs-0-errors" style="padding-left:20px;font-size:0.78rem">6.3 Node.js 22 Runtime &amp; Official SDKs (16c, 10k docs, 0 errors)</a>
-      <a href="#6-4-cold-disk-cache-100k-2-kib-incompressible-32-mib-cache-drop-caches" style="padding-left:20px;font-size:0.78rem">6.4 Cold-Disk &gt; Cache (100k × ~2 KiB incompressible, 32 MiB cache, drop_caches)</a>
-      <a href="#6-5-server-resource-footprint-binary-sizes-10k-docs-composite-index" style="padding-left:20px;font-size:0.78rem">6.5 Server Resource Footprint &amp; Binary Sizes (10k docs + composite index)</a>
-      <a href="#6-6-engine-architecture-highlights-trade-offs" style="padding-left:20px;font-size:0.78rem">6.6 Engine Architecture Highlights &amp; Trade-Offs</a>
+      <a href="#run-the-suite" class="active">Run the suite</a>
+      <a href="#verify-a-build">Verify a build</a>
+      <a href="#embedded-workloads">Embedded workloads</a>
+      <a href="#websocket-workloads">WebSocket workloads</a>
+      <a href="#comparing-engines">Comparing engines</a>
+      <a href="#hemefox-and-zig-on-one-machine">Hemefox and Zig on one machine</a>
+      <a href="#paired-results" class="sub">Paired results</a>
+      <a href="#authorized-realtime-delivery">Authorized realtime delivery</a>
+      <a href="#delivery-results" class="sub">Delivery results</a>
+      <a href="#verify-the-published-tables">Verify the published tables</a>
+      <a href="#local-database-comparisons">Local database comparisons</a>
+      <a href="#local-results" class="sub">Local results</a>
+      <a href="#google-cloud">Google Cloud</a>
+      <a href="#cloud-vm-results" class="sub">Cloud VM results</a>
+      <a href="#reproduce-a-recorded-build">Reproduce a recorded build</a>
+      <a href="#indexed-writes-as-partition-count-grows">Indexed writes as partition count grows</a>
+      <a href="#idle-reconnects">Idle reconnects</a>
+      <a href="#verifying-published-results">Verifying published results</a>
+      <a href="#durable-raft-groups">Durable Raft groups</a>
+      <a href="#single-voter-results" class="sub">Single-voter results</a>
+      <a href="#searching-during-index-catch-up">Searching during index catch-up</a>
+      <a href="#direct-index-searches" class="sub">Direct index searches</a>
+      <a href="#paired-queries-during-index-catch-up" class="sub">Paired queries during index catch-up</a>
+      <a href="#online-index-installation" class="sub">Online index installation</a>
+      <a href="#recorded-results" class="sub">Recorded results</a>
     </aside>
   </div>
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <div><strong>ZDB</strong> — Pure Zig Local-First Real-Time Database</div>
+      <a class="brand" href="../index.html"><img src="../assets/hemefox.png" width="32" height="32" class="brand-mark" alt="">Hemefox</a>
       <div class="footer-links">
         <a href="../index.html">Home</a>
         <a href="../docs.html">Documentation</a>

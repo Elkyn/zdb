@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Subscriptions — Hemefox</title>
+  <meta name="description" content="Watch documents and queries, handle reconnects and resume from a cursor." />
+  <script>
+    (() => {
+      try {
+        const t = localStorage.getItem("hemefox-theme");
+        if (t === "light" || t === "dark") {
+          document.documentElement.setAttribute("data-theme", t);
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+          document.documentElement.setAttribute("data-theme", "dark");
+        }
+      } catch {}
+    })();
+  </script>
+  <link rel="icon" type="image/png" sizes="16x16" href="../assets/favicon-16.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon-32.png" />
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="../index.html">
+        <img class="brand-mark" src="../assets/hemefox.png" width="38" height="38" alt="" />
+        <span>Hemefox</span>
+        <span class="brand-badge">Reference</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../index.html">Home</a>
+        <a href="../docs.html">Documentation</a>
+        <a href="benchmarks.html">Benchmarks</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="theme-toggle" class="icon-btn" type="button">Dark</button>
+        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-expanded="false" aria-controls="docs-sidebar">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-layout">
+    <aside id="docs-sidebar" class="docs-sidebar" aria-label="Specifications Navigation">
+      <div class="sidebar-group">
+        <div class="sidebar-title">Navigation</div>
+        <ul class="sidebar-nav">
+          <li><a href="../docs.html">← Developer guide</a></li>
+          <li><a href="../index.html">Hemefox home</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-group">
+        <div class="sidebar-title">Reference</div>
+        <ul class="sidebar-nav">
+          <li><a href="auth-providers.html">Authentication</a></li>
+          <li><a href="realtime.html" class="active" aria-current="page">Subscriptions</a></li>
+          <li><a href="semantic-contract.html">Query semantics</a></li>
+          <li><a href="storage.html">Storage and recovery</a></li>
+          <li><a href="deploy-topologies.html">Deployment</a></li>
+          <li><a href="codecs.html">Wire and storage formats</a></li>
+          <li><a href="benchmarks.html">Benchmarks</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <main id="main-content" class="docs-main">
+      <div class="eyebrow">Reference</div>
+<h1 id="realtime-subscriptions">Realtime subscriptions</h1>
+
+<p>Hemefox serves binary WebSocket requests on <code>/ws</code> and <code>/v1/ws</code>. Use a TLS terminator for connections outside a trusted host. With an <code>Authorization: Bearer …</code> header, subscribe as soon as the HTTP upgrade succeeds. The server sends no separate acknowledgement for that token. If you connect without a token, send <code>AuthReq</code> and wait for a successful <code>AuthResp</code> before subscribing.</p>
+
+<section id="subscribe-and-resume">
+<h2>Subscribe and resume</h2>
+
+<p>A subscription follows one document, the direct children of a collection, or a query. Send a <code>SubscribeReq</code> with the path and kind. For a query, include its filters, order and limit. Read the initial records and any replayed changes from <code>SubscribeAck</code>. Match live <code>SubscribeDelta</code> messages by the returned subscription ID. The server holds new events in its bounded queue until it writes the acknowledgement. A gateway keeps each route tied to one core connection. A core reconnect requires fresh routes, even if the endpoint stays the same.</p>
+
+<p>Each subscription reads one partition and follows its journal. Collection-group, aggregate, geographic, vector, hybrid and scored searches use the query API. A query page cursor cannot resume a subscription. Live queries support counts and full-text filters. A refill scans up to 1,000 authorized records per branch for a page or 100,000 for a count. A positive fallback scan threshold can lower those limits. It cannot raise them.</p>
+
+<p>Save a cursor only after applying its data. Keep the entire cursor, including the partition, database epoch, revision, query hash and security version. Reuse it with the same principal and query. Revisions belong to a partition. Two changes in one transaction can have the same revision and different ordinals.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>What the client receives</th><th>What to do</th></tr></thead>
+<tbody>
+<tr><td>A delta with several changes</td><td>Apply them in order. Advance the saved position after the whole batch succeeds.</td></tr>
+<tr><td>An invalidation</td><td>Run the query again. An invalidation does not contain a complete result set.</td></tr>
+<tr><td><code>SubscribeResync</code></td><td>Stop accepting events on the old ID. Unsubscribe that ID, discard its cursor and cached result, then request a fresh snapshot.</td></tr>
+<tr><td>Connection closed</td><td>Reconnect, authenticate and resume each subscription. Handle a resync if the server cannot replay a cursor.</td></tr>
+<tr><td>Permission denied</td><td>Stop using the cached result. Check the principal and the read policy before trying again.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The TypeScript client detaches a resynced watch and sends an unsubscribe before calling the handler. Start a new watch in response to <code>resync</code>. An old unsubscribe handle cannot cancel a new subscription, even if a replacement socket reuses its numeric ID. When using the wire protocol directly, handle an already removed ID as successful cleanup. If the initial request returns <code>FORCE_RESYNC</code>, retry without the cursor.</p>
+
+<p>An authorized empty result can have revision zero. A missing document and a document hidden by policy can look identical. A cursor is unsuitable as a measure of another user&#39;s activity.</p>
+
+</section>
+
+<section id="token-refresh">
+<h2>Token refresh</h2>
+
+<p>Send a new token before the current token expires. Hemefox keeps an active subscription when the principal, tenant, policy version and all claims used for authorization still match. For example, a change to <code>jti</code> matters when a read rule checks <code>auth.claims.jti</code>. Before accepting its first token, a gateway obtains the current policy version from a core over the encrypted RPC link. A gateway asks the owning core to check each subscription during refresh. If the gateway cannot confirm equivalence, it retires the routes.</p>
+
+<p>After switching identity or changing an authorization claim, clear the previous user&#39;s local data and subscribe again. The TypeScript client retires local watches when authentication changes. Recreate them after authentication succeeds. A successful authentication response confirms the new identity. It does not list the subscriptions retained by a refresh.</p>
+
+<p>The server stops routing the old subscriptions, increments a per-connection generation and clears pending frames. Writers check the generation, token expiry and observed policy version under the socket write lock. A changed policy can close a connection with an older response pending. Gateways learn policy changes from core responses and notifications. They cannot retract bytes already sent or enforce a change before learning about it. An in-flight write must finish before the new identity is installed. On a direct connection the server also transfers the quota registration before publishing the new credentials. A gateway can release subscriptions on their original core connection even after a token expires. A failed cleanup closes that core connection.</p>
+
+<p>To invalidate existing authorization state without changing a rule, send <code>POST /admin/security</code> with an administrator credential and the JSON body <code>{&quot;action&quot;:&quot;bump_security_version&quot;}</code>. This persists a new policy version. In a cluster, the leader replicates the change through Raft. A client with an older cursor must request a fresh snapshot.</p>
+
+</section>
+
+<section id="delivery-and-limits">
+<h2>Delivery and limits</h2>
+
+<p>A durable write enters the change stream after its WAL sync completes. A failed sync that poisons the storage engine stops dispatch. Concurrent publishers drain in order. A slow reader can be disconnected, so clients should tolerate replay after reconnecting.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Limit</th><th style="text-align:right">Default</th></tr></thead>
+<tbody>
+<tr><td>Authentication deadline, <code>--ws-auth-deadline-ms</code></td><td style="text-align:right">5,000 ms</td></tr>
+<tr><td>Pre-authentication WebSocket message</td><td style="text-align:right">64 KiB</td></tr>
+<tr><td>Authenticated WebSocket message</td><td style="text-align:right">8 MiB</td></tr>
+<tr><td>Subscriptions per socket, <code>--ws-max-subs-per-conn</code></td><td style="text-align:right">256</td></tr>
+<tr><td>Pending outbound payloads, <code>--ws-max-pending-bytes</code></td><td style="text-align:right">1 MiB</td></tr>
+<tr><td>Idle timeout, <code>--ws-idle-timeout-sec</code></td><td style="text-align:right">3,600 s</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>For <code>In</code> and <code>ArrayContainsAny</code>, every value must support an equality lookup before routing can use that filter. A mixed list can require checking another filter or every subscriber to the collection. That increases the number of candidates per write. Each candidate still has to pass the query and authorization checks.</p>
+
+<p>Only inbound traffic resets the idle timer. A client that only listens should send a WebSocket ping well before the timeout. Ping frames do not extend a token&#39;s lifetime or the authentication deadline.</p>
+
+<p>Each WebSocket uses a reader and a writer. The Blood runtime sets a thread budget that varies by host. For a budget of <code>C</code> carriers, the server reserves <code>max(1, min(64, floor(C/3)))</code> for requests and <code>min(48, floor(C/4))</code> for other work. A core reserves two more for each of its <code>max(1, min(32, floor(C/8)))</code> possible RPC peers. A gateway with <code>N</code> configured endpoints reserves <code>N + min(8, 3N)</code> readers, counting at least one endpoint. Half the remaining carriers, rounded down, can serve WebSockets, up to 128 and subject to configured quotas.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th style="text-align:right">Carriers</th><th style="text-align:right">Single node</th><th style="text-align:right">Gateway with one endpoint</th><th style="text-align:right">Core WebSockets</th><th style="text-align:right">Core RPC peers</th></tr></thead>
+<tbody>
+<tr><td style="text-align:right">254</td><td style="text-align:right">71</td><td style="text-align:right">69</td><td style="text-align:right">40</td><td style="text-align:right">31</td></tr>
+<tr><td style="text-align:right">286</td><td style="text-align:right">87</td><td style="text-align:right">85</td><td style="text-align:right">55</td><td style="text-align:right">32</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Each gateway reserves a primary connection to each core for subscription traffic, including refresh and cleanup. A core processes requests in order on each connection. Per endpoint, the gateway uses up to two additional connections for ordinary requests and one for index administration, backup and garbage collection. The gateway limits these additional connections to eight in total. Ordinary requests can occupy at most seven. The pool retires idle connections after 30 seconds, or sooner when another endpoint needs a slot. The maintenance slot stays reserved from the readiness probe through the final response. An overlapping command for the same core receives HTTP 503 <code>maintenance_busy</code> or wire <code>WRITE_BUSY</code> (26) before submission. Requests to another core use separate slots. Allow four RPC slots on each core per gateway that can reach it. On a 32-slot core, seven such gateways leave four slots for reconnects or maintenance. A core closes excess RPC connections at admission.</p>
+
+<p>An encrypted core handshake has a single five-second deadline for reads and writes. After sending a request, a gateway waits up to ten seconds for a reply, or sixty seconds for maintenance. Those budgets exclude connection setup, socket writes and retries. A timed-out request on a separate connection leaves the primary available for subscriptions. If a subscribe request itself times out on the primary, the gateway closes that connection. Other subscriptions on the same connection must resync.</p>
+
+<p>The TypeScript client retires a subscription if the acknowledgement arrives after the local timeout. It retains the request number until a reply or disconnect. If 4,096 timed-out subscriptions still await cleanup, the next timeout closes the socket. A timeout or disconnect while a mutation or transaction is awaiting its receipt returns <code>OUTCOME_UNKNOWN</code>.</p>
+
+<p>An upgrade over the WebSocket limit gets HTTP 503. The gateway counts peers in a single source bucket and allows 64 unauthenticated sockets by default. Send credentials on upgrade if many clients connect at once. Check capacity at both layers before adding gateways.</p>
+
+<p>Direct HTTP requests have a 16 KiB header limit and a 16 MiB body limit. A gateway accepts headers up to 32 KiB and bodies up to 4 MiB. Header sizes include the final blank line. Each header and body has a separate 15-second deadline by default. A subsequent header on a persistent connection has five seconds. Partial reads do not renew these deadlines. Fragmented messages share one message budget. A WebSocket upgrade must have an empty HTTP body. Outside anonymous development mode, HTTP bodies larger than 64 KiB require valid credentials before the server reads the body.</p>
+
+<p>The subscription engine shares one immutable payload across recipients allowed to see the same fields. If an update needs its previous value removed for some recipients, they receive a separate copy with that value stripped. Each queue pays the full logical byte cost. The engine checks access again when draining the queue, including any change in policy or token expiry.</p>
+
+<p>The outbound byte limit covers queued subscription payloads and the batch being written. The writer groups up to 32 frames, normally up to 64 KiB. A larger individual frame is sent alone. If a single subscription fills the queue, the server can replace pending updates with a resync message. If the message cannot fit, several subscriptions could lose updates, or the queue overflows again before it drains, the socket closes. A lost event in an internal delivery channel also invalidates the affected streams.</p>
+
+<p>Each core connection has a separate 16 MiB outbound queue shared by the gateway sessions it carries. The core reserves 1 MiB of that capacity for resync and policy messages. When data fills the remaining space, the affected subscription receives a resync. Exhausting the reserve or missing the 500 ms push write deadline closes the core connection. While subscriptions are starting, the gateway can hold up to 256 early updates per core session, up to the smaller of the socket limit and 1 MiB. If a queue loses an update, activation returns <code>FORCE_RESYNC</code> for the affected subscription. If the table reaches its limit of 256 pending IDs and a new ID arrives, the gateway discards the staged updates and requires those pending subscriptions to restart. A new request can start immediately. Other established routes remain active while the shared connection stays healthy. A gateway resync ends the affected route. On a direct WebSocket, unsubscribe the old ID, ignore any subsequent frames for it and subscribe again for a new snapshot. The core suppresses further updates for that route so repeated overflow cannot fill the reserve with duplicate notifications.</p>
+
+</section>
+
+<section id="recovery-during-failover">
+<h2>Recovery during failover</h2>
+
+<p>A client connected to a follower can receive HTTP 503 with <code>not_leader</code>. A gateway with one endpoint forwards the core&#39;s reply, including a redirect. If the connection fails after sending a write, the gateway reports an unknown outcome. With several endpoints the gateway probes readiness before forwarding a write and retries explicit redirects during an election. Its budget for starting new rounds is three seconds after a redirect and one second for connection failures. Each attempt has its own socket deadline, so a request can take longer.</p>
+
+<p>Hemefox checks authorization again after serializing a response, before writing it. If permission changes or a token expires during a read, the JSON API can return HTTP 403. Binary requests on <code>/v1/rpc</code> and WebSockets receive an <code>ErrorResp</code> with the original request ID when the connection is still usable. Explicit rejections before append retain their permission or leader error.</p>
+
+<p>If a mutation may already have been appended when authorization changes, a request times out or leadership changes, a write can return wire code <code>OUTCOME_UNKNOWN</code> (25) or HTTP 504 with <code>outcome_unknown</code>. It may already have committed. For retryable JSON writes, set <code>clientId</code> and <code>mutationId</code> on the first request and reuse both on retries. If you omit <code>mutationId</code>, the server generates a fresh random ID on each submission. Resubmitting that request can apply the mutation twice. For schema, index, boundary, policy, membership and retention commands, check the current state before repeating the change. Coordinate retries with other administrators to avoid undoing a later update. The gateway can follow a leader redirect when a core rejected the request before append.</p>
+
+<p>The TypeScript client allows 75 seconds for index calls and 15 seconds for ordinary requests. An explicit <code>requestTimeoutMs</code> overrides both, and <code>maintenanceTimeoutMs</code> overrides the index deadline. If an index change loses its reply, <code>registerIndex</code> and <code>ensureIndex</code> report <code>OUTCOME_UNKNOWN</code>. Check <code>listIndexes()</code> before retrying. A lost catalog read has no side effects.</p>
+
+<p>Stop gateways before restoring a backup. Start them again after the cores are ready. A running gateway remembers the highest policy version it has seen and can reject results from a restore with a lower version. Discard cursors from the previous database epoch.</p>
+
+<p>Run the same release on all peers. For an upgrade, back up and verify the cluster, drain client traffic, stop all gateways and peers, replace all binaries, then restart peers before gateways. Do not operate a mixed-version cluster. Receipt sweep positions affect the replicated interpretation of a cleanup command.</p>
+
+</section>
+
+<section id="retention-and-index-cleanup">
+<h2>Retention and index cleanup</h2>
+
+<p>On a single node, the retention cutoff and first cleanup page share one durable batch. In Raft, the cutoff commits with a bounded receipt sweep. Each replica then removes journal entries and tombstones up to that committed cutoff. Each physical page records its progress with the deletions, including progress through retained keys. A leader may need to propose the same cutoff again to finish receipt cleanup.</p>
+
+<p>By default a local cleanup step for one partition scans at most 4,096 entries and deletes at most 500. Revision timestamps, journal entries, local receipts, tombstones and dropped index keys share that scan budget. Checking an entry that stays on disk consumes a scan. Raft applies its own receipt sweep on each replica, bounded by 4,096 keys and 4 MiB per command. Its progress is independent of the local cleanup page.</p>
+
+<p>A cursor after a <strong>complete</strong> revision can resume when its revision equals the cutoff. A cursor with an ordinal still needs part of that revision and must be strictly above a positive cutoff. At cutoff 42, a completed revision 42 resumes at revision 43. A cursor partway through 42 requires a fresh snapshot even when some entries for 42 remain on disk.</p>
+
+<h3 id="manual-and-scheduled-cleanup">Manual and scheduled cleanup</h3>
+
+<p>Set <code>--gc-interval-sec</code> to a positive value <strong>on every core</strong> to enable scheduled cleanup. The default is zero. The GC interval, GC retention and WebSocket idle timeout each accept at most 9,223,372,036 seconds, so the configured duration fits in signed nanoseconds. Raft replicates retention cutoffs. Physical cleanup of journals, tombstones and dropped index keys runs separately on each member. A successful request to one member says nothing about how much disk space its peers have reclaimed.</p>
+
+<p>For manual cleanup, send <code>POST /admin/gc</code> with an administrator credential. Include <code>partition_id</code> to route the request to the leader for that partition. A follower returns HTTP 503 with <code>not_leader</code> before doing any work. An explicit <code>target_floor</code> requires <code>partition_id</code> on a cluster.</p>
+
+<p>An unscoped request covers at most 32 partitions. The response identifies the serving member in <code>node_id</code>. If the member leads only some of the groups, HTTP 200 can carry <code>&quot;ok&quot;:false</code> and <code>&quot;status&quot;:&quot;partial&quot;</code>. The response lists each partition whose cutoff it could not advance in <code>skipped_partitions</code>.</p>
+
+<ol>
+<li>Send a separate request for each skipped partition, keeping the same retention settings and adding its <code>partition_id</code>. Finish each of those requests on its leader.
+</li>
+<li>If <code>page_has_more</code> is true, repeat the original request for the remaining work on that page.
+</li>
+<li>When the page finishes, pass <code>next_after_partition</code> as <code>after_partition</code> with the same settings. Omit <code>partition_id</code> when using this field.
+</li>
+<li>Finish when there is no next page and no outstanding work on the last page. <code>has_more</code> includes skipped partitions. Start a new pass to include partitions added behind the cursor.
+</li>
+</ol>
+
+<h3 id="online-indexes">Online indexes</h3>
+
+<p>On a standalone server, specify <code>&quot;online&quot;:true</code> at creation. Cluster requests always create the index online. While the state is <code>building</code>, writes continue and queries cannot select that index. Each member checks the catalog every second and resumes its own durable checkpoints. Discovery visits up to 32 partitions per page. The worker scans a snapshot and replays subsequent changes. For a stored secondary index, it checks the resulting keys against current records. It also checks each secondary key against its source record to remove obsolete ordering keys. The default validation page stops after 100 records, 1,000 keys or 4 MiB of corrections, finishing the current record first.</p>
+
+<p>A full-text or vector build keeps a private in-memory index for each partition. The worker adds a page at a time and yields between pages. It installs the index after catching up with the journal. On restart, a failed page or an expired journal, the worker discards the unfinished in-memory index and starts from a fresh snapshot. Allow memory for both the active and pending index during a build.</p>
+
+<p>If journal retention overtakes a stored secondary index build, the worker compares current records and keys directly. After an interruption during validation, both checks restart. A failed check keeps the index unavailable. Inspect <code>index_jobs</code> on <code>GET /admin/schema</code> and the server log. Resolve storage failures before retrying. For a persistent mismatch, drop the unfinished definition and create a new index.</p>
+
+<p>Before publishing, the worker checks partition coverage in pages of up to 32 prefixes at a pinned snapshot. Writers continue during the scan. When the worker takes the write lock it checks the database epoch and the generation of the partition and index catalog. A new partition, a rebuilt job or a definition change requires another check.</p>
+
+<p>Once coverage is complete, a standalone server publishes <code>ready</code>. A cluster leader proposes the change through Raft. Each replica records that decision with its applied log position. A replica that is still building keeps the index hidden until it completes its own validation. Queries on that member can return <code>INDEX_REQUIRED</code> in the meantime.</p>
+
+<p>After a successful durable commit, the server refreshes full-text and vector indexes for changed partitions whose writes match an active search definition. It checks each transaction operation and skips replayed receipts. Each index tracks its own revision. Queries catch up to the requested snapshot if necessary. Check <code>search_partitions_total</code>, <code>fulltext_catchup_errors_total</code> and <code>vector_catchup_errors_total</code> in <code>/metrics?format=json</code>. The partition counter increases once per distinct partition visited within each commit group, even when both search indexes are enabled.</p>
+
+<p>Dropping an index makes it unavailable for new queries and marks it <code>dropping</code> until cleanup finishes across partitions. Its numeric ID remains retired because it identifies a physical key prefix. Reuse the name with a new ID or request automatic allocation. Cleanup reclaims interrupted build checkpoints and removes the definition after the last page of secondary keys.</p>
+
+</section>
+
+<section id="verification">
+<h2>Verification</h2>
+
+<p>Run the following tests from the repository root with the Blood toolchain. They exercise both direct and gateway delivery, a blocked writer, a detached WAL ticket, policy-dependent token refresh and recovery from a slow reader.</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>blood test --release -k &#39;WS revocation&#39; -k &#39;Concurrent WS broadcasts&#39; \
+  -k &#39;WS queue&#39; -k &#39;isolates stalled peer&#39; -k &#39;gateway&#39; \
+  -k &#39;subscription activation&#39; -k &#39;Core RPC&#39; -k &#39;durable GC page&#39; -k &#39;GC shares one&#39; -k &#39;JWT refresh&#39; \
+  -k &#39;policy and expiry&#39; -k &#39;index retirement&#39; -k &#39;GC resumes pages&#39; -k &#39;index checkpoint&#39; \
+  -k &#39;3-node TCP Raft Core cluster&#39; -k &#39;online builder&#39; -k &#39;reply guard&#39;</code></pre>
+</div>
+
+</section>
+
+<section id="measuring-subscription-latency">
+<h2>Measuring subscription latency</h2>
+
+<p>The load driver starts two gateways and a standalone core or three Raft replicas. Each client watches the same document. During each round, every client reads a second document, subscribes to it and unsubscribes. A writer updates the watched document and the driver checks the payload received by each client. The next round waits for all replies, callbacks and health checks. This measures latency at a fixed concurrency. It does not measure maximum throughput.</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>node bench/compare/build_release.mjs
+node bench/compare/run_gateway_load.mjs --check-resync
+export CLIENTS_PER_GATEWAY=24 ROUNDS=100 WARMUP=10 SEED_RECORDS=512
+node bench/compare/run_gateway_load.mjs &gt; build/gateway-48.json
+CLIENTS_PER_GATEWAY=48 ROUNDS=300 WARMUP=20 node bench/compare/run_gateway_load.mjs &gt; build/gateway-96.json
+node bench/compare/run_gateway_load.mjs --raft --prebuilt &gt; build/gateway-raft-prebuilt.json
+node bench/compare/run_gateway_load.mjs --raft --maintenance &gt; build/gateway-raft-maintenance.json
+node bench/compare/check_gateway_load.mjs build/gateway*.json</code></pre>
+</div>
+
+<p>Measured at <code>75d2d9162671</code> with Node.js v26.13.0 on Apple M5 Max, Darwin 25.4.0, arm64, APFS, SSD. Across all storage processes the measured intervals recorded 1,712 <code>F_FULLFSYNC</code> calls, 0 <code>fdatasync</code> calls, 0 <code>fsync</code> fallbacks and 0 failed file barriers. The WAL used an inline watermark with 1,712 segment syncs and 0 separate watermark syncs. These counts include background I/O.</p>
+
+<p>The client and all servers shared one machine with 48 GiB of RAM and an internal SSD. Each write included a 256-byte text field. The driver generates temporary HS256 credentials and uses owner-based policies, encrypted core RPC and plain WebSockets on loopback. Keep these listeners local.</p>
+
+<p>Each link opens the raw measurements, including the build record, binary hash and checkout digest. Times are nearest-rank p99 in milliseconds. The two rightmost columns start when the client sends the write. Resync runs separately, outside the timed rounds.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Topology</th><th style="text-align:right">Clients</th><th style="text-align:right">Rounds</th><th style="text-align:right">Deliveries</th><th style="text-align:right">Subscribe ACK</th><th style="text-align:right">Write reply</th><th style="text-align:right">Last callback</th></tr></thead>
+<tbody>
+<tr><td><a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/gateway-48.json" target="_blank" rel="noopener">Standalone</a></td><td style="text-align:right">48</td><td style="text-align:right">100</td><td style="text-align:right">4,800</td><td style="text-align:right">7.615</td><td style="text-align:right">6.061</td><td style="text-align:right">8.308</td></tr>
+<tr><td><a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/gateway-96.json" target="_blank" rel="noopener">Standalone</a></td><td style="text-align:right">96</td><td style="text-align:right">300</td><td style="text-align:right">28,800</td><td style="text-align:right">9.766</td><td style="text-align:right">8.091</td><td style="text-align:right">11.311</td></tr>
+<tr><td><a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/gateway-raft-prebuilt.json" target="_blank" rel="noopener">Raft, indexes ready</a></td><td style="text-align:right">48</td><td style="text-align:right">100</td><td style="text-align:right">4,800</td><td style="text-align:right">26.491</td><td style="text-align:right">21.265</td><td style="text-align:right">28.672</td></tr>
+<tr><td><a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/gateway-raft-maintenance.json" target="_blank" rel="noopener">Raft, building indexes</a></td><td style="text-align:right">48</td><td style="text-align:right">100</td><td style="text-align:right">4,800</td><td style="text-align:right">45.667</td><td style="text-align:right">36.348</td><td style="text-align:right">45.489</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Both Raft runs use two groups, 512 seed records and two probe documents. The full-text index covers the text field. The vector index uses 16 dimensions, cosine distance, <code>m=8</code> and <code>ef_construction=32</code>. The standalone runs omit the seed records and vectors. Compare index overhead only within the Raft pair.</p>
+
+<p>The first Raft run waited for both indexes before warmup. The second submitted both builds at the start of measurement. A write overlaps a build if part of it falls between the create request and observed readiness on all three cores. Polls are 50 ms apart plus request time. The driver checks that every replica indexed 514 records per index.</p>
+
+<p>Times below are milliseconds. Medians cover only overlapping writes. Maximums cover all 100 writes. With 100 rounds the nearest-rank p99 omits the largest sample.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Raft indexes</th><th style="text-align:right">Writes during builds</th><th style="text-align:right">Median reply</th><th style="text-align:right">Median last callback</th><th style="text-align:right">Max reply</th><th style="text-align:right">Max last callback</th><th style="text-align:right">Peak RSS KiB</th><th style="text-align:right">RSS samples</th></tr></thead>
+<tbody>
+<tr><td>Ready</td><td style="text-align:right">0</td><td style="text-align:right">—</td><td style="text-align:right">—</td><td style="text-align:right">23.457</td><td style="text-align:right">29.155</td><td style="text-align:right">90,176</td><td style="text-align:right">17</td></tr>
+<tr><td>Online</td><td style="text-align:right">7</td><td style="text-align:right">26.611</td><td style="text-align:right">37.852</td><td style="text-align:right">229.294</td><td style="text-align:right">282.814</td><td style="text-align:right">90,608</td><td style="text-align:right">19</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>RSS is the largest sampled sum across the five server processes. The driver reads <code>ps</code> before the first round, between rounds at intervals of at least 150 ms and after completion. Samples exclude the client, can miss short peaks and can count shared pages more than once.</p>
+</section>
+    </main>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="docs-toc-title">On this page</div>
+      <a href="#subscribe-and-resume" class="active">Subscribe and resume</a>
+      <a href="#token-refresh">Token refresh</a>
+      <a href="#delivery-and-limits">Delivery and limits</a>
+      <a href="#recovery-during-failover">Recovery during failover</a>
+      <a href="#retention-and-index-cleanup">Retention and index cleanup</a>
+      <a href="#manual-and-scheduled-cleanup" class="sub">Manual and scheduled cleanup</a>
+      <a href="#online-indexes" class="sub">Online indexes</a>
+      <a href="#verification">Verification</a>
+      <a href="#measuring-subscription-latency">Measuring subscription latency</a>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <a class="brand" href="../index.html"><img src="../assets/hemefox.png" width="32" height="32" class="brand-mark" alt="">Hemefox</a>
+      <div class="footer-links">
+        <a href="../index.html">Home</a>
+        <a href="../docs.html">Documentation</a>
+        <a href="codecs.html">Codecs</a>
+        <a href="semantic-contract.html">Semantics</a>
+        <a href="deploy-topologies.html">Deploy</a>
+        <a href="benchmarks.html">Benchmarks</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../assets/app.js"></script>
+</body>
+</html>

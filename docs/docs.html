@@ -1,981 +1,453 @@
-<!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<!doctype html>
+<html lang="en" data-theme="light">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Documentation — Hemefox</title>
-  <meta name="description" content="Complete developer documentation for ZDB: quickstart, tree data model, expressive queries, indexes, realtime subscriptions, offline SDKs, compiled RLS, storage internals, and deployment." />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Developer guide — Hemefox</title>
+  <meta name="description" content="Start Hemefox, write a task, watch a collection and protect it with row policies. Includes server configuration, query examples, recovery and deployment.">
   <script>
-    (function () {
-      try {
-        var t = localStorage.getItem("zdb-theme");
-        if (t !== "light" && t !== "dark") {
-          t = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
-        }
-        document.documentElement.setAttribute("data-theme", t);
-      } catch (e) {}
-    })();
+    try {
+      const theme = localStorage.getItem("hemefox-theme");
+      document.documentElement.dataset.theme = theme === "dark" || theme === "light" ? theme :
+        matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    } catch {}
   </script>
-  <link rel="icon" type="image/png" sizes="16x16" href="assets/favicon-16.png" />
-  <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32.png" />
-  <link rel="stylesheet" href="assets/style.css" />
+  <link rel="icon" type="image/png" sizes="16x16" href="assets/favicon-16.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32.png">
+  <link rel="stylesheet" href="assets/style.css">
+  <script src="assets/app.js" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="site-header">
     <div class="header-inner">
-      <div style="display:flex;align-items:center;gap:10px">
-        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-expanded="false" aria-controls="docs-sidebar" aria-label="Toggle docs navigation">☰ Menu</button>
-        <a class="brand" href="index.html">
-          <img class="brand-mark" src="assets/hemefox.png" width="36" height="36" alt="" />
-          <span>Hemefox</span>
-          <span class="brand-badge">Docs</span>
-        </a>
-      </div>
+      <a class="brand" href="index.html">
+        <img class="brand-mark" src="assets/hemefox.png" width="38" height="38" alt="">
+        <span>Hemefox</span>
+        <span class="brand-badge">Docs</span>
+      </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="index.html">Home</a>
-        <a href="index.html#benchmarks">Benchmarks</a>
-        <a href="docs.html" class="active">Documentation</a>
-        <a href="#cli">CLI Reference</a>
+        <a href="docs.html" class="active" aria-current="page">Documentation</a>
+        <a href="specs/benchmarks.html">Benchmarks</a>
       </nav>
       <div class="nav-actions">
-        <button id="theme-toggle" class="icon-btn" type="button">☀ Light</button>
+        <a class="repo" href="https://github.com/Elkyn/zdb/tree/blood-port">GitHub ↗</a>
+        <button type="button" id="theme-toggle" class="icon-btn">Dark</button>
+        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-expanded="false" aria-controls="docs-sidebar">Menu</button>
       </div>
     </div>
   </header>
-
   <div class="docs-layout">
-    <!-- Left Sidebar -->
-    <aside id="docs-sidebar" class="docs-sidebar" aria-label="Documentation Navigation">
-      <input id="docs-search" class="docs-search" type="search" placeholder="Search docs…" aria-label="Search documentation sections" />
-      <div id="docs-search-status" class="docs-search-status" aria-live="polite"></div>
+    <aside id="docs-sidebar" class="docs-sidebar" aria-label="Guide sections">
+      <input id="docs-search" class="docs-search" type="search" placeholder="Search this guide" aria-label="Search guide sections">
+      <div class="docs-search-status" role="status" id="docs-search-status"></div>
       <div id="docs-search-empty" class="docs-search-empty" hidden>No matching sections</div>
-
       <div class="sidebar-group">
-        <div class="sidebar-title">Getting Started</div>
-        <ul class="sidebar-nav">
-          <li><a href="#quickstart" class="active" aria-current="location">30-Second Quickstart</a></li>
-          <li><a href="#studio">ZDB Studio &amp; Config</a></li>
-        </ul>
-      </div>
-
+<div class="sidebar-title">Developer guide</div>
+<ul class="sidebar-nav">
+<li><a href="#quickstart">Start locally</a></li>
+<li><a href="#data-model">Documents and queries</a></li>
+<li><a href="#indexes">Indexes</a></li>
+<li><a href="#vector-search">Vector and text search</a></li>
+<li><a href="#advanced-queries">Aggregates and locations</a></li>
+<li><a href="#realtime">Watches and offline writes</a></li>
+<li><a href="#security">Access control</a></li>
+<li><a href="#internals">Storage and retries</a></li>
+<li><a href="#deploy">Deployment and backups</a></li>
+<li><a href="#cli">Command line</a></li>
+<li><a href="#benchmarks">Measurements</a></li>
+<li><a href="#specs">Reference</a></li>
+</ul>
+</div>
       <div class="sidebar-group">
-        <div class="sidebar-title">Core Concepts</div>
-        <ul class="sidebar-nav">
-          <li><a href="#data-model">Tree Data Model &amp; Queries</a></li>
-          <li><a href="#indexes">Secondary Indexes</a></li>
-          <li><a href="#vector-search">Vector &amp; Hybrid Search</a></li>
-          <li><a href="#advanced-queries">Aggregations, Geo &amp; Groups</a></li>
-          <li><a href="#realtime">Realtime &amp; Offline SDKs</a></li>
-          <li><a href="#security">Auth &amp; Compiled RLS</a></li>
-        </ul>
-      </div>
-
-      <div class="sidebar-group">
-        <div class="sidebar-title">Architecture &amp; Ops</div>
-        <ul class="sidebar-nav">
-          <li><a href="#internals">Storage &amp; Engine Internals</a></li>
-          <li><a href="#deploy">Deploy Topologies &amp; PITR</a></li>
-          <li><a href="#cli">CLI, Flags &amp; HTTP API</a></li>
-          <li><a href="#specs">Deep Technical Specs</a></li>
-        </ul>
-      </div>
+<div class="sidebar-title">Reference</div>
+<ul class="sidebar-nav">
+<li><a href="specs/auth-providers.html">Authentication</a></li>
+<li><a href="specs/realtime.html">Subscriptions</a></li>
+<li><a href="specs/semantic-contract.html">Query semantics</a></li>
+<li><a href="specs/storage.html">Storage and recovery</a></li>
+<li><a href="specs/deploy-topologies.html">Deployment</a></li>
+<li><a href="specs/codecs.html">Wire and storage formats</a></li>
+<li><a href="specs/benchmarks.html">Benchmark report</a></li>
+</ul>
+</div>
     </aside>
-
-    <!-- Main Documentation Content -->
     <main id="main-content" class="docs-main">
-      <div class="section-eyebrow">ZDB Developer Guide</div>
-      <h1>Documentation</h1>
-      <p style="font-size:1.05rem">
-        Everything you need to run ZDB locally in 30 seconds, build real-time local-first apps,
-        configure Row-Level Security, and operate single-node or Multi-Raft clusters in production.
-      </p>
+<div class="eyebrow">Developer guide</div>
+<h1>Your first Hemefox project</h1>
+<p class="lede">Run a local server, add a task to a project and subscribe to changes. The examples use the TypeScript client from the checkout and a fresh database on loopback.</p>
 
-      <!-- 1. Quickstart -->
-      <section id="quickstart">
-        <h2>1. 30-Second Quickstart</h2>
-        <p>
-          <strong>Prerequisites:</strong> Zig <code>0.17.1</code>, Node.js <code>18+</code> for the CLI (<code>cli/zdb.mjs</code>),
-          Node.js <code>22+</code> for the TypeScript &amp; React SDKs (with native TypeScript stripping or a bundler), and React <code>18+</code> for <code>sdks/react</code>.
-        </p>
+<section id="quickstart">
+<h2>Start locally</h2>
+<p>Use macOS or Linux, Git, Clang 16 or newer, Blood 0.0.28 and Node.js 22.18 or newer. Open the root of the <a href="https://github.com/Elkyn/zdb/tree/blood-port">source checkout</a>. If you need the compiler, this command installs a checksum-verified copy under the project directory and adds it to the current shell.</p>
+<div class="code-wrap">
+<div class="code-head"><span>Optional compiler setup</span><button class="copy-btn" type="button">Copy</button></div>
+<pre><code>export PATH="$(scripts/setup_blood.sh):$PATH"</code></pre>
+</div>
+<p>Build a release server and leave it running in the first terminal.</p>
+<div class="code-wrap">
+<div class="code-head"><span>Terminal 1</span><button class="copy-btn" type="button">Copy</button></div>
+<pre><code>scripts/build.sh server
+build/bin/hemefox --dev --data-dir ./hemefox_data</code></pre>
+</div>
+<blockquote><p><strong>Keep development mode on loopback.</strong> The <code>--dev</code> flag allows anonymous administration and small unindexed scans. Use an empty directory. For a protected server, follow the <a href="specs/auth-providers.html">authentication guide</a>.</p></blockquote>
 
-        <div class="code-wrap">
-          <div class="code-head"><span>Install prebuilt binary (Linux / macOS) or build from source</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># Option 1: Install prebuilt release binary (no Zig required)</span>
-curl -fsSL https://raw.githubusercontent.com/Elkyn/zdb/main/scripts/install.sh | sh
-zdb-server --dev
+<h3 id="studio">Write a task and inspect it in Studio</h3>
+<p>In a second terminal at the repository root, run this script. It writes one document, queries the open tasks and closes the WebSocket.</p>
+<div class="code-wrap">
+<div class="code-head"><span>Terminal 2</span><button class="copy-btn" type="button">Copy</button></div>
+<pre><code>node --input-type=module &lt;&lt;'JS'
+import { HemefoxClient } from "./sdks/typescript/src/client.ts"
 
-<span class="cm"># Option 2: Build from source (Zig 0.17.1)</span>
-zig build server &amp;&amp; ./zig-out/bin/zdb-server --dev</code></pre>
-        </div>
-
-        <div class="callout">
-          <strong>Loopback-Only Safety (All Modes):</strong> Across <code>single-node</code>, <code>core</code>, and <code>gateway</code> modes, <code>--dev</code> and <code>--allow-anonymous-dev</code> bind to <code>127.0.0.1</code> by default and <strong>unconditionally refuse</strong> to start on non-loopback interfaces (<code>0.0.0.0</code>, etc.) regardless of JWT/OIDC configuration, unless explicitly overridden via <code>--unsafe-dev-bind</code> / <code>ZDB_UNSAFE_DEV_BIND=true</code> (isolated test harnesses only).
-        </div>
-
-        <h3 id="studio">ZDB Studio &amp; Declarative Config</h3>
-        <p>
-          Open <strong>ZDB Studio</strong> directly in your browser at <code>http://127.0.0.1:7654/studio</code> to inspect trees, run queries with <code>EXPLAIN</code>, manage indexes, and test RLS rules.
-          The sample config <code>examples/kanban-realtime/zdb.json</code> applies boundaries &amp; composite indexes (its <code>rls</code> array is empty; see <a href="#security">Section 7</a> for a full <code>zdb.json</code> with RLS and memberships).
-        </p>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>Check health &amp; apply declarative boundaries and composite indexes</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code>node cli/zdb.mjs health
-node cli/zdb.mjs apply -f examples/kanban-realtime/zdb.json
-node cli/zdb.mjs index list
-<span class="cm"># Inspect registered boundaries, indexes, and schema rules (does not print RLS policies)</span>
-node cli/zdb.mjs schema</code></pre>
-        </div>
-      </section>
-
-      <!-- 2. Data Model & Queries -->
-      <section id="data-model">
-        <h2>2. Tree Data Model &amp; Expressive Queries</h2>
-        <p>
-          ZDB keeps Firebase's intuitive hierarchical path model (<code>/orgs/acme/posts/p1</code>) with
-          <strong>zero-config schema-less documents</strong> and partition boundaries — backed by a
-          <strong>deterministic rule-based query planner with index scoring</strong> and expressive filtering/sorting.
-        </p>
-
-        <div class="callout cyan">
-          <strong>Zero-Config Auto-Boundaries (Default) &amp; Opt-In Sharding:</strong> Out of the box, ZDB resolves every path uniformly with Firestore-style alternating depth:
-          <strong>even depths</strong> (<code>/tasks/t1</code>, <code>/orgs/acme/posts/p1</code>, <code>/orgs/acme/tasks/t1</code>) are document records, and
-          <strong>odd depths &ge; 3</strong> (<code>/tasks/t1/title</code>, <code>/orgs/acme/posts/p1/likes</code>) address fields inside their parent document, partitioned by root segment.
-          When you need custom per-tenant partition isolation (e.g., partitioning by <code>$orgId</code>) or hotspot hash bucketing (e.g., 8 buckets for high-volume chat messages), register explicit boundary rules in <code>zdb.json</code> or via <code>POST /admin/boundaries</code> — explicit rules take priority for matching paths.
-        </div>
-
-        <div class="callout emerald">
-          <strong>Immutable Collection Handles:</strong> <code>client.collection()</code> and <code>offline.collection()</code> return
-          <strong>immutable</strong> query handles (<code>ZdbCollectionRef</code> / <code>OfflineZdbCollectionRef</code>): every
-          <code>.where()</code>, <code>.orderBy()</code>, <code>.cursor()</code>, <code>.fulltext()</code>, <code>.nearVector()</code>, or <code>.or()</code>
-          clones state and returns a fresh ref, so reusing a base collection ref across queries is safe. Lower-level
-          <code>client.at()</code> (<code>ZdbBuilder</code>) remains mutable — use fresh calls or <code>.clone()</code> for independent queries.
-        </div>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>Typed collections, documents, refs, subpath increment, filters, OR, fulltext &amp; cursor pagination</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="kw">import</span> { ZdbClient } <span class="kw">from</span> <span class="str">"./sdks/typescript/src/client.ts"</span>;
-<span class="kw">import</span> { zdbRef, <span class="kw">type</span> <span class="ty">ZdbRef</span> } <span class="kw">from</span> <span class="str">"./sdks/typescript/src/types.ts"</span>;
-
-<span class="kw">interface</span> <span class="ty">Post</span> {
-  title: <span class="ty">string</span>;
-  status: <span class="str">"open"</span> | <span class="str">"pending"</span> | <span class="str">"closed"</span>;
-  score: <span class="ty">number</span>;
-  tags: <span class="ty">string</span>[];
-  authorId: <span class="ty">string</span>;
-  visibility: <span class="str">"public"</span> | <span class="str">"private"</span>;
-  authorRef?: <span class="ty">ZdbRef</span>;
+const db = new HemefoxClient({ url: "ws://127.0.0.1:7654/ws" })
+await db.connect()
+try {
+  const tasks = db.collection("/projects/atlas/tasks")
+  await tasks.doc("t1").set({ title: "Review design", done: false })
+  const open = await tasks.where("done", "==", false).limit(10).get()
+  for (const row of open) console.log(row.path, row.payload.title)
+} finally {
+  await db.close()
 }
+JS</code></pre>
+</div>
+<p>Expect <code>/projects/atlas/tasks/t1 Review design</code>. Open <a href="http://127.0.0.1:7654/studio">Studio</a> on the same machine to inspect the record. Run the script again to replace that document at the same path.</p>
+<p>The remaining JavaScript examples use the connected <code>db</code> from this script. Put them inside the <code>try</code> block, before <code>db.close()</code>.</p>
+</section>
 
-<span class="kw">const</span> client = <span class="kw">new</span> <span class="fn">ZdbClient</span>({ url: <span class="str">"ws://127.0.0.1:7654/ws"</span>, token: process.env.ZDB_TOKEN });
-<span class="kw">await</span> client.<span class="fn">connect</span>();
-
-<span class="cm">// Factory returning a fresh ZdbCollectionRef per independent query</span>
-<span class="kw">const</span> posts = () =&gt; client.<span class="fn">collection</span>&lt;<span class="ty">Post</span>&gt;(<span class="str">"/orgs/acme/posts"</span>);
-
-<span class="cm">// Point write, partial patch, and atomic numeric subpath increment</span>
-<span class="kw">await</span> <span class="fn">posts</span>().<span class="fn">doc</span>(<span class="str">"p1"</span>).<span class="fn">set</span>({
-  title: <span class="str">"Hello ZDB"</span>,
-  status: <span class="str">"open"</span>,
-  score: <span class="num">42</span>,
-  tags: [<span class="str">"zig"</span>, <span class="str">"db"</span>],
-  authorId: <span class="str">"alice"</span>,
-  visibility: <span class="str">"private"</span>,
-  authorRef: <span class="fn">zdbRef</span>(<span class="str">"/orgs/acme/users/alice"</span>),
-});
-<span class="kw">await</span> <span class="fn">posts</span>().<span class="fn">doc</span>(<span class="str">"p1"</span>).<span class="fn">patch</span>({ score: <span class="num">55</span> });
-<span class="kw">await</span> client.<span class="fn">at</span>(<span class="str">"/orgs/acme/posts/p1/score"</span>).<span class="fn">increment</span>(<span class="num">1</span>);
-
-<span class="cm">// Expressive query with composite sort, include("authorRef"), and PageCursor</span>
-<span class="kw">const</span> res = <span class="kw">await</span> <span class="fn">posts</span>()
-  .<span class="fn">where</span>(<span class="str">"status"</span>, <span class="str">"=="</span>, <span class="str">"open"</span>)
-  .<span class="fn">where</span>(<span class="str">"score"</span>, <span class="str">"&gt;="</span>, <span class="num">10</span>)
-  .<span class="fn">orderBy</span>(<span class="str">"score"</span>, <span class="str">"desc"</span>)
-  .<span class="fn">include</span>(<span class="str">"authorRef"</span>)
-  .<span class="fn">limit</span>(<span class="num">20</span>)
-  .<span class="fn">list</span>();
-
-console.<span class="fn">log</span>(res.data, res.includedRefs);
-
-<span class="cm">// Direct physical index seek O(log N + page_size) on single-range index scans without in-memory sorting</span>
-<span class="cm">// Must repeat the exact same filters, orderBy, select projection, and include refs (validated by PageCursor.queryHash; limit is not hashed)</span>
-<span class="kw">if</span> (res.nextPageCursor) {
-  <span class="kw">const</span> page2 = <span class="kw">await</span> <span class="fn">posts</span>()
-    .<span class="fn">where</span>(<span class="str">"status"</span>, <span class="str">"=="</span>, <span class="str">"open"</span>)
-    .<span class="fn">where</span>(<span class="str">"score"</span>, <span class="str">"&gt;="</span>, <span class="num">10</span>)
-    .<span class="fn">orderBy</span>(<span class="str">"score"</span>, <span class="str">"desc"</span>)
-    .<span class="fn">include</span>(<span class="str">"authorRef"</span>)
-    .<span class="fn">limit</span>(<span class="num">20</span>)
-    .<span class="fn">cursor</span>(res.nextPageCursor)
-    .<span class="fn">list</span>();
-  console.<span class="fn">log</span>(page2.data);
-}
-
-<span class="cm">// Full-text search &amp; disjunctions (each starting from a fresh handle)</span>
-<span class="kw">const</span> hits = <span class="kw">await</span> <span class="fn">posts</span>().<span class="fn">fulltext</span>(<span class="str">"title"</span>, <span class="str">"zig realtime"</span>).<span class="fn">limit</span>(<span class="num">10</span>).<span class="fn">get</span>();
-<span class="kw">const</span> either = <span class="kw">await</span> <span class="fn">posts</span>()
-  .<span class="fn">or</span>((q) =&gt; q.<span class="fn">where</span>(<span class="str">"status"</span>, <span class="str">"=="</span>, <span class="str">"open"</span>), (q) =&gt; q.<span class="fn">where</span>(<span class="str">"score"</span>, <span class="str">"&gt;="</span>, <span class="num">90</span>))
-  .<span class="fn">get</span>();</code></pre>
-        </div>
-
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Capability</th><th>Supported Operations</th></tr></thead>
-            <tbody>
-              <tr><td><strong>Filter Operators</strong></td><td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in</code>, <code>array-contains</code>, <code>.or(...)</code>, <code>.fulltext(field, query)</code>, <code>.nearVector(field, values, opts)</code>, plus <strong>Extended Filter Operators</strong> (binary wire &amp; HTTP <code>POST /admin/query</code>): <code>startsWith</code> (UTF-8 prefix range), <code>array-contains-any</code> (deduplicated multi-value array match), <code>not-in</code> (excludes listed values; <code>false</code> on <code>absent</code>), and <code>exists</code> (<code>true</code> matches non-<code>absent</code> including <code>null</code>; <code>false</code> matches <code>absent</code> only and never uses a sparse index on that field)</td></tr>
-              <tr><td><strong>Sorting, Refs &amp; Pagination</strong></td><td>Multi-field <code>orderBy(field, "asc" | "desc")</code>, <code>limit(N)</code>, <code>.include("refField")</code>, <code>PageCursor</code> via <code>.cursor(res.nextPageCursor)</code> (direct <code>O(log N + page_size)</code> index seek on single-range index scans without in-memory sorting), <code>.count()</code> on collections (<code>countOnly()</code> on <code>client.at()</code>)</td></tr>
-              <tr><td><strong>Mutations &amp; Transactions</strong></td><td><code>set</code>, <code>patch</code>, <code>delete</code>, numeric subpath <code>client.at("/.../field").increment(delta)</code>, <code>compareAndSet</code>, multi-op OCC <code>client.at(path).transaction(partitionId, ...)</code> / <code>client.executeTx(req)</code> with idempotent mutation receipts</td></tr>
-              <tr><td><strong>Data Safety Invariants</strong></td><td>Safe JS integers (<code>±(2^53 - 1)</code>) round-trip as <code>number</code>, larger <code>i64</code> values as <code>bigint</code>, symmetric <code>max_value_depth = 64</code> across write/encode/decode</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <!-- 3. Indexes -->
-      <section id="indexes">
-        <h2>3. Secondary Indexes &amp; Online Index Builds</h2>
-        <p>
-          ZDB guarantees predictable latency by enforcing explicit secondary indexes via <code>--unindexed-scan-threshold</code>.
-          In production the default is <strong><code>0</code></strong> (strict: rejects unindexed queries immediately), while <code>--dev</code> relaxes it to <code>1000</code> scanned records.
-          When an unindexed query exceeds the threshold, ZDB returns a structured <code>ZdbError</code> with <code>ErrorCode.INDEX_REQUIRED</code> and a ready-to-apply <code>err.suggestedIndex</code>.
-        </p>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>CLI — Create composite, array_contains, fulltext, and vector indexes online (index create defaults to "building"; apply defaults to "ready" if state is omitted)</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># Single-quote collection patterns so bash does not expand $orgId (matches SDK &amp; zdb.json)</span>
-<span class="cm"># Composite index (non-blocking background build; --wait blocks until READY)</span>
-node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> status:asc score:desc --kind composite --wait
-
-<span class="cm"># Array-contains, fulltext, and vector indexes</span>
-node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> tags --kind array_contains --wait
-node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> title --kind fulltext --wait
-node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/docs/$id'</span> embedding --kind vector --dims <span class="num">384</span> --metric cosine --wait</code></pre>
-        </div>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>TypeScript SDK — Programmatic idempotent ensureIndex()</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm">// Pass explicit `name` (required) and `state: "building"` for non-blocking online backfill.</span>
-<span class="cm">// Note: omitting `state` in the SDK or `cli/zdb.mjs apply` defaults to `ready` (unlike `cli/zdb.mjs index create`, which defaults to `building`).</span>
-<span class="kw">await</span> client.<span class="fn">ensureIndex</span>({
-  name: <span class="str">"posts_status_score"</span>,
-  collectionPattern: <span class="str">"/orgs/$orgId/posts"</span>,
-  kind: <span class="str">"composite"</span>,
-  state: <span class="str">"building"</span>,
-  fields: [
-    { name: <span class="str">"status"</span>, direction: <span class="str">"asc"</span> },
-    { name: <span class="str">"score"</span>, direction: <span class="str">"desc"</span> },
-  ],
-});</code></pre>
-        </div>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>Handling ZdbError (ErrorCode.INDEX_REQUIRED) &amp; applying err.suggestedIndex</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="kw">import</span> { ErrorCode, ZdbError } <span class="kw">from</span> <span class="str">"./sdks/typescript/src/types.ts"</span>;
-
-<span class="kw">try</span> {
-  <span class="kw">await</span> client.<span class="fn">collection</span>&lt;<span class="ty">Post</span>&gt;(<span class="str">"/orgs/acme/posts"</span>)
-    .<span class="fn">where</span>(<span class="str">"status"</span>, <span class="str">"=="</span>, <span class="str">"open"</span>)
-    .<span class="fn">orderBy</span>(<span class="str">"score"</span>, <span class="str">"desc"</span>)
-    .<span class="fn">limit</span>(<span class="num">20</span>)
-    .<span class="fn">list</span>();
-} <span class="kw">catch</span> (err) {
-  <span class="kw">if</span> (err <span class="kw">instanceof</span> <span class="ty">ZdbError</span> &amp;&amp; err.code === ErrorCode.INDEX_REQUIRED &amp;&amp; err.suggestedIndex) {
-    <span class="cm">// Pass suggestedIndex directly to ensureIndex (admin token required)</span>
-    <span class="kw">await</span> client.<span class="fn">ensureIndex</span>({ ...err.suggestedIndex, state: <span class="str">"building"</span> });
-  } <span class="kw">else</span> {
-    <span class="kw">throw</span> err;
-  }
+<section id="data-model">
+<h2>Documents and queries</h2>
+<p>The path <code>/projects/atlas/tasks/t1</code> addresses one record. Its parent <code>/projects/atlas/tasks</code> is the collection. A query reads a snapshot of that collection. Use <code>set</code> to replace a document or <code>patch</code> to change individual fields.</p>
+<div class="code-wrap">
+<div class="code-head"><span>Edit one task</span><button class="copy-btn" type="button">Copy</button></div>
+<pre><code>const design = db.doc("/projects/atlas/tasks/t1")
+await design.patch({ done: true })
+console.log(await design.get())</code></pre>
+</div>
+<p>A document read returns its payload or the SDK’s <code>ABSENT</code> marker. A collection read returns rows with a path and payload. Explicit <code>null</code> and a missing field have different meanings. A missing field does not match <code>!=</code>. Use an existence filter when presence matters.</p>
+<h3 id="pagination">Page through results</h3>
+<p>Use <code>list()</code> to keep the page metadata. Pass the opaque cursor back with the same query, identity and options. Start a fresh query if the cursor expires.</p>
+<div class="code-wrap">
+<div class="code-head"><span>Next page</span><button class="copy-btn" type="button">Copy</button></div>
+<pre><code>const query = db.collection("/projects/atlas/tasks").limit(20)
+const first = await query.list()
+if (first.nextPageCursor) {
+  const next = await query.cursor(first.nextPageCursor).list()
+  console.log(next.data.map(row =&gt; row.path))
 }</code></pre>
-        </div>
+</div>
+<p>Resolve referenced documents with <code>include()</code>. The server’s <code>include_refs</code> limit is 256 distinct canonical targets and 4 MiB cumulative decoded bytes. Aliases can consume additional slots. The server checks each target’s read policy.</p>
+</section>
 
-        <div class="code-wrap">
-          <div class="code-head"><span>HTTP — Create Geo (64-bit Hilbert) and Collection Group indexes via POST /admin/index</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># Geo / Spatial index (optional leading equality prefix fields + final geo field; 1..9 fields)</span>
-curl -fsS -X POST http://127.0.0.1:7654/admin/index \
-  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
-  -d <span class="str">'{
-    "action": "create",
-    "name": "stores_category_geo",
-    "collection_pattern": "/orgs/$orgId/stores/$id",
-    "kind": "geo",
-    "fields": [
-      { "name": "category", "direction": "asc" },
-      { "name": "location", "direction": "asc" }
-    ],
-    "geo_min_level": 4,
-    "geo_max_level": 20
-  }'</span>
+<section id="indexes">
+<h2>Indexes</h2>
+<p>Use <code>explain()</code> to inspect a query plan. If an index is required, create it with an administrator identity and wait until it is ready. Here an equality filter on <code>done</code> precedes ordering by <code>priority</code>. Documents missing either indexed field have no entry in this index.</p>
+<div class="code-wrap">
+<div class="code-head"><span>Terminal</span><button class="copy-btn" type="button">Copy</button></div>
+<pre><code>node cli/hemefoxctl.mjs index create /projects/atlas/tasks done priority:desc \
+  --kind composite --name tasks_by_priority --online --wait
+node cli/hemefoxctl.mjs index list --json</code></pre>
+</div>
+<div class="code-wrap">
+<div class="code-head"><span>Use the composite index</span><button class="copy-btn" type="button">Copy</button></div>
+<pre><code>await db.doc("/projects/atlas/tasks/t1").patch({ done: false, priority: 2 })
+const queue = db.collection("/projects/atlas/tasks")
+  .where("done", "==", false)
+  .orderBy("priority", "desc")
+  .limit(20)
+console.log(await queue.explain())
+console.log(await queue.get())</code></pre>
+</div>
+<p>Online builds scan existing records, catch up with journaled writes and publish the index. An index still building cannot satisfy a query. The <a href="specs/realtime.html#online-indexes">build and cleanup guide</a> describes cancellation, retry and progress.</p>
+</section>
 
-<span class="cm"># Collection Group index (pattern "**/collectionId" or "**/collectionId/$docId")</span>
-curl -fsS -X POST http://127.0.0.1:7654/admin/index \
-  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
-  -d <span class="str">'{
-    "action": "create",
-    "name": "cg_comments_status_created",
-    "collection_pattern": "**/comments/$docId",
-    "kind": "composite",
-    "collection_group": true,
-    "fields": [
-      { "name": "status", "direction": "asc" },
-      { "name": "createdAt", "direction": "desc" }
-    ]
-  }'</span></code></pre>
-        </div>
-      </section>
+<section id="vector-search">
+<h2>Vector and full-text search</h2>
+<p>Use a vector index for nearest neighbors and a full-text index for token matching. Match the dimension and metric at creation and query time. This example uses three coordinates so the full input fits on one line.</p>
+<div class="code-wrap">
+<div class="code-head"><span>Create search indexes</span><button class="copy-btn" type="button">Copy</button></div>
+<pre><code>node cli/hemefoxctl.mjs index create /articles embedding \
+  --kind vector --dims 3 --metric cosine --name article_vectors --wait
+node cli/hemefoxctl.mjs index create /articles body \
+  --kind fulltext --name article_text --wait</code></pre>
+</div>
+<p>Use finite coordinates. Cosine distance requires a nonzero vector. Hemefox searches exactly through 256 active vectors and uses approximate HNSW above that size. A full-text query accepts up to 4096 bytes of text and 64 unique tokens.</p>
+<h3 id="hybrid-rrf">Combine rankings</h3>
+<p>Reciprocal rank fusion combines the positions in the text and vector rankings. Use <code>list()</code> to read the scores alongside the documents. A fusion score differs from a raw BM25 score or a vector distance.</p>
+<div class="code-wrap">
+<div class="code-head"><span>Hybrid search</span><button class="copy-btn" type="button">Copy</button></div>
+<pre><code>const articles = db.collection("/articles")
+await articles.doc("a1").set({
+  body: "How to recover a document",
+  embedding: [1, 0, 0]
+})
+const ranked = await articles
+  .fulltext("body", "recover")
+  .nearVector("embedding", [1, 0, 0], { metric: "cosine" })
+  .hybrid({ rrfK: 60, matchMode: "any" })
+  .limit(5).list()
+console.log(ranked.data.map(row =&gt; row.path), ranked.scores)</code></pre>
+</div>
+<p>See <a href="specs/semantic-contract.html#full-text-vector-and-hybrid-search">scoring and candidate limits</a> before treating the end of an approximate page as an exhaustive answer.</p>
+</section>
 
-      <!-- 4. Vector & Hybrid Search -->
-      <section id="vector-search">
-        <h2>4. Vector &amp; Hybrid Search</h2>
-        <p>
-          ZDB includes native similarity search directly inside its storage and query engine — no sidecar vector database required.
-          Distance computation uses pure-Zig <code>@Vector(8, f32)</code> SIMD kernels (AVX2 / ARM NEON), backed by a
-          <strong>deterministic multi-layer HNSW graph</strong> (<code>Wyhash(index_id, path)</code> level assignment for Raft &amp; simulation determinism)
-          with an automatic <strong>adaptive exact SIMD scan</strong> for small partitions (<code>&le; 256</code> vectors).
-        </p>
+<section id="advanced-queries">
+<h2>Aggregates and locations</h2>
+<h3 id="aggregations">Group rows by a field</h3>
+<p>Use <code>agg</code> from the SDK to name each output. Read grouped values from <code>groups</code>. Numeric aggregates skip absent and null inputs. The group budget applies before the result limit.</p>
+<div class="code-wrap">
+<div class="code-head"><span>Count tasks by state</span><button class="copy-btn" type="button">Copy</button></div>
+<pre><code>const { agg } = await import("./sdks/typescript/src/client.ts")
+const byState = await db.collection("/projects/atlas/tasks")
+  .groupBy("done").aggregate({ tasks: agg.count() }).list()
+console.log(byState.groups)</code></pre>
+</div>
+<h3 id="geo-search">Find nearby places</h3>
+<p>Create a geographic index on the location field. Coordinates are in degrees and distances are in meters. For example, <code>places.nearGeo("loc", { lat: 48.8566, lng: 2.3522, radiusMeters: 5000 })</code> selects places within five kilometers of central Paris. Use <code>withinBox()</code> for a rectangle.</p>
+<h3 id="collection-groups">Read across projects</h3>
+<p><code>db.collectionGroup("tasks")</code> searches collections named <code>tasks</code> under different parents. Scope the search to the paths you need and use a collection-group index. Each candidate must pass its own read policy, including literal child overrides. An empty result under a row policy reports <code>snapshot_revision = 0</code>.</p>
+<p><a href="specs/semantic-contract.html#work-limits">Scan budgets</a> limit visits even if few records are returned. Narrow the index range or the parent scope when the server reports <code>QUERY_TOO_EXPENSIVE</code>.</p>
+</section>
 
-        <div class="callout cyan">
-          <strong>Zero-Config in <code>--dev</code>, Fail-Closed in Production:</strong>
-          In <code>--dev</code> mode, vector queries work immediately via a bounded SIMD scan and return an actionable
-          <code>SuggestedIndex</code> (including <code>kind: "vector"</code>, <code>dimensions</code>, and <code>metric</code>) when an index would accelerate the query.
-          In production, unindexed vector queries fail closed with <code>ErrorCode.INDEX_REQUIRED</code> so latency stays predictable.
-        </div>
+<section id="realtime">
+<h2>Watches and offline writes</h2>
+<p>A watch can follow one document, a collection or a supported query within one partition. It receives the starting state and then changes. Keep the connection open until you unsubscribe.</p>
+<div class="code-wrap">
+<div class="code-head"><span>Watch and release</span><button class="copy-btn" type="button">Copy</button></div>
+<pre><code>const stop = await db.collection("/projects/atlas/tasks").watch(event =&gt; {
+  console.log(event.type, event.resync ?? event.snapshot ?? event.deltas)
+})
+// Keep the watch while the view is open.
+await stop()</code></pre>
+</div>
+<p>When the server requests a resync, discard the cursor and cached view. Start a fresh watch after verifying the identity. Treat <code>security_revoked</code> as a reason to stop displaying the old result immediately. Retained query views default to 4 MiB per view, 16 MiB per tenant/principal and 128 MiB global.</p>
+<p>Use a single query for vector, hybrid, aggregate, geographic and collection-group results. For queued writes, use <code>OfflineHemefoxClient</code> and initialize it before reading from its local cache. The <a href="https://github.com/Elkyn/zdb/tree/blood-port/examples/kanban-realtime">Kanban example</a> shows edits made offline and replayed at reconnect.</p>
+<p><a href="specs/realtime.html#subscribe-and-resume">Resume a watch</a> · <a href="specs/realtime.html#token-refresh">Refresh a token</a></p>
+</section>
 
-        <div class="callout emerald">
-          <strong>RLS Safety &amp; Zero-Revision Redaction:</strong>
-          Compiled Row-Level Security is evaluated on <strong>every candidate before counting toward <code>k</code> or returning results</strong>.
-          For filtered or RLS-restricted queries, the engine automatically expands HNSW candidate exploration so authorized pages remain full.
-          When zero authorized documents match, ZDB redacts the response revision (<code>snapshot_revision = 0</code>) so unauthorized writes cannot leak metadata.
-        </div>
-
-        <h3>Creating a Vector Index</h3>
-        <p>
-          Create a vector index via the CLI or <code>POST /admin/index</code> by specifying <code>kind: "vector"</code>,
-          a single embedding field, <code>dimensions</code> (<code>1..4096</code>), and a distance <code>metric</code>
-          (<code>cosine</code>, <code>l2</code>, or <code>dot</code>; default <code>cosine</code>). Optional HNSW parameters
-          <code>m</code> (<code>4..64</code>, default <code>16</code>) and <code>ef_construction</code> (<code>16..512</code>, default <code>100</code>)
-          tune recall vs. memory.
-        </p>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>CLI &amp; HTTP — Create a 384-dim cosine vector index</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># CLI (builds online in background; --wait blocks until READY)</span>
-node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/docs/$id'</span> embedding \
-  --kind vector --dims <span class="num">384</span> --metric cosine --m <span class="num">16</span> --ef-construction <span class="num">100</span> --wait
-
-<span class="cm"># HTTP API (POST /admin/index)</span>
-curl -fsS -X POST http://127.0.0.1:7654/admin/index \
-  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> \
-  -H <span class="str">"Content-Type: application/json"</span> \
-  -d <span class="str">'{
-    "action": "create",
-    "collection_pattern": "/orgs/$orgId/docs/$id",
-    "kind": "vector",
-    "fields": [{ "name": "embedding", "direction": "asc" }],
-    "dimensions": 384,
-    "metric": "cosine",
-    "m": 16,
-    "ef_construction": 100
-  }'</span></code></pre>
-        </div>
-
-        <h3>Embedding Storage: Packed <code>Float32Array</code> Bytes vs. JSON Arrays</h3>
-        <p>
-          ZDB indexes embeddings stored as either standard JSON number arrays (<code>number[]</code>) or compact
-          <strong>packed little-endian <code>f32</code> bytes</strong> (<code>Uint8Array</code> view over a <code>Float32Array</code>).
-          Packed bytes use 4 bytes per dimension (~3&ndash;4&times; smaller on disk and zero JSON float parsing on read/index).
-        </p>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>TypeScript SDK — Store embeddings &amp; run hybrid where + fulltext + nearVector queries</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="kw">const</span> docs = () =&gt; client.<span class="fn">collection</span>(<span class="str">"/orgs/acme/docs"</span>);
-
-<span class="cm">// Option A: Compact packed little-endian f32 bytes (recommended for high-dim embeddings)</span>
-<span class="kw">const</span> vec = <span class="kw">new</span> <span class="ty">Float32Array</span>([<span class="num">0.12</span>, -<span class="num">0.34</span>, <span class="num">0.56</span>]);
-<span class="kw">await</span> <span class="fn">docs</span>().<span class="fn">doc</span>(<span class="str">"d1"</span>).<span class="fn">set</span>({
-  title: <span class="str">"Raft Storage Guide"</span>,
-  category: <span class="str">"guide"</span>,
-  embedding: <span class="kw">new</span> <span class="ty">Uint8Array</span>(vec.buffer, vec.byteOffset, vec.byteLength),
-});
-
-<span class="cm">// Option B: Plain JSON number[] (convenient for prototypes &amp; HTTP clients)</span>
-<span class="kw">await</span> <span class="fn">docs</span>().<span class="fn">doc</span>(<span class="str">"d2"</span>).<span class="fn">set</span>({
-  title: <span class="str">"Backup &amp; PITR Guide"</span>,
-  category: <span class="str">"guide"</span>,
-  embedding: [<span class="num">0.11</span>, -<span class="num">0.30</span>, <span class="num">0.52</span>],
-});
-
-<span class="cm">// Hybrid query combining scalar filter, full-text search, and vector similarity</span>
-<span class="kw">const</span> matches = <span class="kw">await</span> <span class="fn">docs</span>()
-  .<span class="fn">where</span>(<span class="str">"category"</span>, <span class="str">"=="</span>, <span class="str">"guide"</span>)
-  .<span class="fn">fulltext</span>(<span class="str">"title"</span>, <span class="str">"storage"</span>)
-  .<span class="fn">nearVector</span>(<span class="str">"embedding"</span>, queryVec, {
-    metric: <span class="str">"cosine"</span>,
-    efSearch: <span class="num">64</span>,
-    maxDistance: <span class="num">0.4</span>,
-  })
-  .<span class="fn">limit</span>(<span class="num">10</span>)
-  .<span class="fn">get</span>();
-
-<span class="cm">// Or call .list() for ResultEnvelope (res.distances &amp; per-record rec.distance)</span>
-<span class="kw">const</span> res = <span class="kw">await</span> <span class="fn">docs</span>()
-  .<span class="fn">where</span>(<span class="str">"category"</span>, <span class="str">"=="</span>, <span class="str">"guide"</span>)
-  .<span class="fn">nearVector</span>(<span class="str">"embedding"</span>, queryVec, { metric: <span class="str">"cosine"</span>, efSearch: <span class="num">64</span>, maxDistance: <span class="num">0.4</span> })
-  .<span class="fn">limit</span>(<span class="num">10</span>)
-  .<span class="fn">list</span>();
-console.<span class="fn">log</span>(res.distances, res.data[<span class="num">0</span>]?.distance);</code></pre>
-        </div>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>HTTP &amp; CLI — Hybrid vector query via POST /admin/query and zdb query</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># HTTP API (items include "distance" when "vector" is specified)</span>
-curl -fsS -X POST http://127.0.0.1:7654/admin/query \
-  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> \
-  -H <span class="str">"Content-Type: application/json"</span> \
-  -d <span class="str">'{
-    "collection": "/orgs/acme/docs",
-    "filters": [{ "field": "category", "op": "==", "value": "guide" }],
-    "fulltext": { "field": "title", "text": "storage" },
-    "vector": {
-      "field": "embedding",
-      "values": [0.1, -0.2, 0.3],
-      "metric": "cosine",
-      "ef_search": 64,
-      "max_distance": 0.4
-    },
-    "limit": 10
-  }'</span>
-
-<span class="cm"># CLI</span>
-node cli/zdb.mjs query /orgs/acme/docs \
-  --vector-field embedding \
-  --vector <span class="str">'[0.1, -0.2, 0.3]'</span> \
-  --metric cosine \
-  --ef-search <span class="num">64</span> \
-  --max-distance <span class="num">0.4</span> \
-  --limit <span class="num">10</span></code></pre>
-        </div>
-
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Metric</th><th>Distance Formula</th><th>Best For</th></tr></thead>
-            <tbody>
-              <tr><td><code>cosine</code> (default)</td><td><code>1 - cos(u, v)</code> on pre-normalized unit vectors (<code>0</code> = identical, <code>2</code> = opposite)</td><td>Text &amp; multimodal embeddings where direction matters more than magnitude</td></tr>
-              <tr><td><code>l2</code></td><td>Squared Euclidean distance <code>&Sigma;(u<sub>i</sub> - v<sub>i</sub>)&sup2;</code> (<code>0</code> = identical)</td><td>Spatial coordinates and embeddings trained with Euclidean loss</td></tr>
-              <tr><td><code>dot</code></td><td>Negative inner product <code>-&Sigma;(u<sub>i</sub> &middot; v<sub>i</sub>)</code> (lower distance = higher dot product)</td><td>Maximum inner product search (MIPS) on unnormalized ranking vectors</td></tr>
-            </tbody>
-          </table>
-        </div>
-
-        <h3 id="hybrid-rrf">Hybrid Search (BM25 + Vector RRF) &amp; Pure BM25 Scoring</h3>
-        <p>
-          Beyond filtered vector search, ZDB supports <strong>Hybrid Search (BM25 + Vector RRF)</strong> via <code>POST /admin/query</code> (and binary wire <code>QueryReq</code> <code>ext_flags &amp; 0x02</code>), fusing lexical <strong>Okapi BM25</strong> (<code>fulltext</code> leg) and <strong>HNSW Vector Similarity</strong> (<code>vector</code> leg) with weighted <strong>Reciprocal Rank Fusion</strong>:
-          <code>score(d) = bm25_weight / (rrf_k + rank_bm25(d)) + vector_weight / (rrf_k + rank_vector(d))</code>.
-          Pass <code>hybrid.bm25_only: true</code> (or top-level <code>fulltext_score: true</code>) for pure BM25 lexical ranking without a vector leg.
-        </p>
-
-        <div class="callout emerald">
-          <strong>Strict Post-RLS BM25 IDF &amp; Score Redaction (Default):</strong>
-          Under active residual RLS, ZDB enforces <code>can_list</code> on candidates <strong>before</strong> computing BM25 corpus statistics (<code>N</code>, <code>df</code>, <code>avgdl</code>) and dense 1-based leg ranks, and omits raw <code>bm25_score</code> from responses (binary <code>score_flags = 0x00</code>) so corpus-wide term frequencies cannot leak unauthorized documents.
-        </div>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>HTTP — Hybrid Search (BM25 + Vector RRF) &amp; pure BM25 scoring via POST /admin/query</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># Hybrid RRF query (returns item.score, item.distance, and item.bm25_score when no residual RLS applies)</span>
-curl -fsS -X POST http://127.0.0.1:7654/admin/query \
-  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
-  -d <span class="str">'{
-    "collection": "/orgs/acme/docs",
-    "filters": [{ "field": "category", "op": "==", "value": "guide" }],
-    "fulltext": { "field": "body", "text": "multi-raft failover" },
-    "vector": { "field": "embedding", "values": [0.1, -0.2, 0.3], "metric": "cosine" },
-    "hybrid": {
-      "rrf_k": 60,
-      "bm25_weight": 1.0,
-      "vector_weight": 1.0,
-      "bm25_k1": 1.2,
-      "bm25_b": 0.75,
-      "candidate_multiplier": 4
-    },
-    "limit": 10
-  }'</span>
-
-<span class="cm"># Pure BM25 lexical ranking (no vector leg required)</span>
-curl -fsS -X POST http://127.0.0.1:7654/admin/query \
-  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
-  -d <span class="str">'{
-    "collection": "/orgs/acme/docs",
-    "fulltext": { "field": "body", "text": "point-in-time recovery" },
-    "fulltext_score": true,
-    "limit": 10
-  }'</span></code></pre>
-        </div>
-      </section>
-
-      <!-- 5. Server-Side Aggregations, Geo / Spatial Search & Collection Group Queries -->
-      <section id="advanced-queries">
-        <h2>5. Server-Side Aggregations, Geo &amp; Collection Group Queries</h2>
-        <p>
-          ZDB executes analytics, spatial lookups, and cross-partition sub-collection queries natively inside the Zig engine
-          (via <code>POST /admin/query</code> and the binary wire protocol) — all with strict pre-execution RLS, deterministic ordering, and hard resource budgets.
-        </p>
-
-        <h3 id="aggregations">Server-Side Aggregations</h3>
-        <p>
-          Compute <code>count</code> (<code>COUNT(*)</code> or non-null <code>COUNT(field)</code>), <code>sum</code>, <code>avg</code>, <code>min</code>, and <code>max</code>
-          (<code>1..8</code> expressions) grouped by <code>0..4</code> fields, with <code>group_order_by</code> (by group field or alias) and <code>group_limit</code> (<code>1..4096</code>).
-          Integer-only sums accumulate in exact signed <strong><code>i128</code></strong> (order-independent, checked <code>i64</code> bounds on finalize), while floating-point <code>sum</code> and <code>avg</code> use <strong>Neumaier compensated summation</strong> (and exact weighted partial merging across partitions).
-        </p>
-        <ul>
-          <li><strong>Pre-Aggregation RLS &amp; Redaction:</strong> Row-level <code>can_list</code> runs strictly before filters, grouping, type validation (<code>TYPE_MISMATCH</code>), and overflow checks (<code>NUMERIC_OVERFLOW</code>). Empty authorized results return <code>groups: []</code> with <code>snapshot_revision = 0</code>.</li>
-          <li><strong><code>absent</code> vs. <code>null</code> Groups:</strong> Missing group fields are distinct from explicit <code>null</code> values (omitted from JSON group <code>key</code> objects so <code>{}</code> and <code>{"region": null}</code> never collide).</li>
-          <li><strong>Hard Budgets &amp; Streaming:</strong> Default <code>1,000</code> groups (hard cap <code>4,096</code>), <code>4 MiB</code> aggregate memory, <code>100,000</code> scanned rows, and <code>32,768</code> RLS-filtered rows per branch; eligible composite indexes covering equality prefix + <code>group_by</code> stream in <code>O(1)</code> active group memory.</li>
-        </ul>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>HTTP — Grouped Server-Side Aggregation with Extended Filter Operators</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code>curl -fsS -X POST http://127.0.0.1:7654/admin/query \
-  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
-  -d <span class="str">'{
-    "collection": "/orgs/acme/orders",
-    "filters": [
-      { "field": "sku", "op": "startsWith", "value": "ENT-" },
-      { "field": "status", "op": "not-in", "value": ["cancelled", "draft"] },
-      { "field": "paidAt", "op": "exists", "value": true }
-    ],
-    "group_by": ["region"],
-    "aggregations": [
-      { "alias": "orders", "op": "count" },
-      { "alias": "revenue", "op": "sum", "field": "amount" },
-      { "alias": "avg_order", "op": "avg", "field": "amount" },
-      { "alias": "max_order", "op": "max", "field": "amount" }
-    ],
-    "group_order_by": [{ "field": "revenue", "direction": "desc" }],
-    "group_limit": 20
-  }'</span></code></pre>
-        </div>
-
-        <h3 id="geo-search">Geo / Spatial Search</h3>
-        <p>
-          Index geographic coordinates with a 64-bit <strong>Hilbert space-filling curve</strong> (<code>kind: "geo"</code>, optional leading equality prefix fields) supporting both canonical <code>{ "lat": 48.8566, "lng": 2.3522 }</code> (or read-only <code>lon</code>) and GeoJSON <code>{ "type": "Point", "coordinates": [lng, lat] }</code>.
-          Query via <code>geo.near</code> (exact WGS-84 spherical Haversine distance in meters, default cap <code>200 km</code>, hard cap <code>20,015 km</code>, sorted by <code>distance_m ASC, path ASC</code>) or <code>geo.within_box</code>.
-          Bounding boxes crossing the <code>&plusmn;180&deg;</code> anti-meridian (<code>min_lng &gt; max_lng</code>) and polar caps are handled seamlessly, RLS runs strictly before Haversine/Top-K, and Geo queries compose cleanly with filters, <strong>Server-Side Aggregations</strong>, and <strong>Collection Group Queries</strong>.
-        </p>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>HTTP — Geo / Spatial radius (near) and bounding-box (within_box) queries</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># Radius search (items include "distance_m" in meters)</span>
-curl -fsS -X POST http://127.0.0.1:7654/admin/query \
-  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
-  -d <span class="str">'{
-    "collection": "/orgs/acme/stores",
-    "filters": [{ "field": "category", "op": "==", "value": "coffee" }],
-    "geo": {
-      "field": "location",
-      "near": { "lat": 48.8566, "lng": 2.3522, "radius_meters": 3000 }
-    },
-    "limit": 10
-  }'</span>
-
-<span class="cm"># Anti-meridian-safe bounding box (min_lng &gt; max_lng wraps across ±180°)</span>
-curl -fsS -X POST http://127.0.0.1:7654/admin/query \
-  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
-  -d <span class="str">'{
-    "collection": "/orgs/acme/vessels",
-    "geo": {
-      "field": "location",
-      "within_box": { "min_lat": -20.0, "min_lng": 175.0, "max_lat": 20.0, "max_lng": -175.0 }
-    },
-    "limit": 50
-  }'</span></code></pre>
-        </div>
-
-        <h3 id="collection-groups">Collection Group Queries</h3>
-        <p>
-          Query all sub-collections sharing a <code>collection_id</code> (e.g., every <code>comments</code> sub-collection across <code>/orgs/$orgId/posts/$postId/comments</code>) in one bounded cross-partition scatter-gather query — optionally restricted by <code>scope_prefix</code> and document depth bounds (<code>min_depth</code> / <code>max_depth</code> in <code>2..32</code>).
-        </p>
-        <ul>
-          <li><strong>Fail-Closed Static RLS Feasibility Gate:</strong> Before scanning any partition, the planner verifies at least one registered policy matching <code>collection_id</code> (and <code>scope_prefix</code>) can statically allow <code>can_list</code>; otherwise it short-circuits with zero storage reads and <code>snapshot_revision = 0</code>.</li>
-          <li><strong>Mandatory Per-Document <code>can_list</code>:</strong> Collection group execution never reuses a single-parent policy across documents; every candidate evaluates full <code>canList</code> against its own concrete path and bound <code>$pathVar</code>s.</li>
-          <li><strong>Indexes &amp; Budgets:</strong> Requires a matching <code>READY</code> <code>collection_group: true</code> index in production (<code>**/collectionId/$docId</code>) and enforces cross-partition budgets (default <code>max_partitions = 32</code>, <code>max_total_scan_records = 16,000</code>). Composable with filters, <strong>Server-Side Aggregations</strong>, and <strong>Geo / Spatial Search</strong> (not combinable with vector/hybrid search in v1).</li>
-        </ul>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>HTTP — Collection Group Query with scope_prefix and Extended Filter Operators</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code>curl -fsS -X POST http://127.0.0.1:7654/admin/query \
-  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
-  -d <span class="str">'{
-    "collection_group": {
-      "collection_id": "comments",
-      "scope_prefix": "/orgs/acme",
-      "min_depth": 4,
-      "max_depth": 6
-    },
-    "filters": [
-      { "field": "status", "op": "==", "value": "published" },
-      { "field": "tags", "op": "array-contains-any", "value": ["featured", "pinned"] }
-    ],
-    "order_by": [{ "field": "createdAt", "direction": "desc" }],
-    "limit": 25
-  }'</span></code></pre>
-        </div>
-      </section>
-
-      <!-- 6. Realtime & Offline SDKs -->
-      <section id="realtime">
-        <h2>6. Realtime Subscriptions &amp; Offline-First SDKs</h2>
-        <p>
-          Every subscription runs over ZDB's binary WebSocket wire protocol (on Node.js, <code>@zdb/sdk</code> automatically uses a
-          zero-dependency RFC 6455 transport on <code>node:net</code>/<code>node:tls</code>, while browsers/Deno/Workers use standard <code>WebSocket</code>).
-        </p>
-        <ul>
-          <li><strong>Class A / B / C Subscriptions:</strong> Exact-path watches, direct collection streams, and filtered/sorted top-K live views (<code>ORDER BY ... LIMIT K</code>) emitting <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, <code>VIEW_EXIT</code>, and <code>VIEW_INVALIDATE</code>.</li>
-          <li><strong>Reconnect, Cursor Resume &amp; Backpressure:</strong> On <code>ZdbClient</code>, <code>autoReconnect: true</code> is <strong>opt-in</strong> (default <code>false</code>). Subscriptions receive <code>snapshot</code>, <code>delta</code>, and <code>resync</code> events; track the latest public <code>Cursor</code> (<code>{ databaseEpoch, partitionId, revision, queryHash, securityVersion, partitionCursors }</code>) and re-subscribe with <code>{ cursor }</code> on reconnect (<code>OfflineZdbClient</code> manages re-subscription &amp; outbox replay automatically). Slow sockets are capped by <code>--ws-max-pending-bytes</code> and receive a clean <code>FORCE_RESYNC</code> before OOM.</li>
-          <li><strong>Offline-First (<code>OfflineZdbClient</code>):</strong> Keeps a local normalized cache backed by <strong>Memory</strong>, <strong>IndexedDB</strong>, <strong>OPFS</strong>, or <strong>Hybrid</strong> (browser) — plus Node.js <strong>N-API</strong> (<code>libzdb</code>) for embedded LSM storage. If IndexedDB is unavailable (e.g., Node.js without passing a custom <code>storage</code> adapter), <code>OfflineZdbClient</code> falls back to volatile in-memory storage and logs a warning. Provides <strong>synchronous local reads (no network round-trip)</strong> via <code>getSync()</code>/<code>listSync()</code>, optimistic mutations, durable outbox replay, conflict resolution (<code>ctx.retryWith(...)</code> / <code>ctx.discard()</code>), and automatic <code>database_epoch</code> reset after backups/restores.</li>
-        </ul>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>Filtered live watch handling snapshot, delta &amp; resync events</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="kw">let</span> lastCursor;
-
-<span class="cm">// Live filtered view: server pushes initial snapshot, matching deltas, or resync signals</span>
-<span class="kw">const</span> unsubscribe = <span class="kw">await</span> client
-  .<span class="fn">collection</span>&lt;<span class="ty">Post</span>&gt;(<span class="str">"/orgs/acme/posts"</span>)
-  .<span class="fn">where</span>(<span class="str">"status"</span>, <span class="str">"=="</span>, <span class="str">"open"</span>)
-  .<span class="fn">orderBy</span>(<span class="str">"score"</span>, <span class="str">"desc"</span>)
-  .<span class="fn">limit</span>(<span class="num">20</span>)
-  .<span class="fn">watch</span>((event) =&gt; {
-    <span class="kw">if</span> (event.cursor) lastCursor = event.cursor;
-    <span class="kw">if</span> (event.type === <span class="str">"snapshot"</span>) <span class="fn">renderAll</span>(event.snapshot ?? []);
-    <span class="kw">if</span> (event.type === <span class="str">"delta"</span>) <span class="fn">applyDeltas</span>(event.deltas ?? []);
-    <span class="kw">if</span> (event.type === <span class="str">"resync"</span>) <span class="fn">handleResync</span>(event.resync);
-  });
-
-<span class="cm">// Later, during component unmount or shutdown:</span>
-<span class="kw">async function</span> <span class="fn">cleanup</span>() {
-  <span class="kw">await</span> <span class="fn">unsubscribe</span>();
-}</code></pre>
-        </div>
-      </section>
-
-      <!-- 7. Security & Compiled RLS -->
-      <section id="security">
-        <h2>7. Authentication &amp; Compiled Row-Level Security (RLS)</h2>
-        <p>
-          ZDB enforces RFC 8725 JWT verification (<code>HS256</code>, <code>RS256</code>, <code>ES256</code>, <code>EdDSA</code>,
-          <code>iss</code>/<code>aud</code>/<code>exp</code>, and HTTPS OIDC JWKS with 5-minute TTL caching &amp; 10-second anti-DoS refresh cooldown).
-          The JWT <code>sub</code> claim maps directly to <code>auth.uid</code>, while privileged admin APIs (schema mutations, indexes, RLS, memberships, boundaries, GC, backup/restore, and <code>ensureIndex</code>) require <code>role: "admin"</code> or <code>admin: true</code> in JWT claims.
-        </p>
-        <p>
-          RLS rules compile into a deterministic AST evaluator and are <strong>evaluated before <code>LIMIT</code></strong> so hidden
-          records never alter page sizes or count results. At query time, <code>PreparedListPolicy</code> resolves collection policies
-          once per query for near-zero per-row overhead.
-        </p>
-
-        <h3>Dev JWT Minting Recipe (HS256)</h3>
-        <p>
-          When running with <code>ZDB_JWT_HS256_SECRET</code> (or Docker Compose's local dev secret), mint short-lived tokens in one line with <code>node cli/zdb.mjs dev-token --sub alice --role admin</code>, or copy the zero-dependency script below (for production Clerk, Auth0, Supabase, Firebase, and BetterAuth setups, see the <a href="specs/auth-providers.html">OIDC Auth Providers Guide</a>):
-        </p>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>dev-token.mjs — Mint HS256 dev JWTs (sub → auth.uid; role: "admin" or admin: true for privileged admin APIs)</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="kw">import</span> crypto <span class="kw">from</span> <span class="str">"node:crypto"</span>;
-
-<span class="kw">const</span> secret = process.env.ZDB_JWT_HS256_SECRET || <span class="str">"zdb-local-dev-jwt-secret-change-in-prod-32b"</span>;
-<span class="kw">const</span> b64u = (v) =&gt; Buffer.<span class="fn">from</span>(JSON.<span class="fn">stringify</span>(v)).<span class="fn">toString</span>(<span class="str">"base64url"</span>);
-
-<span class="kw">const</span> header = { alg: <span class="str">"HS256"</span>, typ: <span class="str">"JWT"</span> };
-<span class="kw">const</span> payload = {
-  sub: process.argv[<span class="num">2</span>] || <span class="str">"alice"</span>,          <span class="cm">// maps to auth.uid in RLS</span>
-  role: process.argv[<span class="num">3</span>] || <span class="str">"admin"</span>,         <span class="cm">// role: "admin" or admin: true grants privileged admin API access</span>
-  iss: <span class="str">"https://auth.zdb.local/"</span>,
-  aud: <span class="str">"zdb-api"</span>,
-  exp: Math.<span class="fn">floor</span>(Date.<span class="fn">now</span>() / <span class="num">1000</span>) + <span class="num">3600</span>,
-};
-
-<span class="kw">const</span> body = <span class="str">`${b64u(header)}.${b64u(payload)}`</span>;
-<span class="kw">const</span> sig = crypto.<span class="fn">createHmac</span>(<span class="str">"sha256"</span>, secret).<span class="fn">update</span>(body).<span class="fn">digest</span>(<span class="str">"base64url"</span>);
-console.<span class="fn">log</span>(<span class="str">`${body}.${sig}`</span>);</code></pre>
-        </div>
-
-        <h3>Full Declarative <code>zdb.json</code> Schema</h3>
-        <p>
-          <code>node cli/zdb.mjs apply -f zdb.json</code> executes all four declarative sections sequentially:
-          <code>boundaries</code> → <code>indexes</code> → <code>rls</code> → <code>memberships</code>.
-        </p>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>zdb.json — Boundaries, composite index, compiler-valid RLS v1 policy, and org memberships</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code>{
-  <span class="str">"boundaries"</span>: [
+<section id="security">
+<h2>Access control</h2>
+<p>Outside development mode, configure your JWT issuer, application audience and trusted key source. For a browser client on another origin, pass the exact origin in <code>--allowed-origins</code> or <code>HEMEFOX_ALLOWED_ORIGINS</code>. Use HTTPS and WSS for public traffic. Restrict Studio and administrative routes to operators.</p>
+<p>A row policy binds a path to read and write decisions. Ordinary users need a matching allow expression for each operation. An organization membership is distinct from the top-level token claims that authorize administration. Keep those claims under the issuer’s control.</p>
+<h3 id="schema">Declare a boundary, index and policy</h3>
+<p>In this example, the partition comes from the organization path segment. Alice is a member of Acme. A nonmember can read only public posts. Creation requires membership and a matching author ID. Review the update and delete rules separately before using a policy in your own application.</p>
+<details>
+<summary>Show the complete configuration</summary>
+<div class="code-wrap">
+<div class="code-head"><span>hemefox.json</span><button class="copy-btn" type="button">Copy</button></div>
+<pre><code>{
+  "boundaries": [
     {
-      <span class="str">"pattern"</span>: <span class="str">"/orgs/$orgId/posts/$postId"</span>,
-      <span class="str">"partition_source"</span>: <span class="str">"orgId"</span>,
-      <span class="str">"partition_is_literal"</span>: <span class="kw">false</span>
+      "pattern": "/orgs/$orgId/posts/$postId",
+      "partition_source": "orgId",
+      "partition_is_literal": false
     }
   ],
-  <span class="str">"indexes"</span>: [
+  "indexes": [
     {
-      <span class="str">"id"</span>: <span class="num">201</span>,
-      <span class="str">"name"</span>: <span class="str">"posts_status_score"</span>,
-      <span class="str">"collection_pattern"</span>: <span class="str">"/orgs/$orgId/posts"</span>,
-      <span class="str">"kind"</span>: <span class="str">"composite"</span>,
-      <span class="str">"state"</span>: <span class="str">"building"</span>,
-      <span class="str">"fields"</span>: [
-        { <span class="str">"name"</span>: <span class="str">"status"</span>, <span class="str">"direction"</span>: <span class="str">"asc"</span> },
-        { <span class="str">"name"</span>: <span class="str">"score"</span>, <span class="str">"direction"</span>: <span class="str">"desc"</span> }
+      "id": 201,
+      "name": "posts_status_score",
+      "collection_pattern": "/orgs/$orgId/posts",
+      "kind": "composite",
+      "state": "building",
+      "fields": [
+        { "name": "status", "direction": "asc" },
+        { "name": "score", "direction": "desc" }
       ]
     }
   ],
-  <span class="str">"rls"</span>: [
+  "rls": [
     {
-      <span class="str">"pattern"</span>: <span class="str">"/orgs/$orgId/posts/$postId"</span>,
-      <span class="str">"can_get"</span>: <span class="str">"isMember($orgId) || record.visibility == 'public'"</span>,
-      <span class="str">"can_list"</span>: <span class="str">"isMember($orgId) || record.visibility == 'public'"</span>,
-      <span class="str">"can_create"</span>: <span class="str">"isMember($orgId) &amp;&amp; newRecord.authorId == auth.uid"</span>,
-      <span class="str">"can_update"</span>: <span class="str">"(record.authorId == auth.uid &amp;&amp; newRecord.authorId == record.authorId) || isMember($orgId, ['admin']) || auth.claims.role == 'admin'"</span>,
-      <span class="str">"can_delete"</span>: <span class="str">"isMember($orgId, ['admin']) || auth.claims.role == 'admin'"</span>
+      "pattern": "/orgs/$orgId/posts/$postId",
+      "can_get": "isMember($orgId) || record.visibility == 'public'",
+      "can_list": "isMember($orgId) || record.visibility == 'public'",
+      "can_create": "isMember($orgId) &amp;&amp; newRecord.authorId == auth.uid",
+      "can_update": "(record.authorId == auth.uid &amp;&amp; newRecord.authorId == record.authorId) || isMember($orgId, ['admin']) || auth.claims.role == 'admin'",
+      "can_delete": "isMember($orgId, ['admin']) || auth.claims.role == 'admin'"
     }
   ],
-  <span class="str">"memberships"</span>: [
-    { <span class="str">"org_id"</span>: <span class="str">"acme"</span>, <span class="str">"uid"</span>: <span class="str">"alice"</span>, <span class="str">"role"</span>: <span class="str">"member"</span> }
+  "memberships": [
+    { "org_id": "acme", "uid": "alice", "role": "member" }
   ]
 }</code></pre>
-        </div>
+</div>
+</details>
+<p><a href="snippets/rls_example.json" download="hemefox.json">Download the configuration</a> or use the copy under <code>docs/snippets/</code>. Follow the <a href="specs/auth-providers.html#run-a-local-policy-check">local policy check</a> to test it with two identities on a separate, authenticated server.</p>
+</section>
 
-        <h3>RLS V1 Grammar Reference</h3>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Category</th><th>Allowed / Rejected Syntax</th></tr></thead>
-            <tbody>
-              <tr><td><strong>Roots &amp; Variables</strong></td><td><code>auth.uid</code>, <code>auth.authenticated</code>, <code>auth.claims.&lt;key&gt;</code>, <code>record</code> / <code>record.&lt;field&gt;</code> (existing record; in <code>can_create</code>, root <code>record == null</code> is <code>true</code> while field access <code>record.&lt;field&gt; == null</code> evaluates to <code>false</code> because fields are <code>absent</code> — check <code>newRecord.*</code>), <code>newRecord</code> / <code>newRecord.&lt;field&gt;</code> (incoming record in <code>can_create</code>/<code>can_update</code>), <code>$pathVar</code></td></tr>
-              <tr><td><strong>Operators &amp; Ordering</strong></td><td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in</code>, <code>&amp;&amp;</code>, <code>||</code>, <code>!</code>, parentheses <code>(...)</code>, list literals <code>['a', 'b']</code>. Ordering (<code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>) across incompatible value ranks or on <code>null</code>, booleans, arrays, or objects returns <code>false</code>.</td></tr>
-              <tr><td><strong>Built-in Function</strong></td><td><code>isMember(org[, role | [roles]])</code> — e.g. <code>isMember($orgId)</code>, <code>isMember($orgId, 'admin')</code>, <code>isMember($orgId, ['admin', 'editor'])</code></td></tr>
-              <tr><td><strong>Forbidden Constructs &amp; Reserved Words</strong></td><td>Method calls (<code>.contains()</code>, <code>.matches()</code>), <code>get()</code>, loops/macros, dynamic bracket indexing (<code>record[k]</code>), non-ZDB roots (<code>request.*</code>, <code>existing.*</code>, <code>resource.*</code>), and reserved identifiers rejected even as field names (e.g., <code>get</code>, <code>ref</code>, <code>map</code>, <code>filter</code>, <code>all</code>, <code>exists</code> — full 18-word list in <a href="specs/semantic-contract.html#7-compiled-v1-rls-evaluation-contract">Semantic Contract §7</a>) — rejected at compile time with HTTP <code>400</code></td></tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
+<section id="internals">
+<h2>Storage and retries</h2>
+<p>A partition owns a revision counter, a change journal and mutation receipts. A synchronous write reaches the write-ahead log before it is acknowledged. Recent records live in memory. Sorted tables and compaction organize their versions on disk. A snapshot pins the versions a reader needs.</p>
+<p>Retry an uncertain write with its original client ID, mutation ID and body. The principal-scoped receipt key is <code>(partition_id, principal_key, client_id, mutation_id)</code>. A different payload can return <code>IDEMPOTENCY_CONFLICT</code>. A raw client-ID receipt can match only when <code>request_hash == null</code>.</p>
+<p>The engine checks write permission before <code>RECEIPT_EXPIRED</code>. After expiry, inspect the application state before starting another mutation. A missing receipt cannot prove whether a write was committed.</p>
+<p><a href="specs/storage.html#file-synchronization">File synchronization</a> · <a href="specs/semantic-contract.html#receipts-and-retries">Receipt semantics</a></p>
+</section>
 
-      <!-- 8. Storage & Architecture Internals -->
-      <section id="internals">
-        <h2>8. Storage Engine &amp; Architecture Internals</h2>
-        <div class="code-wrap">
-          <div class="code-head"><span>System Topology</span></div>
-          <pre><code>          SDKs (TS / React / Swift / Kotlin · Binary WS + RAM Mirror + Outbox)
-                                          │
-                                          ▼
-            Stateless Edge Gateway (--mode=gateway · OIDC JWKS · Backpressure)
-                                          │  X25519 + ChaCha20-Poly1305 AEAD
-                                          ▼
-        ┌───────────────────────────────────────────────────────────────────┐
-        │  Stateful Core (--mode=single-node | --mode=core · Raft/MultiRaft)│
-        │   Rule-Based Planner &amp; PreparedListPolicy RLS · Realtime A/B/C    │
-        │   PartitionEngine (MVCC · OCC · Idempotency Receipts · GC)        │
-        │   LsmEngine (Pre-Zeroed CRC32C WAL · 2-Phase Group Commit ·       │
-        │              SSTable v2 Restart Points · Zero-Copy BlockCache)    │
-        └─────────────────────────────────┬─────────────────────────────────┘
-                                          │  SHA-256 / HMAC-SHA256 Verified
-                                          ▼
-                           S3 / GCS / Local Archive Store (PITR)</code></pre>
-        </div>
+<section id="deploy">
+<h2>Deployment and backups</h2>
+<p>Run one process per data directory. For replicated service, give every core a stable node ID and its own durable volume. Gateways accept both <code>/ws</code> and <code>/v1/ws</code>. Restrict core RPC and Raft listeners to the private network.</p>
+<div class="table-wrap"><table aria-label="Monitoring endpoints">
+<thead><tr><th>Endpoint</th><th>What it tells you</th></tr></thead>
+<tbody>
+<tr><td><code>/healthz</code></td><td>The HTTP service is running.</td></tr>
+<tr><td><code>/readyz</code></td><td>In single-node, Core, and Gateway modes, an unauthenticated probe returns only <code>{"ready":true}</code> or <code>{"ready":false}</code>. A gateway needs at least one ready core.</td></tr>
+<tr><td><code>/metrics</code></td><td>Prometheus counters. Use <code>--metrics-require-auth</code> to require a monitoring or administrator token.</td></tr>
+</tbody></table></div>
+<p>Keep backups outside the data volume. Configure <code>--archive-signing-key-file</code> or <code>HEMEFOX_ARCHIVE_SIGNING_KEY_FILE</code> and keep a separate copy of the signing key. During restore, pass <code>--signing-key-file</code>. A signature verifies integrity. It cannot prove that a checkpoint is the latest one. Keep an independent record of the expected recovery point and consider immutable retention such as Object Lock.</p>
+<p>Restore to a new directory and verify it before switching traffic. The <a href="specs/deploy-topologies.html">deployment guide</a> includes single-node and replicated configurations and a point-in-time recovery example.</p>
+</section>
 
-        <ul>
-          <li><strong>Zero <code>@cImport</code> in <code>core/</code>:</strong> Pure Zig core compiling identically to Linux, macOS, C-ABI, Node-API, and <code>wasm32-freestanding</code>.</li>
-          <li><strong>Pre-Zeroed 16 MiB WAL + Atomic Staging:</strong> Eliminates ext4/XFS <code>i_size</code> metadata journal barriers on <code>fdatasync</code> (cutting single-client durable commit latency from <code>1.26 ms</code> → <code>0.55 ms</code>), staged atomically via <code>wal_init.tmp</code> + <code>seg_id</code> verification.</li>
-          <li><strong>2-Phase Group Commit &amp; <code>durable_seq</code> Fence:</strong> Exclusive engine lock is released before <code>fdatasync</code> so readers never stall on disk sync, while all public reads, GC, CoreRPC deltas, and background MemTable flushes strictly honor <code>durable_seq</code> and fail-stop poison invariants.</li>
-          <li><strong>SSTable v2 (<code>ZDBSST02</code>) &amp; Zero-Copy <code>BlockCache</code>:</strong> 16-entry restart arrays for intra-block binary search (100% backwards-compatible with v1), adaptive 4 KiB blocks for large docs, zero-copy <code>Mode.raw</code> cache pinning, 14-bit Bloom + prefix Bloom filters, and lock-free refcounted <code>PosixStorageIO</code> handles.</li>
-          <li><strong>Multi-Raft Partition Routing:</strong> When <code>--raft-groups=N</code> is enabled, user partitions map deterministically to consensus groups via <code>fnv1a64(partition_id) % N</code>, while reserved <code>__*</code> internal partitions always map to group <code>0</code>.</li>
-        </ul>
-      </section>
+<section id="cli">
+<h2>Command line</h2>
+<p>The server executable is <code>hemefox</code>. The Node.js administration tool is <code>hemefoxctl</code>. Run it from the checkout with <code>node cli/hemefoxctl.mjs</code>. Use <code>--url</code> or <code>HEMEFOX_URL</code> for a different HTTP base URL. For protected operations, supply a bearer token via <code>--token-file</code>, <code>--token-stdin</code> or <code>HEMEFOX_TOKEN</code>.</p>
+<div class="code-wrap">
+<div class="code-head"><span>Inspect the server</span><button class="copy-btn" type="button">Copy</button></div>
+<pre><code>node cli/hemefoxctl.mjs health
+node cli/hemefoxctl.mjs schema
+node cli/hemefoxctl.mjs plan -f docs/snippets/rls_example.json --json</code></pre>
+</div>
+<p><code>plan</code> reads the schema. <code>apply</code> sends each change separately. If a step fails, review the server state before retrying. See the <a href="https://github.com/Elkyn/zdb/blob/blood-port/cli/README.md">CLI guide</a> for queries and index management.</p>
+</section>
 
-      <!-- 9. Deploy Topologies & PITR -->
-      <section id="deploy">
-        <h2>9. Deployment Topologies, Backups &amp; PITR</h2>
-        <div class="callout emerald">
-          <strong>GCP / Cloud Run Ready:</strong> Ship the stateless Gateway on Cloud Run (scales 1–100, 60-min WS timeout, Direct VPC Egress) backed by a 3-node Kubernetes Raft StatefulSet (<code>deploy/k8s-core-statefulset.yaml</code>) or a single VPS binary.
-        </div>
+<section id="benchmarks">
+<h2>Measurements</h2>
+<p>The local and Compute Engine comparisons use Zig <code>8d57d98</code>. The six-engine measurements include client and transport costs. Embedded workloads isolate work inside a process. Only the E workloads use a live WebSocket server for the paired trials.</p>
+<!-- benchmark-tables -->
+<div class="bench-tables" data-tab-group>
+<div class="tabs" role="tablist" aria-label="Benchmark results">
+<button type="button" role="tab" class="tab active" data-tab="local">Mac · Six engines</button>
+<button type="button" role="tab" class="tab" data-tab="vm">GCP · Six engines</button>
+<button type="button" role="tab" class="tab" data-tab="embedded">Mac · Embedded</button>
+<button type="button" role="tab" class="tab" data-tab="ws">Mac · WebSocket</button>
+<button type="button" role="tab" class="tab" data-tab="vm-ws">GCP · WebSocket</button>
+</div>
+<div class="panel active" data-panel="local">
+<p class="machine">Apple M5 Max, 18 logical CPUs, 48 GiB RAM, macOS on APFS SSD. Hemefox and Zig requested F_FULLFSYNC.</p>
+<div class="table-wrap" role="region" tabindex="0" aria-label="Mac · Six engines">
+<table aria-label="Mac · Six engines"><thead><tr><th scope="col">Database</th><th scope="col">Get/s</th><th scope="col">Top 20/s</th><th scope="col">Insert/s</th><th scope="col">Deliveries/s</th></tr></thead>
+<tbody>
+<tr><th scope="row">Hemefox</th><td>133,880.6</td><td>47,058.1</td><td>3,256.4</td><td>3,988.2</td></tr>
+<tr><th scope="row">Zig 8d57d98</th><td>133,294.9</td><td>45,185.9</td><td>2,063.6</td><td>3,982.7</td></tr>
+<tr><th scope="row">PostgreSQL</th><td>106,162.5</td><td>49,851.3</td><td>2,145.8</td><td>3,998</td></tr>
+<tr><th scope="row">Redis</th><td>152,966.3</td><td>41,348.7</td><td>2,114.5</td><td>4,003.7</td></tr>
+<tr><th scope="row">SQLite</th><td>193,936.8</td><td>93,514.4</td><td>234.8</td><td>—</td></tr>
+<tr><th scope="row">RocksDB</th><td>185,692.3</td><td>20,050.4</td><td>697.9</td><td>—</td></tr>
+</tbody></table>
+</div>
+<p class="table-note">Six runs per engine with 10,000 documents, 16 clients and local development access. Fan-out counts deliveries to 16 subscribers. SQLite and RocksDB run in process and have no subscription adapter.</p>
+</div>
+<div class="panel" data-panel="vm">
+<p class="machine">Compute Engine us-central1-a, n2-standard-4, Intel Cascade Lake, 4 vCPUs, 16 GiB RAM, Debian 12 on a 50 GiB SSD persistent disk. Hemefox and Zig requested fdatasync.</p>
+<div class="table-wrap" role="region" tabindex="0" aria-label="GCP · Six engines">
+<table aria-label="GCP · Six engines"><thead><tr><th scope="col">Database</th><th scope="col">Get/s</th><th scope="col">Top 20/s</th><th scope="col">Insert/s</th><th scope="col">Deliveries/s</th></tr></thead>
+<tbody>
+<tr><th scope="row">Hemefox</th><td>26,585.4</td><td>7,652.1</td><td>9,186.6</td><td>16,670.2</td></tr>
+<tr><th scope="row">Zig 8d57d98</th><td>28,301.1</td><td>7,601.2</td><td>11,799.7</td><td>17,807.6</td></tr>
+<tr><th scope="row">PostgreSQL</th><td>15,248.3</td><td>6,544</td><td>14,526.7</td><td>15,445.5</td></tr>
+<tr><th scope="row">Redis</th><td>28,029.5</td><td>9,531.4</td><td>6,703.9</td><td>11,050.2</td></tr>
+<tr><th scope="row">SQLite</th><td>41,863.5</td><td>12,399.6</td><td>1,085.2</td><td>—</td></tr>
+<tr><th scope="row">RocksDB</th><td>48,210.2</td><td>3,701.5</td><td>2,474.1</td><td>—</td></tr>
+</tbody></table>
+</div>
+<p class="table-note">Six runs per engine with 10,000 documents, 16 clients and local development access. Fan-out counts deliveries to 16 subscribers. SQLite and RocksDB run in process and have no subscription adapter.</p>
+</div>
+<div class="panel" data-panel="embedded">
+<p class="machine">Apple M5 Max, 18 logical CPUs, 48 GiB RAM, macOS on APFS SSD. Hemefox and Zig requested F_FULLFSYNC.</p>
+<div class="table-wrap" role="region" tabindex="0" aria-label="Mac · Embedded">
+<table aria-label="Mac · Embedded"><thead><tr><th scope="col">Workload</th><th scope="col">Hemefox/s</th><th scope="col">Zig/s</th><th scope="col">Pair ratio</th><th scope="col">Range</th></tr></thead>
+<tbody>
+<tr><th scope="row">W1 · Exact LSM read</th><td>901,302.4</td><td>579,443.1</td><td>1.546</td><td>1.396–1.879</td></tr>
+<tr><th scope="row">W2 · Index write sweep</th><td>229.8</td><td>224.2</td><td>1.026</td><td>1.013–1.035</td></tr>
+<tr><th scope="row">W3 · 32 KiB patch</th><td>186.1</td><td>127.9</td><td>1.460</td><td>1.429–1.492</td></tr>
+<tr><th scope="row">W4 · Indexed top 20</th><td>30,052.7</td><td>27,275.1</td><td>1.191</td><td>1.044–1.495</td></tr>
+<tr><th scope="row">W5 · Selective RLS top 20</th><td>7,554.4</td><td>5,075.6</td><td>1.499</td><td>1.370–1.553</td></tr>
+<tr><th scope="row">W6 · Register idle context</th><td>12,730,828.8</td><td>7,152,739.4</td><td>1.774</td><td>0.910–2.032</td></tr>
+<tr><th scope="row">W7 · Mixed subscriptions</th><td>126.7</td><td>119.4</td><td>1.057</td><td>0.943–1.171</td></tr>
+<tr><th scope="row">W8 · Broadcast</th><td>136.3</td><td>127.7</td><td>1.070</td><td>0.701–1.109</td></tr>
+<tr><th scope="row">W9 · Reconnect</th><td>70,406.7</td><td>63,795.9</td><td>1.087</td><td>1.039–1.272</td></tr>
+<tr><th scope="row">W10 · Offline replay</th><td>6,920</td><td>6,620.4</td><td>1.037</td><td>0.923–1.116</td></tr>
+<tr><th scope="row">W11 · Subtree records removed</th><td>45,439.8</td><td>48,134.6</td><td>0.950</td><td>0.867–1.032</td></tr>
+<tr><th scope="row">W12 · Mixed load</th><td>242.6</td><td>220.8</td><td>1.090</td><td>1.067–1.102</td></tr>
+<tr><th scope="row">W13 · HNSW 128D</th><td>28,470.1</td><td>27,456.3</td><td>1.038</td><td>1.035–1.047</td></tr>
+<tr><th scope="row">W14 · Field filters</th><td>2,965.7</td><td>2,032.3</td><td>1.457</td><td>1.446–2.149</td></tr>
+<tr><th scope="row">W15 · Aggregation</th><td>1,385.9</td><td>1,050.1</td><td>1.318</td><td>1.207–1.365</td></tr>
+<tr><th scope="row">W16 · Hybrid RRF</th><td>2,611.4</td><td>1,752.1</td><td>1.487</td><td>1.442–1.543</td></tr>
+<tr><th scope="row">W17 · Geographic search</th><td>2,547.6</td><td>2,217.9</td><td>1.149</td><td>0.787–1.296</td></tr>
+<tr><th scope="row">W18 · Collection group</th><td>3,295.6</td><td>3,310.7</td><td>0.985</td><td>0.716–1.360</td></tr>
+</tbody></table>
+</div>
+<p class="table-note">Six alternating pairs. Rates are medians. Ratios divide Hemefox by Zig within each pair and show the median and the full range. W7 and W8 count writes with 4,096 authenticated subscriptions and checked deliveries. Both drivers use one shared query for W7. W13 recall was 89.5% for both engines.</p>
+</div>
+<div class="panel" data-panel="ws">
+<p class="machine">Apple M5 Max, 18 logical CPUs, 48 GiB RAM, macOS on APFS SSD. Hemefox and Zig requested F_FULLFSYNC.</p>
+<div class="table-wrap" role="region" tabindex="0" aria-label="Mac · WebSocket">
+<table aria-label="Mac · WebSocket"><thead><tr><th scope="col">Workload</th><th scope="col">Hemefox/s</th><th scope="col">Zig/s</th><th scope="col">Pair ratio</th><th scope="col">Range</th></tr></thead>
+<tbody>
+<tr><th scope="row">E1 · Point read, 1 client</th><td>28,571</td><td>26,514.1</td><td>1.086</td><td>0.975–1.115</td></tr>
+<tr><th scope="row">E2 · Point read, 8 clients</th><td>80,027.1</td><td>81,508.4</td><td>0.976</td><td>0.922–1.139</td></tr>
+<tr><th scope="row">E3 · Write, 1 client</th><td>275.2</td><td>283.6</td><td>0.970</td><td>0.948–0.979</td></tr>
+<tr><th scope="row">E4 · Write, 16 clients</th><td>3,404.5</td><td>2,021</td><td>1.658</td><td>1.608–1.737</td></tr>
+<tr><th scope="row">E5 · Indexed top 20</th><td>13,011.6</td><td>11,226.1</td><td>1.166</td><td>1.081–1.304</td></tr>
+<tr><th scope="row">E6 · Cursor page</th><td>8,767.3</td><td>6,556.1</td><td>1.416</td><td>0.803–1.559</td></tr>
+<tr><th scope="row">E7 · Subscriber delta</th><td>4,017.2</td><td>4,029.2</td><td>0.997</td><td>0.980–1.008</td></tr>
+<tr><th scope="row">E8 · JWT, write and query</th><td>4,783.1</td><td>2,904.8</td><td>1.646</td><td>1.516–1.772</td></tr>
+</tbody></table>
+</div>
+<p class="table-note">Six alternating pairs. Rates are medians. Ratios divide Hemefox by Zig within each pair and show the median and the full range. One client executable drove both servers over loopback without TLS. E7 includes commit time. E8 counts JWT refresh, authorized write and authorized query separately.</p>
+</div>
+<div class="panel" data-panel="vm-ws">
+<p class="machine">Compute Engine us-central1-a, n2-standard-4, Intel Cascade Lake, 4 vCPUs, 16 GiB RAM, Debian 12 on a 50 GiB SSD persistent disk. Hemefox and Zig requested fdatasync.</p>
+<div class="table-wrap" role="region" tabindex="0" aria-label="GCP · WebSocket">
+<table aria-label="GCP · WebSocket"><thead><tr><th scope="col">Workload</th><th scope="col">Hemefox/s</th><th scope="col">Zig/s</th><th scope="col">Pair ratio</th><th scope="col">Range</th></tr></thead>
+<tbody>
+<tr><th scope="row">E1 · Point read, 1 client</th><td>26,442.9</td><td>35,258</td><td>0.754</td><td>0.685–0.991</td></tr>
+<tr><th scope="row">E2 · Point read, 8 clients</th><td>70,586.5</td><td>105,516.3</td><td>0.659</td><td>0.492–0.714</td></tr>
+<tr><th scope="row">E3 · Write, 1 client</th><td>1,904.5</td><td>2,077</td><td>0.927</td><td>0.799–1.008</td></tr>
+<tr><th scope="row">E4 · Write, 16 clients</th><td>10,874.8</td><td>12,212.7</td><td>0.896</td><td>0.888–0.915</td></tr>
+<tr><th scope="row">E5 · Indexed top 20</th><td>13,329.8</td><td>13,942.9</td><td>1.116</td><td>0.558–1.302</td></tr>
+<tr><th scope="row">E6 · Cursor page</th><td>7,958.3</td><td>5,762.2</td><td>1.409</td><td>1.206–2.075</td></tr>
+<tr><th scope="row">E7 · Subscriber delta</th><td>19,818.1</td><td>21,375.1</td><td>0.893</td><td>0.787–0.964</td></tr>
+<tr><th scope="row">E8 · JWT, write and query</th><td>14,366.7</td><td>17,364.4</td><td>0.828</td><td>0.754–0.850</td></tr>
+</tbody></table>
+</div>
+<p class="table-note">Six alternating pairs. Rates are medians. Ratios divide Hemefox by Zig within each pair and show the median and the full range. One client executable drove both servers over loopback without TLS. E7 includes commit time. E8 counts JWT refresh, authorized write and authorized query separately.</p>
+</div>
+</div>
+<!-- /benchmark-tables -->
+<p>Cloud Billing denied the temporary project’s billing link. The cloud measurements cover one Compute Engine VM. Firestore and Firebase Realtime Database were not measured. See the <a href="specs/benchmarks.html#google-cloud">VM setup, latency tables and cleanup record</a>.</p>
+</section>
 
-        <div class="code-wrap">
-          <div class="code-head"><span>Docker Compose (Core + Gateway + MinIO / Single-Node / 3-Node Raft HA)</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># Export mandatory local credentials &amp; random &gt;=32-byte secrets (zero hardcoded Compose defaults)</span>
-export MINIO_ROOT_USER=zdbadmin
-export MINIO_ROOT_PASSWORD=<span class="str">"$(openssl rand -hex 16)"</span>
-export ZDB_GATEWAY_SECRET=<span class="str">"$(openssl rand -hex 32)"</span>
-export ZDB_JWT_HS256_SECRET=<span class="str">"$(openssl rand -hex 32)"</span>
-export ZDB_RAFT_SECRET=<span class="str">"$(openssl rand -hex 32)"</span> <span class="cm"># required for --profile raft</span>
-
-<span class="cm"># Default profile: Stateless Gateway (:8080) + Core (:8081) + MinIO (:9000 / console :9001)</span>
-docker compose -f deploy/docker-compose.yml up --build
-
-<span class="cm"># Unified Single-Node profile (:8082)</span>
-docker compose -f deploy/docker-compose.yml --profile single-node up --build
-
-<span class="cm"># Full 3-Node Raft HA cluster (Core :18081..18083) + isolated Raft Gateway (:8088)</span>
-docker compose -f deploy/docker-compose.yml --profile raft up --build</code></pre>
-        </div>
-
-        <div class="callout">
-          <strong>Local Development Only — Docker Compose Security &amp; Profiles:</strong>
-          <code>deploy/docker-compose.yml</code> fails closed unless you explicitly export <code>MINIO_ROOT_USER</code>, <code>MINIO_ROOT_PASSWORD</code>, <code>ZDB_GATEWAY_SECRET</code>, <code>ZDB_JWT_HS256_SECRET</code>, and (for <code>--profile raft</code>) <code>ZDB_RAFT_SECRET</code> (zero hardcoded default credentials). Core / single-node services accept <code>ZDB_JWT_HS256_SECRET</code> (issuer <code>https://auth.zdb.local/</code>, audience <code>zdb-api</code>), while <code>zdb-gateway</code> and <code>zdb-gateway-raft</code> omit <code>ZDB_JWT_HS256_SECRET</code> because split Gateway/Core requires asymmetric <code>ZDB_JWKS_URL</code> by default. Exposed host ports are <code>:8080</code> Gateway, <code>:8081</code> Core, <code>:8082</code> single-node, and <code>:8088</code> Raft Gateway; use <code>--profile single-node</code> for local HS256 dev.
-          Note that <code>--profile single-node</code> and <code>--profile raft</code> start their profiled services <strong>alongside</strong> the unprofiled default services (<code>zdb-core</code>, <code>zdb-gateway</code>, <code>archive-emulator</code>). MinIO (<code>archive-emulator</code>) is only a local S3-compatible emulator — local file-backed archival via <code>--archive-endpoint ./archive</code> works out-of-the-box without MinIO.
-        </div>
-
-        <div class="code-wrap">
-          <div class="code-head"><span>Point-in-Time Recovery (PITR) &amp; Verified Backup Restore</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># 0. Set local dev secrets and mint an admin JWT (using dev-token.mjs from §7)</span>
-export ZDB_JWT_HS256_SECRET=<span class="str">"$(openssl rand -hex 32)"</span>
-export ZDB_ARCHIVE_SIGNING_KEY=<span class="str">"$(openssl rand -hex 32)"</span>
-ADMIN_TOKEN=$(node dev-token.mjs alice admin)
-
-<span class="cm"># 1. Run server with JWT auth, local file-backed archive &amp; signed backups</span>
-<span class="cm">#    Prefer --archive-signing-key-file / ZDB_ARCHIVE_SIGNING_KEY_FILE (or ZDB_ARCHIVE_SIGNING_KEY env) to avoid `ps` exposure</span>
-zdb-server --data-dir ./zdb_data \
-  --archive-endpoint ./archive \
-  --archive-bucket zdb-backups \
-  --backup-interval-sec 3600 &amp;
-ZDB_PID=$!
-until curl -sf http://127.0.0.1:7654/readyz &gt;/dev/null; do sleep 0.2; done
-
-<span class="cm"># 2. Trigger an on-demand backup and capture its real $BACKUP_ID</span>
-BACKUP_ID=$(curl -fsS -X POST http://127.0.0.1:7654/admin/backup \
-  -H <span class="str">"Authorization: Bearer $ADMIN_TOKEN"</span> | node -e <span class="str">'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).backup_id)'</span>)
-
-<span class="cm"># 3. Stop the running server cleanly before restoring (kill or Ctrl+C)</span>
-kill <span class="str">"$ZDB_PID"</span> &amp;&amp; wait <span class="str">"$ZDB_PID"</span>
-
-<span class="cm"># 4. Restore the SHA-256 / HMAC-verified backup into an ISOLATED directory (atomically bumps database_epoch)</span>
-<span class="cm">#    Pass --archive-signing-key-file / --signing-key-file, ZDB_ARCHIVE_SIGNING_KEY_FILE, or ZDB_ARCHIVE_SIGNING_KEY</span>
-zdb-server restore <span class="str">"$BACKUP_ID"</span> \
-  --data-dir ./zdb_restored \
-  --archive-endpoint ./archive \
-  --archive-bucket zdb-backups
-
-<span class="cm"># 5. Alternative: PITR replay to a UTC timestamp (or --target-seq) within the archived WAL horizon</span>
-<span class="cm">#    Replace $TARGET_UTC with a timestamp between $BACKUP_ID creation and the last archived WAL segment</span>
-zdb-server restore <span class="str">"$BACKUP_ID"</span> \
-  --data-dir ./zdb_restored_pitr \
-  --archive-endpoint ./archive \
-  --archive-bucket zdb-backups \
-  --target-time <span class="str">"$TARGET_UTC"</span></code></pre>
-        </div>
-
-        <div class="callout">
-          <strong>Archive Integrity, Rollback Scope &amp; Operational Security Notes:</strong>
-          <ul>
-            <li><strong>Restore Signing Key Files:</strong> Pass <code>--archive-signing-key-file</code> (or <code>ZDB_ARCHIVE_SIGNING_KEY_FILE</code> / <code>ZDB_ARCHIVE_SIGNING_KEY</code>) to <code>zdb-server</code>, and <code>--archive-signing-key-file</code> / <code>--signing-key-file</code> (or <code>ZDB_ARCHIVE_SIGNING_KEY_FILE</code> / <code>ZDB_ARCHIVE_SIGNING_KEY</code>) to <code>zdb-server restore</code> so keys are never exposed in <code>ps</code>.</li>
-            <li><strong>Archive Rollback-Scope Clarification:</strong> HMAC-SHA256 authentication rejects tampered or unsigned backups (<code>backup_meta.bin</code>), SSTables, and archived WAL manifests/segments (and fails closed if a signed backup is restored without a signing key). Rollback/freshness protection against an object-store attacker substituting an older validly-signed manifest requires bucket-level immutability / <strong>Object Lock</strong>.</li>
-            <li><strong>Browser <code>Origin</code> Allowlist:</strong> HTTP and WebSocket endpoints accept same-host <code>http://</code> and <code>https://</code> origins (for TLS-terminating reverse proxies); cross-origin browser SPAs must be explicitly allowlisted via <code>--allowed-origins</code> / <code>ZDB_ALLOWED_ORIGINS</code>, and wildcard <code>*</code> origins are rejected.</li>
-            <li><strong>Post-Upgrade Principal-Scoped Receipts &amp; RLS-Before-Expiry Ordering:</strong> Post-upgrade mutation idempotency receipts are isolated per authenticated principal <code>sub</code> via <code>(partition_id, principal_key, client_id, mutation_id)</code> with SHA-256 <code>request_hash</code> payload/op validation (<code>IDEMPOTENCY_CONFLICT</code> on mismatch) and a safe legacy fallback strictly for pre-upgrade raw-key receipts where <code>request_hash == null</code> (anonymous <code>--dev</code> callers share the anonymous namespace). Write RLS is always evaluated <strong>before</strong> <code>RECEIPT_EXPIRED</code> across single-op mutations, transactions, and subtree deletions to prevent unauthorized <code>gc_floor_revision</code> probing.</li>
-            <li><strong>Query &amp; Realtime Resource Budgets:</strong>
-              <code>include_refs</code> caps resolution at <code>256</code> distinct canonical targets and <code>4 MiB</code> cumulative decoded bytes (<code>QUERY_TOO_EXPENSIVE</code>; subpath aliases rejected as <code>.not_found</code>);
-              fulltext search caps query text at <code>4096</code> bytes, field names at <code>256</code> bytes, and unique query tokens at <code>64</code> (<code>QUERY_TOO_EXPENSIVE</code> / <code>INVALID_ARGUMENT</code>);
-              residual-RLS scan accounting isolates per-branch <code>rls_filtered</code> from <code>authorized_scanned</code> (blocking OR-padding scan-budget oracles);
-              Class B live-query views enforce retained memory ceilings of <code>4 MiB</code> per view, <code>16 MiB</code> per tenant/principal, and <code>128 MiB</code> global (<code>FORCE_RESYNC</code> with <code>QUERY_TOO_EXPENSIVE</code> / <code>backpressure</code> on overflow, fail-closed cache purge with un-advanced <code>security_version</code> on RLS refresh budget overflow, and immediate <code>FORCE_RESYNC</code> with <code>security_revoked</code> on outright RLS revocation).</li>
-          </ul>
-        </div>
-      </section>
-
-      <!-- 10. CLI & Config Reference -->
-      <section id="cli">
-        <h2>10. CLI, Flags &amp; HTTP Reference</h2>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Flag / Env Var</th><th>Binary Default</th><th>Description</th></tr></thead>
-            <tbody>
-              <tr><td><code>--mode</code> / <code>ZDB_MODE</code></td><td><code>single-node</code></td><td><code>single-node</code>, <code>core</code>, or <code>gateway</code></td></tr>
-              <tr><td><code>--listen</code> / <code>ZDB_HTTP_ADDR</code> (or <code>PORT</code>)</td><td><code>127.0.0.1:7654</code></td><td>HTTP/WebSocket bind address (setting <code>PORT</code> binds <code>0.0.0.0:$PORT</code> in prod or <code>127.0.0.1:$PORT</code> in dev)</td></tr>
-              <tr><td><code>--data-dir</code> / <code>ZDB_DATA_DIR</code></td><td><code>./zdb_data</code></td><td>Persistent storage directory (WAL, SSTables, MANIFEST)</td></tr>
-              <tr><td><code>--block-cache-mb</code> / <code>ZDB_BLOCK_CACHE_MB</code></td><td><code>32</code></td><td>Shared SLRU SSTable BlockCache budget in MiB (<code>1..65536</code>)</td></tr>
-              <tr><td><code>--jwks-url</code> / <code>ZDB_JWKS_URL</code></td><td>—</td><td>HTTPS OIDC JWKS endpoint for production JWT auth</td></tr>
-              <tr><td><code>--jwt-hs256-secret</code> / <code>ZDB_JWT_HS256_SECRET</code></td><td>—</td><td>HMAC-SHA256 JWT secret (<code>single-node</code> / <code>core</code>; refused by default in <code>--mode=gateway</code> unless <code>--unsafe-gateway-hs256</code> is set)</td></tr>
-              <tr><td><code>--raft-groups</code> / <code>ZDB_RAFT_GROUPS</code></td><td><code>1</code></td><td>Number of Multi-Raft consensus groups</td></tr>
-              <tr><td><code>--archive-endpoint</code> / <code>--archive-bucket</code></td><td>— / <code>zdb-backups</code></td><td>S3 / GCS / local directory archive store for backups &amp; WAL archival (effective bucket default: <code>zdb-backups</code>)</td></tr>
-              <tr><td><code>--archive-signing-key-file</code> / <code>ZDB_ARCHIVE_SIGNING_KEY_FILE</code> (or <code>ZDB_ARCHIVE_SIGNING_KEY</code>)</td><td>—</td><td>HMAC-SHA256 key authenticating <code>backup_meta.bin</code> and archived WAL manifests/segments (<code>zdb-server restore</code> also accepts <code>--signing-key-file</code>; bucket-level immutability / Object Lock is required for rollback/freshness protection against older validly-signed manifests)</td></tr>
-              <tr><td><code>--allowed-origins</code> / <code>ZDB_ALLOWED_ORIGINS</code></td><td>—</td><td>Comma-separated cross-origin browser SPA allowlist alongside same-host <code>http://</code> &amp; <code>https://</code> origins (rejects wildcard <code>*</code>)</td></tr>
-              <tr><td><code>--backup-interval-sec</code> / <code>--gc-interval-sec</code></td><td><code>0</code> (disabled)</td><td>Scheduled periodic backup &amp; tombstone/receipt GC intervals in seconds</td></tr>
-              <tr><td><code>--gc-retention-sec</code> / <code>ZDB_GC_RETENTION_SEC</code></td><td><code>86400</code></td><td>Tombstone &amp; post-upgrade principal-scoped idempotency receipt retention window in seconds (24h; legacy fallback applies strictly to pre-upgrade raw-key receipts with <code>request_hash == null</code>)</td></tr>
-              <tr><td><code>--unindexed-scan-threshold</code> / <code>ZDB_UNINDEXED_SCAN_THRESHOLD</code></td><td><code>0</code> (<code>1000</code> in <code>--dev</code>)</td><td>Max scanned records before rejecting unindexed queries (<code>0</code> = strict production mode)</td></tr>
-              <tr><td><code>--log-format</code> / <code>ZDB_LOG_FORMAT</code></td><td><code>json</code> (<code>pretty</code> in <code>--dev</code>)</td><td>Structured log output format: <code>json</code> or <code>pretty</code></td></tr>
-              <tr><td><code>--unsafe-dev-bind</code> / <code>ZDB_UNSAFE_DEV_BIND</code></td><td><code>false</code></td><td>Explicit override allowing <code>--allow-anonymous-dev</code> on non-loopback addresses (test harnesses only)</td></tr>
-              <tr><td><code>--unsafe-gateway-hs256</code> / <code>ZDB_UNSAFE_GATEWAY_HS256</code></td><td><code>false</code></td><td>Explicit dev/testing override allowing symmetric <code>ZDB_JWT_HS256_SECRET</code> in <code>--mode=gateway</code> (use asymmetric <code>ZDB_JWKS_URL</code> in production)</td></tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>HTTP Endpoint</th><th>Purpose &amp; Auth Notes</th></tr></thead>
-            <tbody>
-              <tr><td><code>GET /ws</code> · <code>GET /v1/ws</code></td><td>Binary WebSocket RPC &amp; realtime subscriptions (both <code>/ws</code> and <code>/v1/ws</code> are routed across <code>single-node</code>, <code>core</code>, and <code>gateway</code>)</td></tr>
-              <tr><td><code>POST /v1/rpc</code></td><td>Binary wire-frame RPC over HTTP (<code>Content-Type: application/octet-stream</code>)</td></tr>
-              <tr><td><code>GET /studio</code></td><td>Built-in ZDB Studio web UI</td></tr>
-              <tr><td><code>GET /healthz</code> · <code>GET /readyz</code></td><td>Liveness &amp; lock-free readiness probes. Across <strong>single-node, Core, and Gateway</strong>, whenever authentication is enabled (JWT verifier configured and anonymous dev disabled), unauthenticated <code>/readyz</code> requests return minimal <code>{"ready":true}</code> / <code>{"ready":false}</code>; full cached diagnostics (<code>database_epoch</code>, <code>current_seq</code>, LSM poison state, and Raft group health where <code>consecutive_step_errors &lt; 3</code>) require a valid monitoring (<code>role: "metrics"</code>) or admin bearer JWT (or anonymous dev mode / no JWT verifier configured).</td></tr>
-              <tr><td><code>GET /metrics</code> · <code>/metrics?format=json</code></td><td>Prometheus &amp; JSON telemetry (HDR latency percentiles, write amp, cache hit ratio). <strong>Security note:</strong> <code>single-node</code> and <code>core</code> serve <code>/metrics</code> open by default — pass <code>--metrics-require-auth</code> (<code>ZDB_METRICS_REQUIRE_AUTH=true</code>) to enforce monitoring/admin JWT, or protect via private network / reverse proxy; <code>gateway</code> enforces a monitoring/admin JWT whenever JWT auth is configured and non-dev.</td></tr>
-              <tr><td><code>/admin/*</code> (Data)</td><td><strong>Authenticated user routes</strong> (<code>requires_admin = false</code>; enforces auth &amp; RLS when non-dev): <code>POST /admin/query</code>, <code>POST /admin/mutate</code> (Group Commit)</td></tr>
-              <tr><td><code>/admin/*</code> (Privileged Admin)</td><td><strong>Requires admin JWT claim</strong> (<code>requires_admin = true</code>; <code>role: "admin"</code> or <code>admin: true</code> outside <code>--dev</code>): <code>GET /admin/schema</code>, <code>POST /admin/rls/simulate</code> (read-only RLS policy tester), <code>POST /admin/boundaries</code>, <code>POST|DELETE /admin/index</code>, <code>POST /admin/rls</code>, <code>POST|DELETE /admin/memberships</code>, <code>POST|DELETE /admin/schema/rules</code>, <code>POST /admin/gc</code>, <code>POST /admin/backup</code> — plus <em>single-node / Core-only</em>: <code>POST /admin/restore</code>, <code>POST /admin/raft/compact</code></td></tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <!-- 11. Deep Technical Specs -->
-      <section id="specs">
-        <h2>11. Deep Technical Specifications</h2>
-        <div class="grid-2">
-          <a class="card" href="specs/codecs.html">
-            <span class="card-tag cyan">Spec</span>
-            <h3>Wire &amp; Storage Codecs</h3>
-            <p>Canonical binary wire framing, order-preserving key encoding, and SSTable layouts.</p>
-          </a>
-          <a class="card" href="specs/semantic-contract.html">
-            <span class="card-tag emerald">Spec</span>
-            <h3>Semantic Contract</h3>
-            <p>Exact MVCC, OCC, idempotency receipt, tombstone generation, and RLS guarantees.</p>
-          </a>
-          <a class="card" href="specs/deploy-topologies.html">
-            <span class="card-tag">Ops</span>
-            <h3>Deploy Topologies</h3>
-            <p>Kubernetes StatefulSets, Cloud Run Gateways, Docker Compose, and PITR runbooks.</p>
-          </a>
-          <a class="card" href="specs/benchmarks.html">
-            <span class="card-tag cyan">Bench</span>
-            <h3>Benchmark Methodology</h3>
-            <p>12-workload embedded &amp; live-server E2E suite, observability metrics, and comparative GCP protocol.</p>
-          </a>
-        </div>
-      </section>
+<section id="specs">
+<h2>Reference</h2>
+<div class="summary-links">
+<a href="specs/auth-providers.html">Authentication →</a>
+<a href="specs/realtime.html">Subscriptions →</a>
+<a href="specs/semantic-contract.html">Query semantics →</a>
+<a href="specs/storage.html">Storage and recovery →</a>
+<a href="specs/deploy-topologies.html">Deployment →</a>
+<a href="specs/codecs.html">Wire and storage formats →</a>
+<a href="specs/benchmarks.html">Benchmark report →</a>
+</div>
+</section>
     </main>
-
-    <!-- Right On-Page TOC -->
-    <aside class="docs-toc" aria-label="On this page">
-      <div class="docs-toc-title">On this page</div>
-      <a href="#quickstart" class="active" aria-current="location">Quickstart</a>
-      <a href="#data-model">Data Model &amp; Queries</a>
-      <a href="#indexes">Secondary Indexes</a>
-      <a href="#vector-search">Vector &amp; Hybrid Search</a>
-      <a href="#advanced-queries">Aggregations, Geo &amp; Groups</a>
-      <a href="#realtime">Realtime &amp; Offline</a>
-      <a href="#security">Auth &amp; RLS</a>
-      <a href="#internals">Storage Internals</a>
-      <a href="#deploy">Deploy &amp; PITR</a>
-      <a href="#cli">CLI &amp; HTTP API</a>
-      <a href="#specs">Deep Specs</a>
+    <aside class="docs-toc" aria-label="Related guides">
+      <div class="docs-toc-title">Client libraries</div>
+      <a href="https://github.com/Elkyn/zdb/blob/blood-port/sdks/typescript/README.md">TypeScript</a>
+      <a href="https://github.com/Elkyn/zdb/blob/blood-port/sdks/react/README.md">React</a>
+      <a href="https://github.com/Elkyn/zdb/blob/blood-port/sdks/swift/README.md">Swift</a>
+      <a href="https://github.com/Elkyn/zdb/blob/blood-port/sdks/kotlin/README.md">Kotlin</a>
     </aside>
   </div>
-
   <footer class="site-footer">
     <div class="footer-inner">
-      <div><strong>ZDB</strong> — Pure Zig Local-First Real-Time Database</div>
-      <div class="footer-links">
+      <a class="brand" href="index.html"><img class="brand-mark" src="assets/hemefox.png" width="32" height="32" alt="">Hemefox</a>
+      <nav class="footer-links" aria-label="Footer">
         <a href="index.html">Home</a>
         <a href="specs/benchmarks.html">Benchmarks</a>
-        <a href="specs/codecs.html">Codecs</a>
-        <a href="specs/deploy-topologies.html">Deploy</a>
-      </div>
+        <a href="https://github.com/Elkyn/zdb/tree/blood-port">GitHub ↗</a>
+      </nav>
     </div>
   </footer>
-
-  <script src="assets/app.js"></script>
 </body>
 </html>

@@ -88,6 +88,8 @@ The gateway and Raft key files have corresponding `--gateway-secret-prev-file` a
 | `GET /metrics` | Prometheus text |
 | `GET /metrics?format=json` | JSON metrics |
 
+In single-node, Core, and Gateway modes, an unauthenticated readiness response contains only `{"ready":true}` or `{"ready":false}`. Check the HTTP status too. A ready service returns 200 and an unavailable service returns 503.
+
 With `--metrics-require-auth`, use a verified metrics or administrator token. Monitor write stalls, commit latency, WAL retention, disk use, archive errors and slow subscribers. A successful liveness probe alone says nothing about the recovery point of a backup. Periodically restore a backup on an isolated host and check a known record and its permissions.
 
 Read storage counters from each core. `file_fullfsync_total` and `file_fdatasync_total` count successful primary file syncs. `file_fsync_fallback_total` counts successful fallback syncs. Investigate any increase in `file_barrier_failures_total`. Directory syncs are separate. The WAL counters `wal_segment_syncs_total` and `wal_watermark_syncs_total` track segment and separate watermark barriers. The default `wal_separate_watermark=0` keeps the watermark inline. Compare samples from the same process lifetime.

@@ -1,43 +1,43 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Binary &amp; Storage Codecs — ZDB Specs</title>
-  <meta name="description" content="Canonical ZDB binary wire framing, order-preserving storage key encoding, and FFI ABI codecs." />
+  <title>Wire and storage formats — Hemefox</title>
+  <meta name="description" content="Hemefox WebSocket framing, ordered index keys and the embedded C interface." />
   <script>
     (() => {
       try {
-        const t = localStorage.getItem("zdb-theme");
+        const t = localStorage.getItem("hemefox-theme");
         if (t === "light" || t === "dark") {
           document.documentElement.setAttribute("data-theme", t);
-        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
-          document.documentElement.setAttribute("data-theme", "light");
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+          document.documentElement.setAttribute("data-theme", "dark");
         }
       } catch {}
     })();
   </script>
+  <link rel="icon" type="image/png" sizes="16x16" href="../assets/favicon-16.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon-32.png" />
   <link rel="stylesheet" href="../assets/style.css" />
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="site-header">
     <div class="header-inner">
-      <div style="display:flex;align-items:center;gap:10px">
-        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-label="Toggle specs navigation" aria-expanded="false" aria-controls="docs-sidebar">☰ Menu</button>
-        <a class="brand" href="../index.html">
-          <span class="brand-mark">Z</span>
-          <span>ZDB</span>
-          <span class="brand-badge">Spec</span>
-        </a>
-      </div>
+      <a class="brand" href="../index.html">
+        <img class="brand-mark" src="../assets/hemefox.png" width="38" height="38" alt="" />
+        <span>Hemefox</span>
+        <span class="brand-badge">Reference</span>
+      </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="../index.html">Home</a>
         <a href="../docs.html">Documentation</a>
-        <a href="../docs.html#specs" class="active">Specs</a>
+        <a href="benchmarks.html">Benchmarks</a>
       </nav>
       <div class="nav-actions">
-        <button id="theme-toggle" class="icon-btn" type="button">☀ Light</button>
+        <button id="theme-toggle" class="icon-btn" type="button">Dark</button>
+        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-expanded="false" aria-controls="docs-sidebar">Menu</button>
       </div>
     </div>
   </header>
@@ -47,76 +47,56 @@
       <div class="sidebar-group">
         <div class="sidebar-title">Navigation</div>
         <ul class="sidebar-nav">
-          <li><a href="../docs.html">← Back to Documentation</a></li>
-          <li><a href="../index.html">Overview Home</a></li>
+          <li><a href="../docs.html">← Developer guide</a></li>
+          <li><a href="../index.html">Hemefox home</a></li>
         </ul>
       </div>
 
       <div class="sidebar-group">
-        <div class="sidebar-title">Technical Specs</div>
+        <div class="sidebar-title">Reference</div>
         <ul class="sidebar-nav">
-          <li><a href="codecs.html" class="active" aria-current="page">Binary &amp; Storage Codecs</a></li>
-          <li><a href="semantic-contract.html">Semantic Contract</a></li>
-          <li><a href="deploy-topologies.html">Deploy Topologies</a></li>
-          <li><a href="benchmarks.html">Benchmarks &amp; Methodology</a></li>
-          <li><a href="auth-providers.html">OIDC Auth Providers</a></li>
+          <li><a href="auth-providers.html">Authentication</a></li>
+          <li><a href="realtime.html">Subscriptions</a></li>
+          <li><a href="semantic-contract.html">Query semantics</a></li>
+          <li><a href="storage.html">Storage and recovery</a></li>
+          <li><a href="deploy-topologies.html">Deployment</a></li>
+          <li><a href="codecs.html" class="active" aria-current="page">Wire and storage formats</a></li>
+          <li><a href="benchmarks.html">Benchmarks</a></li>
         </ul>
       </div>
     </aside>
 
     <main id="main-content" class="docs-main">
-      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px;font-size:0.88rem">
-        <a href="../docs.html">← Back to Documentation</a>
-        <span class="brand-badge">Spec</span>
-      </div>
+      <div class="eyebrow">Reference</div>
+<h1 id="hemefox-binary-formats">Hemefox binary formats</h1>
 
-<h1 id="zdb-binary-codecs-specification-spec-codecs-md">ZDB Binary Codecs Specification (<code>SPEC_CODECS.md</code>)</h1>
+<p>Storage keys and records use big-endian numbers. Network frames use little-endian numbers. Within each format, <code>bytes</code> means a <code>u32</code> length followed by exactly that many bytes. Text uses UTF-8. Square brackets mark optional fields. The layout tables list fields in encoding order.</p>
 
-<p><strong>Status</strong>: Canonical (v0.1) <strong>Modules</strong>: <code>core/codec/storage_codec.zig</code>, <code>core/codec/wire_codec.zig</code>, <code>core/codec/wire_payloads.zig</code>, <code>core/codec/ffi_codec.zig</code></p>
+<section id="storage">
+<h2>Storage</h2>
 
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<h3 id="keys">Keys</h3>
 
-<section id="1-storage-codec-storage-codec-zig">
-<h2>1. Storage Codec (<code>storage_codec.zig</code>)</h2>
-
-<p>All keys are big-endian and strictly lexicographically order-preserving (<code>std.mem.order(u8, encode(a), encode(b)) == Value.compare(a, b)</code>).</p>
-
-<h3 id="1-1-key-families">1.1 Key Families</h3>
+<p>Each key starts with a family byte and an escaped partition ID. Escape an embedded <code>00</code> byte as <code>00 ff</code> and terminate the result with <code>00 00</code>. In this table <code>E(s)</code> means the complete escaped string, including that terminator.</p>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th style="text-align:center">Prefix</th><th style="text-align:left">Key Layout</th><th style="text-align:left">Value</th></tr></thead>
+<thead><tr><th>Family</th><th>After the partition ID</th><th>Stored value</th></tr></thead>
 <tbody>
-<tr><td style="text-align:center"><code>0x01</code></td><td style="text-align:left"><code>0x01 | enc_bytes(partition_id) | enc_bytes(path)</code></td><td style="text-align:left"><code>RecordEnvelope(rev: u64 BE, gen: u64 BE, deleted: u8, payload)</code></td></tr>
-<tr><td style="text-align:center"><code>0x02</code></td><td style="text-align:left"><code>0x02 | enc_bytes(partition_id) | index_id (u32 BE) | enc_tuple(...) | enc_bytes(path)</code>; Geo index key: <code>0x02 | enc_bytes(partition_id) | index_id (u32 BE) | [prefix_comps...] | 0x0A | hilbert_u64_be | enc_bytes(path)</code></td><td style="text-align:left"><code>∅</code> (0 bytes)</td></tr>
-<tr><td style="text-align:center"><code>0x03</code></td><td style="text-align:left"><code>0x03 | enc_bytes(partition_id) | revision (u64 BE) | ordinal (u32 BE)</code></td><td style="text-align:left"><code>ChangeEvent</code></td></tr>
-<tr><td style="text-align:center"><code>0x04</code></td><td style="text-align:left"><code>0x04 | enc_bytes(partition_id) | enc_bytes(client_id) | enc_bytes(mutation_id)</code></td><td style="text-align:left"><code>MutationReceipt</code></td></tr>
-<tr><td style="text-align:center"><code>0x05</code></td><td style="text-align:left"><code>0x05 | enc_bytes(partition_id) | enc_bytes(meta_key)</code></td><td style="text-align:left">Metadata value (<code>database_epoch</code>, <code>security_version</code>, <code>next_revision</code>, <code>gc_floor_revision</code>, <code>index_state</code>, <code>raft_applied_index</code>)</td></tr>
+<tr><td><code>01</code></td><td><code>E(path)</code></td><td>Record</td></tr>
+<tr><td><code>02</code></td><td><code>index_id u32</code>, ordered components, <code>E(path)</code></td><td>Secondary entry</td></tr>
+<tr><td><code>03</code></td><td><code>revision u64</code>, <code>ordinal u32</code></td><td>Journal event</td></tr>
+<tr><td><code>04</code></td><td><code>E(client_id)</code>, <code>E(mutation_id)</code></td><td>Mutation receipt</td></tr>
+<tr><td><code>05</code></td><td><code>E(meta_key)</code></td><td>Metadata</td></tr>
 </tbody>
 </table>
 </div>
 
-<h3 id="1-2-byte-escaping-prefix-bounds">1.2 Byte Escaping &amp; Prefix Bounds</h3>
+<p>For descendants of a non-root path, form a prefix from the record family, escaped partition, and the escaped path followed by <code>/</code> without a terminator. Scan from the prefix inclusive to the prefix plus <code>ff</code> exclusive. For the root, use one slash. Append <code>00 01</code> to the lower bound to skip the exact root record. The upper bound still ends in <code>ff</code>.</p>
 
-<ul>
-<li><code>enc_bytes_no_term(b)</code>: replaces every <code>0x00</code> byte with <code>0x00 0xFF</code>.
-</li>
-<li><code>enc_bytes(b)</code>: <code>enc_bytes_no_term(b) || 0x00 0x00</code>.
-</li>
-<li>Child prefix scan (<code>encodeRecordPrefixRange</code> in <code>core/codec/storage_codec.zig</code>) strictly enumerates descendants under path <code>P</code> while excluding <code>P</code> itself:
-<ul>
-<li><strong>Non-root <code>P</code> (<code>P != &quot;/&quot;</code>)</strong>:
-<br /><code>[0x01 | enc_bytes(partition_id) | enc_bytes_no_term(P ++ &quot;/&quot;), 0x01 | enc_bytes(partition_id) | enc_bytes_no_term(P ++ &quot;/&quot;) | 0xFF)</code>.
-</li>
-<li><strong>Root <code>P == &quot;/&quot;</code> edge case</strong>:
-<br />Do <strong>not</strong> append a second <code>&#39;/&#39;</code>. Because the exact record key for <code>&quot;/&quot;</code> ends with the <code>0x00 0x00</code> byte-string terminator (<code>0x01 | enc_bytes(partition_id) | &quot;/&quot; | 0x00 0x00</code>), the lower bound appends <code>0x00 0x01</code> to exclude <code>&quot;/&quot;</code> itself while matching every child path <code>&quot;/...&quot;</code>:
-<br /><code>[0x01 | enc_bytes(partition_id) | &quot;/&quot; | 0x00 0x01, 0x01 | enc_bytes(partition_id) | &quot;/&quot; | 0xFF)</code>.
-</li>
-</ul>
-</li>
-</ul>
+<p>A geographic index inserts an ordered Hilbert cell after its equality fields and before the path. All record and index keys end in a canonical path. The decoder checks the path and its final terminator.</p>
 
-<h3 id="1-3-unified-order-preserving-index-key-value-encoding">1.3 Unified Order-Preserving Index Key Value Encoding</h3>
+<h3 id="ordered-components">Ordered components</h3>
 
 <div class="table-wrap">
 <table>
@@ -124,79 +104,83 @@
 <tbody>
 <tr><td style="text-align:center"><code>0x01</code></td><td style="text-align:left"><code>null</code></td><td style="text-align:left"><code>0x01</code></td></tr>
 <tr><td style="text-align:center"><code>0x02</code></td><td style="text-align:left"><code>boolean</code></td><td style="text-align:left"><code>0x02 | (0x00 if false else 0x01)</code></td></tr>
-<tr><td style="text-align:center"><code>0x03</code></td><td style="text-align:left"><code>number</code> (<code>int64</code> / <code>float64</code>)</td><td style="text-align:left">See Section 1.4</td></tr>
-<tr><td style="text-align:center"><code>0x04</code></td><td style="text-align:left"><code>timestamp</code></td><td style="text-align:left"><code>0x04 | u64_be(@bitCast(ts) ^ (1 &lt;&lt; 63))</code></td></tr>
+<tr><td style="text-align:center"><code>0x03</code></td><td style="text-align:left"><code>number</code> (<code>int64</code> / <code>float64</code>)</td><td style="text-align:left"><a href="#numeric-encoding">Numeric encoding</a></td></tr>
+<tr><td style="text-align:center"><code>0x04</code></td><td style="text-align:left"><code>timestamp</code></td><td style="text-align:left"><code>0x04 | u64_be(bits(ts) ^ (1 &lt;&lt; 63))</code></td></tr>
 <tr><td style="text-align:center"><code>0x05</code></td><td style="text-align:left"><code>string</code></td><td style="text-align:left"><code>0x05 | enc_bytes(s)</code></td></tr>
 <tr><td style="text-align:center"><code>0x06</code></td><td style="text-align:left"><code>bytes</code></td><td style="text-align:left"><code>0x06 | enc_bytes(b)</code></td></tr>
 <tr><td style="text-align:center"><code>0x07</code></td><td style="text-align:left"><code>reference</code></td><td style="text-align:left"><code>0x07 | enc_bytes(path.bytes)</code></td></tr>
 <tr><td style="text-align:center"><code>0x08</code></td><td style="text-align:left"><code>array</code></td><td style="text-align:left"><code>0x08 | (0x01 | enc(elem_i))* | 0x00</code></td></tr>
 <tr><td style="text-align:center"><code>0x09</code></td><td style="text-align:left"><code>object</code></td><td style="text-align:left"><code>0x09 | (0x01 | enc_bytes(key_i) | enc(val_i))* | 0x00</code></td></tr>
-<tr><td style="text-align:center"><code>0x0A</code></td><td style="text-align:left"><code>geo_cell</code></td><td style="text-align:left"><code>0x0A | hilbert_u64_be</code> (64-bit big-endian Hilbert curve cell key for <code>IndexKind.geo = 5</code>, <code>GeoCurve.hilbert64 = 0</code>)</td></tr>
+<tr><td style="text-align:center"><code>0x0A</code></td><td style="text-align:left"><code>geo_cell</code></td><td style="text-align:left"><code>0x0A | hilbert_u64_be</code> (Hilbert cell in a geographic index)</td></tr>
 </tbody>
 </table>
 </div>
 
-<p><strong><code>DESC</code> Direction</strong>: Every byte of the <code>ASC</code> key value encoding is XORed with <code>0xFF</code>. Because all encodings are strictly prefix-free, bitwise inversion strictly reverses lexicographical order.</p>
+<p>Descending components complement each byte of the ascending encoding. The path remains ascending and breaks ties.</p>
 
-<h3 id="1-4-unified-numeric-encoding-0x03">1.4 Unified Numeric Encoding (<code>0x03</code>)</h3>
+<h4 id="numeric-encoding">Numeric encoding</h4>
 
-<p>Both <code>int64</code> and <code>float64</code> encode with tag <code>0x03</code> using exponent bias <strong><code>32768</code></strong> (<code>biased: u16 = unbiased_exp + 32768</code>) and 64-bit normalized mantissa <code>mantissa_norm</code> (leading <code>1</code> bit aligned at bit 63):</p>
+<p>Integers and floating-point numbers share the tag <code>03</code>. The next byte selects the numeric class. For a nonzero finite number, bias the binary exponent by 32,768 and store it in a <code>u16</code>. Shift the unsigned significand so the leading one occupies bit 63 of a <code>u64</code>. Both fields are big-endian.</p>
 
-<ul>
-<li><code>0x03 0x00</code>: <code>-Inf</code>
-</li>
-<li><code>0x03 0x01 | ~u16_be(biased) | ~u64_be(mantissa_norm)</code>: negative finite (<code>&lt; 0</code>)
-</li>
-<li><code>0x03 0x02</code>: <code>0</code>, <code>-0.0</code>, <code>+0.0</code>
-</li>
-<li><code>0x03 0x03 | u16_be(biased) | u64_be(mantissa_norm)</code>: positive finite (<code>&gt; 0</code>)
-</li>
-<li><code>0x03 0x04</code>: <code>+Inf</code>
-</li>
-<li><code>0x03 0x05</code>: <code>NaN</code>
-</li>
-</ul>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Class byte</th><th>Value</th><th>Following bytes</th></tr></thead>
+<tbody>
+<tr><td><code>00</code></td><td>Negative infinity</td><td>None</td></tr>
+<tr><td><code>01</code></td><td>Negative finite</td><td>Complemented exponent and significand</td></tr>
+<tr><td><code>02</code></td><td>Zero, including signed zero</td><td>None</td></tr>
+<tr><td><code>03</code></td><td>Positive finite</td><td>Exponent and significand</td></tr>
+<tr><td><code>04</code></td><td>Positive infinity</td><td>None</td></tr>
+<tr><td><code>05</code></td><td>NaN</td><td>None</td></tr>
+</tbody>
+</table>
+</div>
 
-<p>This ensures <code>encode(int64(5)) == encode(float64(5.0))</code>, lossless <code>2^53 &lt; 2^53 + 1</code> byte ordering, and exact subnormal <code>f64</code> coverage (<code>-1074 + 32768 = 31694</code>).</p>
+<p>The keys for integer 5 and floating-point 5.0 compare equal. The keys for the integers 2⁵³ and 2⁵³ + 1 remain distinct. The smallest positive subnormal has a biased exponent of 31,694.</p>
 
-<h3 id="1-5-index-catalog-metadata-indexkind-geocurve-persistence-v1-v2-v3">1.5 Index Catalog Metadata (<code>IndexKind</code>, <code>GeoCurve</code>, Persistence v1/v2/v3)</h3>
+<h3 id="records-and-journal-events">Records and journal events</h3>
 
-<ul>
-<li><strong><code>IndexKind</code> (<code>u8</code>)</strong>: <code>scalar = 0</code>, <code>composite = 1</code>, <code>array_contains = 2</code>, <code>fulltext = 3</code>, <code>vector = 4</code>, <code>geo = 5</code>.
-</li>
-<li><strong><code>GeoCurve</code> (<code>u8</code>)</strong>: <code>hilbert64 = 0</code> (<code>geo_min_level</code> default <code>4</code>, <code>geo_max_level</code> default <code>20</code>; valid range <code>1..30</code> with <code>geo_min_level &lt;= geo_max_level</code>).
-</li>
-<li><strong><code>IndexDef</code> Catalog Record (<code>0x05 | enc_bytes(&quot;__catalog__&quot;) | enc_bytes(&quot;index_def:&lt;10-digit-id&gt;&quot;)</code>)</strong>:
-<ul>
-<li><strong>Base payload (all versions)</strong>:
-<br /><code>version (u8: 1 | 2 | 3) | id (u32 LE) | kind (u8) | state (u8) | max_array_index_elements (u32 LE) | name (bytes) | collection_pattern (bytes) | field_count (u32 LE) | (field_name (bytes) | direction (u8))*</code>.
-</li>
-<li><strong>v1 (<code>version = 1</code>)</strong>: Base payload only (non-vector, non-geo, non-collection-group indexes).
-</li>
-<li><strong>v2 (<code>version = 2</code>)</strong>: Appends a 9-byte vector trailer: <code>vector_dims (u32 LE) | vector_metric (u8: 0=cosine, 1=l2, 2=dot) | vector_m (u16 LE) | vector_ef_construction (u16 LE)</code>.
-</li>
-<li><strong>v3 (<code>version = 3</code>, emitted whenever <code>kind == .geo</code> or <code>collection_group == true</code>)</strong>: Appends <code>meta_flags (u8)</code> followed by flagged trailers in ascending bit order:
-<ul>
-<li><code>0x01</code>: Vector metadata present — 9 bytes (<code>vector_dims: u32 LE | vector_metric: u8 | vector_m: u16 LE | vector_ef_construction: u16 LE</code>).
-</li>
-<li><code>0x02</code>: Geo metadata present — 3 bytes (<code>geo_curve: u8 | geo_min_level: u8 | geo_max_level: u8</code>).
-</li>
-<li><code>0x04</code>: <code>collection_group = true</code> (boolean flag only; no extra trailing bytes).
-</li>
-</ul>
-</li>
-</ul>
-</li>
-</ul>
+<p>A record stores <code>revision u64</code>, <code>generation u64</code>, <code>deleted u8</code> and the payload. The payload tag is one byte. The network value codec uses the same tags with little-endian lengths and numbers.</p>
 
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<div class="table-wrap">
+<table>
+<thead><tr><th>Tag</th><th>Value</th><th>Following data</th></tr></thead>
+<tbody>
+<tr><td>0, 1</td><td>Absent, null</td><td>None</td></tr>
+<tr><td>2</td><td>Boolean</td><td>One byte, 0 or 1</td></tr>
+<tr><td>3, 4, 5</td><td>Signed integer, double, timestamp</td><td>Eight bytes</td></tr>
+<tr><td>6, 7, 8</td><td>String, bytes, reference</td><td><code>bytes</code>, with a canonical path for a reference</td></tr>
+<tr><td>9</td><td>Array</td><td><code>count u32</code> and that many values</td></tr>
+<tr><td>10</td><td>Object</td><td><code>count u32</code> and that many field-name and value pairs</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The journal key supplies the partition, revision and ordinal. The value contains <code>tx_id u64</code>, mutation ID and path as <code>bytes</code>, <code>op u8</code>, a <code>u32</code> field count and those field names, then two values for the prior indexed fields and the new state or delta. A known generation adds <code>01</code> and a nonzero <code>u64</code>. An event without the suffix has unknown generation. A partial or invalid suffix makes the entry unreadable.</p>
+
+<h3 id="index-catalog">Index catalog</h3>
+
+<p>Index definitions use metadata keys of the form <code>idx_def:42</code> with the decimal ID in the catalog partition <code>__catalog__</code>. Writers emit format 3. Readers accept formats 1 through 3. The following rows are cumulative.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>First version</th><th>Fields</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>version u8</code>, <code>id u32</code>, name and collection pattern as <code>bytes</code>, <code>kind u8</code>, <code>state u8</code>, <code>field_count u16</code>, then the name as <code>bytes</code> and direction as <code>u8</code> for each field</td></tr>
+<tr><td>2</td><td><code>max_array_index_elements u64</code>, <code>vector_dims u32</code>, <code>vector_metric u8</code>, <code>vector_m u16</code>, <code>vector_ef_construction u16</code>, <code>geo_curve u8</code>, <code>geo_min_level u8</code>, <code>geo_max_level u8</code></td></tr>
+<tr><td>3</td><td><code>collection_group u8</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Kinds 0 through 5 mean scalar, composite, array membership, full-text, vector and geographic. States 0 through 2 mean building, ready and dropping. Directions 0 and 1 mean ascending and descending. Metrics 0 through 2 mean cosine, squared L2 and negative dot product. Curve 0 is Hilbert64.</p>
 
 </section>
 
-<section id="2-wire-codec-wire-codec-zig-wire-payloads-zig">
-<h2>2. Wire Codec (<code>wire_codec.zig</code>, <code>wire_payloads.zig</code>)</h2>
+<section id="network-frames">
+<h2>Network frames</h2>
 
-<h3 id="2-1-16-byte-little-endian-frame-header">2.1 16-Byte Little-Endian Frame Header</h3>
+<h3 id="header">Header</h3>
 
 <div class="code-wrap">
   <div class="code-head"><span>text</span><button class="copy-btn" type="button">Copy</button></div>
@@ -210,22 +194,38 @@
 12      4     payload_len (u32 LE)</code></pre>
 </div>
 
-<h3 id="2-2-message-types">2.2 Message Types</h3>
+<p>A frame has 16 header bytes followed by <code>payload_len</code> bytes. A response repeats the request ID. Set the reserved field to zero.</p>
+
+<h3 id="message-numbers">Message numbers</h3>
 
 <p><code>auth_req (1)</code>, <code>auth_resp (2)</code>, <code>query_req (3)</code>, <code>query_resp (4)</code>, <code>mutate_req (5)</code>, <code>mutate_resp (6)</code>, <code>tx_req (7)</code>, <code>tx_resp (8)</code>, <code>subscribe_req (9)</code>, <code>subscribe_ack (10)</code>, <code>subscribe_delta (11)</code>, <code>subscribe_resync (12)</code>, <code>unsubscribe_req (13)</code>, <code>sync_pull_req (14)</code>, <code>sync_pull_resp (15)</code>, <code>explain_req (16)</code>, <code>explain_resp (17)</code>, <code>admin_index_req (18)</code>, <code>admin_index_resp (19)</code>, <code>admin_backup_req (20)</code>, <code>admin_backup_resp (21)</code>, <code>ping (22)</code>, <code>pong (23)</code>, <code>error_resp (255)</code>.</p>
 
-<h3 id="2-3-split-cursors">2.3 Split Cursors</h3>
+<h3 id="cursors">Cursors</h3>
 
-<ul>
-<li><strong><code>Cursor</code> (Sync / Subscription)</strong>:
-<br /><code>{ database_epoch: u64, partition_id: bytes, revision: u64, query_hash: u64, security_version: u64, partition_cursors: []PartitionRevision }</code>.
-</li>
-<li><strong><code>PageCursor</code> (Query Pagination)</strong>:
-<br /><code>{ database_epoch: u64, query_hash: u64, security_version: u64, snapshot_revision: u64, last_sort_tuple: []Value, last_path: Path }</code>.
-</li>
-</ul>
+<p>A subscription cursor contains the database epoch, partition ID, revision, query hash, security version and partition revisions. A query page cursor contains the database epoch, query hash, security version, snapshot revision, last sort tuple and last path. The two cursors have different layouts. A change pull uses a revision and an optional ordinal.</p>
 
-<h3 id="2-4-filter-operators-filterop">2.4 Filter Operators (<code>FilterOp</code>)</h3>
+<h3 id="change-pulls">Change pulls</h3>
+
+<p>For request 14, write a partition ID as <code>bytes</code>, <code>after_revision u64</code>, <code>has_epoch u8</code>, and an optional <code>expected_epoch u64</code>. A cursor within a revision adds byte <code>01</code> and <code>after_ordinal u32</code>. Set header flag <code>0x0001</code> to request generations. A starting revision of <code>UINT64_MAX</code> means revision zero with no ordinal.</p>
+
+<p>Response 15 begins with four <code>u64</code> fields in order, the database epoch, current revision, retention floor and security version. A <code>u32</code> count precedes the events. Each event starts with partition ID as <code>bytes</code>, <code>revision u64</code> and <code>ordinal u32</code>. The remaining fields follow the journal value order through the two values, using little-endian lengths and numbers. Operations 0 through 4 mean insert, update, delete, view exit and view invalidation.</p>
+
+<p>Hemefox then writes <code>has_more u8</code> and <code>last_ordinal u32</code>. The ordinal <code>UINT32_MAX</code> marks a completed revision. A decoder can also read pages without either pagination field. Exactly one of the following endings applies after the ordinal.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Suffix</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>Empty</td><td>Base response</td></tr>
+<tr><td><code>01</code></td><td>Refresh the authorized snapshot. The event count, retention floor and <code>has_more</code> are zero.</td></tr>
+<tr><td><code>02</code> and one <code>u64</code> per event</td><td>Generations in event order, only on a nonempty opted-in page. Zero means unknown.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Authenticated empty pages have the same layout regardless of flags. See <a href="storage.html#resuming-a-change-pull">resuming a change pull</a> for checkpoint rules.</p>
+
+<h3 id="filter-operators">Filter operators</h3>
 
 <div class="table-wrap">
 <table>
@@ -240,133 +240,135 @@
 <tr><td style="text-align:center"><code>6</code></td><td style="text-align:left"><code>in</code></td><td style="text-align:left"><code>array</code></td></tr>
 <tr><td style="text-align:center"><code>7</code></td><td style="text-align:left"><code>array_contains</code></td><td style="text-align:left">Any scalar <code>Value</code></td></tr>
 <tr><td style="text-align:center"><code>8</code></td><td style="text-align:left"><code>starts_with</code></td><td style="text-align:left">Valid UTF-8 <code>string</code></td></tr>
-<tr><td style="text-align:center"><code>9</code></td><td style="text-align:left"><code>array_contains_any</code></td><td style="text-align:left"><code>array</code> (capped at <code>32</code> elements in subscriptions; <code>max_or_branches</code> in queries)</td></tr>
-<tr><td style="text-align:center"><code>10</code></td><td style="text-align:left"><code>not_in</code></td><td style="text-align:left"><code>array</code> (capped at <code>32</code> elements in subscriptions; <code>max_or_branches</code> in queries)</td></tr>
+<tr><td style="text-align:center"><code>9</code></td><td style="text-align:left"><code>array_contains_any</code></td><td style="text-align:left">Array, up to 32 elements in subscriptions</td></tr>
+<tr><td style="text-align:center"><code>10</code></td><td style="text-align:left"><code>not_in</code></td><td style="text-align:left">Array, up to 32 elements in subscriptions</td></tr>
 <tr><td style="text-align:center"><code>11</code></td><td style="text-align:left"><code>exists</code></td><td style="text-align:left"><code>boolean</code> (<code>true</code> = field non-<code>absent</code>, <code>false</code> = field <code>absent</code>)</td></tr>
 </tbody>
 </table>
 </div>
 
-<h3 id="2-5-queryreq-msg-type-3-trailing-ext-flags">2.5 <code>QueryReq</code> (<code>msg_type = 3</code>) Trailing <code>ext_flags</code></h3>
+<h3 id="query-request">Query request</h3>
 
-<p>After the base fields (<code>collection_path</code>, <code>flags</code>, optional <code>depth</code>, <code>filters</code>, <code>order_by</code>, optional <code>limit</code>, optional <code>page_cursor</code>, <code>projection</code>, <code>include_refs</code>) and optional legacy <code>or_groups</code> (<code>flags &amp; 0x40</code>) and <code>fulltext</code> (<code>flags &amp; 0x80</code>) blocks, <code>QueryReq</code> supports a backwards-compatible trailing extension block beginning with <code>ext_flags (u8)</code>. Flagged sections are encoded and decoded strictly in ascending bit order:</p>
+<p>Request 3 starts with the collection path and a flags byte. The flags identify shallow reads (<code>01</code>), count (<code>02</code>), depth (<code>04</code>), limit (<code>08</code>), page cursor (<code>10</code>), exact read (<code>20</code>), OR groups (<code>40</code>) and text search (<code>80</code>). The remaining base fields are optional depth, filters, order, optional limit, optional page cursor, projection and included references. OR groups and text search follow when selected.</p>
+
+<p>An optional extension byte selects the following blocks. Write them in ascending bit order. Floating-point parameters must be finite. All lengths and numbers in these blocks are little-endian.</p>
 
 <div class="table-wrap">
 <table>
 <thead><tr><th style="text-align:center">Bit</th><th style="text-align:left">Extension</th><th style="text-align:left">Wire Layout (Little-Endian)</th></tr></thead>
 <tbody>
-<tr><td style="text-align:center"><code>0x01</code></td><td style="text-align:left"><strong>VectorQuery</strong></td><td style="text-align:left"><code>field (bytes, 1..256) | metric (u8: 0=cosine, 1=l2, 2=dot) | ef_search (u16) | has_max_distance (u8) | [max_distance (f32)] | dims (u32, 1..4096) | values (f32[dims])</code> — all floats must be finite</td></tr>
-<tr><td style="text-align:center"><code>0x02</code></td><td style="text-align:left"><strong>HybridRrfConfig</strong></td><td style="text-align:left"><code>cfg_flags (u8: 0x01 = bm25_only; bits 0xFC must be 0) | rrf_k (u32) | bm25_weight (f32) | vector_weight (f32) | bm25_k1 (f32) | bm25_b (f32) | bm25_k (u32) | vector_k (u32) | candidate_multiplier (u16) | fulltext_match_mode (u8: 0=all_terms, 1=any_term)</code> — all floats must be finite</td></tr>
+<tr><td style="text-align:center"><code>0x01</code></td><td style="text-align:left"><strong>VectorQuery</strong></td><td style="text-align:left"><code>field (bytes, 1..256) | metric (u8: 0=cosine, 1=l2, 2=dot) | ef_search (u16) | has_max_distance (u8) | [max_distance (f32)] | dims (u32, 1..4096) | values (f32[dims])</code></td></tr>
+<tr><td style="text-align:center"><code>0x02</code></td><td style="text-align:left"><strong>HybridRrfConfig</strong></td><td style="text-align:left"><code>cfg_flags (u8: 0x01 = bm25_only, bits 0xFC must be 0) | rrf_k (u32) | bm25_weight (f32) | vector_weight (f32) | bm25_k1 (f32) | bm25_b (f32) | bm25_k (u32) | vector_k (u32) | candidate_multiplier (u16) | fulltext_match_mode (u8: 0=all_terms, 1=any_term)</code></td></tr>
 <tr><td style="text-align:center"><code>0x04</code></td><td style="text-align:left"><strong>AggregateSpec</strong></td><td style="text-align:left"><code>group_by_count (u32, &lt;=4) | group_by (bytes[group_by_count]) | agg_count (u32, 1..8) | (alias (bytes, 1..64 UTF-8) | op (u8: 0=count, 1=sum, 2=avg, 3=min, 4=max) | has_field (u8) | [field (bytes)])* | has_group_limit (u8) | [group_limit (u32)] | group_order_by_count (u32, &lt;=16) | (field (bytes) | direction (u8))*</code></td></tr>
-<tr><td style="text-align:center"><code>0x08</code></td><td style="text-align:left"><strong>GeoQuery</strong></td><td style="text-align:left"><code>field (bytes, 1..256 UTF-8) | kind (u8: 0=near, 1=within_box) | payload</code> — <code>near (0)</code>: <code>lat (f64) | lng (f64) | radius_meters (f64)</code>; <code>within_box (1)</code>: <code>min_lat (f64) | min_lng (f64) | max_lat (f64) | max_lng (f64)</code> (all finite)</td></tr>
+<tr><td style="text-align:center"><code>0x08</code></td><td style="text-align:left"><strong>GeoQuery</strong></td><td style="text-align:left"><code>field (bytes, 1..256 UTF-8) | kind (u8: 0=near, 1=within_box) | payload</code>. Near uses <code>lat (f64) | lng (f64) | radius_meters (f64)</code>. Box uses <code>min_lat (f64) | min_lng (f64) | max_lat (f64) | max_lng (f64)</code> (all finite)</td></tr>
 <tr><td style="text-align:center"><code>0x10</code></td><td style="text-align:left"><strong>CollectionGroupSpec</strong></td><td style="text-align:left"><code>collection_id (bytes) | has_scope_prefix (u8) | [scope_prefix (bytes)] | has_depth (u8) | [min_depth (u16) | max_depth (u16)]</code> (<code>0</code> = unset)</td></tr>
 </tbody>
 </table>
 </div>
 
-<h3 id="2-6-queryresp-msg-type-4-trailing-resp-ext-flags">2.6 <code>QueryResp</code> (<code>msg_type = 4</code>) Trailing <code>resp_ext_flags</code></h3>
+<h3 id="query-response">Query response</h3>
 
-<p>After the base fields (<code>snapshot_revision</code>, <code>database_epoch</code>, <code>count</code>, <code>items</code>, <code>next_page_cursor</code>, <code>included_refs</code>), <code>QueryResp</code> omits any trailing byte when no extension is present (<code>resp_ext_flags == 0</code>). When non-zero, <code>resp_ext_flags (u8)</code> is appended followed by flagged sections in ascending bit order:</p>
+<p>Response 4 contains the snapshot revision, database epoch, count, items, next-page cursor and included references. If any extensions are present, the server appends a flags byte followed by the selected blocks in ascending bit order.</p>
 
 <div class="table-wrap">
 <table>
 <thead><tr><th style="text-align:center">Bit</th><th style="text-align:left">Extension</th><th style="text-align:left">Wire Layout (Little-Endian)</th></tr></thead>
 <tbody>
 <tr><td style="text-align:center"><code>0x01</code></td><td style="text-align:left"><strong>Vector Distances</strong></td><td style="text-align:left"><code>count (u32) | distances (f32[count])</code></td></tr>
-<tr><td style="text-align:center"><code>0x02</code></td><td style="text-align:left"><strong>Hybrid RRF / BM25 Scores</strong></td><td style="text-align:left"><code>score_flags (u8: 0x01 = bm25_score interleaved; 0x00 = omitted, e.g., under residual RLS) | count (u32) | (score (f32) | [bm25_score (f32)])*</code></td></tr>
-<tr><td style="text-align:center"><code>0x04</code></td><td style="text-align:left"><strong>Self-Describing <code>AggregateResult</code></strong></td><td style="text-align:left"><code>group_count (u32) | alias_count (u32) | aliases (bytes[alias_count]) | group_by_count (u32) | group_by (bytes[group_by_count]) | groups[group_count]: (key_values (Value[group_by_count]) | agg_values (Value[alias_count]))</code></td></tr>
+<tr><td style="text-align:center"><code>0x02</code></td><td style="text-align:left"><strong>Hybrid RRF / BM25 Scores</strong></td><td style="text-align:left"><code>score_flags (u8: 0x01 = bm25_score interleaved, 0x00 = omitted, e.g., under residual RLS) | count (u32) | (score (f32) | [bm25_score (f32)])*</code></td></tr>
+<tr><td style="text-align:center"><code>0x04</code></td><td style="text-align:left"><strong>Aggregate result</strong></td><td style="text-align:left"><code>group_count (u32) | alias_count (u32) | aliases (bytes[alias_count]) | group_by_count (u32) | group_by (bytes[group_by_count]) | groups[group_count]: (key_values (Value[group_by_count]) | agg_values (Value[alias_count]))</code></td></tr>
 <tr><td style="text-align:center"><code>0x08</code></td><td style="text-align:left"><strong>Geo Distances (meters)</strong></td><td style="text-align:left"><code>count (u32) | geo_distances_m (f32[count])</code></td></tr>
 </tbody>
 </table>
 </div>
 
-<h3 id="2-7-subscribequeryspec-trailing-extension-gate">2.7 <code>SubscribeQuerySpec</code> Trailing Extension Gate</h3>
+<h3 id="subscription-filters">Subscription filters</h3>
 
-<p>Inside <code>SUBSCRIBE_REQ</code> (<code>msg_type = 9</code>), the optional trailing Class B/C <code>SubscribeQuerySpec</code> (<code>has_spec</code>, <code>filters</code>, <code>order_by</code>, <code>limit</code>, <code>or_groups</code>, <code>fulltext</code>, optional <code>count_only</code>) may be followed by an optional <code>sub_ext_flags (u8)</code>. Decoders strictly reject any non-zero <code>sub_ext_flags</code> with <code>InvalidEncoding</code>: live subscriptions support extended filter operators (<code>starts_with</code>, <code>array_contains_any</code>, <code>not_in</code>, <code>exists</code>), while Hybrid Search, Server-Side Aggregations, Geo / Spatial Search, and Collection Group Queries are one-shot query operations.</p>
+<p>Request 9 can carry a query specification with filters, order, limit, OR groups, text search and an optional count flag. If an extension byte follows the count flag it must be zero. Use ordinary queries for hybrid, aggregate, vector, geographic and collection-group reads.</p>
 
-<h3 id="2-8-adminindexreq-msg-type-18-v3-trailer">2.8 <code>AdminIndexReq</code> (<code>msg_type = 18</code>) v3 Trailer</h3>
+<h3 id="index-administration">Index administration</h3>
 
-<p>Base layout: <code>action (u8: 0=create, 1=mark_ready, 2=drop, 3=list) | id (u32 LE) | name (bytes) | collection_pattern (bytes) | kind (u8) | state (u8) | max_array_index_elements (u32 LE) | field_count (u32 LE) | (field_name (bytes) | direction (u8))*</code>.</p>
-
-<ul>
-<li>When <code>kind == vector (4)</code> and bytes remain: <code>vector_dims (u32 LE) | vector_metric (u8) | [vector_m (u16 LE) | vector_ef_construction (u16 LE)]</code>.
-</li>
-<li>Optional <strong>v3 trailer</strong> when bytes remain after base (and vector) fields: <code>v3_flags (u8)</code>:
-<ul>
-<li><code>0x04</code>: sets <code>collection_group = true</code> (pattern must match <code>**/collectionId</code> or <code>**/collectionId/$docId</code>).
-</li>
-<li><code>0x02</code>: followed by 3-byte geo metadata: <code>geo_curve (u8) | geo_min_level (u8) | geo_max_level (u8)</code>.
-</li>
-</ul>
-</li>
-</ul>
-
-<h3 id="2-9-query-execution-plankind-explain-resp-msg-type-17">2.9 Query Execution <code>PlanKind</code> (<code>explain_resp</code>, <code>msg_type = 17</code>)</h3>
+<p>Request 18 starts with <code>action u8</code>, <code>id u32</code>, name and collection pattern as <code>bytes</code>, <code>kind u8</code>, <code>state u8</code>, <code>max_array_index_elements u32</code> and <code>field_count u32</code>. Each field has a name as <code>bytes</code> and a direction as <code>u8</code>.</p>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th style="text-align:center">Code</th><th style="text-align:left"><code>PlanKind</code></th><th style="text-align:left">Description</th></tr></thead>
+<thead><tr><th>Action</th><th>Operation</th></tr></thead>
 <tbody>
-<tr><td style="text-align:center"><code>0</code></td><td style="text-align:left"><code>primary_scan</code></td><td style="text-align:left">Primary record-key range scan</td></tr>
-<tr><td style="text-align:center"><code>1</code></td><td style="text-align:left"><code>index_scan</code></td><td style="text-align:left">Single-range secondary index scan</td></tr>
-<tr><td style="text-align:center"><code>2</code></td><td style="text-align:left"><code>multi_range_index_scan</code></td><td style="text-align:left">Multi-range (<code>IN</code> / <code>OR</code> / <code>array_contains_any</code>) index scan</td></tr>
-<tr><td style="text-align:center"><code>3</code></td><td style="text-align:left"><code>array_index_scan</code></td><td style="text-align:left"><code>array_contains</code> index scan</td></tr>
-<tr><td style="text-align:center"><code>4</code></td><td style="text-align:left"><code>short_circuit_denied</code></td><td style="text-align:left">Statically denied by RLS (zero storage scans)</td></tr>
-<tr><td style="text-align:center"><code>5</code></td><td style="text-align:left"><code>fulltext_index_scan</code></td><td style="text-align:left">Inverted full-text token index scan</td></tr>
-<tr><td style="text-align:center"><code>6</code></td><td style="text-align:left"><code>vector_index_scan</code></td><td style="text-align:left">HNSW vector similarity index scan</td></tr>
-<tr><td style="text-align:center"><code>7</code></td><td style="text-align:left"><code>hybrid_rrf_scan</code></td><td style="text-align:left">Hybrid Search (Okapi BM25 + HNSW Reciprocal Rank Fusion or pure BM25)</td></tr>
-<tr><td style="text-align:center"><code>8</code></td><td style="text-align:left"><code>aggregate_scan</code></td><td style="text-align:left">Server-Side Aggregation scan (hash or streaming ordered)</td></tr>
-<tr><td style="text-align:center"><code>9</code></td><td style="text-align:left"><code>geo_index_scan</code></td><td style="text-align:left">64-bit Hilbert Geo / Spatial index scan</td></tr>
-<tr><td style="text-align:center"><code>10</code></td><td style="text-align:left"><code>collection_group_scan</code></td><td style="text-align:left">Cross-partition Collection Group fan-out scan</td></tr>
+<tr><td>0</td><td>Create an index</td></tr>
+<tr><td>1</td><td>Change its state</td></tr>
+<tr><td>2</td><td>Drop an index</td></tr>
+<tr><td>3</td><td>List definitions</td></tr>
 </tbody>
 </table>
 </div>
 
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<p>An index has at most 16 fields. A geographic index accepts one to nine fields with the last in ascending order. Its minimum and maximum levels must be in 1–30 and in increasing or equal order.</p>
+
+<p>A vector create request supplies <code>vector_dims u32</code> (1–4,096) and <code>vector_metric u8</code>. The optional pair <code>vector_m u16</code> (4–64) and <code>vector_ef_construction u16</code> (16–512) defaults to 16 and 100. End the payload at the metric to use both defaults. A partial pair is invalid.</p>
+
+<p>An optional trailing flags byte uses <code>04</code> for a collection group and <code>02</code> for geographic metadata. Only geographic definitions accept <code>02</code>. When set, write the curve, minimum level and maximum level as three single bytes.</p>
+
+<h3 id="explain-plans">Explain plans</h3>
+
+<p>The plan code in response 17 identifies the access method. A ranked or aggregate query can use more than one operation.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Code</th><th>Plan</th></tr></thead>
+<tbody>
+<tr><td>0</td><td><code>primary_scan</code></td></tr>
+<tr><td>1</td><td><code>index_eq</code></td></tr>
+<tr><td>2</td><td><code>index_range</code></td></tr>
+<tr><td>3</td><td><code>index_geo</code></td></tr>
+<tr><td>4</td><td><code>index_fulltext</code></td></tr>
+<tr><td>5</td><td><code>index_vector</code></td></tr>
+<tr><td>6</td><td><code>composite_scan</code></td></tr>
+<tr><td>7</td><td><code>or_union</code></td></tr>
+<tr><td>8</td><td><code>fallback_scan</code></td></tr>
+<tr><td>9</td><td><code>short_circuit_denied</code></td></tr>
+<tr><td>10</td><td><code>collection_group_scan</code></td></tr>
+</tbody>
+</table>
+</div>
 
 </section>
 
-<section id="3-ffi-abi-codec-ffi-codec-zig">
-<h2>3. FFI ABI Codec (<code>ffi_codec.zig</code>)</h2>
+<section id="native-and-webassembly-results">
+<h2>Native and WebAssembly results</h2>
 
-<ul>
-<li><strong>Native C-ABI / N-API Buffer</strong>:
-<br /><code>ZdbBuffer { uint8_t* ptr; size_t len; size_t cap; void* arena_handle; }</code>
-</li>
-<li><strong><code>wasm32</code> Packed Result</strong>:
-<br /><code>u64 = (@as(u64, out_ptr) &lt;&lt; 32) | @as(u64, out_len)</code> pointing to <code>[u32_le status_code | canonical_payload]</code>.
-</li>
-<li>Canonical Value and <code>RecordEnvelope</code> batch framing reuses little-endian Wire value encoding for zero ambiguity across Zig, WASM, Node N-API, Swift, and Kotlin.
-</li>
-</ul>
+<p>C calls return a status and write a <code>ZdbBuffer</code> with a pointer, length, capacity and arena handle. Read only the first <code>len</code> bytes. Release the result once with <code>zdb_buffer_free</code>. The Node addon returns an owned Buffer.</p>
+
+<p>A packed WebAssembly result uses the high 32 bits for the pointer and the low 32 bits for the length. The addressed memory contains a little-endian <code>u32</code> status followed by the payload. Copy the result before calling <code>zdb_wasm_free(ptr, len)</code>.</p>
+
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/core/codec/storage_codec.blood" target="_blank" rel="noopener">storage codec</a>, <a href="https://github.com/Elkyn/zdb/blob/blood-port/core/codec/wire_payloads.blood" target="_blank" rel="noopener">wire payloads</a>, <a href="https://github.com/Elkyn/zdb/blob/blood-port/core/partition/index_manager.blood" target="_blank" rel="noopener">index catalog</a> and <a href="https://github.com/Elkyn/zdb/blob/blood-port/ffi/include/zdb.h" target="_blank" rel="noopener">C header</a> define the field layouts.</p>
 </section>
     </main>
 
     <aside class="docs-toc" aria-label="On this page">
       <div class="docs-toc-title">On this page</div>
-      <a href="#1-storage-codec-storage-codec-zig" class="active">1. Storage Codec (storage_codec.zig)</a>
-      <a href="#1-1-key-families" style="padding-left:20px;font-size:0.78rem">1.1 Key Families</a>
-      <a href="#1-2-byte-escaping-prefix-bounds" style="padding-left:20px;font-size:0.78rem">1.2 Byte Escaping &amp; Prefix Bounds</a>
-      <a href="#1-3-unified-order-preserving-index-key-value-encoding" style="padding-left:20px;font-size:0.78rem">1.3 Unified Order-Preserving Index Key Value Encoding</a>
-      <a href="#1-4-unified-numeric-encoding-0x03" style="padding-left:20px;font-size:0.78rem">1.4 Unified Numeric Encoding (0x03)</a>
-      <a href="#1-5-index-catalog-metadata-indexkind-geocurve-persistence-v1-v2-v3" style="padding-left:20px;font-size:0.78rem">1.5 Index Catalog Metadata (IndexKind, GeoCurve, Persistence v1/v2/v3)</a>
-      <a href="#2-wire-codec-wire-codec-zig-wire-payloads-zig">2. Wire Codec (wire_codec.zig, wire_payloads.zig)</a>
-      <a href="#2-1-16-byte-little-endian-frame-header" style="padding-left:20px;font-size:0.78rem">2.1 16-Byte Little-Endian Frame Header</a>
-      <a href="#2-2-message-types" style="padding-left:20px;font-size:0.78rem">2.2 Message Types</a>
-      <a href="#2-3-split-cursors" style="padding-left:20px;font-size:0.78rem">2.3 Split Cursors</a>
-      <a href="#2-4-filter-operators-filterop" style="padding-left:20px;font-size:0.78rem">2.4 Filter Operators (FilterOp)</a>
-      <a href="#2-5-queryreq-msg-type-3-trailing-ext-flags" style="padding-left:20px;font-size:0.78rem">2.5 QueryReq (msg_type = 3) Trailing ext_flags</a>
-      <a href="#2-6-queryresp-msg-type-4-trailing-resp-ext-flags" style="padding-left:20px;font-size:0.78rem">2.6 QueryResp (msg_type = 4) Trailing resp_ext_flags</a>
-      <a href="#2-7-subscribequeryspec-trailing-extension-gate" style="padding-left:20px;font-size:0.78rem">2.7 SubscribeQuerySpec Trailing Extension Gate</a>
-      <a href="#2-8-adminindexreq-msg-type-18-v3-trailer" style="padding-left:20px;font-size:0.78rem">2.8 AdminIndexReq (msg_type = 18) v3 Trailer</a>
-      <a href="#2-9-query-execution-plankind-explain-resp-msg-type-17" style="padding-left:20px;font-size:0.78rem">2.9 Query Execution PlanKind (explain_resp, msg_type = 17)</a>
-      <a href="#3-ffi-abi-codec-ffi-codec-zig">3. FFI ABI Codec (ffi_codec.zig)</a>
+      <a href="#storage" class="active">Storage</a>
+      <a href="#keys" class="sub">Keys</a>
+      <a href="#ordered-components" class="sub">Ordered components</a>
+      <a href="#records-and-journal-events" class="sub">Records and journal events</a>
+      <a href="#index-catalog" class="sub">Index catalog</a>
+      <a href="#network-frames">Network frames</a>
+      <a href="#header" class="sub">Header</a>
+      <a href="#message-numbers" class="sub">Message numbers</a>
+      <a href="#cursors" class="sub">Cursors</a>
+      <a href="#change-pulls" class="sub">Change pulls</a>
+      <a href="#filter-operators" class="sub">Filter operators</a>
+      <a href="#query-request" class="sub">Query request</a>
+      <a href="#query-response" class="sub">Query response</a>
+      <a href="#subscription-filters" class="sub">Subscription filters</a>
+      <a href="#index-administration" class="sub">Index administration</a>
+      <a href="#explain-plans" class="sub">Explain plans</a>
+      <a href="#native-and-webassembly-results">Native and WebAssembly results</a>
     </aside>
   </div>
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <div><strong>ZDB</strong> — Pure Zig Local-First Real-Time Database</div>
+      <a class="brand" href="../index.html"><img src="../assets/hemefox.png" width="32" height="32" class="brand-mark" alt="">Hemefox</a>
       <div class="footer-links">
         <a href="../index.html">Home</a>
         <a href="../docs.html">Documentation</a>

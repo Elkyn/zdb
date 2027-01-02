@@ -1,4 +1,4 @@
-name: Verify & Deploy ZDB Docs to GitHub Pages
+name: Verify and deploy Hemefox documentation
 
 on:
   push:
@@ -13,8 +13,11 @@ on:
       - "deploy/**"
       - "examples/**"
       - "bench/**"
-      - "build.zig"
-      - "build.zig.zon"
+      - "workspace.blood"
+      - "package.lock"
+      - "scripts/build.sh"
+      - "scripts/setup_blood.sh"
+      - "scripts/benchmark_tables.mjs"
       - "scripts/build_docs.mjs"
       - ".github/workflows/pages.yml"
   pull_request:
@@ -28,8 +31,11 @@ on:
       - "deploy/**"
       - "examples/**"
       - "bench/**"
-      - "build.zig"
-      - "build.zig.zon"
+      - "workspace.blood"
+      - "package.lock"
+      - "scripts/build.sh"
+      - "scripts/setup_blood.sh"
+      - "scripts/benchmark_tables.mjs"
       - "scripts/build_docs.mjs"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
@@ -48,28 +54,26 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "22"
-      - name: Setup Zig 0.17.1
-        uses: mlugg/setup-zig@v2
-        with:
-          version: "0.17.1"
-          use-cache: true
+          node-version: "24"
+      - name: Install pinned Blood compiler
+        run: scripts/setup_blood.sh "$RUNNER_TEMP"
       - name: Syntax-check docs scripts
         run: |
           node --check docs/assets/app.js
           node --check scripts/build_docs.mjs
+          node --check scripts/benchmark_tables.mjs
       - name: Verify generated spec pages, links, anchors, and stale API guard
         run: node scripts/build_docs.mjs --check
-      - name: Build zdb-server for live Zig RLS & CLI verification
-        run: zig build server
-      - name: Run documented SDK & RLS snippet verification suite
+      - name: Build Hemefox
+        run: scripts/build.sh server
+      - name: Exercise the guide, client, access policies and CLI against a live server
         env:
           CI: "true"
-        run: node --test docs/snippets/verify_docs.test.ts
+        run: node --test docs/snippets/verify_docs.test.ts docs/snippets/guide.test.mjs
 
   deploy:
     needs: verify
@@ -84,11 +88,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "22"
+          node-version: "24"
       - name: Build & verify spec pages
         run: |
           node scripts/build_docs.mjs

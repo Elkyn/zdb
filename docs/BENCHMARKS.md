@@ -1,10 +1,14 @@
+<a href="assets/hemefox-logo.png"><img src="assets/hemefox.png" width="84" height="84" align="right" alt="Hemefox logo"></a>
+
 # Benchmarking Hemefox
 
 Use the embedded workloads to measure a storage operation or a query plan. Use the WebSocket workloads to include request encoding, scheduling, transport and delivery. Compare results only when the fixture, durability, authorization and unit of work match.
 
+Jump to the [paired results](#paired-results), [authenticated delivery](#delivery-results), [six local engines](#local-results) or [Compute Engine measurements](#cloud-vm-results).
+
 ## Run the suite
 
-You need Blood 0.0.28, Clang and Node.js 24. From the repository root, build on the machine you want to measure. The build checks that the selected CPU checksum instructions and portable code read the same WAL and table bytes.
+You need Blood 0.0.28, Git, Clang 16 or newer and Node.js 24 or newer. From the repository root, build on the machine you want to measure. The build checks that the selected CPU checksum instructions and portable code read the same WAL and table bytes.
 
 ```sh
 scripts/build.sh tools

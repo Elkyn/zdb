@@ -1,43 +1,43 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Semantic Contract — ZDB Specs</title>
-  <meta name="description" content="Canonical ZDB Value type system, strict total ordering, absent vs null semantics, boundaries, mutations, and OCC." />
+  <title>Query semantics — Hemefox</title>
+  <meta name="description" content="Hemefox values, ordering, mutation receipts, row policies and query budgets." />
   <script>
     (() => {
       try {
-        const t = localStorage.getItem("zdb-theme");
+        const t = localStorage.getItem("hemefox-theme");
         if (t === "light" || t === "dark") {
           document.documentElement.setAttribute("data-theme", t);
-        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
-          document.documentElement.setAttribute("data-theme", "light");
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+          document.documentElement.setAttribute("data-theme", "dark");
         }
       } catch {}
     })();
   </script>
+  <link rel="icon" type="image/png" sizes="16x16" href="../assets/favicon-16.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon-32.png" />
   <link rel="stylesheet" href="../assets/style.css" />
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="site-header">
     <div class="header-inner">
-      <div style="display:flex;align-items:center;gap:10px">
-        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-label="Toggle specs navigation" aria-expanded="false" aria-controls="docs-sidebar">☰ Menu</button>
-        <a class="brand" href="../index.html">
-          <span class="brand-mark">Z</span>
-          <span>ZDB</span>
-          <span class="brand-badge">Spec</span>
-        </a>
-      </div>
+      <a class="brand" href="../index.html">
+        <img class="brand-mark" src="../assets/hemefox.png" width="38" height="38" alt="" />
+        <span>Hemefox</span>
+        <span class="brand-badge">Reference</span>
+      </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="../index.html">Home</a>
         <a href="../docs.html">Documentation</a>
-        <a href="../docs.html#specs" class="active">Specs</a>
+        <a href="benchmarks.html">Benchmarks</a>
       </nav>
       <div class="nav-actions">
-        <button id="theme-toggle" class="icon-btn" type="button">☀ Light</button>
+        <button id="theme-toggle" class="icon-btn" type="button">Dark</button>
+        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-expanded="false" aria-controls="docs-sidebar">Menu</button>
       </div>
     </div>
   </header>
@@ -47,509 +47,313 @@
       <div class="sidebar-group">
         <div class="sidebar-title">Navigation</div>
         <ul class="sidebar-nav">
-          <li><a href="../docs.html">← Back to Documentation</a></li>
-          <li><a href="../index.html">Overview Home</a></li>
+          <li><a href="../docs.html">← Developer guide</a></li>
+          <li><a href="../index.html">Hemefox home</a></li>
         </ul>
       </div>
 
       <div class="sidebar-group">
-        <div class="sidebar-title">Technical Specs</div>
+        <div class="sidebar-title">Reference</div>
         <ul class="sidebar-nav">
-          <li><a href="codecs.html">Binary &amp; Storage Codecs</a></li>
-          <li><a href="semantic-contract.html" class="active" aria-current="page">Semantic Contract</a></li>
-          <li><a href="deploy-topologies.html">Deploy Topologies</a></li>
-          <li><a href="benchmarks.html">Benchmarks &amp; Methodology</a></li>
-          <li><a href="auth-providers.html">OIDC Auth Providers</a></li>
+          <li><a href="auth-providers.html">Authentication</a></li>
+          <li><a href="realtime.html">Subscriptions</a></li>
+          <li><a href="semantic-contract.html" class="active" aria-current="page">Query semantics</a></li>
+          <li><a href="storage.html">Storage and recovery</a></li>
+          <li><a href="deploy-topologies.html">Deployment</a></li>
+          <li><a href="codecs.html">Wire and storage formats</a></li>
+          <li><a href="benchmarks.html">Benchmarks</a></li>
         </ul>
       </div>
     </aside>
 
     <main id="main-content" class="docs-main">
-      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px;font-size:0.88rem">
-        <a href="../docs.html">← Back to Documentation</a>
-        <span class="brand-badge">Spec</span>
-      </div>
+      <div class="eyebrow">Reference</div>
+<h1 id="hemefox-data-and-query-semantics">Hemefox data and query semantics</h1>
 
-<h1 id="zdb-semantic-contract-spec-semantic-contract-md">ZDB Semantic Contract (<code>SPEC_SEMANTIC_CONTRACT.md</code>)</h1>
+<p>A record is an object at a canonical path. Its partition owns the revision counter, mutation receipts and change journal. A revision orders commits within one partition. Two partitions can both have revision 42 without having committed at the same time.</p>
 
-<p><strong>Status</strong>: Canonical (v0.1) <strong>Scope</strong>: Data model, total ordering, path/record boundaries, mutation primitives, idempotency, OCC transactions, schemas, and RLS evaluation rules.</p>
-
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
-
-<section id="1-canonical-value-type-system">
-<h2>1. Canonical <code>Value</code> Type System</h2>
-
-<p>Every value in ZDB (storage, wire, WASM, N-API, C-ABI, and SDKs) conforms to the 11-variant <code>Value</code> union:</p>
+<section id="values-and-order">
+<h2>Values and order</h2>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th style="text-align:center">Tag</th><th style="text-align:left">Name</th><th style="text-align:left">Payload</th><th style="text-align:left">Notes</th></tr></thead>
+<thead><tr><th>Tag</th><th>Value</th><th>Representation</th></tr></thead>
 <tbody>
-<tr><td style="text-align:center"><code>0</code></td><td style="text-align:left"><code>absent</code></td><td style="text-align:left"><code>void</code></td><td style="text-align:left">Missing field or <code>deleteField</code> sentinel in <code>patch</code>; never persisted inside <code>object</code>.</td></tr>
-<tr><td style="text-align:center"><code>1</code></td><td style="text-align:left"><code>null</code></td><td style="text-align:left"><code>void</code></td><td style="text-align:left">Explicit JSON/ZDB <code>null</code>.</td></tr>
-<tr><td style="text-align:center"><code>2</code></td><td style="text-align:left"><code>boolean</code></td><td style="text-align:left"><code>bool</code></td><td style="text-align:left"><code>false &lt; true</code>.</td></tr>
-<tr><td style="text-align:center"><code>3</code></td><td style="text-align:left"><code>int64</code></td><td style="text-align:left"><code>i64</code></td><td style="text-align:left">Exact 64-bit signed integer. In the TypeScript SDK (<code>sdks/typescript/src/wire.ts</code>), decodes as JS <code>number</code> when within <code>Number.MIN_SAFE_INTEGER..Number.MAX_SAFE_INTEGER</code> (<code>-(2^53 - 1)</code>..<code>2^53 - 1</code>), otherwise as <code>bigint</code>.</td></tr>
-<tr><td style="text-align:center"><code>4</code></td><td style="text-align:left"><code>float64</code></td><td style="text-align:left"><code>f64</code></td><td style="text-align:left">IEEE-754 binary64.</td></tr>
-<tr><td style="text-align:center"><code>5</code></td><td style="text-align:left"><code>timestamp</code></td><td style="text-align:left"><code>i64</code></td><td style="text-align:left">UTC microseconds since Unix epoch (<code>1970-01-01T00:00:00Z</code>).</td></tr>
-<tr><td style="text-align:center"><code>6</code></td><td style="text-align:left"><code>string</code></td><td style="text-align:left"><code>[]const u8</code></td><td style="text-align:left">Valid UTF-8, binary collation.</td></tr>
-<tr><td style="text-align:center"><code>7</code></td><td style="text-align:left"><code>bytes</code></td><td style="text-align:left"><code>[]const u8</code></td><td style="text-align:left">Arbitrary byte slice.</td></tr>
-<tr><td style="text-align:center"><code>8</code></td><td style="text-align:left"><code>reference</code></td><td style="text-align:left"><code>Path</code></td><td style="text-align:left">Validated canonical <code>Path</code>.</td></tr>
-<tr><td style="text-align:center"><code>9</code></td><td style="text-align:left"><code>array</code></td><td style="text-align:left"><code>[]const Value</code></td><td style="text-align:left">Ordered sequence of <code>Value</code>.</td></tr>
-<tr><td style="text-align:center"><code>10</code></td><td style="text-align:left"><code>object</code></td><td style="text-align:left"><code>[]const Field</code></td><td style="text-align:left">Keys strictly sorted ascending by UTF-8 byte order, unique keys, no persisted <code>absent</code>.</td></tr>
+<tr><td>0</td><td><code>absent</code></td><td>Missing field or patch deletion marker</td></tr>
+<tr><td>1</td><td><code>null</code></td><td>An explicit value</td></tr>
+<tr><td>2</td><td><code>boolean</code></td><td><code>false</code> or <code>true</code></td></tr>
+<tr><td>3</td><td><code>int64</code></td><td>Signed 64-bit integer</td></tr>
+<tr><td>4</td><td><code>float64</code></td><td>IEEE 754 binary64</td></tr>
+<tr><td>5</td><td><code>timestamp</code></td><td>Signed microseconds since the Unix epoch</td></tr>
+<tr><td>6</td><td><code>string</code></td><td>UTF-8</td></tr>
+<tr><td>7</td><td><code>bytes</code></td><td>Arbitrary bytes</td></tr>
+<tr><td>8</td><td><code>reference</code></td><td>Canonical path</td></tr>
+<tr><td>9</td><td><code>array</code></td><td>Ordered list of values</td></tr>
+<tr><td>10</td><td><code>object</code></td><td>Unique field names sorted by UTF-8 bytes</td></tr>
 </tbody>
 </table>
 </div>
 
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<p>The JSON <code>$ts</code> wrapper carries an integer microsecond count. A decimal string preserves values outside JavaScript’s safe integer range. The codec never infers a unit from the number of digits.</p>
+
+<p>The index order follows the table, with both numeric types in one rank. Booleans order false first. Integers and floats compare by value without rounding an integer to a float first. The zeros compare equal. Negative infinity precedes finite numbers, positive infinity follows them, and all NaNs compare equal at the end of the numeric rank. Timestamps compare as signed integers.</p>
+
+<p>Strings, bytes and reference paths compare lexicographically by byte. Arrays compare by element, objects by sorted name and value. When the common prefix is equal, the shorter sequence sorts first.</p>
+
+<h3 id="missing-fields">Missing fields</h3>
+
+<p>Stored objects omit <code>absent</code>. A patch with that marker removes the field. A patch with <code>null</code> stores a null. Only <code>exists</code> tests presence. Other field comparisons, including <code>!=</code> and <code>not_in</code>, return false for a missing field. The range operators <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code> and <code>&gt;=</code> also skip explicit nulls.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Document</th><th><code>age == null</code></th><th><code>age != 18</code></th><th><code>exists(age, false)</code></th></tr></thead>
+<tbody>
+<tr><td><code>{}</code></td><td>false</td><td>false</td><td>true</td></tr>
+<tr><td><code>{&quot;age&quot;:null}</code></td><td>true</td><td>true</td><td>false</td></tr>
+<tr><td><code>{&quot;age&quot;:18}</code></td><td>false</td><td>false</td><td>false</td></tr>
+<tr><td><code>{&quot;age&quot;:20}</code></td><td>false</td><td>true</td><td>false</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Scalar and composite indexes are sparse. A document that lacks an indexed field has no entry for that index. Each branch of a query must establish the presence of every field in the chosen index. For example, an index on <code>(owner, priority)</code> cannot list all posts by owner because it would omit posts without a priority. To query <code>exists(age, false)</code>, use another indexed predicate or enable a bounded primary scan.</p>
 
 </section>
 
-<section id="2-strict-total-ordering-value-compare">
-<h2>2. Strict Total Ordering (<code>Value.compare</code>)</h2>
+<section id="paths-and-partitioning">
+<h2>Paths and partitioning</h2>
 
-<ol>
-<li><strong>Type Rank</strong>:
-<br /><code>absent (0) &lt; null (1) &lt; boolean (2) &lt; number{int64, float64} (3) &lt; timestamp (4) &lt; string (5) &lt; bytes (6) &lt; reference (7) &lt; array (8) &lt; object (9)</code>.
-</li>
-<li><strong><code>boolean</code></strong>: <code>false &lt; true</code>.
-</li>
-<li><strong><code>number</code> (<code>int64</code> and <code>float64</code> unified)</strong>:
-<ul>
-<li>Special values: <code>-Inf &lt; all finite numbers &lt; +Inf &lt; NaN</code>.
-</li>
-<li>All <code>NaN</code> bit patterns compare equal (<code>.eq</code>) in total index order.
-</li>
-<li><code>-0.0 == +0.0 == int64(0)</code>.
-</li>
-<li>Exact cross-type finite comparison (<code>i: i64</code> vs <code>f: f64</code>):
-<ul>
-<li>If <code>f &lt; -9223372036854775808.0</code> (<code>-2^63</code>) =&gt; <code>i &gt; f</code>.
-</li>
-<li>If <code>f &gt;= 9223372036854775808.0</code> (<code>+2^63</code>) =&gt; <code>i &lt; f</code>.
-</li>
-<li>Otherwise <code>trunc_f = @trunc(f)</code> fits losslessly in <code>i64</code>. Compare <code>i</code> against <code>@as(i64, @intFromFloat(trunc_f))</code>, breaking ties by the sign of <code>f - trunc_f</code>.
-</li>
-</ul>
-</li>
-</ul>
-</li>
-<li><strong><code>timestamp</code></strong>: Signed <code>i64</code> numeric order.
-</li>
-<li><strong><code>string</code>, <code>bytes</code>, <code>reference</code></strong>: Bytewise lexicographical (<code>std.mem.order(u8, a, b)</code>).
-</li>
-<li><strong><code>array</code></strong>: Lexicographical element-by-element <code>Value.compare</code>; shorter prefix <code>&lt;</code> longer array.
-</li>
-<li><strong><code>object</code></strong>: Lexicographical <code>(key, Value.compare(val))</code> over canonically sorted keys; shorter prefix <code>&lt;</code> longer object.
-</li>
-</ol>
+<p>Paths start with <code>/</code>. The root is <code>/</code>. A non-root path has up to 32 UTF-8 segments of at most 512 bytes each. Empty segments, trailing slashes, NUL, <code>.</code> and <code>..</code> are invalid. Record paths decoded from secondary keys pass the same validation.</p>
 
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<p>With automatic boundaries, even depths identify records. Under <code>/tasks/t1</code>, <code>/tasks/t1/title</code> addresses a field and <code>/tasks/t1/notes/n1</code> addresses another record. The first segment supplies the automatic partition ID. Explicit rules take priority. The longest matching rule wins, with more literal segments taking precedence at the same depth.</p>
+
+<p>Repeating the same <code>POST /admin/boundaries</code> registration is safe. Changing the partition assignment for an existing pattern returns HTTP 409 with <code>boundary_conflict</code> and leaves the original rule in place.</p>
+
+<p>For example, a rule for <code>/orgs/$orgId/messages/$messageId</code> can partition by <code>orgId</code> and bucket by <code>messageId</code>. With <code>N</code> buckets the suffix is <code>#b</code> followed by the 64-bit FNV-1a hash of the UTF-8 message ID modulo <code>N</code>. Transaction planning must account for the resulting partition ID.</p>
+
+<p>A live record carries its path, partition ID, revision, generation and object payload. The default payload limit is 256 KiB. The hard limit is 1 MiB. A new record starts at generation 1. Deletion preserves its generation in a tombstone. Recreation increments the generation, even after physical cleanup has replaced the tombstone with a generation watermark.</p>
+
+<p>The SDKs request the record generation on change pulls. An old event or a view control can have no generation. An offline record with generation zero has no confirmed value. Read the current record before using its generation in a conditional write. A cached tombstone retains the last known generation in the same database epoch. A new epoch invalidates it.</p>
 
 </section>
 
-<section id="3-absent-vs-null-semantics">
-<h2>3. <code>absent</code> vs <code>null</code> Semantics</h2>
+<section id="writes">
+<h2>Writes</h2>
 
-<ul>
-<li>Persisted <code>object</code> payloads <strong>never</strong> store <code>absent</code> fields.
-</li>
-<li>Every value-comparison filter (<code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>IN</code>, <code>array_contains</code>, <code>starts_with</code>, <code>array_contains_any</code>, <code>not_in</code>) on field <code>f</code> evaluates to <strong><code>false</code></strong> when <code>f</code> is <code>absent</code>:
-<ul>
-<li><code>where(&quot;age&quot;, &quot;!=&quot;, 18)</code> and <code>not_in</code> match documents with <code>age: null</code> (unless <code>null</code> is in the <code>not_in</code> list) or <code>age: 20</code>, and do <strong>not</strong> match documents lacking <code>age</code>.
-</li>
-<li><code>where(&quot;age&quot;, &quot;==&quot;, null)</code> matches documents with <code>age: null</code> only.
-</li>
-<li><strong><code>exists</code> is the sole operator that inspects field presence</strong>: <code>exists(f, true)</code> matches any non-<code>absent</code> value (including explicit <code>null</code>), while <code>exists(f, false)</code> matches only when <code>f</code> is <code>absent</code> (never matching <code>f: null</code>).
-</li>
-</ul>
-</li>
-<li>Secondary index entries omit records where any indexed scalar field is <code>absent</code> (sparse indexing).
-</li>
-<li>Filter equality <code>a == b</code> uses <code>Value.compare(a, b) == .eq</code> (so <code>int64(5) == float64(5.0)</code> is <code>true</code>).
-</li>
-<li>In <code>patch(path, fields)</code>, a field value of <code>absent</code> deletes that key (<code>deleteField</code>), while <code>null</code> sets the key to <code>Value.null</code>.
-</li>
-</ul>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Operation</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td><code>set</code></td><td>Replaces a record or assigns a field. Missing intermediate objects can be created. Descending through a scalar fails with <code>TYPE_MISMATCH</code>.</td></tr>
+<tr><td><code>patch</code></td><td>Recursively merges object fields into a live record. Arrays and scalars replace their old values. Omitted fields stay unchanged. Missing and deleted records reject the operation.</td></tr>
+<tr><td><code>increment</code></td><td>Adds to a number, starting at zero for an absent field. Integer overflow returns <code>NUMERIC_OVERFLOW</code>. A mixed numeric operation uses floating point.</td></tr>
+<tr><td><code>compareAndSet</code></td><td>Requires the expected revision and generation. The pair <code>(0, 0)</code> requests creation. A mismatch returns <code>CAS_CONFLICT</code>.</td></tr>
+<tr><td><code>delete</code></td><td>At a record boundary, writes a tombstone. At a subpath, removes the field and keeps the record generation.</td></tr>
+<tr><td><code>deleteSubtree</code></td><td>Authorizes the affected records and stages their changes in one partition. The synchronous limit defaults to 256 records.</td></tr>
+</tbody>
+</table>
+</div>
 
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<p>For operations with an optional generation, omission permits a blind write. Zero requests creation. A positive value requires a matching live generation.</p>
 
-</section>
+<p>A transaction validates point versions and checks journal changes after the supplied range revisions for conflicts. Point or phantom conflicts return <code>TX_CONFLICT</code>. Reads and writes must resolve to one partition. The engine accepts at most 500 operations, 512 point reads, 64 range reads and 8 MiB of staged transaction data.</p>
 
-<section id="4-canonical-path-record-boundaries-partition-bucketing">
-<h2>4. Canonical <code>Path</code>, <code>RECORD</code> Boundaries &amp; Partition Bucketing</h2>
+<h3 id="receipts-and-retries">Receipts and retries</h3>
 
-<ul>
-<li><strong>Path Grammar</strong>:
-<ul>
-<li>Must start with <code>/</code>.
-</li>
-<li>No trailing <code>/</code> (except root <code>/</code>).
-</li>
-<li>No empty segments (<code>//</code>), no <code>.</code> or <code>..</code> segments.
-</li>
-<li>Valid UTF-8 without <code>\0</code>.
-</li>
-<li>Max depth: <code>32</code> segments (root <code>/</code> is depth <code>0</code>).
-</li>
-<li>Max segment length: <code>512</code> bytes.
-</li>
-</ul>
-</li>
-<li><strong>Boundary Resolution</strong>:
-<ul>
-<li><strong>Zero-Config Auto-Boundary (Default)</strong>: When no explicit boundary rule matches, <code>BoundaryRegistry</code> resolves paths uniformly using alternating collection/document depth — even depths (<code>2, 4, 6, ...</code>, e.g. <code>/tasks/t1</code>, <code>/orgs/acme/posts/p1</code>) are <code>RECORD</code> boundaries and odd depths (<code>&gt;= 3</code>, e.g. <code>/orgs/acme/posts/p1/likes</code>) are field subpaths of their parent document, partitioned by the root segment.
-</li>
-<li><strong>Opt-In Explicit Boundaries</strong>: Users can register explicit rules via <code>zdb.json</code> or <code>POST /admin/boundaries</code> for custom per-tenant partitioning or hotspot bucketing. Explicit rules take priority by longest/most-specific match (most segments, breaking ties by literal segment count). Examples:
-<ul>
-<li><code>/orgs/$orgId/posts/$postId</code> -&gt; <code>partition_id = orgId</code>
-</li>
-<li><code>/orgs/$orgId/messages/$messageId</code> -&gt; <code>partition_id = &quot;{orgId}#b{bucket(messageId, N)}&quot;</code>
-</li>
-</ul>
-</li>
-</ul>
-</li>
-<li><strong>Deterministic <code>bucket(id, N)</code></strong>:
-<ul>
-<li><strong>FNV-1a 64-bit</strong> (<code>offset_basis = 0xcbf29ce484222325</code>, <code>prime = 0x100000001b3</code>) over UTF-8 bytes of <code>id</code>, modulo <code>N</code> (<code>u32</code>). Identical across Zig, TypeScript, Swift, and Kotlin.
-</li>
-</ul>
-</li>
-<li><strong>Record Envelope</strong>:
-<ul>
-<li><code>{ partition_id, path, revision: u64, generation: u64, deleted: bool, payload: Value.object }</code>.
-</li>
-<li>Payload size limit: configurable default <code>256 KiB</code>, hard ceiling <code>1 MiB</code> (<code>RECORD_TOO_LARGE</code>).
-</li>
-<li><code>generation</code> starts at <code>1</code> on initial creation; <code>delete</code> at boundary writes a tombstone preserving <code>generation</code>; subsequent recreation increments <code>generation</code> to <code>prev_gen + 1</code>.
-</li>
-</ul>
-</li>
-</ul>
+<p>Use the same client and mutation IDs when retrying a write with an unknown outcome. The receipt identity is <code>(partition_id, principal_key, client_id, mutation_id)</code>. An authenticated subject has its own namespace. Anonymous clients share a namespace. The server compares a SHA-256 request fingerprint on replay. A different request for the same identity returns <code>IDEMPOTENCY_CONFLICT</code>. A raw client-ID receipt can match during fallback only when <code>request_hash == null</code>.</p>
 
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<p>The receipt and retention floor are read at the same visible storage sequence. A retained receipt at or below a positive floor is expired. An unseen mutation with a nonzero base revision at or below the floor is also expired. A zero base revision omits this age check and cannot prove that a collected receipt never existed.</p>
+
+<h4 id="authorization-before-expiry-ordering">Authorization-before-expiry ordering</h4>
+
+<p>For an expired authenticated write, the engine evaluates the applicable write rules before returning <code>RECEIPT_EXPIRED</code>. This applies to single writes, transactions and subtree deletion. An unauthorized caller gets <code>PERMISSION_DENIED</code>. See <a href="realtime.html">journal cursor rules</a> for the distinct boundary when continuing a completed revision.</p>
 
 </section>
 
-<section id="5-mutation-primitives-idempotency-occ-transactions">
-<h2>5. Mutation Primitives, Idempotency &amp; OCC Transactions</h2>
+<section id="authorization">
+<h2>Authorization</h2>
 
-<p>Every write submits <code>MutationEnvelope { client_id, mutation_id, base_revision, record_generation, op, path, payload }</code>:</p>
+<p>A policy binds operations to a path pattern. Missing policies and omitted operations deny access for callers subject to row-level security (RLS). A caller with no authenticated identity can still have an anonymous policy context. Embedded code that passes no policy context is trusted code.</p>
 
-<ul>
-<li><strong><code>set(path, val)</code></strong>:
-<ul>
-<li>At boundary: replaces record payload (must be <code>.object</code>). Enforces <code>record_generation</code> (<code>null</code> = blind; <code>0</code> = create-only; <code>&gt;= 1</code> = must match live generation).
-</li>
-<li>At subpath: creates parent record if missing (<code>gen = 1</code> or <code>prev_gen + 1</code> if tombstone and blind) and missing intermediate <code>.object</code> containers; returns <code>TYPE_MISMATCH</code> if any intermediate segment is non-object.
-</li>
-</ul>
-</li>
-<li><strong><code>patch(path, fields)</code></strong>:
-<ul>
-<li>Shallow top-level field replacement (<code>absent</code> = <code>deleteField</code>, <code>null</code> = <code>Value.null</code>). Rejects missing (<code>NOT_FOUND</code>) or tombstoned (<code>RECORD_DELETED</code>) records and generation mismatches (<code>GENERATION_MISMATCH</code>).
-</li>
-</ul>
-</li>
-<li><strong><code>increment(path, delta)</code></strong>:
-<ul>
-<li>Atomic <code>i64</code>/<code>f64</code> addition (<code>i64 + i64</code> checked overflow -&gt; <code>NUMERIC_OVERFLOW</code>; mixed <code>i64</code>/<code>f64</code> -&gt; <code>f64</code>). Initializes from <code>0</code> if field is <code>absent</code>; rejects non-numeric existing values with <code>TYPE_MISMATCH</code>.
-</li>
-</ul>
-</li>
-<li><strong><code>compareAndSet(path, expected_rev, expected_gen, val)</code></strong>:
-<ul>
-<li>Succeeds iff <code>(revision, generation) == (expected_rev, expected_gen)</code> on a live record (or <code>(0, 0)</code> when creating absent record); else <code>CAS_CONFLICT</code>.
-</li>
-</ul>
-</li>
-<li><strong><code>delete(path, expected_gen?)</code></strong>:
-<ul>
-<li>At boundary: writes tombstone preserving <code>generation</code>, clears payload, bumps <code>revision</code>.
-</li>
-<li>At subpath: deletes only the target field, bumps <code>revision</code>, preserves record and <code>generation</code>.
-</li>
-</ul>
-</li>
-<li><strong><code>transaction(partition_id, read_set, range_reads, ops)</code></strong>:
-<ul>
-<li>Strictly single-partition OCC; cross-partition ops/reads fail with <code>CROSS_PARTITION_TX_NOT_SUPPORTED</code>.
-</li>
-<li>Validates every <code>(path, expected_rev, expected_gen)</code> in <code>read_set</code> and every <code>(index_id, start_key, end_key, snapshot_rev)</code> in <code>range_reads</code> against <code>ChangeJournal</code> (<code>snapshot_rev + 1 .. current_rev</code>), aborting with <code>TX_CONFLICT</code> on point or phantom conflict.
-</li>
-</ul>
-</li>
-<li><strong>Idempotency, Receipts &amp; GC Floor</strong>:
-<ul>
-<li><strong>Principal-Scoped Receipt Keys</strong>: Post-upgrade mutation receipts are keyed by <code>(partition_id, principal_key, client_id, mutation_id)</code> — where <code>principal_key</code> is derived from the authenticated caller&#39;s <code>sub</code> (or the shared anonymous namespace in anonymous <code>--dev</code> mode) — preventing cross-principal replay, cache poisoning, or receipt squatting. Matching receipts return the stored <code>MutationReceipt</code> without re-execution.
-</li>
-<li><strong>Safe Legacy Fallback</strong>: If no principal-scoped receipt exists, lookup falls back to the legacy raw key <code>(partition_id, client_id, mutation_id)</code> <strong>strictly</strong> for pre-upgrade entries with <code>request_hash == null</code>. Post-upgrade entries with a non-null <code>request_hash</code> never match across principals.
-</li>
-<li><strong>SHA-256 Request Fingerprint Validation</strong>: Post-upgrade receipts store a SHA-256 <code>request_hash</code> over the canonical operation, path, and payload. Reusing an existing <code>(partition_id, principal_key, client_id, mutation_id)</code> with a different payload or operation fails with <code>IDEMPOTENCY_CONFLICT</code>.
-</li>
-<li><strong>Authorization-Before-Expiry Ordering</strong>: Write RLS (<code>can_create</code>, <code>can_update</code>, <code>can_delete</code>) is evaluated <strong>before</strong> checking <code>base_revision != 0 &amp;&amp; base_revision &lt; gc_floor_revision</code> (<code>RECEIPT_EXPIRED</code>) across single-op mutations, transactions (<code>tx</code>), and subtree deletions (<code>deleteSubtree</code>). Unauthorized callers always receive <code>PERMISSION_DENIED</code> rather than <code>RECEIPT_EXPIRED</code>, preventing unauthorized probing of <code>gc_floor_revision</code> retention watermarks. Unseen authorized mutations with <code>base_revision != 0 &amp;&amp; base_revision &lt; gc_floor_revision</code> fail with <code>RECEIPT_EXPIRED</code>.
-</li>
-</ul>
-</li>
-</ul>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Rule</th><th><code>record</code></th><th><code>newRecord</code></th></tr></thead>
+<tbody>
+<tr><td><code>can_get</code> or <code>can_list</code></td><td>Stored value</td><td>Absent</td></tr>
+<tr><td><code>can_create</code></td><td>Null at the root</td><td>Proposed value</td></tr>
+<tr><td><code>can_update</code></td><td>Stored value</td><td>Proposed value</td></tr>
+<tr><td><code>can_delete</code></td><td>Stored value</td><td>Absent</td></tr>
+</tbody>
+</table>
+</div>
 
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<p>Expressions can inspect <code>auth.uid</code>, <code>auth.authenticated</code>, nested <code>auth.claims</code>, bound path variables, the two record bindings and literals. Supported operations include comparisons, <code>in</code>, <code>isMember</code>, <code>&amp;&amp;</code>, <code>||</code>, <code>!</code> and parentheses. A comparison against a missing field cannot grant access. Numeric types compare by value. Ordering incompatible types fails closed. Arbitrary function calls and unbound names are rejected.</p>
+
+<p>For example, <code>isMember($orgId) &amp;&amp; record.visibility == &#39;public&#39;</code> permits a list result only when both terms hold. An organization mismatch can be decided from the path and membership alone. For a matching membership the engine still evaluates the document field.</p>
+
+<p>Collection-group scans check whether a policy could grant access in the requested scope. They can reuse a prepared decision for a direct child of its exact parent. The query retains up to 64 parent policies. A literal child override, an unpreparable parent or a cache miss after that limit requires exact per-document evaluation. A static denial on an index entry still checks that the primary record exists and is live before charging a denial.</p>
 
 </section>
 
-<section id="6-optional-schemas-explicit-indexes">
-<h2>6. Optional Schemas &amp; Explicit Indexes</h2>
+<section id="queries-and-pages">
+<h2>Queries and pages</h2>
+
+<p>List queries accept an integer <code>depth</code> from 0 to 32 inclusive. An exact get takes a path and no depth option. For a collection group, <code>min_depth</code> and <code>max_depth</code> range from 2 to 32 inclusive. The minimum cannot exceed the maximum. Use only one spelling for each field, such as <code>minDepth</code> or <code>min_depth</code>.</p>
+
+<p>The server runs a query on one engine. A collection-group scan visits partitions in sequence. It pins one MVCC snapshot for discovery, rows and included references. The embedded <code>ScatterGatherExecutor</code> can instead target several engines. Each target reads its own snapshot. If the merged page includes references, the executor keeps those snapshots pinned until it resolves the references. A cross-engine response carries partition revisions. There is no global transaction timestamp.</p>
+
+<p>Supply disjoint targets to <code>execute_targets</code>. Each target applies its own list policy. For a collection group, the scan uses the narrower of the supplied target prefix and the query scope. A disjoint target contributes no rows. The executor rejects overlapping prefixes of the same storage partition and directory. Independent stores must have disjoint document paths. The executor cannot check for copies in other engines without scanning those engines. Counts and aggregates add the per-target results. They assume that each document belongs to exactly one target.</p>
+
+<p>Each page starts a new read. Keep the full cursor with its query and principal. Concurrent edits can move a row across the cursor position. Restart from the first page if the cursor expires or no longer matches.</p>
 
 <ul>
-<li>Schemaless by default; optional <code>CollectionSchema</code> per path pattern enforces field types (including <code>FieldType.geo</code> for <code>{lat, lng}</code> / <code>{lat, lon}</code> or GeoJSON <code>Point</code>) and required fields (<code>SCHEMA_VALIDATION_FAILED</code>).
+<li><strong>Single partition.</strong> Resume strictly after the saved sort tuple and path. The snapshot revision belongs to that partition. An epoch or policy change can invalidate the cursor.
 </li>
-<li>Explicit indexes (<code>scalar</code>, <code>composite</code>, <code>array_contains</code>, <code>fulltext</code>, <code>vector</code>, <code>geo</code>), plus <code>collection_group: true</code> index definitions using <code>**/collectionId</code> or <code>**/collectionId/$docId</code> patterns.
+<li><strong>Multiple partitions.</strong> Each partition resumes after the same tuple and path. The cursor records the revision of the partition that supplied the last row. Only that partition checks the revision against its retention floor.
 </li>
-<li>Bounded <code>array_contains</code> indexes extract deduplicated scalar elements capped at <code>max_array_index_elements</code> (default <code>64</code>; exceeded -&gt; <code>ARRAY_INDEX_LIMIT_EXCEEDED</code>).
-</li>
-<li>Only <code>READY</code> indexes may be selected by query planners (<code>BUILDING</code> and <code>DROPPING</code> are excluded).
+<li><strong>Independent stores and Raft groups.</strong> The cursor binds the query to the participating directories or group IDs, partition IDs, effective prefixes and security versions. It distinguishes producers even when partition names repeat. Target order can change. A different set of targets, a route or prefix change, or a new epoch or policy version can require a fresh first page.
 </li>
 </ul>
 
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<p>Explicit sort fields take priority. A document must contain each named sort field. Explicit nulls qualify. Ties break by ascending path. With no sort fields, ordinary results use path order, near and vector queries use increasing distance, and text and hybrid queries use decreasing score. The executor returns near distances even with a field order.</p>
 
-</section>
+<p>For large result sets, declare an index in the requested sort direction. A matching scan can stop after one extra match. With the opposite direction, the first page scans the matching range and sorts the best rows in memory. Later pages can skip values ahead of the cursor but still scan the entire tied group and remaining range. The scan budget applies even to a one-row page. Unordered scalar and geographic scans keep a heap of up to <code>limit + 1</code> rows per target. The merge retains per-target pages and reads their sorted heads. Ranked searches also retain bounded candidate lists, paths, sort values and scores. Large documents, large sort fields and many partitions can increase memory use.</p>
 
-<section id="7-compiled-v1-rls-evaluation-contract">
-<h2>7. Compiled V1 RLS Evaluation Contract</h2>
+<p>For a caller under RLS, an empty result reports <code>snapshot_revision = 0</code>. This includes empty counts, aggregates with no matching rows, static denial and explain-only requests. Administrative work counters can reveal query activity. Restrict administrative access accordingly.</p>
 
-<p>Row-Level Security policies (<code>core/security/rls_parser.zig</code>, <code>core/security/rls_compiler.zig</code>) attach boolean expressions to path patterns (e.g., <code>/orgs/$orgId/posts/$postId</code>) across five operations: <code>can_get</code>, <code>can_list</code>, <code>can_create</code>, <code>can_update</code>, and <code>can_delete</code>.</p>
+<h3 id="work-limits">Work limits</h3>
 
-<ul>
-<li><strong>Allowed Expression Roots &amp; Values</strong>:
-<ul>
-<li><code>auth</code>: <code>auth.uid</code> (JWT <code>sub</code> when authenticated, else <code>absent</code>), <code>auth.authenticated</code> (<code>bool</code>), and <code>auth.claims.&lt;path...&gt;</code> (nested JWT claim lookup; <code>absent</code> when unauthenticated).
-</li>
-<li><code>record</code> / <code>record.&lt;field...&gt;</code>: existing persisted document payload.
-</li>
-<li><code>newRecord</code> / <code>newRecord.&lt;field...&gt;</code>: incoming post-mutation document payload.
-</li>
-<li><code>$var</code>: bound path segment variable extracted from the matching policy pattern (e.g., <code>$orgId</code>, <code>$postId</code>).
-</li>
-<li>Literals: strings (<code>&#39;...&#39;</code> or <code>&quot;...&quot;</code>), <code>int64</code>, <code>float64</code>, <code>true</code>, <code>false</code>, <code>null</code>, and list literals <code>[...]</code>.
-</li>
-</ul>
-</li>
-<li><strong>Supported Operators &amp; Built-Ins</strong>:
-<ul>
-<li>Comparisons (<code>core/security/rls_compiler.zig:932-965</code>):
-<ul>
-<li>Equality (<code>==</code>, <code>!=</code>): uses canonical <code>Value.compare</code> (so <code>int64(5) == float64(5.0)</code> is <code>true</code>). Any comparison involving <code>absent</code> evaluates to <code>false</code> (except explicit root nullity checks on <code>auth</code>, <code>auth.uid</code>, <code>record</code>, and <code>newRecord</code>).
-</li>
-<li>Ordering (<code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>): <strong>not</strong> unrestricted canonical total ordering — comparing values with incompatible type ranks (note <code>int64</code> and <code>float64</code> share type rank <code>3</code> and remain mutually comparable) or comparing <code>null</code>, <code>boolean</code>, <code>array</code>, or <code>object</code> values always returns <strong><code>false</code></strong>.
-</li>
-</ul>
-</li>
-<li>Set/array membership: <code>&lt;lhs&gt; in [...]</code> or <code>&lt;lhs&gt; in &lt;array_field&gt;</code>.
-</li>
-<li>Organization membership helper: <code>isMember(org_expr)</code> (any role), <code>isMember(org_expr, &#39;role&#39;)</code>, or <code>isMember(org_expr, [&#39;role1&#39;, &#39;role2&#39;])</code>, where <code>org_expr</code> is a single-step value (<code>$var</code>, literal, <code>auth.claims.*</code>, <code>record.*</code>, or <code>newRecord.*</code>).
-</li>
-<li>Logical operators: <code>&amp;&amp;</code>, <code>||</code>, <code>!</code>, and grouping parentheses <code>(...)</code>.
-</li>
-</ul>
-</li>
-<li><strong>Explicitly Rejected Constructs &amp; Reserved Keywords (Compile-Time Error)</strong>:
-<ul>
-<li>Arbitrary roots (<code>request</code>, <code>resource</code>, <code>existing</code>, unbound identifiers), method calls (<code>.contains(...)</code>, <code>.matches(...)</code>, <code>.exists(...)</code>), dynamic bracket indexing (<code>record[k]</code>), cross-record arrow dereference (<code>-&gt;</code>), user functions, and expressions exceeding <code>max_ast_depth = 32</code> or <code>max_ast_nodes = 256</code>.
-</li>
-<li>Reserved keywords rejected by <code>core/security/rls_parser.zig:384-409,662</code> <strong>even as field/member names</strong> (e.g., <code>record.get</code>, <code>record.ref</code>, <code>record.all</code> fail to compile): <code>get</code>, <code>getAfter</code>, <code>ref</code>, <code>deref</code>, <code>map</code>, <code>filter</code>, <code>all</code>, <code>exists</code>, <code>existsAfter</code>, <code>for</code>, <code>while</code>, <code>loop</code>, <code>fn</code>, <code>function</code>, <code>return</code>, <code>let</code>, <code>var</code>, <code>const</code>.
-</li>
-</ul>
-</li>
-<li><strong>Fail-Closed Default</strong>:
-<ul>
-<li>For authenticated non-admin requests, any path without a matching policy or any policy omitting the rule for the requested operation (<code>can_* == null</code>) evaluates to <strong><code>false</code></strong> (deny).
-</li>
-</ul>
-</li>
-<li><strong>Pre-<code>LIMIT</code> Query Enforcement</strong>:
-<ul>
-<li><code>can_list</code> constraints are extracted and evaluated <strong>before</strong> <code>LIMIT</code>, <code>PageCursor</code> pagination, and aggregations so denied records never leak via result-count oracles. <code>PreparedListPolicy</code> resolves a collection-level policy once per query while falling back to per-row <code>canList</code> if a more-specific literal child policy exists.
-</li>
-</ul>
-</li>
-<li><strong>Record Bindings by Operation</strong>:
-<ul>
-<li><code>can_get</code> / <code>can_list</code>: <code>record = stored</code>, <code>newRecord = absent</code>.
-</li>
-<li><code>can_create</code>: <code>old_record</code> is <code>null</code> (<code>record == null</code> evaluates to <strong><code>true</code></strong> via explicit root nullity check; <code>record != null</code> is <code>false</code>), while any field access <code>record.&lt;field&gt;</code> evaluates to <strong><code>absent</code></strong> so field checks like <code>record.x == null</code> evaluate to <strong><code>false</code></strong> — check <code>newRecord.*</code> for incoming fields. <code>newRecord = incoming</code>.
-</li>
-<li><code>can_update</code>: <code>record = existing</code>, <code>newRecord = incoming</code>.
-</li>
-<li><code>can_delete</code>: <code>record = existing</code>, <code>newRecord = absent</code>.
-</li>
-</ul>
-</li>
-</ul>
+<p>The server defaults below apply when no scan threshold is configured. An explicit <code>max_scan_records</code> applies to all three modes, including zero. For an aggregate the smaller of that limit and <code>max_agg_scan_records</code> applies. The embedded <code>QueryBudget</code> defaults to one partition. Server collection-group queries allow up to 32. A count or aggregate over a collection group retains the collection group&#39;s total scan limit.</p>
 
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
-
-</section>
-
-<section id="8-query-realtime-resource-budgets">
-<h2>8. Query &amp; Realtime Resource Budgets</h2>
-
-<p>To ensure predictable tail latency and prevent memory exhaustion or side-channel scan-budget oracles, ZDB enforces concrete server-side limits across query execution, reference resolution, fulltext search, and live-query views:</p>
-
-<ul>
-<li><strong>Query Complexity Limits</strong>: <code>max_query_filters = 64</code>, <code>max_query_order_by = 16</code>, <code>max_query_or_groups = 16</code>, <code>max_query_includes = 16</code>, <code>max_query_projections = 64</code>, and <code>max_query_projection_bytes = 4096</code>.
-</li>
-<li><strong><code>include_refs</code> Resolution Caps</strong>: Depth-1 reference batch resolution (<code>core/query/ref_resolver.zig</code>) caps each query at <strong><code>256</code> distinct canonical targets</strong> and <strong><code>4 MiB</code> cumulative decoded bytes</strong> (returning <code>QUERY_TOO_EXPENSIVE</code> when exceeded). Subpath aliases (references that do not address a canonical <code>RECORD</code> boundary) and unauthorized targets are rejected as <code>.not_found</code> without loading or disclosing parent record existence.
-</li>
-<li><strong>Fulltext Search Limits</strong>: Fulltext queries enforce a maximum <strong><code>4096</code>-byte</strong> query text, <strong><code>256</code>-byte</strong> field name, and <strong><code>64</code> unique query tokens</strong> (<code>QUERY_TOO_EXPENSIVE</code> / <code>INVALID_ARGUMENT</code>; wire decoders also reject oversized text/field payloads).
-</li>
-<li><strong>Residual-RLS Scan-Budget Isolation</strong>: Query scan-budget accounting isolates per-branch <code>rls_filtered</code> records from <code>authorized_scanned</code> so OR-branch padding cannot be used as a scan-budget oracle to probe unauthorized records in sibling branches.
-</li>
-<li><strong>Class B Live-Query View Memory Budgets &amp; Revocation</strong>: <code>ViewMaintainer</code> (<code>core/realtime/view_maintainer.zig</code>) enforces retained view memory ceilings of <strong><code>4 MiB</code> per view</strong>, <strong><code>16 MiB</code> per tenant/principal</strong>, and <strong><code>128 MiB</code> global</strong>:
-<ul>
-<li>Exceeding any view memory ceiling emits <code>FORCE_RESYNC</code> with <code>QUERY_TOO_EXPENSIVE</code> / <code>backpressure</code>.
-</li>
-<li>If an RLS policy/membership refresh exceeds view memory budgets, the engine <strong>fails closed</strong> by purging cached view state and keeping <code>security_version</code> un-advanced until the client performs a full resync.
-</li>
-<li>Outright RLS revocation immediately detaches stale view state and emits <code>FORCE_RESYNC</code> with <code>security_revoked</code>.
-</li>
-</ul>
-</li>
-</ul>
-
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
-
-</section>
-
-<section id="9-advanced-query-semantics-security-invariants">
-<h2>9. Advanced Query Semantics &amp; Security Invariants</h2>
-
-<h3 id="9-1-extended-filter-operators">9.1 Extended Filter Operators</h3>
-
-<p>ZDB extends standard scalar comparisons with four additional filter operators (<code>FilterOp</code> codes <code>8..11</code>), all enforcing strict <code>absent</code>-vs-<code>null</code> rules and pre-<code>LIMIT</code> RLS:</p>
-
-<ul>
-<li><strong><code>startsWith</code> (<code>starts_with</code>, code <code>8</code>)</strong>: Requires a valid UTF-8 string operand (<code>INVALID_ARGUMENT</code> otherwise). Matches string fields whose UTF-8 bytes begin with the prefix (<code>std.mem.startsWith</code>). On compatible <code>scalar</code> or <code>composite</code> indexes, the planner compiles <code>startsWith</code> into a tight byte range <code>[0x05 | enc_bytes_no_term(prefix), 0x05 | enc_bytes_no_term(prefix) | 0xFF)</code> (bitwise-inverted for <code>DESC</code> indexes) and intersects it with any explicit range bounds (<code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>) on the same field.
-</li>
-<li><strong><code>array-contains-any</code> (<code>array_contains_any</code>, code <code>9</code>)</strong>: Requires an <code>array</code> operand (<code>INVALID_ARGUMENT</code> otherwise), capped at <code>max_or_branches</code> (<code>32</code> by default; <code>QUERY_TOO_EXPENSIVE</code> when exceeded, and capped at <code>32</code> elements in subscriptions). Matches documents where the target field is an array containing at least one element equal (<code>Value.compare == .eq</code>) to any candidate in the operand. Empty operand arrays match zero documents. Multi-key index scans over <code>array_contains</code> indexes deduplicate document paths so each document is emitted at most once.
-</li>
-<li><strong><code>not-in</code> (<code>not_in</code>, code <code>10</code>)</strong>: Requires an <code>array</code> operand capped at <code>max_or_branches</code> (<code>32</code> by default; <code>32</code> in subscriptions). Evaluates to <strong><code>false</code></strong> when the field is <code>absent</code> (consistent with <code>!=</code>), and <strong><code>true</code></strong> when the field is present (including explicit <code>null</code>, unless <code>null</code> appears in the exclusion list) and compares unequal to every element in the operand.
-</li>
-<li><strong><code>exists</code> (<code>exists</code>, code <code>11</code>)</strong>: Requires a <code>boolean</code> operand (<code>INVALID_ARGUMENT</code> otherwise). Strictly separates <code>absent</code> from explicit <code>null</code>:
-<ul>
-<li><code>exists(field, true)</code> matches any document where <code>field != .absent</code> (including <code>field: null</code>) and can be served by a sparse <code>scalar</code> or <code>composite</code> index on <code>field</code>.
-</li>
-<li><code>exists(field, false)</code> matches <strong>only</strong> documents where <code>field == .absent</code> (excluding <code>field: null</code>). Because ZDB secondary indexes are sparse and omit <code>absent</code> fields, the planner <strong>never</strong> selects or suggests a sparse index on <code>field</code> to answer <code>exists(field, false)</code>; pair it with another indexed predicate/sort or dev-mode <code>unindexed_scan_threshold</code>.
-</li>
-</ul>
-</li>
-</ul>
-
-<h3 id="9-2-server-side-aggregations">9.2 Server-Side Aggregations</h3>
-
-<p>Server-side aggregations (<code>core/query/aggregate.zig</code>, <code>PlanKind.aggregate_scan</code>) compute <code>count</code>, <code>sum</code>, <code>avg</code>, <code>min</code>, and <code>max</code> (<code>1..8</code> expressions per query with unique 1..64-byte UTF-8 aliases) over an optional <code>group_by</code> tuple (<code>0..4</code> unique fields), with optional <code>group_order_by</code> (referencing <code>group_by</code> fields or aggregate aliases, deterministically tie-broken by canonical <code>group_by</code> values ascending) and <code>group_limit</code> (<code>1..4096</code>):</p>
-
-<ul>
-<li><strong>Exact Integer &amp; Compensated Floating-Point Precision</strong>:
-<ul>
-<li><code>count</code>: <code>field == null</code> counts all authorized matching rows (<code>COUNT(*)</code>); with <code>field</code>, counts rows where <code>field</code> is neither <code>absent</code> nor <code>null</code>. Always returns <code>int64</code> (<code>0</code> for an empty set; checked overflow -&gt; <code>NUMERIC_OVERFLOW</code>).
-</li>
-<li><code>sum</code>: Accumulates integer-only inputs in exact signed <strong><code>i128</code></strong> (order-independent across e.g. <code>[i64::MAX, 1, -1]</code>, returning <code>int64</code> if within <code>i64</code> bounds else <code>NUMERIC_OVERFLOW</code>). When any <code>float64</code> is encountered, transitions to <strong>Neumaier compensated <code>f64</code></strong> summation (<code>sum_f64 + comp_f64</code>), rejecting non-finite inputs or results (<code>NaN</code>/<code>Inf</code>) with <code>NUMERIC_OVERFLOW</code> and non-numeric values with <code>TYPE_MISMATCH</code>. Returns <code>null</code> when zero non-null values exist.
-</li>
-<li><code>avg</code>: Accumulates numeric values with <strong>Neumaier compensated <code>f64</code></strong> summation and divides by <code>non_null_count</code> (<code>float64</code>, or <code>null</code> when zero non-null values exist). Cross-partition scatter-gather merges exact partial accumulators <code>(sum_f64, comp_f64, non_null_count)</code> rather than averaging per-partition averages.
-</li>
-<li><code>min</code> / <code>max</code>: Evaluates canonical <code>Value.compare</code> over non-<code>absent</code>, non-<code>null</code> values; returns <code>null</code> when zero non-null values exist.
-</li>
-</ul>
-</li>
-<li><strong><code>absent</code> vs <code>null</code> Group Keys</strong>: Group keys encode <code>absent</code> (<code>0x00</code>) distinctly from <code>null</code> (<code>0x01</code>) so missing fields and explicit <code>null</code> values never coalesce into the same bucket. JSON responses omit <code>absent</code> properties from group <code>key</code> objects so <code>{}</code> and <code>{&quot;f&quot;: null}</code> remain distinct.
-</li>
-<li><strong>Strict Pre-Aggregation RLS &amp; Redaction</strong>: Row-level <code>can_list</code> is evaluated on every scanned record <strong>strictly before</strong> filters, deduplication, group creation, accumulation, <code>TYPE_MISMATCH</code>, or <code>NUMERIC_OVERFLOW</code> checks — unauthorized documents can never leak via type errors, numeric overflows, or group cardinality. When zero authorized rows match (or on static RLS short-circuit), aggregations return <code>groups: []</code> and redact <code>snapshot_revision = 0</code> for authenticated callers.
-</li>
-<li><strong>Budgets &amp; Streaming Optimization</strong>: Enforces hard ceilings of <code>max_agg_groups = 1_000</code> default (<code>hard_max_agg_groups = 4_096</code>), <code>max_agg_memory_bytes = 4 MiB</code>, <code>max_agg_scan_records = 100_000</code>, and <code>max_agg_rls_filtered_per_branch = 32_768</code> (<code>QUERY_TOO_EXPENSIVE</code> when exceeded). When an eligible <code>READY</code> composite index covers the equality prefix followed by <code>group_by</code> fields (with non-<code>absent</code> guarantees), execution streams groups in index order using <code>O(1)</code> active group memory.
-</li>
-<li><strong>Composability</strong>: Composable with secondary filters, <code>fulltext</code>, <strong>Geo / Spatial Search</strong>, and <strong>Collection Group Queries</strong>; incompatible with <code>count_only</code>, <code>vector</code>, <code>hybrid</code>, <code>include_refs</code>, and <code>projection</code> (<code>INVALID_ARGUMENT</code>).
-</li>
-</ul>
-
-<h3 id="9-3-hybrid-search-bm25-vector-rrf">9.3 Hybrid Search (BM25 + Vector RRF)</h3>
-
-<p>Hybrid Search (<code>PlanKind.hybrid_rrf_scan</code>) fuses lexical <strong>Okapi BM25</strong> (<code>fulltext</code> leg, <code>all_terms</code> or <code>any_term</code>) and <strong>HNSW Vector Similarity</strong> (<code>vector</code> leg) using weighted <strong>Reciprocal Rank Fusion (RRF)</strong>:</p>
-
-<div class="code-wrap">
-  <div class="code-head"><span>text</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>score(d) = bm25_weight / (rrf_k + rank_bm25(d)) + vector_weight / (rrf_k + rank_vector(d))</code></pre>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Query</th><th style="text-align:right">Authorized rows per partition</th><th style="text-align:right">Authorized rows per request</th><th style="text-align:right">Denials per logical branch</th><th style="text-align:right">Denials per request</th></tr></thead>
+<tbody>
+<tr><td>Ordinary page</td><td style="text-align:right">1,000</td><td style="text-align:right">16,000</td><td style="text-align:right">4,096</td><td style="text-align:right">16,384</td></tr>
+<tr><td>Count or aggregate</td><td style="text-align:right">100,000</td><td style="text-align:right">100,000</td><td style="text-align:right">32,768</td><td style="text-align:right">65,536</td></tr>
+<tr><td>Collection-group page</td><td style="text-align:right">1,000</td><td style="text-align:right">16,000</td><td style="text-align:right">4,096</td><td style="text-align:right">16,384</td></tr>
+<tr><td>Collection-group count or aggregate</td><td style="text-align:right">100,000</td><td style="text-align:right">16,000</td><td style="text-align:right">32,768</td><td style="text-align:right">65,536</td></tr>
+</tbody>
+</table>
 </div>
 
 <ul>
-<li><strong>Parameters &amp; Pure BM25 Mode</strong>: <code>rrf_k</code> defaults to <code>60</code> (<code>1..10_000</code>), <code>bm25_weight</code> and <code>vector_weight</code> are finite <code>&gt;= 0</code> with <code>bm25_weight + vector_weight &gt; 0</code>, <code>bm25_k1</code> defaults to <code>1.2</code> (<code>0.0..10.0</code>), <code>bm25_b</code> defaults to <code>0.75</code> (<code>0.0..1.0</code>), <code>candidate_multiplier</code> defaults to <code>4</code> (<code>1..16</code>), and per-leg candidate caps <code>bm25_k</code> / <code>vector_k</code> are bounded by <code>max_hybrid_k = 1_000</code>. Setting <code>bm25_only: true</code> (or <code>fulltext_score: true</code>) runs pure Okapi BM25 lexical ranking without a vector leg (<code>vector == null</code>, <code>vector_weight == 0.0</code>).
+<li><code>authorized_scanned</code> counts permitted candidates <strong>before</strong> residual filters, cursor checks and the page limit. A highly selective filter can still return <code>QUERY_TOO_EXPENSIVE</code>. Narrow its index range. Ordered scans can inspect one extra row at the partition limit, subject to the request limit.
 </li>
-<li><strong>Strict Post-RLS IDF, Dense Ranking &amp; <code>bm25_score</code> Omission</strong>: Under active residual RLS (<code>strict_rls_bm25_idf</code>), candidate retrieval avoids pre-RLS truncation oracles, enforces <code>can_list</code> on every candidate <strong>before</strong> computing corpus document frequency (<code>df</code>), average document length (<code>avgdl</code>), and BM25 scores strictly over the authorized candidate set, assigns dense post-RLS 1-based ranks (<code>1, 2, ...</code>) in each leg before RRF fusion, and <strong>omits raw <code>bm25_score</code></strong> from both binary (<code>score_flags = 0x00</code>) and JSON responses so corpus-wide term statistics cannot leak unauthorized documents.
+<li><code>rls_filtered</code> counts live documents rejected by policy. All Hilbert intervals for one logical branch share its allowance.
 </li>
-<li><strong>Deterministic Ordering &amp; Redaction</strong>: Results sort deterministically by <code>(score DESC, path ASC)</code> (unless an explicit <code>order_by</code> is requested), support <code>PageCursor</code> pagination and <code>include_refs</code>, and redact <code>snapshot_revision = 0</code> when zero authorized documents match. Cannot be combined with <code>count_only</code>, <code>aggregate</code>, or <code>collection_group</code> in v1.
+<li><code>skipped_hidden</code> counts excluded paths, missing index targets and soft deletes. This has independent branch and request allowances of the same sizes as the denial limits.
+</li>
+<li>Repeated index hits for a path already selected by a branch spend a separate duplicate allowance equal to the authorized request limit. A rejected candidate can be evaluated again and charged to its original category. Explicit request ceilings, including zero, apply across partitions.
 </li>
 </ul>
 
-<h3 id="9-4-geo-spatial-search">9.4 Geo / Spatial Search</h3>
+<p>In parallel mode the embedded scatter-gather executor can run four ordinary or geographic scans at once, including near queries. They share all four request counters. Each partition keeps its own branch limits. Text, vector and hybrid searches and aggregate partials run in target order. A failed budget check aborts the query.</p>
 
-<p>Geo / Spatial Search (<code>core/partition/geo.zig</code>, <code>PlanKind.geo_index_scan</code>) indexes geographic points using a deterministic 64-bit 2D <strong>Hilbert space-filling curve</strong> (<code>IndexKind.geo = 5</code>, <code>GeoCurve.hilbert64 = 0</code>, <code>KeyValueTag.geo_cell = 0x0A</code>, default quadtree levels <code>4..20</code>, valid <code>1..30</code>) with optional leading scalar equality prefix fields (<code>1..9</code> total index fields, geo field last):</p>
+<p>Choose a page size that leaves room for lookahead across every partition. For example, 16 partitions with at least 1,001 matches each can require 16,016 authorized reads for a page of 1,000. A page of 999 fits the default 16,000 total for ordered scans when every candidate matches. Residual filters or a different sort order can require more work.</p>
+
+<p>A query can contain 64 filters, 16 order fields, 16 OR groups, 16 includes and 64 projections with 4,096 projection bytes. A filter tree has at most 128 nodes and eight levels, counting the root as level one. Expansion defaults to at most 32 branches. Use one spelling per JSON option, including nested vector, geo and aggregate options. Supplying two aliases for the same option returns HTTP 400. This includes <code>collection</code> and <code>path</code>, <code>page_cursor</code> and <code>cursor</code>, <code>includes</code> and <code>include_refs</code>, and any pair of <code>projection</code>, <code>projections</code> and <code>select</code>. A supplied collection path must be a string. JSON null selects the default for the optional vector metric, aggregate field and group limit. A non-null metric or field must be a string, and a non-null group limit must be a positive integer. Only count accepts an omitted aggregate field.</p>
+
+<h4 id="included-references">Included references</h4>
+
+<p><code>include_refs</code> resolves one level. A request can include at most 256 distinct canonical targets. Distinct input paths consume slots, including aliases and references to records already on the page. Repeated paths cost one slot in total. The executor estimates the memory needed for all targets and allows up to 4 MiB cumulative decoded bytes. Each record includes its fixed storage, partition ID, path and owned payload. Arrays reserve a value slot for every element, including nulls. Objects count each field slot, key and nested allocation. A missing, deleted, noncanonical or unauthorized target appears as missing. A reference to a row already on the page also appears as missing on the wire. The embedded resolver marks it <code>CycleSkipped</code>. Storage and decoding failures fail the query. For a JSON request with <code>include_refs</code>, the response includes an <code>included_refs</code> array. An authorized target has <code>path</code>, <code>status</code> set to <code>ok</code>, <code>revision</code>, <code>generation</code> and <code>value</code>. Other entries contain only the path and <code>status</code> set to <code>not_found</code>. Internal read or decoding failures return HTTP 500.</p>
+
+<p>Hybrid cursors bind the effective full-text and vector candidate counts. Changing the embedded result limit or text candidate budget invalidates a cursor if it changes one of those counts. Start a new query to change the ranking window.</p>
+
+<h3 id="indexes-and-filters">Indexes and filters</h3>
+
+<p>Only ready indexes participate in planning. A bare list can use the primary key even when a policy checks a field such as <code>owner</code>. For a page in path order, the planner uses an optional policy index only if it preserves that order. An equality on <code>owner</code> can use a single-field index. A range on <code>owner</code> or an unbound <code>created</code> field in an <code>(owner, created)</code> index would require sorting the full result, so a bare list keeps the primary scan. Counts and aggregates can use ranges and short membership lists that fit the branch budget. The engine still checks the policy on each row. A policy field can supply the leading equality in a composite index. An index on the policy field alone cannot satisfy an unrelated user filter. User filters keep their normal branch limits. Index suggestions use the requested filters and order fields. Scalar, composite, array, geo, full-text and vector definitions serve different predicates. A collection-group index uses a pattern such as <code>**/comments/$id</code> and <code>collection_group: true</code>. Production queries without a necessary index return <code>INDEX_REQUIRED</code> with a suggested definition. A positive <code>--unindexed-scan-threshold</code> permits fallback and sets the authorized scan limit per partition. A fallback that needs another authorized row returns <code>INDEX_REQUIRED</code>. Independent request and denial limits still apply. A zero threshold disables fallback.</p>
 
 <ul>
-<li><strong>Coordinate Formats &amp; Validation</strong>: Accepts canonical <code>{ &quot;lat&quot;: &lt;num&gt;, &quot;lng&quot;: &lt;num&gt; }</code> (plus read-only <code>lon</code> alias) and GeoJSON <code>{ &quot;type&quot;: &quot;Point&quot;, &quot;coordinates&quot;: [lng, lat] }</code> with finite WGS-84 bounds <code>lat ∈ [-90, 90]</code>, <code>lng ∈ [-180, 180]</code>.
+<li><code>starts_with</code> accepts a UTF-8 string prefix. Compatible ordered indexes narrow the scan to that prefix.
 </li>
-<li><strong>Predicates &amp; Spherical Geometry</strong>:
-<ul>
-<li><code>near</code>: <code>(lat, lng, radius_meters &gt;= 0)</code> evaluated with exact WGS-84 spherical Haversine distance (<code>R = 6_371_000 m</code>), bounded by <code>default_max_geo_radius_meters = 200_000 m</code> and <code>hard_max_geo_radius_meters = 20_015_086 m</code> (<code>QUERY_TOO_EXPENSIVE</code> when exceeded). Defaults to <code>(distance_m ASC, path ASC)</code> ordering and returns per-item <code>geo_distances_m</code> (<code>distance_m</code> in JSON).
+<li><code>array_contains_any</code> matches at least one common element. An empty candidate list matches nothing. Multiple matching index entries produce one document.
 </li>
-<li><code>within_box</code>: <code>(min_lat, min_lng, max_lat, max_lng)</code> with <code>min_lat &lt;= max_lat</code>.
+<li><code>not_in</code> excludes listed values and always skips absent fields.
 </li>
-</ul>
-</li>
-<li><strong>Anti-Meridian &amp; Polar Correctness</strong>: Boxes crossing the <code>±180°</code> anti-meridian (<code>min_lng &gt; max_lng</code>) split cleanly into two non-wrapping longitude boxes; polar caps (<code>|lat| + Δlat &gt;= 90°</code>) and hemisphere radii expand cleanly to full longitude <code>[-180°, 180°]</code> with epsilon safety margins so boundary points are never dropped. Covering Hilbert intervals are bounded (<code>max_geo_ranges = 32</code> per branch, <code>max_geo_total_ranges = 64</code>, <code>max_geo_cover_nodes = 1024</code>).
-</li>
-<li><strong>Strict Pre-Haversine RLS &amp; Composability</strong>: Row-level <code>can_list</code> is evaluated <strong>before</strong> distance evaluation, Top-K sorting, and <code>LIMIT</code>. All Hilbert sub-ranges generated for a single logical OR branch share one logical-branch RLS scan budget (<code>max_rls_filtered_per_branch</code>), paired with <code>max_total_rls_filtered</code> and zero-revision redaction on empty authenticated results. Fully composable with scalar filters, <code>count_only</code>, <strong>Server-Side Aggregations</strong>, and <strong>Collection Group Queries</strong>.
+<li><code>exists</code> accepts a boolean. Explicit null counts as present.
 </li>
 </ul>
 
-<h3 id="9-5-collection-group-queries">9.5 Collection Group Queries</h3>
+<p>The default array index permits 64 distinct scalar elements. Optional collection schemas can enforce required fields, types and nullability.</p>
 
-<p>Collection Group Queries (<code>PlanKind.collection_group_scan</code>) query every sub-collection matching <code>collection_id</code> across arbitrary parent paths and partitions, optionally constrained by <code>scope_prefix</code> and document path depth bounds <code>min_depth</code>/<code>max_depth</code> (<code>2..32</code>, <code>min_depth &lt;= max_depth</code>):</p>
+<h3 id="aggregation">Aggregation</h3>
 
-<ul>
-<li><strong>Fail-Closed Static RLS Feasibility Gate</strong>: Before scanning any partition, <code>RlsEngine.isCollectionGroupListFeasible</code> statically checks whether at least one registered policy matching <code>collection_id</code> (and compatible with <code>scope_prefix</code>) can feasibly grant <code>can_list</code> for the caller. If not, the planner immediately short-circuits to <code>.short_circuit_denied</code> with zero storage scans and <code>snapshot_revision = 0</code>.
-</li>
-<li><strong>Mandatory Per-Document <code>can_list</code> (No Single-Parent Policy Reuse)</strong>: Collection group execution <strong>never</strong> reuses a single-parent <code>PreparedListPolicy</code> across records. Every candidate document evaluates full <code>canList(rec.path, auth, rec.payload, membership)</code> against its own concrete path and bound <code>$pathVar</code>s so sibling tenants or nested parent scopes can never cross-authorize.
-</li>
-<li><strong>Collection Group Indexes (<code>collection_group: true</code>)</strong>: Declared with pattern <code>**/collectionId</code> or <code>**/collectionId/$docId</code> across <code>scalar</code>, <code>composite</code>, <code>array_contains</code>, and <code>geo</code> index kinds. Under strict production mode (<code>unindexed_scan_threshold == 0</code>), queries fail fast with <code>INDEX_REQUIRED</code> and a ready-to-apply <code>collection_group: true</code> <code>SuggestedIndex</code> unless a matching <code>READY</code> collection-group index exists.
-</li>
-<li><strong>Cross-Partition Scatter-Gather Budgets &amp; Composability</strong>: Bounded cross-partition fan-out defaults to <code>default_collection_group_max_partitions = 32</code> (<code>TOO_MANY_PARTITIONS</code> when exceeded), <code>max_total_scan_records = 16_000</code>, and <code>max_total_rls_filtered = 16_384</code> (<code>65_536</code> for <code>count_only</code>), with deterministic K-way merge (<code>path ASC</code> tie-breaker), multi-partition <code>PageCursor</code>, and exact scatter-gather partial merging for <strong>Server-Side Aggregations</strong> and <strong>Geo / Spatial Search</strong>. Cannot be combined with <code>vector</code> or <code>hybrid</code> search in v1.
-</li>
-</ul>
+<p>One query supports up to four grouping fields and eight expressions with unique aliases of 1–64 UTF-8 bytes. Absent and null group keys remain distinct. Authorization precedes grouping and arithmetic. No matching rows yields an empty group list.</p>
+
+<p><code>count</code> counts rows. Numeric aggregates ignore null and absent inputs. Integer sums check for overflow. Floating sums and averages use compensated addition. Overflow or a non-finite numeric input to a sum or average returns <code>NUMERIC_OVERFLOW</code>. Mixing integer and floating inputs can lose low-order integer bits when values exceed the exact range of a 64-bit float. A distributed average merges sums, corrections and counts before division. Minima and maxima use the value order. Groups sort by the requested fields or aliases, with a canonical key tie-breaker.</p>
+
+<p>By default the executor allows 1,000 distinct groups, with a hard ceiling of 4,096. Exceeding the group budget fails the query. The separate <code>group_limit</code> applies to the ordered result after all groups have been finalized and partition results combined. The default accumulator budget is 4 MiB per table. Group keys and retained minima and maxima use the same decoded value estimates as included records. Peak memory can be higher because partial tables, the merged table and sorted results can coexist. Aggregation can combine with full-text, geographic and collection-group predicates. It excludes <code>count_only</code>, vector and hybrid ranking, projections and included references.</p>
+
+<h3 id="full-text-vector-and-hybrid-search">Full-text, vector and hybrid search</h3>
+
+<p>Full-text filtering has a 4096-byte text limit, a 256-byte field-name limit and a cap of 64 unique query tokens. The analyzer considers up to 256 query tokens before deduplication and retains up to 128 bytes per token. Each document contributes at most 4,096 tokens to an index. A field query applies that limit to the requested field. If a broader index filled its token allowance, the executor also checks the field in the original record. These additional candidates count toward the same limits. For authenticated requests the engine computes BM25 statistics on permitted matching candidates. Indexed queries enforce a default limit of 16,384 raw candidates before field checks, authorization and pagination, including trusted queries, counts and aggregates. The index limits traversal to 1,000,000 posting comparisons and 65,536 candidates. The smaller authorized-row limit still applies after policy checks. Exceeding either limit fails the query.</p>
+
+<p>A standalone <code>fulltext_score</code> request returns BM25 scores. Scores, ordering and the page cursor use the same units. An explicit <code>hybrid</code> request uses reciprocal rank fusion, including a BM25-only hybrid request.</p>
+
+<p>Full-text, vector and hybrid search require a concrete collection. The embedded scatter-gather API can apply such a query to a collection on each target. Scores are local to each target. These search modes cannot be combined with <code>collection_group</code>.</p>
+
+<p>Vector indexes support up to 4,096 dimensions. Search is exact through 256 active vectors. Larger indexes use approximate HNSW. The default graph degree parameter is 16 and the construction search width is 100. Increasing either raises indexing work. Graph search returns at most 1,000 neighbors and caps its search width at 1,024. Exact search breaks distance ties by path. The approximate search uses slot order when retaining equally distant candidates in its beam, then orders the surviving ties by path. The index must match the field, dimensions and distance metric. Smaller distances rank first.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Metric</th><th>Returned distance</th></tr></thead>
+<tbody>
+<tr><td>Cosine</td><td>One minus the dot product of the unit vectors, clamped to [0, 2]</td></tr>
+<tr><td>L2</td><td>Sum of squared coordinate differences</td></tr>
+<tr><td>Dot</td><td>Negative dot product</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Cosine queries require a finite nonzero vector. Normalization uses single precision with a double-precision fallback when the squared norm would overflow or lose precision near zero. The normalized components are stored in single precision. If an L2 or dot product overflows a single-precision accumulator, the engine recomputes it in double precision and clamps the result to the finite single-precision range. Values beyond that range tie at the corresponding endpoint. Index traversal, filters and cursors use the same distance as the response. <code>max_distance</code> is an inclusive, finite, nonnegative bound in these units. For example, an L2 radius of 3 uses a bound of 9. For Dot, a bound of zero selects nonnegative dot products. A strictly positive minimum dot product cannot be expressed through this option.</p>
+
+<p>A vector count or explicit field sort scans matching primary records at the pinned snapshot. The plan reports <code>primary_scan</code> when a suitable index exists and <code>fallback_scan</code> for a permitted unindexed scan. The scan must fit the work limits even when only one row is requested.</p>
+
+<p>Distance-ranked index pages cover a candidate window. <code>has_more</code> describes that window. A final page cannot certify the absence of more distant rows outside the 1,000-neighbor window. Use a count to get the number of matching rows within the scan budget.</p>
+
+<p>Full-text and vector indexes keep a current image per partition. When an embedded reader pins an older snapshot and an index advances, the executor can return <code>QueryError.IndexError</code>. A definition change during journal replay or between catch-up and search can return the same error. Retry the whole query with a fresh snapshot. A single query never substitutes a newer candidate list for the pinned revision.</p>
+
+<p>Hybrid search ranks each leg starting at 1 after authorization. Each leg contributes <code>weight / (rrf_k + rank)</code> for a document in that leg. The final score is the sum of its contributions. The default <code>rrf_k</code> is 60. BM25 defaults to <code>k1 = 1.2</code> and <code>b = 0.75</code>. All authenticated hybrid responses omit the raw BM25 score. Anonymous queries omit it when <code>strict_rls_bm25_idf</code> is enabled. BM25-only responses have no vector distances. The executor reads and authorizes a shared candidate once for both legs. It counts a reused index hit against the duplicate allowance.</p>
+
+<p>Each leg keeps its top <code>k</code> matches. By default <code>k</code> is four times the page size, with a minimum of 64 and maximum of 1,000. <code>bm25_k</code> and <code>vector_k</code> can set the two window sizes explicitly. The vector leg initially requests up to four times its target. If filtering leaves too few eligible hits, it quadruples the request up to 1,000 neighbors. Repeated probes of the same path share one admission decision. A short index result, the candidate ceiling or approximate search can leave the leg underfilled. Exceeding a policy or work allowance fails the query. A final hybrid page exhausts the union of the retained windows. Increasing the page size or a window can change ranks, so start with a fresh cursor after changing either.</p>
+
+<h3 id="geographic-search">Geographic search</h3>
+
+<p>A point uses latitude and longitude in degrees. The object forms <code>{&quot;lat&quot;:48.86,&quot;lng&quot;:2.34}</code> and <code>{&quot;lat&quot;:48.86,&quot;lon&quot;:2.34}</code> are equivalent. GeoJSON <code>Point</code> coordinates use longitude first. The index maps points to a 64-bit Hilbert key. Box coverings may include extra cells, so the executor checks the exact box or great-circle distance after authorization. The distance calculation uses a spherical radius of 6,371,000 metres.</p>
+
+<p>A radius query defaults to a maximum of 200,000 metres, with a hard cap of 20,015,086 metres. Covering uses at most 32 intervals per branch and 64 across the plan. A box whose west longitude exceeds its east longitude crosses the antimeridian. Near queries sort by increasing distance unless an order is supplied.</p>
+
+</section>
+
+<section id="live-queries">
+<h2>Live queries</h2>
+
+<p>Retained view limits default to 4 MiB per view, 16 MiB per tenant/principal and 128 MiB global. A policy refresh that cannot retain the authorized view discards stale state and requires resynchronization. Revocation can produce <code>security_revoked</code>. See <a href="realtime.html">subscriptions and recovery</a> for client behavior.</p>
 </section>
     </main>
 
     <aside class="docs-toc" aria-label="On this page">
       <div class="docs-toc-title">On this page</div>
-      <a href="#1-canonical-value-type-system" class="active">1. Canonical Value Type System</a>
-      <a href="#2-strict-total-ordering-value-compare">2. Strict Total Ordering (Value.compare)</a>
-      <a href="#3-absent-vs-null-semantics">3. absent vs null Semantics</a>
-      <a href="#4-canonical-path-record-boundaries-partition-bucketing">4. Canonical Path, RECORD Boundaries &amp; Partition Bucketing</a>
-      <a href="#5-mutation-primitives-idempotency-occ-transactions">5. Mutation Primitives, Idempotency &amp; OCC Transactions</a>
-      <a href="#6-optional-schemas-explicit-indexes">6. Optional Schemas &amp; Explicit Indexes</a>
-      <a href="#7-compiled-v1-rls-evaluation-contract">7. Compiled V1 RLS Evaluation Contract</a>
-      <a href="#8-query-realtime-resource-budgets">8. Query &amp; Realtime Resource Budgets</a>
-      <a href="#9-advanced-query-semantics-security-invariants">9. Advanced Query Semantics &amp; Security Invariants</a>
-      <a href="#9-1-extended-filter-operators" style="padding-left:20px;font-size:0.78rem">9.1 Extended Filter Operators</a>
-      <a href="#9-2-server-side-aggregations" style="padding-left:20px;font-size:0.78rem">9.2 Server-Side Aggregations</a>
-      <a href="#9-3-hybrid-search-bm25-vector-rrf" style="padding-left:20px;font-size:0.78rem">9.3 Hybrid Search (BM25 + Vector RRF)</a>
-      <a href="#9-4-geo-spatial-search" style="padding-left:20px;font-size:0.78rem">9.4 Geo / Spatial Search</a>
-      <a href="#9-5-collection-group-queries" style="padding-left:20px;font-size:0.78rem">9.5 Collection Group Queries</a>
+      <a href="#values-and-order" class="active">Values and order</a>
+      <a href="#missing-fields" class="sub">Missing fields</a>
+      <a href="#paths-and-partitioning">Paths and partitioning</a>
+      <a href="#writes">Writes</a>
+      <a href="#receipts-and-retries" class="sub">Receipts and retries</a>
+      <a href="#authorization">Authorization</a>
+      <a href="#queries-and-pages">Queries and pages</a>
+      <a href="#work-limits" class="sub">Work limits</a>
+      <a href="#indexes-and-filters" class="sub">Indexes and filters</a>
+      <a href="#aggregation" class="sub">Aggregation</a>
+      <a href="#full-text-vector-and-hybrid-search" class="sub">Full-text, vector and hybrid search</a>
+      <a href="#geographic-search" class="sub">Geographic search</a>
+      <a href="#live-queries">Live queries</a>
     </aside>
   </div>
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <div><strong>ZDB</strong> — Pure Zig Local-First Real-Time Database</div>
+      <a class="brand" href="../index.html"><img src="../assets/hemefox.png" width="32" height="32" class="brand-mark" alt="">Hemefox</a>
       <div class="footer-links">
         <a href="../index.html">Home</a>
         <a href="../docs.html">Documentation</a>

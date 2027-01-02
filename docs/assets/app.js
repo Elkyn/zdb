@@ -1,4 +1,4 @@
-// ZDB GitHub Pages — Zero-Dependency Interactive Helpers
+// Hemefox documentation
 (() => {
   const root = document.documentElement;
 
@@ -19,7 +19,7 @@
   };
 
   // Theme initialization (matches inline FOUC-prevention script)
-  const savedTheme = safeGetStorage("zdb-theme");
+  const savedTheme = safeGetStorage("hemefox-theme");
   if (savedTheme === "light" || savedTheme === "dark") {
     root.setAttribute("data-theme", savedTheme);
   } else if (!root.getAttribute("data-theme")) {
@@ -34,18 +34,28 @@
   const updateThemeLabel = () => {
     if (!themeBtn) return;
     const isLight = root.getAttribute("data-theme") === "light";
-    themeBtn.textContent = isLight ? "☾ Dark" : "☀ Light";
+    themeBtn.textContent = isLight ? "Dark" : "Light";
     themeBtn.setAttribute("aria-label", isLight ? "Switch to dark theme" : "Switch to light theme");
   };
   updateThemeLabel();
   themeBtn?.addEventListener("click", () => {
     const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
     root.setAttribute("data-theme", next);
-    safeSetStorage("zdb-theme", next);
+    safeSetStorage("hemefox-theme", next);
     updateThemeLabel();
   });
 
-  // Copy buttons for every .copy-btn[data-copy] or inside .code-wrap / .cmd-bar / .hero-terminal
+  const tasks = [...document.querySelectorAll("[data-record]")];
+  for (const box of tasks) {
+    box.addEventListener("change", () => {
+      document.getElementById("task-count").textContent = tasks.filter(t => !t.checked).length + " open";
+      document.getElementById("example-method").textContent = "Patch";
+      document.getElementById("change-path").textContent = "/projects/atlas/tasks/" + box.dataset.record;
+      document.querySelector("#change-code b").textContent = String(box.checked);
+    });
+  }
+
+  // Code samples
   document.querySelectorAll(".copy-btn").forEach((btn) => {
     let resetTimer = null;
     const defaultLabel = btn.textContent || "Copy";
@@ -63,7 +73,7 @@
       }
       try {
         await navigator.clipboard.writeText(text);
-        btn.textContent = "Copied!";
+        btn.textContent = "Copied";
         btn.classList.add("copied");
         resetTimer = setTimeout(() => {
           btn.textContent = defaultLabel;
@@ -303,59 +313,56 @@
     searchInput.addEventListener("input", runSearch);
   }
 
-  // Scrollspy for docs.html & specs/*.html sidebar & right TOC (observes sections + h3[id] such as #studio)
-  const targets = Array.from(document.querySelectorAll(".docs-main section[id], .docs-main h3[id]"));
-  if (targets.length > 0) {
-    const sidebarLinks = Array.from(document.querySelectorAll('.sidebar-nav a[href^="#"]'));
-    const tocLinks = Array.from(document.querySelectorAll(".docs-toc a"));
-    const visibleIds = new Set();
+  // Keep scrolling available from the keyboard, including for tables in hidden tabs.
+  const tables = document.querySelectorAll(".table-wrap");
+  if (tables.length && typeof ResizeObserver !== "undefined") {
+    const hints = new Map();
+    const observer = new ResizeObserver(entries => {
+      for (const { target } of entries) {
+        const wide = target.clientWidth > 0 && target.scrollWidth > target.clientWidth + 1;
+        hints.get(target).hidden = !wide;
+        target.tabIndex = wide ? 0 : -1;
+      }
+    });
+    for (const table of tables) {
+      const hint = document.createElement("div");
+      hint.className = "table-hint";
+      hint.textContent = "Scroll sideways for more columns →";
+      hint.hidden = true;
+      table.before(hint);
+      hints.set(table, hint);
+      observer.observe(table);
+    }
+  }
 
-    const setActive = (id) => {
-      const targetEl = document.getElementById(id);
-      const parentSectionId =
-        targetEl && targetEl.tagName.toLowerCase() !== "section"
-          ? targetEl.closest("section[id]")?.id || id
-          : id;
-
-      sidebarLinks.forEach((a) => {
-        const isActive = a.getAttribute("href") === `#${id}`;
-        a.classList.toggle("active", isActive);
-        if (isActive) a.setAttribute("aria-current", "location");
-        else a.removeAttribute("aria-current");
-      });
-
-      const tocHasExact = tocLinks.some((a) => a.getAttribute("href") === `#${id}`);
-      const tocId = tocHasExact ? id : parentSectionId;
-      tocLinks.forEach((a) => {
-        const isActive = a.getAttribute("href") === `#${tocId}`;
-        a.classList.toggle("active", isActive);
-        if (isActive) a.setAttribute("aria-current", "location");
-        else a.removeAttribute("aria-current");
-      });
-    };
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) visibleIds.add(entry.target.id);
-          else visibleIds.delete(entry.target.id);
-        });
-        const visibleTargets = targets.filter((el) => visibleIds.has(el.id));
-        if (visibleTargets.length > 0) {
-          let activeTarget = visibleTargets[0];
-          for (let i = 1; i < visibleTargets.length; i += 1) {
-            const candidate = visibleTargets[i];
-            if (activeTarget.contains(candidate)) {
-              activeTarget = candidate;
-            } else {
-              break;
-            }
-          }
-          setActive(activeTarget.id);
-        }
-      },
-      { rootMargin: "-76px 0px -65% 0px", threshold: 0.01 },
+  // Highlight the heading at the top of the reading area, even in long sections.
+  const targets = [...document.querySelectorAll(".docs-main section[id], .docs-main h2[id], .docs-main h3[id]")];
+  if (targets.length) {
+    const links = [".sidebar-nav", ".docs-toc"].map(nav =>
+      new Map([...document.querySelectorAll(nav + ' a[href^="#"]')].map(a => [a.hash.slice(1), a]))
     );
-    targets.forEach((el) => observer.observe(el));
+    let previous, scheduled = false;
+    function highlight() {
+      scheduled = false;
+      const top = parseFloat(getComputedStyle(root).scrollPaddingTop) + 8;
+      const target = targets.findLast(el => el.getBoundingClientRect().top <= top) ?? targets[0];
+      if (previous === target) return;
+      previous = target;
+      for (const nav of links) {
+        const active = nav.get(target.id) ?? nav.get(target.closest("section[id]")?.id);
+        for (const a of nav.values()) {
+          a.classList.toggle("active", a === active);
+          if (a === active) a.setAttribute("aria-current", "location");
+          else a.removeAttribute("aria-current");
+        }
+      }
+    }
+    function schedule() {
+      if (!scheduled) requestAnimationFrame(highlight);
+      scheduled = true;
+    }
+    highlight();
+    window.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule);
   }
 })();

@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Storage and recovery — Hemefox</title>
+  <meta name="description" content="WAL commits, snapshots, storage maintenance, backup publication and recovery." />
+  <script>
+    (() => {
+      try {
+        const t = localStorage.getItem("hemefox-theme");
+        if (t === "light" || t === "dark") {
+          document.documentElement.setAttribute("data-theme", t);
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+          document.documentElement.setAttribute("data-theme", "dark");
+        }
+      } catch {}
+    })();
+  </script>
+  <link rel="icon" type="image/png" sizes="16x16" href="../assets/favicon-16.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon-32.png" />
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="../index.html">
+        <img class="brand-mark" src="../assets/hemefox.png" width="38" height="38" alt="" />
+        <span>Hemefox</span>
+        <span class="brand-badge">Reference</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../index.html">Home</a>
+        <a href="../docs.html">Documentation</a>
+        <a href="benchmarks.html">Benchmarks</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="theme-toggle" class="icon-btn" type="button">Dark</button>
+        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-expanded="false" aria-controls="docs-sidebar">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-layout">
+    <aside id="docs-sidebar" class="docs-sidebar" aria-label="Specifications Navigation">
+      <div class="sidebar-group">
+        <div class="sidebar-title">Navigation</div>
+        <ul class="sidebar-nav">
+          <li><a href="../docs.html">← Developer guide</a></li>
+          <li><a href="../index.html">Hemefox home</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-group">
+        <div class="sidebar-title">Reference</div>
+        <ul class="sidebar-nav">
+          <li><a href="auth-providers.html">Authentication</a></li>
+          <li><a href="realtime.html">Subscriptions</a></li>
+          <li><a href="semantic-contract.html">Query semantics</a></li>
+          <li><a href="storage.html" class="active" aria-current="page">Storage and recovery</a></li>
+          <li><a href="deploy-topologies.html">Deployment</a></li>
+          <li><a href="codecs.html">Wire and storage formats</a></li>
+          <li><a href="benchmarks.html">Benchmarks</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <main id="main-content" class="docs-main">
+      <div class="eyebrow">Reference</div>
+<h1 id="storage-and-recovery">Storage and recovery</h1>
+
+<p>Hemefox keeps the write-ahead log (WAL), sorted tables and manifest in the data directory. A write batch can span record, index, journal, receipt and metadata keys. Hemefox assigns the batch one storage sequence. Partition revisions are separate application-level counters.</p>
+
+<section id="opening-the-data-directory">
+<h2>Opening the data directory</h2>
+
+<p>Run one process per data directory. Each Hemefox server and embedded POSIX engine takes a nonblocking exclusive lock on the directory before reading the manifest or repairing a WAL. Shared handles, table views, iterators and checkpoints can extend the lifetime of the lock. Close them all before reopening. Closing a C handle retires its ID immediately. The last in-flight request releases the resources it still uses. A second open returns <code>DirectoryBusy</code>. Stop the other owner before retrying. The kernel releases the lock on process exit. There is no lock file to remove.</p>
+
+<p>Use local storage with advisory directory locks, directory sync and atomic rename. The final component must be a directory, with no symlink. The parent must be readable. On a dedicated volume mounted at <code>/data</code>, use a directory such as <code>/data/records</code> and give the service permission to list <code>/data</code>. Restore also needs permission to create a sibling directory. A custom <code>StorageIo</code> provider must enforce single ownership when it can share persistent files between processes.</p>
+
+</section>
+
+<section id="when-a-write-is-durable">
+<h2>When a write is durable</h2>
+
+<p>The log records the batch before the storage engine publishes its entries. A synchronous completion waits for the log flush. Group commit lets several writes share that flush. After a group with multiple writers, the server can wait up to 450 µs for the next group to form. A steady stream from one writer incurs no batching delay. Groups admit a FIFO prefix of at most 64 requests and an estimated 1 MiB. A larger first request runs alone and remains subject to the request limits. The storage engine supports multiple detached batches. The server releases the exclusive engine lock for disk I/O and waits for the previous flush before admitting the next exclusive batch. This allows one outstanding flush on that path. Ordinary readers see at most the durable sequence during a pending durable write. A job-local guard permits internal work on the applied sequence. The guard does not acknowledge writes to clients.</p>
+
+<p>In embedded code, <code>apply_write_batch_deferred_sync</code> returns the applied sequence. Ordinary readers cannot see those writes until <code>sync_wal</code> or a later successful sync makes the whole prefix durable. A synchronous write during an open pipeline batch returns <code>WriteStall</code>. The same error occurs when a deferred group fills the immutable MemTable queue and the oldest table still needs a sync. Finish the pending group before retrying. Aborting after applying entries blocks further operations until reopen. An explicitly asynchronous write (<code>sync_wal=false</code>) may be visible before sync and can be lost on a crash. Do not use this mode for durable acknowledgements. Switching between asynchronous and deferred writes requires a successful sync first. Otherwise the engine returns <code>WriteStall</code> and preserves the current snapshot. Before publishing an automatic MemTable flush, Hemefox synchronizes any asynchronous WAL prefix covered by that table.</p>
+
+<p>Every detached ticket owns its engine until the caller consumes it with <code>sync()</code> or <code>abort()</code>. Consume tickets in submission order. A later flush waits for its predecessors, so starting it on the same thread while holding an earlier ticket can stall indefinitely. An abort poisons the engine and wakes waiting writers.</p>
+
+<p>An explicit <code>flush()</code> returns <code>WriteStall</code> while a WAL ticket is outstanding. Once the required writes are durable, a full immutable queue is drained by at least one slot before freezing another table. During a flush the engine copies up to 256 rows at a time. It starts a new chunk after 128 KiB, finishing the current row first. The MemTable mutex is released before writing each chunk. Bloom filter construction retains eight bytes of hash data per distinct key and another eight for each extracted prefix.</p>
+
+<p>An interrupted submission may have committed. Reuse the same client ID and mutation ID when retrying. After a storage error, check the device and filesystem before reopening. A successful read from the OS cache does not establish that a failing device retained the data. Restore a verified backup on healthy media if persistence is in doubt.</p>
+
+<p>For embedded diagnostics, <code>last_wal_failure()</code> reports the most recent write failure on that handle. It includes the underlying cause, the highest sequence fully written and the phase (<code>Rotation</code>, <code>Append</code>, <code>CommitSync</code> or <code>SidecarSync</code>). A rotation failure precedes the incoming group. A completed append followed by a sync failure leaves the outcome uncertain. The diagnostic is shared by all callers and persists after a successful retry. Use receipts to resolve the outcome of a particular mutation.</p>
+
+<h3 id="recovery-modes">Recovery modes</h3>
+
+<p>A durable group can contain one or more atomic batches. Recovery checks frame lengths, sequence numbers and CRC32C. It can retain a contiguous prefix of complete unacknowledged batches. It never skips a damaged frame to apply later data. Replaying a complete tail includes a file sync before readers, receipts or the archiver can see it.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Setting</th><th>Recorded sequence</th><th>Commit order</th></tr></thead>
+<tbody>
+<tr><td>Server and benchmark default</td><td>Two alternating checksummed slots in the 64-byte WAL segment header</td><td>Write the frames and the next slot, then sync the segment once</td></tr>
+<tr><td><code>--durable-watermark</code> or <code>HEMEFOX_DURABLE_WATERMARK=true</code></td><td>Two alternating checksummed slots in <code>wal_durable.meta</code></td><td>Write and sync the frames, then write and sync the separate watermark</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The embedded <code>LsmConfig</code> defaults to the separate watermark. Both modes protect the sequence reached by an explicit <code>sync_wal</code>, including earlier asynchronous writes. Reopening an existing WAL requires successful replay before it accepts new writes. Detaching a flush ticket requires an open pipeline batch.</p>
+
+<p>The highest valid recorded sequence is a lower bound on the prefix that must survive. In the one-sync mode the slot can reach disk <strong>before</strong> some of the frames in a group. This can force the database to refuse startup after a power cut, even for a group that the client never saw acknowledged. The separate watermark avoids advancing the sidecar before the log sync. The two inline slots share a header and can be lost together. A sidecar can reveal loss of the latest log and its marker when the remaining files fall short of its sequence. Inline mode has no independent copy of that sequence outside the log. Either mode can refuse an interrupted group if a later sync-marked frame survives beyond a gap. A frame flag alone never proves that a sync completed.</p>
+
+<p>Both modes refuse startup with <code>CorruptWal</code> if a required frame is missing or damaged, or a hole precedes an intact later sync-marked frame. This includes zeroed headers, invalid lengths and checksum mismatches. A damaged sequence slot can also prevent repair. Reaching the end of a file or clean padding beyond a surviving slot cannot prove that every frame in a group survived. For an ambiguous active slot, Hemefox requires the recorded generation, version and checksum to confirm the exact next slot at the end of replay. Damage confined to the tag or one 32-bit sequence word can pass that check. A recognized predecessor with a damaged tag leaves the newer intact slot authoritative. For a sealed segment, the next segment’s checked base can also confirm the end of an otherwise intact log. With a damaged slot, a zero-length header followed by nonzero data cannot establish a complete prefix. Hemefox refuses to open without rewriting those bytes. To bound recovery work, the search for later marked frames checks plausible sequence numbers and refuses repair if candidate payload checksums would cover more than twice the remaining bytes.</p>
+
+<p>Each log segment is synced and published before its <code>active_&lt;number&gt;_&lt;base&gt;_&lt;checksum&gt;.head</code> marker. The marker records the segment ID and the last sequence before its first frame. It stays in the directory until the segment is pruned. In separate-watermark mode the first segment and its sidecar both become durable before the marker. An interrupted first open can therefore finish by verifying the unmarked segment and publishing the missing metadata.</p>
+
+<p>Recovery verifies the physical log prefix independently of the sequence already covered by sorted tables. After the first successful WAL initialization the manifest records that a log must exist. Opening that directory with no segments fails, even if the whole WAL directory is gone.</p>
+
+<p>Startup checks each live table’s size, entry count, sequence range, key bounds and unbounded deletions against the manifest. It checks the first and last data blocks against the index, decoding single-block files once. Other data blocks are verified on access. Higher levels must have ordered lower and upper bounds. Range deletion metadata is decoded through a 128 KiB buffer. The decoded keys remain resident with the reader. The checks and WAL replay must succeed before orphaned tables can be removed. A missing manifest alongside existing logs or tables prevents startup. A separate-watermark log with a published head requires its sidecar even when opened through the standalone WAL API. An unpacked checkpoint with only a bare log header and no published head can initialize a fresh watermark. No combination of local checksums can establish that independently lost or replaced copies of <strong>all</strong> recovery evidence were once present.</p>
+
+<p>When the server reports <code>WAL recovery refused</code>, read <code>segment_id</code>, <code>byte_offset</code>, <code>reason</code>, <code>verified_seq</code> and <code>required_seq</code>. The last two fields describe how far replay got and the lower bound it had to reach. If the first retained segment starts ahead of the flushed prefix, <code>verified_seq</code> is zero and <code>manifest_floor</code> gives the separate coverage recorded in the manifest. When a directory or header failure prevents reading the watermark, <code>required_seq</code> can be <code>unknown</code>. A numeric zero is also valid for an empty prefix. For <code>SegmentIo</code>, inspect the accompanying OS error. The byte offset points to the requested header, payload or repair range. An incomplete prefix alone cannot distinguish media damage from a group interrupted during sync.</p>
+
+<p>If recovery refuses to open, preserve the whole directory and restore a verified backup to a fresh directory on healthy storage. Replay verified archives to the desired recovery point. Do not delete a marker, edit the watermark or trim the log by hand.</p>
+
+<h3 id="backup-names-and-publication">Backup names and publication</h3>
+
+<p>Use 1 to 128 ASCII letters, digits, dots, underscores or hyphens for checkpoint names and node IDs. A single dot and a double dot are reserved. Give each checkpoint a unique name. The first writer creates <code>backups/&lt;name&gt;/MANIFEST</code> to reserve the name. It adds tables, WAL files and a JSON summary before publishing <code>backup_meta.bin</code>. Only that final binary descriptor makes the backup available for restore. The server never replaces a checkpoint object. A second writer receives HTTP 409 (<code>backup_exists</code>). If an upload fails midway, use a fresh name and retain the incomplete prefix for inspection. Delete abandoned files only after confirming the writer has stopped and no complete backup uses that name.</p>
+
+<p>Checkpoint capture waits for outstanding commits and takes the write lock. If a flush or compaction is running, the worker finishes that operation and hands the maintenance lock to the checkpoint before starting another. The checkpoint syncs the log, flushes frozen tables and pins the files for upload. Writers resume before upload starts. The pause depends on the backlog and disk latency.</p>
+
+<p>The built-in backup writer accepts at most 16 GiB across the manifest, tables and log files. HTTP restore uses the same limit. The restore CLI accepts a separate total with <code>--max-bytes</code>. Raising it does not change what the writer can create. Each transfer, including the JSON summary, is limited to 64 MiB by default. A checkpoint can contain up to 4,096 table and log files combined. The binary descriptor is limited to 4 MiB. Backup checks table lengths and the restore budget before reserving the name. HTTP 413 (<code>backup_too_large</code>) means one of these limits was exceeded. Long-lived snapshots can keep enough versions of one key to put a table over the limit. Release unneeded snapshots, compact and check the resulting sizes before retrying.</p>
+
+<p>Local clients open the archive root on first use and keep its directory handle until the last duplicate closes. Each path component is opened relative to its parent without following symbolic links. Use a physical path. On macOS the system aliases <code>/tmp</code> and <code>/var</code> are mapped directly to their locations under <code>/private</code>. Only the service account should be able to modify the archive directories. Each upload writes an exclusive temporary file, syncs its contents and syncs the containing directory after publication.</p>
+
+<p>Local archives require hard links within the archive filesystem. For HTTP storage, require <a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html" target="_blank" rel="noopener">conditional PUT</a> with <code>If-None-Match: *</code>, including when signing with SigV4. An endpoint that ignores this header cannot protect a name from competing writes. This rule applies to checkpoints. A continuous archive has a separate, replaceable WAL manifest and needs a single writer per epoch and node.</p>
+
+<p>If a descriptor write returns HTTP 504 (<code>outcome_unknown</code>), inspect the descriptor and verify every referenced object before deciding whether to retry with a fresh ID. A timeout can leave a complete backup on the server. The default HTTP deadline is 30 seconds per request, including connection setup and data transfer. A checkpoint upload holds one complete table in memory and may also allocate an HTTP request buffer. Restore streams file downloads to disk and hashes each piece as it arrives. Requests that return a byte array, including descriptor reads, keep the response body in memory up to the configured limit.</p>
+
+<h3 id="measuring-capture-and-archive-work">Measuring capture and archive work</h3>
+
+<p>Build from a clean checkout with <code>node bench/compare/build_release.mjs</code>. Run <code>node bench/compare/run_storage_maintenance.mjs &gt; maintenance.json</code> and verify it with <code>node bench/compare/run_storage_maintenance.mjs --verify maintenance.json</code>. Use an idle local disk. These measurements require successful primary syncs.</p>
+
+<ul>
+<li>Checkpoint capture times the entire call, including work outside the write gate. Each of six trials starts in a fresh directory. Eight successive captures each follow a durable batch of 1,024 records with 1 KiB values. The compaction trigger is four files. Background maintenance stays off so the backlog is reproducible. The engine reopens and verifies all 8,192 records. This measures capture without contention or upload.
+</li>
+<li>In each of six additional trials, four captures leave four level-zero files. A fifth durable batch stays in memory. One task starts a compaction. A second task starts a checkpoint while compaction holds the maintenance lock. A third task starts a durable 1 KiB write once the checkpoint holds the write lock and is waiting for maintenance. The driver checks that the checkpoint waited, captured sequence 5 and excluded the write at sequence 6. Reopening must recover all 5,121 records. The timer for each operation includes its own lock waits and disk work.
+</li>
+<li>Archive polling measures one active WAL segment, a local object directory and 21 durable writes per run. The scheduler clock advances one second per write. The elapsed timer measures the actual poll call. Four trials alternate which setting runs first for each payload. The verifier reconstructs each publication from the frame length and the ten-second deadline. Transfer counts include segment bodies only. The largest unpublished count is measured immediately after a poll. Network latency and remote storage charges are outside this measurement.
+</li>
+</ul>
+
+<p>From a checkout with full Git history, run <code>node bench/compare/verify_storage_set.mjs --historical</code> to check the published reports. It recalculates the four reports, checks their shared build and benchmark executable, and compares the storage tables with the samples. It hashes the measured input files in the recorded Git tree. Omit <code>--historical</code> to require that your checkout matches the recorded commit as well. After replacing the reports, use <code>--update-tables</code> to regenerate the tables for a matching checkout.</p>
+
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/storage-maintenance.json" target="_blank" rel="noopener">54 checkpoint captures and 336 archive polls</a> at commit <code>ef3fb15b0411</code> ran on an Apple M5 Max with 48 GiB of memory and an internal 2 TB APFS SSD. The macOS arm64 release build used Blood 0.0.28, Arm CRC32C, full file sync and a separate durable watermark. Each row in the first two tables summarizes six calls.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th style="text-align:right">L0 files at start</th><th style="text-align:right">Fastest (ms)</th><th style="text-align:right">Median (ms)</th><th style="text-align:right">Slowest (ms)</th><th>Captures in trial order (ms)</th></tr></thead>
+<tbody>
+<tr><td style="text-align:right">0</td><td style="text-align:right">13.705</td><td style="text-align:right">14.879</td><td style="text-align:right">18.570</td><td>13.705 / 15.113 / 18.570 / 14.644 / 15.996 / 14.532</td></tr>
+<tr><td style="text-align:right">1</td><td style="text-align:right">14.013</td><td style="text-align:right">14.930</td><td style="text-align:right">15.654</td><td>14.013 / 14.594 / 15.582 / 14.926 / 15.654 / 14.934</td></tr>
+<tr><td style="text-align:right">2</td><td style="text-align:right">13.800</td><td style="text-align:right">16.017</td><td style="text-align:right">16.960</td><td>13.800 / 14.966 / 16.960 / 16.506 / 16.934 / 15.528</td></tr>
+<tr><td style="text-align:right">3</td><td style="text-align:right">14.001</td><td style="text-align:right">17.202</td><td style="text-align:right">19.535</td><td>14.001 / 15.387 / 19.535 / 17.765 / 17.493 / 16.912</td></tr>
+<tr><td style="text-align:right">4</td><td style="text-align:right">13.773</td><td style="text-align:right">17.417</td><td style="text-align:right">17.823</td><td>13.773 / 14.990 / 17.811 / 17.419 / 17.823 / 17.416</td></tr>
+<tr><td style="text-align:right">5</td><td style="text-align:right">13.925</td><td style="text-align:right">17.600</td><td style="text-align:right">18.490</td><td>13.925 / 15.544 / 18.490 / 17.715 / 17.485 / 17.881</td></tr>
+<tr><td style="text-align:right">6</td><td style="text-align:right">14.827</td><td style="text-align:right">17.402</td><td style="text-align:right">19.771</td><td>14.827 / 16.794 / 17.832 / 17.438 / 19.771 / 17.365</td></tr>
+<tr><td style="text-align:right">7</td><td style="text-align:right">14.965</td><td style="text-align:right">17.603</td><td style="text-align:right">24.862</td><td>14.965 / 16.396 / 18.517 / 17.781 / 17.424 / 24.862</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The three operations below overlap. Their times cannot be added. The write latency includes waiting for the checkpoint and syncing the write itself.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Overlapping operation</th><th style="text-align:right">Fastest (ms)</th><th style="text-align:right">Median (ms)</th><th style="text-align:right">Slowest (ms)</th><th>Calls in trial order (ms)</th></tr></thead>
+<tbody>
+<tr><td>Compaction</td><td style="text-align:right">34.944</td><td style="text-align:right">37.001</td><td style="text-align:right">38.150</td><td>37.961 / 38.150 / 38.048 / 34.944 / 36.006 / 36.040</td></tr>
+<tr><td>Checkpoint</td><td style="text-align:right">54.546</td><td style="text-align:right">55.568</td><td style="text-align:right">57.534</td><td>57.464 / 57.534 / 56.474 / 54.621 / 54.663 / 54.546</td></tr>
+<tr><td>Durable write</td><td style="text-align:right">61.496</td><td style="text-align:right">62.528</td><td style="text-align:right">65.486</td><td>64.243 / 65.486 / 63.419 / 61.637 / 61.544 / 61.496</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Each archive row reports one run of 21 polls. The counts and byte totals repeat across four trials. Elapsed times show the minimum, median and maximum of the four trial totals for time inside the polling calls. Lag counts consecutive durable writes still missing from the published archive.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Value</th><th>Upload threshold</th><th style="text-align:right">Uploads</th><th style="text-align:right">New bytes</th><th style="text-align:right">Segment bytes sent</th><th style="text-align:right">Max lag (writes)</th><th style="text-align:right">Min / median / max (ms)</th></tr></thead>
+<tbody>
+<tr><td>4 KiB</td><td>Every change</td><td style="text-align:right">21</td><td style="text-align:right">86,788</td><td style="text-align:right">954,828</td><td style="text-align:right">0</td><td style="text-align:right">360.887 / 375.361 / 381.689</td></tr>
+<tr><td>4 KiB</td><td>256 KiB</td><td style="text-align:right">3</td><td style="text-align:right">86,788</td><td style="text-align:right">136,404</td><td style="text-align:right">9</td><td style="text-align:right">66.852 / 67.312 / 68.189</td></tr>
+<tr><td>64 KiB</td><td>Every change</td><td style="text-align:right">21</td><td style="text-align:right">1,377,028</td><td style="text-align:right">15,147,468</td><td style="text-align:right">0</td><td style="text-align:right">412.844 / 418.820 / 493.813</td></tr>
+<tr><td>64 KiB</td><td>256 KiB</td><td style="text-align:right">6</td><td style="text-align:right">1,377,028</td><td style="text-align:right">4,327,848</td><td style="text-align:right">3</td><td style="text-align:right">127.096 / 130.439 / 134.257</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="continuous-archiving">Continuous archiving</h3>
+
+<p>A checkpoint blocked by storage pressure increments <code>zdb_backup_deferrals_total</code> for each attempt. A manual HTTP or RPC request returns a busy response. It does not increment <code>zdb_backup_failures_total</code>. A scheduled backup that exhausts its retries counts as one failure.</p>
+
+<p>Send <code>POST /admin/backup</code> with an empty body or <code>{}</code> to request a generated ID. To supply a name, send <code>{&quot;backup_id&quot;:&quot;nightly-01&quot;}</code>. Use up to 128 ASCII letters, digits, periods, underscores or hyphens. A single or double period is invalid. An invalid body returns HTTP 400 before checkpoint capture. A file or snapshot outside the transfer budget returns HTTP 413 with <code>backup_too_large</code>.</p>
+
+<p>HTTP 503 with <code>write_busy</code> during checkpoint capture means no upload started. Retry when the write backlog clears.</p>
+
+<p>Use the backup API for a running database. It captures a consistent checkpoint. When WAL archiving is configured, the engine pins the log at open, before startup writes or the first flush. This protects flushed segments during restart until the archiver verifies the remote prefix. The archiver requires an attached engine or WAL. It samples the retained interval, byte offset and sequence together after all configured syncs complete. It reads through that offset, validates every frame in the prefix and exports immutable segment headers and frames. The mutable local slots stay on the host. It checks that the retained files cover consecutive segment IDs and sequences through the recorded watermark, even if the active segment has no frames. New data must extend the previously archived bytes. A missing file or shortened prefix stops publication and leaves the retention point unchanged.</p>
+
+<p>While an archive reader holds a segment, cleanup records a pending prune and returns. Appends and rotations continue. The next flush or background archive poll retries with the current retention limits. A crash can leave obsolete files separated by a gap below the manifest floor. The archiver starts with the contiguous suffix and still checks its starting sequence against the remote manifest. A successful manifest upload allows pruning through the last archived sealed segment. Check <code>wal_prune_errors_total</code> for cleanup failures. The engine keeps the last error in <code>LsmStats.last_prune_error</code> and retries obsolete segments and leftover markers on subsequent passes.</p>
+
+<p>The background worker rechecks an unchanged durable interval every 30 seconds. At each poll it can delete up to 16 obsolete objects after the 60-second grace period. A cleanup-only poll leaves the upload timer and published sequence unchanged. Explicit archive requests always perform the full check. The worker retries failed deletes in deadline order and records each failure in <code>archive_delete_errors_total</code>. It retains at most 1,024 object keys in memory. An overflow increments <code>archive_delete_queue_overflows_total</code> and leaves the extra object in storage. Archiving continues.</p>
+
+<p>Reconcile unused objects after overflow or restart. Pause archive publishers and restores for the affected namespace, let active readers finish and inventory the bucket. Keep all checkpoints, roots, history pages, timelines and the segment versions they reference. Only consider older, smaller versions of the same segment under the same epoch and node. Wait at least 60 seconds and inventory again. Keep every object referenced in either pass. If any manifest or page is missing, unverified or changed, stop and repeat the inventory before removing anything.</p>
+
+<p>The server polls every two seconds. A changed active segment uploads its entire durable prefix, so a small write can trigger a multi-megabyte upload. Compare the increases in <code>archive_segment_bytes_uploaded_total</code> (completed segment PUT bodies, including repeats) and <code>archive_new_bytes_published_total</code> (new segment bytes in published manifests). Both counters exclude metadata and transport overhead.</p>
+
+<p>Set <code>--archive-min-bytes=262144</code> to group small extensions of the same active file. The worker checks for 256 KiB of growth or ten seconds since the previous successful check, whichever comes first. The default is zero, which sends any change at the next poll. Allow for polling, transfer and retry time when planning for a lost host. The interval is a scheduling target, so monitor the published sequence. A rotation, a change to the retained prefix or a failed pass forces revalidation at the next poll. The worker also checks for deferred growth when shutting down. This option never changes local commit durability.</p>
+
+<p>The archive keeps a root manifest under <code>wal/&lt;epoch&gt;/&lt;node&gt;/wal_manifest.json</code>. Version 1 stores all entries inline. Version 2 references immutable pages by SHA-256. A history page holds up to 64 complete segments. A timeline page holds up to 4,096 sequence ranges with their archive observation times. An observation records when the archiver saw a durable range, which can be later than the client commit. For an exact batch boundary, select a sequence number.</p>
+
+<p>The archiver uploads pages before publishing the new root. CRC32C protects the manifest. With a signing key, HMAC-SHA256 also covers the page references and restore verifies the content digests. Configure the same key for archive and restore. Retain every object reachable from any backup or current root. Expiring log pages by age alone can make older checkpoints unusable.</p>
+
+<p>The archiver checks every segment against the object size limit before starting an upload. If a segment is too large, the log records <code>segment_too_large</code> with the measured and allowed byte counts. The local WAL stays pinned. Increase the transfer limit to cover that segment, then let the archiver retry.</p>
+
+<p>For HTTP and HTTPS file downloads, the client writes and hashes each received piece. A single large HTTP chunk does not have to fit in memory. Body reads request up to 16 KiB at a time. The decoder retains up to 128 bytes of a split size line and counts at most 64 KiB of framing per response, including trailers. The configured response limit still applies to the decoded bytes. Requests that return a byte array hold the complete decoded body.</p>
+
+<p>Each manifest or page must fit within 8 MiB and the configured object response limit. A root can reference at most 4,096 history pages, and each segment can reference at most 4,096 timeline pages. Publication stops before exceeding those limits. The WAL stays pinned, so monitor free space and archive failures. Plan a new checkpoint and a separate archive lineage before reaching a limit. Restore skips history covered by the checkpoint, validates the selected pages and charges downloaded history and timeline pages against the restore byte budget.</p>
+
+<p>Point-in-time restore validates each downloaded segment before replay in a private directory. It groups up to 64 frames or 1 MiB of payload per sync. A larger frame receives its own barrier. Restore syncs the final group in each segment, checks the durable sequence and stops at the requested target before publishing the restored directory. A failed barrier aborts publication.</p>
+
+<p>Restore uses the server’s 64 MiB level-one target. If compaction debt blocks writes, it compacts the private staging copy before replaying another group or writing epochs. A stalled step that cannot move data stops the restore. Before publication the engine sets a new epoch on the database and every restored partition. It reads the destination manifest under the publication lock. It writes durable batches bounded by the smaller of 1 MiB and the WAL frame limit. A failed batch leaves the live database untouched.</p>
+
+<p>If the manifest cannot be read, check permissions and disk health. Preserve a corrupt, oversized or non-file manifest and restore to a new directory with a verified <code>last_served_epoch</code>. The manifest limit is 64 MiB. If the source or highest served epoch is already the maximum 64-bit integer, changing directories cannot produce a higher epoch. Keep the destination offline.</p>
+
+<h3 id="choosing-a-restore-destination">Choosing a restore destination</h3>
+
+<p>Pass a checkpoint ID and <code>--endpoint</code>, set <code>HEMEFOX_BACKUP_ENDPOINT</code>, or supply the full local path ending in <code>&lt;bucket&gt;/backups/&lt;id&gt;</code>. A bare ID never selects an archive under the destination. Choose a fresh directory outside the local archive root. Neither path may contain the other. Hemefox checks these paths before downloading and again under the publication lock. Use physical directories for the restore target and its ancestors. HTTP restore requires separate archive and restore roots and checks that the destination has the configured restore root as an ancestor. Keep the parent directories under the operator&#39;s control throughout restore.</p>
+
+<p>Send a JSON object to <code>POST /admin/restore</code> on a node with <code>--restore-root</code> configured. Use a fresh destination inside that root, separate from the running database. The server rejects unknown keys and multiple names for one field before staging any data.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Field</th><th>Accepted value</th></tr></thead>
+<tbody>
+<tr><td><code>backup_id</code></td><td>Required checkpoint name. The alias <code>backup</code> is accepted.</td></tr>
+<tr><td><code>target_data_dir</code></td><td>Required path. The aliases <code>target_dir</code> and <code>data_dir</code> are accepted.</td></tr>
+<tr><td><code>last_served_epoch</code></td><td>Optional JSON integer from 1 through 18446744073709551614. Supply the highest epoch clients have seen, especially when switching directories or hosts.</td></tr>
+<tr><td><code>replay_wal</code></td><td>Boolean, default <code>false</code>. Enable to replay subsequent archived writes.</td></tr>
+<tr><td><code>node_id</code></td><td>Optional source node for the archived log.</td></tr>
+<tr><td><code>allow_legacy_lineage</code></td><td>Boolean, default <code>false</code>. Signed S3 requests require lineage metadata.</td></tr>
+<tr><td><code>archive_bucket</code></td><td>Omit, use <code>null</code> or match the configured bucket.</td></tr>
+<tr><td><code>archive_endpoint</code></td><td>Omit or use <code>null</code>. Only the configured endpoint is used.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>For a signed S3 restore, the CLI and HTTP endpoint require both an access key ID and a secret access key. They reject incomplete credentials and <code>--allow-legacy-lineage</code> for SigV4. Local restores ignore AWS credentials in the environment.</p>
+
+<p>Use the restore CLI with <code>--target-seq</code> or <code>--target-time</code> to stop at a specific sequence or timestamp. HTTP rejects <code>target_seq</code> and <code>target_time_ns</code>. Omitting <code>replay_wal</code> restores only the checkpoint. A quoted value such as <code>&quot;true&quot;</code> or a JSON null returns HTTP 400.</p>
+
+<p>For HTTP restore with <code>&quot;replay_wal&quot;:true</code>, the default WAL source is the node recorded in the checkpoint. The receiving server can have a different node ID. Supply <code>node_id</code> only when selecting a specific archive. Use 1–128 ASCII letters, digits, periods, underscores or hyphens, excluding <code>.</code> and <code>..</code>. The recorded lineage must still match.</p>
+
+<p>A successful HTTP or CLI restore reports the checkpoint epoch in <code>previous_epoch</code>. The field <code>replaced_epoch</code> identifies the old destination epoch, or <code>null</code> if the destination had no manifest. The published <code>new_epoch</code> exceeds both, as well as any supplied <code>last_served_epoch</code>. Check <code>recovered_max_seq</code>, <code>wal_segments_replayed</code> and <code>wal_frames_replayed</code> before switching traffic. The response also includes <code>sst_count</code>, <code>wal_count</code> and <code>partitions_updated</code>.</p>
+
+<p>Before moving traffic between directories or hosts, record the highest database epoch that clients have seen. Supply that integer as <code>--last-served-epoch</code> on the CLI or <code>last_served_epoch</code> in the HTTP body. For example, if the last deployment served epoch 527, pass <code>--last-served-epoch 527</code> even for a new empty destination. Read <code>new_epoch</code> as an unsigned 64-bit integer and save it for the next cutover. JavaScript’s <code>JSON.parse</code> can round epochs above <code>Number.MAX_SAFE_INTEGER</code>. Use a lossless JSON parser that preserves the decimal digits and send the exact integer in the next request.</p>
+
+<p>Each restore adds a random positive increment of up to 2⁴⁸ to the largest known epoch. This reduces the chance of reuse for independent restores. Only the supplied floor can guarantee ordering across paths with no shared history. Serialize cutovers, because each destination lock covers a single restore location. A client with a different epoch must refresh its snapshot.</p>
+
+<h3 id="interrupted-restore">Interrupted restore</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>HTTP status</th><th>Code</th><th>Next step</th></tr></thead>
+<tbody>
+<tr><td>400</td><td><code>invalid_argument</code></td><td>Check the target directory and credentials. Choose a target at or after the checkpoint.</td></tr>
+<tr><td>404</td><td><code>backup_not_found</code></td><td>Check the identifier, bucket and referenced objects.</td></tr>
+<tr><td>404</td><td><code>wal_not_found</code></td><td>Check the requested node ID and archive for missing history or a sequence gap.</td></tr>
+<tr><td>409</td><td><code>directory_busy</code></td><td>Stop the process using the destination or wait for another publication to finish.</td></tr>
+<tr><td>400</td><td><code>restore_integrity_failed</code></td><td>Verify the descriptor, file hashes, lineage and signing key.</td></tr>
+<tr><td>400</td><td><code>target_not_reached</code></td><td>Supply WAL history through the requested time or sequence, or choose a reachable target.</td></tr>
+<tr><td>400</td><td><code>restore_failed</code></td><td>Check restore arguments and the requested WAL history.</td></tr>
+<tr><td>409</td><td><code>invalid_destination_manifest</code></td><td>Preserve the old directory. Check the damaged, non-file or oversized manifest (64 MiB limit). Restore to a new directory with a verified <code>last_served_epoch</code>.</td></tr>
+<tr><td>409</td><td><code>restore_epoch_exhausted</code></td><td>No higher epoch fits in 64 bits. Keep the destination offline. Check the source and destination epochs before planning recovery.</td></tr>
+<tr><td>409</td><td><code>interrupted_restore</code></td><td>Inspect the staging and previous directories before proceeding.</td></tr>
+<tr><td>413</td><td><code>backup_too_large</code></td><td>Check the 4 MiB descriptor limit, 64 MiB WAL segment limit, per-object limit and total budget.</td></tr>
+<tr><td>500</td><td><code>restore_storage_failed</code></td><td>Inspect free space, file permissions and server logs.</td></tr>
+<tr><td>500</td><td><code>outcome_unknown</code></td><td>A directory sync or rollback failed. The target may have changed. Keep it offline and inspect the reported path.</td></tr>
+<tr><td>500</td><td><code>restored_cleanup_required</code></td><td>The new directory is durable. Check the remaining files and the parent directory before starting the service.</td></tr>
+<tr><td>502</td><td><code>archive_unavailable</code></td><td>Check connectivity and archive credentials.</td></tr>
+<tr><td>503</td><td><code>restore_write_stalled</code></td><td>The staged engine could not compact enough data to admit a write. The destination is unchanged.</td></tr>
+<tr><td>503</td><td><code>restore_preparation_failed</code></td><td>Check directory sync support and disk health.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>A WAL segment declared above 64 MiB or the configured object limit, whichever is smaller, is rejected before download. A segment whose contents exceed a smaller declared size fails integrity verification.</p>
+
+<p>The CLI reports <code>RestoredCleanupRequired</code> and the path when cleanup fails. After <code>outcome_unknown</code> or <code>restored_cleanup_required</code>, do not repeat the restore against that target automatically.</p>
+
+<p>Restore into an unused path whenever possible. Stop any process using the target before replacing it. A restore takes the parent lock exclusively during publication and also locks the existing target. An open on a sibling can briefly return <code>DirectoryBusy</code> during this interval.</p>
+
+<p>Restore checks ownership before download when the parent already exists. It releases the locks during transfer and verification. A scratch folder named <code>&lt;target&gt;.restore_download.*</code> does not block a normal open. If interrupted, remove this folder only after checking that no restore process is using it. Restore rechecks ownership before moving the verified files into staging. A busy directory at either check stops the restore.</p>
+
+<p>HTTP 503 with <code>restore_preparation_failed</code> means a directory sync failed before promotion or the previous target was durably restored. The target is unchanged.</p>
+
+<p>A crash between renames can leave the target absent. An interrupted in-place replacement on a mount can leave files from both generations. Opening the database checks for <code>&lt;target&gt;.restore_prev.*</code> and <code>&lt;target&gt;.restore_staging.*</code> beside it and for <code>.restore_prev.*</code> or <code>.restore_staging.*</code> inside it. A new destination keeps a separate <code>&lt;target&gt;.restore_staging.publish_*</code> marker until the rename has reached disk. Marker lookup follows the filesystem’s case and normalization rules even while the destination is absent. If any remain, <code>InterruptedRestore</code> stops startup, including creation of a new empty database.</p>
+
+<ol>
+<li>Keep the service stopped. Preserve the target and all staging and previous directories together.
+</li>
+<li>Restore a verified backup and its archived log into a fresh path. Do not combine individual files from different generations.
+</li>
+<li>Open that path in isolation. Verify the database epoch, recovery point, application records and authorization rules. Point the stopped service at the verified path before restarting it.
+</li>
+</ol>
+
+<h3 id="switching-durability-modes">Switching durability modes</h3>
+
+<p>To change modes, stop the server cleanly and restart it with the new setting. Hemefox validates the previous evidence first. A change in log format rotates the active segment before accepting new writes. The old lower bound remains in force until the new segment and watermark are durable.</p>
+
+<p>When creating a directory Hemefox syncs its entry in the parent. Startup resolves the data and WAL paths and syncs each directory and its ancestors on the same device. It stops before crossing to a different device. The process must be able to open those directories for synchronization. Routine manifest replacement syncs the containing directory. These barriers complete publication after a process exits between rename and directory sync. If a required sync fails, open fails.</p>
+
+<h3 id="file-synchronization">File synchronization</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Host</th><th>Data-file synchronization</th><th>Directory synchronization</th></tr></thead>
+<tbody>
+<tr><td>macOS on Apple silicon</td><td><code>fcntl(F_FULLFSYNC)</code>, with <code>fsync</code> only when full sync is unavailable</td><td><code>Fs.sync_dir_os</code></td></tr>
+<tr><td>Linux on x86-64-v3</td><td><code>fdatasync</code>, with <code>fsync</code> if the operation is unavailable</td><td><code>Fs.sync_dir_os</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p><code>Fs.sync_dir_os</code> asks the operating system to persist directory entries. Its success reports completion of that OS operation. It provides no separate confirmation from the device’s write cache. These calls depend on the filesystem and device honoring flush requests. A disk benchmark must identify the filesystem, storage type, sync setting and whether the engine also synchronizes a separate durable-sequence metadata file. An asynchronous load or an in-memory simulation has a different durability contract. The benchmark option <code>--io=sim</code> uses the compiled checksum provider with a simulated disk. Use POSIX I/O for host storage measurements.</p>
+
+<p><code>scripts/build.sh tools</code> selects Arm CRC or SSE4.2 when the build host advertises the instructions. <code>BLOOD_CPU=generic scripts/build.sh tools</code> selects the portable checksum for a binary that must run on other CPUs. Linux x86-64 release builds use <code>BLOOD_CPU=x86-64-v3 scripts/build.sh tools</code> on a compatible builder. Both use the same POSIX I/O and disk format. Both executables run <code>--verify-crc</code> during the build. This compares the compiled provider with portable CRC32C and checks the WAL and table formats in both directions. A checksum detects accidental corruption. It does not authenticate a backup.</p>
+
+<h3 id="embedded-builds">Embedded builds</h3>
+
+<p><code>scripts/build.sh bindings</code> selects the same CRC provider for C and Node, links static and dynamic C clients and checks the provider, configuration errors, exclusive ownership and reopening. It runs the Node binding tests as well. The WebAssembly library and direct <code>blood build zdb_cabi</code> builds use portable checksums. Call <code>zdb_crc32c_provider()</code> to verify the linked C library. It returns 0 for portable, 1 for Arm, 2 for SSE4.2 and −1 on a failed self-test.</p>
+
+<p>Embedded access defaults to <code>allow_anonymous=true</code> and <code>sync_wal=true</code>. Without a JWT secret the caller can supply a JSON identity directly. Only trusted local code should construct those identities. To require signed tokens, set <code>allow_anonymous=false</code>, supply <code>jwt_hs256_secret</code>, and configure <code>jwt_issuer</code> and <code>jwt_audience</code>. Secrets shorter than 32 bytes are rejected. Keep the secret outside source control. The embedded API rejects unknown or duplicate settings, mistyped values and issuer or audience settings without a secret.</p>
+
+<p>The configuration JSON, authentication context, path and each policy string have a 64 KiB limit. An unsigned local identity accepts <code>uid</code>, <code>authenticated</code> and <code>claims</code>. Unknown or repeated keys in the identity envelope, policy, membership, index definition or field options are rejected. Index definitions accept up to 16 fields. Some kinds have tighter limits. Omit vector and geographic options for other index kinds. A change pull accepts partition IDs of 1–256 bytes. Each wire request, encoded value and index definition has a 16 MiB limit. The embedded configuration accepts <code>max_payload_bytes</code> between 1 and 16,777,216 inclusive. Both the embedded engine and server default to 256 KiB per record and cap the effective limit at 1 MiB. Leave space for the request metadata and frame header within the wire limit.</p>
+
+<p>Readers can share a handle. Mutations, policy changes and index updates wait for active readers. Closing the handle prevents new calls from acquiring the engine. Calls already using it can finish. The data directory stays locked until the last call releases it.</p>
+
+<p><code>zdb_register_policy</code> validates the rule before publishing it. An optional <code>memberships</code> array supplies <code>org_id</code>, <code>uid</code> and <code>role</code> strings for each initial grant. One synchronous WAL batch commits the policy, grants and security version. <code>WRITE_BUSY</code> means none of that batch was submitted. After <code>OUTCOME_UNKNOWN</code>, reopen the engine and check the catalog before retrying.</p>
+
+<h4 id="creating-an-index">Creating an index</h4>
+
+<p>Standalone creation persists the <code>Building</code> definition before writing the first secondary key. Once every partition is covered, a second catalog commit publishes <code>Ready</code>. If a batch returns <code>WRITE_BUSY</code>, back off and repeat the same ID and definition. A stopped build can already own keys. Reopening preserves that ownership. To abandon it, drop the index and use a new ID. A dropped ID remains retired after cleanup.</p>
+
+<p>Use <code>zdb_drop_index_page(handle, index_id, &amp;has_more)</code> in an embedded application. On <code>OK</code>, repeat while <code>has_more</code> is 1. The final call returns 0 in that byte. An unknown ID also returns <code>OK</code> with 0. Each page scans at most 4,096 index keys and removes up to 500 entries, including build checkpoints. The sweep seeks to the retiring ID in each partition and skips the rest of that partition after the ID passes. Its scan count includes matching keys and up to two boundary keys per partition. On <code>WRITE_BUSY</code> the index may already be retired. Back off and retry the same ID. Only read the output byte after <code>OK</code>.</p>
+
+<p>In Node, call <code>client.dropIndexPage(indexId)</code> until it returns <code>false</code>. Each call is synchronous. Yield to the event loop between pages if the process also handles requests. An interrupted drop can resume after reopening the database. The native binding throws <code>ZDB_INVALID_ARGUMENT</code> for an ID outside 1 through 4,294,967,295 and <code>ZDB_CLOSED</code> for a closed handle. For <code>WRITE_BUSY</code> use the same retry rule as in C. Retired IDs cannot be registered again.</p>
+
+<h4 id="resuming-a-change-pull">Resuming a change pull</h4>
+
+<p>Start after a complete revision with <code>zdb_pull_changes_auth</code>. Use the same identity bytes as <code>zdb_mutate_auth</code>. The shorter <code>zdb_pull_changes</code> call requests anonymous access. If a response sets <code>has_more</code>, pass <strong>both</strong> its revision and its last ordinal to <code>zdb_pull_changes_cursor</code>. The ordinal counts from zero. <code>UINT32_MAX</code> marks a complete revision. A transaction can span pages, and the last visible event may precede the page boundary.</p>
+
+<p>Pass <code>UINT64_MAX</code> as the starting revision to read from the beginning. The engine ignores the ordinal for that request. To reject a cursor from a different database epoch, use <code>zdb_pull_changes_checked</code> with a pointer to the expected epoch. Authentication runs first. An epoch mismatch returns <code>FORCE_RESYNC</code> before a retention error can be reported.</p>
+
+<p><code>zdb_validate_auth</code> checks the supplied JWT or trusted JSON identity and returns an <code>AuthResp</code> frame. It leaves the handle unchanged. Pass the identity to each operation. The Swift, Kotlin and Node embedded clients retain a validated identity on the client and send it on each call. Failed reauthentication prevents further data access until authentication succeeds.</p>
+
+<p>The TypeScript embedded client takes <code>pullChanges(partitionId, afterRevision, expectedEpoch?, afterOrdinal?, authCtx?)</code>. The raw Node addon takes <code>pullChanges(handle, partitionId, afterRevision, authCtx?, afterOrdinal?, expectedEpoch?, flags?)</code>. Supply the token or JSON identity as a string or UTF-8 buffer. Use <code>bigint</code> for revisions and epochs above <code>Number.MAX_SAFE_INTEGER</code>. Pass ordinals as integers between 0 and 4,294,967,295.</p>
+
+<p>A batch scans up to 2,048 events or 4 MiB of encoded entries. A single large entry can exceed the byte target. A pull can skip up to four batches of hidden events. <strong>Every empty authenticated page requires a fresh authorized snapshot</strong>, including a page from an empty partition. Both cases echo the normalized position, set the retention floor to zero and clear <code>has_more</code>. An initial <code>UINT64_MAX</code> request returns revision 0 and ordinal <code>UINT32_MAX</code> on such a page regardless of the supplied ordinal. This prevents an empty response from disclosing hidden activity. On <code>snapshotRequired</code>, a changed epoch or an expired cursor, refresh the local view from a snapshot before resuming. After a masked pull, clients can resume from the lowest snapshot revision across all refreshed scopes in the same epoch. Advance only if every scope completed and that minimum exceeds the saved revision. A zero revision or an unversioned miss keeps the old position, including a partial event ordinal. Retrying that position can return the same empty page.</p>
+
+<p>On the wire, the events are followed by a one-byte <code>has_more</code> and a little-endian <code>u32</code> ordinal. An extra byte of 1 requests a fresh snapshot. To receive the generation of each authorized record, set request flag <code>0x0001</code> or use <code>zdb_pull_changes_ex</code> with <code>flags = 1</code>. A nonempty page then appends byte 2 and one little-endian <code>u64</code> per event. A zero means the generation is unknown. Empty pages retain the base layout. See <a href="codecs.html#change-pulls">change pulls</a>.</p>
+
+<p>An idle authenticated reconnect can require reading the full local cache. The clients first replay the relevant queries. Each remaining live path requires an exact read. The remote clients issue up to eight exact reads at a time. They retry a transient read once within the same session. A changed epoch, identity or invalid continuation prevents publication. After a failed reconnect, the next attempt rechecks authorization and can repeat the reads. See the <a href="benchmarks.html#idle-reconnects">idle reconnect measurements</a>.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Embedded open failure</th><th>C status</th><th>Node error code</th><th>Action</th></tr></thead>
+<tbody>
+<tr><td>Invalid directory or configuration</td><td><code>ZDB_STATUS_INVALID_ARGUMENT</code> (20)</td><td><code>ZDB_INVALID_ARGUMENT</code></td><td>Check the directory and options in <a href="https://github.com/Elkyn/zdb/blob/blood-port/ffi/include/zdb.h" target="_blank" rel="noopener">zdb.h</a>.</td></tr>
+<tr><td>Directory in use</td><td><code>ZDB_STATUS_DIRECTORY_BUSY</code> (256)</td><td><code>ZDB_DIRECTORY_BUSY</code></td><td>Close the other handle or retry later.</td></tr>
+<tr><td>Restore interrupted</td><td><code>ZDB_STATUS_INTERRUPTED_RESTORE</code> (257)</td><td><code>ZDB_INTERRUPTED_RESTORE</code></td><td>Follow the recovery steps above.</td></tr>
+<tr><td>Corrupt write-ahead log</td><td><code>ZDB_STATUS_CORRUPT_WAL</code> (258)</td><td><code>ZDB_CORRUPT_WAL</code></td><td>Preserve the directory. Restore a verified copy to a new path.</td></tr>
+<tr><td>Failed manifest or table integrity check</td><td><code>ZDB_STATUS_CORRUPT_STORAGE</code> (259)</td><td><code>ZDB_CORRUPT_STORAGE</code></td><td>Preserve the files and restore to a separate directory.</td></tr>
+<tr><td>Other open failure</td><td><code>ZDB_STATUS_INTERNAL_ERROR</code> (255)</td><td><code>ZDB_OPEN_FAILED</code></td><td>Check the server log, filesystem and data directory permissions.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="range-coverage-cost">Range coverage cost</h3>
+
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/range-coverage.json" target="_blank" rel="noopener">range measurements</a> at commit <code>ef3fb15b0411</code> time one in-memory check for a covering deletion at a snapshot. The data is from an Apple M5 Max, 48 GiB, macOS arm64, Blood 0.0.28 release build. Values are median nanoseconds per lookup over six paired trials of 4,096 probes each, with alternating execution order. At eight ranges the engine scans directly. The comparison loop scans every interval at every size.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th style="text-align:right">Ranges</th><th>Shape</th><th style="text-align:right">Engine ns</th><th style="text-align:right">Direct scan ns</th></tr></thead>
+<tbody>
+<tr><td style="text-align:right">8</td><td>Disjoint</td><td style="text-align:right">31.6</td><td style="text-align:right">27.5</td></tr>
+<tr><td style="text-align:right">8</td><td>Overlapping</td><td style="text-align:right">31.1</td><td style="text-align:right">29.0</td></tr>
+<tr><td style="text-align:right">128</td><td>Disjoint</td><td style="text-align:right">63.2</td><td style="text-align:right">369.4</td></tr>
+<tr><td style="text-align:right">128</td><td>Overlapping</td><td style="text-align:right">156.9</td><td style="text-align:right">430.1</td></tr>
+<tr><td style="text-align:right">2,048</td><td>Disjoint</td><td style="text-align:right">122.3</td><td style="text-align:right">5369.7</td></tr>
+<tr><td style="text-align:right">2,048</td><td>Overlapping</td><td style="text-align:right">940.6</td><td style="text-align:right">6301.6</td></tr>
+<tr><td style="text-align:right">8,192</td><td>Disjoint</td><td style="text-align:right">167.6</td><td style="text-align:right">20644.1</td></tr>
+<tr><td style="text-align:right">8,192</td><td>Overlapping</td><td style="text-align:right">2259.7</td><td style="text-align:right">21805.2</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Each range has a different start key and sequence. Disjoint ranges cover every other key. Overlapping ranges each cover half the key space. One third of probes use an earlier snapshot. The timed loop includes generating the key, selecting the snapshot and accumulating a checksum. Insertion, disk I/O and document lookup are excluded. The report records one construction time per fixture. The checker recomputes the sums independently.</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>node bench/compare/build_release.mjs
+node bench/compare/run_range_coverage.mjs &gt; build/range-coverage.json
+node bench/compare/run_range_coverage.mjs --verify build/range-coverage.json</code></pre>
+</div>
+
+</section>
+
+<section id="batch-and-entry-sizes">
+<h2>Batch and entry sizes</h2>
+
+<p>The maximum encoded WAL batch is 32 MiB. A smaller frame limit can be set when opening an embedded database. It applies to new writes. Recovery uses the format limit to validate earlier frames, including later sync markers after a damaged frame. The segment rotation target defaults to 16 MiB. A single commit group can exceed this target. The WAL, archiver and restore reader share a 64 MiB file limit. Recovery rejects oversized files before reading frames. Group commit splits its queue before assigning sequences, at 64 batches or 64 MiB minus 64 bytes of header space. It never splits an individual batch. A caller assembling a group explicitly must stay within the same byte limit or handle <code>FrameTooLarge</code>.</p>
+
+<p>One key and value together must fit in a 16 MiB uncompressed data block after reserving 25 bytes for the entry header and restart information. An oversized entry returns <code>FrameTooLarge</code> before the engine allocates a sequence or appends data. The check applies to each entry separately. Each endpoint of a range deletion is limited to 16 MiB. The same checks apply during replay. The HTTP and WebSocket interfaces have their own <a href="realtime.html#delivery-and-limits">message limits</a>.</p>
+
+<p>A flush or compaction error after a confirmed commit does not reverse the commit. Check <code>maintenance_errors_total</code> and <code>LsmStats.last_maintenance_error</code> when investigating a backlog.</p>
+
+</section>
+
+<section id="lookup-and-compaction">
+<h2>Lookup and compaction</h2>
+
+<p>The active MemTable uses a skip list. Each node has a 16-byte header, one 8-byte offset per level, and adjacent key and value bytes. Offsets survive growth of the arena. Entries with the same user key are ordered by descending sequence. A point tombstone removes a particular key.</p>
+
+<p>At 1,024 entries a table can add a hash index of 32-bit offsets to its newest nodes. It keeps one offset per distinct key and charges the slot array to the table. A lookup compares the entire key, checks its sequence and applies covering range tombstones. Older snapshots can seek in the ordered list. The index is discarded if a probe exceeds 32 slots, an offset no longer fits or the next array would exceed the byte budget. All versions remain in the skip list.</p>
+
+<p>A document can appear in a record, a receipt and an event within one write batch. For values of 160 bytes to 256 KiB, the MemTable can store a shared span from an earlier raw value in the same batch. The span points to immutable arena bytes and never references another span. If there is no match, values of at least 256 bytes within this range are eligible for LZ4. Either encoding must save at least a quarter of the value. A read callback borrows an uncompressed value directly, or borrows one temporary decode buffer for a compressed value. Rotation starts at the configured resident byte threshold or four times that size in logical bytes, whichever comes first. A batch can cross either threshold. WAL records keep the original bytes and SSTables compress their own blocks independently.</p>
+
+<p>Range deletes cover a half-open interval. An empty end deletes through the last key. A read uses the highest covering sequence visible to its snapshot. Up to eight ranges use a linear scan. Larger sets use an AVL tree ordered by start key, with a maximum end and sequence bounds for each subtree. The tree contains offsets into the owned entries and is rebuilt when opening a table. Overlapping intervals can require visiting several subtrees. MemTables, SST readers, iterators and compaction use the same coverage check.</p>
+
+<p>Flush writes frozen entries and range tombstones in chunks of at most 256 records, targeting 128 KiB. A larger record can occupy its own chunk. The writer releases the table lock before checksumming or writing the chunk. A table containing only range tombstones still records its sequence bounds and participates in snapshot reads. Empty batches advance the log sequence without discarding the segments needed to recover it.</p>
+
+<p>The SST builder combines adjacent blocks into writes of up to 64 KiB. Larger blocks are written directly. It drains the final bytes before the file sync and the directory sync.</p>
+
+<p>A manifest change publishes a new <code>SstView</code> under the engine state lock. The view maps each manifest file to its open reader slot. A lookup checks the file ID before retaining the reader. Disk reads run after the state lock is released. Compaction can retire an old file while a reader still holds it. Its last reader closes the file.</p>
+
+<p>The block cache stores verified table blocks. Each shard owns its byte allowance and two recency lists. A first access admits a block to the probationary list. A hit promotes it when the protected list can hold it. A pinned block survives eviction until the consumer releases it. The byte limit applies to cache residency. It does not bound bytes still pinned by concurrent readers.</p>
+
+<p>Point reads compute a Bloom probe once per key and reuse it across candidate files. A cached block with restart points can carry a small directory of two-byte offsets. The directory shares the block’s eviction and pin lifetime, and its allocation counts against the shard limit. A lookup checks the complete key before taking an offset. A collision falls back to the ordered restart search. Both paths evaluate the snapshot sequence and covering range deletions.</p>
+
+<p>Secondary scans can pin the primary sources for their partition once per scan. A <code>PointReadView</code> retains at most 256 files and 1 MiB of key bounds, including the requested range. If the view would exceed that limit, the executor performs individual LSM lookups at the same snapshot. Both paths check point and range tombstones. Neither stores document results for future queries.</p>
+
+<p>An embedded <code>get_pinned_with_callback</code> callback can hold both the engine state lock and a MemTable lock. Consume the borrowed bytes promptly. Do not block or reenter the engine from that callback.</p>
+
+<p>The background worker alternates between flushing immutable tables and compacting files when both queues have work. A server write group waits for L0 or compaction debt to fall below its limit before taking the engine lock. Reaching the limit inside an open group can return <code>WriteStall</code>. The standalone server syncs the accepted prefix before replying. A remaining mutation that was never submitted returns HTTP 503 (<code>write_busy</code>) or the wire code <code>WRITE_BUSY</code> (26). Retry it with the same mutation ID after backing off. An uncertain outcome needs separate handling.</p>
+
+<p><code>POST /admin/raft/compact</code> advances each group&#39;s log snapshot independently. <code>compacted_groups</code> counts the groups that advanced. <code>snapshot_index</code> is the final group&#39;s position. HTTP 503 with <code>write_busy</code> indicates storage pressure. HTTP 500 with <code>compaction_failed</code> calls for checking storage health. Earlier groups can already have advanced. Repeating the operation skips completed work.</p>
+
+<h3 id="full-text-and-vector-indexes">Full-text and vector indexes</h3>
+
+<p>The partition revision and its records must come from the same snapshot. Catch-up applies journal pages under an index lock or builds a private image and swaps it into place. Publication checks that the definitions still match. If a concurrent definition change prevents publication, retry the query with a fresh snapshot.</p>
+
+<p>Each image records its indexed fields and build parameters. Before it installs a new full-text or vector index, the builder brings sibling indexes of that type to the same revision. A reader pinned to an older revision must retry if its image is no longer available. Changing a compatible definition from <code>Building</code> to <code>Ready</code> does not rescan the partition. Adding or replacing a definition at the current revision scans primary records once for the affected indexes. A missing image or expired journal can require a complete rebuild.</p>
+
+<p>A direct search returns <code>IndexNotFound</code> until its image has been loaded. Call <code>catch_up_to_revision</code> with the revision and sequence from the same snapshot before searching. An initialized index with no matches returns an empty result. For full-text and vector indexes, <code>validate_and_repair_index</code> checks the revision and definition. With <code>repair=false</code>, a mismatch returns <code>ValidationMismatch</code> without changing the image. With <code>repair=true</code>, a successful rebuild counts as one repair.</p>
+
+<p>When a sibling is behind, the builder can replay up to 32 events and 512 KiB under the write lock. A larger gap, an incomplete transaction or a busy replay lock defers installation. The worker retains the completed scan and brings the sibling up to date from a pinned snapshot outside the lock. It checks the revision again at installation. Writes can still wait for a backfill page, checkpoint sync or the final swap. The <a href="benchmarks.html#recorded-results">publication benchmark</a> measures those lock holds separately from replay.</p>
+
+<p>Sustained writes can keep an index in <code>Building</code>. The worker logs the index ID and deferral count at 8 attempts, then at 16, 32 and each subsequent doubling. The count belongs to one partition build and resets on restart. Inspect <code>JobProgress.alignment_deferrals</code> and <code>alignment_pending</code> for that partition. If the count continues to rise, throttle bulk writers during publication. Restarting discards the private image and starts another scan.</p>
+
+<h3 id="catalog-recovery">Catalog recovery</h3>
+
+<p>Before the first install batch, a Raft snapshot reader checks stored index layouts, state rows, schema rules and retained schema versions. It compiles the access policies and checks partition assignments. Duplicate policy paths, conflicting assignments or incompatible index definitions stop installation. A replicated <code>Ready</code> request can coexist with a locally pending build. That index remains in <code>Building</code> until local coverage is complete.</p>
+
+<p>A move or split rejects a conflicting index ID, layout or name before replacing data. Delta replay commits each record and its secondary keys in the same WAL frame. The revision checkpoint follows the data frames. Keep the destination out of service until the transfer completes. An interrupted transfer can leave a durable prefix, and the same delta can be replayed from the preceding checkpoint.</p>
+
+<p>A catalog recovery error includes the numeric ID when available. <code>IndexEncoding</code> identifies unreadable metadata, <code>IndexLayout</code> an invalid definition and <code>IndexConflict</code> a catalog collision.</p>
+
+<h3 id="raft-apply-and-storage-pressure">Raft apply and storage pressure</h3>
+
+<p>Each changed record shares a WAL frame with its applied position. A group of committed commands can sync several frames together. Only the applying job can read the pending writes. The engine updates search indexes and notifies listeners after the sync. An administrative command syncs its frame and all earlier frames before publishing shared policy, membership, schema or retention changes.</p>
+
+<p>The engine ends a group after 256 log positions, at a 4 MiB target for pending events and index updates, or before a foreground MemTable rotation. It finishes the current command even if that command exceeds the target. Rejections, replays and no-ops also require a durable position. See the <a href="benchmarks.html#durable-raft-groups">single-voter measurements</a>.</p>
+
+<p>The partition commit latency sample starts when applying a mutation or subtree deletion. It ends after durability, synchronous index work and listener notification. A grouped command can spend part of this time waiting for later commands and for earlier notifications. Deferred indexing and network delivery happen outside this interval.</p>
+
+<p>If apply pauses, the engine syncs the accepted prefix before reporting results. A later failed sync preserves the last confirmed position. The node steps down and reports an unknown outcome until recovery. Use the original client and mutation IDs to resolve uncertain writes.</p>
+
+<p>Under storage pressure, submitted frames keep their log positions. Only the remaining proposals receive <code>WRITE_BUSY</code>. A follower retries a refused vote or append before processing later messages. A candidate becomes leader after persisting the no-op for its term.</p>
+
+<h3 id="background-compaction">Background compaction</h3>
+
+<p>If manual garbage collection returns <code>write_busy</code>, retry the operation to resume. Earlier cleanup pages can already be durable.</p>
+
+<p>When using the Blood LSM directly with <code>background_compaction=true</code>, start <code>run_background_worker_loop</code> before serving writes and call <code>stop_background_worker</code> on shutdown. Without a worker a caller waiting for capacity may block indefinitely. Finish any outstanding group before retrying.</p>
+
+<p>Background compaction carries unused fractional rate credits between retries. If an allowed job consumes more than its available credit, the next job waits for the debt to clear. A timed wakeup lets a throttled worker retry even when foreground writes have stalled.</p>
+
+</section>
+
+<section id="measuring-writes">
+<h2>Measuring writes</h2>
+
+<p><code>LsmStats.physical_bytes_written</code> includes completed WAL writes and SST output. The WAL counts successful full writes of frames, headers, sequence slots, preallocation, rollback zeroes and recovery scrubs. A later sync or publication error does not undo those bytes. Incomplete writes, manifest changes, filesystem metadata and device-internal writes are outside this metric. The default 16 MiB segment is prepared under the WAL lock. Zero-filling a new segment can cause a latency spike at rollover.</p>
+
+<p>The embedded benchmark reports the sum of measured physical bytes divided by the sum of measured logical bytes across W2, W3, W11 and W12. It records physical bytes written before each timed interval separately in <code>setup_physical_bytes</code>. The measured interval includes flush and compaction work performed in that interval. W3 seeds its fixture records before starting the timer. Its timed flush can also write that data. The JSON report includes the setup, physical and logical counters for each contributing workload and each W2 index count. <code>node bench/compare/check_workloads.mjs --all benchmark.log</code> recomputes their sums and ratios from a complete run with <code>--all --json</code>. Compare these ratios only with identical accounting boundaries.</p>
+
+<p>The <code>commit_latency_*</code> fields measure synchronous foreground operations in W2, W3 and W12, in microseconds. W3 includes the patch call. W12 includes payload construction, retries and any compaction triggered by a stall. Use these percentiles to estimate caller latency. They include work outside the storage barrier.</p>
+
+<p>The embedded report counts all completed file barriers during setup, execution and cleanup under <code>file_barriers</code>. The <code>primary</code> field counts successful <code>F_FULLFSYNC</code> or <code>fdatasync</code> operations. The <code>fallback</code> field counts successful <code>fsync</code> calls after an unsupported primary operation. The <code>failed</code> field counts barriers that returned an error. These counters exclude directory operations and separately launched servers.</p>
+
+<p>W10 measures asynchronous offline processing, including receipt hits and conflicts. The fixture uses a 64 KiB MemTable. Rotating a full table can force a WAL sync within a timed operation. The throughput interval also includes one explicit sync at the end. Individual latency samples exclude that last sync. <code>w10_automatic_wal_syncs</code> and <code>w10_explicit_wal_syncs</code> count successful WAL prefix syncs between those boundaries. <code>w10_watermark_syncs</code> counts successful syncs on the separate watermark file. Segment creation, preallocation, truncation and directory syncs are outside these counters. W1 measures <code>cache_hit_ratio</code> from block hits and misses during direct LSM reads. These are warm reads. A preceding synthetic RAM mirror workload falls back to the LSM on a miss and can populate its block cache. The mirror runs only in the benchmark harness. W12 uses 100 keys when <code>--records</code> is at most 2,000 and the requested count above that threshold. The JSON output reports the actual number in <code>w12_working_set</code>.</p>
+
+<h3 id="wal-rollover">WAL rollover</h3>
+
+<p>Run <code>node bench/compare/build_release.mjs</code> and <code>node bench/compare/run_wal_rollover.mjs</code> from the repository root. Verify saved measurements with <code>node bench/compare/run_wal_rollover.mjs --verify bench/results/wal-rollover.json --historical</code>. The driver checks segment counts, WAL byte totals and barrier counts. Run from a clean commit and save the report under <code>build/</code>. The <code>--allow-dirty</code> flag is for local diagnostics. Each inline append requires one file barrier and each separate-watermark append requires two. A rollover adds three more in these preallocated workloads. The benchmark checks each append after stopping its timer, then verifies the setup and replay counts independently. It computes nearest-rank percentiles from the pooled observations. The <a href="benchmarks.html">build record</a> links the compiler and executable hashes to a Git archive. It runs four pairs per workload, alternating the first mode in each pair. The benchmark times synchronous, single-key WAL appends. Each batch overwrites a five-byte key with a fixed-size value. It excludes opening the first segment, building the input and replay verification. Reopening each log must reproduce the contents and order of every batch.</p>
+
+<p>The <a href="https://github.com/Elkyn/zdb/blob/blood-port/bench/results/wal-rollover.json" target="_blank" rel="noopener">raw samples</a> at commit <code>ef3fb15b0411</code> come from one Apple M5 Max with 48 GiB RAM and an internal 2 TB SSD using APFS. The host ran macOS, Darwin 25.4.0 arm64, with Blood 0.0.28 in release mode. Of 23,412 file barriers, 23,412 used <code>F_FULLFSYNC</code>, 0 fell back to <code>fsync</code> and 0 failed. The smaller segments exercise frequent rotation. The larger segments use the server default. The two workloads also have different value sizes. Only compare durability modes within the same workload.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Segment</th><th>Value</th><th>Watermark</th><th style="text-align:right">Appends</th><th style="text-align:right">Rotations</th><th style="text-align:right">Ordinary p50 / p95 / p99 / max (ms)</th><th style="text-align:right">Rotating p50 / p95 / p99 / max (ms)</th></tr></thead>
+<tbody>
+<tr><td>64 KiB</td><td>16 KiB</td><td>Inline</td><td style="text-align:right">616</td><td style="text-align:right">204</td><td style="text-align:right">3.80 / 4.22 / 4.26 / 4.31</td><td style="text-align:right">19.73 / 20.25 / 23.89 / 26.14</td></tr>
+<tr><td>64 KiB</td><td>16 KiB</td><td>Separate</td><td style="text-align:right">616</td><td style="text-align:right">204</td><td style="text-align:right">6.97 / 7.98 / 8.07 / 8.96</td><td style="text-align:right">22.96 / 24.12 / 27.12 / 28.18</td></tr>
+<tr><td>16 MiB</td><td>256 KiB</td><td>Inline</td><td style="text-align:right">6,556</td><td style="text-align:right">104</td><td style="text-align:right">3.86 / 4.22 / 4.30 / 8.67</td><td style="text-align:right">27.96 / 29.12 / 33.76 / 35.00</td></tr>
+<tr><td>16 MiB</td><td>256 KiB</td><td>Separate</td><td style="text-align:right">6,556</td><td style="text-align:right">104</td><td style="text-align:right">7.03 / 8.06 / 8.21 / 12.96</td><td style="text-align:right">31.94 / 33.29 / 35.05 / 35.92</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Rollover includes sealing the previous file, preparing and syncing the next segment, publishing its marker and committing the incoming frame. Tail percentiles come from a single host and can vary with other disk activity. These timings exclude document processing, network requests and replication.</p>
+
+</section>
+
+<section id="iterator-lifetime">
+<h2>Iterator lifetime</h2>
+
+<p>An iterator or point view opened on applied data ahead of the durable sequence is bound to the creating job and its active guard. Until the sequence becomes durable, reads and changes to the bounds outside that scope return <code>VisibilityExpired</code>. Entering another guard does not revive the old scope. Close the handles when finished.</p>
+
+<p>Open the iterator over the enclosing half-open range. An empty upper bound means no upper limit. A narrower bound can later widen up to the original limit. A seek outside the enclosing range returns <code>OutsideSnapshot</code>. Close the iterator and open a wider one to include files pruned during construction.</p>
+
+<ul>
+<li><code>next</code> transfers ownership of the key and value to the caller.
+</li>
+<li><code>next_borrowed</code> lends the current entry until the next mutable operation. Copy any data that must outlive the borrow.
+</li>
+<li><code>set_end_key_owned</code> takes an existing buffer. <code>set_end_key_in_place</code> rejects growth beyond its current capacity with <code>InsufficientCapacity</code> and leaves the bound unchanged.
+</li>
+<li><code>reseek</code> repositions the pinned sources. After a storage failure, further reads return <code>RepositionRequired</code> until a complete reposition succeeds.
+</li>
+</ul>
+
+<p>Live MemTable reads copy visible entries in chunks. A refill examines at most 256 nodes under one lock, including versions that are too new. Later chunks target 64 records or 128 KiB. A single large record may exceed the byte target. The lock is released before query evaluation.</p>
+
+</section>
+
+<section id="verification">
+<h2>Verification</h2>
+
+<p>Run these from the workspace root with Blood 0.0.28.</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>blood check --all-errors
+blood test --release --timeout 600 -k SstView -k PointReadView -k BlockCache \
+  -k Manifest -k MemTable -k MVCC -k reseek -k WAL -k &#39;CRC-32C&#39; -k &#39;Checksum provider&#39; -k Posix -k compaction
+blood test --release --timeout 600 -k &#39;Storage &#39; -k &#39;128 seeds&#39; -k &#39;128-seed&#39; -k &#39;LSM DST&#39; -k archive -k restore -k PITR
+blood test --release --timeout 600 -k &#39;directory ownership&#39; -k &#39;retired SSTs&#39; -k &#39;failed commit sync&#39; \
+  -k &#39;C ABI close&#39; -k &#39;directory lock&#39; -k &#39;power cut after each&#39; -k &#39;WalArchiver&#39;</code></pre>
+</div>
+
+<p>The LSM simulation runs 256 deterministic seeds per WAL mode. Each run cuts power between operations at steps 8 and 18. Half of the seeds reorder individual 128-byte pages. After each successful recovery the engine must contain all confirmed writes and at most a consecutive prefix of later writes. A second fixture records disk state after every filesystem change and barrier during first open, six two-key writes, rotation, two flushes and compaction. Each WAL mode runs 12 scenarios with different survival of directory entries, pending pages and torn writes. On reopen, both keys must agree. The database must retain the confirmed prefix and accept a new durable batch. A partial write with ambiguous durability evidence can instead cause an explicit recovery refusal. A separate restore test fails the last replay barrier and verifies that the target directory and its contents remain in place.</p>
+
+<p>The fault-injection tests exercise storage errors, including <code>OutOfMemory</code> returned by a storage provider. Fixed-capacity tests exercise allocation-free rejection. These cases do not simulate a process-wide heap allocation failure. In this compiler release general vector growth can trap on allocator exhaustion.</p>
+</section>
+    </main>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="docs-toc-title">On this page</div>
+      <a href="#opening-the-data-directory" class="active">Opening the data directory</a>
+      <a href="#when-a-write-is-durable">When a write is durable</a>
+      <a href="#recovery-modes" class="sub">Recovery modes</a>
+      <a href="#backup-names-and-publication" class="sub">Backup names and publication</a>
+      <a href="#measuring-capture-and-archive-work" class="sub">Measuring capture and archive work</a>
+      <a href="#continuous-archiving" class="sub">Continuous archiving</a>
+      <a href="#choosing-a-restore-destination" class="sub">Choosing a restore destination</a>
+      <a href="#interrupted-restore" class="sub">Interrupted restore</a>
+      <a href="#switching-durability-modes" class="sub">Switching durability modes</a>
+      <a href="#file-synchronization" class="sub">File synchronization</a>
+      <a href="#embedded-builds" class="sub">Embedded builds</a>
+      <a href="#range-coverage-cost" class="sub">Range coverage cost</a>
+      <a href="#batch-and-entry-sizes">Batch and entry sizes</a>
+      <a href="#lookup-and-compaction">Lookup and compaction</a>
+      <a href="#full-text-and-vector-indexes" class="sub">Full-text and vector indexes</a>
+      <a href="#catalog-recovery" class="sub">Catalog recovery</a>
+      <a href="#raft-apply-and-storage-pressure" class="sub">Raft apply and storage pressure</a>
+      <a href="#background-compaction" class="sub">Background compaction</a>
+      <a href="#measuring-writes">Measuring writes</a>
+      <a href="#wal-rollover" class="sub">WAL rollover</a>
+      <a href="#iterator-lifetime">Iterator lifetime</a>
+      <a href="#verification">Verification</a>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <a class="brand" href="../index.html"><img src="../assets/hemefox.png" width="32" height="32" class="brand-mark" alt="">Hemefox</a>
+      <div class="footer-links">
+        <a href="../index.html">Home</a>
+        <a href="../docs.html">Documentation</a>
+        <a href="codecs.html">Codecs</a>
+        <a href="semantic-contract.html">Semantics</a>
+        <a href="deploy-topologies.html">Deploy</a>
+        <a href="benchmarks.html">Benchmarks</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../assets/app.js"></script>
+</body>
+</html>

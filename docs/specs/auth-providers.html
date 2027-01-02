@@ -1,43 +1,43 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>OIDC Auth Providers — ZDB Specs</title>
-  <meta name="description" content="Production OIDC JWKS and RLS claim mapping guides for Clerk, Auth0, Supabase Auth, Firebase Auth, and BetterAuth." />
+  <title>Authentication — Hemefox</title>
+  <meta name="description" content="JWT verification, identity providers, memberships and row policies." />
   <script>
     (() => {
       try {
-        const t = localStorage.getItem("zdb-theme");
+        const t = localStorage.getItem("hemefox-theme");
         if (t === "light" || t === "dark") {
           document.documentElement.setAttribute("data-theme", t);
-        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
-          document.documentElement.setAttribute("data-theme", "light");
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+          document.documentElement.setAttribute("data-theme", "dark");
         }
       } catch {}
     })();
   </script>
+  <link rel="icon" type="image/png" sizes="16x16" href="../assets/favicon-16.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon-32.png" />
   <link rel="stylesheet" href="../assets/style.css" />
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="site-header">
     <div class="header-inner">
-      <div style="display:flex;align-items:center;gap:10px">
-        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-label="Toggle specs navigation" aria-expanded="false" aria-controls="docs-sidebar">☰ Menu</button>
-        <a class="brand" href="../index.html">
-          <span class="brand-mark">Z</span>
-          <span>ZDB</span>
-          <span class="brand-badge">Auth</span>
-        </a>
-      </div>
+      <a class="brand" href="../index.html">
+        <img class="brand-mark" src="../assets/hemefox.png" width="38" height="38" alt="" />
+        <span>Hemefox</span>
+        <span class="brand-badge">Reference</span>
+      </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="../index.html">Home</a>
         <a href="../docs.html">Documentation</a>
-        <a href="../docs.html#specs" class="active">Specs</a>
+        <a href="benchmarks.html">Benchmarks</a>
       </nav>
       <div class="nav-actions">
-        <button id="theme-toggle" class="icon-btn" type="button">☀ Light</button>
+        <button id="theme-toggle" class="icon-btn" type="button">Dark</button>
+        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-expanded="false" aria-controls="docs-sidebar">Menu</button>
       </div>
     </div>
   </header>
@@ -47,552 +47,178 @@
       <div class="sidebar-group">
         <div class="sidebar-title">Navigation</div>
         <ul class="sidebar-nav">
-          <li><a href="../docs.html">← Back to Documentation</a></li>
-          <li><a href="../index.html">Overview Home</a></li>
+          <li><a href="../docs.html">← Developer guide</a></li>
+          <li><a href="../index.html">Hemefox home</a></li>
         </ul>
       </div>
 
       <div class="sidebar-group">
-        <div class="sidebar-title">Technical Specs</div>
+        <div class="sidebar-title">Reference</div>
         <ul class="sidebar-nav">
-          <li><a href="codecs.html">Binary &amp; Storage Codecs</a></li>
-          <li><a href="semantic-contract.html">Semantic Contract</a></li>
-          <li><a href="deploy-topologies.html">Deploy Topologies</a></li>
-          <li><a href="benchmarks.html">Benchmarks &amp; Methodology</a></li>
-          <li><a href="auth-providers.html" class="active" aria-current="page">OIDC Auth Providers</a></li>
+          <li><a href="auth-providers.html" class="active" aria-current="page">Authentication</a></li>
+          <li><a href="realtime.html">Subscriptions</a></li>
+          <li><a href="semantic-contract.html">Query semantics</a></li>
+          <li><a href="storage.html">Storage and recovery</a></li>
+          <li><a href="deploy-topologies.html">Deployment</a></li>
+          <li><a href="codecs.html">Wire and storage formats</a></li>
+          <li><a href="benchmarks.html">Benchmarks</a></li>
         </ul>
       </div>
     </aside>
 
     <main id="main-content" class="docs-main">
-      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px;font-size:0.88rem">
-        <a href="../docs.html">← Back to Documentation</a>
-        <span class="brand-badge">Auth</span>
-      </div>
+      <div class="eyebrow">Reference</div>
+<h1 id="authentication-and-row-policies">Authentication and row policies</h1>
 
-<h1 id="production-oidc-jwt-auth-provider-guides">Production OIDC &amp; JWT Auth Provider Guides</h1>
+<p>Hemefox verifies a signed JWT to identify the caller. A row policy decides what that identity may do at a path. Configure both before accepting application traffic. Use a separate administrator identity for schema changes.</p>
 
-<blockquote class="callout">
-<p><strong>Reference Implementation &amp; Specs</strong>: <code>server/config.zig</code> · <code>core/security/jwt.zig</code> · <code>server/jwks_fetcher.zig</code> · <code>core/security/rls_parser.zig</code> · <a href="semantic-contract.html"><code>SPEC_SEMANTIC_CONTRACT.md</code></a></p>
-</blockquote>
+<section id="connect-an-identity-provider">
+<h2>Connect an identity provider</h2>
 
-<p>ZDB verifies JWTs natively in Zig with zero external dependencies, enforcing RFC 8725 strict algorithm allowlisting (<code>HS256</code>, <code>RS256</code>, <code>ES256</code>, <code>EdDSA</code>; <code>alg: &quot;none&quot;</code> is rejected), mandatory <code>exp</code> and non-empty <code>sub</code> claims, optional exact <code>iss</code> and <code>aud</code> validation, and automatic JWKS key rotation.</p>
+<p>Give Hemefox a trusted JSON Web Key Set (JWKS), the exact token issuer and the audience for this application. Take these settings from the issuer&#39;s configuration. Never derive the key URL from an incoming token. The <a href="https://www.rfc-editor.org/rfc/rfc8725.html" target="_blank" rel="noopener">JWT best current practices</a> explain why the verifier checks the issuer, audience and algorithm separately.</p>
 
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>export HEMEFOX_JWKS_URL=https://identity.example.org/.well-known/jwks.json
+export HEMEFOX_JWT_ISSUER=https://identity.example.org/
+export HEMEFOX_JWT_AUDIENCE=https://tasks.example.org
+export HEMEFOX_ALLOWED_ORIGINS=https://app.example.org
+build/bin/hemefox --listen=127.0.0.1:7654 --data-dir=./hemefox_data --metrics-require-auth</code></pre>
+</div>
 
-<section id="1-zdb-auth-configuration-reference">
-<h2>1. ZDB Auth Configuration Reference</h2>
-
-<p>Every flag below is verified directly against <code>server/config.zig</code>:</p>
+<p>Replace the example URLs. Terminate HTTPS and WSS at a trusted reverse proxy and keep the upstream listener private. The browser origin list is comma-separated. A wildcard grants no access. The <a href="deploy-topologies.html">deployment guide</a> covers private listeners and replicated servers.</p>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th style="text-align:left">Environment Variable</th><th style="text-align:left">CLI Flag</th><th style="text-align:left">Default</th><th style="text-align:left">Description</th></tr></thead>
+<thead><tr><th>Provider</th><th>Key source and claims</th></tr></thead>
 <tbody>
-<tr><td style="text-align:left"><code>ZDB_JWKS_URL</code></td><td style="text-align:left"><code>--jwks-url &lt;url|path&gt;</code></td><td style="text-align:left"><em>(empty)</em></td><td style="text-align:left">OIDC JWKS endpoint (<code>https://...</code>, loopback <code>http://127.0.0.1:...</code>, <code>file://...</code>, or local file path). Remote non-loopback <code>http://</code> is rejected; HTTP redirects are not followed.</td></tr>
-<tr><td style="text-align:left"><code>ZDB_JWT_ISSUER</code></td><td style="text-align:left"><code>--jwt-issuer &lt;iss&gt;</code></td><td style="text-align:left"><em>(empty)</em></td><td style="text-align:left">Exact expected JWT <code>iss</code> claim string (watch trailing slashes, e.g., Auth0).</td></tr>
-<tr><td style="text-align:left"><code>ZDB_JWT_AUDIENCE</code></td><td style="text-align:left"><code>--jwt-audience &lt;aud&gt;</code></td><td style="text-align:left"><em>(empty)</em></td><td style="text-align:left">Expected JWT <code>aud</code> claim (matches either a single string or an element in an <code>aud</code> string array per RFC 7519 §4.1.3).</td></tr>
-<tr><td style="text-align:left"><code>ZDB_JWT_HS256_SECRET</code></td><td style="text-align:left"><code>--jwt-hs256-secret &lt;secret&gt;</code> / <code>--jwt-hs256-secret-file &lt;path&gt;</code></td><td style="text-align:left"><em>(empty)</em></td><td style="text-align:left">Static HS256 shared secret (registered as default <code>kid: &quot;default&quot;</code>). Must be <strong>&gt;= 32 bytes</strong> in production (RFC 7518 §3.2). Refused by default in <code>--mode=gateway</code> (<code>error.UnsafeGatewayHs256</code>, requiring asymmetric <code>ZDB_JWKS_URL</code> so Gateways cannot forge Core admin JWTs). Prefer <code>--jwt-hs256-secret-file</code> or env var over inline CLI flag.</td></tr>
-<tr><td style="text-align:left"><code>ZDB_UNSAFE_GATEWAY_HS256</code></td><td style="text-align:left"><code>--unsafe-gateway-hs256</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left">Dev/testing-only override permitting symmetric <code>ZDB_JWT_HS256_SECRET</code> in <code>--mode=gateway</code>. Never enable in production — use asymmetric <code>ZDB_JWKS_URL</code> (<code>RS256</code>, <code>ES256</code>, or <code>EdDSA</code>) for split Gateway/Core deployments.</td></tr>
-<tr><td style="text-align:left"><code>ZDB_METRICS_REQUIRE_AUTH</code></td><td style="text-align:left"><code>--metrics-require-auth</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left">Require a verified monitoring (<code>role: &quot;metrics&quot;</code>) or admin bearer JWT on <code>GET /metrics</code>. <strong>Fails closed</strong> at startup (<code>MetricsAuthRequiresJwtVerifier</code>) if enabled without a configured JWT verifier (outside <code>--allow-anonymous-dev</code>). In <code>gateway</code> mode, <code>/metrics</code> enforces monitoring/admin auth whenever a JWT verifier is configured and anonymous dev mode is disabled.</td></tr>
-<tr><td style="text-align:left"><code>ZDB_WS_AUTH_DEADLINE_MS</code></td><td style="text-align:left"><code>--ws-auth-deadline-ms &lt;ms&gt;</code></td><td style="text-align:left"><code>5000</code></td><td style="text-align:left">Maximum time a newly connected WebSocket has to send <code>AuthReq</code> before disconnect.</td></tr>
-<tr><td style="text-align:left"><code>ZDB_ALLOW_ANONYMOUS_DEV</code></td><td style="text-align:left"><code>--allow-anonymous-dev</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left">Dev-only anonymous bypass (<code>true</code> under <code>--dev</code>). Refuses to start on non-loopback addresses unless <code>--unsafe-dev-bind</code> is explicitly passed.</td></tr>
+<tr><td><a href="https://clerk.com/docs/guides/sessions/manual-jwt-verification" target="_blank" rel="noopener">Clerk</a></td><td>Append <code>/.well-known/jwks.json</code> to the Frontend API URL. Configure a token with an <code>aud</code> for the application. Use the exact issuer for that instance.</td></tr>
+<tr><td><a href="https://auth0.com/docs/secure/tokens/json-web-tokens/json-web-key-sets" target="_blank" rel="noopener">Auth0</a></td><td>Use <code>https://TENANT/.well-known/jwks.json</code> for asymmetric signing. Use the API identifier as audience. Preserve the trailing slash if the issuer contains one.</td></tr>
+<tr><td><a href="https://supabase.com/docs/guides/auth/jwts" target="_blank" rel="noopener">Supabase Auth</a></td><td>For asymmetric signing, use <code>https://PROJECT.supabase.co/auth/v1/.well-known/jwks.json</code>. The issuer normally ends in <code>/auth/v1</code>. This endpoint has no keys for an HS256-only project.</td></tr>
+<tr><td><a href="https://firebase.google.com/docs/auth/admin/verify-id-tokens" target="_blank" rel="noopener">Firebase Authentication</a></td><td>Use a Firebase ID token. For project <code>PROJECT</code>, use issuer <code>https://securetoken.google.com/PROJECT</code>, audience <code>PROJECT</code> and Google&#39;s <a href="https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com" target="_blank" rel="noopener">Secure Token JWKS</a>. Hemefox expects JWK entries, so a map of PEM certificates will not work.</td></tr>
+<tr><td><a href="https://better-auth.com/docs/plugins/jwt" target="_blank" rel="noopener">Better Auth</a></td><td>The JWT plugin exposes <code>/api/auth/jwks</code> with the default base path. Match the configured issuer and audience. Both default to the base URL.</td></tr>
 </tbody>
 </table>
 </div>
 
-<h3 id="production-jwt-key-policy-rfc-7518-jwks-hygiene-admin-claim-semantics">Production JWT Key Policy (RFC 7518), JWKS Hygiene &amp; Admin-Claim Semantics</h3>
-
-<ul>
-<li><strong>RFC 7518 Minimum Key Strengths &amp; Strict <code>kty</code>/<code>alg</code> Pairing</strong> (<code>core/security/jwt.zig</code>):
-<ul>
-<li><strong><code>HS256</code> (<code>kty: &quot;oct&quot;</code>)</strong>: Static/local shared secret must be <strong><code>&gt;= 32 bytes</code></strong> (256 bits) in production per RFC 7518 §3.2. In split Gateway/Core deployments, <code>--mode=gateway</code> <strong>fails closed</strong> (<code>error.UnsafeGatewayHs256</code>) if <code>ZDB_JWT_HS256_SECRET</code> is configured so stateless Gateways hold zero client-signing authority; use asymmetric public-key <code>--jwks-url</code> (<code>RS256</code>, <code>ES256</code>, or <code>EdDSA</code>) instead (<code>--unsafe-gateway-hs256</code> / <code>ZDB_UNSAFE_GATEWAY_HS256</code> is strictly for dev/testing).
-</li>
-<li><strong><code>RS256</code> (<code>kty: &quot;RSA&quot;</code>)</strong>: RSA modulus must be <strong><code>&gt;= 2048 bits</code></strong> (2048–4096 bit) per RFC 7518 §3.3; weak <code>&lt; 2048</code>-bit keys are rejected.
-</li>
-<li><strong><code>ES256</code> (<code>kty: &quot;EC&quot;</code>, <code>crv: &quot;P-256&quot;</code>)</strong> and <strong><code>EdDSA</code> (<code>kty: &quot;OKP&quot;</code>, <code>crv: &quot;Ed25519&quot;</code>)</strong>: Curve and key byte lengths are strictly verified.
-</li>
-<li><strong>Strict <code>kty</code>/<code>alg</code> pairing</strong>: Every token&#39;s JWS header <code>alg</code> must match the resolved key&#39;s exact <code>KeyMaterial</code> algorithm (<code>RSA</code>↔<code>RS256</code>, <code>EC</code>/<code>P-256</code>↔<code>ES256</code>, <code>OKP</code>/<code>Ed25519</code>↔<code>EdDSA</code>, <code>oct</code>↔<code>HS256</code>). <code>alg: &quot;none&quot;</code>, unknown algorithms, and unsupported <code>crit</code> header extensions are unconditionally rejected.
-</li>
-</ul>
-</li>
-<li><strong>Remote JWKS Security Policy</strong> (<code>server/jwks_fetcher.zig</code>):
-<ul>
-<li>Remote <code>https://</code> JWKS endpoints accept <strong>asymmetric signing keys only</strong> (<code>RSA</code>, <code>EC</code>, <code>OKP</code> with <code>use: &quot;sig&quot;</code> or omitted <code>use</code>). Symmetric <code>kty: &quot;oct&quot;</code> keys and encryption keys (<code>use: &quot;enc&quot;</code>) from remote JWKS are rejected to prevent algorithm/key-confusion attacks.
-</li>
-<li>Cached for <strong>5 minutes</strong> (<code>default_ttl_ns</code>). On an unknown or expired <code>kid</code>, ZDB automatically refreshes the JWKS endpoint (rate-limited by a <strong>10-second</strong> anti-DoS cooldown, <strong>10s</strong> HTTP timeout, <strong>256 KiB</strong> max payload, no HTTP redirects).
-</li>
-</ul>
-</li>
-<li><strong>Admin-Claim Semantics (<code>isAdminClaims</code> in <code>core/security/jwt.zig</code>)</strong>:
-<ul>
-<li>Canonical across Single-Node, Core, CoreRPC, Gateway, and C-ABI: <code>isAdminClaims(auth)</code> returns <code>true</code> <strong>only</strong> when <code>auth.authenticated == true</code> AND the verified JWT payload contains top-level <code>role == &quot;admin&quot;</code> (exact string) <strong>or</strong> <code>admin == true</code> (boolean).
-</li>
-<li>Required for all privileged admin endpoints (<code>requires_admin = true</code>): <code>GET /admin/schema</code>, <code>POST /admin/rls/simulate</code>, <code>POST /admin/boundaries</code>, <code>POST|DELETE /admin/index</code>, <code>POST /admin/rls</code>, <code>POST|DELETE /admin/memberships</code>, <code>POST|DELETE /admin/schema/rules</code>, <code>POST /admin/gc</code>, <code>POST /admin/backup</code>, <code>POST /admin/restore</code>, <code>POST /admin/raft/compact</code>, and <code>AdminIndexReq</code> / <code>client.ensureIndex</code>.
-</li>
-<li>Monitoring endpoints (<code>GET /metrics</code> when protected, and detailed Gateway <code>GET /readyz</code>) use <code>isMetricsAuthorized(auth)</code>, which accepts <code>isAdminClaims(auth)</code> <strong>or</strong> top-level <code>role == &quot;metrics&quot;</code>.
-</li>
-</ul>
-</li>
-<li><strong>Strict CEL V1 RLS Syntax</strong> (<code>core/security/rls_parser.zig</code>):
-<ul>
-<li>Allowed roots: <code>auth</code>, <code>auth.uid</code>, <code>auth.authenticated</code>, <code>auth.claims.&lt;ident&gt;(.&lt;ident&gt;)*</code>, <code>record</code>, <code>record.&lt;ident&gt;(.&lt;ident&gt;)*</code>, <code>newRecord</code>, <code>newRecord.&lt;ident&gt;(.&lt;ident&gt;)*</code>, <code>$pathVar</code>, and <code>isMember(&lt;orgExpr&gt;[, &#39;role&#39; | [&#39;r1&#39;, &#39;r2&#39;]])</code>.
-</li>
-<li>Allowed operators: <code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in</code>, <code>&amp;&amp;</code>, <code>||</code>, <code>!</code>.
-</li>
-<li><strong>Dot segments only</strong>: Claim path segments must match <code>[A-Za-z_][A-Za-z0-9_]*</code>. Bracket indexing (<code>auth.claims[&quot;...&quot;]</code>), method calls (<code>.includes()</code>, <code>.matches()</code>), and reserved keywords (<code>get</code>, <code>exists</code>, <code>ref</code>, <code>map</code>, <code>filter</code>, <code>all</code>, etc.) are rejected at policy compile time.
-</li>
-</ul>
-</li>
-</ul>
-
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<p>These are configuration examples. The local test below runs without an external identity service. For a managed service, also test token issuance and rotation in a staging environment.</p>
 
 </section>
 
-<section id="2-clerk">
-<h2>2. Clerk</h2>
+<section id="what-the-server-checks">
+<h2>What the server checks</h2>
 
-<p>Clerk issues <code>RS256</code> JWTs signed by your instance&#39;s OIDC JWKS endpoint.</p>
-
-<h3 id="server-environment">Server Environment</h3>
-
-<div class="code-wrap">
-  <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>export ZDB_JWKS_URL=&quot;https://&lt;your-domain&gt;.clerk.accounts.dev/.well-known/jwks.json&quot;
-export ZDB_JWT_ISSUER=&quot;https://&lt;your-domain&gt;.clerk.accounts.dev&quot;
-export ZDB_JWT_AUDIENCE=&quot;zdb&quot;
-# For custom production domains, replace with:
-# export ZDB_JWKS_URL=&quot;https://clerk.&lt;your-domain&gt;.com/.well-known/jwks.json&quot;
-# export ZDB_JWT_ISSUER=&quot;https://clerk.&lt;your-domain&gt;.com&quot;
-
-./zig-out/bin/zdb-server --listen 0.0.0.0:7654 --data-dir /var/lib/zdb</code></pre>
-</div>
-
-<h3 id="clerk-jwt-template-zdb">Clerk JWT Template (<code>zdb</code>)</h3>
-
-<p>In <strong>Clerk Dashboard → Sessions → JWT Templates</strong>, create a template named <code>zdb</code> so <code>aud</code>, <code>org_id</code>, <code>org_role</code>, and <code>public_metadata</code> are embedded cleanly in the token:</p>
-
-<div class="code-wrap">
-  <div class="code-head"><span>json</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>{
-  &quot;aud&quot;: &quot;zdb&quot;,
-  &quot;org_id&quot;: &quot;{{org.id}}&quot;,
-  &quot;org_role&quot;: &quot;{{org.role}}&quot;,
-  &quot;public_metadata&quot;: &quot;{{user.public_metadata}}&quot;
-}</code></pre>
-</div>
-
-<div class="callout cyan" role="note">
-  <p style="margin:0 0 6px"><strong>Tip</strong></p>
-  <p>If you also need a Clerk user to invoke ZDB <code>/admin/*</code> endpoints, include <code>&quot;role&quot;: &quot;{{user.public_metadata.role}}&quot;</code> at the top level of the template (so <code>role == &quot;admin&quot;</code> satisfies ZDB&#39;s <code>isAdminClaims</code> check) or mint a separate service token for CI/CD migrations.</p>
-</div>
-
-<h3 id="client-authentication-zdb-sdk">Client Authentication (<code>@zdb/sdk</code>)</h3>
-
-<div class="code-wrap">
-  <div class="code-head"><span>ts</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>import { ZdbClient } from &quot;@zdb/sdk&quot;;
-
-const token = await clerk.session.getToken({ template: &quot;zdb&quot; });
-const client = new ZdbClient({ url: &quot;wss://db.example.com/ws&quot;, token });
-await client.connect();</code></pre>
-</div>
-
-<h3 id="verified-rls-policies-clerk-claims">Verified RLS Policies (Clerk Claims)</h3>
-
-<p>Map Clerk&#39;s <code>org_id</code>, <code>org_role</code>, and nested <code>public_metadata</code> directly via <code>auth.claims.*</code>:</p>
-
-<div class="code-wrap">
-  <div class="code-head"><span>json</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>{
-  &quot;pattern&quot;: &quot;/orgs/$orgId/tasks/$taskId&quot;,
-  &quot;can_get&quot;: &quot;auth.authenticated &amp;&amp; (auth.claims.org_id == $orgId || auth.claims.public_metadata.role == &#39;superadmin&#39;)&quot;,
-  &quot;can_list&quot;: &quot;auth.authenticated &amp;&amp; auth.claims.org_id == $orgId&quot;,
-  &quot;can_create&quot;: &quot;auth.authenticated &amp;&amp; auth.claims.org_id == $orgId &amp;&amp; newRecord.owner_id == auth.uid&quot;,
-  &quot;can_update&quot;: &quot;auth.authenticated &amp;&amp; auth.claims.org_id == $orgId &amp;&amp; (record.owner_id == auth.uid || auth.claims.org_role == &#39;org:admin&#39;)&quot;,
-  &quot;can_delete&quot;: &quot;auth.authenticated &amp;&amp; auth.claims.org_id == $orgId &amp;&amp; (auth.claims.org_role == &#39;org:admin&#39; || auth.claims.public_metadata.role == &#39;superadmin&#39;)&quot;
-}</code></pre>
-</div>
-
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+<ul>
+<li>A token needs a nonempty subject (<code>sub</code>) and an expiration (<code>exp</code>). The server checks <code>nbf</code> when present. With issuer and audience configured, <code>iss</code> must match exactly and <code>aud</code> must match as a string or contain the configured audience as an array element.
+</li>
+<li>The verifier supports HS256, RS256, ES256 and EdDSA with matching keys. Use asymmetric signing for gateways. By default a gateway rejects a static HS256 secret. For a single node using HS256, mount a dedicated secret of at least 32 bytes via <code>--jwt-hs256-secret-file</code>.
+</li>
+<li>A JWKS source can be an HTTPS endpoint, a local file or a <code>file://</code> URL. Plain HTTP is limited to loopback. The fetcher rejects redirects. The defaults are a five-minute key lifetime, ten-second refresh cooldown, ten-second network timeout and 256 KiB response limit. Publish a replacement key before issuing tokens that use it. Allow for caches in front of the provider.
+</li>
+<li>Only a verified, top-level <code>role: &quot;admin&quot;</code> or boolean <code>admin: true</code> grants administrative access. Keep these claims under issuer control. A membership named <code>admin</code> grants only what your row policies allow. The top-level <code>metrics</code> role permits protected metrics access.
+</li>
+<li>The default WebSocket authentication deadline is 5,000 ms. Set <code>--ws-auth-deadline-ms</code> to adjust it. For a new token call <code>await db.authenticate(token)</code>. Recreate retired watches after changing identity. See <a href="realtime.html#token-refresh">refresh and resubscription</a>.
+</li>
+</ul>
 
 </section>
 
-<section id="3-auth0">
-<h2>3. Auth0</h2>
+<section id="write-a-policy">
+<h2>Write a policy</h2>
 
-<p>Auth0 issues <code>RS256</code> access tokens via your tenant JWKS URL. Notice that Auth0&#39;s <code>iss</code> claim <strong>always includes a trailing slash (<code>/</code>)</strong>.</p>
+<p>Use the path to bind tenant identifiers. A rule for <code>/orgs/$orgId/posts/$postId</code> can call <code>isMember($orgId)</code> to check the identity&#39;s membership in the matched organization. A stricter check can name roles, as in <code>isMember($orgId, [&#39;editor&#39;, &#39;admin&#39;])</code>. Memberships are database records managed by an administrator.</p>
 
-<h3 id="server-environment-2">Server Environment</h3>
-
-<div class="code-wrap">
-  <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>export ZDB_JWKS_URL=&quot;https://&lt;tenant&gt;.auth0.com/.well-known/jwks.json&quot;
-export ZDB_JWT_ISSUER=&quot;https://&lt;tenant&gt;.auth0.com/&quot;
-export ZDB_JWT_AUDIENCE=&quot;https://api.&lt;your-app&gt;.com&quot;
-
-./zig-out/bin/zdb-server --listen 0.0.0.0:7654 --data-dir /var/lib/zdb</code></pre>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Operation</th><th>Expression inputs</th></tr></thead>
+<tbody>
+<tr><td><code>can_get</code>, <code>can_list</code></td><td><code>record</code> is the stored document.</td></tr>
+<tr><td><code>can_create</code></td><td><code>newRecord</code> is the proposed document.</td></tr>
+<tr><td><code>can_update</code></td><td>Inspect both <code>record</code> and <code>newRecord</code> to protect ownership fields.</td></tr>
+<tr><td><code>can_delete</code></td><td><code>record</code> is the document being removed.</td></tr>
+</tbody>
+</table>
 </div>
 
-<h3 id="auth0-post-login-action-role-custom-claims">Auth0 Post-Login Action (Role &amp; Custom Claims)</h3>
+<p>Missing rules deny access for ordinary clients. Write separate read and list rules. A more specific literal child policy takes precedence over a matching capture. An empty result can mean that no rows were visible. Avoid using an empty query as proof of nonexistence.</p>
 
-<div class="callout emerald" role="note">
-  <p style="margin:0 0 6px"><strong>Important</strong></p>
-  <p><strong>Claim Key Format in ZDB RLS</strong>: ZDB&#39;s strict CEL V1 parser (<code>core/security/rls_parser.zig</code>) accesses claims via identifier dot paths (<code>auth.claims.&lt;ident&gt;</code>) and rejects bracket indexing (<code>auth.claims[&quot;https://...&quot;]</code>). Do <strong>not</strong> use URL-prefixed claim keys containing <code>:</code>, <code>/</code>, or <code>.</code> for claims you need inside ZDB RLS rules. Instead, attach identifier-safe claims (<code>zdb_org_id</code>, <code>zdb_role</code>, or nested <code>zdb: { org_id, role }</code>) — and set top-level <code>role: &quot;admin&quot;</code> for admin callers.</p>
-</div>
+<p>Expressions can use <code>auth.uid</code>, <code>auth.authenticated</code>, identifier paths such as <code>auth.claims.team.id</code>, bound variables, comparisons, <code>in</code>, <code>&amp;&amp;</code>, <code>||</code> and <code>!</code>. For claims with URL-shaped names, configure the issuer to provide an identifier-safe claim instead. See <a href="semantic-contract.html#authorization">authorization semantics</a>.</p>
 
-<p>Create a <strong>Post-Login Action</strong> in <strong>Auth0 Dashboard → Actions → Flows → Login</strong>:</p>
+</section>
+
+<section id="run-a-local-policy-check">
+<h2>Run a local policy check</h2>
+
+<p>Use a fresh shell at the repository root with Node.js 22.18 or newer, OpenSSL and a server built by <code>scripts/build.sh server</code>. Keep port 7654 free. The example uses a temporary HS256 secret and a new data directory. It leaves anonymous development access disabled.</p>
 
 <div class="code-wrap">
-  <div class="code-head"><span>js</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>exports.onExecutePostLogin = async (event, api) =&gt; {
-  const roles = event.authorization?.roles || [];
-  const isAdmin = roles.includes(&quot;zdb_admin&quot;);
-  const orgId = event.organization?.id || event.user.app_metadata?.org_id || &quot;&quot;;
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>export HEMEFOX_JWT_HS256_SECRET=&quot;$(openssl rand -hex 32)&quot;
+export HEMEFOX_JWT_ISSUER=https://issuer.example.org/
+export HEMEFOX_JWT_AUDIENCE=posts
+export HEMEFOX_URL=http://127.0.0.1:7654
+data=&quot;$(mktemp -d)&quot;
+build/bin/hemefox --listen=127.0.0.1:7654 --data-dir=&quot;$data&quot; &amp;
+server_pid=$!</code></pre>
+</div>
 
-  // Top-level `role: &quot;admin&quot;` authorizes ZDB /admin/* endpoints and index creation
-  if (isAdmin) {
-    api.accessToken.setCustomClaim(&quot;role&quot;, &quot;admin&quot;);
+<p>Wait for the listening message. In that shell, apply the <a href="../snippets/rls_example.json">example schema</a> as an administrator. The schema grants Alice a membership in Acme. Bob has no membership. Explicitly select <code>member</code> for ordinary tokens because <code>dev-token</code> defaults to <code>admin</code>.</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>HEMEFOX_TOKEN=&quot;$(node cli/hemefoxctl.mjs dev-token --sub operator --role admin)&quot; \
+  node cli/hemefoxctl.mjs apply -f docs/snippets/rls_example.json
+export ALICE_TOKEN=&quot;$(node cli/hemefoxctl.mjs dev-token --sub alice --role member)&quot;
+export BOB_TOKEN=&quot;$(node cli/hemefoxctl.mjs dev-token --sub bob --role member)&quot;
+unset HEMEFOX_JWT_HS256_SECRET</code></pre>
+</div>
+
+<p>Alice creates a private post. Reading the same path as Bob returns <code>ABSENT</code>. A missing document has that same result.</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>node --input-type=module &lt;&lt;&#39;JS&#39;
+import { HemefoxClient, ABSENT } from &quot;./sdks/typescript/src/client.ts&quot;
+for (const name of [&quot;ALICE_TOKEN&quot;, &quot;BOB_TOKEN&quot;]) {
+  const db = new HemefoxClient({ url: &quot;ws://127.0.0.1:7654/ws&quot;, token: process.env[name] })
+  try {
+    await db.connect()
+    const post = db.doc(&quot;/orgs/acme/posts/first&quot;)
+    if (name === &quot;ALICE_TOKEN&quot;) {
+      await post.set({ authorId: &quot;alice&quot;, visibility: &quot;private&quot;, title: &quot;Draft&quot; })
+    }
+    const data = await post.get()
+    console.log(data === ABSENT ? &quot;absent&quot; : data.title)
+  } finally {
+    await db.close()
   }
-
-  // Identifier-safe nested object for ZDB RLS (`auth.claims.zdb.*`)
-  api.accessToken.setCustomClaim(&quot;zdb&quot;, {
-    org_id: orgId,
-    role: isAdmin ? &quot;admin&quot; : (roles[0] || &quot;member&quot;),
-    plan: event.user.app_metadata?.plan || &quot;free&quot;,
-  });
-};</code></pre>
+}
+JS</code></pre>
 </div>
 
-<div class="callout cyan" role="note">
-  <p style="margin:0 0 6px"><strong>Note</strong></p>
-  <p>Make sure your Auth0 API (<strong>Applications → APIs → Settings</strong>) uses <strong>RS256</strong> as the signing algorithm and matches <code>ZDB_JWT_AUDIENCE</code> (<code>Identifier</code>). Auth0 only allows non-namespaced custom claims that do not collide with reserved OIDC claim names.</p>
-</div>
-
-<h3 id="verified-rls-policies-auth0-claims">Verified RLS Policies (Auth0 Claims)</h3>
+<p>Expect <code>Draft</code> followed by <code>absent</code>. Stop the local server and clear the test credentials. The directory at <code>$data</code> contains only this example&#39;s database.</p>
 
 <div class="code-wrap">
-  <div class="code-head"><span>json</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>{
-  &quot;pattern&quot;: &quot;/orgs/$orgId/projects/$projectId&quot;,
-  &quot;can_get&quot;: &quot;auth.authenticated &amp;&amp; (auth.claims.zdb.org_id == $orgId || auth.claims.role == &#39;admin&#39;)&quot;,
-  &quot;can_list&quot;: &quot;auth.authenticated &amp;&amp; auth.claims.zdb.org_id == $orgId&quot;,
-  &quot;can_create&quot;: &quot;auth.authenticated &amp;&amp; auth.claims.zdb.org_id == $orgId &amp;&amp; newRecord.owner == auth.uid&quot;,
-  &quot;can_update&quot;: &quot;auth.authenticated &amp;&amp; auth.claims.zdb.org_id == $orgId &amp;&amp; (record.owner == auth.uid || auth.claims.zdb.role == &#39;admin&#39;)&quot;,
-  &quot;can_delete&quot;: &quot;auth.authenticated &amp;&amp; auth.claims.zdb.org_id == $orgId &amp;&amp; auth.claims.zdb.role == &#39;admin&#39;&quot;
-}</code></pre>
+  <div class="code-head"><span>sh</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>kill &quot;$server_pid&quot;
+wait &quot;$server_pid&quot;
+unset ALICE_TOKEN BOB_TOKEN HEMEFOX_JWT_ISSUER HEMEFOX_JWT_AUDIENCE HEMEFOX_URL</code></pre>
 </div>
-
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
-
-</section>
-
-<section id="4-supabase-auth">
-<h2>4. Supabase Auth</h2>
-
-<p>Supabase Auth supports both modern <strong>asymmetric OIDC JWKS signing (<code>RS256</code> / <code>ES256</code> P-256)</strong> (recommended) and legacy <strong>shared <code>HS256</code> JWT secret</strong> verification. ZDB supports both out of the box.</p>
-
-<h3 id="option-a-asymmetric-jwks-rs256-es256-recommended">Option A — Asymmetric JWKS (<code>RS256</code> / <code>ES256</code>, Recommended)</h3>
-
-<div class="code-wrap">
-  <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>export ZDB_JWKS_URL=&quot;https://&lt;project-ref&gt;.supabase.co/auth/v1/.well-known/jwks.json&quot;
-export ZDB_JWT_ISSUER=&quot;https://&lt;project-ref&gt;.supabase.co/auth/v1&quot;
-export ZDB_JWT_AUDIENCE=&quot;authenticated&quot;
-
-./zig-out/bin/zdb-server --listen 0.0.0.0:7654 --data-dir /var/lib/zdb</code></pre>
-</div>
-
-<h3 id="option-b-legacy-shared-hs256-jwt-secret">Option B — Legacy Shared <code>HS256</code> JWT Secret</h3>
-
-<p>Find your JWT Secret under <strong>Supabase Dashboard → Project Settings → API → JWT Settings</strong>:</p>
-
-<div class="code-wrap">
-  <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>export ZDB_JWT_HS256_SECRET=&quot;&lt;your-supabase-jwt-secret&gt;&quot;
-export ZDB_JWT_ISSUER=&quot;https://&lt;project-ref&gt;.supabase.co/auth/v1&quot;
-export ZDB_JWT_AUDIENCE=&quot;authenticated&quot;
-
-./zig-out/bin/zdb-server --listen 0.0.0.0:7654 --data-dir /var/lib/zdb</code></pre>
-</div>
-
-<h3 id="mapping-sub-auth-uid-and-app-metadata-role">Mapping <code>sub</code> → <code>auth.uid</code> and <code>app_metadata.role</code></h3>
-
-<p>Supabase tokens include <code>&quot;sub&quot;: &quot;&lt;user-uuid&gt;&quot;</code>, <code>&quot;role&quot;: &quot;authenticated&quot;</code>, and <code>&quot;app_metadata&quot;: { &quot;role&quot;: &quot;editor&quot;, &quot;org_id&quot;: &quot;acme&quot; }</code>:</p>
-
-<ul>
-<li><code>sub</code> is automatically mapped to <code>auth.uid</code> by ZDB (<code>uid_claim = &quot;sub&quot;</code>).
-</li>
-<li><code>app_metadata.role</code> is accessed as <code>auth.claims.app_metadata.role</code>.
-</li>
-<li>Because Supabase sets top-level <code>role: &quot;authenticated&quot;</code> on normal user JWTs, regular Supabase users cannot accidentally access ZDB <code>/admin/*</code> endpoints. For admin migrations (<code>zdb apply</code>), mint a dedicated service JWT with top-level <code>&quot;role&quot;: &quot;admin&quot;</code> (or set <code>&quot;admin&quot;: true</code> via a Supabase Custom Access Token Hook for trusted operator accounts).
-</li>
-</ul>
-
-<h3 id="verified-rls-policies-supabase-claims">Verified RLS Policies (Supabase Claims)</h3>
-
-<div class="code-wrap">
-  <div class="code-head"><span>json</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>{
-  &quot;pattern&quot;: &quot;/users/$userId/notes/$noteId&quot;,
-  &quot;can_get&quot;: &quot;auth.authenticated &amp;&amp; (auth.uid == $userId || auth.claims.app_metadata.role == &#39;admin&#39;)&quot;,
-  &quot;can_list&quot;: &quot;auth.authenticated &amp;&amp; (auth.uid == $userId || auth.claims.app_metadata.role == &#39;admin&#39;)&quot;,
-  &quot;can_create&quot;: &quot;auth.authenticated &amp;&amp; auth.uid == $userId &amp;&amp; newRecord.author_id == auth.uid&quot;,
-  &quot;can_update&quot;: &quot;auth.authenticated &amp;&amp; (auth.uid == $userId || auth.claims.app_metadata.role == &#39;admin&#39;)&quot;,
-  &quot;can_delete&quot;: &quot;auth.authenticated &amp;&amp; (auth.uid == $userId || auth.claims.app_metadata.role == &#39;admin&#39;)&quot;
-}</code></pre>
-</div>
-
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
-
-</section>
-
-<section id="5-firebase-auth">
-<h2>5. Firebase Auth</h2>
-
-<p>Firebase ID tokens are standard <code>RS256</code> JWTs signed by Google&#39;s <code>securetoken</code> service account JWKS endpoint.</p>
-
-<h3 id="server-environment-3">Server Environment</h3>
-
-<div class="code-wrap">
-  <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>export ZDB_JWKS_URL=&quot;https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com&quot;
-export ZDB_JWT_ISSUER=&quot;https://securetoken.google.com/&lt;your-firebase-project-id&gt;&quot;
-export ZDB_JWT_AUDIENCE=&quot;&lt;your-firebase-project-id&gt;&quot;
-
-./zig-out/bin/zdb-server --listen 0.0.0.0:7654 --data-dir /var/lib/zdb</code></pre>
-</div>
-
-<h3 id="setting-custom-claims-firebase-admin-sdk">Setting Custom Claims (Firebase Admin SDK)</h3>
-
-<p>Custom claims set via <code>setCustomUserClaims</code> appear directly at the top level of the decoded Firebase ID token payload:</p>
-
-<div class="code-wrap">
-  <div class="code-head"><span>ts</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>import { getAuth } from &quot;firebase-admin/auth&quot;;
-
-await getAuth().setCustomUserClaims(uid, {
-  org_id: &quot;org_acme&quot;,
-  role: &quot;admin&quot;,   // also grants ZDB /admin/* access if role === &quot;admin&quot;
-  tier: &quot;pro&quot;,
-});</code></pre>
-</div>
-
-<h3 id="client-authentication-zdb-sdk-2">Client Authentication (<code>@zdb/sdk</code>)</h3>
-
-<div class="code-wrap">
-  <div class="code-head"><span>ts</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>import { getAuth } from &quot;firebase/auth&quot;;
-import { ZdbClient } from &quot;@zdb/sdk&quot;;
-
-const idToken = await getAuth().currentUser!.getIdToken();
-const client = new ZdbClient({ url: &quot;wss://db.example.com/ws&quot;, token: idToken });
-await client.connect();</code></pre>
-</div>
-
-<h3 id="verified-rls-policies-firebase-claims">Verified RLS Policies (Firebase Claims)</h3>
-
-<p>Firebase puts the UID in <code>sub</code> (<code>auth.uid</code>) and custom claims directly under <code>auth.claims.*</code>:</p>
-
-<div class="code-wrap">
-  <div class="code-head"><span>json</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>{
-  &quot;pattern&quot;: &quot;/orgs/$orgId/items/$itemId&quot;,
-  &quot;can_get&quot;: &quot;auth.authenticated &amp;&amp; (auth.claims.org_id == $orgId || record.visibility == &#39;public&#39;)&quot;,
-  &quot;can_list&quot;: &quot;auth.authenticated &amp;&amp; auth.claims.org_id == $orgId&quot;,
-  &quot;can_create&quot;: &quot;auth.authenticated &amp;&amp; auth.claims.org_id == $orgId &amp;&amp; auth.claims.email_verified == true &amp;&amp; newRecord.owner == auth.uid&quot;,
-  &quot;can_update&quot;: &quot;auth.authenticated &amp;&amp; auth.claims.org_id == $orgId &amp;&amp; (record.owner == auth.uid || auth.claims.role == &#39;admin&#39;)&quot;,
-  &quot;can_delete&quot;: &quot;auth.authenticated &amp;&amp; auth.claims.org_id == $orgId &amp;&amp; (auth.claims.role == &#39;admin&#39; || auth.claims.admin == true)&quot;
-}</code></pre>
-</div>
-
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
-
-</section>
-
-<section id="6-betterauth-custom-hs256-including-local-dev-token-workflow">
-<h2>6. BetterAuth &amp; Custom HS256 (Including Local Dev Token Workflow)</h2>
-
-<h3 id="betterauth-jwks-plugin-eddsa-es256-rs256">BetterAuth (JWKS Plugin — <code>EdDSA</code> / <code>ES256</code> / <code>RS256</code>)</h3>
-
-<p>BetterAuth&#39;s built-in <code>jwt()</code> plugin exposes a standard OIDC JWKS endpoint at <code>/api/auth/jwks</code> (defaulting to <code>EdDSA</code> Ed25519, which ZDB verifies natively via <code>std.crypto.sign.Ed25519</code>!).</p>
-
-<div class="code-wrap">
-  <div class="code-head"><span>ts</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>// BetterAuth server config (auth.ts)
-import { betterAuth } from &quot;better-auth&quot;;
-import { jwt } from &quot;better-auth/plugins&quot;;
-
-export const auth = betterAuth({
-  plugins: [
-    jwt({
-      jwks: { keyPairConfig: { alg: &quot;EdDSA&quot;, crv: &quot;Ed25519&quot; } },
-      jwt: {
-        issuer: &quot;https://app.example.com&quot;,
-        audience: &quot;zdb&quot;,
-        definePayload: ({ user }) =&gt; ({
-          sub: user.id,
-          role: user.role ?? &quot;member&quot;,
-          org_id: user.orgId ?? &quot;&quot;,
-        }),
-      },
-    }),
-  ],
-});</code></pre>
-</div>
-
-<p>Configure <code>zdb-server</code> to trust BetterAuth&#39;s JWKS endpoint:</p>
-
-<div class="code-wrap">
-  <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>export ZDB_JWKS_URL=&quot;https://app.example.com/api/auth/jwks&quot;
-export ZDB_JWT_ISSUER=&quot;https://app.example.com&quot;
-export ZDB_JWT_AUDIENCE=&quot;zdb&quot;
-
-./zig-out/bin/zdb-server --listen 0.0.0.0:7654 --data-dir /var/lib/zdb</code></pre>
-</div>
-
-<h3 id="custom-hs256-local-dev-token-workflow">Custom HS256 &amp; Local <code>dev-token</code> Workflow</h3>
-
-<p>For internal microservices, CI pipelines, or local development with real JWT + RLS enforcement (without <code>--dev</code> anonymous bypass):</p>
-
-<div class="callout emerald" role="note">
-  <p style="margin:0 0 6px"><strong>Important</strong></p>
-  <p><strong><code>zdb dev-token</code> defaults to <code>role: &quot;admin&quot;</code></strong>: Running <code>node cli/zdb.mjs dev-token</code> without flags mints a token for <code>--sub alice --role admin</code> (which satisfies <code>isAdminClaims</code> for <code>/admin/*</code> endpoints) using <code>ZDB_JWT_HS256_SECRET</code> (or the local dev fallback secret when unset). Always pass <code>--role member</code> (or another non-admin role) when testing regular user RLS restrictions, and never reuse the fallback dev secret outside localhost.</p>
-</div>
-
-<div class="code-wrap">
-  <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code># 1. Start zdb-server with a static HS256 secret (&gt;= 32 random bytes, read from env or --jwt-hs256-secret-file)
-export ZDB_JWT_HS256_SECRET=&quot;dev-local-hs256-secret-key-at-least-32-bytes&quot;
-export ZDB_JWT_ISSUER=&quot;https://auth.local&quot;
-export ZDB_JWT_AUDIENCE=&quot;zdb&quot;
-
-./zig-out/bin/zdb-server --listen 127.0.0.1:7654 --data-dir ./zdb_data</code></pre>
-</div>
-
-<div class="code-wrap">
-  <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code># 2. Mint a local admin HS256 JWT via the ZDB CLI `dev-token` command (reads ZDB_JWT_HS256_SECRET from env)
-export ZDB_TOKEN=&quot;$(node cli/zdb.mjs dev-token \
-  --sub admin_1 \
-  --role admin \
-  --iss https://auth.local \
-  --aud zdb \
-  --ttl 3600)&quot;
-
-# 3. Apply declarative indexes, RLS policies, and memberships using ZDB_TOKEN
-node cli/zdb.mjs apply -f zdb.json
-
-# 4. Mint a non-admin user token to verify RLS isolation (explicitly override default admin role)
-export USER_TOKEN=&quot;$(node cli/zdb.mjs dev-token \
-  --sub bob \
-  --role member \
-  --iss https://auth.local \
-  --aud zdb \
-  --ttl 3600)&quot;</code></pre>
-</div>
-
-<h4 id="zero-dependency-node-js-hs256-minting-snippet-backend-custom-issuer">Zero-Dependency Node.js HS256 Minting Snippet (Backend / Custom Issuer)</h4>
-
-<p>If your backend mints ZDB tokens directly in Node.js without third-party JWT libraries:</p>
-
-<div class="code-wrap">
-  <div class="code-head"><span>js</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>import crypto from &quot;node:crypto&quot;;
-
-export function signZdbHs256Token({ secret, sub, iss, aud, role = &quot;member&quot;, extraClaims = {}, ttlSec = 3600 }) {
-  const now = Math.floor(Date.now() / 1000);
-  const header = Buffer.from(JSON.stringify({ alg: &quot;HS256&quot;, typ: &quot;JWT&quot; })).toString(&quot;base64url&quot;);
-  const payload = Buffer.from(
-    JSON.stringify({
-      sub,
-      iss,
-      aud,
-      iat: now,
-      exp: now + ttlSec,
-      role,
-      ...extraClaims,
-    }),
-  ).toString(&quot;base64url&quot;);
-  const sig = crypto.createHmac(&quot;sha256&quot;, secret).update(`${header}.${payload}`).digest(&quot;base64url&quot;);
-  return `${header}.${payload}.${sig}`;
-}</code></pre>
-</div>
-
-<h3 id="combining-jwt-auth-with-zdb-org-memberships-ismember">Combining JWT Auth with ZDB Org Memberships (<code>isMember</code>)</h3>
-
-<p>For multi-tenant SaaS apps where org membership changes more frequently than JWT TTLs, store memberships in ZDB (<code>/admin/memberships</code>) so revocation and role changes take effect immediately without waiting for token expiration:</p>
-
-<div class="code-wrap">
-  <div class="code-head"><span>json</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code>{
-  &quot;pattern&quot;: &quot;/orgs/$orgId/docs/$docId&quot;,
-  &quot;can_get&quot;: &quot;isMember($orgId) || auth.claims.role == &#39;admin&#39;&quot;,
-  &quot;can_list&quot;: &quot;isMember($orgId) &amp;&amp; (record.visibility == &#39;team&#39; || record.owner == auth.uid)&quot;,
-  &quot;can_create&quot;: &quot;isMember($orgId, [&#39;owner&#39;, &#39;admin&#39;, &#39;editor&#39;]) &amp;&amp; newRecord.owner == auth.uid&quot;,
-  &quot;can_update&quot;: &quot;isMember($orgId, [&#39;owner&#39;, &#39;admin&#39;]) || (isMember($orgId) &amp;&amp; record.owner == auth.uid)&quot;,
-  &quot;can_delete&quot;: &quot;isMember($orgId, [&#39;owner&#39;, &#39;admin&#39;]) || auth.claims.role == &#39;admin&#39;&quot;
-}</code></pre>
-</div>
-
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
-
-</section>
-
-<section id="7-production-verification-checklist">
-<h2>7. Production Verification Checklist</h2>
-
-<ol>
-<li><strong>Test token rejection first</strong>: Verify an unauthenticated WebSocket or missing <code>Bearer</code> token returns <code>PERMISSION_DENIED</code> / <code>401</code> (never run <code>--dev</code> or <code>ZDB_ALLOW_ANONYMOUS_DEV=true</code> in production).
-</li>
-<li><strong>Verify <code>iss</code> &amp; <code>aud</code> exact match</strong>: Decode a real token from your provider (<code>header.payload.signature</code>) and confirm <code>iss</code> (including trailing <code>/</code> for Auth0) and <code>aud</code> match <code>ZDB_JWT_ISSUER</code> and <code>ZDB_JWT_AUDIENCE</code>.
-</li>
-<li><strong>Confirm JWKS direct URL</strong>: Run <code>curl -fsSI &quot;$ZDB_JWKS_URL&quot;</code> and verify it returns <code>200 OK</code> directly (no <code>301</code>/<code>302</code> redirect) with valid <code>{&quot;keys&quot;:[...]}</code> JSON under 256 KiB.
-</li>
-<li><strong>Apply RLS policies with an admin token</strong>: Post your policy bundle via <code>ZDB_TOKEN=&lt;admin_jwt&gt; node cli/zdb.mjs apply -f zdb.json</code> and confirm <code>200 OK</code> (any unsupported CEL construct fails fast at compile time).
-</li>
-<li><strong>Verify cross-tenant isolation</strong>: Authenticate two test users from different orgs (<code>org_a</code> vs <code>org_b</code>) and assert that <code>org_a</code> receives <code>PERMISSION_DENIED</code> when reading or writing <code>/orgs/org_b/...</code>.
-</li>
-</ol>
 </section>
     </main>
 
     <aside class="docs-toc" aria-label="On this page">
       <div class="docs-toc-title">On this page</div>
-      <a href="#1-zdb-auth-configuration-reference" class="active">1. ZDB Auth Configuration Reference</a>
-      <a href="#production-jwt-key-policy-rfc-7518-jwks-hygiene-admin-claim-semantics" style="padding-left:20px;font-size:0.78rem">Production JWT Key Policy (RFC 7518), JWKS Hygiene &amp; Admin-Claim Semantics</a>
-      <a href="#2-clerk">2. Clerk</a>
-      <a href="#server-environment" style="padding-left:20px;font-size:0.78rem">Server Environment</a>
-      <a href="#clerk-jwt-template-zdb" style="padding-left:20px;font-size:0.78rem">Clerk JWT Template (zdb)</a>
-      <a href="#client-authentication-zdb-sdk" style="padding-left:20px;font-size:0.78rem">Client Authentication (@zdb/sdk)</a>
-      <a href="#verified-rls-policies-clerk-claims" style="padding-left:20px;font-size:0.78rem">Verified RLS Policies (Clerk Claims)</a>
-      <a href="#3-auth0">3. Auth0</a>
-      <a href="#server-environment-2" style="padding-left:20px;font-size:0.78rem">Server Environment</a>
-      <a href="#auth0-post-login-action-role-custom-claims" style="padding-left:20px;font-size:0.78rem">Auth0 Post-Login Action (Role &amp; Custom Claims)</a>
-      <a href="#verified-rls-policies-auth0-claims" style="padding-left:20px;font-size:0.78rem">Verified RLS Policies (Auth0 Claims)</a>
-      <a href="#4-supabase-auth">4. Supabase Auth</a>
-      <a href="#option-a-asymmetric-jwks-rs256-es256-recommended" style="padding-left:20px;font-size:0.78rem">Option A — Asymmetric JWKS (RS256 / ES256, Recommended)</a>
-      <a href="#option-b-legacy-shared-hs256-jwt-secret" style="padding-left:20px;font-size:0.78rem">Option B — Legacy Shared HS256 JWT Secret</a>
-      <a href="#mapping-sub-auth-uid-and-app-metadata-role" style="padding-left:20px;font-size:0.78rem">Mapping sub → auth.uid and app_metadata.role</a>
-      <a href="#verified-rls-policies-supabase-claims" style="padding-left:20px;font-size:0.78rem">Verified RLS Policies (Supabase Claims)</a>
-      <a href="#5-firebase-auth">5. Firebase Auth</a>
-      <a href="#server-environment-3" style="padding-left:20px;font-size:0.78rem">Server Environment</a>
-      <a href="#setting-custom-claims-firebase-admin-sdk" style="padding-left:20px;font-size:0.78rem">Setting Custom Claims (Firebase Admin SDK)</a>
-      <a href="#client-authentication-zdb-sdk-2" style="padding-left:20px;font-size:0.78rem">Client Authentication (@zdb/sdk)</a>
-      <a href="#verified-rls-policies-firebase-claims" style="padding-left:20px;font-size:0.78rem">Verified RLS Policies (Firebase Claims)</a>
-      <a href="#6-betterauth-custom-hs256-including-local-dev-token-workflow">6. BetterAuth &amp; Custom HS256 (Including Local Dev Token Workflow)</a>
-      <a href="#betterauth-jwks-plugin-eddsa-es256-rs256" style="padding-left:20px;font-size:0.78rem">BetterAuth (JWKS Plugin — EdDSA / ES256 / RS256)</a>
-      <a href="#custom-hs256-local-dev-token-workflow" style="padding-left:20px;font-size:0.78rem">Custom HS256 &amp; Local dev-token Workflow</a>
-      <a href="#combining-jwt-auth-with-zdb-org-memberships-ismember" style="padding-left:20px;font-size:0.78rem">Combining JWT Auth with ZDB Org Memberships (isMember)</a>
-      <a href="#7-production-verification-checklist">7. Production Verification Checklist</a>
+      <a href="#connect-an-identity-provider" class="active">Connect an identity provider</a>
+      <a href="#what-the-server-checks">What the server checks</a>
+      <a href="#write-a-policy">Write a policy</a>
+      <a href="#run-a-local-policy-check">Run a local policy check</a>
     </aside>
   </div>
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <div><strong>ZDB</strong> — Pure Zig Local-First Real-Time Database</div>
+      <a class="brand" href="../index.html"><img src="../assets/hemefox.png" width="32" height="32" class="brand-mark" alt="">Hemefox</a>
       <div class="footer-links">
         <a href="../index.html">Home</a>
         <a href="../docs.html">Documentation</a>

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ZDB Docs Static Generator & Integrity Verifier (Zero Dependencies, Pure Node.js ESM).
+ * Build the Hemefox reference pages and verify the published examples.
  *
  * Usage:
  *   node scripts/build_docs.mjs          # Generate themed HTML pages under docs/specs/
@@ -8,6 +8,7 @@
  *                                        # and zero stale/broken API strings exist in docs/README
  */
 import fs from "node:fs";
+import { updateTables } from "./benchmark_tables.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -19,57 +20,16 @@ const DOCS_DIR = path.join(REPO_ROOT, "docs");
 const SPECS_DIR = path.join(DOCS_DIR, "specs");
 
 const SPECS = [
-  {
-    src: "SPEC_CODECS.md",
-    out: "codecs.html",
-    title: "Binary & Storage Codecs — ZDB Specs",
-    shortTitle: "Binary & Storage Codecs",
-    badge: "Spec",
-    lang: "en",
-    description:
-      "Canonical ZDB binary wire framing, order-preserving storage key encoding, and FFI ABI codecs.",
-  },
-  {
-    src: "SPEC_SEMANTIC_CONTRACT.md",
-    out: "semantic-contract.html",
-    title: "Semantic Contract — ZDB Specs",
-    shortTitle: "Semantic Contract",
-    badge: "Spec",
-    lang: "en",
-    description:
-      "Canonical ZDB Value type system, strict total ordering, absent vs null semantics, boundaries, mutations, and OCC.",
-  },
-  {
-    src: "DEPLOY_TOPOLOGIES.md",
-    out: "deploy-topologies.html",
-    title: "Deploy Topologies — ZDB Specs",
-    shortTitle: "Deploy Topologies",
-    badge: "Ops",
-    lang: "en",
-    description:
-      "All five ZDB deployment topologies: Embedded, Single-Node, HA Single-Raft + Gateways, Multi-Raft, and Backup/Restore.",
-  },
-  {
-    src: "BENCHMARKS.md",
-    out: "benchmarks.html",
-    title: "Benchmarks & Methodology — ZDB Specs",
-    shortTitle: "Benchmarks & Methodology",
-    badge: "Bench",
-    lang: "en",
-    description:
-      "ZDB equivalent-durability benchmark methodology, 12 embedded workloads, 15 observability metrics, and live-server E2E suite.",
-  },
-  {
-    src: "AUTH_PROVIDERS.md",
-    out: "auth-providers.html",
-    title: "OIDC Auth Providers — ZDB Specs",
-    shortTitle: "OIDC Auth Providers",
-    badge: "Auth",
-    lang: "en",
-    description:
-      "Production OIDC JWKS and RLS claim mapping guides for Clerk, Auth0, Supabase Auth, Firebase Auth, and BetterAuth.",
-  },
-];
+  ["AUTH_PROVIDERS.md", "auth-providers.html", "Authentication", "JWT verification, identity providers, memberships and row policies."],
+  ["REALTIME.md", "realtime.html", "Subscriptions", "Watch documents and queries, handle reconnects and resume from a cursor."],
+  ["SPEC_SEMANTIC_CONTRACT.md", "semantic-contract.html", "Query semantics", "Hemefox values, ordering, mutation receipts, row policies and query budgets."],
+  ["STORAGE.md", "storage.html", "Storage and recovery", "WAL commits, snapshots, storage maintenance, backup publication and recovery."],
+  ["DEPLOY_TOPOLOGIES.md", "deploy-topologies.html", "Deployment", "Run Hemefox embedded, as a server or with gateways and Raft replicas."],
+  ["SPEC_CODECS.md", "codecs.html", "Wire and storage formats", "Hemefox WebSocket framing, ordered index keys and the embedded C interface."],
+  ["BENCHMARKS.md", "benchmarks.html", "Benchmarks", "Workload definitions, paired rates, tail latencies and reproduction commands."],
+].map(([src, out, shortTitle, description]) => ({
+  src, out, shortTitle, description, lang: "en", badge: "Reference", title: shortTitle + " — Hemefox",
+}));
 
 const MD_LINK_MAP = new Map(SPECS.map((s) => [s.src.toLowerCase(), s.out]));
 
@@ -77,17 +37,17 @@ const FORBIDDEN_PATTERNS = [
   { regex: /\.getResult\(/g, reason: "Removed/invalid SDK method .getResult() (use .list() or .get())" },
   { regex: /\.includeRef\(/g, reason: "Invalid SDK method .includeRef() (use .include())" },
   { regex: /\.startAfter\(/g, reason: "Invalid SDK method .startAfter() (use .cursor(nextPageCursor))" },
-  { regex: /\bZDB_LISTEN\b/g, reason: "Invalid env var ZDB_LISTEN (use --listen / PORT)" },
+  { regex: /\b(?:HEMEFOX|ZDB)_LISTEN\b/g, reason: "Invalid env var HEMEFOX_LISTEN (use --listen / PORT)" },
   { regex: /\bclient\.path\(/g, reason: "Invalid SDK method client.path() (use client.at() / client.doc() / client.collection())" },
   { regex: /\brequest\.auth\.sub\b/g, reason: "Invalid Firestore-style RLS syntax request.auth.sub (use auth.uid)" },
   { regex: /\bexisting\.authorId\b/g, reason: "Invalid RLS root existing.* (use record.*)" },
   { regex: /\.contains\(['"]admin['"]\)/g, reason: "Invalid RLS method call .contains('admin') (use isMember($orgId, ['admin']) or 'admin' in ...)" },
   { regex: /\bctx\.localPayload\b/g, reason: "Invalid conflict context property ctx.localPayload (use ctx.localValue)" },
   { regex: /action:\s*["']retryWith["']/g, reason: "Invalid conflict resolution action 'retryWith' (call ctx.retryWith(...) or action: 'retry')" },
-  { regex: /\bZDB_ARCHIVE_PATH_STYLE\b/g, reason: "Unsupported/stale env var ZDB_ARCHIVE_PATH_STYLE" },
-  { regex: /\bZDB_METRICS_PATH\b/g, reason: "Unsupported/phantom env var ZDB_METRICS_PATH (/metrics path is fixed)" },
-  { regex: /\bZDB_HEALTH_PATH\b/g, reason: "Unsupported/phantom env var ZDB_HEALTH_PATH (/healthz path is fixed)" },
-  { regex: /\bZDB_MESSAGE_BUCKETS\b/g, reason: "Deprecated/unused env var ZDB_MESSAGE_BUCKETS" },
+  { regex: /\b(?:HEMEFOX|ZDB)_ARCHIVE_PATH_STYLE\b/g, reason: "Unsupported/stale env var HEMEFOX_ARCHIVE_PATH_STYLE" },
+  { regex: /\b(?:HEMEFOX|ZDB)_METRICS_PATH\b/g, reason: "Unsupported/phantom env var HEMEFOX_METRICS_PATH (/metrics path is fixed)" },
+  { regex: /\b(?:HEMEFOX|ZDB)_HEALTH_PATH\b/g, reason: "Unsupported/phantom env var HEMEFOX_HEALTH_PATH (/healthz path is fixed)" },
+  { regex: /\b(?:HEMEFOX|ZDB)_MESSAGE_BUCKETS\b/g, reason: "Deprecated/unused env var HEMEFOX_MESSAGE_BUCKETS" },
   { regex: /--message-buckets\b/g, reason: "Deprecated/unused CLI flag --message-buckets" },
   { regex: /Gateway serves \/ws\b/g, reason: "Stale Gateway route wording (Gateway serves both /ws and /v1/ws)" },
 ];
@@ -96,11 +56,7 @@ const FORBIDDEN_CHECK_FILES = [
   path.join(DOCS_DIR, "index.html"),
   path.join(DOCS_DIR, "docs.html"),
   path.join(REPO_ROOT, "README.md"),
-  path.join(SPECS_DIR, "codecs.html"),
-  path.join(SPECS_DIR, "semantic-contract.html"),
-  path.join(SPECS_DIR, "deploy-topologies.html"),
-  path.join(SPECS_DIR, "benchmarks.html"),
-  path.join(SPECS_DIR, "auth-providers.html"),
+  ...SPECS.map(spec => path.join(SPECS_DIR, spec.out)),
 ];
 
 // ---------------------------------------------------------------------------
@@ -172,19 +128,14 @@ function rewriteMarkdownUrl(rawUrl) {
   const hashIdx = trimmed.indexOf("#");
   const urlPath = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
   const fragment = hashIdx >= 0 ? trimmed.slice(hashIdx) : "";
-  const cleanedPath = urlPath.replace(/^(\.\.\/)?(docs\/)?(\.\/)?/, "");
-  const baseName = path.basename(cleanedPath).toLowerCase();
-  const mapped = MD_LINK_MAP.get(baseName);
-  if (mapped) {
-    return `${mapped}${fragment}`;
-  }
-  if (baseName === "docs.html" || baseName === "index.html") {
-    return `../${baseName}${fragment}`;
-  }
-  if (baseName === "readme.md") {
-    return `../index.html${fragment}`;
-  }
-  return trimmed;
+  const file = path.resolve(DOCS_DIR, urlPath);
+  const relative = path.relative(REPO_ROOT, file).split(path.sep).join("/");
+  if (relative.startsWith("../") || !fs.existsSync(file)) throw new Error("Missing source for " + rawUrl);
+  const mapped = MD_LINK_MAP.get(path.basename(file).toLowerCase());
+  if (mapped && path.dirname(file) === DOCS_DIR) return mapped + fragment;
+  if (relative.startsWith("docs/")) return "../" + relative.slice(5) + fragment;
+  if (relative === "README.md") return "../index.html" + fragment;
+  return "https://github.com/Elkyn/zdb/blob/blood-port/" + relative + fragment;
 }
 
 function renderInline(raw) {
@@ -363,7 +314,7 @@ function parseMarkdownBlocks(lines, ctx) {
 
     // Horizontal rule
     if (isHrLine(line)) {
-      out.push('<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />');
+      out.push('<hr style="border:none;border-top:1px solid var(--line);margin:28px 0" />');
       i++;
       continue;
     }
@@ -561,7 +512,9 @@ function renderMarkdown(mdSource) {
 }
 
 function buildSpecHtml(spec, mdSource) {
-  const { html, headings } = renderMarkdown(mdSource);
+  // The site header already includes the mark used on standalone Markdown pages.
+  const content = mdSource.replace(/^<a href="assets\/hemefox-logo\.png">[^\n]+<\/a>\s*/, "");
+  const { html, headings } = renderMarkdown(content);
   const tocItems = headings.filter((h) => h.level === 2 || h.level === 3);
 
   const sidebarItems = SPECS.map((s) => {
@@ -571,14 +524,13 @@ function buildSpecHtml(spec, mdSource) {
 
   const tocHtml = tocItems
     .map((h, idx) => {
-      const active = idx === 0 && h.level === 2 ? ' class="active"' : "";
-      const style = h.level === 3 ? ' style="padding-left:20px;font-size:0.78rem"' : "";
-      return `      <a href="#${h.id}"${active}${style}>${escapeHtml(h.text)}</a>`;
+      const style = h.level === 3 ? ' class="sub"' : idx === 0 ? ' class="active"' : "";
+      return `      <a href="#${h.id}"${style}>${escapeHtml(h.text)}</a>`;
     })
     .join("\n");
 
   return `<!DOCTYPE html>
-<html lang="${spec.lang}" data-theme="dark">
+<html lang="${spec.lang}" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -587,11 +539,11 @@ function buildSpecHtml(spec, mdSource) {
   <script>
     (() => {
       try {
-        const t = localStorage.getItem("zdb-theme");
+        const t = localStorage.getItem("hemefox-theme");
         if (t === "light" || t === "dark") {
           document.documentElement.setAttribute("data-theme", t);
-        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
-          document.documentElement.setAttribute("data-theme", "light");
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+          document.documentElement.setAttribute("data-theme", "dark");
         }
       } catch {}
     })();
@@ -604,21 +556,19 @@ function buildSpecHtml(spec, mdSource) {
   <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="site-header">
     <div class="header-inner">
-      <div style="display:flex;align-items:center;gap:10px">
-        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-label="Toggle specs navigation" aria-expanded="false" aria-controls="docs-sidebar">☰ Menu</button>
-        <a class="brand" href="../index.html">
-          <img class="brand-mark" src="../assets/hemefox.png" width="36" height="36" alt="" />
-          <span>Hemefox</span>
-          <span class="brand-badge">${escapeHtml(spec.badge)}</span>
-        </a>
-      </div>
+      <a class="brand" href="../index.html">
+        <img class="brand-mark" src="../assets/hemefox.png" width="38" height="38" alt="" />
+        <span>Hemefox</span>
+        <span class="brand-badge">Reference</span>
+      </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="../index.html">Home</a>
         <a href="../docs.html">Documentation</a>
-        <a href="../docs.html#specs" class="active">Specs</a>
+        <a href="benchmarks.html">Benchmarks</a>
       </nav>
       <div class="nav-actions">
-        <button id="theme-toggle" class="icon-btn" type="button">☀ Light</button>
+        <button id="theme-toggle" class="icon-btn" type="button">Dark</button>
+        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-expanded="false" aria-controls="docs-sidebar">Menu</button>
       </div>
     </div>
   </header>
@@ -628,13 +578,13 @@ function buildSpecHtml(spec, mdSource) {
       <div class="sidebar-group">
         <div class="sidebar-title">Navigation</div>
         <ul class="sidebar-nav">
-          <li><a href="../docs.html">← Back to Documentation</a></li>
-          <li><a href="../index.html">Overview Home</a></li>
+          <li><a href="../docs.html">← Developer guide</a></li>
+          <li><a href="../index.html">Hemefox home</a></li>
         </ul>
       </div>
 
       <div class="sidebar-group">
-        <div class="sidebar-title">Technical Specs</div>
+        <div class="sidebar-title">Reference</div>
         <ul class="sidebar-nav">
 ${sidebarItems}
         </ul>
@@ -642,11 +592,7 @@ ${sidebarItems}
     </aside>
 
     <main id="main-content" class="docs-main">
-      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px;font-size:0.88rem">
-        <a href="../docs.html">← Back to Documentation</a>
-        <span class="brand-badge">${escapeHtml(spec.badge)}</span>
-      </div>
-
+      <div class="eyebrow">Reference</div>
 ${html}
     </main>
 
@@ -658,7 +604,7 @@ ${tocHtml}
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <div><strong>ZDB</strong> — Pure Zig Local-First Real-Time Database</div>
+      <a class="brand" href="../index.html"><img src="../assets/hemefox.png" width="32" height="32" class="brand-mark" alt="">Hemefox</a>
       <div class="footer-links">
         <a href="../index.html">Home</a>
         <a href="../docs.html">Documentation</a>
@@ -768,7 +714,7 @@ function extractLinksFromHtml(html) {
 }
 
 function runChecks() {
-  const errors = [];
+  const errors = updateTables(false).map(name => "Stale benchmark tables in " + name + ". Run node scripts/build_docs.mjs");
 
   // 1. Verify generated docs/specs/*.html are up-to-date
   const specResults = generateSpecs({ write: false });
@@ -867,8 +813,8 @@ function runChecks() {
     }
   }
 
-  // 4. Verify embedded zdb.json in docs/docs.html deep-matches docs/snippets/rls_example.json
-  verifyDocsZdbJsonMatchesSnippet(errors);
+  // 4. Verify embedded hemefox.json in docs/docs.html deep-matches docs/snippets/rls_example.json
+  verifyDocsHemefoxJsonMatchesSnippet(errors);
 
   // 5. Verify zero duplicate YAML keys in deploy/docker-compose.yml
   verifyNoDuplicateYamlKeys(path.join(REPO_ROOT, "deploy", "docker-compose.yml"), errors);
@@ -901,24 +847,24 @@ function verifyDocsHtmlOperationalParity(errors) {
       reason: "Restore --signing-key-file alias missing from docs/docs.html",
     },
     {
-      token: "ZDB_ARCHIVE_SIGNING_KEY_FILE",
-      reason: "ZDB_ARCHIVE_SIGNING_KEY_FILE env var missing from docs/docs.html",
+      token: "HEMEFOX_ARCHIVE_SIGNING_KEY_FILE",
+      reason: "HEMEFOX_ARCHIVE_SIGNING_KEY_FILE env var missing from docs/docs.html",
     },
     {
       token: "--allowed-origins",
       reason: "Browser Origin allowlist CLI flag --allowed-origins missing from docs/docs.html",
     },
     {
-      token: "ZDB_ALLOWED_ORIGINS",
-      reason: "Browser Origin allowlist env var ZDB_ALLOWED_ORIGINS missing from docs/docs.html",
+      token: "HEMEFOX_ALLOWED_ORIGINS",
+      reason: "Browser Origin allowlist env var HEMEFOX_ALLOWED_ORIGINS missing from docs/docs.html",
     },
     {
       token: "Object Lock",
       reason: "Archive rollback/freshness Object Lock clarification missing from docs/docs.html",
     },
     {
-      token: "post-upgrade",
-      reason: "Post-upgrade principal-scoped receipt isolation wording missing from docs/docs.html",
+      token: "principal-scoped",
+      reason: "Principal-scoped receipt isolation wording missing from docs/docs.html",
     },
     {
       token: "principal_key",
@@ -926,7 +872,7 @@ function verifyDocsHtmlOperationalParity(errors) {
     },
     {
       token: "request_hash == null",
-      reason: "Pre-upgrade legacy receipt fallback condition (request_hash == null) missing from docs/docs.html",
+      reason: "Raw client receipt fallback condition (request_hash == null) missing from docs/docs.html",
     },
     {
       token: "IDEMPOTENCY_CONFLICT",
@@ -1017,7 +963,7 @@ function verifySemanticContractParity(errors) {
     },
     {
       token: "request_hash == null",
-      reason: "Safe legacy receipt fallback (request_hash == null) missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+      reason: "Raw client receipt fallback (request_hash == null) missing from docs/SPEC_SEMANTIC_CONTRACT.md",
     },
     {
       token: "IDEMPOTENCY_CONFLICT",
@@ -1166,24 +1112,24 @@ function verifyK8sStatefulSetSecurityParity(errors) {
   }
 }
 
-function verifyDocsZdbJsonMatchesSnippet(errors) {
+function verifyDocsHemefoxJsonMatchesSnippet(errors) {
   const docsHtmlPath = path.join(DOCS_DIR, "docs.html");
   const snippetPath = path.join(DOCS_DIR, "snippets", "rls_example.json");
   if (!fs.existsSync(docsHtmlPath)) {
-    errors.push("MISSING FILE: docs/docs.html not found for zdb.json drift check");
+    errors.push("MISSING FILE: docs/docs.html not found for hemefox.json drift check");
     return;
   }
   if (!fs.existsSync(snippetPath)) {
-    errors.push("MISSING FILE: docs/snippets/rls_example.json not found for zdb.json drift check");
+    errors.push("MISSING FILE: docs/snippets/rls_example.json not found for hemefox.json drift check");
     return;
   }
 
   const docsHtml = fs.readFileSync(docsHtmlPath, "utf8");
   const blockRe =
-    /<div class="code-wrap">\s*<div class="code-head"><span>[^<]*\bzdb\.json\b[^<]*<\/span>[\s\S]*?<\/div>\s*<pre><code[^>]*>([\s\S]*?)<\/code><\/pre>/i;
+    /<div class="code-wrap">\s*<div class="code-head"><span>[^<]*\bhemefox\.json\b[^<]*<\/span>[\s\S]*?<\/div>\s*<pre><code[^>]*>([\s\S]*?)<\/code><\/pre>/i;
   const match = blockRe.exec(docsHtml);
   if (!match) {
-    errors.push("ZDB.JSON DRIFT: Could not locate the zdb.json <pre><code> block in docs/docs.html");
+    errors.push("HEMEFOX.JSON DRIFT: Could not locate the hemefox.json <pre><code> block in docs/docs.html");
     return;
   }
 
@@ -1192,7 +1138,7 @@ function verifyDocsZdbJsonMatchesSnippet(errors) {
   try {
     docsJson = JSON.parse(rawJsonText);
   } catch (err) {
-    errors.push(`ZDB.JSON DRIFT: Embedded zdb.json in docs/docs.html is invalid JSON: ${err.message}`);
+    errors.push(`HEMEFOX.JSON DRIFT: Embedded hemefox.json in docs/docs.html is invalid JSON: ${err.message}`);
     return;
   }
 
@@ -1200,13 +1146,13 @@ function verifyDocsZdbJsonMatchesSnippet(errors) {
   try {
     snippetJson = JSON.parse(fs.readFileSync(snippetPath, "utf8"));
   } catch (err) {
-    errors.push(`ZDB.JSON DRIFT: docs/snippets/rls_example.json is invalid JSON: ${err.message}`);
+    errors.push(`HEMEFOX.JSON DRIFT: docs/snippets/rls_example.json is invalid JSON: ${err.message}`);
     return;
   }
 
   if (!isDeepStrictEqual(docsJson, snippetJson)) {
     errors.push(
-      "ZDB.JSON DRIFT: Embedded zdb.json block in docs/docs.html diverges from docs/snippets/rls_example.json",
+      "HEMEFOX.JSON DRIFT: Embedded hemefox.json block in docs/docs.html diverges from docs/snippets/rls_example.json",
     );
   }
 }
@@ -1309,11 +1255,12 @@ function main() {
       process.exit(1);
     }
     console.log(
-      `Docs verification PASSED: ${checkedSpecCount} spec pages up-to-date, ${checkedHtmlCount} HTML files verified (links + anchors + decoded stale-API scan + HTML operational parity), zdb.json matches rls_example.json, k8s-core-statefulset.yaml security parity verified, 0 duplicate docker-compose YAML keys.`,
+      `Docs verification PASSED: ${checkedSpecCount} spec pages up-to-date, ${checkedHtmlCount} HTML files verified (links + anchors + decoded stale-API scan + HTML operational parity), hemefox.json matches rls_example.json, k8s-core-statefulset.yaml security parity verified, 0 duplicate docker-compose YAML keys.`,
     );
     return;
   }
 
+  updateTables(true);
   const results = generateSpecs({ write: true });
   for (const r of results) {
     const status = r.written ? "GENERATED" : "UNCHANGED";
