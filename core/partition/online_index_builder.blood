@@ -94,6 +94,7 @@ priv fn SearchImage.apply(
 }
 
 priv struct BuildJob {
+    alignment_pending: bool = false,
     image: SearchImage = .Empty,
     def: zdb_core.model.schema.IndexDef,
     partition_id: str,
@@ -820,15 +821,27 @@ pub fn OnlineIndexBuilder.validate_and_repair_index(
         if def.kind == .Fulltext {
             let ft = b.pe.fulltext_for(partition_id)
             defer ft.close()
+            if ft.covers_revision(def, cur_rev) { return (1u64, 0u64) }
+            if !repair { fail OnlineBuildError.ValidationMismatch }
             try { ft.rebuild_from_storage(cur_rev, seq)? }
-                catch { _ => fail OnlineBuildError.StorageFailure }
+            catch {
+                zdb_core.partition.fulltext.FulltextError.IndexNotFound => fail OnlineBuildError.ValidationMismatch,
+                _ => fail OnlineBuildError.StorageFailure,
+            }
+            if !ft.covers_revision(def, cur_rev) { fail OnlineBuildError.ValidationMismatch }
         } else {
             let vi = b.pe.vector_for(partition_id)
             defer vi.close()
+            if vi.covers_revision(def, cur_rev) { return (1u64, 0u64) }
+            if !repair { fail OnlineBuildError.ValidationMismatch }
             try { vi.rebuild_from_storage(cur_rev, seq)? }
-                catch { _ => fail OnlineBuildError.StorageFailure }
+            catch {
+                zdb_core.partition.vector_index.VectorError.IndexNotFound => fail OnlineBuildError.ValidationMismatch,
+                _ => fail OnlineBuildError.StorageFailure,
+            }
+            if !vi.covers_revision(def, cur_rev) { fail OnlineBuildError.ValidationMismatch }
         }
-        return (1u64, 0u64)
+        return (1u64, 1u64)
     }
 
     let cfg = std.sync.Shared.with_mutex(b.inner) { st => st.config }
@@ -909,6 +922,24 @@ priv fn restart_search(
     .Progressed
 }
 
+// The previous durable checkpoint still describes an unfinished build.
+// A process restart rebuilds private images from a fresh snapshot. An
+// in-process retry can keep this one without another WAL barrier.
+priv fn retain_for_alignment(
+    b: OnlineIndexBuilder, p: JobProgress, move image: SearchImage, revision: u64,
+) -> StepOutcome {
+    std.sync.Shared.with_mutex(b.inner) { mut st =>
+        if job_position(st, p.partition_id, p.index_id) is .Some(i) {
+            st.jobs[i].image = move image
+            st.jobs[i].alignment_pending = true
+            st.jobs[i].catchup_events = p.catchup_events
+            st.jobs[i].catchup_rev = revision + 1u64
+            st.jobs[i].catchup_ord = 0u32
+        }
+    }
+    .Progressed
+}
+
 priv fn complete_job(
     b: OnlineIndexBuilder, p: JobProgress, move image: SearchImage, revision: u64,
 ) -> StepOutcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
@@ -916,18 +947,16 @@ priv fn complete_job(
         .Terms(t) => {
             let ft = b.pe.fulltext_for(p.partition_id)
             defer ft.close()
-            let snap = b.pe.lsm.open_snapshot()
-            defer b.pe.lsm.release_snapshot(snap)
-            try { ft.install_build(move t, revision, .Some(snap.seq))? }
-            catch { _ => fail OnlineBuildError.StorageFailure }
+            let installed = try { ft.try_install_build(mut t, revision)? }
+                catch { _ => fail OnlineBuildError.StorageFailure }
+            if !installed { return retain_for_alignment(b, p, .Terms(move t), revision) }
         },
         .Vectors(v) => {
             let vi = b.pe.vector_for(p.partition_id)
             defer vi.close()
-            let snap = b.pe.lsm.open_snapshot()
-            defer b.pe.lsm.release_snapshot(snap)
-            try { vi.install_build(move v, revision, .Some(snap.seq))? }
-            catch { _ => fail OnlineBuildError.StorageFailure }
+            let installed = try { vi.try_install_build(mut v, revision)? }
+                catch { _ => fail OnlineBuildError.StorageFailure }
+            if !installed { return retain_for_alignment(b, p, .Vectors(move v), revision) }
         },
         .Empty => {},
     }
@@ -1316,11 +1345,51 @@ priv fn step_chunk_internal(
     }
 }
 
+// When a sibling needs rebuilding, do the scan against a pinned snapshot
+// before taking the engine or partition write gate. An intervening drop,
+// restart or commit is checked again by the ordinary chunk path.
+priv fn prepare_alignment(b: OnlineIndexBuilder, pid_opt: Option<str>, index_id: u32)
+    needs { zdb_core.io.storage_io.StorageIo } fails { OnlineBuildError }
+{
+    let pending: Option<(str, zdb_core.model.schema.IndexKind)> = std.sync.Shared.with_mutex(b.inner) { st =>
+        let slot: Option<u64> = .None
+        if pid_opt is .Some(pid) {
+            slot = job_position(st, pid, index_id)
+        } else {
+            for i in 0..st.jobs.len() {
+                if st.jobs[i].def.id == index_id { slot = .Some(i); break }
+            }
+        }
+        let .Some(i) = slot else { return .None }
+        if st.jobs[i].phase != .CatchingUp || !st.jobs[i].alignment_pending { return .None }
+        .Some((st.jobs[i].partition_id.clone(), st.jobs[i].def.kind))
+    }
+    let .Some((pid, kind)) = move pending else { return }
+    let .Some(active) = b.pe.index_mgr.get_index(index_id) else { return }
+    if active.state != .Building || active.kind != kind { return }
+    let snap = b.pe.lsm.open_snapshot()
+    defer b.pe.lsm.release_snapshot(snap)
+    let revision = try { b.pe.current_revision(pid, .Some(snap.seq))? }
+        catch { _ => fail OnlineBuildError.StorageFailure }
+    if kind == .Fulltext {
+        let ft = b.pe.fulltext_for(pid)
+        defer ft.close()
+        try { let _ = ft.catch_up_to_revision(revision, .Some(snap.seq))? }
+        catch { _ => fail OnlineBuildError.StorageFailure }
+    } else if kind == .Vector {
+        let vi = b.pe.vector_for(pid)
+        defer vi.close()
+        try { let _ = vi.catch_up_to_revision(revision, .Some(snap.seq))? }
+        catch { _ => fail OnlineBuildError.StorageFailure }
+    }
+}
+
 pub fn OnlineIndexBuilder.step_chunk_for_partition(
     b: OnlineIndexBuilder,
     partition_id: str,
     index_id: u32,
 ) -> StepOutcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
+    prepare_alignment(b, .Some(partition_id.clone()), index_id)?
     step_chunk_internal(b, .Some(partition_id.clone()), index_id)?
 }
 
@@ -1328,6 +1397,7 @@ pub fn OnlineIndexBuilder.step_chunk(
     b: OnlineIndexBuilder,
     index_id: u32,
 ) -> StepOutcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
+    prepare_alignment(b, .None, index_id)?
     step_chunk_internal(b, .None, index_id)?
 }
 
@@ -1342,9 +1412,9 @@ priv enum ValidateRes {
     Err(OnlineBuildError),
 }
 
-pub fn OnlineIndexBuilder.step(
+pub fn OnlineIndexBuilder.prepare_step(
     b: OnlineIndexBuilder,
-) -> StepOutcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
+) -> Option<(str, u32)> needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
     let target: Option<(str, u32)> = std.sync.Shared.with_mutex(b.inner) { mut st =>
         let n = st.jobs.len()
         if n == 0u64 {
@@ -1362,9 +1432,22 @@ pub fn OnlineIndexBuilder.step(
         }
         .None
     }
-    match move target {
+    if target is .Some((pid, id)) { prepare_alignment(b, .Some(pid.clone()), id)? }
+    move target
+}
+
+pub fn OnlineIndexBuilder.step_prepared(
+    b: OnlineIndexBuilder, partition_id: str, index_id: u32,
+) -> StepOutcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
+    step_chunk_internal(b, .Some(partition_id.clone()), index_id)?
+}
+
+pub fn OnlineIndexBuilder.step(
+    b: OnlineIndexBuilder,
+) -> StepOutcome needs { zdb_core.io.storage_io.StorageIo, zdb_core.io.clock.Clock } fails { OnlineBuildError } {
+    match b.prepare_step()? {
         .None => .Idle,
-        .Some((pid, id)) => OnlineIndexBuilder.step_chunk_for_partition(b, pid, id)?,
+        .Some((pid, id)) => b.step_prepared(pid, id)?,
     }
 }
 
@@ -2088,6 +2171,7 @@ test "online search images page records and changes, restart from a fresh snapsh
                     assert worker.job_progress(def.id).get()?.scanned_records == 0u64
                 }
                 let done = false
+                let retried = false
                 for _ in 0..12u64 {
                     let before = worker.job_progress(def.id).get()?
                     let out = worker.step()?
@@ -2096,7 +2180,22 @@ test "online search images page records and changes, restart from a fresh snapsh
                     assert after.catchup_events <= before.catchup_events + 1u64
                     if out is .Completed(_) { done = true; break }
                     assert out is .Progressed
+                    if mode == 4u64 && after.catchup_events == 3u64 {
+                        assert !retried && after.phase == .CatchingUp && after.scanned_records == 7u64
+                        // Retry without a successful preparation. Neither a checkpoint
+                        // write nor a second backfill should be necessary here.
+                        let seq = lsm.latest_seq()
+                        assert worker.step_prepared("items", def.id)? == .Progressed
+                        assert lsm.latest_seq() == seq
+                        assert worker.job_progress(def.id).get()?.scanned_records == 7u64
+                        assert !worker.ready_for_publication(def.id)?
+                        let next = worker.prepare_step()?.get()?
+                        assert next.0 == "items" && next.1 == def.id
+                        if vector { assert vi.indexed_revision() == 10u64 } else { assert ft.indexed_revision() == 10u64 }
+                        retried = true
+                    }
                 }
+                if mode == 4u64 { assert retried }
                 assert done && worker.ready_for_publication(def.id)?
                 assert pe.index_mgr.get_index(def.id).get()?.state == .Building
                 if mode >= 3u64 {
@@ -2143,6 +2242,28 @@ test "online search images page records and changes, restart from a fresh snapsh
                     assert ft.search(.Some(def.id), "entry", .AllTerms, 10u64)?.len() == 2u64
                     assert ft.search(.Some(def.id), "old", .AllTerms, 10u64)?.len() == 5u64
                     assert ft.search(.None, "late", .AllTerms, 10u64)?.len() == 1u64
+                }
+                if mode == 3u64 {
+                    assert worker.validate_and_repair_index("items", def.id, false)? == (1u64, 0u64)
+                    if vector { vi.on_drop_index(def.id) } else { ft.on_drop_index(def.id) }
+                    for _ in 0u64..2u64 {
+                        assert (try { worker.validate_and_repair_index("items", def.id, false)? }) is .Err(.ValidationMismatch)
+                    }
+                    assert worker.validate_and_repair_index("items", def.id, true)? == (1u64, 1u64)
+                    assert worker.validate_and_repair_index("items", def.id, false)? == (1u64, 0u64)
+                    // A newer image with the same catalog cannot be replaced by
+                    // the records seen by a validator pinned at revision 11.
+                    if vector {
+                        vi.on_commit([(target.clone(), .None)], 12u64)
+                        assert vi.covers_revision(def, 12u64)
+                        assert (try { vi.rebuild_from_storage(11u64, .None)? }) is .Err(.IndexNotFound)
+                    } else {
+                        ft.on_commit([(target.clone(), .None)], 12u64)
+                        assert ft.covers_revision(def, 12u64)
+                        assert (try { ft.rebuild_from_storage(11u64, .None)? }) is .Err(.IndexNotFound)
+                    }
+                    assert (try { worker.validate_and_repair_index("items", def.id, true)? }) is .Err(.ValidationMismatch)
+                    if vector { assert vi.covers_revision(def, 12u64) } else { assert ft.covers_revision(def, 12u64) }
                 }
                 assert lsm.stats().active_snapshots == 0u64
             }

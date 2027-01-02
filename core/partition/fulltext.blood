@@ -729,7 +729,7 @@ priv fn validate_search_scope(
         if d.state != .Ready { fail FulltextError.IndexNotFound }
         if d.kind != .Fulltext { fail FulltextError.NotFulltextIndex }
         if !st.initialized || !st.definitions.contains(d) { fail FulltextError.IndexNotFound }
-    } else if !st.initialized && st.indexed_revision > 0u64 {
+    } else if !st.initialized {
         fail FulltextError.IndexNotFound
     }
 }
@@ -1037,39 +1037,73 @@ priv fn ready_for_install(st: FulltextState, revision: u64, omitted_global: bool
     st.indexed_revision == 0u64 && st.definitions.is_empty() && !omitted_global
 }
 
-/// Caller holds the partition write gate from the last journal page.
-/// Align siblings against that snapshot, then recheck under the image lock.
-pub fn FulltextIndex.install_build(
-    ft: FulltextIndex, move build: FulltextBuild, revision: u64, snapshot_seq: Option<u64>,
-) needs { zdb_core.io.storage_io.StorageIo } fails { FulltextError } {
-    let FulltextBuild { image, defs } = move build
-    let id = defs[0].id
-    let aligned = std.sync.Shared.with_mutex(ft.inner) { st =>
-        ready_for_install(st, revision, image.omit_global)
-    }
-    if !aligned {
-        let _ = ft.catch_up_to_revision(revision, snapshot_seq)?
-    }
-    std.sync.Shared.with_mutex(ft.catchup_lock) { mut _guard =>
+/// Swap a complete build or retain it for a retry. A short journal tail
+/// covers commits between preparation and acquiring the mutation gate.
+/// Larger gaps, invalidations and rebuilds require an unlocked pass.
+pub fn FulltextIndex.try_install_build(
+    ft: FulltextIndex, mut build: FulltextBuild, revision: u64,
+) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { FulltextError } {
+    let def = build.defs[0]
+    let installed = std.sync.Shared.try_with_mutex(ft.catchup_lock) { mut _guard =>
+        let observed = ft.index_mgr.search_generation(.Fulltext)
+        let (aligned, eligible, current, pid) = std.sync.Shared.with_mutex(ft.inner) { st =>
+            (ready_for_install(st, revision, build.image.omit_global),
+             st.initialized && st.checked_catalog == .Some(observed), st.indexed_revision, st.partition_id.clone())
+        }
+        if !aligned {
+            if !eligible { return false }
+            let tail = try {
+                zdb_core.partition.change_journal.ChangeJournal.install_tail(ft.lsm, pid, current, revision)?
+            } catch {
+                zdb_core.partition.change_journal.JournalError.CorruptJournalEntry => fail FulltextError.CorruptJournalEntry,
+                _ => return false,
+            }
+            let .Some(page) = move tail else { return false }
+            let siblings = list_active_fulltext_defs(ft)
+            ft.admission.lock_exclusive()
+            defer ft.admission.unlock_exclusive()
+            let advanced = std.sync.Shared.with_mutex(ft.inner) { mut st =>
+                if !st.initialized || st.indexed_revision != current || st.checked_catalog != .Some(observed) { return false }
+                let .Some(pin) = ft.index_mgr.pin_search(.Fulltext, observed) else { return false }
+                defer pin.close()
+                replay_page(mut st, siblings.view_of(), move page, observed)?
+                true
+            }
+            if !advanced { return false }
+        }
         ft.admission.lock_exclusive()
         defer ft.admission.unlock_exclusive()
         std.sync.Shared.with_mutex(ft.inner) { mut st =>
-            if !ready_for_install(st, revision, image.omit_global) { fail FulltextError.IndexNotFound }
-            let pin = match ft.index_mgr.pin_build(defs[0]) {
+            if !ready_for_install(st, revision, build.image.omit_global) { return false }
+            let pin = match ft.index_mgr.pin_build(def) {
                 .Some(pin) => move pin,
                 .None => fail FulltextError.IndexNotFound,
             }
             defer pin.close()
-            let _ = st.per_index.remove(id)
-            if image.per_index.remove(id) is .Some(value) { st.per_index.insert(id, move value) }
-            if !st.initialized && !image.omit_global { st.global = move image.global }
-            st.definitions.install(defs[0])
+            let _ = st.per_index.remove(def.id)
+            if build.image.per_index.remove(def.id) is .Some(value) { st.per_index.insert(def.id, move value) }
+            st.definitions.install(def)
             st.checked_catalog = .None
-            if !st.initialized && !image.omit_global {
+            if !st.initialized {
+                st.global = std.mem.replace(mut build.image.global, ScopedInverted.new())
                 st.indexed_revision = revision
                 st.initialized = true
             }
+            true
         }
+    }
+    installed ?? false
+}
+
+/// Read-only consistency check for the partition revision and the
+/// physical definition currently installed in this image.
+pub fn FulltextIndex.covers_revision(
+    ft: FulltextIndex, def: zdb_core.model.schema.IndexDef, revision: u64,
+) -> bool {
+    ft.admission.yield_to_writers()
+    std.sync.Shared.with_mutex(ft.inner) { st =>
+        st.initialized && st.indexed_revision == revision &&
+            st.checked_catalog == .Some(ft.index_mgr.search_generation(.Fulltext)) && st.definitions.contains(def)
     }
 }
 
@@ -2133,6 +2167,10 @@ test "Fulltext keeps per-index definitions through first commit, sibling build a
             im.add_index(first)?
             let idx = FulltextIndex.new("p", lsm, im)
             defer idx.close()
+            let handle = idx.search_handle()
+            defer handle.close()
+            assert (try { idx.search(.None, "note", .AllTerms, 4u64)? }) is .Err(.IndexNotFound)
+            assert (try { handle.search(.None, "note", .AllTerms, 4u64)? }) is .Err(.IndexNotFound)
             idx.on_mutation(path, .Some(doc.clone()), 1u64)
             assert idx.search_bm25(.Some(1u32), "note", .AllTerms, default_bm25_k1, default_bm25_b, 4u64, .Some(1u64))?.len() == 1u64
             let replacement = first.clone()
@@ -2151,9 +2189,9 @@ test "Fulltext keeps per-index definitions through first commit, sibling build a
                     sibling.fields[0].name = "later"
                     im.upsert_index(sibling)?
                 }
-                let installed: Result<(), FulltextError> = try { idx.install_build(move build, 1u64, .None)? }
+                let installed: Result<bool, FulltextError> = try { idx.try_install_build(mut build, 1u64)? }
                 if mode == 4u64 { assert installed is .Err(.IndexNotFound) }
-                else { assert installed is .Ok(()) }
+                else { assert installed is .Ok(true) }
                 assert im.set_index_state(2u32, .Ready)
                 if mode == 4u64 {
                     assert (try { idx.search(.Some(2u32), "note", .AllTerms, 4u64)? }) is .Err(.IndexNotFound)

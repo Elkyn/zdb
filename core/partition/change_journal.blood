@@ -232,6 +232,35 @@ pub fn ChangeJournal.check_retention(
     floor
 }
 
+// Installation runs under the mutation gate. Accept only a small,
+// complete tail, including every operation in its last transaction.
+// A longer tail or expired starting point is replayed outside the gate.
+pub fn ChangeJournal.install_tail(
+    lsm: zdb_core.storage.lsm.LsmEngine, partition_id: str, from_revision: u64, target: u64,
+) -> Option<CommitPage> needs { zdb_core.io.storage_io.StorageIo } fails { JournalError } {
+    let budget = ScanBudget { max_events: 32u64, max_bytes: 512u64 * 1024u64, max_scanned_keys: 32u64 }
+    if from_revision >= target || target - from_revision > budget.max_events { return .None }
+    let result = try {
+        ChangeJournal.scan_from_bounded_cursor(lsm, partition_id, from_revision + 1u64, 0u32, .None, budget)?
+    } catch {
+        JournalError.JournalRetentionExpired => return .None,
+        e => fail e,
+    }
+    if result.has_more || result.emitted_bytes > budget.max_bytes { return .None }
+    let last = from_revision
+    let seen = false
+    for ev in result.events.view_of() {
+        if ev.revision < last || ev.revision > last + 1u64 || ev.revision > target ||
+           (ev.revision == last && !seen) || (ev.op != .Delete && ev.after_or_delta is .Absent) {
+            fail JournalError.CorruptJournalEntry
+        }
+        last = ev.revision
+        seen = true
+    }
+    if last != target { return .None }
+    .Some(CommitPage { events: move result.events, through_revision: last })
+}
+
 pub fn ChangeJournal.scan_from_bounded_cursor(
     lsm: zdb_core.storage.lsm.LsmEngine,
     partition_id: str,
@@ -1051,6 +1080,9 @@ test "change journal pages split revisions by ordinal and mask expired cursors w
             })?
         }
         let _ = lsm.apply_write_batch(batch, true)?
+        // A 32-event publication budget cannot expose a fraction of
+        // this 2,049-operation revision to a sibling index.
+        assert ChangeJournal.install_tail(lsm, "items", 1u64, 2u64)? is .None
         let page = ChangeJournal.pull_page(pe, "items", 0u64, .None, .None)?
         let initial = ChangeJournal.pull_page(pe, "items", std.u64.MAX, .Some(9u32), .None)?
         assert initial.events.len() == page.events.len() && initial.last_ordinal == page.last_ordinal

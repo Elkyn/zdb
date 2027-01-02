@@ -20,6 +20,7 @@ const saved = args.length ? JSON.parse(readFileSync(args[1], "utf8")) : null;
 const executable = resolve(process.env.HEMEFOX_BENCH_BIN ?? "build/bin/hemefox-bench");
 const started = saved?.started ?? new Date().toISOString();
 const source = saved?.source ?? sourceId();
+if (saved) verifySource(saved, { historical });
 const binary = saved ? null : binaryInfo(executable, "hemefox-bench", source);
 verifyBuild(saved ?? { started, source, ...binary }, "hemefox-bench");
 if (!saved) mkdirSync(".hemefox-bench", { recursive: true });
@@ -34,6 +35,9 @@ const trials = 6;
 const order = trial => trial % 2 ? ["vector", "fulltext"] : ["fulltext", "vector"];
 const runs = saved ? saved.runs : [];
 const queries = saved ? saved.queries : [];
+const handoffs = saved ? saved.handoffs : [];
+const hasHandoff = !saved || saved.format === 2 || saved.handoffs !== undefined;
+if (!historical) assert(hasHandoff, "current reports require publication measurements");
 if (!saved) {
   for (let trial = 0; trial < trials; trial++) {
     for (const kind of order(trial)) {
@@ -44,6 +48,8 @@ if (!saved) {
         assert.equal(row.kind, kind);
         (executor ? queries : runs).push({ ...row, trial });
       }
+      const raw = execFileSync(executable, ["--handoff-" + kind], { encoding: "utf8", timeout: 120_000 });
+      handoffs.push({ ...JSON.parse(raw), trial });
     }
   }
 }
@@ -60,7 +66,7 @@ assert.equal(runs.length, trials * 2);
 assert.equal(queries.length, trials * 2);
 const crc = runs[0].crc;
 assert(["arm_crc32c", "sse4.2", "portable"].includes(crc));
-function checkTrial(row, i, executor) {
+function checkTrial(row, i, executor, handoff = false) {
   const trial = Math.floor(i / 2);
   assert.equal(row.trial, trial);
   assert.equal(row.kind, order(trial)[i % 2]);
@@ -74,6 +80,21 @@ function checkTrial(row, i, executor) {
   assert.equal(row.initial_rows, 1024);
   assert.equal(row.events, 4096);
   assert.equal(row.events_per_revision, 8);
+  if (handoff) {
+    assert.equal(row.final_revision, 641);
+    assert.equal(row.verified_rows, 5128);
+    assert.equal(row.verified_indexes, 2);
+    assert.equal(row.scanned, 5120);
+    assert.equal(row.interleaved, 8);
+    assert.equal(row.gate.samples, 43);
+    for (const key of ["elapsed_ns", "prepare_ns", "defer_ns", "install_ns"]) positive(row[key]);
+    for (const key of ["p50_ns", "p95_ns", "p99_ns", "max_ns"]) positive(row.gate[key]);
+    assert(row.gate.p50_ns <= row.gate.p95_ns && row.gate.p95_ns <= row.gate.p99_ns);
+    assert(row.gate.p99_ns <= row.gate.max_ns && row.gate.max_ns < row.elapsed_ns);
+    assert(row.install_ns <= row.gate.max_ns && row.defer_ns <= row.gate.max_ns);
+    assert(row.prepare_ns + row.defer_ns + row.install_ns < row.elapsed_ns);
+    return;
+  }
   assert.equal(row.final_revision, 640);
   assert.equal(row.verified_rows, 5120);
   if (executor) {
@@ -102,6 +123,10 @@ function checkTrial(row, i, executor) {
 }
 runs.forEach((row, i) => checkTrial(row, i, false));
 queries.forEach((row, i) => checkTrial(row, i, true));
+if (hasHandoff) {
+  assert.equal(handoffs.length, trials * 2);
+  handoffs.forEach((row, i) => checkTrial(row, i, false, true));
+}
 
 function medianOf(group, select) {
   const sorted = group.map(select).sort((a, b) => a - b);
@@ -112,12 +137,20 @@ const summary = ["fulltext", "vector"].map(kind => {
   const group = runs.filter(row => row.kind === kind);
   const clients = queries.filter(row => row.kind === kind);
   const median = select => medianOf(group, select);
+  const builds = handoffs?.filter(row => row.kind === kind);
   return { kind, median_catchup_ns: median(row => row.catchup_ns),
     median_p99_ns: Object.fromEntries(["before", "during", "after"].map(phase =>
       [phase, median(row => row[phase].p99_ns)])),
     longest_overlapping_search_ns: Math.max(...group.map(row => row.during.max_ns)),
     min_overlapping_samples: Math.min(...group.map(row => row.during.samples)),
     median_peak_rss_bytes: median(row => row.peak_rss),
+    ...(hasHandoff ? { publication: {
+      median_elapsed_ns: medianOf(builds, row => row.elapsed_ns),
+      median_prepare_ns: medianOf(builds, row => row.prepare_ns),
+      median_defer_ns: medianOf(builds, row => row.defer_ns),
+      median_install_ns: medianOf(builds, row => row.install_ns),
+      max_gate_ns: Math.max(...builds.map(row => row.gate.max_ns)),
+    } } : {}),
     executor: {
       median_before_p99_ns: medianOf(clients, row => row.before.p99_ns),
       median_shorter_ns: medianOf(clients, row => row.during_ns[0]),
@@ -127,13 +160,12 @@ const summary = ["fulltext", "vector"].map(kind => {
     } };
 });
 if (saved) {
-  verifySource(saved, { historical });
   assert.deepEqual(saved.summary, summary);
-  console.log(args[1], "12 direct and 12 authenticated executor catch-up trials verified");
+  console.log(args[1], "12 direct and 12 authenticated catch-up trials verified" + (hasHandoff ? ", 12 publication trials verified" : ""));
 } else {
   assert.deepEqual(sourceId(), source);
   assert.deepEqual(binaryInfo(executable, "hemefox-bench", source), binary);
-  console.log(JSON.stringify({ started, source, ...binary, storage, ...host, summary, runs, queries }, null, 2));
+  console.log(JSON.stringify({ format: 2, started, source, ...binary, storage, ...host, summary, runs, queries, handoffs }, null, 2));
 }
 
 if (tables) {
@@ -149,7 +181,7 @@ if (tables) {
   const ms = ns => (ns / 1e6).toFixed(2);
   const us = ns => (ns / 1e3).toFixed(2);
   const label = r => r.kind === "vector" ? "Vector" : "Full-text";
-  const syncs = [...runs, ...queries].reduce((n, r) => n + r.syncs, 0);
+  const syncs = [...runs, ...queries, ...(handoffs ?? [])].reduce((n, r) => n + r.syncs, 0);
   const compiler = saved.build.compiler.match(/blood (\d+\.\d+\.\d+)/i)?.[1];
   assert(compiler);
   const drive = [storage.location, storage.filesystem, storage.medium].filter(Boolean).join(" ");
@@ -177,6 +209,21 @@ if (tables) {
         ms(q.longest_ns), us(q.median_after_p99_ns)].join(" | ") + " |";
     }), "",
   ];
+  if (hasHandoff) rows.push(
+    "The online builder adds a second index over 5,120 records. The first index is 4,096 changes behind. " +
+    "After replay, one transaction adds eight records before the worker reacquires the write lock. " +
+    "Each trial checks both indexes at revision 641, with 5,128 rows each and one backfill pass.", "",
+    "The table gives medians of six trials per type. Build time includes the interleaved transaction and ends at local completion, before catalog publication. " +
+    "The last column is the maximum lock hold across all 43 worker steps in each trial, including checkpoint syncs. " +
+    "These are storage timings on one process. Client latency also depends on queueing and transport.", "",
+    "| Second index | Build ms | Replay outside lock ms | Defer under lock µs | Install under lock ms | Longest step under lock ms |",
+    "|---|---:|---:|---:|---:|---:|",
+    ...summary.map(r => {
+      const h = r.publication;
+      return "| " + [label(r), ms(h.median_elapsed_ns), ms(h.median_prepare_ns), us(h.median_defer_ns),
+        ms(h.median_install_ns), ms(h.max_gate_ns)].join(" | ") + " |";
+    }), "",
+  );
   const rendered = original.slice(0, start) + rows.join("\n") + (end < 0 ? "" : original.slice(end));
   if (args[0] === "--update-tables") writeFileSync(filename, rendered);
   else assert.equal(original, rendered, "catch-up tables differ from verified runs");

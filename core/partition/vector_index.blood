@@ -1086,38 +1086,72 @@ priv fn ready_for_install(st: VectorState, revision: u64) -> bool {
     st.indexed_revision == 0u64 && st.definitions.is_empty()
 }
 
-/// Caller holds the partition write gate from the last journal page.
-/// Align siblings against that snapshot, then recheck under the image lock.
-pub fn VectorIndex.install_build(
-    vi: VectorIndex, move build: VectorBuild, revision: u64, snapshot_seq: Option<u64>,
-) needs { zdb_core.io.storage_io.StorageIo } fails { VectorError } {
-    let VectorBuild { image, defs } = move build
-    let id = defs[0].id
-    let aligned = std.sync.Shared.with_mutex(vi.inner) { st =>
-        ready_for_install(st, revision)
-    }
-    if !aligned {
-        let _ = vi.catch_up_to_revision(revision, snapshot_seq)?
-    }
-    std.sync.Shared.with_mutex(vi.catchup_lock) { mut _guard =>
+/// Swap a complete build or retain it for a retry. A short journal tail
+/// covers commits between preparation and acquiring the mutation gate.
+/// Larger gaps, invalidations and rebuilds require an unlocked pass.
+pub fn VectorIndex.try_install_build(
+    vi: VectorIndex, mut build: VectorBuild, revision: u64,
+) -> bool needs { zdb_core.io.storage_io.StorageIo } fails { VectorError } {
+    let def = build.defs[0]
+    let installed = std.sync.Shared.try_with_mutex(vi.catchup_lock) { mut _guard =>
+        let observed = vi.index_mgr.search_generation(.Vector)
+        let (aligned, eligible, current, pid) = std.sync.Shared.with_mutex(vi.inner) { st =>
+            (ready_for_install(st, revision),
+             st.initialized && st.checked_catalog == .Some(observed), st.indexed_revision, st.partition_id.clone())
+        }
+        if !aligned {
+            if !eligible { return false }
+            let tail = try {
+                zdb_core.partition.change_journal.ChangeJournal.install_tail(vi.lsm, pid, current, revision)?
+            } catch {
+                zdb_core.partition.change_journal.JournalError.CorruptJournalEntry => fail VectorError.CorruptJournalEntry,
+                _ => return false,
+            }
+            let .Some(page) = move tail else { return false }
+            let siblings = list_active_vector_defs(vi)
+            vi.admission.lock_exclusive()
+            defer vi.admission.unlock_exclusive()
+            let advanced = std.sync.Shared.with_mutex(vi.inner) { mut st =>
+                if !st.initialized || st.indexed_revision != current || st.checked_catalog != .Some(observed) { return false }
+                let .Some(pin) = vi.index_mgr.pin_search(.Vector, observed) else { return false }
+                defer pin.close()
+                replay_page(mut st, siblings.view_of(), move page, observed)?
+                true
+            }
+            if !advanced { return false }
+        }
         vi.admission.lock_exclusive()
         defer vi.admission.unlock_exclusive()
         std.sync.Shared.with_mutex(vi.inner) { mut st =>
-            if !ready_for_install(st, revision) { fail VectorError.IndexNotFound }
-            let pin = match vi.index_mgr.pin_build(defs[0]) {
+            if !ready_for_install(st, revision) { return false }
+            let pin = match vi.index_mgr.pin_build(def) {
                 .Some(pin) => move pin,
                 .None => fail VectorError.IndexNotFound,
             }
             defer pin.close()
-            let _ = st.graphs.remove(id)
-            if image.graphs.remove(id) is .Some(value) { st.graphs.insert(id, move value) }
-            st.definitions.install(defs[0])
+            let _ = st.graphs.remove(def.id)
+            if build.image.graphs.remove(def.id) is .Some(value) { st.graphs.insert(def.id, move value) }
+            st.definitions.install(def)
             st.checked_catalog = .None
             if !st.initialized {
                 st.indexed_revision = revision
                 st.initialized = true
             }
+            true
         }
+    }
+    installed ?? false
+}
+
+/// Read-only consistency check for the partition revision and the
+/// physical definition currently installed in this image.
+pub fn VectorIndex.covers_revision(
+    vi: VectorIndex, def: zdb_core.model.schema.IndexDef, revision: u64,
+) -> bool {
+    vi.admission.yield_to_writers()
+    std.sync.Shared.with_mutex(vi.inner) { st =>
+        st.initialized && st.indexed_revision == revision &&
+            st.checked_catalog == .Some(vi.index_mgr.search_generation(.Vector)) && st.definitions.contains(def)
     }
 }
 
@@ -2130,9 +2164,9 @@ test "Vector keeps per-index definitions through first commit, sibling build and
                     sibling.fields[0].name = "later"
                     im.upsert_index(sibling)?
                 }
-                let installed: Result<(), VectorError> = try { idx.install_build(move build, 1u64, .None)? }
+                let installed: Result<bool, VectorError> = try { idx.try_install_build(mut build, 1u64)? }
                 if mode == 4u64 { assert installed is .Err(.IndexNotFound) }
-                else { assert installed is .Ok(()) }
+                else { assert installed is .Ok(true) }
                 assert im.set_index_state(2u32, .Ready)
                 if mode == 4u64 {
                     assert (try { idx.search(2u32, [1.0f32, 0.0f32], 4u64, .None)? }) is .Err(.IndexNotFound)

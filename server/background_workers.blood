@@ -785,8 +785,14 @@ pub fn index_builder_loop(
         // Dropping an index can leave work to retire even when no
         // Building definition remains. Run those jobs through cancellation.
         while !rt.is_stopping() && rt.online_index_builder.has_active_jobs() {
+            let target = try { rt.online_index_builder.prepare_step()? }
+            let .Ok(work) = move target else {
+                rt.logger.err("index_builder", "cannot prepare sibling indexes, retrying on next pass", [])
+                break
+            }
+            let .Some((pid, index_id)) = move work else { break }
             if !admit_background_write(rt) { break }
-            let step = try { rt.online_index_builder.run_step()? }
+            let step = try { rt.online_index_builder.step_prepared(pid, index_id)? }
             WorkerHost.unlock_exclusive()
             match step {
                 .Err(_) => {
